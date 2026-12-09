@@ -981,6 +981,53 @@ private:
         const MethodSymbol* self, const ast::MethodDecl* md, std::size_t gi);
     // fix #8649: `ctr` read under `set.subst`.
     TypeRef* inheritedBound(const InheritedConstraintSet& set, TypeRef* ctr);
+    // fix #8680 (§14.5 phase 3 / §14.2, v0.361): ONE item of a generic
+    // method's own `where` clause — a KIND constraint (`class`, `value`,
+    // `notnull`, `hashable`, `sendable`, `new()`, …) or a TYPE bound, the
+    // bound PRE-RESOLVED (or none) rather than an unresolved ast::Type, so
+    // the §14.2 check walks the LOCAL and the IMPORTED source with the SAME
+    // body (fix #4624's both-sources normalization).
+    struct MethodConstraintItem {
+        std::string_view kind;
+        TypeRef* bound = nullptr;         // "type" kind only
+        std::string_view boundParamName;  // set when `bound` is
+            // itself an unresolved bare single-identifier (a
+            // sibling type parameter of this same method) —
+            // empty otherwise.
+    };
+    struct MethodGenericConstraint {
+        std::string_view typeParam;
+        std::vector<MethodConstraintItem> items;
+    };
+    // fix #4624 (§14.2, v0.307): the both-sources view of `ms`'s own `where`
+    // clauses. A ROUTINE of its own since #8680, so the §14.5 phase-3
+    // completion path can build the SAME view of the SAME method.
+    std::vector<MethodGenericConstraint> collectMethodGenericConstraints(
+        MethodSymbol* ms, const ast::MethodDecl* md);
+    // fix #8680 (§14.5 phase 3 / §14.2, v0.361): the §14.2 constraint check
+    // at a generic method's CALL SITE. It was a lambda inside `typeCall`,
+    // which the §14.5 phase-3 completion path could not reach: the TARGET
+    // binds a type parameter AFTER `typeCall` has run, so a parameter bound
+    // only from the target was never checked against its `where` clause.
+    // `onlyParams` restricts the check to the named parameters (the phase-3
+    // path asks for the TARGET-BOUND ones only — the argument-bound ones
+    // were checked at the call site, and re-checking them would report
+    // their diagnostic twice); null checks them all.
+    void checkGenericMethodConstraints(
+        const ast::CallExpr& ce,
+        const std::vector<MethodGenericConstraint>& methodGenericConstraints,
+        const std::unordered_map<std::string_view, TypeRef*>& subst,
+        bool inferred,
+        const std::unordered_map<std::string_view, bool>& narrowedOnlyBinding,
+        const std::unordered_set<std::string_view>* onlyParams);
+    // fix #8680 (§14.5 phase 3 / §14.2, v0.361): the §14.5 phase-3 path's
+    // own entry point — the §14.2 check on the FULL substitution, after the
+    // TARGET bound a type parameter.
+    void checkTargetBoundGenericConstraints(
+        const ast::CallExpr& ce,
+        const std::unordered_map<std::string_view, TypeRef*>& targetSubst,
+        const std::unordered_map<std::string_view, TypeRef*>& argSubst,
+        const std::unordered_map<std::string_view, bool>& narrowedOnlyBinding);
     // fix #8618 (spec §14.2, v0.357): a TypeRef for a type parameter that no
     // AST site in this scope spells — the inherited clause names the BASE's
     // method type parameter, and the current method's own parameter is
@@ -1312,6 +1359,25 @@ private:
     };
     std::unordered_map<const ast::CallExpr*, BareNullTargetPending>
         bareNullTargetPending_;
+    // fix #8680 (§14.5 phase 3 / §14.2, v0.361): the ARGUMENT-derived
+    // substitution of a generic method's call, recorded where the §14.2
+    // check ran on it. The §14.5 phase-3 completion path binds a type
+    // parameter AFTER the call was typed, so it needs the argument-derived
+    // bindings to judge the FULL substitution (§14.5: "§14.2 constraint
+    // satisfaction is checked after inference completes, on the full
+    // substitution") — a `where T: U` bound names a SIBLING parameter, and
+    // the sibling's binding is the argument's.
+    struct GenericCallInference {
+        std::unordered_map<std::string_view, TypeRef*> argSubst;
+        // fix #10449 (§22.6 / §14.2 case 2, v0.361): the parameters whose
+        // binding came ONLY from a §7.4-NARROWED argument — a narrowed read
+        // binds a NON-NULLABLE type argument (§22.6), so the §14.2 bound
+        // check must not read the substitution's carried nullability as a
+        // violation.
+        std::unordered_map<std::string_view, bool> narrowedOnly;
+    };
+    std::unordered_map<const ast::CallExpr*, GenericCallInference>
+        genericCallInference_;
     // #721/§29.5: true while visiting an iterator method body (sync or async,
     // i.e. it contains `yield`). A plain `return;` in an iterator is forbidden
     // (use `yield break`); for an ASYNC iterator §21.7 does not catch it (it is

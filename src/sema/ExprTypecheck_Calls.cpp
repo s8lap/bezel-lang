@@ -9552,6 +9552,1529 @@ static bool isSerializationFacadeMember(const MethodSymbol* ms,
 // Forward-declared here because `typeCall` reads it (fix #10449).
 static bool bareTypeParamRef(const TypeRef* t);
 
+// fix #8680 (§14.5 phase 3 / §14.2, v0.361): the §14.2 type-argument
+// SPELLER and the reference/value CLASSIFIER, lifted out of `typeCall` so
+// the §14.5 phase-3 completion path (which binds a type parameter from the
+// call's TARGET type) can run the SAME §14.2 check — and name the offending
+// type argument in the SAME diagnostic — as the explicit-type-argument and
+// argument-bound paths do.
+//
+// The bodies are unchanged: they are the §14.2 diagnostics' own text, and a
+// second copy of either would drift.
+
+static int genericConstraintRefKind(const TypeRef* a) {
+    if (!a) return -1;
+    switch (a->kind) {
+        case TypeRef::Kind::Primitive:
+            return (a->primitive == PrimitiveType::String ||
+                    a->primitive == PrimitiveType::Object) ? 1 : 0;
+        case TypeRef::Kind::Function: return 1;
+        case TypeRef::Kind::InlineArray:
+        case TypeRef::Kind::Unit: return 0;
+        case TypeRef::Kind::Named:
+            if (a->declaration) {
+                auto k = a->declaration->kind;
+                if (k == ast::TypeDeclKind::Class ||
+                    k == ast::TypeDeclKind::Interface) return 1;
+                // #2476 / §14.2: choices are value types, same
+                // as records/enums — "records, enums, choices
+                // ([§35](#sec-choices)), primitives, inline
+                // arrays (all forms, including owning forms),
+                // and the unit type." Before this fix, Choice
+                // fell through this if-chain to the `return 1`
+                // built-in-named fallback below, so a CALL-SITE
+                // generic method (`F(Color.Red)` / `F<Color>(…)`,
+                // inferred or explicit — both route through this
+                // lambda via checkMethodGenericConstraints) with
+                // a `where T: value`/`where T: class` constraint
+                // misclassified every choice type argument as a
+                // REFERENCE type: `where T: value` wrongly
+                // rejected it and `where T: class` would have
+                // wrongly ACCEPTED it (untested — no reachable
+                // choice-as-class-arg repro, since a choice
+                // never satisfies §14.2's class bound on any
+                // other check). This lambda's own comment above
+                // claims to mirror `Resolver::categorize` (the
+                // declaration-site / explicit-type-argument-list
+                // check, TypeResolution_Checks.cpp), which
+                // already classifies Choice as Value — so this
+                // was a drift between the two duplicate
+                // classifiers, not a deliberate omission.
+                if (k == ast::TypeDeclKind::Record ||
+                    k == ast::TypeDeclKind::Enum ||
+                    k == ast::TypeDeclKind::Choice) return 0;
+            }
+            return 1;  // built-in named (Array/IEnumerable/…) → ref
+        default: return -1;  // Error/unresolved → defer
+    }
+}
+static std::string genericConstraintArgName(const TypeRef* a) {
+    std::string base;
+    if (a && a->declaration) base = std::string(a->declaration->name);
+    else if (a && a->astNode && a->astNode->name &&
+             !a->astNode->name->parts.empty())
+        base = std::string(a->astNode->name->parts.back());
+    // fix #5282 (§14.2 / §14.5, v0.313): an ARGUMENT-INFERRED
+    // substitution is built by `unifyArgSubst` from the argument's
+    // sema TypeRef, which for a PRIMITIVE carries neither
+    // `declaration` nor a name-bearing `astNode` — so this lambda
+    // fell through to the generic "the type argument" and the
+    // diagnostic read "type argument `the type argument` does not
+    // satisfy ...", naming nothing. The explicitly-spelled
+    // `Method<int>` path never hit this because its TypeRef is
+    // resolved from a written ast::Type and keeps its name head.
+    // Spell the primitive the way the sibling `spellTR` lambda in
+    // the non-void arm does, so the inferred form names the same
+    // offending type the explicit form does.
+    else if (a && a->kind == TypeRef::Kind::Primitive) {
+        using P = PrimitiveType;
+        switch (a->primitive) {
+            case P::Bool:    base = "bool";    break;
+            case P::Char:    base = "char";    break;
+            case P::String:  base = "string";  break;
+            case P::Byte:    base = "byte";    break;
+            case P::SByte:   base = "sbyte";   break;
+            case P::Short:   base = "short";   break;
+            case P::UShort:  base = "ushort";  break;
+            case P::Int:     base = "int";     break;
+            case P::UInt:    base = "uint";    break;
+            case P::Long:    base = "long";    break;
+            case P::ULong:   base = "ulong";   break;
+            case P::Float:   base = "float";   break;
+            case P::Double:  base = "double";  break;
+            case P::Decimal: base = "decimal"; break;
+            case P::Object:  base = "Object";  break;
+            default:         return "the type argument";
+        }
+    }
+    // fix #10245 (§14.2, v0.361): an INLINE ARRAY, a FUNCTION TYPE or
+    // the UNIT type as the type argument of a generic method's `where`
+    // constraint. These three shapes carry neither a `declaration` nor
+    // a name-bearing `astNode` (the compiler knows their shapes
+    // intrinsically — §15.1, §27.1, §4.7), so the two legs above
+    // never fire for them and the lambda fell through to the literal
+    // string "the type argument": the diagnostic read "type argument
+    // `the type argument` does not satisfy the constraint `where T:
+    // class` (§14.2)", naming nothing.
+    //
+    // §14.2 names the constraint, the ARGUMENT and the parameter it
+    // turns on, so the diagnostic must name the offending type. Spell
+    // it with the SHARED speller (`spellTypeRefWithArgs`,
+    // sema/TypeSpelling.hpp) — the one §14.2's other sites read, so
+    // the same shape is spelled the same way everywhere: `[3]int`,
+    // `() -> int`, `unit`.
+    else if (a && (a->kind == TypeRef::Kind::InlineArray ||
+                   a->kind == TypeRef::Kind::Unit ||
+                   a->kind == TypeRef::Kind::Function)) {
+        return spellTypeRefWithArgs(a);
+    }
+    else return "the type argument";
+    // §7.1 (#741/f13): a nullable type argument displays with its
+    // `?` so the diagnostic names the actual offending type
+    // (`int?` does not satisfy `value`, not `int`).
+    if (a->nullable) base += "?";
+    return base;
+}
+// fix #4624 (§14.2, v0.307; family of umbrella #4539): the BOTH-SOURCES
+// view of a generic method's own `where` constraints, keyed by type-param
+// name, each item carrying a PRE-RESOLVED bound (or none) rather than an
+// unresolved ast::Type — so the check in `checkGenericMethodConstraints`
+// walks either source with the SAME body, unchanged apart from reading
+// `item.bound` / `item.boundParamName` instead of resolving `item.typeArg`
+// inline.
+//
+// fix #8680 (§14.5 phase 3 / §14.2, v0.361): this is a ROUTINE of its own now
+// (it was a block inside `typeCall`), so the §14.5 phase-3 completion path
+// can build the SAME view of the SAME method and run the SAME check on the
+// substitution the TARGET bound.
+//
+// LOCAL (`md` non-null): md->genericConstraints, resolved here exactly as the
+// pre-fix inline code did.
+//
+// IMPORTED (`md` null): `ModuleLoader` never assigns `MethodSymbol::decl`,
+// so `md->genericConstraints` is unreachable. Read the symbol-side channel
+// instead — `GenericParamSymbol::constraints`, populated on BOTH sides by
+// fix #3146 (SymbolCollection::collectGenericParams for a local param,
+// ModuleLoader::convertGenericParams for an imported one from
+// MetaGenericParam's constraintTypes / specialConstraints) — the same
+// "both-sources accessor" shape #4539 asks this whole defect class to use,
+// alongside `formalParamResolvedType` / `formalOutParamType2` /
+// `formalCtorOutParamType` (#2668/#3772). An imported "type" bound
+// (`GenericParamConstraint::importedBound`) is already a resolved TypeRef
+// (ModuleLoader.cpp's `convert(ct)`) — nothing to resolve. When the bound
+// names another of THIS method's own type parameters (`where T: U`),
+// `convert` cannot resolve "U" to a declared type, so per §2.5/§29.3's
+// importedName carriage (`Loader::convert`, ModuleLoader.cpp:384-385 —
+// `ref->declaration == nullptr && !mt.namedName.empty()`) the bound TypeRef
+// has declaration=nullptr and importedName="U" — `headName()` recovers "U"
+// exactly as the local arm's `item.typeArg->name->parts.back()` does for the
+// syntactic case.
+std::vector<ExprTC::MethodGenericConstraint>
+ExprTC::collectMethodGenericConstraints(MethodSymbol* ms,
+                                         const ast::MethodDecl* md) {
+    std::vector<MethodGenericConstraint> out;
+    if (md) {
+        for (const auto& gc : md->genericConstraints) {
+            MethodGenericConstraint mgc;
+            mgc.typeParam = gc.typeParam;
+            for (const auto& item : gc.items) {
+                MethodConstraintItem mi;
+                mi.kind = item.kind;
+                if (item.kind == "type" && item.typeArg) {
+                    mi.bound = ctx_.resolvedType(*item.typeArg);
+                    if (item.typeArg->name &&
+                        item.typeArg->name->parts.size() == 1)
+                        mi.boundParamName =
+                            item.typeArg->name->parts.back();
+                }
+                mgc.items.push_back(mi);
+            }
+            out.push_back(std::move(mgc));
+        }
+        // fix #8649 (spec §14.2 / §14.1, v0.357): an `override` or an
+        // interface implementation that OMITS its `where` clause for a
+        // type parameter has "exactly the inherited set" (§14.2) — the
+        // method's OWN constraint set, so it holds at every instantiation
+        // of the method (§14.1). The AST-written clauses above are empty
+        // for that recommended spelling, so the inherited set was never
+        // checked here and `new D().Z("x")` was admitted against
+        // `where S: INum<S>`. Read it through the SAME inherited-set
+        // lookup the body's §11.8 view uses (#8618), and enforce EVERY
+        // inherited declaration's set: a method implementing two
+        // interfaces' members satisfies both of their callers only if
+        // every set holds. The bounds come back read under the base's or
+        // interface's substitution and renamed onto this method's own
+        // parameters, so the loop below checks them exactly as a written
+        // clause.
+        if (ms)
+            for (std::size_t gi = 0; gi < md->genericParams.size(); ++gi) {
+                for (const auto& set : inheritedConstraintSets(ms, md, gi)) {
+                    MethodGenericConstraint mgc;
+                    mgc.typeParam = md->genericParams[gi].name;
+                    auto typeItem = [&](TypeRef* raw) {
+                        MethodConstraintItem mi;
+                        mi.kind = "type";
+                        mi.bound = inheritedBound(set, raw);
+                        if (mi.bound && !mi.bound->declaration &&
+                            mi.bound->genericArgs.empty())
+                            mi.boundParamName = mi.bound->headName();
+                        mgc.items.push_back(mi);
+                    };
+                    if (set.clause) {
+                        for (const auto& item : set.clause->items) {
+                            if (item.kind == "type") {
+                                if (item.typeArg)
+                                    typeItem(
+                                        ctx_.resolvedType(*item.typeArg));
+                                continue;
+                            }
+                            MethodConstraintItem mi;
+                            mi.kind = item.kind;
+                            mgc.items.push_back(mi);
+                        }
+                    } else if (set.imported) {
+                        for (std::string_view k :
+                             set.imported->specialConstraints) {
+                            MethodConstraintItem mi;
+                            mi.kind = k;
+                            mgc.items.push_back(mi);
+                        }
+                        for (TypeRef* ctr : set.imported->constraintTypes)
+                            if (ctr) typeItem(ctr);
+                    }
+                    if (!mgc.items.empty())
+                        out.push_back(std::move(mgc));
+                }
+            }
+    } else if (ms) {
+        for (Symbol* gp : ms->genericParams) {
+            auto* gps = dynamic_cast<GenericParamSymbol*>(gp);
+            if (!gps) continue;
+            MethodGenericConstraint mgc;
+            mgc.typeParam = gps->name;
+            for (const auto& c : gps->constraints) {
+                MethodConstraintItem mi;
+                mi.kind = c.kind;
+                if (c.kind == "type") {
+                    mi.bound = c.importedBound;
+                    if (mi.bound && !mi.bound->declaration)
+                        mi.boundParamName = mi.bound->headName();
+                }
+                mgc.items.push_back(mi);
+            }
+            out.push_back(std::move(mgc));
+        }
+    }
+    // fix #10449 (§14.5 phase 1 / §22.6 / §14.2 case 2, v0.361): the
+    // type parameters whose INFERRED binding came ONLY from a §7.4-
+    // NARROWED argument. The value is `true` while EVERY argument that
+    // bound the parameter was a narrowed read, and `false` as soon as one
+    // of them was not.
+    //
+    // §22.6: "The argument's static type is its type at the call: a read
+    // of a binding §7.4 has narrowed non-null is of its non-nullable
+    // type" — so a narrowed read contributes a NON-NULLABLE type
+    // argument. The INFERENCE, though, binds the argument's DECLARED
+    // type (sema keeps a narrowed read's exprType at the declared `T?`,
+    // SemaContext::markNarrowedValueRead), so the substitution carries
+    // the nullability the narrowing removed. That gap is what the
+    // §14.2 bound check below must not read as a violation: a narrowed
+    // `d` at a `where T: IFoo` bound binds a `Dog`, which satisfies the
+    // bound, and must keep being admitted (#10107's controls).
+    //
+    // The parameter is recorded at the INFERENCE site, where both the
+    // formal and the argument are in hand; the check reads the record
+    // through the capture below.
+    return out;
+}
+// fix #8680 (§14.5 phase 3 / §14.2, v0.361): the §14.2 constraint check
+// at a generic method's CALL SITE, as a ROUTINE of its own.
+//
+// It was a lambda inside `typeCall` (the `checkMethodGenericConstraints`
+// binding), which the §14.5 phase-3 completion path could not reach: the
+// TARGET binds a type parameter AFTER `typeCall` has run, so a parameter
+// bound ONLY from the call's TARGET type was never checked against its
+// `where` clause (§14.5: "§14.2 constraint satisfaction is checked after
+// inference completes, on the full substitution, exactly as for a written
+// type-argument list"; phase 3: "A type parameter still unbound is bound
+// from the call's target type"). The body below is the pre-#8680 lambda's
+// body, unchanged.
+void ExprTC::checkGenericMethodConstraints(
+    const ast::CallExpr& ce,
+    const std::vector<MethodGenericConstraint>& methodGenericConstraints,
+    const std::unordered_map<std::string_view, TypeRef*>& subst,
+    bool inferred,
+    const std::unordered_map<std::string_view, bool>& narrowedOnlyBinding,
+    const std::unordered_set<std::string_view>* onlyParams) {
+    // The callee's method symbol — the same both-sources read `typeCall`
+    // makes (`ctx_.exprSymbol(*ce.callee)`), so the LOCAL and the IMPORTED
+    // arm see the same method.
+    MethodSymbol* ms =
+        dynamic_cast<MethodSymbol*>(ctx_.exprSymbol(*ce.callee));
+    if (!ms) return;
+    // fix #8663 (spec §14.1 *Instantiation and its site* /
+    // §14.2 *Constraints*, v0.357): a method's `where` clause
+    // belongs to the DECLARING TYPE's member set, so a bound
+    // that names the ENCLOSING CLASS's type parameter is read
+    // at the call under the RECEIVER's class instantiation.
+    //
+    // §14.1: "Wherever a rule of this specification fires *at
+    // the instantiation site* — §3.6 rule 2's per-instantiation
+    // property evaluation, this section's constraint checks
+    // (§14.2), ... — it fires at every such site."
+    // §14.2: "A constraint whose bound is another type parameter
+    // — of the same declaration, or of the enclosing type — is
+    // grammatical and has subtype semantics: a substitution S
+    // for `T` satisfies `where T: U` exactly when S is
+    // non-nullable and is a *subtype of* the substitution for
+    // `U`".
+    //
+    // BEFORE THE FIX the bound was read with the class's own
+    // parameter UNSUBSTITUTED (a bare marker), and the
+    // conformance walk (`argSatisfiesTypeBound`) reads such a
+    // marker as "the constraint's own parameter" (§14.2's
+    // single-entry substitution {the constraint's param -> the
+    // candidate}) — so `d.Z<Num2>(...)` on a `D<Num>` receiver
+    // was compared against `IBox<Num2>` and ADMITTED, and the
+    // body then read a `Num2` as a `Num`.
+    //
+    // The receiver's class arguments are read through the SAME
+    // helper the member's RETURN type is substituted with
+    // (`substituteMemberType`), so a direct receiver, an
+    // INHERITED member reached through a derived receiver, and
+    // a `this`/`base` receiver all read the class's arguments
+    // the same way. A receiver that fixes no class argument (a
+    // non-generic class, a bare type parameter, an unresolved
+    // receiver) leaves the bound UNCHANGED — the conservative
+    // direction, and the pre-fix behaviour.
+    TypeSymbol* classParent = ms ? ms->parent : nullptr;
+    const ast::Expr* classRecv = nullptr;
+    if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(
+            ce.callee.get()))
+        classRecv = ma->target.get();
+    else if (auto* ncm =
+                 dynamic_cast<const ast::NullCondMemberExpr*>(
+                     ce.callee.get()))
+        classRecv = ncm->target.get();
+    for (const auto& gc : methodGenericConstraints) {
+        // fix #8680 (§14.5 phase 3 / §14.2, v0.361): the
+        // phase-3 path asks for the TARGET-BOUND parameters
+        // ONLY — the argument-bound ones were checked at the
+        // call site in `typeCall`, and re-checking them here
+        // would report their diagnostic twice.
+        if (onlyParams && !onlyParams->count(gc.typeParam)) {
+            continue;
+        }
+        auto ai = subst.find(gc.typeParam);
+        if (ai == subst.end() || !ai->second) continue;
+        TypeRef* argRef = ai->second;
+        TypeSymbol* argDecl = argRef->declaration;  // may be null
+        auto report = [&](const std::string& reason,
+                          const std::string& detail = {}) {
+            // §3.6 rule 4 (sharpened v0.201, #2059):
+            // a derived-property constraint failure may
+            // carry a component-path fragment naming the
+            // offending field/element + the failing sub-
+            // rule. APPENDED after the §14.2 citation
+            // (the fragment carries its own backticks).
+            std::string msg =
+                "type argument `" + genericConstraintArgName(argRef) +
+                "` does not satisfy the constraint `where " +
+                std::string(gc.typeParam) + ": " + reason +
+                "` (§14.2)";
+            if (!detail.empty()) msg += detail;
+            ctx_.diagnostics().report(
+                Severity::Error, ce.span.begin, msg);
+        };
+        for (const auto& item : gc.items) {
+            if (item.kind == "type") {
+                // fix #4624: pre-resolved by the
+                // both-sources normalization above
+                // (methodGenericConstraints) — for a
+                // local method this is the identical
+                // `ctx_.resolvedType(*item.typeArg)` the
+                // pre-fix code computed inline.
+                TypeRef* bound = item.bound;
+                // fix #9052 (§14.1 *Instantiation and its site* /
+                // §14.2 *Interface conformance*, v0.359): a bound
+                // that names one of the METHOD's OWN type
+                // parameters — a SIBLING of the parameter the
+                // constraint is checked against (`where T:
+                // IEntity<K>` on `method M<K, T>(...)`) — is read
+                // AT THE CALL SITE, under the type arguments the
+                // call supplies (§14.1: "An instantiation of a
+                // generic declaration is the constructed ... member
+                // obtained by substituting type arguments for its
+                // type parameters").
+                //
+                // WITHOUT the substitution the bound stayed the
+                // OPEN `IEntity<K>` and the conformance walk
+                // compared it against the candidate's own
+                // instantiation `IEntity<int>` — `K` against
+                // `int` — so `M<int, User>(u)` was REFUSED
+                // although `User` lists `IEntity<int>` in its
+                // inheritance clause (§14.2 rule 1). The walk's own
+                // fallback for a bare-parameter marker ("treat it
+                // as the candidate itself") covers only the
+                // `where T: IFoo<T>` shape, where the marker names
+                // the CONSTRAINT'S OWN parameter.
+                //
+                // The constrained parameter itself is NOT in the
+                // map: it substitutes to the CANDIDATE, which the
+                // conformance walk already applies (the
+                // `isBoundParamMarker` arm of
+                // `argSatisfiesTypeBound`).
+                //
+                // The METHOD's own parameters are substituted
+                // FIRST: §14.1's *Type-parameter names* rule
+                // forbids a generic method's type parameter from
+                // reusing the name of a type parameter in scope at
+                // the method's declaration, "including its
+                // enclosing type's" — so the method's map and the
+                // class's map cannot name the same parameter, and
+                // the order carries no meaning.
+                bool boundSubstituted = false;
+                TypeRef* boundSubst = bound;
+                if (bound && !subst.empty()) {
+                    std::unordered_map<std::string_view,
+                                       TypeRef*> methodArgs;
+                    for (const auto& kv : subst) {
+                        if (kv.first == gc.typeParam) continue;
+                        if (!kv.second) continue;
+                        methodArgs[kv.first] = kv.second;
+                    }
+                    if (!methodArgs.empty()) {
+                        SubstArgs sa{ctx_, methodArgs};
+                        if (TypeRef* substituted =
+                                sema::substituteGenericArgs(
+                                    bound, sa))
+                            if (substituted != bound) {
+                                boundSubst = substituted;
+                                boundSubstituted = true;
+                            }
+                    }
+                }
+                // fix #8663 (§14.1 / §14.2, v0.357): read the
+                // bound under the RECEIVER's class
+                // instantiation, so a bound naming the
+                // enclosing class's type parameter is compared
+                // against the class's ARGUMENT (`IBox<Y>` at a
+                // `D<Num>` receiver is `IBox<Num>`). The
+                // UNSUBSTITUTED bound stays in `bound`: it is
+                // what says whether the bound is a bare type
+                // PARAMETER (the type-parameter-bound arm
+                // below) at all.
+                if (bound && classParent &&
+                    !classParent->genericParams.empty())
+                    boundSubst = substituteMemberType(
+                        boundSubst, classRecv, classParent);
+                // fix #8741 (§14.2 *A type parameter as the type
+                // argument*, v0.359): a class argument that is a
+                // TYPE PARAMETER IN SCOPE at the call
+                // (`d: D<T>`) substitutes into the bound as a
+                // declaration-less marker, which the conformance
+                // walk reads as "the constraint's OWN parameter"
+                // and so compares the candidate with ITSELF. The
+                // class argument is an opaque type there; mark
+                // each such substituted leaf concrete so the walk
+                // compares it by what it names. `boundOpenArg`
+                // is the bare-bound twin: the whole bound IS the
+                // opaque class argument (`where S: Y`).
+                //
+                // A receiver that IS the generic class (`this`,
+                // or an implicit `this` call inside `Q<Y>`) fixes
+                // no class argument: the class's OWN parameters
+                // are the in-scope type parameters, and they stay
+                // in the bound as the markers they are.
+                const bool selfRecv =
+                    bound && boundSubst == bound && classParent &&
+                    !classParent->genericParams.empty() &&
+                    currentType_ == classParent &&
+                    (!classRecv ||
+                     (dynamic_cast<const ast::IdentifierExpr*>(
+                          classRecv) &&
+                      static_cast<const ast::IdentifierExpr*>(
+                          classRecv)->name == "this"));
+                auto isClassParamLeaf = [&](const TypeRef* t) {
+                    if (!isOpenTypeParamRef(t)) return false;
+                    for (const Symbol* gp :
+                         classParent->genericParams)
+                        if (gp && gp->name == t->headName())
+                            return true;
+                    return false;
+                };
+                const bool boundOpenArg =
+                    boundSubst &&
+                    (boundSubst != bound
+                         ? isOpenTypeParamRef(boundSubst)
+                         : (selfRecv &&
+                            isClassParamLeaf(boundSubst)));
+                bool openClassArgMarked = false;
+                if (bound && boundSubst &&
+                    boundSubst->kind == TypeRef::Kind::Named &&
+                    bound->kind == TypeRef::Kind::Named &&
+                    boundSubst->genericArgs.size() ==
+                        bound->genericArgs.size()) {
+                    TypeRef* marked = nullptr;
+                    for (std::size_t ai2 = 0;
+                         ai2 < bound->genericArgs.size(); ++ai2) {
+                        TypeRef* sa = boundSubst->genericArgs[ai2];
+                        const bool open =
+                            boundSubst != bound
+                                ? (sa != bound->genericArgs[ai2] &&
+                                   isOpenTypeParamRef(sa))
+                                : (selfRecv &&
+                                   isClassParamLeaf(sa));
+                        if (!open) continue;
+                        if (!marked)
+                            marked = ctx_.makeTypeRef(*boundSubst);
+                        TypeRef* sc = ctx_.makeTypeRef(*sa);
+                        sc->typeParam =
+                            TypeRef::TypeParamBinding::NotParam;
+                        marked->genericArgs[ai2] = sc;
+                    }
+                    if (marked) {
+                        boundSubst = marked;
+                        openClassArgMarked = true;
+                    }
+                }
+                // fix #10149 (§14.2 *Interface conformance*,
+                // v0.361): a FUNCTION TYPE, an INLINE ARRAY or
+                // the UNIT type as the type argument of a TYPE
+                // BOUND conforms to nothing, and the CALL is
+                // refused.
+                //
+                // §14.2 *Interface conformance* admits a
+                // candidate type to an interface exactly by rules
+                // 1-4 and 7 (the CANDIDATE's own declaration's
+                // inheritance clause, or its extension chain),
+                // rule 5 (a PRIMITIVE's standard-library
+                // declaration) or rule 6 (a TYPE PARAMETER's own
+                // constraints). A function type, an inline array
+                // and the unit type have NO user declaration at
+                // all — the compiler knows their shapes
+                // intrinsically (§27.1, §15.1, §4.7) — so they
+                // list no interface in any inheritance clause and
+                // extend none; none of them is a primitive (rule
+                // 5) nor a type parameter (rule 6): each conforms
+                // to no interface, user-declared or built-in.
+                //
+                // §14.1: "Wherever a rule of this specification
+                // fires *at the instantiation site* — §3.6 rule
+                // 2's per-instantiation property evaluation, this
+                // section's constraint checks (§14.2), ... — it
+                // fires at every such site", and §14.2's
+                // *Type-parameter bounds* is read at the CALL for
+                // a generic method's own `where` clause (§14.5) —
+                // so the constraint is checked here as well as at
+                // the naming.
+                //
+                // THE DEFECT. The naming site's arm
+                // (`Resolver::checkOneConstraint` in
+                // src/sema/TypeResolution_Checks.cpp) refused these
+                // three shapes at a TYPE bound — #10104 for a
+                // function type and an inline array at a USER
+                // bound, #10139 for the unit type, #10140 for the
+                // same two shapes at a BUILT-IN / STDLIB bound —
+                // but THIS path never asked: the argument has no
+                // DECLARATION, so the arm below deferred it
+                // (`if (argRef->kind !=
+                // TypeRef::Kind::Primitive) continue;`), and a
+                // declaration-less BUILT-IN bound was deferred
+                // even earlier. `Util.Pick<(int) -> int>(1)`
+                // against `where T: IEntity` was ADMITTED
+                // silently.
+                //
+                // THE MIRROR, unchanged. A BUILT-IN ARGUMENT keeps
+                // its admission (`Array<int>` conforms to
+                // `IEnumerable<int>` by its stdlib declaration),
+                // a PRIMITIVE argument keeps the §11.8 tables, the
+                // `value` bound keeps admitting inline arrays and
+                // the unit type, the `class` bound keeps admitting
+                // function types, and the `notnull` bound keeps
+                // admitting all three (§14.2's bounds table
+                // decides those, not this arm).
+                //
+                // A bound naming a TYPE PARAMETER (`where T: U`)
+                // is a MARKER and is left to §14.2 *Type-parameter
+                // bounds*, which decides it by the SUBSTITUTION —
+                // a substitution IDENTICAL to U's own satisfies the
+                // bound, and any of these three shapes may be U's
+                // own substitution. The shared predicate
+                // `typeArgConformsToNoInterface`
+                // (sema/TypeBoundConformance.hpp) answers false
+                // for such a bound, so the two sites agree.
+                if (typeArgConformsToNoInterface(argRef, bound)) {
+                    // The bound as the diagnostic names it: the
+                    // FULL spelling (head and type arguments) when
+                    // the bound was substituted (#9052), the head
+                    // name otherwise — the spelling every other
+                    // §14.2 bound diagnostic at this site uses.
+                    const std::string boundText =
+                        boundSubstituted
+                            ? spellTypeRefWithArgs(boundSubst)
+                            : (bound->declaration
+                                   ? std::string(
+                                         bound->declaration->name)
+                                   : std::string(
+                                         bound->headName()));
+                    ctx_.diagnostics().report(
+                        Severity::Error, ce.span.begin,
+                        "type argument `" +
+                            spellTypeRefWithArgs(argRef) +
+                            "` does not satisfy the constraint "
+                            "`where " + std::string(gc.typeParam) +
+                            ": " + boundText + "` (§14.2)");
+                    continue;
+                }
+                // stdlib §2.14 / §2.15, §14.2 (v0.360, #2349):
+                // the DECLARATION-LESS serialization capability
+                // interfaces. A declared type conforms exactly
+                // when it (or, for a class, a base) lists the
+                // interface (§9.8: synthesis "for a type that
+                // declares conformance"), so a user declaration
+                // that does not is refused at the instantiation —
+                // `Json.ToText(new NotSer(1))`, `Json.Parse<
+                // NotSer>(t)` — where the pre-fix walk deferred
+                // silently to a codegen with nothing to emit. A
+                // primitive or an opaque type parameter keeps the
+                // defer below. On the facades' ParseOwned, the
+                // shared-node factory shape is refused too: "A
+                // class whose factory has the third §2.14 shape —
+                // `Deserialize(d): owned Shared<C>` — has no facade
+                // form ...; `ParseOwned<C>` over such a class is a
+                // compile-time error".
+                if (bound && !bound->declaration &&
+                    !bound->isResolvedTypeParam() &&
+                    (bound->headName() == "ISerializable" ||
+                     bound->headName() == "IDeserializable")) {
+                    const std::string iface(bound->headName());
+                    if (argRef->kind == TypeRef::Kind::Named &&
+                        argDecl &&
+                        argDecl->kind !=
+                            ast::TypeDeclKind::Interface &&
+                        !inheritsBuiltinInterface(argDecl,
+                                                  iface)) {
+                        report(iface);
+                        continue;
+                    }
+                    // stdlib §2.14 (v0.360): the facade reads
+                    // through the RECOGNIZED factory, matched by
+                    // its exact shape (recognizedDeserializeFactory).
+                    // IMPLEMENTATION LIMIT (#9604), not a stdlib
+                    // rule: spec §9.8 *Suppression and
+                    // interaction* suppresses synthesis only for
+                    // a RECOGNIZED static `Deserialize`, but this
+                    // implementation suppresses it for ANY member
+                    // of that name. A type whose `Deserialize`
+                    // methods are all non-recognized therefore has
+                    // no factory for the facade to call, and is
+                    // declined here instead of miscompiled. This
+                    // refusal is removed when #9604 lands.
+                    if (argDecl && iface == "IDeserializable" &&
+                        (isSerializationFacadeMember(ms, "Parse") ||
+                         isSerializationFacadeMember(
+                             ms, "ParseOwned")) &&
+                        declaresDeserializeMethod(argDecl) &&
+                        !recognizedDeserializeFactory(argDecl,
+                                                      ctx_)) {
+                        ctx_.diagnostics().report(
+                            Severity::Error, ce.span.begin,
+                            "`" + std::string(ms->parent->name) +
+                            "." + std::string(ms->name) + "<" +
+                            genericConstraintArgName(argRef) + ">`: `" +
+                            genericConstraintArgName(argRef) +
+                            "` hand-writes `Deserialize` but not "
+                            "the recognized factory `public static "
+                            "method Deserialize(d: IDeserializer)`; "
+                            "this compiler does not yet synthesize "
+                            "the factory beside a non-recognized "
+                            "`Deserialize` (implementation limit, "
+                            "#9604: spec \xC2\xA7""9.8 suppresses "
+                            "synthesis only for a recognized "
+                            "`Deserialize`)");
+                        continue;
+                    }
+                    if (argDecl && iface == "IDeserializable" &&
+                        isSerializationFacadeMember(ms,
+                                                    "ParseOwned")) {
+                        if (const MethodSymbol* f =
+                                recognizedDeserializeFactory(
+                                    argDecl, ctx_);
+                            f) {
+                            const TypeRef* rt =
+                                methodReturnResolvedType(*f, ctx_);
+                            if (rt && rt->kind ==
+                                          TypeRef::Kind::Named &&
+                                rt->headName() == "Shared") {
+                                ctx_.diagnostics().report(
+                                    Severity::Error, ce.span.begin,
+                                    "`" + std::string(
+                                              ms->parent->name) +
+                                    ".ParseOwned<" +
+                                    genericConstraintArgName(argRef) +
+                                    ">`: `" + genericConstraintArgName(argRef) +
+                                    ".Deserialize` returns `owned "
+                                    "Shared<...>` (the shared-node "
+                                    "factory), which has no facade "
+                                    "form; read `" +
+                                    genericConstraintArgName(argRef) +
+                                    "` through a deserializer agent "
+                                    "(stdlib \xC2\xA7""2.15, "
+                                    "v0.360)");
+                                continue;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                // #1867 / §14.2 clause 5 + §28.2/§9.7: a
+                // PRIMITIVE argument against `IDisposable`/
+                // `IAsyncDisposable` — which only classes
+                // implement — can never conform. These
+                // resolve to a Named TypeRef WITHOUT a
+                // synthesized declaration, so without this
+                // they would fall through the type-parameter-
+                // bound branch below to a silent defer.
+                if (argRef->kind ==
+                        TypeRef::Kind::Primitive &&
+                    bound && !bound->declaration &&
+                    primitiveNeverConformsToBuiltinIface(
+                        bound->headName())) {
+                    report(std::string(bound->headName()));
+                    continue;
+                }
+                // §9.7 (v0.307): records and enums can never implement
+                // IDisposable/IAsyncDisposable — which only classes
+                // implement. These builtin interfaces resolve to a Named
+                // TypeRef WITHOUT a synthesized declaration, so without
+                // this they fall through the type-parameter-bound branch
+                // below (which defers on builtin interfaces), then to
+                // the decl-null defer below, silently accepting the
+                // invalid instantiation.
+                if (argRef->kind == TypeRef::Kind::Named &&
+                    argDecl &&
+                    (argDecl->kind == ast::TypeDeclKind::Record ||
+                     argDecl->kind == ast::TypeDeclKind::Enum) &&
+                    bound && !bound->declaration &&
+                    primitiveNeverConformsToBuiltinIface(
+                        bound->headName())) {
+                    report(std::string(bound->headName()));
+                    continue;
+                }
+                // narrow #8796 (§14.2, stdlib §9.6, v0.359): a
+                // primitive against a declaration-less built-in
+                // iteration interface it provably does not
+                // conform to (`string` vs `IEnumerable<int>`);
+                // the predicate is shared with the
+                // type-instantiation site (TypeRef.hpp). A bound
+                // that is itself a type parameter takes the
+                // arm below.
+                if (bound && !bound->declaration &&
+                    !bound->isResolvedTypeParam() &&
+                    primitiveRejectedByDeclLessIterationIface(
+                        argRef, boundSubst ? boundSubst : bound)) {
+                    report(std::string(bound->headName()));
+                    continue;
+                }
+                // §14.2 type-parameter bound (`where T: U`):
+                // the bound is another type parameter — of this
+                // method (a sibling parameter) or, since #8663,
+                // of the ENCLOSING CLASS — so it carries no
+                // declaration of its own. Its concrete bound is
+                // that parameter's substitution: the METHOD's
+                // own (looked up in `subst`), or the CLASS's
+                // (the receiver's class instantiation, read
+                // through the substituted bound). T's
+                // substitution must be non-nullable and
+                // assignable to it — identical, a subclass, or
+                // an interface conformance — else the
+                // instantiation is rejected (closes the
+                // soundness hole where an unrelated type was
+                // silently accepted).
+                if ((!bound || !bound->declaration) &&
+                    !item.boundParamName.empty()) {
+                    auto ui = subst.find(
+                        item.boundParamName);
+                    TypeRef* uSubst = nullptr;
+                    if (ui != subst.end() && ui->second) {
+                        uSubst = ui->second;
+                    } else if (boundSubst &&
+                               (boundSubst->declaration ||
+                                boundOpenArg ||
+                                (boundSubst != bound &&
+                                 boundSubst->kind ==
+                                     TypeRef::Kind::Primitive) ||
+                                // fix #8777: a builtin interface
+                                // substitution with no declaration
+                                // (`IDisposable`), decided by
+                                // `bareBoundSubstitutionRejects`.
+                                (boundSubst != bound &&
+                                 boundSubst->kind ==
+                                     TypeRef::Kind::Named &&
+                                 primitiveNeverConformsToBuiltinIface(
+                                     boundSubst->headName())) ||
+                                // narrow #8796: a declaration-less
+                                // iteration-interface substitution.
+                                (boundSubst != bound &&
+                                 primitiveRejectedByDeclLessIterationIface(
+                                     argRef, boundSubst)))) {
+                        // the ENCLOSING CLASS's own parameter,
+                        // substituted with the receiver's class
+                        // argument (#8663: §14.2's
+                        // type-parameter-bounds paragraph names
+                        // "the enclosing type" explicitly).
+                        uSubst = boundSubst;
+                    }
+                    if (uSubst) {
+                        std::string uName =
+                            uSubst->declaration
+                                ? std::string(
+                                      uSubst->declaration->name)
+                                : std::string(
+                                      item.boundParamName);
+                        if (argRef->nullable) {
+                            report(uName);
+                        } else if (uSubst->nullable &&
+                                   (argDecl ||
+                                    (argRef->kind ==
+                                         TypeRef::Kind::Primitive &&
+                                     argRef->primitive !=
+                                         PrimitiveType::None))) {
+                            // fix #8777 (§14.2 *Type-parameter
+                            // bounds*, v0.359): "at a nullable
+                            // substitution for `U` it admits no
+                            // type, none being identical to it
+                            // and a nullable type being neither
+                            // a class nor an interface".
+                            report(uName);
+                        } else if (uSubst->declaration &&
+                                   argDecl &&
+                                   !isSubtype(
+                                       argDecl,
+                                       uSubst->declaration)) {
+                            report(uName);
+                        } else if (uSubst->declaration &&
+                                   argRef->kind ==
+                                       TypeRef::Kind::Primitive &&
+                                   !uSubst->declaration
+                                        ->isSynthesizedBuiltinInterface) {
+                            // fix #8742 (§14.2 *Type-parameter
+                            // bounds*, v0.359): a PRIMITIVE has
+                            // no declaration to walk and is a
+                            // subtype of no declared type, bar
+                            // the compiler-known builtin
+                            // interfaces it conforms to by the
+                            // stdlib's own declaration (left to
+                            // the defer below).
+                            report(uName);
+                        } else if (primitiveRejectedByBuiltinInterfaceSubstitution(
+                                       argRef, uSubst)) {
+                            // fix #8777 (§14.2 *Type-parameter
+                            // bounds*, v0.359): a primitive
+                            // against a builtin-interface
+                            // substitution it provably does not
+                            // conform to (`IComparable<long>`
+                            // for `int`).
+                            report(uName);
+                        } else if (!uSubst->declaration &&
+                                   bareBoundSubstitutionRejects(
+                                       argRef, uSubst)) {
+                            // fix #8742 / #8741 (§14.2 *Type-
+                            // parameter bounds*, v0.359): the
+                            // bound's substitution is a PRIMITIVE
+                            // or an opaque type parameter in
+                            // scope: it has no declaration to
+                            // walk, but S is a subtype of it only
+                            // as the rule below decides.
+                            report(uName);
+                        }
+                        // else: U's or T's substitution is not
+                        // a user declaration → defer (no
+                        // diagnostic), mirroring the concrete-
+                        // bound defer below.
+                    }
+                    continue;
+                }
+                // fix #10107 (§14.2 *Constraints*, v0.361): a
+                // type-bound constraint — naming a class or
+                // interface — IMPLIES NON-NULL T: a nullable type
+                // argument satisfies NO type bound (the arm's own
+                // rule, stated above). A nullable type is a
+                // distinct type from its non-nullable form
+                // (§7.1), so the rule is DECIDABLE on the
+                // argument alone — it needs no conformance
+                // knowledge — and it is read HERE, before the
+                // arms that decide conformance and before the
+                // declaration-less-bound deferral below.
+                //
+                // BEFORE THE FIX the PRIMITIVE arm read
+                // `primitiveConformsToBuiltinInstanceIface`
+                // without consulting `argRef->nullable`, so
+                // `Helpers.Cmp<int?>()` at a stdlib `where T:
+                // IComparable<T>` bound was ADMITTED (MEASURED
+                // on r30-c1, 10c393227) where the type-naming
+                // site refused the same argument.
+                //
+                // The `where T: U` arm above keeps its own
+                // diagnostic (it names U, not the bound), so
+                // this check sits after it.
+                //
+                // EXPLICIT type arguments only: an INFERRED T
+                // binds the argument's DECLARED type, but §14.5
+                // *The argument's static type* gives a read of a
+                // narrowed binding its NON-NULLABLE type, so
+                // `if n <> null then Q(n)` must keep admitting
+                // (review rev-m01 R2).
+                //
+                // fix #10449 (§14.2 case 2 / §14.5 phase 1 /
+                // §22.6, v0.361): the rule covers an INFERRED
+                // type argument too. The `#10107` gate above
+                // (EXPLICIT type arguments only) was a PROXY for
+                // the narrowing, not the rule itself: what §14.2
+                // case 2 says is "a nullable type argument does
+                // not satisfy an interface or class type bound",
+                // and an INFERRED type argument is a type
+                // argument like any other — §14.5 phase 1 binds
+                // it to the argument's static type, so an
+                // un-narrowed `d: Dog?` binds `Dog?`, which
+                // satisfies NO type bound. Reading the rule for
+                // explicit arguments only left the inferred half
+                // unchecked: `H.Cmp(n)` with `n: int?` compiled
+                // where `H.Cmp<int?>(n)` is refused, and the
+                // callee — specialised at the non-nullable
+                // `Dog` — dereferenced the null it was handed
+                // (#8703's crash shape).
+                //
+                // The NARROWED read is the one exception, and it
+                // is read from the §7.4 facts (§22.6): a read
+                // §7.4 has narrowed non-null is of its
+                // non-nullable type, so the type argument it
+                // binds is NOT nullable and satisfies the bound
+                // (`if n <> null then Q(n)` keeps admitting —
+                // #10107's controls). `narrowedOnlyBinding` says
+                // whether EVERY argument that bound the
+                // parameter was such a read.
+                const bool narrowedBinding =
+                    inferred &&
+                    narrowedOnlyBinding.count(gc.typeParam) &&
+                    narrowedOnlyBinding.at(gc.typeParam);
+                if (argRef && argRef->nullable && !narrowedBinding) {
+                    report(boundSubstituted
+                               ? spellTypeRefWithArgs(boundSubst)
+                               : std::string(
+                                     bound && bound->declaration
+                                         ? bound->declaration->name
+                                         : (bound
+                                                ? std::string(
+                                                      bound->headName())
+                                                : std::string(
+                                                      "?"))));
+                    continue;
+                }
+                if (!bound || !bound->declaration) continue;
+                if (!argDecl) {
+                    // fix #10125 (§14.2 *Interface conformance*,
+                    // v0.361): a BUILT-IN GENERIC type argument —
+                    // a declaration-less Named ref the compiler
+                    // knows intrinsically (`Array<int>`,
+                    // `Dictionary<int, int>`) — against a
+                    // USER-DECLARED bound conforms to nothing,
+                    // and the CALL is refused.
+                    //
+                    // This is the CALL-SITE twin of #10069's
+                    // naming-site refusal (the type-bound arm of
+                    // `Resolver::checkOneConstraint`, in
+                    // TypeResolution_Checks.cpp). §14.2
+                    // enumerates the ways a type conforms to an
+                    // interface: rules 1-4 and 7 read the
+                    // CANDIDATE's own declaration's inheritance
+                    // clause (its interface list, or its extension
+                    // chain), rule 5 reads a PRIMITIVE's
+                    // standard-library declaration, and rule 6
+                    // reads a TYPE PARAMETER's own constraints. A
+                    // built-in type has no user declaration at
+                    // all, so it lists no user interface in any
+                    // inheritance clause, extends none, and is
+                    // neither a primitive nor a type parameter: it
+                    // conforms to no user interface and to no user
+                    // class.
+                    //
+                    // §14.1: "Wherever a rule of this
+                    // specification fires at the instantiation
+                    // site ... this section's constraint checks
+                    // (§14.2) ... it fires at every such site" —
+                    // and a method's type parameters are bound at
+                    // the CALL, so the constraint is checked here
+                    // as well as at the naming.
+                    //
+                    // BEFORE THE FIX this arm DEFERRED every
+                    // declaration-less argument that is not a
+                    // primitive (`if (argRef->kind !=
+                    // TypeRef::Kind::Primitive) continue;`), so a
+                    // built-in generic argument was admitted
+                    // silently while a PRIMITIVE argument at the
+                    // same position was refused.
+                    //
+                    // A BUILT-IN BOUND keeps the deferral: the
+                    // compiler's own conformance tables decide
+                    // that question (`Array<int>` conforms to
+                    // `IEnumerable<int>`, and a stdlib value
+                    // builtin conforms to `IComparable<Self>` by
+                    // its stdlib declaration). `isUserDeclared-
+                    // BoundSym` is the discriminator: it excludes
+                    // the SYNTHESIZED built-in interfaces
+                    // (`SemaContext::builtinInterfaceSym` mints
+                    // them with a synthesized `ast::TypeDecl` and
+                    // a "System" module name), so `IComparable<T>`
+                    // — the bound a stdlib value builtin conforms
+                    // to BY ITS STDLIB DECLARATION (§14.2 rule 5)
+                    // — is not read as a user bound.
+                    //
+                    // An OPEN type-parameter marker is
+                    // declaration-less too, and is NOT refused
+                    // here: §14.2 *A type parameter as the type
+                    // argument* cases 1 and 2 decide that question
+                    // by the parameter's own constraints
+                    // (`isConcreteBuiltinGenericRef` is the test
+                    // that tells the two shapes apart).
+                    if (isConcreteBuiltinGenericRef(argRef) &&
+                        isUserDeclaredBoundSym(
+                             bound->declaration)) {
+                        report(boundSubstituted
+                                   ? spellTypeRefWithArgs(
+                                         boundSubst)
+                                   : std::string(
+                                         bound->declaration->name));
+                        continue;
+                    }
+                    // fix #10156 (§14.2 *Interface conformance*,
+                    // v0.361): a CONCRETE BUILT-IN GENERIC
+                    // argument conforms to no SYNTHESIZED
+                    // BUILT-IN interface either. The deferral
+                    // above was written for the BUILT-IN BOUND
+                    // case — "the compiler's own conformance
+                    // tables decide that question" — but those
+                    // tables decide the COLLECTION conformances
+                    // (`Array<int>` conforms to
+                    // `IEnumerable<int>`), and NO built-in
+                    // generic's standard-library declaration
+                    // lists the comparison, equality, numeric or
+                    // parsing interface: those are the
+                    // PRIMITIVES' (stdlib §9), the stdlib VALUE
+                    // BUILTINS' (stdlib §2.5/§2.6) and the
+                    // stdlib's own static abstraction set
+                    // (stdlib §2.19). §14.2 rule 1 reads the
+                    // CANDIDATE's own declaration's inheritance
+                    // clause, so the candidate conforms to
+                    // nothing here and the CALL is refused.
+                    //
+                    // MEASURED on r30-c1 (10c393227):
+                    // `Helpers.Repo<Array<int>>()` at `where T:
+                    // IComparable<int>` compiled with NO
+                    // diagnostic.
+                    //
+                    // The predicate is SHARED with the type
+                    // NAMING site (`Resolver::checkOneConstraint`
+                    // in TypeResolution_Checks.cpp), so the two
+                    // cannot drift.
+                    if (builtinGenericConformsToNoBuiltinIface(
+                            argRef, bound)) {
+                        report(boundSubstituted
+                                   ? spellTypeRefWithArgs(
+                                         boundSubst)
+                                   : std::string(
+                                         bound->declaration->name));
+                        continue;
+                    }
+                    // fix #8755 (spec §14.2 *Interface
+                    // conformance* rule 2, stdlib §2.5/§2.6,
+                    // v0.361): a STDLIB VALUE BUILTIN is judged
+                    // by the STANDARD LIBRARY's own declaration:
+                    // the temporal records and the guid declare
+                    // `IComparable<Self>` (stdlib §2.8) and
+                    // `IEquatable<Self>` (stdlib §2.9) at their
+                    // own type, and NOTHING else. The bound is
+                    // read SUBSTITUTED (`boundSubst`), so a bound
+                    // naming the ENCLOSING TYPE's parameter
+                    // (`where S: IComparable<Y>`) is read under
+                    // the RECEIVER's class instantiation
+                    // (§14.1 *Instantiation and its site*).
+                    //
+                    // BEFORE THE FIX this arm DEFERRED every
+                    // declaration-less argument that is not a
+                    // PRIMITIVE (`if (argRef->kind !=
+                    // TypeRef::Kind::Primitive) continue;`), so
+                    // the stdlib value builtin was admitted
+                    // silently: it reaches the site in the
+                    // DECLARATION-LESS shape, and #8578's arm
+                    // inside the §14.2 walk (which answers
+                    // exactly this question) needs the
+                    // candidate's DECLARATION to run.
+                    //
+                    // MEASURED on r30-c1 (6c537eb2b):
+                    // `Helpers.Repo<TimeSpan>()` at `where T:
+                    // IComparable<DateTime>` compiled with NO
+                    // diagnostic, and so did
+                    // `new C<DateTime>().Z<TimeSpan>(...)` at
+                    // `where S: IComparable<Y>` — the INFERRED
+                    // shape of the same call is refused, so the
+                    // two paths disagreed.
+                    //
+                    // The predicate is SHARED with the type
+                    // NAMING site (`Resolver::checkOneConstraint`
+                    // in TypeResolution_Checks.cpp), so the two
+                    // cannot drift.
+                    if (stdlibValueBuiltinConformsToBuiltinIface(
+                            argRef, boundSubst, &ctx_) ==
+                        StdlibValueBuiltinIfaceConformance::
+                            Rejects) {
+                        report(boundSubstituted
+                                   ? spellTypeRefWithArgs(
+                                         boundSubst)
+                                   : std::string(
+                                         bound->declaration->name));
+                        continue;
+                    }
+                    // stdlib §2.19 / §11.8 (v0.176, #807):
+                    // a PRIMITIVE type argument against a
+                    // static-abstraction bound is decided
+                    // by the compiler-provided conformance
+                    // table (numeric tower → all three;
+                    // char → ISteppable/IParsable only).
+                    if (argRef->kind !=
+                        TypeRef::Kind::Primitive)
+                        continue;
+                    std::string_view bn =
+                        bound->declaration->name;
+                    if ((bn == "INumber" ||
+                         bn == "ISteppable" ||
+                         bn == "IParsable") &&
+                        bound->declaration ==
+                            ctx_.builtinInterfaceSym(bn)) {
+                        if (argRef->nullable ||
+                            !primitiveConformsToStaticIface(
+                                argRef->primitive, bn))
+                            report(std::string(bn));
+                        continue;
+                    }
+                    // per §14.2 clause 5 v0.196: a primitive
+                    // conforms ONLY to the interfaces its
+                    // stdlib declaration lists plus the §11.8
+                    // compiler-provided abstractions (handled
+                    // above) — every one of which is a
+                    // compiler-known builtin interface
+                    // (IComparable/IEquatable/IEqualityComparer/
+                    // IReadOnlySpan carry a synthesized decl
+                    // via builtinInterfaceSym). A bound whose
+                    // declaration is any OTHER type — a
+                    // USER-declared interface or class, or a
+                    // builtin class — is one a primitive can
+                    // never conform to: primitives cannot
+                    // declare conformances. Reject rather than
+                    // defer (closes the soundness hole where
+                    // `M<int>()` under `where T: IShape` was
+                    // silently accepted and then dispatched a
+                    // bad itable slot).
+                    if (bound->declaration !=
+                        ctx_.builtinInterfaceSym(bn)) {
+                        report(std::string(bn));
+                        continue;
+                    }
+                    // #1867: the bound IS a synthesized builtin
+                    // interface. Blanket-accepting by decl/name
+                    // was too lenient — it admitted a WRONG
+                    // generic argument (`int` vs
+                    // `IComparable<long>`) and interfaces no
+                    // primitive implements (`int` vs
+                    // `IEqualityComparer<int>`/`IReadOnlySpan<int>`).
+                    // Verify the exact §14.2-clause-5
+                    // conformance (correct head + generic arg);
+                    // Defer keeps the historical conservative
+                    // accept when the arg is not a decided
+                    // concrete primitive.
+                    // fix #8741 (§14.2 *A type parameter as the
+                    // type argument*, v0.359): the bound names an
+                    // OPAQUE class argument (`IComparable<T>` for
+                    // a type parameter `T` in scope), and a
+                    // primitive conforms to a builtin interface
+                    // only at an instantiation naming a concrete
+                    // type -- `T`'s constraints establish none.
+                    if (openClassArgMarked) {
+                        report(std::string(bn));
+                        continue;
+                    }
+                    // fix #10486 (spec §14.2 *Interface
+                    // conformance* rule 5, stdlib §2.8 / §2.9 / §9,
+                    // v0.361): the bound's argument may also be a
+                    // NAMED type, and the standard library
+                    // declares the primitives' comparison
+                    // conformance AT THEIR OWN TYPE ONLY — "the
+                    // stdlib's primitives and `string` conform to
+                    // `IComparable<T>` / `IEquatable<T>` at their
+                    // own type only (`Int32: IComparable<int>`, …);
+                    // both interfaces are invariant" (stdlib
+                    // §2.8). So `int` does NOT satisfy
+                    // `IComparable<TimeSpan>`, and the type
+                    // argument is REFUSED.
+                    //
+                    // The predicate is SHARED with the type
+                    // NAMING site (`Resolver::checkOneConstraint`
+                    // in TypeResolution_Checks.cpp), so the two
+                    // cannot drift.
+                    if (primitiveConformsToComparisonIface(
+                            argRef->primitive, bn,
+                            boundSubst->genericArgs) ==
+                        PrimComparisonIfaceConformance::Rejects)
+                        report(std::string(bn));
+                    continue;
+                }
+                // fix-forward #5086 (§14.2, v0.307): pass ctx_ so
+                // the nested-generic substitution branch inside
+                // argSatisfiesTypeBound can build a SubstArgs
+                // instead of dereferencing a null SemaContext*.
+                //
+                // fix #8663 (§14.1 / §14.2, v0.357): the bound is
+                // read under the RECEIVER's class instantiation
+                // (`boundSubst`), so a bound naming the
+                // enclosing class's type parameter is compared
+                // against the class's ARGUMENT.
+                if (!argSatisfiesTypeBound(argRef, boundSubst,
+                                          &ctx_))
+                    // fix #9052 (§14.2, v0.359): name the bound
+                    // AS IT STANDS AT THIS SITE — the FULL
+                    // spelling, with its type argument, when the
+                    // bound was substituted with the call's own
+                    // type arguments (`IEntity<int>`); the head
+                    // name otherwise (the spelling every other
+                    // §14.2 bound diagnostic uses).
+                    report(boundSubstituted
+                               ? spellTypeRefWithArgs(boundSubst)
+                               : std::string(
+                                     bound->declaration->name));
+            } else if (item.kind == "class") {
+                // §14.2: non-nullable reference type only.
+                //
+                // fix #8591 (§14.2 "Type-parameter bounds" table,
+                // stdlib §2.5/§2.6, v0.357): a STDLIB VALUE BUILTIN
+                // is a VALUE type — the standard library declares
+                // it as a `public record` — so the `class` bound
+                // refuses it. The compiler-intrinsic symbol the
+                // compiler mints for those names carries
+                // `kind = Class` (`SemaContext::builtinClassSym`),
+                // so `refKindOf` — the mirror of
+                // `Resolver::categorize` — reads it as a reference
+                // type; `isStdlibValueBuiltinType`
+                // (SemaContext.hpp) is the shared discriminator
+                // both bound sites consult.
+                int r = genericConstraintRefKind(argRef);
+                if (argRef->nullable || r == 0 ||
+                    isStdlibValueBuiltinType(argRef))
+                    report("class");
+            } else if (item.kind == "value") {
+                // fix #9585 (§14.2 *A type parameter as the type
+                // argument* case 1, v0.361): when the type
+                // argument IS a type parameter in scope, the
+                // constraint is decided by THAT PARAMETER'S OWN
+                // declared constraints, not by the argument's own
+                // shape: "the constraint is decided at that site,
+                // by `P`'s own constraints. `P` satisfies the
+                // constraint exactly when its constraints
+                // guarantee it at every substitution they admit,
+                // as a matter of language rule".
+                //
+                // A parameter declared `where P: value` is a
+                // value type at EVERY substitution, so it
+                // satisfies `where T: value` — and the call
+                // `G.Id<T>(x)` inside such a body is legal.
+                //
+                // WITHOUT this the argument — a declaration-less
+                // Named, the shape of a type parameter in scope —
+                // fell through to `refKindOf`, whose
+                // declaration-less fallback reads EVERY such
+                // Named as a REFERENCE type (`return 1`, the
+                // built-in-named case), so `G.Id<T>(x)` inside
+                // `Fwd<T> where T: value` was REFUSED with
+                // "type argument `T` does not satisfy the
+                // constraint `where T: value` (§14.2)".
+                //
+                // The DECLARATION site already read the same
+                // clauses the same way (#5998's
+                // `paramGuarantees`); the rule itself is
+                // `sema::typeParamGuarantees` (sema/
+                // GenericParams.hpp), shared by the two.
+                if (linqElemIsInScopeTypeParam(argRef) &&
+                    typeParamGuarantees(
+                        inScopeTypeParamConstraintKinds(
+                            argRef->headName()),
+                        "value") == TypeParamGuarantee::Yes)
+                    continue;
+                // §14.2: non-nullable value type only.
+                int r = genericConstraintRefKind(argRef);
+                // fix #8733 (stdlib §2.5/§2.6, v0.359): a stdlib
+                // value builtin (`TimeSpan`...) is a value type,
+                // though its TypeRef is a class symbol; mirrors the
+                // `class` arm and the instantiation site.
+                if (argRef->nullable ||
+                    (r == 1 && !isStdlibValueBuiltinType(argRef))) {
+                    // stdlib §2.15 (v0.360, #2349): the facades'
+                    // `Parse<T>` "rejects a class-typed `T` at
+                    // compile time with a diagnostic directing to
+                    // `ParseOwned<T>`". Its `value` bound is the
+                    // prelude's spelling of that rule.
+                    if (r == 1 && !argRef->nullable &&
+                        isSerializationFacadeMember(ms, "Parse")) {
+                        const std::string cls(ms->parent->name);
+                        ctx_.diagnostics().report(
+                            Severity::Error, ce.span.begin,
+                            "`" + cls + ".Parse<T>` reads a "
+                            "value-type target, and `" +
+                            genericConstraintArgName(argRef) +
+                            "` is a class; use `" + cls +
+                            ".ParseOwned<" + genericConstraintArgName(argRef) +
+                            ">`, whose result arrives owned "
+                            "(stdlib \xC2\xA7""2.15, v0.360)");
+                    } else {
+                        report("value");
+                    }
+                }
+            } else if (item.kind == "notnull") {
+                if (argRef->nullable) report("notnull");
+            } else if (item.kind == "sendable") {
+                // §14.2 "Derived-property constraints"
+                // (v0.201, #2050): names the §30.14 sendable
+                // derived-property. Satisfaction runs through
+                // the shared isSendableType computation — the
+                // same evaluation the type-instantiation site
+                // (Resolver::checkOneConstraint) and the
+                // call-site arg/result sendable gates use.
+                // Defer on an Error TypeRef.
+                //
+                // §3.6 rule 4 (sharpened v0.201, #2059): the
+                // diagnostic NAMES the structural reason "as
+                // a component path" — the offending field /
+                // element chain + the failing §30.14 rule.
+                // The component-path fragment is APPENDED
+                // after the §14.2 citation only when the
+                // shared walk confidently pins the failure
+                // to a single component; ambiguous verdicts
+                // fall back to the flat message.
+                if (argRef->kind != TypeRef::Kind::Error &&
+                    !isSendableType(argRef, ctx_))
+                    report("sendable",
+                           sendableFailureComponentPath(
+                               argRef, ctx_));
+            } else if (item.kind == "hashable") {
+                // §14.2 "Derived-property constraints"
+                // (v0.214, #2087): names the §3.6
+                // hashable derived-property.
+                // Satisfaction runs through the shared
+                // isEqualityBearing computation — the same
+                // evaluation the type-instantiation site
+                // (Resolver::checkOneConstraint), the
+                // §3.6 rule-2 hash-container-key check, and
+                // the use-site `=`/`<>` equality error use.
+                // Defer on an Error TypeRef.
+                //
+                // §3.6 rule 4: the diagnostic NAMES the
+                // structural reason as a component path —
+                // the offending record/choice + the failing
+                // §9.2/§35.7 reason, APPENDED when the type
+                // is that failure shape (else flat).
+                if (argRef->kind != TypeRef::Kind::Error &&
+                    !isEqualityBearing(argRef, ctx_))
+                    report("hashable",
+                           hashableFailureComponentPath(
+                               argRef, ctx_));
+            } else if (item.kind == "new") {
+                // §14.2 (#864 part 2): `where T: new()`
+                // requires an accessible parameterless ctor.
+                // Mirrors Resolver::argSatisfiesNew for the
+                // method-call-site check.
+                if (!argDecl) continue;  // built-in/unresolved: defer
+                bool satisfied = false;
+                bool decided = false;
+                if (argDecl->kind == ast::TypeDeclKind::Enum) {
+                    // fix #3044 (§17.11 / §14.2, v0.242):
+                    // `new T()` at a value substitution IS
+                    // `default(T)`, which §17.11 rejects for
+                    // an enum with no declared constant of
+                    // underlying value 0. Decide only when
+                    // the declared-value set is known; an
+                    // enum WITH a zero constant defers to
+                    // Resolver::argSatisfiesNew exactly as
+                    // before.
+                    std::optional<bool> hasZero =
+                        enumHasZeroConstant(*argDecl);
+                    if (!hasZero || *hasZero) continue;
+                    decided = true;
+                    satisfied = false;
+                } else if (argDecl->kind ==
+                           ast::TypeDeclKind::Record) {
+                    // Records (positional fields
+                    // default-constructible when no non-nullable
+                    // ref field) satisfy new(); conservatively
+                    // accept — the exhaustive check is in
+                    // Resolver::argSatisfiesNew. Defer (decided=false).
+                    //
+                    // fix #4699 (§9.9, v0.307, proposal 0107):
+                    // a constructor-only record is the ONE
+                    // record case the previous deferral
+                    // dropped on the floor — the §14.2
+                    // value-substitution-is-default rule
+                    // (§17.11's "Not defaultable" list
+                    // names it directly) makes the
+                    // substitution unsatisfiable. The
+                    // shared `sema::typeHasNoDefault`
+                    // authority closes it: it short-circuits
+                    // before its per-field walk when the
+                    // record itself is constructor-only.
+                    // See the parallel fix at
+                    // `Resolver::argSatisfiesNew`
+                    // (TypeResolution_Checks.cpp).
+                    if (recordIsConstructorOnly(argDecl)) {
+                        decided = true;
+                        satisfied = false;
+                        // Override the generic §14.2
+                        // report (see `report` lambda
+                        // above) with one that names the
+                        // §9.9 reason — a constructor-only
+                        // record has no well-defined
+                        // default value, so the
+                        // substitution is unsatisfiable
+                        // not because `T` lacks a
+                        // parameterless ctor but because
+                        // the property §9.9 names
+                        // forbids producing one at all.
+                        report("new()",
+                               std::string(" — `") +
+                                   genericConstraintArgName(argRef) +
+                                   "` is a constructor-only "
+                                   "record (\xC2\xA7""9.9), "
+                                   "which has no well-defined "
+                                   "default value");
+                        continue;
+                    } else {
+                        continue;
+                    }
+                }
+                // §35.10 (v0.200, #2044): "Choices never
+                // satisfy the value-type arm — `default(C)`
+                // is undefined for every choice type." The
+                // new() value-type arm keys off default, so
+                // a choice substitution always fails. The
+                // DECLARATION-site check is in
+                // Resolver::argSatisfiesNew + ExprTC::
+                // groundSatisfiesNew; this is the call-site
+                // re-check.
+                if (argDecl->kind == ast::TypeDeclKind::Choice) {
+                    decided = true;
+                    satisfied = false;
+                } else if (argDecl->kind == ast::TypeDeclKind::Interface) {
+                    decided = true;
+                    satisfied = false;  // §14.2: interface substitutions
+                                        // never satisfy `new()`
+                } else if (argDecl->kind == ast::TypeDeclKind::Class) {
+                    // fix #3141 (family F3 of umbrella
+                    // #3152, §2.8.3 rule 4): the primary
+                    // parameter list is read off the
+                    // TypeSymbol — `hasPositionalFields`
+                    // (#501) plus the FieldSymbols that
+                    // survive an import (#2516). Through
+                    // `argDecl->decl` an imported
+                    // primary-constructor class looked
+                    // parameterless and so satisfied
+                    // `new()` at this call-site re-check.
+                    decided = true;
+                    // fix #4472 (§14.2, v0.302; follow-up
+                    // to fix #4446 — this arm was the
+                    // un-fixed duplicate "Site B" the
+                    // issue names, the direct-call-site
+                    // re-check for the issue's own
+                    // `Make<Shape>()` repro): an
+                    // `abstract`/`closed` class never
+                    // satisfies `new()`, regardless of
+                    // the ctor scan below. Shared with
+                    // `ExprTC::groundSatisfiesNew` and
+                    // `Resolver::argSatisfiesNew` through
+                    // ONE function — see
+                    // `sema::isAbstractOrClosedClass`
+                    // (TypeResolution.hpp).
+                    if (isAbstractOrClosedClass(argDecl)) {
+                        satisfied = false;
+                    } else if (argDecl->hasPositionalFields &&
+                        !recordPositionalFieldSymbols(argDecl)
+                             .empty()) {
+                        satisfied = false;  // primary ctor has params
+                    } else {
+                        std::vector<const ConstructorSymbol*> ctors;
+                        for (Symbol* mem : argDecl->members) {
+                            if (auto* cs =
+                                    dynamic_cast<const ConstructorSymbol*>(
+                                        mem))
+                                if (!cs->isStatic)
+                                    ctors.push_back(cs);
+                        }
+                        if (ctors.empty()) {
+                            satisfied = true;  // implicit default ctor
+                        } else {
+                            for (const ConstructorSymbol* cs : ctors) {
+                                if (cs->params.empty() &&
+                                    cs->visibility ==
+                                        ast::Visibility::Public) {
+                                    satisfied = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (decided && !satisfied) report("new()");
+            }
+        }
+    }
+}
+
 void ExprTC::typeCall(const ast::CallExpr& ce) {
     if (!ce.callee) return;
     // §22.16 (v0.250, #3038): `old(E)` — the callee is the contextual
@@ -11837,278 +13360,19 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                 // rt = ...)` scope this block used to sit in, and this
                 // block never referenced them) — only `md`, `ms`, `ce`,
                 // `ctx_`, and free functions, all already in scope here.
-        auto refKindOf = [&](const TypeRef* a) -> int {
-            if (!a) return -1;
-            switch (a->kind) {
-                case TypeRef::Kind::Primitive:
-                    return (a->primitive == PrimitiveType::String ||
-                            a->primitive == PrimitiveType::Object) ? 1 : 0;
-                case TypeRef::Kind::Function: return 1;
-                case TypeRef::Kind::InlineArray:
-                case TypeRef::Kind::Unit: return 0;
-                case TypeRef::Kind::Named:
-                    if (a->declaration) {
-                        auto k = a->declaration->kind;
-                        if (k == ast::TypeDeclKind::Class ||
-                            k == ast::TypeDeclKind::Interface) return 1;
-                        // #2476 / §14.2: choices are value types, same
-                        // as records/enums — "records, enums, choices
-                        // ([§35](#sec-choices)), primitives, inline
-                        // arrays (all forms, including owning forms),
-                        // and the unit type." Before this fix, Choice
-                        // fell through this if-chain to the `return 1`
-                        // built-in-named fallback below, so a CALL-SITE
-                        // generic method (`F(Color.Red)` / `F<Color>(…)`,
-                        // inferred or explicit — both route through this
-                        // lambda via checkMethodGenericConstraints) with
-                        // a `where T: value`/`where T: class` constraint
-                        // misclassified every choice type argument as a
-                        // REFERENCE type: `where T: value` wrongly
-                        // rejected it and `where T: class` would have
-                        // wrongly ACCEPTED it (untested — no reachable
-                        // choice-as-class-arg repro, since a choice
-                        // never satisfies §14.2's class bound on any
-                        // other check). This lambda's own comment above
-                        // claims to mirror `Resolver::categorize` (the
-                        // declaration-site / explicit-type-argument-list
-                        // check, TypeResolution_Checks.cpp), which
-                        // already classifies Choice as Value — so this
-                        // was a drift between the two duplicate
-                        // classifiers, not a deliberate omission.
-                        if (k == ast::TypeDeclKind::Record ||
-                            k == ast::TypeDeclKind::Enum ||
-                            k == ast::TypeDeclKind::Choice) return 0;
-                    }
-                    return 1;  // built-in named (Array/IEnumerable/…) → ref
-                default: return -1;  // Error/unresolved → defer
-            }
-        };
-        auto argNameOf = [&](const TypeRef* a) -> std::string {
-            std::string base;
-            if (a && a->declaration) base = std::string(a->declaration->name);
-            else if (a && a->astNode && a->astNode->name &&
-                     !a->astNode->name->parts.empty())
-                base = std::string(a->astNode->name->parts.back());
-            // fix #5282 (§14.2 / §14.5, v0.313): an ARGUMENT-INFERRED
-            // substitution is built by `unifyArgSubst` from the argument's
-            // sema TypeRef, which for a PRIMITIVE carries neither
-            // `declaration` nor a name-bearing `astNode` — so this lambda
-            // fell through to the generic "the type argument" and the
-            // diagnostic read "type argument `the type argument` does not
-            // satisfy ...", naming nothing. The explicitly-spelled
-            // `Method<int>` path never hit this because its TypeRef is
-            // resolved from a written ast::Type and keeps its name head.
-            // Spell the primitive the way the sibling `spellTR` lambda in
-            // the non-void arm does, so the inferred form names the same
-            // offending type the explicit form does.
-            else if (a && a->kind == TypeRef::Kind::Primitive) {
-                using P = PrimitiveType;
-                switch (a->primitive) {
-                    case P::Bool:    base = "bool";    break;
-                    case P::Char:    base = "char";    break;
-                    case P::String:  base = "string";  break;
-                    case P::Byte:    base = "byte";    break;
-                    case P::SByte:   base = "sbyte";   break;
-                    case P::Short:   base = "short";   break;
-                    case P::UShort:  base = "ushort";  break;
-                    case P::Int:     base = "int";     break;
-                    case P::UInt:    base = "uint";    break;
-                    case P::Long:    base = "long";    break;
-                    case P::ULong:   base = "ulong";   break;
-                    case P::Float:   base = "float";   break;
-                    case P::Double:  base = "double";  break;
-                    case P::Decimal: base = "decimal"; break;
-                    case P::Object:  base = "Object";  break;
-                    default:         return "the type argument";
-                }
-            }
-            // fix #10245 (§14.2, v0.361): an INLINE ARRAY, a FUNCTION TYPE or
-            // the UNIT type as the type argument of a generic method's `where`
-            // constraint. These three shapes carry neither a `declaration` nor
-            // a name-bearing `astNode` (the compiler knows their shapes
-            // intrinsically — §15.1, §27.1, §4.7), so the two legs above
-            // never fire for them and the lambda fell through to the literal
-            // string "the type argument": the diagnostic read "type argument
-            // `the type argument` does not satisfy the constraint `where T:
-            // class` (§14.2)", naming nothing.
-            //
-            // §14.2 names the constraint, the ARGUMENT and the parameter it
-            // turns on, so the diagnostic must name the offending type. Spell
-            // it with the SHARED speller (`spellTypeRefWithArgs`,
-            // sema/TypeSpelling.hpp) — the one §14.2's other sites read, so
-            // the same shape is spelled the same way everywhere: `[3]int`,
-            // `() -> int`, `unit`.
-            else if (a && (a->kind == TypeRef::Kind::InlineArray ||
-                           a->kind == TypeRef::Kind::Unit ||
-                           a->kind == TypeRef::Kind::Function)) {
-                return spellTypeRefWithArgs(a);
-            }
-            else return "the type argument";
-            // §7.1 (#741/f13): a nullable type argument displays with its
-            // `?` so the diagnostic names the actual offending type
-            // (`int?` does not satisfy `value`, not `int`).
-            if (a->nullable) base += "?";
-            return base;
-        };
-        // fix #4624 (§14.2, v0.307; family of umbrella #4539): both-
-        // sources view of THIS method's own `where` constraints, keyed
-        // by type-param name, each item carrying a PRE-RESOLVED bound
-        // (or none) rather than an unresolved ast::Type — so the loop
-        // in `checkMethodGenericConstraints` below can walk either
-        // source with the SAME body, unchanged apart from reading
-        // `item.bound`/`item.boundParamName` instead of resolving
-        // `item.typeArg` inline.
+        // fix #4624 (§14.2, v0.307; family of umbrella #4539): both-sources
+        // view of THIS method's own `where` constraints, keyed by type-param
+        // name, each item carrying a PRE-RESOLVED bound (or none) rather than
+        // an unresolved ast::Type — so the check in
+        // `checkGenericMethodConstraints` below can walk either source with
+        // the SAME body, unchanged apart from reading `item.bound` /
+        // `item.boundParamName` instead of resolving `item.typeArg` inline.
         //
-        // LOCAL (`md` non-null): md->genericConstraints, resolved
-        // here exactly as the pre-fix inline code did.
-        //
-        // IMPORTED (`md` null): `ModuleLoader` never assigns
-        // `MethodSymbol::decl`, so `md->genericConstraints` is
-        // unreachable. Read the symbol-side channel instead —
-        // `GenericParamSymbol::constraints`, populated on BOTH sides
-        // by fix #3146 (SymbolCollection::collectGenericParams for a
-        // local param, ModuleLoader::convertGenericParams for an
-        // imported one from MetaGenericParam's constraintTypes /
-        // specialConstraints) — the same "both-sources accessor"
-        // shape #4539 asks this whole defect class to use, alongside
-        // `formalParamResolvedType` / `formalOutParamType2` /
-        // `formalCtorOutParamType` (#2668/#3772). An imported "type"
-        // bound (`GenericParamConstraint::importedBound`) is already
-        // a resolved TypeRef (ModuleLoader.cpp's `convert(ct)`) —
-        // nothing to resolve. When the bound names another of THIS
-        // method's own type parameters (`where T: U`), `convert`
-        // cannot resolve "U" to a declared type, so per §2.5/§29.3's
-        // importedName carriage (`Loader::convert`, ModuleLoader.cpp:384-385 —
-        // `ref->declaration == nullptr && !mt.namedName.empty()`) the bound
-        // TypeRef has declaration=nullptr and importedName="U" —
-        // `headName()` recovers "U" exactly as the local arm's
-        // `item.typeArg->name->parts.back()` does for the syntactic
-        // case.
-        struct MethodConstraintItem {
-            std::string_view kind;
-            TypeRef* bound = nullptr;         // "type" kind only
-            std::string_view boundParamName;  // set when `bound` is
-                // itself an unresolved bare single-identifier (a
-                // sibling type parameter of this same method) —
-                // empty otherwise.
-        };
-        struct MethodGenericConstraint {
-            std::string_view typeParam;
-            std::vector<MethodConstraintItem> items;
-        };
-        std::vector<MethodGenericConstraint> methodGenericConstraints;
-        if (md) {
-            for (const auto& gc : md->genericConstraints) {
-                MethodGenericConstraint mgc;
-                mgc.typeParam = gc.typeParam;
-                for (const auto& item : gc.items) {
-                    MethodConstraintItem mi;
-                    mi.kind = item.kind;
-                    if (item.kind == "type" && item.typeArg) {
-                        mi.bound = ctx_.resolvedType(*item.typeArg);
-                        if (item.typeArg->name &&
-                            item.typeArg->name->parts.size() == 1)
-                            mi.boundParamName =
-                                item.typeArg->name->parts.back();
-                    }
-                    mgc.items.push_back(mi);
-                }
-                methodGenericConstraints.push_back(std::move(mgc));
-            }
-            // fix #8649 (spec §14.2 / §14.1, v0.357): an `override` or an
-            // interface implementation that OMITS its `where` clause for a
-            // type parameter has "exactly the inherited set" (§14.2) — the
-            // method's OWN constraint set, so it holds at every instantiation
-            // of the method (§14.1). The AST-written clauses above are empty
-            // for that recommended spelling, so the inherited set was never
-            // checked here and `new D().Z("x")` was admitted against
-            // `where S: INum<S>`. Read it through the SAME inherited-set
-            // lookup the body's §11.8 view uses (#8618), and enforce EVERY
-            // inherited declaration's set: a method implementing two
-            // interfaces' members satisfies both of their callers only if
-            // every set holds. The bounds come back read under the base's or
-            // interface's substitution and renamed onto this method's own
-            // parameters, so the loop below checks them exactly as a written
-            // clause.
-            if (ms)
-                for (std::size_t gi = 0; gi < md->genericParams.size(); ++gi) {
-                    for (const auto& set : inheritedConstraintSets(ms, md, gi)) {
-                        MethodGenericConstraint mgc;
-                        mgc.typeParam = md->genericParams[gi].name;
-                        auto typeItem = [&](TypeRef* raw) {
-                            MethodConstraintItem mi;
-                            mi.kind = "type";
-                            mi.bound = inheritedBound(set, raw);
-                            if (mi.bound && !mi.bound->declaration &&
-                                mi.bound->genericArgs.empty())
-                                mi.boundParamName = mi.bound->headName();
-                            mgc.items.push_back(mi);
-                        };
-                        if (set.clause) {
-                            for (const auto& item : set.clause->items) {
-                                if (item.kind == "type") {
-                                    if (item.typeArg)
-                                        typeItem(
-                                            ctx_.resolvedType(*item.typeArg));
-                                    continue;
-                                }
-                                MethodConstraintItem mi;
-                                mi.kind = item.kind;
-                                mgc.items.push_back(mi);
-                            }
-                        } else if (set.imported) {
-                            for (std::string_view k :
-                                 set.imported->specialConstraints) {
-                                MethodConstraintItem mi;
-                                mi.kind = k;
-                                mgc.items.push_back(mi);
-                            }
-                            for (TypeRef* ctr : set.imported->constraintTypes)
-                                if (ctr) typeItem(ctr);
-                        }
-                        if (!mgc.items.empty())
-                            methodGenericConstraints.push_back(std::move(mgc));
-                    }
-                }
-        } else if (ms) {
-            for (Symbol* gp : ms->genericParams) {
-                auto* gps = dynamic_cast<GenericParamSymbol*>(gp);
-                if (!gps) continue;
-                MethodGenericConstraint mgc;
-                mgc.typeParam = gps->name;
-                for (const auto& c : gps->constraints) {
-                    MethodConstraintItem mi;
-                    mi.kind = c.kind;
-                    if (c.kind == "type") {
-                        mi.bound = c.importedBound;
-                        if (mi.bound && !mi.bound->declaration)
-                            mi.boundParamName = mi.bound->headName();
-                    }
-                    mgc.items.push_back(mi);
-                }
-                methodGenericConstraints.push_back(std::move(mgc));
-            }
-        }
-        // fix #10449 (§14.5 phase 1 / §22.6 / §14.2 case 2, v0.361): the
-        // type parameters whose INFERRED binding came ONLY from a §7.4-
-        // NARROWED argument. The value is `true` while EVERY argument that
-        // bound the parameter was a narrowed read, and `false` as soon as one
-        // of them was not.
-        //
-        // §22.6: "The argument's static type is its type at the call: a read
-        // of a binding §7.4 has narrowed non-null is of its non-nullable
-        // type" — so a narrowed read contributes a NON-NULLABLE type
-        // argument. The INFERENCE, though, binds the argument's DECLARED
-        // type (sema keeps a narrowed read's exprType at the declared `T?`,
-        // SemaContext::markNarrowedValueRead), so the substitution carries
-        // the nullability the narrowing removed. That gap is what the
-        // §14.2 bound check below must not read as a violation: a narrowed
-        // `d` at a `where T: IFoo` bound binds a `Dog`, which satisfies the
-        // bound, and must keep being admitted (#10107's controls).
-        //
-        // The parameter is recorded at the INFERENCE site, where both the
-        // formal and the argument are in hand; the check reads the record
-        // through the capture below.
+        // fix #8680 (§14.5 phase 3 / §14.2, v0.361): the builder is a
+        // ROUTINE of its own, so the §14.5 phase-3 completion path builds
+        // the SAME view and runs the SAME check.
+        std::vector<MethodGenericConstraint> methodGenericConstraints =
+            collectMethodGenericConstraints(ms, md);
         std::unordered_map<std::string_view, bool> narrowedOnlyBinding;
         // Record the source of one type parameter's binding: a §7.4-narrowed
         // argument (`narrowed`) or an ordinary one. A parameter bound by BOTH
@@ -12160,1222 +13424,34 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                 for (const auto& sb : subst) {
                     if (!sb.second) continue;
                     recordGenericInstantiationSite(
-                        md, sb.first, sb.second, argNameOf(sb.second),
+                        md, sb.first, sb.second, genericConstraintArgName(sb.second),
                         ce.span.begin);
                 }
-                // fix #8663 (spec §14.1 *Instantiation and its site* /
-                // §14.2 *Constraints*, v0.357): a method's `where` clause
-                // belongs to the DECLARING TYPE's member set, so a bound
-                // that names the ENCLOSING CLASS's type parameter is read
-                // at the call under the RECEIVER's class instantiation.
-                //
-                // §14.1: "Wherever a rule of this specification fires *at
-                // the instantiation site* — §3.6 rule 2's per-instantiation
-                // property evaluation, this section's constraint checks
-                // (§14.2), ... — it fires at every such site."
-                // §14.2: "A constraint whose bound is another type parameter
-                // — of the same declaration, or of the enclosing type — is
-                // grammatical and has subtype semantics: a substitution S
-                // for `T` satisfies `where T: U` exactly when S is
-                // non-nullable and is a *subtype of* the substitution for
-                // `U`".
-                //
-                // BEFORE THE FIX the bound was read with the class's own
-                // parameter UNSUBSTITUTED (a bare marker), and the
-                // conformance walk (`argSatisfiesTypeBound`) reads such a
-                // marker as "the constraint's own parameter" (§14.2's
-                // single-entry substitution {the constraint's param -> the
-                // candidate}) — so `d.Z<Num2>(...)` on a `D<Num>` receiver
-                // was compared against `IBox<Num2>` and ADMITTED, and the
-                // body then read a `Num2` as a `Num`.
-                //
-                // The receiver's class arguments are read through the SAME
-                // helper the member's RETURN type is substituted with
-                // (`substituteMemberType`), so a direct receiver, an
-                // INHERITED member reached through a derived receiver, and
-                // a `this`/`base` receiver all read the class's arguments
-                // the same way. A receiver that fixes no class argument (a
-                // non-generic class, a bare type parameter, an unresolved
-                // receiver) leaves the bound UNCHANGED — the conservative
-                // direction, and the pre-fix behaviour.
-                TypeSymbol* classParent = ms ? ms->parent : nullptr;
-                const ast::Expr* classRecv = nullptr;
-                if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(
-                        ce.callee.get()))
-                    classRecv = ma->target.get();
-                else if (auto* ncm =
-                             dynamic_cast<const ast::NullCondMemberExpr*>(
-                                 ce.callee.get()))
-                    classRecv = ncm->target.get();
-                for (const auto& gc : methodGenericConstraints) {
-                    auto ai = subst.find(gc.typeParam);
-                    if (ai == subst.end() || !ai->second) continue;
-                    TypeRef* argRef = ai->second;
-                    TypeSymbol* argDecl = argRef->declaration;  // may be null
-                    auto report = [&](const std::string& reason,
-                                      const std::string& detail = {}) {
-                        // §3.6 rule 4 (sharpened v0.201, #2059):
-                        // a derived-property constraint failure may
-                        // carry a component-path fragment naming the
-                        // offending field/element + the failing sub-
-                        // rule. APPENDED after the §14.2 citation
-                        // (the fragment carries its own backticks).
-                        std::string msg =
-                            "type argument `" + argNameOf(argRef) +
-                            "` does not satisfy the constraint `where " +
-                            std::string(gc.typeParam) + ": " + reason +
-                            "` (§14.2)";
-                        if (!detail.empty()) msg += detail;
-                        ctx_.diagnostics().report(
-                            Severity::Error, ce.span.begin, msg);
-                    };
-                    for (const auto& item : gc.items) {
-                        if (item.kind == "type") {
-                            // fix #4624: pre-resolved by the
-                            // both-sources normalization above
-                            // (methodGenericConstraints) — for a
-                            // local method this is the identical
-                            // `ctx_.resolvedType(*item.typeArg)` the
-                            // pre-fix code computed inline.
-                            TypeRef* bound = item.bound;
-                            // fix #9052 (§14.1 *Instantiation and its site* /
-                            // §14.2 *Interface conformance*, v0.359): a bound
-                            // that names one of the METHOD's OWN type
-                            // parameters — a SIBLING of the parameter the
-                            // constraint is checked against (`where T:
-                            // IEntity<K>` on `method M<K, T>(...)`) — is read
-                            // AT THE CALL SITE, under the type arguments the
-                            // call supplies (§14.1: "An instantiation of a
-                            // generic declaration is the constructed ... member
-                            // obtained by substituting type arguments for its
-                            // type parameters").
-                            //
-                            // WITHOUT the substitution the bound stayed the
-                            // OPEN `IEntity<K>` and the conformance walk
-                            // compared it against the candidate's own
-                            // instantiation `IEntity<int>` — `K` against
-                            // `int` — so `M<int, User>(u)` was REFUSED
-                            // although `User` lists `IEntity<int>` in its
-                            // inheritance clause (§14.2 rule 1). The walk's own
-                            // fallback for a bare-parameter marker ("treat it
-                            // as the candidate itself") covers only the
-                            // `where T: IFoo<T>` shape, where the marker names
-                            // the CONSTRAINT'S OWN parameter.
-                            //
-                            // The constrained parameter itself is NOT in the
-                            // map: it substitutes to the CANDIDATE, which the
-                            // conformance walk already applies (the
-                            // `isBoundParamMarker` arm of
-                            // `argSatisfiesTypeBound`).
-                            //
-                            // The METHOD's own parameters are substituted
-                            // FIRST: §14.1's *Type-parameter names* rule
-                            // forbids a generic method's type parameter from
-                            // reusing the name of a type parameter in scope at
-                            // the method's declaration, "including its
-                            // enclosing type's" — so the method's map and the
-                            // class's map cannot name the same parameter, and
-                            // the order carries no meaning.
-                            bool boundSubstituted = false;
-                            TypeRef* boundSubst = bound;
-                            if (bound && !subst.empty()) {
-                                std::unordered_map<std::string_view,
-                                                   TypeRef*> methodArgs;
-                                for (const auto& kv : subst) {
-                                    if (kv.first == gc.typeParam) continue;
-                                    if (!kv.second) continue;
-                                    methodArgs[kv.first] = kv.second;
-                                }
-                                if (!methodArgs.empty()) {
-                                    SubstArgs sa{ctx_, methodArgs};
-                                    if (TypeRef* substituted =
-                                            sema::substituteGenericArgs(
-                                                bound, sa))
-                                        if (substituted != bound) {
-                                            boundSubst = substituted;
-                                            boundSubstituted = true;
-                                        }
-                                }
-                            }
-                            // fix #8663 (§14.1 / §14.2, v0.357): read the
-                            // bound under the RECEIVER's class
-                            // instantiation, so a bound naming the
-                            // enclosing class's type parameter is compared
-                            // against the class's ARGUMENT (`IBox<Y>` at a
-                            // `D<Num>` receiver is `IBox<Num>`). The
-                            // UNSUBSTITUTED bound stays in `bound`: it is
-                            // what says whether the bound is a bare type
-                            // PARAMETER (the type-parameter-bound arm
-                            // below) at all.
-                            if (bound && classParent &&
-                                !classParent->genericParams.empty())
-                                boundSubst = substituteMemberType(
-                                    boundSubst, classRecv, classParent);
-                            // fix #8741 (§14.2 *A type parameter as the type
-                            // argument*, v0.359): a class argument that is a
-                            // TYPE PARAMETER IN SCOPE at the call
-                            // (`d: D<T>`) substitutes into the bound as a
-                            // declaration-less marker, which the conformance
-                            // walk reads as "the constraint's OWN parameter"
-                            // and so compares the candidate with ITSELF. The
-                            // class argument is an opaque type there; mark
-                            // each such substituted leaf concrete so the walk
-                            // compares it by what it names. `boundOpenArg`
-                            // is the bare-bound twin: the whole bound IS the
-                            // opaque class argument (`where S: Y`).
-                            //
-                            // A receiver that IS the generic class (`this`,
-                            // or an implicit `this` call inside `Q<Y>`) fixes
-                            // no class argument: the class's OWN parameters
-                            // are the in-scope type parameters, and they stay
-                            // in the bound as the markers they are.
-                            const bool selfRecv =
-                                bound && boundSubst == bound && classParent &&
-                                !classParent->genericParams.empty() &&
-                                currentType_ == classParent &&
-                                (!classRecv ||
-                                 (dynamic_cast<const ast::IdentifierExpr*>(
-                                      classRecv) &&
-                                  static_cast<const ast::IdentifierExpr*>(
-                                      classRecv)->name == "this"));
-                            auto isClassParamLeaf = [&](const TypeRef* t) {
-                                if (!isOpenTypeParamRef(t)) return false;
-                                for (const Symbol* gp :
-                                     classParent->genericParams)
-                                    if (gp && gp->name == t->headName())
-                                        return true;
-                                return false;
-                            };
-                            const bool boundOpenArg =
-                                boundSubst &&
-                                (boundSubst != bound
-                                     ? isOpenTypeParamRef(boundSubst)
-                                     : (selfRecv &&
-                                        isClassParamLeaf(boundSubst)));
-                            bool openClassArgMarked = false;
-                            if (bound && boundSubst &&
-                                boundSubst->kind == TypeRef::Kind::Named &&
-                                bound->kind == TypeRef::Kind::Named &&
-                                boundSubst->genericArgs.size() ==
-                                    bound->genericArgs.size()) {
-                                TypeRef* marked = nullptr;
-                                for (std::size_t ai2 = 0;
-                                     ai2 < bound->genericArgs.size(); ++ai2) {
-                                    TypeRef* sa = boundSubst->genericArgs[ai2];
-                                    const bool open =
-                                        boundSubst != bound
-                                            ? (sa != bound->genericArgs[ai2] &&
-                                               isOpenTypeParamRef(sa))
-                                            : (selfRecv &&
-                                               isClassParamLeaf(sa));
-                                    if (!open) continue;
-                                    if (!marked)
-                                        marked = ctx_.makeTypeRef(*boundSubst);
-                                    TypeRef* sc = ctx_.makeTypeRef(*sa);
-                                    sc->typeParam =
-                                        TypeRef::TypeParamBinding::NotParam;
-                                    marked->genericArgs[ai2] = sc;
-                                }
-                                if (marked) {
-                                    boundSubst = marked;
-                                    openClassArgMarked = true;
-                                }
-                            }
-                            // fix #10149 (§14.2 *Interface conformance*,
-                            // v0.361): a FUNCTION TYPE, an INLINE ARRAY or
-                            // the UNIT type as the type argument of a TYPE
-                            // BOUND conforms to nothing, and the CALL is
-                            // refused.
-                            //
-                            // §14.2 *Interface conformance* admits a
-                            // candidate type to an interface exactly by rules
-                            // 1-4 and 7 (the CANDIDATE's own declaration's
-                            // inheritance clause, or its extension chain),
-                            // rule 5 (a PRIMITIVE's standard-library
-                            // declaration) or rule 6 (a TYPE PARAMETER's own
-                            // constraints). A function type, an inline array
-                            // and the unit type have NO user declaration at
-                            // all — the compiler knows their shapes
-                            // intrinsically (§27.1, §15.1, §4.7) — so they
-                            // list no interface in any inheritance clause and
-                            // extend none; none of them is a primitive (rule
-                            // 5) nor a type parameter (rule 6): each conforms
-                            // to no interface, user-declared or built-in.
-                            //
-                            // §14.1: "Wherever a rule of this specification
-                            // fires *at the instantiation site* — §3.6 rule
-                            // 2's per-instantiation property evaluation, this
-                            // section's constraint checks (§14.2), ... — it
-                            // fires at every such site", and §14.2's
-                            // *Type-parameter bounds* is read at the CALL for
-                            // a generic method's own `where` clause (§14.5) —
-                            // so the constraint is checked here as well as at
-                            // the naming.
-                            //
-                            // THE DEFECT. The naming site's arm
-                            // (`Resolver::checkOneConstraint` in
-                            // src/sema/TypeResolution_Checks.cpp) refused these
-                            // three shapes at a TYPE bound — #10104 for a
-                            // function type and an inline array at a USER
-                            // bound, #10139 for the unit type, #10140 for the
-                            // same two shapes at a BUILT-IN / STDLIB bound —
-                            // but THIS path never asked: the argument has no
-                            // DECLARATION, so the arm below deferred it
-                            // (`if (argRef->kind !=
-                            // TypeRef::Kind::Primitive) continue;`), and a
-                            // declaration-less BUILT-IN bound was deferred
-                            // even earlier. `Util.Pick<(int) -> int>(1)`
-                            // against `where T: IEntity` was ADMITTED
-                            // silently.
-                            //
-                            // THE MIRROR, unchanged. A BUILT-IN ARGUMENT keeps
-                            // its admission (`Array<int>` conforms to
-                            // `IEnumerable<int>` by its stdlib declaration),
-                            // a PRIMITIVE argument keeps the §11.8 tables, the
-                            // `value` bound keeps admitting inline arrays and
-                            // the unit type, the `class` bound keeps admitting
-                            // function types, and the `notnull` bound keeps
-                            // admitting all three (§14.2's bounds table
-                            // decides those, not this arm).
-                            //
-                            // A bound naming a TYPE PARAMETER (`where T: U`)
-                            // is a MARKER and is left to §14.2 *Type-parameter
-                            // bounds*, which decides it by the SUBSTITUTION —
-                            // a substitution IDENTICAL to U's own satisfies the
-                            // bound, and any of these three shapes may be U's
-                            // own substitution. The shared predicate
-                            // `typeArgConformsToNoInterface`
-                            // (sema/TypeBoundConformance.hpp) answers false
-                            // for such a bound, so the two sites agree.
-                            if (typeArgConformsToNoInterface(argRef, bound)) {
-                                // The bound as the diagnostic names it: the
-                                // FULL spelling (head and type arguments) when
-                                // the bound was substituted (#9052), the head
-                                // name otherwise — the spelling every other
-                                // §14.2 bound diagnostic at this site uses.
-                                const std::string boundText =
-                                    boundSubstituted
-                                        ? spellTypeRefWithArgs(boundSubst)
-                                        : (bound->declaration
-                                               ? std::string(
-                                                     bound->declaration->name)
-                                               : std::string(
-                                                     bound->headName()));
-                                ctx_.diagnostics().report(
-                                    Severity::Error, ce.span.begin,
-                                    "type argument `" +
-                                        spellTypeRefWithArgs(argRef) +
-                                        "` does not satisfy the constraint "
-                                        "`where " + std::string(gc.typeParam) +
-                                        ": " + boundText + "` (§14.2)");
-                                continue;
-                            }
-                            // stdlib §2.14 / §2.15, §14.2 (v0.360, #2349):
-                            // the DECLARATION-LESS serialization capability
-                            // interfaces. A declared type conforms exactly
-                            // when it (or, for a class, a base) lists the
-                            // interface (§9.8: synthesis "for a type that
-                            // declares conformance"), so a user declaration
-                            // that does not is refused at the instantiation —
-                            // `Json.ToText(new NotSer(1))`, `Json.Parse<
-                            // NotSer>(t)` — where the pre-fix walk deferred
-                            // silently to a codegen with nothing to emit. A
-                            // primitive or an opaque type parameter keeps the
-                            // defer below. On the facades' ParseOwned, the
-                            // shared-node factory shape is refused too: "A
-                            // class whose factory has the third §2.14 shape —
-                            // `Deserialize(d): owned Shared<C>` — has no facade
-                            // form ...; `ParseOwned<C>` over such a class is a
-                            // compile-time error".
-                            if (bound && !bound->declaration &&
-                                !bound->isResolvedTypeParam() &&
-                                (bound->headName() == "ISerializable" ||
-                                 bound->headName() == "IDeserializable")) {
-                                const std::string iface(bound->headName());
-                                if (argRef->kind == TypeRef::Kind::Named &&
-                                    argDecl &&
-                                    argDecl->kind !=
-                                        ast::TypeDeclKind::Interface &&
-                                    !inheritsBuiltinInterface(argDecl,
-                                                              iface)) {
-                                    report(iface);
-                                    continue;
-                                }
-                                // stdlib §2.14 (v0.360): the facade reads
-                                // through the RECOGNIZED factory, matched by
-                                // its exact shape (recognizedDeserializeFactory).
-                                // IMPLEMENTATION LIMIT (#9604), not a stdlib
-                                // rule: spec §9.8 *Suppression and
-                                // interaction* suppresses synthesis only for
-                                // a RECOGNIZED static `Deserialize`, but this
-                                // implementation suppresses it for ANY member
-                                // of that name. A type whose `Deserialize`
-                                // methods are all non-recognized therefore has
-                                // no factory for the facade to call, and is
-                                // declined here instead of miscompiled. This
-                                // refusal is removed when #9604 lands.
-                                if (argDecl && iface == "IDeserializable" &&
-                                    (isSerializationFacadeMember(ms, "Parse") ||
-                                     isSerializationFacadeMember(
-                                         ms, "ParseOwned")) &&
-                                    declaresDeserializeMethod(argDecl) &&
-                                    !recognizedDeserializeFactory(argDecl,
-                                                                  ctx_)) {
-                                    ctx_.diagnostics().report(
-                                        Severity::Error, ce.span.begin,
-                                        "`" + std::string(ms->parent->name) +
-                                        "." + std::string(ms->name) + "<" +
-                                        argNameOf(argRef) + ">`: `" +
-                                        argNameOf(argRef) +
-                                        "` hand-writes `Deserialize` but not "
-                                        "the recognized factory `public static "
-                                        "method Deserialize(d: IDeserializer)`; "
-                                        "this compiler does not yet synthesize "
-                                        "the factory beside a non-recognized "
-                                        "`Deserialize` (implementation limit, "
-                                        "#9604: spec \xC2\xA7""9.8 suppresses "
-                                        "synthesis only for a recognized "
-                                        "`Deserialize`)");
-                                    continue;
-                                }
-                                if (argDecl && iface == "IDeserializable" &&
-                                    isSerializationFacadeMember(ms,
-                                                                "ParseOwned")) {
-                                    if (const MethodSymbol* f =
-                                            recognizedDeserializeFactory(
-                                                argDecl, ctx_);
-                                        f) {
-                                        const TypeRef* rt =
-                                            methodReturnResolvedType(*f, ctx_);
-                                        if (rt && rt->kind ==
-                                                      TypeRef::Kind::Named &&
-                                            rt->headName() == "Shared") {
-                                            ctx_.diagnostics().report(
-                                                Severity::Error, ce.span.begin,
-                                                "`" + std::string(
-                                                          ms->parent->name) +
-                                                ".ParseOwned<" +
-                                                argNameOf(argRef) +
-                                                ">`: `" + argNameOf(argRef) +
-                                                ".Deserialize` returns `owned "
-                                                "Shared<...>` (the shared-node "
-                                                "factory), which has no facade "
-                                                "form; read `" +
-                                                argNameOf(argRef) +
-                                                "` through a deserializer agent "
-                                                "(stdlib \xC2\xA7""2.15, "
-                                                "v0.360)");
-                                            continue;
-                                        }
-                                    }
-                                }
-                                continue;
-                            }
-                            // #1867 / §14.2 clause 5 + §28.2/§9.7: a
-                            // PRIMITIVE argument against `IDisposable`/
-                            // `IAsyncDisposable` — which only classes
-                            // implement — can never conform. These
-                            // resolve to a Named TypeRef WITHOUT a
-                            // synthesized declaration, so without this
-                            // they would fall through the type-parameter-
-                            // bound branch below to a silent defer.
-                            if (argRef->kind ==
-                                    TypeRef::Kind::Primitive &&
-                                bound && !bound->declaration &&
-                                primitiveNeverConformsToBuiltinIface(
-                                    bound->headName())) {
-                                report(std::string(bound->headName()));
-                                continue;
-                            }
-                            // §9.7 (v0.307): records and enums can never implement
-                            // IDisposable/IAsyncDisposable — which only classes
-                            // implement. These builtin interfaces resolve to a Named
-                            // TypeRef WITHOUT a synthesized declaration, so without
-                            // this they fall through the type-parameter-bound branch
-                            // below (which defers on builtin interfaces), then to
-                            // the decl-null defer below, silently accepting the
-                            // invalid instantiation.
-                            if (argRef->kind == TypeRef::Kind::Named &&
-                                argDecl &&
-                                (argDecl->kind == ast::TypeDeclKind::Record ||
-                                 argDecl->kind == ast::TypeDeclKind::Enum) &&
-                                bound && !bound->declaration &&
-                                primitiveNeverConformsToBuiltinIface(
-                                    bound->headName())) {
-                                report(std::string(bound->headName()));
-                                continue;
-                            }
-                            // narrow #8796 (§14.2, stdlib §9.6, v0.359): a
-                            // primitive against a declaration-less built-in
-                            // iteration interface it provably does not
-                            // conform to (`string` vs `IEnumerable<int>`);
-                            // the predicate is shared with the
-                            // type-instantiation site (TypeRef.hpp). A bound
-                            // that is itself a type parameter takes the
-                            // arm below.
-                            if (bound && !bound->declaration &&
-                                !bound->isResolvedTypeParam() &&
-                                primitiveRejectedByDeclLessIterationIface(
-                                    argRef, boundSubst ? boundSubst : bound)) {
-                                report(std::string(bound->headName()));
-                                continue;
-                            }
-                            // §14.2 type-parameter bound (`where T: U`):
-                            // the bound is another type parameter — of this
-                            // method (a sibling parameter) or, since #8663,
-                            // of the ENCLOSING CLASS — so it carries no
-                            // declaration of its own. Its concrete bound is
-                            // that parameter's substitution: the METHOD's
-                            // own (looked up in `subst`), or the CLASS's
-                            // (the receiver's class instantiation, read
-                            // through the substituted bound). T's
-                            // substitution must be non-nullable and
-                            // assignable to it — identical, a subclass, or
-                            // an interface conformance — else the
-                            // instantiation is rejected (closes the
-                            // soundness hole where an unrelated type was
-                            // silently accepted).
-                            if ((!bound || !bound->declaration) &&
-                                !item.boundParamName.empty()) {
-                                auto ui = subst.find(
-                                    item.boundParamName);
-                                TypeRef* uSubst = nullptr;
-                                if (ui != subst.end() && ui->second) {
-                                    uSubst = ui->second;
-                                } else if (boundSubst &&
-                                           (boundSubst->declaration ||
-                                            boundOpenArg ||
-                                            (boundSubst != bound &&
-                                             boundSubst->kind ==
-                                                 TypeRef::Kind::Primitive) ||
-                                            // fix #8777: a builtin interface
-                                            // substitution with no declaration
-                                            // (`IDisposable`), decided by
-                                            // `bareBoundSubstitutionRejects`.
-                                            (boundSubst != bound &&
-                                             boundSubst->kind ==
-                                                 TypeRef::Kind::Named &&
-                                             primitiveNeverConformsToBuiltinIface(
-                                                 boundSubst->headName())) ||
-                                            // narrow #8796: a declaration-less
-                                            // iteration-interface substitution.
-                                            (boundSubst != bound &&
-                                             primitiveRejectedByDeclLessIterationIface(
-                                                 argRef, boundSubst)))) {
-                                    // the ENCLOSING CLASS's own parameter,
-                                    // substituted with the receiver's class
-                                    // argument (#8663: §14.2's
-                                    // type-parameter-bounds paragraph names
-                                    // "the enclosing type" explicitly).
-                                    uSubst = boundSubst;
-                                }
-                                if (uSubst) {
-                                    std::string uName =
-                                        uSubst->declaration
-                                            ? std::string(
-                                                  uSubst->declaration->name)
-                                            : std::string(
-                                                  item.boundParamName);
-                                    if (argRef->nullable) {
-                                        report(uName);
-                                    } else if (uSubst->nullable &&
-                                               (argDecl ||
-                                                (argRef->kind ==
-                                                     TypeRef::Kind::Primitive &&
-                                                 argRef->primitive !=
-                                                     PrimitiveType::None))) {
-                                        // fix #8777 (§14.2 *Type-parameter
-                                        // bounds*, v0.359): "at a nullable
-                                        // substitution for `U` it admits no
-                                        // type, none being identical to it
-                                        // and a nullable type being neither
-                                        // a class nor an interface".
-                                        report(uName);
-                                    } else if (uSubst->declaration &&
-                                               argDecl &&
-                                               !isSubtype(
-                                                   argDecl,
-                                                   uSubst->declaration)) {
-                                        report(uName);
-                                    } else if (uSubst->declaration &&
-                                               argRef->kind ==
-                                                   TypeRef::Kind::Primitive &&
-                                               !uSubst->declaration
-                                                    ->isSynthesizedBuiltinInterface) {
-                                        // fix #8742 (§14.2 *Type-parameter
-                                        // bounds*, v0.359): a PRIMITIVE has
-                                        // no declaration to walk and is a
-                                        // subtype of no declared type, bar
-                                        // the compiler-known builtin
-                                        // interfaces it conforms to by the
-                                        // stdlib's own declaration (left to
-                                        // the defer below).
-                                        report(uName);
-                                    } else if (primitiveRejectedByBuiltinInterfaceSubstitution(
-                                                   argRef, uSubst)) {
-                                        // fix #8777 (§14.2 *Type-parameter
-                                        // bounds*, v0.359): a primitive
-                                        // against a builtin-interface
-                                        // substitution it provably does not
-                                        // conform to (`IComparable<long>`
-                                        // for `int`).
-                                        report(uName);
-                                    } else if (!uSubst->declaration &&
-                                               bareBoundSubstitutionRejects(
-                                                   argRef, uSubst)) {
-                                        // fix #8742 / #8741 (§14.2 *Type-
-                                        // parameter bounds*, v0.359): the
-                                        // bound's substitution is a PRIMITIVE
-                                        // or an opaque type parameter in
-                                        // scope: it has no declaration to
-                                        // walk, but S is a subtype of it only
-                                        // as the rule below decides.
-                                        report(uName);
-                                    }
-                                    // else: U's or T's substitution is not
-                                    // a user declaration → defer (no
-                                    // diagnostic), mirroring the concrete-
-                                    // bound defer below.
-                                }
-                                continue;
-                            }
-                            // fix #10107 (§14.2 *Constraints*, v0.361): a
-                            // type-bound constraint — naming a class or
-                            // interface — IMPLIES NON-NULL T: a nullable type
-                            // argument satisfies NO type bound (the arm's own
-                            // rule, stated above). A nullable type is a
-                            // distinct type from its non-nullable form
-                            // (§7.1), so the rule is DECIDABLE on the
-                            // argument alone — it needs no conformance
-                            // knowledge — and it is read HERE, before the
-                            // arms that decide conformance and before the
-                            // declaration-less-bound deferral below.
-                            //
-                            // BEFORE THE FIX the PRIMITIVE arm read
-                            // `primitiveConformsToBuiltinInstanceIface`
-                            // without consulting `argRef->nullable`, so
-                            // `Helpers.Cmp<int?>()` at a stdlib `where T:
-                            // IComparable<T>` bound was ADMITTED (MEASURED
-                            // on r30-c1, 10c393227) where the type-naming
-                            // site refused the same argument.
-                            //
-                            // The `where T: U` arm above keeps its own
-                            // diagnostic (it names U, not the bound), so
-                            // this check sits after it.
-                            //
-                            // EXPLICIT type arguments only: an INFERRED T
-                            // binds the argument's DECLARED type, but §14.5
-                            // *The argument's static type* gives a read of a
-                            // narrowed binding its NON-NULLABLE type, so
-                            // `if n <> null then Q(n)` must keep admitting
-                            // (review rev-m01 R2).
-                            //
-                            // fix #10449 (§14.2 case 2 / §14.5 phase 1 /
-                            // §22.6, v0.361): the rule covers an INFERRED
-                            // type argument too. The `#10107` gate above
-                            // (EXPLICIT type arguments only) was a PROXY for
-                            // the narrowing, not the rule itself: what §14.2
-                            // case 2 says is "a nullable type argument does
-                            // not satisfy an interface or class type bound",
-                            // and an INFERRED type argument is a type
-                            // argument like any other — §14.5 phase 1 binds
-                            // it to the argument's static type, so an
-                            // un-narrowed `d: Dog?` binds `Dog?`, which
-                            // satisfies NO type bound. Reading the rule for
-                            // explicit arguments only left the inferred half
-                            // unchecked: `H.Cmp(n)` with `n: int?` compiled
-                            // where `H.Cmp<int?>(n)` is refused, and the
-                            // callee — specialised at the non-nullable
-                            // `Dog` — dereferenced the null it was handed
-                            // (#8703's crash shape).
-                            //
-                            // The NARROWED read is the one exception, and it
-                            // is read from the §7.4 facts (§22.6): a read
-                            // §7.4 has narrowed non-null is of its
-                            // non-nullable type, so the type argument it
-                            // binds is NOT nullable and satisfies the bound
-                            // (`if n <> null then Q(n)` keeps admitting —
-                            // #10107's controls). `narrowedOnlyBinding` says
-                            // whether EVERY argument that bound the
-                            // parameter was such a read.
-                            const bool narrowedBinding =
-                                inferred &&
-                                narrowedOnlyBinding.count(gc.typeParam) &&
-                                narrowedOnlyBinding.at(gc.typeParam);
-                            if (argRef && argRef->nullable && !narrowedBinding) {
-                                report(boundSubstituted
-                                           ? spellTypeRefWithArgs(boundSubst)
-                                           : std::string(
-                                                 bound && bound->declaration
-                                                     ? bound->declaration->name
-                                                     : (bound
-                                                            ? std::string(
-                                                                  bound->headName())
-                                                            : std::string(
-                                                                  "?"))));
-                                continue;
-                            }
-                            if (!bound || !bound->declaration) continue;
-                            if (!argDecl) {
-                                // fix #10125 (§14.2 *Interface conformance*,
-                                // v0.361): a BUILT-IN GENERIC type argument —
-                                // a declaration-less Named ref the compiler
-                                // knows intrinsically (`Array<int>`,
-                                // `Dictionary<int, int>`) — against a
-                                // USER-DECLARED bound conforms to nothing,
-                                // and the CALL is refused.
-                                //
-                                // This is the CALL-SITE twin of #10069's
-                                // naming-site refusal (the type-bound arm of
-                                // `Resolver::checkOneConstraint`, in
-                                // TypeResolution_Checks.cpp). §14.2
-                                // enumerates the ways a type conforms to an
-                                // interface: rules 1-4 and 7 read the
-                                // CANDIDATE's own declaration's inheritance
-                                // clause (its interface list, or its extension
-                                // chain), rule 5 reads a PRIMITIVE's
-                                // standard-library declaration, and rule 6
-                                // reads a TYPE PARAMETER's own constraints. A
-                                // built-in type has no user declaration at
-                                // all, so it lists no user interface in any
-                                // inheritance clause, extends none, and is
-                                // neither a primitive nor a type parameter: it
-                                // conforms to no user interface and to no user
-                                // class.
-                                //
-                                // §14.1: "Wherever a rule of this
-                                // specification fires at the instantiation
-                                // site ... this section's constraint checks
-                                // (§14.2) ... it fires at every such site" —
-                                // and a method's type parameters are bound at
-                                // the CALL, so the constraint is checked here
-                                // as well as at the naming.
-                                //
-                                // BEFORE THE FIX this arm DEFERRED every
-                                // declaration-less argument that is not a
-                                // primitive (`if (argRef->kind !=
-                                // TypeRef::Kind::Primitive) continue;`), so a
-                                // built-in generic argument was admitted
-                                // silently while a PRIMITIVE argument at the
-                                // same position was refused.
-                                //
-                                // A BUILT-IN BOUND keeps the deferral: the
-                                // compiler's own conformance tables decide
-                                // that question (`Array<int>` conforms to
-                                // `IEnumerable<int>`, and a stdlib value
-                                // builtin conforms to `IComparable<Self>` by
-                                // its stdlib declaration). `isUserDeclared-
-                                // BoundSym` is the discriminator: it excludes
-                                // the SYNTHESIZED built-in interfaces
-                                // (`SemaContext::builtinInterfaceSym` mints
-                                // them with a synthesized `ast::TypeDecl` and
-                                // a "System" module name), so `IComparable<T>`
-                                // — the bound a stdlib value builtin conforms
-                                // to BY ITS STDLIB DECLARATION (§14.2 rule 5)
-                                // — is not read as a user bound.
-                                //
-                                // An OPEN type-parameter marker is
-                                // declaration-less too, and is NOT refused
-                                // here: §14.2 *A type parameter as the type
-                                // argument* cases 1 and 2 decide that question
-                                // by the parameter's own constraints
-                                // (`isConcreteBuiltinGenericRef` is the test
-                                // that tells the two shapes apart).
-                                if (isConcreteBuiltinGenericRef(argRef) &&
-                                    isUserDeclaredBoundSym(
-                                         bound->declaration)) {
-                                    report(boundSubstituted
-                                               ? spellTypeRefWithArgs(
-                                                     boundSubst)
-                                               : std::string(
-                                                     bound->declaration->name));
-                                    continue;
-                                }
-                                // fix #10156 (§14.2 *Interface conformance*,
-                                // v0.361): a CONCRETE BUILT-IN GENERIC
-                                // argument conforms to no SYNTHESIZED
-                                // BUILT-IN interface either. The deferral
-                                // above was written for the BUILT-IN BOUND
-                                // case — "the compiler's own conformance
-                                // tables decide that question" — but those
-                                // tables decide the COLLECTION conformances
-                                // (`Array<int>` conforms to
-                                // `IEnumerable<int>`), and NO built-in
-                                // generic's standard-library declaration
-                                // lists the comparison, equality, numeric or
-                                // parsing interface: those are the
-                                // PRIMITIVES' (stdlib §9), the stdlib VALUE
-                                // BUILTINS' (stdlib §2.5/§2.6) and the
-                                // stdlib's own static abstraction set
-                                // (stdlib §2.19). §14.2 rule 1 reads the
-                                // CANDIDATE's own declaration's inheritance
-                                // clause, so the candidate conforms to
-                                // nothing here and the CALL is refused.
-                                //
-                                // MEASURED on r30-c1 (10c393227):
-                                // `Helpers.Repo<Array<int>>()` at `where T:
-                                // IComparable<int>` compiled with NO
-                                // diagnostic.
-                                //
-                                // The predicate is SHARED with the type
-                                // NAMING site (`Resolver::checkOneConstraint`
-                                // in TypeResolution_Checks.cpp), so the two
-                                // cannot drift.
-                                if (builtinGenericConformsToNoBuiltinIface(
-                                        argRef, bound)) {
-                                    report(boundSubstituted
-                                               ? spellTypeRefWithArgs(
-                                                     boundSubst)
-                                               : std::string(
-                                                     bound->declaration->name));
-                                    continue;
-                                }
-                                // fix #8755 (spec §14.2 *Interface
-                                // conformance* rule 2, stdlib §2.5/§2.6,
-                                // v0.361): a STDLIB VALUE BUILTIN is judged
-                                // by the STANDARD LIBRARY's own declaration:
-                                // the temporal records and the guid declare
-                                // `IComparable<Self>` (stdlib §2.8) and
-                                // `IEquatable<Self>` (stdlib §2.9) at their
-                                // own type, and NOTHING else. The bound is
-                                // read SUBSTITUTED (`boundSubst`), so a bound
-                                // naming the ENCLOSING TYPE's parameter
-                                // (`where S: IComparable<Y>`) is read under
-                                // the RECEIVER's class instantiation
-                                // (§14.1 *Instantiation and its site*).
-                                //
-                                // BEFORE THE FIX this arm DEFERRED every
-                                // declaration-less argument that is not a
-                                // PRIMITIVE (`if (argRef->kind !=
-                                // TypeRef::Kind::Primitive) continue;`), so
-                                // the stdlib value builtin was admitted
-                                // silently: it reaches the site in the
-                                // DECLARATION-LESS shape, and #8578's arm
-                                // inside the §14.2 walk (which answers
-                                // exactly this question) needs the
-                                // candidate's DECLARATION to run.
-                                //
-                                // MEASURED on r30-c1 (6c537eb2b):
-                                // `Helpers.Repo<TimeSpan>()` at `where T:
-                                // IComparable<DateTime>` compiled with NO
-                                // diagnostic, and so did
-                                // `new C<DateTime>().Z<TimeSpan>(...)` at
-                                // `where S: IComparable<Y>` — the INFERRED
-                                // shape of the same call is refused, so the
-                                // two paths disagreed.
-                                //
-                                // The predicate is SHARED with the type
-                                // NAMING site (`Resolver::checkOneConstraint`
-                                // in TypeResolution_Checks.cpp), so the two
-                                // cannot drift.
-                                if (stdlibValueBuiltinConformsToBuiltinIface(
-                                        argRef, boundSubst, &ctx_) ==
-                                    StdlibValueBuiltinIfaceConformance::
-                                        Rejects) {
-                                    report(boundSubstituted
-                                               ? spellTypeRefWithArgs(
-                                                     boundSubst)
-                                               : std::string(
-                                                     bound->declaration->name));
-                                    continue;
-                                }
-                                // stdlib §2.19 / §11.8 (v0.176, #807):
-                                // a PRIMITIVE type argument against a
-                                // static-abstraction bound is decided
-                                // by the compiler-provided conformance
-                                // table (numeric tower → all three;
-                                // char → ISteppable/IParsable only).
-                                if (argRef->kind !=
-                                    TypeRef::Kind::Primitive)
-                                    continue;
-                                std::string_view bn =
-                                    bound->declaration->name;
-                                if ((bn == "INumber" ||
-                                     bn == "ISteppable" ||
-                                     bn == "IParsable") &&
-                                    bound->declaration ==
-                                        ctx_.builtinInterfaceSym(bn)) {
-                                    if (argRef->nullable ||
-                                        !primitiveConformsToStaticIface(
-                                            argRef->primitive, bn))
-                                        report(std::string(bn));
-                                    continue;
-                                }
-                                // per §14.2 clause 5 v0.196: a primitive
-                                // conforms ONLY to the interfaces its
-                                // stdlib declaration lists plus the §11.8
-                                // compiler-provided abstractions (handled
-                                // above) — every one of which is a
-                                // compiler-known builtin interface
-                                // (IComparable/IEquatable/IEqualityComparer/
-                                // IReadOnlySpan carry a synthesized decl
-                                // via builtinInterfaceSym). A bound whose
-                                // declaration is any OTHER type — a
-                                // USER-declared interface or class, or a
-                                // builtin class — is one a primitive can
-                                // never conform to: primitives cannot
-                                // declare conformances. Reject rather than
-                                // defer (closes the soundness hole where
-                                // `M<int>()` under `where T: IShape` was
-                                // silently accepted and then dispatched a
-                                // bad itable slot).
-                                if (bound->declaration !=
-                                    ctx_.builtinInterfaceSym(bn)) {
-                                    report(std::string(bn));
-                                    continue;
-                                }
-                                // #1867: the bound IS a synthesized builtin
-                                // interface. Blanket-accepting by decl/name
-                                // was too lenient — it admitted a WRONG
-                                // generic argument (`int` vs
-                                // `IComparable<long>`) and interfaces no
-                                // primitive implements (`int` vs
-                                // `IEqualityComparer<int>`/`IReadOnlySpan<int>`).
-                                // Verify the exact §14.2-clause-5
-                                // conformance (correct head + generic arg);
-                                // Defer keeps the historical conservative
-                                // accept when the arg is not a decided
-                                // concrete primitive.
-                                // fix #8741 (§14.2 *A type parameter as the
-                                // type argument*, v0.359): the bound names an
-                                // OPAQUE class argument (`IComparable<T>` for
-                                // a type parameter `T` in scope), and a
-                                // primitive conforms to a builtin interface
-                                // only at an instantiation naming a concrete
-                                // type -- `T`'s constraints establish none.
-                                if (openClassArgMarked) {
-                                    report(std::string(bn));
-                                    continue;
-                                }
-                                // fix #10486 (spec §14.2 *Interface
-                                // conformance* rule 5, stdlib §2.8 / §2.9 / §9,
-                                // v0.361): the bound's argument may also be a
-                                // NAMED type, and the standard library
-                                // declares the primitives' comparison
-                                // conformance AT THEIR OWN TYPE ONLY — "the
-                                // stdlib's primitives and `string` conform to
-                                // `IComparable<T>` / `IEquatable<T>` at their
-                                // own type only (`Int32: IComparable<int>`, …);
-                                // both interfaces are invariant" (stdlib
-                                // §2.8). So `int` does NOT satisfy
-                                // `IComparable<TimeSpan>`, and the type
-                                // argument is REFUSED.
-                                //
-                                // The predicate is SHARED with the type
-                                // NAMING site (`Resolver::checkOneConstraint`
-                                // in TypeResolution_Checks.cpp), so the two
-                                // cannot drift.
-                                if (primitiveConformsToComparisonIface(
-                                        argRef->primitive, bn,
-                                        boundSubst->genericArgs) ==
-                                    PrimComparisonIfaceConformance::Rejects)
-                                    report(std::string(bn));
-                                continue;
-                            }
-                            // fix-forward #5086 (§14.2, v0.307): pass ctx_ so
-                            // the nested-generic substitution branch inside
-                            // argSatisfiesTypeBound can build a SubstArgs
-                            // instead of dereferencing a null SemaContext*.
-                            //
-                            // fix #8663 (§14.1 / §14.2, v0.357): the bound is
-                            // read under the RECEIVER's class instantiation
-                            // (`boundSubst`), so a bound naming the
-                            // enclosing class's type parameter is compared
-                            // against the class's ARGUMENT.
-                            if (!argSatisfiesTypeBound(argRef, boundSubst,
-                                                      &ctx_))
-                                // fix #9052 (§14.2, v0.359): name the bound
-                                // AS IT STANDS AT THIS SITE — the FULL
-                                // spelling, with its type argument, when the
-                                // bound was substituted with the call's own
-                                // type arguments (`IEntity<int>`); the head
-                                // name otherwise (the spelling every other
-                                // §14.2 bound diagnostic uses).
-                                report(boundSubstituted
-                                           ? spellTypeRefWithArgs(boundSubst)
-                                           : std::string(
-                                                 bound->declaration->name));
-                        } else if (item.kind == "class") {
-                            // §14.2: non-nullable reference type only.
-                            //
-                            // fix #8591 (§14.2 "Type-parameter bounds" table,
-                            // stdlib §2.5/§2.6, v0.357): a STDLIB VALUE BUILTIN
-                            // is a VALUE type — the standard library declares
-                            // it as a `public record` — so the `class` bound
-                            // refuses it. The compiler-intrinsic symbol the
-                            // compiler mints for those names carries
-                            // `kind = Class` (`SemaContext::builtinClassSym`),
-                            // so `refKindOf` — the mirror of
-                            // `Resolver::categorize` — reads it as a reference
-                            // type; `isStdlibValueBuiltinType`
-                            // (SemaContext.hpp) is the shared discriminator
-                            // both bound sites consult.
-                            int r = refKindOf(argRef);
-                            if (argRef->nullable || r == 0 ||
-                                isStdlibValueBuiltinType(argRef))
-                                report("class");
-                        } else if (item.kind == "value") {
-                            // fix #9585 (§14.2 *A type parameter as the type
-                            // argument* case 1, v0.361): when the type
-                            // argument IS a type parameter in scope, the
-                            // constraint is decided by THAT PARAMETER'S OWN
-                            // declared constraints, not by the argument's own
-                            // shape: "the constraint is decided at that site,
-                            // by `P`'s own constraints. `P` satisfies the
-                            // constraint exactly when its constraints
-                            // guarantee it at every substitution they admit,
-                            // as a matter of language rule".
-                            //
-                            // A parameter declared `where P: value` is a
-                            // value type at EVERY substitution, so it
-                            // satisfies `where T: value` — and the call
-                            // `G.Id<T>(x)` inside such a body is legal.
-                            //
-                            // WITHOUT this the argument — a declaration-less
-                            // Named, the shape of a type parameter in scope —
-                            // fell through to `refKindOf`, whose
-                            // declaration-less fallback reads EVERY such
-                            // Named as a REFERENCE type (`return 1`, the
-                            // built-in-named case), so `G.Id<T>(x)` inside
-                            // `Fwd<T> where T: value` was REFUSED with
-                            // "type argument `T` does not satisfy the
-                            // constraint `where T: value` (§14.2)".
-                            //
-                            // The DECLARATION site already read the same
-                            // clauses the same way (#5998's
-                            // `paramGuarantees`); the rule itself is
-                            // `sema::typeParamGuarantees` (sema/
-                            // GenericParams.hpp), shared by the two.
-                            if (linqElemIsInScopeTypeParam(argRef) &&
-                                typeParamGuarantees(
-                                    inScopeTypeParamConstraintKinds(
-                                        argRef->headName()),
-                                    "value") == TypeParamGuarantee::Yes)
-                                continue;
-                            // §14.2: non-nullable value type only.
-                            int r = refKindOf(argRef);
-                            // fix #8733 (stdlib §2.5/§2.6, v0.359): a stdlib
-                            // value builtin (`TimeSpan`...) is a value type,
-                            // though its TypeRef is a class symbol; mirrors the
-                            // `class` arm and the instantiation site.
-                            if (argRef->nullable ||
-                                (r == 1 && !isStdlibValueBuiltinType(argRef))) {
-                                // stdlib §2.15 (v0.360, #2349): the facades'
-                                // `Parse<T>` "rejects a class-typed `T` at
-                                // compile time with a diagnostic directing to
-                                // `ParseOwned<T>`". Its `value` bound is the
-                                // prelude's spelling of that rule.
-                                if (r == 1 && !argRef->nullable &&
-                                    isSerializationFacadeMember(ms, "Parse")) {
-                                    const std::string cls(ms->parent->name);
-                                    ctx_.diagnostics().report(
-                                        Severity::Error, ce.span.begin,
-                                        "`" + cls + ".Parse<T>` reads a "
-                                        "value-type target, and `" +
-                                        argNameOf(argRef) +
-                                        "` is a class; use `" + cls +
-                                        ".ParseOwned<" + argNameOf(argRef) +
-                                        ">`, whose result arrives owned "
-                                        "(stdlib \xC2\xA7""2.15, v0.360)");
-                                } else {
-                                    report("value");
-                                }
-                            }
-                        } else if (item.kind == "notnull") {
-                            if (argRef->nullable) report("notnull");
-                        } else if (item.kind == "sendable") {
-                            // §14.2 "Derived-property constraints"
-                            // (v0.201, #2050): names the §30.14 sendable
-                            // derived-property. Satisfaction runs through
-                            // the shared isSendableType computation — the
-                            // same evaluation the type-instantiation site
-                            // (Resolver::checkOneConstraint) and the
-                            // call-site arg/result sendable gates use.
-                            // Defer on an Error TypeRef.
-                            //
-                            // §3.6 rule 4 (sharpened v0.201, #2059): the
-                            // diagnostic NAMES the structural reason "as
-                            // a component path" — the offending field /
-                            // element chain + the failing §30.14 rule.
-                            // The component-path fragment is APPENDED
-                            // after the §14.2 citation only when the
-                            // shared walk confidently pins the failure
-                            // to a single component; ambiguous verdicts
-                            // fall back to the flat message.
-                            if (argRef->kind != TypeRef::Kind::Error &&
-                                !isSendableType(argRef, ctx_))
-                                report("sendable",
-                                       sendableFailureComponentPath(
-                                           argRef, ctx_));
-                        } else if (item.kind == "hashable") {
-                            // §14.2 "Derived-property constraints"
-                            // (v0.214, #2087): names the §3.6
-                            // hashable derived-property.
-                            // Satisfaction runs through the shared
-                            // isEqualityBearing computation — the same
-                            // evaluation the type-instantiation site
-                            // (Resolver::checkOneConstraint), the
-                            // §3.6 rule-2 hash-container-key check, and
-                            // the use-site `=`/`<>` equality error use.
-                            // Defer on an Error TypeRef.
-                            //
-                            // §3.6 rule 4: the diagnostic NAMES the
-                            // structural reason as a component path —
-                            // the offending record/choice + the failing
-                            // §9.2/§35.7 reason, APPENDED when the type
-                            // is that failure shape (else flat).
-                            if (argRef->kind != TypeRef::Kind::Error &&
-                                !isEqualityBearing(argRef, ctx_))
-                                report("hashable",
-                                       hashableFailureComponentPath(
-                                           argRef, ctx_));
-                        } else if (item.kind == "new") {
-                            // §14.2 (#864 part 2): `where T: new()`
-                            // requires an accessible parameterless ctor.
-                            // Mirrors Resolver::argSatisfiesNew for the
-                            // method-call-site check.
-                            if (!argDecl) continue;  // built-in/unresolved: defer
-                            bool satisfied = false;
-                            bool decided = false;
-                            if (argDecl->kind == ast::TypeDeclKind::Enum) {
-                                // fix #3044 (§17.11 / §14.2, v0.242):
-                                // `new T()` at a value substitution IS
-                                // `default(T)`, which §17.11 rejects for
-                                // an enum with no declared constant of
-                                // underlying value 0. Decide only when
-                                // the declared-value set is known; an
-                                // enum WITH a zero constant defers to
-                                // Resolver::argSatisfiesNew exactly as
-                                // before.
-                                std::optional<bool> hasZero =
-                                    enumHasZeroConstant(*argDecl);
-                                if (!hasZero || *hasZero) continue;
-                                decided = true;
-                                satisfied = false;
-                            } else if (argDecl->kind ==
-                                       ast::TypeDeclKind::Record) {
-                                // Records (positional fields
-                                // default-constructible when no non-nullable
-                                // ref field) satisfy new(); conservatively
-                                // accept — the exhaustive check is in
-                                // Resolver::argSatisfiesNew. Defer (decided=false).
-                                //
-                                // fix #4699 (§9.9, v0.307, proposal 0107):
-                                // a constructor-only record is the ONE
-                                // record case the previous deferral
-                                // dropped on the floor — the §14.2
-                                // value-substitution-is-default rule
-                                // (§17.11's "Not defaultable" list
-                                // names it directly) makes the
-                                // substitution unsatisfiable. The
-                                // shared `sema::typeHasNoDefault`
-                                // authority closes it: it short-circuits
-                                // before its per-field walk when the
-                                // record itself is constructor-only.
-                                // See the parallel fix at
-                                // `Resolver::argSatisfiesNew`
-                                // (TypeResolution_Checks.cpp).
-                                if (recordIsConstructorOnly(argDecl)) {
-                                    decided = true;
-                                    satisfied = false;
-                                    // Override the generic §14.2
-                                    // report (see `report` lambda
-                                    // above) with one that names the
-                                    // §9.9 reason — a constructor-only
-                                    // record has no well-defined
-                                    // default value, so the
-                                    // substitution is unsatisfiable
-                                    // not because `T` lacks a
-                                    // parameterless ctor but because
-                                    // the property §9.9 names
-                                    // forbids producing one at all.
-                                    report("new()",
-                                           std::string(" — `") +
-                                               argNameOf(argRef) +
-                                               "` is a constructor-only "
-                                               "record (\xC2\xA7""9.9), "
-                                               "which has no well-defined "
-                                               "default value");
-                                    continue;
-                                } else {
-                                    continue;
-                                }
-                            }
-                            // §35.10 (v0.200, #2044): "Choices never
-                            // satisfy the value-type arm — `default(C)`
-                            // is undefined for every choice type." The
-                            // new() value-type arm keys off default, so
-                            // a choice substitution always fails. The
-                            // DECLARATION-site check is in
-                            // Resolver::argSatisfiesNew + ExprTC::
-                            // groundSatisfiesNew; this is the call-site
-                            // re-check.
-                            if (argDecl->kind == ast::TypeDeclKind::Choice) {
-                                decided = true;
-                                satisfied = false;
-                            } else if (argDecl->kind == ast::TypeDeclKind::Interface) {
-                                decided = true;
-                                satisfied = false;  // §14.2: interface substitutions
-                                                    // never satisfy `new()`
-                            } else if (argDecl->kind == ast::TypeDeclKind::Class) {
-                                // fix #3141 (family F3 of umbrella
-                                // #3152, §2.8.3 rule 4): the primary
-                                // parameter list is read off the
-                                // TypeSymbol — `hasPositionalFields`
-                                // (#501) plus the FieldSymbols that
-                                // survive an import (#2516). Through
-                                // `argDecl->decl` an imported
-                                // primary-constructor class looked
-                                // parameterless and so satisfied
-                                // `new()` at this call-site re-check.
-                                decided = true;
-                                // fix #4472 (§14.2, v0.302; follow-up
-                                // to fix #4446 — this arm was the
-                                // un-fixed duplicate "Site B" the
-                                // issue names, the direct-call-site
-                                // re-check for the issue's own
-                                // `Make<Shape>()` repro): an
-                                // `abstract`/`closed` class never
-                                // satisfies `new()`, regardless of
-                                // the ctor scan below. Shared with
-                                // `ExprTC::groundSatisfiesNew` and
-                                // `Resolver::argSatisfiesNew` through
-                                // ONE function — see
-                                // `sema::isAbstractOrClosedClass`
-                                // (TypeResolution.hpp).
-                                if (isAbstractOrClosedClass(argDecl)) {
-                                    satisfied = false;
-                                } else if (argDecl->hasPositionalFields &&
-                                    !recordPositionalFieldSymbols(argDecl)
-                                         .empty()) {
-                                    satisfied = false;  // primary ctor has params
-                                } else {
-                                    std::vector<const ConstructorSymbol*> ctors;
-                                    for (Symbol* mem : argDecl->members) {
-                                        if (auto* cs =
-                                                dynamic_cast<const ConstructorSymbol*>(
-                                                    mem))
-                                            if (!cs->isStatic)
-                                                ctors.push_back(cs);
-                                    }
-                                    if (ctors.empty()) {
-                                        satisfied = true;  // implicit default ctor
-                                    } else {
-                                        for (const ConstructorSymbol* cs : ctors) {
-                                            if (cs->params.empty() &&
-                                                cs->visibility ==
-                                                    ast::Visibility::Public) {
-                                                satisfied = true;
-                                                break;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            if (decided && !satisfied) report("new()");
-                        }
-                    }
+                // fix #8680 (§14.5 phase 3 / §14.2, v0.361): record the
+                // ARGUMENT-derived substitution of this call, so the §14.5
+                // phase-3 completion path — which binds a type parameter
+                // AFTER the call was typed — can judge the §14.2 constraints
+                // on the FULL substitution (§14.5: "§14.2 constraint
+                // satisfaction is checked after inference completes, on the
+                // full substitution, exactly as for a written type-argument
+                // list"). The narrowed-binding record travels with it
+                // (#10449): a §7.4-narrowed argument binds a NON-NULLABLE
+                // type argument (§22.6), and the §14.2 bound check must not
+                // read the substitution's carried nullability as a violation.
+                if (inferred) {
+                    GenericCallInference gi;
+                    gi.argSubst = subst;
+                    gi.narrowedOnly = narrowedOnlyBinding;
+                    genericCallInference_[&ce] = std::move(gi);
                 }
+                // fix #8680 (§14.5 phase 3 / §14.2, v0.361): the §14.2
+                // check itself is a ROUTINE of its own now — the §14.5
+                // phase-3 completion path runs the SAME check, with
+                // the SAME diagnostic, on the substitution the TARGET
+                // bound.
+                checkGenericMethodConstraints(
+                    ce, methodGenericConstraints, subst, inferred,
+                    narrowedOnlyBinding, /*onlyParams=*/nullptr);
             };
         // §30.1 (v0.179, #1438; re-applied at the instantiation site,
         // #1595): "for a generic async method the check is re-applied
@@ -41612,6 +41688,28 @@ bool ExprTC::inferReturnTargetTypeArgs(const ast::CallExpr& ce, TypeRef* target,
     // a return-target-inferred argument.
     TypeRef* substituted = substituteReturnType(retTy, solved);
     if (substituted) ctx_.setExprType(&ce, substituted);
+    // fix #8680 (§14.5 phase 3 / §14.2, v0.361): the type parameter the
+    // TARGET bound is part of the full substitution, so §14.2's constraint
+    // satisfaction is checked on it — the SAME check, and the SAME
+    // diagnostic, the explicit-type-argument and the argument-bound paths
+    // run. Before this, the target-bound parameter was checked by NOTHING:
+    // `typeCall` had already run (and found the parameter unbound, so it had
+    // no substitution to check), and the target bound it afterwards.
+    {
+        static const std::unordered_map<std::string_view, TypeRef*>
+            kNoArgSubst;
+        static const std::unordered_map<std::string_view, bool> kNoNarrowed;
+        const std::unordered_map<std::string_view, TypeRef*>* argSubst =
+            &kNoArgSubst;
+        const std::unordered_map<std::string_view, bool>* narrowed =
+            &kNoNarrowed;
+        auto it = genericCallInference_.find(&ce);
+        if (it != genericCallInference_.end()) {
+            argSubst = &it->second.argSubst;
+            narrowed = &it->second.narrowedOnly;
+        }
+        checkTargetBoundGenericConstraints(ce, solved, *argSubst, *narrowed);
+    }
     return true;
 }
 
@@ -41636,6 +41734,53 @@ void ExprTC::reportNoTargetInferenceIfNeeded(const ast::CallExpr& ce) {
             "target type is required — assign the result to a typed local "
             "(`var x: T := ...`) or return it from a method with a declared "
             "return type (§14.1, §A.7)");
+}
+
+// fix #8680 (§14.5 phase 3 / §14.2, v0.361): the §14.2 constraint check for
+// a type parameter the §14.5 phase-3 TARGET-TYPED COMPLETION bound.
+//
+// §14.5: "§14.2 constraint satisfaction is checked after inference completes,
+// on the full substitution, exactly as for a written type-argument list", and
+// phase 3: "A type parameter still unbound is bound from the call's target
+// type". The target-bound parameter is part of that full substitution, so its
+// `where` clause is checked on it — by the SAME routine, and with the SAME
+// diagnostic, the explicit-type-argument and argument-bound paths use.
+//
+// `targetSubst` is what the TARGET bound; `argSubst` is what the ARGUMENTS
+// bound (recorded at the call site by `typeCall`), because a `where T: U`
+// bound names a SIBLING parameter and the sibling's binding is the
+// argument's.
+void ExprTC::checkTargetBoundGenericConstraints(
+    const ast::CallExpr& ce,
+    const std::unordered_map<std::string_view, TypeRef*>& targetSubst,
+    const std::unordered_map<std::string_view, TypeRef*>& argSubst,
+    const std::unordered_map<std::string_view, bool>& narrowedOnlyBinding) {
+    if (targetSubst.empty()) return;
+    MethodSymbol* ms =
+        dynamic_cast<MethodSymbol*>(ctx_.exprSymbol(*ce.callee));
+    if (!ms) return;
+    // SEAM-ACCESSOR: the AST arm of this both-sources `where`-clause read
+    // (#8680) — ModuleLoader never assigns MethodSymbol::decl for an
+    // imported method, so this is null across a module boundary and the
+    // symbol-side arm (`GenericParamSymbol::constraints`) is read instead, by
+    // `collectMethodGenericConstraints` — the same shape as the both-sources
+    // arity read in `typeCall`.
+    const ast::MethodDecl* md = dynamic_cast<const ast::MethodDecl*>(ms->decl);
+    std::vector<MethodGenericConstraint> mgs =
+        collectMethodGenericConstraints(ms, md);
+    if (mgs.empty()) return;
+    // The FULL substitution: the target-bound parameter TOGETHER with the
+    // ones the arguments bound.
+    std::unordered_map<std::string_view, TypeRef*> full = argSubst;
+    for (const auto& kv : targetSubst)
+        if (kv.second) full[kv.first] = kv.second;
+    // Only the TARGET-BOUND parameter is judged here: the argument-bound
+    // ones were judged at the call site in `typeCall`, and judging them
+    // again would report their diagnostic twice.
+    std::unordered_set<std::string_view> onlyParams;
+    for (const auto& kv : targetSubst) onlyParams.insert(kv.first);
+    checkGenericMethodConstraints(ce, mgs, full, /*inferred=*/true,
+                                  narrowedOnlyBinding, &onlyParams);
 }
 
 // fix-forward #8626 (§14.5 phase 3, v0.357) — see the header comment.
@@ -41675,6 +41820,20 @@ void ExprTC::completeBareNullLambdaFromTarget(const ast::CallExpr* ce,
         reportUnbound(nm);
     }
     if (!allSolved) return;
+
+    // fix #8680 (§14.5 phase 3 / §14.2, v0.361): the parameter the TARGET
+    // bound is checked against the method's `where` clause, exactly as the
+    // explicit-type-argument and the argument-bound paths check theirs.
+    {
+        static const std::unordered_map<std::string_view, bool> kNoNarrowed;
+        const std::unordered_map<std::string_view, bool>* narrowed =
+            &kNoNarrowed;
+        auto it = genericCallInference_.find(ce);
+        if (it != genericCallInference_.end())
+            narrowed = &it->second.narrowedOnly;
+        checkTargetBoundGenericConstraints(*ce, solved, pend.argSubst,
+                                          *narrowed);
+    }
 
     // §14.5 phase 1: "Conversions get their say afterward, argument by
     // argument, at the §22.6 applicability check against the substituted
