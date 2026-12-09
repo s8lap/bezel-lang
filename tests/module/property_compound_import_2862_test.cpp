@@ -528,7 +528,7 @@ BEZEL_TEST(property_compound_import_2862, out_of_gate_shapes_still_link_2_8_2) {
         "module PropLib2862TB; "
         "public class G2862TB<T> "
         "  public _s: int := 0; "
-        "  public _t: T; "
+        "  public _t: T?; "
         "  public property P: int "
         "    get => _s + 100; "
         "    set => do _s := value + 1; end; "

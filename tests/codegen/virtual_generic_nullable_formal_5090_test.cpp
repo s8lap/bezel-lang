@@ -50,7 +50,7 @@ const char* kGBase =
     "module H; "
     "class Cell public tag: int := 3; end Cell; "
     "class GBase<T> "
-    "  public v: T; "
+    "  public v: T?; "
     "  public owned cell: Cell := new Cell(); "
     "  public a: int := 41; "
     "  public virtual method Id(x: T?): T? return x; end Id; "

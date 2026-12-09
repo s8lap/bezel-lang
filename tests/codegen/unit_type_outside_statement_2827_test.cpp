@@ -99,7 +99,7 @@ BEZEL_TEST(codegen_unit_outside_stmt_2827,
            unit_as_generic_type_argument_does_not_malform_ir_spec_14_2_4_7) {
     JitResult r = runAot(
         "module M; "
-        "public class Holder<T> public v: T; end Holder; "
+        "public class Holder<T> public v: T?; end Holder; "
         "class C "
         "  public static method Main(): int "
         "    using var h := new Holder<()>(); "
@@ -118,7 +118,7 @@ BEZEL_TEST(codegen_unit_outside_stmt_2827,
            non_unit_generic_field_unaffected_spec_14_2) {
     JitResult r = runAot(
         "module M; "
-        "public class Holder<T> public v: T; end Holder; "
+        "public class Holder<T> public v: T := default(T); end Holder; "
         "class C "
         "  public static method Main(): int "
         "    using var h := new Holder<int>() ; "

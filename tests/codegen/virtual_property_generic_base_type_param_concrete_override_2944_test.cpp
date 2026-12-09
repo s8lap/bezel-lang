@@ -105,11 +105,11 @@ namespace {
 // the defect.
 const char* kGBase =
     "class GBase<T> "
-    "  public v: T; "
-    "  public v2: T; "
+    "  public v: T?; "
+    "  public v2: T?; "
     "  public a: int := 41; "
     "  public virtual property Item: T "
-    "    get => v; "
+    "    get => v!; "
     "  end; "
     "end GBase; ";
 
@@ -128,10 +128,10 @@ BEZEL_TEST(virtual_property_generic_base_type_param_concrete_override_2944,
     auto r = runAotChecked(
         std::string("module H; ") + kGBase +
         "class D2<U> : GBase<string> "
-        "  public dv: U; "
+        "  public dv: U := default(U); "
         "  public own: int := 5; "
         "  public override property Item: string "
-        "    get => v2; "
+        "    get => v2!; "
         "  end; "
         "end D2; "
         "class C public static method Main(): int "
@@ -156,7 +156,7 @@ BEZEL_TEST(virtual_property_generic_base_type_param_concrete_override_2944,
     auto r = runAotChecked(
         "module H; "
         "class GBase<T> "
-        "  public v: T; "
+        "  public v: T := default(T); "
         "  public virtual method Get(): T "
         "    return v; "
         "  end Get; "
@@ -217,7 +217,7 @@ BEZEL_TEST(virtual_property_generic_base_type_param_concrete_override_2944,
     auto r = runAotChecked(
         "module H; "
         "class GBase<T> "
-        "  public v: T; "
+        "  public v: T := default(T); "
         "  public virtual property Item: T "
         "    get => do return v; end; "
         "  end; "

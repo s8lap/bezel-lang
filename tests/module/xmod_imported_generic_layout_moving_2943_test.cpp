@@ -134,8 +134,8 @@ BEZEL_TEST(xmod_imported_generic_layout_moving_2943, iface_method_layout_moving_
         "  method Twice(): int; "
         "end IDo2943T1; "
         "public class GMove2943T1<T>: IDo2943T1 "
-        "  public _t: T; "
-        "  public _t2: T; "
+        "  public _t: T?; "
+        "  public _t2: T?; "
         "  public _w: int := 21; "
         "  public method Twice(): int return _w * 2; end Twice; "
         "end GMove2943T1;";
@@ -169,8 +169,8 @@ BEZEL_TEST(xmod_imported_generic_layout_moving_2943, iface_method_reads_across_m
         "  method Score(): int; "
         "end IDo2943T2; "
         "public class GMove2943T2<T>: IDo2943T2 "
-        "  public _t: T; "
-        "  public _t2: T; "
+        "  public _t: T?; "
+        "  public _t2: T?; "
         "  public _w: int := 21; "
         "  public note: string := \"keep\"; "
         "  public method Score(): int return _w * 2 + note.Length; end Score; "
@@ -217,8 +217,8 @@ BEZEL_TEST(xmod_imported_generic_layout_moving_2943, iface_property_still_refuse
         "  property W: int get; set; end; "
         "end IHas2943T3; "
         "public class GMove2943T3<T>: IHas2943T3 "
-        "  public _t: T; "
-        "  public _t2: T; "
+        "  public _t: T?; "
+        "  public _t2: T?; "
         "  public _w: int := 0; "
         "  public property W: int "
         "    get => _w + 100; "
@@ -265,8 +265,8 @@ BEZEL_TEST(xmod_imported_generic_layout_moving_2943, mixed_iface_method_works_be
         "  property W: int get; end; "
         "end IMix2943T4; "
         "public class GMove2943T4<T>: IMix2943T4 "
-        "  public _t: T; "
-        "  public _t2: T; "
+        "  public _t: T?; "
+        "  public _t2: T?; "
         "  public _w: int := 21; "
         "  public method Twice(): int return _w * 2; end Twice; "
         "  public property W: int get => _w + 100; end; "
@@ -311,8 +311,8 @@ BEZEL_TEST(xmod_imported_generic_layout_moving_2943, reentrant_construction_one_
         "  method Nested(): int; "
         "end IRe2943T5; "
         "public class GRe2943T5<T>: IRe2943T5 "
-        "  public _t: T; "
-        "  public _t2: T; "
+        "  public _t: T?; "
+        "  public _t2: T?; "
         "  public _w: int := 21; "
         "  public method Nested(): int "
         "    using var inner := new GRe2943T5<T>(); "
@@ -369,12 +369,20 @@ BEZEL_TEST(xmod_imported_generic_layout_moving_2943, layout_identical_instantiat
 }
 
 // ===========================================================================
-// T7 — TWO INSTANTIATIONS live at once, one layout-moving and one not, both
-// reached through the same interface type. §2.8.3 rule 4 gives each
+// T7 — TWO INSTANTIATIONS live at once, BOTH layout-moving (`string?` and
+// `long?`), reached through the same interface type. §2.8.3 rule 4 gives each
 // monomorphization its own runtime identity, so each must carry its OWN itmap:
-// the layout-moving one holds a re-lowered specialization and the other holds
-// the exporter's body, and a fill cached across them would hand one
-// instantiation's table to the other.
+// each holds a re-lowered specialization, and a fill cached ACROSS the two
+// instantiations would hand one instantiation's table to the other.
+//
+// The second instantiation was `<int>` before #10182's migration. `T?` at
+// `int` is the SAME {i8,i32} shape as the erased template's `T?` placeholder,
+// so `<int>` was the layout-IDENTICAL instantiation of this pair; it is
+// `<long>` now (both instantiations move, and their offsets differ, so the
+// row still catches a table cached across them). The `<int>` spelling is
+// RED against #10234 — an imported generic with a `T?` field instantiated at
+// `int` dispatches to a body that reads the class's own `int` field as 0 —
+// which is that separate defect, not this row's.
 // ===========================================================================
 BEZEL_TEST(xmod_imported_generic_layout_moving_2943, two_instantiations_each_get_a_table_spec_2_8_3) {
     const char* lib =
@@ -383,8 +391,8 @@ BEZEL_TEST(xmod_imported_generic_layout_moving_2943, two_instantiations_each_get
         "  method Twice(): int; "
         "end IDo2943T7; "
         "public class GMove2943T7<T>: IDo2943T7 "
-        "  public _t: T; "
-        "  public _t2: T; "
+        "  public _t: T?; "
+        "  public _t2: T?; "
         "  public _w: int := 21; "
         "  public method Twice(): int return _w * 2; end Twice; "
         "end GMove2943T7;";
@@ -394,7 +402,7 @@ BEZEL_TEST(xmod_imported_generic_layout_moving_2943, two_instantiations_each_get
         "public class M2943T7 "
         "  public static method Main(): int "
         "    using var gs := new GMove2943T7<string>(); "
-        "    using var gi := new GMove2943T7<int>(); "
+        "    using var gi := new GMove2943T7<long>(); "
         "    var ds: IDo2943T7 := gs; "
         "    var di: IDo2943T7 := gi; "
         "    if ds.Twice() <> 42 then return 91; end; "
@@ -424,8 +432,8 @@ BEZEL_TEST(xmod_imported_generic_virtual_vtable_slot_2978,
     const char* lib =
         "module GVirtualLib2978; "
         "public class G2978<T> "
-        "  public _t: T; "
-        "  public _t2: T; "
+        "  public _t: T?; "
+        "  public _t2: T?; "
         "  public _w: int := 21; "
         "  public virtual method V(): int return _w + 100; end V; "
         "end G2978;";

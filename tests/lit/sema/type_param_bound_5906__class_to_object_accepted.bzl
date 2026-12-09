@@ -5,7 +5,7 @@
 // at `U := Object` the bound admits every class type, so `Rel<Dog, Object>`
 // compiles clean.
 
-module M; class Dog end Dog; class Rel<T, U> where T: U public item: T; end Rel; class C public static method Main(): int var r: Rel<Dog, Object>? := null; return 0; end Main; end C;
+module M; class Dog end Dog; class Rel<T, U> where T: U public item: T?; end Rel; class C public static method Main(): int var r: Rel<Dog, Object>? := null; return 0; end Main; end C;
 
 // NODIAG-NOT: error
 // NODIAG-NOT: §

@@ -224,8 +224,8 @@ BEZEL_TEST(xmod_imported_generic_iface_property_layout_movable_2943,
         "  property W: int get; set; end; "
         "end IHas2943T1; "
         "public class GIface2943T1<T>: IHas2943T1 "
-        "  public _t: T; "
-        "  public _t2: T; "
+        "  public _t: T?; "
+        "  public _t2: T?; "
         "  public _w: int := 0; "
         "  public property W: int "
         "    get => _w + 100; "
@@ -261,8 +261,8 @@ BEZEL_TEST(xmod_imported_generic_iface_property_layout_movable_2943,
         "  property W: int get; set; end; "
         "end IHas2943T2; "
         "public class GIface2943T2<T>: IHas2943T2 "
-        "  public _t: T; "
-        "  public _t2: T; "
+        "  public _t: T?; "
+        "  public _t2: T?; "
         "  public _w: int := 0; "
         "  public property W: int "
         "    get => _w + 100; "
@@ -371,8 +371,8 @@ BEZEL_TEST(xmod_imported_generic_iface_property_layout_movable_2943,
         "  method Twice(): int; "
         "end IDo2943T4; "
         "public class GDo2943T4<T>: IDo2943T4 "
-        "  public _t: T; "
-        "  public _t2: T; "      // TWO T-typed fields (layout-moving)
+        "  public _t: T?; "
+        "  public _t2: T?; "      // TWO T-typed fields (layout-moving)
         "  public _w: int := 21; "
         "  public method Twice(): int return _w * 2; end Twice; "
         "end GDo2943T4;");
@@ -434,8 +434,8 @@ BEZEL_TEST(xmod_imported_generic_iface_property_layout_movable_2943,
         "end IPos2943T5; "
         "public class GPos2943T5<T>: IPos2943T5 "
         "  public _w: int := 0; "
-        "  public _t: T; "
-        "  public _t2: T; "
+        "  public _t: T?; "
+        "  public _t2: T?; "
         "  public property W: int get => _w + 100; end; "
         "end GPos2943T5;",
         "module PosApp2943T5; import PosLib2943T5; "

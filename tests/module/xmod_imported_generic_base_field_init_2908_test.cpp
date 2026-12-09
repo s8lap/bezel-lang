@@ -120,8 +120,8 @@ BEZEL_TEST(xmod_imported_generic_base_field_init_2908, imported_generic_base_ini
     const char* lib =
         "module LB2908T1; "
         "public class Base2908T1<T> "
-        "  public bv: T; "
-        "  public bv2: T; "
+        "  public bv: T?; "
+        "  public bv2: T?; "
         "  public ba: int := 41; "
         "  public bb: int := 17; "
         "end Base2908T1;";
@@ -129,7 +129,7 @@ BEZEL_TEST(xmod_imported_generic_base_field_init_2908, imported_generic_base_ini
         lib,
         "module AB2908T1; import LB2908T1; "
         "public class Mid2908T1<U> : Base2908T1<string> "
-        "  public mv: U; "
+        "  public mv: U := default(U); "
         "  public mb: int := 7; "
         "end Mid2908T1; "
         "public class Leaf2908T1 : Mid2908T1<int> "
@@ -161,8 +161,8 @@ BEZEL_TEST(xmod_imported_generic_base_field_init_2908, generic_leaf_over_importe
     const char* lib =
         "module LB2908T2; "
         "public class Base2908T2<T> "
-        "  public bv: T; "
-        "  public bv2: T; "
+        "  public bv: T?; "
+        "  public bv2: T?; "
         "  public ba: int := 41; "
         "  public bb: int := 17; "
         "end Base2908T2;";
@@ -170,11 +170,11 @@ BEZEL_TEST(xmod_imported_generic_base_field_init_2908, generic_leaf_over_importe
         lib,
         "module AB2908T2; import LB2908T2; "
         "public class Mid2908T2<U> : Base2908T2<string> "
-        "  public mv: U; "
+        "  public mv: U := default(U); "
         "  public mb: int := 7; "
         "end Mid2908T2; "
         "public class GLeaf2908T2<V> : Mid2908T2<int> "
-        "  public gv: V; "
+        "  public gv: V := default(V); "
         "  public lz: int := 9; "
         "end GLeaf2908T2; "
         "public class M2908T2 "

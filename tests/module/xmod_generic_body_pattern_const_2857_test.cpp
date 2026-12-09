@@ -158,7 +158,7 @@ int runSingle2857(const std::string& stem, const std::string& srcText) {
 std::string methodLib2857(const std::string& mod) {
     return "module " + mod + "; "
            "public class Box<T> "
-           "  public v: T; "                       // vacuity guard (a): layout
+           "  public v: T?; "                       // vacuity guard (a): layout
            "  public method Pick(sel: int): int "
            "    const K := 9; "
            "    var r := 0; "
@@ -221,7 +221,7 @@ BEZEL_TEST(xmod_generic_body_pattern_const_2857,
         "bz2857_t3",
         "module Main; "
         "public class Box<T> "
-        "  public v: T; "
+        "  public v: T?; "
         "  public method Pick(sel: int): int "
         "    const K := 9; "
         "    var r := 0; "
@@ -253,7 +253,7 @@ BEZEL_TEST(xmod_generic_body_pattern_const_2857,
     const char* lib =
         "module LP2857D; "
         "public class Box<T> "
-        "  public v: T; "
+        "  public v: T?; "
         "  public tag: int; "
         "  public constructor(n: int) "
         "    const K := 9; "
@@ -285,7 +285,7 @@ BEZEL_TEST(xmod_generic_body_pattern_const_2857,
     const char* lib =
         "module LP2857E; "
         "public class Box<T> "
-        "  public v: T; "
+        "  public v: T?; "
         "  public tag: int; "
         "  public constructor(n: int) "
         "    const K := 9; "
@@ -318,7 +318,7 @@ BEZEL_TEST(xmod_generic_body_pattern_const_2857,
     const char* lib =
         "module LP2857F; "
         "public class Box<T> "
-        "  public v: T; "
+        "  public v: T?; "
         "  public tag: int; "
         "  public static Trace: int; "
         "  destructor "
@@ -354,7 +354,7 @@ BEZEL_TEST(xmod_generic_body_pattern_const_2857,
     const char* lib =
         "module LP2857G; "
         "public class Box<T> "
-        "  public v: T; "
+        "  public v: T?; "
         "  public tag: int; "
         "  public static Trace: int; "
         "  destructor "
@@ -392,7 +392,7 @@ BEZEL_TEST(xmod_generic_body_pattern_const_2857,
     const char* lib =
         "module LP2857H; "
         "public class Box<T> "
-        "  public v: T; "
+        "  public v: T?; "
         "  public method Pick(sel: int): int "
         "    const K := 9; "
         "    return 100 + (case sel of K => 5, _ => 2); "
@@ -418,7 +418,7 @@ BEZEL_TEST(xmod_generic_body_pattern_const_2857,
     const char* lib =
         "module LP2857I; "
         "public class Box<T> "
-        "  public v: T; "
+        "  public v: T?; "
         "  public method Pick(sel: int, n: int): int "
         "    const K := n + 1; "
         "    var r := 0; "
@@ -461,7 +461,7 @@ BEZEL_TEST(xmod_generic_body_pattern_const_2857,
     const char* lib =
         "module LP2857J; "
         "public class Box<T> "
-        "  public v: T; "
+        "  public v: T?; "
         "  public method Pick(sel: int): int "
         "    var r := 0; "
         "    case sel of "

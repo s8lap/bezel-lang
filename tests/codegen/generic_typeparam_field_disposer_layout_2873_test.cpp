@@ -135,7 +135,7 @@ BEZEL_TEST(generic_typeparam_field_disposer_layout_2873,
            t1_string_field_after_typeparam_releases_at_instantiation_offset_28_9) {
     BEZEL_EXPECT_EQ(run(
         "module M; "
-        "class G<T> public v: T; public i: int := 41; public s: string := \"hi\"; end G; "
+        "class G<T> public v: T?; public i: int := 41; public s: string := \"hi\"; end G; "
         "class C public static method Main(): int "
         "  var bad := 0; var k := 0; "
         "  while k < 20 do "
@@ -156,7 +156,7 @@ BEZEL_TEST(generic_typeparam_field_disposer_layout_2873,
            t2_owned_field_after_typeparam_disposed_exactly_once_28_5) {
     BEZEL_EXPECT_EQ(run(
         std::string("module M; ") + kCell +
-        "class G<T> public v: T; public owned cell: Cell := new Cell(); "
+        "class G<T> public v: T?; public owned cell: Cell := new Cell(); "
         "  public a: int := 41; end G; "
         "class C public static method Main(): int "
         "  var bad := 0; var k := 0; "
@@ -178,7 +178,7 @@ BEZEL_TEST(generic_typeparam_field_disposer_layout_2873,
            t3_owned_and_string_after_typeparam_both_reclaimed_28_4) {
     BEZEL_EXPECT_EQ(run(
         std::string("module M; ") + kCell +
-        "class G<T> public v: T; public owned cell: Cell := new Cell(); "
+        "class G<T> public v: T?; public owned cell: Cell := new Cell(); "
         "  public a: int := 41; public s: string := \"payload-text\"; end G; "
         "class C public static method Main(): int "
         "  var bad := 0; var k := 0; "
@@ -201,7 +201,7 @@ BEZEL_TEST(generic_typeparam_field_disposer_layout_2873,
            t4_several_instantiations_each_dispose_at_own_layout_14_1) {
     BEZEL_EXPECT_EQ(run(
         std::string("module M; ") + kCell +
-        "class G<T> public v: T; public owned cell: Cell := new Cell(); "
+        "class G<T> public v: T?; public owned cell: Cell := new Cell(); "
         "  public a: int := 41; public s: string := \"x\"; end G; "
         "class C public static method Main(): int "
         "  var bad := 0; var k := 0; "
@@ -229,7 +229,7 @@ BEZEL_TEST(generic_typeparam_field_disposer_layout_2873,
            t11_user_destructor_runs_exactly_once_under_shifted_layout_28_4) {
     BEZEL_EXPECT_EQ(run(
         std::string("module M; ") + kCell +
-        "class G<T> public static d: int := 0; public v: T; "
+        "class G<T> public static d: int := 0; public v: T?; "
         "  public owned cell: Cell := new Cell(); public a: int := 41; "
         "  public s: string := \"z\"; "
         "  destructor G<T>.d := G<T>.d + 1; end destructor; end G; "
@@ -247,7 +247,7 @@ BEZEL_TEST(generic_typeparam_field_disposer_layout_2873,
 }
 
 // t12 — the shape #2860's single-module parity control (its T6) deliberately
-// could NOT carry: `{ v: T; i: int; n: int?; s: string }`. That lane dropped
+// could NOT carry: `{ v: T?; i: int; n: int?; s: string }`. That lane dropped
 // the `string` field from an otherwise-identical control because this defect
 // made it SEGV, and filed the defect as #2873. Pinned here, string field
 // restored, so the omission is closed rather than remembered. §28.9 / §14.1.
@@ -255,7 +255,7 @@ BEZEL_TEST(generic_typeparam_field_disposer_layout_2873,
            t12_the_shape_2860s_parity_control_had_to_omit_14_1) {
     BEZEL_EXPECT_EQ(run(
         "module M; "
-        "class G<T> public v: T; public i: int := 41; public n: int? := 7; "
+        "class G<T> public v: T?; public i: int := 41; public n: int? := 7; "
         "  public s: string := \"hi\"; end G; "
         "class C public static method Main(): int "
         "  var bad := 0; var k := 0; "
@@ -279,7 +279,7 @@ BEZEL_TEST(generic_typeparam_field_disposer_layout_2873,
            t13_disposed_through_owning_field_cascade_28_4) {
     BEZEL_EXPECT_EQ(run(
         std::string("module M; ") + kCell +
-        "class G<T> public v: T; public owned cell: Cell := new Cell(); "
+        "class G<T> public v: T?; public owned cell: Cell := new Cell(); "
         "  public a: int := 41; public s: string := \"held\"; end G; "
         "class Outer public owned g: G<string> := new G<string>(); "
         "  public m: int := 5; end Outer; "
@@ -309,7 +309,7 @@ BEZEL_TEST(generic_typeparam_field_disposer_layout_2873,
            t5_control_value_typeparam_matching_placeholder_unchanged_14_1) {
     BEZEL_EXPECT_EQ(run(
         std::string("module M; ") + kCell +
-        "class G<T> public v: T; public owned cell: Cell := new Cell(); "
+        "class G<T> public v: T := default(T); public owned cell: Cell := new Cell(); "
         "  public a: int := 41; end G; "
         "class C public static method Main(): int "
         "  var bad := 0; var k := 0; "
@@ -331,7 +331,7 @@ BEZEL_TEST(generic_typeparam_field_disposer_layout_2873,
     BEZEL_EXPECT_EQ(run(
         std::string("module M; ") + kCell +
         "class G<T> public owned cell: Cell := new Cell(); public a: int := 41; "
-        "  public v: T; end G; "
+        "  public v: T?; end G; "
         "class C public static method Main(): int "
         "  var bad := 0; var k := 0; "
         "  while k < 20 do "
@@ -378,7 +378,7 @@ BEZEL_TEST(generic_typeparam_field_disposer_layout_2873,
            t8_nongeneric_derived_runs_base_initializers_at_instantiation_22_8) {
     BEZEL_EXPECT_EQ(run(
         std::string("module M; ") + kCell +
-        "class GS<T> public v: T; public owned cell: Cell := new Cell(); "
+        "class GS<T> public v: T?; public owned cell: Cell := new Cell(); "
         "  public a: int := 41; end GS; "
         "class DS : GS<string> end DS; "
         "class C public static method Main(): int "
@@ -401,7 +401,7 @@ BEZEL_TEST(generic_typeparam_field_disposer_layout_2873,
            t9_two_level_chain_through_nongeneric_link_12) {
     BEZEL_EXPECT_EQ(run(
         std::string("module M; ") + kCell +
-        "class GS<T> public v: T; public owned cell: Cell := new Cell(); "
+        "class GS<T> public v: T?; public owned cell: Cell := new Cell(); "
         "  public a: int := 41; end GS; "
         "class Mid : GS<string> end Mid; "
         "class Leaf : Mid public own: int := 9; end Leaf; "
@@ -430,7 +430,7 @@ BEZEL_TEST(generic_typeparam_field_disposer_layout_2873,
            t14_explicit_base_call_into_no_ctor_generic_base_22_8) {
     BEZEL_EXPECT_EQ(run(
         std::string("module M; ") + kCell +
-        "class GS<T> public v: T; public owned cell: Cell := new Cell(); "
+        "class GS<T> public v: T?; public owned cell: Cell := new Cell(); "
         "  public a: int := 41; end GS; "
         "class DExpl : GS<string> public own: int; "
         "  public constructor() base(); own := 9; end constructor; end DExpl; "
@@ -457,7 +457,7 @@ BEZEL_TEST(generic_typeparam_field_disposer_layout_2873,
            t10_control_generic_derived_over_generic_base_unchanged_14_1) {
     BEZEL_EXPECT_EQ(run(
         std::string("module M; ") + kCell +
-        "class B<T> public bv: T; public owned cell: Cell := new Cell(); "
+        "class B<T> public bv: T := default(T); public owned cell: Cell := new Cell(); "
         "  public a: int := 41; end B; "
         "class D<T> : B<T> public own: int := 9; end D; "
         "class C public static method Main(): int "

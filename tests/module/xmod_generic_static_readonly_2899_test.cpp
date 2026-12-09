@@ -121,7 +121,7 @@ BEZEL_TEST(xmod_generic_static_readonly_2899,
     BEZEL_EXPECT_EQ(
         buildAndRun("bezel_2899_cls",
             "module RLibA; public class Box<T> "
-            "  public v: T; public static readonly Seed: int := 107; end Box;",
+            "  public v: T?; public static readonly Seed: int := 107; end Box;",
             "module RAppA; import RLibA; class C "
             "  public static method Main(): int return Box<string>.Seed; "
             "  end Main; end C;"),
@@ -129,7 +129,7 @@ BEZEL_TEST(xmod_generic_static_readonly_2899,
     BEZEL_EXPECT_EQ(
         buildAndRunSingle("bezel_2899_cls",
             "module Main; public class Box<T> "
-            "  public v: T; public static readonly Seed: int := 107; end Box; "
+            "  public v: T?; public static readonly Seed: int := 107; end Box; "
             "class C public static method Main(): int return Box<string>.Seed; "
             "  end Main; end C;"),
         107);
@@ -143,7 +143,7 @@ BEZEL_TEST(xmod_generic_static_readonly_2899,
     BEZEL_EXPECT_EQ(
         buildAndRun("bezel_2899_rec",
             "module RLibB; public record Pair<T> "
-            "  public v: T; public static readonly Seed: int := 107; end Pair;",
+            "  public v: T?; public static readonly Seed: int := 107; end Pair;",
             "module RAppB; import RLibB; class C "
             "  public static method Main(): int return Pair<string>.Seed; "
             "  end Main; end C;"),
@@ -163,7 +163,7 @@ BEZEL_TEST(xmod_generic_static_readonly_2899,
     BEZEL_EXPECT_EQ(
         buildAndRun("bezel_2899_str",
             "module RLibC; public class Bs<T> "
-            "  public v: T; public static readonly S: string := \"abcdefg\"; "
+            "  public v: T?; public static readonly S: string := \"abcdefg\"; "
             "end Bs;",
             "module RAppC; import RLibC; class C "
             "  public static method Main(): int "
@@ -183,7 +183,7 @@ BEZEL_TEST(xmod_generic_static_readonly_2899,
     BEZEL_EXPECT_EQ(
         buildAndRun("bezel_2899_bool",
             "module RLibD; public class Bb<T> "
-            "  public v: T; public static readonly S: bool := true; end Bb;",
+            "  public v: T?; public static readonly S: bool := true; end Bb;",
             "module RAppD; import RLibD; class C "
             "  public static method Main(): int "
             "    if Bb<string>.S then return 107; end if; return 1; "
@@ -192,7 +192,7 @@ BEZEL_TEST(xmod_generic_static_readonly_2899,
     BEZEL_EXPECT_EQ(
         buildAndRun("bezel_2899_dbl",
             "module RLibE; public class Bd<T> "
-            "  public v: T; public static readonly S: double := 107.5; end Bd;",
+            "  public v: T?; public static readonly S: double := 107.5; end Bd;",
             "module RAppE; import RLibE; class C "
             "  public static method Main(): int "
             "    if Bd<string>.S > 100.0 then return 107; end if; return 2; "
@@ -201,7 +201,7 @@ BEZEL_TEST(xmod_generic_static_readonly_2899,
     BEZEL_EXPECT_EQ(
         buildAndRun("bezel_2899_long",
             "module RLibF; public class Bl<T> "
-            "  public v: T; public static readonly S: long := 107; end Bl;",
+            "  public v: T?; public static readonly S: long := 107; end Bl;",
             "module RAppF; import RLibF; class C "
             "  public static method Main(): int "
             "    if Bl<string>.S = 107 then return 107; end if; return 3; "
@@ -219,7 +219,7 @@ BEZEL_TEST(xmod_generic_static_readonly_2899,
     BEZEL_EXPECT_EQ(
         buildAndRun("bezel_2899_two",
             "module RLibG; public class Bt<T> "
-            "  public v: T; public static readonly S: int := 107; end Bt;",
+            "  public v: T?; public static readonly S: int := 107; end Bt;",
             "module RAppG; import RLibG; class C "
             "  public static method Main(): int "
             "    return Bt<string>.S + Bt<int>.S - 107; "
@@ -240,7 +240,7 @@ BEZEL_TEST(xmod_generic_static_readonly_2899,
     BEZEL_EXPECT_EQ(
         buildAndRun("bezel_2899_merge",
             "module RLibH; public class Bm<T> "
-            "  public v: T; public static readonly S: int := 107; end Bm; "
+            "  public v: T?; public static readonly S: int := 107; end Bm; "
             "public class Helper public static method Get(): int "
             "  return Bm<string>.S; end Get; end Helper;",
             "module RAppH; import RLibH; class C "
@@ -261,7 +261,7 @@ BEZEL_TEST(xmod_generic_static_readonly_2899,
     BEZEL_EXPECT_EQ(
         buildAndRun("bezel_2899_mut",
             "module RLibI; public class Mi<T> "
-            "  public v: T; public static Mut: int := 107; end Mi;",
+            "  public v: T?; public static Mut: int := 107; end Mi;",
             "module RAppI; import RLibI; class C "
             "  public static method Main(): int return Mi<string>.Mut; "
             "  end Main; end C;"),
@@ -277,7 +277,7 @@ BEZEL_TEST(xmod_generic_static_readonly_2899,
     BEZEL_EXPECT_EQ(
         buildAndRun("bezel_2899_expr",
             "module RLibJ; public class Bx<T> "
-            "  public v: T; public static readonly S: int := 100 + 7; end Bx;",
+            "  public v: T?; public static readonly S: int := 100 + 7; end Bx;",
             "module RAppJ; import RLibJ; class C "
             "  public static method Main(): int return Bx<string>.S; "
             "  end Main; end C;"),
@@ -302,7 +302,7 @@ BEZEL_TEST(xmod_generic_static_readonly_2899,
         buildAndRun("bezel_2899_rej",
             "module RLibK; internal class Hidden "
             "  public static method Val(): int return 107; end Val; end Hidden; "
-            "public class Bz<T> public v: T; "
+            "public class Bz<T> public v: T?; "
             "  public static readonly S: int := Hidden.Val(); end Bz;",
             "module RAppK; import RLibK; class C "
             "  public static method Main(): int return Bz<string>.S; "

@@ -23,6 +23,7 @@
                                      // single statement grammar (#3656)
 #include "sema/ConstFold.hpp"   // §15.3 (#1549): fold a constant `move arr[i]` index
 #include "sema/EnumValues.hpp"  // enumHasZeroConstant — §7.9 / §17.11 enum row (#3072)
+#include "sema/GenericParams.hpp"  // bareTypeParamFieldIsSevenNineStrict — §7.10 (#10182)
 #include "sema/SemaContext.hpp"
 #include "sema/TypeInstantiationSites.hpp"  // fix #6767: the instantiation sites
 #include "sema/Symbol.hpp"
@@ -23732,16 +23733,23 @@ bool isBuiltinClassTypeRef(const sema::TypeRef* rt) {
 // `default(E)` is ill-formed for such an enum (§17.11), so its storage
 // requires an explicit initializer just like a non-nullable reference.
 // A static field is exempt here (static-init rules, §22.13).
-// Generic-parameter and unresolved types are conservatively treated as
-// non-reference (not flagged). `owned` fields are a subset (class-typed)
+// Unresolved types are conservatively treated as non-reference (not
+// flagged); a bare type parameter is decided per §7.10 (#10182, below). `owned` fields are a subset (class-typed)
 // and are covered by this rule. The R-2 deferred rows (records with
 // non-nullable reference fields, inline arrays of non-nullable reference
 // elements, owning inline arrays) are intentionally NOT folded in here —
 // landing the enum row alone keeps the fix narrowly scoped (#3072).
 // fix #3072 / §7.9 / §17.11: enum CARVE-OUT — a zero-less enum field is
 // no longer treated as a value-typed default-bearing field.
+//
+// fix #10182 (§7.10, §7.9, v0.361): a field of BARE type `T` — one of the
+// owning declaration `owner`'s own type parameters — is no longer exempt:
+// §7.10 sends it to §7.9's must-initialize rule unless the clauses on `T`
+// establish defaultable. The rule is the one DefiniteAssignment.cpp's
+// isSevenNineStrictField reads (`sema::bareTypeParamFieldIsSevenNineStrict`).
 bool isNonNullableReferenceField(const ast::FieldDecl& f,
-                                 sema::SemaContext& ctx) {
+                                 sema::SemaContext& ctx,
+                                 const ast::TypeDecl& owner) {
     for (auto m : f.modifiers) {
         if (m == "static") return false;
     }
@@ -23755,6 +23763,16 @@ bool isNonNullableReferenceField(const ast::FieldDecl& f,
         case sema::TypeRef::Kind::Function:
             return true;
         case sema::TypeRef::Kind::Named:
+            // fix #10182 (§7.10, v0.361): see isSevenNineStrictField
+            // (DefiniteAssignment.cpp) — decided before the builtin arm, by
+            // the resolver's binding rather than the name.
+            if (!rt->declaration && rt->isResolvedTypeParam()) {
+                if (std::optional<bool> strict =
+                        sema::bareTypeParamFieldIsSevenNineStrict(
+                            owner, rt->headName()))
+                    return *strict;
+                return false;
+            }
             // fix #4025 / §7.9: a builtin class/interface type (e.g.
             // `Mutex`, `Semaphore`, `IEnumerable<T>`, `Task<T>`) has no
             // parsed AST body — `rt->declaration` is null — but it IS still
@@ -23872,7 +23890,7 @@ void checkOwnedFieldDA(const ast::TypeDecl& td, sema::SemaContext& ctx) {
     std::vector<StrictSlot> ownedNoInit;
     for (const auto& m : td.members) {
         if (auto* f = dynamic_cast<const ast::FieldDecl*>(m.get())) {
-            if (!isNonNullableReferenceField(*f, ctx)) continue;
+            if (!isNonNullableReferenceField(*f, ctx, td)) continue;
             if (f->initializer) continue;
             ownedNoInit.push_back({f->name, f->span.begin});
         } else if (auto* p = dynamic_cast<const ast::PropertyDecl*>(m.get())) {

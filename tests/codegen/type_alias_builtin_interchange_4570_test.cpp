@@ -293,7 +293,7 @@ BEZEL_TEST(type_alias_builtin_interchange_4570,
            user_generic_alias_anti_regression) {
     BEZEL_EXPECT_EQ(run(
         "module M; "
-        "public class Box4570<T> public v: T; end Box4570; "
+        "public class Box4570<T> public v: T := default(T); end Box4570; "
         "type AlBox4570 := Box4570<int>; "
         "public class C "
         "  public static method Main(): int "

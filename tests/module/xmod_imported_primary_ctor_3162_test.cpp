@@ -268,7 +268,7 @@ const char* kDecls3162 =
     // which has no `bz$<Type>$init` and performs no step 0 — so this shape
     // stays DECLINED cross-module while working locally (T13/T13b).
     "public class GBox<T>(V: int, W: int) "
-    "  public _t: T; "
+    "  public _t: T := default(T); "
     "  public method Sum(): int "
     "    return V + W; "
     "  end Sum; "

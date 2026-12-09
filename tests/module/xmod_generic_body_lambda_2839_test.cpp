@@ -140,7 +140,7 @@ BEZEL_TEST(xmod_generic_body_lambda_2839, t1_issue_repro_method_body_27_3) {
     const char* lib =
         "module LG20; "
         "public class Box20<T> "
-        "  public v: T; "
+        "  public v: T?; "
         "  public tag: int; "
         "  public method Compute(): int "
         "    var f: (int) -> int := lambda(x: int) => x + 1; "
@@ -172,7 +172,7 @@ BEZEL_TEST(xmod_generic_body_lambda_2839, t2_issue_repro_ctor_body_27_3) {
         "bz2839_t2",
         "module LG21; "
         "public class Box21<T> "
-        "  public v: T; "
+        "  public v: T?; "
         "  public tag: int; "
         "  public constructor(n: int) "
         "    var f: (int) -> int := lambda(x: int) => x + 1; "
@@ -204,7 +204,7 @@ BEZEL_TEST(xmod_generic_body_lambda_2839, t3a_capture_method_parameter_27_5) {
         "bz2839_t3a",
         "module Lib2839A; "
         "public class Box<T> "
-        "  public v: T; "
+        "  public v: T?; "
         "  public method Add(n: int): int "
         "    var bump := n * 20; "
         "    var f: (int) -> int := lambda(x: int) => x + n; "
@@ -227,7 +227,7 @@ BEZEL_TEST(xmod_generic_body_lambda_2839, t3b_capture_body_local_27_5) {
         "bz2839_t3b",
         "module Lib2839B; "
         "public class Box<T> "
-        "  public v: T; "
+        "  public v: T?; "
         "  public method L(): int "
         "    var k := 4; "
         "    var bump := 100; "
@@ -251,7 +251,7 @@ BEZEL_TEST(xmod_generic_body_lambda_2839, t3c_capture_field_via_this_27_5) {
         "bz2839_t3c",
         "module Lib2839C; "
         "public class Box<T> "
-        "  public v: T; "
+        "  public v: T?; "
         "  public tag: int; "
         "  public method F(): int "
         "    var bump := 100; "
@@ -282,7 +282,7 @@ BEZEL_TEST(xmod_generic_body_lambda_2839, t4_nested_lambdas_27_3) {
         "bz2839_t4",
         "module Lib2839D; "
         "public class Box<T> "
-        "  public v: T; "
+        "  public v: T?; "
         "  public method N(a: int): int "
         "    var bump := 100; "
         "    var outer: (int) -> int := lambda(x: int) => do "
@@ -315,7 +315,7 @@ BEZEL_TEST(xmod_generic_body_lambda_2839, t5_lambda_returns_reference_type_27_3)
         "bz2839_t5",
         "module Lib2839E; "
         "public class Box<T> "
-        "  public v: T; "
+        "  public v: T?; "
         "  public method S(): int "
         "    var f: (int) -> string := lambda(x: int) => $\"v{x}\"; "
         "    return f(7).Length; "
@@ -342,7 +342,7 @@ BEZEL_TEST(xmod_generic_body_lambda_2839, t6_lambda_as_call_argument_27_3) {
         "bz2839_t6",
         "module Lib2839F; "
         "public class Box<T> "
-        "  public v: T; "
+        "  public v: T?; "
         "  public method Sum3(): int "
         "    var xs: Array<int> := [1, 2, 3]; "
         "    return xs.Select(lambda(x: int) => x * 10).Sum(); "
@@ -378,7 +378,7 @@ BEZEL_TEST(xmod_generic_body_lambda_2839, t7a_ref_lambda_parameter_27_1) {
         "bz2839_t7a",
         "module Lib2839G; "
         "public class Box<T> "
-        "  public v: T; "
+        "  public v: T?; "
         "  public method Bump(seed: int): int "
         "    var acc := seed; "
         "    var f: (ref int) -> () := lambda(ref n: int) => do "
@@ -404,7 +404,7 @@ BEZEL_TEST(xmod_generic_body_lambda_2839, t7b_multi_parameter_lambda_27_3) {
         "bz2839_t7b",
         "module Lib2839H; "
         "public class Box<T> "
-        "  public v: T; "
+        "  public v: T?; "
         "  public method Pair(a: int, b: int): int "
         "    var f: (int, int) -> int := lambda(x: int, y: int) => x * 10 + y; "
         "    return 100 + f(a, b); "
@@ -426,7 +426,7 @@ BEZEL_TEST(xmod_generic_body_lambda_2839, t7c_static_method_of_generic_14_1) {
         "bz2839_t7c",
         "module Lib2839I; "
         "public class Box<T> "
-        "  public v: T; "
+        "  public v: T?; "
         "  public static method SAdd(n: int): int "
         "    var bump := 100; "
         "    var f: (int) -> int := lambda(x: int) => x + n; "
@@ -481,7 +481,7 @@ BEZEL_TEST(xmod_generic_body_lambda_2839, t8a_single_module_control_2_8_2) {
         "bz2839_t8a",
         "module Main; "
         "public class Box20<T> "
-        "  public v: T; "
+        "  public v: T?; "
         "  public tag: int; "
         "  public method Compute(): int "
         "    var f: (int) -> int := lambda(x: int) => x + 1; "

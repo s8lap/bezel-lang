@@ -353,9 +353,9 @@ BEZEL_TEST(direct_property_call_erased_accessor_4973,
     const char* src =
         "module M; "
         "public class B<T> "
-        "  private _v: T; "
+        "  private _v: T?; "
         "  public property Val: T "
-        "    get => _v; "
+        "    get => _v!; "
         "    set => do _v := value; end; "
         "  end Val; "
         "end B; "

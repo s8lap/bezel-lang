@@ -387,7 +387,7 @@ BEZEL_TEST(generic_static_atomic_1513,
     const std::string prog =
         "module M; "
         "class Og<T> "
-        "  public v: T; "
+        "  public v: T?; "
         "  public static readonly First: int := 107 + Second; "
         "  public static Second: int := 90 + \"abc\".Length; "
         "end Og; "

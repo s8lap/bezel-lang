@@ -169,7 +169,7 @@ const char* kLib3W =
     "  public method Render(): int return Count; end Render; "
     "end Widget3W; "
     "public record BoxCF3W<T>(X: int) "
-    "  public V: T; "
+    "  public V: T := default(T); "
     "end BoxCF3W; "
     "public record BoxBO3W<T> "
     "  public readonly property V: T; "

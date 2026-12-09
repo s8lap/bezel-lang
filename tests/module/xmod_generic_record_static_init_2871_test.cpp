@@ -135,7 +135,7 @@ std::string lib2871(const std::string& mod, const std::string& kind,
                     bool withBodyField = true) {
     std::string prefix = "module " + mod + "; public " + kind + " " + type +
                          "<T>";
-    if (withBodyField) prefix += " public v: T;";
+    if (withBodyField) prefix += " public v: T?;";
     return prefix + " " + body + " end " + type + ";";
 }
 
@@ -168,7 +168,7 @@ BEZEL_TEST(xmod_generic_record_static_init_2871,
     int one = runSingle2871(
         "bz2871_t2",
         "module Main; "
-        "public record Pair<T> public v: T; "
+        "public record Pair<T> public v: T?; "
         "  public static Seed: int := 107; end Pair; "
         "class C public static method Main(): int "
         "  return Pair<string>.Seed; end Main; end C;");

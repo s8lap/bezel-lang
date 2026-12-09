@@ -204,9 +204,9 @@ BEZEL_TEST(xmod_generic_method_783, t1_box_string_get_returns_value_14_1) {
     writeSource783(aSrc.path,
         "module Lib783A; "
         "public class Box<T> "
-        "  public v: T; "
+        "  public v: T?; "
         "  public constructor() end constructor; "
-        "  public method Get(): T return this.v; end Get; "
+        "  public method Get(): T return this.v!; end Get; "
         "end Box;");
     BEZEL_EXPECT_TRUE(compileToObj783(aSrc.path, aObj.path));
     if (!std::ifstream(aObj.path).good()) return;
@@ -247,9 +247,9 @@ BEZEL_TEST(xmod_generic_method_783, t2_box_class_get_second_reftype_14_1) {
         "  public constructor(s: int) Size := s; end constructor; "
         "end Widget; "
         "public class Box<T> "
-        "  public v: T; "
+        "  public v: T?; "
         "  public constructor() end constructor; "
-        "  public method Get(): T return this.v; end Get; "
+        "  public method Get(): T return this.v!; end Get; "
         "end Box;");
     BEZEL_EXPECT_TRUE(compileToObj783(aSrc.path, aObj.path));
     if (!std::ifstream(aObj.path).good()) return;
@@ -291,7 +291,7 @@ BEZEL_TEST(xmod_generic_method_783, t3_box_int_get_no_regression_14_1) {
     writeSource783(aSrc.path,
         "module Lib783C; "
         "public class Box<T> "
-        "  public v: T; "
+        "  public v: T := default(T); "
         "  public constructor() end constructor; "
         "  public method Get(): T return this.v; end Get; "
         "end Box;");
@@ -335,7 +335,7 @@ BEZEL_TEST(xmod_generic_method_783, t4_owned_generic_field_disposed_once_28_3) {
         "  destructor Cell.n := Cell.n - 1; end destructor; "
         "end Cell; "
         "public class Holder<T> "
-        "  public owned item: T; "
+        "  public owned item: T?; "
         "  public constructor() end constructor; "
         "end Holder;");
     BEZEL_EXPECT_TRUE(compileToObj783(aSrc.path, aObj.path));
@@ -383,9 +383,9 @@ BEZEL_TEST(xmod_generic_method_783, t5_unreconstructable_body_stays_gated_14_1) 
         "  public static method Compute(): int return 99; end Compute; "
         "end Helper; "
         "public class Box<T> "
-        "  public v: T; "
+        "  public v: T?; "
         "  public constructor() end constructor; "
-        "  public method GetDirty(): T var x := Helper.Compute(); return this.v; end GetDirty; "
+        "  public method GetDirty(): T var x := Helper.Compute(); return this.v!; end GetDirty; "
         "end Box;");
     BEZEL_EXPECT_TRUE(compileToObj783(aSrc.path, aObj.path));
     if (!std::ifstream(aObj.path).good()) return;

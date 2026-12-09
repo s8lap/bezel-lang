@@ -48,7 +48,7 @@ namespace {
 // method body leaks on its own, with no getter involved (#4874 / #8799).
 const char* kLibDecls9811 =
     "public class Holder<T>\n"
-    "  public v: T;\n"
+    "  public v: T?;\n"
     "  public method Measure(s: string, names: Array<string>): int\n"
     "    var f: (string) -> int := string.Length;\n"
     "    var g := string.Length;\n"

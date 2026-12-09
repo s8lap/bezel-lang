@@ -274,7 +274,7 @@ BEZEL_TEST(xmod_property_body_reparse_3365,
     auto [code, out] = compileImportRun3365(
         std::string("module Lib3365T1; "
                     "public class GBox3365T1<T> "
-                    "  public _t: T; "
+                    "  public _t: T := default(T); "
                     "  public method Init(v: T) _t := v; end Init; "
                     "  public property P: T => _t; "
                     "end GBox3365T1; ") + kPtDef,
@@ -308,7 +308,7 @@ BEZEL_TEST(xmod_property_body_reparse_3365,
     auto [code, out] = compileImportRun3365(
         "module Lib3365T2; "
         "public class GBox3365T2<T> "
-        "  public _t: T; "
+        "  public _t: T := default(T); "
         "  public method Init(v: T) _t := v; end Init; "
         "  public property P: T => _t; "
         "end GBox3365T2;",
@@ -372,7 +372,7 @@ BEZEL_TEST(xmod_property_body_reparse_3365,
     auto [code, out] = compileImportRun3365(
         std::string("module Lib3365T4; "
                     "public class GBox3365T4<T> "
-                    "  public _t: T; "
+                    "  public _t: T := default(T); "
                     "  public method Init(v: T) _t := v; end Init; "
                     "  public property P: T "
                     "    get => _t; "
@@ -408,7 +408,7 @@ BEZEL_TEST(xmod_property_body_reparse_3365,
     auto r = compileImportCaptureErr3365(
         "module Lib3365T5; "
         "public class GBox3365T5<T> "
-        "  public _t: T; "
+        "  public _t: T := default(T); "
         "  public method Init(v: T) _t := v; end Init; "
         "  public property P: T "
         "    get => _t; "

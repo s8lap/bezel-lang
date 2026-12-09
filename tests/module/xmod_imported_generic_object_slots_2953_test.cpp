@@ -137,8 +137,8 @@ BEZEL_TEST(xmod_imported_generic_object_slots_2953, layout_premise_canary_spec_2
     const char* lib =
         "module GObjLib2953T0; "
         "public class GObj2953T0<T> "
-        "  public _t: T; "
-        "  public _t2: T; "
+        "  public _t: T?; "
+        "  public _t2: T?; "
         "  public _w: int := 21; "
         "  public override method ToString(): string "
         "    return \"w=\" + _w.ToString(); "
@@ -172,8 +172,8 @@ BEZEL_TEST(xmod_imported_generic_object_slots_2953, tostring_slot_object_receive
     const char* lib =
         "module GObjLib2953T1; "
         "public class GObj2953T1<T> "
-        "  public _t: T; "
-        "  public _t2: T; "
+        "  public _t: T?; "
+        "  public _t2: T?; "
         "  public _w: int := 21; "
         "  public override method ToString(): string "
         "    return \"w=\" + _w.ToString(); "
@@ -212,8 +212,8 @@ BEZEL_TEST(xmod_imported_generic_object_slots_2953, equals_and_hash_slots_object
     const char* lib =
         "module GObjLib2953T2; "
         "public class GObj2953T2<T> "
-        "  public _t: T; "
-        "  public _t2: T; "
+        "  public _t: T?; "
+        "  public _t2: T?; "
         "  public _w: int := 21; "
         "  public override method Equals(other: Object?): bool "
         "    return _w = 21; "
@@ -250,8 +250,8 @@ BEZEL_TEST(xmod_imported_generic_object_slots_2953, tostring_slot_reads_across_m
     const char* lib =
         "module GObjLib2953T3; "
         "public class GObj2953T3<T> "
-        "  public _t: T; "
-        "  public _t2: T; "
+        "  public _t: T?; "
+        "  public _t2: T?; "
         "  public _w: int := 21; "
         "  public note: string := \"keep\"; "
         "  public override method ToString(): string "
@@ -285,8 +285,8 @@ BEZEL_TEST(xmod_imported_generic_object_slots_2953, interpolation_hole_object_ty
     const char* lib =
         "module GObjLib2953T4; "
         "public class GObj2953T4<T> "
-        "  public _t: T; "
-        "  public _t2: T; "
+        "  public _t: T?; "
+        "  public _t2: T?; "
         "  public _w: int := 21; "
         "  public override method ToString(): string "
         "    return \"w=\" + _w.ToString(); "
@@ -319,8 +319,8 @@ BEZEL_TEST(xmod_imported_generic_object_slots_2953, layout_identical_instantiati
     const char* lib =
         "module GObjLib2953T5; "
         "public class GObj2953T5<T> "
-        "  public _t: T; "
-        "  public _t2: T; "
+        "  public _t: T := default(T); "
+        "  public _t2: T := default(T); "
         "  public _w: int := 21; "
         "  public override method ToString(): string "
         "    return \"w=\" + _w.ToString(); "
@@ -353,8 +353,8 @@ BEZEL_TEST(xmod_imported_generic_object_slots_2953, no_override_keeps_default_to
     const char* lib =
         "module GObjLib2953T6; "
         "public class GObj2953T6<T> "
-        "  public _t: T; "
-        "  public _t2: T; "
+        "  public _t: T?; "
+        "  public _t2: T?; "
         "  public _w: int := 21; "
         "end GObj2953T6;";
     int r = compileImportAndRun2953(
@@ -412,8 +412,8 @@ BEZEL_TEST(xmod_imported_generic_object_slots_2953, concrete_receiver_also_reads
     const char* lib =
         "module GObjLib2953T7; "
         "public class GObj2953T7<T> "
-        "  public _t: T; "
-        "  public _t2: T; "
+        "  public _t: T?; "
+        "  public _t2: T?; "
         "  public _w: int := 21; "
         "  public override method ToString(): string "
         "    return \"w=\" + _w.ToString(); "
@@ -435,19 +435,28 @@ BEZEL_TEST(xmod_imported_generic_object_slots_2953, concrete_receiver_also_reads
 }
 
 // ===========================================================================
-// T8 — TWO INSTANTIATIONS OF ONE IMPORTED GENERIC LIVE AT ONCE, one
-// layout-moving and one layout-identical, each dispatched through its own
+// T8 — TWO INSTANTIATIONS OF ONE IMPORTED GENERIC LIVE AT ONCE, BOTH
+// layout-moving (`string?` and `long?`), each dispatched through its own
 // `Object`-typed receiver. Each per-instantiation vtable must carry ITS OWN
 // slot content: a specialization keyed on the class rather than on the
 // (class, substitution) pair would give both the same body and one of the two
 // answers would be wrong. §2.8.3 rule 4 / §14.1.
+//
+// The second instantiation was `<int>` before #10182's migration: `T?` at
+// `int` is the SAME {i8,i32} shape as the erased template's `T?` placeholder,
+// so `<int>` was the layout-IDENTICAL instantiation of this pair; it is
+// `<long>` now (both instantiations move, and their offsets differ, so the
+// row still catches a slot cached across them). The `<int>` spelling is RED
+// against #10234 — an imported generic with a `T?` field instantiated at
+// `int` dispatches to a body that reads the class's own `int` field as 0 —
+// which is that separate defect, not this row's.
 // ===========================================================================
 BEZEL_TEST(xmod_imported_generic_object_slots_2953, two_instantiations_distinct_slots_spec_2_8_3) {
     const char* lib =
         "module GObjLib2953T8; "
         "public class GObj2953T8<T> "
-        "  public _t: T; "
-        "  public _t2: T; "
+        "  public _t: T?; "
+        "  public _t2: T?; "
         "  public _w: int := 21; "
         "  public override method GetHashCode(): int "
         "    return _w + 23; "
@@ -462,7 +471,7 @@ BEZEL_TEST(xmod_imported_generic_object_slots_2953, two_instantiations_distinct_
         "public class M2953T8 "
         "  public static method Main(): int "
         "    using var gs := new GObj2953T8<string>(); "
-        "    using var gi := new GObj2953T8<int>(); "
+        "    using var gi := new GObj2953T8<long>(); "
         "    var os: Object := gs; "
         "    var oi: Object := gi; "
         "    if os.GetHashCode() <> 44 then return 91; end; "

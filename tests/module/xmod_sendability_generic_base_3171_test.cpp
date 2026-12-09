@@ -201,7 +201,7 @@ BEZEL_TEST(xmod_sendability_generic_base_3171,
     int local = compileAndRun3171(
         "module Loc3171T1; import System.Threading; "
         "public class Base3171T1<T> "
-        "  public v: T; "
+        "  public v: T := default(T); "
         "end Base3171T1; "
         "public sealed class Leaf3171T1: Base3171T1<int> "
         "end Leaf3171T1; "
@@ -304,7 +304,7 @@ BEZEL_TEST(xmod_sendability_generic_base_3171,
     int r = compileImportAndRun3171(
         "module Lib3171T4; "
         "public class Base3171T4X<T> "
-        "  public v: T; "
+        "  public v: T := default(T); "
         "end Base3171T4X; "
         "public sealed class Leaf3171T4X: Base3171T4X<int> "
         "end Leaf3171T4X;",
@@ -337,7 +337,7 @@ BEZEL_TEST(xmod_sendability_generic_base_3171,
         "public interface IShape3171T5X "
         "end IShape3171T5X; "
         "public class Base3171T5X<T> "
-        "  public v: T; "
+        "  public v: T := default(T); "
         "end Base3171T5X; "
         "public sealed class Leaf3171T5X: Base3171T5X<IShape3171T5X> "
         "end Leaf3171T5X;",
@@ -374,7 +374,7 @@ BEZEL_TEST(xmod_sendability_generic_base_3171,
     int local = compileAndRun3171(
         "module Loc3171T6; import System.Threading; "
         "public class Base3171T6<T> "
-        "  public v: T; "
+        "  public v: T := default(T); "
         "end Base3171T6; "
         "public sealed class Leaf3171T6<T>: Base3171T6<T> "
         "end Leaf3171T6<T>; "

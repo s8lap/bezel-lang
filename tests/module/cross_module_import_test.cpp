@@ -2161,7 +2161,7 @@ BEZEL_TEST(cross_module_import, imported_generic_field_init_class_diagnosed_spec
         "module GenFieldLib; "
         "public class Holder<T> "
         "  public n: int := 9; "
-        "  public value: T; "
+        "  public value: T?; "
         "  destructor end destructor; "
         "end Holder;");
     auto r = runImporter(
@@ -4037,8 +4037,8 @@ BEZEL_TEST(cross_module_import, imported_generic_T_method_reftype_accepted_783) 
     ModuleMetadata dep = buildMetaFor(
         "module Lib2; "
         "public class Box<T> "
-        "  public v: T; "
-        "  public method Get(): T return this.v; end Get; "
+        "  public v: T?; "
+        "  public method Get(): T return this.v!; end Get; "
         "end Box;");
     auto r = runImporter(
         dep,
@@ -4056,7 +4056,7 @@ BEZEL_TEST(cross_module_import, imported_generic_T_method_int_accepted_783) {
     ModuleMetadata dep = buildMetaFor(
         "module Lib2; "
         "public class Box<T> "
-        "  public v: T; "
+        "  public v: T := default(T); "
         "  public method Get(): T return this.v; end Get; "
         "end Box;");
     auto r = runImporter(
@@ -4076,7 +4076,7 @@ BEZEL_TEST(cross_module_import, imported_generic_nonT_method_accepted_783) {
     ModuleMetadata dep = buildMetaFor(
         "module Lib2; "
         "public class Box<T> "
-        "  public v: T; "
+        "  public v: T?; "
         "  public method Hello(): int return 42; end Hello; "
         "end Box;");
     auto r = runImporter(
@@ -4095,15 +4095,15 @@ BEZEL_TEST(cross_module_import, imported_generic_direct_field_accepted_783) {
     ModuleMetadata dep = buildMetaFor(
         "module Lib2; "
         "public class Box<T> "
-        "  public v: T; "
-        "  public method Get(): T return this.v; end Get; "
+        "  public v: T?; "
+        "  public method Get(): T return this.v!; end Get; "
         "end Box;");
     auto r = runImporter(
         dep,
         "module App; import Lib2; "
         "public class C public static method Main(): int "
         "  using var b := new Box<string>(); b.v := \"hello\"; "
-        "  return b.v.Length; "
+        "  return b.v!.Length; "
         "end Main; end C;");
     BEZEL_EXPECT_TRUE(!r->hadErrors);  // direct field read is specialized
 }
@@ -4262,7 +4262,7 @@ BEZEL_TEST(cross_module_import,
     writeSource(aSrc.path,
         "module Bz711BaseLib; "
         "public class Box<T> "
-        "  public item: T; "
+        "  public item: T?; "
         "end Box;");
     writeSource(bSrc.path,
         "module App711B; import Bz711BaseLib; "
@@ -4273,7 +4273,7 @@ BEZEL_TEST(cross_module_import,
         "class Program "
         "  public static method Main(): int "
         "    using var d := new D<string>(\"hello\", 7); "
-        "    return d.item.Length + d.tag; "
+        "    return d.item!.Length + d.tag; "
         "  end Main; "
         "end Program;");
 

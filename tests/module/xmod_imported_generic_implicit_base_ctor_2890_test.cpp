@@ -152,7 +152,7 @@ const char* kLib2890 =
     "  public tag: int := 3; "
     "end Cell; "
     "public class GCtor<T> "
-    "  public v: T; "
+    "  public v: T := default(T); "
     "  public owned cell: Cell; "
     "  public a: int; "
     "  public constructor() "

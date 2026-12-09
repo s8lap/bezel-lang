@@ -124,7 +124,7 @@ int compileSingleAndRun2840(const std::string& src, const std::string& exe) {
 const char* kLib2840 =
     "module Lib2840; "
     "public class GBase2840<T> "
-    "  public v: T; "
+    "  public v: T?; "
     "  public tag: int := 0; "
     "end GBase2840; "
     "public class NGBase2840 "
@@ -318,7 +318,7 @@ BEZEL_TEST(xmod_imported_generic_base_layout_2840,
     std::string src =
         "module App2840Single; "
         "public class GBase2840<T> "
-        "  public v: T; "
+        "  public v: T?; "
         "  public tag: int := 0; "
         "end GBase2840; "
         "public class D : GBase2840<long> "

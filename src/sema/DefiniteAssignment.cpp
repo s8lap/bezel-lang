@@ -12,6 +12,7 @@
 #include "common/AwaitScan.hpp"  // forEachSyncSubExpr — F5 #4694 stored-GroupBy declines
 #include "common/BuiltinRegistry.hpp"  // isReservedBuiltinTypeName / isHeapPointerReferenceBuiltin — fix #4025
 #include "sema/EnumValues.hpp"  // enumHasZeroConstant — §7.9 / §17.11 enum row (#3072)
+#include "sema/GenericParams.hpp"  // bareTypeParamFieldIsSevenNineStrict — §7.10 (#10182)
 #include "sema/SemaContext.hpp"
 #include "sema/Symbol.hpp"
 #include "sema/TypeRef.hpp"
@@ -89,7 +90,13 @@ bool isBuiltinClassTypeRef(const sema::TypeRef* rt) {
 // (records with non-nullable reference fields, inline arrays of non-nullable
 // reference elements, owning inline arrays) are intentionally NOT folded in
 // here — landing the enum row alone keeps the fix narrowly scoped (#3072).
-bool isSevenNineStrictField(const ast::FieldDecl& f, SemaContext& ctx) {
+//
+// fix #10182 (§7.10, §7.9, v0.361): `owner` is the declaration the field
+// belongs to. A field of BARE type `T` — one of `owner`'s own type parameters
+// — is §7.9-strict unless `owner`'s clauses on `T` establish defaultable
+// (`bareTypeParamFieldIsSevenNineStrict`, sema/GenericParams.hpp).
+bool isSevenNineStrictField(const ast::FieldDecl& f, SemaContext& ctx,
+                            const ast::TypeDecl& owner) {
     for (auto m : f.modifiers)
         if (m == "static") return false;
     if (f.initializer) return false;  // assigned at body entry
@@ -103,6 +110,21 @@ bool isSevenNineStrictField(const ast::FieldDecl& f, SemaContext& ctx) {
         case TypeRef::Kind::Function:
             return true;
         case TypeRef::Kind::Named:
+            // fix #10182 (§7.10, v0.361): "A field ... of bare type `T`
+            // under an unconstrained parameter — or of any type the
+            // constraints in scope do not establish defaultable — follows
+            // §7.9's non-nullable-reference rules (must-initialize, no
+            // vacuous `null` default)". Decided before the builtin arm
+            // below: a parameter may share a builtin's NAME
+            // (`class Box<Stopwatch>`), and the resolver's binding, not
+            // the name, says which one this is.
+            if (!rt->declaration && rt->isResolvedTypeParam()) {
+                if (std::optional<bool> strict =
+                        bareTypeParamFieldIsSevenNineStrict(owner,
+                                                            rt->headName()))
+                    return *strict;
+                return false;
+            }
             // fix #4025 / §7.9: a builtin class/interface type with no
             // parsed AST body (e.g. `Mutex`, `Semaphore`, `IEnumerable<T>`)
             // classifies as §7.9-strict — see isBuiltinClassTypeRef above.
@@ -662,7 +684,7 @@ public:
         std::vector<std::string_view> readonlyInitialized;
         for (const auto& m : klass.members) {
             if (auto* f = dynamic_cast<const ast::FieldDecl*>(m.get())) {
-                if (isSevenNineStrictField(*f, ctx_)) {
+                if (isSevenNineStrictField(*f, ctx_, klass)) {
                     fieldsNeedingInit_.push_back(f->name);
                     if (fieldTypeIsConstructorOnlyRecord(*f, ctx_))
                         constructorOnlyTypedFields_.insert(f->name);
@@ -887,7 +909,7 @@ public:
                 // shape isSevenNineStrictField already classifies for a
                 // class field — the predicate reads only the field's own
                 // modifiers/type/initializer, nothing class-specific.
-                if (isSevenNineStrictField(*f, ctx_)) {
+                if (isSevenNineStrictField(*f, ctx_, rec)) {
                     fieldsNeedingInit_.push_back(f->name);
                     if (fieldTypeIsConstructorOnlyRecord(*f, ctx_))
                         constructorOnlyTypedFields_.insert(f->name);
@@ -3674,7 +3696,7 @@ void checkRecordNoCtorFieldCompletion(const ast::TypeDecl& rec,
         std::string_view name;
         SourceLocation loc;
         if (auto* f = dynamic_cast<const ast::FieldDecl*>(m.get())) {
-            if (!isSevenNineStrictField(*f, ctx)) continue;
+            if (!isSevenNineStrictField(*f, ctx, rec)) continue;
             name = f->name;
             loc = f->span.begin;
         } else if (auto* p = dynamic_cast<const ast::PropertyDecl*>(m.get())) {

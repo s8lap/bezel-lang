@@ -137,8 +137,8 @@ int compileImportAndRun2977(const std::string& libSrc,
 const char* kLibGRe =
     "module DescLib2977; "
     "public class GRe2977<T> "
-    "  public _t: T; "
-    "  public _t2: T; "
+    "  public _t: T?; "
+    "  public _t2: T?; "
     "  public _w: int := 21; "
     "end GRe2977;";
 
@@ -178,8 +178,8 @@ BEZEL_TEST(xmod_imported_generic_instance_descriptor_2977, imported_generic_exce
     int r = compileImportAndRun2977(
         "module DescLib2977T2; "
         "public class GEx2977T2<T>: Exception "
-        "  public _t: T; "
-        "  public _t2: T; "
+        "  public _t: T?; "
+        "  public _t2: T?; "
         "  public V: int; "
         "  public constructor(n: int) base(\"g\"); "
         "    V := n; "
@@ -253,8 +253,8 @@ BEZEL_TEST(xmod_imported_generic_instance_descriptor_2977, imported_user_base_an
         "  public _b: int := 5; "
         "end Base2977T4; "
         "public class GD2977T4<T>: Base2977T4, IHas2977T4 "
-        "  public _t: T; "
-        "  public _t2: T; "
+        "  public _t: T?; "
+        "  public _t2: T?; "
         "  public _w: int := 21; "
         "  public method Twice(): int return 2; end Twice; "
         "end GD2977T4;",
@@ -320,8 +320,8 @@ BEZEL_TEST(xmod_imported_generic_instance_descriptor_2977, precise_catch_matches
     const char* lib =
         "module DescLib2977T6; "
         "public class GEx2977T6<T>: Exception "
-        "  public _t: T; "
-        "  public _t2: T; "
+        "  public _t: T?; "
+        "  public _t2: T?; "
         "  public V: int; "
         "  public constructor(n: int) base(\"g\"); "
         "    V := n; "
@@ -367,8 +367,8 @@ BEZEL_TEST(xmod_imported_generic_instance_descriptor_2977, same_module_control_u
         "module DescLib2977T7; public class Unused2977T7 public _u: int := 1; end Unused2977T7;",
         "module DescApp2977T7; import DescLib2977T7; "
         "public class GLocal2977T7<T> "
-        "  public _t: T; "
-        "  public _t2: T; "
+        "  public _t: T?; "
+        "  public _t2: T?; "
         "  public _w: int := 21; "
         "end GLocal2977T7; "
         "public class M2977T7 "
@@ -416,8 +416,8 @@ BEZEL_TEST(xmod_imported_generic_instance_descriptor_2977, layout_sharing_instan
         "public class Dog2977T8 public d: int := 1; end Dog2977T8; "
         "public class Cat2977T8 public c: int := 2; end Cat2977T8; "
         "public class GRe2977T8<T> "
-        "  public _t: T; "
-        "  public _t2: T; "
+        "  public _t: T?; "
+        "  public _t2: T?; "
         "  public _w: int := 21; "
         "end GRe2977T8;",
         "module DescApp2977T8; import DescLib2977T8; "

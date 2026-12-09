@@ -232,7 +232,7 @@ const char* kGenLib2884 =
     "module GenLib2884; "
     "public class GBox2884<T> "
     "  public _s: int := 0; "
-    "  public _t: T; "
+    "  public _t: T?; "
     "  public property P: int "
     "    get => _s + 100; "
     "    set => do _s := value + 1; end; "
@@ -337,7 +337,7 @@ BEZEL_TEST(xmod_generic_property_2884, auto_property_works) {
     auto [code, out] = compileImportRun2884(
         "module GenLib2884T4; "
         "public class GAuto2884<T> "
-        "  public _t: T; "
+        "  public _t: T?; "
         "  public property A: int := 3; "
         "end GAuto2884;",
         "module GenApp2884T4; import GenLib2884T4; "
@@ -366,7 +366,7 @@ BEZEL_TEST(xmod_generic_property_2884, virtual_property_on_generic_declined) {
     auto r = compileImportCaptureErr2884(
         "module GenLib2884T5; "
         "public class GVirt2884<T> "
-        "  public _t: T; "
+        "  public _t: T?; "
         "  public _v: int := 0; "
         "  public virtual property V: int "
         "    get => _v + 100; "
@@ -477,7 +477,7 @@ BEZEL_TEST(xmod_generic_property_2884, same_module_generic_property_correct) {
         "module GenApp2884T8; import GenLib2884T8; "
         "public class GLocal2884<T> "
         "  public _s: int := 0; "
-        "  public _t: T; "
+        "  public _t: T?; "
         "  public property P: int "
         "    get => _s + 100; "
         "    set => do _s := value + 1; end; "

@@ -177,7 +177,7 @@ BEZEL_TEST(xmod_generic_field_init_lambda_2856, t1_issue_repro_22_8) {
         "bz2856_t1",
         "module GF1x; "
         "public class Box<T> "
-        "  public v: T; "
+        "  public v: T?; "
         "  public static readonly Seed: int := (lambda(x: int) => x + 1)(6); "
         "  public method Get(): int "
         "    return Box<T>.Seed; "
@@ -204,7 +204,7 @@ BEZEL_TEST(xmod_generic_field_init_lambda_2856, t2_discriminated_22_8) {
         "bz2856_t2",
         "module Lib2856B; "
         "public class Box<T> "
-        "  public v: T; "
+        "  public v: T?; "
         "  public static readonly Seed: int := "
         "    100 + (lambda(x: int) => x + 1)(6); "
         "end Box;",
@@ -231,7 +231,7 @@ BEZEL_TEST(xmod_generic_field_init_lambda_2856, t3_lambda_reads_static_member_22
         "  public static readonly Base: int := 40; "
         "end Consts2856; "
         "public class Box<T> "
-        "  public v: T; "
+        "  public v: T?; "
         "  public static readonly Seed: int := "
         "    100 + (lambda(x: int) => x + Consts2856.Base)(2); "
         "end Box;",
@@ -254,7 +254,7 @@ BEZEL_TEST(xmod_generic_field_init_lambda_2856, t4_multi_parameter_lambda_27_3) 
         "bz2856_t4",
         "module Lib2856D; "
         "public class Box<T> "
-        "  public v: T; "
+        "  public v: T?; "
         "  public static readonly Seed: int := "
         "    100 + (lambda(a: int, b: int) => a * b)(3, 5); "
         "end Box;",
@@ -278,7 +278,7 @@ BEZEL_TEST(xmod_generic_field_init_lambda_2856, t5_nested_lambdas_27_3) {
         "bz2856_t5",
         "module Lib2856E; "
         "public class Box<T> "
-        "  public v: T; "
+        "  public v: T?; "
         "  public static readonly Seed: int := "
         "    100 + (lambda(x: int) => (lambda(y: int) => y * 2)(x) + 1)(5); "
         "end Box;",
@@ -304,7 +304,7 @@ BEZEL_TEST(xmod_generic_field_init_lambda_2856, t6_lambda_returns_reference_type
         "bz2856_t6",
         "module Lib2856F; "
         "public class Box<T> "
-        "  public v: T; "
+        "  public v: T?; "
         "  public static readonly Seed: int := "
         "    100 + (lambda(x: int) => $\"v{x}\")(7).Length; "
         "end Box;",
@@ -330,7 +330,7 @@ BEZEL_TEST(xmod_generic_field_init_lambda_2856, t7_stored_closure_called_by_impo
         "bz2856_t7",
         "module Lib2856G; "
         "public class Box<T> "
-        "  public v: T; "
+        "  public v: T?; "
         "  public static readonly F: (int) -> int := lambda(x: int) => x + 1; "
         "end Box;",
         "module Main; import Lib2856G; "
@@ -354,7 +354,7 @@ BEZEL_TEST(xmod_generic_field_init_lambda_2856, t8_control_zero_parameter_lambda
         "bz2856_t8",
         "module Lib2856H; "
         "public class Box<T> "
-        "  public v: T; "
+        "  public v: T?; "
         "  public static readonly Seed: int := 100 + (lambda() => 8)(); "
         "end Box;",
         "module Main; import Lib2856H; "
@@ -414,7 +414,7 @@ BEZEL_TEST(xmod_generic_field_init_lambda_2856, t10_unreconstructible_is_a_hard_
                     "  public static readonly K: int := 5; "
                     "end Hidden2856; "
                     "public class Box<T> "
-                    "  public v: T; "
+                    "  public v: T?; "
                     "  public static readonly Seed: int := 100 + Hidden2856.K; "
                     "end Box;");
     if (!compileToObj2856(aSrc.path, aObj.path)) return;

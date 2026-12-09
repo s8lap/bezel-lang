@@ -5,7 +5,7 @@
 //
 // §12.9: `class Box<out T>` — the spec's own counter-example — is rejected.
 
-module M; class Box<out T> private _v: T; public method Get(): T => _v; end Box;
+module M; class Box<out T> private _v: T?; public method Get(): T? => _v; end Box;
 
 // CHECK: :{{[0-9]+}}:{{[0-9]+}}: type parameter `T` may not be marked `out` — variance markers are valid only on an interface's own type parameters
 // CHECK-SAME: (§12.9)

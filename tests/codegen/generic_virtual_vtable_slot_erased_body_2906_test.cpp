@@ -85,7 +85,7 @@ namespace {
 const char* kGBase =
     "class Cell public tag: int := 3; end Cell; "
     "class GBase<T> "
-    "  public v: T; "
+    "  public v: T?; "
     "  public owned cell: Cell := new Cell(); "
     "  public a: int := 41; "
     "  public virtual method Show(): int return a + cell.tag; end Show; "
@@ -114,7 +114,7 @@ BEZEL_TEST(generic_virtual_vtable_slot_2906, undetermined_own_param_via_base_spe
     auto r = runAotChecked(
         std::string("module H; ") + kGBase +
         "class D2<U> : GBase<string> "
-        "  public dv: U; "
+        "  public dv: U?; "
         "  public own: int := 5; "
         "  public override method Show(): int "
         "    return 100 + a + own + cell.tag; "
@@ -143,7 +143,7 @@ BEZEL_TEST(generic_virtual_vtable_slot_2906, two_instantiations_via_one_base_spe
     auto r = runAotChecked(
         std::string("module H; ") + kGBase +
         "class D2<U> : GBase<string> "
-        "  public dv: U; "
+        "  public dv: U?; "
         "  public own: int := 5; "
         "  public override method Show(): int "
         "    return 100 + a + own + cell.tag; "
@@ -182,14 +182,14 @@ BEZEL_TEST(generic_virtual_vtable_slot_2906, inherited_not_overridden_slot_spec_
     auto r = runAotChecked(
         std::string("module H; ") + kGBase +
         "class DOver<U> : GBase<string> "
-        "  public dv: U; "
+        "  public dv: U?; "
         "  public own: int := 5; "
         "  public override method Show(): int "
         "    return 100 + a + own + cell.tag; "
         "  end Show; "
         "end DOver; "
         "class DPlainSub<U> : GBase<string> "
-        "  public pv: U; "
+        "  public pv: U?; "
         "  public pown: int := 6; "
         "end DPlainSub; "
         "class C public static method Main(): int "
@@ -215,13 +215,13 @@ BEZEL_TEST(generic_virtual_vtable_slot_2906, virtual_writes_inherited_field_spec
         "module H; "
         "class Cell public tag: int := 3; end Cell; "
         "class GBase<T> "
-        "  public v: T; "
+        "  public v: T := default(T); "
         "  public owned cell: Cell := new Cell(); "
         "  public a: int := 41; "
         "  public virtual method Bump(): int a := a + 1; return a; end Bump; "
         "end GBase; "
         "class D2<U> : GBase<string> "
-        "  public dv: U; "
+        "  public dv: U := default(U); "
         "  public own: int := 5; "
         "  public override method Bump(): int "
         "    a := a + 100; own := own + 2; cell.tag := cell.tag + 1; "
@@ -252,11 +252,11 @@ BEZEL_TEST(generic_virtual_vtable_slot_2906, three_level_chain_via_root_base_spe
     auto r = runAotChecked(
         std::string("module H; ") + kGBase +
         "class Mid<W> : GBase<string> "
-        "  public mv: W; "
+        "  public mv: W?; "
         "  public m: int := 7; "
         "end Mid; "
         "class Leaf<Z> : Mid<int> "
-        "  public lv: Z; "
+        "  public lv: Z?; "
         "  public l: int := 9; "
         "  public override method Show(): int "
         "    return a + cell.tag + m + l; "
@@ -285,7 +285,7 @@ BEZEL_TEST(generic_virtual_vtable_slot_2906, virtual_body_constructs_own_instant
     auto r = runAotChecked(
         std::string("module H; ") + kGBase +
         "class D2<U> : GBase<string> "
-        "  public dv: U; "
+        "  public dv: U?; "
         "  public own: int := 5; "
         "  public override method Show(): int "
         "    using var inner := new D2<int>(); "
@@ -313,13 +313,13 @@ BEZEL_TEST(generic_virtual_vtable_slot_2906, exactly_once_disposal_loop_spec_28_
     auto r = runAotChecked(
         std::string("module H; ") + kCountedCell +
         "class GBase<T> "
-        "  public v: T; "
+        "  public v: T?; "
         "  public owned cell: Cell := new Cell(); "
         "  public a: int := 41; "
         "  public virtual method Show(): int return a + cell.tag; end Show; "
         "end GBase; "
         "class D2<U> : GBase<string> "
-        "  public dv: U; "
+        "  public dv: U?; "
         "  public own: int := 5; "
         "  public override method Show(): int "
         "    return 100 + a + own + cell.tag; "
@@ -362,8 +362,8 @@ BEZEL_TEST(generic_virtual_vtable_slot_2906, nongeneric_base_generic_override_sp
         "  public virtual method Show(): int return p; end Show; "
         "end Plain; "
         "class G<T> : Plain "
-        "  public v1: T; "
-        "  public v2: T; "
+        "  public v1: T?; "
+        "  public v2: T?; "
         "  public owned cell: Cell := new Cell(); "
         "  public a: int := 41; "
         "  public override method Show(): int "
@@ -392,7 +392,7 @@ BEZEL_TEST(generic_virtual_vtable_slot_2906, control_t_is_int_layout_identical_s
     auto r = runAotChecked(
         std::string("module H; ") + kGBase +
         "class D2<U> : GBase<int> "
-        "  public dv: U; "
+        "  public dv: U := default(U); "
         "  public own: int := 5; "
         "  public override method Show(): int "
         "    return 100 + a + own + cell.tag; "

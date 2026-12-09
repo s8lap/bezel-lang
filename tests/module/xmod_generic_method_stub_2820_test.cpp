@@ -135,7 +135,7 @@ BEZEL_TEST(xmod_generic_method_stub_2820,
     BEZEL_EXPECT_EQ(7, runXmod2820("bz2820_t1",
         "module Lib2820A; "
         "public class Box2820A<T> "
-        "  public v: T; "
+        "  public v: T?; "
         "  public tag: int; "
         "  public method GetTag(): int "
         "    return this.tag; "
@@ -166,7 +166,7 @@ BEZEL_TEST(xmod_generic_method_stub_2820,
     BEZEL_EXPECT_EQ(7, runXmod2820("bz2820_t2",
         "module Lib2820B; "
         "public class Box2820B<T> "
-        "  public v: T; "
+        "  public v: T?; "
         "  public tag: int; "
         "  public method GetTag(): int "
         "    return this.tag; "
@@ -205,7 +205,7 @@ BEZEL_TEST(xmod_generic_method_stub_2820,
     BEZEL_EXPECT_EQ(7, runXmod2820("bz2820_t3",
         "module Lib2820C; "
         "public class Box2820C<T> "
-        "  public v: T; "
+        "  public v: T?; "
         "  public tag: int; "
         "  public method GetTag(): int "
         "    return this.tag; "
@@ -236,7 +236,7 @@ BEZEL_TEST(xmod_generic_method_stub_2820,
     BEZEL_EXPECT_EQ(7, runXmod2820("bz2820_t4",
         "module Lib2820D; "
         "public class Box2820D<T> "
-        "  public v: T; "
+        "  public v: T?; "
         "  public tag: int; "
         "  public method Name(): string "
         "    return \"boxed\"; "
@@ -295,7 +295,7 @@ BEZEL_TEST(xmod_generic_method_stub_2820,
     BEZEL_EXPECT_EQ(7, runXmod2820("bz2820_t6",
         "module Lib2820F; "
         "public class Box2820F<T> "
-        "  public v: T; "
+        "  public v: T?; "
         "  public tag: int; "
         "  public constructor(n: int) "
         "    tag := n + this.Label().Length; "

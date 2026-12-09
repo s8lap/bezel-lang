@@ -301,7 +301,7 @@ BEZEL_TEST(substitute_generic_args_unified_walker_4212,
         "end Derived3Callers4212; "
         "type IdP3Callers4212<T> := T; "
         "class Box3Callers4212<T> "
-        "  public V: T; "
+        "  public V: T := default(T); "
         "end Box3Callers4212; "
         "public static class C "
         "  public static method Main(): int "
@@ -363,7 +363,7 @@ BEZEL_TEST(substitute_generic_args_unified_walker_4212,
     auto r = runAot(
         "module M; "
         "class NestInner4212<T> "
-        "  public V: T; "
+        "  public V: T := default(T); "
         "end NestInner4212; "
         "class NestMiddle4212<T> "
         "  public owned Inner: NestInner4212<T> := new NestInner4212<T>(); "
@@ -400,7 +400,7 @@ BEZEL_TEST(substitute_generic_args_unified_walker_4212,
     auto r = runAot(
         "module M; "
         "class RepBox4212<T> "
-        "  public V: T; "
+        "  public V: T := default(T); "
         "end RepBox4212; "
         "public static class C "
         "  public static method Main(): int "

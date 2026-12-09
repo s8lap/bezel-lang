@@ -178,7 +178,7 @@ const char* kLibShift2821 =
     "  end Seven; "
     "end Helper2821; "
     "public class Box2821<T> "
-    "  public v: T; "
+    "  public v: T := default(T); "
     "  public tag: int; "
     "  public method GetTag(): int "
     "    return this.tag + Helper2821.Zero(); "
@@ -189,6 +189,16 @@ const char* kLibShift2821 =
     "end Box2821;";
 
 }  // namespace
+
+// §7.10 v0.361: the `<string>` cases instantiate Box2821 at a non-defaultable
+// argument, so their copy of the library declares the field `T?` instead of
+// `T := default(T)` (the `<int>`/`<long>` cases keep the placeholder layout).
+static std::string nullableBoxLib2821() {
+    std::string s = kLibShift2821;
+    const std::string from = "public v: T := default(T);";
+    s.replace(s.find(from), from.size(), "public v: T?;");
+    return s;
+}
 
 // ===========================================================================
 // T1 — the issue's shape. `Box2821<string>.GetTag()` is REJECTED with #2821.
@@ -202,7 +212,7 @@ BEZEL_TEST(xmod_imported_generic_layout_gate_2821,
     std::string stem = unique_stem("bz2821_t1_");
     TempFile2821 aSrc((dir / (stem + "_a.bzl")).string());
     TempFile2821 aObj((dir / (stem + "_a.o")).string());
-    writeSource2821(aSrc.path, kLibShift2821);
+    writeSource2821(aSrc.path, nullableBoxLib2821());
     BEZEL_EXPECT_TRUE(compileToObj2821(aSrc.path, aObj.path));
     if (!std::ifstream(aObj.path).good()) return;
 
@@ -360,7 +370,7 @@ BEZEL_TEST(xmod_imported_generic_layout_gate_2821,
     std::string stem = unique_stem("bz2821_t5_");
     TempFile2821 aSrc((dir / (stem + "_a.bzl")).string());
     TempFile2821 aObj((dir / (stem + "_a.o")).string());
-    writeSource2821(aSrc.path, kLibShift2821);
+    writeSource2821(aSrc.path, nullableBoxLib2821());
     BEZEL_EXPECT_TRUE(compileToObj2821(aSrc.path, aObj.path));
     if (!std::ifstream(aObj.path).good()) return;
 
@@ -394,7 +404,7 @@ BEZEL_TEST(xmod_imported_generic_layout_gate_2821,
     writeSource2821(aSrc.path,
         "module Lib2821R; "
         "public class Box2821R<T> "
-        "  public v: T; "
+        "  public v: T?; "
         "  public tag: int; "
         "  public method GetTag(): int "
         "    return this.tag; "

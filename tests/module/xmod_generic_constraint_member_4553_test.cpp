@@ -299,11 +299,11 @@ const char* kCanaryLib4553 =
     "  public static method Compute(): int return 99; end Compute; "
     "end GcHelper4553; "
     "public class GcBox4553<T> "
-    "  public v: T; "
+    "  public v: T?; "
     "  public constructor() end constructor; "
     "  public method GetDirty(): T "
     "    var x := GcHelper4553.Compute(); "
-    "    return this.v; "
+    "    return this.v!; "
     "  end GetDirty; "
     "end GcBox4553; ";
 

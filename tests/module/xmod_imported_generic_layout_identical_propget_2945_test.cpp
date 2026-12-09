@@ -285,7 +285,7 @@ BEZEL_TEST(xmod_imported_generic_layout_identical_propget_2945,
     auto [code, out] = compileImportRun2945(
         "module Lib2945T4; "
         "public class GBox2945T4<T> "
-        "  public _t: T; "
+        "  public _t: T?; "
         "  public _w: int := 0; "
         "  public property P: int "
         "    get => _w + 100; "
@@ -331,7 +331,7 @@ BEZEL_TEST(xmod_imported_generic_layout_identical_propget_2945,
     auto r = compileImportCaptureErr2945(
         "module Lib2945T5; "
         "public class GBox2945T5<T> "
-        "  public _t: T; "
+        "  public _t: T?; "
         "  public property P: T "
         "    get => _t; "
         "    set => do _t := value; end; "

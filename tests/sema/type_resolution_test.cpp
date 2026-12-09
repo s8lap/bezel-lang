@@ -150,7 +150,7 @@ BEZEL_TEST(sema_types, named_type_resolves_to_local_type_symbol) {
 
 BEZEL_TEST(sema_types, generic_type_param_resolves_in_class_scope) {
     auto r = parseAndResolve(
-        "module M; class Box<T> public x: T; end Box;");
+        "module M; class Box<T> public x: T?; end Box;");
     BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
     auto* ref = r.ctx->resolvedType(*firstFieldType(r));
     BEZEL_EXPECT_TRUE(ref != nullptr);

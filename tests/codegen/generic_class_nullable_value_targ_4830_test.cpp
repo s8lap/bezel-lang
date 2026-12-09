@@ -195,7 +195,7 @@ BEZEL_TEST(generic_class_nullable_value_targ_4830, field_store_load_present_and_
     JitResult r = runAotChecked(
         "module M; "
         "public class Holder<T> "
-        "  public f: T; "
+        "  public f: T := default(T); "
         "  public constructor() end constructor; "
         "  public method Set(v: T) f := v; end Set; "
         "  public method Get(): T => f; "

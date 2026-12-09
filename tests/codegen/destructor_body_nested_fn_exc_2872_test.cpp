@@ -59,7 +59,7 @@ BEZEL_TEST(destructor_body_nested_fn_2872, nested_lambdas_generic_owner_spec_28_
     BEZEL_EXPECT_EQ(runFull(
         "module Main; "
         "public class Box<T> "
-        "  public v: T; "
+        "  public v: T?; "
         "  public tag: int; "
         "  public static Trace: int; "
         "  destructor "
@@ -108,7 +108,7 @@ BEZEL_TEST(destructor_body_nested_fn_2872, self_method_call_generic_owner_spec_2
     BEZEL_EXPECT_EQ(runFull(
         "module Main; "
         "public class Box<T> "
-        "  public v: T; "
+        "  public v: T?; "
         "  public tag: int; "
         "  public static Trace: int; "
         "  public method Helper(n: int): int return n * 2; end Helper; "
@@ -159,7 +159,7 @@ BEZEL_TEST(destructor_body_nested_fn_2872, self_method_call_loop_amplified_dispo
     auto r = runAotChecked(
         "module Main; "
         "public class Box<T> "
-        "  public v: T; "
+        "  public v: T?; "
         "  public tag: int; "
         "  public static Made: int; "
         "  public static Gone: int; "

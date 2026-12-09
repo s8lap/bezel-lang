@@ -55,6 +55,7 @@
 // and §8.5-rendering divergences — add call sites here, not new walks.
 
 #include <cstddef>
+#include <optional>
 #include <string_view>
 #include <vector>
 
@@ -251,6 +252,39 @@ inline TypeParamGuarantee typeParamGuarantees(TypeParamConstraintKinds kinds,
         return kinds.hasType() ? TypeParamGuarantee::Undecided
                                : TypeParamGuarantee::No;
     return TypeParamGuarantee::No;
+}
+
+// -- §7.10 "Generics and nullability": a bare-`T` storage slot -------------
+//
+// fix #10182 (§7.10, §7.9, §14.2, §17.11, v0.361): is a FIELD of bare type
+// `name` — a type parameter the enclosing declaration `owner` declares — one
+// §7.9's must-initialize rule reaches? §7.10: "A field or local of bare type
+// `T` under an unconstrained parameter — or of any type the constraints in
+// scope do not establish defaultable (§17.11 ...) — follows §7.9's
+// non-nullable-reference rules (must-initialize, no vacuous `null` default)".
+// §14.2 names the only constraint set that establishes defaultable: "`where
+// T: value, new()`, the constraints that together establish defaultable
+// (§17.11)". Neither half alone does: `value` admits a choice (§17.11: no
+// choice is defaultable) and `new()` admits a class. So the slot is strict
+// unless the parameter carries BOTH.
+//
+// Returns nullopt when `name` is not one of `owner`'s own parameters (an
+// enclosing declaration's parameter seen from a nested type), whose clauses
+// are not in `owner`'s AST — the caller keeps its previous answer there.
+inline std::optional<bool> bareTypeParamFieldIsSevenNineStrict(
+        const ast::TypeDecl& owner, std::string_view name) {
+    bool declared = false;
+    for (const ast::GenericParam& gp : owner.genericParams)
+        if (gp.name == name) { declared = true; break; }
+    if (!declared) return std::nullopt;
+    TypeParamConstraintKinds kinds;
+    for (const ast::GenericConstraint& gc : owner.genericConstraints) {
+        if (gc.typeParam != name) continue;
+        if (!gc.modifierConstraint.empty()) continue;
+        for (const ast::ConstraintItem& item : gc.items)
+            if (!item.kind.empty()) kinds.add(item.kind);
+    }
+    return !(kinds.hasValue() && kinds.has("new"));
 }
 
 }  // namespace bezel::sema

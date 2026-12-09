@@ -173,7 +173,7 @@ BEZEL_TEST(xmod_generic_body_local_2818, t2_generic_not_static_is_the_axis_14_1)
         "bz2818_t2",
         "module Lib2818B; "
         "public class Box<T> "
-        "  public v: T; "
+        "  public v: T?; "
         "  public static method AddOne(i: int): int return i + 1; end AddOne; "
         "  public static method Copy(i: int): int "
         "    var built := $\"xm-{i}\"; return built.Length; "
@@ -219,7 +219,7 @@ BEZEL_TEST(xmod_generic_body_local_2818, t3_local_kinds_all_carried_14_1) {
         "bz2818_t3",
         "module Lib2818C; "
         "public class Box<T> "
-        "  public v: T; "
+        "  public v: T?; "
         "  public static method SumRange(n: int): int "
         "    var acc := 0; "
         "    for var i in 1..n do acc := acc + i; end; "
@@ -283,7 +283,7 @@ BEZEL_TEST(xmod_generic_body_local_2818, t4_string_local_refcount_shapes_4_6) {
         "bz2818_t4",
         "module Lib2818D; "
         "public class Box<T> "
-        "  public v: T; "
+        "  public v: T?; "
         "  public static method StrManyReads(i: int): int "
         "    var s := $\"ab-{i}\"; "
         "    var a := s.Length; var b := s.Length; var c := s.Length; "

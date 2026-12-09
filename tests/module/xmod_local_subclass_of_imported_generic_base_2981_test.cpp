@@ -126,8 +126,8 @@ BEZEL_TEST(xmod_local_subclass_of_imported_generic_base_2981, local_subclass_mat
     int r = compileImportAndRun2981(
         "module BaseLib2981T1; "
         "public class GBase2981T1<T> "
-        "  public _t: T; "
-        "  public _t2: T; "
+        "  public _t: T?; "
+        "  public _t2: T?; "
         "  public _w: int := 21; "
         "end GBase2981T1;",
         "module BaseApp2981T1; import BaseLib2981T1; "
@@ -165,8 +165,8 @@ BEZEL_TEST(xmod_local_subclass_of_imported_generic_base_2981, local_exception_su
     int r = compileImportAndRun2981(
         "module BaseLib2981T2; "
         "public class GExB2981T2<T>: Exception "
-        "  public _t: T; "
-        "  public _t2: T; "
+        "  public _t: T?; "
+        "  public _t2: T?; "
         "  public W: int; "
         "  public constructor(n: int) base(\"gb\"); "
         "    W := n; "

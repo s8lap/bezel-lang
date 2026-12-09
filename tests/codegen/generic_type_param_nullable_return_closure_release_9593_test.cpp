@@ -185,7 +185,7 @@ end Program;
 const char* kStoringCallee = R"BZL(
 module M;
 public class Box<T>
-  public V: T;
+  public V: T?;
   public constructor(v: T) end constructor;
 end Box;
 public class Program

@@ -395,7 +395,7 @@ BEZEL_TEST(xmod_generic_dtor_body_2855, t16_declined_reconstruction_reads_zero_2
         "  public n: int; "
         "end Hidden2855; "
         "public class Box<T> "
-        "  public v: T; "
+        "  public v: T?; "
         "  public tag: int; "
         "  public static Trace: int; "
         "  destructor "

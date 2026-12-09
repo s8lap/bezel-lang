@@ -200,7 +200,7 @@ const char* kLib2841 =
     "  end Bump; "
     "end Recon2841; "
     "public class NoStatic2841<T> "
-    "  public v: T; "
+    "  public v: T?; "
     "  public static method Make(): int "
     "    return Helper2841.Seven(); "
     "  end Make; "

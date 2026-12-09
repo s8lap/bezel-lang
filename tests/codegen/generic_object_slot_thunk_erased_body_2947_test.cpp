@@ -115,8 +115,8 @@ namespace {
 const char* kGBaseToString =
     "class Cell public tag: int := 3; end Cell; "
     "class GBase<T> "
-    "  public v: T; "
-    "  public v2: T; "
+    "  public v: T?; "
+    "  public v2: T?; "
     "  public owned cell: Cell := new Cell(); "
     "  public a: int := 41; "
     "  public override method ToString(): string "
@@ -127,8 +127,8 @@ const char* kGBaseToString =
 const char* kGBaseHash =
     "class Cell public tag: int := 3; end Cell; "
     "class GBase<T> "
-    "  public v: T; "
-    "  public v2: T; "
+    "  public v: T?; "
+    "  public v2: T?; "
     "  public owned cell: Cell := new Cell(); "
     "  public a: int := 41; "
     "  public override method GetHashCode(): int "
@@ -142,8 +142,8 @@ const char* kGBaseHash =
 const char* kGBaseEquals =
     "class Cell public tag: int := 3; end Cell; "
     "class GBase<T> "
-    "  public v: T; "
-    "  public v2: T; "
+    "  public v: T?; "
+    "  public v2: T?; "
     "  public owned cell: Cell := new Cell(); "
     "  public a: int := 41; "
     "  public override method Equals(other: Object?): bool "
@@ -417,8 +417,8 @@ BEZEL_TEST(generic_object_slot_thunk_2947, no_override_keeps_default_thunk_spec_
     auto r = runAotChecked(
         "module H9; "
         "class GPlain<T> "
-        "  public v: T; "
-        "  public v2: T; "
+        "  public v: T?; "
+        "  public v2: T?; "
         "  public a: int := 41; "
         "end GPlain; "
         "class C public static method Main(): int "
