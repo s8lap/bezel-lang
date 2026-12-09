@@ -101,6 +101,14 @@
 
 set -uo pipefail
 
+# The AOT bincache store fsync is OFF for lane runs: the mode the gate has run
+# in since #3690 (#3669; the harness verifies each entry's `.sz` on read in
+# its place). MEASURED 2026-12-09 16:10 NZDT: with it on, every test-slot
+# holder sat in D state in btrfs log commits (wait_log_commit) on the shared
+# NVMe (2.1k writes/s, 23 ms write wait), 33 test runs queued 4-7 min behind 6
+# slots. An explicit BEZEL_AOT_STORE_FSYNC in the caller's environment wins.
+export BEZEL_AOT_STORE_FSYNC="${BEZEL_AOT_STORE_FSYNC:-0}"
+
 # --- locate the repo/worktree root (so this works from any agent worktree) ----
 ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || {
   echo "agent_check: not inside a git worktree" >&2; exit 2; }

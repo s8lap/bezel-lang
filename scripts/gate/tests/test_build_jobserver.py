@@ -365,5 +365,58 @@ class LivenessTest(unittest.TestCase):
             self.assertFalse(bj.alive(d), "pidfile outlived the daemon")
 
 
+class TestSlotsSizeTest(unittest.TestCase):
+    """The test pool's size: BEZEL_TEST_SLOTS, else the slots dir's one-line
+    `size` file (the operator's durable knob, read by test_token.sh too),
+    else DEFAULT_TEST_SLOTS."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="bz-slots-size-")
+        self.old = os.environ.pop("BEZEL_TEST_SLOTS", None)
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+        if self.old is not None:
+            os.environ["BEZEL_TEST_SLOTS"] = self.old
+        else:
+            os.environ.pop("BEZEL_TEST_SLOTS", None)
+
+    def _script_size(self):
+        # test_token.sh's own reading of the size, extracted from the script so
+        # the two readers cannot drift apart unnoticed.
+        script = os.path.join(os.path.dirname(os.path.dirname(
+            os.path.dirname(os.path.abspath(__file__)))), "test_token.sh")
+        src = open(script).read()
+        start = src.index('_n="${BEZEL_TEST_SLOTS:-}"')
+        end = src.index("esac", start) + len("esac")
+        sh = '_sdir="$1"\n' + src[start:end] + '\necho "$_n"\n'
+        out = subprocess.run(["bash", "-c", sh, "x", self.dir],
+                             capture_output=True, text=True, env=os.environ)
+        return int(out.stdout.strip())
+
+    def test_default_without_file_or_env(self):
+        self.assertEqual(bj.test_slots_size(self.dir), bj.DEFAULT_TEST_SLOTS)
+        self.assertEqual(self._script_size(), bj.DEFAULT_TEST_SLOTS)
+
+    def test_size_file(self):
+        with open(os.path.join(self.dir, "size"), "w") as f:
+            f.write("10\n")
+        self.assertEqual(bj.test_slots_size(self.dir), 10)
+        self.assertEqual(self._script_size(), 10)
+
+    def test_env_beats_file(self):
+        with open(os.path.join(self.dir, "size"), "w") as f:
+            f.write("10\n")
+        os.environ["BEZEL_TEST_SLOTS"] = "3"
+        self.assertEqual(bj.test_slots_size(self.dir), 3)
+        self.assertEqual(self._script_size(), 3)
+
+    def test_garbage_file_falls_back(self):
+        with open(os.path.join(self.dir, "size"), "w") as f:
+            f.write("lots\n")
+        self.assertEqual(bj.test_slots_size(self.dir), bj.DEFAULT_TEST_SLOTS)
+        self.assertEqual(self._script_size(), bj.DEFAULT_TEST_SLOTS)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -336,9 +336,16 @@ def test_slots_dir(d: str) -> str:
     return os.environ.get("BEZEL_TEST_SLOTS_DIR") or os.path.join(d, "test-slots")
 
 
-def test_slots_size() -> int:
-    """The test pool's size as test_token.sh reads it from the same variable."""
+def test_slots_size(slots_dir: str | None = None) -> int:
+    """The test pool's size as test_token.sh reads it: BEZEL_TEST_SLOTS, else
+    the one-line `size` file in the slots dir, else DEFAULT_TEST_SLOTS."""
     v = os.environ.get("BEZEL_TEST_SLOTS", "")
+    if not v and slots_dir:
+        try:
+            with open(os.path.join(slots_dir, "size")) as f:
+                v = f.readline().strip()
+        except OSError:
+            v = ""
     return int(v) if v.isdigit() and int(v) > 0 else DEFAULT_TEST_SLOTS
 
 
@@ -586,7 +593,7 @@ def status(d: str) -> int:
     print(f"build_jobserver: available={obs.available} held={obs.held} "
           f"tok_held={obs.tok_held} tok_wait={obs.tok_wait} "
           f"builds={obs.builds} jobs={int(n) + obs.builds} "
-          f"clang={clang} tests={tests} test_slots={test_slots_size()} "
+          f"clang={clang} tests={tests} test_slots={test_slots_size(test_slots_dir(d))} "
           f"test_held={test_held} test_wait={test_wait} "
           f"tests_holding={tests_holding} tests_wait={tests_wait} "
           f"tokens={n} pid={pid} fifo={p['fifo']}")

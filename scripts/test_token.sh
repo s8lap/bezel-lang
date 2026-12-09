@@ -104,7 +104,13 @@ _test_gone() { read -r -t 0 -u 0; }
 
 _js="${BEZEL_JOBSERVER_DIR:-/var/tmp/bezel-scratch/jobserver}"
 _sdir="${BEZEL_TEST_SLOTS_DIR:-$_js/test-slots}"
-_n="${BEZEL_TEST_SLOTS:-6}"
+# The pool size: BEZEL_TEST_SLOTS, else the machine-wide `size` file in the
+# slots dir (one line, a positive integer; the operator's durable knob, read
+# by build_jobserver.py status too), else 6. A file, not only the variable,
+# because a lane's environment is fixed at dispatch and every worktree runs
+# its own copy of this script: the file retunes the pool for all of them.
+_n="${BEZEL_TEST_SLOTS:-}"
+[ -n "$_n" ] || { read -r _n < "$_sdir/size"; } 2>/dev/null || _n=""
 case "$_n" in ''|*[!0-9]*|0) _n=6 ;; esac
 _q="$_sdir/queue"
 [ -d "$_q" ] || mkdir -p "$_q" 2>/dev/null
