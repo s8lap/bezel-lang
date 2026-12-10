@@ -4997,8 +4997,31 @@ std::string methodSignatureString(std::string_view name,
 // overload above for a local candidate: the same last-segment spelling) and
 // falls back to the loader's resolved `TypeRef`, rendered by this file's own
 // `typeNameForDiag`, when there is not.
-std::string methodSignatureString(std::string_view name,
-                                  const MethodSymbol& ms) {
+//
+// fix #10534 (§22.6 *Overloading*, §11.1, §11.2, §5.2, v0.361): §22.6
+// resolves and REPORTS over the SUBSTITUTED signatures — "Applicability over
+// the (substituted) signatures", then "Exact-match ranking over the
+// applicable candidates" — so the candidates it cites are the SUBSTITUTED
+// ones.
+//
+// The rendering above reads the DECLARED parameter list, so a member of a
+// generic interface was cited with the interface's OWN type-parameter name:
+// `IA<T>.Get(v: T)` was cited `Get(T)`. §11.1 admits a generic interface at two
+// or more instantiations, and §11.2 substitutes the implementing type's
+// argument for each of the interface's type parameters — so ONE declaration
+// read at TWO bounds (`where E: IA<long>, IA<double>`) was cited TWICE, with
+// the SAME string. The reader could not tell the two candidates apart, and
+// §22.6's own remedy ("adding an explicit cast to an argument so that exactly
+// one candidate becomes an exact match") could not be applied to them.
+//
+// `substParams` holds each parameter's SUBSTITUTED type — the one the ranking
+// grades the argument against (`paramTypeAtReceiver`) — or null when a
+// parameter has none. A parameter whose substituted spelling EQUALS its
+// declared spelling is printed exactly as before, so a candidate the
+// substitution does not touch keeps its byte-identical text.
+std::string methodSignatureString(
+    std::string_view name, const MethodSymbol& ms,
+    const std::vector<const TypeRef*>& substParams = {}) {
     std::string s(name);
     s += '(';
     const std::size_t n = formalParamCount(ms);
@@ -5006,14 +5029,21 @@ std::string methodSignatureString(std::string_view name,
         if (j) s += ", ";
         std::string_view mod = formalParamModifier(ms, j);
         if (!mod.empty()) { s += std::string(mod); s += ' '; }
-        if (const ast::Type* at = formalParamDeclType(ms, j)) {
-            s += spelledTypeForSignature(at);
-            continue;
+        const ast::Type* at = formalParamDeclType(ms, j);
+        const TypeRef* rt = formalParamResolvedType(ms, j);
+        const std::string declared =
+            at ? spelledTypeForSignature(at)
+               : (rt ? spelledResolvedTypeForSignature(rt) : std::string("?"));
+        const TypeRef* sub = j < substParams.size() ? substParams[j] : nullptr;
+        if (sub) {
+            const std::string substituted =
+                spelledResolvedTypeForSignature(sub);
+            if (substituted != declared) {
+                s += substituted;
+                continue;
+            }
         }
-        if (const TypeRef* rt = formalParamResolvedType(ms, j))
-            s += spelledResolvedTypeForSignature(rt);
-        else
-            s += "?";
+        s += declared;
     }
     s += ')';
     return s;
@@ -7515,7 +7545,34 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
             argTypeRows[c].push_back(at);
             argIdxRows[c].push_back(ai);
         }
-        candNames[c] = methodSignatureString(initial->name, *cands[c]);
+        // fix #10534 (§22.6 *Overloading*, §11.1, §11.2, §5.2, v0.361): the
+        // candidate is cited by its SUBSTITUTED signature — the types the
+        // ranking above graded the arguments against. The DECLARED parameter
+        // list spells a generic interface's member with the interface's own
+        // type parameter (`IA<T>.Get(v: T)` reads `Get(T)`), so a member read
+        // at TWO bounds was cited TWICE with the SAME string and the reader
+        // could not tell the candidates apart.
+        //
+        // The substitution is the receiver's own (`paramTypeAtReceiver`, the
+        // one the ranking applies): for a receiver that is a bare type
+        // parameter it is the bound's arguments (§11.2), and for a receiver
+        // that is a generic class it is the receiver's own arguments (§14.1).
+        // The method's OWN type parameters are NOT substituted here — those
+        // are bound by inference at the call (§14.5), and §22.6 cites the
+        // candidate overload itself.
+        {
+            const std::size_t np = sema::formalParamCount(*cands[c]);
+            std::vector<const TypeRef*> substParams(np, nullptr);
+            for (std::size_t j = 0; j < np; ++j) {
+                const ast::Type* at = sema::formalParamDeclType(*cands[c], j);
+                const TypeRef* pt =
+                    at ? ctx_.resolvedType(*at)
+                       : sema::formalParamResolvedType(*cands[c], j);
+                substParams[j] = paramTypeAtReceiver(pt, cands[c]);
+            }
+            candNames[c] =
+                methodSignatureString(initial->name, *cands[c], substParams);
+        }
     }
     // fix #6722: leave every argument at its own static type. A row above
     // keeps its candidate's re-type; the ranking below grades from the
