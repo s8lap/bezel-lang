@@ -296,10 +296,12 @@ enum class DeclLessBuiltinIfaceConformance { Conforms, Rejects, Defer };
 DeclLessBuiltinIfaceConformance candidateConformsToDeclLessBuiltinIface(
     const TypeRef* arg, const TypeRef* bound);
 
-// fix #10486 (spec §14.2 *Interface conformance* rule 5, stdlib §2.8 / §2.9 /
-// §9, v0.361): does this PRIMITIVE type argument conform to this COMPARISON
-// interface bound — `IComparable<Q>` / `IEquatable<Q>` — judged by the
-// STANDARD LIBRARY's own declarations?
+// fix #10486 / #10564 (spec §14.2 *Interface conformance* rule 5, stdlib §2.8
+// / §2.9 / §2.19 / §9, v0.361): does this PRIMITIVE type argument conform to
+// this STDLIB-PROVIDED interface bound — `IComparable<Q>` / `IEquatable<Q>`
+// (the COMPARISON family) or `INumber<Q>` / `ISteppable<Q>` / `IParsable<Q>`
+// (the STATIC ABSTRACTIONS) — judged by the STANDARD LIBRARY's own
+// declarations?
 //
 // The verdict is three-valued, so a shape this predicate cannot decide is
 // DEFERRED (the house rule: a refusal needs a decided answer, never a guess):
@@ -307,9 +309,12 @@ DeclLessBuiltinIfaceConformance candidateConformsToDeclLessBuiltinIface(
 //   * `Conforms` — the standard library declares this primitive at this
 //     instantiation (stdlib §2.8: "The stdlib's primitives and `string`
 //     conform to `IComparable<T>`/`IEquatable<T>` at their own type only
-//     (`Int32: IComparable<int>`, …); both interfaces are invariant"), so the
-//     argument satisfies the bound — `int` at `IComparable<int>`, `string` at
-//     `IEquatable<string>`;
+//     (`Int32: IComparable<int>`, …); both interfaces are invariant"; stdlib
+//     §2.19: the numeric tower conforms to `INumber<T>`/`ISteppable<T>`/
+//     `IParsable<T>`, and `char` to `ISteppable<char>`/`IParsable<char>`), so
+//     the argument satisfies the bound — `int` at `IComparable<int>`, `string`
+//     at `IEquatable<string>`, `int` at `INumber<int>`, `char` at
+//     `ISteppable<char>`;
 //   * `Rejects` — the bound names an instantiation at which this primitive
 //     does NOT conform: another primitive (`int` at `IComparable<long>`), a
 //     stdlib value builtin (`int` at `IComparable<TimeSpan>`), or any other
@@ -318,7 +323,7 @@ DeclLessBuiltinIfaceConformance candidateConformsToDeclLessBuiltinIface(
 //   * `Defer` — the question is not this predicate's to answer: the bound's
 //     argument is an OPEN type-parameter marker (`where S: IComparable<T>`),
 //     whose substitution may be this primitive, or the bound's head is not one
-//     of the two comparison interfaces (the other synthesized built-in
+//     of the five interfaces above (the other synthesized built-in
 //     interfaces keep their own verdicts).
 //
 // THE STANDARD LIBRARY'S DECLARATIONS (docs/Bezel_Standard_Library.md, v0.361)
@@ -337,24 +342,51 @@ DeclLessBuiltinIfaceConformance candidateConformsToDeclLessBuiltinIface(
 // (`Boolean` declares no `IComparable` conformance at all — stdlib §9.4 —
 // so `bool` is refused at the comparison interface, `IComparable<bool>`.)
 //
+// THE STATIC ABSTRACTIONS (stdlib §2.19, v0.361) — the second family, with
+// its OWN authority and its OWN own-type rule:
+//
+//   line 1232  public interface INumber<T> where T: INumber<T>
+//   line 1242  public interface ISteppable<T> where T: ISteppable<T>
+//   line 1248  public interface IParsable<T> where T: IParsable<T>
+//
+//   Conformances (stdlib §2.19): "`byte`, `sbyte`, `short`, `ushort`, `int`,
+//   `uint`, `long`, `ulong`, `float`, `double`, `decimal` conform to all
+//   three; `char` to `ISteppable<char>` and `IParsable<char>`" — and each
+//   interface's OWN declaration is self-referential (`where T: INumber<T>`),
+//   so a CONFORMER IS THE TYPE ARGUMENT ITSELF: `int` conforms to
+//   `INumber<int>` and to no other instantiation.
+//
 // WHY A NEW PREDICATE AND NOT A CHANGE TO #1867's TABLE. The historical table
 // (`TypeRef::primitiveConformsToBuiltinInstanceIface`, TypeRef.hpp) answers
-// the same question for the case where the bound's argument is itself a
-// PRIMITIVE, and DEFERS when the argument is anything else — a named type, a
-// type parameter. That deferral is the DEFECT #10486 reports: a bound spelled
-// with another stdlib type (`IComparable<TimeSpan>`) left the question
+// the COMPARISON family's question for the case where the bound's argument is
+// itself a PRIMITIVE, and DEFERS when the argument is anything else — a named
+// type, a type parameter. That deferral is the DEFECT #10486 reports: a bound
+// spelled with another stdlib type (`IComparable<TimeSpan>`) left the question
 // undecided, so the primitive was admitted. This predicate keeps the
 // historical table for the primitive-argument case and decides the NAMED
 // argument case beside it, so the two cannot drift apart.
 //
+// fix #10564 (stdlib §2.19, v0.361): the STATIC ABSTRACTIONS joined this
+// predicate. Their table (`TypeRef::primitiveConformsToStaticIface`,
+// TypeRef.hpp) is TWO-VALUED — it answers only "does this primitive conform
+// to this static abstraction AT ALL" — and it has no named-argument case, so
+// a bound spelled with another type (`INumber<TimeSpan>`) left the question
+// undecided and the primitive was ADMITTED. The static family reads its own
+// authority (stdlib §2.19) here, beside the comparison family's (stdlib §2.8
+// / §2.9), so that the four §14.2 / §26.5.1 sites read ONE answer for BOTH
+// families.
+//
 // Exposed as a free function so the type NAMING site
-// (`Resolver::checkOneConstraint`, src/sema/TypeResolution_Checks.cpp) and
-// the type-argument CALL site (`ExprTC::checkMethodGenericConstraints`,
-// src/sema/ExprTypecheck_Calls.cpp) read the SAME answer and the two cannot
-// drift.
-enum class PrimComparisonIfaceConformance { Conforms, Rejects, Defer };
+// (`Resolver::checkOneConstraint`, src/sema/TypeResolution_Checks.cpp), the
+// type-argument CALL site (`ExprTC::checkMethodGenericConstraints`,
+// src/sema/ExprTypecheck_Calls.cpp), the §14.2 *type-parameter bounds*
+// reader (`primitiveRejectedByBuiltinInterfaceSubstitution`,
+// src/sema/ExprTypecheck_Calls.cpp) and the §26.5.1 applicability filter
+// (`extPrimitiveBuiltinBoundViolated`, src/sema/ExprTypecheck.cpp) read the
+// SAME answer and cannot drift.
+enum class PrimStdlibIfaceConformance { Conforms, Rejects, Defer };
 
-PrimComparisonIfaceConformance primitiveConformsToComparisonIface(
+PrimStdlibIfaceConformance primitiveConformsToStdlibIface(
     PrimitiveType p, std::string_view ifaceHead,
     const std::vector<TypeRef*>& boundArgs);
 

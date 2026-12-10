@@ -13596,23 +13596,106 @@ StdlibValueBuiltinIfaceConformance stdlibValueBuiltinConformsToBuiltinIface(
                : StdlibValueBuiltinIfaceConformance::Rejects;
 }
 
-// fix #10486 (spec §14.2 *Interface conformance* rule 5, stdlib §2.8 / §2.9 /
-// §9, v0.361): does this PRIMITIVE type argument conform to this COMPARISON
-// interface bound — `IComparable<Q>` / `IEquatable<Q>` — judged by the
-// STANDARD LIBRARY's own declarations?
+// fix #10564 (stdlib §2.19, v0.361): does this PRIMITIVE conform to this
+// STATIC ABSTRACTION at this instantiation — `INumber<Q>` / `ISteppable<Q>` /
+// `IParsable<Q>`?
 //
-// The full rationale and the standard library's table live at the declaration
+// TWO RULES, both from the standard library:
+//
+//   * WHICH primitives conform at all (stdlib §2.19's conformance list): the
+//     numeric tower (`byte`…`decimal`) conforms to all three; `char` to
+//     `ISteppable<char>` and `IParsable<char>` only; `string` and `bool` to
+//     none. The compiler's own table (`TypeRef::primitiveConformsToStaticIface`,
+//     TypeRef.hpp) IS that list, and it is two-valued — it answers only this
+//     question;
+//   * AT WHICH instantiation (stdlib §2.19's own declarations): each of the
+//     three interfaces declares itself self-referential — `public interface
+//     INumber<T> where T: INumber<T>` — so a CONFORMER IS THE TYPE ARGUMENT
+//     ITSELF. `int` conforms to `INumber<int>` and to no other instantiation,
+//     exactly as the comparison family's own-type rule does (stdlib §2.8).
+//
+// The verdict is three-valued, so a shape this predicate cannot decide is
+// DEFERRED (the house rule: a refusal needs a decided answer, never a guess):
+//
+//   * `Conforms` — the primitive conforms at this instantiation;
+//   * `Rejects` — the bound names an instantiation at which this primitive
+//     does NOT conform (another primitive, another concrete named type), or the
+//     primitive conforms to this static abstraction at NO instantiation;
+//   * `Defer` — the bound's argument is an OPEN type-parameter marker
+//     (`where S: INumber<T>`), whose substitution may be this primitive, or a
+//     shape this predicate cannot decide.
+//
+// THE NAMED ARGUMENT CASE, three ways — the same three the comparison family
+// reads (#10486):
+//
+//   * an OPEN type-parameter marker (`where S: INumber<T>`) — DEFERRED;
+//   * a Named spelling of a PRIMITIVE (the §3.4 PascalCase aliases:
+//     `INumber<Int32>` is `INumber<int>`) — decided as the primitive it names;
+//   * any other CONCRETE named type — a stdlib value builtin (`TimeSpan`,
+//     `DateTime`, …), a user record — REFUSED: the interface is invariant and
+//     its own declaration is self-referential, so `int` is not an
+//     `INumber<TimeSpan>`.
+static PrimStdlibIfaceConformance primitiveConformsToStaticAbstractionIface(
+    PrimitiveType p, std::string_view ifaceHead,
+    const std::vector<TypeRef*>& boundArgs) {
+    // Rule 1: does this primitive conform to this static abstraction AT ALL?
+    if (!primitiveConformsToStaticIface(p, ifaceHead))
+        return PrimStdlibIfaceConformance::Rejects;
+    // Rule 2: at which instantiation?
+    if (boundArgs.size() != 1 || !boundArgs[0])
+        return PrimStdlibIfaceConformance::Defer;
+    const TypeRef* a = boundArgs[0];
+    if (a->kind == TypeRef::Kind::Primitive) {
+        // A nullable argument is §7's question — §14.2's type bound excludes
+        // every nullable type argument — and an UNKNOWN primitive is no
+        // answer at all: both DEFER.
+        if (a->nullable || a->primitive == PrimitiveType::None)
+            return PrimStdlibIfaceConformance::Defer;
+        return a->primitive == p ? PrimStdlibIfaceConformance::Conforms
+                                 : PrimStdlibIfaceConformance::Rejects;
+    }
+    if (a->kind != TypeRef::Kind::Named)
+        return PrimStdlibIfaceConformance::Defer;  // a type param / nullable
+    // An OPEN type-parameter marker: the substitution may be this primitive,
+    // and the marker establishes no conformance of its own.
+    if (isBoundParamMarker(a))
+        return PrimStdlibIfaceConformance::Defer;
+    // A Named spelling of a PRIMITIVE — the §3.4 PascalCase aliases
+    // (`Int32` for `int`). A ref with a DECLARATION is a USER type of that
+    // name, not the primitive: §3.4 reserves the primitive names, so only the
+    // declaration-less shape is read here.
+    if (!a->declaration) {
+        PrimitiveType q = primitiveFromName(namedLeafName(a));
+        if (q != PrimitiveType::None)
+            return q == p ? PrimStdlibIfaceConformance::Conforms
+                          : PrimStdlibIfaceConformance::Rejects;
+    }
+    // Any other CONCRETE named type: the interface is INVARIANT and its own
+    // declaration is self-referential, so `int` does not satisfy
+    // `INumber<TimeSpan>`.
+    return PrimStdlibIfaceConformance::Rejects;
+}
+
+// fix #10486 / #10564 (spec §14.2 *Interface conformance* rule 5, stdlib §2.8
+// / §2.9 / §2.19 / §9, v0.361): does this PRIMITIVE type argument conform to
+// this STDLIB-PROVIDED interface bound — the COMPARISON family
+// (`IComparable<Q>` / `IEquatable<Q>`) or the STATIC ABSTRACTIONS
+// (`INumber<Q>` / `ISteppable<Q>` / `IParsable<Q>`) — judged by the STANDARD
+// LIBRARY's own declarations?
+//
+// The full rationale and the standard library's tables live at the declaration
 // (sema/TypeBoundConformance.hpp). The shape of the answer:
 //
-//   * the HEAD is one of the two comparison interfaces the standard library
-//     declares the primitives at (`IComparable` / `IEquatable`). The OTHER
-//     synthesized built-in interfaces keep their own verdicts — the
-//     historical table refuses `IEqualityComparer` / `IReadOnlySpan` for
-//     every primitive (stdlib §2.18 / §4.16: no primitive's declaration
-//     lists them);
-//   * the BOUND'S ARGUMENT must be this primitive ITSELF (stdlib §2.8: the
-//     primitives conform "at their own type only"; both interfaces are
-//     INVARIANT).
+//   * the STATIC ABSTRACTIONS read their own authority first (stdlib §2.19):
+//     the numeric tower conforms to all three, `char` to `ISteppable` and
+//     `IParsable` only, and each interface's own declaration is
+//     self-referential (`where T: INumber<T>`), so a conformer IS the type
+//     argument itself;
+//   * the COMPARISON family reads #1867's historical table
+//     (`TypeRef::primitiveConformsToBuiltinInstanceIface`), which answers the
+//     PRIMITIVE-argument case outright and DEFERS whenever the bound's
+//     argument is not ITSELF a primitive — and decides the NAMED-argument case
+//     beside it.
 //
 // THE HISTORICAL TABLE DECIDES THE PRIMITIVE-ARGUMENT CASE.
 // `TypeRef::primitiveConformsToBuiltinInstanceIface` (#1867) answers exactly
@@ -13641,32 +13724,38 @@ StdlibValueBuiltinIfaceConformance stdlibValueBuiltinConformsToBuiltinIface(
 // The concrete/concrete question is asked of the ARGUMENT alone, so it needs
 // no conformance walk — the standard library's own declaration table IS the
 // authority (stdlib §9), exactly as §14.2 rule 5 says.
-PrimComparisonIfaceConformance primitiveConformsToComparisonIface(
+PrimStdlibIfaceConformance primitiveConformsToStdlibIface(
     PrimitiveType p, std::string_view ifaceHead,
     const std::vector<TypeRef*>& boundArgs) {
+    // The STATIC ABSTRACTIONS (stdlib §2.19) — their own table, their own
+    // own-type rule.
+    if (ifaceHead == "INumber" || ifaceHead == "ISteppable" ||
+        ifaceHead == "IParsable")
+        return primitiveConformsToStaticAbstractionIface(p, ifaceHead,
+                                                         boundArgs);
     // The historical table first: it decides the heads it knows and the
     // primitive-argument case outright.
     switch (primitiveConformsToBuiltinInstanceIface(p, ifaceHead, boundArgs)) {
         case PrimBuiltinIfaceConformance::Conforms:
-            return PrimComparisonIfaceConformance::Conforms;
+            return PrimStdlibIfaceConformance::Conforms;
         case PrimBuiltinIfaceConformance::Rejects:
-            return PrimComparisonIfaceConformance::Rejects;
+            return PrimStdlibIfaceConformance::Rejects;
         case PrimBuiltinIfaceConformance::Defer:
             break;
     }
     // The table DEFERRED: either the head is not a comparison interface, or
     // the bound's argument is not a decided concrete primitive.
     if (ifaceHead != "IComparable" && ifaceHead != "IEquatable")
-        return PrimComparisonIfaceConformance::Defer;
+        return PrimStdlibIfaceConformance::Defer;
     if (boundArgs.size() != 1 || !boundArgs[0])
-        return PrimComparisonIfaceConformance::Defer;
+        return PrimStdlibIfaceConformance::Defer;
     const TypeRef* a = boundArgs[0];
     if (a->kind != TypeRef::Kind::Named)
-        return PrimComparisonIfaceConformance::Defer;  // a type param / nullable
+        return PrimStdlibIfaceConformance::Defer;  // a type param / nullable
     // An OPEN type-parameter marker: the substitution may be this primitive,
     // and the marker establishes no conformance of its own.
     if (isBoundParamMarker(a))
-        return PrimComparisonIfaceConformance::Defer;
+        return PrimStdlibIfaceConformance::Defer;
     // A Named spelling of a PRIMITIVE — the §3.4 PascalCase aliases
     // (`Int32` for `int`, `String` for `string`). A ref with a DECLARATION
     // is a USER type of that name, not the primitive: §3.4 reserves the
@@ -13674,14 +13763,14 @@ PrimComparisonIfaceConformance primitiveConformsToComparisonIface(
     if (!a->declaration) {
         PrimitiveType q = primitiveFromName(namedLeafName(a));
         if (q != PrimitiveType::None)
-            return q == p ? PrimComparisonIfaceConformance::Conforms
-                          : PrimComparisonIfaceConformance::Rejects;
+            return q == p ? PrimStdlibIfaceConformance::Conforms
+                          : PrimStdlibIfaceConformance::Rejects;
     }
     // Any other CONCRETE named type: the standard library declares this
     // primitive's conformance at its OWN type only (stdlib §2.8 / §2.9), and
     // both interfaces are invariant — so `int` does not satisfy
     // `IComparable<TimeSpan>`.
-    return PrimComparisonIfaceConformance::Rejects;
+    return PrimStdlibIfaceConformance::Rejects;
 }
 
 // fix #10467 / #10466 (spec §14.2 *Interface conformance* rules 1-4 and 7,
@@ -15785,30 +15874,25 @@ void Resolver::checkOneConstraint(SourceLocation useSite,
         if (bound->kind != TypeRef::Kind::Named || !bound->declaration) {
             return;
         }
-        // stdlib §2.19 / §11.8 (v0.176, #807): a PRIMITIVE argument against one
-        // of the static-abstraction bounds (INumber/ISteppable/IParsable) is
-        // decided by the compiler-provided conformance table — the numeric
-        // tower conforms to all three, `char` to ISteppable/IParsable only,
-        // everything else (string, bool, Object) to none.
+        // §14.2 clause 5 (v0.196) + stdlib §2.8 / §2.9 / §2.19 (v0.361): a
+        // PRIMITIVE argument against a builtin-interface bound is decided by
+        // the compiler-provided conformance table the standard library's own
+        // declarations are read into — the numeric tower conforms to all three
+        // static abstractions, `char` to ISteppable/IParsable only, everything
+        // else (string, bool, Object) to none; and the comparison family at
+        // the primitives' OWN type only.
         if (arg->kind == TypeRef::Kind::Primitive) {
             std::string_view bn = bound->declaration->name;
-            if ((bn == "INumber" || bn == "ISteppable" || bn == "IParsable") &&
-                bound->declaration == ctx_.builtinInterfaceSym(bn)) {
-                if (arg->nullable ||
-                    !primitiveConformsToStaticIface(arg->primitive, bn))
-                    report(boundText());
-                return;
-            }
             // per §14.2 clause 5 v0.196: a primitive conforms ONLY to the
             // interfaces its stdlib declaration lists plus the §11.8
-            // compiler-provided abstractions (handled above) — all of which are
-            // compiler-known builtin interfaces (IComparable/IEquatable/
-            // IEqualityComparer/IReadOnlySpan carry a synthesized decl via
-            // builtinInterfaceSym). A bound resolving to any OTHER declaration —
-            // a USER-declared interface or class, or a builtin class — is one a
-            // primitive can never conform to (primitives cannot declare
-            // conformances); reject rather than defer. Mirrors the method-call-
-            // site check in ExprTypecheck_Calls.cpp.
+            // compiler-provided abstractions — all of which are compiler-known
+            // builtin interfaces (IComparable/IEquatable/IEqualityComparer/
+            // IReadOnlySpan/INumber/ISteppable/IParsable carry a synthesized
+            // decl via builtinInterfaceSym). A bound resolving to any OTHER
+            // declaration — a USER-declared interface or class, or a builtin
+            // class — is one a primitive can never conform to (primitives cannot
+            // declare conformances); reject rather than defer. Mirrors the
+            // method-call-site check in ExprTypecheck_Calls.cpp.
             if (bound->declaration != ctx_.builtinInterfaceSym(bn)) {
                 report(boundText());
                 return;
@@ -15832,12 +15916,25 @@ void Resolver::checkOneConstraint(SourceLocation useSite,
             // §2.8). So `int` does NOT satisfy `IComparable<TimeSpan>`, and
             // the bound spelled with another stdlib type is REFUSED.
             //
+            // fix #10564 (spec §14.2 *Interface conformance* rule 5, stdlib
+            // §2.19, v0.361): the STATIC ABSTRACTIONS read the same shared
+            // predicate, and their own declarations are SELF-REFERENTIAL —
+            // "public interface INumber<T> where T: INumber<T>" — so a conformer
+            // IS the type argument itself: `int` conforms to `INumber<int>` and
+            // to no other instantiation, and `int` does NOT satisfy
+            // `INumber<TimeSpan>`.
+            //
             // The predicate is SHARED with the type-argument CALL site
             // (`ExprTC::checkMethodGenericConstraints`,
-            // src/sema/ExprTypecheck_Calls.cpp), so the two cannot drift.
-            if (primitiveConformsToComparisonIface(
-                    arg->primitive, bn, bound->genericArgs) ==
-                PrimComparisonIfaceConformance::Rejects)
+            // src/sema/ExprTypecheck_Calls.cpp), with the §14.2 *type-parameter
+            // bounds* reader
+            // (`primitiveRejectedByBuiltinInterfaceSubstitution`,
+            // src/sema/ExprTypecheck_Calls.cpp) and with the §26.5.1
+            // applicability filter (`extPrimitiveBuiltinBoundViolated`,
+            // src/sema/ExprTypecheck.cpp), so the four sites cannot drift.
+            if (primitiveConformsToStdlibIface(arg->primitive, bn,
+                                               bound->genericArgs) ==
+                PrimStdlibIfaceConformance::Rejects)
                 report(boundText());
             return;
         }

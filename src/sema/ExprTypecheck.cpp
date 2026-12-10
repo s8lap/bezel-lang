@@ -27,7 +27,7 @@
 #include "sema/SubstArgs.hpp"  // fix #4212: shared generic-substitution walker (§14.1 / §27.8, v0.298)
 #include "sema/SpanFamily.hpp"      // fix #9272: isSpanFamilyHead — the §3.3 / §4.14 / §4.15 span-view heads (§9.1 / §9.4)
 #include "sema/Symbol.hpp"
-#include "sema/TypeBoundConformance.hpp"  // fix #10502: the §14.2 bound-adherence predicates (primitiveConformsToComparisonIface) — the ONE primitive-conformance answer
+#include "sema/TypeBoundConformance.hpp"  // fix #10502: the §14.2 bound-adherence predicates (primitiveConformsToStdlibIface) — the ONE primitive-conformance answer
 #include "sema/TypeRef.hpp"
 #include "sema/TypeResolution.hpp"
 #include "sema/WithFamily.hpp"  // fix #9481: withSourceKind — the `with` source's DECLARED kind (§9.5 / §3.6 rule 2)
@@ -20164,18 +20164,19 @@ static std::string spellExtWhereClause(
 // interface bound it DEFERS ("it may conform via a shape not modeled here"),
 // and the shape IS modeled.
 //
-// The tables are the SAME ones the §14.2 instantiation-site check reads
-// (`primitiveConformsToStaticIface` in sema/TypeRef.hpp for the static
-// abstractions, and — since fix #10502 — the SHARED
-// `primitiveConformsToComparisonIface` (sema/TypeBoundConformance.hpp) for
-// the instance interfaces), so this filter and the type-instantiation check
+// The tables are the SAME ones the §14.2 instantiation-site check reads —
+// the SHARED three-valued predicate (`primitiveConformsToStdlibIface`,
+// sema/TypeBoundConformance.hpp), which answers for BOTH families: the
+// STATIC ABSTRACTIONS (stdlib §2.19) and the instance interfaces
+// (stdlib §2.8 / §2.9) — so this filter and the type-instantiation check
 // cannot disagree about which primitive satisfies which builtin interface.
 //
-// A head the tables do NOT decide DEFERS (the candidate KEEPS) — the sound
-// direction this filter has always had ("a candidate that MIGHT apply is never
-// dropped", §26.4). The scope is the BUILTIN interfaces only: a user-declared
-// bound is already decided by `groundSatisfiesTypeBound`'s declaration-based
-// walk, and a builtin bound the tables do not know keeps.
+// A head the predicate does NOT decide DEFERS (the candidate KEEPS) — the
+// sound direction this filter has always had ("a candidate that MIGHT apply
+// is never dropped", §26.4). The scope is the BUILTIN interfaces only: a
+// user-declared bound is already decided by `groundSatisfiesTypeBound`'s
+// declaration-based walk, and a builtin bound the predicate does not know
+// keeps.
 static bool extPrimitiveBuiltinBoundViolated(SemaContext& ctx,
                                              const TypeRef* arg,
                                              const TypeRef* bound) {
@@ -20190,45 +20191,26 @@ static bool extPrimitiveBuiltinBoundViolated(SemaContext& ctx,
     // The bound must be the SYNTHESIZED builtin interface, not a user-declared
     // type that happens to share its name.
     if (bound->declaration != ctx.builtinInterfaceSym(head)) return false;
-    // stdlib §2.19 / §11.8 (v0.176, #807): the static-abstraction interfaces
-    // — the numeric tower conforms to all three, `char` to ISteppable/IParsable
-    // only, everything else (string, bool, Object) to none.
-    if (head == "INumber" || head == "ISteppable" || head == "IParsable") {
-        if (!primitiveConformsToStaticIface(arg->primitive, head)) return true;
-        // `where T: INumber<T>` (stdlib §2.19): a primitive conforms at its
-        // OWN type alone, so `int` is not an `INumber<long>`. The bound's
-        // argument may still name the block's free type variable (it is not
-        // substituted here), in which case it cannot decide the question and
-        // the candidate KEEPS.
-        if (bound->genericArgs.size() == 1 && bound->genericArgs[0] &&
-            bound->genericArgs[0]->kind == TypeRef::Kind::Primitive &&
-            !bound->genericArgs[0]->nullable)
-            return bound->genericArgs[0]->primitive != arg->primitive;
-        return false;
-    }
-    // stdlib §9.1–§9.6 / §14.2 clause 5 (v0.196): the instance builtin
-    // interfaces — `IComparable<P>` for every primitive except `bool`,
-    // `IEquatable<P>` for every primitive, and none for the comparer/span
-    // heads.
-    //
-    // fix #10502 (§26.5.1 / §14.2 clause 5, stdlib §2.8 / §2.9, v0.361): read
-    // the SHARED three-valued predicate #10486 introduced
-    // (`primitiveConformsToComparisonIface`, sema/TypeBoundConformance.hpp),
-    // not #1867's historical table. The table DEFERS when the bound's
-    // argument is not ITSELF a primitive, so a NAMED argument
-    // (`IComparable<TimeSpan>`) left the question undecided and the
-    // candidate KEPT — the §26.5.1 applicability filter then admitted a
-    // block whose `where` clause the receiver does NOT satisfy. The shared
-    // predicate decides the named argument beside the primitive one: a
-    // Named spelling of a PRIMITIVE (§3.4's PascalCase alias — `Int32` for
-    // `int`) is decided as that primitive, an OPEN type-parameter marker
-    // DEFERS (the candidate KEEPS), and any other CONCRETE named type
-    // REJECTS — stdlib §2.8 / §2.9: the primitives and `string` conform to
-    // `IComparable<T>`/`IEquatable<T>` at their OWN type only, and both
-    // interfaces are invariant.
-    return primitiveConformsToComparisonIface(arg->primitive, head,
-                                               bound->genericArgs) ==
-           PrimComparisonIfaceConformance::Rejects;
+    // fix #10502 (§26.5.1 / §14.2 clause 5, stdlib §2.8 / §2.9, v0.361) and
+    // fix #10564 (§26.5.1 / §14.2 clause 5, stdlib §2.19, v0.361): read the
+    // SHARED three-valued predicate #10486 introduced
+    // (`primitiveConformsToStdlibIface`, sema/TypeBoundConformance.hpp) — not
+    // #1867's historical table and not the two-valued static table. Both
+    // DEFERR when the bound's argument is not ITSELF a primitive, so a NAMED
+    // argument (`IComparable<TimeSpan>`, `INumber<TimeSpan>`) left the
+    // question undecided and the candidate KEPT — the §26.5.1 applicability
+    // filter then admitted a block whose `where` clause the receiver does NOT
+    // satisfy. The shared predicate decides the named argument beside the
+    // primitive one: a Named spelling of a PRIMITIVE (§3.4's PascalCase alias
+    // — `Int32` for `int`) is decided as that primitive, an OPEN
+    // type-parameter marker DEFERS (the candidate KEEPS), and any other
+    // CONCRETE named type REJECTS — stdlib §2.8 / §2.9 and §2.19: the
+    // primitives conform to `IComparable<T>`/`IEquatable<T>` and to
+    // `INumber<T>`/`ISteppable<T>`/`IParsable<T>` at their OWN type only, and
+    // every one of those interfaces is invariant.
+    return primitiveConformsToStdlibIface(arg->primitive, head,
+                                          bound->genericArgs) ==
+           PrimStdlibIfaceConformance::Rejects;
 }
 
 // fix #10197 (§26.5.1 / §26.4 / §14.2 *A type parameter as the type argument*,
