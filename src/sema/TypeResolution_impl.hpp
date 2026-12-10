@@ -1254,6 +1254,53 @@ private:
         const ast::GenericConstraint* d,
         const ImportedGenericConstraint* b);
 
+    // fix #10495 (§14.2, v0.361): the constraint set an `override` INHERITS
+    // for one of its own type parameters — read through the base chain and
+    // re-expressed in the DERIVING class's scope.
+    //
+    // §14.2: "An `override` of a generic method ... inherits the overridden
+    // ... declaration's constraints. Omitting the `where` clauses is the
+    // recommended spelling and means exactly the inherited set; the clauses
+    // may instead be restated in an equivalent form", and "the inherited set
+    // is read under the implemented interface's or overridden base's
+    // substitution, its method type parameters renamed positionally".
+    struct InheritedConstraint {
+        // Is the set KNOWN? The EMPTY set is known (the chain declares no
+        // clause at any level — a written clause would then ADD one); an
+        // UNKNOWN set (an imported base whose side table is absent — stale
+        // metadata) leaves the check skipped, the safe direction
+        // (CLAUDE.md rule 4).
+        bool known = false;
+        // The clause that WRITES the set: a same-module ancestor's own
+        // `where` clause, or an imported ancestor's reconstructed set (the
+        // module side table — the exporter already materialized that set up
+        // the chain and re-expressed it in the owning class's scope,
+        // #8678).
+        const ast::GenericConstraint* clause = nullptr;
+        const ImportedGenericConstraint* imported = nullptr;
+        // The writing scope's names, re-expressed in the deriving class's
+        // scope: the base chain's class arguments composed hop by hop.
+        std::unordered_map<std::string_view, TypeRef*> subst;
+        // The writing method's own type parameter at this position — the name
+        // §14.2's positional rename rewrites.
+        std::string_view paramName;
+    };
+
+    // fix #10495: the inherited set for the type parameter at position `gi`
+    // of the overridden member. Fills `out`; `out.known` says whether the
+    // set is known at all.
+    void inheritedConstraintForParam(MethodSymbol* derived, MethodSymbol* base,
+                                     std::size_t gi, InheritedConstraint& out);
+
+    // fix #10495: does the override's own `where` clause restate the
+    // inherited set exactly (§14.2's "restated in an equivalent form")?
+    // `derivedParamName` is the override's own type parameter at this
+    // position — the name §14.2's positional rename writes the inherited
+    // method's parameter under.
+    bool restatedSetMatchesInherited(const ast::GenericConstraint* derivedClause,
+                                     const InheritedConstraint& inherited,
+                                     std::string_view derivedParamName);
+
     // Build the base-class generic substitution map (base class T → the
     // concrete arg the derived class binds it to) for an override pair, e.g.
     // Container<T> base, IntBox : Container<int> → {T → int}. Shared by

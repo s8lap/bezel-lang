@@ -7964,6 +7964,248 @@ static void materializeConstraintUpChain(
     }
 }
 
+// fix #10495 (§14.2, v0.361): a TypeRef for a METHOD's own type parameter —
+// the target of §14.2's positional rename of the inherited set's method type
+// parameters ("the inherited set is read under the implemented interface's or
+// overridden base's substitution, its method type parameters renamed
+// positionally").
+//
+// A substitution is by NAME (`sema::substituteGenericArgs` keys on the
+// bare-parameter head), so the deriving declaration's parameter needs a
+// TypeRef of its own — and the resolver mints one only for a spelling it
+// RESOLVED, which an override's own clause never provides when the inherited
+// set names the parameter.
+//
+// The same shape as `ExprTC::typeParamTypeRef` (ExprTypecheck.cpp) and
+// `ModuleMetadataBuilder::methodTypeParamRef`: a Named ref with no
+// declaration, an astNode carrying the name, and the `Param` binding, so
+// every reader that identifies a bare-parameter reference by
+// `TypeRef::headName` / `isResolvedTypeParam` reads it identically. The node
+// is leaked on purpose, as the other two copies are: a compiler's synthetic
+// AST node lives for the whole compilation.
+static TypeRef* methodTypeParamRef(SemaContext& ctx, std::string_view name) {
+    auto* stored = new std::string(name);
+    auto* qn = new ast::QualifiedName;
+    qn->parts.push_back(*stored);
+    auto* node = new ast::Type;
+    node->kind = ast::TypeKind::Named;
+    node->name.reset(qn);
+    TypeRef* tr = ctx.makeTypeRef();
+    tr->kind = TypeRef::Kind::Named;
+    tr->declaration = nullptr;
+    tr->astNode = node;
+    tr->typeParam = TypeRef::TypeParamBinding::Param;
+    return tr;
+}
+
+// fix #10495 (§14.2, v0.361): a `where` clause's items as two bags — the
+// SPECIAL constraints (and §14.4's modifier form) as strings, the TYPE
+// bounds as the TypeRefs the resolver resolved them to. The bags are
+// compared order-insensitively (§14.2: "the same constraint set per type
+// parameter, compared order-insensitively").
+static void collectClauseItems(const ast::GenericConstraint* gc,
+                               std::vector<std::string_view>& specs,
+                               std::vector<TypeRef*>& types,
+                               SemaContext& ctx) {
+    if (!gc) return;
+    for (const ast::ConstraintItem& item : gc->items) {
+        if (item.kind == "type") {
+            types.push_back(item.typeArg ? ctx.resolvedType(*item.typeArg)
+                                         : nullptr);
+        } else if (!item.kind.empty()) {
+            specs.push_back(item.kind);
+        }
+    }
+    if (!gc->modifierConstraint.empty())
+        specs.push_back(gc->modifierConstraint);
+}
+
+// fix #10495 (§14.2, v0.361): the constraint set an `override` inherits for
+// the type parameter at position `gi`.
+//
+// §14.2: "An `override` of a generic method ... inherits the overridden ...
+// declaration's constraints. Omitting the `where` clauses is the recommended
+// spelling and means exactly the inherited set" — so the inherited set is the
+// one the NEAREST ancestor that WRITES a clause declares, and a chain of
+// omissions (each level omitting the clause, the recommended spelling) is
+// climbed to the level that writes one. It is read "under the ... overridden
+// base's substitution": every base level's class arguments composed hop by
+// hop, so `class D: G2<Num>` over `class G2<W>: G<W>` reads G's `X` as
+// `Num` — the set the DERIVING class's scope names.
+//
+// An IMPORTED member carries no AST clause of its own (the loader's
+// reconstruction renders the type parameters but not the constraints —
+// #8678), so its set rides the module side table; the exporter already
+// materialized that set up the chain and re-expressed it in the owning
+// class's scope (#8678), so the same substitution applies here.
+//
+// The ancestor is identified by FULL SIGNATURE (the same `overrideParamsMatch`
+// predicate `materializeConstraintUpChain` above uses), so a same-arity
+// sibling of a different shape declared before the real one is not mistaken
+// for it (#5091's hazard).
+void Resolver::inheritedConstraintForParam(MethodSymbol* derived,
+                                            MethodSymbol* base,
+                                            std::size_t gi,
+                                            InheritedConstraint& out) {
+    if (!derived || !base) return;
+    MethodSymbol* cur = base;
+    // The writing scope's names, re-expressed in the DERIVING class's scope.
+    // The first hop is the one the override's own signature comparison
+    // already uses (the base class's type parameters, bound to the arguments
+    // the deriving class writes); the later hops are composed as the walk
+    // climbs.
+    std::unordered_map<std::string_view, TypeRef*> subst;
+    buildBaseGenericSubst(derived, base, subst);
+    // The chain is finite — a class's base chain is acyclic (§12.10's
+    // well-foundedness check) — so the depth bound is a backstop only.
+    for (std::size_t depth = 0; cur && depth < 64; ++depth) {
+        TypeSymbol* cls = cur->parent;
+        if (!cls) return;
+        const ast::MethodDecl* curDecl = nullptr;
+        if (!ctx_.isImported(cur)) {
+            // SEAM-ACCESSOR: the both-sources arm of §14.2's inherited set.
+            // The read is GATED on `ctx_.isImported(cur)`: an imported
+            // member's `decl` is the loader's RECONSTRUCTION (a method stub,
+            // or the re-parsed body) and carries NO `where` clause (#8678),
+            // so its constraint set is read from the module side table below
+            // instead — the cast never runs for an imported member, so it
+            // cannot answer "no clause" for one that declares one.
+            curDecl = dynamic_cast<const ast::MethodDecl*>(cur->decl);
+        }
+        if (!curDecl) {
+            // An IMPORTED member (or one the loader rebuilt): the set rides
+            // the side table. An absent table is stale metadata — the check
+            // is skipped (the safe direction, CLAUDE.md rule 4).
+            const auto* iGCs = ctx_.importedGenericConstraints(cur);
+            if (!iGCs || gi >= iGCs->size()) return;
+            out.known = true;
+            out.imported = &(*iGCs)[gi];
+            out.paramName = (*iGCs)[gi].typeParam;
+            out.subst = std::move(subst);
+            return;
+        }
+        if (gi >= curDecl->genericParams.size()) return;
+        const std::string_view curName = curDecl->genericParams[gi].name;
+        const ast::GenericConstraint* cc = nullptr;
+        for (const auto& gc : curDecl->genericConstraints)
+            if (gc.typeParam == curName) { cc = &gc; break; }
+        if (cc) {
+            out.known = true;
+            out.clause = cc;
+            out.paramName = curName;
+            out.subst = std::move(subst);
+            return;
+        }
+        // Omitted at this level (§14.2's recommended spelling): climb to the
+        // class base's same-signature member. The class base is the first
+        // CLASS entry of `baseTypes` (the remaining entries are interfaces —
+        // `TypeSymbol::baseTypes`), the same rule the ancestor BFS that
+        // picked the overridden member walks.
+        std::size_t baseIdx = 0;
+        while (baseIdx < cls->baseTypes.size() &&
+               (!cls->baseTypes[baseIdx] ||
+                cls->baseTypes[baseIdx]->kind != ast::TypeDeclKind::Class))
+            ++baseIdx;
+        if (baseIdx >= cls->baseTypes.size()) break;
+        TypeSymbol* baseCls = cls->baseTypes[baseIdx];
+        if (!baseCls) break;
+        MethodSymbol* anc = nullptr;
+        for (Symbol* mem : baseCls->members) {
+            auto* ms = dynamic_cast<MethodSymbol*>(mem);
+            if (!ms || ms->isOperator || ms->name != cur->name ||
+                ms->params.size() != cur->params.size() ||
+                ms->genericParams.size() != cur->genericParams.size())
+                continue;
+            if (overrideParamsMatch(cur, ms)) { anc = ms; break; }
+        }
+        if (!anc) break;
+        // Compose the next hop: the ancestor class's type parameters, bound
+        // to the arguments written in `cls`'s scope and re-expressed in the
+        // deriving class's scope.
+        std::unordered_map<std::string_view, TypeRef*> next;
+        TypeRef* ref = (baseIdx < cls->baseTypeRefs.size())
+                           ? cls->baseTypeRefs[baseIdx] : nullptr;
+        if (ref)
+            for (std::size_t k = 0; k < baseCls->genericParams.size() &&
+                     k < ref->genericArgs.size(); ++k) {
+                auto* gp = dynamic_cast<GenericParamSymbol*>(
+                    baseCls->genericParams[k]);
+                if (!gp) continue;
+                next[gp->name] = applyGenericSubst(ref->genericArgs[k], subst);
+            }
+        subst = std::move(next);
+        cur = anc;
+    }
+    // The chain ends with no clause at any level: the inherited set is EMPTY
+    // — a known set, so a written clause is an ADDED constraint (§14.2).
+    out.known = true;
+}
+
+// fix #10495 (§14.2, v0.361): does the override's own `where` clause restate
+// the inherited set exactly?
+//
+// §14.2 admits a restatement "in an equivalent form — the same constraint set
+// per type parameter, compared order-insensitively and after type-alias
+// resolution (§27.8)". Both sides are read in the DERIVING class's scope (the
+// inherited set under the base chain's substitution, §14.2), so the type
+// bounds are compared in that one scope — two class type parameters are told
+// apart by their spelling there (`typeRefEqualSameScope`, #6315), which the
+// blind compare cannot do.
+bool Resolver::restatedSetMatchesInherited(
+        const ast::GenericConstraint* derivedClause,
+        const InheritedConstraint& inherited,
+        std::string_view derivedParamName) {
+    if (!derivedClause) return true;  // no clause — inherits exactly (legal)
+    // The substitution that re-expresses the inherited set in the deriving
+    // class's scope: the base chain's class arguments, plus §14.2's
+    // positional rename of the writing method's own type parameter.
+    std::unordered_map<std::string_view, TypeRef*> subst = inherited.subst;
+    if (!inherited.paramName.empty()) {
+        // A method's own type parameter shadows a same-named class one
+        // (§2.7's scope rule), so the rename REPLACES the class entry.
+        subst.erase(inherited.paramName);
+        if (inherited.paramName != derivedParamName)
+            subst[inherited.paramName] = methodTypeParamRef(ctx_, derivedParamName);
+    }
+    std::vector<std::string_view> derSpecs, inhSpecs;
+    std::vector<TypeRef*> derTypes, inhTypes;
+    collectClauseItems(derivedClause, derSpecs, derTypes, ctx_);
+    if (inherited.clause) {
+        collectClauseItems(inherited.clause, inhSpecs, inhTypes, ctx_);
+        for (TypeRef*& t : inhTypes) t = applyGenericSubst(t, subst);
+    } else if (inherited.imported) {
+        inhSpecs = inherited.imported->specialConstraints;
+        for (TypeRef* t : inherited.imported->constraintTypes)
+            inhTypes.push_back(applyGenericSubst(t, subst));
+    }
+    if (derSpecs.size() != inhSpecs.size()) return false;
+    if (derTypes.size() != inhTypes.size()) return false;
+    std::vector<bool> usedSpec(inhSpecs.size(), false);
+    for (std::string_view s : derSpecs) {
+        bool matched = false;
+        for (std::size_t j = 0; j < inhSpecs.size(); ++j) {
+            if (usedSpec[j] || s != inhSpecs[j]) continue;
+            usedSpec[j] = true;
+            matched = true;
+            break;
+        }
+        if (!matched) return false;
+    }
+    std::vector<bool> usedType(inhTypes.size(), false);
+    for (TypeRef* t : derTypes) {
+        bool matched = false;
+        for (std::size_t j = 0; j < inhTypes.size(); ++j) {
+            if (usedType[j]) continue;
+            if (!typeRefEqualSameScope(t, inhTypes[j])) continue;
+            usedType[j] = true;
+            matched = true;
+            break;
+        }
+        if (!matched) return false;
+    }
+    return true;
+}
+
 void Resolver::checkOverrideSignatureMatch(MemberSymbol* derivedSym,
                                            MemberSymbol* baseSym) {
     auto* derived = dynamic_cast<MethodSymbol*>(derivedSym);
@@ -8251,21 +8493,29 @@ void Resolver::checkOverrideSignatureMatch(MemberSymbol* derivedSym,
             }
             continue;
         }
+        // fix #10495 (§14.2, v0.361): the inherited set is read through the
+        // FULL base chain and re-expressed in the DERIVING class's scope, so
+        // a clause that restates THAT set restates the inherited one in an
+        // equivalent form (§14.2: "the clauses may instead be restated in an
+        // equivalent form — the same constraint set per type parameter").
+        //
+        // Before the fix the comparison read the IMMEDIATE base's clause as
+        // written in the BASE's scope (`IBox<X>`, `IBox<W>`) and compared it
+        // with the override's clause as written in the DERIVING class's scope
+        // (`IBox<Num>`) — two different sets, so an exact restatement was
+        // rejected. A chained omission (the immediate base omitting the
+        // clause, §14.2's recommended spelling) made it worse: the
+        // comparison ran against the EMPTY set.
+        //
+        // An UNKNOWN inherited set (an imported base whose side table is
+        // absent — stale metadata) skips the check, the safe direction
+        // (CLAUDE.md rule 4); an EMPTY one (the chain declares no clause at
+        // all) is known, and a written clause is then an ADDED constraint.
+        InheritedConstraint inherited;
+        inheritedConstraintForParam(derived, base, gi, inherited);
         bool mismatch = false;
-        if (bDecl) {
-            // Same-module base: AST-vs-AST comparison.
-            std::string_view bName = bDecl->genericParams[gi].name;
-            const ast::GenericConstraint* bc = nullptr;
-            for (const auto& gc : bDecl->genericConstraints)
-                if (gc.typeParam == bName) { bc = &gc; break; }
-            mismatch = !constraintSetsEquivalent(dc, bc);
-        } else {
-            // #2391: IMPORTED base — consult the side table populated by
-            // ModuleLoader from MetaMember::genericParams.
-            mismatch = !derivedConstraintMatchesImported(
-                dc, gi < importedGCs->size() ? &(*importedGCs)[gi]
-                                             : nullptr);
-        }
+        if (inherited.known)
+            mismatch = !restatedSetMatchesInherited(dc, inherited, dName);
         if (mismatch) {
             ctx_.diagnostics().report(
                 Severity::Error, derived->declLoc,
