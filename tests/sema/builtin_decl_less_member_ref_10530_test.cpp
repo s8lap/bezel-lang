@@ -34,9 +34,13 @@
 //
 // ORACLE. `runAot`. The reject rows assert the SPECIFIC diagnostic text and
 // that the program did NOT run, so an unrelated compile error cannot pass and
-// the base's silent acceptance (which SEGFAULTS) cannot pass either. The
-// control row asserts EXACT stdout — a VALUE oracle, never "no diagnostic was
-// produced" — so a fix that over-rejects a real member fails here.
+// the base's silent acceptance (which SEGFAULTS) cannot pass either.
+//
+// There is NO control row here: a control that admits a DECLARED member is
+// green on the base arm as well as on the tip, so it pins nothing for THIS
+// fix (lane contract §7 / §19a) and belongs in the conformance corpus. It is
+// filed with this fix's probe set, as a corpus candidate — see the ADMITTING
+// TWIN at the foot of this file.
 
 #include <string>
 
@@ -46,6 +50,7 @@
 
 using bezel::test::JitResult;
 using bezel::test::diagnosticMessageContains;
+using bezel::test::diagnosticMessageCount;
 using bezel::test::failedAtCompileTimeWithRealLocation;
 using bezel::test::runAot;
 
@@ -131,14 +136,50 @@ BEZEL_TEST(builtin_decl_less_member_ref_10530,
         "no member `Xyz` on built-in type `CancellationTokenSource`");
 }
 
+// ROW 5 — ONE DIAGNOSTIC AT ONE SITE: the call layer's own richer refusal
+// stands ALONE (§26.5 rule 2, v0.361).
+//
+// The call layer answers a member of a declaration-less built-in with a
+// RICHER diagnostic for the heads whose instance members it enumerates —
+// "no member `M` on `TaskScope`; documented surface: ..." (§6.10) — and it
+// draws it from `typeCall`, i.e. AFTER the member access was visited. Asking
+// this file's refusal at the member-access site therefore drew BOTH, at one
+// site, for one program; the refusal now DEFERS to the call layer, which
+// asks it LAST, so the richer diagnostic stands alone.
+//
+// The oracle is the COUNT: `diagnosticMessageCount` counts occurrences
+// across the driver's whole captured stderr (a reject packs every line into
+// one diagnostic), so it distinguishes "reported once" from "reported twice"
+// — the shape `diagnosticMessageContains` cannot see.
+//
+// Pre-fix:  TWO diagnostics at the site (the generic one and the richer one).
+// Post-fix: ONE — the richer one.
+BEZEL_TEST(builtin_decl_less_member_ref_10530,
+           one_diagnostic_at_a_call_site_spec_26_5_rule_2) {
+    JitResult r = runAot(
+        mainWith("var ts: TaskScope := new TaskScope(); ",
+                 "ts.DisposeAsync(); "));
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
+    // The call layer's own refusal, still drawn.
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(
+        r, "no member `DisposeAsync` on `TaskScope`; documented surface:"));
+    // ... and it is the ONLY one at the site: the generic refusal is not
+    // drawn beside it.
+    BEZEL_EXPECT_EQ(diagnosticMessageCount(r, "no member `DisposeAsync`"), 1);
+    BEZEL_EXPECT_EQ(
+        diagnosticMessageCount(r, "on built-in type `TaskScope`"), 0);
+}
+
 // The ADMITTING TWIN of ROW 1 — the DECLARED members of the very same
 // surface still read, and read the right value — is NOT a row of this file: it
 // is green on the base arm as well as on the tip, so it is not a regression
 // test for THIS fix (lane contract §7 / §19a). It lives with the fix's probe
 // set, as a corpus candidate:
 //
-//   /var/tmp/bezel-scratch/r45-m86-builtin-unknown-member-ref/probes/
-//     corpus-candidates/cc01_cts_declared_member_still_reads.bzl
-//     corpus-candidates/cc02_stopwatch_declared_members_still_read.bzl
+//   /var/tmp/bezel-scratch/r45-m86-ff1/probes/corpus-candidates/
+//     cc01_cts_declared_member_still_reads.bzl
+//     cc02_stopwatch_declared_members_still_read.bzl
+//     cc03_mutex_declared_member_still_read.bzl
 //
-// (both compile and run on the base and on the tip, and print "False").
+// (all compile and run on the base and on the tip, and print "False").

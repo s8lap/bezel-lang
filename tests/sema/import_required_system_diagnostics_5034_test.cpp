@@ -216,9 +216,19 @@ BEZEL_TEST(sema_import_required_system_diagnostics_5034,
     // CancellationToken (auto-imported, §2.3) used in a no-op check — proves
     // the change is scoped to System.Diagnostics only, not a blanket name
     // ban.
+    //
+    // fix #10530 (stdlib §6.1, §26.5 rule 2, v0.361): the no-op check reads
+    // `IsCancellationRequested` — a member stdlib §6.1 DECLARES on
+    // `CancellationToken` (`None`, `IsCancellationRequested`,
+    // `ThrowIfCancellationRequested`, `Register`). The former spelling read
+    // `CanBeCanceled`, which §6.1 does NOT declare, so #10530's refusal
+    // ("no member `CanBeCanceled` on built-in type `CancellationToken`")
+    // rejected this row — the row tests the §2.3 import rule, not the
+    // member surface, so it reads a DECLARED member now and still exercises
+    // the same import gate.
     auto r = runAotChecked(prog5034(
         "    var t: CancellationToken := CancellationToken.None;\n"
-        "    if t.CanBeCanceled then return 1; end if;\n"
+        "    if t.IsCancellationRequested then return 1; end if;\n"
         "    return 0;\n",
         /*importDiag=*/false));
     BEZEL_EXPECT_TRUE(r.ran);

@@ -763,6 +763,14 @@ private:
     // (the specific callee node), so a stale value never yields a false positive.
     // Saved/restored around each callee visit.
     const ast::Expr* calleeOfCallCtx_ = nullptr;
+    // fix #10530 (§26.5 rule 2, §27.6, v0.361): the CALL CALLEES whose
+    // unknown-member refusal was DEFERRED to the call layer — the member
+    // accesses the call layer may answer with its own RICHER diagnostic ("no
+    // member `M` on `R`; documented surface: ..."), so the two must not both
+    // speak at one site. Identity-based (the member-access node), so a nested
+    // call cannot disturb another call's entry; pushed by the member-access
+    // layer and consumed by the call layer's own ask.
+    std::vector<const ast::MemberAccessExpr*> deferredUnknownBuiltinCallees_;
     // fix #8360 (§26.5 rule 2 / §27.6, v0.361): the MEMBER ACCESSES whose
     // receiver NAMES A TYPE and whose member name has a STATIC overload — the
     // accesses §26.5 rule 2 resolves against the type's static members, so
@@ -6966,6 +6974,12 @@ private:
                                          std::size_t errorsBefore);
     void checkUnknownBuiltinMemberAccess(const ast::NullCondMemberExpr& nm,
                                          std::size_t errorsBefore);
+    // fix #10530 (§26.5 rule 2, §27.6, v0.361): the DEFERRED refusal, asked
+    // by the CALL layer AFTER its own per-instance member diagnostics — so a
+    // head whose refusal the call layer draws keeps that (richer) diagnostic
+    // and this generic one does not double up at the same site.
+    void checkUnknownBuiltinMemberAtCall(const ast::CallExpr& ce,
+                                         std::size_t errorsBeforeCall);
     void checkBuiltinClosedRecordMember(const ast::MemberAccessExpr& ma,
                                         std::size_t errorsBefore);
     // fix #9184 (stdlib §2.1 / §7.4, §26.5 rule 2, v0.359): the closed

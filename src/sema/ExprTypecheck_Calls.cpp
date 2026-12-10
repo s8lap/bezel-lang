@@ -1051,7 +1051,7 @@ std::string builtinRecordSurfaceReason(std::string_view head,
         const std::string h(head), m(mbr);
         return "no member `" + m + "` on built-in type `" + h +
                "`: stdlib \xC2\xA7" + std::string(s.section) +
-               " (v0.350) declares `" + h + "` with a closed member "
+               " (v0.361) declares `" + h + "` with a closed member "
                "surface and `" + m + "` is not on it, no \xC2\xA7""26.5 "
                "extension block whose head applies to `" + h + "` declares "
                "a member named `" + m + "`, and the "

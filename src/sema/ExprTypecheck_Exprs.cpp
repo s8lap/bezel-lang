@@ -5021,11 +5021,65 @@ void ExprTC::checkUnknownBuiltinMemberAccess(
     const std::string reason =
         builtinUnknownBuiltinMemberReason(ma.target.get(), ma.member);
     if (reason.empty()) return;
+    // fix #10530 (§26.5 rule 2, §27.6, v0.361): a CALL CALLEE's refusal
+    // belongs to the CALL layer, which answers a member of a declaration-less
+    // built-in with a RICHER diagnostic for the heads whose instance members
+    // it enumerates — and draws it from `typeCall`, i.e. AFTER this member
+    // access was visited. Asking the refusal HERE drew BOTH at one site.
+    // So the refusal DEFERS to the call layer, which asks it again once its
+    // own diagnostics are on the record (`checkUnknownBuiltinMemberAtCall`).
+    if (&ma == calleeOfCallCtx_) {
+        deferredUnknownBuiltinCallees_.push_back(&ma);
+        return;
+    }
     // The MemberAccessExpr span is degenerate (line 0) when the access is a
     // call callee (`x.M()`); fall back to the receiver's span — the same
     // location discipline `checkBuiltinClosedRecordMember` uses.
     auto loc = ma.span.begin;
     if (loc.line == 0) loc = ma.target->span.begin;
+    ctx_.diagnostics().report(Severity::Error, loc, reason);
+}
+
+// fix #10530 (§26.5 rule 2, §27.6, v0.361): the DEFERRED refusal, asked by
+// the CALL layer once its own diagnostics are on the record.
+//
+// WHY THE DEFERRAL. The call layer answers a member of a declaration-less
+// built-in with a RICHER diagnostic than this one — "no member `M` on `R`;
+// documented surface: ..." — for the heads whose instance members it
+// enumerates (§6.10 `TaskScope`, §6.9 `Channel<T>`, §6.4 `Atomic<T>`, §6.2
+// `Mutex`, §6.3 `Semaphore`, §2.16 `Shared<T>` / `Weak<T>`, §2.15 the
+// serializers, §4.14 / §4.15 the span views, §6.5 `EventSource<T>`). That
+// diagnostic is drawn from `typeCall`, which runs AFTER the member access was
+// visited, so asking the refusal at the member-access site drew BOTH, at one
+// site, for one program.
+//
+// THE ORDER IS THE POINT. The refusal is asked here — LAST, after the call
+// layer's own diagnostics — so the richer diagnostic stands alone where the
+// call layer draws one, and this generic one stands alone where it does not.
+// That is the "asked LAST" the commit body claims.
+void ExprTC::checkUnknownBuiltinMemberAtCall(const ast::CallExpr& ce,
+                                             std::size_t errorsBeforeCall) {
+    const auto* ma =
+        dynamic_cast<const ast::MemberAccessExpr*>(ce.callee.get());
+    if (!ma) return;
+    // The deferred entry is the record that this access was DEFERRED — and so
+    // that nothing had reported about it yet (the member-access layer's own
+    // closed-record and console-stream refusals stand alone). An access that
+    // was not deferred is not this check's business.
+    auto it = std::find(deferredUnknownBuiltinCallees_.begin(),
+                        deferredUnknownBuiltinCallees_.end(), ma);
+    if (it == deferredUnknownBuiltinCallees_.end()) return;
+    deferredUnknownBuiltinCallees_.erase(it);
+    // The call layer has spoken about this call — its richer member
+    // diagnostic stands alone.
+    if (ctx_.diagnostics().errorCount() != errorsBeforeCall) return;
+    if (!ma->target) return;
+    if (ctx_.exprType(*ma) || ctx_.exprSymbol(*ma)) return;
+    const std::string reason =
+        builtinUnknownBuiltinMemberReason(ma->target.get(), ma->member);
+    if (reason.empty()) return;
+    auto loc = ma->span.begin;
+    if (loc.line == 0) loc = ma->target->span.begin;
     ctx_.diagnostics().report(Severity::Error, loc, reason);
 }
 
@@ -11443,7 +11497,16 @@ void ExprTC::visitExpr(const ast::Expr& e) {
                 !stringPropertyCallHasOwnGate(ctx_.exprType(*ncm->target),
                                               ncm->member, /*isCall=*/true))
                 rule1Hide.hide();
+        // fix #10530 (§26.5 rule 2, §27.6, v0.361): the unknown-member
+        // refusal for a call CALLEE is asked HERE — LAST, after `typeCall`
+        // has drawn the call layer's own member diagnostics — so the richer
+        // "documented surface" diagnostic stands alone where the call layer
+        // draws one, and the generic one stands alone where it does not.
+        // (The member-access layer DEFERS that refusal; see
+        // `checkUnknownBuiltinMemberAtCall`.)
+        const std::size_t errorsBeforeCall = ctx_.diagnostics().errorCount();
         typeCall(*ce);
+        checkUnknownBuiltinMemberAtCall(*ce, errorsBeforeCall);
         checkChoiceCaseConstruction(*ce);
         // fix #8358 (§26.5 rule 2, §10.1, §10.2, v0.355): the ENUM mirror of
         // the choice check above — a call whose callee resolves to an ENUM

@@ -78,7 +78,7 @@ void expectStdout(const std::string& body, const std::string& expected) {
 
 // =====================================================================
 // ROW 1 -- THE ISSUE'S OWN REPRO: an unknown PROPERTY read on a
-// `StringBuilder` local. stdlib §3.1 (v0.350) declares `StringBuilder` with
+// `StringBuilder` local. stdlib §3.1 (v0.361) declares `StringBuilder` with
 // a closed member surface; `Nope` is not on it.
 //
 // Pre-fix: ACCEPTED and degraded -- the local was zero-initialized, the
@@ -102,7 +102,7 @@ BEZEL_TEST(builtin_closed_surface_property_read_7749,
     expectNoMember("    using var sb := new StringBuilder();\n"
                    "    var j: int := sb.Nope;\n"
                    "    Console.WriteLine(j);\n",
-                   "stdlib §3.1 (v0.350) declares `StringBuilder` with a "
+                   "stdlib §3.1 (v0.361) declares `StringBuilder` with a "
                    "closed member surface");
 }
 
