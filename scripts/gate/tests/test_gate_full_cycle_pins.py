@@ -1697,5 +1697,69 @@ class GateShAotMissesFieldScopedTest(unittest.TestCase):
         self.assertEqual(misses, "4", misses)
 
 
+class InternalResidualRefusalIsNotAFindingTest(unittest.TestCase):
+    """#10544: the internal-residual phase must not call a REFUSAL a
+    finding about the tree.
+
+    `scripts/check_internal_residual.py` exits 2 when it REFUSES to
+    measure (the corpus measurement was incomplete - a case that did not
+    answer, or a stale compiler) and 1 when it FOUND something (the
+    count rose or fell). The phase used to name "the count moved
+    against the baseline" for BOTH, which is a false claim about the
+    tree: the exit-2 case says nothing at all about the count.
+    """
+
+    def _phase(self):
+        """The internal-residual phase's code lines (comments excluded)."""
+        text = CYCLE_SH.read_text()
+        lines = []
+        keep = False
+        for _n, ln in _code_lines(text):
+            if 'check_internal_residual.py --strict' in ln:
+                keep = True
+            if keep:
+                lines.append(ln)
+                if ln.strip() == 'fi' and 'exit 1' in '\n'.join(lines[-8:]):
+                    break
+        return lines
+
+    def test_the_phase_reads_the_checkers_exit_code(self):
+        """The phase must capture the checker's exit code, not just
+        "it failed"."""
+        lines = self._phase()
+        self.assertTrue(
+            any('_ir_rc=' in ln for ln in lines),
+            "the internal-residual phase must capture the checker's exit "
+            "code: an exit 2 is a refusal to measure and an exit 1 is a "
+            "finding, and the two must not be reported the same way "
+            "(#10544):\n%s" % "\n".join(lines[:20]))
+
+    def test_a_refusal_is_reported_as_a_refusal(self):
+        """Exit 2 says the count could NOT be measured."""
+        lines = self._phase()
+        joined = "\n".join(lines)
+        self.assertIn('could NOT be', joined,
+                      "the exit-2 branch must say the count could NOT be "
+                      "measured (#10544):\n%s" % joined[:1200])
+        self.assertIn('REFUSED', joined,
+                      "the exit-2 branch must say the checker REFUSED "
+                      "(#10544):\n%s" % joined[:1200])
+
+    def test_the_finding_headline_stays_out_of_the_refusal_branch(self):
+        """The "count moved against the baseline" headline belongs to the
+        FINDING branch alone."""
+        lines = self._phase()
+        joined = "\n".join(lines)
+        self.assertIn('count moved against', joined,
+                      "the finding branch must keep its headline")
+        i_refusal = joined.find('could NOT be')
+        i_finding = joined.find('count moved against')
+        self.assertGreater(
+            i_finding, i_refusal,
+            "the finding headline must come AFTER the refusal branch, so a "
+            "refusal cannot be reported as a finding (#10544):\n%s"
+            % joined[:1200])
+
+
 if __name__ == "__main__":
     unittest.main()

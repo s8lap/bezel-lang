@@ -100,7 +100,7 @@ class TestDetectorCountsKnownFixture(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             fake = _make_tree(root, emit_count=1)
-            total, per_file = cir.measure(fake, jobs=1, root=root)
+            total, per_file, _unmeasured = cir.measure(fake, jobs=1, root=root)
             # Pop A (2) + Pop B (1, ok_1 wraps) + Pop C (1, r1_0001)
             # = 4 sources * 1 emission each = 4. (r1_0002 is `reject`
             # and not measured; r1_0003 is `accept`, IS measured, so
@@ -185,7 +185,7 @@ class TestDetectorUpdateWritesBaseline(unittest.TestCase):
             cir.write_baseline(0, bpath)
             # In-process: drive measure() via the fake and assert the
             # refuse-rise predicate is satisfied without side-effect.
-            total, _per_file = cir.measure(fake, jobs=1, root=root)
+            total, _per_file, _unmeasured = cir.measure(fake, jobs=1, root=root)
             baseline_total = cir.read_baseline(bpath)
             refuses_without_force = total > baseline_total
             self.assertTrue(refuses_without_force,
@@ -333,7 +333,7 @@ class TestMeasureShape(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             fake = _make_tree(root, emit_count=1)
-            _total, per_file = cir.measure(fake, jobs=1, root=root)
+            _total, per_file, _unmeasured = cir.measure(fake, jobs=1, root=root)
             # Every entry must have a positive count; the map is
             # sparse by construction.
             self.assertTrue(all(n >= 1 for n in per_file.values()),
@@ -352,6 +352,122 @@ class TestMeasureShape(unittest.TestCase):
             self.assertNotIn('rej_1', ids,
                 'Pop B must skip `expectation=rejects` cases; got %r'
                 % ids)
+
+
+class TestUnmeasuredCaseIsNotAZero(unittest.TestCase):
+    """#10544 - a case whose compile did not finish is UNMEASURED, not 0.
+
+    Pre-fix, `_compile_count` returned `(relpath, 0, False)` on a
+    timeout and `measure()` DROPPED the `ok` flag, so the case
+    contributed 0 `internal:` lines and the measured total fell below
+    the EXACT baseline - the ratchet then reported "STALE HEADROOM. A
+    fix landed but was not banked", a claim about the TREE, when the
+    truth was that the run could not measure the case (the box was
+    loaded).
+
+    Post-fix: the case is retried once with a longer budget; a case that
+    still does not finish is reported as UNMEASURED and the checker
+    REFUSES to report a verdict - never a false STALE HEADROOM.
+    """
+
+    def setUp(self):
+        # The per-case budgets are module constants so these rows can
+        # shrink them: what is under test is the LOGIC (retry once, then
+        # report UNMEASURED), not the size of the budgets.
+        self._saved = (cir.CASE_TIMEOUT, cir.RETRY_TIMEOUT,
+                       cir.RETRY_PASS_BUDGET)
+        cir.CASE_TIMEOUT = 0.5
+        cir.RETRY_TIMEOUT = 0.5
+        cir.RETRY_PASS_BUDGET = 30
+
+    def tearDown(self):
+        (cir.CASE_TIMEOUT, cir.RETRY_TIMEOUT,
+         cir.RETRY_PASS_BUDGET) = self._saved
+
+    def test_timed_out_case_is_reported_unmeasured(self):
+        """A case that never finishes is named, not silently zero."""
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            _make_tree(root, emit_count=1)
+            hang = cir._fake_bezelc_hangs_on(root, 'has_a.bzl')
+            total, per_file, unmeasured = cir.measure(hang, jobs=1, root=root)
+            self.assertEqual(len(unmeasured), 1,
+                'exactly one case did not answer; got %r' % (unmeasured,))
+            self.assertTrue(unmeasured[0][0].endswith('has_a.bzl'),
+                'the refusal must name the case that did not answer; got %r'
+                % (unmeasured,))
+            self.assertNotIn('tests/lit/has_a.bzl', per_file,
+                'an unmeasured case must not appear in the per-file map')
+            # The other four sources (has_b, ok_1, r1_0001, r1_0003)
+            # still answered, so the total is 4 - a LOWER BOUND, not 5.
+            self.assertEqual(total, 4,
+                'the measured total must exclude the unmeasured case; '
+                'got %d' % total)
+
+    def test_incomplete_measurement_refuses_instead_of_stale_headroom(self):
+        """check() refuses; it never reports STALE HEADROOM."""
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            _make_tree(root, emit_count=1)
+            hang = cir._fake_bezelc_hangs_on(root, 'has_a.bzl')
+            bpath = root / 'baseline'
+            # A baseline of 5 is the honest total: the measured 4 is
+            # short only because one case did not answer.
+            cir.write_baseline(5, bpath)
+            with self.assertRaises(cir.IncompleteMeasurement) as cm:
+                cir.check(hang, jobs=1, baseline_path=bpath, root=root)
+            self.assertTrue(
+                any(r.endswith('has_a.bzl') for r, _ in cm.exception.unmeasured),
+                'the refusal must name the case that did not answer; got %r'
+                % (cm.exception.unmeasured,))
+            msg = cir.incomplete_message(cm.exception.unmeasured,
+                                         cm.exception.measured_total,
+                                         cm.exception.baseline_total)
+            self.assertIn('measurement INCOMPLETE', msg,
+                'the refusal must say the measurement is INCOMPLETE; '
+                'got %r' % msg)
+            self.assertNotIn('STALE HEADROOM', msg,
+                'the refusal must NEVER report STALE HEADROOM (#10544); '
+                'got %r' % msg)
+
+    def test_retry_measures_a_case_that_finishes_on_the_second_attempt(self):
+        """The retry turns a slow case back into a MEASURED one."""
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            _make_tree(root, emit_count=1)
+            once = cir._fake_bezelc_hangs_once(
+                root, 'has_a.bzl', str(root / 'hang-once.marker'))
+            total, _per_file, unmeasured = cir.measure(once, jobs=1, root=root)
+            self.assertEqual(unmeasured, [],
+                'the case finished on the retry, so nothing is unmeasured; '
+                'got %r' % (unmeasured,))
+            self.assertEqual(total, 5,
+                'the retried case contributes its lines; got %d' % total)
+
+    def test_the_retry_pass_is_bounded(self):
+        """The retry pass as a WHOLE is bounded.
+
+        The number of cases that did not finish is NOT bounded, so
+        without a bound on the pass the checker would spend a retry
+        budget per case and the pass would have no end. A case the bound
+        does not reach is UNMEASURED, like any other.
+        """
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            _make_tree(root, emit_count=1)
+            hang = cir._fake_bezelc_hangs_on(root, 'has_a.bzl')
+            saved = cir.RETRY_PASS_BUDGET
+            cir.RETRY_PASS_BUDGET = 0
+            try:
+                _total, _per_file, unmeasured = cir.measure(
+                    hang, jobs=1, root=root)
+            finally:
+                cir.RETRY_PASS_BUDGET = saved
+            self.assertEqual(len(unmeasured), 1,
+                'the case is UNMEASURED; got %r' % (unmeasured,))
+            self.assertIn('budget', unmeasured[0][1],
+                'the reason must say the retry pass ran out of budget; '
+                'got %r' % (unmeasured[0],))
 
 
 if __name__ == '__main__':

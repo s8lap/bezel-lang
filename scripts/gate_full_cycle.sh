@@ -2256,12 +2256,28 @@ if [ ! -x "$REPO/build/bezelc" ]; then
   say "  residual detector cannot run against the corpus"
   exit 1
 fi
-if ! python3 scripts/check_internal_residual.py --strict \
+_ir_rc=0
+python3 scripts/check_internal_residual.py --strict \
       --bezelc "$REPO/build/bezelc" \
-      >> "$_ir_log" 2>&1; then
-  say "CYCLE FAILURE: the \`internal:\` emission count moved against"
-  say "  scripts/internal_residual.baseline — a silent-wrong-code"
-  say "  emitter shipped green, or the baseline is stale headroom (#4761)."
+      >> "$_ir_log" 2>&1 || _ir_rc=$?
+if [ "$_ir_rc" -ne 0 ]; then
+  if [ "$_ir_rc" -eq 2 ]; then
+    # #10544: exit 2 is a REFUSAL to measure (the corpus measurement
+    # could not be completed - a case that did not answer - or the
+    # compiler is stale), NOT a finding about the tree. The old
+    # headline here named "the count moved against the baseline",
+    # which is the false claim about the tree the refusal exists to
+    # prevent.
+    say "CYCLE FAILURE: the \`internal:\` emission count could NOT be"
+    say "  measured — the checker REFUSED (exit 2: an incomplete corpus"
+    say "  measurement, a stale compiler, or a missing baseline), so no"
+    say "  claim about the tree is made. Re-run on a quieter box; do"
+    say "  NOT --update the baseline."
+  else
+    say "CYCLE FAILURE: the \`internal:\` emission count moved against"
+    say "  scripts/internal_residual.baseline — a silent-wrong-code"
+    say "  emitter shipped green, or the baseline is stale headroom (#4761)."
+  fi
   say "  See $_ir_log"
   tail -30 "$_ir_log" 2>/dev/null | sed 's/^/  | /' | tee -a "$CYCLE_LOG" >/dev/null
   exit 1
