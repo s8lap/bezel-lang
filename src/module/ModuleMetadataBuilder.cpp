@@ -422,6 +422,106 @@ std::string renderConstExpr(const ast::Expr* e, sema::SemaContext* ctx) {
     return "";
 }
 
+// fix #10536 (§22.10 / §22.5 / §15.4, v0.361): is a rendered default-value
+// text a LITERAL the importer can evaluate on its own?
+//
+// The admitted set is exactly the literal shapes `renderConstExpr` emits: an
+// integer/float literal (possibly signed), a quoted string, a char literal,
+// `true`/`false`, or `null`. A rendered NAME (`someConst`, `C.K`) starts with
+// a letter and is deliberately EXCLUDED — it names something on the
+// EXPORTER's side and has no guaranteed importer-side meaning (the same
+// argument `foldImportedConstText` declines a name on, and the same argument
+// #2898 made for literal arithmetic: fold, don't render).
+//
+// `default(T)` is excluded too: it is not a literal, and the importer
+// materializes it from the FORMAL PARAMETER's resolved type (the T spelling
+// in the text is decorative), so it has no place inside a collection literal's
+// element list — §15.4's element list is a list of VALUES.
+bool renderedDefaultIsLiteralValue(const std::string& text) {
+    if (text.empty()) return false;
+    if (text == "true" || text == "false" || text == "null") return true;
+    const char c = text.front();
+    return (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '"' ||
+           c == '\'';
+}
+
+// fix #10536 (§22.10 "primary constructors" / §22.5 "Optional parameters and
+// named arguments" / §15.4 "Collection literals", v0.361): the §22.10
+// primary-constructor parameter's default-value EXPRESSION, rendered for the
+// IMPORT side — `renderConstExpr` plus the COLLECTION-LITERAL arm.
+//
+// WHY A SEPARATE ENTRY POINT, and not an arm inside `renderConstExpr`.
+//
+// `renderConstExpr` is the renderer for FOUR wire channels: a §22.5 METHOD
+// parameter's default (`MetaParam::defaultText`), a §22.12 const's value
+// (`MetaParam::valueText`), an instance field's initializer
+// (`MetaParam::valueText`), and the §22.10 primary-constructor parameter's
+// default (`MetaMember::posParamDefaultText`). Only the LAST of those four
+// has an importer-side consumer that can LOWER a collection literal; the
+// other three fold the text as a SCALAR constant (`foldImportedConstText`),
+// which declines a collection-literal text outright. Rendering the literal
+// into those three channels would put text on the wire that no consumer can
+// use — inert bytes, a changed module hash, and a `constValues_` entry that
+// used to be absent — for no gain. So the collection-literal arm lives HERE,
+// on the channel that can carry it, and the other three keep `renderConstExpr`
+// exactly as it was.
+//
+// THE TEXT IS BEZEL SOURCE. The importer re-parses it (ModuleLoader) and
+// lowers the parsed AST exactly as the DEFINING module lowered its own
+// literal — §22.5 "Where a default is evaluated" allows the default to be
+// "evaluated by the callee, or by code generated at the call site against the
+// callee's signature", and §15.4 makes the PARAMETER's declared type the
+// literal's target type on both sides. So the rendering is the literal as
+// written, with each ELEMENT rendered by `renderConstExpr` — which means a
+// const reference inside the literal is FOLDED to its value (the #3213 rule)
+// and a bare NAME inside the literal is NOT carried (the literal is then not
+// renderable, and the whole default falls back to "no default", the safe
+// direction #3202's comment documents).
+//
+// The sequence form and the dictionary form are distinguished by what follows
+// the first element (A.7 `CollectionLiteral`: a `:` means dict form, `,`/`]`
+// means sequence form), which is exactly how the importer's re-parse reads
+// it back — so the two forms need no separate encoding.
+//
+// An INLINE-array target (`n: [2]int := [4, 5]`, §15.1) is the SAME literal
+// node with a different TARGET TYPE: §15.4 makes the declared type the
+// literal's target, and the importer's lowering reads that type off the
+// imported field — so the inline-array default needs no special case here
+// either.
+std::string renderPositionalDefaultText(const ast::Expr* e,
+                                        sema::SemaContext* ctx) {
+    // The scalar shapes (literals, `default(T)`, folded const references)
+    // are `renderConstExpr`'s — the same rendering the §22.10 channel has
+    // always carried, so a scalar default's wire text is byte-identical to
+    // the pre-fix one.
+    const std::string scalar = renderConstExpr(e, ctx);
+    if (!scalar.empty()) return scalar;
+    const auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(e);
+    if (!cl) return "";
+    std::string out = "[";
+    for (std::size_t i = 0; i < cl->elements.size(); ++i) {
+        if (i) out += ", ";
+        if (cl->isDict) {
+            // A dictionary literal's KEY slot is a borrow slot (§28.11), and
+            // the key is part of the literal's value — so it is rendered with
+            // the same rules as the value.
+            if (i >= cl->keys.size() || !cl->keys[i]) return "";
+            const std::string key =
+                renderConstExpr(cl->keys[i].get(), ctx);
+            if (!renderedDefaultIsLiteralValue(key)) return "";
+            out += key;
+            out += ": ";
+        }
+        if (!cl->elements[i]) return "";
+        const std::string value =
+            renderConstExpr(cl->elements[i].get(), ctx);
+        if (!renderedDefaultIsLiteralValue(value)) return "";
+        out += value;
+    }
+    out += "]";
+    return out;
+}
+
 // Try to read a plain non-negative integer from an int-literal expression
 // (§10.2 explicit enum value). Returns true + value on success.
 bool tryEvalIntLiteral(const ast::Expr* e, std::int64_t& out) {
@@ -1678,8 +1778,22 @@ bool convertMember(const sema::MemberSymbol& m, bool inInterface,
             // than passing a wrong-value zero. Same machinery
             // `fillParamDefaults` uses for method parameters; the
             // positional arm simply did not reach it.
+            //
+            // fix #10536 (§22.10 / §22.5 / §15.4, v0.361): the
+            // COLLECTION-LITERAL default now travels too.
+            // `renderPositionalDefaultText` is `renderConstExpr` plus the
+            // collection-literal arm, so a scalar default's text is
+            // byte-identical to the pre-fix one and a collection-literal
+            // default renders as the literal AS WRITTEN — which the importer
+            // re-parses and lowers against the parameter's declared type,
+            // exactly as the defining module lowered its own literal (§15.4,
+            // §22.5 "Where a default is evaluated"). Before this, the text
+            // was "" for that shape, so the importer had no default to
+            // materialize and the §22.8 step-0 slot kept its calloc zero —
+            // the imported class's construction observed an EMPTY collection
+            // where the same-module twin observed `[1, 2, 3]`.
             if (fs->posParam && fs->posParam->defaultValue)
-                out.posParamDefaultText = renderConstExpr(
+                out.posParamDefaultText = renderPositionalDefaultText(
                     fs->posParam->defaultValue.get(), &ctx);
             return true;
         }

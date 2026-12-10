@@ -715,6 +715,21 @@ struct Param {
     // checks `defaultValue` first and falls through to `defaultText` for the
     // imported case — the same two-channel shape MetaParam::defaultText
     // carries on the method-parameter side.
+    //
+    // fix #10536 (§22.10 / §22.5 / §15.4, v0.361): an IMPORTED Param may now
+    // carry BOTH — `defaultText` holding the default's rendered text AND
+    // `defaultValue` holding the RE-PARSED expression. A collection-literal
+    // default (`xs: Array<int> := [1, 2, 3]`) has no constant-folded form:
+    // §15.4 makes the PARAMETER's declared type the literal's target type, so
+    // the importer must LOWER the literal against the imported field's own
+    // type rather than fold a constant. The loader re-parses the carried text
+    // into an `ast::Expr` and attaches it here, so codegen's
+    // `positionalParamDefaultValue` takes its LOCAL arm for that parameter
+    // and the imported and same-module constructions run the SAME lowering
+    // (and the same §28.3 ownership rules). `defaultText` stays beside it:
+    // it is the record that the parameter HAS a default (`FormalsView::
+    // hasDefault` reads either channel) and the scalar fallback still needs
+    // it.
     std::string defaultText;
 };
 

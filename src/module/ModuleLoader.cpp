@@ -348,6 +348,51 @@ static long long metaInlineArrayExtent(std::string_view s) {
     return n > 0 ? n : -1;
 }
 
+// fix #10536 (§22.10 "primary constructors" / §22.5 "Optional parameters and
+// named arguments" / §15.4 "Collection literals", v0.361): re-materialize an
+// IMPORTED §22.10 primary-constructor parameter's default-value EXPRESSION.
+//
+// §22.5 "Where a default is evaluated" is explicit that the default "is
+// evaluated by the callee, or by code generated at the call site against the
+// callee's signature, at the implementation's choice" — and §15.4 makes the
+// PARAMETER's declared type the collection literal's target type on both
+// sides of the boundary. So the importing compilation may evaluate the
+// default itself, and it must produce exactly the value the defining module
+// produced. The exporter therefore carries the default's TEXT (the literal as
+// written — `ModuleMetadataBuilder::renderPositionalDefaultText`), and the
+// importer PARSES it back into an `ast::Expr` and hands it to codegen, which
+// lowers it through the very helpers the LOCAL twin's literal goes through
+// (`Emitter::positionalParamDefaultValue`'s local arm →
+// `lowerPositionalSlotLiteral` → `materializeCollectionLiteralForArg`).
+//
+// The parsed AST's `std::string_view` members (a literal's text) point into
+// the source buffer, so the buffer is heap-allocated and kept alive by the
+// context for as long as the AST lives — the same discipline
+// `Parser::splitInterpolation` documents for its `exprSource`.
+//
+// Returns null (with a reason) when the text does not parse as ONE
+// expression: the exporter renders only shapes it can render, so a parse
+// failure is a compiler-side defect, and the caller reports it loudly
+// (§2.8.2 clause 2: an implementation that cannot carry a shape must "reject
+// the export, or the import, with a diagnostic naming the shape") rather
+// than letting the construction observe a silent zero.
+static std::unique_ptr<ast::Expr> parseImportedDefaultExpression(
+        const std::string& text, sema::SemaContext& ctx, std::string* why) {
+    auto src = std::make_unique<std::string>(text);
+    DiagnosticEngine diag;
+    Lexer lex(*src, diag);
+    Parser parser(lex, diag);
+    std::unique_ptr<ast::Expr> expr = parser.parseSingleExpression();
+    if (!expr || diag.hasErrors()) {
+        if (why)
+            *why = "its default-value expression text did not parse as a "
+                   "single Bezel expression";
+        return nullptr;
+    }
+    ctx.ownImportedAuxiliary(std::shared_ptr<void>(std::move(src)));
+    return expr;
+}
+
 // One reconstruction context for a single loadMetadata call. Holds the
 // name → reconstructed-TypeSymbol map so a MetaType::Named referring to another
 // exported type of the same module resolves to its symbol (§2.5 by-name
@@ -1253,6 +1298,55 @@ struct Loader {
                     // (fs->posParam->defaultValue)` is also structurally
                     // false for record positional fields).
                     p->defaultText = mm.posParamDefaultText;
+                    // fix #10536 (§22.10 / §22.5 / §15.4, v0.361): a
+                    // COLLECTION-LITERAL default is re-materialized HERE, as
+                    // an `ast::Expr`, so the importing compilation lowers it
+                    // exactly as the defining module lowered its own literal.
+                    //
+                    // The text channel carries the scalar defaults (a literal,
+                    // `default(T)`, a folded const reference) and codegen
+                    // folds those through `lowerImportedPositionalDefault` →
+                    // `foldImportedConstText`. A collection literal is not a
+                    // scalar: it has no constant-folded form, and §15.4 makes
+                    // the PARAMETER's declared type its target type — so the
+                    // importer needs the literal's SYNTAX, which the text
+                    // carries, and lowers it against the imported field's own
+                    // type (the importer's `importedMemberType` side table).
+                    //
+                    // The parsed expression is attached to the synthetic
+                    // `posParam`'s `defaultValue` slot — the slot the LOCAL
+                    // twin fills — so codegen's `positionalParamDefaultValue`
+                    // takes its LOCAL arm for this parameter and the two
+                    // sides run the SAME lowering (and the same §28.3
+                    // ownership rules) instead of two paths that must be
+                    // kept in step. `defaultText` is left in place beside it:
+                    // it is the record that the parameter HAS a default
+                    // (`FormalsView::hasDefault` reads either channel), and
+                    // the scalar fallback still needs it.
+                    //
+                    // A '[' prefix identifies the collection-literal form:
+                    // the scalar renderings are a number, a quoted string, a
+                    // char literal, `true`/`false`, `null` or `default(T)`,
+                    // and none of them starts with '['.
+                    if (!p->defaultText.empty() &&
+                        p->defaultText.front() == '[') {
+                        std::string why;
+                        std::unique_ptr<ast::Expr> expr =
+                            parseImportedDefaultExpression(
+                                p->defaultText, ctx, &why);
+                        if (expr) {
+                            p->defaultValue = std::move(expr);
+                        } else {
+                            ctx.diagnostics().report(
+                                Severity::Error, SourceLocation{},
+                                "cannot import the default value of the "
+                                "primary-constructor parameter `" +
+                                std::string(p->name) + "` of `" +
+                                std::string(parent.name) +
+                                "`: " + why +
+                                " (§22.10, §22.5, §15.4, #10536)");
+                        }
+                    }
                 }
                 applyBehavior(f);
                 return f;

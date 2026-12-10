@@ -1161,6 +1161,20 @@ struct MetaMember {
     // today stays. The cross-module fix is therefore SAFE in the
     // dependency-direction: a stale module's primary parameters keep their
     // already-broken reject, not a worse wrong value.
+    //
+    // fix #10536 (§22.10 / §22.5 / §15.4, v0.361): the RENDERED FORM gains
+    // one more shape — a COLLECTION LITERAL, rendered by
+    // `ModuleMetadataBuilder::renderPositionalDefaultText` as the literal AS
+    // WRITTEN (`[1, 2, 3]`, `["a": 1]`), with each element rendered by
+    // `renderConstExpr` (so a const reference inside the literal is FOLDED
+    // to its value, and a bare NAME is not carried at all). The importer
+    // re-parses that text into an `ast::Expr` and lowers it against the
+    // imported parameter's declared type — §15.4 makes the declared type the
+    // literal's target type, and §22.5 "Where a default is evaluated" lets
+    // the default be evaluated "by code generated at the call site against
+    // the callee's signature". A scalar default's text is byte-identical to
+    // the pre-fix one, so a module whose primary parameters carry only
+    // scalar defaults is byte-identical to before this fix.
     std::string posParamDefaultText;
 
     // §22.16 / §2.8.2: clauses in declaration order. For a `when` form from

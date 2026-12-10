@@ -46,6 +46,37 @@ public:
     // partial result.
     std::unique_ptr<ast::SourceFile> parseCompilationUnit();
 
+    // fix #10536 (§22.10 / §22.5 / §15.4, v0.361): parse ONE expression from
+    // the current position, for a caller that holds an expression's SOURCE
+    // TEXT rather than a whole compilation unit.
+    //
+    // The module loader re-materializes an imported §22.10 primary-
+    // constructor parameter's default-value EXPRESSION this way: the
+    // dependency's metadata carries the default's text, and the importing
+    // compilation lowers the parsed expression exactly as the defining module
+    // lowered its own literal (§22.5 "Where a default is evaluated" — the
+    // default is evaluated by the callee, or by code generated at the call
+    // site against the callee's signature, at the implementation's choice).
+    // The interpolation-hole path (`Parser::splitInterpolation`) already
+    // parses one expression out of a text slice with a sub-parser; this is
+    // the same capability, reached from outside the class.
+    //
+    // The returned AST's `std::string_view` members (a literal's text, an
+    // operator's spelling) point into the LEXER's source buffer, so the
+    // caller must keep that buffer alive for as long as the AST lives — the
+    // same discipline `splitInterpolation` documents for its `exprSource`.
+    //
+    // Returns null when the text is not EXACTLY one expression: an empty
+    // parse, or trailing text the expression parse stopped before. The
+    // caller decides what to do about that (the module loader reports it
+    // loudly — §2.8.2 clause 2).
+    std::unique_ptr<ast::Expr> parseSingleExpression() {
+        std::unique_ptr<ast::Expr> e = parseExpression();
+        if (!e) return nullptr;
+        if (current_.kind != TokenKind::EndOfFile) return nullptr;
+        return e;
+    }
+
 private:
     // Recursive-descent primitives.
     void advance();
