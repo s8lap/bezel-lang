@@ -1072,16 +1072,44 @@ const TypeRef* formalParamResolvedType(const ConstructorSymbol& cs,
 // formal accessor; `collectParams` now sets `ParameterSymbol::hasDefault` for a
 // local formal too, so the two sources agree by construction and the order is
 // documentation rather than a tie-break.
+//
+// fix #10571 (§22.5 / §2.8.2, v0.361): the AST source no longer SHADOWS the
+// wire source.
+//
+// The AST source is not always the exporting module's declaration. The
+// importer attaches a RE-PARSED `ast::ConstructorDecl` to an imported generic
+// class's constructor (`ModuleLoader.cpp`: `importedCs->decl = parsedCd;`),
+// and that re-parse reads the exporter's VERBATIM constructor declaration
+// text — which DOES carry the `:= Expr` default. So the re-parsed
+// `ast::Param`s DO declare a default of their own, and the old accessors
+// ("an `ast::Param` exists → the AST source answers") answered from the
+// RE-PARSE and never reached the wire channel.
+//
+// The wire channel is the one the importer's own lowering reads
+// (`ParameterSymbol::defaultText`, and the re-parsed default EXPRESSION the
+// module loader publishes beside it), so the wire source must win for an
+// IMPORTED formal. The old `formalParamHasDefault` answered "no default"
+// whenever the AST source had no `defaultValue` — which, for a re-parsed
+// declaration, it never does — so the arity check demanded the argument and
+// the omission was REFUSED with the §22.5/#3082 diagnostic, for ANY default
+// shape, a scalar one included.
+//
+// So the AST source answers only when it declares a default of its own, and
+// otherwise the accessors FALL THROUGH to the symbol — the imported source.
+// For a LOCAL formal the fall-through is a no-op by construction:
+// `collectParams` sets `ParameterSymbol::hasDefault` from the very same
+// `ast::Param` (so the two agree), and it never sets `defaultText` for a
+// local formal, so the wire text stays "".
 bool formalParamHasDefault(const MethodSymbol& ms, std::size_t pos) {
     if (const ast::Param* p = methodDeclParam(ms, pos))
-        return p->defaultValue != nullptr;
+        if (p->defaultValue != nullptr) return true;
     if (const ParameterSymbol* p = methodSymParam(ms, pos)) return p->hasDefault;
     return false;
 }
 
 bool formalParamHasDefault(const ConstructorSymbol& cs, std::size_t pos) {
     if (const ast::Param* p = ctorDeclParam(cs, pos))
-        return p->defaultValue != nullptr;
+        if (p->defaultValue != nullptr) return true;
     if (const ParameterSymbol* p = ctorSymParam(cs, pos)) return p->hasDefault;
     return false;
 }
@@ -1089,18 +1117,27 @@ bool formalParamHasDefault(const ConstructorSymbol& cs, std::size_t pos) {
 // IMPORT-only by construction: a local formal's default is the `ast::Expr` on
 // its `ast::Param`, which every local consumer already lowers directly, so this
 // deliberately returns "" for one rather than re-rendering it as text.
+//
+// fix #10571 (§22.5 / §2.8.2, v0.361): the WIRE source answers first.
+//
+// `ParameterSymbol::defaultText` is written in exactly two places, both in the
+// module loader, so a LOCAL formal's symbol carries NO text and the wire
+// source answers "" for it — the same answer the local arm gave. An IMPORTED
+// formal's symbol carries the exporter's rendered default, and THAT is the
+// channel the importer's lowering reads (`importedDefaultArgValue` /
+// `importedCtorDefaultArgValue`), so it must not be shadowed by a re-parsed
+// declaration's own `ast::Param` — see `formalParamHasDefault` above.
 std::string_view formalParamDefaultText(const MethodSymbol& ms,
                                         std::size_t pos) {
-    if (methodDeclParam(ms, pos)) return {};
     if (const ParameterSymbol* p = methodSymParam(ms, pos))
-        return p->defaultText;
+        if (!p->defaultText.empty()) return p->defaultText;
     return {};
 }
 
 std::string_view formalParamDefaultText(const ConstructorSymbol& cs,
                                         std::size_t pos) {
-    if (ctorDeclParam(cs, pos)) return {};
-    if (const ParameterSymbol* p = ctorSymParam(cs, pos)) return p->defaultText;
+    if (const ParameterSymbol* p = ctorSymParam(cs, pos))
+        if (!p->defaultText.empty()) return p->defaultText;
     return {};
 }
 
@@ -1113,11 +1150,16 @@ std::string_view formalParamDefaultText(const ConstructorSymbol& cs,
 // importer needs the literal's SYNTAX; this is where the two sides meet —
 // sema's admission check asks "can this default be materialized?", and the
 // answer for a collection literal is "yes, because the loader re-parsed it".
+//
+// fix #10571 (§22.5 / §2.8.2, v0.361): the WIRE source answers first, for the
+// same reason `formalParamDefaultText` does — a re-parsed (imported)
+// declaration's own `ast::Param` must not shadow the re-parsed EXPRESSION the
+// module loader published beside the imported `ParameterSymbol`. The side table
+// is import-only by construction (`setImportedParamDefaultExpr` is called from
+// the module loader alone), so a LOCAL formal still answers null here.
 const ast::Expr* formalParamDefaultExpr(SemaContext& ctx,
                                          const MethodSymbol& ms,
                                          std::size_t pos) {
-    if (methodDeclParam(ms, pos)) return nullptr;  // a local formal carries
-                                                    // the AST expression
     if (const ParameterSymbol* p = methodSymParam(ms, pos))
         return ctx.importedParamDefaultExpr(p);
     return nullptr;
@@ -1126,8 +1168,6 @@ const ast::Expr* formalParamDefaultExpr(SemaContext& ctx,
 const ast::Expr* formalParamDefaultExpr(SemaContext& ctx,
                                          const ConstructorSymbol& cs,
                                          std::size_t pos) {
-    if (ctorDeclParam(cs, pos)) return nullptr;  // a local formal carries the
-                                                  // AST expression
     if (const ParameterSymbol* p = ctorSymParam(cs, pos))
         return ctx.importedParamDefaultExpr(p);
     return nullptr;

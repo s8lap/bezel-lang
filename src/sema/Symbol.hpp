@@ -2286,6 +2286,22 @@ bool eventPayloadResolvedType(const EventSymbol& es, const SemaContext& ctx,
 // an import. `formalParamDefaultText` is the IMPORT-only companion: the
 // exporter's rendered default literal, empty for a local formal (which carries
 // the real expression on its `ast::Param` and needs no text).
+//
+// fix #10571 (§22.5 / §2.8.2, v0.361): the AST source SHADOWS the wire source
+// only when it declares a default of its own. The importer attaches a
+// RE-PARSED `ast::ConstructorDecl` to an imported generic class's constructor,
+// and that re-parse reads the exporter's VERBATIM constructor declaration
+// text — which DOES carry the `:= Expr` default — so the re-parsed
+// `ast::Param`s declare a default and the old "an `ast::Param` exists → the
+// AST source answers" rule answered from the RE-PARSE and never reached the
+// wire channel.
+//
+// The wire channel (`ParameterSymbol::defaultText` /
+// `SemaContext::importedParamDefaultExpr`) is the one the importer's own
+// lowering reads, so it must win for an IMPORTED formal. For a LOCAL formal
+// the wire channel answers "" / null by construction — `defaultText` is
+// written in exactly two places, both in the module loader, and the side
+// table is import-only — so nothing changes for it.
 bool formalParamHasDefault(const MethodSymbol& ms, std::size_t pos);
 bool formalParamHasDefault(const ConstructorSymbol& cs, std::size_t pos);
 std::string_view formalParamDefaultText(const MethodSymbol& ms,
@@ -2307,6 +2323,13 @@ std::string_view formalParamDefaultText(const ConstructorSymbol& cs,
 // IMPORT-only by construction, exactly like `formalParamDefaultText`: a local
 // formal carries the real `ast::Expr` on its `ast::Param`, so this returns
 // null for one and the local machinery lowers that expression directly.
+//
+// fix #10571 (§22.5 / §2.8.2, v0.361): with the same wire-first rule the
+// `formalParamDefaultText` pair has — the side table is import-only by
+// construction (`setImportedParamDefaultExpr` is called from the module loader
+// alone), so a local formal still answers null here, while a re-parsed
+// (imported) declaration's own `ast::Param` no longer shadows the re-parsed
+// EXPRESSION the loader published beside the imported `ParameterSymbol`.
 const ast::Expr* formalParamDefaultExpr(SemaContext& ctx,
                                          const MethodSymbol& ms,
                                          std::size_t pos);
