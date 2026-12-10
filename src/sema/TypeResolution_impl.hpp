@@ -1741,6 +1741,12 @@ private:
         std::string argName;    // argument spelling (diagnostic)
         TypeRef* arg = nullptr;
         TypeRef* bound = nullptr;
+        // fix-forward #10112 (§14.2 *Type-parameter bounds*, v0.361): was the
+        // DECLARED bound OPEN — its type arguments still naming an enclosing
+        // type parameter? The stored `bound` is the SUBSTITUTED one, so the
+        // fact would otherwise be lost; the re-check needs it (see
+        // `sema/OpenTypeBound.hpp`).
+        bool boundIsOpen = false;
     };
     std::vector<DeferredTypeBoundFailure> deferredTypeBoundFailures_;
     // Flush deferredTypeBoundFailures_: re-run argSatisfiesTypeBound with all

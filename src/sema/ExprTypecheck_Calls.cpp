@@ -18,7 +18,9 @@
 #include "sema/DictionaryElem.hpp"  // dictionaryEntryElementType — §4.8's `DictionaryEntry<K, V>` element type (#10196)
 #include "sema/Formattability.hpp"  // §2.18/§18.5: the shared format-spec
 #include "sema/FrozenArrayElement.hpp"  // §4.19 FrozenArray<T> element restriction — #9238
+#include "sema/IfaceBound.hpp"  // fix #10112: the §14.2 bound a call's member was read at
                                    // vocabulary predicate (fix #7333)
+#include "sema/OpenTypeBound.hpp"  // fix-forward #10112: the OPEN-bound §14.2 conformance walk
 #include "sema/LinqStdlibOverloads.hpp"  // fix #3726: shared stdlib §5 overload table (name + arity + where)
 #include "sema/Sendability.hpp"  // isSendableType — §30.14 sendability computation (shared with Resolver)
 #include "sema/SpanFamily.hpp"    // isSpanFamilyTypeRef — §3.3 / §4.14 / §4.15 span views (fix #8211)
@@ -5130,10 +5132,19 @@ std::string methodSignatureString(
 // `Get(v: T)` at `IA<int>` and `IB<U>`'s `Get(v: U)` at `IB<string>` compare as
 // `Get(int)` against `Get(string)` — two overloads — while two interfaces that
 // both spell the parameter `T` are not one member at two different arguments.
+//
+// fix #10112 (§14.2 *Type-parameter bounds*, v0.361): each side is read at ITS
+// OWN bound (`aBound` / `bBound`), because a type parameter may be bounded by
+// the SAME generic interface at two arguments (`where E: IA<int>,
+// IA<string>`): the two bounds share a declaration and differ only in their
+// instantiation, so `IA<int>.Get(v: int)` and `IA<string>.Get(v: string)` are
+// two overloads — and reading both at the first bound would make them one.
 static bool sameOverloadIdentity(
-    const MethodSymbol& a, const MethodSymbol& b, SemaContext& ctx,
-    const std::function<const TypeRef*(const MethodSymbol&, const TypeRef*)>*
-        substAtBound = nullptr) {
+    const MethodSymbol& a, const TypeRef* aBound, const MethodSymbol& b,
+    const TypeRef* bBound, SemaContext& ctx,
+    const std::function<const TypeRef*(const MethodSymbol&, const TypeRef*,
+                                       const TypeRef* bound)>* substAtBound =
+        nullptr) {
     const std::size_t na = sema::formalParamCount(a);
     if (na != sema::formalParamCount(b)) return false;
     if (a.genericParams.size() != b.genericParams.size()) return false;
@@ -5149,8 +5160,8 @@ static bool sameOverloadIdentity(
                                 : sema::formalParamResolvedType(b, i);
         if (!at || !bt) return false;
         if (substAtBound) {
-            at = (*substAtBound)(a, at);
-            bt = (*substAtBound)(b, bt);
+            at = (*substAtBound)(a, at, aBound);
+            bt = (*substAtBound)(b, bt, bBound);
             if (!at || !bt) return false;
         }
         if (!typeRefEqual(at, bt)) return false;
@@ -6535,7 +6546,8 @@ bool ownedParamAdmits(OwnedArgClass cls, std::string_view paramModifier) {
 // fix #6268 deferred §27.3 check judges the same substituted slot.
 const TypeRef* ExprTC::formalTypeAtReceiver(const TypeRef* pt,
                                             MethodSymbol* cand,
-                                            const ast::Expr* recvTarget) {
+                                            const ast::Expr* recvTarget,
+                                            const TypeRef* bound) {
     TypeSymbol* par = cand->parent;
     if (!pt) return pt;
     // fix #6667 (§26.5 rule 2, §27.3, v0.359): an EXTENSION member has no
@@ -6561,7 +6573,7 @@ const TypeRef* ExprTC::formalTypeAtReceiver(const TypeRef* pt,
         for (const auto& [nm, ty] : binding) solved[nm] = ty;
         return substituteReturnType(const_cast<TypeRef*>(pt), solved);
     }
-    return memberTypeAtReceiverSubst(pt, cand, recvTarget);
+    return memberTypeAtReceiverSubst(pt, cand, recvTarget, bound);
 }
 
 // fix #10426 (§27.6 / §14.1, v0.361): the member's own signature read at the
@@ -6598,7 +6610,8 @@ const TypeRef* ExprTC::formalTypeAtReceiver(const TypeRef* pt,
 // what §27.6's formed type is.
 TypeRef* ExprTC::memberTypeAtReceiverSubst(const TypeRef* pt,
                                             const MethodSymbol* cand,
-                                            const ast::Expr* recvTarget) {
+                                            const ast::Expr* recvTarget,
+                                            const TypeRef* bound) {
     if (!pt || !cand) return const_cast<TypeRef*>(pt);
     TypeSymbol* par = cand->parent;
     if (!par || par->genericParams.empty())
@@ -6609,7 +6622,13 @@ TypeRef* ExprTC::memberTypeAtReceiverSubst(const TypeRef* pt,
     TypeRef* sub = substituteMemberType(const_cast<TypeRef*>(pt),
                                         recvTarget, par, &ownGenerics);
     if (!recvTarget) return sub;
-    auto cs = constraintReceiverSubst(recvTarget, par);
+    // fix #10112 (§14.2 *Type-parameter bounds*, v0.361): the constraint
+    // receiver's own arguments, read AT THE BOUND the candidate came from
+    // (`bound`, when the caller knows it). A type parameter bounded by the
+    // SAME generic interface at two arguments (`where E: IA<int>,
+    // IA<string>`) has two bounds with one declaration; the member's own
+    // bound says which instantiation its signature is read at.
+    auto cs = constraintReceiverSubst(recvTarget, par, bound);
     if (cs.empty()) {
         const TypeRef* rt = ctx_.exprType(*recvTarget);
         if (rt && rt->declaration && rt->declaration != par &&
@@ -6668,7 +6687,8 @@ TypeRef* ExprTC::memberTypeAtReceiverSubst(const TypeRef* pt,
 // so a `where T: U` chain contributes U's bounds too.
 void ExprTC::collectConstraintBoundOverloads(
     const ast::Expr* callee, std::string_view memberName,
-    std::vector<MethodSymbol*>& out) {
+    std::vector<MethodSymbol*>& out,
+    std::vector<const TypeRef*>* outBounds) {
     // The RECEIVER: the `.` spelling's target, or the `?.` spelling's target
     // (§7.5 rule 2 — the `?.` spelling names the same member the `.` spelling
     // names, so the same walk answers both).
@@ -6694,7 +6714,16 @@ void ExprTC::collectConstraintBoundOverloads(
     if (!isInScopeTypeParam(paramName)) return;
     // Every bound contributes its own same-name members — the same treatment
     // the first bound's own hierarchy gets in `collectHierarchyOverloads`.
+    //
+    // fix #10112 (§14.2 *Type-parameter bounds*, v0.361): the BOUND a member
+    // came from is kept with it. A type parameter bounded by the SAME generic
+    // interface at two arguments (`where E: IA<int>, IA<string>`) contributes
+    // the SAME `MethodSymbol` twice — once per instantiation — and the two are
+    // DIFFERENT overloads (§22.6): `IA<int>.Get(v: int)` and
+    // `IA<string>.Get(v: string)`. The member pointer alone cannot say which
+    // instantiation a member is read at, so the bound travels with it.
     std::vector<MethodSymbol*> found;
+    std::vector<const TypeRef*> foundBounds;
     forEachConstraintBound(
         paramName, [&](TypeRef* ctr) -> bool {
             if (!ctr->declaration) return false;
@@ -6705,7 +6734,10 @@ void ExprTC::collectConstraintBoundOverloads(
             if (ms->parent)
                 collectHierarchyOverloads(ms->parent, memberName, group);
             if (group.empty()) group.push_back(ms);
-            for (MethodSymbol* c : group) found.push_back(c);
+            for (MethodSymbol* c : group) {
+                found.push_back(c);
+                foundBounds.push_back(ctr);
+            }
             // fix #10063 (§14.2, §11.4, §22.6, v0.361): a bound's surface
             // includes the members of every interface it EXTENDS
             // (`collectHierarchyOverloads` follows class bases only), so each
@@ -6724,7 +6756,10 @@ void ExprTC::collectConstraintBoundOverloads(
                     ifaces.push_back(b);
                     std::vector<MethodSymbol*> g2;
                     collectHierarchyOverloads(b, memberName, g2);
-                    for (MethodSymbol* c : g2) found.push_back(c);
+                    for (MethodSymbol* c : g2) {
+                        found.push_back(c);
+                        foundBounds.push_back(ctr);
+                    }
                 }
             }
             return false;  // EVERY bound contributes — §14.2
@@ -6735,36 +6770,78 @@ void ExprTC::collectConstraintBoundOverloads(
     // ranking applies to the same member) — so the identity and the result
     // comparison below see `IB<string>.Get` as `Get(string): string`, not as
     // `IB<U>.Get`'s own `Get(U): U`.
-    const std::function<const TypeRef*(const MethodSymbol&, const TypeRef*)>
-        substAtBound = [&](const MethodSymbol& m,
-                           const TypeRef* t) -> const TypeRef* {
-        return formalTypeAtReceiver(t, const_cast<MethodSymbol*>(&m), recv);
+    //
+    // fix #10112 (§14.2 *Type-parameter bounds*, v0.361): each side is read at
+    // ITS OWN bound, so the two instantiations of one interface are two
+    // overloads (§22.6) rather than one.
+    const std::function<const TypeRef*(const MethodSymbol&, const TypeRef*,
+                                       const TypeRef* bound)>
+        substAtBound = [&](const MethodSymbol& m, const TypeRef* t,
+                           const TypeRef* b) -> const TypeRef* {
+        return formalTypeAtReceiver(t, const_cast<MethodSymbol*>(&m), recv, b);
     };
-    for (MethodSymbol* ms : found) {
-        if (std::find(out.begin(), out.end(), ms) != out.end()) continue;
+    for (std::size_t i = 0; i < found.size(); ++i) {
+        MethodSymbol* ms = found[i];
+        const TypeRef* mb = foundBounds[i];
+        // fix #10112 (§14.2 *Type-parameter bounds*, v0.361): a member the
+        // RECEIVER'S OWN HIERARCHY already contributed is the same member the
+        // bound contributes — read at the bound's instantiation instead of at
+        // the interface's own (unsubstituted) declaration. The bound SUPERSEDES
+        // the hierarchy's reading: §14.2 puts on the receiver's surface the
+        // bound's member AS INSTANTIATED, so the hierarchy's own entry takes
+        // this bound rather than standing beside it.
+        std::size_t existing = out.size();
+        for (std::size_t k = 0; k < out.size(); ++k) {
+            if (out[k] != ms) continue;
+            if (outBounds && (*outBounds)[k]) {
+                existing = out.size();  // a bound already read it: another
+                break;                   // instantiation is another overload
+            }
+            existing = k;
+            break;
+        }
+        if (existing < out.size()) {
+            if (outBounds) (*outBounds)[existing] = mb;
+            continue;  // the hierarchy's entry now reads at this bound
+        }
         bool merged = false;
-        for (MethodSymbol* ex : out) {
-            if (!sameOverloadIdentity(*ex, *ms, ctx_, &substAtBound)) continue;
+        for (std::size_t k = 0; k < out.size(); ++k) {
+            MethodSymbol* ex = out[k];
+            const TypeRef* eb = outBounds ? (*outBounds)[k] : nullptr;
+            if (!sameOverloadIdentity(*ex, eb, *ms, mb, ctx_, &substAtBound))
+                continue;
             // Same overload: one member of the surface — unless the two
             // disagree on the RESULT, which the call cannot settle (§22.6's
             // ambiguity rule).
-            const TypeRef* er =
-                substAtBound(*ex, sema::methodReturnResolvedType(*ex, ctx_));
-            const TypeRef* mr =
-                substAtBound(*ms, sema::methodReturnResolvedType(*ms, ctx_));
+            const TypeRef* er = substAtBound(
+                *ex, sema::methodReturnResolvedType(*ex, ctx_), eb);
+            const TypeRef* mr = substAtBound(
+                *ms, sema::methodReturnResolvedType(*ms, ctx_), mb);
             const bool sameResult =
                 (!er && !mr) || (er && mr && typeRefEqual(er, mr));
             if (sameResult) { merged = true; break; }
         }
         if (merged) continue;
         out.push_back(ms);
+        if (outBounds) outBounds->push_back(mb);
     }
 }
 
 // §22.6 method-overload resolution; see header for contract.
 MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
-                                            const ast::CallExpr& ce) {
+                                            const ast::CallExpr& ce,
+                                            const TypeRef** outBound) {
     if (!initial) return initial;
+    // fix #10112 (§14.2 *Type-parameter bounds*, v0.361): the §14.2 BOUND the
+    // chosen overload is read at, reported to the caller through `outBound`
+    // (null when the overload did not come from a bound). The caller needs it
+    // because the per-argument §5.1 check (`checkCallArity` →
+    // `checkArgsAgainstParams`) judges each argument against the formal AS
+    // SUBSTITUTED — and a member of a type parameter's surface is read at the
+    // INSTANTIATION its own bound establishes (§14.2), which the DECLARATION
+    // alone cannot say when the same generic interface is bound at two
+    // arguments (`where E: IA<int>, IA<string>`).
+    if (outBound) *outBound = nullptr;
 
     // §12.1/§22.6 (#1090): the candidate set is every same-name overload on the
     // receiver's class hierarchy, not just the one class `lookupMember` stopped
@@ -6772,9 +6849,18 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
     // a valid call to it is mis-rejected. Most-derived first so first-wins
     // arity selection still honours §22.6 closer-wins.
     std::vector<MethodSymbol*> overloads;
+    // fix #10112 (§14.2 *Type-parameter bounds*, v0.361): the §14.2 BOUND
+    // each candidate is read at, in step with `overloads` (a null entry for a
+    // candidate no bound contributed). A type parameter bounded by the SAME
+    // generic interface at two arguments (`where E: IA<int>, IA<string>`)
+    // contributes the same member twice, once per instantiation, and the two
+    // are distinct overloads (§22.6) — the bound says which instantiation
+    // each is read at.
+    std::vector<const TypeRef*> overloadBounds;
     bool extensionFilterOnly = false;
     if (initial->parent) {
         collectHierarchyOverloads(initial->parent, initial->name, overloads);
+        overloadBounds.assign(overloads.size(), nullptr);
         // fix #10039 (§14.2 *Interface conformance*, §22.6, v0.361): a
         // receiver that is a BARE TYPE PARAMETER has the UNION of every
         // bound's same-name members on its surface (§14.2: "Inside the
@@ -6783,7 +6869,7 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
         // resolution ranks it. A receiver that is not a type parameter adds
         // nothing (the helper returns without touching `overloads`).
         collectConstraintBoundOverloads(ce.callee.get(), initial->name,
-                                        overloads);
+                                        overloads, &overloadBounds);
         // fix #8360 (§26.5 rule 2 / §27.6 *No unbound instance-method
         // reference*, v0.361): a receiver that NAMES A TYPE resolves against
         // the type's STATIC members only — §26.5 rule 2: "Through a type name
@@ -6803,12 +6889,23 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
         // type-name check found a static overload of the name.
         if (typeNameReadsStaticMember(ce.callee.get())) {
             std::vector<MethodSymbol*> statics;
-            for (MethodSymbol* cand : overloads)
-                if (methodIsStatic(cand)) statics.push_back(cand);
+            // fix #10112 (§14.2, v0.361): `overloadBounds` stays in step with
+            // `overloads`, so each kept candidate keeps its own bound.
+            std::vector<const TypeRef*> staticBounds;
+            for (std::size_t i = 0; i < overloads.size(); ++i)
+                if (methodIsStatic(overloads[i])) {
+                    statics.push_back(overloads[i]);
+                    staticBounds.push_back(i < overloadBounds.size()
+                                               ? overloadBounds[i]
+                                               : nullptr);
+                }
             // A static overload IS among the candidates (§26.5 rule 2's own
             // list reaches it), so the set is never empty here; the guard
             // keeps the set whole if it somehow is.
-            if (!statics.empty()) overloads = std::move(statics);
+            if (!statics.empty()) {
+                overloads = std::move(statics);
+                overloadBounds = std::move(staticBounds);
+            }
         }
     } else if (initial->extensionDecl) {
         // fix #6258 / #5987 (§26.5 / §22.6, v0.339): an EXTENSION method has
@@ -6848,13 +6945,18 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
         if (!block) return initial;
         for (Symbol* m : block->members)
             if (auto* o = dynamic_cast<MethodSymbol*>(m))
-                if (o->name == initial->name && !o->isOperator)
+                if (o->name == initial->name && !o->isOperator) {
                     overloads.push_back(o);
+                    overloadBounds.push_back(nullptr);
+                }
         if (overloads.size() < 2) return initial;
     } else {
         return initial;
     }
-    if (overloads.empty()) overloads.push_back(initial);
+    if (overloads.empty()) {
+        overloads.push_back(initial);
+        overloadBounds.push_back(nullptr);
+    }
     // §13.1 (#8303): `initial` is lookupMember's first same-name member and may
     // be one the call site cannot see; collectHierarchyOverloads dropped it. The
     // resolution below starts from a visible member of the set instead, so no
@@ -6950,7 +7052,13 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
     // `ParameterSymbol` list for an imported one.
     std::vector<MethodSymbol*> cands;
     std::vector<BindResult> binds;
-    for (MethodSymbol* cand : overloads) {
+    // fix #10112 (§14.2 *Type-parameter bounds*, v0.361): the §14.2 bound
+    // each candidate is read at, in step with `cands` — carried through every
+    // filter below, so the ranking reads each candidate's signature at ITS
+    // OWN bound.
+    std::vector<const TypeRef*> candBounds;
+    for (std::size_t i = 0; i < overloads.size(); ++i) {
+        MethodSymbol* cand = overloads[i];
         BindResult b = bindArgsToParams(sema::FormalsView::of(*cand), ce.args,
                                         ce.span.begin,
                                         /*calleeDesc=*/std::string(),
@@ -6958,8 +7066,21 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
         if (!b.ok) continue;
         cands.push_back(cand);
         binds.push_back(std::move(b));
+        candBounds.push_back(i < overloadBounds.size() ? overloadBounds[i]
+                                                       : nullptr);
     }
     if (cands.empty()) return arityFallback();
+
+    // fix #10112 (§14.2 *Type-parameter bounds*, v0.361): the §14.2 bound the
+    // WINNER is read at, reported to the caller through `outBound`. Every
+    // return of a candidate goes through this helper, so the bound reported is
+    // always the one the winner was actually selected at — the caller judges
+    // the arguments against the formal substituted at THAT instantiation.
+    auto pickCand = [&](std::size_t c) -> MethodSymbol* {
+        if (outBound)
+            *outBound = c < candBounds.size() ? candBounds[c] : nullptr;
+        return cands[c];
+    };
 
     // fix #6312 (§14.5, §22.6, v0.338): the one conservative "this argument
     // certainly does not reach this parameter" test the explicit-list paths
@@ -7098,12 +7219,15 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
             if (!keep.empty() && keep.size() != cands.size()) {
                 std::vector<MethodSymbol*> lc;
                 std::vector<BindResult> lb;
+                std::vector<const TypeRef*> lbound;
                 for (std::size_t c : keep) {
                     lc.push_back(cands[c]);
                     lb.push_back(std::move(binds[c]));
+                    lbound.push_back(candBounds[c]);
                 }
                 cands.swap(lc);
                 binds.swap(lb);
+                candBounds.swap(lbound);
             }
         }
     }
@@ -7137,6 +7261,7 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
     {
         std::vector<MethodSymbol*> fc;
         std::vector<BindResult> fb;
+        std::vector<const TypeRef*> fbound;
         for (std::size_t c = 0; c < cands.size(); ++c) {
             bool ok = true;
             const std::size_t np = sema::formalParamCount(*cands[c]);
@@ -7152,6 +7277,7 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
             if (ok) {
                 fc.push_back(cands[c]);
                 fb.push_back(std::move(binds[c]));
+                fbound.push_back(candBounds[c]);
             }
         }
         if (fc.empty()) {
@@ -7199,6 +7325,18 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
         }
         cands.swap(fc);
         binds.swap(fb);
+        // fix-forward #10112 (§14.2 *Type-parameter bounds* / §22.3, v0.361):
+        // the §14.2 BOUND travels with the candidate — this filter builds
+        // `fbound` in step with `fc`/`fb`, so it must be swapped in too. Without
+        // the swap, `candBounds[i]` no longer belongs to `cands[i]`: the
+        // survivor is read (the substituted formal) and REPORTED (outBound →
+        // the §5.1 check → the itable selection) at ANOTHER candidate's bound.
+        // MEASURED: with the swap missing, a program that r30-c1 admits and
+        // runs correctly — two DIFFERENT generic bounds (`where E: IA<int>,
+        // IB<string>`) whose members carry `ref` parameters — is refused at
+        // §22.6 ("no overload of `Get` is applicable"), because `IB<string>`'s
+        // `ref` overload is read at `IA<int>`'s bound.
+        candBounds.swap(fbound);
     }
 
     // §22.6 *`owned` and overload resolution* (v0.334) — pipeline STAGE 4,
@@ -7249,6 +7387,11 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
         if (anyPair) {
             std::vector<MethodSymbol*> oc;
             std::vector<BindResult> ob;
+            // fix #10112 (§14.2 *Type-parameter bounds*, v0.361): the §14.2
+            // bound each surviving candidate is read at, in step with `oc` —
+            // the filter must not lose the instantiation a candidate came
+            // from.
+            std::vector<const TypeRef*> obound;
             bool anySurvivor = false;
             for (std::size_t c = 0; c < cands.size(); ++c) {
                 bool ok = true;
@@ -7286,6 +7429,8 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
                     anySurvivor = true;
                     oc.push_back(cands[c]);
                     ob.push_back(std::move(binds[c]));
+                    obound.push_back(c < candBounds.size() ? candBounds[c]
+                                                           : nullptr);
                 }
             }
             if (!anySurvivor) {
@@ -7298,6 +7443,7 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
             }
             cands.swap(oc);
             binds.swap(ob);
+            candBounds.swap(obound);
         }
     }
     // fix #6243 / #6258 (§22.6 *Lambda-literal arguments*, v0.339): a
@@ -7314,6 +7460,9 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
         const ast::Expr* lamRecv = callReceiverTarget(ce);
         std::vector<MethodSymbol*> lc;
         std::vector<BindResult> lb;
+        // fix #10112 (§14.2 *Type-parameter bounds*, v0.361): the §14.2
+        // bound each surviving candidate is read at, in step with `lc`.
+        std::vector<const TypeRef*> lbound;
         for (std::size_t c = 0; c < cands.size(); ++c) {
             bool ok = true;
             const std::size_t np = sema::formalParamCount(*cands[c]);
@@ -7324,7 +7473,11 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
                 const TypeRef* pt = formalTypeAtReceiver(
                     dt ? ctx_.resolvedType(*dt)
                        : sema::formalParamResolvedType(*cands[c], j),
-                    cands[c], lamRecv);
+                    cands[c], lamRecv,
+                    // fix #10112 (§14.2, v0.361): read the formal at the
+                    // candidate's OWN bound — the instantiation that bound
+                    // contributes.
+                    c < candBounds.size() ? candBounds[c] : nullptr);
                 if (procedureLambdaInapplicableAt(
                         ce.args[static_cast<std::size_t>(ai)].value.get(), pt))
                     ok = false;
@@ -7332,11 +7485,14 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
             if (ok) {
                 lc.push_back(cands[c]);
                 lb.push_back(binds[c]);
+                lbound.push_back(c < candBounds.size() ? candBounds[c]
+                                                       : nullptr);
             }
         }
         if (!lc.empty() && lc.size() != cands.size()) {
             cands.swap(lc);
             binds.swap(lb);
+            candBounds.swap(lbound);
         }
     }
     // fix #6258: a generic extension block is filtered, never ranked (see
@@ -7345,7 +7501,7 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
     if (extensionFilterOnly) {
         if (std::find(cands.begin(), cands.end(), initial) != cands.end())
             return initial;
-        return cands.front();
+        return pickCand(0);
     }
     // fix #6312 (§22.6 stage 3, §14.5, v0.338): a candidate returned here
     // as the only one left is not judged against its substituted signature
@@ -7357,7 +7513,14 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
     // §22.6 stage 3's "applicability over the (substituted) signatures"
     // (§5.1 conversions, §12.9 variance). Its `where` constraints are
     // checked after resolution on the selected candidate, as for any call.
-    auto soleSurvivor = [&](MethodSymbol* m) -> MethodSymbol* {
+    // fix #10112 (§14.2 *Type-parameter bounds*, v0.361): the survivor's §14.2
+    // BOUND is reported to the caller through `outBound` — the lone survivor
+    // is read at its own bound's instantiation, and the caller's per-argument
+    // §5.1 check must judge the arguments against THAT formal.
+    auto soleSurvivor = [&](std::size_t idx) -> MethodSymbol* {
+        MethodSymbol* m = cands[idx];
+        if (outBound)
+            *outBound = idx < candBounds.size() ? candBounds[idx] : nullptr;
         const std::vector<std::unique_ptr<ast::Type>>* lta = nullptr;
         if (auto* a1 =
                 dynamic_cast<const ast::MemberAccessExpr*>(ce.callee.get()))
@@ -7606,9 +7769,16 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
     // receiver that inherits the member's interface (`IJ: IL<string>`) — the
     // arguments composed along the interface chain. The method's own type
     // parameters shadow the type's and are excluded, as there.
-    auto paramTypeAtReceiver = [&](const TypeRef* pt,
-                                   MethodSymbol* cand) -> const TypeRef* {
-        return formalTypeAtReceiver(pt, cand, recvTarget);
+    // fix #10112 (§14.2 *Type-parameter bounds*, v0.361): the candidate is read
+    // at ITS OWN §14.2 bound — the instantiation that bound establishes. A
+    // type parameter bounded by the SAME generic interface at two arguments
+    // (`where E: IA<int>, IA<string>`) contributes the same member twice, once
+    // per instantiation, and the two are DISTINCT overloads (§22.6): read at
+    // the first bound, `IA<int>.Get(v: int)` and `IA<string>.Get(v: string)`
+    // would be one member with one signature.
+    auto paramTypeAtReceiver = [&](const TypeRef* pt, MethodSymbol* cand,
+                                   const TypeRef* bound) -> const TypeRef* {
+        return formalTypeAtReceiver(pt, cand, recvTarget, bound);
     };
     // fix #6722 (§22.6 *The argument's static type*, §5.1, v0.340): "A
     // compile-time integer constant ... is read at its own static type too",
@@ -7655,7 +7825,9 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
             // every candidate was inapplicable.
             {
                 const TypeRef* before = pt;
-                pt = paramTypeAtReceiver(pt, cands[c]);
+                pt = paramTypeAtReceiver(pt, cands[c],
+                                         c < candBounds.size() ? candBounds[c]
+                                                               : nullptr);
                 if (pt != before) spelledWithTypeParam[c] = true;
             }
             if (pt && !phase1Subst[c].empty())
@@ -7757,7 +7929,11 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
                 const TypeRef* pt =
                     at ? ctx_.resolvedType(*at)
                        : sema::formalParamResolvedType(*cands[c], j);
-                substParams[j] = paramTypeAtReceiver(pt, cands[c]);
+                // fix #10112 (§14.2, v0.361): read at the candidate's OWN
+                // bound, as the ranking above reads it.
+                substParams[j] = paramTypeAtReceiver(
+                    pt, cands[c],
+                    c < candBounds.size() ? candBounds[c] : nullptr);
             }
             candNames[c] =
                 methodSignatureString(initial->name, *cands[c], substParams);
@@ -7902,6 +8078,12 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
                     candNames[k] = std::move(candNames[c]);
                     fillsDefault[k] = fillsDefault[c];
                     spelledWithTypeParam[k] = spelledWithTypeParam[c];
+                    // fix #10112 (§14.2 *Type-parameter bounds*, v0.361): the
+                    // §14.2 bound travels with the candidate — a compaction
+                    // that moved the candidate but not its bound would leave
+                    // the survivor read at the WRONG instantiation.
+                    if (k < candBounds.size() && c < candBounds.size())
+                        candBounds[k] = candBounds[c];
                 }
                 ++k;
             }
@@ -7913,10 +8095,11 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
             candNames.resize(k);
             fillsDefault.resize(k);
             spelledWithTypeParam.resize(k);
+            if (candBounds.size() > k) candBounds.resize(k);
             // fix #6254: the lone-candidate check below must see the
             // survivor this compaction leaves, so it runs here too.
             checkLoneGenericUnboundTypeParam();
-            if (cands.size() == 1) return soleSurvivor(cands[0]);
+            if (cands.size() == 1) return soleSurvivor(0);
         }
     }
     // resolveOverload classifies column i of every candidate against a single
@@ -8284,7 +8467,7 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
     // argument binds is inapplicable (§14.5) — check it here, next
     // to the #6334 lone-candidate check above.
     checkLoneGenericUnboundTypeParam();
-    if (cands.size() == 1) return soleSurvivor(cands[0]);
+    if (cands.size() == 1) return soleSurvivor(0);
 
     // A discard argument (`out _`) is outside the value-conversion ranking of
     // §22.6's worked examples; fall back to arity/first-bind.
@@ -8463,7 +8646,7 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
     };
     switch (r.outcome) {
         case OverloadOutcome::Resolved:
-            return cands[r.winnerIndex];
+            return pickCand(r.winnerIndex);
         case OverloadOutcome::Ambiguous:
         case OverloadOutcome::Unreachable:
             // Diagnostic already emitted. Return a candidate so the return
@@ -8640,13 +8823,13 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
                             if (x != y && !better(x, y)) { all = false; break; }
                         if (all) { winner = x; break; }
                     }
-                    if (winner != cands.size()) return cands[winner];
+                    if (winner != cands.size()) return pickCand(winner);
                     ctx_.diagnostics().report(
                         Severity::Error, ce.span.begin,
                         overloadAmbiguityMessage(
                             std::string("`") + std::string(initial->name) + "`",
                             candNames, appl, fillsDefault, extNote));
-                    return cands[appl.front()];
+                    return pickCand(appl.front());
                 }
             }
             // fix #5859 (§22.6 / §5.1 / §31.4, v0.334): `Undecidable` also
@@ -8680,7 +8863,7 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
                     }
                     best = cx;
                 }
-                if (best != cands.size() && !contested) return cands[best];
+                if (best != cands.size() && !contested) return pickCand(best);
             }
             // fix #6332 (§22.6 "Generic candidates", §14.5, v0.338): §22.6's
             // LAST tie-break before ambiguity is "When a non-generic
@@ -8770,20 +8953,20 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
                     pick = c;
                 }
                 if (pick != cands.size() && !ambiguousNonGeneric)
-                    return cands[pick];
+                    return pickCand(pick);
             }
             if (!hasNamed) {
                 for (std::size_t c = 0; c < cands.size(); ++c) {
                     if (sema::formalParamCount(*cands[c]) == ce.args.size() &&
                         r.applicable[c]) {
-                        return cands[c];
+                        return pickCand(c);
                     }
                 }
             } else {
                 if (canBindTo(*initial) && r.applicable[0]) return initial;
                 for (std::size_t c = 0; c < cands.size(); ++c) {
                     if (canBindTo(*cands[c]) && r.applicable[c])
-                        return cands[c];
+                        return pickCand(c);
                 }
             }
             return initial;
@@ -11349,8 +11532,23 @@ void ExprTC::checkGenericMethodConstraints(
                 // (`boundSubst`), so a bound naming the
                 // enclosing class's type parameter is compared
                 // against the class's ARGUMENT.
-                if (!argSatisfiesTypeBound(argRef, boundSubst,
-                                          &ctx_))
+                //
+                // fix-forward #10112 (§14.2 *Type-parameter
+                // bounds*, v0.361): the walk is told whether the
+                // DECLARED bound (`bound`, as written) is OPEN —
+                // its type arguments still name an enclosing type
+                // parameter (`where E: IA<T>`). An OPEN bound
+                // names no instantiation the codegen could
+                // dispatch the call at (the itable hand-off can
+                // only name a CONCRETE bound, and the SHARED
+                // interface descriptor selects the class's FIRST
+                // instantiation of that interface), so it may
+                // only be satisfied at that FIRST instantiation —
+                // the verdict the pre-#10112 walk gave. See
+                // `sema/OpenTypeBound.hpp`.
+                if (!::bezel::sema::argSatisfiesTypeBound(
+                        argRef, boundSubst, &ctx_,
+                        ::bezel::sema::typeBoundIsOpen(bound)))
                     // fix #9052 (§14.2, v0.359): name the bound
                     // AS IT STANDS AT THIS SITE — the FULL
                     // spelling, with its type argument, when the
@@ -13347,8 +13545,27 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
     // candidates and the argument/parameter types are decidable, this is
     // the type-based exact-match-then-ambiguity precedence of §22.6;
     // otherwise it falls back to arity-based first-wins selection.
+    // fix #10112 (§14.2 *Type-parameter bounds*, v0.361): the §14.2 BOUND the
+    // chosen overload is read at — the instantiation its member's signature
+    // comes from. A type parameter may be bounded by the SAME generic interface
+    // at two arguments (`where E: IA<int>, IA<string>`), and then the
+    // DECLARATION alone cannot say which instantiation the chosen member is
+    // read at — the bound does. The per-argument §5.1 check below
+    // (`checkCallArity` → `checkArgsAgainstParams`) judges each argument
+    // against the formal AS SUBSTITUTED AT THAT BOUND.
+    const TypeRef* chosenBound = nullptr;
     if (auto* ms0 = dynamic_cast<MethodSymbol*>(calleeSym)) {
-        MethodSymbol* chosen = resolveMethodOverload(ms0, ce);
+        MethodSymbol* chosen = resolveMethodOverload(ms0, ce, &chosenBound);
+        // fix #10112 (§14.2 *Type-parameter bounds* / §11.1 / §11.2, v0.361):
+        // record the bound this call's member was read at, for the itable
+        // dispatch. A class may implement ONE generic interface at SEVERAL
+        // arguments, each with its own witness overload (§11.1 / §11.2), so
+        // the shared interface descriptor selects only the FIRST of them —
+        // and the receiver's own type cannot say which instantiation this
+        // call means, because the receiver EXPRESSION is shared by every
+        // call on it (`e.Get(1)` and `e.Get("x")` on one `e` reach two
+        // instantiations). The call site is the node that identifies it.
+        sema::setIfaceBound(&ce, chosenBound);
         if (chosen && chosen != ms0) {
             ctx_.setExprSymbol(ce.callee.get(), chosen);
             calleeSym = chosen;
@@ -13368,7 +13585,10 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         return formalTypeAtReceiver(
                             dt ? ctx_.resolvedType(*dt)
                                : sema::formalParamResolvedType(*chosen, j),
-                            chosen, callReceiverTarget(ce));
+                            chosen, callReceiverTarget(ce),
+                            // fix #10112 (§14.2, v0.361): read at the chosen
+                            // candidate's OWN bound.
+                            chosenBound);
                     });
         }
     }
@@ -14244,8 +14464,25 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         // the SAME map the formals get
                         // (`constraintReceiverSubst`, as
                         // `formalTypeAtReceiver` does) to the result.
-                        auto bcs = constraintReceiverSubst(ma->target.get(),
-                                                           ms->parent);
+                        //
+                        // fix-forward #10112 (review B1, §14.2 / §11.2,
+                        // v0.361): the map is read AT THE BOUND THE MEMBER
+                        // CAME FROM — the bound `typeCall` chose for this
+                        // call (`sema::ifaceBound(&ce)`), not the FIRST
+                        // bound that mentions the member's declaration. A
+                        // type parameter may be bounded by the SAME generic
+                        // interface at TWO arguments (`where E: IA<int>,
+                        // IA<string>`); the two bounds share a DECLARATION
+                        // and differ in their INSTANTIATION, so the
+                        // declaration alone cannot say which instantiation
+                        // the RESULT is read at. Read at the first bound,
+                        // `IA<string>.Get`'s `string` result was typed `int`
+                        // (and `IA<int>.Get`'s `int` result `string`) — a
+                        // wrong VALUE where the program was previously
+                        // REFUSED (§5.1).
+                        auto bcs = constraintReceiverSubst(
+                            ma->target.get(), ms->parent,
+                            sema::ifaceBound(&ce));
                         for (Symbol* gp : ms->genericParams)
                             if (gp) bcs.erase(gp->name);
                         if (!bcs.empty()) rt = substituteReturnType(rt, bcs);
@@ -14287,8 +14524,15 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         // fix #10097 (§7.5 rule 2, §14.2, v0.361): the `?.`
                         // spelling's result gets the bound's arguments at a
                         // bare type-parameter receiver, as the `.` arm.
-                        auto bcs = constraintReceiverSubst(ncm->target.get(),
-                                                           ms->parent);
+                        //
+                        // fix-forward #10112 (review B1, §14.2 / §11.2,
+                        // v0.361): read AT THE BOUND THE MEMBER CAME FROM
+                        // (`sema::ifaceBound(&ce)`), as the `.` arm — §7.5
+                        // rule 2 resolves `x?.M` as `x.M` does, so the
+                        // RESULT is read at the same instantiation.
+                        auto bcs = constraintReceiverSubst(
+                            ncm->target.get(), ms->parent,
+                            sema::ifaceBound(&ce));
                         for (Symbol* gp : ms->genericParams)
                             if (gp) bcs.erase(gp->name);
                         if (!bcs.empty()) rt = substituteReturnType(rt, bcs);
@@ -15901,8 +16145,14 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         // fix #10097 (§14.2, v0.361): the bound's arguments
                         // at a bare type-parameter receiver, as the local
                         // arm.
-                        auto bcs =
-                            constraintReceiverSubst(recvTarget, ms->parent);
+                        //
+                        // fix-forward #10112 (review B1, §14.2 / §11.2,
+                        // v0.361): read AT THE BOUND THE MEMBER CAME FROM
+                        // (`sema::ifaceBound(&ce)`), as the local arm — the
+                        // IMPORTED twin of the local path's result
+                        // substitution.
+                        auto bcs = constraintReceiverSubst(
+                            recvTarget, ms->parent, sema::ifaceBound(&ce));
                         for (Symbol* gp : ms->genericParams)
                             if (gp) bcs.erase(gp->name);
                         if (!bcs.empty())
@@ -29564,7 +29814,15 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
         // type-argument substitution map as well — the applicability check
         // runs "against the substituted signature" (§14.5 phase 1; §22.6
         // step 3), and the inferred half was the one that was missing.
-        checkCallArity(ce, ms, &explicitSubst, &inferredSubst);
+        //
+        // fix #10112 (§14.2 *Type-parameter bounds*, v0.361): pass the §14.2
+        // BOUND the chosen overload was read at — the instantiation its
+        // member's signature comes from. The per-argument §5.1 check judges
+        // each argument against the formal AS SUBSTITUTED AT THAT BOUND, and
+        // the DECLARATION alone cannot say which instantiation that is when
+        // the same generic interface is bound at two arguments (`where E:
+        // IA<int>, IA<string>`).
+        checkCallArity(ce, ms, &explicitSubst, &inferredSubst, chosenBound);
     }
 
     // §7 / stdlib §9.6 (#2315): a primitive `string` instance-method call
@@ -30105,7 +30363,8 @@ void ExprTC::checkNullableCastConstantOperand(const ast::Expr& operand,
 void ExprTC::checkCallArity(
     const ast::CallExpr& ce, MethodSymbol* ms,
     const std::unordered_map<std::string_view, TypeRef*>* explicitSubst,
-    const std::unordered_map<std::string_view, TypeRef*>* inferredSubst) {
+    const std::unordered_map<std::string_view, TypeRef*>* inferredSubst,
+    const TypeRef* constraintBound) {
     auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl);
     // §2.2 / §2.5 (issue #328 inc 3): an imported method has no ast::MethodDecl;
     // type-check the call against the imported signature (§2.6 step 3) using the
@@ -30197,7 +30456,7 @@ void ExprTC::checkCallArity(
             md->params, ce.args, ce.span.begin,
             std::string("call to `") + std::string(ms->name) + "`",
             recvTarget, /*classParent=*/nullptr, md, extBinding,
-            explicitSubst, inferredSubst);
+            explicitSubst, inferredSubst, constraintBound);
         return;
     }
     if (!md || !ms->parent) {
@@ -30285,7 +30544,7 @@ void ExprTC::checkCallArity(
                                    std::string(ms->name) + "`",
                                    recvTarget, ms->parent, md,
                                    /*extBinding=*/nullptr, explicitSubst,
-                                   inferredSubst);
+                                   inferredSubst, constraintBound);
             return;
         }
         // Multi-overload set: overload resolution already validated the call
@@ -30300,7 +30559,7 @@ void ExprTC::checkCallArity(
                                    std::string("call to `") +
                                    std::string(ms->name) + "`",
                                    recvTarget, ms->parent, md, /*extBinding=*/nullptr,
-                                   explicitSubst, inferredSubst);
+                                   explicitSubst, inferredSubst, constraintBound);
         else if (md->genericParams.empty()) {
             // fix #5684 (§5.1 / §14.1, v0.313): overload resolution validated
             // the call by applicability (arity, named args), but checkAssignable
@@ -30318,7 +30577,7 @@ void ExprTC::checkCallArity(
                                       std::string(ms->name) + "`",
                                   recvTarget, ms->parent, md,
                                   /*extBinding=*/nullptr, explicitSubst,
-                                  inferredSubst);
+                                  inferredSubst, constraintBound);
             // fix #5208 (§27.6, v0.313): overload resolution validated the
             // call by applicability, never through checkAssignable, so a
             // method reference bound to a function-typed parameter of the
@@ -30356,7 +30615,7 @@ void ExprTC::checkCallArity(
                            std::string("call to `") +
                            std::string(ms->name) + "`",
                            recvTarget, ms->parent, md, /*extBinding=*/nullptr,
-                           explicitSubst, inferredSubst);
+                           explicitSubst, inferredSubst, constraintBound);
 }
 
 // §2.2 / §2.5 / §2.6 step 3 (issue #328 inc 3): type-check a call to an imported
@@ -30581,9 +30840,21 @@ void ExprTC::checkImportedCallArity(const ast::CallExpr& ce, MethodSymbol* ms) {
         // parameter that shadows an interface-level one keeps the method's
         // meaning (the same shadowing exclusion the local path and #10097's
         // return-type arm apply).
+        //
+        // fix-forward #10112 (review B1, §14.2 / §11.2, v0.361): the map is
+        // read AT THE BOUND THE MEMBER CAME FROM (`sema::ifaceBound(&ce)`,
+        // the bound `typeCall` chose for this call), as the local path reads
+        // its formal (`formalTypeAtReceiver(..., bound)`). A type parameter
+        // may be bounded by the SAME generic interface at TWO arguments
+        // (`where E: IA<int>, IA<string>`): the two bounds share a
+        // DECLARATION and differ in their INSTANTIATION, so the declaration
+        // alone cannot say which instantiation the formal is read at. Read
+        // at the first bound, the imported formal of the SECOND bound's
+        // member was judged against the FIRST bound's parameter type — an
+        // argument admitted or refused against the wrong signature.
         if (pt && recvTarget && recvParent) {
-            auto constraintSubst =
-                constraintReceiverSubst(recvTarget, recvParent);
+            auto constraintSubst = constraintReceiverSubst(
+                recvTarget, recvParent, sema::ifaceBound(&ce));
             for (Symbol* gp : ms->genericParams)
                 if (gp) constraintSubst.erase(gp->name);
             if (!constraintSubst.empty())
@@ -38095,7 +38366,8 @@ static bool ancestorGenericSubst(
 // behaviour unchanged.
 std::unordered_map<std::string_view, TypeRef*>
 ExprTC::constraintReceiverSubst(const ast::Expr* receiver,
-                                TypeSymbol* memberParent) {
+                                TypeSymbol* memberParent,
+                                const TypeRef* bound) {
     std::unordered_map<std::string_view, TypeRef*> out;
     if (!receiver || !memberParent || memberParent->genericParams.empty())
         return out;
@@ -38115,6 +38387,36 @@ ExprTC::constraintReceiverSubst(const ast::Expr* receiver,
     // builtin (OwningArray, …), not a constrained type parameter — the same
     // distinction the #5449 guard makes at the member-access site.
     if (!isInScopeTypeParam(paramName)) return out;
+    // fix #10112 (§14.2 *Type-parameter bounds*, v0.361): the BOUND the member
+    // came from. A type parameter may be bounded by the SAME generic
+    // interface at TWO arguments (`where E: IA<int>, IA<string>`): the two
+    // bounds share a DECLARATION and differ in their INSTANTIATION, so the
+    // declaration alone cannot say which instantiation a member is read at —
+    // the bound does. When the caller knows the bound (the member's own), the
+    // map is read AT THAT BOUND; with no bound the walk below takes the
+    // first matching one, as before.
+    if (bound) {
+        if (!bound->declaration) return out;
+        if (bound->declaration == memberParent) {
+            if (bound->genericArgs.size() !=
+                memberParent->genericParams.size())
+                return out;
+            for (std::size_t i = 0;
+                 i < memberParent->genericParams.size(); ++i) {
+                Symbol* gp = memberParent->genericParams[i];
+                if (!gp || gp->name.empty() || !bound->genericArgs[i])
+                    return out;
+                out[gp->name] = bound->genericArgs[i];
+            }
+            return out;
+        }
+        // The bound is a DIFFERENT declaration from the member's owner: reach
+        // `memberParent` through the bound's own base chain (the INHERITED
+        // arm of the walk below).
+        ancestorGenericSubst(ctx_, bound, bound->declaration, memberParent,
+                             /*throughInterfaces=*/true, out);
+        return out;
+    }
     // Find the `where`-clause bound that instantiates `memberParent`. Two ways
     // it can, tried in §14.2 bound order (method clauses, then the enclosing
     // type's, then the extension's — `forEachConstraintBound` also follows
@@ -38186,7 +38488,8 @@ void ExprTC::checkArgsAgainstParams(
     const ast::MethodDecl* calleeMethodDecl,
     const std::vector<std::pair<std::string, TypeRef*>>* extBinding,
     const std::unordered_map<std::string_view, TypeRef*>* explicitSubst,
-    const std::unordered_map<std::string_view, TypeRef*>* inferredSubst) {
+    const std::unordered_map<std::string_view, TypeRef*>* inferredSubst,
+    const TypeRef* constraintBound) {
     // per §22.5: bind arguments to parameters. The binding emits its own
     // arity / named-arg diagnostics; on failure there is no consistent
     // per-parameter mapping to type-check, so stop here.
@@ -38343,8 +38646,11 @@ void ExprTC::checkArgsAgainstParams(
             // skip below sees it as still-unresolved, and the §22.3 exact-match
             // check is silently deferred where it could have run.
             if (rparamTy && classTarget && classParent) {
-                if (auto constraintSubst =
-                        constraintReceiverSubst(classTarget, classParent);
+                // fix #10112 (§14.2 *Type-parameter bounds*, v0.361): read the
+                // constraint's arguments AT THE BOUND the callee came from —
+                // the instantiation its member's signature comes from.
+                if (auto constraintSubst = constraintReceiverSubst(
+                        classTarget, classParent, constraintBound);
                     !constraintSubst.empty())
                     rparamTy = substituteReturnType(rparamTy, constraintSubst);
             }
@@ -38434,8 +38740,15 @@ void ExprTC::checkArgsAgainstParams(
         // the `extSubst` / `explicitSubst` lines, which address a different
         // namespace (an extension's free var, a call-site type argument).
         if (paramTy && classTarget && classParent) {
-            if (auto constraintSubst =
-                    constraintReceiverSubst(classTarget, classParent);
+            // fix #10112 (§14.2 *Type-parameter bounds*, v0.361): read the
+            // constraint's arguments AT THE BOUND the callee came from — the
+            // instantiation its member's signature comes from. A type parameter
+            // bounded by the SAME generic interface at two arguments (`where E:
+            // IA<int>, IA<string>`) has two bounds with one declaration, so
+            // the declaration alone cannot say which instantiation the formal
+            // is read at: the bound does.
+            if (auto constraintSubst = constraintReceiverSubst(
+                    classTarget, classParent, constraintBound);
                 !constraintSubst.empty())
                 paramTy = substituteReturnType(paramTy, constraintSubst);
         }

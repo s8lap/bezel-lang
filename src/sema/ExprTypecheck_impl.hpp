@@ -5448,12 +5448,25 @@ private:
     // and drew a spurious "not implicitly convertible to the target type
     // (§5.1)" at the CALL SITE — before the call-bounded (§28.14)
     // diagnostics the same program really has.
+    //
+    // fix #10112 (§14.2 *Type-parameter bounds*, v0.361): `constraintBound` is
+    // the §14.2 BOUND the callee came from — the instantiation its member's
+    // signature is read at. A type parameter may be bounded by the SAME
+    // generic interface at TWO arguments (`where E: IA<int>, IA<string>`), so
+    // the DECLARATION alone cannot say which instantiation the formal is read
+    // at; the bound does. Threaded into `checkArgsAgainstParams`, which
+    // substitutes the constraint's own arguments for the member's owning
+    // type's parameters at THAT bound.
     void checkCallArity(
         const ast::CallExpr& ce, MethodSymbol* ms,
         const std::unordered_map<std::string_view, TypeRef*>* explicitSubst =
             nullptr,
         const std::unordered_map<std::string_view, TypeRef*>* inferredSubst =
-            nullptr);
+            nullptr,
+        // fix #10112 (§14.2 *Type-parameter bounds*, v0.361): the §14.2 bound
+        // the chosen overload came from — the instantiation its member is
+        // read at. Null when the overload did not come from a bound.
+        const TypeRef* constraintBound = nullptr);
 
     // §2.2 / §2.5 / §2.6 step 3 (issue #328 inc 3): type-check a call to an
     // IMPORTED method (no ast::MethodDecl) against its reconstructed
@@ -5833,7 +5846,8 @@ private:
     // (preserving the prior behavior on named-arg / modifier / undecidable
     // calls). Emits the ambiguous / unreachable diagnostics itself.
     MethodSymbol* resolveMethodOverload(MethodSymbol* initial,
-                                        const ast::CallExpr& ce);
+                                        const ast::CallExpr& ce,
+                                        const TypeRef** outBound = nullptr);
 
     // fix #6243 / #6258 (§22.6 *Lambda-literal arguments*, §27.3, v0.339):
     // is the argument `arg` a procedure-bodied lambda LITERAL (a non-async
@@ -5850,8 +5864,17 @@ private:
     // `recvTarget` (null: unqualified), substituted the way the
     // single-candidate argument check does (receiver arguments, constraint
     // receiver, interface chain; the method's own type parameters excluded).
+    //
+    // fix #10112 (§14.2 *Type-parameter bounds* / §22.6, v0.361): `bound` is
+    // the §14.2 BOUND the candidate came from (null: the first bound whose
+    // declaration is the candidate's owner). A type parameter bounded by the
+    // SAME generic interface at TWO arguments (`where E: IA<int>, IA<string>`)
+    // has two bounds with the SAME declaration and two DIFFERENT
+    // instantiations, so the declaration alone does not say which
+    // instantiation a member is read at — the bound does.
     const TypeRef* formalTypeAtReceiver(const TypeRef* pt, MethodSymbol* cand,
-                                        const ast::Expr* recvTarget);
+                                        const ast::Expr* recvTarget,
+                                        const TypeRef* bound = nullptr);
     // fix #10426 (§27.6 / §14.1, v0.361): the member's own signature read at
     // the RECEIVER's instantiation — the DECLARING TYPE's type parameters
     // substituted for the receiver's type arguments (a concrete receiver), for
@@ -5869,9 +5892,14 @@ private:
     // that substitution — the third arm of the family #10097 (the call's
     // result), #10064 (the call's formals) and this one (the reference's
     // formed type) each closed.
+    //
+    // fix #10112 (§14.2, v0.361): `bound` is the §14.2 bound the candidate
+    // came from, when the caller knows it (`formalTypeAtReceiver`); a bare
+    // type-parameter receiver's map is then read AT that bound.
     TypeRef* memberTypeAtReceiverSubst(const TypeRef* pt,
                                         const MethodSymbol* cand,
-                                        const ast::Expr* recvTarget);
+                                        const ast::Expr* recvTarget,
+                                        const TypeRef* bound = nullptr);
     // fix #6667 (§26.5 rule 2, §27.3, v0.359): the free-type-variable
     // binding (T -> the receiver's concrete instantiation) of the extension
     // BLOCK that declares the extension member `m`, for the receiver type
@@ -5924,9 +5952,18 @@ private:
     // access or the `?.` spelling's null-conditional member — §7.5 rule 2
     // resolves `x?.M` as `x.M` does). A receiver that is not a bare type
     // parameter adds nothing.
-    void collectConstraintBoundOverloads(const ast::Expr* callee,
-                                         std::string_view memberName,
-                                         std::vector<MethodSymbol*>& out);
+    //
+    // fix #10112 (§14.2 *Type-parameter bounds*, v0.361): `outBounds`, when
+    // given, receives the §14.2 BOUND each collected member came from, in
+    // step with `out` (a null entry for a member that no bound contributed).
+    // The bound is what says at WHICH INSTANTIATION a member is read, and a
+    // type parameter may be bounded by the SAME generic interface at two
+    // arguments (`where E: IA<int>, IA<string>`) — the two instantiations
+    // contribute two DISTINCT overloads (§22.6), which the bound identifies.
+    void collectConstraintBoundOverloads(
+        const ast::Expr* callee, std::string_view memberName,
+        std::vector<MethodSymbol*>& out,
+        std::vector<const TypeRef*>* outBounds = nullptr);
 
     // §27.6 (issue #4978, v0.307): target-typed overload selection for a
     // bare method reference. When a method reference is formed against a
@@ -6141,7 +6178,13 @@ private:
         const std::unordered_map<std::string_view, TypeRef*>* explicitSubst =
             nullptr,
         const std::unordered_map<std::string_view, TypeRef*>* inferredSubst =
-            nullptr);
+            nullptr,
+        // fix #10112 (§14.2 *Type-parameter bounds*, v0.361): the §14.2 bound
+        // the callee came from — the instantiation its member is read at, so
+        // the per-argument §5.1 check compares the argument with the formal
+        // AS SUBSTITUTATED AT THAT BOUND. Null when the callee did not come
+        // from a bound.
+        const TypeRef* constraintBound = nullptr);
 
     // fix-forward #5469 (§14.2 / §5.1, v0.315): the CONSTRAINT's own
     // substitution map for a receiver that is ITSELF an unsubstituted type
@@ -6156,8 +6199,18 @@ private:
     // for the constraint whose bound DECLARATION is `memberParent`, or an
     // empty map when the receiver is not a constrained bare type parameter
     // (in which case every caller keeps its existing behaviour).
+    //
+    // fix #10112 (§14.2 *Type-parameter bounds*, v0.361): `bound`, when
+    // given, is the §14.2 bound the member came from, and the map is read AT
+    // THAT BOUND. A type parameter bounded by the SAME generic interface at
+    // two arguments (`where E: IA<int>, IA<string>`) has two bounds with the
+    // same DECLARATION and different instantiations; the declaration alone
+    // cannot say which one a member is read at, so the caller that knows
+    // (the member's own bound) says it here. With `bound` null the first
+    // matching bound is used, as before.
     std::unordered_map<std::string_view, TypeRef*>
-    constraintReceiverSubst(const ast::Expr* receiver, TypeSymbol* memberParent);
+    constraintReceiverSubst(const ast::Expr* receiver, TypeSymbol* memberParent,
+                            const TypeRef* bound = nullptr);
 
     // Slice T7: check `new T(args)` against T's sole constructor (if
     // any). Zero declared constructors → the implicit default ctor

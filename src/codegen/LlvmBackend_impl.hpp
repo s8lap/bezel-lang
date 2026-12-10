@@ -5972,6 +5972,24 @@ private:
     // type-parameter names — the interface's `T` binds the caller's `T` — and
     // the instantiation comes out SWAPPED (issue #6631).
     std::vector<const sema::TypeRef*> pendingIfaceInstArgs_;
+    // fix #10112 (§14.2 *Type-parameter bounds* / §11.1 / §11.2, v0.361): the
+    // §14.2 BOUND a call's member was read at — the interface INSTANTIATION
+    // the member belongs to, when the receiver is a BARE TYPE PARAMETER
+    // (`where E: IA<int>, IA<string>`: `e.Get(x)` is `IA<int>.Get` or
+    // `IA<string>.Get`). The receiver's own type cannot say which — it is the
+    // bare parameter, and the receiver EXPRESSION is shared by every call on
+    // it — so the sema resolved the call and recorded the bound (see
+    // `SemaContext::ifaceBound`). The itable dispatch needs it: a class may
+    // implement ONE generic interface at SEVERAL arguments, each with its own
+    // witness overload (§11.1 / §11.2), and the SHARED interface descriptor
+    // selects only the FIRST of them.
+    //
+    // Same lifetime as pendingIfaceRecvTy_: set immediately before the call,
+    // consumed (cleared) at emitMethodCall's entry. It is a slot of its own
+    // because pendingIfaceRecvTy_ also feeds the #6307 generic-method
+    // dispatch shape, whose reading of the receiver's type is the CONCRETE
+    // receiver's — not this bound.
+    const sema::TypeRef* pendingIfaceBoundTy_ = nullptr;
     // fix #6779 (§14.1 / §2.8.3 rule 4, v0.340): the call expression lowerCall
     // (or lowerNullCondCall) is about to hand to emitMethodCall, so the #1943
     // gate can read its explicit type-argument list. Same lifetime as
@@ -34606,10 +34624,19 @@ private:
     //
     // Returns false when no instantiation can be resolved. The caller saves
     // and restores the substitution maps around the call.
+    //
+    // fix-forward #10112 (review B1, §14.2 / §11.2, v0.361): `chosenBound` is
+    // the §14.2 BOUND the sema resolved this call's member at
+    // (`sema::ifaceBound`). It names the instantiation the interface's own type
+    // parameters bind to, and it is the bound the member was READ at — so it is
+    // the instantiation the RESULT and the FORMALS are typed at. Null (or a
+    // bound that names another declaration) keeps the pre-existing walk, which
+    // takes the FIRST constraint that names the interface.
     bool bindBoundReceiverIfaceInst10079(
         const sema::TypeRef* recvDeclared, const sema::TypeRef* recvSubst,
         const sema::MethodSymbol* ms,
-        std::vector<const sema::TypeRef*>& instArgs);
+        std::vector<const sema::TypeRef*>& instArgs,
+        const sema::TypeRef* chosenBound = nullptr);
     // fix #10457 (§14.2 / §11.1, v0.361): the interface instantiation the
     // receiver's type parameter's BOUND names — the bound's own arguments, read
     // in the ENCLOSING declaration's scope and returned AS WRITTEN. Empty when

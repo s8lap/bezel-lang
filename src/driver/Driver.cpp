@@ -24,6 +24,7 @@
 #include "parser/Parser.hpp"
 #include "sema/DefiniteAssignment.hpp"
 #include "sema/EntryPoint.hpp"
+#include "sema/IfaceBound.hpp"
 #include "sema/PureChecker.hpp"
 #include "sema/RefParamStoreSummary.hpp"
 #include "sema/ScopedReceiverRequirement.hpp"
@@ -1101,6 +1102,13 @@ CompileResult Driver::compileExecutableObject(
         // fix #9293 fix-forward 2: one compilation's §28.14 receiver-capture
         // requirements only (sema/ScopedReceiverRequirement.hpp).
         scopedreq::reset();
+        // fix #10112 (§14.2 *Type-parameter bounds* / §11.1 / §11.2, v0.361):
+        // one compilation's §14.2 bound bindings only
+        // (sema/IfaceBound.hpp). The table is keyed by an AST node's ADDRESS,
+        // and that address belongs to ONE compilation's AST: a stale entry
+        // read after the AST is freed is a dangling pointer, not merely a
+        // stale value.
+        sema::clearIfaceBounds();
         // §28.3 *Diagnostics* trust-admission report mode (v0.307, #4605).
         // Off by default; set before any pass runs so every admission site in
         // the ownership pass can consult it.
@@ -1316,6 +1324,13 @@ CompileResult Driver::compileObject(const std::string& path,
         // fix #9293 fix-forward 2: one compilation's §28.14 receiver-capture
         // requirements only (sema/ScopedReceiverRequirement.hpp).
         scopedreq::reset();
+        // fix #10112 (§14.2 *Type-parameter bounds* / §11.1 / §11.2, v0.361):
+        // one compilation's §14.2 bound bindings only
+        // (sema/IfaceBound.hpp). The table is keyed by an AST node's ADDRESS,
+        // and that address belongs to ONE compilation's AST: a stale entry
+        // read after the AST is freed is a dangling pointer, not merely a
+        // stale value.
+        sema::clearIfaceBounds();
         // §28.3 *Diagnostics* trust-admission report mode (v0.307, #4605).
         // Off by default; set before any pass runs so every admission site in
         // the ownership pass can consult it.

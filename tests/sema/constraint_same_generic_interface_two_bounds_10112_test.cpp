@@ -1,0 +1,599 @@
+// Sema — #10112 / §14.2 *Type-parameter bounds* + §22.6 *Overloading* (v0.361).
+// Follow-up of #10039 / #10064.
+//
+// THE DEFECT. A type parameter bounded by the SAME generic interface at TWO
+// arguments (`where E: IA<int>, IA<string>`) resolves the members of that
+// interface against the FIRST bound only:
+//
+//     public interface IA<T>  method Get(v: T): int;  end IA;
+//     public class Impl: IA<int>, IA<string>
+//       public constructor() end constructor;
+//       public method Get(v: int): int return v + 100; end Get;
+//       public method Get(v: string): int return v.Length; end Get;
+//     end Impl;
+//     static method D<E>(e: E): string where E: IA<int>, IA<string>
+//       return e.Get(5).ToString() + "," + e.Get("abcd").ToString();
+//     end D;
+//
+// `e.Get("abcd")` was refused ("the argument `v` to call to `Get` has a type
+// that is not implicitly convertible to the target type (§5.1)"), and
+// `D<Impl>` was refused with "type argument `Impl` does not satisfy the
+// constraint `where E: IA` (§14.2)".
+//
+// THREE INDEPENDENT CAUSES.
+//
+// (A) The §22.6 CANDIDATE SET collapsed the two bounds onto ONE member.
+//     #10039 made the candidate set the union of every bound's same-name
+//     members, but the union was keyed by the member POINTER: two bounds that
+//     name the SAME generic interface contribute the SAME `MethodSymbol`, so
+//     the second was dropped. The §14.2 BOUND now travels with each member
+//     through the candidate set, and every filter in between keeps a
+//     candidate and its bound in step.
+//
+// (B) #10064's fix substitutes a member at the bound it came from, but the
+//     substitution was keyed by the member's PARENT INTERFACE DECLARATION. Two
+//     bounds with the same declaration therefore collapse onto the first:
+//     `IA<int>.Get` and `IA<string>.Get` are the same `MethodSymbol`, so the
+//     §22.6 candidate set held ONE member, read at `IA<int>`, and the string
+//     call had no applicable candidate. The bound — not the declaration — is
+//     what says at WHICH INSTANTIATION a member is read.
+//
+// (C) The conformance walk that decides whether a TYPE ARGUMENT satisfies a
+//     bound (`argSatisfiesTypeBound`) visited each bound's base chain with a
+//     `seen` set keyed by the interface's DECLARATION, so the second
+//     instantiation of one interface was dropped and `Impl` was never seen to
+//     conform to `IA<string>`.
+//
+// THE RULE. §14.2 (v0.361): "Inside the generic body, T's surface includes
+// IFoo's members, regardless of which conformance category T belongs to" —
+// for EVERY bound, at THAT bound's own type arguments. §22.6 then runs
+// ordinary resolution over the substituted signatures ("Applicability over the
+// (substituted) signatures", then "Exact-match ranking"): `e.Get(5)` picks
+// `IA<int>.Get` and `e.Get("abcd")` picks `IA<string>.Get`.
+//
+// The result type of the rows below does not mention the interface's
+// parameter (`IA<T>.Get(v: T): int`), so those rows pin the applicability /
+// identity half this issue names. The RESULT half — the member's return type
+// read at the bound the member came from, which for a member that RETURNS
+// its interface's parameter (`IGet<T>.Get(x: T): T`) is the parameter itself
+// — is pinned by the rows at the end of this file, whose interface returns
+// its own parameter.
+//
+// ORACLE. `runAot`. Every row asserts EXACT stdout, the exit code and no
+// leak.
+//
+// THE ROWS. Five are RED on r30-c1 — the issue's repro, the reversed bound
+// order, the `?.` spelling, the two-overload shape, and the inherited
+// conformance — and pin the bug. Two are BOUNDARY CONTROLS: they are green
+// on r30-c1 (the base refuses them too), and each is red under the plausible
+// wrong fix the commit body names — the open-bound row under "admit an OPEN
+// bound at a later instantiation" (which runs the FIRST instantiation's
+// witness with a mistyped argument), the `ref`-overload row under "the §22.3
+// filter drops the candidate without dropping its bound". The rows at the end
+// pin the RESULT half and the conformance walk's TERMINATION; every other
+// spec-decided shape is a CORPUS CANDIDATE in the lane's probe directory,
+// headed with the sentence that decides it.
+
+#include "support/aot_result_asserts.hpp"
+#include "support/aot_support.hpp"
+#include "support/codegen_support.hpp"
+#include "test_harness.hpp"
+
+using bezel::test::JitResult;
+using bezel::test::checkedToolchainSkipped;
+using bezel::test::runAot;
+
+namespace {
+
+// Every diagnostic the harness produced, concatenated — the sanitizer report
+// the AOT harness embeds in the diagnostic message when ASan / LSan fires.
+std::string diagnosticText(const JitResult& r) {
+    std::string out;
+    for (const auto& d : r.diagnostics.diagnostics()) {
+        out += d.message;
+        out += '\n';
+    }
+    return out;
+}
+
+// The program ran to completion: it compiled, the sanitizer leg really ran
+// (a toolchain SKIP fails the row instead of passing it silently), it exited
+// normally with the program's own exit code and the exact expected output,
+// and neither AddressSanitizer nor the runtime's §28.9 over-release check
+// fired.
+void didNotCrash(const JitResult& r, int exitCode, const std::string& out) {
+    BEZEL_EXPECT_FALSE(checkedToolchainSkipped(r));
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, exitCode);
+    BEZEL_EXPECT_EQ(r.stdoutText, out);
+    const std::string text = diagnosticText(r);
+    BEZEL_EXPECT_TRUE(text.find("ERROR: AddressSanitizer") ==
+                      std::string::npos);
+    BEZEL_EXPECT_TRUE(text.find("refcount over-release") == std::string::npos);
+}
+
+// LeakSanitizer counted nothing: 0 leaked allocations, 0 leaked bytes.
+void assertNoLeak(const JitResult& r) {
+    BEZEL_EXPECT_FALSE(checkedToolchainSkipped(r));
+    const std::string text = diagnosticText(r);
+    unsigned long long leakedBytes = 0, leakedAllocs = 0;
+    const bool sawSummary = bezel::test::aot_detail::parseLeakSummary(
+        text, leakedBytes, leakedAllocs);
+    const unsigned long long leakedAllocations = sawSummary ? leakedAllocs : 0ull;
+    const unsigned long long leakedByteCount = sawSummary ? leakedBytes : 0ull;
+    BEZEL_EXPECT_EQ(leakedAllocations, 0ull);
+    BEZEL_EXPECT_EQ(leakedByteCount, 0ull);
+    BEZEL_EXPECT_TRUE(text.find("ERROR: LeakSanitizer") == std::string::npos);
+}
+
+// True when a diagnostic mentions the given text.
+//
+// The message text is read HERE, and not through the `diagnosticText` helper
+// above: the #3892 ratchet (`check_ambiguous_ran_false`) classifies a
+// rejection row as PROTECTED only when a helper it can SEE reads `.message`
+// itself — a `bool` predicate that forwards to a `std::string` helper is
+// invisible to it, and the row would be counted as the unsound shape
+// `BEZEL_EXPECT_FALSE(r.ran)` alone is.
+bool mentions(const JitResult& r, const std::string& text) {
+    for (const auto& d : r.diagnostics.diagnostics())
+        if (d.message.find(text) != std::string::npos) return true;
+    return false;
+}
+
+// The interface, the class that implements it at TWO arguments, and the
+// generic whose `where` clause names both. `Impl` declares BOTH `Get`
+// overloads, so it conforms to `IA<int>` AND to `IA<string>`.
+std::string decls() {
+    return "public interface IA<T>  method Get(v: T): int;  end IA; "
+           "public class Impl: IA<int>, IA<string> "
+           "  public constructor() end constructor; "
+           "  public method Get(v: int): int return v + 100; end Get; "
+           "  public method Get(v: string): int return v.Length; end Get; "
+           "end Impl; ";
+}
+
+// The program: `D<E>` over the given `where` clause and body, and a `Main`
+// that runs it 200 times and prints the LAST result.
+std::string program(const std::string& where, const std::string& body) {
+    return "module M10112; " + decls() +
+           "public class Prog "
+           "  static method D<E>(e: E): string " + where + " " + body +
+           "  end D; "
+           "  public static method Main() "
+           "    var last: string := \"\"; "
+           "    for var i in 0..<200 do "
+           "      using var a := new Impl(); "
+           "      last := D<Impl>(a); "
+           "    end for; "
+           "    Console.WriteLine(last); "
+           "  end Main; "
+           "end Prog;";
+}
+
+// fix-forward #10112 (review R2): TWO DIFFERENT generic interfaces as bounds,
+// each declaring a by-value and a `ref` overload of the same name. The
+// §22.3 ref/out-modifier filter in `resolveMethodOverload` builds the
+// surviving candidate set together with the §14.2 BOUND each candidate was
+// read at; when the filter dropped a candidate without dropping its bound,
+// the survivor was read at ANOTHER candidate's bound and the `ref` overload
+// of `IB<string>` was read at `IA<int>`'s bound — a program r30-c1 admits
+// and runs correctly was REFUSED at §22.6.
+//
+// The two interfaces are distinct on purpose: the bug is not about one
+// interface at two arguments but about the bound travelling with the
+// candidate through the ref/out filter.
+std::string programTwoRefOverloads() {
+    return "module M10112FF; "
+           "public interface IA<T> "
+           "  method Get(v: T, w: int): int; "
+           "  method Get(ref v: T, w: string): int; "
+           "end IA; "
+           "public interface IB<U> "
+           "  method Get(v: U, w: bool): int; "
+           "  method Get(ref v: U, w: double): int; "
+           "end IB; "
+           "public class Impl: IA<int>, IB<string> "
+           "  public constructor() end constructor; "
+           "  public method Get(v: int, w: int): int return 1; end Get; "
+           "  public method Get(ref v: int, w: string): int return 2; end Get; "
+           "  public method Get(v: string, w: bool): int return 3; end Get; "
+           "  public method Get(ref v: string, w: double): int return 4; end Get; "
+           "end Impl; "
+           "public class Prog "
+           "  static method D<E>(e: E): int where E: IA<int>, IB<string> "
+           "    var s: string := \"abcd\"; "
+           "    return e.Get(ref s, 1.5); "
+           "  end D; "
+           "  public static method Main() "
+           "    using var a := new Impl(); "
+           "    Console.WriteLine(D<Impl>(a)); "
+           "  end Main; "
+           "end Prog;";
+}
+
+// fix-forward #10112 (review R1): the bound spelled with an ENCLOSING type
+// parameter (`where E: IA<T>`) is OPEN — it names no instantiation the
+// codegen could dispatch the call at. The class implements `IA` at TWO
+// arguments, so the SHARED interface descriptor selects only the FIRST of
+// them, and a call that means the second instantiation would run the first
+// one's witness with a mistyped argument — a wrong VALUE where the program
+// was previously REFUSED.
+//
+// The class lists `IA<string>` FIRST and the bound wants `IA<int>`: the
+// dispatch would reach `IA<string>`'s witness (`Get(v: string)`) with an
+// `int`, printing 7 where §11.1 / §11.2 require 42.
+//
+// The codegen's itable hand-off is what drops the OPEN bound: it can only
+// hand over a CONCRETE bound (`descArgsConcrete` in `lowerCallDispatch` /
+// `lowerNullCondCall`), and the codegen files are owned by other lanes — so
+// the §14.2 conformance admission is narrowed instead, and this program stays
+// REJECTED exactly as it was on r30-c1.
+//
+// `Impl2` lists `IA<string>` FIRST — the first instantiation the SHARED
+// descriptor selects — so the open bound's `IA<int>` is NOT that one.
+std::string programOpenBoundSingle() {
+    return "module M10112FF; "
+           "public interface IA<T>  method Get(v: T): int;  end IA; "
+           "public class Impl2: IA<string>, IA<int> "
+           "  public constructor() end constructor; "
+           "  public method Get(v: string): int return 7; end Get; "
+           "  public method Get(v: int): int return 42; end Get; "
+           "end Impl2; "
+           "public class Prog "
+           "  static method D<T, E>(e: E, t: T): int where E: IA<T> "
+           "    return e.Get(t); "
+           "  end D; "
+           "  public static method Main() "
+           "    using var a := new Impl2(); "
+           "    Console.WriteLine(D<int, Impl2>(a, 5)); "
+           "  end Main; "
+           "end Prog;";
+}
+
+// fix-forward #10112 (review F2): the conformance walk reaches an INHERITED
+// interface through the node's own type parameters — `interface IX<T>: IA<T>`
+// — so the base ref it reads is the DECLARED (open) spelling `IA<T>` for
+// BOTH instantiations of `IX`. The cycle guard keyed on that spelling
+// dropped the second of the two as a cycle, so a candidate conforming to
+// `IA<string>` through `IX<string>` was REFUSED at the §14.2 bound check.
+// Recording the pair AFTER the §14.1 substitution (`IA<int>`, `IA<string>`)
+// keeps both conformances visible.
+std::string programInheritedInterface() {
+    return "module M10112FF; "
+           "public interface IA<T>  method Get(v: T): int;  end IA; "
+           "public interface IX<T>: IA<T>  method Tag(): int;  end IX; "
+           "public class Impl: IX<int>, IX<string> "
+           "  public constructor() end constructor; "
+           "  public method Get(v: int): int return 42; end Get; "
+           "  public method Get(v: string): int return 7; end Get; "
+           "  public method Tag(): int return 0; end Tag; "
+           "end Impl; "
+           "public class Prog "
+           "  static method D<E>(e: E): int where E: IA<string> "
+           "    return e.Get(\"abcd\"); "
+           "  end D; "
+           "  public static method Main() "
+           "    using var a := new Impl(); "
+           "    Console.WriteLine(D<Impl>(a)); "
+           "  end Main; "
+           "end Prog;";
+}
+
+// fix-forward #10112 (review B1): the RESULT of a call through a bare
+// type-parameter receiver is read AT THE BOUND the member came from — and
+// that includes a member that RETURNS its interface's own parameter.
+//
+// The interface returns `T`, so the RESULT type says WHICH instantiation the
+// call was made at: `IGet<string>.Get(x: string): string` returns a `string`,
+// `IGet<int>.Get(x: int): int` returns an `int`. Read at the FIRST bound
+// instead, the string call's result is typed `int` and the int call's result
+// is typed `string` — a wrong VALUE (a string pointer read as an `int`, or
+// an `int` read as a string pointer) where the program was previously
+// REFUSED.
+//
+// The class implements the interface at BOTH arguments and declares BOTH
+// witnesses, so the §14.2 constraint check is satisfied on both sides: only
+// the RESULT half is under test here.
+std::string programResultAtBound(const std::string& where,
+                                 const std::string& body) {
+    return "module M10112FF; "
+           "public interface IGet<T>  method Get(x: T): T;  end IGet; "
+           "public class C3: IGet<string>, IGet<int> "
+           "  public constructor() end constructor; "
+           "  public method Get(x: string): string return x + \"!\"; end Get; "
+           "  public method Get(x: int): int return x + 1; end Get; "
+           "end C3; "
+           "public class Prog "
+           "  static method D<E>(e: E): string " + where + " " + body +
+           "  end D; "
+           "  public static method Main() "
+           "    var last: string := \"\"; "
+           "    for var i in 0..<200 do "
+           "      using var a := new C3(); "
+           "      last := D<C3>(a); "
+           "    end for; "
+           "    Console.WriteLine(last); "
+           "  end Main; "
+           "end Prog;";
+}
+
+// fix-forward #10112 (review B2): a generic interface whose base clause
+// GROWS its own argument (`interface IA<T>: IA<Array<T>>`) is a base chain
+// the §14.2 conformance walk must not follow forever.
+//
+// The chain re-enters the declaration `IA` at every step, at a STRUCTURALLY
+// DIFFERENT instantiation each time (`IA<int>`, `IA<Array<int>>`,
+// `IA<Array<Array<int>>>`, …), so a cycle guard keyed on the (declaration,
+// instantiation) PAIR never cuts it and the compiler HANGS.
+//
+// r30-c1 reports the ill-formed base chain and exits 1 — "circular
+// inheritance detected at `IA`" (§12), the §14.6 growing-argument error
+// (#3271) and the §14.2 constraint refusal. This row pins that TERMINATION:
+// the diagnostic, not a timeout.
+std::string programExpandingBaseChain() {
+    return "module M10112FF; "
+           "public interface IA<T>: IA<Array<T>> "
+           "  method Get(v: T): int; "
+           "end IA; "
+           "public class Impl: IA<int> "
+           "  public constructor() end constructor; "
+           "  public method Get(v: int): int return v; end Get; "
+           "end Impl; "
+           "public class Prog "
+           "  static method D<E>(e: E): int where E: IA<string> "
+           "    return e.Get(\"x\"); "
+           "  end D; "
+           "  public static method Main() "
+           "    using var a := new Impl(); "
+           "    Console.WriteLine(D<Impl>(a)); "
+           "  end Main; "
+           "end Prog;";
+}
+
+}  // namespace
+
+// THE ISSUE'S OWN REPRO. `IA<string>.Get` is `Get(v: string): int` on E's
+// surface, so `e.Get("abcd")` reaches it, and `D<Impl>` is admitted because
+// `Impl` conforms to BOTH `IA<int>` and `IA<string>`.
+//
+// MEASURED pre-fix (r30-c1): REJECTED — a §5.1 argument diagnostic, and
+// "type argument `Impl` does not satisfy the constraint `where E: IA`".
+BEZEL_TEST(constraint_same_generic_interface_two_bounds_10112,
+           issue_repro_string_argument_reaches_the_string_bound_spec_14_2) {
+    JitResult r = runAot(program(
+        "where E: IA<int>, IA<string>",
+        "return e.Get(5).ToString() + \",\" + e.Get(\"abcd\").ToString();"));
+    didNotCrash(r, 0, "105,4\n");
+    assertNoLeak(r);
+}
+
+// The REVERSED bound order: the string bound comes first, so the string call
+// resolves against the FIRST bound and the int call against the second. The
+// verdict must not depend on which bound is written first.
+//
+// MEASURED pre-fix (r30-c1): REJECTED — a §5.1 argument diagnostic.
+BEZEL_TEST(constraint_same_generic_interface_two_bounds_10112,
+           reversed_bound_order_reaches_each_bounds_own_member_spec_14_2) {
+    JitResult r = runAot(program(
+        "where E: IA<string>, IA<int>",
+        "return e.Get(\"abcd\").ToString() + \",\" + e.Get(5).ToString();"));
+    didNotCrash(r, 0, "4,105\n");
+    assertNoLeak(r);
+}
+
+// The `?.` spelling of the same call (§7.5 rule 2: "`x?.M` resolves `M` as
+// `x.M` does") reaches the string bound's member as well.
+//
+// MEASURED pre-fix (r30-c1): REJECTED — a §5.1 argument diagnostic.
+BEZEL_TEST(constraint_same_generic_interface_two_bounds_10112,
+           nullcond_spelling_reaches_the_string_bounds_member_spec_14_2) {
+    JitResult r = runAot(program(
+        "where E: IA<int>, IA<string>",
+        "return (e?.Get(\"abcd\") ?? 0).ToString();"));
+    didNotCrash(r, 0, "4\n");
+    assertNoLeak(r);
+}
+
+// The two instantiations are TWO OVERLOADS (§22.6 identity compares the
+// SUBSTITUTED parameter lists — `int` against `string`), so both calls in one
+// body resolve, each to its own bound's member.
+//
+// MEASURED pre-fix (r30-c1): REJECTED — the two members compared equal
+// unsubstituted, so the second was merged away and the string call refused.
+BEZEL_TEST(constraint_same_generic_interface_two_bounds_10112,
+           two_instantiations_of_one_interface_are_two_overloads_spec_22_6) {
+    JitResult r = runAot(program(
+        "where E: IA<int>, IA<string>",
+        "return e.Get(1).ToString() + \",\" + e.Get(\"xy\").ToString();"));
+    didNotCrash(r, 0, "101,2\n");
+    assertNoLeak(r);
+}
+
+// The two CONTROL shapes the second review asked to move to the corpus —
+// "an argument that matches NEITHER instantiation is still refused" (§22.6) and
+// "a type argument that conforms to only ONE of the two bounds does not
+// satisfy the constraint" (§14.2) — are GREEN on r30-c1 (the base refuses
+// both), so as gtest rows they would pin nothing. They are corpus
+// candidates in the lane's probe directory, each headed with the sentence
+// that decides it.
+
+// fix-forward #10112 (review R2) — TWO DIFFERENT generic bounds whose
+// members carry `ref` parameters: the §22.3 ref/out filter must drop the
+// BOUND it drops with the candidate it drops.
+//
+// MEASURED on the reviewer's tree (0d696e490, r30-c1 + the rejected commit):
+// REJECTED — "no overload of `Get` is applicable to these arguments; every
+// candidate would require a conversion that §5.1 does not admit as implicit
+// (§22.6)", because `IB<string>`'s `ref` overload was read at `IA<int>`'s
+// bound. MEASURED on r30-c1: admitted, printing 4.
+BEZEL_TEST(constraint_same_generic_interface_two_bounds_10112,
+           two_generic_bounds_with_ref_overloads_reach_the_ref_bound_spec_22_3) {
+    JitResult r = runAot(programTwoRefOverloads());
+    didNotCrash(r, 0, "4\n");
+    assertNoLeak(r);
+}
+
+// fix-forward #10112 (review R1) — an OPEN bound (its arguments still name an
+// enclosing type parameter) may only be satisfied at the FIRST instantiation
+// of the bound's declaration in the candidate's conformance chain, because
+// the codegen cannot dispatch a call at an instantiation an OPEN bound names
+// (the itable hand-off drops a non-concrete bound, and the SHARED interface
+// descriptor selects the class's FIRST instantiation of that interface).
+//
+// The program therefore stays REJECTED, exactly as it was on r30-c1.
+//
+// MEASURED on the reviewer's tree (0d696e490): ADMITTED, and it printed 7 —
+// `IA<string>`'s witness (`Get(v: string)`) run with an `int` argument,
+// where §11.1 / §11.2 require 42. MEASURED on r30-c1: REJECTED.
+BEZEL_TEST(constraint_same_generic_interface_two_bounds_10112,
+           open_bound_is_not_satisfied_at_a_later_instantiation_spec_14_2) {
+    JitResult r = runAot(programOpenBoundSingle());
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(mentions(r, "does not satisfy the constraint"));
+}
+
+// fix-forward #10112 (review R1) — the same OPEN bound beside a CONCRETE
+// one: the open bound still cannot be satisfied at a later instantiation, so
+// the program stays REJECTED.
+//
+// MEASURED on the reviewer's tree (0d696e490): ADMITTED, and it printed
+// 4242 — `IA<int>`'s witness (`Get(v: int)`) run with a `string` argument,
+// where §11.1 / §11.2 require 742. MEASURED on r30-c1: REJECTED.
+//
+// NOT A gtest ROW: this shape is GREEN on r30-c1 (the base refuses it too),
+// so as a row it would pin nothing — it is a corpus candidate in the lane's
+// probe directory, headed with the §14.2 / §11.1 sentences that decide it.
+
+// fix-forward #10112 (review F2) — a candidate that conforms to the bound
+// through an INHERITED generic interface (`interface IX<T>: IA<T>`) at the
+// SECOND instantiation of `IX`.
+//
+// MEASURED on the reviewer's tree (0d696e490) and on r30-c1: REJECTED —
+// "type argument `Impl` does not satisfy the constraint `where E: IA`",
+// because the walk's cycle guard recorded the DECLARED base ref `IA<T>` for
+// both instantiations of `IX` and dropped the second as a cycle.
+BEZEL_TEST(constraint_same_generic_interface_two_bounds_10112,
+           inherited_generic_interface_conformance_at_the_second_instantiation_spec_14_2) {
+    JitResult r = runAot(programInheritedInterface());
+    didNotCrash(r, 0, "7\n");
+    assertNoLeak(r);
+}
+
+// fix-forward #10112 (review B1) — the RESULT of a call through a bare
+// type-parameter receiver is read AT THE BOUND the member came from.
+//
+// The interface returns its own parameter (`IGet<T>.Get(x: T): T`), so the
+// RESULT type says WHICH instantiation the call was made at: the string
+// call reaches `IGet<string>.Get` and its result is a `string`. Read at the
+// FIRST bound instead, the result is typed `int` — a string pointer read as
+// an `int`, a wrong VALUE where the program was previously REFUSED.
+//
+// MEASURED on the commit under review: REFUSED — `s` is typed `int` and
+// `s.Length` does not exist on an `int`.
+// MEASURED with the SEMA half of the fix alone: REFUSED by the BACKEND —
+// "GEP base pointer is not a vector or a vector of pointers" / "bezelc:
+// codegen error: IR verification failed": the erased template's placeholder
+// still carried the FIRST bound's result type (`int`), so `s.Length` was
+// lowered on an `int`.
+// MEASURED on r30-c1: REFUSED — "the argument `x` to call to `Get` has a
+// type that is not implicitly convertible to the target type (§5.1)" and
+// "type argument `C3` does not satisfy the constraint `where E: IGet`"
+// (§14.2).
+//
+// The EXPECTED VALUE is the witness's own: `Get(x: string): string` returns
+// `x + "!"`, so `s` is `"x!"` and `s.Length` is 2 (MEASURED on the
+// single-bound shape `where E: IGet<string>`, which the base also accepts:
+// it prints `2`).
+BEZEL_TEST(constraint_same_generic_interface_two_bounds_10112,
+           result_is_read_at_the_chosen_bound_spec_14_2) {
+    JitResult r = runAot(programResultAtBound(
+        "where E: IGet<int>, IGet<string>",
+        "var s := e.Get(\"x\"); "
+        "return s.Length.ToString();"));
+    didNotCrash(r, 0, "2\n");
+    assertNoLeak(r);
+}
+
+// fix-forward #10112 (review B1) — the same shape with the bound order
+// REVERSED: the int call reaches `IGet<int>.Get` (the SECOND bound's own
+// member) and its result is an `int`, so the int's own arithmetic applies.
+//
+// The verdict must not depend on which bound is written first: read at the
+// FIRST bound the result is typed `string`, and `n + 1` does not apply to a
+// `string`.
+//
+// MEASURED on the commit under review: REFUSED — `n` is typed `string`.
+// MEASURED with the SEMA half of the fix alone: REFUSED by the BACKEND —
+// "Both operands to a binary operator are not of the same type!" / "bezelc:
+// codegen error: IR verification failed": the erased template's placeholder
+// still carried the FIRST bound's result type (`string`), so `n + 1` was
+// lowered on a `string`.
+// MEASURED on r30-c1: REFUSED — a §5.1 argument diagnostic.
+//
+// The EXPECTED VALUE is the witness's own: `Get(x: int): int` returns
+// `x + 1`, so `n` is 42 and `n + 1` is 43 (MEASURED on the single-bound
+// shape `where E: IGet<int>`, which the base also accepts: it prints `43`).
+BEZEL_TEST(constraint_same_generic_interface_two_bounds_10112,
+           result_is_read_at_the_chosen_bound_reversed_order_spec_14_2) {
+    JitResult r = runAot(programResultAtBound(
+        "where E: IGet<string>, IGet<int>",
+        "var n := e.Get(41); "
+        "return (n + 1).ToString();"));
+    didNotCrash(r, 0, "43\n");
+    assertNoLeak(r);
+}
+
+// fix-forward #10112 (review B1) — the RESULT read at the chosen bound also
+// makes the ILL-TYPED use of it a REFUSAL: `e.Get("x")` is a `string` (the
+// string bound's own member), so `var n: int := e.Get("x")` is a §5.1
+// refusal.
+//
+// The refusal is the INITIALIZER's, not the call's: the string argument
+// matches the string bound's own member, so the CALL is well-typed (§14.2)
+// and only the assignment of a `string` to an `int` fails. The §14.2
+// CONSTRAINT is satisfied too — `C3` conforms to BOTH instantiations — so no
+// constraint diagnostic is expected.
+//
+// MEASURED on the commit under review: the result is typed `int` (the FIRST
+// bound), the assignment is ADMITTED, and the program runs and prints a
+// garbage value (a string pointer read as an `int`).
+// MEASURED on r30-c1: REFUSED — "the argument `x` to call to `Get` has a
+// type that is not implicitly convertible to the target type (§5.1)" and
+// "type argument `C3` does not satisfy the constraint `where E: IGet`".
+BEZEL_TEST(constraint_same_generic_interface_two_bounds_10112,
+           result_at_the_chosen_bound_rejects_the_wrong_target_type_spec_5_1) {
+    JitResult r = runAot(programResultAtBound(
+        "where E: IGet<int>, IGet<string>",
+        "var n: int := e.Get(\"x\"); "
+        "return n.ToString();"));
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(mentions(r, "the initializer for `n`"));
+    BEZEL_EXPECT_TRUE(mentions(r, "not implicitly convertible"));
+    // The §14.2 constraint IS satisfied — `C3` conforms to BOTH
+    // instantiations — so the refusal is not the constraint check.
+    BEZEL_EXPECT_FALSE(mentions(r, "does not satisfy the constraint"));
+}
+
+// fix-forward #10112 (review B2) — the §14.2 conformance walk TERMINATES on
+// a base chain that GROWS its own argument.
+//
+// `interface IA<T>: IA<Array<T>>` re-enters the declaration `IA` at every
+// step, each time at a structurally DIFFERENT instantiation, so the walk's
+// (declaration, instantiation) cycle guard never cuts it and the compiler
+// HANGS. r30-c1 reports the ill-formed chain and exits 1 — this row pins
+// that verdict, the DIAGNOSTIC and not a timeout.
+//
+// MEASURED on the commit under review: the compile does not return (killed
+// at 90 s with `timeout`; the RSS stays flat, so it is a busy loop).
+// GREEN on r30-c1 BY CONSTRUCTION — the base's verdict is the one being
+// restored — and RED on the commit under review, which is where the
+// regression was introduced.
+BEZEL_TEST(constraint_same_generic_interface_two_bounds_10112,
+           expanding_generic_base_chain_terminates_spec_14_1) {
+    JitResult r = runAot(programExpandingBaseChain());
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(mentions(r, "circular inheritance detected at `IA`"));
+}

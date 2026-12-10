@@ -12,6 +12,7 @@
 #include "sema/ExprTypecheck_impl.hpp"  // isValidRangeElementType / rangeElementTypeName — fix #3247 / §16.3
 #include "sema/FieldSymbolAccessors.hpp"  // fieldDeclTypeOf — fix #5082 (§14.6, v0.307)
 #include "sema/FrozenArrayElement.hpp"  // §4.19 FrozenArray<T> element restriction — #9238
+#include "sema/OpenTypeBound.hpp"  // fix-forward #10112: the OPEN-bound §14.2 conformance walk
 #include "sema/QualifiedTypeArity.hpp"  // fix #10485: §2.2's arity selection among a module's
                                        // exported types, and Appendix C.1's arity error — the ONE
                                        // rule the expression position applies too (#10446)
@@ -6229,8 +6230,20 @@ void Resolver::resolveNamed(const ast::Type& t, Scope* scope, TypeRef& ref) {
                                         ">` (§14.2)");
                                 }
                             } else if (arg && arg->declaration) {
-                                if (!argSatisfiesTypeBound(
-                                        arg, iComparableBound, &ctx_)) {
+                                // fix-forward #10112 (§14.2 *Type-parameter
+                                // bounds*, v0.361): the bound is `IComparable<
+                                // <the parameter>>` — OPEN, its argument
+                                // still naming an enclosing type parameter —
+                                // so the walk may only satisfy it at the
+                                // FIRST instantiation of `IComparable` in the
+                                // candidate's conformance chain (see
+                                // `sema/OpenTypeBound.hpp`).
+                                const bool boundIsOpen =
+                                    ::bezel::sema::typeBoundIsOpen(
+                                        iComparableBound);
+                                if (!::bezel::sema::argSatisfiesTypeBound(
+                                        arg, iComparableBound, &ctx_,
+                                        boundIsOpen)) {
                                     // Defer: same as checkOneConstraint's type
                                     // arm for unresolved base lists.
                                     // per spec §4.18 / §14.2 (v0.315): spell the
@@ -6243,7 +6256,8 @@ void Resolver::resolveNamed(const ast::Type& t, Scope* scope, TypeRef& ref) {
                                             "IComparable<" + std::string(c.paramName) + ">",
                                             argName,
                                             arg,
-                                            iComparableBound});
+                                            iComparableBound,
+                                            boundIsOpen});
                                 }
                             }
                         }
@@ -7488,7 +7502,19 @@ void Resolver::resolveNamed(const ast::Type& t, Scope* scope, TypeRef& ref) {
                                 // ctx_ so the nested-generic substitution
                                 // branch does not dereference a null
                                 // SemaContext*.
-                                bool satisfied = argSatisfiesTypeBound(arg, bound, &ctx_);
+                                //
+                                // fix-forward #10112 (§14.2 *Type-parameter
+                                // bounds*, v0.361): an OPEN bound — one whose
+                                // arguments still name an enclosing type
+                                // parameter — may only be satisfied at the
+                                // FIRST instantiation of the bound's
+                                // declaration in the candidate's conformance
+                                // chain (see `sema/OpenTypeBound.hpp`).
+                                bool satisfied =
+                                    ::bezel::sema::argSatisfiesTypeBound(
+                                        arg, bound, &ctx_,
+                                        ::bezel::sema::typeBoundIsOpen(
+                                            bound));
                                 // A "type" bound that is itself a type parameter:
                                 // resolve it through aliasSubst to get the concrete
                                 // bound before emitting the diagnostic.
@@ -7505,7 +7531,11 @@ void Resolver::resolveNamed(const ast::Type& t, Scope* scope, TypeRef& ref) {
                                         bound = jt->second;
                                         // fix-forward #5086 (§14.2, v0.307):
                                         // same ctx_ requirement as above.
-                                        satisfied = argSatisfiesTypeBound(arg, bound, &ctx_);
+                                        satisfied =
+                                            ::bezel::sema::argSatisfiesTypeBound(
+                                                arg, bound, &ctx_,
+                                                ::bezel::sema::typeBoundIsOpen(
+                                                    bound));
                                     }
                                 }
                                 if (!satisfied) {

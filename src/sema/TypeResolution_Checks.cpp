@@ -11,6 +11,7 @@
 #include "sema/Formattability.hpp"  // fix #10466: isIntrinsicTemporalOrGuid — stdlib §2.18's intrinsic formattability
 #include "sema/GenericParams.hpp"  // detail::astGenericParams — §14.6 in-scope name set (#3271)
 #include "sema/NestedTypeWalk.hpp"  // fix #3597: promoted so PureChecker.cpp can share it too
+#include "sema/OpenTypeBound.hpp"  // fix-forward #10112: the OPEN-bound §14.2 conformance walk
 #include "sema/Sendability.hpp"  // isSendableType — §30.14 sendability computation
 #include "sema/SubstArgs.hpp"  // fix #4212: shared generic-substitution walker (§14.1 / §27.8, v0.298)
 #include "sema/TypeSpelling.hpp"  // fix #9052: spellTypeRefWithArgs (§14.2 bound spelling)
@@ -12748,7 +12749,8 @@ void Resolver::checkAbstractImplementations() {
 // are flushed by the same loop (the driver calls this after it).
 void Resolver::recheckDeferredTypeBounds() {
     for (const auto& d : deferredTypeBoundFailures_) {
-        if (!argSatisfiesTypeBound(d.arg, d.bound, &ctx_)) {
+        if (!::bezel::sema::argSatisfiesTypeBound(d.arg, d.bound, &ctx_,
+                                                   d.boundIsOpen)) {
             ctx_.diagnostics().report(
                 Severity::Error, d.loc,
                 std::string("type argument `") + d.argName +
@@ -13354,6 +13356,23 @@ bool mentionsParamName(const TypeRef* t, std::string_view name) {
         return true;
     for (const TypeRef* g : t->genericArgs)
         if (mentionsParamName(g, name)) return true;
+    return false;
+}
+
+// True when `t` mentions a type parameter anywhere in its type arguments.
+//
+// fix-forward #10112 (§14.2 *Type-parameter bounds*, v0.361): the OPEN-bound
+// test — a bound whose arguments still name an enclosing type parameter
+// (`where E: IA<T>`) names no instantiation the codegen could dispatch the
+// call at, so the §14.2 conformance walk must be told about it (see
+// `sema/OpenTypeBound.hpp`). It lives HERE, beside the leaf predicates it
+// reads, because the walk that needs it (`argSatisfiesTypeBound`) is ABOVE
+// this point in the file.
+bool mentionsOpenParam(const TypeRef* t) {
+    if (!t) return false;
+    if (isOpenParamLeaf(t)) return true;
+    for (const TypeRef* g : t->genericArgs)
+        if (mentionsOpenParam(g)) return true;
     return false;
 }
 
@@ -14080,8 +14099,22 @@ static bool sameBoundInstantiationArg(const TypeRef* a, const TypeRef* b) {
     return true;
 }
 
-bool argSatisfiesTypeBound(const TypeRef* arg, const TypeRef* bound,
-                           SemaContext* ctx) {
+// fix-forward #10112 (§14.2 *Type-parameter bounds*, v0.361): the §14.2
+// conformance walk, with the OPEN-bound flag — see `sema/OpenTypeBound.hpp`.
+//
+// `boundIsOpen` says whether the DECLARED bound (the one `bound` was read
+// from) still named an enclosing type parameter (`where E: IA<T>`). Such a
+// bound names no instantiation the codegen could dispatch the call at: the
+// itable hand-off can only name a CONCRETE bound (`descArgsConcrete`), and a
+// class may implement ONE generic interface at SEVERAL arguments — the
+// SHARED interface descriptor selects only the FIRST of them. So an OPEN
+// bound may only be satisfied at the FIRST instantiation of the bound's
+// declaration in the candidate's conformance chain, which is the verdict the
+// pre-#10112 walk gave (its cycle guard was keyed by the DECLARATION, so a
+// second instantiation of one interface was dropped as if it were a cycle).
+static bool argSatisfiesTypeBoundImpl(const TypeRef* arg,
+                                       const TypeRef* bound, SemaContext* ctx,
+                                       bool boundIsOpen) {
     if (!arg || !bound) return false;
     if (arg->kind != TypeRef::Kind::Named || !arg->declaration) return false;
     if (bound->kind != TypeRef::Kind::Named || !bound->declaration) {
@@ -14196,13 +14229,63 @@ bool argSatisfiesTypeBound(const TypeRef* arg, const TypeRef* bound,
     TypeSymbol* target = bound->declaration;
     std::vector<TypeSymbol*> frontier{arg->declaration};
     std::vector<const TypeRef*> frontierRef{arg};  // parallel: instantiation
-    std::unordered_set<TypeSymbol*> seen{arg->declaration};
+    // fix-forward #10112 (review B2, §14.1 / §14.2 rule 1, v0.361): the PATH
+    // each frontier entry was reached through — the index of the entry it was
+    // pushed from (the root's own is itself). The cycle guard reads it to
+    // tell a CIRCULAR base chain (a declaration that re-enters itself along
+    // ONE path) from a class that lists the same interface twice (two
+    // SIBLINGS, each on its own path).
+    std::vector<std::size_t> frontierParent{0};  // parallel: parent index
+    // fix #10112 (§14.2 *Interface conformance* rule 1, v0.361): the cycle
+    // guard keys on the (declaration, INSTANTIATION) PAIR, not on the
+    // declaration alone.
+    //
+    // THE DEFECT. A class may list the SAME generic interface at two
+    // instantiations — `class Impl: IA<int>, IA<string>` — and those are TWO
+    // conformances, not one: §14.2 rule 1 reads the inheritance clause "at
+    // the INSTANTIATION" (§14.1: "An instantiation of a generic declaration
+    // is the constructed type ... obtained by SUBSTITUTING type arguments for
+    // its type parameters"), so `Impl` conforms to `IA<int>` AND to
+    // `IA<string>`. The guard keyed on the DECLARATION, so the second base
+    // was dropped as if it were a cycle, the walk never reached `IA<string>`,
+    // and a candidate that DOES conform to `IA<string>` was refused at the
+    // §14.2 bound check ("type argument `Impl` does not satisfy the
+    // constraint `where E: IA`").
+    //
+    // The pair guard keeps the cycle protection it was there for (the same
+    // (declaration, instantiation) is visited once) while letting a second
+    // base of the same declaration at a DIFFERENT instantiation through. The
+    // base closure is a handful of entries, so the lookup is a linear scan.
+    std::vector<std::pair<TypeSymbol*, const TypeRef*>> seen{
+        {arg->declaration, arg}};
+    // fix-forward #10112 (§14.2 *Type-parameter bounds*, v0.361): how many
+    // times the walk has reached the BOUND's declaration. The FIRST such
+    // occurrence is the candidate's FIRST instantiation of that interface —
+    // the one the SHARED interface descriptor selects (§11.1 / §11.2) — and
+    // an OPEN bound may only be satisfied there (see the impl's header
+    // comment and `sema/OpenTypeBound.hpp`).
+    std::size_t targetOccurrences = 0;
     std::size_t i = 0;
+    // fix-forward #10112 (review B2, §14.1 / §14.2 rule 1, v0.361): the
+    // walk's DEFENSIVE size bound. The path guard below cuts a circular
+    // base chain, so the walk TERMINATES on every program whose base chain
+    // is well-founded — which is what §12 requires and what
+    // `checkInheritanceCycles` enforces. This bound is the belt-and-braces
+    // limit for a pathological one (the same shape as `kMaxWalk` in
+    // `common/OwnershipFacts.cpp`): a base chain whose instantiations branch
+    // exponentially is cut here, and the walk reports "cannot confirm the
+    // conformance" — the conservative verdict, the same one a cut chain
+    // gets.
+    const std::size_t kMaxWalk = 4096;  // defensive; base chains are shallow
+    std::size_t walked = 0;
     while (i < frontier.size()) {
+        const std::size_t node = i;  // this entry's index in the frontier
         TypeSymbol* t = frontier[i];
         const TypeRef* tRef = frontierRef[i];
         ++i;
+        if (++walked > kMaxWalk) break;
         if (t == target) {
+            ++targetOccurrences;
             // Declaration matches. A non-generic bound (e.g. `IDisposable`)
             // admits any instantiation of its declaration — fall through to
             // accept (legacy behaviour, also matches the no-generic-args
@@ -14328,11 +14411,64 @@ bool argSatisfiesTypeBound(const TypeRef* arg, const TypeRef* bound,
                     break;
                 }
             }
-            if (allMatch) return true;
+            if (allMatch) {
+                // fix-forward #10112 (§14.2 *Type-parameter bounds*, v0.361):
+                // an OPEN bound — one whose DECLARED arguments still name an
+                // enclosing type parameter (`where E: IA<T>`) — may only be
+                // satisfied at the FIRST instantiation of the bound's
+                // declaration in the candidate's conformance chain.
+                //
+                // WHY. The bound names no instantiation the codegen could
+                // dispatch the call at: the itable hand-off can only name a
+                // CONCRETE bound (`descArgsConcrete`), and the SHARED
+                // interface descriptor selects the class's FIRST
+                // instantiation of that interface (§11.1 / §11.2). Admitting
+                // a type argument against a LATER instantiation would make
+                // the call run the FIRST instantiation's witness — a wrong
+                // VALUE where the program was previously REFUSED (which is
+                // the verdict this restores).
+                //
+                // A CONCRETE bound keeps #10112's fix: it may be satisfied at
+                // any instantiation, because the hand-off can name it.
+                if (!boundIsOpen || targetOccurrences == 1) return true;
+                // Not this occurrence — keep walking: the FIRST occurrence
+                // may still satisfy the bound.
+            }
         }
         for (std::size_t k = 0; k < t->baseTypes.size(); ++k) {
             TypeSymbol* b = t->baseTypes[k];
-            if (!b || !seen.insert(b).second) continue;
+            if (!b) continue;
+            // fix-forward #10112 (review B2, §14.1 / §14.2 rule 1, v0.361):
+            // a base that RE-ENTERS a declaration already on THIS PATH is
+            // CIRCULAR INHERITANCE — the same ill-formed base chain
+            // `checkInheritanceCycles` reports ("circular inheritance
+            // detected at `IA`", §12: the dispatch model presupposes a
+            // well-founded base chain). The walk must not follow it.
+            //
+            // THE DEFECT. The pair guard below cuts a chain that repeats the
+            // SAME instantiation, but a chain that GROWS its own argument
+            // (`interface IA<T>: IA<Array<T>>`) reaches `IA` again at a
+            // STRUCTURALLY DIFFERENT instantiation every step (`IA<int>`,
+            // `IA<Array<int>>`, `IA<Array<Array<int>>>`, …), so the pair
+            // guard never matches and the walk ran FOREVER: the compiler
+            // HUNG where r30-c1 reports the ill-formed chain and exits 1.
+            //
+            // THE FIX. The re-entrance is judged on the PATH, not on the
+            // pair. A declaration already among this entry's ANCESTORS is a
+            // cycle; the two shapes that must keep walking are untouched —
+            // a class that lists the SAME interface at two instantiations
+            // (`class Impl: IA<int>, IA<string>`) reaches each through a
+            // DIFFERENT path (the two are SIBLINGS, not one path), and an
+            // inherited interface (`interface IX<T>: IA<T>`) reaches `IA`
+            // through a path that does not contain `IA` yet.
+            {
+                bool onPath = false;
+                for (std::size_t p = node;; p = frontierParent[p]) {
+                    if (frontier[p] == b) { onPath = true; break; }
+                    if (p == 0) break;
+                }
+                if (onPath) continue;
+            }
             const TypeRef* bRef = (k < t->baseTypeRefs.size())
                                       ? t->baseTypeRefs[k]
                                       : nullptr;
@@ -14383,11 +14519,81 @@ bool argSatisfiesTypeBound(const TypeRef* arg, const TypeRef* bound,
                         bRef = sub;
                 }
             }
+            // fix #10112 (§14.2 *Interface conformance* rule 1, v0.361): the
+            // cycle guard is over the (declaration, instantiation) PAIR — see
+            // the `seen` declaration above. A base that repeats a declaration
+            // at a DIFFERENT instantiation is a second conformance, not a
+            // cycle, and must be visited.
+            //
+            // fix-forward #10112 (F2, §14.1 / §14.2 rule 1, v0.361): the
+            // pair is recorded AFTER the #9208 substitution above, because the
+            // DECLARED spelling of an INHERITED base is the SAME for two
+            // instantiations of the node it is inherited through — the base
+            // ref of `interface IX<T>: IA<T>` is `IA<T>` whether the walk
+            // reached `IX<int>` or `IX<string>`. Recording the declared
+            // spelling dropped the SECOND of the two as a cycle, so a
+            // candidate conforming to `IA<string>` through `IX<string>` was
+            // refused at the §14.2 bound check.
+            // fix-forward #10112 (B1, §14.1 / §14.2 rule 1, v0.361): the pair
+            // is compared STRUCTURALLY, not by POINTER. The #9208
+            // substitution above allocates a FRESH `TypeRef` for every
+            // substituted base, so a pointer comparison never matches and a
+            // CYCLIC generic base chain is walked FOREVER: `interface IA<T>:
+            // IA<T>` (or the two-interface cycle `IA<T>: IB<T>` / `IB<T>:
+            // IA<T>`) plus any §14.2 bound check over a class implementing
+            // `IA<int>` never terminated — MEASURED: r30-c1 reports "circular
+            // inheritance" and exits 1, and the pointer-keyed guard hung
+            // (killed at 60 s, rss ~72 MB at 15 s).
+            //
+            // `sameBoundInstantiationArg` is the resolver's own structural
+            // comparison of two instantiation arguments (#8590): it compares a
+            // DECLARATION-LESS ref by its head spelling, so `IA<T>` and
+            // `IA<U>` are DISTINCT (the blind `typeRefEqual` would equate
+            // them), while `IA<int>` and `IA<int>` are the same pair and the
+            // cycle is cut.
+            {
+                bool already = false;
+                for (const auto& [sd, sr] : seen) {
+                    if (sd != b) continue;
+                    if (!sr || !bRef) {
+                        if (sr == bRef) { already = true; break; }
+                        continue;
+                    }
+                    if (sameBoundInstantiationArg(sr, bRef)) {
+                        already = true;
+                        break;
+                    }
+                }
+                if (already) continue;
+                seen.emplace_back(b, bRef);
+            }
             frontier.push_back(b);
             frontierRef.push_back(bRef);
+            frontierParent.push_back(node);
         }
     }
     return false;
+}
+
+// The §14.2 *Interface conformance* walk, told whether the DECLARED bound is
+// OPEN — see `sema/OpenTypeBound.hpp`.
+bool argSatisfiesTypeBound(const TypeRef* arg, const TypeRef* bound,
+                           SemaContext* ctx, bool boundIsOpen) {
+    return argSatisfiesTypeBoundImpl(arg, bound, ctx, boundIsOpen);
+}
+
+// The walk with no OPEN-bound flag: every bound is read as CONCRETE, which
+// is the pre-fix-forward verdict for every bound that names no enclosing
+// type parameter.
+bool argSatisfiesTypeBound(const TypeRef* arg, const TypeRef* bound,
+                           SemaContext* ctx) {
+    return argSatisfiesTypeBoundImpl(arg, bound, ctx, /*boundIsOpen=*/false);
+}
+
+// Is the DECLARED §14.2 bound OPEN — do its type arguments still name an
+// enclosing type parameter (`where E: IA<T>`)?
+bool typeBoundIsOpen(const TypeRef* declaredBound) {
+    return mentionsOpenParam(declaredBound);
 }
 
 namespace {
@@ -15717,6 +15923,16 @@ void Resolver::checkOneConstraint(SourceLocation useSite,
         // The diagnostic names the SUBSTITUTED bound — `IEntity<int>` — so
         // the reader sees the constraint as it stands at this site (§14.2
         // names the constraint; the type argument is part of it).
+        //
+        // fix-forward #10112 (§14.2 *Type-parameter bounds*, v0.361): the
+        // bound's OPENNESS is read from the DECLARED bound, BEFORE the
+        // substitution below: a bound whose arguments still name an enclosing
+        // type parameter (`where T: IEntity<K>`) is OPEN, and an OPEN bound
+        // may only be satisfied at the FIRST instantiation of the bound's
+        // declaration in the candidate's conformance chain — the codegen
+        // cannot dispatch a call at an instantiation an OPEN bound names (see
+        // `sema/OpenTypeBound.hpp`).
+        const bool boundIsOpen = ::bezel::sema::typeBoundIsOpen(bound);
         bool boundSubstituted = false;
         if (ownerArgs && !ownerArgs->empty()) {
             SubstArgs sa{ctx_, *ownerArgs};
@@ -16044,9 +16260,10 @@ void Resolver::checkOneConstraint(SourceLocation useSite,
         // Meters' base list is mid-resolution (baseTypes not yet pushed). Defer
         // the report; recheckDeferredTypeBounds re-runs the BFS after every
         // type's bases are populated and reports persistent failures.
-        if (!argSatisfiesTypeBound(arg, bound, &ctx_)) {
+        if (!::bezel::sema::argSatisfiesTypeBound(arg, bound, &ctx_,
+                                                   boundIsOpen)) {
             deferredTypeBoundFailures_.push_back(DeferredTypeBoundFailure{
-                useSite, param, boundName, argName, arg, bound});
+                useSite, param, boundName, argName, arg, bound, boundIsOpen});
         }
         return;
     }
@@ -16068,15 +16285,6 @@ static const char* primitiveKeyword(PrimitiveType p);
 // conformance walk that reads them — they are file-wide helpers, not local to
 // the block below.
 namespace {
-
-// True when `t` mentions a type parameter anywhere in its generic arguments.
-bool mentionsOpenParam(const TypeRef* t) {
-    if (!t) return false;
-    if (isOpenParamLeaf(t)) return true;
-    for (const TypeRef* g : t->genericArgs)
-        if (mentionsOpenParam(g)) return true;
-    return false;
-}
 
 // Structural identity of two types that may name type parameters by spelling.
 bool openTypeEqual(const TypeRef* a, const TypeRef* b) {
