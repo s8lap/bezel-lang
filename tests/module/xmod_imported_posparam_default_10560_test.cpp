@@ -123,7 +123,19 @@ const char* kLib =
     "  public method Get(): int "
     "    return a; "
     "  end Get; "
-    "end G; ";
+    "end G; "
+    // fix #10589 (§19.3 / §22.10, v0.361): a FIELD initializer's LAMBDA, whose
+    // OWN parameter shadows a field of the same name. The lambda parameter is
+    // not a primary-constructor parameter: its value arrives as the closure's
+    // own argument, so the importer must carry it verbatim and must NOT remap
+    // it by name onto the imported field `Count`.
+    "public class H<T> "
+    "  public Count: int := 1000; "
+    "  public F: (int) -> int := lambda(Count: int) => Count + 10; "
+    "  public method Run(): int "
+    "    return F(5); "
+    "  end Run; "
+    "end H; ";
 
 // The program ran to completion: it compiled, the sanitizer leg really ran
 // (a toolchain SKIP fails the row instead of passing it silently), it exited
@@ -248,6 +260,25 @@ BEZEL_TEST(xmod_imported_posparam_default_10560,
     JitResult r = runApp(
         "    Console.WriteLine((new LibDef.G<int>().Get()).ToString()); ");
     didNotCrash(r, 0, std::string("1\n"));
+}
+
+// ROW 7 — fix #10589 (§19.3 / §22.10, v0.361): a FIELD initializer's LAMBDA
+// whose own PARAMETER shadows a field of the same name.
+//
+// The lambda's parameter is NOT a §22.10 primary-constructor parameter: its
+// value arrives as the closure's own argument. The importer has no parameter
+// frame for the primary constructor, so the §22.5 remap arm binds a
+// primary-constructor parameter's read to the object's storage slot — but that
+// arm must not touch a LAMBDA's parameter, whose value the closure carries.
+//
+// BEFORE the fix: the imported `F(5)` answered `1010` — the FIELD `Count`
+// (1000) plus 10 — where the same-module twin answered `15` — the PARAMETER
+// (5) plus 10. AFTER: `15`.
+BEZEL_TEST(xmod_imported_posparam_default_10560,
+           imported_field_lambda_parameter_is_not_remapped_onto_a_field) {
+    JitResult r = runApp(
+        "    Console.WriteLine((new LibDef.H<int>()).Run().ToString()); ");
+    didNotCrash(r, 0, std::string("15\n"));
 }
 
 } // namespace bezel::module

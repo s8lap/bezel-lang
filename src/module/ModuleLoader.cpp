@@ -3852,7 +3852,7 @@ static bool parseAndAttachBaseCtorArgs(
             auto it = importedFields.find(freshSym->name);
             if (it != importedFields.end())
                 mainCtx.setExprSymbol(expr, it->second);
-        } else if (auto* freshPs = dynamic_cast<sema::ParameterSymbol*>(freshSym)) {
+        } else if (dynamic_cast<sema::ParameterSymbol*>(freshSym)) {
             // A lambda parameter — carried verbatim (no importer-side
             // counterpart), guarded on membership in the fresh context's
             // lambda-param set so an unrelated ParameterSymbol is declined.
@@ -6101,6 +6101,17 @@ static void remapReconstructedExprs(
         }
     }
 
+    // fix #10589 (§19.3 / §22.10, v0.361): the LAMBDA-PARAMETER set — the
+    // parameters a lambda inside the reconstructed expression declares. They
+    // have no importer-side counterpart (the closure's own argument carries
+    // their value) and must NOT be remapped by NAME onto an imported field of
+    // the same name. The SAME set the base-clause path's ParameterSymbol arm
+    // builds (`freshLambdaParamSyms`), so the two paths cannot disagree.
+    std::unordered_set<const sema::Symbol*> freshLambdaParamSyms;
+    for (const auto& [lam, syms] : freshCtx.allLambdaParams())
+        for (sema::Symbol* ps : syms)
+            if (ps) freshLambdaParamSyms.insert(ps);
+
     for (const auto& [expr, freshSym] : freshCtx.allExprSymbols()) {
         if (!expr || !freshSym) continue;
         // fix #3736: widened from FieldSymbol-only to also catch a
@@ -6128,6 +6139,36 @@ static void remapReconstructedExprs(
         // the object's storage slot, exactly where the LOCAL side's
         // `implicitFieldAddr` reads it from.
         if (dynamic_cast<sema::ParameterSymbol*>(freshSym)) {
+            // fix #10589 (§22.10 / §22.5 / §19.3, v0.361): a LAMBDA's own
+            // parameter is NOT a primary-constructor parameter, and it must
+            // not be remapped by NAME onto an imported field of the same
+            // name.
+            //
+            // The remap arm above exists for the §22.10 primary-constructor
+            // parameter: §22.5 lets a default read "other parameters
+            // appearing earlier in the same parameter list", and the importer
+            // has no parameter frame for the primary constructor, so the
+            // value lives in the object's storage slot. A LAMBDA parameter
+            // has no such counterpart — its value arrives as the closure's
+            // own argument — and remapping it by name REBOUND it to the
+            // class's field:
+            //
+            //   class G<T>
+            //     public Count: int := 1000;
+            //     public F: (int) -> int := lambda(Count: int) => Count + 10;
+            //   end G;
+            //
+            // MEASURED (rev-m96): the imported `F(5)` answered 1010 (the
+            // FIELD) where the same-module twin answered 15 (the PARAMETER).
+            //
+            // The guard is the fresh context's own LAMBDA-PARAMETER set — the
+            // SAME set the base-clause path's ParameterSymbol arm uses
+            // (`freshLambdaParamSyms`), so the two paths cannot disagree
+            // about what a lambda parameter is.
+            if (freshLambdaParamSyms.count(freshSym)) {
+                mainCtx.setExprSymbol(expr, freshSym);
+                continue;
+            }
             auto it = importedFields.find(freshSym->name);
             if (it != importedFields.end()) {
                 mainCtx.setExprSymbol(expr, it->second);
