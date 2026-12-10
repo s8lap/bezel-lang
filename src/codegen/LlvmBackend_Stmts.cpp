@@ -929,6 +929,13 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                 }
                 if (lowerPropertySet(*as->target, *as->value))
                     return false;
+                // #9543 lane G (§28.9 / §9.7, v0.361): a function-typed
+                // auto-property of an IMPORTED record is a record component
+                // store like the same-module one below; it takes and gives
+                // back the same references around the exporter's stub.
+                if (lowerImportedRecordFnPropertyStore(*as->target,
+                                                       *as->value))
+                    return false;
                 // fix #2400 (§2.8.2/§2.8.3 rule 4, §11.2, §23; v0.235): a
                 // DIRECT cross-module set of a plain (non-virtual,
                 // non-interface) imported property — `importedObj.Prop := v`.

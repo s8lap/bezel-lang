@@ -26714,6 +26714,20 @@ private:
     // That release gives the component's reference back, so the store takes
     // a reference on the stored value and releases the displaced one.
     bool isOwnedRecordFnComponentStore(const ast::Expr& target);
+    // #9543 lane G (§28.9 / §9.7, v0.361): `b.P := v` where `P` is a
+    // function-typed AUTO-PROPERTY of an IMPORTED record. The store does not
+    // reach the direct store in lowerStmt (an imported property has no
+    // declaration to address): it calls the exporter's `$propset` stub, which
+    // for a record is a bare store (ensurePropertyAccessorFn's ARC is gated to
+    // a class). The escape walk admits this store exactly as it admits the
+    // same-module one (it asks sema::isAutoPropertyStorageSymbol, which reads
+    // the imported bit), so this is the SAME store with the same two answers:
+    // a registered record local adopts the new value and releases the
+    // displaced one (isOwnedRecordFnComponentStore); any other receiver keeps
+    // the statement temp's reference (protoRecordAdopt). Returns false,
+    // having lowered nothing, for every other target.
+    bool lowerImportedRecordFnPropertyStore(const ast::Expr& target,
+                                            const ast::Expr& value);
     // fix #9096 / #9123 / #9124 (§28.9 / §27.5 / §28.3 / §28.3.11, v0.359):
     // is the CALLEE of this call a READ of a class field's / auto-property's
     // function value? The ONE predicate every call-through-a-holder arm

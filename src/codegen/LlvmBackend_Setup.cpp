@@ -46509,6 +46509,58 @@ bool Emitter::isOwnedRecordFnComponentStore(const ast::Expr& target) {
 }
 
 
+// #9543 lane G (§28.9 / §9.7, v0.361): see the declaration. The imported
+// twin of the record component store in lowerStmt's AssignmentStmt arm; keep
+// the two in lockstep (the same two predicates, the same adopt, the same
+// release of the displaced value after the store). The shape is decided
+// before `value` is lowered, so a target this declines is lowered once, by
+// whoever takes it (#2204).
+bool Emitter::lowerImportedRecordFnPropertyStore(const ast::Expr& target,
+                                                 const ast::Expr& value) {
+    if (!protoUniformFn()) return false;
+    auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(&target);
+    if (!ma || !ma->target) return false;
+    auto* ps = dynamic_cast<sema::PropertySymbol*>(ctx_.exprSymbol(*ma));
+    if (!ps || ps->isIndexer || !importedPropSetterFns_.count(ps))
+        return false;
+    if (!isRecordFnComponentLvalue(target)) return false;
+    llvm::Value* v = lowerExpr(value);
+    if (!v) return false;
+    llvm::Value* old = nullptr;
+    if (v->getType()->isPointerTy()) {
+        // The component's own slot in the receiver's storage: the address the
+        // exporter's stub stores through, and the one the record's scope-end
+        // release (emitRecordClosureFieldReleases) reads.
+        llvm::Value* slot = nullptr;
+        if (isOwnedRecordFnComponentStore(target)) {
+            llvm::Type* recTy = nullptr;
+            llvm::Value* recAddr = lvalueAddr(*ma->target, recTy);
+            auto idxIt = fieldIndex_.find(ps);
+            auto* st = recTy ? llvm::dyn_cast<llvm::StructType>(recTy)
+                             : nullptr;
+            if (recAddr && st && idxIt != fieldIndex_.end() &&
+                idxIt->second < st->getNumElements() &&
+                st->getElementType(idxIt->second)->isPointerTy())
+                slot = builder_.CreateStructGEP(st, recAddr, idxIt->second,
+                                                "proto.rec.imp.addr");
+        }
+        if (slot) {
+            old = builder_.CreateLoad(ptrTy(), slot, "proto.rec.imp.old");
+            protoSlotAdopt(v, &value);
+        } else {
+            auto* tid =
+                dynamic_cast<const ast::IdentifierExpr*>(ma->target.get());
+            const bool thisStore = tid && tid->name == "this";
+            if (thisStore || !isOwnedFnLocalRead(&value))
+                protoRecordAdopt(v, &value);
+        }
+    }
+    const bool stored = lowerImportedPropertySetValue(target, v, &value);
+    if (old) emitClosureRelease(old);
+    return stored;
+}
+
+
 // #9543 lane G (§9.7 / §28.9, v0.361): see the declaration. The type a record
 // copy `var c := b;` / `const c := b;` holds, when it is the record's own
 // (non-nullable) type and that record has a function-typed component; null
