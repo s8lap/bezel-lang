@@ -14810,6 +14810,104 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                             /*isOut=*/formalMod == "out",
                             accessorRefArgs);
                     }
+                } else if (const auto* argLit =
+                               dynamic_cast<const ast::CollectionLiteralExpr*>(
+                                   ne.args[ai].value.get())) {
+                    // fix #10573 (§15.4 / §22.4, v0.361): a COLLECTION LITERAL
+                    // passed as an EXPLICIT argument to an IMPORTED constructor.
+                    //
+                    // §15.4: "A collection literal has no standalone type. It
+                    // is well-typed only in a context that provides the target
+                    // type" — and the FORMAL's declared type is that context.
+                    // `lowerExpr` returns null for a `CollectionLiteralExpr`
+                    // (it names no target type of its own), so the literal has
+                    // to be MATERIALIZED against the formal's resolved type —
+                    // exactly what the imported-METHOD argument loop does
+                    // (LlvmBackend_Calls2.cpp's own `materializeCollection-
+                    // LiteralForArg` arm, #5309) and what the same-module
+                    // twin's explicit argument does (`buildOrderedArgs`).
+                    //
+                    // WITHOUT this arm the whole call was abandoned: the null
+                    // `v` fell through to the `if (!v) { ok = false; break; }`
+                    // guard below, no ctor call was emitted, and the #2658
+                    // residual-loudness warning fired ("no constructor call
+                    // could be lowered for this imported type, so the
+                    // constructor body will not run and every field it assigns
+                    // keeps its default"). MEASURED (issue #10573): the
+                    // program's construction observed a DEFAULT-INITIALIZED
+                    // instance and printed 0 where it must print 2, while the
+                    // SAME construction with the literal bound to a VARIABLE
+                    // printed 2 and the SAME construction with a SCALAR literal
+                    // argument printed 7 — so the defect is the literal in the
+                    // ARGUMENT POSITION, not the argument and not the
+                    // constructor.
+                    //
+                    // The materialization is the ONE shared helper the §22.5
+                    // default channels use (`importedCollectionLiteralFor-
+                    // Formal`, #10554 / #10559): it lowers the literal against
+                    // the formal's declared type, builds an INLINE-array
+                    // aggregate IN PLACE (§15.1) where the heap materializer
+                    // declines it, and applies the §28.3 ownership rules (a
+                    // plain formal leaves the caller owning the fresh
+                    // collection, an `owned` formal takes ownership and the
+                    // callee discharges it) — the same rules the imported-
+                    // METHOD argument loop applies to the same literal.
+                    const sema::TypeRef* formalTy =
+                        sema::formalParamResolvedType(*cs, ai);
+                    // fix #10573 (companion guard, §15.4 / §2.8.3): a NESTED
+                    // collection-literal element needs the ELEMENT type to type
+                    // itself against, and the import side may not have it.
+                    //
+                    // MEASURED: the §2.8.3 wire carries an imported formal's type
+                    // by NAME, and a NESTED type argument's name is not carried
+                    // for every shape — `Array<Array<int>>` crosses as
+                    // `Array<int>` (the inner argument arrives flattened to the
+                    // inner ELEMENT type), so the materializer has no target
+                    // type for the nested element, lowers it to null, and
+                    // reports the #1386 internal error. That would turn a
+                    // program that BUILDS on the base into one that does NOT
+                    // build — a regression this lane must not introduce (the
+                    // base simply abandoned the call, with the #2658 warning).
+                    //
+                    // So: when the literal carries a nested element and the
+                    // formal's element type is not itself a collection, keep
+                    // the BASE's behaviour (the call is abandoned; the #2658
+                    // warning fires) instead of materializing a literal that
+                    // cannot be typed. The wire defect itself is a SEPARATE
+                    // limitation, recorded in the handback.
+                    bool nestedElementUntypable = false;
+                    if (formalTy && formalTy->kind == sema::TypeRef::Kind::Named &&
+                        !formalTy->genericArgs.empty()) {
+                        bool hasNested = false;
+                        for (const auto& el : argLit->elements)
+                            if (dynamic_cast<const ast::CollectionLiteralExpr*>(
+                                    el.get())) {
+                                hasNested = true;
+                                break;
+                            }
+                        if (hasNested &&
+                            !isCollectionTypeName(formalTy->genericArgs[0]))
+                            nestedElementUntypable = true;
+                    }
+                    if (nestedElementUntypable) {
+                        v = nullptr;
+                    } else {
+                        v = importedCollectionLiteralForFormal(
+                            argLit, formalTy, formalMod);
+                        if (!v) {
+                            ctx_.diagnostics().report(
+                                Severity::Error, ne.args[ai].value->span.begin,
+                                "a collection literal `[...]` cannot target "
+                                "the imported constructor's parameter type "
+                                "here — §15.4 admits only a concrete collection "
+                                "target (an inline array, "
+                                "`Array<T>`/`OwningArray<T>`, `Set`, `Stack`, "
+                                "`Queue`, `LinkedList`, `Dictionary`); "
+                                "construct one of those and pass it (§15.4)");
+                            ok = false;
+                            break;
+                        }
+                    }
                 } else {
                     v = lowerExpr(*ne.args[ai].value);
                 }
