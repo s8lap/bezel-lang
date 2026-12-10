@@ -15024,6 +15024,105 @@ static bool memberTypeLeavesReceiverValue(const TypeRef* t) {
     }
 }
 
+// fix #10537 (§23.5 / §15.1.2 / §28.3 / §9.7, v0.361): does the expression
+// `e` name a STORAGE PLACE — a slot with an address — rather than a VALUE?
+//
+// §23.5's rule ("Assigning to a member of a value-typed indexer result is a
+// compile error: `g[0].X := 5` would modify a discarded copy") is about an
+// INDEXER GET: a CALL that returns a COPY. An inline array's `arr[i]` is not
+// such a get — §15.1.2 gives `[N]T` the surface "Indexer `arr[i]` for read and
+// write", and the element is STORAGE INSIDE the array value, so `a[0].X := e`
+// lands in the array's slot and the write is NOT lost. §9.7's *Member stores*
+// bullet says so in as many words, with this very example: "at an inline-array
+// slot, as §15.1.2's slot store into that array (`a[0].Item := e` over a local
+// `[2]Box` adds to `a`'s one set)".
+//
+// So the §23.5 indexer leg needs the discriminator "is this an indexer GET's
+// copy, or a slot in storage?". This predicate answers the storage half; the
+// indexer-get half is the shape itself (an index whose target is NOT an inline
+// array is a user-declared indexer — a call).
+//
+// The answer mirrors the property leg's own field-vs-property distinction
+// ("A value-typed FIELD is an lvalue stored inline, so `h.f.X := …` writes
+// through and stays accepted — only a PROPERTY get (auto or block) returns a
+// copy"):
+//   - a LOCAL, a PARAMETER and a FIELD are storage;
+//   - a PROPERTY get returns a COPY of a value type (§23.5's property leg),
+//     so it is NOT storage — neither an auto-property nor a block-form one;
+//   - a member access through a REFERENCE-typed receiver (`h.f`, `h` a class)
+//     is storage: the field lives in the referenced heap object;
+//   - a member access through a VALUE-typed receiver is storage only when the
+//     receiver itself is storage (`g.Cells` over a local `Grid` is; the same
+//     field reached through a record-typed PROPERTY get is not — the get
+//     yields a copy);
+//   - an inline array's element is storage when the array itself is storage;
+//     any other indexer is a CALL and yields a copy.
+//
+// A TYPE name (`S` in `S.Cells[0].X := e`) is not storage: a static field's
+// slot is per-TYPE storage, not the receiver's own, so the §23.5 indexer leg
+// keeps its pre-#10537 verdict for that shape. (It is also unreachable: a
+// mutable static of an inline-array-of-record type is not admitted at all —
+// §22.12 rule 2, #1393.)
+static bool namesStoragePlace(SemaContext& ctx, const ast::Expr& e) {
+    if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(&e)) {
+        // `this` / `base` name the receiver's own storage.
+        if (id->name == "this" || id->name == "base") return true;
+        Symbol* s = ctx.exprSymbol(e);
+        if (dynamic_cast<LocalSymbol*>(s)) return true;
+        if (dynamic_cast<ParameterSymbol*>(s)) return true;
+        if (dynamic_cast<FieldSymbol*>(s)) return true;
+        // A PROPERTY (auto or block) returns a copy of a value type — §23.5's
+        // property leg — so it is not storage.
+        return false;
+    }
+    if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(&e)) {
+        if (!ma->target) return false;
+        // Only a FIELD is storage; a property get returns a copy (§23.5).
+        if (!dynamic_cast<FieldSymbol*>(ctx.exprSymbol(e))) return false;
+        // The field's slot lives in the REFERENCED object when the receiver
+        // is a reference type (§3.2: classes and interfaces are reference
+        // types); otherwise it lives inside the receiver's own value, so the
+        // receiver must itself be storage.
+        const TypeRef* rt = ctx.exprType(*ma->target);
+        if (rt && rt->kind == TypeRef::Kind::Named && rt->declaration &&
+            (rt->declaration->kind == ast::TypeDeclKind::Class ||
+             rt->declaration->kind == ast::TypeDeclKind::Interface))
+            return true;
+        return namesStoragePlace(ctx, *ma->target);
+    }
+    if (auto* ix = dynamic_cast<const ast::IndexExpr*>(&e)) {
+        if (!ix->target) return false;
+        // Only an inline array's element is a slot (§15.1.2); every other
+        // indexer is a CALL that returns a copy (§23.5).
+        const TypeRef* tt = ctx.exprType(*ix->target);
+        if (!tt || tt->kind != TypeRef::Kind::InlineArray) return false;
+        return namesStoragePlace(ctx, *ix->target);
+    }
+    if (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(&e))
+        return pb->operand && namesStoragePlace(ctx, *pb->operand);
+    return false;
+}
+
+// fix #10537 (§23.5 / §15.1.2 / §28.3 / §9.7, v0.361): does the index
+// expression `ix` name an INLINE ARRAY's slot — storage inside an array
+// value that is itself stored somewhere (§15.1.2's slot store) — rather than
+// an indexer GET's copy?
+//
+// Two facts, both needed:
+//   1. the index TARGET's type is an inline array (`TypeRef::Kind::InlineArray`)
+//      — that is what makes `arr[i]` a slot instead of a call (§15.1.2);
+//   2. the array VALUE is itself storage — a local, a field, a record
+//      component (§9.2) — so the slot has an address and the write lands.
+//      An inline array reached through a PROPERTY get is a copy (§23.5's
+//      property leg; #2940's case), so it fails here.
+static bool indexHopsIntoInlineArraySlot(SemaContext& ctx,
+                                          const ast::IndexExpr& ix) {
+    if (!ix.target) return false;
+    const TypeRef* tt = ctx.exprType(*ix.target);
+    if (!tt || tt->kind != TypeRef::Kind::InlineArray) return false;
+    return namesStoragePlace(ctx, *ix.target);
+}
+
 // §9.4 (v0.355), "Value receivers are borrows": "The receiver's own storage
 // is what an lvalue chain rooted at `this` reaches WITHOUT LEAVING THE VALUE
 // — an explicit `this.X := e`, a bare `X := e` resolving to the receiver's
@@ -34585,6 +34684,24 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
         // result is a value type (a record or enum). A class/interface indexer
         // result is a reference — `g[0].X := …` writes through it to the real
         // object — so that case stays accepted.
+        //
+        // fix #10537 (§23.5 / §15.1.2 / §28.3 / §9.7, v0.361): the rule is
+        // about an INDEXER GET's copy, and an inline array's element is not
+        // one — §15.1.2 gives `[N]T` the surface "Indexer `arr[i]` for read and
+        // write", and the element is STORAGE INSIDE the array value, so
+        // `a[0].Item := e` lands in the array's slot and the write is NOT
+        // lost. §9.7's *Member stores* bullet says so with this very example
+        // ("at an inline-array slot, as §15.1.2's slot store into that array
+        // (`a[0].Item := e` over a local `[2]Box` adds to `a`'s one set)"), and
+        // §23.5's own rationale ("would modify a discarded copy", "write back
+        // through the setter") does not describe an inline array, which has no
+        // setter. So the check does NOT fire when the index hop reads a slot
+        // of an inline array held in storage.
+        //
+        // Everything else keeps its verdict: a USER-DECLARED indexer get
+        // (#1147's `c[0].X := 99`) is a call returning a copy, and an
+        // inline-array-typed PROPERTY get (#2940's `obj.P[0].X := e`) yields
+        // the array BY VALUE, so the element write is lost there too.
         if (auto* ma =
                 dynamic_cast<const ast::MemberAccessExpr*>(as->target.get())) {
             if (auto* ix =
@@ -34594,7 +34711,8 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
                         rt->kind == TypeRef::Kind::Named && rt->declaration &&
                         (rt->declaration->kind == ast::TypeDeclKind::Record ||
                          rt->declaration->kind == ast::TypeDeclKind::Enum);
-                    if (valueTyped)
+                    if (valueTyped &&
+                        !indexHopsIntoInlineArraySlot(ctx_, *ix))
                         ctx_.diagnostics().report(
                             Severity::Error, as->target->span.begin,
                             "assigning to a member of a value-typed indexer "
