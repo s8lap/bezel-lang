@@ -9060,7 +9060,20 @@ void Emitter::emitEnumCastGuardThrow(llvm::Value* cond,
 llvm::GlobalVariable* Emitter::buildImportedGenericVtable(
     const sema::TypeSymbol* ts) {
     if (!ts || ts->kind != ast::TypeDeclKind::Class) return nullptr;
-    if (genericSubst_.empty()) return nullptr;
+    // fix #10507 (§14.1 / §2.8.2 clause 2 / §22.8 / §28.4, v0.361): an EMPTY
+    // substitution is NOT a reason to build no vtable. It is what an imported
+    // generic class constructed at an OPEN type parameter looks like — the
+    // `#732` all-unbound rule in `lowerNew` installs no substitution for
+    // `new Other.Box<T>(v)` inside a generic class's own body — and the object
+    // STILL needs its vtable word (§22.8's construction sequence, and §12.1's
+    // dispatch through it). Without one the object is a calloc-zero with a
+    // NULL vtable, and the generated `Dispose()` (§28.4) calls through
+    // NULL+0x10: a SIGSEGV.
+    //
+    // The layout is the PLACEHOLDER one in this case (T → i32), which is
+    // exactly the layout `classStruct` gives the object with no substitution
+    // active — the same layout the exporter's own template body was compiled
+    // against, so the vtable minted here and the object agree.
 
     // fix #2977 / fix #2956 (v0.240): resolve the per-instantiation descriptor
     // FIRST, because it is also the primary CACHE KEY. See the long note at
@@ -14759,8 +14772,25 @@ void Emitter::emitInstanceInit(const sema::TypeSymbol* t, llvm::Value* obj,
     // builds the per-instantiation vtable from scratch (descriptor + itmap +
     // specialized disposer + virtual slots). The result is cached in
     // specializedVtables_ so repeated `new Box<int>()` sites share one vtable.
-    if (ctx_.isImported(t) && !t->genericParams.empty() &&
-        !genericSubst_.empty()) {
+    if (ctx_.isImported(t) && !t->genericParams.empty()) {
+        // fix #10507 (§14.1 / §2.8.2 clause 2 / §22.8 / §28.4, v0.361): the
+        // `!genericSubst_.empty()` clause this arm used to carry SKIPPED the
+        // whole imported-generic arm when the constructed type was
+        // instantiated at an OPEN type parameter (the `#732` all-unbound rule
+        // in `lowerNew` installs no substitution for `new Other.Box<T>(v)`
+        // inside a generic class's own body). The object was then allocated
+        // with NO vtable word at all, and the scope-end disposal of the
+        // `using var` local called through the calloc-zero:
+        // `mov (%rbx),%rax; call *0x10(%rax)` → SIGSEGV on address 0x10 — the
+        // #10507 crash, measured on a four-module build (an imported generic
+        // class's method body in another module, called at T = int).
+        //
+        // §2.8.2 clause 2: "An external instantiation behaves identically to a
+        // same-module instantiation of the same generic at the same
+        // arguments." The same-module twin of that body installs the class's
+        // own shared vtable (`vt$<T>`) at the same point, so the imported arm
+        // must install one too — `buildImportedGenericVtable` mints it from
+        // the exporter's metadata (§2.8.2 clause 1/3).
         if (llvm::GlobalVariable* vt = buildImportedGenericVtable(t))
             builder_.CreateStore(vt, builder_.CreateStructGEP(st, obj, 0));
         // Imported generic fields have no AST initializers — calloc already
