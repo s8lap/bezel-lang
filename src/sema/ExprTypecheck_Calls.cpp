@@ -9794,6 +9794,8 @@ static std::string_view concreteCollectionReceiverHead(const TypeRef* t);
 static bool isDocumentedStdlibLinqOperatorName(std::string_view n);
 static bool isStdlibLinqLazyTierOperatorName(std::string_view n);
 static bool isStdlibLinqRemainingTierOperatorName(std::string_view n);
+// fix #9344 (stdlib §4.9 / §5, v0.359): §5's EAGER element-access tier.
+static bool isStdlibLinqEagerTierOperatorName(std::string_view n);
 static std::string owningDictionaryStdlib49Rejection(std::string_view n);
 
 // stdlib §2.15 (v0.360, #2349): is `ms` the one-shot facade member `name`
@@ -22717,22 +22719,17 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                     // the wording a user reads was wrong, and it named an
                     // internal condition rather than the stdlib rule.
                     if (colName == "OwningDictionary" &&
-                        (m == "First" || m == "Last" || m == "Single" ||
-                         m == "ElementAt" ||
-                         // fix #8232 (stdlib §4.9 / §5, v0.355): the same
-                         // reasoning covers §5's fourth `*OrNull` accessor —
-                         // `ElementAtOrNull` is an `extension IEnumerable<T>`
-                         // member, and §4.9's conformance is `IDisposable`
-                         // only, so it has no applicable stdlib member on an
-                         // `OwningDictionary<K, V>` either.
-                         m == "ElementAtOrNull" ||
-                         // fix #9262 (stdlib §4.9 / §5, v0.359): §5's `*OrNull`
-                         // TIER — the `T?` siblings of `First` / `Last` /
-                         // `Single` on the same `extension IEnumerable<T>`
-                         // block, with no applicable stdlib member here for
-                         // the same reason as their non-nullable twins.
-                         m == "FirstOrNull" || m == "LastOrNull" ||
-                         m == "SingleOrNull" ||
+                        // fix #9344 (stdlib §4.9 / §5, v0.359): §5's EAGER
+                        // element-access TIER — `First` / `Last` / `Single` /
+                        // `ElementAt` (since #3716) and the `*OrNull` siblings
+                        // `FirstOrNull` / `LastOrNull` / `SingleOrNull` (since
+                        // #9262) / `ElementAtOrNull` (since #8232) — is read
+                        // from the ONE predicate the `?.` spelling's gate reads
+                        // (`isStdlibLinqEagerTierOperatorName`), so the two
+                        // spellings of one member cannot disagree about which
+                        // names §4.9's `IDisposable`-only conformance leaves
+                        // with no applicable stdlib member.
+                        (isStdlibLinqEagerTierOperatorName(m) ||
                          // fix #9285 (stdlib §4.9 / §5, v0.359): §5's LAZY
                          // TIER — `Take` / `Skip` / `TakeWhile` / `SkipWhile`
                          // / `Where` / `Select` / `SelectMany` / `OrderBy` /
@@ -45107,6 +45104,52 @@ static bool isStdlibLinqLazyTierOperatorName(std::string_view n) {
            n == "OrderByDescending" || n == "Distinct";
 }
 
+// fix #9344 (stdlib §4.9 / §5, v0.359): stdlib §5's EAGER element-access
+// tier — the operator names that answer ONE element (or one indexed element)
+// of their receiver instead of building a deferred sequence.
+//
+// THE SET.
+//
+//   * the ELEMENT-ACCESS terminals `First` / `Last` / `Single` / `ElementAt`
+//     (stdlib §5's `public extension IEnumerable<T>` block);
+//   * the `*OrNull` TIER — `FirstOrNull` / `LastOrNull` / `SingleOrNull` /
+//     `ElementAtOrNull`, the `T?`-returning siblings of the four above on the
+//     SAME block.
+//
+// WHY THE SET MATTERS ON THIS RECEIVER. stdlib §4.9's `OwningDictionary<K,
+// V>` conformance is `IDisposable` ONLY — "not
+// `IOwningCollection<DictionaryEntry<K, V>>` … Default `for var entry in
+// ownedDict do` iteration is not provided on `OwningDictionary<K, V>` … a
+// borrowing look-don't-take entry view over an owning dictionary is a
+// separate decision deliberately not taken here" — so the receiver is not an
+// `IEnumerable<T>` and NO member of §5's `extension IEnumerable<T>` block (nor
+// of its `where T: hashable` / `IComparable<T>` / `INumber<T>` blocks) has an
+// applicable stdlib member on it. These names are therefore members the
+// stdlib does not declare on this receiver, exactly as §5's LAZY tier
+// (refused since #9285) and §5's REMAINING tier (refused since #9345) are.
+//
+// MEASURED at the base (r30-c1 @ 67fd94162), on an
+// `OwningDictionary<string, Box>?` receiver: `od2?.First()` and its seven
+// siblings COMPILED (exit 0) with only codegen's #2434 zero-initialized-slot
+// degradation warning — the `?.` CALL is typed by the SPECULATIVE `.` twin
+// typeCall builds for it (#6529), and that twin's DISCARDED report carried
+// the `.` spelling's §4.9 refusal away with it — while the `.` spellings of
+// the same calls were REFUSED with §4.9's own sentence (since #3716, and for
+// the `*OrNull` tier since #9262). §26.5 rule 2 (v0.359) forbids the two
+// spellings of one member from disagreeing, so the refusal belongs HERE.
+//
+// The names NOT in this set are the ones §4.9's OWN declaration block
+// declares, so §26.5 rule 1 commits to the instance member and the §5
+// extension is never consulted: `Count` (a `pure readonly property Count:
+// int`) and `Contains(key: K)`. `ToArray` / `ToSet` / `ToDictionary` are
+// refused by their OWN dedicated diagnostic (the owning-collection copy-form
+// refusal, stdlib §4.5), so they must not be listed here as well.
+static bool isStdlibLinqEagerTierOperatorName(std::string_view n) {
+    return n == "First" || n == "Last" || n == "Single" ||
+           n == "ElementAt" || n == "ElementAtOrNull" ||
+           n == "FirstOrNull" || n == "LastOrNull" || n == "SingleOrNull";
+}
+
 // fix #9345 (stdlib §4.9 / §5, v0.359): stdlib §5's REMAINING tier — the
 // operator names §4.9's `IDisposable`-only conformance leaves with no
 // applicable stdlib member on an `OwningDictionary<K, V>`, and which the
@@ -56796,13 +56839,33 @@ void ExprTC::resolveNullCondMember(const ast::NullCondMemberExpr& nm) {
         // forbids that disagreement, so the refusal is raised HERE, where it
         // survives the twin's rollback.
         //
-        // The EAGER element-access tier (`First` / `Last` / `Single` /
-        // `ElementAt` / `ElementAtOrNull` / `FirstOrNull` / `LastOrNull` /
-        // `SingleOrNull`) is NOT part of this arm: the `?.` spelling of those
-        // names was already admitted at the base (a PRE-EXISTING divergence
-        // from the `.` spelling, which has refused them since #3716), and
-        // this fix does not change an already-admitted program's verdict.
-        // Filed alongside this fix.
+        // fix #9344 (stdlib §4.9 / §5, v0.359): the EAGER element-access
+        // TIER — `First` / `Last` / `Single` / `ElementAt` and the `*OrNull`
+        // siblings `FirstOrNull` / `LastOrNull` / `SingleOrNull` /
+        // `ElementAtOrNull` (the operator names
+        // `isStdlibLinqEagerTierOperatorName` holds) — JOINS this arm.
+        //
+        // The SAME §26.5 rule 2 (v0.359) reason as the LAZY tier above: the
+        // `?.` CALL is typed by the SPECULATIVE `.` TWIN this file builds for
+        // it (typeCall's #6529 arm) and that twin DISCARDS anything it
+        // reports (`ctx_.diagnostics().rollbackTo(mark)`), so the `.`
+        // spelling's §4.9 refusal — in force since #3716 (and for the
+        // `*OrNull` tier since #9262 / #8232) — is rolled back with the rest
+        // of the twin's report and the `?.` spelling compiles.
+        //
+        // MEASURED at the base (r30-c1 @ 67fd94162), on an
+        // `OwningDictionary<string, Box>?` receiver: `od2?.First()` and its
+        // seven siblings COMPILED (exit 0) with only codegen's #2434
+        // zero-initialized-slot degradation warning, while the `.` spellings
+        // of the same calls were REFUSED with §4.9's own sentence. §26.5
+        // rule 2 forbids that disagreement, so the refusal is raised HERE,
+        // where it survives the twin's rollback.
+        //
+        // The EAGER tier's names are read from the ONE predicate the `.`
+        // spelling's own §4.9 gate reads
+        // (`isStdlibLinqEagerTierOperatorName`), so the two spellings of one
+        // member cannot disagree about which names §4.9's `IDisposable`-only
+        // conformance leaves with no applicable stdlib member.
         //
         // fix #9345 (stdlib §4.9 / §5, v0.359): the `?.` TWIN of the `.`
         // spelling's §4.9 refusal for §5's REMAINING TIER — the operator
@@ -56823,16 +56886,13 @@ void ExprTC::resolveNullCondMember(const ast::NullCondMemberExpr& nm) {
         // codegen's hash lowering. The refusal is raised HERE so the two
         // spellings of ONE member cannot disagree.
         //
-        // The EAGER tier stays out of this arm (see above): it is #9344's
-        // own scope, and this fix does not change an already-admitted
-        // program's verdict.
-        //
         // §26.5 rule 2 is preserved exactly as the gate below preserves it: a
         // USER extension that declares the name on the receiver IS the member
         // and is NOT refused.
         if (&nm == calleeOfCallCtx_ && recvTyForDiag &&
             concreteCollectionReceiverHead(recvTyForDiag) == "OwningDictionary" &&
-            (isStdlibLinqLazyTierOperatorName(nm.member) ||
+            (isStdlibLinqEagerTierOperatorName(nm.member) ||
+             isStdlibLinqLazyTierOperatorName(nm.member) ||
              isStdlibLinqRemainingTierOperatorName(nm.member))) {
             SourceLocation loc = nm.span.begin;
             if (loc.line == 0 && nm.target) loc = nm.target->span.begin;
