@@ -206,6 +206,22 @@ enum RecordCode : unsigned {
     // reads as `false` = "participates in equality", exactly what every
     // dependency's own compiler produced.
     REC_CHOICE_EQ_CLAUSE = 18,
+    // fix #10560 (§22.10 / §22.5 / §2.8.2, v0.361): MEMBER_BLOCK — the §22.10
+    // primary-constructor parameter's default-value expression SOURCE TEXT,
+    // as a string payload under its OWN code. Emitted only when non-empty AND
+    // only when `posParamDefaultText` is empty (the default is not a
+    // compile-time constant), so a module whose primary parameters carry only
+    // foldable defaults is byte-identical to before this fix. A distinct code
+    // rather than a widening of REC_POSPARAM_DEFAULT for the reason that
+    // record's own comment states: REC_POSPARAM_DEFAULT is the FOLDED form,
+    // which the importer folds as a scalar constant; this one is the SYNTAX,
+    // which the importer re-parses and LOWERS against the parameter's
+    // declared type (§15.4 / §22.5 "Where a default is evaluated"). The two
+    // are independent slots and may be absent or present in any combination.
+    // Absent (an OLD artifact) reads as "" — the pre-fix reading, the "no
+    // default" false reject a stale not-yet-recompiled dependency already
+    // exhibits. Same dependency-direction safety as REC_POSPARAM_DEFAULT.
+    REC_POSPARAM_DEFAULT_SRC = 20,
     // 19.. additive; unknown codes are skipRecord()'d by the reader
     REC_UNKNOWN_FUTURE = 90, // test-only: a record code this reader skips
 };
@@ -426,6 +442,16 @@ void hashMember(std::uint64_t& h, const MetaMember& m) {
     // this defect on the sibling REC_SER_CLAUSE half of this family.
     if (!m.posParamDefaultText.empty())
         hashStr(h, m.posParamDefaultText);
+    // fix #10560 (§22.10 / §22.5 / §2.8.2, v0.361): the default's SOURCE
+    // TEXT is part of the cross-module contract for the same reason the
+    // FOLDED text above is — a library changing a `:= Expr` default changes
+    // the value an under-supplied `new` constructs. GUARDED to match the
+    // EMISSION condition (non-empty), for the same reason the folded-text
+    // guard states: an unconditional fold would hash a length byte for the
+    // empty string too, perturbing the semantic hash of every type whose
+    // primary constructor carries no default.
+    if (!m.posParamDefaultSourceText.empty())
+        hashStr(h, m.posParamDefaultSourceText);
     hashStr(h, m.valueText);  // §22.12 const value (issue #328 FINDING [3] BUG A)
     // §14 / #662c (schema v5): ctor body source text for generic classes.
     hashStr(h, m.ctorBodyText);
@@ -1273,6 +1299,20 @@ void emitMember(llvm::BitstreamWriter& w, const MetaMember& m) {
         for (char c : m.posParamDefaultText)
             dv.push_back(static_cast<std::uint8_t>(c));
         w.EmitRecord(REC_POSPARAM_DEFAULT, dv);
+    }
+    // fix #10560 (§22.10 / §22.5 / §2.8.2, v0.361): the default-value
+    // EXPRESSION's source text — the default AS WRITTEN — under its OWN record
+    // code (REC_POSPARAM_DEFAULT_SRC, see enum RecordCode above). Emitted
+    // only when non-empty, and the writer only populates it when the FOLDED
+    // form (`posParamDefaultText`) is empty, so a module whose primary
+    // parameters carry only foldable defaults is byte-identical to before this
+    // fix. `hashMember` is guarded by the SAME predicate.
+    if (!m.posParamDefaultSourceText.empty()) {
+        llvm::SmallVector<std::uint64_t, 64> sv;
+        sv.reserve(m.posParamDefaultSourceText.size());
+        for (char c : m.posParamDefaultSourceText)
+            sv.push_back(static_cast<std::uint8_t>(c));
+        w.EmitRecord(REC_POSPARAM_DEFAULT_SRC, sv);
     }
     // fix #3736 (§9.2 / §22.8 step 2 / §2.8.2, v0.286): a Property member's
     // auto-property initializer EXPRESSION source text, under its OWN record
@@ -2331,6 +2371,20 @@ bool readMemberBody(Reader& r, MetaMember& m) {
                     m.posParamDefaultText.reserve(vals.size());
                     for (std::uint64_t v : vals)
                         m.posParamDefaultText.push_back(
+                            static_cast<char>(v & 0xFF));
+                }
+                // fix #10560 (§22.10 / §22.5 / §2.8.2, v0.361): the default's
+                // SOURCE TEXT — the default AS WRITTEN — coded (see
+                // REC_POSPARAM_DEFAULT_SRC's enum comment) and captured BY CODE
+                // like REC_POSPARAM_DEFAULT above, so it is read whatever its
+                // position relative to that record. Absent on a pre-#10560 blob
+                // leaves it empty — the pre-fix reading, the "no default" false
+                // reject a stale not-yet-recompiled dependency already exhibits.
+                if (got.get() == REC_POSPARAM_DEFAULT_SRC) {
+                    m.posParamDefaultSourceText.clear();
+                    m.posParamDefaultSourceText.reserve(vals.size());
+                    for (std::uint64_t v : vals)
+                        m.posParamDefaultSourceText.push_back(
                             static_cast<char>(v & 0xFF));
                 }
                 // fix #3736 (§9.2 / §22.8 step 2 / §2.8.2, v0.286): a

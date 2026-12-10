@@ -5873,54 +5873,70 @@ static std::string buildSyntheticFieldInitSource(
 // (ModuleMetadataBuilder.cpp's PropertySymbol branch never populates
 // `fieldInitText` for a static property — see that branch's #3736 comment
 // for why), so the `isStatic` attach arm below keeps its Field-only cast.
-static bool parseAndAttachFieldInit(
+// fix #10560 (§22.10 / §22.5 / §2.8.2, v0.361): the SHARED import-side
+// expression-reconstruction machinery — the fresh-context parse + sema, and
+// the symbol remap — extracted out of `parseAndAttachFieldInit` so that the
+// §22.10 primary-constructor default's reconstruction JOINS the same
+// authority instead of growing a second copy of it.
+//
+// THE SHARED AUTHORITY. An imported EXPRESSION — a field initializer (#2351 /
+// #2874 / #3736), a ctor body (#662c / #783), a method body, a dtor body, an
+// invariant clause (§22.16), a base-clause argument list, and now a §22.10
+// primary-constructor default — is reconstructed the same way: parse a
+// synthetic re-declaration of the class in a FRESH context, run the three sema
+// passes there with the exporting module's PUBLIC sibling types registered,
+// remap every expression symbol onto the REAL imported symbol, and copy the
+// AST-keyed side tables into the importing context.
+//
+// `FreshReconstruction` keeps the fresh context, its diagnostics, the parsed
+// AST and the source buffer alive for the compilation's lifetime: the
+// reconstructed expression's `std::string_view` members point into the source
+// buffer, and codegen reads the fresh context's symbol/type tables for the
+// lifetime of the compilation.
+struct FreshReconstruction {
+    bool ok = false;
+    std::string source;
+    std::shared_ptr<DiagnosticEngine> diag;
+    std::shared_ptr<sema::SemaContext> ctx;
+    std::unique_ptr<ast::SourceFile> sf;
+    sema::TypeSymbol* freshType = nullptr;
+};
+
+// Parse `source` and run the three sema passes in a FRESH SemaContext, with
+// the exporting module's PUBLIC sibling types (already imported into
+// `mainCtx`) registered under `moduleName` so the synthetic source's
+// `import <moduleName>;` exposes them by bare name.
+//
+// Returns false with a reason in `why` when the reconstruction does not
+// typecheck — the shape §2.8.2 clause 2 wants named. The CALLER decides what
+// a failure means (the field-init path rejects a STATIC field's initializer at
+// load time and declines an INSTANCE field's; the §22.10 default path
+// declines, leaving the parameter's pre-fix reading).
+static bool reconstructInFreshContext(
+    const std::string& source,
     const MetaTypeDecl& td,
     const std::string& moduleName,
-    const MetaMember& target,
-    sema::Symbol* importedMember,
-    const sema::TypeSymbol& importedType,
     sema::SemaContext& mainCtx,
-    bool isStatic) {
-    std::string source = buildSyntheticFieldInitSource(td, moduleName);
-
-    auto reject = [&](const char* reason) {
-        // fix #2874 (§2.8.2, v0.240): the instance-field path MUST NOT become
-        // a load-time reject (a program that merely imports the module
-        // without ever constructing the offending generic still has to build).
-        // The construction-site diagnostic #2860 added to `emitOwnFieldInit`
-        // is the fallback that fires at the offending `new`, naming the field
-        // and initializer shape — the SAME shape §2.8.2 wants named, just
-        // deferred until the construction site that would have observed the
-        // wrong value. Silently return so the text remains in
-        // `importedInstanceFieldInitText` for that path.
-        if (!isStatic) return;
-        mainCtx.diagnostics().report(
-            Severity::Error, SourceLocation{},
-            "cannot import static field '" + td.name + "." + target.name +
-                "' from module '" + moduleName +
-                "': its initializer could not be reconstructed across the "
-                "module boundary (" + reason +
-                "); per spec §2.8.2 the import is rejected rather "
-                "than silently observing an uninitialized value");
-    };
-
+    FreshReconstruction& out,
+    std::string* why) {
+    out.source = source;
     DiagnosticEngine freshDiag;
-    Lexer freshLex(source, freshDiag);
+    Lexer freshLex(out.source, freshDiag);
     Parser freshParser(freshLex, freshDiag);
-    auto sf = freshParser.parseCompilationUnit();
-    if (!sf || freshDiag.hasErrors()) {
-        reject("the initializer text failed to re-parse");
+    out.sf = freshParser.parseCompilationUnit();
+    if (!out.sf || freshDiag.hasErrors()) {
+        if (why) *why = "the initializer text failed to re-parse";
         return false;
     }
 
     // Fresh context/diagnostics must OUTLIVE this function on success — see
     // the ctor/method-body precedents' identical keep-alive discipline.
-    auto semaDiag = std::make_shared<DiagnosticEngine>();
-    auto freshCtxPtr = std::make_shared<sema::SemaContext>(*semaDiag);
-    sema::SemaContext& freshCtx = *freshCtxPtr;
-    sema::collectSymbols(*sf, freshCtx);
-    if (semaDiag->hasErrors()) {
-        reject("symbol collection failed on the reconstructed declaration");
+    out.diag = std::make_shared<DiagnosticEngine>();
+    out.ctx = std::make_shared<sema::SemaContext>(*out.diag);
+    sema::SemaContext& freshCtx = *out.ctx;
+    sema::collectSymbols(*out.sf, freshCtx);
+    if (out.diag->hasErrors()) {
+        if (why) *why = "symbol collection failed on the reconstructed declaration";
         return false;
     }
     // §2.8.2 / #2375: register the exporting module's PUBLIC sibling types
@@ -5987,36 +6003,282 @@ static bool parseAndAttachFieldInit(
             }
         }
     }
-    sema::resolveTypes(*sf, freshCtx);
-    if (semaDiag->hasErrors()) {
-        reject("a referenced type did not resolve inside the module "
-               "boundary");
+    sema::resolveTypes(*out.sf, freshCtx);
+    if (out.diag->hasErrors()) {
+        if (why) *why = "a referenced type did not resolve inside the module "
+                         "boundary";
         return false;
     }
-    sema::typecheckExpressions(*sf, freshCtx);
+    sema::typecheckExpressions(*out.sf, freshCtx);
     // §14.1/#783 SOUNDNESS GATE, applied here for the same reason: a static
     // field's value is exactly the class of "silently wrong" risk a method's
     // return value is (§2.8.2/#2351 doc comment above) — require a fully
     // clean typecheck of the WHOLE synthetic class (every field's carried
     // initializer, not just `target`'s), since a sibling's ill-typed
     // initializer would leave the module resolvable but ill-formed.
-    if (semaDiag->hasErrors()) {
-        reject("the initializer references a name not visible across the "
-               "module boundary");
+    if (out.diag->hasErrors()) {
+        if (why) *why = "the initializer references a name not visible across "
+                         "the module boundary";
         return false;
     }
 
-    sema::TypeSymbol* freshType = nullptr;
+    out.freshType = nullptr;
     if (freshCtx.module()) {
         for (sema::Symbol* child : freshCtx.module()->children) {
             auto* ts = dynamic_cast<sema::TypeSymbol*>(child);
-            if (ts && std::string(ts->name) == td.name) { freshType = ts; break; }
+            if (ts && std::string(ts->name) == td.name) {
+                out.freshType = ts;
+                break;
+            }
         }
     }
-    if (!freshType) {
-        reject("the reconstructed type could not be located");
+    if (!out.freshType) {
+        if (why) *why = "the reconstructed type could not be located";
         return false;
     }
+    out.ok = true;
+    return true;
+}
+
+// Remap the fresh context's expression symbols onto the REAL imported
+// symbols, and copy the AST-keyed side tables into the importing context.
+//
+// This is the half of the reconstruction that makes the re-parsed expression
+// LOWERABLE: codegen resolves an expression's meaning through
+// `ctx_.exprSymbol` / `ctx_.exprType`, so a fresh expression whose symbols
+// stayed in the throwaway context would lower to nothing.
+//
+// The remap's three arms are the ones the field-init path established:
+//   * a FIELD / auto-property of the class being reconstructed → the imported
+//     storage member of the same name (`importedFields`);
+//   * a METHOD of the class being reconstructed → the imported method of the
+//     same signature (`importedMethods`);
+//   * anything else — a sibling type's member, a const, a constructor — is
+//     already the REAL imported symbol (the sibling was registered as such),
+//     so it is carried verbatim (#2375).
+//
+// fix #10560 (§22.10 / §22.5, v0.361): a PRIMARY-CONSTRUCTOR PARAMETER is a
+// fourth arm. A §22.5 default may "read other parameters appearing earlier in
+// the same parameter list", and the §22.10 capture enumeration captures such
+// a parameter into a private instance field — so on the importer side the
+// value the default reads lives in the OBJECT's storage slot, not in a
+// parameter slot (the importer has no parameter frame for the primary
+// constructor). The fresh parameter therefore remaps by NAME onto the
+// imported class's positional field — the same storage the LOCAL side reads
+// through `implicitFieldAddr`.
+static void remapReconstructedExprs(
+    FreshReconstruction& rec,
+    const MetaTypeDecl& td,
+    const sema::TypeSymbol& importedType,
+    sema::SemaContext& mainCtx) {
+    sema::SemaContext& freshCtx = *rec.ctx;
+    sema::TypeSymbol* freshType = rec.freshType;
+
+    // Storage remap map (every FIELD and non-indexer auto-PROPERTY of the
+    // class, so a sibling reference in `target`'s initializer binds to the
+    // REAL imported symbol — fix #3736's wording).
+    std::unordered_map<std::string_view, sema::Symbol*> importedFields;
+    for (sema::Symbol* m : importedType.members) {
+        bool isStorage = dynamic_cast<sema::FieldSymbol*>(m) != nullptr;
+        if (!isStorage) {
+            auto* ps = dynamic_cast<sema::PropertySymbol*>(m);
+            isStorage = ps && !ps->isIndexer;
+        }
+        if (isStorage && !m->name.empty()) importedFields[m->name] = m;
+    }
+
+    // Self-method remap map (signature-keyed, as in the ctor/method paths).
+    std::unordered_map<std::string, sema::Symbol*> importedMethods;
+    {
+        std::size_t importedIdx = 0;
+        for (const MetaMember& mmItem : td.members) {
+            if (!metaMemberProducesSymbol(mmItem)) continue;
+            if (importedIdx >= importedType.members.size()) break;
+            sema::Symbol* sym = importedType.members[importedIdx++];
+            if (mmItem.kind == MetaMemberKind::Method && !mmItem.isOperator)
+                importedMethods[metaMemberSigKey(mmItem.name, mmItem.params)] =
+                    sym;
+        }
+    }
+
+    for (const auto& [expr, freshSym] : freshCtx.allExprSymbols()) {
+        if (!expr || !freshSym) continue;
+        // fix #3736: widened from FieldSymbol-only to also catch a
+        // non-indexer PropertySymbol — a self auto-property reference (or a
+        // sibling type's auto-property reference) remaps through the SAME
+        // `importedFields` storage map exactly as a field does; see that
+        // map's #3736 widening comment above.
+        // fix #4514 (§22.12 / §14.1 / §2.8.3 rule 3, v0.306): a class-level
+        // `const` named by a re-parsed field initializer. Registered by
+        // identity — see the long note on the identical arm in
+        // `parseAndAttachCtorBody` for why identity rather than a name remap,
+        // and why the stub and this arm are one change. Placed BEFORE the
+        // storage arm because the `importedFields` map below holds only
+        // FieldSymbols and auto-property storage, so a const falling into it
+        // would take the #2375 sibling branch and resolve to nothing.
+        if (dynamic_cast<sema::ConstMemberSymbol*>(freshSym)) {
+            mainCtx.setExprSymbol(expr, freshSym);
+            continue;
+        }
+        // fix #10560 (§22.10 / §22.5, v0.361): a PRIMARY-CONSTRUCTOR
+        // PARAMETER — the fourth arm. The default expression's read of an
+        // earlier parameter of the same list remaps by NAME onto the
+        // imported class's positional field, because the importer has no
+        // parameter frame for the primary constructor: the value lives in
+        // the object's storage slot, exactly where the LOCAL side's
+        // `implicitFieldAddr` reads it from.
+        if (dynamic_cast<sema::ParameterSymbol*>(freshSym)) {
+            auto it = importedFields.find(freshSym->name);
+            if (it != importedFields.end()) {
+                mainCtx.setExprSymbol(expr, it->second);
+                continue;
+            }
+            mainCtx.setExprSymbol(expr, freshSym);
+            continue;
+        }
+        auto* propSym = dynamic_cast<sema::PropertySymbol*>(freshSym);
+        if (dynamic_cast<sema::FieldSymbol*>(freshSym) ||
+            (propSym && !propSym->isIndexer)) {
+            auto it = importedFields.find(freshSym->name);
+            if (it != importedFields.end()) {
+                mainCtx.setExprSymbol(expr, it->second);  // self-storage → imported
+                continue;
+            }
+            // #2375: not a self-field/self-property — a SIBLING type's
+            // member (e.g. `Box.DefaultSize` in the reconstructed
+            // initializer). The sibling was registered as the REAL imported
+            // TypeSymbol, so freshSym already IS the imported symbol — copy
+            // it as-is. Skipping it (the pre-#2375 behavior for any non-self
+            // symbol) left codegen with no symbol for the reference and it
+            // silently read zero.
+            mainCtx.setExprSymbol(expr, freshSym);
+        } else if (auto* fms = dynamic_cast<sema::MethodSymbol*>(freshSym)) {
+            auto it = importedMethods.find(freshMethodSigKey(fms));
+            if (it != importedMethods.end()) {
+                mainCtx.setExprSymbol(expr, it->second);  // self-method → imported
+                continue;
+            }
+            // #2375: a sibling type's method — already the imported symbol.
+            // (A self-operator is unreachable here: buildSyntheticFieldInitSource
+            // emits no operator stubs, so an operator reference never resolves
+            // in freshCtx.)
+            mainCtx.setExprSymbol(expr, freshSym);
+        } else {
+            // No LocalSymbol case: a field initializer is not a body — it has
+            // no parameters, and per §22.8/§22.13 a field initializer
+            // expression admits no local declarations either. Any other symbol
+            // here is a sibling reference (a TypeSymbol or ConstructorSymbol)
+            // that already resolves to the real imported symbol — copy it
+            // as-is (#2375).
+            mainCtx.setExprSymbol(expr, freshSym);
+        }
+    }
+
+    // Copy resolved-type / expr-type entries so codegen's lowerExpr finds a
+    // type for every sub-expression of the initializer (e.g. `new
+    // AtomicInteger<int>(0)`'s constructed-type node).
+    //
+    // fix #2954: and — as in the three sibling paths — a TypeRef naming the
+    // class being reconstructed is rebound to the IMPORTED TypeSymbol first,
+    // rather than left pointing at this path's synthetic self-class.
+    rebindSelfTypeRefsIn(freshCtx, freshType,
+                         const_cast<sema::TypeSymbol*>(&importedType));
+    for (const auto& [astTy, ref] : freshCtx.allResolvedTypes())
+        if (astTy && ref) mainCtx.setResolvedType(astTy, ref);
+    for (const auto& [expr, ref] : freshCtx.allExprTypes())
+        if (expr && ref) mainCtx.setExprType(expr, ref);
+    for (const auto& [mrExpr, mrMs] : freshCtx.allMethodRefSelectedOverloads())
+        if (mrExpr && mrMs) mainCtx.setMethodRefSelectedOverload(mrExpr, mrMs);
+    for (const auto& [mfExpr, mf] : freshCtx.allMethodRefFormations())
+        mainCtx.setMethodRefFormation(mfExpr, mf.source, mf.target);  // #5208
+    for (const auto& [tqRef, tqGetter] : freshCtx.allTypeQualifiedPropertyRefs())
+        mainCtx.carryTypeQualifiedPropertyRef(tqRef, tqGetter);  // #9811
+    for (const ast::Expr* nr : freshCtx.allNarrowedValueReads())
+        mainCtx.markNarrowedValueRead(nr);  // #6674
+    // fix #2856 (§22.8 Field initializers / §27.3 Lambda expressions, v0.240):
+    // carry the initializer's per-lambda parameter lists too — the same table
+    // and the same one-line copy #2839 added to the method and ctor paths, and
+    // the last of the four reconstruction paths to lack it. §22.8 admits a
+    // lambda here verbatim: "Field initializers may reference: constants,
+    // literals, static members of any class, `new` expressions, lambdas that
+    // capture only the above, primary-constructor parameters (§22.10), and
+    // `typeof` expressions."
+    //
+    // codegen's lowerLambda reads `ctx_.lambdaParams(&lam)` to (a) build the
+    // closure function's user parameter type list and (b) bind each incoming
+    // argument to its ParameterSymbol in paramSlots_. With no entry it got
+    // null, declared the closure with ZERO user parameters, and the value was
+    // lost: `public static readonly Seed: int := (lambda(x: int) => x + 1)(6);`
+    // in an imported generic class read 0 in the importer and 7 as one module.
+    // §2.8.2 clause 2 is the rule broken: "An external instantiation behaves
+    // identically to a same-module instantiation of the same generic at the
+    // same arguments."
+    //
+    // Verbatim copy, exactly as for the two type tables above: the keys are
+    // the re-parsed ast::LambdaExpr nodes (unique to the fresh AST) and the
+    // values are fresh ParameterSymbols with no importer-side twin. The lifetime
+    // contract the copy needs is already in place — ownImportedAuxiliary below
+    // keeps the fresh context alive. (No ParameterSymbol ARM is needed in the
+    // remap loop above, unlike the ctor/method paths: this path's `else` branch
+    // already carries every other symbol kind verbatim (#2375), so a lambda
+    // parameter's exprSymbol binding was already crossing.)
+    for (const auto& [lam, syms] : freshCtx.allLambdaParams())
+        if (lam) mainCtx.setLambdaParams(lam, syms);
+
+    // fix #2857 (§19.3/#1853 / §2.8.2 clause 2, v0.240): and the FIFTH — the
+    // initializer's bare-name local-const `case` patterns. See the identical
+    // copy in parseAndAttachMethodBody for the full reasoning; verbatim for the
+    // same reason as #2818's LocalSymbols (declared inside the re-parsed
+    // expression, no importer-side twin), with both kept alive below.
+    for (const auto& [pat, sym] : freshCtx.allPatternSymbols())
+        if (pat && sym) mainCtx.setPatternSymbol(pat, sym);
+}
+
+static bool parseAndAttachFieldInit(
+    const MetaTypeDecl& td,
+    const std::string& moduleName,
+    const MetaMember& target,
+    sema::Symbol* importedMember,
+    const sema::TypeSymbol& importedType,
+    sema::SemaContext& mainCtx,
+    bool isStatic) {
+    std::string source = buildSyntheticFieldInitSource(td, moduleName);
+
+    auto reject = [&](const char* reason) {
+        // fix #2874 (§2.8.2, v0.240): the instance-field path MUST NOT become
+        // a load-time reject (a program that merely imports the module
+        // without ever constructing the offending generic still has to build).
+        // The construction-site diagnostic #2860 added to `emitOwnFieldInit`
+        // is the fallback that fires at the offending `new`, naming the field
+        // and initializer shape — the SAME shape §2.8.2 wants named, just
+        // deferred until the construction site that would have observed the
+        // wrong value. Silently return so the text remains in
+        // `importedInstanceFieldInitText` for that path.
+        if (!isStatic) return;
+        mainCtx.diagnostics().report(
+            Severity::Error, SourceLocation{},
+            "cannot import static field '" + td.name + "." + target.name +
+                "' from module '" + moduleName +
+                "': its initializer could not be reconstructed across the "
+                "module boundary (" + reason +
+                "); per spec §2.8.2 the import is rejected rather "
+                "than silently observing an uninitialized value");
+    };
+
+    // fix #10560: the fresh-context reconstruction + the symbol remap are the
+    // SHARED steps (see `reconstructInFreshContext` /
+    // `remapReconstructedExprs`); this function keeps only what is specific
+    // to a FIELD / auto-PROPERTY initializer — where the reconstructed
+    // expression is found and where it is published.
+    FreshReconstruction rec;
+    std::string why;
+    if (!reconstructInFreshContext(source, td, moduleName, mainCtx, rec,
+                                   &why)) {
+        reject(why.c_str());
+        return false;
+    }
+    auto sf = std::move(rec.sf);
+    sema::TypeSymbol* freshType = rec.freshType;
 
     // fix #3736: locate the reconstructed member by the SAME kind the
     // exporter tagged it with — a Field target looks for a FieldSymbol via
@@ -6081,151 +6343,12 @@ static bool parseAndAttachFieldInit(
         freshInitExpr = parsedFd->initializer.get();
     }
 
-    // Storage remap map (every FIELD and non-indexer auto-PROPERTY of the
-    // class, so a sibling reference in `target`'s initializer binds to the
-    // REAL imported symbol — fix #3736 widened this from Field-only to also
-    // catch a self auto-property reference, e.g. a §22.8 "static members of
-    // any class" initializer referencing a static sibling auto-property of
-    // THIS same type).
-    std::unordered_map<std::string_view, sema::Symbol*> importedFields;
-    for (sema::Symbol* m : importedType.members) {
-        bool isStorage = dynamic_cast<sema::FieldSymbol*>(m) != nullptr;
-        if (!isStorage) {
-            auto* ps = dynamic_cast<sema::PropertySymbol*>(m);
-            isStorage = ps && !ps->isIndexer;
-        }
-        if (isStorage && !m->name.empty()) importedFields[m->name] = m;
-    }
-
-    // Self-method remap map (signature-keyed, as in the ctor/method paths).
-    std::unordered_map<std::string, sema::Symbol*> importedMethods;
-    {
-        std::size_t importedIdx = 0;
-        for (const MetaMember& mmItem : td.members) {
-            if (!metaMemberProducesSymbol(mmItem)) continue;
-            if (importedIdx >= importedType.members.size()) break;
-            sema::Symbol* sym = importedType.members[importedIdx++];
-            if (mmItem.kind == MetaMemberKind::Method && !mmItem.isOperator)
-                importedMethods[metaMemberSigKey(mmItem.name, mmItem.params)] =
-                    sym;
-        }
-    }
-
-    for (const auto& [expr, freshSym] : freshCtx.allExprSymbols()) {
-        if (!expr || !freshSym) continue;
-        // fix #3736: widened from FieldSymbol-only to also catch a
-        // non-indexer PropertySymbol — a self auto-property reference (or a
-        // sibling type's auto-property reference) remaps through the SAME
-        // `importedFields` storage map exactly as a field does; see that
-        // map's #3736 widening comment above.
-        // fix #4514 (§22.12 / §14.1 / §2.8.3 rule 3, v0.306): a class-level
-        // `const` named by a re-parsed field initializer. Registered by
-        // identity — see the long note on the identical arm in
-        // `parseAndAttachCtorBody` for why identity rather than a name remap,
-        // and why the stub and this arm are one change. Placed BEFORE the
-        // storage arm because the `importedFields` map below holds only
-        // FieldSymbols and auto-property storage, so a const falling into it
-        // would take the #2375 sibling branch and resolve to nothing.
-        if (dynamic_cast<sema::ConstMemberSymbol*>(freshSym)) {
-            mainCtx.setExprSymbol(expr, freshSym);
-            continue;
-        }
-        auto* propSym = dynamic_cast<sema::PropertySymbol*>(freshSym);
-        if (dynamic_cast<sema::FieldSymbol*>(freshSym) ||
-            (propSym && !propSym->isIndexer)) {
-            auto it = importedFields.find(freshSym->name);
-            if (it != importedFields.end()) {
-                mainCtx.setExprSymbol(expr, it->second);  // self-storage → imported
-                continue;
-            }
-            // #2375: not a self-field/self-property — a SIBLING type's
-            // member (e.g. `Box.DefaultSize` in the reconstructed
-            // initializer). The sibling was registered as the REAL imported
-            // TypeSymbol, so freshSym already IS the imported symbol — copy
-            // it as-is. Skipping it (the pre-#2375 behavior for any non-self
-            // symbol) left codegen with no symbol for the reference and it
-            // silently read zero.
-            mainCtx.setExprSymbol(expr, freshSym);
-        } else if (auto* fms = dynamic_cast<sema::MethodSymbol*>(freshSym)) {
-            auto it = importedMethods.find(freshMethodSigKey(fms));
-            if (it != importedMethods.end()) {
-                mainCtx.setExprSymbol(expr, it->second);  // self-method → imported
-                continue;
-            }
-            // #2375: a sibling type's method — already the imported symbol.
-            // (A self-operator is unreachable here: buildSyntheticFieldInitSource
-            // emits no operator stubs, so an operator reference never resolves
-            // in freshCtx.)
-            mainCtx.setExprSymbol(expr, freshSym);
-        } else {
-            // No ParameterSymbol/LocalSymbol case: a field initializer is not a
-            // body — it has no parameters, and per §22.8/§22.13 a field
-            // initializer expression admits no local declarations either.
-            // Any other symbol here is a sibling reference (a TypeSymbol or
-            // ConstructorSymbol) that already resolves to the real imported
-            // symbol — copy it as-is (#2375).
-            mainCtx.setExprSymbol(expr, freshSym);
-        }
-    }
-
-    // Copy resolved-type / expr-type entries so codegen's lowerExpr finds a
-    // type for every sub-expression of the initializer (e.g. `new
-    // AtomicInteger<int>(0)`'s constructed-type node).
-    //
-    // fix #2954: and — as in the three sibling paths — a TypeRef naming the
-    // class being reconstructed is rebound to the IMPORTED TypeSymbol first,
-    // rather than left pointing at this path's synthetic self-class.
-    rebindSelfTypeRefsIn(freshCtx, freshType,
-                         const_cast<sema::TypeSymbol*>(&importedType));
-    for (const auto& [astTy, ref] : freshCtx.allResolvedTypes())
-        if (astTy && ref) mainCtx.setResolvedType(astTy, ref);
-    for (const auto& [expr, ref] : freshCtx.allExprTypes())
-        if (expr && ref) mainCtx.setExprType(expr, ref);
-    for (const auto& [mrExpr, mrMs] : freshCtx.allMethodRefSelectedOverloads())
-        if (mrExpr && mrMs) mainCtx.setMethodRefSelectedOverload(mrExpr, mrMs);
-    for (const auto& [mfExpr, mf] : freshCtx.allMethodRefFormations())
-        mainCtx.setMethodRefFormation(mfExpr, mf.source, mf.target);  // #5208
-    for (const auto& [tqRef, tqGetter] : freshCtx.allTypeQualifiedPropertyRefs())
-        mainCtx.carryTypeQualifiedPropertyRef(tqRef, tqGetter);  // #9811
-    for (const ast::Expr* nr : freshCtx.allNarrowedValueReads())
-        mainCtx.markNarrowedValueRead(nr);  // #6674
-    // fix #2856 (§22.8 Field initializers / §27.3 Lambda expressions, v0.240):
-    // carry the initializer's per-lambda parameter lists too — the same table
-    // and the same one-line copy #2839 added to the method and ctor paths, and
-    // the last of the four reconstruction paths to lack it. §22.8 admits a
-    // lambda here verbatim: "Field initializers may reference: constants,
-    // literals, static members of any class, `new` expressions, lambdas that
-    // capture only the above, primary-constructor parameters (§22.10), and
-    // `typeof` expressions."
-    //
-    // codegen's lowerLambda reads `ctx_.lambdaParams(&lam)` to (a) build the
-    // closure function's user parameter type list and (b) bind each incoming
-    // argument to its ParameterSymbol in paramSlots_. With no entry it got
-    // null, declared the closure with ZERO user parameters, and the value was
-    // lost: `public static readonly Seed: int := (lambda(x: int) => x + 1)(6);`
-    // in an imported generic class read 0 in the importer and 7 as one module.
-    // §2.8.2 clause 2 is the rule broken: "An external instantiation behaves
-    // identically to a same-module instantiation of the same generic at the
-    // same arguments."
-    //
-    // Verbatim copy, exactly as for the two type tables above: the keys are the
-    // re-parsed ast::LambdaExpr nodes (unique to the fresh AST) and the values
-    // are fresh ParameterSymbols with no importer-side twin. The lifetime
-    // contract the copy needs is already in place — ownImportedAuxiliary below
-    // keeps the fresh context alive. (No ParameterSymbol ARM is needed in the
-    // remap loop above, unlike the ctor/method paths: this path's `else` branch
-    // already carries every other symbol kind verbatim (#2375), so a lambda
-    // parameter's exprSymbol binding was already crossing.)
-    for (const auto& [lam, syms] : freshCtx.allLambdaParams())
-        if (lam) mainCtx.setLambdaParams(lam, syms);
-
-    // fix #2857 (§19.3/#1853 / §2.8.2 clause 2, v0.240): and the FIFTH — the
-    // initializer's bare-name local-const `case` patterns. See the identical
-    // copy in parseAndAttachMethodBody for the full reasoning; verbatim for the
-    // same reason as #2818's LocalSymbols (declared inside the re-parsed
-    // expression, no importer-side twin), with both kept alive below.
-    for (const auto& [pat, sym] : freshCtx.allPatternSymbols())
-        if (pat && sym) mainCtx.setPatternSymbol(pat, sym);
+    // fix #10560: the shared remap — the fresh context's expression symbols
+    // onto the REAL imported ones, and the AST-keyed side tables into the
+    // importing context. It runs BEFORE the attach, because the attach hands
+    // codegen an expression whose meaning codegen resolves through those
+    // tables.
+    remapReconstructedExprs(rec, td, importedType, mainCtx);
 
     // Attach: importedMember->decl now points at a live ast::FieldDecl whose
     // `initializer` genericInstSfinitFn's existing loop lowers and stores.
@@ -6254,10 +6377,267 @@ static bool parseAndAttachFieldInit(
     } else if (freshInitExpr) {
         mainCtx.setImportedInstanceFieldInitExpr(importedMember, freshInitExpr);
     }
-    mainCtx.ownImportedSource(std::move(source));
+    mainCtx.ownImportedSource(std::move(rec.source));
     mainCtx.ownImportedAst(std::move(sf));
-    mainCtx.ownImportedAuxiliary(semaDiag);
-    mainCtx.ownImportedAuxiliary(freshCtxPtr);
+    mainCtx.ownImportedAuxiliary(rec.diag);
+    mainCtx.ownImportedAuxiliary(rec.ctx);
+    return true;
+}
+
+// fix #10560 (§22.10 / §22.5 / §15.4 / §2.8.2, v0.361): the synthetic
+// re-declaration that reconstructs an IMPORTED class's §22.10
+// primary-constructor parameter DEFAULT.
+//
+// WHY THIS SHAPE. §22.5 "Permitted default-value expressions" admits a
+// default that "call[s] static methods", that "read[s] other static state",
+// and that "read[s] other parameters appearing earlier in the same parameter
+// list" — and §22.5 "Evaluation timing" makes the default FRESH per call, so
+// the importer has to LOWER it, not fold it. The default therefore crosses the
+// boundary as SYNTAX (the source text the exporter's own compiler lowered),
+// and the importer re-parses that text in a context where the names it names
+// resolve.
+//
+// The reconstruction declares the class with its §22.10 primary-constructor
+// parameter list — the parameters BEFORE the defaulted one — and the defaulted
+// parameter ITSELF as a FIELD carrying the default's source text as its
+// initializer:
+//
+//   public class E(x: int)
+//     public xs : Array<int> := [x];
+//   end E;
+//
+// The earlier parameters stay a PRIMARY-CONSTRUCTOR parameter list because
+// §22.8 "Field initializers" lets a field initializer reference a
+// primary-constructor parameter (§22.10) — but NOT an instance field ("a field
+// initializer may not reference instance member `x` (§22.8)", MEASURED). So
+// `x` must be a parameter of the reconstructed class for `[x]` to typecheck.
+//
+// The defaulted parameter is a FIELD because that is where the reconstructed
+// INITIALIZER lives: `parseAndAttachFieldInit`'s twin reads a
+// `ast::FieldDecl`'s `initializer`, and the field-initializer path is the
+// import-side machinery this reuses (the same fresh-context reconstruction and
+// the same symbol remap — see `reconstructInFreshContext` /
+// `remapReconstructedExprs`).
+//
+// The field's DECLARED TYPE is the parameter's declared type, so §15.4's rule
+// — "a collection literal ... is well-typed only in a context that provides
+// the target type" — is satisfied the same way the defining module satisfied
+// it: the literal's target type is the parameter's type.
+static std::string buildSyntheticPosParamDefaultSource(
+    const MetaTypeDecl& td,
+    const std::string& moduleName,
+    const std::string& targetParamName,
+    const std::string& defaultText) {
+    std::string src = "module _10560_reparsed_posparam_default_;\n";
+    // §2.8.2 / #2375: the exporting module's PUBLIC sibling types are
+    // registered into the fresh context under `moduleName` (see
+    // `reconstructInFreshContext`), and this `import` is what exposes them by
+    // bare name to the resolver — so a default that calls a sibling's static
+    // method (`Counter.Next()`) or constructs a sibling (`[new Product(1)]`)
+    // resolves to the REAL imported symbols.
+    if (!moduleName.empty()) src += "import " + moduleName + ";\n";
+    src += metaVisibilityToKeyword(td.visibility);
+    src += " class ";
+    src += td.name;
+    if (!td.genericParams.empty()) {
+        src += "<";
+        for (std::size_t i = 0; i < td.genericParams.size(); ++i) {
+            if (i) src += ", ";
+            if (!td.genericParams[i].variance.empty() &&
+                td.genericParams[i].variance != "none")
+                src += td.genericParams[i].variance + " ";
+            src += td.genericParams[i].name;
+        }
+        src += ">";
+    }
+    // The §22.10 PRIMARY-constructor parameter list: the parameters BEFORE
+    // the defaulted one, with their declared types. A defaulted parameter's
+    // own default is NOT reproduced (only the target's is), because the
+    // earlier parameters' defaults are not what the target's default reads —
+    // §22.5 reads "other parameters ... appearing earlier in the same
+    // parameter list", i.e. their VALUES.
+    //
+    // The parameters go in the CLASS HEADER (the §22.10 primary-constructor
+    // form), not in an explicit `constructor(...)` member: only a PRIMARY-
+    // constructor parameter is in scope for a field initializer (§22.8's
+    // "primary-constructor parameters (§22.10)" clause), and an explicit
+    // constructor's parameters are not. MEASURED: a field initializer
+    // referencing an instance member is rejected ("a field initializer may
+    // not reference instance member `x` (§22.8)"), and an explicit
+    // constructor's parameter is not an instance member either.
+    {
+        bool first = true;
+        for (const MetaMember& mm : td.members) {
+            if (mm.kind != MetaMemberKind::Field || !mm.isPositional) continue;
+            if (mm.name == targetParamName) break;
+            if (!first) src += ", ";
+            else src += "(";
+            first = false;
+            for (const std::string& mod : mm.modifiers) {
+                if (mod == "static") continue;
+                src += mod + " ";
+            }
+            src += mm.name + " : " + metaTypeToSourceText(mm.type);
+        }
+        if (!first) src += ")";
+    }
+    src += "\n";
+    // §22.12 / §15.1 / §2.8.3 rule 3: class-level `const` declarations, so a
+    // VERBATIM text this source carries can name one — the same stub set the
+    // field-init path emits.
+    src += buildConstStubs(td);
+    // The defaulted parameter, as a FIELD carrying the default's source text
+    // as its initializer — the reconstruction's home for the expression (see
+    // the header comment above).
+    for (const MetaMember& mm : td.members) {
+        if (mm.kind != MetaMemberKind::Field || !mm.isPositional) continue;
+        if (mm.name != targetParamName) continue;
+        src += "  " + metaVisibilityToKeyword(mm.visibility);
+        for (const std::string& mod : mm.modifiers) src += " " + mod;
+        src += " " + mm.name + " : " + metaTypeToSourceText(mm.type);
+        src += " := " + defaultText;
+        src += ";\n";
+    }
+    // Method stubs, for a default that calls a STATIC method of the class
+    // itself (§22.5 "call static methods").
+    for (const MetaMember& mm : td.members) {
+        if (mm.kind != MetaMemberKind::Method) continue;
+        if (mm.isOperator) continue;
+        std::string stub = buildMethodStub(mm, td, /*importsModule=*/true);
+        if (!stub.empty()) src += stub + "\n";
+    }
+    src += "end " + td.name + ";\n";
+    return src;
+}
+
+// fix #10560 (§22.10 / §22.5 / §2.8.2, v0.361): reconstruct an IMPORTED
+// class's §22.10 primary-constructor parameter DEFAULT and attach the
+// RESOLVED expression to the imported parameter's `ast::Param::defaultValue`
+// slot — the slot the LOCAL twin fills — so codegen's
+// `positionalParamDefaultValue` takes its LOCAL arm and the imported and the
+// same-module constructions run the SAME lowering.
+//
+// THE DEFECT THIS CLOSES. The §22.10 default crossed the boundary only as
+// its CONSTANT-FOLDED form (`MetaMember::posParamDefaultText`, rendered by
+// `renderConstExpr`), so a default that is not a compile-time constant — the
+// §22.5 shapes "call static methods" / "read other static state" / "read
+// other parameters appearing earlier in the same parameter list" — rendered
+// "" and the importer read "this parameter has NO default". MEASURED (issue
+// #10560, two modules, a real `bezelc -c` + `bezelc --import lib.o`):
+//
+//   * `class C(a: int := Counter.Next())` — the imported construction observed
+//     a ZERO where the same-module twin observed 7 (a SILENT wrong value);
+//   * `class P(xs: Array<Product> := [new Product(1)])` — the imported
+//     construction observed an EMPTY collection (an IndexOutOfRange where the
+//     twin observed 1);
+//   * `class E(x: int, xs: Array<int> := [x])` — the imported `new E(7)` was
+//     REFUSED ("required parameter `xs` is not supplied (§22.5)") where the
+//     twin compiled and ran.
+//
+// FAILURE POLICY — RECORDED CHOICE. A reconstruction that does not typecheck
+// silently declines to publish, leaving the parameter's pre-fix reading ("no
+// default"), so the construction site keeps the §22.5 "required parameter is
+// not supplied" reject it has always produced for this shape. This matches
+// `parseAndAttachMethodBody`'s policy rather than `parseAndAttachFieldInit`'s
+// hard reject, and the reason is the direction of the harm: a load-time
+// reject would turn programs that build today into programs that do not
+// build, to buy a default that is off by default. §2.8.2 clause 2's
+// "reject the export, or the import, with a diagnostic naming the shape" is
+// satisfied on the OTHER side of the same rejection — the §22.5 reject names
+// the parameter.
+//
+// A GENERIC CLASS IS RECONSTRUCTED TOO, and the reconstruction is the SAME
+// one: an imported generic class is MONOMORPHIZED by the consumer (§2.8.2
+// clause 2), so the reconstructed expression is lowered under the
+// instantiation's type arguments by the very substitution the LOCAL side
+// lowers its own default under — codegen's `positionalParamDefaultValue`
+// swaps `genericSubst_` for the OUTER substitution around the default's
+// lowering. MEASURED (the fix's tip): an imported `new LibG.G<int>()` whose
+// primary constructor is `G<T>(a: int := Counter.Next())` observes `1` — the
+// same-module twin's value — where the base observed `0`.
+//
+// The one shape the reconstruction cannot express is a default whose TYPE is
+// the class's own type parameter: MEASURED, a collection literal against
+// `Array<T>` is rejected by the compiler itself ("a value of primitive type
+// `int` does not implicitly convert to the type parameter `T` (§3.6 rule 2,
+// §5.1, §14.2)"), in the same-module twin as much as in the importer, so no
+// such default reaches this path.
+static bool parseAndAttachPosParamDefault(
+    const MetaTypeDecl& td,
+    const std::string& moduleName,
+    const MetaMember& target,
+    const sema::TypeSymbol& importedType,
+    sema::SemaContext& mainCtx) {
+    // The imported parameter must be the class's own positional field.
+    sema::FieldSymbol* fs = nullptr;
+    for (sema::Symbol* m : importedType.members) {
+        auto* cand = dynamic_cast<sema::FieldSymbol*>(m);
+        if (cand && std::string(cand->name) == target.name) {
+            fs = cand;
+            break;
+        }
+    }
+    if (!fs || !fs->posParam) return false;
+
+    const std::string source = buildSyntheticPosParamDefaultSource(
+        td, moduleName, target.name, target.posParamDefaultSourceText);
+
+    FreshReconstruction rec;
+    std::string why;
+    if (!reconstructInFreshContext(source, td, moduleName, mainCtx, rec,
+                                   &why)) {
+        return false;
+    }
+    auto sf = std::move(rec.sf);
+
+    // Locate the reconstructed initializer: the target FIELD's
+    // `ast::FieldDecl::initializer` — the default's source text, re-parsed.
+    ast::FieldDecl* parsedFd = nullptr;
+    for (const auto& top : sf->topDecls) {
+        auto* cand = dynamic_cast<const ast::TypeDecl*>(top.get());
+        if (!cand || cand->name != td.name) continue;
+        for (const auto& mem : cand->members) {
+            auto* fd = dynamic_cast<ast::FieldDecl*>(mem.get());
+            if (fd && fd->name == target.name) { parsedFd = fd; break; }
+        }
+        break;
+    }
+    // The reconstructed field must carry the default's expression — the
+    // synthetic source declares it, so a parse that dropped it is a
+    // reconstruction failure, not a default to publish.
+    if (!parsedFd || !parsedFd->initializer) return false;
+
+    // The shared remap — the fresh context's expression symbols onto the REAL
+    // imported ones (a primary-constructor PARAMETER remaps by name onto the
+    // imported class's positional field — see `remapReconstructedExprs`).
+    remapReconstructedExprs(rec, td, importedType, mainCtx);
+
+    // Attach: the imported parameter's `defaultValue` slot now holds the
+    // RESOLVED expression — the very slot the LOCAL twin fills, so codegen's
+    // `positionalParamDefaultValue` takes its LOCAL arm and lowers the default
+    // exactly as the defining module lowered it (§22.5 "Where a default is
+    // evaluated" allows the importer to evaluate it; §22.5 "Evaluation timing"
+    // makes it fresh per call).
+    //
+    // The expression's lifetime rides in `sf` (kept alive via
+    // `ownImportedAst` below) and its source buffer via `ownImportedSource`.
+    //
+    // The `const_cast` is safe and local: `FieldSymbol::posParam` is a
+    // `const ast::Param*` because a LOCAL primary-ctor parameter's `Param` is
+    // owned by the AST and must not be mutated, but the IMPORTED parameter's
+    // `Param` is the loader's OWN synthetic `ast::Param`
+    // (`SemaContext::makeImportedParam`, #2516) — created here, owned by the
+    // context's arena, and holding no AST-owned state. Its `defaultValue`
+    // slot is exactly the channel the importer publishes through (#10536
+    // publishes the collection-literal default the same way).
+    ast::Param* importedParam =
+        const_cast<ast::Param*>(fs->posParam);
+    importedParam->defaultValue =
+        std::unique_ptr<ast::Expr>(parsedFd->initializer.release());
+    mainCtx.ownImportedSource(std::move(rec.source));
+    mainCtx.ownImportedAst(std::move(sf));
+    mainCtx.ownImportedAuxiliary(rec.diag);
+    mainCtx.ownImportedAuxiliary(rec.ctx);
     return true;
 }
 
@@ -6938,6 +7318,35 @@ static void loadMetadataPass2(
         ctx.setImportedReturnType(m, ret, loader.returnOwned_[m]);
     for (auto& [m, ty] : loader.fieldTypes_)
         ctx.setImportedMemberType(m, ty);
+
+    // fix #10560 (§22.10 / §22.5 / §2.8.2, v0.361): the §22.10
+    // primary-constructor parameter DEFAULT — the one the FOLDED form
+    // (`posParamDefaultText`) cannot express. The exporter carries the
+    // default's SOURCE TEXT on `posParamDefaultSourceText` when (and only
+    // when) the folded form is empty; this reconstructs it and attaches the
+    // RESOLVED expression to the imported parameter's `defaultValue` slot.
+    //
+    // It runs HERE — after every type of the module is created and every
+    // type's members are loaded — because the reconstruction needs the
+    // module's sibling types to be visible (a §22.5 default may call a
+    // sibling's static method) and the class's own storage symbols to exist
+    // (a §22.5 default may read an earlier primary-constructor parameter,
+    // whose value lives in the object's storage slot).
+    //
+    // It is its OWN loop, not a step inside pass 3 below: pass 3's gate
+    // admits only a generic class or a record (and a non-generic class that
+    // carries an exported method body), while a §22.10 default that calls a
+    // static method is exactly the shape a NON-generic class has.
+    for (std::size_t i = 0; i < md.types.size(); ++i) {
+        const MetaTypeDecl& td = md.types[i];
+        sema::TypeSymbol* t = created[i];
+        if (!t) continue;
+        for (const MetaMember& mm : td.members) {
+            if (mm.posParamDefaultSourceText.empty()) continue;
+            if (mm.kind != MetaMemberKind::Field || !mm.isPositional) continue;
+            parseAndAttachPosParamDefault(td, md.moduleName, mm, *t, ctx);
+        }
+    }
 
     // Pass 3 (§14/#662c, schema v5): for imported generic CLASSES, re-parse
     // exported ctor/dtor body text and attach ast::ConstructorDecl /

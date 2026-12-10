@@ -1177,6 +1177,46 @@ struct MetaMember {
     // scalar defaults is byte-identical to before this fix.
     std::string posParamDefaultText;
 
+    // fix #10560 (§22.10 / §22.5 / §2.8.2, v0.361): the §22.10
+    // primary-constructor parameter's default-value expression SOURCE TEXT —
+    // the default AS WRITTEN, carried only when `posParamDefaultText` is
+    // EMPTY (i.e. when the default is NOT a compile-time constant and the
+    // rendered form has nothing to say).
+    //
+    // WHY A SECOND CHANNEL, and not a widening of `posParamDefaultText`.
+    // `posParamDefaultText` is the FOLDED form: the importer folds it as a
+    // scalar constant (`foldImportedConstText`), and the fold accepts a
+    // literal, `default(T)`, or a folded const reference. A default that is
+    // none of those — `Counter.Next()`, `[new Product(1)]`, `[x]` — has no
+    // folded form at all, and the empty text was indistinguishable from "this
+    // parameter has NO default": the importer read the parameter as required
+    // (a false §22.5 reject) and, where the omission was admitted, the
+    // §22.8 step-0 slot kept its calloc zero (a silent wrong value).
+    //
+    // §22.5 "Permitted default-value expressions" admits exactly those
+    // shapes — "call static methods", "read other static state", "read other
+    // parameters appearing earlier in the same parameter list" — and
+    // "Evaluation timing" makes the default FRESH per call, so the importer
+    // has to LOWER the default, not fold it. §22.5 "Where a default is
+    // evaluated" allows the importer to evaluate it ("by code generated at
+    // the call site against the callee's signature"), so the SYNTAX is what
+    // must cross the boundary.
+    //
+    // The importer re-parses this text in a synthetic re-declaration of the
+    // class (the same fresh-context reconstruction the field-initializer path
+    // uses) and attaches the RESOLVED expression to the imported parameter's
+    // `ast::Param::defaultValue` slot — the slot the LOCAL twin fills — so
+    // codegen's `positionalParamDefaultValue` takes its LOCAL arm and the
+    // two sides run the SAME lowering.
+    //
+    // Emitted ONLY when `posParamDefaultText` is empty, so a module whose
+    // primary parameters carry only foldable defaults is byte-identical to
+    // before this fix. Absent (an OLD artifact) leaves it empty — the
+    // pre-fix reading, which is the "no default" false reject a stale
+    // not-yet-recompiled dependency already exhibits. Same
+    // dependency-direction safety as REC_POSPARAM_DEFAULT.
+    std::string posParamDefaultSourceText;
+
     // §22.16 / §2.8.2: clauses in declaration order. For a `when` form from
     // §22.4 the builder emits the equivalent static-ensures record here.
     std::vector<MetaContractRecord> contracts;

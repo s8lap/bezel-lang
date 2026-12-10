@@ -1869,6 +1869,52 @@ bool convertMember(const sema::MemberSymbol& m, bool inInterface,
                 out.posParamDefaultText = renderImportableDefaultText(
                     fs->posParam->defaultValue.get(), &ctx,
                     DefaultTextChannel::Lowerable);
+            // fix #10560 (§22.10 / §22.5 / §2.8.2, v0.361): the default's
+            // SOURCE TEXT, for the defaults the FOLDED form cannot express.
+            //
+            // `renderImportableDefaultText` renders a default only when it
+            // folds to a constant (a literal, `default(T)`, a folded const
+            // reference) or is a collection literal whose ELEMENTS are
+            // literal values. §22.5 "Permitted default-value expressions"
+            // admits more than that — "call static methods", "read other
+            // static state", "read other parameters appearing earlier in the
+            // same parameter list" — and every one of those renders "" here.
+            // The empty text was indistinguishable from "this parameter has
+            // NO default": the importer read the parameter as REQUIRED (a
+            // false §22.5 reject, issue #10560's row 4) and, where the
+            // omission was admitted, the §22.8 step-0 slot kept its calloc
+            // zero (a SILENT wrong value, rows 1 and 2).
+            //
+            // So the default AS WRITTEN travels too, and the importer
+            // re-parses it in a synthetic re-declaration of the class and
+            // LOWERS the resolved expression against the parameter's declared
+            // type — exactly as the defining module lowered its own default
+            // (§22.5 "Where a default is evaluated" lets the importer
+            // evaluate it "by code generated at the call site against the
+            // callee's signature"; §22.5 "Evaluation timing" makes it FRESH
+            // per call).
+            //
+            // The SOURCE TEXT is the default's own span out of the module's
+            // source — the same extraction `fieldInitText` uses for a
+            // generic class's instance-field initializer (#2860), so the
+            // carriage is the verbatim expression the exporter's own
+            // compiler lowered.
+            //
+            // Emitted ONLY when the folded form is empty, so a module whose
+            // primary parameters carry only foldable defaults is
+            // byte-identical to before this fix, and the two channels never
+            // both answer for one default.
+            if (out.posParamDefaultText.empty() && !source.empty() &&
+                fs->posParam && fs->posParam->defaultValue) {
+                const ast::Expr* dv = fs->posParam->defaultValue.get();
+                if (dv->span.begin.offset < dv->span.end.offset &&
+                    dv->span.end.offset <= source.size()) {
+                    out.posParamDefaultSourceText = std::string(
+                        source.substr(dv->span.begin.offset,
+                                      dv->span.end.offset -
+                                          dv->span.begin.offset));
+                }
+            }
             return true;
         }
     }
