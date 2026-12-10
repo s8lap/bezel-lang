@@ -45142,6 +45142,41 @@ bool builtinHeadReachesObjectExtension(std::string_view head) {
     // DESCRIPTOR, not a heap object reference, so their `this: Object` has
     // nothing to carry (#9244's line, kept).
     //
+    // fix #10521 (§26.5 rule 2, §2, §12, §8.1, §8.5, stdlib §2.1 / §7.4,
+    // v0.361): the CONSOLE STREAM classes join them — the line above is
+    // WITHDRAWN, and the `Object` view they lacked is what the runtime now
+    // gives them.
+    //
+    // stdlib §7.4 declares `public abstract class TextReader` and
+    // `public abstract class TextWriter`; stdlib §2.1 declares `Console.In` a
+    // `TextReader` and `Console.Out` / `Console.Error` `TextWriter`s — so §2
+    // ("every type derives from `Object`") and §12 ("if
+    // no base class is specified, the implicit base is `Object`") make
+    // `Object` a BASE TYPE of a console-stream receiver, and §26.5 rule 2
+    // searches "extension blocks on `x`'s type, base types, or implemented
+    // interfaces". MEASURED on the base: an `extension Object` member over a
+    // console-stream receiver was REFUSED ("no member `Xyz` on type
+    // `TextWriter` (§11.3, §12.1)") — the same wrong refusal #10513 measured
+    // for the `Stream` receiver.
+    //
+    // THE `Object` VIEW IS SOUND, and the proof is ONE: the runtime gives
+    // each standard stream an OBJECT — the SINGLETON that stream denotes
+    // (`bz_console_stream_object`, `src/runtime/bezel_runtime_refcounting.cpp`),
+    // whose class slot carries the runtime's `TextWriter` / `TextReader` tag
+    // (`bz_textwriter_desc` / `bz_textreader_desc`). So the ordinary vtable
+    // dispatch IS the `Object` view — exactly the `Random` shape (§2.7) and
+    // the `Stream` shape (#10513) — and §8.5's class default (the type's
+    // qualified name) is what `this.ToString()` reads. The object is static
+    // storage, so the §26.7 BORROW of the extension's receiver has nothing to
+    // release, and nothing of the #7822 freed / foreign-memory hazard the
+    // dictionary / set / linked-list families carry.
+    //
+    // stdlib §2.1 / §7.4 admit exactly ONE `TextReader` instance (`Console.In`)
+    // and exactly the two `TextWriter`s (`Console.Out` / `Console.Error`), so
+    // the descriptor decides WHICH object and the object is the same one every
+    // time — `Console.Out` and a `TextWriter` local holding it are ONE value,
+    // and §8.3's reference equality says so.
+    //
     // fix #10529 (§26.5 rule 2, §2, §12, §8.1, stdlib §6.1-§6.10 / §8.1 /
     // §2.11 / §2.15 / §2.16, v0.361): the remaining built-in HEAP classes
     // join them.
@@ -45191,10 +45226,16 @@ bool builtinHeadReachesObjectExtension(std::string_view head) {
     // freed or foreign memory (#7822), so admitting them would turn today's
     // compile error into a run-time fault.
     //
-    // WHY NOT THE CONSOLE STREAMS (stdlib §7.4's `TextReader` /
-    // `TextWriter`): a value of either is the i32 standard-stream DESCRIPTOR,
-    // not a heap object reference, so their `this: Object` has nothing to
-    // carry (#9244's line, kept — the #10521 lane owns that head).
+    // fix #10521 (§26.5 rule 2, §2, §12, §8.1, §8.5, stdlib §2.1 / §7.4,
+    // v0.361): the CONSOLE STREAM classes (stdlib §7.4's `TextReader` /
+    // `TextWriter`) join the table too — the #9244 line that kept them out
+    // ("a value of either is the i32 standard-stream DESCRIPTOR, not a heap
+    // object reference, so their `this: Object` has nothing to carry") is
+    // WITHDRAWN: the runtime now gives each standard stream an OBJECT, the
+    // SINGLETON that stream denotes, whose class slot carries the runtime's
+    // `TextWriter` / `TextReader` tag — so the ordinary vtable dispatch IS
+    // their `Object` view (the `Random` shape, §2.7; the `Stream` shape,
+    // #10513). See the block above for the full argument.
     return head == "StringBuilder" || head == "Array" ||
            head == "OwningArray" || head == "Stack" || head == "OwningStack" ||
            head == "Queue" || head == "OwningQueue" ||
@@ -45214,7 +45255,11 @@ bool builtinHeadReachesObjectExtension(std::string_view head) {
            head == "JsonSerializer" || head == "JsonDeserializer" ||
            head == "Channel" || head == "ChannelSender" ||
            head == "TaskCompletionSource" ||
-           head == "OwningTaskCompletionSource";
+           head == "OwningTaskCompletionSource" ||
+           // fix #10521: the CONSOLE STREAM classes (stdlib §7.4's
+           // `TextReader` / `TextWriter`) — the runtime gives each standard
+           // stream the singleton object that IS its `Object` view.
+           head == "TextWriter" || head == "TextReader";
 }
 
 // fix #7373 (§26.5 rule 1, §27.1, §27.7, v0.350; stdlib §9.6): the NAMED

@@ -4570,6 +4570,82 @@ const TypeRef* consoleStreamDeclaredTypeRef(SemaContext& ctx,
     return ref;
 }
 
+// (forward declaration — the definition, and the stdlib surface table it
+// reads, are below, with the rest of the built-in I/O surface)
+bool builtinIoSurfaceDeclares(std::string_view typeName, std::string_view member);
+
+// fix #10521 (§26.5 rule 2, stdlib §2.1 / §7.4, v0.361): TYPE the SYNTACTIC
+// console-stream receiver, so the ordinary member lookup can resolve an
+// EXTENSION member on it.
+//
+// THE DEFECT. stdlib §2.1 declares `Console.In` a `TextReader` and
+// `Console.Out` / `Console.Error` `TextWriter`s, and §26.5 rule 2 resolves an
+// extension member against "the receiver's compile-time type" — which is known.
+// But the property READ is left UNTYPED outside a call-argument position
+// (§2.1's rule — `consoleStreamArgumentType`, this file), so the member lookup
+// had NO receiver type to resolve against: it found no member, reported
+// nothing, and codegen lowered the whole access to NOTHING.
+//
+// MEASURED on the base (r30-c1 @ 7015bada8, `bezelc`):
+//
+//   * `extension Object { method Xyz(): int => 1; }` over `Console.Out.Xyz()`
+//     — REFUSED ("no member `Xyz` on type `TextWriter` (§11.3, §12.1)"), the
+//     #9244 stopgap's wording;
+//   * `extension TextWriter { method Xyz(): int => 1; }` over the same
+//     receiver — COMPILED and printed NOTHING (the call's value never reached
+//     the program), while the SAME block over a `TextWriter`-TYPED local
+//     dispatched and printed 1 (#9193's finding: "the same member, two
+//     spellings of the same receiver, two different answers").
+//
+// THE FIX. The receiver's static type is the stdlib-DECLARED one, and it is
+// what §26.5 rule 2 resolves against, so the read is TYPED with it here —
+// the same TypeRef shape `consoleStreamArgumentType` mints for the
+// call-argument position (a Named ref with a null declaration and the name in
+// `importedName`), so the two cannot drift apart.
+//
+// THE SCOPE, and what it does NOT touch:
+//
+//   * a member the built-in surface DECLARES (stdlib §7.4's `Write` /
+//     `WriteLine` / `Flush` / `Read` / `ReadLine` / `ReadToEnd`) keeps the
+//     SYNTACTIC handling it has today: the read stays untyped, codegen's
+//     syntactic console arms (`tryLowerConsoleCall`, the `TextReader`
+//     classifiers) keep recognising the shape, and §26.5 rule 1 commits the
+//     lookup to the declared member anyway — so a same-named extension is
+//     unreachable there;
+//   * the `?.` and postfix-`!` spellings are NOT here: they are their own AST
+//     nodes with their own resolvers (`resolveNullCondMember`), and the house
+//     files each `?.` twin of this family as its own issue (#7446, #7670,
+//     #7775, #7789, #9223);
+//   * a USER's own class named `TextReader` / `TextWriter` keeps its own
+//     surface: the recognition is by the SYNTACTIC built-in property read, and
+//     a VALUE named `Console` is not the built-in class (#8126, §2.7 rule 1).
+void typeSyntacticConsoleStreamReceiver(SemaContext& ctx,
+                                        const ast::MemberAccessExpr& ma) {
+    if (!ma.target) return;
+    // Already typed: nothing to do (the read is typed at a call-argument
+    // position, §2.1's rule, or by an earlier step).
+    if (ctx.exprType(*ma.target)) return;
+    // The POSTFIX-`!` WRAPPER is not unwrapped here: `Console.Out!.Xyz()` is
+    // the `!` spelling's own access (A.7's `PostfixBangExpr`), and the house
+    // files that family separately.
+    auto* prop = dynamic_cast<const ast::MemberAccessExpr*>(ma.target.get());
+    if (!prop || !prop->target) return;
+    auto* id = dynamic_cast<const ast::IdentifierExpr*>(prop->target.get());
+    if (!id || id->name != "Console") return;
+    if (!receiverMayReachBuiltinStaticArm(ctx.exprSymbol(*id))) return;
+    const common::BuiltinPropertyDecl* d =
+        common::builtinDeclaredProperty("Console", prop->member);
+    if (!d || !d->isStatic) return;
+    if (d->type != "TextWriter" && d->type != "TextReader") return;
+    // A member the built-in surface DECLARES keeps the syntactic handling.
+    if (builtinIoSurfaceDeclares(d->type, ma.member)) return;
+    TypeRef* ref = ctx.makeTypeRef();
+    ref->kind = TypeRef::Kind::Named;
+    ref->declaration = nullptr;
+    ref->importedName = d->type;
+    ctx.setExprType(prop, ref);
+}
+
 // fix #9323 (stdlib §7.1 / §7.4, §26.5 rule 2, v0.359): the stdlib-DECLARED
 // type of a TYPED built-in I/O-class receiver — a VALUE whose static type is
 // one of the three compiler-known built-in I/O classes:
@@ -4611,30 +4687,27 @@ const TypeRef* builtinIoClassReceiverType(SemaContext& ctx,
     return nullptr;
 }
 
-// fix #9244 (stdlib §2.1 / §7.1 / §7.4, §26.5 rule 2, v0.361): does a value of
-// this built-in I/O class have an `Object` view an `extension Object` block
-// could be DISPATCHED through?
+// fix #9244 (stdlib §2.1 / §7.1 / §7.4, §26.5 rule 2, v0.361): does the
+// `Object` head's APPLICABILITY for a built-in I/O-class receiver have to be
+// decided by the §26.5 MATCHER itself?
 //
-// stdlib §7.4's `TextReader` / `TextWriter` are the CONSOLE STREAM classes:
-// stdlib §2.1 declares `Console.In` a `TextReader` and `Console.Out` /
-// `Console.Error` `TextWriter`s, and a value of either is the i32
-// standard-stream DESCRIPTOR (codegen's `lowerTypeRef`), NOT a heap object
-// reference — so the callee's `this: Object` (an object pointer, §8.1) has
-// nothing to carry, and the compiler already draws that line for the
-// dictionary / set / linked-list families and the collection interface heads
-// (#7822: "their `Object` view reads freed or foreign memory").
+// fix #10521 (§26.5 rule 2, §2, §12, §8.1, stdlib §2.1 / §7.4, v0.361): the
+// CONSOLE STREAM classes now HAVE an `Object` view — the runtime gives each
+// standard stream the singleton object that stream denotes
+// (`bz_console_stream_object`, `src/runtime/bezel_runtime_refcounting.cpp`),
+// whose class slot carries the runtime's `TextWriter` / `TextReader` tag — so
+// the `Object` head is an ordinary candidate for them, exactly as it is for
+// `Stream` (stdlib §7.1, #10513).
 //
-// stdlib §7.1's `Stream` is the OTHER shape: a heap object reference
-// (codegen's `lowerTypeRef` answers `ptr` for it), so it HAS an `Object` view.
-// fix #10513 (§26.5 rule 2, §2, §12, stdlib §7.1/§7.2, v0.361): the
-// `Object`-reachability table now admits it (`builtinHeadReachesObjectExtension`),
-// so the `Object` head IS a §26.5 rule-2 candidate for a `Stream` /
-// `FileStream` receiver — the value is a heap object reference whose class
-// slot carries the runtime descriptor, so the ordinary vtable dispatch is its
-// `Object` view (the `Random` shape, §2.7). The applicability predicate keeps
-// its over-approximation there either way: the head's APPLICABILITY is
-// decided by the matcher, which now answers TRUE for these receivers.
-bool builtinIoClassHasNoObjectView(std::string_view typeName) {
+// The ANSWER for the two console-stream classes is still "the matcher decides",
+// and for a DIFFERENT reason than #9244 gave: back then a console-stream
+// receiver had NO `Object` view at all, so the `Object` head had to be
+// EXCLUDED and the matcher was the only authority that could say so. Now the
+// head IS a candidate, and the matcher — which reads the ONE reachability
+// table (`builtinHeadReachesObjectExtension`) that admits `TextWriter` /
+// `TextReader` — answers TRUE. So the matcher stays the authority and the
+// answer it gives is the exact one: the same shape `Stream` already has.
+bool builtinIoClassDecidesObjectHeadByMatcher(std::string_view typeName) {
     return typeName == "TextReader" || typeName == "TextWriter";
 }
 
@@ -4711,18 +4784,54 @@ bool builtinIoSurfaceDeclares(std::string_view typeName,
 // `Stream` receiver — where stdlib §7.1 declares `Flush` — and the declared
 // member lost to the extension.
 //
-// SCOPE: the built-in STREAM classes only. The CONSOLE-STREAM classes
-// (stdlib §7.4's `TextReader` / `TextWriter`) are NOT here: their behaviour
-// is #9244's, and this lane does not touch it. (They need no commitment for
-// the `Object` head either — a value of either is the i32 stream DESCRIPTOR,
-// so `Object` is not a base type they reach.)
+// SCOPE: the built-in STREAM classes. The CONSOLE-STREAM classes
+// (stdlib §7.4's `TextReader` / `TextWriter`) JOIN them with fix #10521 —
+// their behaviour was #9244's until the runtime gave them an `Object` view;
+// see the block below for that argument. (The built-in HEAP CLASSES have
+// their own commitment, `builtinHeapClassDeclaresMember`.)
 //
 // The UNIVERSAL members (§8.1's `ToString` / `Equals` / `GetHashCode` /
 // `GetType`, and `Dispose` — §8.7's generated class member) are part of the
 // surface: `Object` is a base type of every class, and it declares them, so
 // rule 1 commits them on a `Stream` receiver too.
-bool builtinStreamClassDeclaresMember(const TypeRef* recvTy,
-                                       std::string_view member) {
+// fix #10521 (§26.5 rule 1, §26.5 rule 2, §8.1, §8.5, stdlib §2.1 / §7.1 /
+// §7.2 / §7.4, v0.361): the CONSOLE STREAM classes join the built-in I/O
+// classes' rule-1 commitment.
+//
+// §26.5 rule 1 (v0.361): "If `x`'s declared type (or any base type) *declares*
+// any instance member named `Foo` — of any arity, applicability, or
+// accessibility — instance resolution is committed and extension blocks are
+// **never consulted** for that name on that receiver." stdlib §7.4 declares
+// the abstract `TextReader` (`Read` / `ReadLine` / `ReadToEnd`) and the
+// abstract `TextWriter` (`Write` / `WriteLine` / `Flush`), and §8.1's
+// universal members — `ToString` / `Equals` / `GetHashCode` / `GetType` — and
+// §8.7's generated `Dispose` are members of every type, so an extension member
+// of one of those NAMES is not a candidate on a console-stream receiver, for
+// ANY block's head: instance resolution is committed to the declared member.
+//
+// WHY IT IS NEEDED NOW. The console-stream classes had NO rule-1 commitment
+// because the `Object`-reachability table (`builtinHeadReachesObjectExtension`)
+// did not admit them, so no extension could reach such a receiver at all.
+// fix #10521 admits them — §26.5 rule 2 searches "extension blocks on `x`'s
+// type, base types, or implemented interfaces", and `Object` is a base type of
+// a class (§2, §12) — and with them the commitment is needed: MEASURED on the
+// reachability-table change ALONE, an `extension Object { method Write(): int
+// => 77; }` bound `w.Write()` on a `TextWriter` receiver, where stdlib §7.4
+// declares `Write`.
+//
+// SCOPE. The compiler-known built-in I/O classes only: the value records, the
+// collection heads and the built-in HEAP classes have their own commitments
+// (`builtinSurfaceDeclaresMember`, `concreteCollectionSurfaces`,
+// `builtinHeapClassDeclaresMember`), and a USER class of the same name keeps
+// its own declaration and its own surface (the null-declaration test excludes
+// it — the same test `builtinIoClassReceiverType` asks for).
+//
+// The UNIVERSAL members (§8.1's `ToString` / `Equals` / `GetHashCode` /
+// `GetType`, and `Dispose` — §8.7's generated class member) are part of the
+// surface: `Object` is a base type of every class, and it declares them, so
+// rule 1 commits them on a console-stream receiver too.
+bool builtinIoClassDeclaresMember(const TypeRef* recvTy,
+                                  std::string_view member) {
     // A USER class of the same name keeps its own declaration and its own
     // surface: the null-declaration test excludes it (the same test
     // `builtinIoClassReceiverType` asks for).
@@ -4736,6 +4845,9 @@ bool builtinStreamClassDeclaresMember(const TypeRef* recvTy,
         if (member == "Path") return true;
         return builtinIoSurfaceDeclares("Stream", member);
     }
+    // fix #10521: the CONSOLE STREAM classes — stdlib §7.4's own surfaces.
+    if (head == "TextWriter") return builtinIoSurfaceDeclares("TextWriter", member);
+    if (head == "TextReader") return builtinIoSurfaceDeclares("TextReader", member);
     return false;
 }
 
@@ -4909,11 +5021,20 @@ void ExprTC::checkConsoleStreamMemberAccessOn(const ast::Expr* target,
     // the one to give. `Stream` (stdlib §7.1) keeps the predicate's
     // over-approximation (see `builtinIoClassHasNoObjectView`).
     //
+    // fix #10521 (§26.5 rule 2, §2, §12, §8.1, stdlib §2.1 / §7.4, v0.361):
+    // the console-stream classes now HAVE an `Object` view (the runtime's
+    // per-stream singleton), so the `Object` head is an ordinary candidate
+    // for them — and the matcher, which reads the ONE reachability table
+    // that admits them, answers TRUE. The matcher stays the authority
+    // (`builtinIoClassDecidesObjectHeadByMatcher`), so the answer it gives is
+    // the EXACT one.
+    //
     // With the receiver in hand the matcher is strictly more permissive than
     // without one, so it can only stand this check down.
     if (anyExtensionAppliesToBuiltin(recvTy, typeName, member, nullptr,
                                      /*objectHeadByMatcher=*/
-                                         builtinIoClassHasNoObjectView(typeName)))
+                                         builtinIoClassDecidesObjectHeadByMatcher(
+                                             typeName)))
         return;
     // The access span is degenerate (line 0) when the access is a call callee
     // (`x.M()`); fall back to the receiver's span.
@@ -5290,6 +5411,21 @@ void reportCollectionLiteralIndexerBase(SemaContext& ctx,
 //     family as its own issue (#7446, #7670, #7775, #7789).
 void ExprTC::resolveMemberAccessWithRule1(const ast::MemberAccessExpr& ma) {
     const std::size_t errorsBefore = ctx_.diagnostics().errorCount();
+    // ---- 0. the SYNTACTIC console-stream receiver -------------------------
+    // fix #10521 (§26.5 rule 2, stdlib §2.1 / §7.4, v0.361): type the
+    // SYNTACTIC console-stream receiver (`Console.In` / `Console.Out` /
+    // `Console.Error`) with its stdlib-DECLARED type, so the ordinary member
+    // lookup below has a receiver type to resolve an EXTENSION member against.
+    //
+    // The read is UNTYPED outside a call-argument position (§2.1's rule), so
+    // before this the lookup had none: `Console.Out.Xyz()` found no member,
+    // reported nothing, and codegen lowered the whole access to NOTHING. See
+    // `typeSyntacticConsoleStreamReceiver`'s header for the measured shapes.
+    //
+    // It runs BEFORE the commitment below, so §26.5 rule 1 sees the declared
+    // surface of the receiver it is about — the same surface the TYPED spelling
+    // (`var w: TextWriter := Console.Out; w.Write(x)`) commits on.
+    typeSyntacticConsoleStreamReceiver(ctx_, ma);
     // ---- 1. the commitment -------------------------------------------
     // A name the receiver's declared type declares as an INSTANCE member
     // blocks extensions by that name, at any arity (§26.5 rule 1). The

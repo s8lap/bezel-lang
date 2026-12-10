@@ -18909,6 +18909,48 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     d.dynamicDispose = true;
                     disposeStack_.back().push_back(d);
                 }
+            } else if (targetIsObject && recvSemaTy &&
+                       recvSemaTy->kind == sema::TypeRef::Kind::Named &&
+                       !recvSemaTy->declaration &&
+                       (recvSemaTy->headName() == "TextWriter" ||
+                        recvSemaTy->headName() == "TextReader") &&
+                       recv->getType()->isIntegerTy(32)) {
+                // fix #10521 (§26.5 rule 2, §8.1, §8.5, stdlib §2.1 / §7.4,
+                // v0.361): the CONSOLE STREAM receiver's `Object` view.
+                //
+                // A console-stream VALUE is the i32 standard-stream DESCRIPTOR
+                // (codegen's `lowerTypeRef` answers `i32` for `TextWriter`), so
+                // the §8.6 BOXING path above cannot produce the callee's
+                // `this: Object` (an object pointer) for it: there is no box to
+                // make, and the descriptor is not an object. MEASURED on the
+                // base: an `extension Object` member over a console-stream
+                // receiver was REFUSED in sema, so this arm never ran.
+                //
+                // The `Object` view of a console stream is the runtime-owned
+                // SINGLETON that stream denotes (the runtime's
+                // `bz_console_stream_object`): stdlib §2.1 / §7.4 admit exactly
+                // one `TextReader` instance (`Console.In`) and exactly the two
+                // `TextWriter`s (`Console.Out` / `Console.Error`), so the
+                // descriptor decides WHICH object, and the object is the same
+                // one every time. Its class slot carries the runtime's
+                // `TextWriter` / `TextReader` tag, so the ordinary vtable
+                // dispatch IS the `Object` view — exactly the `Random` shape
+                // (§2.7) and the `Stream` shape (#10513) — and §8.5's class
+                // default (the qualified name) is what `this.ToString()` reads.
+                //
+                // OWNERSHIP. §26.7 makes the extension receiver a BORROW: the
+                // callee may not store it, return it, or dispose it. The object
+                // is static storage in the runtime, so there is nothing to
+                // release and nothing to register on the disposal stack — the
+                // same "no reclaim" shape the boxed-value path has after its
+                // own release.
+                const bool isReader = recvSemaTy->headName() == "TextReader";
+                auto* objFn = declareC("bz_console_stream_object", ptrTy(),
+                                       {i32(), i32()});
+                recv = builder_.CreateCall(
+                    objFn,
+                    {recv, builder_.getInt32(isReader ? 0 : 1)},
+                    "console.obj");
             } else if (byPtr && thisTy && !recv->getType()->isPointerTy()) {
                 if (targetIsIface) {
                     // Box the record/value receiver into an interface reference

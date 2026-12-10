@@ -308,6 +308,14 @@ extern "C" void* bz_semtoken_desc[2];
 extern "C" void* bz_semtoken_vtable[6];
 extern "C" void* bz_task_scope_desc[2];
 extern "C" void* bz_task_scope_vtable[6];
+// fix #10521 (§26.5 rule 2, §8.1, §8.5, stdlib §2.1 / §7.4, v0.361): the
+// CONSOLE STREAM classes' tags — the class slot each standard stream's
+// `Object` view carries, and the helper that hands that view out.
+extern "C" void* bz_textwriter_desc[2];
+extern "C" void* bz_textwriter_vtable[6];
+extern "C" void* bz_textreader_desc[2];
+extern "C" void* bz_textreader_vtable[6];
+extern "C" void* bz_console_stream_object(int32_t fd, int32_t kind);
 extern "C" void bz_filestream_obj_dispose(void* fs);
 extern "C" void bz_lock_obj_dispose(void* lock);
 extern "C" void bz_semaphore_obj_dispose(void* sem);

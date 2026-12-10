@@ -186,35 +186,43 @@ BEZEL_TEST(sema_textwriter_generic_inference_8270,
 // §2.1), so §14.5 binds `T = TextReader` and the "cannot infer" rejection is
 // GONE.
 //
-// The program is still refused — but by CODEGEN, not by sema: this compiler
-// has no runtime representation for a `TextReader` value, so the argument does
-// not lower. That verdict is the PRE-EXISTING one for the same shape on the
-// pre-fix base: `Emit(Console.In)` at a `TextReader` parameter fails there
-// with the very same diagnostic (#1386). The row therefore pins the SEMANTIC
-// change — the type argument IS inferred — and not the codegen gap, which is
-// a separate defect (a `TextReader` value has no representation).
+// BEHAVIOUR FLIP (fix #10521, §26.5, v0.361). This row used to pin a
+// CODEGEN gap: the row's control (`Emit(Console.In)` at a `TextReader`
+// parameter) and the row's own program were REFUSED with "lowerExpr
+// returned null for call argument … (#1386)", because a console-stream VALUE
+// is the i32 standard-stream DESCRIPTOR and had no runtime representation as
+// a value. The runtime now gives each standard stream an OBJECT (the
+// singleton that stream denotes, `bz_console_stream_object`,
+// `src/runtime/bezel_runtime_refcounting.cpp`), so `Console.In` LOWERS and
+// both programs COMPILE and RUN. The row therefore now pins the full
+// verdict: compiled, ran, exit 0, and the expected stdout — a STRENGTHENING
+// (three assertions replaced by positive observables), never a weakening.
+//
+// The §14.5 semantic change this row was written for is unchanged and is
+// still asserted: the "cannot infer the type argument" rejection is GONE.
 BEZEL_TEST(sema_textwriter_generic_inference_8270,
            console_in_binds_textreader_so_the_cannot_infer_rejection_is_gone_14_5) {
-    // The control: the pre-existing verdict for the same shape WITHOUT the
-    // inference (`Emit(Console.In)` at a `TextReader` parameter).
+    // The control: the same shape WITHOUT the inference (`Emit(Console.In)`
+    // at a `TextReader` parameter).
     {
         auto c = runStreams(
             "module M; class P static method Emit(w: TextReader) "
             "Console.WriteLine(\"e\"); end Emit; "
             "public static method Main() Emit(Console.In); end Main; end P;");
-        BEZEL_EXPECT_FALSE(c.compiled);
+        BEZEL_EXPECT_TRUE(c.compiled);
+        BEZEL_EXPECT_EQ(c.exitCode, 0);
+        BEZEL_EXPECT_EQ(c.stdoutText, std::string("e\n"));
     }
     auto r = runAot(
         "module M; class P static method Id<T>(x: T): T return x; end Id; "
         "public static method Main() var w := Id(Console.In); "
         "Console.WriteLine(\"end\"); end Main; end P;");
-    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, std::string("end\n"));
     // The §14.5 rejection is GONE.
     BEZEL_EXPECT_FALSE(bezel::test::diagnosticMessageContains(
         r, "cannot infer the type argument"));
-    // What remains is the pre-existing codegen gap for a `TextReader` value.
-    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
-        r, "lowerExpr returned null for call argument"));
 }
 
 // The EXPLICIT spelling worked before the fix and must keep working: the

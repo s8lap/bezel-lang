@@ -46,45 +46,60 @@
 // member" refusal down for a block that is NOT a candidate, and the access
 // then reached codegen with no dispatch to perform.
 //
-// THE REPAIR. The predicate asks the §26.5 matcher, and the console-stream
-// check hands it the receiver's DECLARED type (stdlib §2.1) for the
-// SYNTACTIC receiver — the property read itself stays UNTYPED (stdlib §2.1's
-// rule, #7924's invariant), so no other path changes.
+// THE FIRST REPAIR (this lane's #9244 commit, `a38a0c823`). The predicate
+// asks the §26.5 matcher, and the console-stream check hands it the receiver's
+// DECLARED type (stdlib §2.1) for the SYNTACTIC receiver — the property read
+// itself stays UNTYPED (stdlib §2.1's rule, #7924's invariant), so no other
+// path changes.
 //
-// THE VERDICT. The name is now a COMPILE ERROR AT THE NAME — §26.5 rule 2's
-// own remedy: "Where neither rule 1 nor this search supplies the name,
-// nothing supplies it: the access names no member and is a compile error at
-// the name, the diagnostic naming the receiver's static type" — and the
-// SYNTACTIC and the TYPED spellings of the SAME access draw the SAME
-// diagnostic (the typed spelling used to be refused by codegen's #2457
-// instead, which names the built-in type but not the member surface).
+// THE VERDICT THEN WAS: the name became a COMPILE ERROR AT THE NAME — §26.5
+// rule 2's own remedy: "Where neither rule 1 nor this search supplies the
+// name, nothing supplies it: the access names no member and is a compile error
+// at the name, the diagnostic naming the receiver's static type" — and the
+// SYNTACTIC and the TYPED spellings of the SAME access drew the SAME
+// diagnostic.
+//
+// fix #10521 (§26.5 rule 2, §2, §12, §8.1, §8.5, stdlib §2.1 / §7.4,
+// v0.361) WITHDRAWS that verdict, and this file's rows move with it. The
+// refusal was a STOPGAP, and the issue says so in as many words: "with it
+// (bd3dc1b7f) the call is refused with 'no member `Xyz` on type `TextReader`'.
+// That text is false per the spec; the refusal is a stopgap." §26.5 rule 2
+// DOES supply the name for these receivers — `Object` is a BASE TYPE of a
+// console-stream receiver (§2 / §12) — and the only thing that kept the
+// compiler from dispatching it was that a console-stream VALUE is the i32
+// standard-stream DESCRIPTOR, so the callee's `this: Object` had nothing to
+// carry. fix #10521 gives each standard stream an OBJECT (the runtime-owned
+// singleton that stream denotes), so the ordinary vtable dispatch IS the
+// `Object` view and the member DISPATCHES.
+//
+// THE INVARIANT THIS FILE STILL PINS is #9244's own, and it is UNCHANGED: the
+// access must never be ADMITTED-and-DROPPED. Before #9244 it was silently
+// dropped; #9244 made it a refusal; fix #10521 makes it a DISPATCH. What
+// changed is WHICH of the two honest outcomes #26.5 rule 2's own remedy
+// admits — and the spec decides which: the search DOES supply the name.
 //
 // ORACLE. `runAot` — the real AOT path (fork-isolated `Driver::compileFile` +
-// clang link + native exec). Every refusal row asserts the program's REFUSAL
-// and the EXACT diagnostic, so every one is a POSITIVE observable: nothing
-// here asserts the absence of a diagnostic.
+// clang link + native exec). Every row below is a POSITIVE observable: a
+// program that RUNS and prints the expected stdout.
 //
-// EVERY REFUSAL ROW IS RED ON THE BASE. On r30-c1 the syntactic spelling
-// COMPILED and RAN (exit 0, nothing printed) and the typed spelling was
-// refused by codegen's #2457 ("`Xyz` on built-in type `TextReader` produced
-// no value, and no dispatch arm emitted any code for this call") — a
-// different diagnostic. MEASURED, per row, with `--no-results-cache`.
+// EVERY ROW IS RED ON THE BASE THAT fix #10521 REPLACES (r30-c1 @ 7015bada8):
+// the programs are REFUSED at compile time ("no member `Xyz` on type
+// `TextReader` (§11.3, §12.1)"), so they never ran and nothing was printed.
+// MEASURED, per row, with `--no-results-cache`.
 //
 // Spec: §26.5 rule 2 (the extension search and its no-member remedy),
 // §26.2 (what can be extended), §2 / §12 ("every type derives from Object";
 // "the implicit base is Object"), §8.1 (`Object`'s universal surface),
-// §11.3 / §12.1 (the no-member diagnostic), stdlib §2.1 (the `Console` stream
-// properties), stdlib §7.1 / §7.4 (the built-in I/O classes).
-// Spec revision v0.361.
+// §8.5 (the class default `ToString` is the qualified name), §11.3 / §12.1
+// (the no-member diagnostic), stdlib §2.1 (the `Console` stream properties),
+// stdlib §7.1 / §7.4 (the built-in I/O classes). Spec revision v0.361.
 
-#include <initializer_list>
 #include <string>
 
 #include "support/aot_result_asserts.hpp"
 #include "support/aot_support.hpp"
 #include "test_harness.hpp"
 
-using bezel::test::failedAtCompileTimeWithRealLocation;
 using bezel::test::JitResult;
 using bezel::test::runAot;
 using bezel::test::runAotChecked;
@@ -135,13 +150,13 @@ const char* kTextWriterTyped =
     "  end Main;\n"
     "end Program;\n";
 
-// The `Stream` twin — stdlib §7.1's byte-stream class. NOT a gtest row, and
-// NOT part of this lane's change: a `Stream` value IS a heap object reference
-// (stdlib §7.1; codegen's `lowerTypeRef` answers `ptr` for it), so unlike the
-// two console-stream descriptor classes it HAS an `Object` view — the
-// compiler's `Object`-reachability table does not admit it yet, which is a
-// SEPARATE gap (filed by this lane). A row here would pin a verdict the
-// follow-up must change.
+// The `Stream` twin — stdlib §7.1's byte-stream class. NOT a gtest row: a
+// `Stream` value IS a heap object reference (stdlib §7.1; codegen's
+// `lowerTypeRef` answers `ptr` for it), so unlike the two console-stream
+// descriptor classes it HAS an `Object` view — and #10513 has since admitted
+// it to the `Object`-reachability table, so it dispatches too. It is a
+// DIFFERENT head with its own commit and its own rows; a row here would pin a
+// verdict another lane owns.
 //
 // (The `Stream` receiver is not in the console-stream check's syntactic scope
 // anyway: stdlib §2.1 declares `Console.In` a `TextReader` and `Console.Out` /
@@ -149,37 +164,11 @@ const char* kTextWriterTyped =
 // TYPED value — and there the predicate keeps its over-approximation, so the
 // verdict stays codegen's own.)
 
-// The refusal every row below asserts: the driver rejected the program at
-// compile time (a real source location, not a crash / timeout / signal), and
-// the diagnostic is the SPECIFIC no-member one — an ERROR, not the base's
-// `internal:` degrade WARNING and not codegen's #2457 "produced no value"
-// refusal.
-bool rejectedWith(const std::string& program,
-                  std::initializer_list<const char*> needles) {
-    auto r = runAot(program);
-    if (!failedAtCompileTimeWithRealLocation(r)) return false;
-    for (const auto& d : r.diagnostics.diagnostics()) {
-        if (d.severity != bezel::Severity::Error) continue;
-        bool all = true;
-        for (const char* n : needles)
-            if (d.message.find(n) == std::string::npos) { all = false; break; }
-        if (all) return true;
-    }
-    return false;
-}
-
-// The ordinary no-member diagnostic, with the receiver's static type — the
-// stdlib-DECLARED one (stdlib §2.1: `In: TextReader`, `Out`/`Error:
-// TextWriter`; stdlib §7.1: `Stream`).
-std::string noMember(const std::string& typeName) {
-    return "no member `Xyz` on type `" + typeName + "` (§11.3, §12.1)";
-}
-
 // The POSITIVE CONTROL — the same `extension Object` block over a receiver
 // that DOES have an `Object` view the compiler can dispatch through (an
 // `Array<int>`, a heap collection per §4.4). It must still be ADMITTED and
-// DISPATCHED: the fix narrows the `Object` head's APPLICABILITY, it does not
-// stop the `Object` head from applying.
+// DISPATCHED: fix #10521 WIDENS the `Object` head's APPLICABILITY (it admits
+// the console streams), it does not stop the `Object` head from applying.
 //
 // It is green on BOTH arms, so it is not a plain gtest row (lane contract §7);
 // it is the ONE permitted BOUNDARY CONTROL of this suite — the leak check a
@@ -243,39 +232,52 @@ void assertNoLeak(const JitResult& r) {
 
 // The ISSUE'S LITERAL REPRO: an `extension Object` block (a BASE type of the
 // receiver's `TextReader`) called on the SYNTACTIC console receiver. On the
-// base this COMPILED, printed NOTHING and exited 0 — the member was admitted
-// and dropped, with no diagnostic of any severity.
+// base that fix #10521 replaces this COMPILED, printed NOTHING and exited 0 —
+// the member was admitted and dropped, with no diagnostic of any severity;
+// the verdict #9244 installed in between was a REFUSAL at the name. fix
+// #10521 makes it DISPATCH: the member is supplied and the value is printed.
 BEZEL_TEST(console_extension_base_type_9244,
-           issue_repro_is_refused_at_the_name_26_5) {
-    BEZEL_EXPECT_TRUE(rejectedWith(std::string(kExtObject) + kIssueRepro,
-                                   {noMember("TextReader").c_str()}));
+           issue_repro_dispatches_26_5) {
+    const JitResult r = runAot(std::string(kExtObject) + kIssueRepro);
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, "1\n");
 }
 
 // The TYPED-LOCAL spelling of the SAME access — the same member on the same
-// receiver type — must draw the SAME diagnostic. On the base it was refused
-// by codegen's #2457 instead ("`Xyz` on built-in type `TextReader` produced no
-// value, and no dispatch arm emitted any code for this call"), which names
-// the built-in type but not the member surface.
+// receiver type — must AGREE with the syntactic one: §26.5 rule 2's outcome
+// "is the same for every member access on a value, not only a call", and the
+// two spellings of one receiver denote the same type. (On the base the typed
+// spelling was refused by codegen's #2457 — "`Xyz` on built-in type
+// `TextReader` produced no value, and no dispatch arm emitted any code for
+// this call" — a diagnostic that names the built-in type but not the member
+// surface. Now both spellings dispatch and print the same value.)
 BEZEL_TEST(console_extension_base_type_9244,
-           the_typed_local_spelling_draws_the_same_diagnostic_26_5) {
-    BEZEL_EXPECT_TRUE(rejectedWith(std::string(kExtObject) + kTypedLocalRepro,
-                                   {noMember("TextReader").c_str()}));
+           the_typed_local_spelling_dispatches_the_same_value_26_5) {
+    const JitResult r = runAot(std::string(kExtObject) + kTypedLocalRepro);
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, "1\n");
 }
 
 // stdlib §2.1 / §7.4: the `TextWriter` twin — the SYNTACTIC `Console.Out`
 // receiver, the other console-stream class.
 BEZEL_TEST(console_extension_base_type_9244,
-           the_textwriter_syntactic_spelling_is_refused_26_5) {
-    BEZEL_EXPECT_TRUE(rejectedWith(std::string(kExtObject) + kTextWriterSyntactic,
-                                   {noMember("TextWriter").c_str()}));
+           the_textwriter_syntactic_spelling_dispatches_26_5) {
+    const JitResult r = runAot(std::string(kExtObject) + kTextWriterSyntactic);
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, "1\n");
 }
 
 // The `TextWriter` TYPED-LOCAL twin — the same agreement as the `TextReader`
 // pair.
 BEZEL_TEST(console_extension_base_type_9244,
-           the_textwriter_typed_local_draws_the_same_diagnostic_26_5) {
-    BEZEL_EXPECT_TRUE(rejectedWith(std::string(kExtObject) + kTextWriterTyped,
-                                   {noMember("TextWriter").c_str()}));
+           the_textwriter_typed_local_dispatches_the_same_value_26_5) {
+    const JitResult r = runAot(std::string(kExtObject) + kTextWriterTyped);
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, "1\n");
 }
 
 // ---- the boundary control -----------------------------------------------------

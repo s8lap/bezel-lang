@@ -9471,11 +9471,22 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 // the value through a parameter, a reassigned local, a field
                 // or a return value. Before this the value failed to lower
                 // (null; the #2434 / #2491 / #1386 degrades).
+                //
+                // fix #10521 (stdlib §2.1 / §7.4, v0.361): `Console.In` joins
+                // the pair — the standard INPUT's descriptor is 0, and the
+                // reader is the third standard stream stdlib §2.1 declares.
+                // Before this the read did not lower at all (null), so every
+                // `Console.In` VALUE position degraded to a zero-initialised
+                // slot behind #2434's note — including the one this lane
+                // needs: the extension receiver's own value.
                 auto* conIdV = dynamic_cast<const ast::IdentifierExpr*>(ma->target.get());
                 if (conIdV && conIdV->name == "Console" &&
-                    (ma->member == "Out" || ma->member == "Error") &&
+                    (ma->member == "Out" || ma->member == "Error" ||
+                     ma->member == "In") &&
                     receiverMayReachBuiltinStaticArm(*ma->target))  // #8126
-                    return builder_.getInt32(ma->member == "Out" ? 1 : 2);
+                    return builder_.getInt32(ma->member == "Out" ? 1
+                                            : ma->member == "Error" ? 2
+                                                                    : 0);
                 if (cn == "Encoding" && ma->member == "Name") {
                     llvm::Value* encV = lowerExpr(*ma->target);
                     if (!encV) return nullptr;

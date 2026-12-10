@@ -341,9 +341,15 @@ bool builtinHeadReachesObjectExtension(std::string_view head);
 // receiver's OWN stdlib-declared surface (stdlib §7.1's `Stream`, stdlib
 // §7.2's `FileStream`) declare this member name? True for the built-in
 // classes only (a user class of the same name keeps its own surface).
+//
+// fix #10521 (§26.5 rule 1, §26.5 rule 2, §8.1, §8.5, stdlib §2.1 / §7.1 /
+// §7.2 / §7.4, v0.361): the CONSOLE STREAM classes (stdlib §7.4's
+// `TextReader` / `TextWriter`) join them — the runtime gives each standard
+// stream an `Object` view, so an `extension Object` block reaches such a
+// receiver and the commitment is needed.
 // Definition: ExprTypecheck_Exprs.cpp.
-bool builtinStreamClassDeclaresMember(const TypeRef* recvTy,
-                                       std::string_view member);
+bool builtinIoClassDeclaresMember(const TypeRef* recvTy,
+                                  std::string_view member);
 
 // fix #10529 (§26.5 rule 1, §26.5 rule 2, §8.1, §8.7, stdlib §6.1-§6.10 /
 // §8.1 / §2.11 / §2.15 / §2.16, v0.361): the §26.5 rule-1 test for a

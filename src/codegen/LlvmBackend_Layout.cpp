@@ -5858,6 +5858,14 @@ llvm::GlobalVariable* Emitter::runtimeBuiltinDescriptorFor(
     else if (head == "Semaphore") sym = "bz_semaphore_desc";
     else if (head == "SemaphoreToken") sym = "bz_semtoken_desc";
     else if (head == "TaskScope") sym = "bz_task_scope_desc";
+    // fix #10521 (§12.7, §8.2, stdlib §2.1 / §7.4, v0.361): the CONSOLE
+    // STREAM classes — the runtime gives each standard stream the singleton
+    // object that IS its `Object` view, and that object's class slot carries
+    // the runtime's `TextWriter` / `TextReader` tag, so `o is TextWriter`
+    // over an `Object` carrier holding one is answered by the ordinary
+    // address walk (the same shape `bz_sb_desc` / `bz_mutex_desc` answer).
+    else if (head == "TextWriter") sym = "bz_textwriter_desc";
+    else if (head == "TextReader") sym = "bz_textreader_desc";
     else return nullptr;
     auto* ty = llvm::ArrayType::get(ptrTy(), 2);
     return llvm::cast<llvm::GlobalVariable>(module_->getOrInsertGlobal(sym, ty));

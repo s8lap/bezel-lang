@@ -21299,7 +21299,20 @@ Symbol* ExprTC::lookupExtensionMember(
     // The commitment is the DECLARED member's own, not the extension's: the
     // extension's value is never produced, and the extension's arity is never
     // what the call is measured against (the house pattern, #7775's rows).
-    if (builtinStreamClassDeclaresMember(receiver, name)) return nullptr;
+    //
+    // fix #10521 (§26.5 rule 1, §26.5 rule 2, §8.1, §8.5, stdlib §2.1 / §7.1 /
+    // §7.2 / §7.4, v0.361): the CONSOLE STREAM classes (stdlib §7.4's
+    // `TextReader` / `TextWriter`) join the built-in I/O classes in this
+    // commitment. They had none, because the `Object`-reachability table
+    // (`builtinHeadReachesObjectExtension`) did not admit them, so no extension
+    // could reach such a receiver at all; fix #10521 admits them — §26.5 rule 2
+    // searches "extension blocks on `x`'s type, base types, or implemented
+    // interfaces", and `Object` is a base type of a class (§2, §12) — and with
+    // them the commitment is needed: MEASURED on the reachability-table change
+    // ALONE, an `extension Object { method Write(): int => 77; }` bound
+    // `w.Write()` on a `TextWriter` receiver, where stdlib §7.4 declares
+    // `Write`.
+    if (builtinIoClassDeclaresMember(receiver, name)) return nullptr;
     // fix #10529 (§26.5 rule 1, §26.5 rule 2, §8.1, §8.7, stdlib §6.1-§6.10 /
     // §8.1 / §2.11 / §2.15 / §2.16, v0.361): the built-in HEAP CLASSES' OWN
     // rule-1 commitment — the same commitment the stream classes make just

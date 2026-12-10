@@ -483,6 +483,103 @@ BZ_BUILTIN_TAG(bz_semaphore, bz_semaphore_obj_dispose, bz_semaphore_obj_tostring
 BZ_BUILTIN_TAG(bz_semtoken, bz_semtoken_obj_dispose, bz_semtoken_obj_tostring)
 BZ_BUILTIN_TAG(bz_task_scope, bz_task_scope_obj_dispose, bz_task_scope_obj_tostring)
 
+// fix #10521 (§26.5 rule 2, §2, §12, §8.1, §8.5, §8.7, stdlib §2.1 / §7.4,
+// v0.361): the CONSOLE STREAM classes' `Object` view — the runtime-owned
+// OBJECT each standard stream denotes.
+//
+// stdlib §7.4 declares `public abstract class TextReader` and
+// `public abstract class TextWriter` — the two console-stream classes.
+//
+// stdlib §2.1 declares the three standard-stream properties: `In` a
+// `TextReader` and `Out` / `Error` `TextWriter`s — so §2 ("every type
+// derives from `Object`") and §12 ("if no base class is specified, the
+// implicit base is `Object`") make `Object` a BASE TYPE of a console-stream
+// receiver, and §26.5 rule 2 searches "extension blocks on `x`'s type, base
+// types, or implemented interfaces" — so an `extension Object` block IS a
+// candidate for `Console.Out` / `Console.In` / `Console.Error`.
+//
+// WHY AN OBJECT IS NEEDED AT ALL. A console-stream VALUE is the i32
+// standard-stream DESCRIPTOR (codegen's `lowerTypeRef` answers `i32` for
+// `TextWriter`), NOT a heap object reference — so the callee's `this: Object`
+// (an object pointer, §8.1) had nothing to carry, and the compiler drew that
+// line for the dictionary / set / linked-list families and the collection
+// INTERFACE heads (#7822: "their `Object` view reads freed or foreign
+// memory"). THIS runtime gives each stream an OBJECT, and that object IS the
+// stream's `Object` view: the ordinary vtable dispatch reaches it, exactly the
+// `Random` shape (§2.7) and the `Stream` shape (#10513).
+//
+// THE OBJECT IS A SINGLETON, and it must be: stdlib §2.1 / §7.4 admit exactly
+// ONE `TextReader` instance ("`TextReader` has no concrete subclass in this
+// library: its one instance is `Console.In`") and exactly the two
+// `TextWriter`s `Console.Out` / `Console.Error`. So the descriptor decides
+// WHICH object, and the object is the same one every time — `Console.Out` is
+// ONE value, so `Console.Out` and a `TextWriter` local holding it are the same
+// object, and `Equals` (reference equality, §8.3) says so.
+//
+// THE LAYOUT is the class-slot layout every other runtime-owned tag uses: word
+// 0 is the vtable pointer, and the vtable's slot 0 is the descriptor — so the
+// ordinary descriptor walk (`emitIsA`) answers `o is TextWriter` by address,
+// like `bz_sb_desc` / `bz_mutex_desc` do.
+//
+// SLOT 2 (the CLASS-protocol Dispose) is a NO-OP: the object is static
+// storage, so there is nothing to release and nothing to free — the reclaim
+// step must never reach it. Slot 3 is §8.5's class default, the type's
+// QUALIFIED NAME ("System.IO.TextWriter" / "System.IO.TextReader") — none of
+// the two declares a `ToString` of its own in the stdlib.
+static void* bz_textwriter_obj_tostring(void*) {
+    static const char name[] = "System.IO.TextWriter";
+    return bz_make_string(name, (int64_t)(sizeof(name) - 1));
+}
+static void* bz_textreader_obj_tostring(void*) {
+    static const char name[] = "System.IO.TextReader";
+    return bz_make_string(name, (int64_t)(sizeof(name) - 1));
+}
+
+extern "C" void* bz_textwriter_desc[2] = { (void*)bz_textwriter_desc, nullptr };
+extern "C" void* bz_textwriter_vtable[6] = {
+    (void*)bz_textwriter_desc, (void*)bz_builtin_itmap,
+    (void*)bz_plain_obj_dispose, (void*)bz_textwriter_obj_tostring,
+    (void*)bz_builtin_obj_equals, (void*)bz_builtin_obj_hash,
+};
+extern "C" void* bz_textreader_desc[2] = { (void*)bz_textreader_desc, nullptr };
+extern "C" void* bz_textreader_vtable[6] = {
+    (void*)bz_textreader_desc, (void*)bz_builtin_itmap,
+    (void*)bz_plain_obj_dispose, (void*)bz_textreader_obj_tostring,
+    (void*)bz_builtin_obj_equals, (void*)bz_builtin_obj_hash,
+};
+
+// The console-stream OBJECT: word 0 is the vtable pointer (the class slot),
+// word 1 is the standard-stream descriptor the object denotes.
+struct bz_console_stream_t {
+    void*   vtable;  // bz_textwriter_vtable / bz_textreader_vtable
+    int32_t fd;      // 0 = standard input, 1 = standard output, 2 = standard error
+};
+
+// The THREE streams stdlib §2.1 declares. The vtable pointers are
+// link-time constants, so the initializers are CONSTANT initializations — the
+// objects are ready before any user code runs, and no static-init order
+// question arises.
+static bz_console_stream_t g_console_in    = { (void*)bz_textreader_vtable, 0 };
+static bz_console_stream_t g_console_out   = { (void*)bz_textwriter_vtable, 1 };
+static bz_console_stream_t g_console_error = { (void*)bz_textwriter_vtable, 2 };
+
+// fix #10521 (§26.5 rule 2, §8.1, §8.5, stdlib §2.1 / §7.4, v0.361): the
+// console stream's `Object` VIEW — the singleton object the stream denotes.
+//
+// `fd` is the standard-stream descriptor the receiver's VALUE holds (1 for
+// `Console.Out`, 2 for `Console.Error`, 0 for `Console.In`); `kind` is 0 for a
+// `TextReader` receiver and 1 for a `TextWriter` receiver (the class the
+// receiver's static type names — stdlib §2.1's declaration).
+//
+// The object is BORROWED by the callee (§26.7: the receiver position of an
+// extension is borrow-erasing), so it is NOT freed here: it is static
+// storage that outlives the program.
+extern "C" void* bz_console_stream_object(int32_t fd, int32_t kind) {
+    if (kind == 0) return &g_console_in;
+    if (fd == 2) return &g_console_error;
+    return &g_console_out;
+}
+
 // fix #8533 (§28.4 step 2 / §28.5 / §28.11 / §28.13, stdlib §2.10 / §2.16 /
 // §4.6-§4.10, v0.357): the built-in classes that reach an `IDisposable` slot
 // and still had NO vtable word — the `Shared<T>` / `Weak<T>` handles and the
@@ -580,7 +677,17 @@ static inline bool bz_word0_is_builtin_vtable(void* word0) {
            // fix #8608: the three tags above.
            word0 == (void*)bz_channel_vtable ||
            word0 == (void*)bz_channel_sender_vtable ||
-           word0 == (void*)bz_tcs_vtable;
+           word0 == (void*)bz_tcs_vtable ||
+           // fix #10521 (§26.5 rule 2, §8.1, §8.5, stdlib §2.1 / §7.4,
+           // v0.361): the CONSOLE STREAM classes' tags. The standard
+           // streams' `Object` view is a runtime-owned singleton whose class
+           // slot carries one of these, so it must answer "a tagged built-in"
+           // here — otherwise `bz_obj_is_string` reads it as a STRING (a
+           // string's word 0 is a DATA pointer, not a vtable), and the
+           // string retain / release pair then writes the refcount into the
+           // singleton's own second word and frees static storage at exit.
+           word0 == (void*)bz_textwriter_vtable ||
+           word0 == (void*)bz_textreader_vtable;
 }
 
 // fix #6776: codegen's hooks onto the tags above. `bz_sb_tag` retags the
