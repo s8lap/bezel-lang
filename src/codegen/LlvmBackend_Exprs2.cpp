@@ -12084,6 +12084,48 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                             !rt->genericArgs.empty() &&
                             isFunctionElementSlotPaired(rt,
                                                         rt->genericArgs[0]);
+                        // fix #10585 (§7.2 / stdlib §4.4, v0.361): the fill
+                        // value reaches every slot in the ELEMENT's
+                        // representation (stdlib §4.4: "Count = size, every
+                        // slot = fill"), and for a nullable-VALUE element that
+                        // representation is the §7.2 tagged carrier
+                        // `{i8 hasValue; T value}` — NOT a pointer and NOT the
+                        // bare inner value. The store below used to write the
+                        // RAW lowered fill into the carrier slot, and the two
+                        // shapes were both wrong:
+                        //   * a `null` literal lowers to a bare null POINTER
+                        //     (its own sema type is `Object?` — the null
+                        //     literal is context-typed only where a target
+                        //     type constrains it, and the constructor's fill
+                        //     position does not), so the EIGHT-byte pointer
+                        //     store OVERFLOWED the TWO-byte `bool?` carrier
+                        //     (MEASURED: an ASan stack-buffer-overflow, the
+                        //     issue's own repro);
+                        //   * a non-null fill stored the bare inner value, so
+                        //     the carrier's `hasValue` tag byte held the
+                        //     VALUE's low byte and the payload was never
+                        //     written (`new Array<int?>(3, 5)` read back 0).
+                        // Lift the fill into the carrier FIRST — the same rule
+                        // the sibling element stores apply (the `.Add` arm's
+                        // `ensureNullableElementValue`, #455 / #4579), with
+                        // `coerceToNullableSlot` for the §5.1 widening between
+                        // the fill's own type and the carrier's payload.
+                        if (!rt->genericArgs.empty() && rt->genericArgs[0] &&
+                            isNullableValueTy(rt->genericArgs[0])) {
+                            fillVal = coerceToNullableSlot(
+                                elemLlvmTy, fillVal,
+                                isUnsignedTargetExpr(
+                                    *ne.args[fillArgIdx].value));
+                            // the AGGREGATE payload (a nullable RECORD / a
+                            // choice), whose LLVM struct the carrier's payload
+                            // slot may name differently (a monomorphized
+                            // body's specialized struct): the sibling `.Add`
+                            // store's helper reinterprets it into the
+                            // carrier. A no-op for every other shape.
+                            if (fillVal->getType() != elemLlvmTy)
+                                fillVal = ensureNullableElementValue(
+                                    rt->genericArgs[0], fillVal);
+                        }
                         // Spill fill value into an alloca so bz_array_set
                         // can read it via a pointer (matching OwningBuffer init
                         // loop pattern at §4.14 / #778).
