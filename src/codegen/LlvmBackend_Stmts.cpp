@@ -4772,7 +4772,62 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                 Severity::Error, rs->value->span.begin,
                 unconstructedBuiltinNewNote(retBuiltinNew,
                                             "supply this return value"));
-        } else if (rs->value && !v && !ctx_.diagnostics().hasErrors()) {
+        } else if (rs->value && !v && !ctx_.diagnostics().hasErrors() &&
+                   // fix #10577 (§14.1, §3.6 rule 2, v0.361): the RETURN-path
+                   // twin of #7257's LOCAL-DECL gate, one path over (the
+                   // "lowerLocalDecl's initializer expression failed to lower
+                   // to a value … — #2434" report, LlvmBackend_Setup.cpp).
+                   // In the UNSPECIALIZED generic TEMPLATE body the returned
+                   // expression is written against the ABSTRACT type
+                   // parameter, whose member surface is not known here:
+                   // `this.V[0]` on a bare `T` has no indexer to lower to, and
+                   // `x.ToString()` on a bare `T` has no method to dispatch
+                   // to. The template body is not an instantiation: §3.6 rule
+                   // 2 evaluates every generic requirement PER INSTANTIATION,
+                   // at the instantiation site (§14.1 *Instantiation and its
+                   // site*), and the instantiation is what the LIVE call binds
+                   // — the specialization (`buildSpecializedMethodFn`, which
+                   // CLEARS this flag) or the inlined instantiation with the
+                   // substitution bound. What the ABSTRACT body fails to
+                   // lower says nothing about any instantiation's result, so
+                   // #2491's diagnostic — whose stated purpose is to expose a
+                   // lowering failure that CAN MATTER — has nothing to expose
+                   // here.
+                   //
+                   // THE PRECEDENT IS #7257's own gate on this same flag: the
+                   // dead template's dead VALUE is already lowered SILENTLY
+                   // there (#6757's ruling first, #7257's gate on the
+                   // local-decl path), and #7257's body names this RETURN path
+                   // as the sibling that was still ungated. MEASURED on the
+                   // base (r30-c1), the issue's repro
+                   // (`Box<T> where T: IBox` with `return this.V[0];`) printed
+                   // exactly this one `internal:` line while the program
+                   // itself printed `10` and exited 0 — the SPECIALIZATION is
+                   // lowered correctly and is what runs; only the DEAD
+                   // template's copy degraded.
+                   //
+                   // THE ZERO/NULL DEGRADE IS UNCHANGED: the fallback below is
+                   // outside this branch, so the template's return still yields
+                   // the zero/null its dead body needs to verify. Only the
+                   // REPORT is suppressed, and only in the template body —
+                   // every other lowering failure (including the LIVE
+                   // specialization's own degrade, which is reported from the
+                   // specialization where the flag is clear) keeps #2491's
+                   // warning.
+                   //
+                   // ⚠ THE ONE EXCEPTION, measured rather than assumed (the
+                   // same one #7257 recorded): an IMPORTED generic method of a
+                   // non-generic class is NOT dead across a module boundary —
+                   // the importer binds the erased template itself (#6907), so
+                   // the template body IS the live code there. The flag cannot
+                   // distinguish that case (it is a fact about the IMPORTING
+                   // module, not about the body being emitted), so this
+                   // suppression also silences the template's warning in that
+                   // one shape; the wrong answer that shape can produce is a
+                   // PRE-EXISTING defect of the erased-template dispatch path
+                   // (the importer calls the ERASED TEMPLATE — #7261; and
+                   // #2477's note on the same path), NOT of this site.
+                   !emittingGenericTemplateBody_) {
             ctx_.diagnostics().report(
                 Severity::Warning, rs->value->span.begin,
                 "internal: return-value expression failed to lower to a "

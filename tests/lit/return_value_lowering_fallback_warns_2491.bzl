@@ -35,9 +35,39 @@
 // #2491's return-path degrade — is unchanged; only the shape that reaches it
 // moved, to the one legal shape that still does.
 //
+// ⚠ THE TRIGGER WAS RE-BASED AGAIN BY fix #10577 (§14.1, §3.6 rule 2,
+// v0.361). The re-based program above was a generic METHOD that was never
+// INSTANTIATED, so the only body the compiler emitted for it was the
+// UNSPECIALIZED TEMPLATE — dead code. #10577 established that the dead
+// template's degrade must be SILENT (the same gate #7257 put on the
+// local-decl twin): the template body is written against the ABSTRACT type
+// parameter, whose member surface is not known there, so `x[0]` has no
+// indexer to lower to and the template's return ALWAYS degrades. A
+// diagnostic about code that never runs says nothing about any
+// instantiation, so #2491's note — whose stated purpose is to expose a
+// failure that CAN MATTER — had nothing to expose there.
+//
+// ⇒ THE TRIGGER IS NOW THE LIVE MONOMORPHIZED CLONE: `M<int>(7)` at the
+// call site instantiates the method at `T = int`, the clone's `x[0]` has no
+// indexer to dispatch to, and THAT body is the one the live call runs — so
+// its degrade is a real lowering failure and keeps #2491's warning. The
+// subject of this case is unchanged (the return-path degrade is LOUD where
+// it can matter); only the shape that reaches it moved again, to the one
+// legal shape that still does. The DEAD template's silence is pinned by the
+// sibling case this dir/:
+// tests/lit/generic_template_return_no_internal_degrade_10577.bzl.
+//
 // RUN: %bezelc -c -o %t.o %s
 // RUN: %bezelc -c %s 2>&1 | FileCheck %s
 
-module M; class C public method M<T>(x: T): Object return x[0]; end M; end C;
+module M;
+class C
+  public method M<T>(x: T): Object return x[0]; end M;
+  public static method Main(): int
+    var c := new C();
+    var r := c.M<int>(7);
+    return 0;
+  end Main;
+end C;
 
 // CHECK: :{{[0-9]+}}:{{[0-9]+}}:{{ ?warning: ?}} internal: return-value expression failed to lower to a value (degraded to a zero/null return value) — #2491
