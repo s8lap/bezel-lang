@@ -76733,10 +76733,14 @@ llvm::Value* Emitter::coerceCollectionLiteralElementToTarget(
         return ev;
     }
     // --- half 2: the numeric widening (§5.1) -----------------------------
-    llvm::Type* elemLlvmTy = lowerTypeRef(elemRef);
-    if (elemLlvmTy && ev->getType() != elemLlvmTy)
-        ev = coerceNumericToType(ev, elemLlvmTy,
-                                 elemExpr && isUnsignedTargetExpr(*elemExpr));
+    //
+    // fix #10556 (§5.1, v0.361): the numeric widening is now the ONE shared
+    // helper `coerceNumericToTargetType`, which the dictionary's VALUE slot
+    // calls too — so the collection-literal element path and the value-slot
+    // path cannot drift (the value slot applied NO conversion at all, so a
+    // `Dictionary<string, double> := ["a": 1]` stored the 4-byte `int` and
+    // read back 5e-324).
+    ev = coerceNumericToTargetType(ev, elemRef, elemExpr);
     return ev;
 }
 
@@ -77053,6 +77057,23 @@ llvm::Value* Emitter::materializeHeapDictLiteralImpl(
                 carrierValTy = &concreteValTy;
         }
         v = liftDictValueToNullableStruct(v, carrierValTy, elemExpr);
+        // fix #10556 (§5.1, v0.361): the value must be CONVERTED to the
+        // DECLARED value type V before it is encoded into the value slot —
+        // §5.1's implicit numeric conversion, the VALUE slot's twin of the
+        // KEY slot's `coerceDictKeyToKeyType` (fix #6541).
+        //
+        // Without it the value kept its SOURCE width and encoding and the
+        // read back decoded it as V: a `Dictionary<string, double> :=
+        // ["a": 1]` stored the 4-byte `int` 1 and read back 5e-324 (the
+        // `int` BITS decoded as a `double`), and a `Dictionary<string,
+        // long> := ["a": -1]` stored the ZERO-EXTENDED `int` and read back
+        // 4294967295 (the sign lost). MEASURED on the base (r30-c1).
+        //
+        // The conversion runs BEFORE the boxing decision below, so a widening
+        // that produces a STRUCT (§5.1's `int` → `decimal`) is boxed as the
+        // decimal it now is — on the base the `int` was stored as the scalar
+        // slot and the read back loaded a 16-byte decimal out of it (a SEGV).
+        v = coerceDictValueToValueType(v, valTy, elemExpr);
         // fix #685: any struct-typed value (record, nullable, or primitive struct
         // e.g. decimal) must be heap-boxed — too wide for the scalar inttoptr slot.
         if (v->getType()->isStructTy()) {

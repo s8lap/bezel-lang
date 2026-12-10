@@ -2811,6 +2811,24 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
     // sharing fixes.
     auto encodeValue = [&](llvm::Value* v) -> llvm::Value* {
         v = liftDictValueToNullableStruct(v, valTy, valueExpr);
+        // fix #10556 (§5.1, v0.361): the value must be CONVERTED to the
+        // DECLARED value type V before it is encoded into the value slot —
+        // §5.1's implicit numeric conversion, the VALUE slot's twin of the
+        // KEY slot's `coerceDictKeyToKeyType` (fix #6541).
+        //
+        // Without it the value kept its SOURCE width and encoding and the
+        // read back decoded it as V: `d["a"] := 1` at a
+        // `Dictionary<string, double>` stored the 4-byte `int` 1 and read
+        // back 5e-324 (the `int` BITS decoded as a `double`), and
+        // `d["a"] := -1` at a `Dictionary<string, long>` stored the
+        // ZERO-EXTENDED `int` and read back 4294967295 (the sign lost).
+        // MEASURED on the base (r30-c1).
+        //
+        // The conversion runs BEFORE the boxing decision below, so a widening
+        // that produces a STRUCT (§5.1's `int` → `decimal`) is boxed as the
+        // decimal it now is — on the base the `int` was stored as the scalar
+        // slot and the read back loaded a 16-byte decimal out of it (a SEGV).
+        v = coerceDictValueToValueType(v, valTy, valueExpr);
         // fix #3780 (§4.8 / §28.9, v0.286): route the boxing decision through
         // the #3770/#3768 shared predicate instead of this arm's own
         // `(valRec || valNullableVal) && isStructTy()` copy — see

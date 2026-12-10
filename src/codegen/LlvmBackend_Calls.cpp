@@ -14196,6 +14196,29 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             if (valNullableVal && v->getType()->isStructTy() &&
                 v->getType() != nullableValueStructTy(valTy))
                 v = wrapNullableValue(valTy, v);  // inner record → {i8=1, record}
+            // fix #10556 (§5.1, v0.361): the value must be CONVERTED to the
+            // DECLARED value type V before it is encoded into the value slot —
+            // §5.1's implicit numeric conversion, the VALUE slot's twin of
+            // the KEY slot's `coerceDictKeyToKeyType` (fix #6541).
+            //
+            // Without it the value kept its SOURCE width and encoding and the
+            // read back decoded it as V: `d.Add("a", 1)` at a
+            // `Dictionary<string, double>` stored the 4-byte `int` 1 and read
+            // back 5e-324 (the `int` BITS decoded as a `double`), and
+            // `d.Add("a", -1)` at a `Dictionary<string, long>` stored the
+            // ZERO-EXTENDED `int` and read back 4294967295 (the sign lost).
+            // MEASURED on the base (r30-c1).
+            //
+            // The conversion runs BEFORE the boxing decision below, so a
+            // widening that produces a STRUCT (§5.1's `int` → `decimal`) is
+            // boxed as the decimal it now is — on the base the `int` was
+            // stored as the scalar slot and the read back loaded a 16-byte
+            // decimal out of it (a SEGV).
+            //
+            // `valueExpr` is the value argument expression (the one
+            // `boxValueNeedsStringRetain` above consults), so the SOURCE's
+            // signedness decides the widening direction (§5.1 / issue #410).
+            v = coerceDictValueToValueType(v, valTy, valueExpr);
             // fix #685 / §4.4: any struct-typed value (record, nullable-record, and
             // primitive structs such as decimal { i32×4 }) must be heap-boxed —
             // they are too wide for the scalar inttoptr void* slot and ZExt is

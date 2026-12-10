@@ -8179,6 +8179,85 @@ private:
         return coerceNumericToType(k, want, srcUns);
     }
 
+    // fix #10535 / #10556 (§5.1, v0.361): §5.1's implicit numeric conversion
+    // to a TARGET type — the ONE numeric widening every collection slot
+    // applies before it stores its element or its value.
+    //
+    // `targetRef` is the TARGET type (a collection's declared element type, a
+    // dictionary's declared VALUE type) and `targetExpr` the SOURCE
+    // expression, whose SIGNEDNESS decides the int→int and int→FP widening
+    // direction (§5.1 / issue #410): a SIGNED source sign-extends (SExt /
+    // SIToFP), an UNSIGNED one zero-extends (ZExt / UIToFP).
+    //
+    // A pair §5.1's table does not relate is returned UNCHANGED — the same
+    // posture `coerceNumericToType` takes, so a reference / record / string
+    // value is never reinterpreted, and an already-matching pair is a no-op.
+    //
+    // ONE implementation, so the literal paths and the value slot cannot
+    // drift: the collection-literal element path calls it (fix #10535 — the
+    // Set literal applied NO conversion at all), and the dictionary's VALUE
+    // slot calls it (fix #10556 — the value slot applied NO conversion at
+    // all, so `Dictionary<string, double> := ["a": 1]` stored the 4-byte
+    // `int` and read back 5e-324, and `Dictionary<string, long> :=
+    // ["a": -1]` stored the ZERO-EXTENDED `int` and read back 4294967295).
+    llvm::Value* coerceNumericToTargetType(llvm::Value* ev,
+                                            const sema::TypeRef* targetRef,
+                                            const ast::Expr* targetExpr) {
+        if (!ev || !targetRef) return ev;
+        llvm::Type* want = lowerTypeRef(targetRef);
+        if (!want || ev->getType() == want) return ev;
+        return coerceNumericToType(ev, want,
+                                   targetExpr && isUnsignedTargetExpr(*targetExpr));
+    }
+
+    // fix #10556 (§5.1, v0.361): the dictionary's VALUE slot's twin of
+    // `coerceDictKeyToKeyType` above — §5.1's implicit numeric conversion to
+    // the DECLARED value type V, applied before the value is encoded into the
+    // slot.
+    //
+    // The KEY slot applies §5.1 (fix #6541); the VALUE slot applied NONE: the
+    // value was stored with its SOURCE width and encoding and the read back
+    // decoded it as V. MEASURED on the base (r30-c1):
+    //
+    //   Dictionary<string, double> := ["a": 1]   ->  5e-324      (must be 1)
+    //   Dictionary<string, long>   := ["a": -1]  ->  4294967295  (must be -1)
+    //
+    // — the first because the `int` 1 was stored as the `int` BITS and
+    // decoded as a `double`, the second because the `int` -1 was
+    // ZERO-EXTENDED into the `long` slot (the sign was lost).
+    //
+    // `valTy` is the DECLARED value type V and `valueExpr` the value
+    // expression, whose signedness picks the widening direction (§5.1 /
+    // issue #410: int → long SIGN-extends, int → double SIGN-converts).
+    //
+    // Scope: a NUMERIC V only. A NULLABLE V is carried by the tagged
+    // `{i8,T}` lift (`liftDictValueToNullableStruct`), which widens the
+    // payload to the carrier's own width itself (§7.2 / §5.1), so the
+    // conversion is the NON-nullable half only; a reference / record V is
+    // left alone (declining is the same posture `coerceNumericToType`
+    // takes).
+    //
+    // §5.1's CONSTANT NARROWING is the mirror and is already decided in
+    // sema: a constant that does NOT fit V's range is a compile error at the
+    // conversion site, and a constant that DOES fit is RE-TYPED to V
+    // (`narrowIntConstantToTarget`), so `lowerExpr` lowers it at the
+    // narrowed width — so no Trunc is emitted here, and a non-constant
+    // narrowing is on §5.1's never-implicit list and is rejected before
+    // codegen.
+    llvm::Value* coerceDictValueToValueType(llvm::Value* v,
+                                             const sema::TypeRef* valTy,
+                                             const ast::Expr* valueExpr) {
+        if (!v || !valTy) return v;
+        if (valTy->nullable) return v;
+        // §14.1: inside a monomorphized generic body the dictionary's V is
+        // still the PLACEHOLDER type parameter (`T`), so it is resolved
+        // through the ACTIVE substitution before the target's LLVM type is
+        // read — the same resolution `genericBackingType` does for the key
+        // / element slot (fix #567).
+        return coerceNumericToTargetType(v, resolveTypeParamRef(valTy),
+                                         valueExpr);
+    }
+
     // fix #10023 (spec §17.5, stdlib §4.8, v0.361): §4.8's ENTRY-SHAPED
     // `Dictionary<K, V>` members — the `ICollection<DictionaryEntry<K, V>>`
     // forms (`Add(entry)` / `Contains(entry)` / `Remove(entry)`) — are ONE
