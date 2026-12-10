@@ -196,6 +196,67 @@ enum class StdlibValueBuiltinIfaceConformance { Conforms, Rejects, Defer };
 StdlibValueBuiltinIfaceConformance stdlibValueBuiltinConformsToBuiltinIface(
     const TypeRef* arg, const TypeRef* bound, SemaContext* ctx);
 
+// fix #10467 (spec §14.2 *Interface conformance* rules 1-4 and 7,
+// spec §9.7 / §28.2, v0.361): does this CANDIDATE type argument conform to
+// this DECLARATION-LESS BUILT-IN interface bound?
+//
+// THE DECLARATION-LESS FAMILY. The built-in interfaces that carry NO
+// synthesized declaration — `IEnumerable<T>`, `IFormattable`, `IDisposable`,
+// `IList<T>`, `ISerializable`, … — are the reserved built-in interface heads
+// (`common::isBuiltinInterfaceHead`, src/common/BuiltinRegistry.cpp). The
+// compiler mints a `TypeSymbol` for only a CLOSED set of built-in interfaces
+// (`SemaContext::isSynthesizedBuiltinInterfaceName`: `IComparable`,
+// `IEquatable`, `IEqualityComparer`, `IReadOnlySpan`, `INumber`, `ISteppable`,
+// `IParsable`, `IFailure`), so every head outside that set resolves to a
+// Named ref with `declaration == nullptr`.
+//
+// THE DEFECT THIS ANSWERS. Both §14.2 sites DEFER a declaration-less bound
+// ("Built-in bounds/args carry no base-type chain here; defer to avoid false
+// positives" — the naming site's own words), and the deferral was written for
+// the shapes the compiler's own tables decide (`Array<int>` conforms to
+// `IEnumerable<int>` by its standard-library declaration). No table decided
+// the question for a USER-declared RECORD, a USER-declared CLASS, or a STDLIB
+// VALUE BUILTIN, so those candidates were admitted SILENTLY:
+//
+//   * a RECORD that lists no interface at all was admitted at
+//     `where T: IEnumerable<int>` and at `where T: IFormattable`, while a
+//     `string` at the same bound was REFUSED (#10467) — §14.2 rule 2 admits a
+//     record only when it "lists I (or any interface extending I) in its
+//     inheritance clause";
+//   * a STDLIB VALUE BUILTIN (`TimeSpan`) was admitted at
+//     `where T: IDisposable`, while a plain record at the same bound was
+//     REFUSED — that is #10466's half of this family, and this predicate
+//     DEFERS the stdlib value builtins so the two halves cannot overlap.
+//
+// The verdict is three-valued, so a shape this predicate cannot decide is
+// DEFERRED (the house rule: a refusal needs a decided answer, never a guess):
+//
+//   * `Conforms` — the candidate conforms, by §14.2's own rules;
+//   * `Rejects` — the candidate does NOT conform, by §14.2's own rules;
+//   * `Defer` — the question is not this predicate's to answer: the bound is
+//     not a declaration-less built-in interface, the candidate is a PRIMITIVE
+//     (§14.2 rule 5 — the primitives' own standard-library declarations,
+//     #1867 / #8796 / #10486), a TYPE PARAMETER (rule 6), a FUNCTION TYPE /
+//     INLINE ARRAY / UNIT type (#10104 / #10139), a NULLABLE argument (§14.2
+//     admits no nullable argument at a type bound — #10500), a built-in
+//     generic (`Array<int>` — the compiler's own collection table), or the
+//     SERIALIZATION vocabulary (`ISerializable` / `IDeserializable`, which
+//     #2349's stdlib §2.14 / §2.15 arm owns at the call site).
+//
+// THE STANDARD LIBRARY'S DECLARATIONS are #10466's table — the stdlib value
+// builtins' own declarations, read for their conformance to this family — and
+// this predicate DEFERS the stdlib value builtins.
+//
+// Exposed as a free function so the type NAMING site
+// (`Resolver::checkOneConstraint`, src/sema/TypeResolution_Checks.cpp) and
+// the type-argument CALL site (`ExprTC::checkMethodGenericConstraints`,
+// src/sema/ExprTypecheck_Calls.cpp) read the SAME answer and the two cannot
+// drift.
+enum class DeclLessBuiltinIfaceConformance { Conforms, Rejects, Defer };
+
+DeclLessBuiltinIfaceConformance candidateConformsToDeclLessBuiltinIface(
+    const TypeRef* arg, const TypeRef* bound);
+
 // fix #10486 (spec §14.2 *Interface conformance* rule 5, stdlib §2.8 / §2.9 /
 // §9, v0.361): does this PRIMITIVE type argument conform to this COMPARISON
 // interface bound — `IComparable<Q>` / `IEquatable<Q>` — judged by the

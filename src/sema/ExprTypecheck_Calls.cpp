@@ -10361,6 +10361,44 @@ void ExprTC::checkGenericMethodConstraints(
                     report(std::string(bound->headName()));
                     continue;
                 }
+                // fix #10467 (§14.2 *Interface
+                // conformance*, v0.361): a CANDIDATE at a
+                // DECLARATION-LESS BUILT-IN interface bound
+                // (`IEnumerable<int>`, `IFormattable`,
+                // `IDisposable`, …) is judged by the SHARED
+                // predicate `candidateConformsToDeclLessBuiltinIface`
+                // (sema/TypeBoundConformance.hpp), so the type
+                // NAMING site reads the same answer and the two
+                // cannot drift.
+                //
+                // THE DEFECT. The arms above decided the
+                // PRIMITIVE case (#8796) and the RECORD / ENUM
+                // case at the DISPOSAL family (§9.7). Nothing
+                // here decided the question for a USER-DECLARED
+                // record or class at a collection or formattable
+                // bound, so those were admitted SILENTLY.
+                //
+                // MEASURED on r30-c1 (588101359):
+                // `Helper.Make<PlainRec>()` at
+                // `where T: IEnumerable<int>` and at
+                // `where T: IFormattable` compiled with NO
+                // diagnostic — while the SAME record at
+                // `where T: IDisposable` was REFUSED.
+                //
+                // The predicate reads §14.2's own rules — a
+                // candidate conforms by listing the interface
+                // (or an interface extending it), and a record
+                // never conforms to the built-in DISPOSAL family
+                // (§9.7) — so every built-in the standard
+                // library DECLARES as implementing the interface
+                // keeps its admission.
+                if (bound &&
+                    candidateConformsToDeclLessBuiltinIface(
+                        argRef, boundSubst ? boundSubst : bound) ==
+                        DeclLessBuiltinIfaceConformance::Rejects) {
+                    report(std::string(bound->headName()));
+                    continue;
+                }
                 // §14.2 type-parameter bound (`where T: U`):
                 // the bound is another type parameter — of this
                 // method (a sibling parameter) or, since #8663,

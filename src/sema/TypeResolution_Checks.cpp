@@ -13392,6 +13392,134 @@ PrimComparisonIfaceConformance primitiveConformsToComparisonIface(
     return PrimComparisonIfaceConformance::Rejects;
 }
 
+// fix #10467 (spec §14.2 *Interface conformance* rules 1-4 and 7,
+// spec §9.7 / §28.2, v0.361): does this CANDIDATE type argument conform to
+// this DECLARATION-LESS BUILT-IN interface bound?
+//
+// The full rationale and the standard library's table live at the declaration
+// (sema/TypeBoundConformance.hpp). The shape of the answer:
+//
+//   * the BOUND must be a DECLARATION-LESS built-in interface — a Named ref
+//     with no synthesized declaration whose head is one of the reserved
+//     built-in interface heads (`common::isBuiltinInterfaceHead`). A bound
+//     naming a TYPE PARAMETER (`where T: U`) is a MARKER and belongs to
+//     §14.2 *Type-parameter bounds*; a SYNTHESIZED built-in interface
+//     (`IComparable<T>`, `IEquatable<T>`, …) is #8755's / #10486's answer;
+//     a USER-declared bound is `argSatisfiesTypeBound`'s answer;
+//   * the CANDIDATE must be a CONCRETE Named ref. A PRIMITIVE is §14.2 rule
+//     5's answer (#1867 / #8796 / #10486), a TYPE PARAMETER is rule 6's, and
+//     a FUNCTION TYPE / INLINE ARRAY / UNIT type is #10104's / #10139's.
+//
+// The candidate's own KIND then decides, by §14.2's own rules:
+//
+//   * a USER-declared CLASS (rule 1) — it conforms when it lists the
+//     interface (or an interface extending it), when it inherits from a class
+//     that conforms, and at EVERY head of the built-in DISPOSAL FAMILY, which
+//     admits every class ("every class conforms to `IDisposable` without
+//     listing it" — §28.2; stdlib §2.10 reads the family as one bound);
+//   * a USER-declared RECORD / ENUM / CHOICE (rules 2, 4 and 7) — it conforms
+//     when it lists the interface (or an interface extending it), and it
+//     NEVER conforms to the built-in DISPOSAL family (§9.7: "Records cannot
+//     have destructors, `owned` fields, or implement `IDisposable` — directly
+//     or through an interface extending it");
+//   * a USER-declared INTERFACE (rule 3) — it conforms when the interface is
+//     in its extension chain;
+//   * a STDLIB VALUE BUILTIN (rule 2, read at the standard library's own
+//     declaration) — DEFERRED: that arm is #10466's half of this family.
+////
+// WHAT IS NOT CHECKED HERE, AND WHY. §14.2 rule 2 also requires the record to
+// "declare matching members" — the member-shape half of the rule, which no
+// arm of either site reads for a declaration-less bound. It is left alone:
+// the conformance QUESTION (does the candidate conform at all?) is decided
+// here, and the member-shape question is a separate one that a refusal here
+// would answer by accident.
+//
+// The INSTANTIATION is not compared either — the head is the whole question
+// this predicate asks, so a candidate that lists `IEnumerable<char>` at
+// `IEnumerable<int>` is admitted here exactly as it is today. The
+// instantiation-level question ("a type satisfies an interface bound only by
+// conforming to that interface at that instantiation", §14.2) is a separate
+// defect.
+DeclLessBuiltinIfaceConformance candidateConformsToDeclLessBuiltinIface(
+    const TypeRef* arg, const TypeRef* bound) {
+    if (!arg || !bound) return DeclLessBuiltinIfaceConformance::Defer;
+    // The BOUND: a Named ref with NO synthesized declaration whose head is one
+    // of the reserved built-in interface heads.
+    if (bound->kind != TypeRef::Kind::Named || bound->declaration)
+        return DeclLessBuiltinIfaceConformance::Defer;
+    if (bound->nullable || bound->isResolvedTypeParam())
+        return DeclLessBuiltinIfaceConformance::Defer;
+    const std::string_view head = bound->headName();
+    if (!common::isBuiltinInterfaceHead(head))
+        return DeclLessBuiltinIfaceConformance::Defer;
+    // The SERIALIZATION vocabulary has its own owner: #2349's stdlib §2.14 /
+    // §2.15 arm at the CALL site decides `ISerializable` / `IDeserializable`
+    // by the candidate's own declaration and by its recognized factory, and
+    // the naming site's answer for that pair is a separate question.
+    // Deferring keeps the two sites from answering the same bound
+    // differently.
+    if (head == "ISerializable" || head == "IDeserializable")
+        return DeclLessBuiltinIfaceConformance::Defer;
+    // The CANDIDATE: a CONCRETE Named ref. A NULLABLE argument satisfies no
+    // type bound (§14.2), and the nullable shape's own conformance question
+    // is a separate defect (#10500) — so it defers here.
+    if (arg->kind != TypeRef::Kind::Named || arg->nullable)
+        return DeclLessBuiltinIfaceConformance::Defer;
+    // A STDLIB VALUE BUILTIN — a compiler-intrinsic value type the standard
+    // library declares as a `public record` (§14.2 rule 2, read at the
+    // standard library's own declaration) — is #10466's half of this family,
+    // and it DEFERS here: the standard library's own table of what each of
+    // them declares is that issue's, not this one's.
+    if (isStdlibValueBuiltinType(arg))
+        return DeclLessBuiltinIfaceConformance::Defer;
+    // A USER-DECLARED candidate — §14.2 rules 1-4 and 7 read its OWN
+    // declaration's inheritance clause (or its extension chain).
+    const TypeSymbol* decl = arg->declaration;
+    if (!decl || !isUserDeclaredTypeSym(decl))
+        return DeclLessBuiltinIfaceConformance::Defer;
+    switch (decl->kind) {
+        case ast::TypeDeclKind::Class:
+            // §14.2 rule 1: a class "conforms implicitly — every class
+            // conforms to `IDisposable` without listing it" (§28.2) — and the
+            // built-in DISPOSAL FAMILY is that implicit conformance's
+            // closure: EVERY head of it (`IDisposable`, `IAsyncDisposable`,
+            // `IEnumerator<T>`, `IAsyncEnumerator<T>`, the four owning heads
+            // and the two owning-collection heads) admits every class.
+            //
+            // stdlib §2.10 states the family as ONE bound: "The constraint
+            // `where T: IDisposable` admits every class …, no records (records
+            // cannot implement `IDisposable` per language spec §9.7), and the
+            // interfaces that extend `IDisposable` directly or transitively —
+            // including `IAsyncDisposable`, `IEnumerator<T>`,
+            // `IAsyncEnumerator<T>`." And #7457 pins it on the class side:
+            // "a CLASS type argument must still be ADMITTED against every
+            // family head — the fix must not over-reject"
+            // (tests/sema/disposal_family_bound_record_7457_test.cpp).
+            //
+            // The OTHER heads are not in the family, so a class must LIST the
+            // interface there — §14.2 rule 1's first clause.
+            if (common::isBuiltinDisposalFamilyHead(head))
+                return DeclLessBuiltinIfaceConformance::Conforms;
+            break;
+        case ast::TypeDeclKind::Record:
+        case ast::TypeDeclKind::Enum:
+        case ast::TypeDeclKind::Choice:
+            // §9.7 (a record), §10.5 (an enum), §35.8 (a choice): none of
+            // them can implement the built-in DISPOSAL family.
+            if (common::isBuiltinDisposalFamilyHead(head))
+                return DeclLessBuiltinIfaceConformance::Rejects;
+            break;
+        case ast::TypeDeclKind::Interface:
+            break;
+    }
+    // The candidate lists the interface — in its own inheritance clause or
+    // through a user interface that extends it (§14.2 rules 1-4 and 7: "lists
+    // I (or any interface extending I) in its inheritance clause").
+    return inheritsBuiltinInterface(decl, head)
+               ? DeclLessBuiltinIfaceConformance::Conforms
+               : DeclLessBuiltinIfaceConformance::Rejects;
+}
+
 // fix #8590 (spec §14.2 *Interface conformance* rule 2, v0.357): do the bound's
 // instantiation argument and the CANDIDATE's own instantiation of the same
 // interface name the SAME type?
@@ -15167,6 +15295,39 @@ void Resolver::checkOneConstraint(SourceLocation useSite,
         // to U's own satisfies the bound, and any of these three shapes may be
         // U's own substitution.
         if (typeArgConformsToNoInterface(arg, bound)) {
+            report(boundText());
+            return;
+        }
+        // fix #10467 / #10466 (§14.2 *Interface conformance*, v0.361): a
+        // CANDIDATE at a DECLARATION-LESS BUILT-IN interface bound
+        // (`IEnumerable<int>`, `IFormattable`, `IDisposable`, …) is judged by
+        // the SHARED predicate `candidateConformsToDeclLessBuiltinIface`
+        // (sema/TypeBoundConformance.hpp), so the type-argument CALL site
+        // reads the same answer.
+        //
+        // The deferral below was written for the shapes the compiler's own
+        // tables decide — "Built-in bounds/args carry no base-type chain here;
+        // defer to avoid false positives" — and it decided the question for
+        // NO user-declared candidate and for NO stdlib value builtin, so
+        // those were admitted SILENTLY.
+        //
+        // MEASURED on r30-c1 (588101359): `Repo<PlainRec>` at
+        // `where T: IEnumerable<int>` and at `where T: IFormattable` compiled
+        // with NO diagnostic — while the SAME record at `where T: IDisposable`
+        // was REFUSED (§9.7) and a `string` at `IEnumerable<int>` was REFUSED
+        // (#8796) — so the answer depended on the bound, not on the
+        // candidate. `Repo<TimeSpan>` at `where T: IDisposable` compiled with
+        // NO diagnostic too, while a plain record at the same bound was
+        // REFUSED.
+        //
+        // The predicate reads §14.2's own rules — a candidate conforms by
+        // listing the interface (or an interface extending it), and a record
+        // never conforms to the built-in DISPOSAL family (§9.7) — so every
+        // built-in the standard library DECLARES as implementing the
+        // interface keeps its admission, and only the ones it does not
+        // declare are refused.
+        if (candidateConformsToDeclLessBuiltinIface(arg, bound) ==
+            DeclLessBuiltinIfaceConformance::Rejects) {
             report(boundText());
             return;
         }
