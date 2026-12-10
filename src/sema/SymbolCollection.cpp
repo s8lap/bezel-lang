@@ -1104,6 +1104,25 @@ std::string_view formalParamDefaultText(const ConstructorSymbol& cs,
     return {};
 }
 
+// fix #10554 (§22.5 / §15.4, v0.361): see Symbol.hpp for the
+// contract. The IMPORT-only companion of `formalParamDefaultText` — the
+// re-parsed default-value EXPRESSION the module loader published beside the
+// imported `ParameterSymbol` (`SemaContext::importedParamDefaultExpr`).
+//
+// A collection literal is not foldable (it has no constant form), so the
+// importer needs the literal's SYNTAX; this is where the two sides meet —
+// sema's admission check asks "can this default be materialized?", and the
+// answer for a collection literal is "yes, because the loader re-parsed it".
+const ast::Expr* formalParamDefaultExpr(SemaContext& ctx,
+                                         const MethodSymbol& ms,
+                                         std::size_t pos) {
+    if (methodDeclParam(ms, pos)) return nullptr;  // a local formal carries
+                                                    // the AST expression
+    if (const ParameterSymbol* p = methodSymParam(ms, pos))
+        return ctx.importedParamDefaultExpr(p);
+    return nullptr;
+}
+
 // See Symbol.hpp. The admitted set is exactly what `renderConstExpr` emits for a
 // LITERAL: an integer/float literal (possibly signed, and possibly the result of
 // its literal-arithmetic fold), a quoted string, a char literal, `true`/`false`,

@@ -2293,6 +2293,24 @@ std::string_view formalParamDefaultText(const MethodSymbol& ms,
 std::string_view formalParamDefaultText(const ConstructorSymbol& cs,
                                         std::size_t pos);
 
+// fix #10554 (§22.5 / §15.4, v0.361): the IMPORT-only companion of
+// `formalParamDefaultText` — the formal's default-value EXPRESSION, re-parsed
+// by the module loader from the wire text.
+//
+// A COLLECTION LITERAL has no constant-folded form: §15.4 makes the
+// PARAMETER's declared type the literal's target type, so the importer has to
+// LOWER the literal against that type rather than fold a constant. The
+// exporter therefore carries the literal's SYNTAX (as text), and the loader
+// re-parses it into an `ast::Expr`, published beside the imported
+// `ParameterSymbol` (`SemaContext::importedParamDefaultExpr`).
+//
+// IMPORT-only by construction, exactly like `formalParamDefaultText`: a local
+// formal carries the real `ast::Expr` on its `ast::Param`, so this returns
+// null for one and the local machinery lowers that expression directly.
+const ast::Expr* formalParamDefaultExpr(SemaContext& ctx,
+                                         const MethodSymbol& ms,
+                                         std::size_t pos);
+
 // Can an IMPORTED formal's exported default text be materialized at a call site
 // that omits the argument?
 //

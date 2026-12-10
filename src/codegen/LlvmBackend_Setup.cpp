@@ -968,6 +968,47 @@ llvm::Value* Emitter::importedDefaultArgValue(const sema::MethodSymbol& ms,
                                               std::size_t pos) {
     const sema::TypeRef* pt = sema::formalParamResolvedType(ms, pos);
     const std::string text(sema::formalParamDefaultText(ms, pos));
+    // fix #10554 (§22.5 / §15.4, v0.361): a COLLECTION-LITERAL default.
+    //
+    // The default crosses the boundary as TEXT, and a collection literal has
+    // no constant-folded form — §15.4 makes the PARAMETER's declared type the
+    // literal's target type, so the importer LOWERs it rather than folding a
+    // constant. The module loader re-parsed the wire text into the literal's
+    // SYNTAX and published it beside the imported parameter
+    // (`SemaContext::importedParamDefaultExpr`), so this arm materializes it
+    // against the formal's declared type — through the very helpers the
+    // same-module twin's literal goes through.
+    //
+    // It runs BEFORE the materializability backstop below, because that
+    // backstop is a TEXT test (`importedDefaultTextIsMaterializable`) and a
+    // collection literal is not a foldable text.
+    if (const ast::Expr* defaultExpr = sema::formalParamDefaultExpr(ctx_, ms, pos)) {
+        const auto* lit =
+            dynamic_cast<const ast::CollectionLiteralExpr*>(defaultExpr);
+        if (!lit) {
+            ctx_.diagnostics().report(
+                Severity::Error, SourceLocation{},
+                std::string("call to imported `") + std::string(ms.name) +
+                    "` omits parameter `" +
+                    std::string(sema::formalParamName(ms, pos)) +
+                    "`, whose default the dependency's metadata carried as a "
+                    "collection literal that did not re-parse as one — pass the "
+                    "argument explicitly (§22.5, §15.4, #10554)");
+            return nullptr;
+        }
+        llvm::Value* v = importedCollectionLiteralForFormal(
+            lit, pt, sema::formalParamModifier(ms, pos));
+        if (v) return v;
+        ctx_.diagnostics().report(
+            Severity::Error, SourceLocation{},
+            std::string("call to imported `") + std::string(ms.name) +
+                "` omits parameter `" +
+                std::string(sema::formalParamName(ms, pos)) +
+                "`, whose collection-literal default cannot be materialized "
+                "against the parameter's declared type — pass the argument "
+                "explicitly (§22.5, §15.4, #10554)");
+        return nullptr;
+    }
     // Backstop, not the gate: sema's `checkImportedCallArity` refuses the
     // omission for exactly the texts this cannot fold, using the SAME predicate
     // (`sema::importedDefaultTextIsMaterializable`). Reaching here with an
@@ -76035,6 +76076,98 @@ llvm::Value* Emitter::materializeCollectionLiteralForArg(
     // it falls through to materializeUserTypeCollectionLiteral, which handles
     // the §15.4.1 user-type opt-in (`FromCollectionLiteral` static factory).
     return materializeHeapCollectionLiteral(cl, collTy);
+}
+
+// fix #10554 (§22.5 / §15.4 / §15.1 / §28.3, v0.361): the ONE
+// materialization of a COLLECTION LITERAL against an IMPORTED formal's
+// declared type — the body of the §22.5 METHOD-parameter default channel.
+//
+// §15.4: "A collection literal has no standalone type. It is well-typed only
+// in a context that provides the target type" — and the formal's declared type
+// IS that target type, on BOTH sides of the module boundary. So the importing
+// compilation lowers the re-parsed literal exactly as the defining module
+// lowered its own literal: the same `materializeCollectionLiteralForArg` the
+// same-module twin's EXPLICIT argument goes through, and the same §28.3
+// ownership rules the same-module twin's omitted-default fill applies.
+//
+// §22.5 "Evaluation timing" makes the default a FRESH materialization per
+// call, and §28.3 makes it a fresh owned production on the CALLER's side of
+// the call: a plain (borrowing) formal leaves the caller owning it — the
+// scope-end disposal the explicit-argument arm registers (#999) and the
+// primary-constructor default path registers (#7046). An `owned` formal takes
+// ownership (§22.3 / §28.8) and the callee discharges it, so there is no
+// caller-side disposal; an INLINE-array target is a §15.1 VALUE type with no
+// allocation to release, so it has none either (fix #10214).
+llvm::Value* Emitter::importedCollectionLiteralForFormal(
+        const ast::CollectionLiteralExpr* lit,
+        const sema::TypeRef* formalTy,
+        std::string_view formalMod) {
+    if (!lit || !formalTy) return nullptr;
+    llvm::Value* v = nullptr;
+    // fix #5328 item 2 / §15.4 / §15.1: an INLINE-ARRAY formal `[N]T`
+    // receiving a literal `[e1, …, eN]`. `materializeCollectionLiteralForArg`
+    // handles the HEAP collections; for an inline array it returns null —
+    // but §15.4 explicitly lists inline arrays as admissible targets, so the
+    // aggregate is built IN PLACE, exactly as the same-module twin's
+    // explicit-argument arm does (`buildOrderedArgs`) and as the imported
+    // callee's own explicit-argument arm does (#5328).
+    if (formalTy->kind == sema::TypeRef::Kind::InlineArray && !lit->isDict) {
+        if (auto* aty = llvm::dyn_cast<llvm::ArrayType>(
+                lowerTypeRef(formalTy))) {
+            llvm::AllocaInst* slot = entryAlloca(aty);
+            // The aggregate is zeroed FIRST: §15.4 requires the literal to
+            // carry EXACTLY N elements, but sema checks that only at the
+            // local-declaration position, so a SHORTER literal can still reach
+            // here — its tail then holds the zero default, exactly as the
+            // explicit-argument arm's zeroed slot holds it (#1382).
+            builder_.CreateStore(
+                llvm::ConstantAggregateZero::get(aty), slot);
+            llvm::Type* elemTy = aty->getElementType();
+            // The loop is bounded by the declared extent, so an OVER-long
+            // literal cannot write past the aggregate (the explicit-argument
+            // arm's own bound, #1382).
+            for (std::size_t k = 0;
+                 k < lit->elements.size() && k < aty->getNumElements(); ++k) {
+                if (!lit->elements[k]) continue;
+                llvm::Value* ev = lowerExpr(*lit->elements[k]);
+                if (!ev) continue;
+                if (ev->getType() != elemTy &&
+                    ev->getType()->isIntegerTy() && elemTy->isIntegerTy()) {
+                    unsigned eb = ev->getType()->getIntegerBitWidth();
+                    unsigned db = elemTy->getIntegerBitWidth();
+                    ev = db > eb ? builder_.CreateSExt(ev, elemTy)
+                                 : builder_.CreateTrunc(ev, elemTy);
+                }
+                // §15.1: an element of NULLABLE-VALUE type (`[3]int?`)
+                // occupies the tagged `{hasValue, T}` slot, so the element is
+                // wrapped into it — the EXPLICIT-argument arm's own conversion
+                // (#1382), which is also the one the shared "materialize
+                // against this target type" helper does NOT do (#10215).
+                builder_.CreateStore(
+                    coerceToNullableSlot(elemTy, ev),
+                    builder_.CreateGEP(aty, slot,
+                                       {builder_.getInt32(0),
+                                        builder_.getInt32(
+                                            static_cast<unsigned>(k))}));
+            }
+            v = builder_.CreateLoad(aty, slot);
+        }
+    }
+    // The HEAP-collection family (§15.4): the SAME materializer the
+    // same-module twin's explicit argument goes through, so the imported and
+    // the same-module calls produce the same collection.
+    if (!v) v = materializeCollectionLiteralForArg(lit, formalTy);
+    if (!v) return nullptr;
+    if (formalMod != "owned" &&
+        formalTy->kind != sema::TypeRef::Kind::InlineArray &&
+        !disposeStack_.empty()) {
+        llvm::AllocaInst* slot = entryAllocaNullPtr();
+        builder_.CreateStore(v, slot);
+        if (smStateStruct_) asyncHandlerSpillSlots_.push_back(slot);
+        disposeStack_.back().push_back(
+            buildCollectionTempDisposal(slot, formalTy));
+    }
+    return v;
 }
 
 

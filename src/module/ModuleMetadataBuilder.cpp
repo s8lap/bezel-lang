@@ -422,6 +422,30 @@ std::string renderConstExpr(const ast::Expr* e, sema::SemaContext* ctx) {
     return "";
 }
 
+// fix #10536 / #10554 (§22.10 / §22.5 / §15.4, v0.361): the
+// import-side default-text CHANNELS, and which of them can carry a
+// COLLECTION LITERAL.
+//
+// A collection literal has no constant-folded form — §15.4 makes the
+// PARAMETER's declared type its target type, so the importer has to LOWER the
+// literal against that type rather than fold a constant. So the literal can
+// only cross the boundary as TEXT, and only on a channel whose importer
+// RE-PARSES that text and lowers it.
+//
+// The channels whose importer folds the text as a SCALAR constant
+// (`foldImportedConstText`) keep `renderConstExpr`'s scalar shapes exactly as
+// before: rendering the literal into them would put text on the wire that no
+// consumer can use — inert bytes and a changed module hash — for no gain.
+// That is the #10536 precedent, applied to the §22.5 PARAMETER channels.
+enum class DefaultTextChannel {
+    // The importer folds this channel's text as a SCALAR constant
+    // (`foldImportedConstText`), which cannot express a collection literal.
+    ScalarOnly,
+    // The importer re-parses this channel's text into an `ast::Expr` and
+    // lowers it against the parameter's declared type (§15.4).
+    Lowerable,
+};
+
 // fix #10536 (§22.10 / §22.5 / §15.4, v0.361): is a rendered default-value
 // text a LITERAL the importer can evaluate on its own?
 //
@@ -445,10 +469,64 @@ bool renderedDefaultIsLiteralValue(const std::string& text) {
            c == '\'';
 }
 
-// fix #10536 (§22.10 "primary constructors" / §22.5 "Optional parameters and
-// named arguments" / §15.4 "Collection literals", v0.361): the §22.10
-// primary-constructor parameter's default-value EXPRESSION, rendered for the
-// IMPORT side — `renderConstExpr` plus the COLLECTION-LITERAL arm.
+// fix #10536 / #10554 (§22.10 / §22.5 / §15.4, v0.361): render a
+// COLLECTION LITERAL as the Bezel source the importer re-parses.
+//
+// The sequence form and the dictionary form are distinguished by what follows
+// the first element (A.7 `CollectionLiteral`: a `:` means dict form, `,`/`]`
+// means sequence form), which is exactly how the importer's re-parse reads it
+// back — so the two forms need no separate encoding.
+//
+// Each ELEMENT is a literal VALUE: a scalar literal (folded by
+// `renderConstExpr`, so a const reference inside the literal travels as its
+// value and a bare NAME does not travel at all — the #3213 rule) or a NESTED
+// collection literal (rendered by this same arm, recursively). §15.4's element
+// list is a list of VALUES, and a nested literal is one.
+//
+// An element that is neither (a name, a call, an arithmetic expression on
+// names) makes the WHOLE default unrenderable — the empty text, which the
+// importer reads as "no default": the safe direction #3202's comment
+// documents.
+std::string renderCollectionLiteralText(const ast::CollectionLiteralExpr* cl,
+                                        sema::SemaContext* ctx) {
+    if (!cl) return "";
+    std::string out = "[";
+    for (std::size_t i = 0; i < cl->elements.size(); ++i) {
+        if (i) out += ", ";
+        if (cl->isDict) {
+            // A dictionary literal's KEY slot is a borrow slot (§28.11), and
+            // the key is part of the literal's value — so it is rendered with
+            // the same rules as the value.
+            if (i >= cl->keys.size() || !cl->keys[i]) return "";
+            const std::string key =
+                renderConstExpr(cl->keys[i].get(), ctx);
+            if (!renderedDefaultIsLiteralValue(key)) return "";
+            out += key;
+            out += ": ";
+        }
+        if (!cl->elements[i]) return "";
+        // The element is a scalar literal or a NESTED collection literal. The
+        // scalar shapes are `renderConstExpr`'s; the nested shape is this
+        // same arm, one level in.
+        std::string value = renderConstExpr(cl->elements[i].get(), ctx);
+        if (value.empty()) {
+            if (const auto* nested = dynamic_cast<const ast::CollectionLiteralExpr*>(
+                    cl->elements[i].get()))
+                value = renderCollectionLiteralText(nested, ctx);
+            if (value.empty()) return "";
+        } else if (!renderedDefaultIsLiteralValue(value)) {
+            return "";
+        }
+        out += value;
+    }
+    out += "]";
+    return out;
+}
+
+// fix #10536 / #10554 (§22.10 "primary constructors" / §22.5
+// "Optional parameters and named arguments" / §15.4 "Collection literals",
+// v0.361): the ONE renderer for an import-side default-value TEXT —
+// `renderConstExpr` plus the COLLECTION-LITERAL arm.
 //
 // WHY A SEPARATE ENTRY POINT, and not an arm inside `renderConstExpr`.
 //
@@ -466,6 +544,13 @@ bool renderedDefaultIsLiteralValue(const std::string& text) {
 // on the channel that can carry it, and the other three keep `renderConstExpr`
 // exactly as it was.
 //
+// fix #10554 (§22.5 / §15.4, v0.361): the §22.5 METHOD-parameter channel
+// joins the set. A METHOD parameter's default rides `MetaParam::defaultText`,
+// and it now has an importer-side consumer that lowers the re-parsed literal
+// against the formal's declared type (`Emitter::importedDefaultArgValue`).
+// The OPERATOR and INDEXER parameter channels still have no such consumer, so
+// they keep `ScalarOnly` and their wire text is byte-identical to before.
+//
 // THE TEXT IS BEZEL SOURCE. The importer re-parses it (ModuleLoader) and
 // lowers the parsed AST exactly as the DEFINING module lowered its own
 // literal — §22.5 "Where a default is evaluated" allows the default to be
@@ -478,48 +563,24 @@ bool renderedDefaultIsLiteralValue(const std::string& text) {
 // renderable, and the whole default falls back to "no default", the safe
 // direction #3202's comment documents).
 //
-// The sequence form and the dictionary form are distinguished by what follows
-// the first element (A.7 `CollectionLiteral`: a `:` means dict form, `,`/`]`
-// means sequence form), which is exactly how the importer's re-parse reads
-// it back — so the two forms need no separate encoding.
-//
 // An INLINE-array target (`n: [2]int := [4, 5]`, §15.1) is the SAME literal
 // node with a different TARGET TYPE: §15.4 makes the declared type the
 // literal's target, and the importer's lowering reads that type off the
 // imported field — so the inline-array default needs no special case here
 // either.
-std::string renderPositionalDefaultText(const ast::Expr* e,
-                                        sema::SemaContext* ctx) {
+std::string renderImportableDefaultText(const ast::Expr* e,
+                                         sema::SemaContext* ctx,
+                                         DefaultTextChannel channel) {
     // The scalar shapes (literals, `default(T)`, folded const references)
-    // are `renderConstExpr`'s — the same rendering the §22.10 channel has
-    // always carried, so a scalar default's wire text is byte-identical to
+    // are `renderConstExpr`'s — the same rendering every one of these channels
+    // has always carried, so a scalar default's wire text is byte-identical to
     // the pre-fix one.
     const std::string scalar = renderConstExpr(e, ctx);
     if (!scalar.empty()) return scalar;
+    if (channel == DefaultTextChannel::ScalarOnly) return "";
     const auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(e);
     if (!cl) return "";
-    std::string out = "[";
-    for (std::size_t i = 0; i < cl->elements.size(); ++i) {
-        if (i) out += ", ";
-        if (cl->isDict) {
-            // A dictionary literal's KEY slot is a borrow slot (§28.11), and
-            // the key is part of the literal's value — so it is rendered with
-            // the same rules as the value.
-            if (i >= cl->keys.size() || !cl->keys[i]) return "";
-            const std::string key =
-                renderConstExpr(cl->keys[i].get(), ctx);
-            if (!renderedDefaultIsLiteralValue(key)) return "";
-            out += key;
-            out += ": ";
-        }
-        if (!cl->elements[i]) return "";
-        const std::string value =
-            renderConstExpr(cl->elements[i].get(), ctx);
-        if (!renderedDefaultIsLiteralValue(value)) return "";
-        out += value;
-    }
-    out += "]";
-    return out;
+    return renderCollectionLiteralText(cl, ctx);
 }
 
 // Try to read a plain non-negative integer from an int-literal expression
@@ -1264,15 +1325,24 @@ std::vector<MetaParam> convertParams(const std::vector<sema::Symbol*>& params,
 // `default(T)` and `:= C.K` const references (#3213, v0.254) can resolve the
 // expression's symbol — the legacy sites that do not need resolution pass
 // `nullptr` and see the old literal-only behavior.
+//
+// fix #10554 (§22.5 / §15.4, v0.361): `channel` says whether this
+// parameter list's importer can LOWER a collection literal. A METHOD
+// parameter's list is `Lowerable` (its importer re-parses the text and lowers
+// it against the formal's declared type); an OPERATOR's and an INDEXER's list
+// are `ScalarOnly` (their importer folds the text as a scalar constant), so
+// their wire text is byte-identical to the pre-fix one.
 void fillParamDefaults(std::vector<MetaParam>& out,
                        const std::vector<ast::Param>& astParams,
-                       sema::SemaContext* ctx) {
+                       sema::SemaContext* ctx,
+                       DefaultTextChannel channel) {
     const std::size_t n = std::min(out.size(), astParams.size());
     for (std::size_t i = 0; i < n; ++i) {
         if (astParams[i].defaultValue) {
             out[i].hasDefault = true;
             out[i].defaultText =
-                renderConstExpr(astParams[i].defaultValue.get(), ctx);
+                renderImportableDefaultText(astParams[i].defaultValue.get(),
+                                             ctx, channel);
         }
     }
 }
@@ -1781,7 +1851,7 @@ bool convertMember(const sema::MemberSymbol& m, bool inInterface,
             //
             // fix #10536 (§22.10 / §22.5 / §15.4, v0.361): the
             // COLLECTION-LITERAL default now travels too.
-            // `renderPositionalDefaultText` is `renderConstExpr` plus the
+            // `renderImportableDefaultText` is `renderConstExpr` plus the
             // collection-literal arm, so a scalar default's text is
             // byte-identical to the pre-fix one and a collection-literal
             // default renders as the literal AS WRITTEN — which the importer
@@ -1793,8 +1863,9 @@ bool convertMember(const sema::MemberSymbol& m, bool inInterface,
             // the imported class's construction observed an EMPTY collection
             // where the same-module twin observed `[1, 2, 3]`.
             if (fs->posParam && fs->posParam->defaultValue)
-                out.posParamDefaultText = renderPositionalDefaultText(
-                    fs->posParam->defaultValue.get(), &ctx);
+                out.posParamDefaultText = renderImportableDefaultText(
+                    fs->posParam->defaultValue.get(), &ctx,
+                    DefaultTextChannel::Lowerable);
             return true;
         }
     }
@@ -1841,7 +1912,12 @@ bool convertMember(const sema::MemberSymbol& m, bool inInterface,
                 // parameters).
                 meth->parent);
             out.params = convertParams(meth->params, ctx);
-            fillParamDefaults(out.params, md->params, &ctx);
+            // fix #10554 (§22.5 / §15.4, v0.361): a METHOD parameter's default
+            // is a `Lowerable` channel — the importer re-parses a
+            // collection-literal default's text and lowers it against the
+            // formal's declared type (`Emitter::importedDefaultArgValue`).
+            fillParamDefaults(out.params, md->params, &ctx,
+                              DefaultTextChannel::Lowerable);
             std::vector<sema::Symbol*> contractGenerics;
             if (meth->parent) {
                 contractGenerics.insert(contractGenerics.end(),
@@ -1949,7 +2025,12 @@ bool convertMember(const sema::MemberSymbol& m, bool inInterface,
             out.type = convertAstType(od->returnType.get(), ctx);
             out.returnOwned = od->returnOwned;
             out.params = convertParams(meth->params, ctx);
-            fillParamDefaults(out.params, od->params, &ctx);
+            // fix #10554 (§22.5 / §15.4, v0.361): the OPERATOR channel keeps
+            // `ScalarOnly` — its importer folds the default text as a scalar
+            // constant, so a collection-literal default renders exactly as it
+            // did before this fix (the empty text, i.e. "not materializable").
+            fillParamDefaults(out.params, od->params, &ctx,
+                              DefaultTextChannel::ScalarOnly);
             // fix #3226 (§25 / §14.1, v0.254): for a GENERIC record/class with
             // an operator whose RETURN TYPE IS A RECORD (the umbrella #3152 F6
             // residue), the importer must monomorphize the body per instantiation
@@ -1985,7 +2066,13 @@ bool convertMember(const sema::MemberSymbol& m, bool inInterface,
         out.params = convertParams(ctor->params, ctx);
         if (auto* cd = dynamic_cast<const ast::ConstructorDecl*>(m.decl)) {
             out.isPure = cd->isPure;
-            fillParamDefaults(out.params, cd->params, &ctx);
+            // fix #10554 (§22.5 / §15.4, v0.361): the §22.5 EXPLICIT-
+            // CONSTRUCTOR parameter channel keeps `ScalarOnly` — its importer
+            // has no consumer that can LOWER a collection literal, so a
+            // collection-literal default renders exactly as it did before
+            // this fix (the empty text, i.e. "not materializable").
+            fillParamDefaults(out.params, cd->params, &ctx,
+                              DefaultTextChannel::ScalarOnly);
             std::vector<sema::Symbol*> contractGenerics;
             if (ctor->parent) {
                 contractGenerics.insert(contractGenerics.end(),
@@ -2020,7 +2107,13 @@ bool convertMember(const sema::MemberSymbol& m, bool inInterface,
             out.type = convertAstType(pd->type.get(), ctx);
             if (prop->isIndexer) {
                 out.params = convertParams(prop->indexerParams, ctx);
-                fillParamDefaults(out.params, pd->indexerParams, &ctx);
+                // fix #10554 (§22.5 / §15.4, v0.361): the INDEXER
+                // channel keeps `ScalarOnly` — its importer folds the default
+                // text as a scalar constant, so a collection-literal default
+                // renders exactly as it did before this fix (the empty text,
+                // i.e. "not materializable").
+                fillParamDefaults(out.params, pd->indexerParams, &ctx,
+                                  DefaultTextChannel::ScalarOnly);
                 // fix #5868 (§23.4 / §1.6, v0.334): carry `blockEndLabel`
                 // from the AST so `checkIndexerEndLabel` can consult it
                 // without walking the AST decl — the AST walk is null for an

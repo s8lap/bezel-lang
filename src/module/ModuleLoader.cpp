@@ -348,9 +348,9 @@ static long long metaInlineArrayExtent(std::string_view s) {
     return n > 0 ? n : -1;
 }
 
-// fix #10536 (§22.10 "primary constructors" / §22.5 "Optional parameters and
-// named arguments" / §15.4 "Collection literals", v0.361): re-materialize an
-// IMPORTED §22.10 primary-constructor parameter's default-value EXPRESSION.
+// fix #10536 / #10554 (§22.10 / §22.5 / §15.4, v0.361): re-materialize
+// an IMPORTED parameter's default-value EXPRESSION — the ONE re-parse for every
+// import-side default channel.
 //
 // §22.5 "Where a default is evaluated" is explicit that the default "is
 // evaluated by the callee, or by code generated at the call site against the
@@ -359,11 +359,15 @@ static long long metaInlineArrayExtent(std::string_view s) {
 // sides of the boundary. So the importing compilation may evaluate the
 // default itself, and it must produce exactly the value the defining module
 // produced. The exporter therefore carries the default's TEXT (the literal as
-// written — `ModuleMetadataBuilder::renderPositionalDefaultText`), and the
+// written — `ModuleMetadataBuilder::renderImportableDefaultText`), and the
 // importer PARSES it back into an `ast::Expr` and hands it to codegen, which
-// lowers it through the very helpers the LOCAL twin's literal goes through
-// (`Emitter::positionalParamDefaultValue`'s local arm →
-// `lowerPositionalSlotLiteral` → `materializeCollectionLiteralForArg`).
+// lowers it through the very helpers the LOCAL twin's literal goes through.
+//
+// The two channels that share it: the §22.10 primary-constructor parameter
+// (#10536 — the parsed expression lands on the synthetic `ast::Param`'s
+// `defaultValue` slot) and the §22.5 METHOD parameter (#10554) — the latter
+// publishes it BESIDE the imported `ParameterSymbol`, in the `SemaContext`
+// side table.
 //
 // The parsed AST's `std::string_view` members (a literal's text) point into
 // the source buffer, so the buffer is heap-allocated and kept alive by the
@@ -739,6 +743,56 @@ struct Loader {
             // and runs. No metadata format change was needed.
             p->hasDefault = mp.hasDefault;
             p->defaultText = ctx.internString(mp.defaultText);
+            // fix #10554 (§22.5 / §15.4, v0.361): re-materialize a
+            // COLLECTION-LITERAL default as an `ast::Expr`, so the importing
+            // compilation lowers it exactly as the defining module lowered its
+            // own literal.
+            //
+            // The default crosses the boundary as TEXT
+            // (`ModuleMetadataBuilder::renderImportableDefaultText`), and a
+            // collection literal has no constant-folded form: §15.4 makes the
+            // PARAMETER's declared type the literal's target type, so the
+            // importer must LOWER the literal against the formal's type rather
+            // than fold a constant. The text carries the literal's SYNTAX, and
+            // this re-parses it back into the syntax tree — the same re-parse
+            // the §22.10 primary-constructor channel does (#10536), through the
+            // SAME helper (`parseImportedDefaultExpression`).
+            //
+            // The parsed expression is published BESIDE the imported
+            // `ParameterSymbol` (`SemaContext::importedParamDefaultExpr`), the
+            // same side-table shape `importedInstanceFieldInitExpr` uses for
+            // #2874, and codegen's `importedDefaultArgValue` lowers it
+            // through the very helpers
+            // the LOCAL twin's literal goes through
+            // (`materializeCollectionLiteralForArg`).
+            //
+            // A '[' prefix identifies the collection-literal form: the scalar
+            // renderings are a number, a quoted string, a char literal,
+            // `true`/`false`, `null` or `default(T)`, and none of them starts
+            // with '['.
+            if (!mp.defaultText.empty() && mp.defaultText.front() == '[') {
+                std::string why;
+                std::unique_ptr<ast::Expr> expr =
+                    parseImportedDefaultExpression(mp.defaultText, ctx, &why);
+                if (expr) {
+                    ctx.setImportedParamDefaultExpr(p, expr.get());
+                    // The parsed AST's `std::string_view` members point into
+                    // the heap-allocated source buffer, which
+                    // `parseImportedDefaultExpression` already handed to
+                    // `ownImportedAuxiliary`; the expression node itself is
+                    // owned here, so the side-table pointer stays valid for
+                    // the lifetime of the context.
+                    ctx.ownImportedAuxiliary(
+                        std::shared_ptr<void>(std::move(expr)));
+                } else {
+                    ctx.diagnostics().report(
+                        Severity::Error, SourceLocation{},
+                        "cannot import the default value of the parameter `" +
+                            std::string(mp.name) +
+                            "`: " + why +
+                            " (§22.5, §15.4, #10554)");
+                }
+            }
             out.push_back(p);
         }
         return out;

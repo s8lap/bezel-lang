@@ -1416,6 +1416,32 @@ public:
                                                            : it->second;
     }
 
+    // fix #10554 (§22.5 / §15.4, v0.361): a load-time-reconstructed
+    // ast::Expr* for an IMPORTED formal's default value, set by ModuleLoader
+    // when the formal's wire text (`MetaParam::defaultText`) is a COLLECTION
+    // LITERAL and the loader re-parsed it.
+    //
+    // The KEY is the imported `ParameterSymbol`; the VALUE is the re-parsed
+    // `ast::Expr`. The side table is the same shape as
+    // `importedInstanceFieldInitExpr` above (#2874): the parsed AST's
+    // `std::string_view` members point into the loader's heap-allocated source
+    // buffer, which `ownImportedAuxiliary` keeps alive for the lifetime of this
+    // SemaContext — so the pointer is valid through codegen.
+    //
+    // WHY A SIDE TABLE AND NOT A FIELD: the importer's own `ast::Param` list is
+    // the LOCAL source of a formal's default (`ast::Param::defaultValue`), and
+    // an imported formal has none — the side table is the import-only twin,
+    // beside the symbol rather than inside it, so no local consumer can
+    // mistake it for a source-written default.
+    void setImportedParamDefaultExpr(const Symbol* p, const ast::Expr* e) {
+        importedParamDefaultExprs_[p] = e;
+    }
+    const ast::Expr* importedParamDefaultExpr(const Symbol* p) const {
+        auto it = importedParamDefaultExprs_.find(p);
+        return it == importedParamDefaultExprs_.end() ? nullptr
+                                                      : it->second;
+    }
+
     // §9.8 / §2.3 / issue #922: allocate-and-cache a compiler-intrinsic
     // TypeSymbol for a builtin class name (e.g. "Range", "DateTime",
     // "TimeSpan").  The SAME pointer is returned on every call with the same
@@ -1760,6 +1786,12 @@ private:
     // valid for the lifetime of this SemaContext.
     std::unordered_map<const Symbol*, const ast::Expr*>
         importedInstanceFieldInitExprs_;
+    // fix #10554 (§22.5 / §15.4, v0.361): the imported formal's
+    // default-value EXPRESSION, re-parsed by ModuleLoader — see the public
+    // accessors above. The member lives here with the other imported-AST side
+    // tables.
+    std::unordered_map<const Symbol*, const ast::Expr*>
+        importedParamDefaultExprs_;
     // §14 / #662c: imported SourceFile objects that own re-parsed ctor/dtor
     // AST nodes for imported generic classes.  The re-parsed AST carries
     // ConstructorDecl / DestructorDecl nodes whose decl pointers are attached

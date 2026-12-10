@@ -12212,6 +12212,26 @@ private:
     llvm::Value* importedDefaultArgValue(const sema::MethodSymbol& ms,
                                          std::size_t pos);
 
+    // fix #10554 (§22.5 / §15.4 / §15.1 / §28.3, v0.361): the ONE
+    // materialization of a COLLECTION LITERAL against an IMPORTED formal's
+    // declared type — the body of the §22.5 METHOD-parameter default
+    // (`importedDefaultArgValue`).
+    //
+    // §15.4 makes the formal's declared type the collection literal's target
+    // type on BOTH sides of the module boundary, so the importing compilation
+    // lowers the re-parsed literal exactly as the defining module lowered its
+    // own: the same `materializeCollectionLiteralForArg` the same-module twin's
+    // EXPLICIT argument goes through, and the same §28.3 ownership rules (a
+    // FRESH owned production on the caller's side; a plain formal leaves the
+    // caller owning it, an `owned` formal takes ownership and the callee
+    // discharges it). Null when the literal has no concrete target here — the
+    // caller then declines the call loudly rather than passing an unsound
+    // zero.
+    llvm::Value* importedCollectionLiteralForFormal(
+        const ast::CollectionLiteralExpr* lit,
+        const sema::TypeRef* formalTy,
+        std::string_view formalMod);
+
     // fix #3082 (§22.5 / §2.8.2, v0.244): the CONSTRUCTOR twin of
     // `importedDefaultArgValue`. The shape of the source data is identical
     // (a `ParameterSymbol::defaultText` carried off the wire in #3178), so

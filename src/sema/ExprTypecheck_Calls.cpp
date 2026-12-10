@@ -30780,7 +30780,17 @@ void ExprTC::checkImportedCallArity(const ast::CallExpr& ce, MethodSymbol* ms) {
             // reconstructed would turn this loud §22.5 reject into a silent
             // codegen bail, so the limitation is stated here, at the call site,
             // with the workaround. Carrying the remaining forms is #3213.
-            if (!sema::importedDefaultTextIsMaterializable(
+            //
+            // fix #10554 (§22.5 / §15.4, v0.361): a COLLECTION-LITERAL default
+            // is the ONE shape that is neither a constant nor foldable — §15.4
+            // makes the PARAMETER's declared type the literal's target type, so
+            // the importer has to LOWER it. The module loader re-parsed the
+            // literal's wire text into an `ast::Expr` and published it beside
+            // the imported parameter, so this default IS materializable here —
+            // and codegen lowers it through the same helpers the same-module
+            // twin's literal goes through.
+            if (!sema::formalParamDefaultExpr(ctx_, *ms, j) &&
+                !sema::importedDefaultTextIsMaterializable(
                     sema::formalParamDefaultText(*ms, j)))
                 ctx_.diagnostics().report(
                     Severity::Error, ce.span.begin,
