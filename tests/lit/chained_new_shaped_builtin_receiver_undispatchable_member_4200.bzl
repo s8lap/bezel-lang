@@ -15,8 +15,8 @@
 // (CallExpr or NewExpr) whose resolved type has no declaration, emitting the same
 // "internal: codegen cannot dispatch member" warning.
 //
-// RUN: %bezelc -c -o %t.o %s
-// RUN: %bezelc -c %s 2>&1 | FileCheck %s
+// RUN: %not %bezelc -c -o %t.o %s
+// RUN: %not %bezelc -c %s 2>&1 | FileCheck %s
 
 module M;
 
@@ -30,5 +30,4 @@ class C
   end Main;
 end C;
 
-// CHECK: internal: codegen cannot dispatch member 'TotallyBogusNewChainedMember' on receiver of type 'Stopwatch'
-// CHECK-NOT: TotallyBogusNewChainedMember
+// CHECK-COUNT-1: no member `TotallyBogusNewChainedMember` on built-in type `Stopwatch`

@@ -35,8 +35,8 @@
 // statement warns correctly both before AND after this fix — see the second
 // must-still-warn control below.
 //
-// RUN: %bezelc -c -o %t.o %s
-// RUN: %bezelc -c %s 2>&1 | FileCheck %s
+// RUN: %not %bezelc -c -o %t.o %s
+// RUN: %not %bezelc -c %s 2>&1 | FileCheck %s
 
 module M;
 
@@ -88,5 +88,5 @@ end C;
 // CHECK-NOT: cannot dispatch member 'Start'
 // CHECK-NOT: cannot dispatch member 'Stop'
 // CHECK-NOT: cannot dispatch member 'Reset'
-// CHECK: internal: codegen cannot dispatch member 'TotallyBogus4171B' on receiver of type 'Stopwatch'
-// CHECK: internal: codegen cannot dispatch member 'TotallyBogus4171C' on receiver of type 'Stopwatch'
+// CHECK: no member `TotallyBogus4171B` on built-in type `Stopwatch`
+// CHECK: no member `TotallyBogus4171C` on built-in type `Stopwatch`

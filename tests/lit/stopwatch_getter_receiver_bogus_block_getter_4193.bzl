@@ -36,4 +36,4 @@ class C
   end Main;
 end C;
 
-// CHECK: `TotallyBogusBlockGetterMember4193Lit` on built-in type `Stopwatch` produced no value, and no dispatch arm emitted any code for this call
+// CHECK: no member `TotallyBogusBlockGetterMember4193Lit` on built-in type `Stopwatch`

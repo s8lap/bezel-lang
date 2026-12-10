@@ -145,6 +145,9 @@ BEZEL_TEST(import_alias_stdlib_builtin_4698, local_named_like_alias_is_not_rewri
         "  return 0; "
         "end Main; end C;");
     BEZEL_EXPECT_TRUE(!r.ran);
+    // fix #10530 (stdlib §8.1, §26.5 rule 2, v0.361): sema refuses the
+    // undeclared member by name — the codegen backstop's wording is no longer
+    // reached.
     BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
-        r, "on built-in type `Stopwatch` produced no value"));
+        r, "no member `Stopwatch` on built-in type `Stopwatch`"));
 }

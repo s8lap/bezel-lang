@@ -49,6 +49,5 @@ end C;
 // of the consumer. The two things this file exists to pin — a REAL location,
 // and the failing hop being `Event` rather than `Subscribe` — are unchanged.
 //
-// CHECK: :{{[0-9]+}}:{{[0-9]+}}: `Event` on built-in type `EventSource` produced no value, and no dispatch arm emitted any code for this call.
-// CHECK-SAME: the failing hop is `Event`
-// CHECK-SAME: was then applied to its missing value, so naming `Subscribe` here would be wrong
+// CHECK: :{{[0-9]+}}:{{[0-9]+}}: no member `Event` on built-in type `EventSource`
+// CHECK-SAME: declares `EventSource` with a closed member surface and `Event` is not on it

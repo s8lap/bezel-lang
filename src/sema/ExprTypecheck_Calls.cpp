@@ -41191,6 +41191,14 @@ std::string_view ExprTC::builtinClosedRecordHead(const ast::Expr* target) {
 std::string ExprTC::builtinClosedRecordMemberReason(const ast::Expr* target,
                                                     std::string_view mbr) {
     const std::string_view head = builtinClosedRecordHead(target);
+    // fix #10530 (§26.5 rule 2, §27.6, v0.361): the GENERAL form of the
+    // closed-surface refusal lives in its OWN check
+    // (`checkUnknownBuiltinMemberAccess`, `src/sema/ExprTypecheck_Exprs.cpp`),
+    // NOT here: this predicate is asked INSIDE the member resolvers, and the
+    // general form must be the LAST resort — a head whose refusal another
+    // check already draws (stdlib §7.1's `Stream` / §7.4's `TextReader` /
+    // `TextWriter`, #9323 / #9223) keeps THAT check's diagnostic, so the two
+    // spellings and the two layers cannot disagree about one member.
     if (head.empty()) return {};
     // `StringBuilder.Capacity` IS declared (stdlib §3.1: `public pure readonly
     // property Capacity: int`) but has no lowering: the runtime StringBuilder

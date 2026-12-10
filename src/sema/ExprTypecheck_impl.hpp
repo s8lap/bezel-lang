@@ -6950,6 +6950,22 @@ private:
                                       bool objectHeadByMatcher = false);
     std::string builtinClosedRecordMemberReason(const ast::Expr* target,
                                                 std::string_view mbr);
+    // fix #10530 (§26.5 rule 2, §27.6, §8.1, stdlib §6.1 / §8.1, v0.361):
+    // the UNKNOWN-MEMBER refusal for a DECLARATION-LESS built-in receiver —
+    // the general form of the closed-surface check above, which that check
+    // reached only for its seven whitelisted heads. Defined in
+    // ExprTypecheck_Exprs.cpp, beside the surface tables it reads.
+    std::string builtinUnknownBuiltinMemberReason(const ast::Expr* target,
+                                                   std::string_view mbr);
+    // fix #10530 (§26.5 rule 2, §27.6, §7.5 rule 2, v0.361): the CHECK that
+    // draws the reason above — the LAST refusal asked about a member access,
+    // so a head whose refusal another check already draws keeps that check's
+    // diagnostic. Both spellings (`.` and `?.`) ask it, and both ask it AFTER
+    // their own console-stream check (#9323 / #9223).
+    void checkUnknownBuiltinMemberAccess(const ast::MemberAccessExpr& ma,
+                                         std::size_t errorsBefore);
+    void checkUnknownBuiltinMemberAccess(const ast::NullCondMemberExpr& nm,
+                                         std::size_t errorsBefore);
     void checkBuiltinClosedRecordMember(const ast::MemberAccessExpr& ma,
                                         std::size_t errorsBefore);
     // fix #9184 (stdlib §2.1 / §7.4, §26.5 rule 2, v0.359): the closed

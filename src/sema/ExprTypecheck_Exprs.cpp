@@ -7,6 +7,8 @@
 #include "sema/Formattability.hpp"  // §2.18/§18.5: the shared format-spec
                                    // vocabulary predicate (fix #7333)
 #include "sema/GenericParams.hpp"  // genericParamCount / genericParamNameAt — #3143
+#include "sema/LinqStdlibOverloads.hpp"  // stdlibLinqLookup — stdlib §5's operator
+                                         // names (fix #10530)
 #include "sema/SpanFamily.hpp"      // isSpanFamilyTypeRef — §3.3 / §4.14 / §4.15 span views (fix #8211)
 #include "sema/SubstArgs.hpp"        // substituteGenericArgs — fix #8325 (§17.5): the
                                     // `Contains` parameter's declared type, substituted
@@ -3452,13 +3454,17 @@ namespace {
 // fails" case.
 struct ValueRecordSurface {
     std::string_view head;
+    // fix #10530: the stdlib section that DECLARES the head — the diagnostic
+    // names it, so the user is told which section to read (the same role the
+    // collection table's second field plays).
+    std::string_view section;
     std::vector<std::string_view> members;
     std::vector<std::string_view> properties;
 };
 
 const std::vector<ValueRecordSurface>& valueRecordSurfaces() {
     static const std::vector<ValueRecordSurface> kRows = {
-        {"DateTime",
+        {"DateTime", "2.5",
          {"CompareTo", "Ticks", "ToUnixTimeSeconds", "Year", "Month", "Day",
           "Hour", "Minute", "Second", "Millisecond", "DayOfWeek", "DayOfYear",
           "Kind", "Date", "TimeOfDay", "AddYears", "AddMonths", "AddDays",
@@ -3467,7 +3473,7 @@ const std::vector<ValueRecordSurface>& valueRecordSurfaces() {
           "GetHashCode", "GetType"},
          {"Ticks", "Year", "Month", "Day", "Hour", "Minute", "Second",
           "Millisecond", "DayOfWeek", "DayOfYear", "Kind", "Date", "TimeOfDay"}},
-        {"TimeSpan",
+        {"TimeSpan", "2.5",
          {"CompareTo", "Ticks", "Days", "Hours", "Minutes", "Seconds",
           "Milliseconds", "TotalDays", "TotalHours", "TotalMinutes",
           "TotalSeconds", "TotalMilliseconds", "ToString", "Equals",
@@ -3475,19 +3481,19 @@ const std::vector<ValueRecordSurface>& valueRecordSurfaces() {
          {"Ticks", "Days", "Hours", "Minutes", "Seconds", "Milliseconds",
           "TotalDays", "TotalHours", "TotalMinutes", "TotalSeconds",
           "TotalMilliseconds"}},
-        {"DateOnly",
+        {"DateOnly", "2.5",
          {"CompareTo", "Year", "Month", "Day", "ToDateTime", "ToString",
           "Equals", "GetHashCode", "GetType"},
          {"Year", "Month", "Day"}},
-        {"TimeOnly",
+        {"TimeOnly", "2.5",
          {"CompareTo", "Hour", "Minute", "Second", "Millisecond", "ToString",
           "Equals", "GetHashCode", "GetType"},
          {"Hour", "Minute", "Second", "Millisecond"}},
-        {"Guid",
+        {"Guid", "2.6",
          {"CompareTo", "ToString", "ToByteArray", "Equals", "GetHashCode",
           "GetType"},
          {}},
-        {"Random",
+        {"Random", "2.7",
          {"Next", "NextInt64", "NextDouble", "NextBytes", "NextBoolean",
           "Dispose", "ToString", "Equals", "GetHashCode", "GetType"},
          {}},
@@ -3503,7 +3509,7 @@ const std::vector<ValueRecordSurface>& valueRecordSurfaces() {
         // (`ToString`, `Equals`, `GetHashCode`, `GetType`). `None` is STATIC,
         // so it is not listed (a static member is not an instance member,
         // §22.12) — exactly as `DateTime.FromTicks` is not listed above.
-        {"CancellationToken",
+        {"CancellationToken", "6.1",
          {"IsCancellationRequested", "ThrowIfCancellationRequested",
           "Register", "ToString", "Equals", "GetHashCode", "GetType"},
          {"IsCancellationRequested"}},
@@ -3753,6 +3759,456 @@ bool heapSurfaceDeclaresProperty(const HeapClassSurface& s,
                                   std::string_view member) {
     return std::find(s.properties.begin(), s.properties.end(), member) !=
            s.properties.end();
+}
+
+// fix #10530 (stdlib §2.10 / §2.11 / §2.14 / §2.15 / §2.16 / §2.21 / §3.2 /
+// §3.3 / §4.6 / §4.14 / §4.15 / §4.21 / §5 / §6.1-§6.11 / §7.1 / §7.2 /
+// §7.4 / §8.1 / §9.8 / §10.0-§10.3, v0.361; language spec §26.5 rule 2,
+// §27.6): the DECLARATION-LESS built-in heads' DOCUMENTED instance surface.
+//
+// THE ROOT OF #10530. The closed-surface check that refuses a member outside
+// a built-in's surface (`builtinRecordSurfaceReason`,
+// `src/sema/ExprTypecheck_Calls.cpp`) is keyed on a WHITELIST of head names
+// — `DateTime`, `TimeSpan`, `DateOnly`, `TimeOnly`, `Guid`, `Random`,
+// `StringBuilder` — and every OTHER declaration-less built-in receiver
+// BYPASSES it. The reason is structural, not accidental: a declaration-less
+// built-in has no `TypeDecl`, so the ordinary member lookup asks a member
+// table that does not exist, finds nothing, and leaves the access
+// UNRESOLVED — and the refusal that turns "unresolved" into "no member" is
+// the closed-surface one, which is keyed on those seven names. A bare member
+// reference over such a receiver (`var f: () -> int := c.Xyz;`) therefore
+// compiled clean, degraded to a zero-initialised function pointer, and
+// SEGFAULTED at the call.
+//
+// The rows below are the stdlib's own declaration blocks, transcribed member by
+// member — the same shape as `concreteCollectionSurfaces` (the collection
+// families, `src/sema/ExprTypecheck_Calls.cpp`) and `valueRecordSurfaces`
+// (above). The FOURTH field carries the members the COMPILER dispatches
+// although no stdlib section declares them (`Stopwatch.Restart`, `Task.Wait`,
+// the span views' `Length`), exactly as the collection table's fourth field
+// does: a member that compiles today must not start drawing the surface
+// diagnostic.
+//
+// A head with a row and an EMPTY member list declares no instance member at
+// all, so every name is unknown on it (`Lock`, `SemaphoreToken`,
+// `Subscription`).
+struct BuiltinInstanceSurface {
+    std::string_view head;
+    std::string_view section;
+    // the head this one INHERITS its surface from (stdlib §7.2's
+    // `FileStream: Stream`), empty when it declares its own surface alone.
+    std::string_view inherits;
+    std::vector<std::string_view> members;
+    std::vector<std::string_view> dispatched;
+};
+
+const std::vector<BuiltinInstanceSurface>& builtinInstanceSurfaces() {
+    static const std::vector<BuiltinInstanceSurface> kRows = {
+        // §6.1 — the source's own surface. `Token` / `IsCancellationRequested`
+        // are the two properties, `Cancel` / `CancelAfter` the two methods;
+        // the static factories (`WithCancelAfter` / `CreateLinked` /
+        // `CreateLinkedAll`) are STATIC members and are reached through the
+        // TYPE (§22.12), so they are not instance members.
+        {"CancellationTokenSource", "6.1", "",
+         {"Token", "IsCancellationRequested", "Cancel", "CancelAfter"}, {}},
+        // §6.2 / §6.3 — the two synchronisation primitives.
+        {"Mutex", "6.2", "",
+         {"Acquire", "TryAcquire", "AcquireAsync", "TryAcquireAsync"}, {}},
+        {"Lock", "6.2", "", {}, {}},
+        {"Semaphore", "6.3", "",
+         {"Acquire", "TryAcquire", "AcquireAsync", "TryAcquireAsync"}, {}},
+        {"SemaphoreToken", "6.3", "", {}, {}},
+        // §6.4 — the atomic cells.
+        {"Atomic", "6.4", "", {"Value", "Exchange", "CompareExchange"}, {}},
+        {"AtomicInteger", "6.4", "",
+         {"Value", "Exchange", "CompareExchange", "Increment", "Decrement",
+          "Add"},
+         {}},
+        // §6.5 — the event faces.
+        {"IEvent", "6.5", "", {"Subscribe"}, {}},
+        {"IAsyncEvent", "6.5", "", {"Subscribe"}, {}},
+        {"ISharedEvent", "6.5", "", {"Subscribe"}, {}},
+        {"EventSource", "6.5", "", {"Subscribe", "Raise", "Add", "Remove"}, {}},
+        {"AsyncEventSource", "6.5", "",
+         {"Subscribe", "RaiseAsync", "Add", "Remove"},
+         {}},
+        {"SharedEventSource", "6.5", "", {"Subscribe", "Raise", "Add", "Remove"}, {}},
+        // §6.6 — the completion sources.
+        {"TaskCompletionSource", "6.6", "",
+         {"Task", "SetResult", "SetException", "SetCancelled", "TrySetResult",
+          "TrySetException", "TrySetCancelled"},
+         {}},
+        {"OwningTaskCompletionSource", "6.6", "",
+         {"Task", "SetResult", "SetException", "SetCancelled", "TrySetResult",
+          "TrySetException", "TrySetCancelled"},
+         {}},
+        // §6.7 — the task faces. Their stdlib declaration is a set of STATIC
+        // factories; the instance surface is what the compiler dispatches
+        // (`Result` / `Wait` / `IsCancelled`), which no stdlib section
+        // declares.
+        {"Task", "6.7", "", {}, {"Result", "Wait", "IsCancelled"}},
+        {"OwningTask", "6.7", "", {}, {"Result", "Wait", "IsCancelled"}},
+        // §6.8 — `Domain` is a static class; `Name` is the one instance
+        // member the compiler dispatches.
+        {"Domain", "6.8", "", {}, {"Name"}},
+        // §6.9 — the channel and its sender end.
+        {"Channel", "6.9", "",
+         {"Count", "IsClosed", "NewSender", "Close", "Receive", "TryReceive",
+          "ReceiveAll"},
+         {}},
+        {"ChannelSender", "6.9", "", {"Send", "SendAsync"}, {}},
+        // §6.10 — the structured-concurrency nursery.
+        {"TaskScope", "6.10", "",
+         {"Token", "CancelAfter", "Cancel", "Spawn", "Join"}, {}},
+        // §6.11 — the locking cells and their guards.
+        {"Locked", "6.11", "",
+         {"Lock", "TryLock", "LockAsync", "TryLockAsync"}, {}},
+        {"LockGuard", "6.11", "", {"Value"}, {}},
+        {"RwLocked", "6.11", "",
+         {"Read", "TryRead", "ReadAsync", "TryReadAsync", "Write",
+          "TryWrite", "WriteAsync", "TryWriteAsync"},
+         {}},
+        {"ReadGuard", "6.11", "", {"Value"}, {}},
+        {"WriteGuard", "6.11", "", {"Value"}, {}},
+        // §7.1 / §7.2 — the stream family.
+        // §7.1 — the stream family. `ReadAsync` / `WriteAsync` are declared
+        // by §7.1 and are NOT implemented by this compiler (#1394) — so they
+        // are on the surface (the stdlib declares them) and the refusal of
+        // an unimplemented member stays where it was.
+        {"Stream", "7.1", "",
+         {"CanRead", "CanWrite", "CanSeek", "Read", "Write", "Flush", "Seek",
+          "Length", "Position", "ReadAll", "ReadAllAsync", "ReadAsync",
+          "WriteAsync"},
+         {}},
+        {"FileStream", "7.2", "Stream", {"Path"}, {}},
+        // §7.4 — the console streams.
+        {"TextReader", "7.4", "", {"Read", "ReadLine", "ReadToEnd"}, {}},
+        {"TextWriter", "7.4", "", {"Write", "WriteLine", "Flush"}, {}},
+        // §8.1 — the stopwatch. `Restart` is the compiler's own member (no
+        // stdlib section declares it).
+        {"Stopwatch", "8.1", "",
+         {"IsRunning", "Elapsed", "ElapsedMilliseconds", "Start", "Stop",
+          "Reset"},
+         {"Restart"}},
+        // §9.8 — the range record.
+        {"Range", "9.8", "",
+         {"Start", "End", "Step", "IsEndInclusive", "IsOpenEnded", "IsEmpty",
+          "Contains", "GetEnumerator"},
+         {}},
+        // §10.0-§10.3 — the FFI value types.
+        {"IntPtr", "10.0", "", {"Equals"}, {}},
+        {"UIntPtr", "10.0", "", {"Equals"}, {}},
+        {"CString", "10.1", "", {"Length", "Pointer", "ToBytes"}, {}},
+        {"WString", "10.2", "", {"Length", "Pointer"}, {}},
+        {"RawBytes", "10.3", "", {"Length", "Pointer", "CopyTo"}, {}},
+        // §2.11 — the registration handle declares no member but its
+        // destructor.
+        {"Subscription", "2.11", "", {}, {}},
+        // §2.14 — the serialisation vocabulary.
+        {"ISerializer", "2.14", "",
+         {"WriteInt", "WriteUInt", "WriteFloat", "WriteDecimal", "WriteBool",
+          "WriteString", "WriteChar", "WriteNull", "BeginObject",
+          "WriteFieldName", "EndObject", "BeginArray", "EndArray"},
+         {}},
+        {"IDeserializer", "2.14", "",
+         {"ReadInt", "ReadUInt", "ReadFloat", "ReadDecimal", "ReadBool",
+          "ReadString", "ReadChar", "TryReadNull", "BeginObject",
+          "ReadFieldName", "SkipValue", "EndObject", "BeginArray",
+          "HasMoreElements", "EndArray"},
+         {}},
+        {"ISerializable", "2.14", "", {"Serialize"}, {}},
+        {"IDeserializable", "2.14", "", {}, {}},
+        // §2.15 — the concrete serialisation formats. The concrete classes
+        // carry the §2.14 interface surface they implement.
+        {"JsonSerializer", "2.15", "",
+         {"ToBytes", "WriteInt", "WriteUInt", "WriteFloat", "WriteDecimal",
+          "WriteBool", "WriteString", "WriteChar", "WriteNull", "BeginObject",
+          "WriteFieldName", "EndObject", "BeginArray", "EndArray"},
+         {"__bezel_begin_document", "__bezel_assert_exhausted"}},
+        {"JsonDeserializer", "2.15", "",
+         {"ReadInt", "ReadUInt", "ReadFloat", "ReadDecimal", "ReadBool",
+          "ReadString", "ReadChar", "TryReadNull", "BeginObject",
+          "ReadFieldName", "SkipValue", "EndObject", "BeginArray",
+          "HasMoreElements", "EndArray"},
+         {"__bezel_begin_document", "__bezel_assert_exhausted"}},
+        {"BinarySerializer", "2.15", "",
+         {"ToBytes", "WriteInt", "WriteUInt", "WriteFloat", "WriteDecimal",
+          "WriteBool", "WriteString", "WriteChar", "WriteNull", "BeginObject",
+          "WriteFieldName", "EndObject", "BeginArray", "EndArray"},
+         {"__bezel_begin_document", "__bezel_assert_exhausted"}},
+        {"BinaryDeserializer", "2.15", "",
+         {"ReadInt", "ReadUInt", "ReadFloat", "ReadDecimal", "ReadBool",
+          "ReadString", "ReadChar", "TryReadNull", "BeginObject",
+          "ReadFieldName", "SkipValue", "EndObject", "BeginArray",
+          "HasMoreElements", "EndArray"},
+         {"__bezel_begin_document", "__bezel_assert_exhausted"}},
+        // §2.16 — the shared / weak handles.
+        {"Shared", "2.16", "", {"Clone", "Get", "Downgrade"}, {}},
+        {"Weak", "2.16", "", {"TryUpgrade"}, {}},
+        // §2.21 — the scope guard.
+        {"ScopeGuard", "2.21", "", {"Dismiss", "IsDismissed"}, {}},
+        // §2.10 — the disposal faces.
+        {"IDisposable", "2.10", "", {"Dispose"}, {}},
+        {"IAsyncDisposable", "2.10", "", {"DisposeAsync"}, {}},
+        // §3.2 — the encoding.
+        {"Encoding", "3.2", "", {"GetBytes", "GetString", "GetByteCount", "Name"}, {}},
+        // §3.3 — the string span view.
+        {"ReadOnlyStringSpan", "3.3", "",
+         {"IsEmpty", "Slice", "IndexOf", "Contains", "StartsWith", "EndsWith",
+          "SequenceEqual", "CopyTo", "ToString"},
+         {"Length", "Source", "Start"}},
+        // §4.6 — the linked-list node.
+        {"LinkedListNode", "4.6", "", {"Value", "Next", "Previous"}, {}},
+        // §4.14 / §4.15 — the span views. `Length` is the compiler's own
+        // member (the stdlib declares no length on a span).
+        // §4.14 / §4.15 — the span family. The byte accessors are the
+        // stdlib's §4.14 EXTENSION blocks (`extension ReadOnlySpan<byte>` /
+        // `extension Span<byte>`), which the compiler admits by name (#1358);
+        // they are listed here so the closed-surface refusal never claims a
+        // name the standard library supplies. `AsBitReader` / `AsBitWriter`
+        // are §4.15's extension members on the ARRAY-backed spans.
+        {"Span", "4.14", "",
+         {"IsEmpty", "IndexOf", "Contains", "SequenceEqual", "Slice",
+          "AsReadOnly", "Clear", "MoveFrom", "MoveTo", "Reverse", "Fill",
+          "CopyFrom", "CopyTo", "AsBitReader", "AsBitWriter",
+          "ReadInt16LittleEndian", "TryReadInt16LittleEndian",
+          "WriteInt16LittleEndian", "TryWriteInt16LittleEndian",
+          "ReadInt16BigEndian", "TryReadInt16BigEndian", "WriteInt16BigEndian",
+          "TryWriteInt16BigEndian", "ReadUInt16LittleEndian",
+          "TryReadUInt16LittleEndian", "WriteUInt16LittleEndian",
+          "TryWriteUInt16LittleEndian", "ReadUInt16BigEndian",
+          "TryReadUInt16BigEndian", "WriteUInt16BigEndian",
+          "TryWriteUInt16BigEndian", "ReadInt32LittleEndian",
+          "TryReadInt32LittleEndian", "WriteInt32LittleEndian",
+          "TryWriteInt32LittleEndian", "ReadInt32BigEndian",
+          "TryReadInt32BigEndian", "WriteInt32BigEndian", "TryWriteInt32BigEndian",
+          "ReadUInt32LittleEndian", "TryReadUInt32LittleEndian",
+          "WriteUInt32LittleEndian", "TryWriteUInt32LittleEndian",
+          "ReadUInt32BigEndian", "TryReadUInt32BigEndian", "WriteUInt32BigEndian",
+          "TryWriteUInt32BigEndian", "ReadInt64LittleEndian",
+          "TryReadInt64LittleEndian", "WriteInt64LittleEndian",
+          "TryWriteInt64LittleEndian", "ReadInt64BigEndian",
+          "TryReadInt64BigEndian", "WriteInt64BigEndian", "TryWriteInt64BigEndian",
+          "ReadUInt64LittleEndian", "TryReadUInt64LittleEndian",
+          "WriteUInt64LittleEndian", "TryWriteUInt64LittleEndian",
+          "ReadUInt64BigEndian", "TryReadUInt64BigEndian", "WriteUInt64BigEndian",
+          "TryWriteUInt64BigEndian", "ReadFloatLittleEndian",
+          "TryReadFloatLittleEndian", "WriteFloatLittleEndian",
+          "TryWriteFloatLittleEndian", "ReadFloatBigEndian",
+          "TryReadFloatBigEndian", "WriteFloatBigEndian", "TryWriteFloatBigEndian",
+          "ReadDoubleLittleEndian", "TryReadDoubleLittleEndian",
+          "WriteDoubleLittleEndian", "TryWriteDoubleLittleEndian",
+          "ReadDoubleBigEndian", "TryReadDoubleBigEndian", "WriteDoubleBigEndian",
+          "TryWriteDoubleBigEndian"},
+         {"Length", "Buffer", "Start"}},
+        {"ReadOnlySpan", "4.14", "",
+         {"IsEmpty", "IndexOf", "Contains", "SequenceEqual", "Slice",
+          "CopyTo", "AsBitReader",
+          "ReadInt16LittleEndian", "TryReadInt16LittleEndian",
+          "WriteInt16LittleEndian", "TryWriteInt16LittleEndian",
+          "ReadInt16BigEndian", "TryReadInt16BigEndian", "WriteInt16BigEndian",
+          "TryWriteInt16BigEndian", "ReadUInt16LittleEndian",
+          "TryReadUInt16LittleEndian", "WriteUInt16LittleEndian",
+          "TryWriteUInt16LittleEndian", "ReadUInt16BigEndian",
+          "TryReadUInt16BigEndian", "WriteUInt16BigEndian",
+          "TryWriteUInt16BigEndian", "ReadInt32LittleEndian",
+          "TryReadInt32LittleEndian", "WriteInt32LittleEndian",
+          "TryWriteInt32LittleEndian", "ReadInt32BigEndian",
+          "TryReadInt32BigEndian", "WriteInt32BigEndian", "TryWriteInt32BigEndian",
+          "ReadUInt32LittleEndian", "TryReadUInt32LittleEndian",
+          "WriteUInt32LittleEndian", "TryWriteUInt32LittleEndian",
+          "ReadUInt32BigEndian", "TryReadUInt32BigEndian", "WriteUInt32BigEndian",
+          "TryWriteUInt32BigEndian", "ReadInt64LittleEndian",
+          "TryReadInt64LittleEndian", "WriteInt64LittleEndian",
+          "TryWriteInt64LittleEndian", "ReadInt64BigEndian",
+          "TryReadInt64BigEndian", "WriteInt64BigEndian", "TryWriteInt64BigEndian",
+          "ReadUInt64LittleEndian", "TryReadUInt64LittleEndian",
+          "WriteUInt64LittleEndian", "TryWriteUInt64LittleEndian",
+          "ReadUInt64BigEndian", "TryReadUInt64BigEndian", "WriteUInt64BigEndian",
+          "TryWriteUInt64BigEndian", "ReadFloatLittleEndian",
+          "TryReadFloatLittleEndian", "WriteFloatLittleEndian",
+          "TryWriteFloatLittleEndian", "ReadFloatBigEndian",
+          "TryReadFloatBigEndian", "WriteFloatBigEndian", "TryWriteFloatBigEndian",
+          "ReadDoubleLittleEndian", "TryReadDoubleLittleEndian",
+          "WriteDoubleLittleEndian", "TryWriteDoubleLittleEndian",
+          "ReadDoubleBigEndian", "TryReadDoubleBigEndian", "WriteDoubleBigEndian",
+          "TryWriteDoubleBigEndian"},
+         {"Length", "Buffer", "Start"}},
+        {"ArraySpan", "4.15", "",
+         {"IsEmpty", "Slice", "AsReadOnly", "IndexOf", "Contains",
+          "SequenceEqual", "Fill", "CopyFrom", "CopyTo", "Reverse",
+          "AsBitReader", "AsBitWriter",
+          "ReadInt16LittleEndian", "TryReadInt16LittleEndian",
+          "WriteInt16LittleEndian", "TryWriteInt16LittleEndian",
+          "ReadInt16BigEndian", "TryReadInt16BigEndian", "WriteInt16BigEndian",
+          "TryWriteInt16BigEndian", "ReadUInt16LittleEndian",
+          "TryReadUInt16LittleEndian", "WriteUInt16LittleEndian",
+          "TryWriteUInt16LittleEndian", "ReadUInt16BigEndian",
+          "TryReadUInt16BigEndian", "WriteUInt16BigEndian",
+          "TryWriteUInt16BigEndian", "ReadInt32LittleEndian",
+          "TryReadInt32LittleEndian", "WriteInt32LittleEndian",
+          "TryWriteInt32LittleEndian", "ReadInt32BigEndian",
+          "TryReadInt32BigEndian", "WriteInt32BigEndian", "TryWriteInt32BigEndian",
+          "ReadUInt32LittleEndian", "TryReadUInt32LittleEndian",
+          "WriteUInt32LittleEndian", "TryWriteUInt32LittleEndian",
+          "ReadUInt32BigEndian", "TryReadUInt32BigEndian", "WriteUInt32BigEndian",
+          "TryWriteUInt32BigEndian", "ReadInt64LittleEndian",
+          "TryReadInt64LittleEndian", "WriteInt64LittleEndian",
+          "TryWriteInt64LittleEndian", "ReadInt64BigEndian",
+          "TryReadInt64BigEndian", "WriteInt64BigEndian", "TryWriteInt64BigEndian",
+          "ReadUInt64LittleEndian", "TryReadUInt64LittleEndian",
+          "WriteUInt64LittleEndian", "TryWriteUInt64LittleEndian",
+          "ReadUInt64BigEndian", "TryReadUInt64BigEndian", "WriteUInt64BigEndian",
+          "TryWriteUInt64BigEndian", "ReadFloatLittleEndian",
+          "TryReadFloatLittleEndian", "WriteFloatLittleEndian",
+          "TryWriteFloatLittleEndian", "ReadFloatBigEndian",
+          "TryReadFloatBigEndian", "WriteFloatBigEndian", "TryWriteFloatBigEndian",
+          "ReadDoubleLittleEndian", "TryReadDoubleLittleEndian",
+          "WriteDoubleLittleEndian", "TryWriteDoubleLittleEndian",
+          "ReadDoubleBigEndian", "TryReadDoubleBigEndian", "WriteDoubleBigEndian",
+          "TryWriteDoubleBigEndian"},
+         {"Length", "Source", "Start"}},
+        {"ReadOnlyArraySpan", "4.15", "",
+         {"IsEmpty", "Slice", "IndexOf", "Contains", "SequenceEqual",
+          "CopyTo", "AsBitReader",
+          "ReadInt16LittleEndian", "TryReadInt16LittleEndian",
+          "WriteInt16LittleEndian", "TryWriteInt16LittleEndian",
+          "ReadInt16BigEndian", "TryReadInt16BigEndian", "WriteInt16BigEndian",
+          "TryWriteInt16BigEndian", "ReadUInt16LittleEndian",
+          "TryReadUInt16LittleEndian", "WriteUInt16LittleEndian",
+          "TryWriteUInt16LittleEndian", "ReadUInt16BigEndian",
+          "TryReadUInt16BigEndian", "WriteUInt16BigEndian",
+          "TryWriteUInt16BigEndian", "ReadInt32LittleEndian",
+          "TryReadInt32LittleEndian", "WriteInt32LittleEndian",
+          "TryWriteInt32LittleEndian", "ReadInt32BigEndian",
+          "TryReadInt32BigEndian", "WriteInt32BigEndian", "TryWriteInt32BigEndian",
+          "ReadUInt32LittleEndian", "TryReadUInt32LittleEndian",
+          "WriteUInt32LittleEndian", "TryWriteUInt32LittleEndian",
+          "ReadUInt32BigEndian", "TryReadUInt32BigEndian", "WriteUInt32BigEndian",
+          "TryWriteUInt32BigEndian", "ReadInt64LittleEndian",
+          "TryReadInt64LittleEndian", "WriteInt64LittleEndian",
+          "TryWriteInt64LittleEndian", "ReadInt64BigEndian",
+          "TryReadInt64BigEndian", "WriteInt64BigEndian", "TryWriteInt64BigEndian",
+          "ReadUInt64LittleEndian", "TryReadUInt64LittleEndian",
+          "WriteUInt64LittleEndian", "TryWriteUInt64LittleEndian",
+          "ReadUInt64BigEndian", "TryReadUInt64BigEndian", "WriteUInt64BigEndian",
+          "TryWriteUInt64BigEndian", "ReadFloatLittleEndian",
+          "TryReadFloatLittleEndian", "WriteFloatLittleEndian",
+          "TryWriteFloatLittleEndian", "ReadFloatBigEndian",
+          "TryReadFloatBigEndian", "WriteFloatBigEndian", "TryWriteFloatBigEndian",
+          "ReadDoubleLittleEndian", "TryReadDoubleLittleEndian",
+          "WriteDoubleLittleEndian", "TryWriteDoubleLittleEndian",
+          "ReadDoubleBigEndian", "TryReadDoubleBigEndian", "WriteDoubleBigEndian",
+          "TryWriteDoubleBigEndian"},
+         {"Length", "Source", "Start"}},
+        // §4.21 — the slot map and its handle.
+        {"OwningSlotMap", "4.21", "",
+         {"Count", "Insert", "Contains", "Get", "GetOrNull", "TryGetValue",
+          "Remove", "PopValue", "TryPopValue", "Handles", "Drain", "Clear"},
+         {}},
+        {"SlotHandle", "4.21", "", {"Index", "Generation"}, {}},
+        // §5 — the grouping face.
+        {"IGrouping", "5", "", {"Key"}, {"Count"}},
+    };
+    return kRows;
+}
+
+const BuiltinInstanceSurface* builtinInstanceSurfaceOf(std::string_view head) {
+    if (head.empty()) return nullptr;
+    for (const BuiltinInstanceSurface& s : builtinInstanceSurfaces())
+        if (s.head == head) return &s;
+    return nullptr;
+}
+
+// fix #10530 (§26.5 rule 2, §27.6, §8.1, v0.361): DOES THE BUILT-IN HEAD
+// `head` DECLARE (or the compiler dispatch) A MEMBER NAMED `member`?
+//
+// This is the ONE authority the unknown-member refusal reads, and it consults
+// EVERY table the compiler has: the value records' rows (above), the
+// declaration-less built-ins' rows (above), the collection families'
+// documented surface and compiler accessors
+// (`common::concreteCollectionHeadDeclares` /
+// `common::concreteCollectionHeadDispatches`), the collection interfaces'
+// surface (`common::interfaceCollectionHeadDeclares`), and the stdlib's
+// declared PROPERTIES (`common::builtinDeclaredProperty`). The universal
+// §8.1 members are always declared.
+//
+// A head NO table knows is a head the compiler has no surface for: the caller
+// must not refuse on it (a refusal must never claim a member absent that the
+// compiler does dispatch), so the caller asks `builtinHeadHasSurface` first.
+bool builtinSurfaceDeclaresMember(std::string_view head,
+                                  std::string_view member) {
+    if (head.empty() || member.empty()) return false;
+    if (member == "ToString" || member == "Equals" || member == "GetHashCode" ||
+        member == "GetType" || member == "ReferenceEquals" ||
+        member == "Dispose")
+        return true;
+    if (const ValueRecordSurface* s = valueRecordSurfaceOf(head))
+        if (surfaceDeclares(*s, member)) return true;
+    if (const BuiltinInstanceSurface* s = builtinInstanceSurfaceOf(head)) {
+        for (std::string_view m : s->members)
+            if (m == member) return true;
+        for (std::string_view m : s->dispatched)
+            if (m == member) return true;
+        // stdlib §7.2's `FileStream: Stream` — the row's INHERITED surface is
+        // part of the head's own surface.
+        if (!s->inherits.empty() &&
+            builtinSurfaceDeclaresMember(s->inherits, member))
+            return true;
+    }
+    if (common::concreteCollectionHeadDeclares(head, member)) return true;
+    if (common::concreteCollectionHeadDispatches(head, member)) return true;
+    if (common::interfaceCollectionHeadDeclares(head, member)) return true;
+    if (common::builtinDeclaredProperty(head, member)) return true;
+    return false;
+}
+
+// fix #10530 (§26.5 rule 2, §27.6, v0.361): is the built-in head `head` one
+// the compiler has a KNOWN surface for — so that a name outside that surface
+// is a name the receiver's type does not declare?
+//
+// THE COLLECTION FAMILIES ARE NOT INCLUDED. Their heads carry their OWN
+// precise gate — the #2536 bare-reference catch-all
+// (`bareRefCollectionSurfaceReject`, `src/sema/ExprTypecheck_Calls.cpp`),
+// which knows the §5 operator names and the head's compiler accessors — so
+// the general path must not second-guess it. (A head the general path also
+// claimed would have refused `xs.GroupBy(...)`: stdlib §5's operator is
+// supplied by an `extension IEnumerable<T>` block whose applicability the
+// matcher does not answer for a concrete collection head, so the access stays
+// unresolved and the general path — reading only the head's own surface —
+// would have called it an unknown member.)
+bool builtinHeadHasSurface(std::string_view head) {
+    if (head.empty()) return false;
+    if (valueRecordSurfaceOf(head)) return true;
+    if (builtinInstanceSurfaceOf(head)) return true;
+    return false;
+}
+
+// fix #10530 (§26.5 rule 2, §27.6, §8.1, v0.361): the head a
+// DECLARATION-LESS built-in receiver denotes.
+//
+// A declaration-less built-in reaches a program in the shapes
+// `valueRecordHeadOf` above names — the ANNOTATION's `astNode` (`var c:
+// CancellationTokenSource`), the synthetic `builtinClassSym` STUB
+// (`declaration` set, no `TypeDecl`), and the metadata `importedName`. A USER
+// type that shadows a built-in's name carries its own `TypeDecl` (or a module
+// name, when imported), so `isUserDeclaredTypeSym` excludes it (§2.3 / #5272's
+// discriminator).
+//
+// The head of a qualified spelling (`System.Diagnostics.Stopwatch`) is the
+// FIRST path component, which is the module — so a qualified spelling names no
+// head here and the refusal does not fire for it. That is the SAFE direction:
+// the check must never refuse a member the receiver's type does declare.
+std::string_view declarationlessBuiltinHead(const TypeRef* t) {
+    if (!t || t->kind != TypeRef::Kind::Named) return {};
+    if (t->declaration) {
+        if (isUserDeclaredTypeSym(t->declaration)) return {};  // a user type
+        return t->declaration->name;
+    }
+    if (t->astNode && t->astNode->name && !t->astNode->name->parts.empty())
+        return t->headName();
+    if (!t->astNode && !t->importedName.empty()) return t->importedName;
+    return {};
 }
 
 // fix #8047 (§26.5 rule 1, §22.6, stdlib §2.5-§2.7, v0.350): the head name
@@ -4475,6 +4931,120 @@ void ExprTC::checkConsoleStreamMemberAccessOn(const ast::Expr* target,
 bool builtinStubHeadHasDeclaredSurface(std::string_view head) {
     return valueRecordSurfaceOf(head) != nullptr ||
            common::isConcreteCollectionSurfaceHead(head);
+}
+
+// fix #10530 (§26.5 rule 2, §27.6, §8.1, v0.361): the UNKNOWN-MEMBER refusal
+// for a DECLARATION-LESS built-in receiver.
+//
+// §26.5 rule 2 (v0.361): "Where neither rule 1 nor this search supplies the
+// name, nothing supplies it: the access names no member and is a compile error
+// at the name, the diagnostic naming the receiver's static type." §27.6 (the
+// method-reference form) reads the member of a receiver-qualified reference
+// "on the value exactly as the call `v.Scaled()` is", so the same no-member
+// outcome governs a bare member reference.
+//
+// WHY THIS EXISTS. The closed-surface check that draws that diagnostic
+// (`builtinClosedRecordMemberReason`, `src/sema/ExprTypecheck_Calls.cpp`) is
+// keyed on a WHITELIST of seven head names. A declaration-less built-in has no
+// `TypeDecl`, so the ordinary member lookup asks a member table that does not
+// exist, finds nothing, and leaves the access UNRESOLVED — and the refusal
+// that turns "unresolved" into "no member" is that whitelisted one. Every
+// other built-in head therefore BYPASSED it: `var f: () -> int := c.Xyz;` over
+// a `CancellationTokenSource` compiled clean, degraded to a zero-initialised
+// function pointer, and SEGFAULTED at the call.
+//
+// THE GATE. The refusal fires only when all of these hold:
+//   * the receiver is a VALUE whose static type is a declaration-less built-in
+//     (a TYPE-NAME receiver is §22.12's business, not this);
+//   * the head's surface is KNOWN to the compiler (`builtinHeadHasSurface`) —
+//     a head the compiler has no surface for must not draw a "no member"
+//     diagnostic, since that would claim a member absent that it dispatches;
+//   * the name is NOT on that surface (`builtinSurfaceDeclaresMember`);
+//   * no §26.5 extension block applicable to the receiver declares it (rule
+//     2's own search — the name may still be supplied there).
+std::string ExprTC::builtinUnknownBuiltinMemberReason(const ast::Expr* target,
+                                                       std::string_view mbr) {
+    if (!target) return {};
+    const TypeRef* recvTy = ctx_.exprType(*target);
+    if (!recvTy) return {};  // a TYPE-NAME receiver (§22.12), not this
+    const std::string_view head = declarationlessBuiltinHead(recvTy);
+    if (head.empty()) return {};
+    if (!builtinHeadHasSurface(head)) return {};
+    if (builtinSurfaceDeclaresMember(head, mbr)) return {};
+    // §26.5 rule 2: the extension search may still supply the name.
+    bool importedBlockApplies = false;
+    if (anyExtensionAppliesToBuiltin(recvTy, head, mbr, &importedBlockApplies))
+        return {};
+    // stdlib §5's `extension IEnumerable<T>` block supplies the OPERATOR
+    // names; whether the receiver reaches `IEnumerable<T>` is a question the
+    // closed-surface tables do not answer, and a refusal must never claim an
+    // applicable block absent — so the refusal stands down for those names.
+    if (stdlibLinqLookup(mbr, -1) != nullptr) return {};
+    std::string_view section;
+    if (const BuiltinInstanceSurface* s = builtinInstanceSurfaceOf(head))
+        section = s->section;
+    else if (const ValueRecordSurface* s = valueRecordSurfaceOf(head))
+        section = s->section;
+    const std::string h(head), m(mbr);
+    return "no member `" + m + "` on built-in type `" + h +
+           "`: stdlib §" + std::string(section) +
+           " (v0.361) declares `" + h + "` with a closed member surface and `" +
+           m + "` is not on it, no §26.5 extension block whose head applies to `" +
+           h + "` declares a member named `" + m +
+           "`, and the universal `ToString`/`Equals`/`GetHashCode`/`GetType` "
+           "(§8.1) are its only other members";
+}
+
+// fix #10530 (§26.5 rule 2, §27.6, v0.361): the `.` spelling's check — the
+// LAST refusal asked about a member access, so that a head whose refusal
+// another check already draws keeps THAT check's diagnostic.
+//
+// The shape is `checkBuiltinClosedRecordMember`'s (the #7661 closed-surface
+// check for the seven by-name built-ins this file owns): the access must be
+// UNRESOLVED (no type, no symbol) and nothing may have reported about it
+// already — so the check adds one diagnostic and never a second one.
+//
+// The ORDER is the point. This check is asked AFTER
+// `checkConsoleStreamMemberAccess` (#9323 / #9223), which refuses a member
+// stdlib §7.1's `Stream` / §7.4's `TextReader` / `TextWriter` do not declare
+// with its own sentence. The two must not disagree about ONE member: the
+// `.` and `?.` spellings of `t.Peek()` (§7.5 rule 2) and the two layers that
+// can refuse it (sema's own console-stream check and this one) must answer
+// alike, so the more specific refusal — the one that names the stdlib
+// section and the surface — is asked FIRST and this one only fires for the
+// heads nothing else refuses.
+void ExprTC::checkUnknownBuiltinMemberAccess(
+    const ast::MemberAccessExpr& ma, std::size_t errorsBefore) {
+    if (!ma.target) return;
+    if (ctx_.exprType(ma) || ctx_.exprSymbol(ma)) return;
+    if (ctx_.diagnostics().errorCount() != errorsBefore) return;
+    const std::string reason =
+        builtinUnknownBuiltinMemberReason(ma.target.get(), ma.member);
+    if (reason.empty()) return;
+    // The MemberAccessExpr span is degenerate (line 0) when the access is a
+    // call callee (`x.M()`); fall back to the receiver's span — the same
+    // location discipline `checkBuiltinClosedRecordMember` uses.
+    auto loc = ma.span.begin;
+    if (loc.line == 0) loc = ma.target->span.begin;
+    ctx_.diagnostics().report(Severity::Error, loc, reason);
+}
+
+// fix #10530 (§26.5 rule 2, §27.6, §7.5 rule 2, v0.361): the `?.` spelling's
+// twin of the check above — §7.5 rule 2 says "`x?.M` resolves `M` as `x.M`
+// does", so the two spellings of ONE member must agree about whether it
+// EXISTS. Asked after the `?.` spelling's own console-stream check (#9223),
+// for the same reason.
+void ExprTC::checkUnknownBuiltinMemberAccess(
+    const ast::NullCondMemberExpr& nm, std::size_t errorsBefore) {
+    if (!nm.target) return;
+    if (ctx_.exprType(nm) || ctx_.exprSymbol(nm)) return;
+    if (ctx_.diagnostics().errorCount() != errorsBefore) return;
+    const std::string reason =
+        builtinUnknownBuiltinMemberReason(nm.target.get(), nm.member);
+    if (reason.empty()) return;
+    auto loc = nm.span.begin;
+    if (loc.line == 0) loc = nm.target->span.begin;
+    ctx_.diagnostics().report(Severity::Error, loc, reason);
 }
 
 namespace {
@@ -9151,6 +9721,11 @@ void ExprTC::visitExpr(const ast::Expr& e) {
         // call-argument position, so the ordinary member lookup has no
         // receiver type to resolve against and admitted the name unchecked.
         checkConsoleStreamMemberAccess(*ma, errorsBeforeMa);
+        // fix #10530 (§26.5 rule 2, §27.6, v0.361): the GENERAL
+        // unknown-member refusal for a DECLARATION-LESS built-in receiver — the
+        // LAST resort, asked AFTER the console-stream check above so that a
+        // head that check already refuses keeps that check's diagnostic.
+        checkUnknownBuiltinMemberAccess(*ma, errorsBeforeMa);
         // per §7.4 (v0.182, #1593): a named-property access whose accessor can
         // run user code (a user-defined getter/setter, or a virtual/abstract
         // dispatch) is an "accessor call" — the control transfer may reach a
@@ -9325,6 +9900,10 @@ void ExprTC::visitExpr(const ast::Expr& e) {
         // extension block over `TextReader` / `TextWriter` declares — the
         // same escape the `.` spelling takes.
         checkConsoleStreamMemberAccess(*nm, errorsBeforeNullCond);
+        // fix #10530 (§26.5 rule 2, §27.6, §7.5 rule 2, v0.361): the `?.`
+        // spelling's twin of the general unknown-member refusal — asked AFTER
+        // the console-stream check above, for the same reason.
+        checkUnknownBuiltinMemberAccess(*nm, errorsBeforeNullCond);
         // fix #8047 (§26.5 rule 1, §22.6, stdlib §2.5): rule 1's "the
         // committed instance lookup then fails" case on the `?.` spelling — a
         // DECLARED ARITY-0 member (a property) called WITH arguments. The

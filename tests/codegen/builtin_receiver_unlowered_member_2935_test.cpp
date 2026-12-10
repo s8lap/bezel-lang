@@ -218,10 +218,12 @@ BEZEL_TEST(builtin_receiver_unlowered_member_2935,
     // owns the shape where an arm emitted code and produced no value.
     // #7661 (stdlib §2.7, v0.350): on `Random` sema now refuses the member
     // first, so this codegen return-position row uses `Stopwatch` (§8.1).
-    BEZEL_EXPECT_TRUE(hasError(program, "`TotallyBogusMember` on built-in type "
-                                        "`Stopwatch` produced no value, and no "
-                                        "dispatch arm emitted any code for "
-                                        "this call"));
+    // fix #10530 (stdlib §8.1, §26.5 rule 2, v0.361): sema refuses the
+    // undeclared member by name, so the codegen backstop's wording is no
+    // longer reached.
+    BEZEL_EXPECT_TRUE(hasError(
+        program,
+        "no member `TotallyBogusMember` on built-in type `Stopwatch`"));
 }
 
 // ── The diagnostic must not assert something FALSE ──────────────────────────
@@ -483,9 +485,11 @@ BEZEL_TEST(builtin_receiver_unlowered_member_2935,
     auto r = runAot(program);
     BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
     BEZEL_EXPECT_TRUE(
-        hasError(program, "`TotallyBogusExprGetterMember4193` on built-in "
-                          "type `Stopwatch` produced no value, and no "
-                          "dispatch arm emitted any code for this call"));
+        // fix #10530 (stdlib §8.1, §26.5 rule 2, v0.361): sema refuses the
+        // undeclared member by name.
+        hasError(program,
+                 "no member `TotallyBogusExprGetterMember4193` on built-in "
+                 "type `Stopwatch`"));
 }
 
 BEZEL_TEST(builtin_receiver_unlowered_member_2935,
@@ -512,9 +516,11 @@ BEZEL_TEST(builtin_receiver_unlowered_member_2935,
     auto r = runAot(program);
     BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
     BEZEL_EXPECT_TRUE(
-        hasError(program, "`TotallyBogusBlockGetterMember4193` on built-in "
-                          "type `Stopwatch` produced no value, and no "
-                          "dispatch arm emitted any code for this call"));
+        // fix #10530 (stdlib §8.1, §26.5 rule 2, v0.361): sema refuses the
+        // undeclared member by name.
+        hasError(program,
+                 "no member `TotallyBogusBlockGetterMember4193` on built-in "
+                 "type `Stopwatch`"));
 }
 
 // ── ANTI-OVER-REJECT controls: the getter-backed receiver's REAL API must
@@ -557,11 +563,22 @@ BEZEL_TEST(builtin_receiver_unlowered_member_2935,
 }
 
 BEZEL_TEST(builtin_receiver_unlowered_member_2935,
-           new_stopwatch_chained_bogus_member_stays_unaffected_scope_boundary_4193) {
-    // The receiver-shape-general sibling this fix deliberately does NOT
-    // cover — `new Stopwatch()`, chained with no intermediate binding, has no
-    // `IdentifierExpr` to key `postGetterFootprint_` on. Pinned here so a
-    // FUTURE fix to issue 4200 has a control proving it changed something.
+           new_stopwatch_chained_bogus_member_is_refused_by_sema_10530) {
+    // The receiver-shape-general sibling the #4193 codegen fix deliberately
+    // did NOT cover — `new Stopwatch()`, chained with no intermediate binding,
+    // has no `IdentifierExpr` to key `postGetterFootprint_` on. It was pinned
+    // here as a control proving that scope boundary.
+    //
+    // fix #10530 (stdlib §8.1, §26.5 rule 2, §27.6, v0.361): the VERDICT for
+    // this shape is now decided in SEMA — a member the receiver's
+    // declaration-less built-in type does not declare is "no member" at the
+    // name — so the program is REFUSED here too, and the row's expectation
+    // moves with it: the control still proves the shape is refused, only the
+    // layer that refuses it changed.
+    //
+    // The row is RENAMED (it was `..._stays_unaffected_scope_boundary_4193`):
+    // the name asserted the opposite of what the row now checks, and a name
+    // that lies is worse than no name.
     const std::string program =
         "module M; import System.Diagnostics; "
         "class C public static method Main(): int "
@@ -569,6 +586,10 @@ BEZEL_TEST(builtin_receiver_unlowered_member_2935,
         "  return 0; "
         "end Main; end C;";
     auto r = runAot(program);
-    BEZEL_EXPECT_TRUE(r.ran);
-    BEZEL_EXPECT_EQ(0, r.exitCode);
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_TRUE(hasError(
+        program,
+        "no member `TotallyBogusNewChainedMember4193` on built-in type "
+        "`Stopwatch`"));
 }

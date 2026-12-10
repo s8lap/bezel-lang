@@ -204,7 +204,9 @@ BEZEL_TEST(extension_cancellation_token_stub_8251, undeclared_member_still_rejec
         "  Console.WriteLine(t.Bogus()); "
         "  return 0; "
         "end Main; end Program;",
-        "produced no value"));
+        // fix #10530 (stdlib §6.1, §26.5 rule 2, v0.361): sema refuses the
+        // undeclared member by name.
+        "no member `Bogus` on built-in type `CancellationToken`"));
 }
 
 // ---- control: §26.5 rule 1 still commits for a DECLARED member -----------

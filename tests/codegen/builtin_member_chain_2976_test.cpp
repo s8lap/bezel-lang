@@ -93,10 +93,13 @@ BEZEL_TEST(builtin_member_chain_2976,
     // consumer gets to, so the clause after the family's shared opening names
     // the CAUSE ("no dispatch arm emitted any code") instead of the consumer.
     // The opening, the hop attribution and the rejection are unchanged.
+    // fix #10530 (stdlib §6.5, §26.5 rule 2, v0.361): the refusal now
+    // comes from SEMA — `Event` is on no surface of the receiver's
+    // declaration-less built-in type, so §26.5 rule 2 makes the access a
+    // compile error at the name, naming the receiver's static type.
     BEZEL_EXPECT_TRUE(hasError(
         kChainRepro,
-        "`Event` on built-in type `EventSource` produced no value, and no "
-        "dispatch arm emitted any code for this call"));
+        "no member `Event` on built-in type `EventSource`"));
 }
 
 BEZEL_TEST(builtin_member_chain_2976,
@@ -119,10 +122,11 @@ BEZEL_TEST(builtin_member_chain_2976,
     // `Subscribe` IS on stdlib §6.5's surface and IS implemented — the control
     // below runs it. A message that blamed `Subscribe` would be a correct
     // rejection asserting something false about the program.
-    BEZEL_EXPECT_TRUE(hasError(kChainRepro, "the failing hop is `Event`"));
-    BEZEL_EXPECT_TRUE(hasError(kChainRepro, "was then applied to its missing "
-                                            "value, so naming `Subscribe` "
-                                            "here would be wrong"));
+    // fix #10530 (stdlib §6.5, §26.5 rule 2, v0.361): sema refuses the
+    // failing hop by NAME, so the diagnostic names `Event` — and still does
+    // not name `Subscribe` as the member that does not exist.
+    BEZEL_EXPECT_TRUE(hasError(
+        kChainRepro, "no member `Event` on built-in type `EventSource`"));
     auto r = runAot(kChainRepro);
     for (const auto& d : r.diagnostics.diagnostics())
         BEZEL_EXPECT_TRUE(
@@ -150,10 +154,11 @@ BEZEL_TEST(builtin_member_chain_2976,
         "  var v := r.NextInt(1, 3); "
         "  return v; "
         "end Main; end C;";
-    BEZEL_EXPECT_TRUE(hasError(program,
-                               "`NextInt` on built-in type `Stopwatch` produced "
-                               "no value, and no dispatch arm emitted any code "
-                               "for this call"));  // #2966's site — see above
+    // fix #10530 (stdlib §8.1, §26.5 rule 2, v0.361): sema refuses the
+    // undeclared member by name — the codegen backstop's wording is no longer
+    // reached, and the "the failing hop is" clause stays absent.
+    BEZEL_EXPECT_TRUE(hasError(
+        program, "no member `NextInt` on built-in type `Stopwatch`"));
     auto r = runAot(program);
     for (const auto& d : r.diagnostics.diagnostics())
         BEZEL_EXPECT_TRUE(d.message.find("the failing hop is") ==

@@ -79,9 +79,11 @@ bool hasError(const std::string& program, const std::string& keyword) {
 // `Stopwatch` (stdlib §8.1), a built-in whose undeclared members still reach
 // it. The `Random` spelling is pinned at the sema site in
 // tests/codegen/builtin_member_degrade_7661_test.cpp.
-const std::string kMsg =
-    "on built-in type `Stopwatch` produced no value, and no dispatch arm "
-    "emitted any code for this call";
+// fix #10530 (stdlib §8.1, §26.5 rule 2, v0.361): the refusal now comes
+// from SEMA — a member the receiver's declaration-less built-in type does not
+// declare is "no member" at the name (§26.5 rule 2), so the codegen
+// backstop's wording is no longer reached.
+const std::string kMsg = "on built-in type `Stopwatch`";
 
 }  // namespace
 
