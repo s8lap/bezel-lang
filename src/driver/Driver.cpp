@@ -22,6 +22,7 @@
 #include "ownership/OwnershipChecker.hpp"
 #include "ownership/TerminalAccessorProvenance.hpp"
 #include "parser/Parser.hpp"
+#include "sema/CircularInheritance.hpp"  // §12.10 — the fatal inheritance-cycle refusal (#10593)
 #include "sema/DefiniteAssignment.hpp"
 #include "sema/EntryPoint.hpp"
 #include "sema/IfaceBound.hpp"
@@ -686,11 +687,16 @@ std::vector<SourceLocation> collectScopedAwaitBindSites(
     // belongs here too.
     bindImportedPreludeEnums(ctx);
     sema::resolveTypes(*unit, ctx);
-    sema::typecheckExpressions(*unit, ctx);
-    sema::checkPureBodies(*unit, ctx);
-    sema::checkDefiniteAssignment(*unit, ctx);
-    sema::checkStaticInitCycles(*unit, ctx);
-    ownership::checkOwnership(*unit, ctx);
+    // fix #10593 (§12.10 / §2.6, v0.361): the §12.10 circular-inheritance
+    // refusal is FATAL — see the comment at compileExecutableObject's own
+    // gate (below), which this scratch run mirrors verbatim.
+    if (!sema::refusedCircularInheritance(scratch)) {
+        sema::typecheckExpressions(*unit, ctx);
+        sema::checkPureBodies(*unit, ctx);
+        sema::checkDefiniteAssignment(*unit, ctx);
+        sema::checkStaticInitCycles(*unit, ctx);
+        ownership::checkOwnership(*unit, ctx);
+    }
 
     for (const Diagnostic& d : scratch.diagnostics()) {
         if (d.severity != Severity::Error) continue;
@@ -1201,31 +1207,62 @@ CompileResult Driver::compileExecutableObject(
         // resolution (which is what reads the bound symbol).
         bindImportedPreludeEnums(semaCtx);
         sema::resolveTypes(*unit, semaCtx);
-        sema::typecheckExpressions(*unit, semaCtx);
-        // §22.15 (v0.202, #2052): enforce the pure-body rule set on every
-        // pure member. Runs after typecheck so resolved call targets and
-        // expression types are available.
-        sema::checkPureBodies(*unit, semaCtx);
-        // Definite-assignment runs after expression typecheck so it
-        // can see the same scope structure ExprTypecheck built.
-        sema::checkDefiniteAssignment(*unit, semaCtx);
-        // §2.5 / §22.13 (#797): reject circular static-initialization
-        // dependencies — runs after typecheck so static-member references are
-        // resolved.
-        sema::checkStaticInitCycles(*unit, semaCtx);
-        // fix #4865 / §17.14 / §22.12: reject cyclic class-level const
-        // initializers (e.g. `K1 := K2; K2 := K1`) — without detection
-        // codegen's `constMemberValue` re-lowers the referenced const and
-        // recurses unboundedly into the same pair (SIGSEGV). Runs after
-        // typecheck, alongside the cross-type static-init cycle pass.
-        sema::checkConstInitCycles(*unit, semaCtx);
+        // fix #10593 (§12.10 / §2.6, v0.361): the §12.10 circular-inheritance
+        // refusal is FATAL, and the front-end STOPS at it.
+        //
+        // §12.10 (v0.361) "Inheritance cycles": "An inheritance cycle is a
+        // compile error. … The compiler detects the cycle and reports an
+        // error naming the participating types; the cycle is never silently
+        // broken or otherwise tolerated." The program is therefore REFUSED
+        // here, and the phases below must not run on it: they walk the
+        // base-type graph the refusal just declared ILL-FORMED, and the
+        // expression phase's base-chain walks (`ExprTC::lookupMember`, §26.5's
+        // `extensionFindMatchingAncestor`) had no cycle guard, so they
+        // followed the cycle without end — MEASURED on this tree's base
+        // (r30-c1): the compile never returns (unbounded growth in
+        // `lookupMember`'s BFS frontier, then an OOM kill). The same run also
+        // reported a SECOND, unrelated diagnostic for a program already
+        // refused (a §5.1 argument conversion) — noise the §12.10 refusal
+        // makes unnecessary, because the program is ill-formed for the cycle
+        // alone.
+        //
+        // A phase that runs on a program an earlier phase has already refused
+        // is a phase that must defend itself against a graph the earlier
+        // phase declared ill-formed; gating the expression phase on the
+        // refusal makes the whole family unreachable instead of guarding one
+        // walk at a time. The phases that follow the expression phase are
+        // gated with it because they CONSUME its output (the pure-body check
+        // needs resolved call targets, the definite-assignment check needs
+        // the scope structure ExprTypecheck built, the ownership pass needs
+        // resolved local symbols + producer info): without the expression
+        // phase they have nothing to read.
+        if (!sema::refusedCircularInheritance(diagnostics)) {
+            sema::typecheckExpressions(*unit, semaCtx);
+            // §22.15 (v0.202, #2052): enforce the pure-body rule set on every
+            // pure member. Runs after typecheck so resolved call targets and
+            // expression types are available.
+            sema::checkPureBodies(*unit, semaCtx);
+            // Definite-assignment runs after expression typecheck so it
+            // can see the same scope structure ExprTypecheck built.
+            sema::checkDefiniteAssignment(*unit, semaCtx);
+            // §2.5 / §22.13 (#797): reject circular static-initialization
+            // dependencies — runs after typecheck so static-member references are
+            // resolved.
+            sema::checkStaticInitCycles(*unit, semaCtx);
+            // fix #4865 / §17.14 / §22.12: reject cyclic class-level const
+            // initializers (e.g. `K1 := K2; K2 := K1`) — without detection
+            // codegen's `constMemberValue` re-lowers the referenced const and
+            // recurses unboundedly into the same pair (SIGSEGV). Runs after
+            // typecheck, alongside the cross-type static-init cycle pass.
+            sema::checkConstInitCycles(*unit, semaCtx);
 
-        // Ownership milestone — runs after sema since it needs
-        // resolved local symbols + producer info.
-        ownership::checkOwnership(*unit, semaCtx);
-        // fix #3302 / #8496 (§29.11, v0.360): the terminal-accessor
-        // provenance warning — a Warning only, so it changes no acceptance.
-        ownership::checkTerminalAccessorProvenance(*unit, semaCtx);
+            // Ownership milestone — runs after sema since it needs
+            // resolved local symbols + producer info.
+            ownership::checkOwnership(*unit, semaCtx);
+            // fix #3302 / #8496 (§29.11, v0.360): the terminal-accessor
+            // provenance warning — a Warning only, so it changes no acceptance.
+            ownership::checkTerminalAccessorProvenance(*unit, semaCtx);
+        }
 
         // Stub passes kept around so the milestone scaffolding doesn't
         // bit-rot — they no-op until their own sub-milestones land.
@@ -1390,20 +1427,26 @@ CompileResult Driver::compileObject(const std::string& path,
         // resolution (which is what reads the bound symbol).
         bindImportedPreludeEnums(semaCtx);
         sema::resolveTypes(*unit, semaCtx);
-        sema::typecheckExpressions(*unit, semaCtx);
-        // §22.15 (v0.202, #2052): enforce the pure-body rule set on every
-        // pure member. Runs after typecheck so resolved call targets and
-        // expression types are available.
-        sema::checkPureBodies(*unit, semaCtx);
-        sema::checkDefiniteAssignment(*unit, semaCtx);
-        sema::checkStaticInitCycles(*unit, semaCtx);  // §2.5 / #797
-        // fix #4865 / §17.14 / §22.12: cyclic class-level const initializer
-        // detection — codegen's constMemberValue recurses unboundedly on a
-        // cycle (SIGSEGV), so the rejection must happen in sema.
-        sema::checkConstInitCycles(*unit, semaCtx);
-        ownership::checkOwnership(*unit, semaCtx);
-        // fix #3302 / #8496 (§29.11, v0.360): see compileExecutableObject.
-        ownership::checkTerminalAccessorProvenance(*unit, semaCtx);
+        // fix #10593 (§12.10 / §2.6, v0.361): the §12.10 circular-inheritance
+        // refusal is FATAL and the front-end STOPS at it — see
+        // compileExecutableObject's own gate for the full rationale. This is
+        // the `bezelc -c` path, so it is the one the lit track runs.
+        if (!sema::refusedCircularInheritance(diagnostics)) {
+            sema::typecheckExpressions(*unit, semaCtx);
+            // §22.15 (v0.202, #2052): enforce the pure-body rule set on every
+            // pure member. Runs after typecheck so resolved call targets and
+            // expression types are available.
+            sema::checkPureBodies(*unit, semaCtx);
+            sema::checkDefiniteAssignment(*unit, semaCtx);
+            sema::checkStaticInitCycles(*unit, semaCtx);  // §2.5 / #797
+            // fix #4865 / §17.14 / §22.12: cyclic class-level const initializer
+            // detection — codegen's constMemberValue recurses unboundedly on a
+            // cycle (SIGSEGV), so the rejection must happen in sema.
+            sema::checkConstInitCycles(*unit, semaCtx);
+            ownership::checkOwnership(*unit, semaCtx);
+            // fix #3302 / #8496 (§29.11, v0.360): see compileExecutableObject.
+            ownership::checkTerminalAccessorProvenance(*unit, semaCtx);
+        }
 
         TypeChecker typeChecker(diagnostics);
         typeChecker.check(*unit);

@@ -3,6 +3,7 @@
 #include "common/BuiltinRegistry.hpp"
 #include "common/OwnershipFacts.hpp"  // classifyChoiceType — §35.7 hashable choice edge (#2087)
 
+#include "sema/CircularInheritance.hpp"  // §12.10 — the refusal's message prefix (#10593)
 #include "sema/ConstFold.hpp"
 #include "sema/CollectionShape.hpp"  // serializationSequenceCollectionElement — §9.8 (#8391)
 #include "sema/EnumValues.hpp"  // enumHasZeroConstant — §17.11 default(E) (#3044)
@@ -31,6 +32,20 @@
 #include <vector>
 
 namespace bezel::sema {
+
+// §12.10 (v0.361) — the circular-inheritance refusal's message PREFIX and
+// the query that recognises it. See src/sema/CircularInheritance.hpp for the
+// rationale (and for why this is a message prefix rather than a SemaContext
+// field). fix #10593.
+const char kCircularInheritancePrefix[] = "circular inheritance detected at ";
+
+bool refusedCircularInheritance(const DiagnosticEngine& diags) {
+    for (const Diagnostic& d : diags.diagnostics()) {
+        if (d.severity != Severity::Error) continue;
+        if (d.message.rfind(kCircularInheritancePrefix, 0) == 0) return true;
+    }
+    return false;
+}
 
 // §11.8/§28.1 (v0.196, #2063): owned-marker erasure at value/runtime-managed
 // substitutions on the witness-side conformance match. A LAYER-LOCAL copy of
@@ -13257,9 +13272,13 @@ bool Resolver::checkCycleFrom(
     if (onStack.count(t)) {
         // Back-edge → actual cycle.
         if (!reported.count(t)) {
+            // fix #10593 (§12.10, v0.361): the message is built from the
+            // SHARED prefix (src/sema/CircularInheritance.hpp) so the driver,
+            // which stops the front-end at this refusal, recognises it by
+            // exactly the text this site emits.
             ctx_.diagnostics().report(
                 Severity::Error, t->declLoc,
-                std::string("circular inheritance detected at `") +
+                std::string(kCircularInheritancePrefix) + "`" +
                 std::string(t->name) +
                 "` — base-type chain re-enters this type "
                 "(circular inheritance is ill-formed: the dispatch "
