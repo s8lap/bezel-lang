@@ -1416,7 +1416,7 @@ public:
                                                            : it->second;
     }
 
-    // fix #10554 (§22.5 / §15.4, v0.361): a load-time-reconstructed
+    // fix #10554 / #10559 (§22.5 / §15.4, v0.361): a load-time-reconstructed
     // ast::Expr* for an IMPORTED formal's default value, set by ModuleLoader
     // when the formal's wire text (`MetaParam::defaultText`) is a COLLECTION
     // LITERAL and the loader re-parsed it.
@@ -1786,7 +1786,7 @@ private:
     // valid for the lifetime of this SemaContext.
     std::unordered_map<const Symbol*, const ast::Expr*>
         importedInstanceFieldInitExprs_;
-    // fix #10554 (§22.5 / §15.4, v0.361): the imported formal's
+    // fix #10554 / #10559 (§22.5 / §15.4, v0.361): the imported formal's
     // default-value EXPRESSION, re-parsed by ModuleLoader — see the public
     // accessors above. The member lives here with the other imported-AST side
     // tables.

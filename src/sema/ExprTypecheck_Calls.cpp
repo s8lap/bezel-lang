@@ -39604,7 +39604,18 @@ void ExprTC::checkNewExprArgs(const ast::NewExpr& ne, TypeSymbol* t) {
                 const std::size_t nparams = boundCs->params.size();
                 for (std::size_t j = 0; j < nparams; ++j) {
                     if (b.paramToArg[j] < 0) {
-                        if (!sema::importedDefaultTextIsMaterializable(
+                        // fix #10559 (§22.5 / §15.4, v0.361): a
+                        // COLLECTION-LITERAL default is the ONE shape that is
+                        // neither a constant nor foldable — §15.4 makes the
+                        // PARAMETER's declared type the literal's target type,
+                        // so the importer has to LOWER it. The module loader
+                        // re-parsed the literal's wire text into an `ast::Expr`
+                        // and published it beside the imported parameter, so
+                        // this default IS materializable here — and codegen
+                        // lowers it through the same helpers the same-module
+                        // twin's literal goes through.
+                        if (!sema::formalParamDefaultExpr(ctx_, *boundCs, j) &&
+                            !sema::importedDefaultTextIsMaterializable(
                                 sema::formalParamDefaultText(*boundCs, j)))
                             ctx_.diagnostics().report(
                                 Severity::Error, ne.span.begin,
@@ -41013,7 +41024,16 @@ void ExprTC::checkImportedNewExprArgs(
         // call site uses, so a call that sema accepts is one the codegen
         // fallback can actually lower.
         if (b.paramToArg[j] < 0) {
-            if (!sema::importedDefaultTextIsMaterializable(
+            // fix #10559 (§22.5 / §15.4, v0.361): a COLLECTION-LITERAL default
+            // is the ONE shape that is neither a constant nor foldable — §15.4
+            // makes the PARAMETER's declared type the literal's target type,
+            // so the importer has to LOWER it. The module loader re-parsed
+            // the literal's wire text into an `ast::Expr` and published it
+            // beside the imported parameter, so this default IS materializable
+            // here — and codegen lowers it through the same helpers the
+            // same-module twin's literal goes through.
+            if (!sema::formalParamDefaultExpr(ctx_, *cs, j) &&
+                !sema::importedDefaultTextIsMaterializable(
                     sema::formalParamDefaultText(*cs, j)))
                 ctx_.diagnostics().report(
                     Severity::Error, ne.span.begin,

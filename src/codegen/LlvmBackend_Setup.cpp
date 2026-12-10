@@ -1065,6 +1065,54 @@ llvm::Value* Emitter::importedCtorDefaultArgValue(
         const sema::ConstructorSymbol& cs, std::size_t pos) {
     const sema::TypeRef* pt = sema::formalParamResolvedType(cs, pos);
     const std::string text(sema::formalParamDefaultText(cs, pos));
+    // fix #10559 (§22.5 / §15.4, v0.361): a COLLECTION-LITERAL default.
+    //
+    // The default crosses the boundary as TEXT, and a collection literal has
+    // no constant-folded form — §15.4 makes the PARAMETER's declared type the
+    // literal's target type, so the importer LOWERs it rather than folding a
+    // constant. The module loader re-parsed the wire text into the literal's
+    // SYNTAX and published it beside the imported parameter
+    // (`SemaContext::importedParamDefaultExpr`), so this arm materializes it
+    // against the formal's declared type — through the very helpers the
+    // same-module twin's literal goes through, and through the SAME helper
+    // the §22.5 METHOD-parameter channel uses (`importedDefaultArgValue`,
+    // #10554), so the two channels cannot drift.
+    //
+    // It runs BEFORE the materializability backstop below, because that
+    // backstop is a TEXT test (`importedDefaultTextIsMaterializable`) and a
+    // collection literal is not a foldable text.
+    if (const ast::Expr* defaultExpr =
+            sema::formalParamDefaultExpr(ctx_, cs, pos)) {
+        const auto* lit =
+            dynamic_cast<const ast::CollectionLiteralExpr*>(defaultExpr);
+        if (!lit) {
+            ctx_.diagnostics().report(
+                Severity::Error, SourceLocation{},
+                std::string("call to imported `new ") +
+                    std::string(cs.parent ? cs.parent->name
+                                          : std::string_view()) +
+                    "` omits parameter `" +
+                    std::string(sema::formalParamName(cs, pos)) +
+                    "`, whose default the dependency's metadata carried as a "
+                    "collection literal that did not re-parse as one — pass "
+                    "the argument explicitly (§22.5, §15.4, #10559)");
+            return nullptr;
+        }
+        llvm::Value* v = importedCollectionLiteralForFormal(
+            lit, pt, sema::formalParamModifier(cs, pos));
+        if (v) return v;
+        ctx_.diagnostics().report(
+            Severity::Error, SourceLocation{},
+            std::string("call to imported `new ") +
+                std::string(cs.parent ? cs.parent->name
+                                      : std::string_view()) +
+                "` omits parameter `" +
+                std::string(sema::formalParamName(cs, pos)) +
+                "`, whose collection-literal default cannot be materialized "
+                "against the parameter's declared type — pass the argument "
+                "explicitly (§22.5, §15.4, #10559)");
+        return nullptr;
+    }
     if (!sema::importedDefaultTextIsMaterializable(text)) {
         ctx_.diagnostics().report(
             Severity::Error, SourceLocation{},
@@ -76078,9 +76126,10 @@ llvm::Value* Emitter::materializeCollectionLiteralForArg(
     return materializeHeapCollectionLiteral(cl, collTy);
 }
 
-// fix #10554 (§22.5 / §15.4 / §15.1 / §28.3, v0.361): the ONE
+// fix #10554 / #10559 (§22.5 / §15.4 / §15.1 / §28.3, v0.361): the ONE
 // materialization of a COLLECTION LITERAL against an IMPORTED formal's
-// declared type — the body of the §22.5 METHOD-parameter default channel.
+// declared type — the shared body of the §22.5 METHOD-parameter default
+// (#10554) and the §22.5 EXPLICIT-CONSTRUCTOR-parameter default (#10559).
 //
 // §15.4: "A collection literal has no standalone type. It is well-typed only
 // in a context that provides the target type" — and the formal's declared type

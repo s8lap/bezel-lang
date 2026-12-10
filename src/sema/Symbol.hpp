@@ -2293,7 +2293,7 @@ std::string_view formalParamDefaultText(const MethodSymbol& ms,
 std::string_view formalParamDefaultText(const ConstructorSymbol& cs,
                                         std::size_t pos);
 
-// fix #10554 (§22.5 / §15.4, v0.361): the IMPORT-only companion of
+// fix #10554 / #10559 (§22.5 / §15.4, v0.361): the IMPORT-only companion of
 // `formalParamDefaultText` — the formal's default-value EXPRESSION, re-parsed
 // by the module loader from the wire text.
 //
@@ -2309,6 +2309,9 @@ std::string_view formalParamDefaultText(const ConstructorSymbol& cs,
 // null for one and the local machinery lowers that expression directly.
 const ast::Expr* formalParamDefaultExpr(SemaContext& ctx,
                                          const MethodSymbol& ms,
+                                         std::size_t pos);
+const ast::Expr* formalParamDefaultExpr(SemaContext& ctx,
+                                         const ConstructorSymbol& cs,
                                          std::size_t pos);
 
 // Can an IMPORTED formal's exported default text be materialized at a call site

@@ -348,7 +348,7 @@ static long long metaInlineArrayExtent(std::string_view s) {
     return n > 0 ? n : -1;
 }
 
-// fix #10536 / #10554 (§22.10 / §22.5 / §15.4, v0.361): re-materialize
+// fix #10536 / #10554 / #10559 (§22.10 / §22.5 / §15.4, v0.361): re-materialize
 // an IMPORTED parameter's default-value EXPRESSION — the ONE re-parse for every
 // import-side default channel.
 //
@@ -363,11 +363,11 @@ static long long metaInlineArrayExtent(std::string_view s) {
 // importer PARSES it back into an `ast::Expr` and hands it to codegen, which
 // lowers it through the very helpers the LOCAL twin's literal goes through.
 //
-// The two channels that share it: the §22.10 primary-constructor parameter
+// The three channels that share it: the §22.10 primary-constructor parameter
 // (#10536 — the parsed expression lands on the synthetic `ast::Param`'s
-// `defaultValue` slot) and the §22.5 METHOD parameter (#10554) — the latter
-// publishes it BESIDE the imported `ParameterSymbol`, in the `SemaContext`
-// side table.
+// `defaultValue` slot), the §22.5 METHOD parameter (#10554) and the §22.5
+// EXPLICIT-CONSTRUCTOR parameter (#10559) — the latter two publish it BESIDE
+// the imported `ParameterSymbol`, in the `SemaContext` side table.
 //
 // The parsed AST's `std::string_view` members (a literal's text) point into
 // the source buffer, so the buffer is heap-allocated and kept alive by the
@@ -743,7 +743,7 @@ struct Loader {
             // and runs. No metadata format change was needed.
             p->hasDefault = mp.hasDefault;
             p->defaultText = ctx.internString(mp.defaultText);
-            // fix #10554 (§22.5 / §15.4, v0.361): re-materialize a
+            // fix #10554 / #10559 (§22.5 / §15.4, v0.361): re-materialize a
             // COLLECTION-LITERAL default as an `ast::Expr`, so the importing
             // compilation lowers it exactly as the defining module lowered its
             // own literal.
@@ -761,8 +761,8 @@ struct Loader {
             // The parsed expression is published BESIDE the imported
             // `ParameterSymbol` (`SemaContext::importedParamDefaultExpr`), the
             // same side-table shape `importedInstanceFieldInitExpr` uses for
-            // #2874, and codegen's `importedDefaultArgValue` lowers it
-            // through the very helpers
+            // #2874, and codegen's `importedDefaultArgValue` /
+            // `importedCtorDefaultArgValue` lower it through the very helpers
             // the LOCAL twin's literal goes through
             // (`materializeCollectionLiteralForArg`).
             //
@@ -790,7 +790,7 @@ struct Loader {
                         "cannot import the default value of the parameter `" +
                             std::string(mp.name) +
                             "`: " + why +
-                            " (§22.5, §15.4, #10554)");
+                            " (§22.5, §15.4, #10554, #10559)");
                 }
             }
             out.push_back(p);

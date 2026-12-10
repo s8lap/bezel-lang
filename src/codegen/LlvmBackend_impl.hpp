@@ -12212,10 +12212,11 @@ private:
     llvm::Value* importedDefaultArgValue(const sema::MethodSymbol& ms,
                                          std::size_t pos);
 
-    // fix #10554 (§22.5 / §15.4 / §15.1 / §28.3, v0.361): the ONE
+    // fix #10554 / #10559 (§22.5 / §15.4 / §15.1 / §28.3, v0.361): the ONE
     // materialization of a COLLECTION LITERAL against an IMPORTED formal's
-    // declared type — the body of the §22.5 METHOD-parameter default
-    // (`importedDefaultArgValue`).
+    // declared type — the shared body of the §22.5 METHOD-parameter default
+    // (`importedDefaultArgValue`) and the §22.5 EXPLICIT-CONSTRUCTOR-parameter
+    // default (`importedCtorDefaultArgValue`).
     //
     // §15.4 makes the formal's declared type the collection literal's target
     // type on BOTH sides of the module boundary, so the importing compilation

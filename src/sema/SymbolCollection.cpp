@@ -1104,7 +1104,7 @@ std::string_view formalParamDefaultText(const ConstructorSymbol& cs,
     return {};
 }
 
-// fix #10554 (§22.5 / §15.4, v0.361): see Symbol.hpp for the
+// fix #10554 / #10559 (§22.5 / §15.4, v0.361): see Symbol.hpp for the
 // contract. The IMPORT-only companion of `formalParamDefaultText` — the
 // re-parsed default-value EXPRESSION the module loader published beside the
 // imported `ParameterSymbol` (`SemaContext::importedParamDefaultExpr`).
@@ -1119,6 +1119,16 @@ const ast::Expr* formalParamDefaultExpr(SemaContext& ctx,
     if (methodDeclParam(ms, pos)) return nullptr;  // a local formal carries
                                                     // the AST expression
     if (const ParameterSymbol* p = methodSymParam(ms, pos))
+        return ctx.importedParamDefaultExpr(p);
+    return nullptr;
+}
+
+const ast::Expr* formalParamDefaultExpr(SemaContext& ctx,
+                                         const ConstructorSymbol& cs,
+                                         std::size_t pos) {
+    if (ctorDeclParam(cs, pos)) return nullptr;  // a local formal carries the
+                                                  // AST expression
+    if (const ParameterSymbol* p = ctorSymParam(cs, pos))
         return ctx.importedParamDefaultExpr(p);
     return nullptr;
 }

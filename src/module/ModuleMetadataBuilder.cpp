@@ -422,7 +422,7 @@ std::string renderConstExpr(const ast::Expr* e, sema::SemaContext* ctx) {
     return "";
 }
 
-// fix #10536 / #10554 (§22.10 / §22.5 / §15.4, v0.361): the
+// fix #10536 / #10554 / #10559 (§22.10 / §22.5 / §15.4, v0.361): the
 // import-side default-text CHANNELS, and which of them can carry a
 // COLLECTION LITERAL.
 //
@@ -469,7 +469,7 @@ bool renderedDefaultIsLiteralValue(const std::string& text) {
            c == '\'';
 }
 
-// fix #10536 / #10554 (§22.10 / §22.5 / §15.4, v0.361): render a
+// fix #10536 / #10554 / #10559 (§22.10 / §22.5 / §15.4, v0.361): render a
 // COLLECTION LITERAL as the Bezel source the importer re-parses.
 //
 // The sequence form and the dictionary form are distinguished by what follows
@@ -523,7 +523,7 @@ std::string renderCollectionLiteralText(const ast::CollectionLiteralExpr* cl,
     return out;
 }
 
-// fix #10536 / #10554 (§22.10 "primary constructors" / §22.5
+// fix #10536 / #10554 / #10559 (§22.10 "primary constructors" / §22.5
 // "Optional parameters and named arguments" / §15.4 "Collection literals",
 // v0.361): the ONE renderer for an import-side default-value TEXT —
 // `renderConstExpr` plus the COLLECTION-LITERAL arm.
@@ -544,11 +544,13 @@ std::string renderCollectionLiteralText(const ast::CollectionLiteralExpr* cl,
 // on the channel that can carry it, and the other three keep `renderConstExpr`
 // exactly as it was.
 //
-// fix #10554 (§22.5 / §15.4, v0.361): the §22.5 METHOD-parameter channel
-// joins the set. A METHOD parameter's default rides `MetaParam::defaultText`,
-// and it now has an importer-side consumer that lowers the re-parsed literal
-// against the formal's declared type (`Emitter::importedDefaultArgValue`).
-// The OPERATOR and INDEXER parameter channels still have no such consumer, so
+// fix #10554 / #10559 (§22.5 / §15.4, v0.361): the §22.5 PARAMETER channels
+// join the set. A METHOD parameter's default and an EXPLICIT CONSTRUCTOR
+// parameter's default both ride `MetaParam::defaultText`, and both now have
+// an importer-side consumer that lowers the re-parsed literal against the
+// formal's declared type (`Emitter::importedDefaultArgValue` /
+// `Emitter::importedCtorDefaultArgValue`, the ONE shared helper). The
+// OPERATOR and INDEXER parameter channels still have no such consumer, so
 // they keep `ScalarOnly` and their wire text is byte-identical to before.
 //
 // THE TEXT IS BEZEL SOURCE. The importer re-parses it (ModuleLoader) and
@@ -1326,12 +1328,13 @@ std::vector<MetaParam> convertParams(const std::vector<sema::Symbol*>& params,
 // expression's symbol — the legacy sites that do not need resolution pass
 // `nullptr` and see the old literal-only behavior.
 //
-// fix #10554 (§22.5 / §15.4, v0.361): `channel` says whether this
+// fix #10554 / #10559 (§22.5 / §15.4, v0.361): `channel` says whether this
 // parameter list's importer can LOWER a collection literal. A METHOD
-// parameter's list is `Lowerable` (its importer re-parses the text and lowers
-// it against the formal's declared type); an OPERATOR's and an INDEXER's list
-// are `ScalarOnly` (their importer folds the text as a scalar constant), so
-// their wire text is byte-identical to the pre-fix one.
+// parameter's list and an EXPLICIT CONSTRUCTOR parameter's list are
+// `Lowerable` (their importer re-parses the text and lowers it against the
+// formal's declared type); an OPERATOR's and an INDEXER's list are
+// `ScalarOnly` (their importer folds the text as a scalar constant), so their
+// wire text is byte-identical to the pre-fix one.
 void fillParamDefaults(std::vector<MetaParam>& out,
                        const std::vector<ast::Param>& astParams,
                        sema::SemaContext* ctx,
@@ -2066,13 +2069,15 @@ bool convertMember(const sema::MemberSymbol& m, bool inInterface,
         out.params = convertParams(ctor->params, ctx);
         if (auto* cd = dynamic_cast<const ast::ConstructorDecl*>(m.decl)) {
             out.isPure = cd->isPure;
-            // fix #10554 (§22.5 / §15.4, v0.361): the §22.5 EXPLICIT-
-            // CONSTRUCTOR parameter channel keeps `ScalarOnly` — its importer
-            // has no consumer that can LOWER a collection literal, so a
-            // collection-literal default renders exactly as it did before
-            // this fix (the empty text, i.e. "not materializable").
+            // fix #10554 / #10559 (§22.5 / §15.4, v0.361): the §22.5
+            // PARAMETER channels are both `Lowerable` — the METHOD
+            // parameter's list (#10554) and the EXPLICIT CONSTRUCTOR
+            // parameter's list (#10559). The importer re-parses a
+            // collection-literal default's text and lowers it against the
+            // formal's declared type (`Emitter::importedDefaultArgValue` /
+            // `Emitter::importedCtorDefaultArgValue` — the ONE shared helper).
             fillParamDefaults(out.params, cd->params, &ctx,
-                              DefaultTextChannel::ScalarOnly);
+                              DefaultTextChannel::Lowerable);
             std::vector<sema::Symbol*> contractGenerics;
             if (ctor->parent) {
                 contractGenerics.insert(contractGenerics.end(),
@@ -2107,7 +2112,7 @@ bool convertMember(const sema::MemberSymbol& m, bool inInterface,
             out.type = convertAstType(pd->type.get(), ctx);
             if (prop->isIndexer) {
                 out.params = convertParams(prop->indexerParams, ctx);
-                // fix #10554 (§22.5 / §15.4, v0.361): the INDEXER
+                // fix #10554 / #10559 (§22.5 / §15.4, v0.361): the INDEXER
                 // channel keeps `ScalarOnly` — its importer folds the default
                 // text as a scalar constant, so a collection-literal default
                 // renders exactly as it did before this fix (the empty text,
