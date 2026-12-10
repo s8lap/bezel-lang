@@ -9982,6 +9982,66 @@ bool ExprTC::checkSortComparerFormal(const ast::CallExpr& ce,
                 "the " + what + " has a type that is not implicitly convertible "
                 "to the target type (\xc2\xa7""5.1)");
     }
+    // fix #10552 (§27.1.1 / §27.3 / §27.4, v0.361): the comparer's OWN
+    // DECLARED SLOTS — its written parameter types, its return-type
+    // ascription, a formed value's own signature — are judged against the
+    // formal's, with the SAME rule and the SAME wording a USER call's
+    // function-typed argument is judged with.
+    //
+    // THE DEFECT. The checks above read the comparer's RETURN slot only.
+    // Its PARAMETER slots were never read: a comparer whose parameters
+    // CONTRADICT the formal's `T` compiled clean and was then called
+    // through the two-argument trampoline with the WRONG types — the
+    // closure read the two `int` arguments as `string`s and the program
+    // SEGFAULTED. MEASURED on this branch's base (issue #10552's repro,
+    // verbatim, under ASan): `a.Sort(lambda(x: string, y: string) =>
+    // x.CompareTo(y))` compiled with NO diagnostic and died with SEGV in
+    // the runtime's string compare (`bz_str_compare_cp`), the closure
+    // reading the `int` arguments as `string`s. The user-call twin
+    // REJECTS the same lambda — `Take(f: (int, int) -> int)` called with
+    // `lambda(x: string, y: string) => 0` draws "the argument `f` to call
+    // to `Take` is a lambda whose parameter 1 type annotation does not
+    // agree with the target function type's parameter slot". The two
+    // disagreed because the comparer's rule was a SECOND, parallel copy of
+    // the rule, reading only the return slot.
+    //
+    // THE RULE. §27.1.1's LAST PARAGRAPH: "the admission of a **lambda
+    // literal** at a target-typed non-call position … is the one other
+    // site-typed bridge — the literal, like a formed reference, is typed
+    // at the site: its body's inferred return type converts to the
+    // target's return slot under §5.1, while **a written parameter type
+    // or return ascription is judged as a value's slot under this
+    // subsection** (§27.3)". So the WRITTEN slots are judged as a value's
+    // slots — §27.1.1's variance rule — and the house check for that is
+    // `checkAssignable`, the same one a USER call's function-typed
+    // argument is judged with: it judges a lambda literal's written
+    // parameter annotation and its return-type ascription, and a FORMED
+    // value's slots (§27.6's formation-site check for a method reference,
+    // §27.1.1's variance rule for a function-typed value). ONE rule, ONE
+    // wording, every spelling: an annotated lambda, a method group, a
+    // static method, a generic method — and the `Sorted` / `?.` /
+    // `OwningArray` spellings of the member, which reach this one check.
+    //
+    // It runs only when the return-slot judgement above found NOTHING, so
+    // no program that already draws a diagnostic draws a SECOND one for
+    // the same comparer: the two are the same rule read on two slots, and
+    // one report of the first mismatch is the house's own practice (a user
+    // call reports one mismatch per argument).
+    if (ctx_.diagnostics().errorCount() == errsBefore &&
+        recvTy->genericArgs.size() == 1 && recvTy->genericArgs[0]) {
+        // The DECLARED formal `(T, T) -> int` (stdlib §4.4's
+        // `public method Sort(comparer: (T, T) -> int);` and its
+        // `Sorted` twin, §4.5's `OwningArray<T>` twin) — the same shape
+        // the lambda visitor is given (`sortComparerLambdaFormal`).
+        TypeRef* formal = ctx_.makeTypeRef();
+        formal->kind = TypeRef::Kind::Function;
+        TypeRef::FuncParam formalSlot;
+        formalSlot.type = recvTy->genericArgs[0];
+        formal->funcParams.push_back(formalSlot);
+        formal->funcParams.push_back(formalSlot);
+        formal->funcReturn = intTy;
+        checkAssignable(argTy, formal, argExpr->span.begin, what, argExpr);
+    }
     return ctx_.diagnostics().errorCount() != errsBefore;
 }
 
