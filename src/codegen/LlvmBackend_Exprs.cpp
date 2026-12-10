@@ -14298,26 +14298,49 @@ llvm::Value* Emitter::lowerNullCondChain(const ast::Expr& e) {
     segDot->span = nm->span;
     segDot->member = nm->member;
     segDot->target = std::move(ph);
-    const ast::Expr* segKey = segDot.get();
     ctx_.setExprType(segDot.get(), segOwnTy);
     // The twin stands for the `?.` SEGMENT, so it carries the segment's
     // SYMBOL — the `.` lowering of a USER property keys on it (the same
     // reason the `?.` call's placeholder carries its target's symbol).
     if (sema::Symbol* segSym = ctx_.exprSymbol(*nm))
         ctx_.setExprSymbol(segDot.get(), segSym);
-    llvm::Value* segVal = lowerExpr(*segDot);
-    exprValueOverride_.erase(phKey);
-    if (!segVal) {
-        // Unrecognised shape: close the CFG validly and keep the old
-        // "lowered to nothing" result (the #3079 backstop reports it).
-        builder_.CreateBr(endBB);
-        builder_.SetInsertPoint(endBB);
-        nullCondChainSynth_.push_back(std::move(segDot));
-        return nullptr;
-    }
-    // The CONTINUATION, over the segment's value (pinned, so the segment is
-    // read exactly once).
-    exprValueOverride_[segKey] = segVal;
+    // fix #10558 (§7.5, §26.5 rule 2, §28.3, §28.3.11, stdlib §4.8 / §4.9,
+    // v0.361): the SEGMENT is NOT lowered here — the CONTINUATION lowers it,
+    // exactly as the `.` spelling's continuation lowers its own receiver.
+    //
+    // THE DEFECT. The chain used to READ the segment EAGERLY: it lowered
+    // the segment's `.` twin (`Keys` / `Values` over a pinned placeholder)
+    // and handed the value to the continuation through a pin. For a
+    // DICTIONARY-VIEW segment that eager read is the compiler-materialized
+    // snapshot stdlib §4.8's borrowed views are represented with
+    // (`emitDictKeysSnapshot` — `bz_dict_keys_gen` → `bz_array_alloc` /
+    // `bz_array_add`), and the continuation then took the table's OWN view
+    // for the §5 source (#9376, `lowerDictOwnedKeysView` — the
+    // `bz_dict_keys_view_acquire` + `bz_lazy_own_source` pair). The
+    // snapshot was therefore minted, never used and never released — an
+    // ORPHAN, leaked on every path. The `.` spelling never minted it: its
+    // receiver is read once, by the continuation, in the position where a
+    // source takes the table's own view.
+    // MEASURED (lane r45-m95, `bezelc --sanitize=address`, 200 evaluations
+    // of the issue's own repro `q?.Keys.ToArray()` over a
+    // `Dictionary<int,int>`): "SUMMARY: AddressSanitizer: 24800 byte(s)
+    // leaked in 400 allocation(s)" — the byte-identical `d.Keys.ToArray()`
+    // leaks NOTHING. §26.5 rule 2 makes the two spellings of ONE member the
+    // same access, so they may not disagree about the leak.
+    //
+    // THE FIX. The chain does not read the segment; the CONTINUATION does,
+    // exactly as the `.` spelling's continuation lowers its own receiver.
+    // The segment then takes the lowering the `.` spelling's receiver takes
+    // in the same position — the §5 source path takes the table's OWN view
+    // (no snapshot at all, so there is nothing to release) — and the `?.`
+    // spelling's leak is gone.
+    //
+    // §7.5's Evaluation still holds ("The receiver is evaluated first; if it
+    // is null the access does not occur and nothing to its right in the chain
+    // is evaluated"): the segment is read ONCE, on the path where the chain
+    // runs. The placeholder's pinned receiver must stay live until then — the
+    // `#9376` table-view path reads the table through it — so the pin's
+    // release moves below the continuation.
     auto contDot = std::make_unique<ast::MemberAccessExpr>();
     contDot->span = cont->span;
     contDot->member = cont->member;
@@ -14362,7 +14385,10 @@ llvm::Value* Emitter::lowerNullCondChain(const ast::Expr& e) {
         inner = lowerExpr(*contDot);
         nullCondChainSynth_.push_back(std::move(contDot));
     }
-    exprValueOverride_.erase(segKey);
+    // The placeholder's pinned receiver is read by the continuation (the
+    // `#9376` table-view path reads the table through it), so it is released
+    // only now — after the continuation has run.
+    exprValueOverride_.erase(phKey);
     if (voidCont) {
         // No value to lift (see `voidCont` above): the continuation ran on
         // the non-null path — or reported its own diagnostic, as the `.`
