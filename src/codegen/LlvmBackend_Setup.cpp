@@ -46526,11 +46526,10 @@ bool Emitter::lowerImportedRecordFnPropertyStore(const ast::Expr& target,
     if (!isRecordFnComponentLvalue(target)) return false;
     llvm::Value* v = lowerExpr(value);
     if (!v) return false;
-    llvm::Value* old = nullptr;
     if (v->getType()->isPointerTy()) {
-        // The component's own slot in the receiver's storage: the address the
-        // exporter's stub stores through, and the one the record's scope-end
-        // release (emitRecordClosureFieldReleases) reads.
+        // The component's own slot in the receiver's storage, at the
+        // IMPORTER's layout of the receiver's type: the address the record's
+        // scope-end release (emitRecordClosureFieldReleases) reads.
         llvm::Value* slot = nullptr;
         if (isOwnedRecordFnComponentStore(target)) {
             llvm::Type* recTy = nullptr;
@@ -46545,19 +46544,27 @@ bool Emitter::lowerImportedRecordFnPropertyStore(const ast::Expr& target,
                                                 "proto.rec.imp.addr");
         }
         if (slot) {
-            old = builder_.CreateLoad(ptrTy(), slot, "proto.rec.imp.old");
+            // The owned store goes through that slot itself, not through the
+            // exporter's stub. The stub is the same bare store, but compiled
+            // at the exporter's layout of the record, and for a GENERIC record
+            // that is the type-erased layout (#3350): at an instantiation
+            // whose layout differs (`GR<long>`, a component after a `T?`
+            // field) it writes another offset. The displaced value read here,
+            // the store and the scope-end release must be one address, or the
+            // release gives back a value this store already released.
+            llvm::Value* old =
+                builder_.CreateLoad(ptrTy(), slot, "proto.rec.imp.old");
             protoSlotAdopt(v, &value);
-        } else {
-            auto* tid =
-                dynamic_cast<const ast::IdentifierExpr*>(ma->target.get());
-            const bool thisStore = tid && tid->name == "this";
-            if (thisStore || !isOwnedFnLocalRead(&value))
-                protoRecordAdopt(v, &value);
+            builder_.CreateStore(v, slot);
+            emitClosureRelease(old);
+            return true;
         }
+        auto* tid = dynamic_cast<const ast::IdentifierExpr*>(ma->target.get());
+        const bool thisStore = tid && tid->name == "this";
+        if (thisStore || !isOwnedFnLocalRead(&value))
+            protoRecordAdopt(v, &value);
     }
-    const bool stored = lowerImportedPropertySetValue(target, v, &value);
-    if (old) emitClosureRelease(old);
-    return stored;
+    return lowerImportedPropertySetValue(target, v, &value);
 }
 
 

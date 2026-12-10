@@ -26724,8 +26724,12 @@ private:
     // the imported bit), so this is the SAME store with the same two answers:
     // a registered record local adopts the new value and releases the
     // displaced one (isOwnedRecordFnComponentStore); any other receiver keeps
-    // the statement temp's reference (protoRecordAdopt). Returns false,
-    // having lowered nothing, for every other target.
+    // the statement temp's reference (protoRecordAdopt). The registered
+    // local's store is made through the component's slot at the IMPORTER's
+    // layout, not through the stub: the displaced value, the store and the
+    // scope-end release must be one address, and the stub of a GENERIC
+    // record writes at the type-erased layout (#3350). Returns false, having
+    // lowered nothing, for every other target.
     bool lowerImportedRecordFnPropertyStore(const ast::Expr& target,
                                             const ast::Expr& value);
     // fix #9096 / #9123 / #9124 (§28.9 / §27.5 / §28.3 / §28.3.11, v0.359):

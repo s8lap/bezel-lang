@@ -28,6 +28,17 @@
 // under is the one that was rejected (90d9c1904: admit the body-only record
 // to the closure release without balancing the importer's store). Row 3 is
 // red on r30-c1.
+//
+// Rows 4 and 5 are the GENERIC imported record at an instantiation whose
+// layout is not the exporter's type-erased one (`GR4<long>`: the component
+// follows a `T?` field, so it sits at another offset than in the stub's
+// `{ {i8, i32}, ptr }`; #3350). The importer's balanced store must read the
+// displaced value, store and release through ONE address, its own slot: a
+// store that reads the displaced value from its slot and lets the stub write
+// the erased offset releases the initializer twice (the review's x_a09ln, an
+// abort in a store-only program; review rev-laneG-own-ff3). Both rows are red
+// on r30-c1 too: there the stub's store lands inside `V` (row 4 prints 0) and
+// the property still names the freed statement temp (row 5).
 
 #include "support/aot_result_asserts.hpp"
 #include "support/aot_support.hpp"
@@ -89,6 +100,13 @@ const char* kLibX8 =
     "public record BX8(n: int)\n"
     "  public property P: (int) -> int := lambda(x: int) => x * 2;\n"
     "end BX8;\n";
+
+const char* kLibG4 =
+    "module LibG4;\n"
+    "public record GR4<T>\n"
+    "  public V: T?;\n"
+    "  public property P: (int) -> int := lambda(x: int) => x + 1;\n"
+    "end GR4;\n";
 
 }  // namespace
 
@@ -172,4 +190,65 @@ BEZEL_TEST(xmod_record_fn_auto_property_store_9543,
             {ModuleSource{"LibX5", kLibX5}, ModuleSource{"AppX5", app}},
             "AppX5"),
         "1000\n");
+}
+
+// Row 4: the review's x_a09ln store (an imported generic record at `long`, a
+// lambda stored into its auto-property, 200 times, the property never read),
+// with the record's other component written before the store and read after
+// it. §9.7: the store replaces `P`'s value and no other component's, so `V`
+// is still 5 every time: 200. Red on r30-c1 (prints 0: the stub's store lands
+// in `V`) and on the rejected 51b4fea9c (`refcount over-release (closure)`).
+BEZEL_TEST(xmod_record_fn_auto_property_store_9543,
+           store_into_imported_generic_record_at_long_leaves_the_other_component_spec_9_7) {
+    const std::string app =
+        "module AppG4;\n"
+        "import System;\n"
+        "import LibG4;\n"
+        "public class ProgramG4\n"
+        "  public static method Main(): int\n"
+        "    var acc := 0;\n"
+        "    for var i in 0..<200 do\n"
+        "      var a := new GR4<long>();\n"
+        "      a.V := 5;\n"
+        "      a.P := lambda(x: int) => x * 3;\n"
+        "      if a.V = 5 then acc := acc + 1; end;\n"
+        "    end;\n"
+        "    Console.WriteLine(acc);\n"
+        "    return 0;\n"
+        "  end Main;\n"
+        "end ProgramG4;\n";
+    expectClean9543(
+        runAotModulesChecked(
+            {ModuleSource{"LibG4", kLibG4}, ModuleSource{"AppG4", app}},
+            "AppG4"),
+        "200\n");
+}
+
+// Row 5: the same record and store, and the stored lambda called through the
+// property. §9.7: the call runs the stored value (1 * 3), not the initializer
+// (1 + 1): 200 * 3 = 600. Red on r30-c1 and on 51b4fea9c
+// (heap-use-after-free).
+BEZEL_TEST(xmod_record_fn_auto_property_store_9543,
+           stored_lambda_is_called_through_imported_generic_record_at_long_spec_9_7) {
+    const std::string app =
+        "module AppG4;\n"
+        "import System;\n"
+        "import LibG4;\n"
+        "public class ProgramG4\n"
+        "  public static method Main(): int\n"
+        "    var acc := 0;\n"
+        "    for var i in 0..<200 do\n"
+        "      var a := new GR4<long>();\n"
+        "      a.P := lambda(x: int) => x * 3;\n"
+        "      acc := acc + a.P(1);\n"
+        "    end;\n"
+        "    Console.WriteLine(acc);\n"
+        "    return 0;\n"
+        "  end Main;\n"
+        "end ProgramG4;\n";
+    expectClean9543(
+        runAotModulesChecked(
+            {ModuleSource{"LibG4", kLibG4}, ModuleSource{"AppG4", app}},
+            "AppG4"),
+        "600\n");
 }

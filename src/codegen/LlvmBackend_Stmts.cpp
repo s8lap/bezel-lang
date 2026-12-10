@@ -932,7 +932,8 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                 // #9543 lane G (§28.9 / §9.7, v0.361): a function-typed
                 // auto-property of an IMPORTED record is a record component
                 // store like the same-module one below; it takes and gives
-                // back the same references around the exporter's stub.
+                // back the same references (a registered record local's store
+                // through its own slot, any other through the exporter's stub).
                 if (lowerImportedRecordFnPropertyStore(*as->target,
                                                        *as->value))
                     return false;
