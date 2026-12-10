@@ -3267,8 +3267,49 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                                                              "proto.sf.old");
                         protoSlotAdopt(rhs, as->value.get());
                     }
+                    // #9543 lane G (§28.9 / §9.7, v0.361): a store into a
+                    // RECORD's function-typed component.
+                    //  * The record local's `recordClosureFields` release is
+                    //    registered (isOwnedRecordFnComponentStore): its
+                    //    scope-end release gives the component's reference
+                    //    back, so the slot is a +1 slot like the static field
+                    //    above — adopt the new value, release the displaced
+                    //    one after the store.
+                    //  * Otherwise nothing releases the component, so it is
+                    //    the bare alias buildRecordValue's positional store
+                    //    makes: it adopts the statement temp, which would
+                    //    otherwise free at the statement's end the cell the
+                    //    component names (a bounded leak, never a dangling
+                    //    cell). A function-typed LOCAL keeps its own release:
+                    //    in a `this.g := loc` store (a record constructor) the
+                    //    local dies before the record, so the component takes
+                    //    a reference; anywhere else it stays the alias it was
+                    //    before lane G, which takes nothing nobody gives back.
+                    llvm::Value* protoRecOld = nullptr;
+                    if (protoUniformFn() && as->op == ":=" &&
+                        rhs->getType()->isPointerTy() &&
+                        isRecordFnComponentLvalue(*as->target)) {
+                        if (isOwnedRecordFnComponentStore(*as->target)) {
+                            protoRecOld = builder_.CreateLoad(
+                                ptrTy(), addr, "proto.rec.old");
+                            protoSlotAdopt(rhs, as->value.get());
+                        } else {
+                            auto* tma = dynamic_cast<
+                                const ast::MemberAccessExpr*>(
+                                as->target.get());
+                            auto* tid =
+                                tma ? dynamic_cast<const ast::IdentifierExpr*>(
+                                          tma->target.get())
+                                    : nullptr;
+                            const bool thisStore = tid && tid->name == "this";
+                            if (thisStore ||
+                                !isOwnedFnLocalRead(as->value.get()))
+                                protoRecordAdopt(rhs, as->value.get());
+                        }
+                    }
                     llvm::StoreInst* si = builder_.CreateStore(rhs, addr);
                     if (protoStaticOld) emitClosureRelease(protoStaticOld);
+                    if (protoRecOld) emitClosureRelease(protoRecOld);
                     // fix #6566 (§28.11 *The element slot policy*, v0.357):
                     // `t := rows[i]` re-binds a local that holds its own
                     // reference on the strings of the element it copied out

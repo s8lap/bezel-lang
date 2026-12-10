@@ -20342,6 +20342,63 @@ private:
     // passed the string proof (an over-release of a borrowed string).
     std::unordered_set<const void*> recordClosureReleaseEligible_;
     llvm::Function* recordClosureReleaseEligibleFn_ = nullptr;
+    // #9543 lane G (§28.9 / §9.7, v0.361): the function-typed LOCAL reads a
+    // closure-release candidate's construction passes as component
+    // arguments. The construction-site store takes a reference of its own for
+    // such a read (`protoRecordAdopt`: the local keeps its own scope-end
+    // release), so the component holds +1 exactly as a producer's stolen temp
+    // does. The collector runs before any local is lowered, so it records the
+    // reads by SHAPE (`freshClosureFnLocalReads_`); the registration in
+    // lowerLocalDecl re-asks `isOwnedFnLocalRead` for each, after the
+    // construction's own stores, and registers the release only if every one
+    // was taken.
+    std::unordered_map<const void*, std::vector<const ast::Expr*>>
+        recordClosureFnLocalReads_;
+    mutable std::vector<const ast::Expr*>* freshClosureFnLocalReads_ = nullptr;
+    // #9543 lane G (§28.9 / §9.7, v0.361): the record locals whose
+    // `recordClosureFields` release lowerLocalDecl actually registered (in
+    // `recordClosureReleaseEligibleFn_`). The local's scope-end release
+    // (emitRecordClosureFieldReleases) gives back one reference per
+    // function-typed component, so under the uniform +1 slot discipline
+    // (§28.3.11 K8.1) each such component is a +1 slot: a plain `:=` over one
+    // (`b.F := g`, isOwnedRecordFnComponentStore) takes a reference on the
+    // value it stores and releases the one it displaces. The escape walk
+    // admits exactly that store (StringEscapeWalker's AssignmentStmt arm).
+    std::unordered_set<const void*> recordClosureReleaseRegistered_;
+    // #9543 lane G (§9.7 / §28.9, v0.361): the record COPIES (`var c := b;` /
+    // `const c := b;`, and a copy of such a copy) of a local whose closure
+    // release the escape walk admitted. A record copy is a bit-copy (§9.7),
+    // so `c`'s function-typed components name the cells `b`'s name; and `b`'s
+    // components are +1 slots, whose store releases the value it displaces
+    // (`recordClosureReleaseRegistered_`). A copy taken before such a store
+    // would name a freed cell. So the copy's components are +1 slots too
+    // (§28.9: a slot that holds a function value holds a reference;
+    // §28.3.11 K8.1): lowerLocalDecl takes a reference per component at the
+    // copy (emitRecordClosureFieldRetains) and registers the same scope-end
+    // release for it. The copy is balanced by itself, whatever becomes of the
+    // source's registration.
+    std::unordered_set<const void*> recordClosureCopyRetain_;
+    // The copy's type when it can hold those references: the record's own
+    // non-nullable type. Null for a copy declared at another type (`B?`,
+    // `Object`), which stays a bare borrow.
+    const sema::TypeRef* retainableRecordClosureCopyType(
+        const ast::Node* copyDecl);
+    bool isRetainableRecordClosureCopy(const ast::Node* copyDecl) {
+        return retainableRecordClosureCopyType(copyDecl) != nullptr;
+    }
+    // Take a reference on each function-typed component of the record at
+    // `recAddr`: the retaining twin of emitRecordClosureFieldReleases, which
+    // gives exactly these back.
+    void emitRecordClosureFieldRetains(llvm::Value* recAddr,
+                                       const sema::TypeRef* tr);
+    // #9543 lane G (§9.2 / §28.9, v0.361): the closure release's proof for a
+    // record's BODY storage (fields and auto-properties), which no positional
+    // argument covers: each function-typed body member has no initializer or
+    // a `null` one, and no closure-bearing nested record member has an
+    // initializer. Recurses into the nested positional constructions of `e`.
+    // Fail-closed.
+    bool freshClosureBodyInitsOwned(const ast::Expr* e,
+                                    const sema::TypeRef* tr, int depth = 0);
 
     // #9543 lane E (§28.9 / §9.7 / §35.3, v0.361): the RETURN PLAN of a
     // record- or choice-returning static method whose function-typed fields
@@ -26642,6 +26699,21 @@ private:
     // ref-param / array element / static field / record field)? Only such a
     // location owns an independent +1 released on the owner's disposal.
     bool isClosureFieldLvalue(const ast::Expr& target);
+    // #9543 lane G (§28.9 / §9.7, v0.361): is `target` a function-typed
+    // field or auto-property of a RECORD (`this.g` in a record body's
+    // constructor, `b.F` on a record local)? Only the SHAPE: who owns the
+    // stored reference is the store's question — isOwnedRecordFnComponentStore
+    // (a registered record local: a +1 slot) or, otherwise, the bare alias
+    // `protoRecordAdopt` describes, which still takes the statement temp's
+    // reference so the temp's end-of-statement release cannot free the cell
+    // the component names.
+    bool isRecordFnComponentLvalue(const ast::Expr& target);
+    // #9543 lane G (§28.9 / §9.7, v0.361): is `target` (`b.F`) a function-
+    // typed component of a record LOCAL `b` whose `recordClosureFields`
+    // release is registered in this function (recordClosureReleaseRegistered_)?
+    // That release gives the component's reference back, so the store takes
+    // a reference on the stored value and releases the displaced one.
+    bool isOwnedRecordFnComponentStore(const ast::Expr& target);
     // fix #9096 / #9123 / #9124 (§28.9 / §27.5 / §28.3 / §28.3.11, v0.359):
     // is the CALLEE of this call a READ of a class field's / auto-property's
     // function value? The ONE predicate every call-through-a-holder arm

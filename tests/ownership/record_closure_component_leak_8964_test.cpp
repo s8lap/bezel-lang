@@ -409,4 +409,45 @@ BEZEL_TEST(record_closure_component_leak_8964,
                       std::string::npos);
 }
 
+
+// #9543 lane G fix-forward (§28.9 / §9.2, v0.361): a STORE over a record
+// LOCAL's function-typed BODY member, after construction (`b.F := gl`, `gl`
+// a function-typed local). The REJECTED first cut of the record-component
+// store (r45-c-laneG-own 49db01bda) took a reference on `gl` at EVERY such
+// store (`isRecordFnComponentLvalue` matched any record fn field, not only
+// the constructor-body `this.g` store it was written for), and nothing — no
+// store-over, no disposal — ever gave it back: LeakSanitizer counted 200
+// allocations (one `gl` cell per iteration). The store now owns its
+// reference only where the record's closure release is registered (and then
+// releases the value it displaces); elsewhere a local stays the alias it was
+// before lane G.
+//
+// A BOUNDARY CONTROL (green on the base, which took no reference at the
+// store): RED under the rejected commits (200 leaked allocations), GREEN with
+// the fix-forward. The plausible wrong fix this row guards against is that
+// rejected one: retaining at every record-component store.
+BEZEL_TEST(record_closure_component_leak_8964,
+           body_field_store_of_a_local_after_construction_takes_no_unreleased_reference) {
+    const std::string src =
+        "module P; "
+        "import System; "
+        "record B2(n: int) "
+        "  public F: (int) -> int := lambda(x: int) => x + 1; "
+        "end B2; "
+        "public class Program "
+        "  public static method Main(): int "
+        "    var acc := 0; "
+        "    for var i in 0..<200 do "
+        "      var b := new B2(i); "
+        "      var gl := lambda(x: int) => x + 9; "
+        "      b.F := gl; "
+        "      acc := acc + b.F(1); "
+        "    end; "
+        "    Console.WriteLine(acc); "
+        "    return 0; "
+        "  end Main; "
+        "end Program;";
+    expectClean(runAotChecked(src), 0, "2000\n");
+}
+
 }  // namespace

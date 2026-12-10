@@ -12168,6 +12168,9 @@ void Emitter::emitFunctionBody(sema::MethodSymbol* ms, llvm::Function* fn) {
     // arm) — see the set's declaration comment.
     recordClosureReleaseEligible_.clear();
     recordClosureReleaseEligibleFn_ = fn;
+    recordClosureFnLocalReads_.clear();
+    recordClosureReleaseRegistered_.clear();
+    recordClosureCopyRetain_.clear();
     // fix #9628 (§35.3 / §28.9, v0.360): the value-like CHOICE twin of the
     // record closure set just above (a function-typed choice PAYLOAD).
     valueLikeChoiceClosureReleaseEligible_.clear();
@@ -22484,7 +22487,24 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
         const sema::TypeRef* tr = nullptr;
         if (declType) tr = ctx_.resolvedType(*declType);
         if (!tr && init) tr = ctx_.exprType(*init);
-        if (tr && isRecordWithClosureFieldsTypeRef(tr)) {
+        // #9543 lane G (§28.9 / §9.7, v0.361): a proof that admitted a
+        // function-typed local read holds only if the construction's store
+        // (lowered just above, as `v`) took a reference for every such read
+        // — the same `isOwnedFnLocalRead` question protoRecordAdopt asked.
+        // Otherwise the component is a bare alias and the release would give
+        // back a reference the record never took: decline (a leak).
+        bool fnLocalReadsTaken = true;
+        if (auto fr = recordClosureFnLocalReads_.find(
+                static_cast<const void*>(declNode));
+            fr != recordClosureFnLocalReads_.end()) {
+            fnLocalReadsTaken = v != nullptr;
+            for (const ast::Expr* e : fr->second)
+                if (!isOwnedFnLocalRead(e)) fnLocalReadsTaken = false;
+            if (!fnLocalReadsTaken)
+                recordClosureReleaseEligible_.erase(
+                    static_cast<const void*>(declNode));
+        }
+        if (fnLocalReadsTaken && tr && isRecordWithClosureFieldsTypeRef(tr)) {
             Disposal d{slot, tr->declaration};
             d.recordClosureFields = true;
             // the per-instantiation TypeRef (e.g. `Box<() -> int>`), the
@@ -22493,6 +22513,39 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
             // release time.
             d.clsRef = tr;
             disposeStack_.back().push_back(d);
+            // #9543 lane G: a store over one of its components owns too.
+            recordClosureReleaseRegistered_.insert(
+                static_cast<const void*>(declNode));
+        }
+    }
+    // #9543 lane G (§9.7 / §28.9, v0.361): a COPY of a record local whose
+    // closure release the escape walk admitted (`var c := b;`, marked in
+    // `recordClosureCopyRetain_`). The copy above is a bit-copy (§9.7), so
+    // each function-typed component of `c` names the cell `b`'s names. `b`'s
+    // components are +1 slots (§28.9; §28.3.11 K8.1): a store over one
+    // releases the value it displaces, and `b`'s scope-end release gives the
+    // rest back. For the copy to stay valid across either, its components
+    // are +1 slots too: take a reference per component here, and register
+    // the same scope-end release (and the same store discipline,
+    // `recordClosureReleaseRegistered_`). The walk that marked `c` proved it
+    // non-escaping with no component read, by the rules it applied to `b`.
+    //
+    // The references are taken even where the release cannot be registered
+    // (no dispose scope): then they leak, which is the direction that never
+    // dangles.
+    if (v && currentFn_ == recordClosureReleaseEligibleFn_ &&
+        recordClosureCopyRetain_.count(static_cast<const void*>(declNode))) {
+        if (const sema::TypeRef* tr =
+                retainableRecordClosureCopyType(declNode)) {
+            emitRecordClosureFieldRetains(slot, tr);
+            if (!disposeStack_.empty()) {
+                Disposal d{slot, tr->declaration};
+                d.recordClosureFields = true;
+                d.clsRef = tr;
+                disposeStack_.back().push_back(d);
+                recordClosureReleaseRegistered_.insert(
+                    static_cast<const void*>(declNode));
+            }
         }
     }
     // fix #9628 (§35.3 / §28.9 / §28.3, v0.360): the value-like CHOICE twin of
@@ -39423,6 +39476,49 @@ struct StringEscapeWalker {
     // heap-use-after-free, measured on `fs.Add(r.f)` / `fs[i] := r.f`).
     // A decline is a leak, never a free.
     bool closureComponentRead = false;
+    // #9543 lane G (§9.7 / §28.9, v0.361): the record COPIES the copy-alias
+    // relaxation below admitted as borrows of the tracked local (`var c := b;`
+    // / `const c := b;`), transitively (a copy of a copy is listed too), and
+    // whether the walk saw a plain `:=` store over a function-typed component
+    // of the tracked local or of one of those copies (the AssignmentStmt
+    // arm's exemption). A copy is a bit-copy, so its components name the
+    // cells the source's components name; once a component store RELEASES the
+    // value it displaces (Emitter::isOwnedRecordFnComponentStore), a copy
+    // taken before the store would name a freed cell. The collector
+    // (collectRecordCallResultReleaseEligible) therefore makes each listed
+    // copy take references of its own (`recordClosureCopyRetain_`), or, where
+    // a copy cannot, declines the closure release when a store was seen.
+    //
+    // `patternBindingAlias`: the other bare alias the walk admits. A borrowing
+    // match of the tracked local (or of a listed copy) whose arms bind
+    // (`case b of B(var g) => ...`, the scrutineeBorrowMode relaxation) leaves
+    // each binding naming a component's cell with no reference of its own
+    // (§19.3's binding is lowered as an extract and a bare store). It cannot
+    // be made to hold one here, so a store in the same body declines the
+    // closure release, as for a copy that cannot retain.
+    std::vector<const ast::Node*> recordCopyAliases;
+    bool fnComponentStoreSeen = false;
+    bool patternBindingAlias = false;
+    void noteRecordCopyAlias(const ast::Node* copyDecl,
+                             const StringEscapeWalker& w2) {
+        recordCopyAliases.push_back(copyDecl);
+        recordCopyAliases.insert(recordCopyAliases.end(),
+                                 w2.recordCopyAliases.begin(),
+                                 w2.recordCopyAliases.end());
+        if (w2.fnComponentStoreSeen) fnComponentStoreSeen = true;
+        if (w2.patternBindingAlias) patternBindingAlias = true;
+    }
+    // Does any arm's pattern bind? An unrecognised pattern shape counts as
+    // binding (fail-closed, as armsBindingsSafe).
+    bool armsBindAny(const std::vector<ast::CaseArm>& arms) {
+        for (auto& arm : arms) {
+            std::vector<const ast::BindingPattern*> bindings;
+            bool ok = true;
+            collectPatternBindings(arm.pattern.get(), bindings, ok);
+            if (!ok || !bindings.empty()) return true;
+        }
+        return false;
+    }
     // The callee expressions of the calls walked so far (the callee and every
     // member-access link down to its root): `r.f()` and `r.inner.f()` run the
     // closure and never hand its cell to anything, so they are not
@@ -42684,6 +42780,9 @@ struct StringEscapeWalker {
             bool scrutineeSafe = scrutineeBorrowMode &&
                                  isTargetIdent(ce->scrutinee.get()) &&
                                  armsBindingsSafe(ce->arms);
+            if (scrutineeSafe && recordFieldReleaseMode &&
+                armsBindAny(ce->arms))
+                patternBindingAlias = true;  // #9543 lane G
             expr(ce->scrutinee.get(), /*safeRead=*/scrutineeSafe);
             // fix #6170 step 2: see targetScrutineeArmDepth.
             bool onTarget = isTargetIdent(ce->scrutinee.get());
@@ -43010,6 +43109,7 @@ struct StringEscapeWalker {
                 }
                 if (w2.closureComponentRead) closureComponentRead = true;
                 if (!w2.escaped) {
+                    noteRecordCopyAlias(ld, w2);  // #9543 lane G
                     expr(ld->initializer.get(), /*safeRead=*/true);
                     return;
                 }
@@ -43169,6 +43269,7 @@ struct StringEscapeWalker {
                 }
                 if (w2.closureComponentRead) closureComponentRead = true;
                 if (!w2.escaped) {
+                    noteRecordCopyAlias(lc, w2);  // #9543 lane G
                     expr(lc->value.get(), /*safeRead=*/true);
                     return;
                 }
@@ -43214,6 +43315,35 @@ struct StringEscapeWalker {
             expr(ts->value.get(), /*safeRead=*/false); return;
         }
         if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(s)) {
+            // #9543 lane G (§28.9 / §9.7, v0.361): a plain `:=` STORE into a
+            // function-typed component of the tracked record (`b.F := g`)
+            // is not a read of the component: it hands no cell to anything.
+            // When the record's closure release is registered, the store
+            // releases the value it displaces and takes a reference on the
+            // one it stores (Emitter::isOwnedRecordFnComponentStore — keep
+            // the two shapes in lockstep), so the release stays balanced.
+            // Exempt the target from `closureComponentRead` the way a callee
+            // is. Not in a lambda body: a capture is an escape anyway.
+            if (recordFieldReleaseMode && !inLambda && as->op == ":=") {
+                if (auto* tm = dynamic_cast<const ast::MemberAccessExpr*>(
+                        as->target.get());
+                    tm && tm->target && isTargetIdent(tm->target.get())) {
+                    const sema::TypeRef* tt = ctx.exprType(*tm);
+                    sema::Symbol* tsym = ctx.exprSymbol(*tm);
+                    const sema::TypeSymbol* owner = nullptr;
+                    if (auto* fs = dynamic_cast<sema::FieldSymbol*>(tsym))
+                        owner = fs->parent;
+                    else if (tsym &&
+                             sema::isAutoPropertyStorageSymbol(tsym, ctx))
+                        if (auto* ms = dynamic_cast<sema::MemberSymbol*>(tsym))
+                            owner = ms->parent;
+                    if (tt && tt->kind == sema::TypeRef::Kind::Function &&
+                        owner && owner->kind == ast::TypeDeclKind::Record) {
+                        calleeChain.insert(tm);
+                        fnComponentStoreSeen = true;
+                    }
+                }
+            }
             // fix #10177 (§28.9 / §28.11, v0.361): the DICTIONARY VALUE-SLOT
             // read-out detector (see `dictSlotReadOutMode`): an indexer-SET on
             // the tracked dictionary WRITES its slot — it is the store's own
@@ -44318,6 +44448,9 @@ struct StringEscapeWalker {
             bool scrutineeSafe = scrutineeBorrowMode &&
                                  isTargetIdent(cs->scrutinee.get()) &&
                                  armsBindingsSafe(cs->arms);
+            if (scrutineeSafe && recordFieldReleaseMode &&
+                armsBindAny(cs->arms))
+                patternBindingAlias = true;  // #9543 lane G
             expr(cs->scrutinee.get(), /*safeRead=*/scrutineeSafe);
             // fix #6170 step 2: see targetScrutineeArmDepth.
             bool onTarget = isTargetIdent(cs->scrutinee.get());
@@ -46329,6 +46462,113 @@ bool Emitter::isClosureFieldLvalue(const ast::Expr& target) {
         return ms && ms->parent && ms->parent->kind == ast::TypeDeclKind::Class;
     }
     return false;
+}
+
+
+// #9543 lane G (§28.9 / §9.7, v0.361): see the declaration. The record twin
+// of isClosureFieldLvalue just above: the same exclusions, a RECORD parent.
+bool Emitter::isRecordFnComponentLvalue(const ast::Expr& target) {
+    const sema::TypeRef* rt = ctx_.exprType(target);
+    if (!rt || rt->kind != sema::TypeRef::Kind::Function) return false;
+    if (localSlot(target)) return false;
+    {
+        llvm::Type* dummy = nullptr;
+        if (refParamAddr(target, dummy)) return false;
+    }
+    if (staticFieldGlobal(target)) return false;
+    sema::Symbol* sym = ctx_.exprSymbol(target);
+    if (!sym) return false;
+    if (auto* fs = dynamic_cast<sema::FieldSymbol*>(sym))
+        return fs->parent && fs->parent->kind == ast::TypeDeclKind::Record;
+    if (sema::isAutoPropertyStorageSymbol(sym, ctx_)) {
+        auto* ms = dynamic_cast<sema::MemberSymbol*>(sym);
+        return ms && ms->parent &&
+               ms->parent->kind == ast::TypeDeclKind::Record;
+    }
+    return false;
+}
+
+
+// #9543 lane G (§28.9 / §9.7, v0.361): see the declaration. The escape walk
+// admits exactly the `b.F := …` store this answers true for (a plain `:=`
+// whose target is a function-typed record component read straight off the
+// tracked local), so the two must agree: the walk's admission is what lets
+// the release be registered, and this store is what keeps it balanced.
+bool Emitter::isOwnedRecordFnComponentStore(const ast::Expr& target) {
+    if (currentFn_ != recordClosureReleaseEligibleFn_) return false;
+    auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(&target);
+    if (!ma || !ma->target) return false;
+    auto* id = dynamic_cast<const ast::IdentifierExpr*>(ma->target.get());
+    if (!id) return false;
+    auto* loc = dynamic_cast<const sema::LocalSymbol*>(ctx_.exprSymbol(*id));
+    if (!loc || !loc->decl ||
+        !recordClosureReleaseRegistered_.count(
+            static_cast<const void*>(loc->decl)))
+        return false;
+    return isRecordFnComponentLvalue(target);
+}
+
+
+// #9543 lane G (§9.7 / §28.9, v0.361): see the declaration. The type a record
+// copy `var c := b;` / `const c := b;` holds, when it is the record's own
+// (non-nullable) type and that record has a function-typed component; null
+// otherwise. One definition, asked by the collector (which marks the copy)
+// and by lowerLocalDecl (which takes the references), so the two agree.
+const sema::TypeRef* Emitter::retainableRecordClosureCopyType(
+        const ast::Node* copyDecl) {
+    const LocalDeclInitView v = localDeclInitView(copyDecl);
+    if (!v.init || v.isUsing) return nullptr;
+    const sema::TypeRef* it = ctx_.exprType(*v.init);
+    if (!isRecordWithClosureFieldsTypeRef(it)) return nullptr;
+    const sema::TypeRef* tr = v.type ? ctx_.resolvedType(*v.type) : it;
+    if (!isRecordWithClosureFieldsTypeRef(tr) ||
+        tr->declaration != it->declaration)
+        return nullptr;
+    return tr;
+}
+
+// #9543 lane G (§9.7 / §28.9, v0.361): see the declaration. The walk is
+// emitRecordClosureFieldReleases' own (LlvmBackend_Disposal.cpp), member for
+// member: the same storage list, the same function-typed test under the same
+// substitution, the same recursion into a non-nullable nested record. Keep
+// the two in lockstep: a component one visits and the other does not is an
+// over-release or a leak.
+void Emitter::emitRecordClosureFieldRetains(llvm::Value* recAddr,
+                                             const sema::TypeRef* tr) {
+    if (!recAddr || !tr || tr->kind != sema::TypeRef::Kind::Named ||
+        !tr->declaration ||
+        tr->declaration->kind != ast::TypeDeclKind::Record)
+        return;
+    const sema::TypeSymbol* ts = tr->declaration;
+    RecordSubstGuard guard(this, tr);
+    llvm::StructType* st = recordStruct(ts);
+    if (!st) return;
+    std::vector<const sema::Symbol*> storage;
+    collectRecordStorage(ts, storage);
+    for (const sema::Symbol* m : storage) {
+        auto idxIt = fieldIndex_.find(m);
+        if (idxIt == fieldIndex_.end()) continue;
+        if (isClosureStorageMemberResolved(m)) {
+            llvm::Value* addr =
+                builder_.CreateStructGEP(st, recAddr, idxIt->second,
+                                         "recclf.cp.addr");
+            // a fresh load: no statement temp owns it, so this is a plain
+            // bz_closure_retain (null-safe: a never-assigned slot is null).
+            llvm::Value* val =
+                builder_.CreateLoad(ptrTy(), addr, "recclf.cp.val");
+            emitClosureRetain(val);
+            continue;
+        }
+        const sema::TypeRef* mty = recordMemberTypeResolved(m);
+        if (mty && !mty->nullable &&
+            mty->kind == sema::TypeRef::Kind::Named && mty->declaration &&
+            mty->declaration->kind == ast::TypeDeclKind::Record &&
+            recordHasClosureFields(mty)) {
+            llvm::Value* nestedAddr = builder_.CreateStructGEP(
+                st, recAddr, idxIt->second, "recclf.cp.nested.addr");
+            emitRecordClosureFieldRetains(nestedAddr, mty);
+        }
+    }
 }
 
 
@@ -59566,11 +59806,24 @@ void Emitter::collectRecordCallResultReleaseEligible(
                     // for its function-typed arm instead of its string arm.
                     // It is a SEPARATE admission (its own kind bit) because
                     // the two releases are gated by different proofs.
-                    if (tr && isRecordWithClosureFieldsTypeRef(tr) && ne->type &&
+                    // #9543 lane G (§28.9 / §9.7, v0.361): the function-
+                    // typed LOCAL reads the proof admitted travel with the
+                    // candidate (see recordClosureFnLocalReads_).
+                    std::vector<const ast::Expr*> fnLocalReads;
+                    freshClosureFnLocalReads_ = &fnLocalReads;
+                    const bool closureFresh =
+                        tr && isRecordWithClosureFieldsTypeRef(tr) &&
+                        ne->type &&
                         isFreshRecordConstructionOfExactType(
                             ne, tr->declaration, nullptr, false,
-                            /*requireClosureProducers=*/true)) {
+                            /*requireClosureProducers=*/true) &&
+                        freshClosureBodyInitsOwned(ne, tr);
+                    freshClosureFnLocalReads_ = nullptr;
+                    if (closureFresh) {
                         addCandidate(s, 2);
+                        if (!fnLocalReads.empty())
+                            recordClosureFnLocalReads_[s] =
+                                std::move(fnLocalReads);
                     }
                 }
             } else if (!v.init) {
@@ -60326,9 +60579,41 @@ void Emitter::collectRecordCallResultReleaseEligible(
             // fix-forward #8964: the closure release also needs the walk to
             // have seen no non-callee read of a closure-bearing component (see
             // StringEscapeWalker::closureComponentRead).
-            if ((kind & 2u) && !w.closureComponentRead)
+            //
+            // #9543 lane G (§9.7 / §28.9, v0.361): and every copy the walk
+            // admitted as a borrow of this local (`var c := b;`, and a copy
+            // of such a copy) must be able to outlive a component store. A
+            // registered local's store RELEASES the value it displaces, and
+            // a copy is a bit-copy that names the same cells (§9.7), so a
+            // copy taken before the store would name a freed cell (the
+            // heap-use-after-free of `var c := b; b.F := g; c.F(1)`). A copy
+            // of the record's own type takes a reference per function-typed
+            // component and releases them at its own scope end
+            // (`recordClosureCopyRetain_`, lowerLocalDecl): a slot that holds
+            // a function value holds +1 (§28.9; §28.3.11 K8.1), and a record
+            // local's component is such a slot once its release is
+            // registered. A copy that cannot (it is declared at another
+            // type: `B?`, `Object`) stays the bare borrow it was, and so does
+            // a pattern binding of a matched component
+            // (`patternBindingAlias`). A bare alias is sound only while
+            // nothing is displaced: with a store in the body the closure
+            // release is declined for the whole family (a leak, never a
+            // free).
+            bool closureOk = (kind & 2u) && !w.closureComponentRead;
+            if (closureOk) {
+                bool bareAlias = w.patternBindingAlias;
+                for (const ast::Node* c : w.recordCopyAliases)
+                    if (!isRetainableRecordClosureCopy(c)) bareAlias = true;
+                if (bareAlias && w.fnComponentStoreSeen) closureOk = false;
+            }
+            if (closureOk) {
                 recordClosureReleaseEligible_.insert(
                     static_cast<const void*>(ld));
+                for (const ast::Node* c : w.recordCopyAliases)
+                    if (isRetainableRecordClosureCopy(c))
+                        recordClosureCopyRetain_.insert(
+                            static_cast<const void*>(c));
+            }
         }
         // fix #4300: also insert into the Class-with-Record-field map.
         // (the candidate set is shared — `candidates` holds both record-typed
@@ -60474,6 +60759,71 @@ bool Emitter::recordLocalReadOnlyThroughScalarFields(
     }
     for (const ast::Expr* u : uses)
         if (!permitted.count(u)) return false;
+    return true;
+}
+
+
+// #9543 lane G (§9.2 / §28.9, v0.361): see the declaration. The positional
+// arguments are the freshness predicate's to prove; this proves what it
+// cannot see, the BODY members' initializers, which the release walker
+// (emitRecordClosureFieldReleases) gives back with the positional ones.
+// buildRecordValue stores a body initializer BARE (the record takes no
+// reference on it), so only a null slot is safe to release: any other
+// initializer declines (a leak, never a free).
+bool Emitter::freshClosureBodyInitsOwned(const ast::Expr* e,
+                                         const sema::TypeRef* tr, int depth) {
+    if (depth > 32) return false;
+    auto* ne = dynamic_cast<const ast::NewExpr*>(e);
+    if (!ne || !tr || tr->kind != sema::TypeRef::Kind::Named ||
+        !tr->declaration ||
+        tr->declaration->kind != ast::TypeDeclKind::Record)
+        return false;
+    const sema::TypeSymbol* ts = tr->declaration;
+    const std::vector<const sema::Symbol*> posFields =
+        sema::recordPositionalFieldSymbols(ts);
+    // The nested positional constructions (the freshness predicate already
+    // proved each closure-bearing one is a `new` of its exact type).
+    for (const ast::CallArgument& a : ne->args) {
+        auto* nne = dynamic_cast<const ast::NewExpr*>(a.value.get());
+        if (!nne || !nne->type) continue;
+        const sema::TypeRef* nt = ctx_.resolvedType(*nne->type);
+        if (nt && !nt->nullable && nt->kind == sema::TypeRef::Kind::Named &&
+            nt->declaration &&
+            nt->declaration->kind == ast::TypeDeclKind::Record &&
+            recordHasClosureFields(nt) &&
+            !freshClosureBodyInitsOwned(nne, nt, depth + 1))
+            return false;
+    }
+    RecordSubstGuard guard(this, tr);
+    std::vector<const sema::Symbol*> storage;
+    collectRecordStorage(ts, storage);
+    for (const sema::Symbol* m : storage) {
+        if (std::find(posFields.begin(), posFields.end(), m) != posFields.end())
+            continue;
+        const ast::Expr* init = nullptr;
+        // SEAM-ACCESSOR: both-sources read of the member's initializer — the local AST decl here, the imported member's reconstructed initializer (`importedInstanceFieldInitExpr`) below, exactly as buildRecordValue reads it.
+        if (auto* fd = dynamic_cast<const ast::FieldDecl*>(m->decl))
+            init = fd->initializer.get();
+        // SEAM-ACCESSOR: same both-sources read, the auto-property arm (§9.2 `property X := v;`).
+        else if (auto* pd = dynamic_cast<const ast::PropertyDecl*>(m->decl))
+            init = pd->autoInitializer.get();
+        if (!init && m->decl == nullptr)
+            init = ctx_.importedInstanceFieldInitExpr(m);
+        if (isClosureStorageMemberResolved(m)) {
+            // No initializer, or a `null` one (a nullable function member):
+            // the slot is null, a no-op release.
+            if (init && !dynamic_cast<const ast::NullLiteralExpr*>(init))
+                return false;
+            continue;
+        }
+        const sema::TypeRef* mty = recordMemberTypeResolved(m);
+        if (mty && !mty->nullable &&
+            mty->kind == sema::TypeRef::Kind::Named && mty->declaration &&
+            mty->declaration->kind == ast::TypeDeclKind::Record &&
+            recordHasClosureFields(mty)) {
+            if (init) return false;
+        }
+    }
     return true;
 }
 
@@ -60675,7 +61025,25 @@ bool Emitter::isFreshRecordConstructionOfExactType(
         // predicate too, where the record's component is a BORROW.
         if (requireClosureProducers &&
             fty->kind == sema::TypeRef::Kind::Function) {
-            if (!isPlusOneClosureProducer(arg.value.get())) return false;
+            const ast::Expr* fa = arg.value.get();
+            if (!isPlusOneClosureProducer(fa)) {
+                // #9543 lane G (§28.9 / §9.7, v0.361): a read of a function-
+                // typed LOCAL is not a borrow the record aliases any more —
+                // the construction's store takes a reference of its own
+                // (protoRecordAdopt), so the record's release gives back that
+                // reference and the local keeps its own. Admitted only for a
+                // collector that re-checks the read where the store is
+                // lowered (recordClosureFnLocalReads_); a parameter or a
+                // field read is still a borrow the store does not take.
+                auto* id = dynamic_cast<const ast::IdentifierExpr*>(fa);
+                auto* loc = id ? dynamic_cast<const sema::LocalSymbol*>(
+                                     ctx_.exprSymbol(*id))
+                               : nullptr;
+                if (!protoUniformFn() || !freshClosureFnLocalReads_ || !loc ||
+                    !loc->decl)
+                    return false;
+                freshClosureFnLocalReads_->push_back(fa);
+            }
         }
         if (!fty->nullable && fty->kind == sema::TypeRef::Kind::Primitive &&
             fty->primitive == sema::PrimitiveType::String) {
