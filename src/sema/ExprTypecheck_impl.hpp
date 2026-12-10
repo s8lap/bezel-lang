@@ -2661,12 +2661,35 @@ private:
     // binding"; phase 2 binds "the lambda's inferred return type", which a
     // bare `null` body does not have). The function-typed formal's RETURN
     // slot then binds nothing; its PARAMETER slots still bind as usual.
+    //
+    // fix #10499 (§22.6 / §14.5 phase 1, v0.361): `argExpr` is the ARGUMENT
+    // EXPRESSION whose static type `argTy` is — at the TOP-LEVEL position
+    // only (the recursive calls below pass none). §22.6 (*The argument's
+    // static type*): "The argument's static type is its type at the call: a
+    // read of a binding §7.4 has narrowed non-null is of its non-nullable
+    // type" — so a bare `X` binds the NON-nullable type of a §7.4-narrowed
+    // read, not its declared one. `argExpr` is null where that rule does not
+    // apply: a `ref`/`out` argument names the binding's declared location
+    // (§22.6, §22.3), and a nested position binds the argument's type AT
+    // THAT POSITION (§14.5's `Box<Box<X>>` bullet), which no narrowing of
+    // the outer read reaches.
     void unifyArgSubst(
         const ast::Type* pt, TypeRef* argTy,
         const std::unordered_set<std::string_view>& paramNames,
         std::unordered_map<std::string_view, TypeRef*>& argSubst,
         std::unordered_set<std::string_view>* conflicts = nullptr,
-        bool bindFunctionReturnSlot = true);
+        bool bindFunctionReturnSlot = true,
+        const ast::Expr* argExpr = nullptr);
+
+    // fix #10499 (§22.3 / §22.6, v0.361): the ONE predicate for the
+    // `ref`/`out` argument-modifier family. §22.6: "a `ref` or `out`
+    // argument names the binding's declared location instead (§22.3)" — so
+    // the §22.6 *static type* rule (a §7.4-narrowed read is of its
+    // non-nullable type) does NOT apply at such a position: the inference
+    // binds the argument's DECLARED type there. Shared by the §14.5 phase-1
+    // binding sites (ExprTypecheck_Calls.cpp) and the lambda-phase site
+    // (ExprTypecheck_Exprs.cpp), so the two cannot drift.
+    static bool isRefOutArgModifier(std::string_view m);
 
     // §19.3/§19.5/§5.1/§12.9 (v0.197, #1920): the INTERFACE-scrutinee
     // counterpart of typeTestGenericInstantiationImpossible. Is the typed

@@ -99,6 +99,17 @@ BEZEL_TEST(generic_nullable_peel_850, unwrap_result_participates_in_arithmetic) 
 // §14.2 / #850 regression guard: a BARE `T` parameter (not `T?`) given an
 // int? argument must still bind T = int? and be REJECTED by `where T: value`.
 // The peel must NOT fire when `pt->nullable == false`.
+//
+// fix #10499 (§22.6, v0.361): the argument must be a binding §7.4 has NOT
+// narrowed. §22.6 reads "the argument's static type" as "a read of a binding
+// §7.4 has narrowed non-null is of its non-nullable type", and §7.4's
+// narrowing list includes "a declaration whose initializer is such an expr —
+// `var x: T? := expr;`" — so `var x: int? := 42;` NARROWS `x`
+// (init-narrowing), its read at the call is of type `int`, the bare `T` binds
+// `int`, and the `value` bound is SATISFIED. This row keeps the #850 guard —
+// the peel must not fire at a bare `T` — on the argument shape where the
+// binding really is nullable: `null` is not a non-nullable initializer, so no
+// narrowing is established and the read keeps the declared `int?` type.
 BEZEL_TEST(generic_nullable_peel_850, bare_T_with_nullable_arg_still_rejected) {
     // Bare T parameter: `method G<T>(v: T): T where T: value`
     auto r = parseSemaAll(
@@ -110,7 +121,7 @@ BEZEL_TEST(generic_nullable_peel_850, bare_T_with_nullable_arg_still_rejected) {
         "end F; "
         "class C "
         "  public static method Main(): int "
-        "    var x: int? := 42; "
+        "    var x: int? := null; "   // NOT narrowed — `null` proves nothing
         "    return F.G(x); "   // bare T, int? arg → T = int? → violates value
         "  end Main; "
         "end C;");

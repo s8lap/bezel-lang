@@ -19487,6 +19487,45 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                                 }
                             }
                             if (!at) continue;
+                            // fix #10499 (§22.6 *The argument's static type* /
+                            // §14.5 phase 1, v0.361): "a read of a binding
+                            // §7.4 has narrowed non-null is of its
+                            // non-nullable type" — so the bare `T` binds the
+                            // NON-nullable type of a §7.4-narrowed read, and
+                            // sema binds it that way
+                            // (ExprTypecheck_Calls.cpp's phase-1
+                            // unification). This pre-pass's binding must
+                            // AGREE with sema's and with
+                            // `applyMethodGenericSubst`'s: it is the ACTIVE
+                            // substitution the LAMBDA's expected function
+                            // type is resolved through, so a disagreement
+                            // types the lambda's parameter one way (the
+                            // `{i8, T}` carrier) and the callee another (the
+                            // bare `T`) — a SILENT wrong answer.
+                            //
+                            // The narrowed read is PUBLISHED by sema
+                            // (`markNarrowedValueRead`, at the same inference
+                            // site), so the two agree on WHICH reads are
+                            // narrowed. A `ref`/`out` argument names the
+                            // binding's declared location instead (§22.6,
+                            // §22.3), so the rule does not apply there.
+                            {
+                                const std::string_view amod =
+                                    boundArg.modifier;
+                                const bool refOut =
+                                    amod == "ref" || amod == "out" ||
+                                    amod == "out var" ||
+                                    amod == "out using var" ||
+                                    amod == "out owned var" ||
+                                    amod == "out owned";
+                                if (at->nullable && !refOut &&
+                                    ctx_.isNarrowedValueRead(*boundArg.value)) {
+                                    sema::TypeRef* nn = ctx_.makeTypeRef();
+                                    *nn = *at;
+                                    nn->nullable = false;
+                                    at = nn;
+                                }
+                            }
                             llvm::Type* lt = lowerTypeRef(at);
                             if (lt != i32()) {
                                 // Unchanged pre-#4896 behavior: `at` may
@@ -23459,6 +23498,60 @@ void Emitter::applyMethodGenericSubst(
             ctx_.resolvedType(*md->params[pi].type);
         sema::TypeRef* at = ctx_.exprType(*arg.value);
         if (!declPt || !at) continue;
+        // fix #10499 (§22.6 *The argument's static type* / §14.5 phase 1,
+        // v0.361): "a read of a binding §7.4 has narrowed non-null is of its
+        // non-nullable type" — so the bare `T` of `Same<T>(x: T)` binds the
+        // NON-nullable type of a §7.4-narrowed read, and sema binds it that
+        // way (ExprTypecheck_Calls.cpp's phase-1 unification). Codegen
+        // re-derives this binding for the monomorphized callee, so it must
+        // reach the same verdict: a callee monomorphized at a NULLABLE `T`
+        // takes the `{i8, T}` carrier and returns it, while sema's substituted
+        // signature says the parameter and the result are the bare `T` — the
+        // caller would read the callee's carrier as the bare value (a
+        // SILENT wrong answer: the tag byte where the payload belongs).
+        //
+        // The narrowed read is PUBLISHED by sema (`markNarrowedValueRead`, at
+        // the same inference site) — that is the same table that tells
+        // `lowerExpr` to extract the `{i8, T}` payload of a narrowed value
+        // read, so the two agree on WHICH reads are narrowed.
+        //
+        // A `ref`/`out` argument names the binding's declared location
+        // instead (§22.6), so the rule does not apply there. The modifier
+        // spellings are the argument modifier's own (§22.3) — the same set
+        // sema's phase-1 site skips.
+        //
+        // The peel fires at the BARE-type-parameter position ONLY — the same
+        // position sema's phase-1 site peels (ExprTypecheck_Calls.cpp): §14.5's
+        // own `X?` bullet already binds the non-nullable `U` there, and a
+        // NESTED position binds the type "at that position" (§14.5's
+        // `Box<Box<X>>` bullet) — neither is this case. The two sides must
+        // peel at the SAME positions, or the callee is monomorphized at a
+        // different `T` than sema's substituted signature says.
+        {
+            const ast::Type* formalAst = md->params[pi].type.get();
+            bool bareFormal = false;
+            if (formalAst && formalAst->kind == ast::TypeKind::Named &&
+                formalAst->name && formalAst->name->parts.size() == 1 &&
+                !formalAst->nullable) {
+                for (const ast::GenericParam& gp : md->genericParams) {
+                    if (gp.name == formalAst->name->parts[0]) {
+                        bareFormal = true;
+                        break;
+                    }
+                }
+            }
+            const std::string_view amod = arg.modifier;
+            const bool refOut = amod == "ref" || amod == "out" ||
+                                amod == "out var" || amod == "out using var" ||
+                                amod == "out owned var" || amod == "out owned";
+            if (bareFormal && at->nullable && !refOut &&
+                ctx_.isNarrowedValueRead(*arg.value)) {
+                sema::TypeRef* nn = ctx_.makeTypeRef();
+                *nn = *at;
+                nn->nullable = false;
+                at = nn;
+            }
+        }
         // fix #4813: the argument's type is a caller-side type.
         const sema::TypeRef* atCaller = inCallerScope(at);
         bool added = false;

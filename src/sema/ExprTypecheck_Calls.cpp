@@ -5228,6 +5228,16 @@ bool builtinExceptionReceiverDeclares(std::string_view rn,
 // spec §17.5) and a method reference formed over the member (language spec
 // §27.6) included".
 //
+// fix #10499 (§22.3 / §22.6, v0.361): the ONE predicate for the `ref`/`out`
+// argument-modifier family — the spellings §22.3 gives an argument modifier.
+// §22.6: "a `ref` or `out` argument names the binding's declared location
+// instead (§22.3)", so the §22.6 *static type* rule does not apply at such a
+// position.
+bool ExprTC::isRefOutArgModifier(std::string_view m) {
+    return m == "ref" || m == "out" || m == "out var" ||
+           m == "out using var" || m == "out owned var" || m == "out owned";
+}
+
 // The gate is the SAME pair the `Contains` call consults —
 // `linqHashableGateApplies` (WHICH condition governs: §4's first-kind
 // `Equals` at the §4 equality-search heads `ICollection` / `IList`, §5's
@@ -5278,7 +5288,8 @@ void ExprTC::unifyArgSubst(
     const std::unordered_set<std::string_view>& paramNames,
     std::unordered_map<std::string_view, TypeRef*>& argSubst,
     std::unordered_set<std::string_view>* conflicts,
-    bool bindFunctionReturnSlot) {
+    bool bindFunctionReturnSlot,
+    const ast::Expr* argExpr) {
     if (!pt || !argTy) return;
     if (pt->kind == ast::TypeKind::Named && pt->name &&
         pt->name->parts.size() == 1 && paramNames.count(pt->name->parts[0])) {
@@ -5295,6 +5306,65 @@ void ExprTC::unifyArgSubst(
                 nn->nullable = false;
                 bound = nn;
             }
+        } else if (!pt->nullable && argTy->nullable && argExpr &&
+                   (isNarrowedNonNullRead(argExpr) ||
+                    ctx_.isNarrowedValueRead(*argExpr))) {
+            // fix #10499 (§22.6 *The argument's static type* / §14.5 phase 1,
+            // v0.361): "a parameter type that is a bare type parameter X binds
+            // X to the argument's static type", and §22.6 defines that type:
+            // "The argument's static type is its type at the call: a read of a
+            // binding §7.4 has narrowed non-null is of its non-nullable
+            // type". A narrowed read of `d: Dog?` is therefore of type `Dog`
+            // at the call, so the bare `X` binds `Dog` — NOT the declared
+            // `Dog?`.
+            //
+            // WHY IT MATTERS (§14.5 *Agreement*): the narrowed `d` binds
+            // `Dog` while an `Array<Dog?>` argument binds `Dog?` at the
+            // `Array<T>` position — TWO different bindings for one type
+            // parameter, which is an inference failure (#10499). When both
+            // sites bound the DECLARED type the two bindings AGREED, the
+            // check had nothing to report, and the call was admitted with a
+            // NULLABLE type argument at a `where T: IFoo` bound — and faulted.
+            //
+            // The `X?` position is NOT this case: §14.5 phase 1's own bullet
+            // ("`X?` binds through the nullable wrapping: an argument of type
+            // `U?` binds `X` to `U`") already binds the non-nullable `U`
+            // there — the peel above. A NESTED position is not this case
+            // either: §14.5's `Box<Box<X>>` bullet binds `X` "to the
+            // argument's static type at that position, nullable or not", and
+            // no narrowing of the outer read reaches a component.
+            //
+            // The read's §7.4 facts are TIME-DEPENDENT: a reassignment
+            // inside a LAMBDA BODY invalidates the narrowing the call site
+            // read (`var m: int? := n; if m <> null then F.Ap(m, lambda(v)
+            // => do m := null; …)`), and the lambda's body is visited
+            // BETWEEN this pass and the call's own inference. So the facts
+            // are read together with the PUBLISHED narrowing
+            // (`SemaContext::markNarrowedValueRead` — "this read's value is
+            // the non-nullable payload", the same table codegen reads to
+            // extract it): whichever pass saw the narrowing FIRST publishes
+            // it, and every later pass reads the same verdict. Without that,
+            // the two passes would bind the type parameter to DIFFERENT
+            // types and the §14.5 agreement check would refuse a legal call.
+            //
+            // The read is PUBLISHED (SemaContext::markNarrowedValueRead) so
+            // codegen reaches the same verdict: it re-derives this binding
+            // for the monomorphized callee
+            // (LlvmBackend_Calls2.cpp's `applyMethodGenericSubst`), and a
+            // callee monomorphized at a NULLABLE `T` would take the
+            // `{i8, T}` carrier while sema's substituted signature says the
+            // parameter and the result are the bare `T` — the caller would
+            // read the callee's carrier as the bare value.
+            if (argTy->kind == TypeRef::Kind::Primitive) {
+                bound = ctx_.primitiveTypeRef(argTy->primitive,
+                                              /*nullable=*/false);
+            } else {
+                TypeRef* nn = ctx_.makeTypeRef();
+                *nn = *argTy;
+                nn->nullable = false;
+                bound = nn;
+            }
+            ctx_.markNarrowedValueRead(argExpr);
         }
         if (!argSubst.count(nm)) {
             // §14.1 / #850: peel the nullable when the parameter declares `T?`
@@ -13591,6 +13661,43 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         "type parameter must agree (§14.1, #896)");
                 }
             };
+        // fix #10499 (§22.6 / §14.5 phase 1, v0.361): the argument's STATIC
+        // TYPE at the call — "The argument's static type is its type at the
+        // call: a read of a binding §7.4 has narrowed non-null is of its
+        // non-nullable type" (§22.6) — is what a bare type parameter binds to
+        // (§14.5 phase 1: "a parameter type that is a bare type parameter `X`
+        // binds `X` to the argument's static type").
+        //
+        // Sema keeps a narrowed read's exprType at the DECLARED nullable type
+        // (§7.4 is a FLOW fact and does not rewrite the carrier's published
+        // type — SemaContext::markNarrowedValueRead), so the narrowing is
+        // read here, from the §7.4 facts, and the read's type is its
+        // non-nullable one. The kind-general peel (every TypeRef kind, not
+        // just the primitive one `operandStaticTypeAt` handles) is the §19.1
+        // scrutinee helper's own shape.
+        //
+        // WHY IT MATTERS FOR THE AGREEMENT CHECK (§14.5): a narrowed `d:
+        // Dog?` binds `Dog`, while a `Dog?` reached through `Array<T>` (or
+        // `() -> T`) binds `Dog?` — TWO different bindings for one type
+        // parameter, which is an inference failure. When both sites bound the
+        // DECLARED type, the two bindings agreed (`Dog?` and `Dog?`) and the
+        // disagreement went unseen — and the call, admitted with a NULLABLE
+        // type argument at a `where T: IFoo` bound, then faulted (the issue's
+        // SEGV).
+        auto argumentStaticTypeAtCall = [&](const ast::Expr* arg) -> TypeRef* {
+            TypeRef* t = arg ? ctx_.exprType(*arg) : nullptr;
+            if (!t || !t->nullable) return t;
+            if (!isNarrowedNonNullRead(arg)) return t;
+            TypeRef* nonnull = ctx_.makeTypeRef();
+            *nonnull = *t;
+            nonnull->nullable = false;
+            return nonnull;
+        };
+        // §22.6: "a `ref` or `out` argument names the binding's declared
+        // location instead (§22.3)" — so the §7.4 narrowing rule does NOT
+        // apply at such a position: the inference binds the argument's
+        // DECLARED type there. The predicate is the ONE shared one
+        // (`ExprTC::isRefOutArgModifier`).
         // §14.2 (#729 / #746 R41-C): enforce a generic METHOD's
         // `where T: …` constraints at the CALL SITE. #729 covered only
         // `type` (interface/class) bounds; the `class`/`value`/`notnull`
@@ -14096,7 +14203,33 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                 amod == "out owned var")
                                 continue;
                         }
+                        // fix #10499 (§22.6 / §14.5 phase 1, v0.361): a BARE
+                        // type parameter binds the argument's §22.6 STATIC
+                        // type — the NON-nullable type of a §7.4-narrowed
+                        // read (§22.6: "a read of a binding §7.4 has narrowed
+                        // non-null is of its non-nullable type"; §14.5
+                        // phase 1: "a parameter type that is a bare type
+                        // parameter X binds X to the argument's static type").
+                        //
+                        // The rule is the BARE-`X` position's: §14.5's own
+                        // `X?` bullet already binds the non-nullable `U`
+                        // there, and a NESTED position binds the type "at
+                        // that position" (§14.5's `Box<Box<X>>` bullet) — so
+                        // neither is this case. A `ref`/`out` argument names
+                        // the binding's declared location (§22.6), so the
+                        // narrowing does not apply there either.
+                        //
+                        // The peel itself lives in `unifyArgSubst` (the ONE
+                        // place every binding path shares), so the lambda
+                        // phase's own inference — which builds the lambda's
+                        // expected type from the SAME binding — agrees with
+                        // this one. A disagreement here would type the
+                        // lambda's parameter one way and monomorphize the
+                        // callee another (a SILENT wrong answer).
                         TypeRef* argTy = ctx_.exprType(*cArg.value);
+                        const ast::Expr* peelExpr =
+                            isRefOutArgModifier(cArg.modifier) ? nullptr
+                                                            : cArg.value.get();
                         // §14.1 / #885/#886: skip null-literal arguments during
                         // type-parameter inference — a null literal is typed as
                         // nullable Object (the sema sentinel for an uncontexted
@@ -14137,7 +14270,8 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         }
                         unifyArgSubst(md->params[pi].type.get(), argTy,
                                       paramNames, argSubst, &inferConflicts,
-                                      /*bindFunctionReturnSlot=*/!nullBodyLambda);
+                                      /*bindFunctionReturnSlot=*/!nullBodyLambda,
+                                      peelExpr);
                     }
                     // §14.1 / #896: if any type parameter was bound to two
                     // incompatible types across the arguments, emit a compile
@@ -14985,7 +15119,19 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                 amod == "out owned var")
                                 continue;
                         }
+                        // fix #10499 (§22.6 / §14.5 phase 1, v0.361): the void
+                        // arm's twin of the non-void arm's bare-`X` binding — a
+                        // BARE type parameter binds the argument's §22.6
+                        // STATIC type, the NON-nullable type of a §7.4-
+                        // narrowed read. Same rule, same reason: the two
+                        // positions must bind the SAME type (§14.5). The peel
+                        // itself lives in `unifyArgSubst` (the ONE place every
+                        // binding path shares), so the void arm cannot drift
+                        // from the non-void one.
                         TypeRef* argTy = ctx_.exprType(*cArg.value);
+                        const ast::Expr* peelExpr =
+                            isRefOutArgModifier(cArg.modifier) ? nullptr
+                                                            : cArg.value.get();
                         // §14.1 / #885/#886: a bare `null` literal is typed as
                         // nullable Object and contributes no binding. Same
                         // skip as the non-void arm and codegen's lowerCall.
@@ -15008,7 +15154,9 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                                   cArg.value.get());
                         }
                         unifyArgSubst(md->params[pi].type.get(), argTy,
-                                      paramNames, argSubst, &inferConflicts);
+                                      paramNames, argSubst, &inferConflicts,
+                                      /*bindFunctionReturnSlot=*/true,
+                                      peelExpr);
                     }
                     // fix #9319 (§14.5 *Agreement*, v0.361): report the
                     // disagreement, with the non-void arm's own diagnostic
@@ -15222,6 +15370,30 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                             if (!pt) continue;
                             TypeRef* argTy = ctx_.exprType(*iArg.value);
                             if (!argTy) continue;
+                            // fix #10499 (§22.6 / §14.5 phase 1, v0.361): the
+                            // IMPORTED channel's twin of the local arms'
+                            // bare-`X` binding — a BARE type parameter binds
+                            // the argument's §22.6 STATIC type, the NON-
+                            // nullable type of a §7.4-narrowed read. An
+                            // imported signature has no AST, so the formal's
+                            // bare-parameter shape is read through
+                            // `bareTypeParamRef` (the loader's
+                            // `importedName` spelling) — the same shape the
+                            // record below reads.
+                            //
+                            // The imported channel binds through
+                            // `unifyReturnAgainstTarget` (not
+                            // `unifyArgSubst`), so the peel is spelled here.
+                            const bool bareTypeParam =
+                                bareTypeParamRef(pt) && !pt->nullable &&
+                                mParamNames.count(pt->headName());
+                            if (bareTypeParam &&
+                                !isRefOutArgModifier(iArg.modifier) && argTy &&
+                                argTy->nullable && iArg.value &&
+                                isNarrowedNonNullRead(iArg.value.get())) {
+                                argTy = argumentStaticTypeAtCall(iArg.value.get());
+                                ctx_.markNarrowedValueRead(iArg.value.get());
+                            }
                             // §14.5: "a bare `null` literal argument is not
                             // self-determined and contributes no binding" —
                             // sema types an uncontexted null as nullable

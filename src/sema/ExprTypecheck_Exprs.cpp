@@ -17048,8 +17048,24 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                 if (at->kind == TypeRef::Kind::Primitive &&
                     at->primitive == PrimitiveType::Object && at->nullable)
                     continue;
+                // fix #10499 (§22.6 / §14.5 phase 1, v0.361): the argument
+                // EXPRESSION rides along, so the bare-`X` binding reads the
+                // argument's §22.6 STATIC type — the NON-nullable type of a
+                // §7.4-narrowed read — exactly as the call's own inference
+                // (`unifyArgSubst`, in ExprTypecheck_Calls.cpp) does. The two
+                // must AGREE: this pass builds the LAMBDA's expected type
+                // from the binding, and the callee is monomorphized at the
+                // same binding — a disagreement types the lambda's parameter
+                // one way and the callee's parameter another (a SILENT wrong
+                // answer). A `ref`/`out` argument names the binding's
+                // declared location (§22.6, §22.3), so the rule does not
+                // apply there.
                 unifyArgSubst(calleeMd2->params[fi].type.get(), at,
-                              calleeOwnGenericNames, inferred);
+                              calleeOwnGenericNames, inferred, nullptr,
+                              /*bindFunctionReturnSlot=*/true,
+                              isRefOutArgModifier(ea.modifier)
+                                  ? nullptr
+                                  : ea.value.get());
                 // A §7.4-narrowed nullable read is of its NON-nullable type
                 // at the call (§22.6 *The argument's static type*), but
                 // `exprType` still reports the declared `int?`; a binding read
