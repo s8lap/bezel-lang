@@ -9757,6 +9757,139 @@ static bool isSerializationFacadeMember(const MethodSymbol* ms,
 // Forward-declared here because `typeCall` reads it (fix #10449).
 static bool bareTypeParamRef(const TypeRef* t);
 
+// fix #8434 (stdlib §4.4 / §4.5, spec §27.1.1 / §27.3 / §5.1, v0.361).
+//
+// THE DEFECT. The comparer of `Array<T>.Sort(cmp)` / `Array<T>.Sorted(cmp)`
+// / `OwningArray<T>.Sort(cmp)` is the DECLARED formal `(T, T) -> int`
+// (stdlib §4.4's `public method Sort(comparer: (T, T) -> int);`, §4.5's
+// `OwningArray<T>` twin). The compiler checked only that the comparer
+// ARGUMENT was a function at all — never that it had the formal's TWO
+// parameter slots, nor the formal's `int` return slot. So a ONE-parameter
+// lambda (`a.Sort(lambda(x) => 1)`), a THREE-parameter lambda, and a
+// comparer whose body returns a `string` were all admitted, and codegen
+// lowered each of them as if it were the `(T, T) -> int` closure the formal
+// declares.
+//
+// THE CHECK. The comparer is judged against the formal, with the SAME
+// authority and the SAME WORDING a USER call's function-typed parameter is
+// judged with (`checkAssignable`, spec §27.1.1 / §27.3 / §5.1):
+//
+//   * §27.1.1 — "a value is never usable at a function type with a
+//     different number of parameter slots, whatever the slots' types": the
+//     comparer's parameter count must be the formal's TWO. The wording is
+//     the house sentence for an argument that does not convert to its
+//     formal's type — "the argument `f` to call to `Take` has a type that
+//     is not implicitly convertible to the target type (§5.1)" — with the
+//     stdlib's own parameter name (`comparer`) and the member's own name.
+//   * §27.3 / §27.1.1 — the comparer's RETURN slot must be the formal's
+//     `int`. A LAMBDA literal is target-typed (§27.4), so its BODY's
+//     returned value is the thing §27.3 judges ("the body is typed, and its
+//     inferred return type must equal the target's return slot or implicitly
+//     converts to it (§5.1)"), and the house wording for that judgement is
+//     the §27.3 body's own sentence — "the lambda body's returned value has
+//     a type that is not implicitly convertible to the target type (§5.1)".
+//     A FORMED function VALUE is judged as a value (§27.1.1's covariant
+//     return rule), with the argument's own sentence.
+//
+// The non-function case keeps the wording the #542 / #472 check already
+// reports — it is the same rejection, stated by the same sentence.
+bool ExprTC::checkSortComparerFormal(const ast::CallExpr& ce,
+                                      const TypeRef* recvTy,
+                                      std::string_view head) {
+    // The comparer-taking forms only: the parameterless `Sort()` /
+    // `Sorted()` are a DIFFERENT member (stdlib §4.4's `where T:
+    // IComparable<T>` form, §14.2's conditional admission) and are
+    // untouched.
+    const ast::Expr* callee = ce.callee.get();
+    std::string_view member;
+    if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(callee))
+        member = ma->member;
+    else if (auto* ncm = dynamic_cast<const ast::NullCondMemberExpr*>(callee))
+        member = ncm->member;
+    if (member != "Sort" && member != "Sorted") return false;
+    // `Sorted(comparer)` is declared on `Array<T>` only (stdlib §4.4);
+    // `OwningArray<T>` declares NO `Sorted` (stdlib §4.5) — the copy-form's
+    // own rejection (the shallow-copy ownership argument) owns that shape,
+    // so this check stays out of it.
+    if (head != "Array" && !(head == "OwningArray" && member == "Sort"))
+        return false;
+    if (!recvTy || recvTy->kind != TypeRef::Kind::Named) return false;
+    if (ce.args.size() != 1 || !ce.args[0].value) return false;
+    const ast::Expr* argExpr = ce.args[0].value.get();
+    TypeRef* argTy = ctx_.exprType(*argExpr);
+    // An UNRESOLVED argument carries no shape to judge; the error that left
+    // it unresolved is the one to report.
+    if (!argTy || argTy->kind == TypeRef::Kind::Error) return false;
+    // The house wording for a call argument that does not convert to its
+    // formal's type (checkArgsAgainstParams' own `what`), with the stdlib's
+    // parameter name and the member's own name.
+    const std::string what =
+        std::string("argument `comparer` to call to `") + std::string(member) +
+        "`";
+    if (argTy->kind != TypeRef::Kind::Function) {
+        // A non-function comparer is not a closure at all: codegen would
+        // treat the argument as a closure pointer (#542 / #472).
+        ctx_.diagnostics().report(
+            Severity::Error, ce.span.begin,
+            member == "Sorted"
+                ? "Sorted expects a comparer function `(T, T) -> int` as its "
+                  "argument (stdlib \xc2\xa7""3 / #472 / #542); got a "
+                  "non-function value instead."
+                : "Sort expects a comparer function `(T, T) -> int` as its "
+                  "argument (stdlib \xc2\xa7""3 / #542); got a non-function "
+                  "value instead.");
+        return true;
+    }
+    // §27.1.1: the formal has exactly TWO parameter slots, and a value is
+    // never usable at a function type with a different number of them.
+    if (argTy->funcParams.size() != 2) {
+        ctx_.diagnostics().report(
+            Severity::Error, argExpr->span.begin,
+            "the " + what + " has a type that is not implicitly convertible to "
+            "the target type (\xc2\xa7""5.1)");
+        return true;
+    }
+    // §27.3 / §27.1.1: the formal's return slot is `int`.
+    const std::size_t errsBefore = ctx_.diagnostics().errorCount();
+    TypeRef* intTy = ctx_.primitiveTypeRef(PrimitiveType::Int);
+    if (auto* lam = dynamic_cast<const ast::LambdaExpr*>(argExpr)) {
+        // A LAMBDA literal is target-typed (§27.4), so §27.3 judges its
+        // BODY's returned value, and the house wording for that judgement
+        // is the §27.3 body's own sentence.
+        forEachLambdaReturnValue(*lam, [&](const ast::Expr* retVal) {
+            if (!retVal) return;
+            TypeRef* rvTy = ctx_.exprType(*retVal);
+            if (!rvTy) return;
+            checkAssignable(rvTy, intTy, retVal->span.begin,
+                            "lambda body's returned value", retVal);
+        });
+        if (ctx_.diagnostics().errorCount() == errsBefore &&
+            (!argTy->funcReturn ||
+             argTy->funcReturn->kind == TypeRef::Kind::Unit)) {
+            // A lambda with NO returned value is a PROCEDURE lambda (§27.3):
+            // its inferred return slot is `()`, not the formal's `int` — and
+            // codegen calls the comparer through an `i32`-returning
+            // trampoline, so a `void` closure would be read as an `i32`.
+            ctx_.diagnostics().report(
+                Severity::Error, argExpr->span.begin,
+                "the " + what + " has a type that is not implicitly convertible "
+                "to the target type (\xc2\xa7""5.1)");
+        }
+    } else {
+        // A FORMED function VALUE is judged as a value (§27.1.1's covariant
+        // return rule): its return slot must convert to the formal's `int`.
+        if (argTy->funcReturn)
+            checkAssignable(argTy->funcReturn, intTy, argExpr->span.begin, what,
+                            argExpr);
+        else
+            ctx_.diagnostics().report(
+                Severity::Error, argExpr->span.begin,
+                "the " + what + " has a type that is not implicitly convertible "
+                "to the target type (\xc2\xa7""5.1)");
+    }
+    return ctx_.diagnostics().errorCount() != errsBefore;
+}
+
 // fix #8680 (§14.5 phase 3 / §14.2, v0.361): the §14.2 type-argument
 // SPELLER and the reference/value CLASSIFIER, lifted out of `typeCall` so
 // the §14.5 phase-3 completion path (which binds a type parameter from the
@@ -21942,49 +22075,32 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                             // why the two forms cannot simply share one arm.
                         } else if (colName == "Array" && !recvTy->genericArgs.empty() &&
                                    m == "Sorted" && ce.args.size() == 1) {
-                            // #542 / §3 / #472: validate that the comparer argument
-                            // is a function — (T, T) -> int.  A non-function arg
-                            // (e.g. an int literal) would be treated as a closure
-                            // pointer by codegen, producing malformed IR / a crash.
-                            if (ce.args[0].value) {
-                                const TypeRef* compTy =
-                                    ctx_.exprType(*ce.args[0].value);
-                                if (compTy &&
-                                    compTy->kind != TypeRef::Kind::Function &&
-                                    compTy->kind != TypeRef::Kind::Error) {
-                                    ctx_.diagnostics().report(
-                                        Severity::Error, ce.span.begin,
-                                        "Sorted expects a comparer function "
-                                        "`(T, T) -> int` as its argument "
-                                        "(stdlib §3 / #472 / #542); "
-                                        "got a non-function value instead.");
-                                    return;
-                                }
-                            }
+                            // fix #8434 (stdlib §4.4 / §4.5, spec §27.1.1 /
+                            // §27.3 / §5.1, v0.361): the comparer is the
+                            // DECLARED formal `(T, T) -> int` — judge the
+                            // argument against it. (The #542 / §3 / #472
+                            // non-function rejection this arm carried is that
+                            // check's FIRST case; it keeps its wording, and
+                            // the check now also judges the formal's parameter
+                            // count and its return slot.)
+                            if (checkSortComparerFormal(ce, recvTy, colName))
+                                return;
                             ctx_.setExprType(&ce, makeConcreteCollectionResult(
                                 "Array", recvTy->genericArgs[0]));
                         }
-                        // #542 / §3 / #472: Sort(comparer: (T,T)->int) in-place
-                        // sort with user-supplied comparer.  The codegen path for
-                        // Sort(comparer) calls lowerExpr on the arg and then treats
-                        // the result as a closure pointer; a non-function arg (e.g.
-                        // an int literal) would produce malformed IR / a crash.
-                        // Validate here so the user gets a clear sema error.
-                        if ((colName == "Array" || colName == "OwningArray") &&
-                            m == "Sort" && ce.args.size() == 1 && ce.args[0].value) {
-                            const TypeRef* cmpTy =
-                                ctx_.exprType(*ce.args[0].value);
-                            if (cmpTy &&
-                                cmpTy->kind != TypeRef::Kind::Function &&
-                                cmpTy->kind != TypeRef::Kind::Error) {
-                                ctx_.diagnostics().report(
-                                    Severity::Error, ce.span.begin,
-                                    "Sort expects a comparer function "
-                                    "`(T, T) -> int` as its argument "
-                                    "(stdlib §3 / #542); "
-                                    "got a non-function value instead.");
+                        // fix #8434 (stdlib §4.4 / §4.5, spec §27.1.1 / §27.3
+                        // / §5.1, v0.361): `Sort(comparer: (T, T) -> int)` — the
+                        // in-place sort with a user-supplied comparer. The
+                        // comparer is the DECLARED formal; judge the argument
+                        // against it. (The #542 / §3 / #472 non-function
+                        // rejection this block carried is that check's FIRST
+                        // case; it keeps its wording, and the check now also
+                        // judges the formal's parameter count and its return
+                        // slot.)
+                        if (m == "Sort" &&
+                            (colName == "Array" || colName == "OwningArray")) {
+                            if (checkSortComparerFormal(ce, recvTy, colName))
                                 return;
-                            }
                         }
                         // stdlib §3 / #472: Reversed() and Sorted() are NOT defined
                         // on OwningArray<T> — unique ownership makes a shallow copy
@@ -29425,6 +29541,22 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                 ctx_.setExprType(&ce, ctx_.primitiveTypeRef(PrimitiveType::Int));
             else if (ncm->member == "Equals" && ce.args.size() == 1)
                 ctx_.setExprType(&ce, ctx_.primitiveTypeRef(PrimitiveType::Bool));
+        }
+        // fix #8434 (stdlib §4.4 / §4.5, spec §27.1.1 / §27.3 / §5.1,
+        // v0.361): the `?.` spelling's COMPARER is judged against the same
+        // formal `(T, T) -> int` the `.` spelling's is. The null-conditional
+        // call is a DISTINCT AST node (`ast::NullCondMemberExpr`), so the
+        // `.` spelling's arm never saw it — and the twin below is
+        // SPECULATIVE (its diagnostics are rolled back), so a diagnostic
+        // raised inside the twin would be discarded. The check therefore
+        // runs here, on the call itself, before the twin is built.
+        if (ncm->target && ncm->typeArgs.empty() && ncm->member != "Drain") {
+            if (TypeRef* rt = ctx_.exprType(*ncm->target)) {
+                if (rt->kind == TypeRef::Kind::Named && !rt->declaration &&
+                    checkSortComparerFormal(
+                        ce, rt, concreteCollectionReceiverHead(rt)))
+                    return;
+            }
         }
         // fix #6529 (stdlib §4.4 / §5, §7.5, v0.338): `a?.First()`,
         // `src?.Count()`, `a?.Sum()`, `a?.ToArray()` … — a `?.` CALL naming a

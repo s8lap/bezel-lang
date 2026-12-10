@@ -1942,6 +1942,24 @@ private:
     // its parameters typed in sema (spec §14.5, §27.4). Empty otherwise.
     std::vector<TypeRef*> sortComparerLambdaParamTypes(const ast::CallExpr& ce);
 
+    // fix #8434 (stdlib §4.4 / §4.5, spec §27.1.1 / §27.3 / §5.1, v0.361):
+    // the COMPARER of `Array<T>.Sort(cmp)` / `Array<T>.Sorted(cmp)` /
+    // `OwningArray<T>.Sort(cmp)` is the DECLARED formal `(T, T) -> int`
+    // (stdlib §4.4's `public method Sort(comparer: (T, T) -> int);` and
+    // §4.5's twin). Judge the argument against that formal: a non-function
+    // value, a comparer whose parameter count is not the formal's TWO
+    // (§27.1.1), and a comparer whose return slot is not the formal's `int`
+    // (§27.3 / §27.1.1) are all rejected, with the SAME wording a USER
+    // call's function-typed parameter is rejected with.
+    //
+    // `recvTy` / `head` are the RECEIVER's type and its collection head, as
+    // the caller resolved them (the `.` spelling's `colName`, the `?.`
+    // spelling's own head) — the caller knows them; this check does not
+    // re-derive them. Returns true when the comparer was rejected (a
+    // diagnostic was reported).
+    bool checkSortComparerFormal(const ast::CallExpr& ce, const TypeRef* recvTy,
+                                 std::string_view head);
+
     // §2.3: cache of synthetic TypeSymbol objects for always-available
     // built-in classes (Console, Math, Convert, Environment).
     std::unordered_map<std::string, TypeSymbol*> builtinClassCache_;
