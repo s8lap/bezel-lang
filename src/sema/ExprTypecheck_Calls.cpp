@@ -532,10 +532,34 @@ static bool bareBoundSubstitutionRejects(const TypeRef* arg,
 // S is non-nullable and is a subtype of the substitution for `U` ... a type
 // conforming to an interface substitution": a primitive conforms to those
 // interfaces only as its stdlib declaration lists them
-// (`primitiveConformsToBuiltinInstanceIface`, `primitiveConformsToStaticIface`),
-// the same tables the direct-bound arm reads. Rejects only when the
+// (`primitiveConformsToComparisonIface`, `primitiveConformsToStaticIface`),
+// the same answers the direct-bound arm reads. Rejects only when the
 // primitive PROVABLY does not conform; an open generic argument, `Object` or
 // any undecided shape stays deferred.
+//
+// fix #10549 (§14.2 *Type-parameter bounds*, v0.361):
+// the COMPARISON-INTERFACE arm reads the SHARED three-valued predicate
+// #10486 introduced (`primitiveConformsToComparisonIface`,
+// sema/TypeBoundConformance.hpp), not #1867's historical table
+// (`TypeRef::primitiveConformsToBuiltinInstanceIface`). The table answers
+// the PRIMITIVE-argument case outright and DEFERS whenever the bound's
+// generic argument is not ITSELF a primitive — so a NAMED argument
+// (`IComparable<TimeSpan>`) left the question undecided, the primitive was
+// ADMITTED, and `H.F<int, IComparable<TimeSpan>>(…)` against `where T: U`
+// compiled silently, although stdlib §2.8 records the primitives conforming
+// to `IComparable<T>`/`IEquatable<T>` at their OWN type only and both
+// interfaces INVARIANT. The shared predicate decides the named argument
+// beside the primitive one (a Named spelling of a primitive — §3.4's
+// PascalCase alias — is decided as that primitive, an OPEN type-parameter
+// marker DEFERS, and any other CONCRETE named type REJECTS), so the §14.2
+// `where T: U` reader, the §14.2 type-NAMING site, the §14.2 type-argument
+// CALL site and the §26.5.1 applicability filter all read ONE answer and
+// cannot drift apart.
+//
+// The STATIC-ABSTRACTION arm below keeps its own table
+// (`primitiveConformsToStaticIface`, stdlib §2.19): the numeric tower is a
+// different family of conformance, and the shared comparison predicate does
+// not answer it.
 static bool primitiveRejectedByBuiltinInterfaceSubstitution(
     const TypeRef* arg, const TypeRef* u) {
     if (!arg || !u || arg->kind != TypeRef::Kind::Primitive || arg->nullable)
@@ -563,9 +587,15 @@ static bool primitiveRejectedByBuiltinInterfaceSubstitution(
             return u->genericArgs[0]->primitive != arg->primitive;
         return false;
     }
-    return primitiveConformsToBuiltinInstanceIface(arg->primitive, head,
-                                                   u->genericArgs) ==
-           PrimBuiltinIfaceConformance::Rejects;
+    // fix #10549 (§14.2 *Type-parameter bounds*, v0.361):
+    // read the SHARED three-valued predicate (`primitiveConformsToComparisonIface`,
+    // sema/TypeBoundConformance.hpp) that the §14.2 type-NAMING site, the
+    // §14.2 type-argument CALL site and the §26.5.1 applicability filter
+    // read, not #1867's historical table — the table DEFERS a NAMED bound
+    // argument (`IComparable<TimeSpan>`) and so let the primitive through.
+    return primitiveConformsToComparisonIface(arg->primitive, head,
+                                               u->genericArgs) ==
+           PrimComparisonIfaceConformance::Rejects;
 }
 
 static bool isBuiltinTimeValueRecord(const TypeRef* t) {
