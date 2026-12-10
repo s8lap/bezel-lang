@@ -42511,6 +42511,70 @@ bool selfCallSiblingWhereSatisfiedByCaller(
 }
 }  // namespace
 
+// fix #10508 (§26.1 / §2.7 *Enclosing-type members* / §26.5 rule 1 and rule 2
+// / §26.5.1, v0.361): the BARE spelling of a member inside the `extension`
+// block that declares it.
+//
+// §26.1 (v0.361): "Inside the block, methods and computed properties are
+// written as if they were instance members. `this` refers to the receiver."
+// §2.7 (v0.361) rule 1's *Enclosing-type members*: "Inside a type's bodies,
+// the enclosing type's accessible members (inherited included; instance and
+// static, ...) participate in rule 1's bare-name lookup at a position fixed
+// by the name's syntactic shape" — the bare-value-read and bare-callee rows
+// of that table rank the member "between local scope and module
+// declarations". §26.1 writes the block's members as instance members, so the
+// block's own members are in scope for each other by their bare names, the
+// same way a class's own members are.
+//
+// The candidate set is the §26.5 one, asked with the SAME receiver the
+// `this.M` spelling asks with — the block's own declared head, which is what
+// `this` stands for inside the block (the #4238 self-call synthesis in
+// `resolveMemberAccess` builds exactly this receiver, and the #456 arm gives
+// a primitive extension's `this` this very type). So the bare spelling and
+// the qualified spelling agree on the member, on the overload set (§22.6)
+// and on the §26.5.1 specificity ranking.
+//
+// The extended type's OWN member of that name is found by `lookupName`'s
+// enclosing-type arm and wins — §26.5 rule 1 ("If `x`'s declared type (or
+// any base type) *declares* any instance member named `Foo` ... instance
+// resolution is committed and extension blocks are **never consulted** for
+// that name on that receiver") — which is what `this.M` does too.
+Symbol* ExprTC::lookupExtensionSelfMember(std::string_view name,
+                                          SourceLocation loc,
+                                          std::ptrdiff_t arity,
+                                          const ast::Expr* node) {
+    if (!currentExtension_) return nullptr;
+    const auto* ed =
+        dynamic_cast<const ast::ExtensionDecl*>(currentExtension_->decl);
+    if (!ed || !ed->targetType) return nullptr;
+    const TypeRef* selfTy = ctx_.resolvedType(*ed->targetType);
+    if (!selfTy) return nullptr;
+    std::vector<std::pair<std::string, TypeRef*>> binding;
+    Symbol* ext = lookupExtensionMember(selfTy, name, &binding, loc,
+                                         /*reportAmbiguity=*/true, arity);
+    if (!ext) return nullptr;
+    // fix #4292 (§26.4/§26.5, v0.298): the same re-verification the `this.M`
+    // spelling makes — a SIBLING block's `where` clause must be entailed by
+    // the ORIGIN block's own `where` clause before the sibling's member may
+    // be trusted, because the origin block's body is checked generically over
+    // its own free variables. See `selfCallSiblingWhereSatisfiedByCaller`'s
+    // header comment for why `lookupExtensionMember`'s ground-only filter
+    // cannot decide this by itself. The block's OWN member trivially
+    // satisfies it (the caller's clause is contained in its own).
+    if (auto* foundDecl =
+            owningExtensionDeclOf(ctx_, importedExtensions_, ext)) {
+        if (!selfCallSiblingWhereSatisfiedByCaller(ctx_, *ed, *foundDecl,
+                                                    binding))
+            return nullptr;
+    }
+    // The §26.5 free-variable binding rides on the expression the name is
+    // read at — the same record `resolveMemberAccess` makes on the
+    // member-access node (codegen reads it for the generic extension case).
+    if (node && !binding.empty())
+        ctx_.setExprExtBinding(node, std::move(binding));
+    return ext;
+}
+
 // §2.7 (v0.307) / fix #5012, #5013 — see the declaration in
 // ExprTypecheck_impl.hpp for the full rationale.
 bool ExprTC::isQualifiedBuiltinThreadingHead(const ast::Expr* headExpr,

@@ -5173,7 +5173,13 @@ void ExprTC::visitExpr(const ast::Expr& e) {
                        // read of the same name (§27.6's method-group
                        // formation) is a different question, and the arm is
                        // not opened for it.
-                       /*rootObjectSurface=*/&e == calleeOfCallCtx_);
+                       /*rootObjectSurface=*/&e == calleeOfCallCtx_,
+                       // fix #10508 (§26.1 / §2.7 *Enclosing-type members*,
+                       // v0.361): the expression the name is read at, so the
+                       // EXTENSION arm of `lookupName` can record the §26.5
+                       // free-variable binding on it and report at the name's
+                       // own position.
+                       &e);
         if (sym) {
             ctx_.setExprSymbol(&e, sym);
             // fix #4554 (§2.7, v0.306): the chain-head warning row — a
@@ -10632,7 +10638,8 @@ void ExprTC::applyDeclaredResultCaseReading(std::unique_ptr<ast::Expr>& slot) {
     // shadowing — naming the case and the shadowed declaration, with the
     // remedy". Inside the choice's own body the name may resolve to the very
     // same case, which shadows nothing.
-    if (Symbol* other = lookupName(id->name, /*memberBeforeModuleType=*/true)) {
+    if (Symbol* other = lookupName(id->name, /*memberBeforeModuleType=*/true,
+                                   /*rootObjectSurface=*/false, id)) {
         auto* sameCase = dynamic_cast<ChoiceCaseSymbol*>(other);
         if (!(sameCase && sameCase->parent == cts)) {
             const char* what = "declaration";

@@ -4134,9 +4134,50 @@ private:
     // value read, §27.6) is untouched: forming a function value over the root's
     // universal members needs a bound thunk the compiler has no lowering for,
     // and that is a separate question from the CALL this arm admits.
+    //
+    // fix #10508 (§26.1 / §2.7 *Enclosing-type members* / §26.5, v0.361): the
+    // `node` parameter carries the expression the name was read at, so the
+    // EXTENSION arm below can record the §26.5 free-variable binding on it
+    // (the same record `resolveMemberAccess` makes on the member-access node)
+    // and report at the name's own position. Null at the call sites that only
+    // ask "does this name resolve?".
     Symbol* lookupName(std::string_view name,
                        bool memberBeforeModuleType = false,
-                       bool rootObjectSurface = false);
+                       bool rootObjectSurface = false,
+                       const ast::Expr* node = nullptr);
+
+    // fix #10508 (§26.1 / §2.7 *Enclosing-type members* / §26.5 rule 1 and
+    // rule 2 / §26.5.1, v0.361): inside an `extension` block, the block's OWN
+    // members — and the other blocks over the same head — answer a BARE name
+    // exactly as the `this.`-qualified spelling answers it.
+    //
+    // §26.1 (v0.361): "Inside the block, methods and computed properties are
+    // written as if they were instance members. `this` refers to the
+    // receiver." §2.7 (v0.361) rule 1's *Enclosing-type members* puts a
+    // type's own accessible members into rule 1's bare-name lookup at the
+    // bare-value-read and bare-callee positions ("between local scope and
+    // module declarations"), and §26.1 writes the block's members as instance
+    // members — so the block's own members are in scope for each other by
+    // their bare names, exactly as a class's own members are.
+    //
+    // The candidate set is the §26.5 one, asked with the SAME receiver the
+    // `this.M` spelling asks with (the block's own declared head), so the
+    // bare spelling and the qualified spelling agree on the member, on the
+    // overload set (§22.6) and on the §26.5.1 ranking. The extended type's
+    // OWN member of that name is found by the enclosing-type arm of
+    // `lookupName` and wins — §26.5 rule 1 ("If `x`'s declared type (or any
+    // base type) *declares* any instance member named `Foo` ... instance
+    // resolution is committed and extension blocks are **never consulted**
+    // for that name on that receiver") — which is what `this.M` does too.
+    //
+    // `arity` is the call's arity (-1 outside a call context — the §27.6
+    // bare-reference case), `loc` the name's position, and `node` the
+    // expression the name is read at (the §26.5 free-variable binding is
+    // recorded on it).
+    Symbol* lookupExtensionSelfMember(std::string_view name,
+                                       SourceLocation loc,
+                                       std::ptrdiff_t arity,
+                                       const ast::Expr* node);
 
     // §16.4 / §19.6 (issue #738): per-`case` pattern legality checks shared by
     // the expression and statement case forms — reject `step` in a range

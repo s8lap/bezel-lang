@@ -22719,7 +22719,8 @@ MethodSymbol* ExprTC::findConstraintStaticOperator(std::string_view paramName,
 }
 
 Symbol* ExprTC::lookupName(std::string_view name, bool memberBeforeModuleType,
-                           bool rootObjectSurface) {
+                           bool rootObjectSurface, const ast::Expr* node) {
+    const SourceLocation nameLoc = node ? node->span.begin : SourceLocation{};
     for (Scope* s = currentScope_; s; s = s->parent) {
         // §2.7 rule 1 (v0.217, #2097): resolving the leftmost bare name walks
         // "local scope, then the current module's declarations". Its value
@@ -22867,6 +22868,45 @@ Symbol* ExprTC::lookupName(std::string_view name, bool memberBeforeModuleType,
                         defaultValueInstanceStateRef_ = std::string(name);
                     return m;
                 }
+            }
+        }
+        // fix #10508 (§26.1 / §2.7 *Enclosing-type members* / §26.5 rule 1
+        // and rule 2 / §26.5.1, v0.361): inside an `extension` block, the
+        // block's OWN members answer a BARE name.
+        //
+        // §26.1: "Inside the block, methods and computed properties are
+        // written as if they were instance members. `this` refers to the
+        // receiver." §2.7 rule 1's *Enclosing-type members* admits a type's
+        // own accessible members to rule 1's bare-name lookup at the
+        // bare-value-read and bare-callee positions, "between local scope
+        // and module declarations" — so the block's own members are in
+        // scope for each other by their bare names, as a class's own
+        // members are.
+        //
+        // The rank is the enclosing-type one, so this arm sits exactly
+        // where the class's own (and its bases') members are consulted: a
+        // LOCAL or PARAMETER of that name still shadows it (§2.7's rule 1
+        // reads the local scope first), and a module-level declaration of
+        // the same name still ranks BELOW it.
+        //
+        // The candidate set is the §26.5 one, asked with the SAME receiver
+        // the `this.M` spelling asks with, so the two spellings agree on
+        // the member, the overload set (§22.6) and the §26.5.1 ranking.
+        // The extended type's OWN member of that name is found by the arm
+        // ABOVE and wins — §26.5 rule 1 ("instance resolution is committed
+        // and extension blocks are **never consulted** for that name on
+        // that receiver") — which is what `this.M` does too.
+        if (memberBeforeModuleType && s == moduleScope_.get() &&
+            currentExtension_) {
+            if (Symbol* ext = lookupExtensionSelfMember(
+                    name, nameLoc, currentCallArity_, node)) {
+                // §22.5: a default-value expression may not reference
+                // instance state, and an extension member IS instance state
+                // (it acts on the receiver) — the same gate the enclosing
+                // type's own member answers above.
+                if (inDefaultValueExpr_)
+                    defaultValueInstanceStateRef_ = std::string(name);
+                return ext;
             }
         }
         auto it = s->names.find(name);
