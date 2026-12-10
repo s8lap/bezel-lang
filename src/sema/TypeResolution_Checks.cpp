@@ -7,8 +7,8 @@
 #include "sema/CollectionShape.hpp"  // serializationSequenceCollectionElement — §9.8 (#8391)
 #include "sema/EnumValues.hpp"  // enumHasZeroConstant — §17.11 default(E) (#3044)
 #include "sema/FieldSymbolAccessors.hpp"  // fieldDeclTypeOf — §28.9/§15.1.1 (#3650)
-#include "sema/FrozenArrayElement.hpp"
-#include "sema/Formattability.hpp"  // fix #10466: isIntrinsicTemporalOrGuid — stdlib §2.18's intrinsic formattability  // §4.19 FrozenArray<T> element restriction — #9238
+#include "sema/FrozenArrayElement.hpp"  // §4.19 FrozenArray<T> element restriction — #9238
+#include "sema/Formattability.hpp"  // fix #10466: isIntrinsicTemporalOrGuid — stdlib §2.18's intrinsic formattability
 #include "sema/GenericParams.hpp"  // detail::astGenericParams — §14.6 in-scope name set (#3271)
 #include "sema/NestedTypeWalk.hpp"  // fix #3597: promoted so PureChecker.cpp can share it too
 #include "sema/Sendability.hpp"  // isSendableType — §30.14 sendability computation
@@ -13394,6 +13394,136 @@ PrimComparisonIfaceConformance primitiveConformsToComparisonIface(
 }
 
 // fix #10467 / #10466 (spec §14.2 *Interface conformance* rules 1-4 and 7,
+// stdlib §4.1 / §4.2 / §4.12 / §5 / §2.10, v0.361): the BUILT-IN INTERFACE
+// EXTENSION EDGES — the STANDARD LIBRARY's own declarations of what each
+// built-in interface extends.
+//
+// §14.2 rule 1 admits a class that "lists I (or any interface extending I) in
+// its inheritance clause"; rule 2 says the same of a record and rule 3 of an
+// interface. So a candidate that lists `IList<int>` conforms to
+// `IEnumerable<int>` — `IList<T>` extends `IReadOnlyList<T>` and
+// `ICollection<T>`, which extend `IReadOnlyCollection<T>`, which extends
+// `IEnumerable<T>` (stdlib §4.1 and §4.12) — and a candidate that lists
+// `IAsyncDisposable` conforms to `IDisposable` (stdlib §2.10).
+//
+// THE `IDisposable` HALF IS NOT SPELLED HERE. `common::kBuiltinDisposalFamilyHeads`
+// (src/common/BuiltinRegistry.cpp) already tabulates it — the family of the
+// built-in interfaces that extend `IDisposable` directly or transitively
+// (stdlib §2.10) — and `common::builtinDisposalFamilyParent` is read by the
+// closure below, so the disposal edges are stated ONCE. This table holds the
+// edges that table does not.
+//
+// THE EDGES, AS THE STANDARD LIBRARY DECLARES THEM (v0.361):
+//
+//   interface                     extends                      stdlib
+//   ----------------------------- ---------------------------- --------
+//   IReadOnlyCollection<out T>    IEnumerable<T>               §4.1
+//   IReadOnlyList<out T>          IReadOnlyCollection<T>       §4.1
+//   ICollection<T>                IReadOnlyCollection<T>       §4.1
+//   IList<T>                      IReadOnlyList<T>             §4.1
+//   IList<T>                      ICollection<T>               §4.1
+//   IOwningCollection<T>          IReadOnlyCollection<T>       §4.2
+//   IOwningList<T>                IReadOnlyList<T>             §4.2
+//   IOwningList<T>                IOwningCollection<T>         §4.2
+//   IGrouping<TKey, T>            IEnumerable<T>               §5
+//   IOrderedEnumerable<T>          IEnumerable<T>               §5
+//
+// (`IEnumerable<out T>` is the root of the iteration family — stdlib §4.12 —
+// and `IEnumerator<out T>` extends `IDisposable` (stdlib §4.12), which is the
+// disposal table's edge.)
+struct BuiltinInterfaceEdge {
+    std::string_view head;    // the built-in interface that extends
+    std::string_view parent;  // the built-in interface it extends
+};
+constexpr std::array<BuiltinInterfaceEdge, 10> kBuiltinInterfaceExtensionEdges = {{
+    // §4.1 — the borrowing collection family.
+    {"IReadOnlyCollection", "IEnumerable"},
+    {"IReadOnlyList", "IReadOnlyCollection"},
+    {"ICollection", "IReadOnlyCollection"},
+    {"IList", "IReadOnlyList"},
+    {"IList", "ICollection"},
+    // §4.2 — the owning collection family. The `IDisposable` edge of
+    // `IOwningCollection` is the disposal table's, not a second copy here.
+    {"IOwningCollection", "IReadOnlyCollection"},
+    {"IOwningList", "IReadOnlyList"},
+    {"IOwningList", "IOwningCollection"},
+    // §5 — the LINQ grouping and ordering interfaces.
+    {"IGrouping", "IEnumerable"},
+    {"IOrderedEnumerable", "IEnumerable"},
+}};
+
+// fix #10467 (spec §14.2 *Interface conformance* rules 1-4 and 7, stdlib §4.1
+// / §4.2 / §4.12 / §5 / §2.10, v0.361): does the built-in interface `head`
+// EXTEND the built-in interface `ancestor` — directly or transitively — over
+// the standard library's own extension edges?
+//
+// The walk is over BOTH tables: this file's collection edges above and
+// `common::builtinDisposalFamilyParent`'s chain (the `IDisposable` family), so
+// `IAsyncDisposable` reaches `IDisposable` and `IList` reaches `IEnumerable`
+// by the same walk. A head that is neither table's is a leaf and extends
+// nothing.
+//
+// The walk is bounded by the tables' sizes (a malformed cyclic table
+// terminates rather than spins), exactly as `builtinDisposalFamilyIsAsync`
+// (src/common/BuiltinRegistry.cpp) bounds its own.
+static bool builtinInterfaceExtends(std::string_view head, std::string_view ancestor) {
+    if (head.empty() || ancestor.empty()) return false;
+    std::vector<std::string_view> frontier{head};
+    std::unordered_set<std::string_view> seen{head};
+    for (std::size_t i = 0; i < frontier.size(); ++i) {
+        const std::string_view cur = frontier[i];
+        if (cur == ancestor) return true;
+        for (const auto& e : kBuiltinInterfaceExtensionEdges)
+            if (e.head == cur && seen.insert(e.parent).second)
+                frontier.push_back(e.parent);
+        const std::string_view dp = common::builtinDisposalFamilyParent(cur);
+        if (!dp.empty() && seen.insert(dp).second) frontier.push_back(dp);
+    }
+    return false;
+}
+
+// fix #10467 (spec §14.2 *Interface conformance* rules 1-4 and 7, stdlib §4.1
+// / §4.2 / §4.12 / §5 / §2.10, v0.361): does the CANDIDATE `t` — or any type
+// in its USER-base closure — declare the built-in interface `boundHead`, or a
+// built-in interface that EXTENDS it?
+//
+// The user-base closure is the walk `inheritsBuiltinInterface`
+// (src/sema/SymbolCollection.cpp) makes: §14.2 rules 1-4 and 7 read the
+// candidate's own inheritance clause and the chain of USER interfaces it
+// extends, so a class that extends a user interface that lists `IList<int>`
+// lists `IList<int>` too. At every level of that chain the BUILT-IN heads the
+// type declares are read (`nonSymbolBaseRefsOf` — the built-in bases, which
+// carry no user `TypeSymbol`), and each is closed over the standard library's
+// extension edges by `builtinInterfaceExtends`.
+//
+// The NAME is read with `namedLeafName` (the alias-transparent LEAF name),
+// the convention this file's own §14.2 walk uses for a built-in base
+// (`baseLeafName`, `disposalInterfaceAncestor`): the qualified spelling
+// `System.Collections.Generic.IList<int>` names "System" first, and
+// `TypeRef::headName` reads the FIRST part.
+static bool candidateListsBuiltinIfaceExtending(const TypeSymbol* t,
+                                                std::string_view boundHead) {
+    if (!t || boundHead.empty()) return false;
+    std::vector<const TypeSymbol*> queue{t};
+    std::unordered_set<const TypeSymbol*> seen{t};
+    for (std::size_t qi = 0; qi < queue.size(); ++qi) {
+        const TypeSymbol* cur = queue[qi];
+        if (!cur) continue;
+        // The head ITSELF — the house's own accessor, which answers by
+        // IDENTITY for the synthesized family and by name for the rest.
+        if (declaresBuiltinInterface(cur, boundHead)) return true;
+        // A built-in head that EXTENDS the bound's head.
+        for (const TypeRef* b : nonSymbolBaseRefsOf(cur)) {
+            if (!b) continue;
+            if (builtinInterfaceExtends(namedLeafName(b), boundHead)) return true;
+        }
+        for (const TypeSymbol* b : cur->baseTypes)
+            if (b && seen.insert(b).second) queue.push_back(b);
+    }
+    return false;
+}
+
+// fix #10467 / #10466 (spec §14.2 *Interface conformance* rules 1-4 and 7,
 // spec §9.7 / §28.2, stdlib §2.18 / §9.8, v0.361): does this CANDIDATE type
 // argument conform to this DECLARATION-LESS BUILT-IN interface bound?
 //
@@ -13430,7 +13560,7 @@ PrimComparisonIfaceConformance primitiveConformsToComparisonIface(
 //     for it: `Range<T>: IEnumerable<T>` (stdlib §9.8) and the temporal
 //     types' intrinsic `IFormattable` (stdlib §2.18); it never conforms to
 //     the disposal family (they are records, §9.7).
-////
+//
 // WHAT IS NOT CHECKED HERE, AND WHY. §14.2 rule 2 also requires the record to
 // "declare matching members" — the member-shape half of the rule, which no
 // arm of either site reads for a declaration-less bound. It is left alone:
@@ -13536,8 +13666,13 @@ DeclLessBuiltinIfaceConformance candidateConformsToDeclLessBuiltinIface(
     }
     // The candidate lists the interface — in its own inheritance clause or
     // through a user interface that extends it (§14.2 rules 1-4 and 7: "lists
-    // I (or any interface extending I) in its inheritance clause").
-    return inheritsBuiltinInterface(decl, head)
+    // I (or any interface extending I) in its inheritance clause"). The
+    // "or any interface extending I" half is the BUILT-IN extension edges of
+    // the standard library (`kBuiltinInterfaceExtensionEdges` above, plus the
+    // disposal family's own chain): a candidate that lists `IList<int>`
+    // conforms to `IEnumerable<int>` (stdlib §4.1 and §4.12) and one that
+    // lists `IAsyncDisposable` conforms to `IDisposable` (stdlib §2.10).
+    return candidateListsBuiltinIfaceExtending(decl, head)
                ? DeclLessBuiltinIfaceConformance::Conforms
                : DeclLessBuiltinIfaceConformance::Rejects;
 }

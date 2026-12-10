@@ -245,6 +245,20 @@ StdlibValueBuiltinIfaceConformance stdlibValueBuiltinConformsToBuiltinIface(
 //     SERIALIZATION vocabulary (`ISerializable` / `IDeserializable`, which
 //     #2349's stdlib §2.14 / §2.15 arm owns at the call site).
 //
+// THE BUILT-IN INTERFACE HIERARCHY. §14.2 rule 1 admits a class that "lists I
+// (or any interface extending I) in its inheritance clause" — and the
+// standard library's built-in interfaces EXTEND one another (stdlib §4.1:
+// `IList<T>` extends `IReadOnlyList<T>` and `ICollection<T>`, which extend
+// `IReadOnlyCollection<T>`, which extends `IEnumerable<T>`; stdlib §4.2:
+// `IOwningList<T>` extends `IReadOnlyList<T>` and `IOwningCollection<T>`;
+// stdlib §5: `IGrouping<TKey, T>` and `IOrderedEnumerable<T>` extend
+// `IEnumerable<T>`; stdlib §2.10 / §4.12: `IAsyncDisposable` and
+// `IEnumerator<T>` extend `IDisposable`). So the candidate's listed built-in
+// heads are closed over those edges before they are compared with the bound's
+// head — the `IDisposable` half of that closure is the standard library's own
+// disposal-family table (`common::kBuiltinDisposalFamilyHeads`,
+// src/common/BuiltinRegistry.cpp), read rather than copied.
+//
 // THE STANDARD LIBRARY'S DECLARATIONS (docs/Bezel_Standard_Library.md,
 // v0.361) — the table the stdlib-value-builtin arm reads. Each stdlib value
 // builtin is a `public record`, and each lists the interfaces below and NO
