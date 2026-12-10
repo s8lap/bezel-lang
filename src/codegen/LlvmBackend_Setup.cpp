@@ -37825,14 +37825,57 @@ void collectPatternBindings(const ast::Pattern* pat,
 // fix #2865 (§8.6/§28.9, v0.240): hoisted out of StringEscapeWalker so the BOX
 // walker uses the SAME definition rather than a second copy — the #2787 lesson
 // (three copies of one predicate drifted, and `decimal` fell out of one).
+//
+// fix #10519 (§7.5 / §7.8 / §28.3 / §28.9, v0.361): the THREE SPELLINGS of the
+// console writer receiver are ONE access, so the argument position is a
+// CALL-BOUNDED BORROW in all three.
+//
+//   `.`  — the callee is an `ast::MemberAccessExpr`;
+//   `?.` — the callee is an `ast::NullCondMemberExpr` (§7.5: "`x?.M` returns
+//         null if `x` is null; otherwise it performs the access");
+//   `!`  — the callee is an `ast::MemberAccessExpr` whose RECEIVER is an
+//         `ast::PostfixBangExpr` (§7.8: "`x!` asserts non-nullness … The
+//         result is the non-nullable form of the expression" — the wrapper is
+//         TRANSPARENT).
+//
+// The RECEIVER is the same node in all three spellings (`Console.Out` /
+// `Console.Error` / a `TextWriter`-typed expression), and the WRITE they
+// perform is the `.` spelling's OWN: `tryLowerConsoleCall` serves the `?.`
+// spelling (fix #9255) and the `!` spelling (fix #10518) too, so the escape
+// decision must follow the LOWERING, not a private spelling list.
+//
+// THE DEFECT (issue #10519). Only the `.` spelling was recognized here, so
+// the `?.` (and `!`) spelling's argument was classified as an ESCAPE by the
+// string escape walk and by the box escape walk: the CALLER's own scope-end
+// release was never armed, and the argument's reference leaked once per
+// call. MEASURED on the base (r30-c1 @ 21296377f): `Console.Out?.WriteLine(s)`
+// over a minted `s` leaked 7890 byte(s) in 400 allocation(s) under
+// LeakSanitizer — the SAME count as the `!` spelling — where the byte-
+// identical `.` spelling leaked nothing. §7.5 says the `?.` spelling
+// PERFORMS the access, so the two spellings of ONE member may not disagree
+// about the argument's ownership.
 bool isConsoleNonRetainingArg(const ast::Expr* callee, size_t i,
                               const sema::SemaContext* ctx = nullptr) {
     if (i != 0) return false;
-    auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(callee);
-    if (!ma || !ma->target) return false;
-    if (ma->member != "Write" && ma->member != "WriteLine") return false;
+    // The ONE receiver of the call, in whichever of the three spellings wrote
+    // it (fix #10519). The member name is read off the SAME node, so the
+    // member and the receiver cannot come from different spellings.
+    const ast::Expr* target = nullptr;
+    std::string_view member;
+    if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(callee)) {
+        if (!ma->target) return false;
+        member = ma->member;
+        target = ma->target.get();
+    } else if (auto* nm = dynamic_cast<const ast::NullCondMemberExpr*>(callee)) {
+        if (!nm->target) return false;
+        member = nm->member;
+        target = nm->target.get();
+    } else {
+        return false;
+    }
+    if (member != "Write" && member != "WriteLine") return false;
     // Direct `Console.Write`/`Console.WriteLine`.
-    if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(ma->target.get())) {
+    if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(target)) {
         // fix #8126 (§2.7 rule 1, v0.355): a VALUE named `Console` is the
         // author's own object, whose `WriteLine` may store its argument.
         if (id->name == "Console")
@@ -37849,17 +37892,16 @@ bool isConsoleNonRetainingArg(const ast::Expr* callee, size_t i,
     }
     // `Console.Out.<m>` / `Console.Error.<m>` — the stdout/stderr TextWriter
     // facets that lower through the same tryLowerConsoleCall stdfd path.
-    if (auto* inner =
-            dynamic_cast<const ast::MemberAccessExpr*>(ma->target.get())) {
-        if (auto* iid =
-                dynamic_cast<const ast::IdentifierExpr*>(inner->target.get()))
-            if (iid->name == "Console" &&
-                (inner->member == "Out" || inner->member == "Error"))
-                return true;
-    }
+    //
+    // fix #10519 (§7.5 / §7.8 / §26.5 rule 2, v0.361): the ONE classifier the
+    // LOWERINGS use (`syntacticConsoleWriterFd`, LlvmBackend_Console.hpp) —
+    // it unwraps the §7.8 postfix-`!` wrapper, so the `!` spelling of the
+    // facet is recognized here too, and it applies the #8126 user-`Console`
+    // check the ad-hoc shape test this arm replaces did not.
+    if (ctx && syntacticConsoleWriterFd(*ctx, target) != 0) return true;
     // fix #7792 (stdlib §7.4, v0.355): any other `TextWriter`-typed receiver
     // expression (`h.W`, `Pick()`) lowers through the same arm.
-    return ctx && isBuiltinTextWriterTypeRef(ctx->exprType(*ma->target));
+    return ctx && isBuiltinTextWriterTypeRef(ctx->exprType(*target));
 }
 
 // fix #7127 / #6889 (§22.3 / §28.3 / §28.9, v0.343): is argument `i` of a call
