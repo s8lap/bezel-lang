@@ -30967,6 +30967,28 @@ private:
         std::unordered_map<std::string_view, llvm::Type*>& outSubst,
         std::unordered_map<std::string_view, const sema::TypeRef*>& outSema);
 
+    // fix #10576 (§7.5 rule 2 / §26.4, v0.361): the RECEIVER's TYPE for a
+    // member read — the ONE recovery both spellings use.
+    //
+    // §7.5 rule 2: "`x?.M` resolves `M` as `x.M` does" — so the `?.` spelling
+    // resolves the member at the SAME receiver the `.` spelling resolves it
+    // at, and the receiver's type is recovered the SAME way. Before this the
+    // `?.` spelling kept its OWN copy of the recovery beside the `.`
+    // spelling's, so the two could drift apart again.
+    //
+    // The recovery, in order:
+    //   1. the extension-block walk (`extensionReceiverChainType`) — a
+    //      `this`-rooted chain in a generic EXTENSION block, where the block's
+    //      head names the receiver's arguments (§26.4);
+    //   2. the receiver's OWN STATIC TYPE — the LOCAL receiver's case, and the
+    //      one issue #10576's repro exercises;
+    //   3. the extension block's HEAD for a `this` / `base` receiver that
+    //      carries no exprType (`extensionHeadThisType`).
+    //
+    // Null when the receiver has no type at all (a `this` / `base` receiver
+    // outside an extension block).
+    const sema::TypeRef* memberReadReceiverType(const ast::Expr* target);
+
     // #1039 / #1053 / §28.3: a fresh owned-class PRODUCER used ONLY as a
     // member/method-call receiver — a literal `new <class>()` (#1039) or a call
     // to a method returning `owned <class>` (#1053-case-2) — where the extracted

@@ -12446,6 +12446,46 @@ bool Emitter::receiverInstantiationSubst(
 }
 
 
+// fix #10576 (§7.5 rule 2 / §26.4, v0.361): the RECEIVER's TYPE for a member
+// read — the ONE recovery the `.` spelling and the `?.` spelling use.
+//
+// §7.5 rule 2: "`x?.M` resolves `M` as `x.M` does" — so the `?.` spelling
+// resolves the member at the SAME receiver the `.` spelling resolves it at,
+// and it recovers the receiver's type the SAME way. Before this the `?.`
+// spelling kept its OWN copy of the recovery beside the `.` spelling's copy,
+// so the two could drift apart again: the copy the `?.` spelling had did NOT
+// reach the receiver's OWN STATIC TYPE for a LOCAL receiver, and the member
+// was read at the AMBIENT substitution — the TEMPLATE layout for a receiver
+// whose class is generic (issue #10576's repro: the compiler ABORTED with an
+// IR-verification failure).
+//
+// The recovery, in order:
+//   1. the extension-block walk (`extensionReceiverChainType`) — a `this`-rooted
+//      chain in a generic EXTENSION block, where the block's head names the
+//      receiver's arguments (§26.4);
+//   2. the receiver's OWN STATIC TYPE — the LOCAL receiver's case;
+//   3. the extension block's HEAD for a `this` / `base` receiver that carries
+//      no exprType (`extensionHeadThisType`) — null outside an extension block,
+//      where the ambient substitution already binds the enclosing class's own
+//      parameters.
+//
+// Null when the receiver has no type at all.
+const sema::TypeRef* Emitter::memberReadReceiverType(const ast::Expr* target) {
+    if (!target) return nullptr;
+    // (1) the extension-block walk.
+    if (const sema::TypeRef* walked = extensionReceiverChainType(target))
+        return walked;
+    // (2) the receiver's own static type — the LOCAL receiver's case.
+    if (const sema::TypeRef* own = ctx_.exprType(*target)) return own;
+    // (3) the extension block's head (`this` / `base`).
+    return extensionHeadThisType(
+        target, thisReceiverOwner().direct,
+        !thisReceiverFrames_.empty() &&
+            thisReceiverFrames_.back().fn == currentFn_,
+        currentSpecMethodSymbol_, !genericSubstSemaTy_.empty(), ctx_);
+}
+
+
 llvm::Value* Emitter::fieldAddr(const ast::MemberAccessExpr& ma,
                        llvm::Type*& elemTy, llvm::Value** outRecvPtr) {
     auto* ms = storageMemberOf(ctx_.exprSymbol(ma));
@@ -12630,14 +12670,12 @@ llvm::Value* Emitter::fieldAddr(const ast::MemberAccessExpr& ma,
     // receiver's arguments — not by sema's type, which spells the owner's own
     // parameter names (`Pair<V, K>` for `this.p`) and so resolves, by NAME,
     // through the block's binding to the wrong instantiation.
-    const sema::TypeRef* targetTy = extensionReceiverChainType(ma.target.get());
-    if (!targetTy) targetTy = ctx_.exprType(*ma.target);
-    if (!targetTy)
-        targetTy = extensionHeadThisType(
-            ma.target.get(), thisReceiverOwner().direct,
-            !thisReceiverFrames_.empty() &&
-                thisReceiverFrames_.back().fn == currentFn_,
-            currentSpecMethodSymbol_, !genericSubstSemaTy_.empty(), ctx_);
+    //
+    // fix #10576 (§7.5 rule 2 / §26.4, v0.361): the receiver's type is
+    // recovered by the ONE routine BOTH spellings use
+    // (`Emitter::memberReadReceiverType`), so the `.` spelling and the `?.`
+    // spelling cannot drift apart again.
+    const sema::TypeRef* targetTy = memberReadReceiverType(ma.target.get());
     if (targetTy) {
         if (targetTy->kind == sema::TypeRef::Kind::Named &&
             targetTy->declaration == ms->parent &&

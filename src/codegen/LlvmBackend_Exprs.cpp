@@ -8367,9 +8367,20 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             // (`receiverInstantiationSubst`), so the two spellings cannot
             // drift apart again — §7.5 rule 2: "`x?.M` resolves `M` as `x.M`
             // does".
+            //
+            // fix #10576 (§7.5 rule 2 / §26.4, v0.361): the receiver's TYPE
+            // is recovered by the ONE routine BOTH spellings use
+            // (`Emitter::memberReadReceiverType`, src/codegen/LlvmBackend_Layout.cpp)
+            // — the extension-block walk, then the receiver's OWN STATIC TYPE
+            // (the LOCAL receiver's case), then the extension block's head.
+            // The `?.` spelling kept its OWN copy of that recovery beside the
+            // `.` spelling's; the copy the `?.` spelling had did not reach the
+            // receiver's own static type for a LOCAL receiver, so a `?.` member
+            // read on a LOCAL of a GENERIC class type was read at the AMBIENT
+            // substitution — the TEMPLATE layout — and the compiler ABORTED
+            // with an IR-verification failure (issue #10576's repro).
             const sema::TypeRef* ncRecvTy =
-                extensionReceiverChainType(nm->target.get());
-            if (!ncRecvTy) ncRecvTy = targetTy;
+                memberReadReceiverType(nm->target.get());
             std::unordered_map<std::string_view, llvm::Type*> ncSubst;
             std::unordered_map<std::string_view, const sema::TypeRef*> ncSema;
             receiverInstantiationSubst(ncRecvTy, ms->parent, ncSubst, ncSema);
