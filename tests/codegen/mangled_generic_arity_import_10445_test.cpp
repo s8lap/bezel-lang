@@ -150,6 +150,29 @@ const char* kNonGenericTwin =
     "  destructor end destructor; "
     "end Box; ";
 
+// The same twins with a use that constructs a `Box`. Object emission runs
+// GlobalDCE (#10516), so a non-public type's internal descriptors (`vt$`,
+// `td$`, `itmap$`) and helpers (`bz$eq$`, `bz$hash$`, `bz$tostr$`) reach the
+// object only when the module references them; the issue's twins above
+// construct nothing and keep only `bz$<cls>$Dispose` / `$DisposeCore`.
+const char* kGenericTwinLive =
+    "module M; "
+    "class Box<T> "
+    "  destructor end destructor; "
+    "end Box; "
+    "public class Use public static method Make() "
+    "  using var b := new Box<int>(); "
+    "end Make; end Use; ";
+
+const char* kNonGenericTwinLive =
+    "module M; "
+    "class Box "
+    "  destructor end destructor; "
+    "end Box; "
+    "public class Use public static method Make() "
+    "  using var b := new Box(); "
+    "end Make; end Use; ";
+
 }  // namespace
 }  // namespace bezel::codegen
 
@@ -238,10 +261,37 @@ BEZEL_TEST(mangled_generic_arity_import_10445,
         BEZEL_EXPECT_TRUE(s.find("M.Box") != std::string::npos);
         BEZEL_EXPECT_TRUE(s.find("M.Box.1") == std::string::npos);
     }
-    BEZEL_EXPECT_TRUE(non.count("vt$M.Box") == 1);
-    BEZEL_EXPECT_TRUE(non.count("td$M.Box") == 1);
-    BEZEL_EXPECT_TRUE(non.count("itmap$M.Box") == 1);
     BEZEL_EXPECT_TRUE(non.count("bz$M.Box$Dispose") == 1);
+
+    // #10516: the descriptor families are emitted only where referenced, so
+    // their spellings are pinned on the twins that construct a `Box`.
+    TempFile genLiveSrc((dir / (stem + "_gen_live.bzl")).string());
+    TempFile genLiveObj((dir / (stem + "_gen_live.o")).string());
+    TempFile nonLiveSrc((dir / (stem + "_nongen_live.bzl")).string());
+    TempFile nonLiveObj((dir / (stem + "_nongen_live.o")).string());
+    writeSource(genLiveSrc.path, kGenericTwinLive);
+    writeSource(nonLiveSrc.path, kNonGenericTwinLive);
+    BEZEL_EXPECT_TRUE(compileToObject(genLiveSrc.path, genLiveObj.path));
+    BEZEL_EXPECT_TRUE(compileToObject(nonLiveSrc.path, nonLiveObj.path));
+    std::set<std::string> genLive =
+        namesWith(nmSymbols(genLiveObj.path), "M.Box");
+    std::set<std::string> nonLive =
+        namesWith(nmSymbols(nonLiveObj.path), "M.Box");
+    for (const std::string& s : genLive) {
+        if (s.find("M.Box.1") == std::string::npos) {
+            std::cout << "    generic twin symbol without the arity component: "
+                      << s << "\n";
+        }
+        BEZEL_EXPECT_TRUE(s.find("M.Box.1") != std::string::npos);
+    }
+    BEZEL_EXPECT_TRUE(genLive.count("itmap$M.Box.1") == 1);
+    BEZEL_EXPECT_TRUE(genLive.count("bz$eq$M.Box.1") == 1);
+    for (const std::string& s : nonLive)
+        BEZEL_EXPECT_TRUE(s.find("M.Box.1") == std::string::npos);
+    BEZEL_EXPECT_TRUE(nonLive.count("vt$M.Box") == 1);
+    BEZEL_EXPECT_TRUE(nonLive.count("td$M.Box") == 1);
+    BEZEL_EXPECT_TRUE(nonLive.count("itmap$M.Box") == 1);
+    BEZEL_EXPECT_TRUE(nonLive.count("bz$M.Box$Dispose") == 1);
 }
 
 // §2.8.2 clause 3 / §2.8.3 rule 3 (v0.361): the IMPORTER side. The exporter

@@ -3436,10 +3436,10 @@ std::size_t embedModuleMetadata(llvm::Module& module, sema::SemaContext& ctx,
     // artifact). The downstream tool recovers the bytes by section name (objcopy
     // / LLVM object API), not by symbol.
     //
-    // The object-emission path (codegen::emitObjectFile) lowers IR straight to
-    // machine code with no optimization / global-DCE pass, so an unreferenced
-    // global is still emitted. To be robust against any future addition of such
-    // a pass, we also pin the global in `llvm.used` by hand (the
+    // The object-emission path (codegen::emitObjectFile) runs GlobalDCE before
+    // lowering (#10516), which deletes an unreferenced private global; nothing
+    // references this one, so it survives only because we pin the global in
+    // `llvm.used` by hand, a GlobalDCE root (the
     // ModuleUtils::appendToUsed helper would pull in the TransformUtils LLVM
     // component, which is not linked; building the array directly avoids that
     // extra dependency).

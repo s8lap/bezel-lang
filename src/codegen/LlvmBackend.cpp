@@ -14,6 +14,7 @@
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/TargetParser/Host.h"
+#include "llvm/Transforms/IPO/GlobalDCE.h"
 #include "llvm/Transforms/Instrumentation/AddressSanitizer.h"
 
 namespace bezel::codegen {
@@ -133,6 +134,46 @@ bool emitObjectFile(llvm::Module& module, const std::string& objectPath,
         return false;
     }
 
+    // fix #10516 (§2.8.4 rule 5, v0.361): drop every unreferenced DISCARDABLE
+    // definition before lowering. The Emitter's setup defines the same ~116
+    // helpers in every module (the `bz$extostr$` / `bz$primtostr$` /
+    // `bz$vbeq$` / `bz$boxhash$` ... thunks, `internal` or `linkonce_odr`),
+    // most of which no program references, and the backend lowered all of
+    // them on every compile: about 70% of codegen time and a third of a test's
+    // whole compile-and-link, re-paid by every program.
+    //
+    // GlobalDCE only removes what is discardable AND unreachable from a root.
+    // The roots are every externally visible definition (a library's public
+    // surface, which an importer's object references by symbol), `main`, the
+    // appending arrays (`llvm.global_ctors`) and `llvm.used` — which pins the
+    // otherwise unreferenced `.bezel.meta` interface global
+    // (ModuleMetadataBuilder's pinInLlvmUsed), so an artifact's §2.6 step 4
+    // metadata survives. It never internalizes: linkage is unchanged.
+    //
+    // §2.8.4 rule 5 ("one copy per process") holds because a `linkonce_odr`
+    // definition is one that EVERY module referencing it defines for itself
+    // (the shared generic-instantiation statics, the builtin descriptors, the
+    // `bz$mref$` / `bz$qref$` forwarders), so the linker still folds the
+    // surviving copies to one address; a module that does not reference one
+    // contributes no copy and loses nothing. Runs before the ASan pass below,
+    // so ASan instruments only what is emitted.
+    //
+    // One pass manager serves both passes; the analysis-manager scaffolding is
+    // what the new pass manager needs to run any module pass (GlobalDCE drops
+    // the cached function analyses of the functions it deletes).
+    llvm::LoopAnalysisManager lam;
+    llvm::FunctionAnalysisManager fam;
+    llvm::CGSCCAnalysisManager cgam;
+    llvm::ModuleAnalysisManager mam;
+    llvm::PassBuilder pb(tm);
+    pb.registerModuleAnalyses(mam);
+    pb.registerCGSCCAnalyses(cgam);
+    pb.registerFunctionAnalyses(fam);
+    pb.registerLoopAnalyses(lam);
+    pb.crossRegisterProxies(lam, fam, cgam, mam);
+    llvm::ModulePassManager mpm;
+    mpm.addPass(llvm::GlobalDCEPass());
+
     // JIT→AOT test-harness migration §2 (memory net): when requested, run LLVM's
     // AddressSanitizerPass over the generated module so the emitted machine code
     // carries shadow checks on its loads/stores. This closes the WS2 gap: an
@@ -140,8 +181,8 @@ bool emitObjectFile(llvm::Module& module, const std::string& objectPath,
     // (leaks via LSan, double-frees via the free() interceptor), but a
     // use-after-free / out-of-bounds *read* performed by a *generated* load
     // slips because no shadow check is inserted at bezelc's own loads. Guarded so
-    // the default AOT path is byte-identical: with sanitizeAddress==false this
-    // whole block is skipped and emission proceeds exactly as before.
+    // the default AOT path does not instrument: with sanitizeAddress==false the
+    // pass is not added.
     //
     // The linked executable must be built with `-fsanitize=address` so the ASan
     // runtime (defining `__asan_report_*` / `asan.module_ctor`) is present; the
@@ -160,20 +201,9 @@ bool emitObjectFile(llvm::Module& module, const std::string& objectPath,
         // AddressSanitizer legacy passes: it inserts `asan.module_ctor`/globals
         // instrumentation at module scope and the per-function load/store shadow
         // checks in one run over the module.
-        llvm::LoopAnalysisManager lam;
-        llvm::FunctionAnalysisManager fam;
-        llvm::CGSCCAnalysisManager cgam;
-        llvm::ModuleAnalysisManager mam;
-        llvm::PassBuilder pb(tm);
-        pb.registerModuleAnalyses(mam);
-        pb.registerCGSCCAnalyses(cgam);
-        pb.registerFunctionAnalyses(fam);
-        pb.registerLoopAnalyses(lam);
-        pb.crossRegisterProxies(lam, fam, cgam, mam);
-        llvm::ModulePassManager mpm;
         mpm.addPass(llvm::AddressSanitizerPass(llvm::AddressSanitizerOptions{}));
-        mpm.run(module, mam);
     }
+    mpm.run(module, mam);
 
     std::error_code ec;
     llvm::raw_fd_ostream os(objectPath, ec, llvm::sys::fs::OF_None);

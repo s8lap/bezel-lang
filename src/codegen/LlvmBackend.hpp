@@ -138,13 +138,13 @@ void setHostTargetLayout(llvm::Module& module);
 
 // Emit `module` as a native object file at `objectPath` (host target).
 // Returns true on success; on failure returns false and sets `error`.
-// Initializes the native target on first use.
-//
+// Initializes the native target on first use. Always runs GlobalDCE first
+// (#10516): unreferenced internal/linkonce_odr definitions are not emitted.
 // When `sanitizeAddress` is true, LLVM's AddressSanitizerPass is run over the
 // module (and every defined function tagged `sanitize_address`) before object
 // emission, so the emitted machine code carries shadow checks on its
-// loads/stores (JIT→AOT migration §2 memory net). Default false leaves the AOT
-// path byte-identical — no pass, no instrumentation.
+// loads/stores (JIT→AOT migration §2 memory net). Default false adds no
+// instrumentation.
 bool emitObjectFile(llvm::Module& module, const std::string& objectPath,
                     std::string& error, bool sanitizeAddress = false);
 
