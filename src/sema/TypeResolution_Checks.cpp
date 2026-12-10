@@ -7668,10 +7668,17 @@ bool Resolver::overrideParamsMatch(MethodSymbol* derived, MethodSymbol* base) {
 // compared order-insensitively and after type-alias resolution" — a null
 // constraint pointer means the type parameter carries no `where` clause at
 // all (the empty set, e.g. an omitted clause). Two same-`kind` "type" items
-// are equal when their resolved TypeRefs are equal (typeRefEqual already
-// looks through alias resolution, since ctx_.resolvedType resolves aliases
-// transparently the first time the Type node is resolved — TypeResolution_
-// Names.cpp's alias-copy-into-ref path).
+// are equal when their resolved TypeRefs are equal (the same-scope compare
+// already looks through alias resolution, since ctx_.resolvedType resolves
+// aliases transparently the first time the Type node is resolved —
+// TypeResolution_Names.cpp's alias-copy-into-ref path).
+//
+// fix #10547 (§14.2, v0.361): the "type" items are compared with
+// `typeRefEqualSameScope` — the two sides are read in ONE scope (the
+// implementation's), so two type parameters are told apart by their spelling
+// there. The BLIND `typeRefEqual` equates any two declaration-less Named
+// refs, so a restated bound that names the WRONG one of the implementation's
+// own method type parameters compared equal.
 bool Resolver::constraintSetsEquivalent(const ast::GenericConstraint* a,
                                         const ast::GenericConstraint* b,
                                         const std::function<TypeRef*(TypeRef*)>*
@@ -7702,7 +7709,17 @@ bool Resolver::constraintSetsEquivalent(const ast::GenericConstraint* a,
                 // A null `substA` (every other caller) leaves the `a` side
                 // exactly as written.
                 if (substA && ta) ta = (*substA)(ta);
-                if (!typeRefEqual(ta, tb)) continue;
+                // fix #10547 (§14.2, v0.361): the two sides are read in ONE
+                // scope (the implementation's), so two type parameters are
+                // told apart by their spelling there (`typeRefEqualSameScope`,
+                // #6315) — the BLIND `typeRefEqual` equates ANY two
+                // declaration-less Named refs, so a restated bound that names
+                // the WRONG one of the implementation's own method type
+                // parameters compared equal and a DIFFERING clause was
+                // silently accepted. The §14.2 OVERRIDE arm already compares
+                // its two sides in one scope (#10495); this arm now reads the
+                // same way.
+                if (!typeRefEqualSameScope(ta, tb)) continue;
             }
             used[j] = true;
             matched = true;
@@ -11049,18 +11066,13 @@ void Resolver::checkAbstractImplementations() {
                 std::unordered_map<std::string_view, const TypeRef*> implSubst;
                 auto csIt = classSubst.find(implClass);
                 if (csIt != classSubst.end()) implSubst = csIt->second;
-                // fix #8684 (§14.2, v0.357): the IMPLEMENTED INTERFACE's own
-                // type-argument substitution, as the constraint-set
-                // comparison's substitution function. §14.2 reads the
-                // inherited set "under the implemented interface's ... or
-                // overridden base's substitution", so `class D: IBox<Num>`
-                // inherits `IBox<T>`'s `where S: IBox<T>` as
-                // `where S: IBox<Num>` (T := Num). It is the SAME
-                // substitution (`obl.subst`) the parameter/return comparison
-                // below applies to the interface member's own types, so the
-                // clause and the signature are read in one scope.
-                const std::function<TypeRef*(TypeRef*)> ifaceSubst =
-                    [&](TypeRef* tr) { return substTypeRef(tr, obl.subst); };
+                // fix #8684 / #10547 (§14.2, v0.357 / v0.361): the
+                // constraint-set comparison's substitution function — the
+                // INHERITED set read "under the implemented interface's ...
+                // substitution" — is built in the interface-implementation arm
+                // below, where the two declarations' own method-level
+                // type-parameter lists are known and §14.2's positional
+                // rename can be applied to it.
                 // fix #3194: WHERE a §11.2 conformance diagnostic points. An
                 // IMPORTED witness has no location in THIS compilation —
                 // `Symbol::declLoc` defaults to 0:0 — and a diagnostic at 0:0
@@ -11365,6 +11377,71 @@ void Resolver::checkAbstractImplementations() {
                             // with the implementation's `IBox<Num>`, the two
                             // compared unequal, and the declaration was
                             // over-rejected.
+                            //
+                            // fix #10547 (§14.2, v0.361): §14.2 reads that
+                            // inherited set "under the implemented interface's
+                            // ... substitution, ITS METHOD TYPE PARAMETERS
+                            // RENAMED POSITIONALLY", and §11.2's *Generic
+                            // members* says the two declarations' method-level
+                            // type parameters "correspond by position". So the
+                            // substitution carries BOTH halves: the interface's
+                            // CLASS type parameters (read under the
+                            // implemented interface's own type-argument
+                            // substitution, #8684) AND its METHOD type
+                            // parameters, renamed to the implementation's own
+                            // BY POSITION — the writing member's parameter at
+                            // position `i` becomes the implementation's at
+                            // position `i`.
+                            //
+                            // The rename covers the WHOLE method-level list,
+                            // not only the parameter that CARRIES the clause:
+                            // the inherited set's bound may name ANY of them
+                            // (`where S: IBox<R>` names the second one), and a
+                            // legal restatement may rename any of them. It is
+                            // ONE SIMULTANEOUS substitution: a SEQUENTIAL
+                            // rewrite would send `S` to `R` and then `R` back
+                            // to `S` — and the POSITIONAL SWAP (`M<S, R>`
+                            // implemented as `M<R, S>`) is a legal
+                            // restatement. `applyGenericSubst` substitutes a
+                            // bare-parameter leaf once and does not recurse
+                            // into the substituted ref, so the substitution is
+                            // simultaneous by construction — the same walker
+                            // the §14.2 OVERRIDE arm reads its inherited set
+                            // through (`restatedSetMatchesInherited`, #10495),
+                            // so the two arms cannot disagree.
+                            //
+                            // A method's own type parameter SHADOWS a
+                            // same-named class one (§2.7's scope rule), so the
+                            // rename REPLACES the class-level entry it
+                            // shadows — for EVERY position, not only the
+                            // clause's.
+                            std::unordered_map<std::string_view, TypeRef*>
+                                inheritedSubst;
+                            for (const auto& [k, v] : obl.subst)
+                                inheritedSubst[k] = const_cast<TypeRef*>(v);
+                            const std::size_t gpCountLocal =
+                                imDecl->genericParams.size();
+                            for (std::size_t i = 0;
+                                 i < gpCountLocal &&
+                                 i < implDecl->genericParams.size(); ++i) {
+                                const std::string_view from =
+                                    imDecl->genericParams[i].name;
+                                const std::string_view to =
+                                    implDecl->genericParams[i].name;
+                                if (from.empty() || to.empty()) continue;
+                                inheritedSubst.erase(from);
+                                // A same-spelled parameter needs no entry: the
+                                // inherited set's spelling already IS the
+                                // implementation's spelling, and the
+                                // same-scope compare reads the two as one.
+                                if (from != to)
+                                    inheritedSubst[from] =
+                                        methodTypeParamRef(ctx_, to);
+                            }
+                            const std::function<TypeRef*(TypeRef*)> ifaceSubst =
+                                [&](TypeRef* tr) {
+                                    return applyGenericSubst(tr, inheritedSubst);
+                                };
                             match = constraintSetsEquivalent(imGC, implGC,
                                                              &ifaceSubst);
                         } else if (!imIsLocal && implIsLocal) {
