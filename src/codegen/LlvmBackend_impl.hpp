@@ -30945,6 +30945,28 @@ private:
                            llvm::Type*& elemTy,
                            llvm::Value** outRecvPtr = nullptr);
 
+    // fix #10503 (§26.4 *Type-parameter binding* / §12 / §14.1, v0.361): the
+    // RECEIVER's INSTANTIATION for a member read — the class that DECLARES the
+    // member (`owner`) has its generic parameters bound to the RECEIVER's
+    // ARGUMENTS:
+    //   - the owner IS the receiver's class: POSITIONALLY (§26.4);
+    //   - the owner is an ANCESTOR of the receiver's class (an inherited
+    //     member): through the inheritance clauses' base type arguments
+    //     (§12 / §14.1), never by position.
+    // `recvTy` is the RECEIVER's static type; the maps are keyed by the OWNER's
+    // parameter names. Returns true iff a binding was proven — the caller
+    // installs the maps for the layout computation and restores the ambient
+    // substitution right after.
+    //
+    // ONE implementation for BOTH spellings: the `.` spelling (`fieldAddr`)
+    // and the `?.` spelling (the storage-member arm of
+    // `LlvmBackend_Exprs.cpp`) read the member at the SAME instantiation, as
+    // §7.5 rule 2 requires ("`x?.M` resolves `M` as `x.M` does").
+    bool receiverInstantiationSubst(
+        const sema::TypeRef* recvTy, const sema::TypeSymbol* owner,
+        std::unordered_map<std::string_view, llvm::Type*>& outSubst,
+        std::unordered_map<std::string_view, const sema::TypeRef*>& outSema);
+
     // #1039 / #1053 / §28.3: a fresh owned-class PRODUCER used ONLY as a
     // member/method-call receiver — a literal `new <class>()` (#1039) or a call
     // to a method returning `owned <class>` (#1053-case-2) — where the extracted

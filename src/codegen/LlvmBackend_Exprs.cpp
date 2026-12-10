@@ -8349,31 +8349,30 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             // (§12 / §14.1). The substitution is installed only for the
             // layout computation below and restored right after, so every
             // other reader keeps the ambient one.
+            //
+            // fix #10503 (§26.4 *Type-parameter binding* / §12 / §14.1, v0.361):
+            // the receiver's type is recovered the way the `.` spelling
+            // recovers it (`Emitter::fieldAddr`): the extension-block walk
+            // FIRST, then the receiver's own STATIC TYPE. The walk only
+            // answers for a `this`-rooted chain in a generic EXTENSION block
+            // (where the block's head names the receiver's arguments); a
+            // PLAIN generic class's `this` has no head, so the walk returned
+            // null and the `?.` member was read at the AMBIENT substitution —
+            // the ENCLOSING class's own parameters, which COLLIDE with the
+            // owner's (`class Pair<K, V>` inside `class Holder<K, V>`) — so
+            // the member came out at the wrong specialization's layout (a
+            // different byte offset and a different member type).
+            //
+            // The binding itself is the ONE routine the `.` spelling uses
+            // (`receiverInstantiationSubst`), so the two spellings cannot
+            // drift apart again — §7.5 rule 2: "`x?.M` resolves `M` as `x.M`
+            // does".
             const sema::TypeRef* ncRecvTy =
                 extensionReceiverChainType(nm->target.get());
+            if (!ncRecvTy) ncRecvTy = targetTy;
             std::unordered_map<std::string_view, llvm::Type*> ncSubst;
             std::unordered_map<std::string_view, const sema::TypeRef*> ncSema;
-            if (ncRecvTy && ncRecvTy->kind == sema::TypeRef::Kind::Named &&
-                ncRecvTy->declaration && !ms->parent->genericParams.empty()) {
-                if (ncRecvTy->declaration == ms->parent) {
-                    const std::vector<std::string_view> ncGpNames =
-                        sema::genericParamNames(ms->parent);
-                    if (!ncGpNames.empty() &&
-                        ncGpNames.size() == ncRecvTy->genericArgs.size()) {
-                        for (std::size_t ncGi = 0; ncGi < ncGpNames.size();
-                             ++ncGi) {
-                            if (!ncRecvTy->genericArgs[ncGi]) continue;
-                            ncSubst[ncGpNames[ncGi]] =
-                                lowerTypeRef(ncRecvTy->genericArgs[ncGi]);
-                            ncSema[ncGpNames[ncGi]] = resolveTypeParamRef(
-                                ncRecvTy->genericArgs[ncGi]);
-                        }
-                    }
-                } else {
-                    computeAncestorGenericSubst(ncRecvTy, ms->parent, ncSubst,
-                                                ncSema);
-                }
-            }
+            receiverInstantiationSubst(ncRecvTy, ms->parent, ncSubst, ncSema);
             auto ncSavedSubst = genericSubst_;
             auto ncSavedSemaTy = genericSubstSemaTy_;
             if (!ncSubst.empty()) {

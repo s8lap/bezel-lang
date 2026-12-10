@@ -12393,6 +12393,59 @@ llvm::Value* Emitter::emitChoiceHashCode(llvm::Value* val,
 }
 
 
+// fix #10503 (§26.4 *Type-parameter binding* / §12 / §14.1, v0.361): the
+// RECEIVER's INSTANTIATION for a member read — the class that DECLARES the
+// member (`owner`) has its generic parameters bound to the RECEIVER's
+// ARGUMENTS.
+//
+// §26.4: a type parameter binds POSITIONALLY ("the binding rule applies at
+// any nesting depth"), and the RECEIVER's declared type names the owner's
+// parameters in the RECEIVER's own vocabulary (`Pair<V, K>` for `pn` over
+// `class Holder<K, V>`), so the owner's parameters must be bound to the
+// receiver's ARGUMENTS BY POSITION — never by NAME (the two vocabularies
+// collide, and under a permuted head they are unrelated). An owner that is an
+// ANCESTOR of the receiver's class (an inherited member) binds through the
+// inheritance clauses' base type arguments instead (§12 / §14.1).
+//
+// ONE implementation, TWO spellings. The `.` spelling (`Emitter::fieldAddr`)
+// and the `?.` spelling (the storage-member arm of `LlvmBackend_Exprs.cpp`)
+// read the member at the SAME instantiation — §7.5 rule 2: "`x?.M` resolves `M`
+// as `x.M` does". Before this the `?.` spelling kept a SECOND copy of the
+// binding, and it fired only for a `this`-rooted chain in a generic EXTENSION
+// block (where the block's head names the receiver's arguments); a plain
+// generic class's `this` has no head, so the `?.` member was read at the
+// AMBIENT substitution — the enclosing class's own parameters, which collide
+// with the owner's — and the member came out at the wrong specialization's
+// layout (a different byte offset and a different member type).
+//
+// The substitution is installed by the CALLER for the layout computation and
+// restored right after, so every other reader keeps the ambient one.
+bool Emitter::receiverInstantiationSubst(
+    const sema::TypeRef* recvTy, const sema::TypeSymbol* owner,
+    std::unordered_map<std::string_view, llvm::Type*>& outSubst,
+    std::unordered_map<std::string_view, const sema::TypeRef*>& outSema) {
+    if (!recvTy || recvTy->kind != sema::TypeRef::Kind::Named ||
+        !recvTy->declaration || !owner || owner->genericParams.empty())
+        return false;
+    if (recvTy->declaration == owner) {
+        const std::vector<std::string_view> gpNames =
+            sema::genericParamNames(owner);
+        if (gpNames.empty() || gpNames.size() != recvTy->genericArgs.size())
+            return false;
+        for (std::size_t gi = 0; gi < gpNames.size(); ++gi) {
+            if (!recvTy->genericArgs[gi]) continue;
+            outSubst[gpNames[gi]] = lowerTypeRef(recvTy->genericArgs[gi]);
+            outSema[gpNames[gi]] =
+                resolveTypeParamRef(recvTy->genericArgs[gi]);
+        }
+        return !outSubst.empty();
+    }
+    // §12 / §14.1: an INHERITED member — the owner's parameters bind through
+    // the inheritance clauses' base type arguments, never by position.
+    return computeAncestorGenericSubst(recvTy, owner, outSubst, outSema);
+}
+
+
 llvm::Value* Emitter::fieldAddr(const ast::MemberAccessExpr& ma,
                        llvm::Type*& elemTy, llvm::Value** outRecvPtr) {
     auto* ms = storageMemberOf(ctx_.exprSymbol(ma));
@@ -12595,21 +12648,20 @@ llvm::Value* Emitter::fieldAddr(const ast::MemberAccessExpr& ma,
             // DRIFTED — only the AST arm ran the #828/#2014 `hasUnresolved`
             // recovery through `localGenericSubst_`, so an imported generic
             // receiver reached through a bare-parameter argument skipped it.
-            const std::vector<std::string_view> gpNames =
-                sema::genericParamNames(ms->parent);
-            if (!gpNames.empty() &&
-                gpNames.size() == targetTy->genericArgs.size()) {
-                std::unordered_map<std::string_view, llvm::Type*> newSubst;
-                std::unordered_map<std::string_view, const sema::TypeRef*>
-                    newSema;
-                for (std::size_t gi = 0; gi < gpNames.size(); ++gi) {
-                    newSubst[gpNames[gi]] =
-                        lowerTypeRef(targetTy->genericArgs[gi]);
-                    // §14.1 (#786): resolve a bare-param arg through the outer
-                    // subst (built BEFORE genericSubstSemaTy_ is replaced).
-                    newSema[gpNames[gi]] =
-                        resolveTypeParamRef(targetTy->genericArgs[gi]);
-                }
+            //
+            // fix #10503 (§26.4 / §12 / §14.1, v0.361): the binding itself is
+            // the ONE routine both spellings use (`receiverInstantiationSubst`)
+            // — the `.` spelling here and the `?.` spelling in
+            // `LlvmBackend_Exprs.cpp` — so the two cannot drift apart again.
+            std::unordered_map<std::string_view, llvm::Type*> newSubst;
+            std::unordered_map<std::string_view, const sema::TypeRef*>
+                newSema;
+            receiverInstantiationSubst(targetTy, ms->parent, newSubst, newSema);
+            if (!newSubst.empty()) {
+                const std::vector<std::string_view> gpNames =
+                    sema::genericParamNames(ms->parent);
+                // §14.1 (#786): resolve a bare-param arg through the outer
+                // subst (built BEFORE genericSubstSemaTy_ is replaced).
                 // If any generic ARG is genuinely an unresolved type parameter,
                 // try looking up the local's stored concrete substitution.
                 // #828: detect this from the SEMA arg (a bare single-part Named
@@ -12721,8 +12773,13 @@ llvm::Value* Emitter::fieldAddr(const ast::MemberAccessExpr& ma,
             // wrong substitution.
             std::unordered_map<std::string_view, llvm::Type*> ancSubst;
             std::unordered_map<std::string_view, const sema::TypeRef*> ancSema;
-            if (computeAncestorGenericSubst(targetTy, ms->parent, ancSubst,
-                                            ancSema)) {
+            // fix #10503 (§26.4 / §12 / §14.1, v0.361): the ancestor branch of
+            // the ONE binding routine both spellings use
+            // (`receiverInstantiationSubst`) — it dispatches to
+            // `computeAncestorGenericSubst` for an owner that is not the
+            // receiver's own class.
+            if (receiverInstantiationSubst(targetTy, ms->parent, ancSubst,
+                                           ancSema)) {
                 genericSubst_ = std::move(ancSubst);
                 // §14.1 (#786): install the parallel sema-type map so an
                 // inherited generic-base nullable field also resolves.
