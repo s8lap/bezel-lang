@@ -14520,7 +14520,8 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                     // of `checkCallArity` (~L13595).
                     if (ncm->target && ms->parent) {
                         rt = substituteNullCondMemberType(
-                            rt, ncm->target.get(), ncm->member, ms->parent);
+                            rt, ncm->target.get(), ncm->member, ms->parent,
+                            sema::ifaceBound(&ce));
                         // fix #10097 (§7.5 rule 2, §14.2, v0.361): the `?.`
                         // spelling's result gets the bound's arguments at a
                         // bare type-parameter receiver, as the `.` arm.
@@ -42063,7 +42064,8 @@ static bool ancestorGenericSubst(
 TypeRef* ExprTC::substituteNullCondMemberType(TypeRef* declared,
                                               const ast::Expr* target,
                                               std::string_view member,
-                                              TypeSymbol* parent) {
+                                              TypeSymbol* parent,
+                                              const TypeRef* chosenBound) {
     const TypeRef* rtt = target ? ctx_.exprType(*target) : nullptr;
     if (declared && parent && !parent->genericParams.empty() && rtt &&
         rtt->kind == TypeRef::Kind::Named && !rtt->declaration &&
@@ -42071,15 +42073,36 @@ TypeRef* ExprTC::substituteNullCondMemberType(TypeRef* declared,
         rtt->astNode->name->parts.size() == 1 &&
         !rtt->astNode->aliasQualifiedBuiltin &&
         isInScopeTypeParam(rtt->headName())) {
+        // fix-forward #10112 (§14.2 *Type-parameter bounds*, §7.5, v0.361):
+        // "`x?.M` returns null if `x` is null; otherwise it performs the
+        // access" — the access `x.M` — so when the call's
+        // overload resolution chose a bound (`chosenBound`, the bound
+        // `resolveMethodOverload` read the selected member at — the same
+        // `sema::ifaceBound(&ce)` the `.` arm substitutes its result at),
+        // the member is read AT THAT BOUND, not at the first bound that has
+        // a member of this name. A type parameter may be bounded by the SAME
+        // generic interface at two arguments (`where E: IA<int>, IA<string>`);
+        // the two bounds share a declaration, so "the first bound with the
+        // member" read `e?.Get("ab")`'s `string?` result as `int?`. The
+        // chosen bound is one of the pointers `forEachConstraintBound`
+        // yields (`collectConstraintBoundOverloads` records exactly those),
+        // so it is matched by identity. With no chosen bound (a member read
+        // that is not a call, or a call no bound contributed to) the first
+        // bound with the member is used, as before.
         TypeRef* bound = nullptr;
-        forEachConstraintBound(
-            rtt->headName(), [&](TypeRef* ctr) -> bool {
-                if (!ctr->declaration || ctr->genericArgs.empty() ||
-                    !lookupMember(ctr->declaration, member))
-                    return false;
-                bound = ctr;
-                return true;
-            });
+        auto pick = [&](bool onlyChosen) {
+            forEachConstraintBound(
+                rtt->headName(), [&](TypeRef* ctr) -> bool {
+                    if (onlyChosen && ctr != chosenBound) return false;
+                    if (!ctr->declaration || ctr->genericArgs.empty() ||
+                        !lookupMember(ctr->declaration, member))
+                        return false;
+                    bound = ctr;
+                    return true;
+                });
+        };
+        if (chosenBound) pick(/*onlyChosen=*/true);
+        if (!bound) pick(/*onlyChosen=*/false);
         if (bound) {
             // Heap-owned for the run (an expression's TypeRef is keyed by its
             // address), parked beside the other `?.` twins.

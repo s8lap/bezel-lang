@@ -7023,10 +7023,17 @@ private:
     // `e?.Get()`): the member's type is read at the BOUND's own arguments,
     // which the receiver `T` does not carry. Any other receiver is
     // `substituteMemberType`'s own.
+    //
+    // fix-forward #10112 (§14.2, §7.5, v0.361): `chosenBound`, when
+    // given, is the bound the call's overload resolution read the member at
+    // (`sema::ifaceBound(&ce)`), and the member is read AT THAT BOUND — the
+    // same bound the `.` spelling's result is read at. Null keeps the first
+    // bound that has the member.
     TypeRef* substituteNullCondMemberType(TypeRef* declared,
                                           const ast::Expr* target,
                                           std::string_view member,
-                                          TypeSymbol* parent);
+                                          TypeSymbol* parent,
+                                          const TypeRef* chosenBound = nullptr);
 
     // per §14.1/§14.2 + §A.7 (issue #391): return-target generic
     // type-argument inference. A generic method whose type parameter appears

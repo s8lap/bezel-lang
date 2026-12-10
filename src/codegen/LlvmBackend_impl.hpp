@@ -34643,6 +34643,25 @@ private:
     // the bound does not name `iface`.
     std::vector<const sema::TypeRef*> boundIfaceInstArgs10457(
         const sema::TypeRef* recvDeclared, const sema::TypeSymbol* iface);
+    // fix-forward #10112 (§14.2 / §11.2, v0.361): the §14.2 BOUND
+    // the sema read a call's member at (`sema::ifaceBound`), re-expressed at
+    // the member's DECLARING interface `iface`. A bound may name an interface
+    // that only INHERITS the member (`where E: IX<int>, IX<string>` with
+    // `interface IX<T>: IGet<T>` and `Get` declared in `IGet`), and the
+    // dispatch, the slot signature and the result are all read at `iface`'s
+    // instantiation — `IGet<string>` for the bound `IX<string>`. The bound's
+    // arguments are carried down the base clauses positionally (§11.2), never
+    // by name. Returns the bound itself when it already names `iface`, and
+    // null when the chain reaches `iface` at no instantiation or at two
+    // different ones.
+    const sema::TypeRef* ifaceBoundAtDeclaringIface10112(
+        const sema::TypeRef* bound, const sema::TypeSymbol* iface);
+    // fix-forward #10112 (§14.2 / §7.5 / §11.1 / §11.2, v0.361): the ONE
+    // selection both member-call spellings (`.` and `?.`) hand to the itable
+    // dispatch — the chosen bound at the member's declaring interface, when
+    // its arguments are concrete; null otherwise.
+    const sema::TypeRef* ifaceBoundForDispatch10112(
+        const ast::CallExpr& call, const sema::MethodSymbol* ms);
 
     // CG-generic: emit a method body inline with the current genericSubst_
     // active, binding `this` and the parameters to the actual arguments.
