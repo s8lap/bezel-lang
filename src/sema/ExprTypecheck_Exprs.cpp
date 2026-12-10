@@ -16730,6 +16730,18 @@ void ExprTC::visitChildren(const ast::Expr& e) {
             }
             return nullptr;
         };
+        // fix #10483 (§14.5 phase 2 / §2.8.2 clause 1 / §27.4, v0.361): the
+        // callee's FORMAL COUNT, both sources. An IMPORTED method has no
+        // `ast::MethodDecl` (`ModuleLoader::convertMember` rebuilds a bare
+        // `sema::MethodSymbol`, whose formal list is the reconstructed
+        // `MethodSymbol::params`), so every §14.5 phase-2 site that read
+        // `calleeMd2->params.size()` read NOTHING for an imported callee and
+        // the phase-2 machinery never ran across a module boundary.
+        auto calleeFormalCount2 = [&]() -> std::size_t {
+            if (calleeMd2) return calleeMd2->params.size();
+            if (calleeMs2) return sema::formalParamCount(*calleeMs2);
+            return 0;
+        };
         // fix #4510 (§2.8.2 clause 1 / §27.4 / §27.1, v0.306): the formal a
         // call-argument lambda takes its inferred parameter types from — from
         // BOTH sources, exactly as `formalOutParamType2` above (#2657/#3186)
@@ -16851,10 +16863,8 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                 if (!dynamic_cast<const ast::LambdaExpr*>(ea.value.get()))
                     continue;
                 const std::size_t fi = formalIndexOf2(i);
-                if (!calleeMd2 || fi >= calleeMd2->params.size()) continue;
-                const TypeRef* ft = calleeMd2->params[fi].type
-                    ? ctx_.resolvedType(*calleeMd2->params[fi].type)
-                    : nullptr;
+                if (fi >= calleeFormalCount2()) continue;
+                const TypeRef* ft = formalOutParamType2(fi);
                 if (!ft || ft->kind != TypeRef::Kind::Function ||
                     !ft->funcReturn)
                     continue;
@@ -17132,7 +17142,19 @@ void ExprTC::visitChildren(const ast::Expr& e) {
             return contributes2 == 1;
         };
         const bool phase2Eligible2 = [&]() -> bool {
-            if (!calleeMd2 || !calleeMs2 || calleeOwnGenericNames.empty())
+            // fix #10483 (§14.5 phase 2 / §2.8.2 clause 1 / §27.4, v0.361):
+            // an IMPORTED callee has no `ast::MethodDecl` (`ModuleLoader`
+            // rebuilds a bare `sema::MethodSymbol`), so the old `!calleeMd2`
+            // guard switched the WHOLE phase-2 machinery off across a module
+            // boundary: an un-annotated lambda argument was left UNTYPED (and
+            // lowered at the placeholder — a blank line or a SEGV), and the
+            // phase-2 failure was never reported. §2.8.2 clause 1: "an
+            // imported declaration has the same surface", and every input
+            // this phase reads is reachable from the SYMBOL: the callee's own
+            // type parameters (`MethodSymbol::genericParams`), its formal
+            // count (`sema::formalParamCount`) and its formal types
+            // (`ParameterSymbol::resolvedDeclType`).
+            if (!calleeMs2 || calleeOwnGenericNames.empty())
                 return false;
             if (!methodSubst.empty()) return false;
             // fix #10114 (§14.5, v0.361): an explicit type-argument list on
@@ -17209,16 +17231,15 @@ void ExprTC::visitChildren(const ast::Expr& e) {
             // fix #10061: argument `i`'s formal is the one it BINDS.
             for (std::size_t i = 0; phase2Eligible2 && i < ce->args.size(); ++i) {
                 const std::size_t fi = formalIndexOf2(i);
-                if (fi >= calleeMd2->params.size()) continue;
+                if (fi >= calleeFormalCount2()) continue;
                 auto* lam = dynamic_cast<const ast::LambdaExpr*>(
                     ce->args[i].value.get());
-                if (!lam || !calleeMd2->params[fi].type) continue;
+                if (!lam) continue;
                 bool unannotated = false;
                 for (const auto& lp : lam->params)
                     if (!lp.type) unannotated = true;
                 if (!unannotated) continue;
-                const TypeRef* ft =
-                    ctx_.resolvedType(*calleeMd2->params[fi].type);
+                const TypeRef* ft = formalOutParamType2(fi);
                 if (!ft || ft->kind != TypeRef::Kind::Function) continue;
                 for (const auto& fp : ft->funcParams)
                     if (mentionsOwnGeneric(fp.type)) phase2Lam2[i] = 1;
@@ -17416,7 +17437,7 @@ void ExprTC::visitChildren(const ast::Expr& e) {
             // order, which is phase 2's order); each argument's FORMAL is the
             // one it binds (`formalIndexOf2`).
             if (pos >= ce->args.size() ||
-                formalIndexOf2(pos) >= calleeMd2->params.size())
+                formalIndexOf2(pos) >= calleeFormalCount2())
                 return nullptr;
             // Arguments after `pos` have been visited only when this lambda
             // was deferred to phase 2; reading a later argument's type
@@ -17465,10 +17486,10 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                 if (i == pos) continue;
                 if (i > pos && !phase1Done) break;
                 const std::size_t fi = formalIndexOf2(i);
-                if (fi >= calleeMd2->params.size()) continue;
+                if (fi >= calleeFormalCount2()) continue;
                 const auto& ea = ce->args[i];
                 if (isOutDeclModifier2(ea.modifier)) continue;
-                if (!ea.value || !calleeMd2->params[fi].type) continue;
+                if (!ea.value) continue;
                 // Phase 2 is in argument order: a lambda literal after this
                 // one has produced no binding yet.
                 if (i > pos &&
@@ -17492,12 +17513,41 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                 // answer). A `ref`/`out` argument names the binding's
                 // declared location (§22.6, §22.3), so the rule does not
                 // apply there.
-                unifyArgSubst(calleeMd2->params[fi].type.get(), at,
-                              calleeOwnGenericNames, inferred, nullptr,
-                              /*bindFunctionReturnSlot=*/true,
-                              isRefOutArgModifier(ea.modifier)
-                                  ? nullptr
-                                  : ea.value.get());
+                if (calleeMd2) {
+                    unifyArgSubst(calleeMd2->params[fi].type.get(), at,
+                                  calleeOwnGenericNames, inferred, nullptr,
+                                  /*bindFunctionReturnSlot=*/true,
+                                  isRefOutArgModifier(ea.modifier)
+                                      ? nullptr
+                                      : ea.value.get());
+                } else {
+                    // fix #10483 (§14.5 phase 1 / phase 2 / §2.8.2 clause 1,
+                    // v0.361): the IMPORTED channel — the SAME §14.5 phase-1
+                    // rule, over the RESOLVED `TypeRef` an imported
+                    // signature carries (there is no `ast::Type` to walk).
+                    // `unifyReturnAgainstTarget` is the TypeRef-side twin of
+                    // `unifyArgSubst` — the imported phase-1 channel in
+                    // `typeCall` already binds through it — so the two
+                    // sources cannot drift (§22.6 / §14.1 *Agreement*).
+                    TypeRef* at2 = at;
+                    const TypeRef* formal2 = formalOutParamType2(fi);
+                    if (formal2 && !formal2->nullable && at2->nullable &&
+                        !isRefOutArgModifier(ea.modifier) && ea.value &&
+                        isNarrowedNonNullRead(ea.value.get())) {
+                        // §22.6 *The argument's static type*: a §7.4-
+                        // narrowed read is of its NON-nullable type at the
+                        // call, and the bare-`X` binding reads that type
+                        // (fix #10499's rule, on the imported side).
+                        TypeRef* nn2 = ctx_.makeTypeRef();
+                        *nn2 = *at2;
+                        nn2->nullable = false;
+                        at2 = nn2;
+                        ctx_.markNarrowedValueRead(ea.value.get());
+                    }
+                    (void)unifyReturnAgainstTarget(formal2, at2,
+                                                   calleeOwnGenericNames,
+                                                   inferred);
+                }
                 // A §7.4-narrowed nullable read is of its NON-nullable type
                 // at the call (§22.6 *The argument's static type*), but
                 // `exprType` still reports the declared `int?`; a binding read
@@ -17507,9 +17557,7 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                     narrowedNullableArg = true;
                 // Codegen skips a `null` literal argument outright (#885).
                 if (!dynamic_cast<const ast::NullLiteralExpr*>(ea.value.get()))
-                    codegenBinds2(
-                        ctx_.resolvedType(*calleeMd2->params[fi].type), at,
-                        codegenBound);
+                    codegenBinds2(formalOutParamType2(fi), at, codegenBound);
             }
             // fix #10073 (§14.5 phase 2, §27.4, §22.5, v0.361): phase 2 is
             // ONE left-to-right pass over the call's lambda-literal arguments,
@@ -17688,9 +17736,14 @@ void ExprTC::visitChildren(const ast::Expr& e) {
             // an implemented interface (`xs: IEnumerable<T>`) or a
             // function-typed formal's parameter slot is bound by sema and by
             // codegen from nothing; such a call stays on the old path.
+            // fix #10483 (§14.5 phase 2 / §2.8.2 clause 1, v0.361): the
+            // callee's DECLARED RETURN TYPE, both sources — the local
+            // `ast::MethodDecl`'s `returnType` and the IMPORTED method's
+            // wire return (`methodReturnResolvedType`, the accessor #4988
+            // consolidated for exactly this both-sources read).
             const TypeRef* declRet2 =
-                calleeMd2->returnType
-                    ? ctx_.resolvedType(*calleeMd2->returnType) : nullptr;
+                calleeMs2 ? sema::methodReturnResolvedType(*calleeMs2, ctx_)
+                           : nullptr;
             // fix #8617 (§14.5 phase 2, v0.357; owner ruling on #8617): "the
             // lambda's inferred return type then unifies against the function
             // type's return position, binding type parameters still free".

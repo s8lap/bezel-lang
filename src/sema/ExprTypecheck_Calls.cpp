@@ -42371,6 +42371,30 @@ bool ExprTC::unifyReturnAgainstTarget(
         }
         return true;
     }
+    // A FUNCTION-typed formal unifies component-wise (§14.5 phase 1: "a
+    // function-typed parameter unifies component-wise — each parameter slot
+    // against the argument's slot in order, the return slot against the
+    // return slot — and only against a function type of the SAME parameter
+    // count"). The RETURN slot is the one §14.5 phase 2 binds a callee's own
+    // type parameter from ("the lambda's inferred return type then unifies
+    // against the function type's return position, binding type parameters
+    // still free"), so the arm is what lets an IMPORTED generic callee's
+    // phase-2 chain bind (fix #10483) — there is no `ast::Type` to walk
+    // across a module boundary, so this TypeRef-side twin of
+    // `unifyArgSubst` is the whole unifier there.
+    if (declared->kind == TypeRef::Kind::Function) {
+        if (target->kind != TypeRef::Kind::Function) return false;
+        if (declared->funcParams.size() != target->funcParams.size())
+            return false;
+        for (std::size_t i = 0; i < declared->funcParams.size(); ++i)
+            if (!unifyReturnAgainstTarget(declared->funcParams[i].type,
+                                          target->funcParams[i].type,
+                                          paramNames, solved))
+                return false;
+        return unifyReturnAgainstTarget(declared->funcReturn,
+                                         target->funcReturn, paramNames,
+                                         solved);
+    }
     // No type parameter is involved (concrete vs concrete) — nothing to solve;
     // succeed so a return type that is partly concrete does not block the
     // parameter-bearing parts from solving above.
