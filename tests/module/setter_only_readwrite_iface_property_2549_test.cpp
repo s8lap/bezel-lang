@@ -414,22 +414,32 @@ BEZEL_TEST(setter_only_readwrite_iface_property_2549,
 // ===========================================================================
 // T5 — FALSE-REJECT GUARD (LOCAL): a WRITE-ONLY iface property obligation
 // satisfied by a setter-only impl is ACCEPTED and RUNS. The iface side
-// declares only a `set` accessor (a Block body on the iface with no `get`
-// arm — §23.3's "write-only property omits `get`"), so
+// declares only a `set` accessor — a body-LESS accessor declaration (§11.2:
+// "Interface members are implicitly public, have no body, and end with `;`"),
+// with no `get` arm (§23.3's "a write-only property omits `get`") — so
 // `propertyDeclHasGetter(ipd)` is FALSE and `ifaceHasGetter()` is FALSE,
 // the `ifaceHasGetter() && !candidateHasGetter` condition never fires, and
 // the impl is accepted.
 //
+// (fix-forward #10526) The iface accessor here is BODY-LESS. It used to
+// spell a Block body ON THE INTERFACE (`set => value;`), which #10526 now
+// refuses: an interface member has no body (§11.2), and a body on an
+// interface accessor would be SILENTLY IGNORED — a read through the
+// interface would return the IMPLEMENTING type's value. The OBLIGATION is
+// unchanged by the spelling (a `set;` accessor declares the same write-only
+// obligation the body declared), so this row still exercises the
+// false-reject guard it was written for.
+//
 // A `WRITE-ONLY iface property` is rare but spec-permitted: the iface can
-// declare `property W: int;` in block form with only a `set` arm — the
+// declare `property W: int` in block form with only a `set` arm — the
 // same §23.3 rule the implementation is read against. A setter-only
 // class impl satisfies that obligation cleanly. Reading the iface through
 // a reference is the impl's responsibility to forbid (already covered by
 // #1192/#2461's read-of-write-only gate); the CONFORMANCE check itself
 // admits the impl. Verifies by running — the impl's setter is exercised
-// by `face.Name := 42`, the value is stored on `_n`, and the program
-// returns 0 (the property is write-only so `face.Name` would be rejected
-// if read; the test deliberately uses `:=` only).
+// by `face.W := 42`, and the program returns 0 (the property is write-only
+// so `face.W` would be rejected if read; the test deliberately uses `:=`
+// only).
 // ===========================================================================
 BEZEL_TEST(setter_only_readwrite_iface_property_2549,
            write_only_iface_setter_only_impl_accepted_runs) {
@@ -437,7 +447,7 @@ BEZEL_TEST(setter_only_readwrite_iface_property_2549,
         "module Local2549T5; "
         "public interface IWriteOnly2549T5 "
         "  property W: int "
-        "    set => value; "
+        "    set; "
         "  end W; "
         "end IWriteOnly2549T5; "
         "public class SetterOnlyImpl2549T5: IWriteOnly2549T5 "
@@ -453,7 +463,18 @@ BEZEL_TEST(setter_only_readwrite_iface_property_2549,
         "    return 0; "
         "  end Main; "
         "end C;");
-    if (r == -1) return;  // toolchain unavailable — skip
+    // LOUD ORACLE (fix-forward #10526). This row used to read
+    //     if (r == -1) return;  // toolchain unavailable — skip
+    // which made a COMPILE FAILURE indistinguishable from a missing
+    // toolchain — and that is exactly how #10526's flip of this row went
+    // UNNOTICED: the interface accessor body `set => value;` is now refused
+    // (§11.2), the compile failed, the row returned early, and it stayed
+    // GREEN while testing nothing at all. The verdict is now the program's
+    // own: it must COMPILE (the body-less iface accessor is admitted —
+    // §11.2 / §23.3) and RUN with exit 0 (the impl's setter is exercised
+    // through the iface reference). A compile failure is r == -1 and is now
+    // a FAILURE, not a skip: a skip-absorbing guard turns a real failure
+    // into a pass (docs/ops/lane-contract.md item 8 — "never add one").
     BEZEL_EXPECT_EQ(r, 0);
 }
 
