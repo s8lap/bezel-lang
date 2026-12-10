@@ -41,6 +41,22 @@
 
 namespace bezel::sema {
 
+// fix #8360 (§26.5 rule 2 / §27.6 *No unbound instance-method reference*,
+// v0.361): is this method a STATIC member? §26.5 rule 2's own list is what a
+// type name reaches — "the type's nested types, enum constants and static
+// members" — so the static-ness of a member decides whether a type-name
+// access can supply it. An OPERATOR is not a static member (§22.6), but it is
+// not an instance member either: it is reached through a VALUE, so it reads
+// as static here (a type name never supplies an operator, and the type-name
+// check must not refuse one).
+inline bool methodIsStatic(const MethodSymbol* ms) {
+    if (!ms) return false;
+    if (ms->isOperator) return true;
+    for (std::string_view mod : ms->modifiers)
+        if (mod == "static") return true;
+    return false;
+}
+
 // Declared in WithFamily.hpp (fix-forward 2 #9481: the built-in-record `with`
 // component table, read by `withBuiltinRecordComponentType`).
 struct BuiltinRecordComponent;
@@ -722,6 +738,22 @@ private:
     // (the specific callee node), so a stale value never yields a false positive.
     // Saved/restored around each callee visit.
     const ast::Expr* calleeOfCallCtx_ = nullptr;
+    // fix #8360 (§26.5 rule 2 / §27.6, v0.361): the MEMBER ACCESSES whose
+    // receiver NAMES A TYPE and whose member name has a STATIC overload — the
+    // accesses §26.5 rule 2 resolves against the type's static members, so
+    // the §22.6 overload resolution over them must rank the STATIC overloads
+    // only (§27.6: "Where `T` declares both a static member and an instance
+    // method named `M`, `T.M` therefore reads the static member").
+    //
+    // Identity-based (the member-access node), so a stale entry never yields
+    // a false positive, and NESTED accesses cannot disturb each other: the
+    // resolution reads the set by the call's own callee node.
+    std::unordered_set<const ast::Expr*> typeNameStaticRefs_;
+    // fix #8360 (§26.5 rule 2 / §27.6, v0.361): does this access read a
+    // STATIC member through a type name? (See `typeNameStaticRefs_`.)
+    bool typeNameReadsStaticMember(const ast::Expr* e) const {
+        return e && typeNameStaticRefs_.count(e) != 0;
+    }
     // fix #2328 (§26.5, v0.236): the call-site arity the currently-being-
     // visited MemberAccessExpr belongs to (its enclosing CallExpr's argument
     // count, when there is one). -1 means "no call context" — a bare-

@@ -41,6 +41,26 @@
 // boundary control is the STATIC method through the same type name — the
 // admitting twin §26.5 rule 2's own list reaches — which must keep compiling
 // AND running.
+//
+// FIX-FORWARD 1 (this lane): the check above read ONE member — the FIRST
+// same-name member the lookup found — so a type that declares an INSTANCE
+// overload and a STATIC overload of the same name had its type-qualified
+// accesses REFUSED when the instance overload was declared first, although
+// §27.6 says "Where `T` declares both a static member and an instance method
+// named `M`, `T.M` therefore reads the static member". The check now reads
+// the WHOLE overload set: it refuses only when NO overload of the name is
+// static (§26.5 rule 2's "a call or read `T.M` that none of them supplies
+// names no member"), and the type-qualified access resolves to the STATIC
+// member (§26.5 rule 2's own list — "the type's nested types, enum constants
+// and static members"), so the ordinary §22.6 resolution ranks the STATIC
+// overloads only.
+//
+// The rows below carry both halves: the three that RUN (the mixed overload
+// set read through a type name — the call, the method reference and the
+// constructed generic head) and the two that are REFUSED (the mixed overload
+// set whose argument or target function type fits the INSTANCE overload:
+// there is no receiver for it, so the resolution reports the static overload
+// that does not fit).
 #include <string>
 #include <vector>
 
@@ -122,6 +142,119 @@ const char* kStaticProgram =
     "  end Main;\n"
     "end Program;\n";
 
+// The MIXED overload set §27.6 reads the STATIC member of: a type that
+// declares an INSTANCE overload and a STATIC overload of the SAME name.
+// §27.6 *No unbound instance-method reference* (v0.361), verbatim: "Where
+// `T` declares both a static member and an instance method named `M`, `T.M`
+// therefore reads the static member." — the sentence carries NO declaration-
+// order clause, so the INSTANCE overload is declared FIRST here (the order
+// that a first-overload lookup reads as the instance method).
+//
+// The three programs below are the three spellings the type-name check reads:
+// the CALL, the METHOD REFERENCE (§27.6's own `var f := Array<int>.Sort;`
+// spelling) and the CONSTRUCTED GENERIC HEAD. Each calls the STATIC
+// overload 200 times, so the value is on stdout (2400 / 20200 / 20800 are
+// all > 255, so none of them can be an exit code — §33.3's 8-bit
+// truncation) and the loop carries the leak check.
+const char* kMixedCallProgram =
+    "module M;\n"
+    "public class K\n"
+    "  public method F(s: string): int => s.Length;\n"
+    "  public static method F(x: int): int => x + 10;\n"
+    "end K;\n"
+    "public class Program\n"
+    "  public static method Main(): int\n"
+    "    var i := 0;\n"
+    "    var sum := 0;\n"
+    "    while i < 200 do\n"
+    "      sum := sum + K.F(2);\n"
+    "      i := i + 1;\n"
+    "    end;\n"
+    "    Console.WriteLine(sum);\n"
+    "    return 0;\n"
+    "  end Main;\n"
+    "end Program;\n";
+
+const char* kMixedMethodRefProgram =
+    "module M;\n"
+    "public class K\n"
+    "  public method F(s: string): int => s.Length;\n"
+    "  public static method F(x: int): int => x + 100;\n"
+    "end K;\n"
+    "public class Program\n"
+    "  public static method Main(): int\n"
+    "    var f: (int) -> int := K.F;\n"
+    "    var i := 0;\n"
+    "    var sum := 0;\n"
+    "    while i < 200 do\n"
+    "      sum := sum + f(1);\n"
+    "      i := i + 1;\n"
+    "    end;\n"
+    "    Console.WriteLine(sum);\n"
+    "    return 0;\n"
+    "  end Main;\n"
+    "end Program;\n";
+
+const char* kMixedGenericHeadProgram =
+    "module M;\n"
+    "public class Box<T>\n"
+    "  public method F(s: string): int => s.Length;\n"
+    "  public static method F(x: int): int => x + 100;\n"
+    "end Box;\n"
+    "public class Program\n"
+    "  public static method Main(): int\n"
+    "    var i := 0;\n"
+    "    var sum := 0;\n"
+    "    while i < 200 do\n"
+    "      sum := sum + Box<int>.F(4);\n"
+    "      i := i + 1;\n"
+    "    end;\n"
+    "    Console.WriteLine(sum);\n"
+    "    return 0;\n"
+    "  end Main;\n"
+    "end Program;\n";
+
+// The MIXED overload set seen from the other side: the ARGUMENT (or the
+// reference's TARGET FUNCTION TYPE) fits the INSTANCE overload, not the
+// static one.
+//
+// §26.5 rule 2 (v0.361): "Through a type name (§2.7 rule 1) the chain resolves
+// against the type's nested types, enum constants and static members" — the
+// INSTANCE overload of the name is not a candidate of a type-qualified access
+// at all, so the ordinary §22.6 resolution reports the STATIC overload that
+// does not fit (§5.1) instead of dispatching an instance method that has no
+// receiver.
+//
+// The static overload is declared FIRST in both programs: that is the order
+// in which the type-name check did not fire, so these two programs were
+// ADMITTED (and mis-dispatched) by the compiler this fix-forward repairs.
+const char* kMixedInstanceArgumentProgram =
+    "module M;\n"
+    "public class K\n"
+    "  public static method F(x: int): int => x + 10;\n"
+    "  public method F(s: string): int => s.Length;\n"
+    "end K;\n"
+    "public class Program\n"
+    "  public static method Main(): int\n"
+    "    Console.WriteLine(K.F(\"abc\"));\n"
+    "    return 0;\n"
+    "  end Main;\n"
+    "end Program;\n";
+
+const char* kMixedInstanceTargetRefProgram =
+    "module M;\n"
+    "public class K\n"
+    "  public static method F(x: int): int => x + 100;\n"
+    "  public method F(s: string): int => s.Length;\n"
+    "end K;\n"
+    "public class Program\n"
+    "  public static method Main(): int\n"
+    "    var f: (string) -> int := K.F;\n"
+    "    Console.WriteLine(f(\"abc\"));\n"
+    "    return 0;\n"
+    "  end Main;\n"
+    "end Program;\n";
+
 std::string program(const char* decls, const char* stmt) {
     std::string out(kProgram);
     const std::string declNeedle = "%s";
@@ -152,6 +285,21 @@ std::string diagnosticText(const JitResult& r) {
 bool rejectedWith(const char* decls, const char* stmt,
                   const std::vector<std::string>& needles) {
     JitResult r = runAot(program(decls, stmt));
+    if (!failedAtCompileTimeWithRealLocation(r)) return false;
+    for (const auto& d : r.diagnostics.diagnostics()) {
+        if (d.severity != bezel::Severity::Error) continue;
+        bool all = true;
+        for (const auto& n : needles)
+            if (d.message.find(n) == std::string::npos) { all = false; break; }
+        if (all) return true;
+    }
+    return false;
+}
+
+// The same, for a WHOLE program (the rows whose body is not one statement).
+bool rejectedProgram(const char* src,
+                     const std::vector<std::string>& needles) {
+    JitResult r = runAot(src);
     if (!failedAtCompileTimeWithRealLocation(r)) return false;
     for (const auto& d : r.diagnostics.diagnostics()) {
         if (d.severity != bezel::Severity::Error) continue;
@@ -280,4 +428,122 @@ BEZEL_TEST(sema_type_name_instance_method_8360,
     BEZEL_EXPECT_EQ(sawSummary ? leakedBytes : 0ull, 0ull);
     BEZEL_EXPECT_TRUE(diagnosticText(r).find("ERROR: LeakSanitizer") ==
                       std::string::npos);
+}
+
+// The MIXED overload set — a type that declares an INSTANCE overload and a
+// STATIC overload of the SAME name — read through the TYPE NAME.
+//
+// §27.6 *No unbound instance-method reference* (v0.361), verbatim: "Where
+// `T` declares both a static member and an instance method named `M`, `T.M`
+// therefore reads the static member."
+//
+// The three rows below are the three spellings of that sentence, and each is
+// RED on the compiler this fix-forward repairs (the program was REFUSED
+// there, because the type-name check read the FIRST-declared overload — the
+// instance one — and declared the name unsupplied) and GREEN with the fix
+// (the program compiles, RUNS, and prints the STATIC overload's value).
+//
+// The INSTANCE overload is declared FIRST in every program: §27.6's sentence
+// carries no declaration-order clause, so the verdict must not depend on the
+// order the two overloads are written in.
+BEZEL_TEST(sema_type_name_instance_method_8360,
+           mixed_overload_call_reads_the_static_member_spec_27_6) {
+    JitResult r = runAotChecked(kMixedCallProgram);
+    BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(r));
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    // 200 calls of the STATIC `F(x: int) => x + 10` at the argument 2.
+    BEZEL_EXPECT_EQ(r.stdoutText, "2400\n");
+    unsigned long long leakedBytes = 0, leakedAllocs = 0;
+    const bool sawSummary =
+        bezel::test::aot_detail::parseLeakSummary(diagnosticText(r),
+                                                   leakedBytes, leakedAllocs);
+    BEZEL_EXPECT_EQ(sawSummary ? leakedAllocs : 0ull, 0ull);
+    BEZEL_EXPECT_EQ(sawSummary ? leakedBytes : 0ull, 0ull);
+    BEZEL_EXPECT_TRUE(diagnosticText(r).find("ERROR: LeakSanitizer") ==
+                      std::string::npos);
+}
+
+// §27.6 (v0.361): the same sentence in its METHOD-REFERENCE spelling —
+// `var f: (int) -> int := K.F;`, the shape §27.6 names ("`var f :=
+// Array<int>.Sort;` and `Array<int>.Sort(a)` alike"). The reference is
+// resolved by the TARGET FUNCTION TYPE (§27.6: "When the named method (or
+// property) is overloaded, the reference is resolved using the target
+// function type at the use site"), and `(int) -> int` is the STATIC
+// overload's signature.
+BEZEL_TEST(sema_type_name_instance_method_8360,
+           mixed_overload_method_reference_reads_the_static_member_spec_27_6) {
+    JitResult r = runAotChecked(kMixedMethodRefProgram);
+    BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(r));
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    // 200 calls of the STATIC `F(x: int) => x + 100` at the argument 1.
+    BEZEL_EXPECT_EQ(r.stdoutText, "20200\n");
+    unsigned long long leakedBytes = 0, leakedAllocs = 0;
+    const bool sawSummary =
+        bezel::test::aot_detail::parseLeakSummary(diagnosticText(r),
+                                                   leakedBytes, leakedAllocs);
+    BEZEL_EXPECT_EQ(sawSummary ? leakedAllocs : 0ull, 0ull);
+    BEZEL_EXPECT_EQ(sawSummary ? leakedBytes : 0ull, 0ull);
+    BEZEL_EXPECT_TRUE(diagnosticText(r).find("ERROR: LeakSanitizer") ==
+                      std::string::npos);
+}
+
+// §27.6 (v0.361): the same sentence over the CONSTRUCTED GENERIC HEAD —
+// `Box<int>.F(4)`, the spelling §27.6's own example has
+// (`Array<int>.Sort`). The head names a type to receive just as `Box` does
+// (#9884), so the same sentence reads its static member.
+BEZEL_TEST(sema_type_name_instance_method_8360,
+           mixed_overload_generic_head_reads_the_static_member_spec_27_6) {
+    JitResult r = runAotChecked(kMixedGenericHeadProgram);
+    BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(r));
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    // 200 calls of the STATIC `F(x: int) => x + 100` at the argument 4.
+    BEZEL_EXPECT_EQ(r.stdoutText, "20800\n");
+    unsigned long long leakedBytes = 0, leakedAllocs = 0;
+    const bool sawSummary =
+        bezel::test::aot_detail::parseLeakSummary(diagnosticText(r),
+                                                   leakedBytes, leakedAllocs);
+    BEZEL_EXPECT_EQ(sawSummary ? leakedAllocs : 0ull, 0ull);
+    BEZEL_EXPECT_EQ(sawSummary ? leakedBytes : 0ull, 0ull);
+    BEZEL_EXPECT_TRUE(diagnosticText(r).find("ERROR: LeakSanitizer") ==
+                      std::string::npos);
+}
+
+// §26.5 rule 2 (v0.361): the MIXED overload set, with an argument that fits
+// the INSTANCE overload.
+//
+// §26.5 rule 2's own list is what a type name reaches — "the type's nested
+// types, enum constants and static members" — so the instance overload is not
+// a candidate of a type-qualified call, and the ordinary §22.6 resolution
+// reports the STATIC overload that does not fit.
+//
+// RED on the compiler this fix-forward repairs: the program COMPILED there,
+// and the call lowered to NOTHING (stdlib §2.1's #3079 warning) — a
+// silently wrong program, not a diagnostic.
+BEZEL_TEST(sema_type_name_instance_method_8360,
+           mixed_overload_instance_argument_is_rejected_spec_27_6) {
+    BEZEL_EXPECT_TRUE(rejectedProgram(
+        kMixedInstanceArgumentProgram,
+        {"is not implicitly convertible to the target type", "5.1"}));
+}
+
+// §27.6 (v0.361): the METHOD-REFERENCE spelling of the same — a target
+// function type that fits the INSTANCE overload.
+//
+// §27.6 resolves a method reference by the target function type ("When the
+// named method (or property) is overloaded, the reference is resolved using
+// the target function type at the use site"), but §26.5 rule 2's list is what
+// the type name reaches, so the candidates of this reference are the STATIC
+// overloads only — and the instance one is not among them.
+//
+// RED on the compiler this fix-forward repairs: the program COMPILED there
+// and the reference SEGV'd on a null address at run time (the shape issue
+// #8360's third comment reports, one overload set further on).
+BEZEL_TEST(sema_type_name_instance_method_8360,
+           mixed_overload_instance_target_reference_is_rejected_spec_27_6) {
+    BEZEL_EXPECT_TRUE(rejectedProgram(
+        kMixedInstanceTargetRefProgram,
+        {"is not implicitly convertible to the target type", "5.1"}));
 }

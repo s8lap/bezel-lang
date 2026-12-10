@@ -8329,6 +8329,22 @@ std::vector<MethodSymbol*> ExprTC::methodRefOverloadCandidates(
         // parameter has the UNION of every bound's same-name members on its
         // surface, not the first bound's alone.
         collectConstraintBoundOverloads(refExpr, ms->name, out);
+        // fix #8360 (§26.5 rule 2 / §27.6 *No unbound instance-method
+        // reference*, v0.361): a receiver that NAMES A TYPE resolves against
+        // the type's STATIC members only (§26.5 rule 2's own list), and
+        // §27.6: "Where `T` declares both a static member and an instance
+        // method named `M`, `T.M` therefore reads the static member." So the
+        // INSTANCE overloads of the name are not candidates of this
+        // reference: a target function type that fits one of them would
+        // otherwise select it, and an instance method referenced through a
+        // type name has no receiver. The record is the member-access node
+        // itself (the reference's own expression), so it is exact.
+        if (typeNameReadsStaticMember(refExpr)) {
+            std::vector<MethodSymbol*> statics;
+            for (MethodSymbol* cand : out)
+                if (methodIsStatic(cand)) statics.push_back(cand);
+            if (!statics.empty()) out = std::move(statics);
+        }
         // fix #8295 (§27.6 *References to generic methods* / §14.5's list
         // rule, v0.355): the list rule is a filter on the candidate SET, and
         // this is the set the selection ranks over.

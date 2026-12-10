@@ -6725,6 +6725,32 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
         // nothing (the helper returns without touching `overloads`).
         collectConstraintBoundOverloads(ce.callee.get(), initial->name,
                                         overloads);
+        // fix #8360 (§26.5 rule 2 / §27.6 *No unbound instance-method
+        // reference*, v0.361): a receiver that NAMES A TYPE resolves against
+        // the type's STATIC members only — §26.5 rule 2: "Through a type name
+        // (§2.7 rule 1) the chain resolves against the type's nested types,
+        // enum constants and static members" — and §27.6: "Where `T` declares
+        // both a static member and an instance method named `M`, `T.M`
+        // therefore reads the static member." So the INSTANCE overloads of the
+        // name are not candidates of this call: an argument that fits one of
+        // them would otherwise select it, and an instance method DISPATCHED
+        // through a type name has no receiver (MEASURED on the base r30-c1
+        // `03294969e`: `K.F("abc")` over `method F(s: string)` + `static
+        // method F(x: int)` compiled and the call lowered to NOTHING — the
+        // #3079 warning — a silently wrong program).
+        //
+        // The record is the member-access node itself (the callee), so a
+        // NESTED call cannot disturb it, and it is set only where the
+        // type-name check found a static overload of the name.
+        if (typeNameReadsStaticMember(ce.callee.get())) {
+            std::vector<MethodSymbol*> statics;
+            for (MethodSymbol* cand : overloads)
+                if (methodIsStatic(cand)) statics.push_back(cand);
+            // A static overload IS among the candidates (§26.5 rule 2's own
+            // list reaches it), so the set is never empty here; the guard
+            // keeps the set whole if it somehow is.
+            if (!statics.empty()) overloads = std::move(statics);
+        }
     } else if (initial->extensionDecl) {
         // fix #6258 / #5987 (§26.5 / §22.6, v0.339): an EXTENSION method has
         // no parent type, so this function used to return the member
@@ -55113,14 +55139,91 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
     // It stands down when the §13.1 visibility check above already reported
     // the access: an inaccessible member is one mistake, reported once, with
     // the visibility diagnostic that names the remedy.
+    //
+    // fix #8360 fix-forward 1 (§27.6 *No unbound instance-method reference*,
+    // v0.361): it ALSO stands down when the name has a STATIC overload
+    // anywhere in the candidate set. §27.6, verbatim: "Where `T` declares
+    // both a static member and an instance method named `M`, `T.M` therefore
+    // reads the static member." — so a type that declares BOTH is not the
+    // §26.5 rule 2 shape ("a call or read `T.M` that none of them supplies
+    // names no member"): the static member DOES supply the name, and the
+    // ordinary §22.6 overload resolution picks it (or reports that no static
+    // overload fits).
+    //
+    // The check above reads ONE member — `preferVisibleOverload(lookupMember(
+    // targetType, ma.member))` — the FIRST same-name member the lookup finds.
+    // That made the verdict depend on DECLARATION ORDER: with the instance
+    // overload declared first, the first member is the instance method and a
+    // call that resolves to the STATIC overload was refused
+    // (`L.F(2)`, `K.G(5L)`, `Box<int>.F(4)`, `var f: (int) -> int := K.F`).
+    // With the static overload declared first the same program compiled and
+    // ran. §27.6's sentence has no order clause, so the whole overload set
+    // is read here.
+    //
+    // The set read is the one the ordinary resolution ranks over — the
+    // same-name overloads of the declaring type's hierarchy
+    // (`collectHierarchyOverloads`, §12.1/§22.6), which is exactly what
+    // `resolveMethodOverload` collects from the same `parent` — so the two
+    // cannot drift: the type-name check refuses precisely when the resolution
+    // has no static candidate to pick, and stands down precisely when it has
+    // one. The set is §13.1-filtered (an invisible member is not a
+    // candidate), so a `private static` overload does not keep a call alive.
+    //
+    // fix #8360 fix-forward 1 (§26.5 rule 2, v0.361): when the name DOES have
+    // a static overload, the access reads the STATIC member — §27.6: "Where
+    // `T` declares both a static member and an instance method named `M`,
+    // `T.M` therefore reads the static member" — so the §22.6 resolution over
+    // this access must rank the STATIC overloads ONLY (§26.5 rule 2: "Through
+    // a type name the chain resolves against the type's nested types, enum
+    // constants and static members"). The access is RECORDED here
+    // (`typeNameStaticRefs_`) and the resolution reads that record: the
+    // resolution runs later (the call's ARGUMENTS are visited after the
+    // callee's member access, so the applicability of an overload is not
+    // knowable here), and the record is keyed by the access node, so a
+    // NESTED access cannot disturb it.
+    //
+    // Without the restriction the resolution would rank the INSTANCE overload
+    // too, and an argument that fits the instance overload selects it — an
+    // instance method DISPATCHED with no receiver (the shape #8360 is about,
+    // one step further on). MEASURED on the base r30-c1 (`03294969e`):
+    // `K.F("abc")` over `method F(s: string)` + `static method F(x: int)`
+    // compiled, and the call lowered to NOTHING (stdlib §2.1's #3079
+    // warning) — a silently wrong program, not a diagnostic.
     if (!memberVisibilityError && member &&
         (receiverIsTypeName || constructedTypeHead)) {
         if (auto* ms = dynamic_cast<MethodSymbol*>(member)) {
-            const bool isStaticMethod =
-                ms->isOperator ||
-                std::find(ms->modifiers.begin(), ms->modifiers.end(),
-                          std::string_view("static")) != ms->modifiers.end();
-            if (!isStaticMethod) {
+            bool anyStaticOverload = false;
+            MethodSymbol* staticOverload = nullptr;
+            std::vector<MethodSymbol*> overloads;
+            collectHierarchyOverloads(ms->parent, ma.member, overloads);
+            for (MethodSymbol* ov : overloads) {
+                if (methodIsStatic(ov)) {
+                    anyStaticOverload = true;
+                    staticOverload = ov;
+                    break;
+                }
+            }
+            if (anyStaticOverload) {
+                // §26.5 rule 2 (v0.361) / §27.6: the type name reaches the
+                // type's STATIC members, so the member this access RESOLVES TO
+                // is the static one — "Where `T` declares both a static
+                // member and an instance method named `M`, `T.M` therefore
+                // reads the static member." The member access itself must
+                // resolve to it, not only the §22.6 candidate set: the
+                // reference's TYPE (a method reference's function type) and
+                // the call's callee symbol are both read off the member the
+                // access resolved to.
+                //
+                // The record is set whichever overload the lookup found
+                // FIRST: the §22.6 resolution over this access ranks the
+                // STATIC overloads only (§26.5 rule 2's own list), so an
+                // argument that fits the INSTANCE overload cannot select it
+                // — there is no receiver for it. The record is the
+                // member-access node itself, so a NESTED access cannot
+                // disturb it.
+                if (!methodIsStatic(ms)) member = staticOverload;
+                typeNameStaticRefs_.insert(&ma);
+            } else if (!methodIsStatic(ms)) {
                 ctx_.diagnostics().report(
                     Severity::Error, ma.span.begin,
                     "cannot access `" + std::string(targetType->name) + "." +
