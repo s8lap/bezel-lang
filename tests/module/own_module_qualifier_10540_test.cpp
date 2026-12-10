@@ -24,6 +24,14 @@
 //
 // The rows below are RED on the base (`r30-c1`) and GREEN with the fix.
 //
+// ⚠ TWO OF THE ROWS PIN THE OPPOSITE DIRECTION: they are GREEN on the base
+// and RED on the rejected `c2baef673` arm — they are the REGRESSION the
+// rejected arm opened (`module Math;` + `Math.Sqrt(16.0)`, `module Console;`
+// + `Console.WriteLine("hi")`), and §2.7 rule 1 + §2.3 decide them: the
+// always-available name is a rule-1 reading of the chain head, so the
+// module-prefix reading must not take the chain. They are RED on the arm the
+// fix-forward corrects, which is what makes them the fix-forward's proof.
+//
 // ⚠ THE CONTROLS ARE NOT ROWS HERE. The shapes the fix must NOT change — a
 // local type named like the module head keeps §2.7 rule 1's precedence; an
 // imported module's qualification still works; the LONGEST-prefix rule still
@@ -110,6 +118,54 @@ public class Program
       Console.WriteLine("green");
     end if;
     return 0;
+  end Main;
+end Program;
+)";
+
+// §2.7 rule 1 + §2.3 (v0.361): the current module's own name LOSES to a
+// rule-1 reading of the chain head. `Math` is a §2.3 Row 8 always-available
+// STATIC CLASS (`System`'s auto-import), and §2.3 says an always-available
+// name "stands in those rules where an imported bare name does" — so §2.7
+// rule 1 resolves the head `Math` to the built-in static class and rule 2
+// (the module-prefix match) never applies. The chain is an ordinary static
+// access on the built-in type.
+//
+// The shape is the REGRESSION the rejected arm (#10540's c2baef673) opened:
+// that arm claimed the chain for the own module's name whenever `lookupName`
+// found nothing, and `lookupName` does not see the §2.3 always-available
+// names — so `Math.Sqrt(16.0)` inside `module Math;` was refused with
+// "module `Math` has no public type `Sqrt` (§2.7 rule 2)" although the
+// program is legal and prints 4.
+const char* kAlwaysAvailableMathHead = R"(
+module Math;
+public class Program
+  public static method Main(): int
+    var n := 0;
+    for var i in 0..<200 do
+      var x := Math.Sqrt(16.0);
+      if x > 3.9 then
+        n := n + 1;
+      end if;
+    end for;
+    Console.WriteLine(n.ToString());
+    return n - 200;
+  end Main;
+end Program;
+)";
+
+// The same shape with `Console` — the other §2.3 Row 8 always-available
+// static class a user module can be named after. `Console.WriteLine("hi")`
+// inside `module Console;` is a static call on the built-in `Console`.
+const char* kAlwaysAvailableConsoleHead = R"(
+module Console;
+public class Program
+  public static method Main(): int
+    var n := 0;
+    for var i in 0..<200 do
+      Console.WriteLine("hi");
+      n := n + 1;
+    end for;
+    return n - 200;
   end Main;
 end Program;
 )";
@@ -206,6 +262,38 @@ BEZEL_TEST(own_module_qualifier_10540,
            dotted_current_module_name_qualifies_its_own_type_spec_2_7) {
     JitResult r = runAot(kDottedModuleName);
     didNotCrash(r, 0, std::string("green\n"));
+    assertNoLeak(r);
+}
+
+// §2.7 rule 1 + §2.3 (v0.361): the current module's own name LOSES to a
+// rule-1 reading of the chain head. `Math` is a §2.3 Row 8 always-available
+// static class, and §2.3 says an always-available name "stands in those
+// rules where an imported bare name does" — so rule 1 resolves the head
+// `Math` to the built-in static class, rule 2 (the module-prefix match) never
+// applies, and `Math.Sqrt(16.0)` is an ordinary static call on the built-in
+// type.
+//
+// BEFORE the fix: the own-module arm claimed the chain (its only guard was
+// `lookupName(name) == nullptr`, and `lookupName` does not see the §2.3
+// always-available names), so the program was refused with "module `Math`
+// has no public type `Sqrt` (§2.7 rule 2)" — a legal program newly refused.
+BEZEL_TEST(own_module_qualifier_10540,
+           own_module_name_loses_to_the_always_available_math_head_spec_2_3) {
+    JitResult r = runAot(kAlwaysAvailableMathHead);
+    didNotCrash(r, 0, std::string("200\n"));
+    assertNoLeak(r);
+}
+
+// §2.7 rule 1 + §2.3 (v0.361): the same shape with `Console`, the other
+// §2.3 Row 8 always-available static class a user module can be named
+// after. BEFORE the fix: "module `Console` has no public type `WriteLine`
+// (§2.7 rule 2)".
+BEZEL_TEST(own_module_qualifier_10540,
+           own_module_name_loses_to_the_always_available_console_head_spec_2_3) {
+    JitResult r = runAot(kAlwaysAvailableConsoleHead);
+    std::string expected;
+    for (int k = 0; k < 200; ++k) expected += "hi\n";
+    didNotCrash(r, 0, expected);
     assertNoLeak(r);
 }
 

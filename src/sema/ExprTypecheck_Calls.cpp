@@ -47274,14 +47274,65 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                 // (§2.7 rule 1 is checked BEFORE rule 2).
                 const bool headShadowedByLocal5049 =
                     lookupName(std::string_view(name)) != nullptr;
+                // fix #10540 (§2.7 rule 1 / §2.3, v0.361): rule 1 resolves the
+                // HEAD of the chain as a BARE NAME, and the §2.3
+                // always-available names are rule-1 sources too (§2.3: every
+                // always-available name "stands in those rules where an
+                // imported bare name does") — `Math`, `Console`, `Convert`,
+                // `Environment`, ... are the §2.3 Row 8 auto-imported STATIC
+                // CLASSES. `lookupName` does not see them, so a module NAMED
+                // after one of them claimed the chain and refused it: inside
+                // `module Math;`, `Math.Sqrt(16.0)` was refused with "module
+                // `Math` has no public type `Sqrt`", while rule 1 resolves the
+                // head to the built-in static class and the chain is an
+                // ordinary static access on it.
+                //
+                // The head's RESOLVED SYMBOL is the one witness that rule 1
+                // hit it: the IdentifierExpr visitor runs BEFORE this one
+                // ("Slice 3d: MemberAccessExpr resolution. Runs after the
+                // target is visited"), and it stamps the symbol for every
+                // rule-1 source it reaches — a local or parameter, the
+                // enclosing type's member, a module declaration, an imported
+                // type, and the compiler's built-in classes (`Math`,
+                // `Console`, `File`, ...). A MODULE-NAME PREFIX is never
+                // stamped (the §2.7 rule-2 suppression passes silently), so
+                // the current module's own name — which no rule-1 source
+                // resolves — is still free to claim the chain.
+                //
+                // Two rule-1 sources carry NO symbol, so they are asked for by
+                // name: the §3.4 PRIMITIVE ALIASES (`Decimal`, `String`,
+                // `Int32`, ... — the primitive arm of the IdentifierExpr
+                // visitor has no value symbol, §5.2: "a primitive type name
+                // used in expression position is a conversion callee"), and
+                // the §32.7 FFI-boundary `IntPtr` / `UIntPtr` (same: the
+                // enclosing member-access resolves `IntPtr.Zero` itself).
+                //
+                // The §2.3 always-available NAMES are deliberately NOT asked
+                // for here: the ones the EXPRESSION position does not resolve
+                // (`Exception`, `IDisposable`, ...) are rule-1 sources in the
+                // SPEC, but this compiler resolves no head by them, so the
+                // ordinary path would have nothing to say about the chain —
+                // the arm's refusal is the error, never a silently-degraded
+                // value. The §2.3 names the compiler DOES resolve are covered
+                // by the symbol above.
+                const bool headResolvedByRule1_10540 =
+                    ctx_.exprSymbol(*ma.target) != nullptr ||
+                    primitiveFromName(std::string_view(name)) !=
+                        PrimitiveType::None ||
+                    name == "IntPtr" || name == "UIntPtr";
                 // The LONGEST dotted prefix owns the chain (#7996): a longer
                 // module name — an imported one OR the current module's own —
                 // takes the chain, so this head does not.
                 const bool extendedIsModule =
                     sourceImports_.count(extendedPath5025b) != 0 ||
                     extendedPath5025b == selfModuleName_;
+                // The own module's name CLAIMS the chain only when rule 1 did
+                // not resolve the head (§2.7 rule 1 is checked BEFORE rule 2)
+                // — and then only for a TYPE the module really declares; a
+                // member it does not declare is refused by the arm below
+                // (never a silently-degraded value).
                 if ((sourceImports_.count(name) ||
-                     (ownModuleHead && !headShadowedByLocal5049)) &&
+                     (ownModuleHead && !headResolvedByRule1_10540)) &&
                     !extendedIsModule) {
                     const std::vector<TypeSymbol*>* exported = nullptr;
                     if (ownModuleHead)
@@ -47334,10 +47385,15 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                     // fix #10540 (§2.7 rule 2, v0.361): the CURRENT MODULE's
                     // own name is a prefix like any other module's, but the
                     // arm CLAIMS the chain only for a type the module really
-                    // declares — a member it does not declare leaves the
-                    // spelling to the ordinary path (the same diagnostic it
-                    // gets today), and the built-in-static-class gate below
-                    // does not apply to it (a user module is not `System`).
+                    // declares — and only when §2.7 rule 1 did not resolve the
+                    // head (`headResolvedByRule1_10540` above). A member the
+                    // module does not declare is REFUSED by the arm below
+                    // (the "has no public type" shape the imported arm uses),
+                    // never a silently-degraded value: the ordinary path has
+                    // nothing to say about a head whose own "unresolved
+                    // identifier" is suppressed for a module-name prefix. The
+                    // built-in-static-class gate below does not apply to the
+                    // own module (a user module is not `System`).
                     const std::string memberStr5025b(ma.member);
                     // fix #7996 (§2.2, §2.7, stdlib §2.4, v0.350): the
                     // module-qualified spelling of a BUILT-IN STATIC CLASS of
@@ -47379,6 +47435,12 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                     // declare is REFUSED with the module's own diagnostic,
                     // never a silently-degraded value (the shape the imported
                     // arm refuses with "module `M` has no public type `X`").
+                    //
+                    // The arm is reached only when rule 1 did NOT resolve the
+                    // head, so this refusal fires exactly when there is no
+                    // rule-1 reading of the chain (§2.7 rule 1 before rule 2):
+                    // a head rule 1 DID resolve never reaches this arm — it is
+                    // an ordinary member access on what rule 1 found.
                     if (ownModuleHead) {
                         ctx_.diagnostics().report(
                             Severity::Error, ma.span.begin,
