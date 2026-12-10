@@ -236,11 +236,15 @@ constexpr const char* kConstraint = "does not satisfy the constraint";
 
 constexpr const char* kComparableViolation =
     "type argument `Object` does not satisfy the constraint `where T: "
-    "IComparable` (§14.2)";
+    "IComparable<T>` (§14.2)";
+
+constexpr const char* kComparableIntViolation =
+    "type argument `Object` does not satisfy the constraint `where T: "
+    "IComparable<int>` (§14.2)";
 
 constexpr const char* kEquatableViolation =
     "type argument `Object` does not satisfy the constraint `where T: "
-    "IEquatable` (§14.2)";
+    "IEquatable<T>` (§14.2)";
 
 // Every diagnostic the harness produced, concatenated — the sanitizer report
 // the AOT harness embeds in the diagnostic message when ASan / LSan fires.
@@ -380,7 +384,7 @@ BEZEL_TEST(type_arg_object_comparison_bound_10472,
     BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
     BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, kConstraint));
     BEZEL_EXPECT_TRUE(
-        bezel::test::diagnosticMessageContains(r, kComparableViolation));
+        bezel::test::diagnosticMessageContains(r, kComparableIntViolation));
     BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, ":10:23: "));
     BEZEL_EXPECT_EQ(bezel::test::diagnosticMessageCount(r, kConstraint), 1);
 }
