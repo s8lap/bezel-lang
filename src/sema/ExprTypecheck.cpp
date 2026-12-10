@@ -15821,6 +15821,84 @@ static std::string readOnlyPropertyWriteMessage(std::string_view member,
            "` — it has no setter (" + (increment ? "§17.6 / " : "") + "§23.3)";
 }
 
+// fix #9301 (stdlib §4.19 / §30.14, §22.3 / §17.6, v0.361): does `rt` name
+// the STANDARD LIBRARY's `FrozenArray<T>`?
+//
+// stdlib §4.19 (v0.361) declares the type and its indexer:
+//
+//     public class FrozenArray<T>: IEnumerable<T>
+//       public property [i: int]: T
+//         get;                       // bounds-checked; ...
+//       end;
+//     end FrozenArray;
+//
+// — a GETTER-ONLY indexer on a type whose contents "can never change after
+// construction", so §30.14's freezing semantics forbid a programmatic
+// mutation.  It is the ONE built-in collection whose indexer declares no
+// setter.
+//
+// ONE predicate, shared by the two sites that ask "may this location be
+// written?":
+//
+//   * `checkPropertyWriteTarget` — the `:=` / compound-assignment / `++` /
+//     `--` target (fix #1723, stdlib §4.19 / §30.14), and
+//   * `checkRefOutOperandCategory` — a `ref` / `out` ARGUMENT (fix #9301,
+//     spec §22.3).
+//
+// §22.3's assignable-storage-location categories REUSE §17.6's lvalue
+// categories ("a local variable, a parameter, a writable field, an indexer
+// slot, or a property with a setter — the same storage categories §22.3's
+// `ref`/`out` arguments reuse"), and §17.6's rule is "Read-only locations
+// cannot be incremented".  So the two sites ask ONE question — is this
+// location writable? — and must get ONE answer; a hand-maintained second
+// copy of the discriminator is what #2309 / #2868 found missing a check
+// twice.
+//
+// THE DISCRIMINATOR is the RESOLVED DECLARATION, not the name:
+//
+//   * `isUserDeclaredTypeSym` (sema/Symbol.hpp) — §2.3 / §2.7 rule 1: the
+//     always-available names are SHADOWABLE, so a USER `class FrozenArray<T>`
+//     wins the bare name and is an ordinary class whose OWN indexer answers
+//     (fix #9251).  A `builtinClassSym` is shaped `decl == nullptr &&
+//     moduleName.empty()`, so a user's `TypeSymbol` is its exact complement.
+//
+//   * `TypeRef::isResolvedTypeParam()` — §3.6 rule 2 / fix #9282: a TYPE
+//     PARAMETER is never the standard library's `FrozenArray<T>`, even when it
+//     is NAMED `FrozenArray`.
+//
+//   * `!rt->nullable` — the receiver's nullability is not this question
+//     (§7.4 / fix #9271).
+//
+// The built-in's own declaration-less Named shape (the bare annotation,
+// language spec §30.14's metadata spelling) answers false on the
+// user-declaration conjunct and true on the head-name one, so the built-in's
+// rejection is unchanged in every shape.
+static bool isFrozenArrayTypeRef(const TypeRef* rt) {
+    return rt && rt->kind == TypeRef::Kind::Named && !rt->nullable &&
+           !rt->isResolvedTypeParam() &&
+           !isUserDeclaredTypeSym(rt->declaration) &&
+           (rt->headName() == "FrozenArray" ||
+            (rt->declaration && rt->declaration->name == "FrozenArray"));
+}
+
+// fix #9301 (stdlib §4.19 / §30.14, §22.3 / §17.6, v0.361): is `target` an
+// ELEMENT of a `FrozenArray<T>` — a location that is deeply immutable and
+// declares no setter?
+//
+// THE PREDICATE both write-path sites call. `receiverType` is the static type
+// of the INDEX EXPRESSION'S RECEIVER: for `f[0]` it is the type of `f`; for
+// the NESTED `f[0][0]` it is the type of `f[0]` — the ELEMENT type — so the
+// nested shape is decided by the same predicate (and by stdlib §4.19's
+// element restriction, which refuses `FrozenArray<FrozenArray<int>>`
+// outright).
+static bool isFrozenArrayElementTarget(const ast::Expr& target,
+                                       const TypeRef* receiverType) {
+    if (!receiverType) return false;
+    const auto* ix = dynamic_cast<const ast::IndexExpr*>(&target);
+    if (!ix || !ix->target) return false;
+    return isFrozenArrayTypeRef(receiverType);
+}
+
 void ExprTC::checkPropertyWriteTarget(const ast::Expr& target,
                                       const SourceLocation& loc,
                                       const char* incOp) {
@@ -16512,14 +16590,13 @@ void ExprTC::checkPropertyWriteTarget(const ast::Expr& target,
                 // `ctx_.exprType(*ma->target)` — the type of `this` — while
                 // this arm reads `ctx_.exprType(*ix->target)` — the type of
                 // the indexer's RECEIVER, here the type parameter itself.)
-                bool isFrozenTy =
-                    rt && rt->kind == sema::TypeRef::Kind::Named &&
-                    !rt->nullable &&
-                    !rt->isResolvedTypeParam() &&
-                    !isUserDeclaredTypeSym(rt->declaration) &&
-                    (rt->headName() == "FrozenArray" ||
-                     (rt->declaration &&
-                      rt->declaration->name == "FrozenArray"));
+                //
+                // fix #9301 (§22.3 / §17.6, stdlib §4.19 / §30.14, v0.361):
+                // the PREDICATE now lives in the shared
+                // `isFrozenArrayElementTarget` (above this function), so this
+                // site and the `ref`/`out` argument site cannot disagree about
+                // which location is writable.
+                bool isFrozenTy = isFrozenArrayElementTarget(target, rt);
                 if (isFrozenTy) {
                     ctx_.diagnostics().report(
                         Severity::Error, loc,
@@ -17097,6 +17174,51 @@ void ExprTC::checkRefOutOperandCategory(const ast::CallArgument& a,
         if (auto* ps = dynamic_cast<PropertySymbol*>(sym)) {
             checkRefOutPropertyOperand(*ps, target, kind);
             return;
+        }
+        // fix #9301 (stdlib §4.19 / §30.14, §22.3 / §17.6, v0.361): a
+        // `ref` / `out` argument naming an element of the STANDARD LIBRARY's
+        // `FrozenArray<T>` is a WRITE PATH into a deeply immutable buffer.
+        //
+        // §22.3's assignable-storage-location categories reuse §17.6's lvalue
+        // categories ("an indexer slot, or a property with an accessible
+        // setter"), and stdlib §4.19's `FrozenArray<T>` declares its indexer
+        // GETTER-ONLY — "A deeply immutable, fixed-size array whose contents
+        // can never change after construction" — so its elements are NOT
+        // assignable locations. The `ref` / `out` write reaches them the same
+        // way the `:=` store does: §22.3's copy-in / copy-out bracket calls
+        // the setter once on normal return.
+        //
+        // MEASURED on the base r30-c1 (`db69d8c9d`): `Inc(ref f[0])` with
+        // `f: FrozenArray<int>` COMPILED, and the program printed `6` — the
+        // frozen element was overwritten — while the sibling mutating
+        // spellings were already refused by `checkPropertyWriteTarget` (the
+        // `:=` / `++` site, fix #1723):
+        //
+        //     f[0] := v;   ->  cannot assign through a `FrozenArray<T>`
+        //                       indexer — it is deeply immutable and declares
+        //                       no setter (§4.19 / §30.14)
+        //     f[0]++;      ->  cannot increment through a `FrozenArray<T>`
+        //                       indexer — …
+        //
+        // The predicate is the SAME one that site uses
+        // (`isFrozenArrayElementTarget`, above `checkPropertyWriteTarget`):
+        // the two sites ask one question — is this location writable? — and
+        // must get one answer, so the discriminator is not maintained twice.
+        // A USER `class FrozenArray<T>` (§2.3 / §2.7 rule 1, fix #9251) and a
+        // TYPE PARAMETER named `FrozenArray` (§3.6 rule 2, fix #9282) are
+        // excluded by that predicate, exactly as they are at the `:=` site.
+        {
+            const auto* ix = dynamic_cast<const ast::IndexExpr*>(&target);
+            if (ix && ix->target &&
+                isFrozenArrayElementTarget(target,
+                                           ctx_.exprType(*ix->target))) {
+                ctx_.diagnostics().report(
+                    Severity::Error, target.span.begin,
+                    std::string("a `") + kind + "` argument may not be an "
+                    "element of a `FrozenArray<T>` — it is deeply immutable "
+                    "and declares no setter (§22.3 / §4.19 / §30.14)");
+                return;
+            }
         }
         // §22.8 (v0.340, #6986/#6987): a ref/out binding of a readonly
         // inline-array element is a write path, like the direct store.
