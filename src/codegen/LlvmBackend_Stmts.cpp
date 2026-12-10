@@ -11983,6 +11983,11 @@ bool Emitter::emitGenericKeyTableFor(const ast::ForStmt& fs,
     bool registerSpill = false;
     if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(fs.iterable.get()))
         registerSpill = ma->member == "Keys";
+    // fix #10574 (§7.5, v0.361): the `?.` spelling of the same view is the
+    // SAME loop, so it registers the same cross-suspend spill slots.
+    else if (auto* nm =
+                 dynamic_cast<const ast::NullCondMemberExpr*>(fs.iterable.get()))
+        registerSpill = nm->member == "Keys";
     llvm::Type* elemTy = lowerTypeRef(elemTyRef);
     if (!elemTy) return false;
 
@@ -12146,36 +12151,116 @@ bool Emitter::lowerDictBackedSetFor(const ast::ForStmt& fs) {
 }
 
 
+// fix #10574 (§7.5, §26.5 rule 2, stdlib §4.8 / §4.9, v0.361): the FOR-IN
+// SOURCE of a dictionary view, in either of the two spellings §7.5 gives ONE
+// member — `.` (a MemberAccessExpr) and `?.` (a NullCondMemberExpr).
+//
+// The `.` spelling takes the table's OWN view (the loop reads the table's keys
+// straight from the table — the source is NOT the view read as a value, so no
+// compiler-materialized snapshot is minted), and the `?.` spelling must take
+// the SAME view: §26.5 rule 2 forbids the two spellings of one member from
+// disagreeing. §7.5's short-circuit decides the rest: "The receiver is
+// evaluated first; if it is null the access does not occur" — so over a null
+// receiver the `?.` spelling skips the loop entirely (the body never runs and
+// no view is taken).
+struct DictViewForSource {
+    const ast::Expr* recv = nullptr;  // the dictionary receiver expression
+    bool qmark = false;                // the `?.` spelling (§7.5)
+};
+
+// The source is a dictionary view named `member`, in either spelling.
+static bool dictViewForSource(const ast::Expr* src, std::string_view member,
+                              DictViewForSource* out) {
+    if (!src || !out) return false;
+    if (const auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(src)) {
+        if (!ma->target || ma->member != member) return false;
+        out->recv = ma->target.get();
+        out->qmark = false;
+        return true;
+    }
+    if (const auto* nm = dynamic_cast<const ast::NullCondMemberExpr*>(src)) {
+        if (!nm->target || nm->member != member) return false;
+        out->recv = nm->target.get();
+        out->qmark = true;
+        return true;
+    }
+    return false;
+}
+
 // issue #370 / §4.8: `for var k in <dict>.Keys` — iterate a Dictionary's keys.
 // `<dict>.Keys` carries no sema element type, so this recognizes the AST shape
 // (a MemberAccessExpr named "Keys" over a Dictionary-typed target) directly. A
 // string-key dict enumerates via bz_dict_keys_str (the string fast path); a
 // non-string (generic-table) key dict enumerates via bz_dict_keys_gen.
+//
+// fix #10574 (§7.5, §26.5 rule 2, stdlib §4.8, v0.361): the source may also
+// be spelled `?.` (a NullCondMemberExpr). Before this fix only the `.`
+// spelling was recognized here, so the `?.` spelling fell through to the
+// generic enumerable path, which read the view as a VALUE — the
+// compiler-materialized snapshot (`emitDictKeysSnapshot` — `bz_dict_keys_gen`
+// → `bz_array_alloc` / `bz_array_add`) — and NOTHING released it (MEASURED:
+// 24800 B in 400 allocations over 200 evaluations of the issue's own repro
+// `for var k in q?.Keys`; the byte-identical `for var k in d.Keys` leaks
+// NOTHING). The `?.` spelling takes the table's own view here too, so no
+// snapshot is minted at all.
 bool Emitter::lowerDictKeysFor(const ast::ForStmt& fs) {
     if (!fs.iterable) return false;
-    auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(fs.iterable.get());
-    if (!ma || !ma->target || ma->member != "Keys") return false;
-    auto* dictTy = ctx_.exprType(*ma->target);
+    DictViewForSource vs;
+    if (!dictViewForSource(fs.iterable.get(), "Keys", &vs)) return false;
+    auto* dictTy = ctx_.exprType(*vs.recv);
     if (!isDictTypeName(dictTy)) return false;
     if (dictTy->genericArgs.empty() || !dictTy->genericArgs[0]) return false;
     const sema::TypeRef* keyTy = dictTy->genericArgs[0];
 
-    llvm::Value* dictObj = lowerExpr(*ma->target);
-    if (!dictObj) return false;
-
-    // Non-string keys live in the generic table — reuse the shared enumerator.
-    if (const sema::TypeRef* genKey =
-            genericBackingType(dictTy, 0, /*isSet=*/false, nullptr))
-        return emitGenericKeyTableFor(fs, dictObj, genKey);
-
+    // Which table the loop reads decides the shape, and it is decided BEFORE
+    // the `?.` spelling's null check splits the CFG — a check that cannot
+    // leave the CFG half-built.
+    const sema::TypeRef* genKey =
+        genericBackingType(dictTy, 0, /*isSet=*/false, nullptr);
     // String keys: the dedicated string-key table. bz_dict_keys_str returns
     // parallel (char* data, int64 len) arrays; rebuild a string object per key
     // and bind it to the loop variable (a ptr). Mirrors the Dictionary.Keys
     // string-array construction in lowerExpr.
     using K = sema::TypeRef::Kind;
-    bool isString = keyTy->kind == K::Primitive &&
-                    keyTy->primitive == sema::PrimitiveType::String;
-    if (!isString) return false;  // other shapes not wired
+    const bool isString = keyTy->kind == K::Primitive &&
+                          keyTy->primitive == sema::PrimitiveType::String;
+    if (!genKey && !isString) return false;  // other shapes not wired
+    // The generic enumerator's element type must lower before the check
+    // below splits the CFG (it returns false when it cannot).
+    if (genKey && !lowerTypeRef(genKey)) return false;
+
+    llvm::Value* dictObj = lowerExpr(*vs.recv);
+    if (!dictObj) return false;
+
+    // §7.5 (v0.361): the `?.` spelling's receiver MAY be null at run time, and
+    // "if it is null the access does not occur" — so the loop (and every
+    // runtime call it makes ON the table) is emitted in the NON-NULL arm only.
+    // The null arm skips the loop: no view is taken, no snapshot is minted and
+    // the body never runs — the outcome the `.` spelling has over an empty
+    // table.
+    llvm::BasicBlock* qmarkContBB = nullptr;
+    if (vs.qmark) {
+        auto* nullBB = llvm::BasicBlock::Create(llvm_, "dkf.null", currentFn_);
+        auto* runBB  = llvm::BasicBlock::Create(llvm_, "dkf.run",  currentFn_);
+        qmarkContBB = llvm::BasicBlock::Create(llvm_, "dkf.cont", currentFn_);
+        builder_.CreateCondBr(
+            builder_.CreateICmpEQ(dictObj,
+                                  llvm::ConstantPointerNull::get(ptrTy())),
+            nullBB, runBB);
+        builder_.SetInsertPoint(nullBB);
+        builder_.CreateBr(qmarkContBB);
+        builder_.SetInsertPoint(runBB);
+    }
+
+    // Non-string keys live in the generic table — reuse the shared enumerator.
+    if (genKey) {
+        if (!emitGenericKeyTableFor(fs, dictObj, genKey)) return false;
+        if (qmarkContBB) {
+            builder_.CreateBr(qmarkContBB);
+            builder_.SetInsertPoint(qmarkContBB);
+        }
+        return true;
+    }
 
     // §29.12 / #1232: capture dict mod epoch before taking the string-key snapshot.
     auto* getModDictFnDk = declareC("bz_dict_get_mod", i64(), {ptrTy()});
@@ -12268,6 +12353,11 @@ bool Emitter::lowerDictKeysFor(const ast::ForStmt& fs) {
     builder_.CreateCall(freeFn, {keysArr});
     builder_.CreateCall(freeFn, {lensArr});
     builder_.CreateCall(freeFn, {widsArr});   // fix #4499: third snapshot spine
+    if (qmarkContBB) {
+        // The `?.` spelling's null arm rejoins here (fix #10574).
+        builder_.CreateBr(qmarkContBB);
+        builder_.SetInsertPoint(qmarkContBB);
+    }
     return true;
 }
 
@@ -12279,11 +12369,21 @@ bool Emitter::lowerDictKeysFor(const ast::ForStmt& fs) {
 // scalars, direct pointer for strings/classes, heap-box pointer for records).
 // The loop decodes each slot value into the V LLVM type using the same logic as
 // TryGetValue and GetOrAdd.
+//
+// fix #10574 (§7.5, §26.5 rule 2, stdlib §4.8, v0.361): the source may also
+// be spelled `?.` (a NullCondMemberExpr) — the same view, the same loop, and
+// the same table's own view as the `.` spelling (which mints no
+// compiler-materialized snapshot). Before this fix the `?.` spelling fell
+// through to the generic enumerable path, which read the view as a VALUE — the
+// snapshot (`emitDictValuesSnapshot` — `bz_dict_values_gen` → `bz_array_alloc`
+// / `bz_array_add`) — and NOTHING released it (MEASURED: 24800 B in 400
+// allocations over 200 evaluations of the issue's own repro `for var v in
+// q?.Values`).
 bool Emitter::lowerDictValuesFor(const ast::ForStmt& fs) {
     if (!fs.iterable) return false;
-    auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(fs.iterable.get());
-    if (!ma || !ma->target || ma->member != "Values") return false;
-    auto* dictTy = ctx_.exprType(*ma->target);
+    DictViewForSource vs;
+    if (!dictViewForSource(fs.iterable.get(), "Values", &vs)) return false;
+    auto* dictTy = ctx_.exprType(*vs.recv);
     if (!isDictTypeName(dictTy)) return false;
     // genericArgs: [0] = K, [1] = V
     if (dictTy->genericArgs.size() < 2 || !dictTy->genericArgs[1]) return false;
@@ -12305,8 +12405,27 @@ bool Emitter::lowerDictValuesFor(const ast::ForStmt& fs) {
     llvm::Type* valLlvm = lowerTypeRef(valTy);
     if (!valLlvm) return false;
 
-    llvm::Value* dictObj = lowerExpr(*ma->target);
+    llvm::Value* dictObj = lowerExpr(*vs.recv);
     if (!dictObj) return false;
+
+    // §7.5 (v0.361): the `?.` spelling's receiver MAY be null at run time, and
+    // "if it is null the access does not occur" — so the loop (and every
+    // runtime call it makes ON the table) is emitted in the NON-NULL arm only.
+    // The null arm skips the loop: no view is taken, no snapshot is minted and
+    // the body never runs.
+    llvm::BasicBlock* qmarkContBB = nullptr;
+    if (vs.qmark) {
+        auto* nullBB = llvm::BasicBlock::Create(llvm_, "dvf.null", currentFn_);
+        auto* runBB  = llvm::BasicBlock::Create(llvm_, "dvf.run",  currentFn_);
+        qmarkContBB = llvm::BasicBlock::Create(llvm_, "dvf.cont", currentFn_);
+        builder_.CreateCondBr(
+            builder_.CreateICmpEQ(dictObj,
+                                  llvm::ConstantPointerNull::get(ptrTy())),
+            nullBB, runBB);
+        builder_.SetInsertPoint(nullBB);
+        builder_.CreateBr(qmarkContBB);
+        builder_.SetInsertPoint(runBB);
+    }
 
     // §29.12 / #1232: capture dict mod epoch before taking the values snapshot.
     auto* getModDictFnDv = declareC("bz_dict_get_mod", i64(), {ptrTy()});
@@ -12393,6 +12512,11 @@ bool Emitter::lowerDictValuesFor(const ast::ForStmt& fs) {
 
     builder_.SetInsertPoint(endBB);
     builder_.CreateCall(freeFn, {valsArr});  // free the snapshot array itself
+    if (qmarkContBB) {
+        // The `?.` spelling's null arm rejoins here (fix #10574).
+        builder_.CreateBr(qmarkContBB);
+        builder_.SetInsertPoint(qmarkContBB);
+    }
     return true;
 }
 
