@@ -16004,6 +16004,44 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
             consoleTarget = consoleNM->target.get();
             consoleMember = consoleNM->member;
         }
+        // fix #10518 (spec §7.8 / §26.5 rule 2, stdlib §2.1 / §7.4, v0.361):
+        // the POSTFIX-`!` WRAPPER IS TRANSPARENT — the receiver this check
+        // looks at is the property read UNDER the wrapper.
+        //
+        // A.7's `PostfixBangExpr` is "`x!` is `x`'s own type" — §7.8
+        // (v0.361): "`x!` asserts non-nullness … The result is the
+        // non-nullable form of the expression" — and §26.5 rule 2 (v0.361)
+        // reads the member of a postfix-`!` receiver "at its underlying
+        // non-nullable type (§7.5, §7.8)". So `Console.Out!.WriteLine(x)` is
+        // the SAME access as `Console.Out.WriteLine(x)`, and the two spellings
+        // of ONE member may not disagree about whether the call is ADMITTED.
+        //
+        // THE DEFECT (issue #10518). Without the unwrap the wrapper was the
+        // node the check saw, so the `!` spelling reached NONE of this block's
+        // checks: `Console.Out!.WriteLine("a", "b")` (a shape stdlib §7.4
+        // declares no overload for) and `Console.Out!.WriteLine(null)` (a
+        // shape §7.4 says has "no applicable `Write`/`WriteLine` overload")
+        // were ADMITTED where the `.` spelling REFUSES them — #10509's
+        // disagreement, one spelling over (#10509 is the `?.` spelling's own
+        // instance of it) — and the lowering would have RENDERED the `null`
+        // argument as the text "null" and WRITTEN it: a wrong answer where
+        // the `.` spelling refuses.
+        //
+        // The unwrap is the house's own idiom: sema's console-stream MEMBER
+        // check already unwraps the same wrapper for the same reason
+        // (`consoleStreamDeclaredType`, src/sema/ExprTypecheck_Exprs.cpp:
+        // "THE POSTFIX-`!` WRAPPER IS TRANSPARENT … so `Console.In!.Bogus()`
+        // is the SAME access as `Console.In.Bogus()`"), and so does this
+        // file's `isUnmarkedNamedRead`.
+        //
+        // The UNWRAPPED receiver is used for the `Console.Out` / `Console.Error`
+        // RECOGNITION and for the diagnostic's WORDING (so the `!` spelling
+        // says exactly what the `.` spelling says); the receiver the
+        // `TextWriter`-TYPED arm reads is the one the program wrote.
+        const ast::Expr* consoleRecv = consoleTarget;
+        while (const auto* pb =
+                   dynamic_cast<const ast::PostfixBangExpr*>(consoleRecv))
+            consoleRecv = pb->operand.get();
         if (consoleTarget) {
             const auto& mbr = consoleMember;
             bool isWrite     = (mbr == "Write");
@@ -16025,7 +16063,7 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                 // Console.Error.Write/WriteLine or Console.Out.Write/WriteLine.
                 if (!onConsole) {
                     if (auto* innerMA = dynamic_cast<const ast::MemberAccessExpr*>(
-                            consoleTarget)) {
+                            consoleRecv)) {
                         if (innerMA->target) {
                             if (auto* id2 = dynamic_cast<const ast::IdentifierExpr*>(
                                     innerMA->target.get())) {
@@ -16129,7 +16167,7 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         std::string spelled = "Console.";
                         if (auto* innerMA =
                                 dynamic_cast<const ast::MemberAccessExpr*>(
-                                    consoleTarget))
+                                    consoleRecv))
                             spelled += std::string(innerMA->member) + ".";
                         spelled += std::string(mbr);
                         reportBuiltinArgIfNullable(
@@ -44989,7 +45027,43 @@ static bool builtinTextReaderReceiver(SemaContext& ctx,
                                       const ast::MemberAccessExpr& ma) {
     if (!ma.target) return false;
     // (1) `Console.In.<member>()` — the syntactic receiver.
-    if (syntacticConsoleInReceiver(ctx, ma.target.get())) return true;
+    //
+    // fix #10518 (spec §7.8 / §26.5 rule 2, stdlib §2.1 / §7.4, v0.361): the
+    // POSTFIX-`!` WRAPPER IS TRANSPARENT — the receiver node the question is
+    // asked about is the property read UNDER the wrapper.
+    //
+    // A.7's `PostfixBangExpr` is "`x!` is `x`'s own type" — §7.8 (v0.361):
+    // "`x!` asserts non-nullness … The result is the non-nullable form of
+    // the expression" — and §26.5 rule 2 (v0.361) reads the member of a
+    // postfix-`!` receiver "at its underlying non-nullable type (§7.5,
+    // §7.8)". So `Console.In!.ReadLine()` is the SAME access as
+    // `Console.In.ReadLine()`, and the receiver it is read on is the
+    // `Console.In` property read UNDER the wrapper.
+    //
+    // THE DEFECT (issue #10518, the READER's TYPING half). The wrapper was
+    // the node this test saw, so it was not the syntactic console receiver —
+    // and the member's DECLARED type was never assigned. MEASURED on the
+    // base (r30-c1 @ 7015bada8): `Console.In!.ReadLine()` was UNTYPE, so
+    // the whole call was untype too, and `var s: int := Console.In!.ReadLine();`
+    // COMPILED (a `string?` result is not an `int`), where the byte-
+    // identical `.` spelling REFUSES it ("the initializer for `s` is
+    // nullable but the target type is non-nullable (§7)"). So the two
+    // spellings of ONE member disagreed about its TYPE, and the `!`
+    // spelling's dynamic result was reinterpreted into whatever the program
+    // declared — a type confusion (MEASURED: `var n: int := Console.In!.ReadLine();`
+    // printed 874833824 — the read line's bytes read as an `int`).
+    //
+    // The unwrap is the house's own idiom — sema's console-stream member
+    // check already unwraps the same wrapper for the same reason
+    // (`consoleStreamDeclaredType`, src/sema/ExprTypecheck_Exprs.cpp) — and
+    // the ONE table the member's type comes from
+    // (`builtinTextReaderMemberType`) is then read for the `!` spelling too,
+    // so the two spellings of ONE member cannot disagree about its type.
+    const ast::Expr* syntacticRecv = ma.target.get();
+    while (const auto* pb =
+               dynamic_cast<const ast::PostfixBangExpr*>(syntacticRecv))
+        syntacticRecv = pb->operand.get();
+    if (syntacticConsoleInReceiver(ctx, syntacticRecv)) return true;
     // (2) `r.<member>()` on a value of the built-in `TextReader` type.
     const TypeRef* rt = ctx.exprType(*ma.target);
     if (rt && rt->kind == TypeRef::Kind::Named && !rt->declaration &&

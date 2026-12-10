@@ -120,6 +120,35 @@ enum class TextReaderReceiverKind {
 // itself).
 inline bool syntacticConsoleReader(const sema::SemaContext& ctx,
                                    const ast::Expr* target) {
+    // fix #10518 (spec §7.8 / §26.5 rule 2, stdlib §2.1 / §7.4, v0.361): the
+    // POSTFIX-`!` WRAPPER IS TRANSPARENT.
+    //
+    // A.7's `PostfixBangExpr` is "`x!` is `x`'s own type" — §7.8 (v0.361):
+    // "The result is the non-nullable form of the expression" — and §26.5
+    // rule 2 (v0.361) reads the member of a postfix-`!` receiver "at its
+    // underlying non-nullable type (§7.5, §7.8)". So `Console.In!.ReadLine()`
+    // is the SAME access as `Console.In.ReadLine()`, and the receiver the
+    // recognition looks at is the property read UNDER the wrapper.
+    //
+    // THE DEFECT (issue #10518, the READER half — the WRITER half is
+    // `LlvmBackend_Console.hpp`'s `syntacticConsoleWriterFd`). Without the
+    // unwrap the wrapper was the node the recognition saw, so the reader's
+    // own lowering DECLINED the call and the READ NEVER HAPPENED, where the
+    // `.` spelling read. MEASURED on the base (r30-c1 @ 7015bada8):
+    // `Console.In!.ReadToEnd()` compiled, ran, exited 0 and read NOTHING over
+    // the input "hello", where `Console.In.ReadToEnd()` printed `hello`.
+    //
+    // The unwrap is the house's own idiom (sema's `consoleStreamDeclaredType`
+    // unwraps the same wrapper for the same reason,
+    // `src/sema/ExprTypecheck_Exprs.cpp`), so the reader's recognition and
+    // sema's own member-existence check cannot drift.
+    //
+    // §7.8's runtime assertion is VACUOUS here: the operand is stdlib §2.1's
+    // `public static readonly property In: TextReader` — a NON-NULLABLE
+    // static readonly property — so it is never null.
+    while (const auto* pb =
+               dynamic_cast<const ast::PostfixBangExpr*>(target))
+        target = pb->operand.get();
     auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(target);
     if (!ma || !ma->target) return false;
     if (ma->member != "In") return false;

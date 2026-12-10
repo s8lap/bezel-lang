@@ -127,6 +127,37 @@ inline bool isBuiltinConsoleReadLine(const ast::CallExpr& call,
 inline int syntacticConsoleWriterFd(const sema::SemaContext& ctx,
                                      const ast::Expr* target) {
     if (!target) return 0;
+    // fix #10518 (spec §7.8 / §26.5 rule 2, stdlib §2.1 / §7.4, v0.361): the
+    // POSTFIX-`!` WRAPPER IS TRANSPARENT.
+    //
+    // A.7's `PostfixBangExpr` is "`x!` is `x`'s own type" — §7.8 (v0.361):
+    // "`x!` asserts non-nullness … The result is the non-nullable form of the
+    // expression" — and §26.5 rule 2 (v0.361) reads the member of a
+    // postfix-`!` receiver "at its underlying non-nullable type (§7.5,
+    // §7.8)". So `Console.Out!.WriteLine(x)` is the SAME access as
+    // `Console.Out.WriteLine(x)`, and the receiver the recognition looks at is
+    // the property read UNDER the wrapper.
+    //
+    // THE DEFECT (issue #10518). Without the unwrap the wrapper was the node
+    // the recognition saw, so it was not the syntactic console receiver, and
+    // the `.` spelling's own console lowering
+    // (`Emitter::tryLowerConsoleCall`) DECLINED the call: the write was
+    // silently DROPPED, where the `.` spelling writes it. MEASURED on the
+    // base (r30-c1 @ 7015bada8): `Console.Out!.WriteLine("D")` compiled, ran,
+    // exited 0 and printed only `after` — the `D` line was NEVER written.
+    //
+    // THE WRAPPER IS UNWRAPPED HERE, so the ONE lowering serves the `.` and
+    // the `!` spellings alike — and the `?.` spelling is served by the SAME
+    // lowering too (fix #9255), so the three spellings of ONE member cannot
+    // drift about which stream they write to.
+    //
+    // §7.8's runtime assertion is VACUOUS here: the operand is stdlib §2.1's
+    // `public static readonly property Out: TextWriter` — a NON-NULLABLE
+    // static readonly property — so it is never null and the assertion can
+    // never raise its `NullReferenceException`.
+    while (const auto* pb =
+               dynamic_cast<const ast::PostfixBangExpr*>(target))
+        target = pb->operand.get();
     auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(target);
     if (!ma || !ma->target) return 0;
     if (ma->member != "Out" && ma->member != "Error") return 0;
