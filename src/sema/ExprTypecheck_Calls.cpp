@@ -29,6 +29,9 @@
 #include "sema/TypeSpelling.hpp"    // fix #9052: spellTypeRefWithArgs (§14.2 bound spelling)
 #include "sema/GenericParams.hpp"   // sema::hasVariantGenericParam — §12.9 variance read from BOTH
                                    // sources (#3143; an AST-only read answers invariant for an import)
+#include "sema/QualifiedTypeArity.hpp"  // fix #10446 / #10485: §2.2's arity selection among a
+                                        // module's exported types, and Appendix C.1's arity error
+                                        // — the ONE rule for the qualified spelling's two positions
 #include "sema/GroupingElem.hpp"    // fix #8542: sema::iGroupingElemTypeRef — the ONE IGrouping
 #include "sema/EnumerableElem.hpp"  // fix #9491: sema::userEnumerableElemType — the ONE
                                     // "user type implements IEnumerable<T>" recognizer
@@ -44976,85 +44979,15 @@ static TypeRef* builtinTextReaderMemberType(SemaContext& ctx,
     return nullptr;
 }
 
-// fix #10446 (§2.2 / §2.8.3 rule 3, v0.361): the arity a reference fixes
-// selects among the types §2.7 rule 1 finds for an identifier — applied to
-// the MODULE-QUALIFIED spelling, whose candidates are the named module's
-// EXPORTED types.
+// fix #10446 / fix #10485 (§2.2 / §2.8.3 rule 3, v0.361): the arity a
+// reference fixes selects among the types §2.7 rule 1 finds for an identifier
+// — applied to the MODULE-QUALIFIED spelling, whose candidates are the named
+// module's EXPORTED types.
 //
-// §2.2 (v0.361): "Arity selects among the types rule 1 of §2.7 finds for an
-// identifier: a reference resolves to the first, in that rule's order, whose
-// arity its type-argument list fixes; where none has that arity, it resolves
-// to the first of them and is Appendix C.1's arity error". A module may
-// export a non-generic `Box` and a generic `Box<T>` — two DISTINCT types
-// (§2.8.3 rule 3) — so the qualified spellings `Lib.Box` and `Lib.Box<int>`
-// must reach their OWN declarations, exactly as the bare spellings do.
-//
-// `refArity` is the arity the reference fixes: the size of its type-argument
-// list (A.5 attaches the list to the LAST segment of the qualified name), 0
-// for a bare name. Returns the selected type, or null when the module
-// exports no type of that name at all (the caller's "no public type" path).
-static TypeSymbol* selectExportedTypeByArity(
-    const std::vector<TypeSymbol*>& exported, std::string_view name,
-    std::size_t refArity) {
-    TypeSymbol* first = nullptr;
-    for (TypeSymbol* ts : exported) {
-        if (!ts || ts->name != name) continue;
-        if (!first) first = ts;
-        if (ts->genericParams.size() == refArity) return ts;
-    }
-    // §2.2's fallback: where none of them has that arity, the reference
-    // resolves to the FIRST of them — and is then Appendix C.1's arity
-    // error, which the caller reports.
-    return first;
-}
-
-// fix #10446 (§2.2 / §14.1 / §22.12 / Appendix C.1, v0.361): the arity rule
-// a MODULE-QUALIFIED type reference owes — the rule the UNQUALIFIED spelling
-// already applies, so the two spellings cannot disagree:
-//
-//   * a reference that SUPPLIES type arguments must supply exactly the
-//     declared number (§14.1 / Appendix C.1) — the resolver's
-//     `checkExprTypeRefArity` says so for the bare spelling, with this
-//     text;
-//   * a BARE generic type name that reaches its static members must carry
-//     its type arguments (§22.12 / #5185) — the static-member-access arm
-//     says so for the bare spelling, with that text.
-//
-// `asStaticMemberReceiver` says the qualified name is the RECEIVER of an
-// enclosing member access (`maTargetHint_` is the enclosing access's target
-// pointer, set exactly while that target is visited) — the position
-// §22.12's guard is about.
-//
-// Returns true when the reference's arity matches the selected type's, false
-// when it reported the error.
-static bool checkQualifiedTypeArity(SemaContext& ctx,
-                                    const ast::MemberAccessExpr& ma,
-                                    const TypeSymbol* ts,
-                                    bool asStaticMemberReceiver) {
-    const std::size_t refArity = ma.typeArgs.size();
-    if (ts->genericParams.size() == refArity) return true;
-    if (refArity == 0 && asStaticMemberReceiver) {
-        // §22.12 / §14.1 / #5185: a generic class's static members must be
-        // accessed with explicit type arguments on the type name — each
-        // instantiation has its own static state, so a bare name is
-        // ambiguous and ill-formed. The TEXT is the unqualified spelling's,
-        // verbatim: one rule, one message.
-        ctx.diagnostics().report(
-            Severity::Error, ma.span.begin,
-            std::string("generic type `") + std::string(ts->name) +
-            "` requires type arguments when accessing its static members — "
-            "use `" + std::string(ts->name) +
-            "<T>.` with the concrete type arguments (§22.12)");
-        return false;
-    }
-    // §14.1 / Appendix C.1: every type reference supplies exactly the
-    // declared number of type arguments — the type resolver's text, so one
-    // rule has one message.
-    ctx.diagnostics().report(
-        Severity::Error, ma.span.begin,
-        "generic-argument count does not match type's generic-parameter count");
-    return false;
-}
+// The rule and its diagnostic live in `sema/QualifiedTypeArity.hpp`, because
+// the TYPE position (`Resolver::resolveNamed`'s import-alias and
+// module-prefix arms) owes the SAME rule and must not disagree with this
+// one about which export a qualified name reaches (fix #10485).
 
 void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
     // fix #9605 (§26.5 rule 1, §22.6, §27.1, §27.7, stdlib §9.8, v0.360): the
@@ -45898,7 +45831,8 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                     // §2.2 rule the bare spelling applies.
                     if (TypeSymbol* ts = selectExportedTypeByArity(
                             *exported, ma.member, ma.typeArgs.size())) {
-                        if (!checkQualifiedTypeArity(ctx_, ma, ts,
+                        if (!checkQualifiedTypeArity(ctx_.diagnostics(), ma.span,
+                                                     ts, ma.typeArgs.size(),
                                                      maTargetHint_ == &ma))
                             return;
                         // ma resolves to the imported type `ts`.
@@ -45985,7 +45919,9 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                         // applies.
                         if (TypeSymbol* ts = selectExportedTypeByArity(
                                 *exported, ma.member, ma.typeArgs.size())) {
-                            if (!checkQualifiedTypeArity(ctx_, ma, ts,
+                            if (!checkQualifiedTypeArity(ctx_.diagnostics(),
+                                                         ma.span, ts,
+                                                         ma.typeArgs.size(),
                                                          maTargetHint_ == &ma))
                                 return;
                             auto* tr = ctx_.makeTypeRef();
@@ -46119,7 +46055,8 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                     // §2.2 rule the bare spelling applies.
                     if (TypeSymbol* ts = selectExportedTypeByArity(
                             *exported, ma.member, ma.typeArgs.size())) {
-                        if (!checkQualifiedTypeArity(ctx_, ma, ts,
+                        if (!checkQualifiedTypeArity(ctx_.diagnostics(), ma.span,
+                                                     ts, ma.typeArgs.size(),
                                                      maTargetHint_ == &ma))
                             return;
                         auto* tr = ctx_.makeTypeRef();

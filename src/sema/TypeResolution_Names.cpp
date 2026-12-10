@@ -12,6 +12,9 @@
 #include "sema/ExprTypecheck_impl.hpp"  // isValidRangeElementType / rangeElementTypeName — fix #3247 / §16.3
 #include "sema/FieldSymbolAccessors.hpp"  // fieldDeclTypeOf — fix #5082 (§14.6, v0.307)
 #include "sema/FrozenArrayElement.hpp"  // §4.19 FrozenArray<T> element restriction — #9238
+#include "sema/QualifiedTypeArity.hpp"  // fix #10485: §2.2's arity selection among a module's
+                                       // exported types, and Appendix C.1's arity error — the ONE
+                                       // rule the expression position applies too (#10446)
 #include "sema/SubstArgs.hpp"  // fix #4212: shared generic-substitution walker (§14.1 / §27.8, v0.298)
 
 namespace bezel::sema {
@@ -6688,9 +6691,20 @@ void Resolver::resolveNamed(const ast::Type& t, Scope* scope, TypeRef& ref) {
                 const auto* exported = ctx_.importedTypesOf(modName);
                 TypeSymbol* tsymAlias = nullptr;
                 if (exported) {
-                    for (TypeSymbol* ts : *exported) {
-                        if (ts->name == typeName) { tsymAlias = ts; break; }
-                    }
+                    // fix #10485 (§2.2 / §2.8.3 rule 3, v0.361): the arity the
+                    // reference fixes selects among the module's EXPORTED types
+                    // of that NAME — the qualified spelling applies the same
+                    // §2.2 rule the bare spelling applies, and the SAME helper
+                    // the expression position applies
+                    // (`selectExportedTypeByArity`, sema/QualifiedTypeArity.hpp).
+                    //
+                    // A.5: the type-argument list belongs to the LAST segment
+                    // of the qualified name, so a name with further nested
+                    // segments after this one fixes arity 0 for THIS type.
+                    const std::size_t segArity =
+                        t.name->parts.size() == 2 ? t.genericArgs.size() : 0;
+                    tsymAlias = selectExportedTypeByArity(*exported, typeName,
+                                                          segArity);
                 }
                 if (!tsymAlias) {
                     ctx_.diagnostics().report(
@@ -6731,6 +6745,20 @@ void Resolver::resolveNamed(const ast::Type& t, Scope* scope, TypeRef& ref) {
                     }
                     tsymAlias = inner;
                 }
+                // fix #10485 (§2.2 / §14.1 / Appendix C.1, v0.361): a type
+                // reference supplies EXACTLY the declared number of type
+                // arguments — the rule the BARE spelling applies, with the
+                // SAME text, so the two spellings cannot disagree. The list
+                // belongs to the LAST segment (A.5), so this is the type the
+                // check is against; a TYPE position is never §22.12's
+                // static-member receiver, so that branch cannot fire here.
+                //
+                // The reference still resolves — the bare spelling's own
+                // arity error resolves the reference too — so the ref is
+                // built exactly as it is on the matching path.
+                checkQualifiedTypeArity(ctx_.diagnostics(), t.span, tsymAlias,
+                                        t.genericArgs.size(),
+                                        /*asStaticMemberReceiver=*/false);
                 ref.kind = TypeRef::Kind::Named;
                 ref.declaration = tsymAlias;
                 for (const auto& ga : t.genericArgs) {
@@ -6759,10 +6787,22 @@ void Resolver::resolveNamed(const ast::Type& t, Scope* scope, TypeRef& ref) {
                 if (!exported) continue;
                 // parts[prefixLen] is the type name.
                 std::string_view typeName = t.name->parts[prefixLen];
-                TypeSymbol* tsymMod = nullptr;
-                for (TypeSymbol* ts : *exported) {
-                    if (ts->name == typeName) { tsymMod = ts; break; }
-                }
+                // fix #10485 (§2.2 / §2.8.3 rule 3, v0.361): the arity the
+                // reference fixes selects among the module's EXPORTED types
+                // of that NAME — the qualified spelling applies the same
+                // §2.2 rule the bare spelling applies, and the SAME helper
+                // the expression position applies
+                // (`selectExportedTypeByArity`, sema/QualifiedTypeArity.hpp).
+                //
+                // A.5: the type-argument list belongs to the LAST segment of
+                // the qualified name, so a name with further nested segments
+                // after this one fixes arity 0 for THIS type.
+                const std::size_t segArity =
+                    t.name->parts.size() == (std::size_t)prefixLen + 1
+                        ? t.genericArgs.size()
+                        : 0;
+                TypeSymbol* tsymMod =
+                    selectExportedTypeByArity(*exported, typeName, segArity);
                 if (!tsymMod) {
                     ctx_.diagnostics().report(
                         Severity::Error, t.span.begin,
@@ -6803,6 +6843,20 @@ void Resolver::resolveNamed(const ast::Type& t, Scope* scope, TypeRef& ref) {
                     }
                     tsymMod = inner;
                 }
+                // fix #10485 (§2.2 / §14.1 / Appendix C.1, v0.361): a type
+                // reference supplies EXACTLY the declared number of type
+                // arguments — the rule the BARE spelling applies, with the
+                // SAME text, so the two spellings cannot disagree. The list
+                // belongs to the LAST segment (A.5), so this is the type the
+                // check is against; a TYPE position is never §22.12's
+                // static-member receiver, so that branch cannot fire here.
+                //
+                // The reference still resolves — the bare spelling's own
+                // arity error resolves the reference too — so the ref is
+                // built exactly as it is on the matching path.
+                checkQualifiedTypeArity(ctx_.diagnostics(), t.span, tsymMod,
+                                        t.genericArgs.size(),
+                                        /*asStaticMemberReceiver=*/false);
                 ref.kind = TypeRef::Kind::Named;
                 ref.declaration = tsymMod;
                 for (const auto& ga : t.genericArgs) {
