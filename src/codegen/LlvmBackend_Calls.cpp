@@ -14056,7 +14056,24 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
         // store the tag + payload bytes, put the box pointer in the slot).
         // valRec above covers non-nullable records; valNullableVal covers the
         // nullable-value-type case (which slipped to ZExt/Trunc and crashed).
-        bool valNullableVal = valTy && isNullableValueTy(valTy);
+        //
+        // fix #10586 (§14.1 / §7.2 / §4.8, v0.361): the dictionary's VALUE type
+        // as the INSTANTIATION sees it — the ONE type the CARRIER decision
+        // reads. Inside a MONOMORPHIZED generic body the declared V is still
+        // the DECLARATION's placeholder (`T?`), a Named TypeRef with NO
+        // declaration, so `isNullableValueTy(T?)` was FALSE: the §7.2 carrier
+        // test did not fire, the value was stored RAW (a bare `int` inttoptr'd
+        // into the slot the tagged `{i8 hasValue; i32}` carrier occupies), and
+        // the dictionary's value disposer — chosen for the SAME unresolved type
+        // — freed that bogus pointer as if it were a heap box. MEASURED (issue
+        // #10586): SEGV. The placeholder is resolved through the ACTIVE
+        // binding (`dictValueCarrierTy`, LlvmBackend_impl.hpp); a CONCRETE V
+        // and any type outside an active substitution are unchanged, so every
+        // non-generic dictionary is byte-identical.
+        sema::TypeRef carrierTyBuf;
+        const sema::TypeRef* carrierValTy = valTy;
+        if (dictValueCarrierTy(valTy, carrierTyBuf)) carrierValTy = &carrierTyBuf;
+        bool valNullableVal = carrierValTy && isNullableValueTy(carrierValTy);
 
         // #602 / §28.11 v0.134: hoist one element-slot policy lookup for the
         // dictionary VALUE slot.  Per §28.11 the "value" slot of a Dictionary
@@ -14212,9 +14229,11 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             if (valNullableVal && !v->getType()->isStructTy()) {
                 if (v->getType()->isPointerTy() &&
                     llvm::isa<llvm::ConstantPointerNull>(v)) {
-                    v = nullableValueNull(valTy);   // null literal → {i8=0, T=0}
+                    // fix #10586 (§14.1 / §7.2, v0.361): the carrier reads the
+                    // DECLARED V resolved through the active monomorphization.
+                    v = nullableValueNull(carrierValTy);  // null literal → {i8=0, T=0}
                 } else if (!v->getType()->isPointerTy()) {
-                    v = wrapNullableValue(valTy, v); // scalar T → {i8=1, T=v}
+                    v = wrapNullableValue(carrierValTy, v); // scalar T → {i8=1, T=v}
                 }
                 // pointer (non-null class pointer stored as T?) falls through to
                 // the pointer case below — class/string pointers are not boxed.
@@ -14228,8 +14247,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // the full tagged struct.  Detect by comparing against the outer tagged
             // struct type: if they differ the inner record must be wrapped.
             if (valNullableVal && v->getType()->isStructTy() &&
-                v->getType() != nullableValueStructTy(valTy))
-                v = wrapNullableValue(valTy, v);  // inner record → {i8=1, record}
+                v->getType() != nullableValueStructTy(carrierValTy))
+                v = wrapNullableValue(carrierValTy, v);  // inner record → {i8=1, record}
             // fix #10556 (§5.1, v0.361): the value must be CONVERTED to the
             // DECLARED value type V before it is encoded into the value slot —
             // §5.1's implicit numeric conversion, the VALUE slot's twin of
@@ -14299,7 +14318,11 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 if (valTy) {
                     llvm::Value* recAddr = box;
                     if (valNullableVal) {
-                        llvm::StructType* wrapTy = nullableValueStructTy(valTy);
+                        // fix #10586 (§14.1 / §7.2, v0.361): the payload GEP
+                        // reads the CARRIER type — the DECLARED V resolved
+                        // through the active monomorphization — so the GEP
+                        // matches the carrier the value was lifted into.
+                        llvm::StructType* wrapTy = nullableValueStructTy(carrierValTy);
                         recAddr = builder_.CreateStructGEP(
                             wrapTy, box, 1, "dvbxre.nrec.payload");
                     }

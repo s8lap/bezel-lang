@@ -21010,6 +21010,49 @@ private:
         return r;
     }
 
+    // fix #10586 (§14.1 / §7.2 / §4.8, v0.361): the dictionary's VALUE type
+    // as the INSTANTIATION sees it — the ONE type the value's CARRIER
+    // decision reads (the §7.2 tagged `{i8 hasValue; T}` lift, the boxing
+    // that follows it, and the carrier's own payload shape).
+    //
+    // Inside a MONOMORPHIZED generic body the dictionary's declared V is
+    // still the DECLARATION's PLACEHOLDER — and a NULLABLE placeholder
+    // (`T?`) names no value type of its own, so `isNullableValueTy(T?)` is
+    // FALSE: the §7.2 carrier test did not fire, the value was stored RAW
+    // (a bare `int` inttoptr'd into the slot the tagged carrier occupies),
+    // and the dictionary's value disposer — chosen for the SAME unresolved
+    // type — freed that bogus pointer as if it were a heap box.
+    // MEASURED (issue #10586): SEGV.
+    //
+    // §14.1 fixes the member's shape at the INSTANTIATION, not at the
+    // generic declaration, so the placeholder is resolved through the ACTIVE
+    // binding — #568's `nullableTypeParamConcrete`, which KEEPS the `?`
+    // (plain `resolveTypeParamRef` drops it, and the carrier needs it). The
+    // RESOLVED type is also what `nullableValueStructTy` /
+    // `wrapNullableValue` must read: the placeholder names no payload type
+    // of its own, so the carrier it asked for was the i32 placeholder struct
+    // rather than the instantiated one (`{i8, i64}` at `T = long`).
+    //
+    // This is the SAME resolution the dictionary-LITERAL path reads since
+    // #10128 (a literal's `["k": v]` value). A CONCRETE V (a non-generic
+    // dictionary) and any type outside an active substitution are returned
+    // unchanged, so every non-generic dictionary is byte-identical.
+    //
+    // NOT `dictValueTyEff` (above): that one keeps a DECLARED NULLABLE V
+    // unchanged on purpose, because the box's TAKE half and its RELEASE half
+    // must AGREE on the per-V string walking (#9197). The CARRIER decision
+    // is a different question — it asks which SHAPE the value has at the
+    // instantiation — so it gets its own resolution.
+    //
+    // Returns false (and leaves `out` untouched) for a CONCRETE V and outside
+    // an active substitution, so the caller keeps reading the DECLARED type
+    // and every non-generic dictionary is byte-identical.
+    bool dictValueCarrierTy(const sema::TypeRef* valTy, sema::TypeRef& out) {
+        if (!valTy || !valTy->nullable) return false;
+        if (isNullableValueTy(valTy)) return false;  // a concrete carrier already
+        return nullableTypeParamConcrete(valTy, out);
+    }
+
     // fix #2428 / §9.8 / §28.9 / §35.4: the set of plain `var` VALUE-LIKE
     // CHOICE LocalDecl nodes whose initializer is a call recognized by
     // isSynthesizedValueLikeChoiceDeserializeCall, whose resolved type

@@ -2773,7 +2773,27 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
     // required here.
     // issue #539 / §4.8 / §7: nullable value types lower to a tagged {i8,T}
     // struct and must be heap-boxed the same way non-nullable records are.
-    bool valNullableVal = valTy && isNullableValueTy(valTy);
+    //
+    // fix #10586 (§14.1 / §7.2 / §4.8, v0.361): the dictionary's VALUE type
+    // as the INSTANTIATION sees it — the ONE type the CARRIER decision reads.
+    // Inside a MONOMORPHIZED generic body the declared V is still the
+    // DECLARATION's placeholder (`T?`), a Named TypeRef with NO declaration,
+    // so `isNullableValueTy(T?)` was FALSE: the §7.2 carrier test did not
+    // fire, the value was stored RAW (a bare `int` inttoptr'd into the slot
+    // the tagged `{i8 hasValue; i32}` carrier occupies), and the dictionary's
+    // value disposer — chosen for the SAME unresolved type — freed that bogus
+    // pointer as if it were a heap box. MEASURED (issue #10586): SEGV.
+    //
+    // §14.1 fixes the member's shape at the INSTANTIATION, not at the generic
+    // declaration, so the placeholder is resolved through the ACTIVE binding
+    // (`dictValueCarrierTy`, LlvmBackend_impl.hpp — #568's
+    // `nullableTypeParamConcrete`, which KEEPS the `?` the carrier needs).
+    // A CONCRETE V and any type outside an active substitution are returned
+    // unchanged, so every non-generic dictionary is byte-identical.
+    sema::TypeRef carrierTyBuf;
+    const sema::TypeRef* carrierValTy = valTy;
+    if (dictValueCarrierTy(valTy, carrierTyBuf)) carrierValTy = &carrierTyBuf;
+    bool valNullableVal = carrierValTy && isNullableValueTy(carrierValTy);
     // fix #3974 / §9.7 / §28.9 / stdlib §4.8 (v0.295 follow-up): distinguish
     // borrow-source from +1-transfer-source at the insertion site so the
     // retain walker ONLY fires when the box's fields are not already +1
@@ -2822,7 +2842,12 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
     // re-deriving it — see that function's header comment for the bug this
     // sharing fixes.
     auto encodeValue = [&](llvm::Value* v) -> llvm::Value* {
-        v = liftDictValueToNullableStruct(v, valTy, valueExpr);
+        // fix #10586 (§14.1 / §7.2, v0.361): the lift reads the CARRIER type —
+        // the DECLARED V resolved through the active monomorphization — so the
+        // value is lifted into the INSTANTIATION's `{i8 hasValue; T}` carrier
+        // (and the carrier's own payload is the instantiation's type) instead
+        // of being stored raw. See `dictValueCarrierTy`'s own comment.
+        v = liftDictValueToNullableStruct(v, carrierValTy, valueExpr);
         // fix #10556 (§5.1, v0.361): the value must be CONVERTED to the
         // DECLARED value type V before it is encoded into the value slot —
         // §5.1's implicit numeric conversion, the VALUE slot's twin of the
@@ -2887,7 +2912,13 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
             if (valTy) {
                 llvm::Value* recAddr = box;
                 if (valNullableVal) {
-                    llvm::StructType* wrapTy = nullableValueStructTy(valTy);
+                    // fix #10586 (§14.1 / §7.2, v0.361): the payload GEP reads
+                    // the CARRIER type — the DECLARED V resolved through the
+                    // active monomorphization — so the GEP matches the carrier
+                    // the value was lifted into (the placeholder asked for the
+                    // i32 placeholder struct, which is not the instantiation's
+                    // carrier).
+                    llvm::StructType* wrapTy = nullableValueStructTy(carrierValTy);
                     recAddr = builder_.CreateStructGEP(
                         wrapTy, box, 1, "dvbxre.nrec.payload");
                 }
