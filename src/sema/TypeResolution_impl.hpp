@@ -1284,6 +1284,19 @@ private:
         // The writing method's own type parameter at this position — the name
         // §14.2's positional rename rewrites.
         std::string_view paramName;
+        // The writing method's OWN type parameters, BY POSITION — the whole
+        // list §14.2's positional rename rewrites: "The two declarations'
+        // method-level type parameters, equal in number, correspond by
+        // position (§11.2's *Generic members*), and the inherited set is read
+        // under the implemented interface's or overridden base's substitution,
+        // its method type parameters renamed positionally".
+        //
+        // The rename is a SIMULTANEOUS substitution of the WHOLE list, not a
+        // rewrite of the parameter that carries the clause alone: the
+        // inherited set's bound may name ANY of the writing method's own type
+        // parameters (`where S: IBox<R>` names the second one), and a legal
+        // restatement may rename any of them.
+        std::vector<std::string_view> methodParams;
     };
 
     // fix #10495: the inherited set for the type parameter at position `gi`
@@ -1294,12 +1307,13 @@ private:
 
     // fix #10495: does the override's own `where` clause restate the
     // inherited set exactly (§14.2's "restated in an equivalent form")?
-    // `derivedParamName` is the override's own type parameter at this
-    // position — the name §14.2's positional rename writes the inherited
-    // method's parameter under.
-    bool restatedSetMatchesInherited(const ast::GenericConstraint* derivedClause,
-                                     const InheritedConstraint& inherited,
-                                     std::string_view derivedParamName);
+    // `derivedParams` is the override's own type parameters, BY POSITION —
+    // §14.2's positional rename writes the writing method's parameter at
+    // position `i` under the override's parameter at position `i`.
+    bool restatedSetMatchesInherited(
+        const ast::GenericConstraint* derivedClause,
+        const InheritedConstraint& inherited,
+        const std::vector<std::string_view>& derivedParams);
 
     // Build the base-class generic substitution map (base class T → the
     // concrete arg the derived class binds it to) for an override pair, e.g.

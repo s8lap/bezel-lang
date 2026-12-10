@@ -108,3 +108,107 @@ BEZEL_TEST(xmod_override_where_restated_inherited_set_10495,
     BEZEL_EXPECT_EQ(r.exitCode, 0);
     BEZEL_EXPECT_EQ(r.stdoutText, std::string("5\n"));
 }
+
+// The §14.2 POSITIONAL rename across the module boundary: the library
+// declares a method with TWO type parameters of its own whose bound names
+// the second one, and the importer's override renames (or swaps) them.
+//
+// §14.2: "The two declarations' method-level type parameters, equal in
+// number, correspond by position (§11.2's *Generic members*), and the
+// inherited set is read under the implemented interface's or overridden
+// base's substitution, ITS METHOD TYPE PARAMETERS RENAMED POSITIONALLY".
+//
+// The library's `M<S, R>` carries `where S: IBox<R>`; `R` is the method's OWN
+// second type parameter, so the inherited set's spelling under the importer's
+// names depends on the rename of BOTH — and the imported set rides the module
+// side table (the loader's reconstruction carries no `where` clause, #8678).
+const char* kLibTwoParams =
+    "module Dep; "
+    "public interface IBox<T> "
+    "  static method Make(): owned T; "
+    "end IBox; "
+    "public class Num: IBox<Num> "
+    "  public constructor() "
+    "  end constructor; "
+    "  public static method Make(): owned Num => new Num(); "
+    "end Num; "
+    "public class G<X> "
+    "  public constructor() "
+    "  end constructor; "
+    "  public virtual method M<S, R>(a: S, b: R): int where S: IBox<R> => 1; "
+    "end G; ";
+
+// The importer renames the parameter the bound NAMES (`R` -> `B`) and
+// restates the clause under the new name — the cross-module twin of R5 in
+// tests/sema/override_where_restated_inherited_set_10495_test.cpp.
+const char* kAppRename =
+    "module App; "
+    "import Dep; "
+    "class D: G<Num> "
+    "  public constructor() "
+    "  end constructor; "
+    "  public override method M<S, B>(a: S, b: B): int where S: IBox<B> => 2; "
+    "end D; "
+    "class P "
+    "  public static method Main(): int "
+    "    var d := new D(); "
+    "    Console.WriteLine(d.M(new Num(), new Num())); "
+    "    return 0; "
+    "  end Main; "
+    "end P; ";
+
+// The importer SWAPS its two type parameters (`M<R, S>`) and restates
+// `where R: IBox<S>` — the cross-module twin of R6.
+const char* kAppSwap =
+    "module App; "
+    "import Dep; "
+    "class D: G<Num> "
+    "  public constructor() "
+    "  end constructor; "
+    "  public override method M<R, S>(a: R, b: S): int where R: IBox<S> => 2; "
+    "end D; "
+    "class P "
+    "  public static method Main(): int "
+    "    var d := new D(); "
+    "    Console.WriteLine(d.M(new Num(), new Num())); "
+    "    return 0; "
+    "  end Main; "
+    "end P; ";
+
+// ---------------------------------------------------------------------------
+// R2 — the imported twin of R5: the importer renames the method type
+// parameter the inherited BOUND names and restates the clause under the new
+// name. The inherited set (the library's `where S: IBox<R>`, read under the
+// importer's substitution) is `where S: IBox<B>` — the set the importer
+// writes.
+//
+// Pre-fix (the cherry-picked 5ac8d3296): REJECTED — the rename covered only
+// the parameter that CARRIES the clause.
+// ---------------------------------------------------------------------------
+BEZEL_TEST(xmod_override_where_restated_inherited_set_10495,
+           importer_restatement_renaming_the_referenced_method_type_parameter_is_admitted) {
+    JitResult r = runAotModules({ModuleSource{"Dep", kLibTwoParams},
+                                  ModuleSource{"App", kAppRename}},
+                                 "App");
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, std::string("2\n"));
+}
+
+// ---------------------------------------------------------------------------
+// R3 — the imported twin of R6: the importer SWAPS its two method type
+// parameters and restates the clause under the swapped names. §14.2's
+// positional rename is a SIMULTANEOUS substitution of the whole list, so the
+// swap is a legal restatement.
+//
+// Pre-fix (the cherry-picked 5ac8d3296): REJECTED.
+// ---------------------------------------------------------------------------
+BEZEL_TEST(xmod_override_where_restated_inherited_set_10495,
+           importer_positional_swap_of_the_method_type_parameters_is_admitted) {
+    JitResult r = runAotModules({ModuleSource{"Dep", kLibTwoParams},
+                                  ModuleSource{"App", kAppSwap}},
+                                 "App");
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, std::string("2\n"));
+}

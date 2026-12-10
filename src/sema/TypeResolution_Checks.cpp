@@ -8081,6 +8081,13 @@ void Resolver::inheritedConstraintForParam(MethodSymbol* derived,
             out.known = true;
             out.imported = &(*iGCs)[gi];
             out.paramName = (*iGCs)[gi].typeParam;
+            // The writing method's own type parameters, by position — the
+            // WHOLE list §14.2's positional rename rewrites. The side table
+            // is aligned positionally with the method's own parameter list
+            // (ModuleLoader: "Aligned positionally with `m->genericParams`"),
+            // and each entry carries that parameter's name.
+            for (const ImportedGenericConstraint& igc : *iGCs)
+                out.methodParams.push_back(igc.typeParam);
             out.subst = std::move(subst);
             return;
         }
@@ -8093,6 +8100,11 @@ void Resolver::inheritedConstraintForParam(MethodSymbol* derived,
             out.known = true;
             out.clause = cc;
             out.paramName = curName;
+            // The writing method's own type parameters, by position — the
+            // WHOLE list §14.2's positional rename rewrites (the clause's own
+            // parameter is only the one at `gi`).
+            for (const ast::GenericParam& gp : curDecl->genericParams)
+                out.methodParams.push_back(gp.name);
             out.subst = std::move(subst);
             return;
         }
@@ -8151,21 +8163,41 @@ void Resolver::inheritedConstraintForParam(MethodSymbol* derived,
 // bounds are compared in that one scope — two class type parameters are told
 // apart by their spelling there (`typeRefEqualSameScope`, #6315), which the
 // blind compare cannot do.
+//
+// §14.2's POSITIONAL rename covers the writing method's WHOLE type-parameter
+// list: "The two declarations' method-level type parameters, equal in number,
+// correspond by position (§11.2's *Generic members*), and the inherited set is
+// read under the implemented interface's or overridden base's substitution,
+// ITS METHOD TYPE PARAMETERS RENAMED POSITIONALLY". The inherited set's bound
+// may name ANY of them (`where S: IBox<R>` names the second one), and a legal
+// restatement may rename any of them — so the rename rewrites the whole list,
+// as ONE SIMULTANEOUS substitution: the writing method's parameter at
+// position `i` becomes the override's parameter at position `i`. A SEQUENTIAL
+// rewrite would not do: a SWAP (`M<S, R>` overridden as `M<R, S>`) would send
+// `S` to `R` and then `R` to `S` again, and the swap is a legal restatement.
 bool Resolver::restatedSetMatchesInherited(
         const ast::GenericConstraint* derivedClause,
         const InheritedConstraint& inherited,
-        std::string_view derivedParamName) {
+        const std::vector<std::string_view>& derivedParams) {
     if (!derivedClause) return true;  // no clause — inherits exactly (legal)
     // The substitution that re-expresses the inherited set in the deriving
     // class's scope: the base chain's class arguments, plus §14.2's
-    // positional rename of the writing method's own type parameter.
+    // positional rename of the writing method's own type parameters.
     std::unordered_map<std::string_view, TypeRef*> subst = inherited.subst;
-    if (!inherited.paramName.empty()) {
+    const std::size_t n = std::min(inherited.methodParams.size(),
+                                   derivedParams.size());
+    for (std::size_t i = 0; i < n; ++i) {
+        const std::string_view from = inherited.methodParams[i];
+        const std::string_view to = derivedParams[i];
+        if (from.empty() || to.empty()) continue;
         // A method's own type parameter shadows a same-named class one
         // (§2.7's scope rule), so the rename REPLACES the class entry.
-        subst.erase(inherited.paramName);
-        if (inherited.paramName != derivedParamName)
-            subst[inherited.paramName] = methodTypeParamRef(ctx_, derivedParamName);
+        subst.erase(from);
+        // A same-spelled parameter needs no entry: the inherited set's
+        // spelling already IS the override's spelling, and the same-scope
+        // compare below reads the two as one.
+        if (from != to)
+            subst[from] = methodTypeParamRef(ctx_, to);
     }
     std::vector<std::string_view> derSpecs, inhSpecs;
     std::vector<TypeRef*> derTypes, inhTypes;
@@ -8514,8 +8546,17 @@ void Resolver::checkOverrideSignatureMatch(MemberSymbol* derivedSym,
         InheritedConstraint inherited;
         inheritedConstraintForParam(derived, base, gi, inherited);
         bool mismatch = false;
-        if (inherited.known)
-            mismatch = !restatedSetMatchesInherited(dc, inherited, dName);
+        if (inherited.known) {
+            // §14.2's positional rename needs BOTH declarations' own type
+            // parameters, by position: the writing method's list (read by
+            // `inheritedConstraintForParam`) and the override's.
+            std::vector<std::string_view> derivedParams;
+            derivedParams.reserve(dDecl->genericParams.size());
+            for (const ast::GenericParam& gp : dDecl->genericParams)
+                derivedParams.push_back(gp.name);
+            mismatch = !restatedSetMatchesInherited(dc, inherited,
+                                                    derivedParams);
+        }
         if (mismatch) {
             ctx_.diagnostics().report(
                 Severity::Error, derived->declLoc,

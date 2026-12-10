@@ -38,6 +38,8 @@
 #include "support/aot_support.hpp"
 #include "test_harness.hpp"
 
+using bezel::test::diagnosticMessageContains;
+using bezel::test::failedAtCompileTimeWithRealLocation;
 using bezel::test::JitResult;
 using bezel::test::runAot;
 using bezel::test::runAotChecked;
@@ -105,6 +107,45 @@ class P
   public static method Main(): int
     var d := new D();
     Console.WriteLine(d.Y(new Num()));
+    return 0;
+  end Main;
+end P;
+)bzl";
+
+// The §14.2 POSITIONAL rename over a method with TWO type parameters of its
+// own — the shape the review's blocker is about.
+//
+// §14.2: "The two declarations' method-level type parameters, equal in
+// number, correspond by position (§11.2's *Generic members*), and the
+// inherited set is read under the implemented interface's or overridden
+// base's substitution, ITS METHOD TYPE PARAMETERS RENAMED POSITIONALLY".
+//
+// `G`'s `M<S, R>` carries `where S: IBox<R>` — the bound names the SECOND of
+// the method's own type parameters, so the inherited set's spelling under the
+// override's names depends on the rename of BOTH, not only of the parameter
+// that carries the clause.
+const char* kTwoParamHead = R"bzl(
+module App;
+public interface IBox<T>
+  static method Make(): owned T;
+end IBox;
+public class Num: IBox<Num>
+  public constructor()
+  end constructor;
+  public static method Make(): owned Num => new Num();
+end Num;
+public class G<X>
+  public constructor()
+  end constructor;
+  public virtual method M<S, R>(a: S, b: R): int where S: IBox<R> => 1;
+end G;
+)bzl";
+
+const char* kTwoParamTail = R"bzl(
+class P
+  public static method Main(): int
+    var d := new D();
+    Console.WriteLine(d.M(new Num(), new Num()));
     return 0;
   end Main;
 end P;
@@ -274,4 +315,138 @@ end P;
     BEZEL_EXPECT_TRUE(r.ran);
     BEZEL_EXPECT_EQ(r.exitCode, 0);
     BEZEL_EXPECT_EQ(r.stdoutText, std::string("5\n"));
+}
+
+// ---------------------------------------------------------------------------
+// R5 — the override renames the METHOD type parameter the BOUND NAMES (the
+// second of the two), and restates the clause under the new name.
+//
+// `G`'s `M<S, R>` carries `where S: IBox<R>`; the override spells its own two
+// type parameters `S` and `B` and restates `where S: IBox<B>`. §14.2's
+// positional rename rewrites the writing method's parameter at position 1
+// (`R`) to the override's parameter at position 1 (`B`), so the inherited set
+// read in `D`'s scope is `where S: IBox<B>` — the SAME set the override
+// writes.
+//
+// Pre-fix (the cherry-picked 5ac8d3296): REJECTED — the rename covered only
+// the parameter that CARRIES the clause (`S`), so `IBox<R>` was compared by
+// spelling against `IBox<B>` and the two differed.
+// ---------------------------------------------------------------------------
+BEZEL_TEST(sema_override_where_restated_inherited_set_10495,
+           restatement_renaming_the_referenced_method_type_parameter_is_admitted) {
+    JitResult r = runAot(std::string(kTwoParamHead) +
+                          R"bzl(
+class D: G<Num>
+  public constructor()
+  end constructor;
+  public override method M<S, B>(a: S, b: B): int where S: IBox<B> => 2;
+end D;
+)bzl" +
+                          kTwoParamTail);
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, std::string("2\n"));
+}
+
+// ---------------------------------------------------------------------------
+// R6 — the POSITIONAL SWAP: the override declares its two type parameters in
+// the opposite order (`M<R, S>`) and restates the clause under the swapped
+// names (`where R: IBox<S>`).
+//
+// §14.2's positional rename is a SIMULTANEOUS substitution of the whole
+// list: the writing method's parameter at position 0 (`S`) becomes the
+// override's at position 0 (`R`) and the one at position 1 (`R`) becomes the
+// override's at position 1 (`S`). The inherited set read in `D`'s scope is
+// then `where R: IBox<S>` — the SAME set the override writes. A SEQUENTIAL
+// rewrite would send `S` to `R` and then `R` back to `S`, and the swap — a
+// legal restatement — would be refused.
+//
+// Pre-fix (the cherry-picked 5ac8d3296): REJECTED.
+// ---------------------------------------------------------------------------
+BEZEL_TEST(sema_override_where_restated_inherited_set_10495,
+           positional_swap_of_the_method_type_parameters_is_admitted) {
+    JitResult r = runAot(std::string(kTwoParamHead) +
+                          R"bzl(
+class D: G<Num>
+  public constructor()
+  end constructor;
+  public override method M<R, S>(a: R, b: S): int where R: IBox<S> => 2;
+end D;
+)bzl" +
+                          kTwoParamTail);
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, std::string("2\n"));
+}
+
+// ---------------------------------------------------------------------------
+// R7 — the SWAPPED but WRONG restatement: the override swaps its two type
+// parameters (`M<R, S>`) and restates `where R: IBox<R>` — the bound names
+// the parameter that CARRIES the clause instead of the other one.
+//
+// The inherited set read in `D`'s scope is `where R: IBox<S>` (the base's
+// `IBox<R>` under the positional rename); the override writes `IBox<R>`, a
+// DIFFERENT set — §14.2: "A **differing** clause — added, removed, narrowed,
+// or widened relative to the inherited set — is a compile error".
+//
+// Pre-fix (the cherry-picked 5ac8d3296): ADMITTED — the partial rename
+// compared `IBox<R>` (the base's spelling, unrenamed) with `IBox<R>` (the
+// override's) and found them equal, so the wrong set passed. This row is the
+// pre-existing hole the review named (its g2 probe); the positional rename
+// closes it.
+// ---------------------------------------------------------------------------
+BEZEL_TEST(sema_override_where_restated_inherited_set_10495,
+           swapped_wrong_restatement_is_rejected) {
+    JitResult r = runAot(std::string(kTwoParamHead) +
+                          R"bzl(
+class D: G<Num>
+  public constructor()
+  end constructor;
+  public override method M<R, S>(a: R, b: S): int where R: IBox<R> => 2;
+end D;
+)bzl" +
+                          kTwoParamTail);
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(
+        r, "restates a `where R: ...` clause that differs from the inherited "
+           "constraint set"));
+    BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
+}
+
+// ---------------------------------------------------------------------------
+// R8 — the same shape as R5 over a loop of 200 calls, on the CHECKED AOT path
+// (ASan over the generated code): 200 allocations the compiler must discharge,
+// so a disposal the rename disturbed would show up as 200 leaked allocations.
+//
+// Pre-fix (the cherry-picked 5ac8d3296): REJECTED at compile time, exactly as
+// R5.
+// ---------------------------------------------------------------------------
+BEZEL_TEST(sema_override_where_restated_inherited_set_10495,
+           renamed_referenced_parameter_restatement_over_200_calls_leaks_nothing) {
+    JitResult r = runAotChecked(std::string(kTwoParamHead) +
+                                 R"bzl(
+class D: G<Num>
+  public constructor()
+  end constructor;
+  public override method M<S, B>(a: S, b: B): int where S: IBox<B> => 2;
+end D;
+class P
+  public static method Main(): int
+    var d := new D();
+    var total := 0;
+    for var i in 0..<200 do
+      total := total + d.M(new Num(), new Num());
+    end for;
+    Console.WriteLine(total);
+    return 0;
+  end Main;
+end P;
+)bzl");
+    BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(r));
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, std::string("400\n"));
+    BEZEL_EXPECT_TRUE(diagnosticText(r).find("ERROR: AddressSanitizer") ==
+                      std::string::npos);
+    assertNoLeak(r);
 }
