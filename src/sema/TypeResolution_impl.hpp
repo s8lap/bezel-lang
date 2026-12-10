@@ -498,6 +498,16 @@ private:
     // checkEnumRestrictions/checkChoiceRestrictions already reject any
     // indexer on those two kinds outright, regardless of body; running
     // this arm on them as well would double-report a bare one.
+    // fix #10526 (§11.2, Appendix A.4, v0.361): the §11.2 half of this
+    // rule reaches the interface's PROPERTY / INDEXER accessors too — an
+    // interface member "has no body" (§11.2), and Appendix A.4's
+    // IfaceProperty / IfaceIndexer commentary says the `;`-terminated
+    // AccessorBody is "enforced semantically". The grammar over-admits
+    // (the interface arm of Parser::parseInterfaceMember shares the class
+    // side's parsePropertyAccessor()), so a body parsed and was SILENTLY
+    // IGNORED. Read here, per accessor, off each accessor's own
+    // `PropertyAccessorBodyKind` — the same raw AST fact the #4110 arm
+    // reads — with the interface-METHOD arm's wording reused.
     void checkMethodBodies();
 
     void checkTypeMethodBodies(TypeSymbol* t);

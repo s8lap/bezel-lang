@@ -1129,13 +1129,19 @@ void Resolver::checkTypeMethodBodies(TypeSymbol* t) {
         // (bodyKind, the `abstract` modifier) the method arm above reads.
         // Interface indexer signatures are the interface's WHOLE contract
         // (§23.4: "Indexers may be declared in interfaces with the
-        // body-less form") and stay excluded exactly like the interface
-        // method arm's `continue` above, but only on the ACCEPT side --
-        // unlike §11.2 for methods, §23.4 does not forbid an interface
-        // indexer from carrying a body, so mirroring that half of the
-        // method rule here would be a new, unrelated rejection outside
-        // this issue's scope (left to a separate issue if it is ever
-        // measured to be live).
+        // body-less form") and stay excluded from THIS rule exactly like the
+        // interface method arm's `continue` above -- but only on the ACCEPT
+        // side: the ACCEPTED interface shape is the body-less one, and a
+        // body on an interface member is rejected outright by the #10526 arm
+        // below (§11.2: "Interface members are implicitly public, have no
+        // body, and end with `;`"; Appendix A.4's IfaceProperty /
+        // IfaceIndexer commentary says the `;`-terminated AccessorBody is
+        // "enforced semantically"). #4101's own comment left that half open
+        // -- "§23.4 does not forbid an interface indexer from carrying a
+        // body ... left to a separate issue if it is ever measured to be
+        // live" -- and #10526 is that measurement: it WAS live (the body
+        // parsed and was then silently ignored), so the interface's indexer
+        // arm now rejects it.
         //
         // Without this check, `public property [i: int]: int;` (no
         // accessors, no `abstract`) compiled clean and reached codegen,
@@ -1145,7 +1151,56 @@ void Resolver::checkTypeMethodBodies(TypeSymbol* t) {
         // degrade-disposition fallback -- an "internal:" stderr note at
         // runtime instead of a compile-time rejection naming the rule.
         auto* ps = dynamic_cast<PropertySymbol*>(m);
-        if (!ps || !ps->isIndexer || isInterface) continue;
+        if (!ps) continue;
+        // fix #10526 (§11.2, Appendix A.4, v0.361): an INTERFACE property's
+        // or indexer's accessor carries the `;`-terminated AccessorBody —
+        // §11.2: "Interface members are implicitly public, have no body, and
+        // end with `;`." The A.4 IfaceProperty / IfaceIndexer commentary says
+        // the rule is "enforced semantically", and the GRAMMAR over-admits:
+        // the interface arm of Parser::parseInterfaceMember shares the class
+        // side's parsePropertyAccessor(), so `get => 1;` parsed — and the
+        // body was SILENTLY IGNORED: a read through the interface returned
+        // the IMPLEMENTING type's value and the author's own body never ran.
+        // Bezel has no default interface implementations (rationale §17.4),
+        // so there is nothing for such a body to mean.
+        //
+        // The wording and the report shape mirror the interface-METHOD arm
+        // above ("interface method `X` may not have a body (§11.2)"); only the
+        // member kind differs. Each offending accessor is reported on its
+        // own, at that accessor's own body, so the reader sees which accessor
+        // is at fault.
+        if (isInterface) {
+            // SEAM-ACCESSOR: `ps` is a member of the locally-declared `t`
+            // (forEachTypeAndNested, #3574); the body-presence check is
+            // declaration-site only (#3152), matching the method arm above.
+            auto* pd = dynamic_cast<const ast::PropertyDecl*>(ps->decl);
+            if (!pd) continue;
+            for (const auto& acc : pd->accessors) {
+                if (acc.bodyKind == ast::PropertyAccessorBodyKind::Abstract)
+                    continue;
+                // Point at the accessor's own BODY — the `=>`'s right-hand
+                // side — rather than at the whole member; fall back to the
+                // member's own location for a body that carries no span of
+                // its own (an empty `=> do end` block).
+                SourceLocation where = ps->declLoc;
+                if (acc.exprBody)
+                    where = acc.exprBody->span.begin;
+                else if (!acc.stmts.empty())
+                    where = acc.stmts.front()->span.begin;
+                ctx_.diagnostics().report(
+                    Severity::Error, where,
+                    ps->isIndexer
+                        ? std::string("interface indexer may not have a body "
+                                      "— the accessor body would be silently "
+                                      "ignored (§11.2)")
+                        : std::string("interface property `") +
+                              std::string(ps->name) +
+                              "` may not have a body — the accessor body would "
+                              "be silently ignored (§11.2)");
+            }
+            continue;
+        }
+        if (!ps->isIndexer) continue;
         // fix #4111 (§10.5/§35.1, v0.298): an indexer on an enum or choice
         // body is already unconditionally rejected regardless of body
         // presence — checkEnumRestrictions's and checkChoiceRestrictions's
