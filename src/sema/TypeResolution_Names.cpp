@@ -17,6 +17,8 @@
                                        // exported types, and Appendix C.1's arity error — the ONE
                                        // rule the expression position applies too (#10446)
 #include "sema/SubstArgs.hpp"  // fix #4212: shared generic-substitution walker (§14.1 / §27.8, v0.298)
+#include "sema/TypeSpelling.hpp"  // fix #10597: spellTypeRefWithArgs — the §14.2 bound
+                                  // spelling (head AND type arguments)
 
 namespace bezel::sema {
 
@@ -7595,11 +7597,50 @@ void Resolver::resolveNamed(const ast::Type& t, Scope* scope, TypeRef& ref) {
                                     }
                                 }
                                 if (!satisfied) {
+                                    // fix #10597 (§14.2 *Constraints* /
+                                    // §14.1 *Instantiation and its site*,
+                                    // v0.361): the bound as the constraint
+                                    // DECLARES it — the head AND its type
+                                    // arguments.
+                                    //
+                                    // `IBox<string>` IS an instantiation
+                                    // (§14.1: "An instantiation of a generic
+                                    // declaration is the constructed type or
+                                    // constructed member obtained by
+                                    // substituting type arguments for its
+                                    // type parameters"), so §14.2's
+                                    // diagnostic names it WHOLE: the head
+                                    // alone (`IBox`) admits a DIFFERENT set
+                                    // of substitutions, so the reader cannot
+                                    // tell WHICH constraint was violated.
+                                    //
+                                    // The DECLARED branch used to spell the
+                                    // HEAD ONLY, while the IMPORTED branch
+                                    // of the same block appended the type
+                                    // arguments — the two branches of ONE
+                                    // spelling disagreed, and this path was
+                                    // a THIRD, independent copy of the
+                                    // defect #10454 reports for the call
+                                    // and declaration sites.
+                                    //
+                                    // The tree's ONE speller
+                                    // (spellTypeRefWithArgs,
+                                    // src/sema/TypeSpelling.hpp) is what the
+                                    // other §14.2 sites read, so the same
+                                    // bound is spelled the same way
+                                    // everywhere.
                                     std::string boundName;
                                     if (bound->kind == TypeRef::Kind::Named) {
                                         if (bound->declaration) {
-                                            boundName = bound->declaration->name;
+                                            boundName =
+                                                spellTypeRefWithArgs(bound);
                                         } else if (!bound->importedName.empty()) {
+                                            // The IMPORTED head keeps its
+                                            // IMPORTED spelling —
+                                            // `spellTypeRefWithArgs` spells a
+                                            // declaration-less bound by
+                                            // `headName()`, which is not the
+                                            // imported spelling.
                                             boundName = bound->importedName;
                                             if (!bound->genericArgs.empty()) {
                                                 std::string withArgs = boundName + "<";
