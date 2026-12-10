@@ -16836,8 +16836,7 @@ void ExprTC::visitChildren(const ast::Expr& e) {
         // callee's own type parameter (§14.5 phase 2: "For each
         // lambda-literal argument in argument order: the bindings
         // established so far are substituted into its parameter's function
-        // type").  It says WHICH arguments phase 2 types, NOT when they are
-        // visited: the ORDER rule below is a separate thing (fix #10444).
+        // type").  It says WHICH arguments phase 2 types.
         //
         // `deferredLam2[i]`: argument `i` is a phase-2 lambda AND the call
         // is visited in the DEFERRED order (the phase-2 lambdas after the
@@ -16853,22 +16852,28 @@ void ExprTC::visitChildren(const ast::Expr& e) {
         // had not been visited yet, and their phase-1 bindings were unknown.
         // The phase-2 decision was then taken with an INCOMPLETE binding
         // set: the phase-2 failure was never reported, the lambda was left
-        // UNTYPED, and the program was compiled clean and SEGFAULTED (the
-        // issue's literal repro).  So the two are SEPARATE from here on:
-        // `phase2Lam2` says which arguments phase 2 types, and the ORDER
-        // rule says when they are visited.
+        // UNTYPED, and the program was compiled clean and SEGFAULTED (that
+        // issue's literal repro).  #10444's fix split the call's arguments
+        // into SEGMENTS (the arguments between two inline `out`
+        // declarations) and visited each segment's phase-2 lambdas after
+        // that segment's phase-1 arguments.
+        //
+        // fix #10551 (§14.5 phase 1 / phase 2, §22.4, v0.361): the SEGMENT
+        // order still visited a lambda in an EARLIER segment before the
+        // LATER segment's arguments, so a binding argument that follows an
+        // inline `out` declaration was unknown at the lambda's turn: the
+        // lambda's parameter type stayed OPEN, the lambda was lowered at the
+        // placeholder and the module failed IR verification (MALFORMED IR).
+        // So the phase-2 lambdas are deferred for EVERY call now — the
+        // order §14.5 states — and the #8394 scope rule (a lambda that
+        // PRECEDES an inline `out` declaration textually must not see the
+        // name that declaration puts in scope) is kept by HIDING that name
+        // while such a lambda's body is typed (`inlineOutNames2` below).
         std::vector<char> phase2Lam2(ce->args.size(), 0);
         std::vector<char> deferredLam2(ce->args.size(), 0);
         std::vector<std::size_t> argOrder2;
         argOrder2.reserve(ce->args.size());
-        // The call carries an inline `out` declaration or an `out _`
-        // discard — the ORDER rule's own trigger.
-        bool orderKeptTextual2 = false;
-        for (const auto& ea : ce->args)
-            if (isOutDeclModifier2(ea.modifier) || !ea.value)
-                orderKeptTextual2 = true;
         {
-            bool mayDefer = phase2Eligible2 && !orderKeptTextual2;
             // fix #10061: argument `i`'s formal is the one it BINDS.
             for (std::size_t i = 0; phase2Eligible2 && i < ce->args.size(); ++i) {
                 const std::size_t fi = formalIndexOf2(i);
@@ -16886,47 +16891,47 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                 for (const auto& fp : ft->funcParams)
                     if (mentionsOwnGeneric(fp.type)) phase2Lam2[i] = 1;
             }
-            for (std::size_t i = 0; i < ce->args.size(); ++i)
-                if (phase2Lam2[i] && mayDefer) deferredLam2[i] = 1;
-            // The ORDER.  An inline `out` declaration puts a name in scope,
-            // and it must not be visible to a lambda that PRECEDES it
-            // textually — so the arguments are visited in SEGMENTS: the
-            // arguments between two inline `out` declarations form a
-            // segment, each segment is visited with its PHASE-1 arguments
-            // first (§14.5's phase order: phase 1 completes over the
-            // arguments before phase 2 types the lambda-literal ones) and
-            // its phase-2 lambdas after, and the inline `out` declarations
-            // keep their textual place between the segments.  A call with
-            // no inline `out` declaration is ONE segment, so its order is
-            // the deferred one it always was.
+            // The ORDER.  The phase-2 lambdas are visited AFTER the call's
+            // other arguments — §14.5's phase order: "phase 1 (Argument-driven
+            // unification) completes over ALL the arguments BEFORE phase 2
+            // (Function-typed arguments, left to right) starts".  So the
+            // bindings phase 1 establishes over every argument are known at
+            // the lambda's turn, and the lambda's parameter type is closed.
             //
-            // fix #10444: the phase-2 lambdas of a segment are visited
-            // after that segment's phase-1 arguments, so the bindings
-            // §14.5 phase 1 establishes for them are available at their
-            // turn — which is what the phase-2 decision needs.
-            std::vector<std::size_t> segPlain;
-            std::vector<std::size_t> segLam;
-            auto flushSegment = [&]() {
-                for (std::size_t i : segPlain) argOrder2.push_back(i);
-                for (std::size_t i : segLam) argOrder2.push_back(i);
-                segPlain.clear();
-                segLam.clear();
-            };
-            for (std::size_t i = 0; i < ce->args.size(); ++i) {
-                if (isOutDeclModifier2(ce->args[i].modifier)) {
-                    // An inline `out` declaration ends the segment: it is
-                    // visited after this segment's lambdas (so an EARLIER
-                    // lambda's body does not see the name it puts in scope,
-                    // #8394) and before the next segment's (so a LATER
-                    // lambda's body does, §22.4).
-                    flushSegment();
-                    argOrder2.push_back(i);
-                    continue;
-                }
-                if (phase2Lam2[i]) segLam.push_back(i);
-                else segPlain.push_back(i);
-            }
-            flushSegment();
+            // fix #10444 (§14.5 phase 1 / phase 2, v0.361): the ORDER rule
+            // used to switch the phase-2 machinery OFF for the WHOLE call —
+            // an inline `out` declaration (or an `out _` discard) anywhere in
+            // the call meant the phase-2 lambdas were visited in TEXTUAL
+            // order, at a turn where the arguments AFTER them had not been
+            // visited yet, so their phase-1 bindings were unknown: the
+            // phase-2 failure was never reported, the lambda was left UNTYPED
+            // and the program was compiled clean and SEGFAULTED.  #10444's
+            // fix split the call's arguments into SEGMENTS (the arguments
+            // between two inline `out` declarations) and visited each
+            // segment's phase-2 lambdas after that segment's phase-1
+            // arguments.
+            //
+            // fix #10551 (§14.5 phase 1 / phase 2, §22.4, v0.361): the
+            // SEGMENT order still visited a lambda in an EARLIER segment
+            // before the LATER segment's arguments, so a binding argument
+            // that FOLLOWS an inline `out` declaration
+            // (`G.Two(lambda(v) => v.Length, out var n, "hello")`, whose
+            // `T := string` comes from the `"hello"`) was unknown at the
+            // lambda's turn: the lambda's parameter type stayed OPEN, the
+            // lambda was lowered at the placeholder, and the module failed
+            // IR verification (MALFORMED IR — the issue's literal repro).
+            // So the phase-2 lambdas are deferred for EVERY call — the order
+            // §14.5 states — and the #8394 scope rule (a lambda that
+            // PRECEDES an inline `out` declaration textually must not see
+            // the name that declaration puts in scope) is kept by HIDING
+            // that name while such a lambda's body is typed (see
+            // `inlineOutNames2` below).
+            for (std::size_t i = 0; i < ce->args.size(); ++i)
+                if (phase2Lam2[i]) deferredLam2[i] = 1;
+            for (std::size_t i = 0; i < ce->args.size(); ++i)
+                if (!phase2Lam2[i]) argOrder2.push_back(i);
+            for (std::size_t i = 0; i < ce->args.size(); ++i)
+                if (phase2Lam2[i]) argOrder2.push_back(i);
         }
         // Does codegen's monomorphization bind a callee type parameter from
         // `decl` (a formal's declared type) against `actual` (the argument's
@@ -17072,16 +17077,8 @@ void ExprTC::visitChildren(const ast::Expr& e) {
             return false;
         };
         // (2) TYPING.
-        // `phase1Complete`: the phase-1 bindings are COMPLETE — every
-        // argument of the call has been visited, so the bindings §14.5
-        // phase 1 establishes over ALL of them are known.  The phase-2
-        // decision needs them complete (§14.5's phase order: phase 1
-        // completes over ALL the arguments BEFORE phase 2 starts), and the
-        // phase-2 pass that runs after the call's arguments have been
-        // visited (fix #10444) is the one that has them.
         auto inferredFnParamType2 =
-            [&](std::size_t pos, TypeRef* pt,
-                bool phase1Complete = false) -> TypeRef* {
+            [&](std::size_t pos, TypeRef* pt) -> TypeRef* {
             if (!phase2Eligible2) return nullptr;
             // fix #10061: `pos` is the lambda's ARGUMENT index (written
             // order, which is phase 2's order); each argument's FORMAL is the
@@ -17093,15 +17090,14 @@ void ExprTC::visitChildren(const ast::Expr& e) {
             // was deferred to phase 2; reading a later argument's type
             // otherwise would read whatever an earlier visit left behind.
             //
-            // fix #10444 (§14.5 phase 1 / phase 2, v0.361): the ORDER rule
-            // visits the call's arguments in SEGMENTS, and a segment's
-            // phase-2 lambdas are visited after that segment's phase-1
-            // arguments — so the phase-1 bindings of the arguments that
-            // FOLLOW the lambda textually are known at its turn, exactly as
-            // in the deferred order.  `phase2Lam2[pos]` is that condition;
-            // `phase1Complete` is the phase-2 pass that runs after EVERY
-            // argument of the call has been visited.
-            const bool phase1Done = phase2Lam2[pos] || phase1Complete;
+            // fix #10551 (§14.5 phase 1 / phase 2, v0.361): the phase-2
+            // lambdas are deferred for EVERY call now, so the phase-1
+            // bindings of the arguments that FOLLOW the lambda textually
+            // are known at its turn — across an inline `out` declaration's
+            // segment split too (§14.5's phase order: phase 1 completes
+            // over ALL the arguments before phase 2 starts).
+            // `deferredLam2[pos]` is that condition.
+            const bool phase1Done = deferredLam2[pos];
             // fix #10074 (§14.5 *Scope*, §26.5, v0.361): "Extension-block-level
             // parameters are inferred from the receiver first; the resulting
             // substitution is in force while the method-level parameters are
@@ -17234,7 +17230,7 @@ void ExprTC::visitChildren(const ast::Expr& e) {
             // each is looked up in the call's own binding map (`inferred`,
             // §14.5 phase 1/phase 2): a callee type parameter with NO
             // binding there is still free at this argument's turn.
-            if (deferredLam2[pos] || phase1Complete) {
+            if (deferredLam2[pos]) {
                 TypeRef* substPt = substituteReturnType(pt, inferred);
                 if (substPt && substPt->kind == TypeRef::Kind::Function) {
                     const ast::LambdaExpr* lam =
@@ -17408,17 +17404,12 @@ void ExprTC::visitChildren(const ast::Expr& e) {
         };
         // fix #10061: `pos` is the lambda's ARGUMENT index; the formal it is
         // typed against is the one that argument BINDS (§22.5).
-        // `phase1Complete` — see `inferredFnParamType2` (fix #10444): the
-        // phase-1 bindings of the call's arguments are complete, so the
-        // phase-2 decision can be taken.
-        auto formalFnParamType2 =
-            [&](std::size_t pos, bool phase1Complete = false) -> TypeRef* {
+        auto formalFnParamType2 = [&](std::size_t pos) -> TypeRef* {
             if (!calleeMd2 && !calleeMs2) return nullptr;
             TypeRef* pt = formalOutParamType2(formalIndexOf2(pos));
             if (!calleeOwnGenericNames.empty() && pt &&
                 pt->kind == TypeRef::Kind::Function) {
-                if (TypeRef* inferredPt =
-                        inferredFnParamType2(pos, pt, phase1Complete))
+                if (TypeRef* inferredPt = inferredFnParamType2(pos, pt))
                     return inferredPt;
                 // narrow #8394 (§14.5 *Explicit lists are all-or-nothing*,
                 // v0.357): "When a full explicit list is supplied, no
@@ -17457,6 +17448,18 @@ void ExprTC::visitChildren(const ast::Expr& e) {
             }
             return pt;
         };
+        // fix #10551 (§14.5, §22.4, #8394, v0.361): the inline `out`
+        // declarations of this call, each with the argument it was written
+        // at.  An inline `out` declaration puts a name in scope, and a
+        // lambda that PRECEDES it textually must not see that name
+        // (#8394's scope rule) — but the phase-2 lambdas are visited after
+        // the call's other arguments, so the name is HIDDEN while such a
+        // lambda's body is typed (and restored after it).
+        struct InlineOutName2 {
+            std::size_t pos;
+            std::string_view name;
+        };
+        std::vector<InlineOutName2> inlineOutNames2;
         std::size_t pos2 = 0;
         for (const std::size_t argIdx2 : argOrder2) {
             const auto& a = ce->args[argIdx2];
@@ -18584,7 +18587,42 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                      a.modifier == "out owned var")
                         ? a.value.get()
                         : nullptr;
+                // fix #10551 (§22.4, #8394, v0.361): an inline `out`
+                // declaration puts a name in scope, and a lambda that
+                // PRECEDES it textually must not see that name.  The
+                // phase-2 lambdas are visited after the call's other
+                // arguments, so the names declared AFTER this lambda are
+                // hidden while its body is typed — and restored after it.
+                // The name the declaration puts in scope is a local of
+                // this scope, so hiding it restores the lookup the
+                // textual order gave the body: the enclosing scope's name
+                // of that name, if it has one.
+                //
+                // The declaration's own argument is recorded here — the
+                // symbol it declares was registered above (before the
+                // argument's own visit, so a later argument can read it).
+                if (isOutDeclModifier2(a.modifier) && a.value) {
+                    if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(
+                                   a.value.get()))
+                        inlineOutNames2.push_back(
+                            {argIdx2, std::string_view(id->name)});
+                }
+                std::vector<std::pair<std::string_view, Symbol*>>
+                    hiddenOutNames2;
+                Scope* argScope2 = currentScope_;
+                if (deferredLam2[argIdx2] && argScope2) {
+                    for (const auto& io : inlineOutNames2) {
+                        if (io.pos <= argIdx2) continue;
+                        auto it = argScope2->names.find(io.name);
+                        if (it == argScope2->names.end()) continue;
+                        hiddenOutNames2.push_back({io.name, it->second});
+                        argScope2->names.erase(it);
+                    }
+                }
                 visitExpr(*a.value);
+                if (argScope2)
+                    for (const auto& h : hiddenOutNames2)
+                        argScope2->names[h.first] = h.second;
                 refOutArgTargetNode_ = savedRefOut;
                 // fix #8270 (§14.1 / §14.5, stdlib §2.1, v0.355): the CALL
                 // ARGUMENT position is a VALUE position, exactly like the
@@ -18815,47 +18853,35 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                 checkRefOutOperandCategory(a, formalMod);
             }
         }
-        // fix #10444 (§14.5 phase 1 / phase 2, §27.4, §22.5, v0.361): the
-        // phase-2 DECISION for a call whose arguments the ORDER rule kept in
-        // the TEXTUAL order — a call carrying an inline `out` declaration or
-        // an `out _` discard — is taken HERE, after EVERY argument of the
-        // call has been visited, with the phase-1 bindings computed over ALL
-        // of them.
+        // fix #10551 (§14.5 phase 1 / phase 2, §27.4, §22.5, v0.361): the
+        // phase-2 DECISION for every call is now taken at the LAMBDA's own
+        // turn — the phase-2 lambdas are visited after the call's other
+        // arguments, so the phase-1 bindings computed over ALL of them are
+        // known there (§14.5's phase order: phase 1 completes over ALL the
+        // arguments before phase 2 starts).
         //
-        // WHY.  §14.5's phase order is "phase 1 (Argument-driven
-        // unification) completes over ALL the arguments BEFORE phase 2
-        // (Function-typed arguments, left to right) starts".  The ORDER
-        // rule (#8394) keeps the textual order for a call carrying an inline
-        // `out` declaration — it puts a name in scope, and visiting it
-        // before an earlier lambda would let that lambda's body see it —
-        // so at a lambda's own turn the arguments AFTER it textually had not
-        // been visited yet and their phase-1 bindings were UNKNOWN.  The
-        // phase-2 decision was then taken with an INCOMPLETE binding set:
-        // the phase-2 failure was never reported, the lambda was left
-        // UNTYPED, the program was compiled clean and the binary SEGFAULTED
-        // (the issue's literal repro:
+        // fix #10444 (§14.5 phase 1 / phase 2, §27.4, §22.5, v0.361) took
+        // the decision for a call carrying an inline `out` declaration (or an
+        // `out _` discard) HERE instead — after EVERY argument of the call
+        // had been visited — because the ORDER rule kept that call's
+        // arguments in the TEXTUAL order, so at a lambda's own turn the
+        // arguments AFTER it textually had not been visited yet and their
+        // phase-1 bindings were UNKNOWN: the phase-2 failure was never
+        // reported, the lambda was left UNTYPED, the program was compiled
+        // clean and the binary SEGFAULTED (that issue's literal repro:
         // `G.Two2(lambda(r) => (r + 1).ToString(), lambda(v) => v * 10, 3,
-        // out var n)`).
+        // out var n)`).  With the phase-2 lambdas deferred for EVERY call
+        // (fix #10551), that pass is redundant — and it would report the
+        // same failure a SECOND time, so it is removed with it.
         //
-        // The report is the one #10073's fix reports, at the lambda whose
-        // substituted parameter type is still open at its own turn: it names
-        // the lambda's parameter and the open type parameter, and gives the
-        // remedies §14.5's closing sentence lists.  It is made only where
-        // the call is ACCEPTED otherwise — the open type parameter must be
-        // one a LATER lambda-literal argument binds — so the "cannot infer
-        // the type argument" verdicts for a call whose open parameter is
-        // bound by nothing are unchanged.
-        //
-        // The pass runs only where the deferred order did not: in the
-        // deferred order the phase-2 lambdas are visited after the call's
-        // other arguments, so their own turn already carries the complete
-        // phase-1 bindings and the report is made there (`deferredLam2`).
-        if (orderKeptTextual2 && phase2Eligible2) {
-            for (std::size_t pos2 = 0; pos2 < ce->args.size(); ++pos2) {
-                if (!phase2Lam2[pos2]) continue;
-                formalFnParamType2(pos2, /*phase1Complete=*/true);
-            }
-        }
+        // The report itself is the one #10073's fix reports, at the lambda
+        // whose substituted parameter type is still open at its own turn: it
+        // names the lambda's parameter and the open type parameter, and
+        // gives the remedies §14.5's closing sentence lists.  It is made
+        // only where the call is ACCEPTED otherwise — the open type
+        // parameter must be one a LATER lambda-literal argument binds — so
+        // the "cannot infer the type argument" verdicts for a call whose open
+        // parameter is bound by nothing are unchanged.
     } else if (auto* nc = dynamic_cast<const ast::NullCondCallExpr*>(&e)) {
         if (nc->callee) visitExpr(*nc->callee);
         for (const auto& a : nc->args) {
