@@ -39,14 +39,23 @@
 # found it (both are checked, and both are printed).
 #
 # THE DIRTY REFUSAL COMES FIRST.  It is a CORRECTNESS refusal (it protects
-# the lane's uncommitted work), so it is reported BEFORE the new options'
-# argument errors: a lane with uncommitted work and a typo in a new option
-# must be told that its work is at risk, not that its argument is malformed.
+# the lane's uncommitted work), so it is the FIRST refusal the tool reports:
+# before the argument errors, before the required-argument checks, before the
+# repository checks and before the test-side-file checks.  A lane with
+# uncommitted work must be told that its work is at risk, whatever else is
+# wrong with the invocation.
 # MEASURED (#10410): the banked tool reported the parse error first, so the
-# correctness refusal never reached the caller.  The two new options'
-# "needs a value" arms are therefore DEFERRED past the dirty check (see
-# DEFERRED_ARG_ERROR below), and the expected-row FORM check lives with the
-# other claim checks, which are already after the dirty check.
+# correctness refusal never reached the caller.  MEASURED (#10411, rev-n131's
+# table): the dirty check still sat AFTER 18 `die2` refusal sites, so 10 of
+# the 13 reachable refusal paths reported their OWN error instead of the DIRTY
+# refusal -- on the tip exactly as on the base.  The check is therefore MOVED
+# to the first refusal path (#10411).
+# The harm was BOUNDED -- the tool never mutates the tree before the dirty
+# check, and the per-file manifest is byte-identical on every path, on both
+# tools -- so this is a DIAGNOSTIC-ORDER defect, not a destruction defect.
+# The two new options' "needs a value" arms stay DEFERRED (see
+# DEFERRED_ARG_ERROR below), but no longer as a dirty-guard: they are deferred
+# to keep the order the banked tool shipped.
 #
 # USAGE.
 #   scripts/fail_without.sh <base> <sha> <filter> --expect-base <ref>
@@ -170,6 +179,50 @@ die3() { printf '%s: MISCLAIMED: %s\n' "$PROG" "$*" >&2; exit 3; }
 # arming the trap cannot change any exit code.
 trap 'rc=$?; [ -n "${BEZEL_FAIL_WITHOUT_COPY:-}" ] && rm -f -- "$BEZEL_FAIL_WITHOUT_COPY"; exit $rc' EXIT
 
+# --- the DIRTY-TREE refusal comes FIRST --------------------------------------
+# It is a CORRECTNESS refusal: step 6 of the proof runs 'git reset --hard
+# HEAD', which would DESTROY the lane's uncommitted work.  So it is the FIRST
+# refusal this tool reports -- before the argument errors, before the
+# required-argument checks, before the repository checks and before the
+# test-side-file checks -- so that a lane with uncommitted work is ALWAYS told
+# that its work is at risk, whatever else is wrong with the invocation.
+#
+# MEASURED (#10411): on the banked tool the dirty check sat AFTER 18 `die2`
+# refusal sites, so 10 of the 13 reachable refusal paths reported their OWN
+# error instead of the DIRTY refusal.  The harm was BOUNDED -- the tool never
+# mutates the tree before the dirty check, and the per-file manifest is
+# byte-identical on every path -- so this is a DIAGNOSTIC-ORDER defect, not a
+# destruction defect; but a lane with uncommitted work must not be told about
+# an argument it can fix while the refusal that protects its work goes
+# unreported.
+#
+# THE REPO ROOT IS RESOLVED QUIETLY HERE.  The loud resolution (and its "not
+# inside a git worktree" refusal) stays where it was, further down, so a
+# CLEAN-tree invocation reports exactly what it reported before: there is no
+# behaviour flip on the clean path.  When there is no worktree there is no
+# dirty tree, so nothing is masked.
+#
+# THE ONLY THINGS STILL AHEAD OF IT, so a reader knows what can mask the
+# refusal: the tool's own self-copy preamble (it cannot find itself, mktemp
+# failed, the copy failed) and the `--help` arm.  The first three are the
+# tool failing to RUN at all -- there is no invocation to refuse -- and
+# `--help` asks for the usage, which the DIRTY refusal answers as well: the
+# exit code is 2 either way, and the usage is printed as soon as the tree is
+# clean.  MEASURED (#10411): on a CLEAN tree the `--help` arm prints the same
+# usage and exits 2 as it always did.
+dirt_root="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+if [ -n "$dirt_root" ]; then
+  status_before="$(cd "$dirt_root" 2>/dev/null && git status --short 2>&1)"
+  if [ -n "$status_before" ]; then
+    say "REFUSING to run: the working tree is DIRTY."
+    say "  Step 6 of the proof runs 'git reset --hard HEAD', which would DESTROY"
+    say "  the uncommitted work listed below.  Commit it (or move it aside) first."
+    printf '%s\n' "$status_before" | sed 's/^/    /' >&2
+    exit 2
+  fi
+fi
+# (end of the DIRTY-TREE refusal)
+
 usage() {
   cat >&2 <<EOF
 usage: scripts/fail_without.sh <base> <sha> <filter> --expect-base <ref>
@@ -201,12 +254,14 @@ EXPECT_BASE=""; EXPECT_ROW=""
 TEST_FILES=()
 positional=0
 # DEFERRED_ARG_ERROR holds the FIRST argument error the two NEW options
-# (#10404's) ran into.  It is NOT reported here: it is reported AFTER the
-# dirty-tree refusal (see THE DIRTY REFUSAL COMES FIRST above), because the
-# dirty refusal is the CORRECTNESS refusal and must never be masked by an
-# argument error.  MEASURED (#10410): the banked tool reported the parse
-# error first, so a lane with uncommitted work and a typo in a new option
-# never saw the refusal that protects its work.
+# (#10404's) ran into.  It is NOT reported here: it is reported after the
+# required-argument checks and after the repository checks, so an invocation
+# that is wrong in SEVERAL ways reports the other problem first.  MEASURED
+# (#10410): the banked tool reported the parse error before the dirty-tree
+# refusal, so a lane with uncommitted work and a typo in a new option never
+# saw the refusal that protects its work.  That is now impossible for a
+# different reason: the dirty-tree refusal is the FIRST refusal this tool
+# reports (#10411), so a dirty tree never reaches the parse loop at all.
 #
 # The SHIPPED options' parse errors are NOT deferred: they are argument
 # errors about arguments this tool has always taken, and the shipped order
@@ -318,28 +373,20 @@ WORKDIR="$(mktemp -d "${TMPDIR:-/var/tmp}/fail_without.XXXXXXXX")" || die2 "mkte
 BASE_LOG="$WORKDIR/base-leg.log"
 TIP_LOG="$WORKDIR/tip-leg.log"
 
-# --- the tree must be CLEAN: step 6 runs `git reset --hard HEAD` -------------
-status_before="$(git status --short 2>&1)"
-if [ -n "$status_before" ]; then
-  say "REFUSING to run: the working tree is DIRTY."
-  say "  Step 6 of the proof runs 'git reset --hard HEAD', which would DESTROY"
-  say "  the uncommitted work listed below.  Commit it (or move it aside) first."
-  printf '%s\n' "$status_before" | sed 's/^/    /' >&2
-  exit 2
-fi
-
 # --- the DEFERRED argument errors ---------------------------------------------
-# Reported HERE, and not in the parse loop, because the dirty-tree refusal
-# above is the CORRECTNESS refusal: it is the one that tells a lane its
-# uncommitted work is at risk from step 6's 'git reset --hard HEAD'.  A
-# malformed new option must never mask it.  MEASURED (#10410): the banked
-# tool reported the parse error first, so the dirty refusal never reached the
-# caller at all.
+# Reported HERE, and not in the parse loop, to keep the ORDER the banked tool
+# shipped: the two NEW options (#10404's) parse errors come after the
+# required-argument checks and after the repository checks, so an invocation
+# that is wrong in SEVERAL ways reports the other problem first.
 #
-# The refusal above is the same exit code (2) and the same stream (stderr) as
-# the error reported here, so the DEFERRED arm's exit code and text are
-# UNCHANGED from the banked tool; only their ORDER against the dirty refusal
-# is different.
+# They are NOT deferred to protect the dirty-tree refusal any more: that
+# refusal is now the FIRST refusal this tool reports (#10411), so a dirty tree
+# reaches it before the parse loop runs at all.  The deferral is KEPT because
+# it is the shipped order, and dropping it would flip that order for a clean
+# tree.
+#
+# The refusal here is the same exit code (2) and the same stream (stderr) as
+# the banked tool's, and its text is unchanged.
 if [ -n "$DEFERRED_ARG_ERROR" ]; then
   die2 "$DEFERRED_ARG_ERROR"
 fi

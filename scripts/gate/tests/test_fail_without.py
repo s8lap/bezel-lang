@@ -12,8 +12,11 @@ fake:
     with no row in it is not evidence);
   * a DIRTY tree is refused, because step 6 of the proof runs
     `git reset --hard HEAD` and would destroy the lane's uncommitted work;
-  * the DIRTY refusal comes BEFORE the new options' argument errors, so a
-    correctness refusal is never masked by an argument error (#10410);
+  * the DIRTY refusal is the FIRST refusal the tool reports -- before EVERY
+    reachable refusal path, not only before the new options' argument errors
+    (#10410) -- so a correctness refusal is never masked by an argument error
+    (#10411: the banked tool's dirty check sat AFTER 18 `die2` sites, so 10 of
+    the 13 reachable refusal paths reported their own error instead);
   * a run leaves the worktree EXACTLY as it found it;
   * the row the lane names must be the row that goes RED (#10404's hole 2:
     a filter broad enough to cover a row the fix REPAIRS let a base-green
@@ -243,6 +246,75 @@ DEFERRED_ORDER_MUTATION = re.compile(
 # only a stock gtest's "[  FAILED  ]" form, so it could not read this repo's
 # harness at all.
 FAIL_FORMAT_MUTATION = re.compile(re.escape("-e 's/^\\[ FAIL \\] //p' "))
+
+# M9: the POSITION of the DIRTY-TREE REFUSAL.  Moving the check back to where
+# the banked tool had it -- after the argument checks -- puts the tool back in
+# the state #10411 measured: 10 of the 13 reachable refusal paths report their
+# OWN error instead of the DIRTY refusal.  The rows that pin the order must be
+# RED under this mutant, or they do not discriminate.
+#
+# The mutant MOVES the block rather than deleting it, because "the tool has no
+# dirty check at all" is not the plausible wrong fix: the plausible wrong fix
+# is "leave the check where it was".
+DIRTY_ORDER_MUTATION = re.compile(
+    r'(# --- the DIRTY-TREE refusal comes FIRST[^\n]*\n'
+    r'.*?# \(end of the DIRTY-TREE refusal\)\n)'
+    r'(.*?)'
+    r'(# --- the DEFERRED argument errors)',
+    re.S)
+
+
+def move_the_dirty_check_back(match):
+    """The M9 mutation: the DIRTY-TREE refusal moves back to where the
+    banked tool had it -- after the argument checks, before the DEFERRED
+    argument errors."""
+    early, middle, anchor = match.group(1), match.group(2), match.group(3)
+    return middle + early + anchor
+
+
+# --- the refusal paths the issue lists (#10411) --------------------------------
+#
+# rev-n131's table, reproduced in the issue (#10411): the reachable refusal
+# paths of scripts/fail_without.sh, each run on a DIRTY tree, and whether the
+# caller is told the DIRTY refusal or the path's OWN error.
+#
+# The last column is the banked tool's behaviour: 10 of the 13 reported their
+# OWN error, and only the three #10410 had already fixed reported the DIRTY
+# refusal.  The three are NOT controls this issue needs -- they are rows that
+# pin that the fix did not regress them, so they are green on the base too.
+#
+# (label, the path's OWN message, the tool kwargs that reach it, masked?)
+REFUSAL_PATHS = (
+    ("--expect-base needs a value", "--expect-base needs a value",
+     dict(claims=False, extra=("--expect-base",)), False),
+    ("--expect-failing-row needs a value", "--expect-failing-row needs a value",
+     dict(claims=False, extra=("--expect-failing-row",)), False),
+    ("the bare expected-row form", "must be QUALIFIED",
+     dict(expect_row="new_row"), False),
+    ("--area needs a value", "--area needs a value",
+     dict(extra=("--area",)), True),
+    ("--test-files needs a value", "--test-files needs a value",
+     dict(extra=("--test-files",)), True),
+    ("unknown option", "unknown option",
+     dict(extra=("--no-such-option",)), True),
+    ("too many positional arguments", "too many positional arguments",
+     dict(extra=("one-too-many",)), True),
+    ("<base> is required", "<base> is required",
+     dict(base="", claims=False), True),
+    ("<sha> is required", "<sha> is required",
+     dict(sha="", claims=False), True),
+    ("<filter> is required", "<filter> is required",
+     dict(filter="", claims=False), True),
+    ("--test-files is REQUIRED", "--test-files is REQUIRED",
+     dict(test_files=()), True),
+    ("cannot resolve base", "cannot resolve base",
+     dict(base="no_such_base"), True),
+    ("the test-side file is not tracked", "is not tracked in this tree",
+     dict(test_files=("no_such_test.txt",)), True),
+)
+
+# The ten paths the banked tool masked: the rows that are RED without #10411.
+MASKED_REFUSAL_PATHS = tuple(p for p in REFUSAL_PATHS if p[3])
 
 
 class FailWithoutTest(unittest.TestCase):
@@ -618,6 +690,137 @@ class FailWithoutTest(unittest.TestCase):
         self.assertEqual(self.manifest(), before)
         self.assertTrue((self.repo.root / "wip.txt").exists())
 
+    # -- the DIRTY refusal is the FIRST refusal (#10411) ----------------------
+
+    def refusal_args(self, fix, tool_kwargs):
+        """The (base, sha, kwargs) a refusal path is reached with."""
+        tk = dict(tool_kwargs or {})
+        return tk.pop("base", self.base), tk.pop("sha", fix), tk
+
+    def assert_dirty_refusal_first(self, own_message, tool_kwargs=None,
+                                   fixture=None):
+        """The DIRTY refusal is what the caller is told on a DIRTY tree.
+
+        And on a CLEAN tree the path still reports its OWN error, with its
+        OWN exit code: moving the dirty check does not change what a clean
+        invocation is told.
+        """
+        if fixture == "another_suite":
+            self.use_rows_with_another_suite()
+        fix = self.add_fix()
+        base, sha, tk = self.refusal_args(fix, tool_kwargs)
+        # (1) On a CLEAN tree the path reports its OWN error.
+        clean = self.tool(base, sha, **tk)
+        co = self.out(clean)
+        self.assertEqual(clean.returncode, 2, co)
+        self.assertIn(own_message, co)
+        self.assertNotIn("REFUSING to run", co)
+        # (2) On a DIRTY tree the CORRECTNESS refusal comes FIRST, and the
+        # path's own error is NOT what the caller is told.
+        (self.repo.root / "wip.txt").write_text("uncommitted work\n")
+        before = self.manifest()
+        dirty = self.tool(base, sha, **tk)
+        o = self.out(dirty)
+        self.assertEqual(dirty.returncode, 2, o)
+        self.assertIn("REFUSING to run", o)
+        self.assertIn("DIRTY", o)
+        self.assertNotIn(own_message, o)
+        # And the lane's uncommitted work is still there, byte for byte.
+        self.assertEqual(self.manifest(), before)
+        self.assertTrue((self.repo.root / "wip.txt").exists())
+
+    def test_the_dirty_tree_is_reported_first_when_the_expect_base_option_needs_a_value(self):
+        # #10411's table, row 1.  #10410 already moved this one behind the
+        # dirty check; the row pins that it STAYS there.
+        self.assert_dirty_refusal_first(
+            "--expect-base needs a value",
+            dict(claims=False, extra=("--expect-base",)))
+
+    def test_the_dirty_tree_is_reported_first_when_the_expect_failing_row_option_needs_a_value(self):
+        # #10411's table, row 2.
+        self.assert_dirty_refusal_first(
+            "--expect-failing-row needs a value",
+            dict(claims=False, extra=("--expect-failing-row",)))
+
+    def test_the_dirty_tree_is_reported_first_for_the_bare_expected_row_form(self):
+        # #10411's table, row 3.  The claim checks were already after the
+        # dirty check; the row pins that they STAY there.
+        self.assert_dirty_refusal_first(
+            "must be QUALIFIED",
+            dict(expect_row="new_row"),
+            fixture="another_suite")
+
+    def test_the_dirty_tree_is_reported_first_when_the_area_option_needs_a_value(self):
+        # #10411's table, row 4.  One of the ten the banked tool MASKED: the
+        # parse error was reported instead of the DIRTY refusal.
+        self.assert_dirty_refusal_first(
+            "--area needs a value", dict(extra=("--area",)))
+
+    def test_the_dirty_tree_is_reported_first_when_the_test_files_option_needs_a_value(self):
+        # #10411's table, row 5.
+        self.assert_dirty_refusal_first(
+            "--test-files needs a value", dict(extra=("--test-files",)))
+
+    def test_the_dirty_tree_is_reported_first_for_an_unknown_option(self):
+        # #10411's table, row 6.
+        self.assert_dirty_refusal_first(
+            "unknown option", dict(extra=("--no-such-option",)))
+
+    def test_the_dirty_tree_is_reported_first_for_too_many_positional_arguments(self):
+        # #10411's table, row 7.
+        self.assert_dirty_refusal_first(
+            "too many positional arguments", dict(extra=("one-too-many",)))
+
+    def test_the_dirty_tree_is_reported_first_when_the_base_is_required(self):
+        # #10411's table, row 8.
+        self.assert_dirty_refusal_first(
+            "<base> is required", dict(base="", claims=False))
+
+    def test_the_dirty_tree_is_reported_first_when_the_sha_is_required(self):
+        # #10411's table, row 9.
+        self.assert_dirty_refusal_first(
+            "<sha> is required", dict(sha="", claims=False))
+
+    def test_the_dirty_tree_is_reported_first_when_the_filter_is_required(self):
+        # #10411's table, row 10.
+        self.assert_dirty_refusal_first(
+            "<filter> is required", dict(filter="", claims=False))
+
+    def test_the_dirty_tree_is_reported_first_when_the_test_files_list_is_required(self):
+        # #10411's table, row 11.
+        self.assert_dirty_refusal_first(
+            "--test-files is REQUIRED", dict(test_files=()))
+
+    def test_the_dirty_tree_is_reported_first_when_the_base_cannot_be_resolved(self):
+        # #10411's table, row 12.  This one is a REPOSITORY check, not a
+        # parse error, and it is the path a lane reaches most often with a
+        # typo'd base.
+        self.assert_dirty_refusal_first(
+            "cannot resolve base", dict(base="no_such_base"))
+
+    def test_the_dirty_tree_is_reported_first_when_a_test_side_file_is_not_tracked(self):
+        # #10411's table, row 13.
+        self.assert_dirty_refusal_first(
+            "is not tracked in this tree", dict(test_files=("no_such_test.txt",)))
+
+    def test_the_new_options_parse_errors_are_still_deferred_past_the_required_arguments(self):
+        # The DEFERRED_ARG_ERROR mechanism still stands, and it still does
+        # what #10410 shipped: the two NEW options' parse errors are reported
+        # AFTER the required-argument checks, so an invocation that is wrong
+        # in SEVERAL ways reports the other problem first.  It is no longer a
+        # dirty-guard -- the dirty check is the FIRST refusal now (#10411) --
+        # so this row pins the SHIPPED order it now stands for, and the row
+        # beside it pins that the mechanism is still there.
+        #
+        # ⚠ GREEN ON THE BASE: this is the behaviour #10410 left behind.  It
+        # is kept because #10411 does not ask for it to change: dropping the
+        # deferral would flip the shipped clean-tree order.
+        r = self.tool("", "", filter="", claims=False, extra=("--expect-base",))
+        o = self.out(r)
+        self.assertEqual(r.returncode, 2, o)
+        self.assertIn("<base> is required", o)
+        self.assertNotIn("--expect-base needs a value", o)
+
     # -- the `[ FAIL ] ` row format is the repo's own ------------------------
 
     def test_the_fail_row_format_is_the_harness_own_format(self):
@@ -745,19 +948,44 @@ class FailWithoutTest(unittest.TestCase):
         with self.assertRaises(AssertionError):
             self.assertEqual(r.returncode, 2, self.out(r))
 
-    def test_the_dirty_row_is_red_when_the_parse_errors_come_first(self):
-        # M7: a tool that reports the new options' parse errors in the parse
-        # loop -- the banked tool's order, and the defect #10410 names: the
-        # CORRECTNESS refusal is masked.  The DIRTY refusal must be missing
-        # from the mutant's output, or the row that pins the order does not
-        # discriminate.
+    def test_the_dirty_rows_are_red_when_the_dirty_check_comes_after_the_argument_checks(self):
+        # M9: the DIRTY-TREE REFUSAL moved BACK to where the banked tool had
+        # it -- after the argument checks.  That is the state #10411 measured:
+        # 10 of the 13 reachable refusal paths reported their OWN error
+        # instead of the DIRTY refusal.  Every row that pins the order must be
+        # RED under it, or those rows do not discriminate.
+        #
+        # ⚠ This row REPLACES the M7 row ("the parse errors come first"),
+        # which no longer discriminates: the dirty check is now the FIRST
+        # refusal, so restoring the in-parse-loop refusal no longer masks it.
+        # The property M7 pinned is now implied by a stronger one.
         fix = self.add_fix()
-        (self.repo.root / "wip.txt").write_text("uncommitted work\n")
+        mutant = self.mutant_repl(DIRTY_ORDER_MUTATION, move_the_dirty_check_back)
+        for label, own, kwargs, masked in MASKED_REFUSAL_PATHS:
+            with self.subTest(path=label):
+                base, sha, tk = self.refusal_args(fix, kwargs)
+                (self.repo.root / "wip.txt").write_text("uncommitted work\n")
+                r = self.tool(base, sha, script=mutant, **tk)
+                o = self.out(r)
+                self.assertNotIn("REFUSING to run", o)
+                self.assertIn(own, o)
+                (self.repo.root / "wip.txt").unlink(missing_ok=True)
+
+    def test_the_deferred_order_row_is_red_when_the_parse_errors_come_first(self):
+        # M7, kept for the property it still pins: the two NEW options' parse
+        # errors are DEFERRED past the required-argument checks, so an
+        # invocation that is wrong in several ways reports the other problem
+        # first.  The mutant restores the in-parse-loop refusal, and the row
+        # that pins the deferral must be RED under it.
         mutant = self.mutant_repl(DEFERRED_ORDER_MUTATION,
                                    r'die2 "\1 needs a value"', expect_n=2)
-        r = self.tool(self.base, fix, extra=("--expect-base",), script=mutant)
+        r = self.tool("", "", filter="", claims=False, extra=("--expect-base",),
+                      script=mutant)
+        o = self.out(r)
         with self.assertRaises(AssertionError):
-            self.assertIn("REFUSING to run", self.out(r))
+            self.assertEqual(r.returncode, 2, o)
+            self.assertIn("<base> is required", o)
+            self.assertNotIn("--expect-base needs a value", o)
 
     def test_the_fail_format_row_is_red_when_the_tool_stops_reading_the_harness_format(self):
         # M8: a tool whose parser reads only a stock gtest's format -- the
