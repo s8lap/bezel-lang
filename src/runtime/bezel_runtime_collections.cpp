@@ -837,6 +837,47 @@ extern "C" void bz_seq_fnval_let_go(void* arrp, void* v) {
     if (!seq_fn_paired(a) || !v) return;
     seq_slot_giveback(seq_is_lent(a), v);
 }
+// #10546 (§28.9 / §28.11, v0.361): the `Object`-typed ELEMENT slot of a
+// stamped container (`Array<Object>` / `Set<Object>` / `Stack<Object>` /
+// `Queue<Object>`) is a shared-reference slot like the function-typed one: its
+// store takes a reference of its own on a function-value occupant (the
+// occupant test, `bz_obj_is_fnval`), and the reference goes back when the
+// slot goes away.
+//
+// The two entries below are the `Object` twins of `bz_seq_fnval_drop_out` /
+// `bz_seq_fnval_let_go`, the MOVE-OUT of such a slot (`Pop` / `Dequeue`): the
+// slot's reference goes back by the rule when the reader has taken one of its
+// own (`let_go`), or as a lent one for a plain copy (`drop_out`). They test
+// the OCCUPANT before they touch the cell: an `Object` slot may hold a class
+// instance, a string or a box, and the cell arithmetic (`bz_closure_base` and
+// the extra counter) is the function value's alone.
+extern "C" void bz_seq_objfn_drop_out(void* arrp, void* v) {
+    if (!seq_fn_paired((bz_array_t*)arrp) || !v) return;
+    if (!bz_obj_is_fnval(v)) return;  // not a function value: nothing to pair
+    seq_slot_giveback(true, v);
+}
+extern "C" void bz_seq_objfn_let_go(void* arrp, void* v) {
+    auto* a = (bz_array_t*)arrp;
+    if (!seq_fn_paired(a) || !v) return;
+    if (!bz_obj_is_fnval(v)) return;  // not a function value: nothing to pair
+    // #10546 (§28.9 / §28.11, v0.361): the give-back is made only when the
+    // cell still has a reference that is NOT this slot's — the reader's own.
+    // The reader's reference may be taken AFTER this call (the cast-callee
+    // path defers it to its own boundary), and releasing the slot's
+    // reference then would free the value under the reader: a
+    // use-after-free. So the give-back is WITHHELD while the reader's
+    // reference is not taken yet — a leak, never a release under a live
+    // reader (§28.9's safe direction).
+    uint8_t* c = (uint8_t*)bz_closure_base(v);
+    if (!c) return;
+    // The cell's reference count (the runtime's refcount, §28.9). The
+    // refcounting unit owns this offset (`BZ_CLOSURE_RC_OFFSET` there); it is
+    // repeated here because the test above needs it.
+    static const int64_t kClosureRcOffset = 16;
+    int64_t* rcp = (int64_t*)(c + kClosureRcOffset);
+    if (__atomic_load_n(rcp, __ATOMIC_RELAXED) <= 1) return;
+    seq_slot_giveback(seq_is_lent(a), v);
+}
 // The chain call `q.Dequeue()()`: the caller releases the value right after
 // the call, which is what it did before the slot was paired. The slot's
 // reference is TRANSFERRED to it: an extra one leaves the count, and one the

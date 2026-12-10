@@ -21957,6 +21957,24 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
         // move-out read is confirmed by the reference just taken.
         confirmSeqFnTakeOut(v);
     }
+    // #10546 (§28.9 / §28.11, v0.361): an `Object`-typed local bound from a
+    // READ of a paired collection's element slot (`var o := st.Pop();`,
+    // `var o := a[0];`) is a counted slot too: it takes a reference of its own
+    // on a function-value occupant and releases it at its scope end (the pin).
+    //
+    // The reference is taken HERE, right after the bind, exactly as the
+    // function-typed alias above takes its own: the read's confirmation
+    // (`confirmFnSlotReadTaken`) must see the reader's own reference through
+    // the read it confirms, so that the slot's reference goes back by the
+    // rule (`bz_seq_objfn_let_go`) instead of as a lent one.
+    //
+    // #9543 lane C (§28.9, v0.361): `var o: Object := <function value>`.
+    // fix #10254 (§28.9, v0.361): `var l := x._o;` over a kept field. A
+    // `const` local's read is walked as `Use::Other`, which declines the
+    // field, so it keeps the uncounted base answer.
+    // LOCALDECL-DEBT: #9543 a `const` local keeps the base behaviour (no pin): never a release, only the pre-existing leak/borrow (§21.1)
+    const auto* objViewLd = dynamic_cast<const ast::LocalDecl*>(declNode);
+    armObjectCollReadPin(objViewLd, init, v);
     // #422 / #429 / §27.5 / §28.9: if this `var` closure (function-typed) local
     // was proven non-escaping and initialized by a +1 closure producer (a lambda
     // expression, a method reference, or a call to a user-defined closure-
@@ -22158,8 +22176,6 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
     // fix #10254 (§28.9, v0.361): `var l := x._o;` over a kept field. A
     // `const` local's read is walked as `Use::Other`, which declines the
     // field, so it keeps the uncounted base answer.
-    // LOCALDECL-DEBT: #9543 a `const` local keeps the base behaviour (no pin): never a release, only the pre-existing leak/borrow (§21.1)
-    const auto* objViewLd = dynamic_cast<const ast::LocalDecl*>(declNode);
     if (armObjectFieldReadPin(objViewLd, init, v)) {
     } else if (!armObjectFnvalLocalPin(objViewLd, declType, init, v) &&
                init) {
@@ -38162,6 +38178,10 @@ static bool isBuiltinObjectFunctionElementStore(const ast::Expr* callee,
               (m == "Set" && i == 1);
     else if (head == "Set")
         row = (m == "Add" || m == "TryAdd") && i == 0;
+    else if (head == "Stack")
+        row = m == "Push" && i == 0;
+    else if (head == "Queue")
+        row = m == "Enqueue" && i == 0;
     return row;
 }
 
@@ -38214,7 +38234,16 @@ static bool isBuiltinObjectFunctionScannedArg(const ast::Expr* callee, size_t i,
     if (!isBuiltinObjectFunctionElementStore(callee, i, arg, ctx)) return false;
     auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(callee);
     const sema::TypeRef* rt = ma && ma->target ? ctx.exprType(*ma->target) : nullptr;
-    return rt && rt->headName() != "Array" && i == 0;
+    if (!rt || i != 0) return false;
+    // #10546 (§28.9 / §9.6, v0.361): only the `Set` stores SCAN their
+    // argument (the dedup scan) and only the dictionary's KEY store probes
+    // with it. A `Stack` / `Queue` store takes a reference of its own (the
+    // runtime's occupant-tested take) but COMPARES nothing: the call-site keep
+    // would be a reference nobody gives back (the give-back rides on the scan
+    // guard, which only a comparing call emits) — a leak per store.
+    const std::string_view head = rt->headName();
+    return head == "Set" || head == "Dictionary" ||
+           head == "SortedDictionary";
 }
 
 // fix #9839 (§28.9 / §28.11 / §27.5, v0.360): is a store into `t` one that
@@ -73887,6 +73916,82 @@ bool Emitter::armObjectFieldReadPin(const ast::LocalDecl* ld,
     if (!currentFn_ || disposeStack_.empty() || smStateStruct_ ||
         emittingDisposerBody_)
         return true;
+    llvm::AllocaInst* pin = entryAllocaNullPtr();
+    builder_.CreateStore(v, pin);
+    Disposal d{pin, nullptr};
+    d.objectFnvalRelease = true;
+    disposeStack_.back().push_back(d);
+    return true;
+}
+
+
+// #10546 (§28.9 / §28.11, v0.361): is `e` a READ of a paired container's
+// `Object`-typed element slot — a move-out (`Pop` / `Dequeue`), a `Peek` or an
+// indexer get? The slot's occupant is known only at run time (a class
+// instance, a string, a box or a function value), so the read is paired by
+// the runtime stamp (`bz_seq_objfn_pair`, `isSeqObjFnSlotPaired`).
+bool Emitter::isObjPairedCollElementRead(const ast::Expr* e) const {
+    if (!e) return false;
+    if (auto* ix = dynamic_cast<const ast::IndexExpr*>(e)) {
+        if (!ix->target) return false;
+        return isSeqObjFnSlotPaired(ctx_.exprType(*ix->target));
+    }
+    auto* call = dynamic_cast<const ast::CallExpr*>(e);
+    if (!call || !call->args.empty()) return false;
+    auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(call->callee.get());
+    if (!ma || !ma->target) return false;
+    const std::string_view m = ma->member;
+    if (m != "Pop" && m != "Dequeue" && m != "Peek") return false;
+    return isSeqObjFnSlotPaired(ctx_.exprType(*ma->target));
+}
+
+
+// #10546 (§28.9 / §28.11, v0.361): a local bound from a READ of a paired
+// collection's `Object`-typed element slot (`var o := st.Pop();`,
+// `var o := a[0];`) is a COUNTED slot: it takes a reference of its own on a
+// function-value occupant (a run-time test, so a class instance, a string or
+// a box is left alone) and releases it at its scope end (the pin, the #9061
+// mechanism). The slot's own reference may then go back while the reader
+// still holds the value (§28.11's *reference out*).
+//
+// The retain goes through the RUNTIME's occupant test
+// (`bz_obj_fnval_retain`), not the inline one (`emitObjectSlotFnvalOp`): the
+// read's confirmation (`confirmFnSlotReadTaken`) must see the reader's own
+// retain through the read it confirms, so that the slot's reference goes back
+// by the rule (`bz_seq_objfn_let_go`) instead of as a lent one.
+//
+// Only a local every use of which keeps nothing past its scope qualifies
+// (`dynFnvalMintPinSafe`); a local that may carry the value past its scope
+// keeps the base behaviour (the bounded leak, never a release under a live
+// reader).
+bool Emitter::armObjectCollReadPin(const ast::LocalDecl* ld,
+                                   const ast::Expr* init, llvm::Value* v) {
+    if (!ld || !init || !v || !v->getType()->isPointerTy()) return false;
+    if (ld->isUsing || ld->isBindAtomClause) return false;
+    if (ld->initializer.get() != init) return false;
+    // The local's type: `Object` (the read's own type — the element slot's).
+    const sema::TypeRef* it = ctx_.exprType(*init);
+    if (!it || it->kind != sema::TypeRef::Kind::Primitive ||
+        it->primitive != sema::PrimitiveType::Object || it->nullable)
+        return false;
+    if (!isObjPairedCollElementRead(init)) return false;
+    if (!currentFn_ || disposeStack_.empty() || smStateStruct_ ||
+        emittingDisposerBody_ || !currentMethod_)
+        return false;
+    auto mf = methodFns_.find(currentMethod_);
+    if (mf == methodFns_.end() || mf->second != currentFn_) return false;
+    llvm::BasicBlock* bb = builder_.GetInsertBlock();
+    if (!bb || terminatorOrNull(bb)) return false;
+    if (!dynFnvalMintPinSafe(ld)) return false;
+    // The reader's own reference (occupant-tested, through the runtime).
+    builder_.CreateCall(
+        declareC("bz_obj_fnval_retain", llvm::Type::getVoidTy(llvm_),
+                 {ptrTy()}),
+        {v});
+    // The read the value came from: the slot's reference goes back by the rule
+    // now that the reader holds one of its own.
+    if (!confirmSeqFnTakeOut(v)) confirmFnSlotReadTaken(v);
+    // The pin: the scope-end release (on the normal and the unwind path).
     llvm::AllocaInst* pin = entryAllocaNullPtr();
     builder_.CreateStore(v, pin);
     Disposal d{pin, nullptr};

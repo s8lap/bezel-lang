@@ -1523,8 +1523,13 @@ bool Emitter::fnSlotReadIsPending(llvm::Value* v) const {
         }
         if (auto* cb = llvm::dyn_cast<llvm::CallBase>(&ins)) {
             const llvm::Function* f = cb->getCalledFunction();
+            // #10546 (§28.9 / §28.11, v0.361): the `Object` slot's reader
+            // takes its reference of its own through the runtime's occupant
+            // test (`bz_obj_fnval_retain`), which the read's confirmation must
+            // see through as the reader's own retain.
             if (!f || (f->getName() != "bz_closure_retain" &&
-                       f->getName() != "bz_dict_fnval_take"))
+                       f->getName() != "bz_dict_fnval_take" &&
+                       f->getName() != "bz_obj_fnval_retain"))
                 return false;
         }
         if (ins.isTerminator()) return false;
@@ -1563,6 +1568,10 @@ bool Emitter::confirmFnSlotReadTaken(llvm::Value* v) {
         twin = "bz_array_get_tracked";
     else if (f->getName() == "bz_seq_fnval_drop_out")
         twin = "bz_seq_fnval_let_go";
+    // #10546 (§28.9 / §28.11, v0.361): the `Object`-typed element slot's
+    // move-out, whose reader took a reference of its own.
+    else if (f->getName() == "bz_seq_objfn_drop_out")
+        twin = "bz_seq_objfn_let_go";
     if (!twin) return false;
     llvm::FunctionCallee tw =
         module_->getOrInsertFunction(twin, read->getFunctionType());
@@ -1570,7 +1579,10 @@ bool Emitter::confirmFnSlotReadTaken(llvm::Value* v) {
     // #9543 lane B (§28.9, v0.361): `let_go` may RELEASE the slot's
     // reference, so it must run after the consumer's own retain, which was
     // emitted just now; the read itself already happened before `drop_out`.
-    if (std::string_view(twin) == "bz_seq_fnval_let_go") {
+    // #10546 (§28.9 / §28.11, v0.361): the `Object` slot's `let_go` is the
+    // same shape — the reader's own reference comes first.
+    if (std::string_view(twin) == "bz_seq_fnval_let_go" ||
+        std::string_view(twin) == "bz_seq_objfn_let_go") {
         read->removeFromParent();
         builder_.Insert(read);
     }
@@ -12986,7 +12998,11 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // LENT read unless its consumer takes a reference of its own right
             // here (`confirmFnSlotReadTaken` reads it through the `_tracked`
             // twin, which records no lend).
-            if (m == "Peek" && esz == 8 && isSeqFnValueSlotPaired(recvTy))
+            // #10546 (§28.9 / §28.11, v0.361): the same for an `Object`-typed
+            // element slot of a stamped container.
+            if (m == "Peek" && esz == 8 &&
+                (isSeqFnValueSlotPaired(recvTy) ||
+                 isSeqObjFnSlotPaired(recvTy)))
                 noteFnSlotLentRead(elemV, getCall);
             return elemV;
         }
@@ -13227,7 +13243,19 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             //     reference goes back as a lent one (`bz_seq_fnval_drop_out`:
             //     an extra is released, one the value always had is kept).
             // An unstamped container's remove behaves as before.
-            const bool seqMoveOut = esz == 8 && isSeqFnValueSlotPaired(recvTy);
+            //
+            // #10546 (§28.9 / §28.11, v0.361): the `Object`-typed element slot
+            // of a stamped container (`Stack<Object>` / `Queue<Object>`) is a
+            // shared-reference slot too: the move-out hands the slot's
+            // reference to the reader, which takes a reference of its own and
+            // releases it at its scope end (the pin, `armObjectCollReadPin`).
+            // The read records no lend and the remove gives nothing back; the
+            // slot's reference goes back by the rule when the reader has
+            // taken its own (`bz_seq_objfn_let_go`), or as a lent one for a
+            // plain copy (`bz_seq_objfn_drop_out`).
+            const bool seqFnMoveOut = esz == 8 && isSeqFnValueSlotPaired(recvTy);
+            const bool seqObjMoveOut = esz == 8 && isSeqObjFnSlotPaired(recvTy);
+            const bool seqMoveOut = seqFnMoveOut || seqObjMoveOut;
             auto* getFn = declareC(
                 seqMoveOut ? "bz_array_get_tracked" : "bz_array_get",
                 llvm::Type::getVoidTy(llvm_), {ptrTy(), i64(), ptrTy(), i64()});
@@ -13238,15 +13266,21 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             builder_.CreateCall(remFn, {recv, idx, builder_.getInt64(esz)});
             llvm::Value* popV = builder_.CreateLoad(retTy, out, "arr.pop");
             if (seqMoveOut) {
-                if (fnSlotChainCalleeCall_ == &call) {
+                if (!seqObjMoveOut && fnSlotChainCalleeCall_ == &call) {
                     fnSlotChainCalleeCall_ = nullptr;
                     builder_.CreateCall(
                         declareC("bz_seq_fnval_move_out",
                                  llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()}),
                         {recv, popV});
                 } else {
+                    // An `Object` slot's move-out is never a chain callee (an
+                    // `Object` is not callable), so the reader's own reference
+                    // is the only way the value leaves the slot.
+                    if (seqObjMoveOut && fnSlotChainCalleeCall_ == &call)
+                        fnSlotChainCalleeCall_ = nullptr;
                     llvm::CallInst* drop = builder_.CreateCall(
-                        declareC("bz_seq_fnval_drop_out",
+                        declareC(seqObjMoveOut ? "bz_seq_objfn_drop_out"
+                                               : "bz_seq_fnval_drop_out",
                                  llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()}),
                         {recv, popV});
                     noteFnSlotLentRead(popV, drop);

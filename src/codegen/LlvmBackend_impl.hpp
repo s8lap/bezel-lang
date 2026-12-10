@@ -7667,6 +7667,13 @@ private:
                                   const ast::LocalDecl* ld);
     bool armObjectFieldReadPin(const ast::LocalDecl* ld, const ast::Expr* init,
                                llvm::Value* v);
+    // #10546 (§28.9 / §28.11, v0.361): the pin of a local bound from a READ
+    // of a paired collection's `Object`-typed element slot (`var o :=
+    // st.Pop();`, `var o := a[0];`): the reader takes a reference of its own on
+    // a function-value occupant and releases it at the local's scope end.
+    bool isObjPairedCollElementRead(const ast::Expr* e) const;
+    bool armObjectCollReadPin(const ast::LocalDecl* ld, const ast::Expr* init,
+                              llvm::Value* v);
     // ... the bindings the read side admitted on that pin.
     std::unordered_set<const ast::LocalDecl*> fieldReadPinLocals_;
     // The same for the `Object` element / key position of a built-in

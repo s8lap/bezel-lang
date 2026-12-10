@@ -820,12 +820,21 @@ void Emitter::emitSeqFnValueStoreHandoff(llvm::Value* coll, llvm::Value* v,
 // on an unstamped container. A slot ADDRESS handed out untracked
 // (`bz_array_ptr_at`) unpairs the container for good, so a write the pairing
 // cannot see is never under-counted (a leak at worst).
+//
+// #10546 (§28.9 / §28.11, v0.361): the `Stack<Object>` / `Queue<Object>`
+// element slot is the SAME slot: §28.11's element-slot policy gives every
+// collection family one rule for a runtime-managed reference ("shared
+// references": the slot stores the reference, `Remove` removes it, the
+// collection's `Dispose()` gives it back invisibly), so the FIFO and LIFO
+// families join the array-like ones. Their backing is the same `bz_array_t`,
+// so the same stamp and the same occupant test apply.
 bool Emitter::isSeqObjFnSlotPaired(const sema::TypeRef* collTy) const {
     if (!collTy || collTy->kind != sema::TypeRef::Kind::Named ||
         collTy->declaration || collTy->genericArgs.size() != 1)
         return false;
     const std::string_view head = collTy->headName();
-    if (head != "Array" && head != "Set") return false;
+    if (head != "Array" && head != "Set" && head != "Stack" && head != "Queue")
+        return false;
     const sema::TypeRef* el = collTy->genericArgs[0];
     return el && el->kind == sema::TypeRef::Kind::Primitive &&
            el->primitive == sema::PrimitiveType::Object;
