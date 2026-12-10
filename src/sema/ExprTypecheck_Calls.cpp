@@ -4996,17 +4996,57 @@ static std::string spelledResolvedTypeForSignature(const TypeRef* t) {
     return s;
 }
 
+// fix #10548 (§22.6 *Overloading*, §14.1, v0.361): the ONE place a
+// parameter's spelling is chosen for a candidate citation.
+//
+// §22.6 resolves and REPORTS over the SUBSTITUTED signatures ("Applicability
+// over the (substituted) signatures", then "Exact-match ranking over the
+// applicable candidates"), so the candidate it cites is the SUBSTITUTED one.
+//
+// `declared` is the parameter's DECLARED spelling — as the candidate overload
+// renders it — and `sub` its SUBSTITUTED type: the type the ranking grades
+// the argument against, or null when the parameter has none. A parameter the
+// substitution does not touch keeps its byte-identical text: its substituted
+// spelling then EQUALS its declared one, and the declared spelling is what
+// is printed.
+//
+// Both candidate renderings go through here — the `ast::Param` one below (a
+// LOCAL candidate) and the `MethodSymbol` one further down (an IMPORTED one) —
+// so a candidate is cited by ONE rule wherever it is found, and #10534's
+// METHOD path and #10548's CONSTRUCTOR path cannot drift apart.
+std::string paramSpellingForSignature(std::string_view declared,
+                                       const TypeRef* sub) {
+    if (sub) {
+        const std::string substituted = spelledResolvedTypeForSignature(sub);
+        if (substituted != declared) return substituted;
+    }
+    return std::string(declared);
+}
+
 // A printable signature for a method candidate, e.g. "F(int, long)".
-std::string methodSignatureString(std::string_view name,
-                                  const std::vector<ast::Param>& params) {
+//
+// fix #10548 (§22.6 *Overloading*, §14.1, v0.361): `substParams` holds each
+// parameter's SUBSTITUTED type — the one the ranking grades the argument
+// against — or null when a parameter has none. This is the `ast::Param`
+// (LOCAL candidate) twin of the `MethodSymbol` overload further down, which
+// #10534 gave the same argument: a candidate is cited by its substituted
+// signature, and the two renderings now share `paramSpellingForSignature`,
+// so the CONSTRUCTOR candidate (#10548) and the METHOD candidate (#10534) are
+// cited by ONE rule.
+std::string methodSignatureString(
+    std::string_view name, const std::vector<ast::Param>& params,
+    const std::vector<const TypeRef*>& substParams = {}) {
     std::string s(name);
     s += '(';
     bool first = true;
-    for (const auto& p : params) {
+    for (std::size_t j = 0; j < params.size(); ++j) {
+        const auto& p = params[j];
         if (!first) s += ", ";
         first = false;
         if (!p.modifier.empty()) { s += std::string(p.modifier); s += ' '; }
-        s += spelledTypeForSignature(p.type.get());
+        const TypeRef* sub = j < substParams.size() ? substParams[j] : nullptr;
+        s += paramSpellingForSignature(spelledTypeForSignature(p.type.get()),
+                                       sub);
     }
     s += ')';
     return s;
@@ -5058,15 +5098,11 @@ std::string methodSignatureString(
             at ? spelledTypeForSignature(at)
                : (rt ? spelledResolvedTypeForSignature(rt) : std::string("?"));
         const TypeRef* sub = j < substParams.size() ? substParams[j] : nullptr;
-        if (sub) {
-            const std::string substituted =
-                spelledResolvedTypeForSignature(sub);
-            if (substituted != declared) {
-                s += substituted;
-                continue;
-            }
-        }
-        s += declared;
+        // fix #10548 (§22.6, §14.1, v0.361): the spelling choice is the
+        // shared `paramSpellingForSignature`, the same one the `ast::Param`
+        // overload uses — so the METHOD candidate (#10534) and the
+        // CONSTRUCTOR candidate (#10548) are cited by ONE rule.
+        s += paramSpellingForSignature(declared, sub);
     }
     s += ')';
     return s;
@@ -38760,6 +38796,33 @@ bool ExprTC::resolvePrimaryBodyCtorOverload(const ast::NewExpr& ne,
         paramTypes[c].assign(nSupplied, nullptr);
         mods[c].assign(nSupplied, std::string_view{});
         std::vector<bool> seen(nSupplied, false);
+        // fix #10548 (§22.6 *Overloading*, §14.1, v0.361): the candidate is
+        // cited by its SUBSTITUTED signature — the types the ranking below
+        // grades the arguments against. The DECLARED parameter list spells a
+        // generic class's constructor with the class's OWN type parameter
+        // (`Box<T>(v: T)` reads `new Box(T)`), so the reader cannot tell
+        // WHICH candidate the ranking compared, and §22.6's own remedy
+        // ("adding an explicit cast to an argument so that exactly one
+        // candidate becomes an exact match") cannot be applied to a candidate
+        // named after the class's own parameter.
+        //
+        // §14.1 substitutes the class's own type arguments for its type
+        // parameters, so the substitution is the ONE the ranking applies: the
+        // same `substituteMemberType` call, read at the class's
+        // instantiation. A parameter the substitution leaves alone keeps its
+        // DECLARED spelling (the substituted TypeRef is then the declared
+        // one), so a candidate the substitution does not touch keeps its
+        // byte-identical text.
+        std::vector<TypeRef*> substTypes;
+        std::vector<const TypeRef*> substParams;
+        substTypes.reserve(params.size());
+        substParams.reserve(params.size());
+        for (const auto& p : params) {
+            TypeRef* declared = p.type ? ctx_.resolvedType(*p.type) : nullptr;
+            TypeRef* sub = substituteMemberType(declared, &ne, t);
+            substTypes.push_back(sub);
+            substParams.push_back(sub == declared ? nullptr : sub);
+        }
         for (std::size_t j = 0; j < params.size(); ++j) {
             const int ai = binds[c].paramToArg[j];
             if (ai < 0) {
@@ -38772,16 +38835,12 @@ bool ExprTC::resolvePrimaryBodyCtorOverload(const ast::NewExpr& ne,
             const std::string_view pm = params[j].modifier;
             if (pm == "ref" || pm == "out" || pm == "out owned") return false;
             mods[c][a] = pm;
-            paramTypes[c][a] =
-                params[j].type
-                    ? substituteMemberType(ctx_.resolvedType(*params[j].type),
-                                           &ne, t)
-                    : nullptr;
+            paramTypes[c][a] = substTypes[j];
         }
         for (std::size_t a = 0; a < nSupplied; ++a)
             if (!seen[a]) return false;
         candNames[c] = std::string("new ") + std::string(t->name) +
-                       methodSignatureString("", params) +
+                       methodSignatureString("", params, substParams) +
                        (c == 0 ? " (primary constructor)" : "");
     }
     for (std::size_t c = 1; c < cands.size(); ++c)
@@ -39646,17 +39705,41 @@ void ExprTC::checkNewExprArgs(const ast::NewExpr& ne, TypeSymbol* t) {
         std::vector<bool> fillsDefault(decls.size(), false);
         for (std::size_t c = 0; c < decls.size(); ++c) {
             const auto& params = decls[c]->params;
+            // fix #10548 (§22.6 *Overloading*, §14.1, v0.361): the candidate
+            // is cited by its SUBSTITUTED signature — the types the ranking
+            // below grades the arguments against. The DECLARED parameter list
+            // spells a generic class's constructor with the class's OWN type
+            // parameter (`Box<T>.constructor(v: T)` reads `new Box(T)`), so
+            // the reader cannot tell WHICH candidate the ranking compared —
+            // and §22.6's own remedy ("adding an explicit cast to an argument
+            // so that exactly one candidate becomes an exact match") cannot be
+            // applied to a candidate named after the class's own parameter.
+            //
+            // §14.1 substitutes the class's own type arguments for its type
+            // parameters, so the substitution is the ONE the ranking applies:
+            // the same `substituteMemberType` call, read at the class's
+            // instantiation. A parameter the substitution leaves alone keeps
+            // its DECLARED spelling (the substituted TypeRef is then the
+            // declared one), so a candidate the substitution does not touch
+            // keeps its byte-identical text.
+            std::vector<TypeRef*> substTypes;
+            std::vector<const TypeRef*> substParams;
+            substTypes.reserve(params.size());
+            substParams.reserve(params.size());
+            for (const auto& p : params) {
+                TypeRef* declared =
+                    p.type ? ctx_.resolvedType(*p.type) : nullptr;
+                TypeRef* sub = substituteMemberType(declared, &ne, t);
+                substTypes.push_back(sub);
+                substParams.push_back(sub == declared ? nullptr : sub);
+            }
             for (std::size_t j = 0; j < params.size(); ++j) {
                 int ai = binds[c].paramToArg[j];
                 if (ai < 0) {
                     fillsDefault[c] = true;
                     continue;
                 }
-                TypeRef* pt = params[j].type
-                                  ? substituteMemberType(
-                                        ctx_.resolvedType(*params[j].type),
-                                        &ne, t)
-                                  : nullptr;
+                TypeRef* pt = substTypes[j];
                 const ast::CallArgument* carg =
                     ne.args[static_cast<std::size_t>(ai)].value
                         ? &ne.args[static_cast<std::size_t>(ai)]
@@ -39686,7 +39769,7 @@ void ExprTC::checkNewExprArgs(const ast::NewExpr& ne, TypeSymbol* t) {
                 if (ownTy) ctx_.setExprType(carg->value.get(), ownTy);
             }
             candNames[c] = std::string("new ") + std::string(t->name) +
-                           methodSignatureString("", params);
+                           methodSignatureString("", params, substParams);
         }
         // resolveOverload takes ONE argument vector shared by every
         // candidate, so each candidate's parameter-type row must be laid out
