@@ -3929,10 +3929,79 @@ llvm::Value* Emitter::lowerToLazyEnumerator(const ast::Expr& recvExpr,
     // `isUnboundOwnedBorrowingArrayCallExpr`), so the two reclaims can never
     // disagree about which value is unowned — one rule, two ends of the same
     // full expression.
+    //
+    // fix #10575 (§28.3.11 *Unbound owned temporaries*, §28.9, stdlib §4.8 /
+    // §4.9, v0.361): the `Values` view's COMPILER-MATERIALIZED snapshot joins
+    // that population.
+    //
+    // stdlib §4.8 declares the `Values` view BORROWING ("public readonly
+    // property Values: IReadOnlyCollection<V>;"), so the read has no runtime
+    // object of its own and the COMPILER materializes it as a fresh `Array<V>`
+    // (the `bz_dict_values_gen` -> `bz_array_alloc` / `bz_array_add` pair).
+    // Nothing else owns that array — no local, field or parameter holds it —
+    // so §28.3.11 disposes it at the end of the full expression in which it
+    // is produced, and on a LINQ SOURCE path that boundary is the CONSUMING
+    // ENUMERATION (the rule the comment above states for the
+    // fresh-materializer sources). So the lazy source built below OWNS it
+    // (`bz_lazy_own_source`) and `bz_lazy_dispose` reclaims it.
+    //
+    // MEASURED (lane r45-m107, `bezelc --sanitize=address`, 200 evaluations
+    // of the issue's own repro `using var a := d.Values.ToArray();` over a
+    // `Dictionary<int, int>`): "SUMMARY: AddressSanitizer: 25600 byte(s)
+    // leaked in 400 allocation(s)" — the snapshot (128 B per evaluation: the
+    // array header plus its element buffer) on EVERY path, in BOTH spellings
+    // (`d.Values.ToArray()` and `q?.Values.ToArray()` leak the same). The
+    // `Keys` view does NOT leak there: it has the table's OWN view (#9376 —
+    // `lowerDictOwnedKeysView`), so no snapshot is minted at all.
+    //
+    // WHY THE `Keys` VIEW IS EXCLUDED. `d.Keys` is the table's own view: the
+    // TABLE owns the array (`bz_dict_keys_view_adopt`) and the enumerator
+    // holds one reference on it (`bz_lazy_own_source` kind 4) — so the lazy
+    // must NOT own it (two owners, one free: a double free). The predicate
+    // below therefore admits the `Values` view only.
+    //
+    // WHY NOT THE K8 DISCHARGE. Discharging the snapshot at the K8 boundary
+    // (the #9490 registration the EAGER terminal path uses) would free it at
+    // the end of the full expression — while a DEFERRED pipeline over the same
+    // source (`d.Values.Where(f)`) still reads it: a use-after-free. The
+    // owning-source discharge gives the snapshot exactly ONE owner (the lazy)
+    // and reclaims it at the lazy's dispose, which is that pipeline's own end.
+    //
+    // `ownSourceTemp` does not gate this population: the one site that opts
+    // out (ToDictionary, `ownSourceTemp=false`) reclaims the source through
+    // `outRecvArr`, and its reclaim (`freeUnboundOwnedBorrowingArrayTemp`) is
+    // gated on the CALL population above — so with the opt-out the snapshot
+    // would have NO owner at all. Here the lazy owns it instead, and
+    // `outRecvArr` stays null (the two reclaims are mutually exclusive, as
+    // the comment above requires).
+    const bool srcIsDictValuesSnapshot = [&]() -> bool {
+        const ast::Expr* viewTarget = nullptr;
+        std::string_view viewMember;
+        if (const auto* ma =
+                dynamic_cast<const ast::MemberAccessExpr*>(&recvExpr)) {
+            viewTarget = ma->target.get();
+            viewMember = ma->member;
+        } else if (const auto* nm =
+                       dynamic_cast<const ast::NullCondMemberExpr*>(&recvExpr)) {
+            viewTarget = nm->target.get();
+            viewMember = nm->member;
+        } else {
+            return false;
+        }
+        if (!viewTarget || viewMember != "Values") return false;
+        const sema::TypeRef* dictTy = ctx_.exprType(*viewTarget);
+        if (!dictTy || dictTy->kind != sema::TypeRef::Kind::Named ||
+            dictTy->declaration)
+            return false;
+        const std::string_view head = dictTy->headName();
+        if (head != "Dictionary" && head != "OwningDictionary") return false;
+        return dictTy->genericArgs.size() > 1 && dictTy->genericArgs[1];
+    }();
     const bool srcIsUnboundOwnedTemp =
-        ownSourceTemp &&
-        (isFreshOwnerlessArrayMaterializerExpr(&recvExpr) ||
-         isUnboundOwnedBorrowingArrayCallExpr(&recvExpr));
+        srcIsDictValuesSnapshot ||
+        (ownSourceTemp &&
+         (isFreshOwnerlessArrayMaterializerExpr(&recvExpr) ||
+          isUnboundOwnedBorrowingArrayCallExpr(&recvExpr)));
     // The runtime free this source's backing needs — the SAME three-way
     // classification `freeUnboundOwnedBorrowingArrayTemp` dispatches on
     // (Setup.cpp): `LinkedList` is bz_llist_t*-backed, a generic-keyed
