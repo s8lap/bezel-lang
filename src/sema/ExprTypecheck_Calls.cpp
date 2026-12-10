@@ -10361,7 +10361,7 @@ void ExprTC::checkGenericMethodConstraints(
                     report(std::string(bound->headName()));
                     continue;
                 }
-                // fix #10467 (§14.2 *Interface
+                // fix #10467 / #10466 (§14.2 *Interface
                 // conformance*, v0.361): a CANDIDATE at a
                 // DECLARATION-LESS BUILT-IN interface bound
                 // (`IEnumerable<int>`, `IFormattable`,
@@ -10373,7 +10373,10 @@ void ExprTC::checkGenericMethodConstraints(
                 //
                 // THE DEFECT. The arms above decided the
                 // PRIMITIVE case (#8796) and the RECORD / ENUM
-                // case at the DISPOSAL family (§9.7). Nothing
+                // case at the DISPOSAL family (§9.7) — and the
+                // record/enum arm reads `argDecl`, which is NULL
+                // for a stdlib value builtin, so a DECLARATION-LESS
+                // stdlib value builtin slipped past it. Nothing
                 // here decided the question for a USER-DECLARED
                 // record or class at a collection or formattable
                 // bound, so those were admitted SILENTLY.
@@ -10382,8 +10385,10 @@ void ExprTC::checkGenericMethodConstraints(
                 // `Helper.Make<PlainRec>()` at
                 // `where T: IEnumerable<int>` and at
                 // `where T: IFormattable` compiled with NO
-                // diagnostic — while the SAME record at
-                // `where T: IDisposable` was REFUSED.
+                // diagnostic, and so did
+                // `Helper.Make<TimeSpan>()` at
+                // `where T: IDisposable` — while the SAME record
+                // at `where T: IDisposable` was REFUSED.
                 //
                 // The predicate reads §14.2's own rules — a
                 // candidate conforms by listing the interface

@@ -196,9 +196,9 @@ enum class StdlibValueBuiltinIfaceConformance { Conforms, Rejects, Defer };
 StdlibValueBuiltinIfaceConformance stdlibValueBuiltinConformsToBuiltinIface(
     const TypeRef* arg, const TypeRef* bound, SemaContext* ctx);
 
-// fix #10467 (spec §14.2 *Interface conformance* rules 1-4 and 7,
-// spec §9.7 / §28.2, v0.361): does this CANDIDATE type argument conform to
-// this DECLARATION-LESS BUILT-IN interface bound?
+// fix #10467 / #10466 (spec §14.2 *Interface conformance* rules 1-4 and 7,
+// spec §9.7 / §28.2, stdlib §2.18 / §9.8, v0.361): does this CANDIDATE type
+// argument conform to this DECLARATION-LESS BUILT-IN interface bound?
 //
 // THE DECLARATION-LESS FAMILY. The built-in interfaces that carry NO
 // synthesized declaration — `IEnumerable<T>`, `IFormattable`, `IDisposable`,
@@ -225,8 +225,10 @@ StdlibValueBuiltinIfaceConformance stdlibValueBuiltinConformsToBuiltinIface(
 //     inheritance clause";
 //   * a STDLIB VALUE BUILTIN (`TimeSpan`) was admitted at
 //     `where T: IDisposable`, while a plain record at the same bound was
-//     REFUSED — that is #10466's half of this family, and this predicate
-//     DEFERS the stdlib value builtins so the two halves cannot overlap.
+//     REFUSED (#10466) — §9.7: "Records cannot have destructors, `owned`
+//     fields, or implement `IDisposable` — directly or through an interface
+//     extending it", and the stdlib value builtins ARE records (stdlib
+//     §2.5/§2.6/§6.1/§9.8/§10.0/§4.14/§4.15/§3.3).
 //
 // The verdict is three-valued, so a shape this predicate cannot decide is
 // DEFERRED (the house rule: a refusal needs a decided answer, never a guess):
@@ -243,9 +245,32 @@ StdlibValueBuiltinIfaceConformance stdlibValueBuiltinConformsToBuiltinIface(
 //     SERIALIZATION vocabulary (`ISerializable` / `IDeserializable`, which
 //     #2349's stdlib §2.14 / §2.15 arm owns at the call site).
 //
-// THE STANDARD LIBRARY'S DECLARATIONS are #10466's table — the stdlib value
-// builtins' own declarations, read for their conformance to this family — and
-// this predicate DEFERS the stdlib value builtins.
+// THE STANDARD LIBRARY'S DECLARATIONS (docs/Bezel_Standard_Library.md,
+// v0.361) — the table the stdlib-value-builtin arm reads. Each stdlib value
+// builtin is a `public record`, and each lists the interfaces below and NO
+// other built-in interface:
+//
+//   line 5579  public record Range<T>: IEnumerable<T>          (§9.8)
+//   line 293   public record DateTime: IComparable<DateTime>, IEquatable<DateTime>
+//   line 365   public record TimeSpan: IComparable<TimeSpan>, IEquatable<TimeSpan>
+//   line 421   public record DateOnly: IComparable<DateOnly>, IEquatable<DateOnly>
+//   line 436   public record TimeOnly: IComparable<TimeOnly>, IEquatable<TimeOnly>
+//   line 482   public record Guid: IComparable<Guid>, IEquatable<Guid>
+//   line 3878  public record CancellationToken                   (§6.1)
+//   line 5633  public record IntPtr                              (§10.0)
+//   line 5654  public record UIntPtr                             (§10.0)
+//   line 2724  public record Span<T>(...)                        (§4.14)
+//   line 2892  public record ReadOnlySpan<T>(...)                (§4.14)
+//   line 1515  public record ReadOnlyStringSpan(...)             (§3.3)
+//   line 3244  public record ArraySpan<T>(...)                   (§4.15)
+//   line 3320  public record ReadOnlyArraySpan<T>(...)           (§4.15)
+//
+// (the comparison pair is the SYNTHESIZED family, answered by #8755's
+// `stdlibValueBuiltinConformsToBuiltinIface`, not here), plus §2.18's
+// compiler-provided formattability: "The primitive and temporal types are
+// intrinsically formattable (they behave as conforming implementations
+// without declaring the interface)" — so `DateTime`, `DateOnly`, `TimeOnly`,
+// `TimeSpan` and `Guid` conform to `IFormattable` without declaring it.
 //
 // Exposed as a free function so the type NAMING site
 // (`Resolver::checkOneConstraint`, src/sema/TypeResolution_Checks.cpp) and

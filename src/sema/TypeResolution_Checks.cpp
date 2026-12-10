@@ -7,7 +7,8 @@
 #include "sema/CollectionShape.hpp"  // serializationSequenceCollectionElement — §9.8 (#8391)
 #include "sema/EnumValues.hpp"  // enumHasZeroConstant — §17.11 default(E) (#3044)
 #include "sema/FieldSymbolAccessors.hpp"  // fieldDeclTypeOf — §28.9/§15.1.1 (#3650)
-#include "sema/FrozenArrayElement.hpp"  // §4.19 FrozenArray<T> element restriction — #9238
+#include "sema/FrozenArrayElement.hpp"
+#include "sema/Formattability.hpp"  // fix #10466: isIntrinsicTemporalOrGuid — stdlib §2.18's intrinsic formattability  // §4.19 FrozenArray<T> element restriction — #9238
 #include "sema/GenericParams.hpp"  // detail::astGenericParams — §14.6 in-scope name set (#3271)
 #include "sema/NestedTypeWalk.hpp"  // fix #3597: promoted so PureChecker.cpp can share it too
 #include "sema/Sendability.hpp"  // isSendableType — §30.14 sendability computation
@@ -13392,9 +13393,9 @@ PrimComparisonIfaceConformance primitiveConformsToComparisonIface(
     return PrimComparisonIfaceConformance::Rejects;
 }
 
-// fix #10467 (spec §14.2 *Interface conformance* rules 1-4 and 7,
-// spec §9.7 / §28.2, v0.361): does this CANDIDATE type argument conform to
-// this DECLARATION-LESS BUILT-IN interface bound?
+// fix #10467 / #10466 (spec §14.2 *Interface conformance* rules 1-4 and 7,
+// spec §9.7 / §28.2, stdlib §2.18 / §9.8, v0.361): does this CANDIDATE type
+// argument conform to this DECLARATION-LESS BUILT-IN interface bound?
 //
 // The full rationale and the standard library's table live at the declaration
 // (sema/TypeBoundConformance.hpp). The shape of the answer:
@@ -13425,7 +13426,10 @@ PrimComparisonIfaceConformance primitiveConformsToComparisonIface(
 //   * a USER-declared INTERFACE (rule 3) — it conforms when the interface is
 //     in its extension chain;
 //   * a STDLIB VALUE BUILTIN (rule 2, read at the standard library's own
-//     declaration) — DEFERRED: that arm is #10466's half of this family.
+//     declaration) — it conforms only to what the standard library declares
+//     for it: `Range<T>: IEnumerable<T>` (stdlib §9.8) and the temporal
+//     types' intrinsic `IFormattable` (stdlib §2.18); it never conforms to
+//     the disposal family (they are records, §9.7).
 ////
 // WHAT IS NOT CHECKED HERE, AND WHY. §14.2 rule 2 also requires the record to
 // "declare matching members" — the member-shape half of the rule, which no
@@ -13467,11 +13471,29 @@ DeclLessBuiltinIfaceConformance candidateConformsToDeclLessBuiltinIface(
         return DeclLessBuiltinIfaceConformance::Defer;
     // A STDLIB VALUE BUILTIN — a compiler-intrinsic value type the standard
     // library declares as a `public record` (§14.2 rule 2, read at the
-    // standard library's own declaration) — is #10466's half of this family,
-    // and it DEFERS here: the standard library's own table of what each of
-    // them declares is that issue's, not this one's.
-    if (isStdlibValueBuiltinType(arg))
-        return DeclLessBuiltinIfaceConformance::Defer;
+    // standard library's own declaration).
+    if (isStdlibValueBuiltinType(arg)) {
+        // §9.7: a record cannot implement `IDisposable` — directly or through
+        // an interface extending it — and the stdlib value builtins are
+        // records. So NONE of them conforms to the disposal family.
+        if (common::isBuiltinDisposalFamilyHead(head))
+            return DeclLessBuiltinIfaceConformance::Rejects;
+        const std::string_view n = namedLeafName(arg);
+        // stdlib §9.8: `public record Range<T>: IEnumerable<T>` — the ONLY
+        // stdlib value builtin that lists a built-in interface.
+        if (head == "IEnumerable")
+            return n == "Range" ? DeclLessBuiltinIfaceConformance::Conforms
+                                 : DeclLessBuiltinIfaceConformance::Rejects;
+        // stdlib §2.18: "The primitive and temporal types are intrinsically
+        // formattable (they behave as conforming implementations without
+        // declaring the interface)".
+        if (head == "IFormattable")
+            return isIntrinsicTemporalOrGuid(n)
+                       ? DeclLessBuiltinIfaceConformance::Conforms
+                       : DeclLessBuiltinIfaceConformance::Rejects;
+        // No other stdlib value builtin lists any built-in interface.
+        return DeclLessBuiltinIfaceConformance::Rejects;
+    }
     // A USER-DECLARED candidate — §14.2 rules 1-4 and 7 read its OWN
     // declaration's inheritance clause (or its extension chain).
     const TypeSymbol* decl = arg->declaration;
