@@ -1386,6 +1386,162 @@ void Emitter::canonicalizeTypeQualifiedGetter(const ast::MemberAccessExpr& ma,
     fnStore->setOperand(0, fwd);
 }
 
+// fix #10589 (§5.1 / §15.4 / §22.5, v0.361): an INTEGER LITERAL lowered at an
+// explicit type.
+//
+// The literal's width comes from the type it is given: an `L`-suffixed
+// literal is i64, an unsuffixed one is i32 (CG25). This helper is the ONE
+// place that decides it, so the ordinary path (`lowerExpr`, which passes the
+// expression's SEMANTIC type) and the collection-literal element path (which
+// passes the TARGET element type, because a RE-PARSED imported literal has no
+// semantic type) cannot drift apart.
+//
+// `ty` is the type the literal is lowered AT; null means "no type" — the
+// i32 default, exactly what `lowerExpr` used before this helper existed.
+llvm::Value* Emitter::lowerIntLiteralAtType(
+        const ast::IntLiteralExpr* lit, const sema::TypeRef* ty) {
+    llvm::Type* ity = i32();
+    if (ty && ty->kind == sema::TypeRef::Kind::Primitive)
+        ity = lowerPrimitive(ty->primitive);
+    return llvm::ConstantInt::get(
+        ity, static_cast<std::uint64_t>(parseIntLiteral(lit->text)),
+        /*isSigned=*/true);
+}
+
+// fix #10589 (§4.3 / §4.4 / §15.4, v0.361): a FLOAT (or §4.4 `decimal`)
+// LITERAL lowered at an explicit type — the twin of `lowerIntLiteralAtType`.
+//
+// §4.4: a `decimal` literal (the `m`/`M` suffix) is parsed at compile time
+// into the runtime's `{ i32 lo32, i32 mid32, i32 hi32, i32 flags }` aggregate;
+// §4.3: a `float` literal is parsed with `strtof` (single rounding) and a
+// `double` one with `strtod` (#5194's single-rounding rule).
+llvm::Value* Emitter::lowerFloatLiteralAtType(
+        const ast::FloatLiteralExpr* fl, const sema::TypeRef* ty) {
+    bool isDecimal = false;
+    if (ty && ty->kind == sema::TypeRef::Kind::Primitive &&
+        ty->primitive == sema::PrimitiveType::Decimal)
+        isDecimal = true;
+    if (isDecimal) {
+        // Parse the decimal literal at compile time via the runtime's
+        // bz_decimal_parse_cstr, which is available as a plain C function.
+        // Strip the trailing m/M suffix before passing it to the parser.
+        std::string digits;
+        for (char c : fl->text) {
+            if (c == '_' || c == 'm' || c == 'M') continue;
+            digits.push_back(c);
+        }
+        // Call the runtime parse function directly (declared at top of file).
+        uint32_t dec[4] = {0, 0, 0, 0};
+        bz_decimal_parse_cstr(digits.c_str(), dec, nullptr, nullptr);
+        llvm::StructType* dst = decimalStructType();
+        return llvm::ConstantStruct::get(dst, {
+            llvm::ConstantInt::get(i32(), dec[0]),
+            llvm::ConstantInt::get(i32(), dec[1]),
+            llvm::ConstantInt::get(i32(), dec[2]),
+            llvm::ConstantInt::get(i32(), dec[3])
+        });
+    }
+    llvm::Type* fty = llvm::Type::getDoubleTy(llvm_);
+    if (ty && ty->kind == sema::TypeRef::Kind::Primitive)
+        fty = lowerPrimitive(ty->primitive);
+    std::string digits;
+    for (char c : fl->text) {
+        if (c == '_' || c == 'f' || c == 'F' || c == 'd' || c == 'D')
+            continue;
+        digits.push_back(c);
+    }
+    // fix #5194 (§4.3, v0.312): use strtof for float (single rounding) and
+    // strtod for double.  Double-rounding through strtod+fpcast is wrong.
+    if (fty->isFloatTy()) {
+        float v = digits.empty() ? 0.0f
+                                 : std::strtof(digits.c_str(), nullptr);
+        return llvm::ConstantFP::get(fty, v);
+    }
+    double v = digits.empty() ? 0.0 : std::strtod(digits.c_str(), nullptr);
+    return llvm::ConstantFP::get(fty, v);
+}
+
+// fix #10589 (§15.4 / §5.1 / §22.5, v0.361): a COLLECTION-LITERAL ELEMENT
+// lowered against the TARGET element type.
+//
+// THE DEFECT. A collection literal has no standalone type (§15.4): it is
+// "well-typed only in a context that provides the target type". In the SAME
+// module, sema provides that context and records the element's type, so
+// `lowerExpr` reads it (`ctx_.exprType`) and lowers `5000000000L` at i64. An
+// IMPORTED default, by contrast, crosses the module boundary as TEXT and is
+// RE-PARSED by the module loader (`ModuleLoader::parseImportedDefaultExpression`
+// — a parse, with NO sema pass), so nothing types its elements: `lowerExpr`
+// falls back to its defaults (i32 for an integer literal, double for a float
+// one) and the element is TRUNCATED before the §5.1 conversion to the target
+// ever sees it: `Array<long> := [5000000000L]` read back 705032704 (the i32
+// truncation) where the same-module twin read 5000000000.
+//
+// THE FIX. The element is lowered AT the target element type — the type the
+// §15.4 target context provides — so the value is never truncated on the
+// way. A LOCAL element is left alone: sema already typed it, and the
+// same-module path's own §5.1 conversion is the authority there (this
+// helper is the IMPORTED path's counterpart, not a replacement).
+//
+// THE TYPE CATEGORIES ARE KEPT APART. The target type is used ONLY when the
+// literal and the target are the same CATEGORY (§5.1's table decides the
+// numeric conversions, and it is the same-module path's authority there):
+// an INTEGER literal at an integer target, a FLOAT literal at a float /
+// double / decimal target. A cross-category pair (an integer literal at a
+// float target, a float literal at an integer target) is left to `lowerExpr`
+// and to the §5.1 conversion, exactly as before.
+llvm::Value* Emitter::lowerCollectionElementAtTargetType(
+        const ast::Expr& e, const sema::TypeRef* elemTy) {
+    if (!elemTy) return lowerExpr(e);
+    // A LOCAL literal already carries the type sema gave it — the same-module
+    // path lowers it exactly as before.
+    if (ctx_.exprType(e)) return lowerExpr(e);
+    const bool elemIsInt =
+        elemTy->kind == sema::TypeRef::Kind::Primitive &&
+        (elemTy->primitive == sema::PrimitiveType::Int ||
+         elemTy->primitive == sema::PrimitiveType::UInt ||
+         elemTy->primitive == sema::PrimitiveType::Byte ||
+         elemTy->primitive == sema::PrimitiveType::SByte ||
+         elemTy->primitive == sema::PrimitiveType::Short ||
+         elemTy->primitive == sema::PrimitiveType::UShort ||
+         elemTy->primitive == sema::PrimitiveType::Long ||
+         elemTy->primitive == sema::PrimitiveType::ULong ||
+         elemTy->primitive == sema::PrimitiveType::Char);
+    const bool elemIsFloat =
+        elemTy->kind == sema::TypeRef::Kind::Primitive &&
+        (elemTy->primitive == sema::PrimitiveType::Float ||
+         elemTy->primitive == sema::PrimitiveType::Double ||
+         elemTy->primitive == sema::PrimitiveType::Decimal);
+    if (auto* it = dynamic_cast<const ast::IntLiteralExpr*>(&e)) {
+        if (elemIsInt) return lowerIntLiteralAtType(it, elemTy);
+        return lowerExpr(e);
+    }
+    if (auto* ft = dynamic_cast<const ast::FloatLiteralExpr*>(&e)) {
+        if (elemIsFloat) return lowerFloatLiteralAtType(ft, elemTy);
+        return lowerExpr(e);
+    }
+    // §6.1: a negative integer LITERAL is one compile-time constant, not a
+    // runtime negation — `lowerUnary`'s own fold, at the target type. The
+    // re-parsed text of a negative default carries no type suffix (the
+    // exporter's folded text is "-5000000000"), so the target type is the
+    // ONLY width the magnitude can take.
+    if (auto* un = dynamic_cast<const ast::UnaryExpr*>(&e)) {
+        if (un->op == "-" && un->operand && elemIsInt &&
+            !ctx_.exprType(*un->operand)) {
+            if (auto* il =
+                    dynamic_cast<const ast::IntLiteralExpr*>(un->operand.get())) {
+                llvm::Type* ty = lowerPrimitive(elemTy->primitive);
+                std::uint64_t mag =
+                    static_cast<std::uint64_t>(parseIntLiteral(il->text));
+                // Two's-complement negation in unsigned arithmetic.
+                return llvm::ConstantInt::get(
+                    ty, static_cast<std::uint64_t>(0) - mag,
+                    /*isSigned=*/true);
+            }
+        }
+    }
+    return lowerExpr(e);
+}
+
 llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
     diverged_ = false;  // CG40: cleared per expression; a `throw` sets it
     // §27.6 (v0.184, #1758): inside a primitive-intrinsic thunk body, a synthetic
@@ -1422,14 +1578,11 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
     if (llvm::Value* cv2 = constMemberValue(e)) return cv2;
     if (auto* lit = dynamic_cast<const ast::IntLiteralExpr*>(&e)) {
         // CG25: the literal's width comes from its resolved type
-        // (e.g. an `L`-suffixed literal is i64).
-        llvm::Type* ty = i32();
-        if (auto* rt = ctx_.exprType(e))
-            if (rt->kind == sema::TypeRef::Kind::Primitive)
-                ty = lowerPrimitive(rt->primitive);
-        return llvm::ConstantInt::get(
-            ty, static_cast<std::uint64_t>(parseIntLiteral(lit->text)),
-            /*isSigned=*/true);
+        // (e.g. an `L`-suffixed literal is i64) — the ONE helper that
+        // decides it (#10589), shared with the collection-literal element
+        // path, which lowers a RE-PARSED imported element at the target
+        // element type because nothing typed it.
+        return lowerIntLiteralAtType(lit, ctx_.exprType(e));
     }
     if (auto* boolLit = dynamic_cast<const ast::BoolLiteralExpr*>(&e)) {
         return llvm::ConstantInt::get(i1(), boolLit->value ? 1 : 0);
@@ -1442,53 +1595,15 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
     }
     // CG24: float/double literal — value parsed from the lexeme, type
     // (f32/f64) from the expr's resolved type (default double).
-    // §4.4 fix #521: decimal literal (m/M suffix) → parse at compile time
-    // into a { i32 lo32, i32 mid32, i32 hi32, i32 flags } constant aggregate.
     if (auto* fl = dynamic_cast<const ast::FloatLiteralExpr*>(&e)) {
-        bool isDecimal = false;
-        if (auto* rt = ctx_.exprType(e))
-            if (rt->kind == sema::TypeRef::Kind::Primitive &&
-                rt->primitive == sema::PrimitiveType::Decimal)
-                isDecimal = true;
-        if (isDecimal) {
-            // Parse the decimal literal at compile time via the runtime's
-            // bz_decimal_parse_cstr, which is available as a plain C function.
-            // Strip the trailing m/M suffix before passing to the parser.
-            std::string digits;
-            for (char c : fl->text) {
-                if (c == '_' || c == 'm' || c == 'M') continue;
-                digits.push_back(c);
-            }
-            // Call the runtime parse function directly (declared at top of file).
-            uint32_t dec[4] = {0, 0, 0, 0};
-            bz_decimal_parse_cstr(digits.c_str(), dec, nullptr, nullptr);
-            llvm::StructType* dst = decimalStructType();
-            return llvm::ConstantStruct::get(dst, {
-                llvm::ConstantInt::get(i32(), dec[0]),
-                llvm::ConstantInt::get(i32(), dec[1]),
-                llvm::ConstantInt::get(i32(), dec[2]),
-                llvm::ConstantInt::get(i32(), dec[3])
-            });
-        }
-        llvm::Type* ty = llvm::Type::getDoubleTy(llvm_);
-        if (auto* rt = ctx_.exprType(e))
-            if (rt->kind == sema::TypeRef::Kind::Primitive)
-                ty = lowerPrimitive(rt->primitive);
-        std::string digits;
-        for (char c : fl->text) {
-            if (c == '_' || c == 'f' || c == 'F' || c == 'd' || c == 'D')
-                continue;
-            digits.push_back(c);
-        }
-        // fix #5194 (§4.3, v0.312): use strtof for float (single rounding) and
-        // strtod for double.  Double-rounding through strtod+fpcast is wrong.
-        if (ty->isFloatTy()) {
-            float v = digits.empty() ? 0.0f
-                                     : std::strtof(digits.c_str(), nullptr);
-            return llvm::ConstantFP::get(ty, v);
-        }
-        double v = digits.empty() ? 0.0 : std::strtod(digits.c_str(), nullptr);
-        return llvm::ConstantFP::get(ty, v);
+        // CG24: float/double literal — value parsed from the lexeme, type
+        // (f32/f64) from the expr's resolved type (default double) — the ONE
+        // helper that decides it (#10589), shared with the collection-literal
+        // element path, which lowers a RE-PARSED imported element at the
+        // TARGET element type because nothing typed it.
+        // §4.4 fix #521: decimal literal (m/M suffix) → parse at compile time
+        // into a { i32 lo32, i32 mid32, i32 hi32, i32 flags } constant aggregate.
+        return lowerFloatLiteralAtType(fl, ctx_.exprType(e));
     }
     // CG27a (§4.6): string and verbatim-string literals → global bz_string.
     if (auto* sl = dynamic_cast<const ast::StringLiteralExpr*>(&e))

@@ -30610,6 +30610,25 @@ private:
     //   CG2: integer arithmetic / bitwise / shift binary ops, unary -/~/+.
     llvm::Value* lowerExpr(const ast::Expr& e);
 
+    // fix #10589 (§4.3 / §4.4 / §5.1 / §15.4, v0.361): the ONE place an
+    // INTEGER literal's width is decided — `ty` is the type it is lowered at
+    // (null → the i32 default). `lowerExpr` passes the expression's SEMANTIC
+    // type; the collection-literal element path passes the TARGET element
+    // type, because a RE-PARSED imported default's elements carry no
+    // semantic type at all and would otherwise be truncated to i32/double
+    // before the §5.1 conversion ever saw them.
+    llvm::Value* lowerIntLiteralAtType(const ast::IntLiteralExpr* lit,
+                                       const sema::TypeRef* ty);
+    // fix #10589: the twin for a FLOAT / §4.4 `decimal` literal.
+    llvm::Value* lowerFloatLiteralAtType(const ast::FloatLiteralExpr* fl,
+                                         const sema::TypeRef* ty);
+    // fix #10589: a COLLECTION-LITERAL ELEMENT lowered against the TARGET
+    // element type (§15.4: "A collection literal has no standalone type. It
+    // is well-typed only in a context that provides the target type"). A
+    // LOCAL element is left to `lowerExpr` — sema already typed it.
+    llvm::Value* lowerCollectionElementAtTargetType(
+        const ast::Expr& e, const sema::TypeRef* elemTy);
+
     // CG60: produce a closure struct { thunk_fn, env } for a method
     // reference. For static methods: env = null, thunk ignores env.
     // For instance methods: env = heap-copy of receiver ptr, thunk

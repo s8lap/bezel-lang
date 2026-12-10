@@ -75510,7 +75510,11 @@ llvm::Value* Emitter::materializeHeapCollectionLiteralImpl(
                     elemPtr.get())) {
                 if (er) ev = materializeCollectionLiteralForArg(nested, er);
             }
-            if (!ev) ev = lowerExpr(*elemPtr);
+            // fix #10589 (§15.4 / §5.1, v0.361): at the TARGET element type —
+            // a RE-PARSED imported element carries no semantic type, so
+            // `lowerExpr` would truncate it before the §5.1 conversion saw
+            // it. Same helper as the Array branch below.
+            if (!ev) ev = lowerCollectionElementAtTargetType(*elemPtr, er);
             if (!ev) {
                 // #1386: ICE — lowerExpr returned null for a LinkedList
                 // literal element after nested-literal materialization also failed.
@@ -75905,7 +75909,15 @@ llvm::Value* Emitter::materializeHeapCollectionLiteralImpl(
                 dynamic_cast<const ast::CollectionLiteralExpr*>(elemPtr.get())) {
             if (elemRef) ev = materializeCollectionLiteralForArg(nested, elemRef);
         }
-        if (!ev) ev = lowerExpr(*elemPtr);
+        // fix #10589 (§15.4 / §5.1, v0.361): the element is lowered at the
+        // TARGET element type (§15.4: "A collection literal has no standalone
+        // type. It is well-typed only in a context that provides the target
+        // type"). A LOCAL element already carries the type sema gave it and is
+        // lowered exactly as before; a RE-PARSED IMPORTED element carries
+        // none, and `lowerExpr` would truncate it to i32/double before the
+        // §5.1 conversion below ever saw it (`Array<long> := [5000000000L]`
+        // read back 705032704 where the same-module twin read 5000000000).
+        if (!ev) ev = lowerCollectionElementAtTargetType(*elemPtr, elemRef);
         if (!ev) {
             // #1386: ICE — lowerExpr returned null for a heap collection
             // literal element after nested-literal materialization also failed.
@@ -76178,7 +76190,15 @@ llvm::Value* Emitter::importedCollectionLiteralForFormal(
             for (std::size_t k = 0;
                  k < lit->elements.size() && k < aty->getNumElements(); ++k) {
                 if (!lit->elements[k]) continue;
-                llvm::Value* ev = lowerExpr(*lit->elements[k]);
+                // fix #10589 (§15.4 / §5.1, v0.361): the element is lowered
+                // at the formal's ELEMENT type (§15.4: the target type is the
+                // context that types the literal). A RE-PARSED imported
+                // element carries no semantic type, so `lowerExpr` would
+                // truncate it to i32/double before the conversion below ever
+                // saw it (`[2]long := [5000000000L, 1L]` read back 705032704
+                // where the same-module twin read 5000000000).
+                llvm::Value* ev = lowerCollectionElementAtTargetType(
+                    *lit->elements[k], formalTy->arrayElement);
                 if (!ev) continue;
                 if (ev->getType() != elemTy &&
                     ev->getType()->isIntegerTy() && elemTy->isIntegerTy()) {
@@ -77010,7 +77030,10 @@ llvm::Value* Emitter::materializeArrayBackedSetLiteral(
     // --- 3. Insert each element in textual order (§4.10 dedup). ------------
     for (const auto& elemPtr : cl->elements) {
         if (!elemPtr) continue;
-        llvm::Value* ev = lowerExpr(*elemPtr);
+        // fix #10589 (§15.4 / §5.1, v0.361): at the TARGET element type — a
+        // RE-PARSED imported element carries no semantic type, so
+        // `lowerExpr` would truncate it before the §5.1 conversion saw it.
+        llvm::Value* ev = lowerCollectionElementAtTargetType(*elemPtr, elemRef);
         if (!ev) {
             // #1386: ICE — lowerExpr returned null for a Set/OwningSet literal
             // element; the expression kind is not yet handled.
@@ -77185,7 +77208,10 @@ llvm::Value* Emitter::materializeHeapSetLiteral(
     // --- 2. Insert each element in textual order (duplicates collapsed). -----
     for (const auto& elemPtr : cl->elements) {
         if (!elemPtr) continue;
-        llvm::Value* ev = lowerExpr(*elemPtr);
+        // fix #10589 (§15.4 / §5.1, v0.361): at the TARGET element type — a
+        // RE-PARSED imported element carries no semantic type, so
+        // `lowerExpr` would truncate it before the §5.1 conversion saw it.
+        llvm::Value* ev = lowerCollectionElementAtTargetType(*elemPtr, elemTy);
         if (!ev) {
             // #1386: ICE — lowerExpr returned null for a Set/OwningSet
             // literal element; the expression kind is not yet handled.
@@ -77478,7 +77504,14 @@ llvm::Value* Emitter::materializeHeapDictLiteralImpl(
 
     for (std::size_t i = 0; i < cl->keys.size(); ++i) {
         if (!cl->keys[i] || !cl->elements[i]) continue;
-        llvm::Value* k = lowerExpr(*cl->keys[i]);
+        // fix #10589 (§15.4 / §5.1, v0.361): the KEY and the VALUE are
+        // lowered at the dictionary's TARGET slot types (§15.4: the literal's
+        // target type is the context that types it). A RE-PARSED imported
+        // element carries no semantic type, so `lowerExpr` would truncate it
+        // to i32/double before the §5.1 conversion ever saw it
+        // (`Dictionary<string, long> := ["a": 5000000000L]` read back
+        // 705032704 where the same-module twin read 5000000000).
+        llvm::Value* k = lowerCollectionElementAtTargetType(*cl->keys[i], keyTy);
         // fix #2660 / §15.4: a NESTED collection literal in dictionary VALUE
         // position — §15.4's own motivating examples, `Dictionary<string,
         // Array<int>> := ["primes": [2,3,5,7]]` and `Dictionary<string,
@@ -77500,7 +77533,7 @@ llvm::Value* Emitter::materializeHeapDictLiteralImpl(
                 cl->elements[i].get())) {
             if (valTy) v = materializeCollectionLiteralForArg(nestedVal, valTy);
         }
-        if (!v) v = lowerExpr(*cl->elements[i]);
+        if (!v) v = lowerCollectionElementAtTargetType(*cl->elements[i], valTy);
         if (!k || !v) {
             // #1386: ICE — lowerExpr returned null for a dict literal key or
             // value; the expression kind is not yet handled by codegen.

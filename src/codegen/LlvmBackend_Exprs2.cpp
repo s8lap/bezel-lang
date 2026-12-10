@@ -8793,7 +8793,16 @@ llvm::Value* Emitter::positionalParamDefaultValue(
                      k < cl->elements.size() &&
                      k < aty->getNumElements(); ++k) {
                     if (!cl->elements[k]) continue;
-                    llvm::Value* ev = lowerExpr(*cl->elements[k]);
+                    // fix #10589 (§15.4 / §5.1, v0.361): the element is
+                    // lowered at the parameter's ELEMENT type (§15.4: the
+                    // target type is the context that types the literal). A
+                    // RE-PARSED imported default's element carries no
+                    // semantic type, so `lowerExpr` would truncate it to
+                    // i32/double before the conversion below ever saw it
+                    // (`[2]long := [5000000000L, 1L]` read back 705032704
+                    // where the same-module twin read 5000000000).
+                    llvm::Value* ev = lowerCollectionElementAtTargetType(
+                        *cl->elements[k], litFldTy->arrayElement);
                     if (!ev) {
                         // #1386: ICE — lowerExpr returned null for an
                         // inline-array element of an omitted default; the
