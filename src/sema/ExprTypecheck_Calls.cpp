@@ -13568,6 +13568,29 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
             else if (!narrowed)
                 it->second = false;
         };
+        // fix #9319 (§14.5 *Agreement*, v0.361): the ONE diagnostic a
+        // disagreeing type-argument inference draws (§14.1 / #896). Both arms
+        // of a generic METHOD call report it through this lambda — the
+        // non-void arm (which has reported it since #896) and the void arm
+        // (which used to detect the disagreement and stay silent) — so the
+        // two can never drift. `subst` holds the FIRST (winning) binding of
+        // each conflicting type parameter, which the message names.
+        auto reportInconsistentTypeArgInference =
+            [&](const std::unordered_set<std::string_view>& conflicts,
+                const std::unordered_map<std::string_view, TypeRef*>& subst) {
+                for (std::string_view cnm : conflicts) {
+                    const TypeRef* first =
+                        subst.count(cnm) ? subst.at(cnm) : nullptr;
+                    ctx_.diagnostics().report(
+                        Severity::Error, ce.span.begin,
+                        "inconsistent type-argument inference: type "
+                        "parameter `" + std::string(cnm) +
+                        "` cannot be bound to both `" +
+                        spellTypeRefForDiag(first) +
+                        "` and a different type — all arguments for a "
+                        "type parameter must agree (§14.1, #896)");
+                }
+            };
         // §14.2 (#729 / #746 R41-C): enforce a generic METHOD's
         // `where T: …` constraints at the CALL SITE. #729 covered only
         // `type` (interface/class) bounds; the `class`/`value`/`notnull`
@@ -14121,65 +14144,11 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                     // error and abandon codegen for this call. Report all
                     // conflicting params (there is rarely more than one).
                     if (!inferConflicts.empty()) {
-                        // Build a readable type-name for a TypeRef (matching the
-                        // style used by the §14.2 argNameOf lambda above).
-                        // Spell a resolved TypeRef as a source-level name for
-                        // the error message. Mirrors the §14.2 argNameOf lambda
-                        // above but also handles the primitive case (where
-                        // declaration is always null). per §14.1 / #896.
-                        auto spellTR = [&](const TypeRef* a) -> std::string {
-                            if (!a) return "?";
-                            if (a->kind == TypeRef::Kind::Primitive) {
-                                using P = PrimitiveType;
-                                const char* n = "?";
-                                switch (a->primitive) {
-                                    case P::Bool:   n = "bool";    break;
-                                    case P::Char:   n = "char";    break;
-                                    case P::String: n = "string";  break;
-                                    case P::Byte:   n = "byte";    break;
-                                    case P::SByte:  n = "sbyte";   break;
-                                    case P::Short:  n = "short";   break;
-                                    case P::UShort: n = "ushort";  break;
-                                    case P::Int:    n = "int";     break;
-                                    case P::UInt:   n = "uint";    break;
-                                    case P::Long:   n = "long";    break;
-                                    case P::ULong:  n = "ulong";   break;
-                                    case P::Float:  n = "float";   break;
-                                    case P::Double: n = "double";  break;
-                                    case P::Decimal: n = "decimal"; break;
-                                    case P::Object: n = "Object";  break;
-                                    default:        n = "?";       break;
-                                }
-                                std::string s(n);
-                                if (a->nullable) s += '?';
-                                return s;
-                            }
-                            if (a->kind == TypeRef::Kind::Named) {
-                                std::string s;
-                                if (a->declaration)
-                                    s = std::string(a->declaration->name);
-                                else if (a->astNode && a->astNode->name &&
-                                         !a->astNode->name->parts.empty())
-                                    s = std::string(a->astNode->name->parts.back());
-                                else
-                                    s = "?";
-                                if (a->nullable) s += '?';
-                                return s;
-                            }
-                            return "?";
-                        };
-                        for (std::string_view cnm : inferConflicts) {
-                            // argSubst holds the FIRST (winning) binding.
-                            const TypeRef* first =
-                                argSubst.count(cnm) ? argSubst.at(cnm) : nullptr;
-                            ctx_.diagnostics().report(
-                                Severity::Error, ce.span.begin,
-                                "inconsistent type-argument inference: type "
-                                "parameter `" + std::string(cnm) +
-                                "` cannot be bound to both `" + spellTR(first) +
-                                "` and a different type — all arguments for a "
-                                "type parameter must agree (§14.1, #896)");
-                        }
+                        // fix #9319 (§14.5 *Agreement*, v0.361): the report is
+                        // the shared one (`reportInconsistentTypeArgInference`
+                        // above) — the void arm draws the same diagnostic.
+                        reportInconsistentTypeArgInference(inferConflicts,
+                                                          argSubst);
                         return;  // skip constraint check + codegen for this call
                     }
                     // fix #9956 (§14.5 phase 1 + §22.6, v0.361): publish the
@@ -14962,14 +14931,25 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                     // §14.5 *Agreement* / #896: a second, disagreeing binding
                     // for the same parameter leaves `argSubst` holding the
                     // first (winning) one, so a constraint checked against it
-                    // would name a type the call never actually proposed. The
-                    // non-void arm reports the disagreement and abandons the
-                    // call (~L5380); this arm does not — a disagreeing
+                    // would name a type the call never actually proposed.
+                    //
+                    // fix #9319 (§14.5 *Agreement*, v0.361): this arm used to
+                    // detect the conflict and NOT report it — "a disagreeing
                     // inference on a void generic method is accepted here
-                    // today, and reporting it is a separate §14.5 concern
-                    // from this issue's where-clause gap. So detect the
-                    // conflict and skip the check, leaving the call's
-                    // accept/reject behavior exactly as it is.
+                    // today, and reporting it is a separate §14.5 concern" —
+                    // so a void generic method whose two arguments bind the
+                    // same type parameter to different types was ADMITTED,
+                    // while its non-void twin was refused with the §14.1 /
+                    // #896 diagnostic. §14.5 *Agreement* has no such
+                    // exemption: "All bindings a type parameter receives —
+                    // across arguments, lambda returns, and the target — must
+                    // be the same type. Two different bindings are an
+                    // inference failure", and the callee's return type is
+                    // not part of that rule (the rule reads the ARGUMENTS).
+                    // The disagreement is therefore reported here with the
+                    // non-void arm's own diagnostic, and the call is
+                    // abandoned (no constraint check, no codegen) — exactly
+                    // as the sibling arm does.
                     std::unordered_set<std::string_view> inferConflicts;
                     // fix #9328 (§22.5 / §14.5, v0.361): the VOID arm's twin of
                     // the non-void arm's unification — it runs against the §22.5
@@ -15030,7 +15010,17 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         unifyArgSubst(md->params[pi].type.get(), argTy,
                                       paramNames, argSubst, &inferConflicts);
                     }
-                    if (inferConflicts.empty() && !argSubst.empty()) {
+                    // fix #9319 (§14.5 *Agreement*, v0.361): report the
+                    // disagreement, with the non-void arm's own diagnostic
+                    // (the shared `reportInconsistentTypeArgInference`).
+                    // §14.5: two different bindings for one type parameter
+                    // are an inference failure.
+                    if (!inferConflicts.empty()) {
+                        reportInconsistentTypeArgInference(inferConflicts,
+                                                          argSubst);
+                        return;  // skip constraint check + codegen for this call
+                    }
+                    if (!argSubst.empty()) {
                         checkMethodGenericConstraints(argSubst, true);
                         checkAsyncInstantiationBorrowBearing(argSubst);
                     }
