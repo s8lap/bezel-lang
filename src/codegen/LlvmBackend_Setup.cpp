@@ -60765,11 +60765,12 @@ bool Emitter::recordLocalReadOnlyThroughScalarFields(
 
 // #9543 lane G (§9.2 / §28.9, v0.361): see the declaration. The positional
 // arguments are the freshness predicate's to prove; this proves what it
-// cannot see, the BODY members' initializers, which the release walker
-// (emitRecordClosureFieldReleases) gives back with the positional ones.
-// buildRecordValue stores a body initializer BARE (the record takes no
-// reference on it), so only a null slot is safe to release: any other
-// initializer declines (a leak, never a free).
+// cannot see, the BODY members' initializers, which buildRecordValue stores
+// through protoRecordAdopt (a +1 producer's reference becomes the record's)
+// and the release walker (emitRecordClosureFieldReleases) gives back with the
+// positional ones. A borrowed initializer (a static field read, say) is an
+// alias the record never took: releasing it would free its owner's cell, so
+// the proof declines (a leak, never a free).
 bool Emitter::freshClosureBodyInitsOwned(const ast::Expr* e,
                                          const sema::TypeRef* tr, int depth) {
     if (depth > 32) return false;
@@ -60812,7 +60813,8 @@ bool Emitter::freshClosureBodyInitsOwned(const ast::Expr* e,
         if (isClosureStorageMemberResolved(m)) {
             // No initializer, or a `null` one (a nullable function member):
             // the slot is null, a no-op release.
-            if (init && !dynamic_cast<const ast::NullLiteralExpr*>(init))
+            if (init && !dynamic_cast<const ast::NullLiteralExpr*>(init) &&
+                !isPlusOneClosureProducer(init))
                 return false;
             continue;
         }
@@ -60821,7 +60823,12 @@ bool Emitter::freshClosureBodyInitsOwned(const ast::Expr* e,
             mty->kind == sema::TypeRef::Kind::Named && mty->declaration &&
             mty->declaration->kind == ast::TypeDeclKind::Record &&
             recordHasClosureFields(mty)) {
-            if (init) return false;
+            if (!init) continue;
+            if (!isFreshRecordConstructionOfExactType(
+                    init, mty->declaration, nullptr, false,
+                    /*requireClosureProducers=*/true) ||
+                !freshClosureBodyInitsOwned(init, mty, depth + 1))
+                return false;
         }
     }
     return true;
@@ -60848,13 +60855,20 @@ bool Emitter::isFreshRecordConstructionOfExactType(
     // does not exist here — that cost a bounded string-field LEAK. Every arm
     // below stays fail-closed: an unresolvable field type returns false, so the
     // predicate can only ever admit fewer constructions than it can prove.
-    if (!recTs->hasPositionalFields) return false;
+    // #9543 lane G (§9.2 / §28.9, v0.361): a BODY record (no positional
+    // component) built by `new B()` is fresh for the CLOSURE release: its
+    // only storage is its body members, whose initializers the collector
+    // proves separately (freshClosureBodyInitsOwned). The string release keeps
+    // requiring a positional component.
+    const bool bodyOnly = !recTs->hasPositionalFields;
+    if (bodyOnly && !(requireClosureProducers && ne->args.empty()))
+        return false;
     for (const sema::Symbol* m : recTs->members)
         if (dynamic_cast<const sema::ConstructorSymbol*>(m))
             return false;  // explicit constructor — opaque, disqualifies
     const std::vector<const sema::Symbol*> posFields =
         sema::recordPositionalFieldSymbols(recTs);
-    if (posFields.empty()) return false;
+    if (posFields.empty() && !bodyOnly) return false;
     if (ne->args.size() != posFields.size()) return false;
     // fix #4295 (§9.7/§28.9, v0.298): pre-count how many times each of
     // `enclosingFactory`'s OWN parameters is read (as a bare identifier)

@@ -20393,10 +20393,10 @@ private:
                                        const sema::TypeRef* tr);
     // #9543 lane G (§9.2 / §28.9, v0.361): the closure release's proof for a
     // record's BODY storage (fields and auto-properties), which no positional
-    // argument covers: each function-typed body member has no initializer or
-    // a `null` one, and no closure-bearing nested record member has an
-    // initializer. Recurses into the nested positional constructions of `e`.
-    // Fail-closed.
+    // argument covers: each function-typed body member's initializer is a +1
+    // closure producer (or absent), and each closure-bearing nested record
+    // member's initializer is itself such a fresh construction. Recurses into
+    // the nested positional constructions of `e`. Fail-closed.
     bool freshClosureBodyInitsOwned(const ast::Expr* e,
                                     const sema::TypeRef* tr, int depth = 0);
 

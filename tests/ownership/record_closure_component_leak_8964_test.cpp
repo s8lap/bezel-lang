@@ -450,4 +450,131 @@ BEZEL_TEST(record_closure_component_leak_8964,
     expectClean(runAotChecked(src), 0, "2000\n");
 }
 
+// #10465 fix-forward (§9.2 / §28.9, v0.361): a record BODY member's
+// initializer adopts the statement temp it stores (buildRecordValue), so the
+// record holds that lambda's reference and must give it back. The REJECTED
+// first cut (r45-c-laneG-own ed10324d4) adopted it and never released it:
+// a body-only record (no positional component) was never admitted to the
+// closure release, and a store over the member was read as a component read
+// that declined the release. The row below leaked one initializer cell per
+// iteration (LeakSanitizer: 200 allocations). The release is now admitted
+// for a body-only `new B()` whose body initializers are proven +1 producers
+// (freshClosureBodyInitsOwned), and a store over a member of a registered
+// record releases the value it displaces.
+//
+// A body-only record whose initialized member is overwritten by a BORROWED
+// value (a class field read): the store releases the displaced initializer
+// cell and takes its own reference on the borrowed one, which the record's
+// release then gives back — the holder `h` keeps its own.
+//
+// A BOUNDARY CONTROL (green on the base, which stored the initializer bare):
+// RED under the rejected commits (200 leaked allocations), GREEN with the
+// fix-forward. The plausible wrong fix it guards against is that rejected
+// one: adopting the initializer's temp without admitting the release.
+BEZEL_TEST(record_closure_component_leak_8964,
+           body_only_record_member_overwritten_by_a_field_read_releases_the_initializer) {
+    const std::string src =
+        "module P; "
+        "import System; "
+        "record B1 "
+        "  public F: (int) -> int := lambda(x: int) => x + 7; "
+        "end B1; "
+        "class H "
+        "  public Fn: (int) -> int; "
+        "  public constructor() this.Fn := lambda(x: int) => x + 5; end constructor; "
+        "end H; "
+        "public class Program "
+        "  public static method Main(): int "
+        "    var acc := 0; "
+        "    var h := new H(); "
+        "    for var i in 0..<200 do "
+        "      var b := new B1(); "
+        "      b.F := h.Fn; "
+        "      acc := acc + b.F(1); "
+        "    end; "
+        "    acc := acc + h.Fn(0); "
+        "    Console.WriteLine(acc); "
+        "    return 0; "
+        "  end Main; "
+        "end Program;";
+    expectClean(runAotChecked(src), 0, "1205\n");
+}
+
+// #9543 lane G second fix-forward (§9 / §9.7 / §28.9, v0.361): a record COPY
+// taken BEFORE a store over the source's function-typed component. `var c :=
+// b;` is a bit-copy (§9: "Records have value semantics: assignment copies the
+// value"; §9.7: "records support only copy semantics"), so `c.F` names the
+// cell `b.F` names. The first fix-forward made the store `b.F := gl` release
+// the value it displaces (the record's component is a +1 slot once its
+// scope-end release is registered), and the copy was admitted as a bare
+// borrow of `b` — so the store freed the cell `c.F` still named, and the call
+// through `c.F` ran a freed closure. MEASURED on the first fix-forward's tip
+// (r45-c-laneG-own-ff1 21ddd07fe + 4add33fc7): SIGSEGV on the plain leg,
+// heap-use-after-free under AddressSanitizer, heap-buffer-overflow with
+// `quarantine_size_mb=0`; and WORSE than the base, which printed a wrong
+// 2000 and exited 0.
+//
+// The copy now takes a reference of its own on every function-typed
+// component and gives them back at its own scope end (the copy's components
+// are +1 slots too), so it keeps the value it copied: `c.F(1)` is the
+// initializer's `x + 1`.
+//
+// RED on the first fix-forward's tip (the crash above) and on the base (the
+// wrong 2000); GREEN with this fix.
+BEZEL_TEST(record_closure_component_leak_8964,
+           record_copy_taken_before_a_component_store_keeps_the_displaced_value) {
+    const std::string src =
+        "module P; "
+        "import System; "
+        "record B1 "
+        "  public F: (int) -> int := lambda(x: int) => x + 1; "
+        "end B1; "
+        "public class Program "
+        "  public static method Main(): int "
+        "    var acc := 0; "
+        "    for var i in 0..<200 do "
+        "      var b := new B1(); "
+        "      var c := b; "
+        "      var gl := lambda(x: int) => x + 9; "
+        "      b.F := gl; "
+        "      acc := acc + c.F(1); "
+        "    end; "
+        "    Console.WriteLine(acc); "
+        "    return 0; "
+        "  end Main; "
+        "end Program;";
+    expectClean(runAotChecked(src), 0, "400\n");
+}
+
+// The same copy taken BETWEEN two stores of a statement temp: the first
+// store's lambda is the value the copy holds, and the second store displaces
+// it. `c.F(1)` is the first stored `x + 2`, `b.F(1)` the second `x + 3`.
+//
+// RED on the first fix-forward's tip and on the base (both crash: the
+// displaced cell is freed under the copy); GREEN with this fix.
+BEZEL_TEST(record_closure_component_leak_8964,
+           record_copy_taken_between_two_component_stores_keeps_the_first_stored_value) {
+    const std::string src =
+        "module P; "
+        "import System; "
+        "record B1 "
+        "  public F: (int) -> int := lambda(x: int) => x + 1; "
+        "end B1; "
+        "public class Program "
+        "  public static method Main(): int "
+        "    var acc := 0; "
+        "    for var i in 0..<200 do "
+        "      var b := new B1(); "
+        "      b.F := lambda(x: int) => x + 2; "
+        "      var c := b; "
+        "      b.F := lambda(x: int) => x + 3; "
+        "      acc := acc + c.F(1) + b.F(1); "
+        "    end; "
+        "    Console.WriteLine(acc); "
+        "    return 0; "
+        "  end Main; "
+        "end Program;";
+    expectClean(runAotChecked(src), 0, "1400\n");
+}
+
 }  // namespace

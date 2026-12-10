@@ -17584,6 +17584,15 @@ llvm::Value* Emitter::buildRecordValue(
                     "field/property default initializer — #1386");
                 continue;
             }
+            // #9543 lane G (§9.2 / §28.9, v0.361): a record body field's
+            // initializer (`public F: (int) -> int := lambda …;`) is stored
+            // like a positional component, so it adopts the statement temp
+            // exactly as the positional store below does. Without it the
+            // temp's end-of-statement release (§28.3.11 K8.1) freed the cell
+            // the field names (heap-use-after-free on `r.F(…)`, local or
+            // imported record alike: the reconstructed initializer of #4480
+            // reaches this same store).
+            protoRecordAdopt(v, init);
             // fix #2903 (§5.1 / §7.2 / §9.2 / §23.1, v0.240): a record body
             // field / auto-property initializer reaches its slot at the SLOT's
             // width. This loop had NEITHER direction of §5.1's numeric
