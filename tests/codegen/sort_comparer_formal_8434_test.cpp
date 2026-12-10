@@ -94,3 +94,52 @@ end Program;
     BEZEL_EXPECT_EQ(r.stdoutText, std::string("800\n"));
     BEZEL_EXPECT_EQ(r.exitCode, 0);
 }
+
+// ---------------------------------------------------------------------------
+// fix-forward #8434 (spec §17.12 / §27.3 / §27.1.1, v0.361): a comparer
+// whose body THROWS is ADMITTED — §17.12 gives a `throw` expression the
+// bottom type, "assignable to any expected type", so it reaches the
+// formal's `int` return slot exactly as it reaches a user call's
+// function-typed slot.
+//
+// This row is the RUNTIME half of the rule: the throw must PROPAGATE out of
+// the sort (the stdlib's `Sort(comparer)` clause (3) contemplates a comparer
+// that throws mid-sort), the program's own handler must catch it, and it
+// must keep doing so over 200 iterations.
+//
+// It is RED on the rule's first implementation: the comparer was REJECTED at
+// compile time there, so the program did not run at all.
+//
+// WHY THIS ROW IS NOT ON `runAotChecked`. The leak oracle would fire on a
+// PRE-EXISTING leak in the sort's throwing path, which is not this issue's:
+// a comparer that throws mid-sort leaks the EXCEPTION's own allocations (3 ×
+// 64 B per throw, measured under ASan on the BASE, the parent and this
+// tip) — the closure cell and the array's storage are released. The leak is
+// tracked separately (#10553); this row asserts the ADMISSION and the
+// propagation, which is what the fix is about, and leaves the leak to its
+// own tracker.
+// ---------------------------------------------------------------------------
+BEZEL_TEST(sort_comparer_formal_8434_aot,
+           throw_body_comparer_admitted_and_propagates) {
+    auto r = runAot(R"(module M;
+public class Program
+  public static method Main(): int
+    for var i in 0..<200 do
+      var a: Array<int> := [3, 1, 2];
+      try
+        a.Sort(lambda(x, y) => throw new InvalidOperationException("boom"));
+      catch
+        InvalidOperationException => Console.WriteLine("caught"),
+      end try;
+    end for;
+    return 0;
+  end Main;
+end Program;
+)");
+    BEZEL_EXPECT_TRUE(r.ran);
+    if (!r.ran) return;
+    std::string expected;
+    for (int i = 0; i < 200; ++i) expected += "caught\n";
+    BEZEL_EXPECT_EQ(r.stdoutText, expected);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+}

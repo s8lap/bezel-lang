@@ -9791,6 +9791,19 @@ static bool bareTypeParamRef(const TypeRef* t);
 //     A FORMED function VALUE is judged as a value (§27.1.1's covariant
 //     return rule), with the argument's own sentence.
 //
+// fix-forward #8434 (spec §27.1.1 / §27.3 / §17.12, v0.361): the LAMBDA's
+// body is judged by the HOUSE §27.3 target check — the one the lambda
+// visitor runs against a threaded target return slot — not by a second,
+// parallel copy of the rule here. The comparer's formal `(T, T) -> int` is
+// threaded into the lambda argument in ExprTypecheck_Exprs.cpp
+// (`sortComparerLambdaFormal`), exactly as a USER call's function-typed
+// formal is threaded there, so the comparer is judged with the SAME rule,
+// and the SAME wording, a user call is judged with. The parallel copy read
+// a body that yields NO value as a PROCEDURE body and rejected it — but
+// §17.12 gives a `throw` expression the BOTTOM type ("assignable to any
+// expected type"), so a throw-bodied comparer reaches the formal's `int`
+// return slot exactly as it reaches a user call's function-typed slot.
+//
 // The non-function case keeps the wording the #542 / #472 check already
 // reports — it is the same rejection, stated by the same sentence.
 bool ExprTC::checkSortComparerFormal(const ast::CallExpr& ce,
@@ -9853,23 +9866,47 @@ bool ExprTC::checkSortComparerFormal(const ast::CallExpr& ce,
     const std::size_t errsBefore = ctx_.diagnostics().errorCount();
     TypeRef* intTy = ctx_.primitiveTypeRef(PrimitiveType::Int);
     if (auto* lam = dynamic_cast<const ast::LambdaExpr*>(argExpr)) {
-        // A LAMBDA literal is target-typed (§27.4), so §27.3 judges its
-        // BODY's returned value, and the house wording for that judgement
-        // is the §27.3 body's own sentence.
-        forEachLambdaReturnValue(*lam, [&](const ast::Expr* retVal) {
-            if (!retVal) return;
-            TypeRef* rvTy = ctx_.exprType(*retVal);
-            if (!rvTy) return;
-            checkAssignable(rvTy, intTy, retVal->span.begin,
-                            "lambda body's returned value", retVal);
-        });
-        if (ctx_.diagnostics().errorCount() == errsBefore &&
-            (!argTy->funcReturn ||
-             argTy->funcReturn->kind == TypeRef::Kind::Unit)) {
-            // A lambda with NO returned value is a PROCEDURE lambda (§27.3):
-            // its inferred return slot is `()`, not the formal's `int` — and
-            // codegen calls the comparer through an `i32`-returning
-            // trampoline, so a `void` closure would be read as an `i32`.
+        // A LAMBDA literal is target-typed (§27.4): its BODY is judged
+        // against the formal's `int` return slot by the house §27.3 target
+        // check, which the lambda visitor runs with the formal threaded in
+        // (ExprTypecheck_Exprs.cpp's `sortComparerLambdaFormal`) — the SAME
+        // rule, and the SAME wording, a USER call's function-typed argument
+        // is judged with. §27.1.1's last paragraph: "the admission of a
+        // lambda literal at a target-typed non-call position is the one
+        // other site-typed bridge — the literal, like a formed reference, is
+        // typed at the site: its body's inferred return type converts to the
+        // target's return slot under §5.1, while a written parameter type or
+        // return ascription is judged as a value's slot under this
+        // subsection".
+        //
+        // The house check judges an UNASCRIBED body (an ascribed body is
+        // judged by its own ascription, §27.3), so the ASCRIBED spelling
+        // keeps the body's §5.1 judgement here.
+        if (lam->retType) {
+            forEachLambdaReturnValue(*lam, [&](const ast::Expr* retVal) {
+                if (!retVal) return;
+                TypeRef* rvTy = ctx_.exprType(*retVal);
+                if (!rvTy) return;
+                checkAssignable(rvTy, intTy, retVal->span.begin,
+                                "lambda body's returned value", retVal);
+            });
+        }
+        // A PROCEDURE body — a `()` return slot — does not convert to the
+        // formal's `int` return slot (§27.3), and codegen calls the comparer
+        // through an `i32`-returning trampoline, so a `void` closure would be
+        // read as an `i32`. The house §27.3 classification check judges that
+        // for an UNASCRIBED lambda, with §27.3's own sentence (the one a
+        // USER call reports); an ASCRIBED one is not judged there, so the
+        // ascribed spelling keeps this branch.
+        //
+        // §17.12: a `throw` body has the BOTTOM type — assignable to any
+        // expected type — so a body with NO return slot at all is NOT a
+        // procedure body: it reaches the formal's `int` slot, exactly as it
+        // reaches a user call's function-typed slot. Only a `()`-shaped
+        // return slot is a procedure.
+        if (ctx_.diagnostics().errorCount() == errsBefore && lam->retType &&
+            argTy->funcReturn &&
+            argTy->funcReturn->kind == TypeRef::Kind::Unit) {
             ctx_.diagnostics().report(
                 Severity::Error, argExpr->span.begin,
                 "the " + what + " has a type that is not implicitly convertible "

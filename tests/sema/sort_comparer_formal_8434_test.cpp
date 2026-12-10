@@ -36,6 +36,17 @@
 // Every row is RED on the base (the program compiled clean and ran) and
 // GREEN with the fix (the program is rejected at compile time, with a real
 // source location).
+//
+// fix-forward #8434 (spec §17.12 / §27.3 / §27.1.1, v0.361): the three rows
+// at the END of this file are the OTHER side of the rule — the comparers the
+// formal ADMITS. The rule is ONE rule (the user-call conversion rule,
+// reused), so the comparer and a user call must AGREE on every spelling of a
+// comparer body. They did not: a `throw` body — §17.12's BOTTOM type, "a
+// throw expression has the bottom type — assignable to any expected type" —
+// was REJECTED at the comparer and ADMITTED at a user call, because the
+// comparer was judged by a SECOND, parallel copy of the rule and that copy
+// read a body that yields no value as a PROCEDURE body. Those rows are RED
+// on the rule's first implementation and GREEN with the rule reused.
 
 #include <string>
 
@@ -204,4 +215,110 @@ end Program;
     if (!d) return;
     BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
     BEZEL_EXPECT_FALSE(r.ran);
+}
+
+// ---------------------------------------------------------------------------
+// ADMIT 1/3 — the THROW body, the `.` spelling.
+//
+// §17.12 (v0.361): "Both forms have the bottom type — assignable to any
+// expected type — because control transfers to the matching handler before
+// any value is produced." A comparer whose body is a `throw` expression
+// therefore REACHES the formal's `int` return slot, exactly as it reaches a
+// USER call's function-typed slot — and the two must AGREE: the rule is ONE
+// rule (the user-call conversion rule, reused), not a parallel copy of it.
+//
+// RED on the rule's first implementation: it read a body that yields NO
+// value as a PROCEDURE body and rejected the comparer with "the argument
+// `comparer` to call to `Sort` has a type that is not implicitly convertible
+// to the target type (§5.1)" — while the user-call twin
+// (`Take(lambda(x, y) => throw …)`) compiled and ran.
+//
+// The program is also the sorting contract's own case: the stdlib's
+// `Sort(comparer)` clause (3) contemplates a comparer that throws mid-sort,
+// so the throw must PROPAGATE out of the sort and be caught by the
+// program's own handler.
+// ---------------------------------------------------------------------------
+BEZEL_TEST(sort_comparer_formal_8434,
+           throw_body_lambda_admitted_spec_17_12) {
+    auto r = runAot(R"(module M;
+public class Program
+  public static method Main(): int
+    var a: Array<int> := [3, 1, 2];
+    try
+      a.Sort(lambda(x, y) => throw new InvalidOperationException("boom"));
+    catch
+      InvalidOperationException => Console.WriteLine("caught"),
+    end try;
+    return 0;
+  end Main;
+end Program;
+)");
+    BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(r.ran);
+    if (!r.ran) return;
+    BEZEL_EXPECT_EQ(r.stdoutText, std::string("caught\n"));
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+}
+
+// ---------------------------------------------------------------------------
+// ADMIT 2/3 — the THROW body, the `?.` spelling.
+//
+// `x?.M(..)` is a DISTINCT AST node (`ast::NullCondMemberExpr`) whose twin
+// is speculative, so a diagnostic raised inside it would be rolled back —
+// and the `.` spelling's arm never saw it at all. The two spellings take
+// the SAME formal (stdlib §4.4, fix #8455) and must admit the SAME
+// comparers.
+// ---------------------------------------------------------------------------
+BEZEL_TEST(sort_comparer_formal_8434,
+           nullcond_throw_body_lambda_admitted_spec_17_12) {
+    auto r = runAot(R"(module M;
+public class Program
+  public static method Main(): int
+    var a: Array<int>? := [3, 1, 2];
+    try
+      a?.Sort(lambda(x, y) => throw new InvalidOperationException("boom"));
+    catch
+      InvalidOperationException => Console.WriteLine("caught"),
+    end try;
+    return 0;
+  end Main;
+end Program;
+)");
+    BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(r.ran);
+    if (!r.ran) return;
+    BEZEL_EXPECT_EQ(r.stdoutText, std::string("caught\n"));
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+}
+
+// ---------------------------------------------------------------------------
+// ADMIT 3/3 — the BLOCK-BODED throw twin.
+//
+// The two spellings of a throwing body must AGREE: `lambda(x, y) => throw
+// …` (an expression body) and `lambda(x, y) => do throw …; end` (a block
+// body) are the same comparer. The block-bodied twin was admitted all
+// along; the expression-bodied one was not. This row pins the pair.
+// ---------------------------------------------------------------------------
+BEZEL_TEST(sort_comparer_formal_8434,
+           block_body_throw_lambda_admitted_spec_17_12) {
+    auto r = runAot(R"(module M;
+public class Program
+  public static method Main(): int
+    var a: Array<int> := [3, 1, 2];
+    try
+      a.Sort(lambda(x, y) => do
+        throw new InvalidOperationException("boom");
+      end);
+    catch
+      InvalidOperationException => Console.WriteLine("caught"),
+    end try;
+    return 0;
+  end Main;
+end Program;
+)");
+    BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(r.ran);
+    if (!r.ran) return;
+    BEZEL_EXPECT_EQ(r.stdoutText, std::string("caught\n"));
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
 }

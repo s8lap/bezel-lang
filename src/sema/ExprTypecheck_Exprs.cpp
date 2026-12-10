@@ -614,8 +614,20 @@ bool ExprTC::defaultIllFormed(const TypeRef* t,
 // the receiver's element T (spec §14.5 phase 2, §27.4). The three methods are
 // compiler-provided (no `MethodSymbol` carries the formal), so the callee-formal
 // thread (#829) finds nothing; this is the same shape as the `Zip` / `Aggregate`
-// seeding. Empty for any other call.
-std::vector<TypeRef*> ExprTC::sortComparerLambdaParamTypes(const ast::CallExpr& ce) {
+// seeding. Null for any other call.
+//
+// fix-forward #8434 (spec §27.1.1 / §27.3 / §17.12, v0.361): the formal is
+// returned WHOLE — its TWO parameter slots AND its `int` return slot — because
+// the lambda argument is judged against it exactly as a USER call's
+// function-typed parameter is judged: the callee-formal thread (#829) hands the
+// callee's formal parameter slots to `pendingLambdaParamTypes_` and its return
+// slot to `pendingLambdaTargetReturn_`, and the house §27.3 target check in the
+// lambda visitor then judges the BODY against that return slot (spec §17.12: a
+// `throw` body has the BOTTOM type and reaches any expected type). The comparer
+// had only its parameter slots threaded, so its lambda's body was judged by a
+// SECOND, parallel copy of the rule instead of the house one — and the copy
+// read a bottom-typed (`throw`) body as a PROCEDURE body and rejected it.
+TypeRef* ExprTC::sortComparerLambdaFormal(const ast::CallExpr& ce) {
     // fix #8455 (§7.5, v0.357): the `?.` spelling takes the same formal as the
     // `.` spelling -- on a non-null receiver `x?.M(..)` behaves exactly as
     // `x.M(..)` -- so `m?.Sort(lambda(x, y) => ..)` seeds its parameters too.
@@ -630,14 +642,14 @@ std::vector<TypeRef*> ExprTC::sortComparerLambdaParamTypes(const ast::CallExpr& 
         rcvNode = ncm->target.get();
         member = ncm->member;
     }
-    if (!rcvNode || ce.args.size() != 1) return {};
+    if (!rcvNode || ce.args.size() != 1) return nullptr;
     const bool isSort = member == "Sort";
     const bool isSorted = member == "Sorted";
-    if (!isSort && !isSorted) return {};
+    if (!isSort && !isSorted) return nullptr;
     TypeRef* recvTy = ctx_.exprType(*rcvNode);
     if (!recvTy || recvTy->kind != TypeRef::Kind::Named || recvTy->declaration ||
         recvTy->genericArgs.size() != 1 || !recvTy->genericArgs[0])
-        return {};
+        return nullptr;
     std::string_view head;
     if (recvTy->astNode && recvTy->astNode->name &&
         !recvTy->astNode->name->parts.empty())
@@ -646,8 +658,18 @@ std::vector<TypeRef*> ExprTC::sortComparerLambdaParamTypes(const ast::CallExpr& 
         head = recvTy->importedName;
     // `Sorted(comparer)` is declared on Array<T> only (stdlib §4.4); an
     // OwningArray<T> has no `Sorted` (stdlib §4.5).
-    if (!(head == "Array" || (isSort && head == "OwningArray"))) return {};
-    return { recvTy->genericArgs[0], recvTy->genericArgs[0] };
+    if (!(head == "Array" || (isSort && head == "OwningArray"))) return nullptr;
+    // The DECLARED formal `(T, T) -> int` (stdlib §4.4's
+    // `public method Sort(comparer: (T, T) -> int);`, §4.5's `OwningArray<T>`
+    // twin).
+    TypeRef* formal = ctx_.makeTypeRef();
+    formal->kind = TypeRef::Kind::Function;
+    TypeRef::FuncParam slot;
+    slot.type = recvTy->genericArgs[0];
+    formal->funcParams.push_back(slot);
+    formal->funcParams.push_back(slot);
+    formal->funcReturn = ctx_.primitiveTypeRef(PrimitiveType::Int);
+    return formal;
 }
 
 // per §27.4 (v0.183, #1408) / A.7 LambdaDestructure. See declaration
@@ -18197,9 +18219,33 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                     // comparer resolves its body in sema (a `string` member's
                     // `CompareTo`, a `DictionaryEntry` member) instead of leaving
                     // the parameters untyped.
-                    else if (auto sortP = sortComparerLambdaParamTypes(*ce);
-                             sortP.size() == 2 && lam->params.size() == 2)
-                        pendingLambdaParamTypes_ = sortP;
+                    //
+                    // fix-forward #8434 (spec §27.1.1 / §27.3 / §17.12, v0.361):
+                    // the formal's RETURN slot is threaded too, exactly as the
+                    // callee-formal thread below threads a USER call's
+                    // function-typed formal's (§27.3). The house §27.3 target
+                    // check then judges the comparer's lambda BODY against the
+                    // formal's `int` return slot — the SAME rule, and the SAME
+                    // wording, a user call judges its function-typed argument
+                    // with — instead of a SECOND, parallel copy of the rule
+                    // living in `checkSortComparerFormal` (which read a
+                    // bottom-typed `throw` body as a PROCEDURE body and
+                    // rejected it: spec §17.12 gives a `throw` expression the
+                    // bottom type, assignable to any expected type).
+                    else if (TypeRef* sortFormal = sortComparerLambdaFormal(*ce);
+                             sortFormal &&
+                             lam->params.size() == sortFormal->funcParams.size()) {
+                        pendingLambdaParamTypes_.clear();
+                        for (const auto& fp : sortFormal->funcParams)
+                            pendingLambdaParamTypes_.push_back(fp.type);
+                        pendingLambdaTargetReturn_ = sortFormal->funcReturn;
+                        pendingLambdaTargetReturnOwned_ =
+                            sortFormal->funcReturnOwned;
+                        // The slot is a type WRITTEN in the stdlib's own
+                        // declaration (`-> int`), not a callee's inference slot
+                        // (spec §14.5 phase 1).
+                        pendingLambdaTargetIsWritten_ = true;
+                    }
                     // fix #829: a lambda bound to a function-typed parameter
                     // `(T1, …, Tn) -> R` — thread the positional Ti so an untyped
                     // lambda arg `(a, b) => …` gets its inferred param types (the

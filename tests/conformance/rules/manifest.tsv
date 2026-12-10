@@ -10370,6 +10370,9 @@ l4_4_6508	stdlib	4.4	run	program	a concrete `Array<string>` built inside a gener
 l4_4_6509	stdlib	4.4	run	program	`new Array<string>(size, fill)` over a string local fills every slot and leaves the local readable	Count = size, every slot = fill	4.4, 28.11	all:1000\nheap7				
 l4_4_6510	stdlib	4.4	run	program	`new Array<string?>(size, fill)` over a non-null string fills every slot	Count = size, every slot = fill	4.4, 28.11	all:1000\nheap7				
 l4_4_6511	stdlib	4.4	run	program	`new Array<string>(size, fill)` over a produced string fills every slot	Count = size, every slot = fill	4.4, 28.11	all:1200\nheap7				
+l4_4_8434	stdlib	4.4	run	program	a throw-expression body is admitted as the Sort comparer	public method Sort(comparer: (T, T) -> int);  // in place	17.12, 27.3, 27.1.1	caught	8434			
+l4_4_8435	stdlib	4.4	run	program	the three ADMITTED comparer forms of Array<T>.Sort keep sorting	public method Sort(comparer: (T, T) -> int);  // in place	27.1.1, 27.3, 27.4, 14.5	all:1 2 3\n1 2 3\n1 2 3	8434			
+l4_4_8436	stdlib	4.4	run	program	the ADMITTED Sorted(comparer) copy-form and the ?.Sort spelling	public method Sorted(comparer: (T, T) -> int): owned Array<T>;  // fresh sorted copy	7.5, 27.1.1, 27.3, 27.4	all:1 2 3\n1 2 3	8434			
 l4_4_9920	stdlib	4.4	run	program	Array<enum>.Sort() orders by the enum's own CompareTo, not by its integer value	natural-order comparer is that type's own `CompareTo`	4.4, 2.8, 10.5	210	8652			
 l4_4_9921	stdlib	4.4	run	program	Array<enum>.Sorted() orders by CompareTo and leaves the receiver unchanged	natural-order comparer is that type's own `CompareTo`	4.4, 2.8, 10.5	021/210	8652			
 l4_4_9922	stdlib	4.4	run	program	Sort() and Sorted() in a generic IComparable<T> helper use the enum CompareTo	natural-order comparer is that type's own `CompareTo`	4.4, 14.2, 10.5	all:210\n210	8652			

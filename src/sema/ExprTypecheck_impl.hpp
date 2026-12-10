@@ -1935,12 +1935,16 @@ private:
     // `ret void` against the i32 accumulator return type). Empty when not such a call.
     std::vector<TypeRef*> aggregateFoldLambdaParamTypes(const ast::CallExpr& ce);
 
-    // stdlib §4.4 / §4.5 (#8387, #8385): for an `Array<T>.Sort(cmp)` /
-    // `.Sorted(cmp)` / `OwningArray<T>.Sort(cmp)` call whose argument is a
-    // two-parameter lambda, return the comparer's two parameter types {T, T}
-    // (the formal is `(T, T) -> int`) so an un-annotated `(x, y)` comparer gets
-    // its parameters typed in sema (spec §14.5, §27.4). Empty otherwise.
-    std::vector<TypeRef*> sortComparerLambdaParamTypes(const ast::CallExpr& ce);
+    // stdlib §4.4 / §4.5 (#8387, #8385; fix-forward #8434, v0.361): for an
+    // `Array<T>.Sort(cmp)` / `.Sorted(cmp)` / `OwningArray<T>.Sort(cmp)` call
+    // whose argument is a two-parameter lambda, return the comparer's DECLARED
+    // formal `(T, T) -> int` — its two parameter types {T, T} (spec §14.5,
+    // §27.4) AND its `int` return slot — so an un-annotated `(x, y)` comparer
+    // gets its parameters typed in sema and its BODY is judged against the
+    // formal's return slot by the house §27.3 target check, exactly as a USER
+    // call's function-typed formal is judged (spec §17.12: a `throw` body has
+    // the bottom type and reaches any expected type). Null otherwise.
+    TypeRef* sortComparerLambdaFormal(const ast::CallExpr& ce);
 
     // fix #8434 (stdlib §4.4 / §4.5, spec §27.1.1 / §27.3 / §5.1, v0.361):
     // the COMPARER of `Array<T>.Sort(cmp)` / `Array<T>.Sorted(cmp)` /
