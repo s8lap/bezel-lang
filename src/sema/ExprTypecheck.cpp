@@ -20785,7 +20785,8 @@ Symbol* ExprTC::lookupExtensionMember(
     SourceLocation loc,
     bool reportAmbiguity,
     std::ptrdiff_t arity,
-    bool* outAmbiguous) {
+    bool* outAmbiguous,
+    bool reportClosedSurface) {
     if (outAmbiguous) *outAmbiguous = false;
     if (!receiver) return nullptr;
     // fix #10513 (§26.5 rule 1, §26.5 rule 2, stdlib §7.1/§7.2, v0.361): the
@@ -21613,6 +21614,25 @@ Symbol* ExprTC::lookupExtensionMember(
         // drawn in the probe sites would double-report against the callers'
         // own wording.
         //
+        // fix #10508 (§8.1 / §26.5 rule 1, v0.361): the refusal is ALSO
+        // gated by `reportClosedSurface`, which is false for the BARE-NAME
+        // caller (`lookupExtensionSelfMember`). This branch answers "does
+        // the receiver `Object` have a member `X`?" — a MEMBER-RESOLUTION
+        // question, drawn for the `.` / `?.` spellings. The bare-name path
+        // (§2.7 rule 1) asks "which declaration of this name is in scope?",
+        // and the extension arm is only ONE of its candidate sources: the
+        // name may be a local, a parameter, a module declaration, or a
+        // declared-result case (§35.3) — none of which the receiver's
+        // closed surface decides. Drawing the refusal there asserted "no
+        // member `X` on type `Object`" for names that were never members of
+        // `Object` at all (a bare `Ok` / `Error` in a `Result`-returning
+        // method, a user choice's bare case name), rejecting programs the
+        // base accepts. The refusal is silent there: the name the §26.5
+        // search does not answer falls through to the later §2.7 rules
+        // unchanged. The §26.5.1 AMBIGUITY diagnostic is NOT gated by this
+        // flag — a real ambiguity between two extension members is a fact
+        // about the NAME, not about the receiver's surface.
+        //
         // A member an `extension Object` block provides (§26.5 rule 2) is
         // resolved by THIS lookup before the closed surface is asked, so it
         // never reaches this branch (`found` is non-empty).
@@ -21622,7 +21642,8 @@ Symbol* ExprTC::lookupExtensionMember(
         // (`closedValueSurfaceMemberReason`'s `Object` + `Dispose` arm, which
         // runs after this lookup). `GetType` is admitted because §8.2's
         // reflection gate draws its own message for it.
-        if (reportAmbiguity && isRootObjectValueReceiver(receiver, ctx_) &&
+        if (reportAmbiguity && reportClosedSurface &&
+            isRootObjectValueReceiver(receiver, ctx_) &&
             !isObjectPublicSurfaceMember(name) && name != "Dispose") {
             // fix #8042 (§26.5 / §26.5.1, v0.350): the ARITY axis of the
             // closed surface, and a refusal that never asserts the opposite

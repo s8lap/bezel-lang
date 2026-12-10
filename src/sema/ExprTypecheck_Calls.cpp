@@ -42539,6 +42539,30 @@ bool selfCallSiblingWhereSatisfiedByCaller(
 // any base type) *declares* any instance member named `Foo` ... instance
 // resolution is committed and extension blocks are **never consulted** for
 // that name on that receiver") — which is what `this.M` does too.
+//
+// fix #10508 (§8.1 / §26.5 rule 1 / §26.5.1, v0.361): the §26.5 search is
+// asked with the §8.1 CLOSED-SURFACE refusal SWITCHED OFF
+// (`reportClosedSurface=false`). The refusal ("no member `X` on type
+// `Object`: `Object`'s public surface is exactly ...") is a MEMBER-
+// RESOLUTION refusal — it answers "does the receiver `Object` have a member
+// `X`?" — and it belongs to the `.` / `?.` spellings, where the receiver IS
+// the thing whose surface is closed. The BARE name asks a different question
+// (§2.7 rule 1: "which declaration of this name is in scope?"), and the
+// extension arm is only ONE of its candidate sources: the name may be a
+// local, a parameter, a module declaration, or a declared-result case
+// (§35.3's bare `Ok` / `Error` / choice-case reading), none of which the
+// receiver's closed surface decides. Drawing the refusal here rejected
+// programs the base accepts — an `extension Object` block whose method
+// returns a bare `Ok(1)` / `Error("…")`, or a user choice's bare `Good(3)`
+// / `Bad`, was refused with the §8.1 wording and an "unresolved identifier"
+// alongside it.
+//
+// What the bare-name path KEEPS reporting is a real §26.5.1 AMBIGUITY
+// between two extension members of that name: that is a fact about the NAME,
+// not about the receiver's surface, and the `this.M` spelling reports it too
+// — so the two spellings agree. A name the §26.5 search does not answer is
+// SILENT here, and `lookupName` falls through to the later §2.7 rules
+// unchanged.
 Symbol* ExprTC::lookupExtensionSelfMember(std::string_view name,
                                           SourceLocation loc,
                                           std::ptrdiff_t arity,
@@ -42551,7 +42575,9 @@ Symbol* ExprTC::lookupExtensionSelfMember(std::string_view name,
     if (!selfTy) return nullptr;
     std::vector<std::pair<std::string, TypeRef*>> binding;
     Symbol* ext = lookupExtensionMember(selfTy, name, &binding, loc,
-                                         /*reportAmbiguity=*/true, arity);
+                                         /*reportAmbiguity=*/true, arity,
+                                         /*outAmbiguous=*/nullptr,
+                                         /*reportClosedSurface=*/false);
     if (!ext) return nullptr;
     // fix #4292 (§26.4/§26.5, v0.298): the same re-verification the `this.M`
     // spelling makes — a SIBLING block's `where` clause must be entailed by

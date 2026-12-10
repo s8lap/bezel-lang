@@ -40,7 +40,10 @@
 // The first row is on the CHECKED AOT path (ASan over the generated module
 // plus LeakSanitizer at exit), looped 200 times: it is the one check a
 // conformance-corpus case cannot express (a per-call leak over 200
-// iterations).
+// iterations). The fix-forward's row `object_extension_bare_result_case_
+// admitted` is the suite's second such boundary control (the `Result` case
+// the bare name builds carries a payload, so a per-call leak is the check a
+// corpus case cannot express there either).
 
 #include <string>
 
@@ -227,4 +230,169 @@ end C;
     BEZEL_EXPECT_TRUE(r.ran);
     BEZEL_EXPECT_EQ(r.exitCode, 0);
     BEZEL_EXPECT_EQ(r.stdoutText, std::string("10\n"));
+}
+
+// fix-forward #10508 (§8.1 / §26.5 rule 1 / §35.3, v0.361): the BARE-NAME
+// path inside an `extension` block must be SILENT about the receiver's
+// closed surface.
+//
+// THE DEFECT. The extension arm of `ExprTC::lookupName` asks the §26.5
+// search with `reportAmbiguity=true` for EVERY bare name that reaches the
+// module-scope rank. Inside an `extension Object` block that search draws
+// the §8.1 CLOSED-SURFACE refusal — "no member `Error` on type `Object`:
+// `Object`'s public surface is exactly `GetType`, `Equals`, `GetHashCode`,
+// `ToString` and the static `ReferenceEquals`" — as a SIDE EFFECT, even for
+// names the extension arm has no business with and that a LATER rule
+// resolves correctly.
+//
+// §8.1 (v0.361) closes the root `Object`'s public surface ("The declaration
+// above defines the public surface"), and §26.5 rule 1 commits the instance
+// lookup — but both are about a MEMBER RESOLUTION ("does the receiver have a
+// member `X`?"). The bare name asks a different question (§2.7 rule 1:
+// "which declaration of this name is in scope?"), and the extension arm is
+// only ONE of its candidate sources: the name may be a local, a parameter, a
+// module declaration, or a declared-result case (§35.3's bare `N(args)` /
+// bare `N` reading). The closed surface of `Object` decides none of those.
+//
+// MEASURED. The rows below are REJECTED on the tip of the rejected fix
+// (`b3a7cc987`) with the §8.1 wording, and REJECTED on the base
+// (`r30-c1`) with "unresolved identifier" — the bare spelling reached no
+// scope there at all. They compile and run with the fix.
+//
+// The rows keep the ISSUE'S REPRO in them (the block's OWN member reached by
+// its bare name) so that they are red on the base as well: the shape they
+// add is the bare `Ok` / `Error` and the bare user-choice cases.
+
+// An `extension Object` block whose method returns a `Result` — the bare
+// `Ok(1)` / `Error("empty")` are §35.3's DECLARED-RESULT case readings, and
+// the bare `Parse` / `Twice` are the block's own members by their bare
+// names (the issue's repro).
+//
+// The row is on the CHECKED AOT path and loops 200 times, so a per-call leak
+// cannot hide under the sanitizer's noise.
+BEZEL_TEST(sema_extension_own_member_bare_name_10508,
+           object_extension_bare_result_case_admitted) {
+    auto r = runAotChecked(R"bzl(module M;
+extension Object
+  public method Twice(): int => 2;
+  public method Parse(s: string): Result<int, string>
+    if s = "" then return Error("empty"); end if;
+    return Ok(1);
+  end Parse;
+  public method Use(): int
+    var r := Parse("x");
+    if r.IsOk() then return Twice(); end if;
+    return 0;
+  end Use;
+end;
+public class Q
+  public constructor() end constructor;
+end Q;
+public static class Program
+  public static method Main(): int
+    var q := new Q();
+    var total := 0;
+    for var i in 0..<200 do
+      total := total + q.Use();
+    end for;
+    Console.WriteLine(total);
+    Console.WriteLine(q.Use());
+    return 0;
+  end Main;
+end Program;
+)bzl");
+    BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(r));
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, std::string("400\n2\n"));
+    BEZEL_EXPECT_TRUE(diagnosticText(r).find("ERROR: AddressSanitizer") ==
+                      std::string::npos);
+    assertNoLeak(r);
+}
+
+// The USER-CHOICE twin of the row above: a user-declared choice `Res` with
+// a payload case `Good(n: int)` and a payload-free case `Bad`. Inside the
+// `extension Object` block, `Good(3)` / `Bad` are §35.3's declared-result
+// case readings (the block's methods declare `Res` as their result type),
+// and the bare `Pick2` / `Twice` are the block's own members.
+BEZEL_TEST(sema_extension_own_member_bare_name_10508,
+           object_extension_bare_user_choice_case_admitted) {
+    auto r = runAot(R"bzl(module M;
+public choice Res
+  Good(n: int),
+  Bad;
+end Res;
+extension Object
+  public method Twice(): int => 2;
+  public method Pick2(): Res => Good(3);
+  public method Pick3(): Res => Bad;
+  public method Pick4(): Res
+    return Good(4);
+  end Pick4;
+  public method Use(): int
+    if Pick2() = Res.Good(3) then return Twice(); end if;
+    return 0;
+  end Use;
+end;
+public class Q
+  public constructor() end constructor;
+end Q;
+public static class Program
+  public static method Main(): int
+    var q := new Q();
+    var total := 0;
+    for var i in 0..<200 do
+      total := total + q.Use();
+    end for;
+    Console.WriteLine(total);
+    Console.WriteLine(q.Use());
+    Console.WriteLine(q.Pick2() = Res.Good(3));
+    Console.WriteLine(q.Pick3() = Res.Bad);
+    Console.WriteLine(q.Pick4() = Res.Good(4));
+    return 0;
+  end Main;
+end Program;
+)bzl");
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, std::string("400\n2\nTrue\nTrue\nTrue\n"));
+}
+
+// The SECOND BEHAVIOUR FLIP the fix-forward names: a BARE CALLEE whose name
+// is both a member of the enclosing `extension` block and a module-level
+// TYPE.
+//
+// §2.7 (v0.361) rule 1's table, *Bare callee* row (`Helper();`): the
+// enclosing type's accessible members rank "between local scope and module
+// declarations" — "a callee is not a receiver". §26.1 (v0.361) writes the
+// block's members as instance members, so the block's own `Config` answers
+// the bare `Config()` exactly as a class's own member answers the same
+// spelling in the class's own body.
+//
+// On the base this program was REJECTED: the bare `Config` reached no scope
+// but the module's declarations, so it named the module-level CLASS `Config`,
+// and a call of a type is a construction ("constructed with `new`"). The row
+// is therefore RED on the base and GREEN with the fix — it pins the flip.
+BEZEL_TEST(sema_extension_own_member_bare_name_10508,
+           block_member_bare_callee_outranks_module_type) {
+    auto r = runAot(R"bzl(module M;
+public class Config
+  public constructor() end constructor;
+  public method Id(): int => 100;
+end Config;
+extension int
+  public method Config(): int => this + 1;
+  public method Use(): int => Config();
+end;
+public static class Program
+  public static method Main(): int
+    var r := 3;
+    Console.WriteLine(r.Use());
+    return 0;
+  end Main;
+end Program;
+)bzl");
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, std::string("4\n"));
 }

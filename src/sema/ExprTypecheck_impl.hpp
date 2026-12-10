@@ -4063,6 +4063,24 @@ private:
     // slot — keep working without edits. The new arity-filtered path used by
     // the §26.5 call-site fix in ExprTypecheck_Calls.cpp passes both an arity
     // AND a non-null outBinding.
+    //
+    // fix #10508 (§8.1 / §26.5 rule 1, v0.361): `reportClosedSurface` (the
+    // LAST parameter, default true) gates the §8.1 CLOSED-SURFACE refusal
+    // alone — the "no member `X` on type `Object`" diagnostic the no-match
+    // branch draws. That refusal is a MEMBER-RESOLUTION refusal: it answers
+    // "does the receiver `Object` have a member `X`?", and it is drawn by the
+    // `.` / `?.` spellings. A BARE-NAME lookup (§2.7 rule 1) asks a different
+    // question — "which declaration of this name is in scope?" — and the
+    // extension arm is only ONE of its candidate sources, so the refusal is
+    // over-broad there: the name may be a local, a parameter, a module
+    // declaration, or a declared-result case (§35.3), none of which the
+    // receiver's closed surface decides. The bare-name caller
+    // (`lookupExtensionSelfMember`) therefore passes false: a name the §26.5
+    // search does not answer is SILENT there, and the lookup falls through to
+    // the later §2.7 rules unchanged. The §26.5.1 AMBIGUITY diagnostic is
+    // NOT gated by this flag — a real ambiguity between two extension members
+    // is a fact about the name, not about the receiver's surface, and it is
+    // reported from the bare-name path too.
     Symbol* lookupExtensionMember(
         const TypeRef* receiver,
         std::string_view name,
@@ -4070,7 +4088,8 @@ private:
         SourceLocation loc = SourceLocation{},
         bool reportAmbiguity = true,
         std::ptrdiff_t arity = -1,
-        bool* outAmbiguous = nullptr);
+        bool* outAmbiguous = nullptr,
+        bool reportClosedSurface = true);
     // fix #8205 (§26.5 rule 4, §27.6, v0.355): `outAmbiguous`, when given, is
     // set to whether the lookup reached the rule-4 tie (two or more equally
     // specific blocks) — the silent `reportAmbiguity=false` probe otherwise
