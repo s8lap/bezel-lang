@@ -220,6 +220,22 @@ void ExprTC::run(const ast::SourceFile& src) {
             selfModuleName += std::string(src.module->name->parts[i]);
         }
     }
+    // fix #10540 (§2.7 rule 2, v0.361): the current module's own full name is
+    // a MATCHABLE prefix (§2.7 rule 2 names it beside "an imported module's
+    // full name"), and the remainder resolves against that module's own
+    // declarations — the same set the BARE spelling reaches (§2.7 rule 1's
+    // "the current module's declarations"). Mirrors the Resolver's own
+    // `selfModuleName_` / `selfModuleTypes_` (TypeResolution_impl.hpp), so
+    // the two positions cannot disagree about the module's own name.
+    selfModuleName_ = selfModuleName;
+    selfModuleTypes_.clear();
+    if (ctx_.module()) {
+        for (Symbol* child : ctx_.module()->children) {
+            auto* ts = dynamic_cast<TypeSymbol*>(child);
+            if (!ts || ts->isLocalType) continue;
+            selfModuleTypes_.push_back(ts);
+        }
+    }
     // §2.2 v0.164 / #1365: collect import aliases + sourceImports for
     // alias/module-prefix resolution in resolveMemberAccess (§2.7).
     importAliases_.clear();

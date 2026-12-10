@@ -283,6 +283,24 @@ private:
     // require an explicit import (BinarySerializer / BinaryDeserializer).
     std::unordered_set<std::string> sourceImports_;
 
+    // fix #10540 (§2.7 rule 2, v0.361): this file's OWN module's full dotted
+    // name, and the module's own module-level TYPE declarations.
+    //
+    // §2.7 rule 2: "match the longest dotted prefix of the chain against an
+    // imported module's full name (OR THE CURRENT MODULE'S)". The compiler
+    // honoured only the imported half, so the current module's own name was
+    // never a matchable prefix — and a module cannot import itself (§2.8.1
+    // rule 4), so the spelling the rule names could never reach
+    // `sourceImports_` and was unreachable in the compiler.
+    //
+    // `selfModuleTypes_` is the module's module-level type declarations — the
+    // same set the BARE spelling reaches (§2.7 rule 1's "the current module's
+    // declarations"). The method-LOCAL types (§21.10 gives those a block
+    // extent, not a module extent) are NOT in it: a qualified spelling must
+    // not reach past the local type's own scope rule.
+    std::string selfModuleName_;
+    std::vector<TypeSymbol*> selfModuleTypes_;
+
     // §2.2 v0.164 / #1365: import aliases declared in this source file.
     // Maps alias identifier → dotted module name.
     // E.g. `import BankingApp.Transactions as Tx;` → {"Tx" → "BankingApp.Transactions"}

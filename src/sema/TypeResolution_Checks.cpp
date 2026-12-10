@@ -18437,6 +18437,12 @@ struct VarianceHeads {
         nullptr;
     const std::unordered_map<std::string, std::string>* aliases = nullptr;
     const std::unordered_set<std::string>* moduleNames = nullptr;
+    // fix #10540 (§2.7 rule 2, v0.361): this file's OWN module's full dotted
+    // name — the OTHER source §2.7 rule 2 names for a matched prefix ("an
+    // imported module's full name (or the current module's)"). Without it a
+    // spelling qualified by the current module's own name would compose to
+    // `Unknown` and §12.9 would SKIP a real violation.
+    const std::string* selfModuleName = nullptr;
     std::vector<const TypeSymbol*> enclosingChain;
 };
 
@@ -18717,7 +18723,8 @@ const TypeSymbol* enclosingMemberBareName(
 //       makes the WHOLE spelling unresolvable, so no bare-name table may answer
 //       for it.
 struct HeadQualifier {
-    enum class Kind { Bare, LocalTopLevel, LocalAlias, ImportedModule, None };
+    enum class Kind { Bare, LocalTopLevel, LocalAlias, ImportedModule,
+                      OwnModule, None };
     Kind kind = Kind::Bare;
     std::string module;              // ImportedModule: the DOTTED name
     std::size_t partsConsumed = 0;   // ImportedModule: segments it spelled
@@ -18785,15 +18792,26 @@ HeadQualifier classifyHeadQualifier(
     // `import Com.Sub;` the spelling `Com.Sub.Box<T>` consumes two segments
     // before `Box` is read, where a `parts.front()`-only test looked up `Com` —
     // not an imported module name — and silently skipped a real §12.9 violation.
-    if (heads.moduleNames) {
+    //
+    // fix #10540 (§2.7 rule 2, v0.361): the CURRENT MODULE's own full name is
+    // the rule's OTHER source — "an imported module's full name (or the current
+    // module's)" — so it is matched in the SAME longest-first walk: a spelling
+    // qualified by the current module's own name resolves the way the imported
+    // one does, and §12.9 composes its position instead of skipping it.
+    if (heads.moduleNames || heads.selfModuleName) {
         for (std::size_t n = parts.size() - 1; n >= 1; --n) {
             std::string prefix;
             for (std::size_t k = 0; k < n; ++k) {
                 if (k > 0) prefix += '.';
                 prefix += std::string(parts[k]);
             }
-            if (!heads.moduleNames->count(prefix)) continue;
-            q.kind = HeadQualifier::Kind::ImportedModule;
+            const bool ownModule =
+                heads.selfModuleName && prefix == *heads.selfModuleName;
+            if (!ownModule &&
+                !(heads.moduleNames && heads.moduleNames->count(prefix)))
+                continue;
+            q.kind = ownModule ? HeadQualifier::Kind::OwnModule
+                                : HeadQualifier::Kind::ImportedModule;
             q.module = prefix;
             q.partsConsumed = n;
             return q;
@@ -18893,6 +18911,19 @@ const TypeSymbol* resolveImportedHead(
         const std::string_view typeName = parts[q.partsConsumed];
         const TypeSymbol* top = nullptr;
         for (const TypeSymbol* ts : mod->second)
+            if (ts && ts->name == typeName) { top = ts; break; }
+        if (!top) return nullptr;
+        return walkNestedTypePath(top, parts, q.partsConsumed + 1);
+    }
+    // fix #10540 (§2.7 rule 2, v0.361): the CURRENT MODULE's own full name is
+    // a matched prefix too, and the remainder names one of THAT MODULE's own
+    // declarations — the same set the bare spelling reaches, so the type is
+    // looked up among the module's own top-level types (`localTypes`), not
+    // among an imported module's exports.
+    if (q.kind == HeadQualifier::Kind::OwnModule) {
+        const std::string_view typeName = parts[q.partsConsumed];
+        const TypeSymbol* top = nullptr;
+        for (const TypeSymbol* ts : localTypes)
             if (ts && ts->name == typeName) { top = ts; break; }
         if (!top) return nullptr;
         return walkNestedTypePath(top, parts, q.partsConsumed + 1);
@@ -19471,6 +19502,10 @@ void Resolver::checkVariancePositions() {
     // Not `const` because of that per-iteration assignment; it is read only
     // through the `const VarianceHeads&` every callee takes.
     VarianceHeads heads{&importedTypes, &importAliases_, &sourceImports_};
+    // fix #10540 (§2.7 rule 2, v0.361): the current module's own full name is
+    // a matched prefix too, so the composed walk resolves a spelling qualified
+    // by it instead of skipping the check (§12.9).
+    heads.selfModuleName = &selfModuleName_;
     for (const auto& [t, chain] : varianceSites) {
         heads.enclosingChain = chain;
         // Collect variant generic params (those with "in" or "out").

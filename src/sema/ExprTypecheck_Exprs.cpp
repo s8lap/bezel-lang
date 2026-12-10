@@ -6325,7 +6325,7 @@ void ExprTC::visitExpr(const ast::Expr& e) {
             // Import alias: silently pass — resolveMemberAccess will handle
             // the enclosing `Alias.TypeName` pattern.
         } else if (
-            !sourceImports_.empty() && [&]() {
+            (!sourceImports_.empty() || !selfModuleName_.empty()) && [&]() {
                 const std::string name(id->name);
                 // Exact match: `MathLib` in `import MathLib;`.
                 if (sourceImports_.count(name)) return true;
@@ -6334,6 +6334,28 @@ void ExprTC::visitExpr(const ast::Expr& e) {
                     if (mod.size() > name.size() &&
                         mod.substr(0, name.size()) == name &&
                         mod[name.size()] == '.')
+                        return true;
+                }
+                // fix #10540 (§2.7 rule 2, v0.361): the CURRENT MODULE's own
+                // full name is a module name too — §2.7 rule 2 matches "an
+                // imported module's full name (or the current module's)" —
+                // so the head of `ModX.Color` is a module-name prefix, not an
+                // unresolved identifier, and the enclosing MemberAccessExpr's
+                // resolveMemberAccess resolves the chain (case (b) below).
+                // A DOTTED own name reaches its head the same way an imported
+                // dotted name does: `A` in `module A.B;` + `A.B.Color`.
+                //
+                // The suppression is POSITIONAL: §2.7 rule 2 matches a CHAIN's
+                // dotted prefix, so only a member access's TARGET is a
+                // module-name prefix. A bare `ModX` in a value position is not
+                // a chain, and keeps today's "unresolved identifier `ModX`"
+                // rather than becoming a silently-degraded value.
+                if (&e == maTargetHint_) {
+                    if (name == selfModuleName_) return true;
+                    if (!selfModuleName_.empty() &&
+                        selfModuleName_.size() > name.size() &&
+                        selfModuleName_.compare(0, name.size(), name) == 0 &&
+                        selfModuleName_[name.size()] == '.')
                         return true;
                 }
                 return false;

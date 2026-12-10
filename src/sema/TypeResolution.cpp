@@ -262,6 +262,26 @@ void Resolver::run(const ast::SourceFile& src) {
             selfModuleName += std::string(src.module->name->parts[i]);
         }
     }
+    // fix #10540 (§2.7 rule 2, v0.361): the current module's own full name is
+    // a MATCHABLE prefix (§2.7 rule 2 names it beside "an imported module's
+    // full name"), and the remainder resolves against that module's own
+    // declarations — the same set the BARE spelling reaches (§2.7 rule 1's
+    // "the current module's declarations").
+    //
+    // The module-level TYPE declarations are collected here, before any body
+    // is walked, so a reference in any position sees the same list. The
+    // method-LOCAL types (§21.10 gives those a BLOCK extent, not a module
+    // extent) are left out: a qualified spelling must not reach past the
+    // local type's own scope rule.
+    selfModuleName_ = selfModuleName;
+    selfModuleTypes_.clear();
+    if (ctx_.module()) {
+        for (Symbol* child : ctx_.module()->children) {
+            auto* ts = dynamic_cast<TypeSymbol*>(child);
+            if (!ts || ts->isLocalType) continue;
+            selfModuleTypes_.push_back(ts);
+        }
+    }
 
     // §2.15 / issue #631: build the set of imported namespace names so that
     // import-gated builtin types (BinarySerializer / BinaryDeserializer) can be

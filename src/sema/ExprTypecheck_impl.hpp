@@ -479,6 +479,22 @@ private:
     // §2.2 v0.164 / #1365: explicitly-imported module names (dotted) for the
     // current source file. Used for module-prefix resolution (§2.7 rule 2).
     std::unordered_set<std::string> sourceImports_;
+    // fix #10540 (§2.7 rule 2, v0.361): this file's OWN module's full dotted
+    // name, and the module's own module-level TYPE declarations.
+    //
+    // §2.7 rule 2: "match the longest dotted prefix of the chain against an
+    // imported module's full name (OR THE CURRENT MODULE'S)". The compiler
+    // honoured only the imported half, so the current module's own name was
+    // never a matchable prefix — and a module cannot import itself (§2.8.1
+    // rule 4), so the spelling the rule names could never reach
+    // `sourceImports_`.
+    //
+    // `selfModuleTypes_` is the module's module-level type declarations — the
+    // same set the BARE spelling reaches (§2.7 rule 1's "the current module's
+    // declarations"), and NOT the method-local types (§21.10 gives those a
+    // block extent, not a module extent).
+    std::string selfModuleName_;
+    std::vector<TypeSymbol*> selfModuleTypes_;
     // §2.2 v0.164 / #1365: bare names ambiguous due to import collision.
     std::unordered_set<std::string> ambiguousImportNames_;
     // fix #5140 (§2.3, v0.309): bare names ambiguous due to a §2.3

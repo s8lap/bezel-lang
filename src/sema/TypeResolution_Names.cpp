@@ -6805,7 +6805,30 @@ void Resolver::resolveNamed(const ast::Type& t, Scope* scope, TypeRef& ref) {
         // Try each prefix of the dotted name (longest-first) against imported
         // module names. The remaining parts then resolve as type + nested types.
         // Only fires when the context has loaded imports (ctx_.hasImports()).
-        if (ctx_.hasImports() && t.name->parts.size() >= 2) {
+        //
+        // fix #10540 (§2.7 rule 2, v0.361): the rule names TWO sources for
+        // the matched prefix — "an imported module's full name (OR THE
+        // CURRENT MODULE'S)" — and the compiler honoured only the imported
+        // one, so the current module's own name was never a matchable prefix.
+        // A module cannot import itself (§2.8.1 rule 4), so the spelling the
+        // rule names could never reach `sourceImports_`: `ModX.Color` inside
+        // `module ModX;` was refused with "unresolved type name `ModX`".
+        //
+        // The own-module prefix resolves the remainder against that module's
+        // OWN declarations (`selfModuleTypes_` — the same set the bare
+        // spelling reaches, §2.7 rule 1's "the current module's
+        // declarations"), so the qualified spelling denotes the SAME entity
+        // as the bare one (§2.2's "the alias is an additional qualifier, not
+        // a rename"; §2.7's "a qualified name denotes the same entity as the
+        // bare one").
+        //
+        // The arm CLAIMS the chain for the current module only when the
+        // module really declares a type of that name: a prefix the module
+        // does not supply leaves the spelling to the ordinary path — the same
+        // diagnostic it gets today — instead of taking the chain away from a
+        // shorter prefix that does match a module.
+        if (t.name->parts.size() >= 2 &&
+            (ctx_.hasImports() || !selfModuleName_.empty())) {
             // Build prefixes longest-first: for N parts, try N-1, N-2, ..., 1.
             for (int prefixLen = (int)t.name->parts.size() - 1;
                  prefixLen >= 1; --prefixLen) {
@@ -6814,9 +6837,16 @@ void Resolver::resolveNamed(const ast::Type& t, Scope* scope, TypeRef& ref) {
                     if (k > 0) prefix += '.';
                     prefix += std::string(t.name->parts[k]);
                 }
-                // Only honour modules that are explicitly imported in this file.
-                if (!sourceImports_.count(prefix)) continue;
-                const auto* exported = ctx_.importedTypesOf(prefix);
+                // Only honour modules that are explicitly imported in this
+                // file — OR the current module's own full name (§2.7 rule 2).
+                const bool ownModulePrefix =
+                    (!selfModuleName_.empty() && prefix == selfModuleName_);
+                if (!sourceImports_.count(prefix) && !ownModulePrefix) continue;
+                const std::vector<TypeSymbol*>* exported = nullptr;
+                if (ownModulePrefix)
+                    exported = &selfModuleTypes_;
+                else
+                    exported = ctx_.importedTypesOf(prefix);
                 if (!exported) continue;
                 // parts[prefixLen] is the type name.
                 std::string_view typeName = t.name->parts[prefixLen];
@@ -6837,6 +6867,13 @@ void Resolver::resolveNamed(const ast::Type& t, Scope* scope, TypeRef& ref) {
                 TypeSymbol* tsymMod =
                     selectExportedTypeByArity(*exported, typeName, segArity);
                 if (!tsymMod) {
+                    // The CURRENT MODULE's own prefix: a type the module does
+                    // not declare leaves the chain to the ordinary path (the
+                    // same diagnostic the spelling gets today) — the arm
+                    // claims the chain only for a type the module really
+                    // declares, so a shorter prefix that does match a module
+                    // keeps its claim.
+                    if (ownModulePrefix) continue;
                     ctx_.diagnostics().report(
                         Severity::Error, t.span.begin,
                         std::string("module `") + prefix +

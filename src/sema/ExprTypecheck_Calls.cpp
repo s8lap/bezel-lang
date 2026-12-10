@@ -47260,9 +47260,35 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                 // prefixes longest-first), so this arm was the outlier.
                 const std::string extendedPath5025b =
                     name + "." + std::string(ma.member);
-                if (sourceImports_.count(name) &&
-                    !sourceImports_.count(extendedPath5025b)) {
-                    if (const auto* exported = ctx_.importedTypesOf(name)) {
+                // fix #10540 (§2.7 rule 2, v0.361): the CURRENT MODULE's own
+                // full name is a matchable prefix — §2.7 rule 2 names it
+                // beside "an imported module's full name (or the current
+                // module's)".
+                const bool ownModuleHead =
+                    (!selfModuleName_.empty() && name == selfModuleName_);
+                // #5049 (§2.7 rule 1, v0.307): a type (or other symbol) named
+                // `name` in scope SHADOWS the module-name prefix — the local
+                // wins and `name.member` is an ordinary member access on it,
+                // resolved by the regular path below. The own module's name is
+                // a module name like any other, so the same rule applies to it
+                // (§2.7 rule 1 is checked BEFORE rule 2).
+                const bool headShadowedByLocal5049 =
+                    lookupName(std::string_view(name)) != nullptr;
+                // The LONGEST dotted prefix owns the chain (#7996): a longer
+                // module name — an imported one OR the current module's own —
+                // takes the chain, so this head does not.
+                const bool extendedIsModule =
+                    sourceImports_.count(extendedPath5025b) != 0 ||
+                    extendedPath5025b == selfModuleName_;
+                if ((sourceImports_.count(name) ||
+                     (ownModuleHead && !headShadowedByLocal5049)) &&
+                    !extendedIsModule) {
+                    const std::vector<TypeSymbol*>* exported = nullptr;
+                    if (ownModuleHead)
+                        exported = &selfModuleTypes_;
+                    else
+                        exported = ctx_.importedTypesOf(name);
+                    if (exported) {
                         // fix #10446 (§2.2 / §2.8.3 rule 3, v0.361): the arity
                         // the reference fixes selects among the module's
                         // EXPORTED types of that NAME — the qualified spelling
@@ -47304,6 +47330,14 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                     // private unless declared public; §2.7 — only the named
                     // module's exported types are reachable through a
                     // module prefix) and the same exemption.
+                    //
+                    // fix #10540 (§2.7 rule 2, v0.361): the CURRENT MODULE's
+                    // own name is a prefix like any other module's, but the
+                    // arm CLAIMS the chain only for a type the module really
+                    // declares — a member it does not declare leaves the
+                    // spelling to the ordinary path (the same diagnostic it
+                    // gets today), and the built-in-static-class gate below
+                    // does not apply to it (a user module is not `System`).
                     const std::string memberStr5025b(ma.member);
                     // fix #7996 (§2.2, §2.7, stdlib §2.4, v0.350): the
                     // module-qualified spelling of a BUILT-IN STATIC CLASS of
@@ -47316,7 +47350,8 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                     // enclosing access's own rewrite (above) then makes the
                     // head the bare spelling, so every consumer downstream
                     // sees it exactly as it sees `Environment.GetInt(..)`.
-                    if (admitsBuiltinStaticClassHead(ma.member, name)) {
+                    if (!ownModuleHead &&
+                        admitsBuiltinStaticClassHead(ma.member, name)) {
                         ctx_.setExprSymbol(&ma, builtinClassSym(ma.member));
                         return;
                     }
@@ -47329,15 +47364,27 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                     // §2.7 (v0.307) and `name.member` is an ordinary member
                     // access on it, resolved by the regular path below. Same
                     // `lookupName` guard as the partial-path builder below.
-                    const bool headShadowedByLocal5049 =
-                        lookupName(std::string_view(name)) != nullptr;
-                    if (!exemptSystemThreadingHead5025 &&
+                    if (!ownModuleHead && !exemptSystemThreadingHead5025 &&
                         !headShadowedByLocal5049) {
                         ctx_.diagnostics().report(
                             Severity::Error, ma.span.begin,
                             std::string("module `") + name +
                             "` has no public type `" + memberStr5025b +
                             "` (§2.2 / §13.2)");
+                        return;
+                    }
+                    // fix #10540 (§2.7 rule 2, v0.361): the CURRENT MODULE's
+                    // own name CLAIMS the chain the way an imported module's
+                    // name claims it — so a member the module does not
+                    // declare is REFUSED with the module's own diagnostic,
+                    // never a silently-degraded value (the shape the imported
+                    // arm refuses with "module `M` has no public type `X`").
+                    if (ownModuleHead) {
+                        ctx_.diagnostics().report(
+                            Severity::Error, ma.span.begin,
+                            std::string("module `") + name +
+                            "` has no public type `" + memberStr5025b +
+                            "` (\xC2\xA7""2.7 rule 2)");
                         return;
                     }
                     // fall through (System.Threading.<Builtin> head — the
@@ -47347,11 +47394,18 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                 // so the next MemberAccess level can extend or resolve it.
                 // E.g. `BankingApp` in `BankingApp.Transactions.Calc.Square()`:
                 // "BankingApp.Transactions" is an imported module.
-                if (!sourceImports_.empty() &&
+                //
+                // fix #10540 (§2.7 rule 2, v0.361): the CURRENT MODULE's own
+                // full name is a module name like any other, so a chain that
+                // spells it is a partial module path too — the DOTTED own name
+                // ("A.B" in `module A.B;`) reaches its own head the same way an
+                // imported dotted name does.
+                if ((!sourceImports_.empty() || !selfModuleName_.empty()) &&
                     !lookupName(std::string_view(name))) {
                     // Only build a partial path when the identifier isn't a type.
                     std::string extended = name + "." + std::string(ma.member);
-                    bool exactMod = sourceImports_.count(extended) != 0;
+                    bool exactMod = sourceImports_.count(extended) != 0 ||
+                                    extended == selfModuleName_;
                     bool prefixMod = false;
                     if (!exactMod) {
                         for (const std::string& mod : sourceImports_) {
@@ -47361,6 +47415,17 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                                 prefixMod = true;
                                 break;
                             }
+                        }
+                        // fix #10540 (§2.7 rule 2, v0.361): the current
+                        // module's own full name is a module name too, so a
+                        // chain that spells a PREFIX of it is a partial module
+                        // path as well.
+                        if (!prefixMod && !selfModuleName_.empty() &&
+                            selfModuleName_.size() > extended.size() &&
+                            selfModuleName_.compare(0, extended.size(),
+                                                    extended) == 0 &&
+                            selfModuleName_[extended.size()] == '.') {
+                            prefixMod = true;
                         }
                     }
                     if (exactMod || prefixMod) {
@@ -47380,7 +47445,11 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                 std::string extended =
                     partialMod + "." + std::string(ma.member);
                 // Does extending the path yield an exact import match?
-                if (sourceImports_.count(extended)) {
+                //
+                // fix #10540 (§2.7 rule 2, v0.361): the CURRENT MODULE's own
+                // full name is an exact module match too.
+                if (sourceImports_.count(extended) ||
+                    extended == selfModuleName_) {
                     partialModulePaths_[&ma] = extended;
                     return;
                 }
@@ -47394,12 +47463,31 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                         break;
                     }
                 }
+                // ... or a prefix of the CURRENT MODULE's own full name
+                // (§2.7 rule 2, fix #10540)?
+                if (!isPrefix && !selfModuleName_.empty() &&
+                    selfModuleName_.size() > extended.size() &&
+                    selfModuleName_.compare(0, extended.size(), extended) == 0 &&
+                    selfModuleName_[extended.size()] == '.') {
+                    isPrefix = true;
+                }
                 if (isPrefix) {
                     partialModulePaths_[&ma] = extended;
                     return;
                 }
                 // ma.member is a type in module `partialMod`.
-                if (const auto* exported = ctx_.importedTypesOf(partialMod)) {
+                //
+                // fix #10540 (§2.7 rule 2, v0.361): `partialMod` may be the
+                // CURRENT MODULE's own full name, whose declarations are the
+                // module's own (the same set the bare spelling reaches).
+                const bool ownModulePartial =
+                    (!selfModuleName_.empty() && partialMod == selfModuleName_);
+                const std::vector<TypeSymbol*>* exported = nullptr;
+                if (ownModulePartial)
+                    exported = &selfModuleTypes_;
+                else
+                    exported = ctx_.importedTypesOf(partialMod);
+                if (exported) {
                     // fix #10446 (§2.2 / §2.8.3 rule 3, v0.361): the arity the
                     // reference fixes selects among the module's EXPORTED types
                     // of that NAME — the qualified spelling applies the same
@@ -47458,7 +47546,15 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                 // lookup, the §22.5 named-argument binder, the §7 nullability
                 // gate, the closed-surface reject, and codegen's static-call
                 // ladder — sees it exactly as it sees `File.Exists(..)`.
-                if (admitsBuiltinStaticClassHead(ma.member, partialMod)) {
+                //
+                // fix #10540 (§2.7 rule 2, v0.361): the CURRENT MODULE's own
+                // name claims the chain only for a type it really declares; a
+                // member it does not declare leaves the spelling to the
+                // ordinary path (the same diagnostic it gets today), and the
+                // built-in-static-class gate does not apply to it (a user
+                // module is not `System`).
+                if (!ownModulePartial &&
+                    admitsBuiltinStaticClassHead(ma.member, partialMod)) {
                     ctx_.setExprSymbol(&ma, builtinClassSym(ma.member));
                     return;
                 }
@@ -47466,12 +47562,25 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                     partialMod == "System.Threading" &&
                     (partialMember5025c == "CancellationToken" ||
                      partialMember5025c == "Task");
-                if (!exemptSystemThreadingHead5025c) {
+                if (!ownModulePartial && !exemptSystemThreadingHead5025c) {
                     ctx_.diagnostics().report(
                         Severity::Error, ma.span.begin,
                         std::string("module `") + partialMod +
                         "` has no public type `" + partialMember5025c +
                         "` (§2.2 / §13.2)");
+                    return;
+                }
+                // fix #10540 (§2.7 rule 2, v0.361): the CURRENT MODULE's own
+                // full name CLAIMS the chain the way an imported module's name
+                // claims it — so a member the module does not declare is
+                // REFUSED with the module's own diagnostic, never a
+                // silently-degraded value.
+                if (ownModulePartial) {
+                    ctx_.diagnostics().report(
+                        Severity::Error, ma.span.begin,
+                        std::string("module `") + partialMod +
+                        "` has no public type `" + partialMember5025c +
+                        "` (\xC2\xA7""2.7 rule 2)");
                     return;
                 }
                 // fall through (System.Threading.<Builtin> head — the
