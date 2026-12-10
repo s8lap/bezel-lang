@@ -110,14 +110,16 @@ end Program;
 // It is RED on the rule's first implementation: the comparer was REJECTED at
 // compile time there, so the program did not run at all.
 //
-// WHY THIS ROW IS NOT ON `runAotChecked`. The leak oracle would fire on a
-// PRE-EXISTING leak in the sort's throwing path, which is not this issue's:
-// a comparer that throws mid-sort leaks the EXCEPTION's own allocations (3 ×
-// 64 B per throw, measured under ASan on the BASE, the parent and this
-// tip) — the closure cell and the array's storage are released. The leak is
-// tracked separately (#10553); this row asserts the ADMISSION and the
-// propagation, which is what the fix is about, and leaves the leak to its
-// own tracker.
+// WHY THIS ROW IS NOT ON `runAotChecked`. The leak oracle fired on a
+// PRE-EXISTING leak in the sort's throwing path, which was not this issue's:
+// a comparer that throws mid-sort leaked the EXCEPTION's own allocations (3 ×
+// 64 B per throw, measured under ASan on the BASE, the parent and this tip) —
+// the closure cell and the array's storage were released. That leak was
+// tracked separately and is FIXED (#10553: the sort stops at the comparer's
+// FIRST raise, so no instance is orphaned and the leak oracle is silent).
+// This row still asserts the ADMISSION and the propagation, which is what this
+// issue's fix is about; the leak oracle for this exact program now lives with
+// #10553's own rows.
 // ---------------------------------------------------------------------------
 BEZEL_TEST(sort_comparer_formal_8434_aot,
            throw_body_comparer_admitted_and_propagates) {

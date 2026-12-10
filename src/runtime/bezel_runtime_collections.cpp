@@ -1665,6 +1665,30 @@ void bz_array_sort_closure(void* arrp, int64_t elem_size,
     bz_sort_in_progress_arr = arr;       // fix #4748: mark sort-in-progress
     bz_sort_mutation_attempted = false;  // clear any stale flag
 
+    // fix #10553 (stdlib §4.4 clause (3) / spec §31.1, v0.361): the
+    // in-flight exception as it stands when the sort STARTS.
+    //
+    // A comparer that THROWS leaves its instance in the thread's in-flight
+    // slot (bz_exc) and the sort must stop at the FIRST such raise. §31.1
+    // gives the raised instance to the runtime's exception machinery, and
+    // that machinery holds exactly ONE in-flight instance: a SECOND raise
+    // OVERWRITES the slot, so the first instance is orphaned — nothing points
+    // at it any more, and its owner has lost it, so it LEAKS (MEASURED on the
+    // base: 3 x 64 B per sort, 600 allocations / 38 400 B over the issue's
+    // 200-iteration loop; every leaked block was the comparer's own 64-byte
+    // exception instance). Stopping at the first raise also gives the caller
+    // the exception the comparer actually raised, which is what stdlib §4.4
+    // clause (3) asks for ("a comparer that throws mid-sort propagates the
+    // exception").
+    //
+    // The test is "the comparer has raised SINCE THE SORT STARTED", not "an
+    // exception is in flight": a sort that runs while an exception is already
+    // in flight (a `finally` entered on an exception edge) must still sort,
+    // and a comparer that raises and catches internally leaves the slot empty
+    // again. So the slot's value at ENTRY is the baseline, and a raise is a
+    // slot that now holds a DIFFERENT, non-null instance.
+    void* const exc_before = bz_exc;
+
     // fix #4748 / stdlib §4.4: use setjmp/longjmp to escape from the comparator.
     // longjmp from inside std::sort avoids C++ exception propagation issues.
     // After longjmp returns (non-zero), we throw InvalidOperationException.
@@ -1688,7 +1712,17 @@ void bz_array_sort_closure(void* arrp, int64_t elem_size,
         for (int64_t i = 0; i < count; i++)
             ptrs[i] = base + i * elem_size;
         std::sort(ptrs, ptrs + count,
-            [cmpfn, closure](void* a, void* b) -> bool {
+            [cmpfn, closure, exc_before](void* a, void* b) -> bool {
+                // fix #10553 (stdlib §4.4 clause (3) / spec §31.1, v0.361):
+                // the comparer has already raised — do NOT call it again.
+                // Every call re-enters the comparer, which mints a FRESH
+                // exception instance and overwrites the in-flight slot, so the
+                // previous instance is orphaned and leaks (#10553). The raised
+                // comparer left no value behind, so the comparison answers
+                // "not less than" and the sort keeps the elements it holds —
+                // stdlib §4.4 clause (3)'s "exactly the original elements in
+                // unspecified order" (none lost, none duplicated).
+                if (bz_exc && bz_exc != exc_before) return false;
                 return cmpfn(closure, a, b) < 0;
             });
         // Permute elements in place to match sorted order.
