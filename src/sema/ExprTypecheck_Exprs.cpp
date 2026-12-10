@@ -16511,6 +16511,189 @@ void ExprTC::visitChildren(const ast::Expr& e) {
         const ast::ExternDecl* calleeXd2 = nullptr;
         if (auto* xs2 = dynamic_cast<sema::ExternDeclSymbol*>(calleeSym2))
             calleeXd2 = xs2->externDecl;
+        // fix #10487 (§14.5 phase 1 / §22.6, v0.361): does this resolved
+        // type mention the named type parameter?  The §14.5 phase-1 walk
+        // `mentionsOwnGeneric` below answers the same question for the
+        // CHOSEN callee's own names; this one answers it for an arbitrary
+        // candidate's name.
+        std::function<bool(const TypeRef*, std::string_view)>
+            typeMentionsTypeParamName =
+                [&](const TypeRef* t, std::string_view nm) -> bool {
+            if (!t) return false;
+            if (t->kind == TypeRef::Kind::Named) {
+                if (t->headName() == nm) return true;
+                for (const TypeRef* ga : t->genericArgs)
+                    if (typeMentionsTypeParamName(ga, nm)) return true;
+            } else if (t->kind == TypeRef::Kind::Function) {
+                for (const auto& fp : t->funcParams)
+                    if (typeMentionsTypeParamName(fp.type, nm)) return true;
+                if (typeMentionsTypeParamName(t->funcReturn, nm)) return true;
+            } else if (t->kind == TypeRef::Kind::InlineArray) {
+                if (typeMentionsTypeParamName(t->arrayElement, nm)) return true;
+            }
+            return false;
+        };
+        // fix #10487 (§14.5 phase 1, v0.361): is this argument's type
+        // SELF-DETERMINED — one phase 1 may bind a candidate's type
+        // parameters from?  §14.5 phase 1: "Each argument whose type is
+        // self-determined — every non-function-typed argument, a function-
+        // typed *value*, and a lambda's **annotated** parameter types"; "a
+        // bare `null` literal argument is not self-determined and
+        // contributes no binding; neither is a collection literal argument,
+        // which has no standalone type".
+        auto argIsSelfDetermined2 = [](const ast::CallArgument& a) -> bool {
+            if (!a.value) return false;
+            if (const auto* lam =
+                    dynamic_cast<const ast::LambdaExpr*>(a.value.get())) {
+                // A lambda contributes only its ANNOTATED parameter types;
+                // an un-annotated one contributes nothing at all.
+                for (const auto& lp : lam->params)
+                    if (lp.type) return true;
+                return false;
+            }
+            if (dynamic_cast<const ast::NullLiteralExpr*>(a.value.get()))
+                return false;
+            if (dynamic_cast<const ast::CollectionLiteralExpr*>(a.value.get()))
+                return false;
+            return true;
+        };
+        // fix #10487 (§14.5 *Interaction with overloading* / §22.6, v0.361):
+        // does this CANDIDATE's inference fail, so that §22.6 drops it as
+        // inapplicable?  §14.5: "Inference is per candidate and precedes
+        // applicability: each generic candidate infers against the call
+        // independently; a candidate whose inference fails is inapplicable
+        // and drops out (the call then resolves among the remaining
+        // candidates as usual)."
+        //
+        // The failure this visit can decide is the one §14.5's PHASE 2
+        // sentence names: "If a lambda's parameter positions are still open
+        // after this phase, inference fails: annotate the lambda's
+        // parameters or supply explicit type arguments."  A lambda's
+        // positions are open when the callee's own type parameter is still
+        // FREE at that argument's turn — phase 1 binds a type parameter
+        // only from a SELF-DETERMINED argument, and a lambda-literal
+        // argument with no ANNOTATED parameter binds nothing.
+        //
+        // So the candidate fails when one of its own type parameters is
+        // still free AND is named at a PARAMETER POSITION of the formal a
+        // LAMBDA-LITERAL argument binds.  Two refinements keep the rule to
+        // the shape the spec describes:
+        //
+        //   * the RETURN slot is not a parameter position: a free type
+        //     parameter there is bound by the lambda's OWN inferred return
+        //     type ("the lambda's inferred return type then unifies against
+        //     the function type's return position, binding type parameters
+        //     still free"), so it opens nothing.  A candidate whose only
+        //     free parameter names a return slot is APPLICABLE, and
+        //     dropping it would reject a call that resolves;
+        //   * phase 2 is ONE left-to-right pass, so only an EARLIER lambda's
+        //     return binding reaches a later lambda's turn — a parameter a
+        //     LATER lambda binds does not close an earlier one.
+        //
+        // The §22.6 resolution applies the very same rule (its
+        // `inferenceFailed` vector — "a generic candidate whose ranked row
+        // still names one of its own type parameters"), so this visit and
+        // the resolution agree on which candidate the call binds.
+        auto candidateInferenceFails2 =
+            [&](sema::MethodSymbol* cand2,
+                const std::vector<int>& paramToArg2) -> bool {
+            // The rule reads the candidate's own DECLARATION.  An IMPORTED
+            // candidate carries no AST (`ModuleLoader` rebuilds a bare
+            // `sema::MethodSymbol`), so it is never dropped here.
+            if (!cand2->decl) return false;
+            // The candidate's own type parameter names, off the SYMBOL:
+            // `MethodSymbol::genericParams` is collected from the very same
+            // declaration (`SymbolCollection::collectGenericParams`), so these
+            // ARE the declaration's own names.
+            std::vector<std::string_view> ownNames2;
+            for (Symbol* g : cand2->genericParams)
+                if (auto* gps = dynamic_cast<GenericParamSymbol*>(g))
+                    ownNames2.push_back(gps->name);
+            if (ownNames2.empty()) return false;
+            // The candidate's formal `j`'s resolved type, BOTH sources: the
+            // local one is the syntactic `ast::Type` the parameter symbol
+            // carries (`ParameterSymbol::declType`), the imported one the
+            // reconstructed `TypeRef` (`resolvedDeclType`) — #2657's
+            // both-sources note.
+            auto candidateFormalType2 =
+                [&](std::size_t j2) -> const TypeRef* {
+                if (j2 >= cand2->params.size()) return nullptr;
+                auto* ps2 =
+                    dynamic_cast<ParameterSymbol*>(cand2->params[j2]);
+                if (!ps2) return nullptr;
+                if (ps2->resolvedDeclType) return ps2->resolvedDeclType;
+                if (ps2->declType) return ctx_.resolvedType(*ps2->declType);
+                return nullptr;
+            };
+            // The formal each argument binds (§22.5).
+            std::vector<int> argFormal2(paramToArg2.size(), -1);
+            for (std::size_t j = 0; j < paramToArg2.size(); ++j)
+                if (paramToArg2[j] >= 0)
+                    argFormal2[static_cast<std::size_t>(paramToArg2[j])] =
+                        static_cast<int>(j);
+            // The formal's resolved type.
+            auto formalTypeOf2 = [&](std::size_t ai2) -> const TypeRef* {
+                if (ai2 >= argFormal2.size()) return nullptr;
+                const int fi2 = argFormal2[ai2];
+                if (fi2 < 0) return nullptr;
+                return candidateFormalType2(static_cast<std::size_t>(fi2));
+            };
+            for (const std::string_view gname2 : ownNames2) {
+                // PHASE 1 binds the parameter only from a SELF-DETERMINED
+                // argument.
+                bool bound2 = false;
+                for (std::size_t j = 0; j < cand2->params.size(); ++j) {
+                    const TypeRef* pt2 = candidateFormalType2(j);
+                    if (!pt2 ||
+                        !typeMentionsTypeParamName(pt2, gname2))
+                        continue;
+                    const int ai2 =
+                        j < paramToArg2.size() ? paramToArg2[j] : -1;
+                    if (ai2 < 0) continue;
+                    const auto& ea2 =
+                        ce->args[static_cast<std::size_t>(ai2)];
+                    if (!ea2.value) continue;
+                    if (!argIsSelfDetermined2(ea2)) continue;
+                    bound2 = true;
+                    break;
+                }
+                if (bound2) continue;
+                // The PARAMETER POSITIONS of the lambda-literal arguments'
+                // formals.
+                for (std::size_t i = 0; i < ce->args.size(); ++i) {
+                    const auto& ea2 = ce->args[i];
+                    if (!ea2.value) continue;
+                    if (!dynamic_cast<const ast::LambdaExpr*>(
+                            ea2.value.get()))
+                        continue;
+                    const TypeRef* ft2 = formalTypeOf2(i);
+                    if (!ft2 || ft2->kind != TypeRef::Kind::Function)
+                        continue;
+                    bool openHere2 = false;
+                    for (const auto& fp2 : ft2->funcParams)
+                        if (typeMentionsTypeParamName(fp2.type, gname2))
+                            openHere2 = true;
+                    if (!openHere2) continue;
+                    // Only an EARLIER lambda's return binding reaches here.
+                    bool boundEarlier2 = false;
+                    for (std::size_t j = 0; j < i; ++j) {
+                        const auto& ea3 = ce->args[j];
+                        if (!ea3.value) continue;
+                        if (!dynamic_cast<const ast::LambdaExpr*>(
+                                ea3.value.get()))
+                            continue;
+                        const TypeRef* ft3 = formalTypeOf2(j);
+                        if (!ft3 || ft3->kind != TypeRef::Kind::Function)
+                            continue;
+                        if (typeMentionsTypeParamName(ft3->funcReturn,
+                                                      gname2))
+                            boundEarlier2 = true;
+                    }
+                    if (!boundEarlier2) return true;
+                }
+            }
+            return false;
+        };
         // narrow #8394 (§14.5 *Inputs and phases* / §22.6, v0.357):
         // "Inference runs after arity filtering and named-argument binding
         // (§22.5) fix the argument-to-parameter correspondence". The callee
@@ -16539,6 +16722,19 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                 explicitCallTypeArgs(ce->callee.get());
             sema::MethodSymbol* survivor2 = nullptr;
             int survivors2 = 0;
+            // fix #10487 (§14.5 *Interaction with overloading* / §22.6,
+            // v0.361): the candidates that survive the §22.5 binding, WITH
+            // the binding each of them got.  §14.5: "Inference is per
+            // candidate and precedes applicability: each generic candidate
+            // infers against the call independently; a candidate whose
+            // inference fails is inapplicable and drops out (the call then
+            // resolves among the remaining candidates as usual)."  The §22.6
+            // resolution applies that rule, so the resolution binds the
+            // SURVIVOR — and this visit must type the lambda against the
+            // SAME candidate, or the lambda is left untyped (lowered at the
+            // placeholder) while the call resolves to another one.
+            std::vector<std::pair<sema::MethodSymbol*, std::vector<int>>>
+                survivorList2;
             std::vector<const TypeSymbol*> work2{cms2->parent}, seen2;
             while (!work2.empty()) {
                 const TypeSymbol* t = work2.back();
@@ -16553,18 +16749,32 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                     if (listArgs2 && !listArgs2->empty() &&
                         o->genericParams.size() != listArgs2->size())
                         continue;
-                    if (!bindArgsToParams(sema::FormalsView::of(*o), ce->args,
-                                          ce->span.begin, std::string{},
-                                          /*emit=*/false)
-                             .ok)
-                        continue;
+                    BindResult b2 = bindArgsToParams(
+                        sema::FormalsView::of(*o), ce->args, ce->span.begin,
+                        std::string{}, /*emit=*/false);
+                    if (!b2.ok) continue;
                     ++survivors2;
                     survivor2 = o;
+                    survivorList2.emplace_back(o, std::move(b2.paramToArg));
                 }
                 for (auto* b : t->baseTypes) work2.push_back(b);
             }
-            if (survivors2 == 1 && survivor2 &&
-                !survivor2->genericParams.empty()) {
+            // fix #10487: drop the candidate whose §14.5 INFERENCE FAILS, so
+            // the surviving candidate is the one the §22.6 resolution picks.
+            if (survivorList2.size() > 1) {
+                std::vector<std::pair<sema::MethodSymbol*, std::vector<int>>>
+                    kept2;
+                for (auto& cand2 : survivorList2) {
+                    if (candidateInferenceFails2(cand2.first, cand2.second))
+                        continue;
+                    kept2.push_back(cand2);
+                }
+                if (kept2.size() == 1) {
+                    calleeSym2 = kept2.front().first;
+                    calleeArityUnique2 = true;
+                }
+            } else if (survivors2 == 1 && survivor2 &&
+                       !survivor2->genericParams.empty()) {
                 calleeSym2 = survivor2;
                 calleeArityUnique2 = true;
             }
