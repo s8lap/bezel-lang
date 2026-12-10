@@ -17949,6 +17949,145 @@ void ExprTC::collectBuiltinAncestorInstantiationsOf(
             pushDeduped(const_cast<TypeRef*>(anc));
 }
 
+// fix #8534 (§14.5 phase 1, §5.1, §12.9, v0.361): see the header comment
+// (ExprTypecheck_impl.hpp). BFS `from`'s user ancestor graph exactly as
+// collectAncestorInstantiationsOf does, and at each level re-express the bases
+// that carry NO TypeSymbol (the builtin interfaces, `nonSymbolBaseRefsOf`) in
+// the level's concrete args, then expand each through the §26.5 builtin
+// hierarchy table to the instantiations of the BUILTIN head `headName`.
+//
+// The walk is the one `userTypeBuiltinInstantiationConverts` (fix #4892)
+// already performs for the §5.1 reference-conversion question, so the §14.5
+// inference and the §5.1 assignment cannot disagree about which
+// instantiations a user type reaches. It is the SAME shape
+// `collectAncestorInstantiationsOf` walks for a USER generic head — the
+// difference is only WHICH head the walk looks for: a user interface by
+// declaration there, a builtin interface by name here.
+//
+// fix-forward #8534 (§12, §14.5 phase 1, v0.361): the walk cuts a base that
+// RE-ENTERS a declaration already on the PATH it was reached through — the
+// §12 circular-inheritance rule, applied to the walk itself. The cut is what
+// makes the walk terminate on a GROWING base chain: a generic declaration
+// whose base re-enters the SAME declaration at a GROWING argument
+// (`interface IA<T>: IA<Array<T>>`) has no finite ancestor closure, every
+// level is a DISTINCT instantiation (so the structural dedup never matches),
+// and each dedup comparison costs the type's NESTING DEPTH — MEASURED: the
+// compiler hung for >900 s where r30-c1 reports the ill-formed chain
+// ("circular inheritance detected at `IA`") and exits 1.
+void ExprTC::collectUserBuiltinInstantiationsOf(
+    const TypeRef* from, std::string_view headName,
+    std::vector<TypeRef*>& out, std::vector<std::unique_ptr<TypeRef>>& owned,
+    bool* sawUnmodeledBase) {
+    if (sawUnmodeledBase) *sawUnmodeledBase = false;
+    if (!from || from->kind != TypeRef::Kind::Named || !from->declaration ||
+        headName.empty())
+        return;
+    // The PATH each frontier entry was reached through — the DECLARATIONS on
+    // it, as a parent-linked list (a node's parent is the node it was reached
+    // FROM). The nodes are heap-allocated, so an entry's address stays valid
+    // for the whole walk.
+    struct PathNode {
+        const TypeSymbol* decl;
+        const PathNode* parent;
+    };
+    std::vector<std::unique_ptr<PathNode>> pathNodes;
+    // Is `d` one of the declarations on `path`?
+    auto declOnPath = [](const TypeSymbol* d, const PathNode* path) {
+        for (const PathNode* p = path; p; p = p->parent)
+            if (p->decl == d) return true;
+        return false;
+    };
+    struct WalkItem {
+        TypeRef* ty;
+        const PathNode* path;  // the path INCLUDING this node's declaration
+    };
+    std::vector<WalkItem> work;
+    pathNodes.push_back(std::make_unique<PathNode>(
+        PathNode{from->declaration, nullptr}));
+    work.push_back(WalkItem{const_cast<TypeRef*>(from), pathNodes.back().get()});
+    std::unordered_set<const TypeSymbol*> seenNonGeneric;
+    std::vector<TypeRef*> seenGeneric;
+    const std::size_t kMaxWalk = 4096;  // defensive; ancestor sets are shallow
+    std::size_t walked = 0;
+    while (!work.empty()) {
+        if (++walked > kMaxWalk) {
+            // A malformed cycle: the closure is incomplete, so the set of
+            // instantiations found cannot be trusted to be the whole set.
+            if (sawUnmodeledBase) *sawUnmodeledBase = true;
+            return;
+        }
+        WalkItem item = work.back();
+        work.pop_back();
+        TypeRef* cur = item.ty;
+        if (!cur || cur->kind != TypeRef::Kind::Named || !cur->declaration)
+            continue;
+        TypeSymbol* d = cur->declaration;
+        // Bound diamonds WITHOUT merging distinct instantiations of a repeated
+        // declaration (the implemented-twice shape) — the same contract
+        // collectAncestorInstantiationsOf keeps.
+        if (cur->genericArgs.empty()) {
+            if (!seenNonGeneric.insert(d).second) continue;
+        } else {
+            bool dup = false;
+            for (TypeRef* s : seenGeneric)
+                if (typeRefEqual(s, cur)) { dup = true; break; }
+            if (dup) continue;
+            seenGeneric.push_back(cur);
+        }
+        // Re-express each declared base in `cur`'s concrete args.
+        std::unordered_map<std::string_view, TypeRef*> subst;
+        const auto& params = d->genericParams;
+        if (params.size() == cur->genericArgs.size())
+            for (std::size_t i = 0; i < params.size(); ++i)
+                if (params[i]) subst[params[i]->name] = cur->genericArgs[i];
+        // The USER bases (the ones that carry a TypeSymbol) continue the walk.
+        for (TypeRef* br : d->baseTypeRefs) {
+            if (!br) continue;
+            TypeRef* b = subst.empty() ? br : substituteReturnType(br, subst);
+            // fix-forward #8534 (§12, §14.5 phase 1, v0.361): cut a base that
+            // RE-ENTERS a declaration already on the PATH. §12 forbids such a
+            // chain ("circular inheritance detected at `IA` — base-type chain
+            // re-enters this type") and `checkInheritanceCycles` reports it,
+            // so the walk must not follow it: on a GROWING chain
+            // (`interface IA<T>: IA<Array<T>>`) every level is a distinct
+            // instantiation, so the structural dedup never matches and the
+            // walk never ends.
+            //
+            // The judgement is per PATH, not per declaration, so the shapes
+            // that must keep walking are untouched: a class that lists the
+            // SAME interface at two instantiations (`class Impl: IA<int>,
+            // IA<string>`) — the two are SIBLINGS, each on its own path — and
+            // an inherited interface (`interface IX<T>: IA<T>`) — the path to
+            // `IA` does not contain `IA` yet.
+            if (b->kind == TypeRef::Kind::Named && b->declaration &&
+                declOnPath(b->declaration, item.path)) {
+                // The closure is incomplete — the caller draws no verdict
+                // from it (the §5.1 caller's conservative accept).
+                if (sawUnmodeledBase) *sawUnmodeledBase = true;
+                continue;
+            }
+            pathNodes.push_back(
+                std::make_unique<PathNode>(PathNode{b->declaration, item.path}));
+            work.push_back(WalkItem{b, pathNodes.back().get()});
+        }
+        // The BUILTIN bases (the ones that carry NO TypeSymbol) are where a
+        // builtin generic interface is REACHED — each is expanded through the
+        // §26.5 table to the instantiations of `headName` it carries.
+        for (TypeRef* nb : nonSymbolBaseRefsOf(d)) {
+            if (!nb || nb->kind != TypeRef::Kind::Named || nb->declaration) {
+                // An UNRESOLVED base — the closure is incomplete.
+                if (sawUnmodeledBase) *sawUnmodeledBase = true;
+                continue;
+            }
+            TypeRef* b = subst.empty() ? nb : substituteReturnType(nb, subst);
+            std::string_view bn = namedTypeSimpleName(b);
+            if (bn != headName && !builtinBorrowingCollectionFullyModeled(bn))
+                if (sawUnmodeledBase) *sawUnmodeledBase = true;
+            collectBuiltinAncestorInstantiationsOf(b, headName, out, owned);
+        }
+    }
+}
+
 // §5.1/§12.9 (#1851): the arity-1 BORROWING-collection builtin generics whose
 // COMPLETE generic-interface set is captured by builtinInterfaceAncestors above
 // — the concrete borrowing collections (each implements exactly one collection
@@ -18821,15 +18960,39 @@ void ExprTC::collectAncestorInstantiationsOf(const TypeRef* classTy,
     if (!classTy || classTy->kind != TypeRef::Kind::Named ||
         !classTy->declaration || !ifaceDecl)
         return;
-    std::vector<TypeRef*> work{const_cast<TypeRef*>(classTy)};
+    // fix-forward #8534 (§12, §14.5 phase 1, v0.361): the PATH each frontier
+    // entry was reached through — the DECLARATIONS on it, as a parent-linked
+    // list (a node's parent is the node it was reached FROM). The nodes are
+    // heap-allocated, so an entry's address stays valid for the whole walk.
+    struct PathNode {
+        const TypeSymbol* decl;
+        const PathNode* parent;
+    };
+    std::vector<std::unique_ptr<PathNode>> pathNodes;
+    // Is `d` one of the declarations on `path`?
+    auto declOnPath = [](const TypeSymbol* d, const PathNode* path) {
+        for (const PathNode* p = path; p; p = p->parent)
+            if (p->decl == d) return true;
+        return false;
+    };
+    struct WalkItem {
+        TypeRef* ty;
+        const PathNode* path;  // the path INCLUDING this node's declaration
+    };
+    std::vector<WalkItem> work;
+    pathNodes.push_back(std::make_unique<PathNode>(
+        PathNode{classTy->declaration, nullptr}));
+    work.push_back(
+        WalkItem{const_cast<TypeRef*>(classTy), pathNodes.back().get()});
     std::unordered_set<const TypeSymbol*> seenNonGeneric;
     std::vector<TypeRef*> seenGeneric;
     const std::size_t kMaxWalk = 4096;  // defensive; ancestor sets are shallow
     std::size_t walked = 0;
     while (!work.empty()) {
         if (++walked > kMaxWalk) break;  // malformed cycle must terminate
-        TypeRef* cur = work.back();
+        WalkItem item = work.back();
         work.pop_back();
+        TypeRef* cur = item.ty;
         if (!cur || cur->kind != TypeRef::Kind::Named || !cur->declaration)
             continue;
         TypeSymbol* d = cur->declaration;
@@ -18853,10 +19016,32 @@ void ExprTC::collectAncestorInstantiationsOf(const TypeRef* classTy,
         if (params.size() == cur->genericArgs.size())
             for (std::size_t i = 0; i < params.size(); ++i)
                 if (params[i]) subst[params[i]->name] = cur->genericArgs[i];
-        for (TypeRef* br : d->baseTypeRefs)
-            if (br)
-                work.push_back(subst.empty() ? br
-                                             : substituteReturnType(br, subst));
+        for (TypeRef* br : d->baseTypeRefs) {
+            if (!br) continue;
+            TypeRef* b = subst.empty() ? br : substituteReturnType(br, subst);
+            // fix-forward #8534 (§12, §14.5 phase 1, v0.361): cut a base that
+            // RE-ENTERS a declaration already on the PATH. §12 forbids such a
+            // chain ("circular inheritance detected at `IA` — base-type chain
+            // re-enters this type") and `checkInheritanceCycles` reports it,
+            // so the walk must not follow it: on a GROWING chain
+            // (`interface IA<T>: IA<Array<T>>`) every level is a distinct
+            // instantiation, so the structural dedup never matches and the
+            // walk never ends (MEASURED: the compiler hung >900 s where
+            // r30-c1 reports the ill-formed chain and exits 1).
+            //
+            // The judgement is per PATH, not per declaration, so the shapes
+            // that must keep walking are untouched: a class that lists the
+            // SAME interface at two instantiations (`class Impl: IA<int>,
+            // IA<string>`) — the two are SIBLINGS, each on its own path — and
+            // an inherited interface (`interface IX<T>: IA<T>`) — the path to
+            // `IA` does not contain `IA` yet.
+            if (b->kind == TypeRef::Kind::Named && b->declaration &&
+                declOnPath(b->declaration, item.path))
+                continue;
+            pathNodes.push_back(
+                std::make_unique<PathNode>(PathNode{b->declaration, item.path}));
+            work.push_back(WalkItem{b, pathNodes.back().get()});
+        }
     }
 }
 
@@ -18865,6 +19050,11 @@ void ExprTC::collectAncestorInstantiationsOf(const TypeRef* classTy,
 // level re-express the bases that carry NO TypeSymbol (the builtin interfaces,
 // `nonSymbolBaseRefsOf`) in the level's concrete args, then expand each through
 // the builtin hierarchy table to the instantiations of `to`'s builtin head.
+//
+// fix #8534 (§14.5 phase 1, v0.361): the WALK is now
+// `collectUserBuiltinInstantiationsOf` — the ONE implementation of it, shared
+// with the §14.5 phase-1 unification, so the inference and this reference
+// conversion cannot disagree about which instantiations a user type reaches.
 bool ExprTC::userTypeBuiltinInstantiationConverts(
     const TypeRef* from, const TypeRef* to,
     const std::unordered_set<std::string_view>* freeNames) {
@@ -18880,48 +19070,8 @@ bool ExprTC::userTypeBuiltinInstantiationConverts(
     // super-closure, so a mismatch among the instantiations found is not proof
     // that no conforming instantiation exists — keep the conservative accept.
     bool sawUnmodeled = false;
-    std::vector<TypeRef*> work{const_cast<TypeRef*>(from)};
-    std::unordered_set<const TypeSymbol*> seenNonGeneric;
-    std::vector<TypeRef*> seenGeneric;
-    const std::size_t kMaxWalk = 4096;  // defensive; ancestor sets are shallow
-    std::size_t walked = 0;
-    while (!work.empty()) {
-        if (++walked > kMaxWalk) return true;  // malformed cycle: no verdict
-        TypeRef* cur = work.back();
-        work.pop_back();
-        if (!cur || cur->kind != TypeRef::Kind::Named || !cur->declaration)
-            continue;
-        TypeSymbol* d = cur->declaration;
-        if (cur->genericArgs.empty()) {
-            if (!seenNonGeneric.insert(d).second) continue;
-        } else {
-            bool dup = false;
-            for (TypeRef* s : seenGeneric)
-                if (typeRefEqual(s, cur)) { dup = true; break; }
-            if (dup) continue;
-            seenGeneric.push_back(cur);
-        }
-        std::unordered_map<std::string_view, TypeRef*> subst;
-        const auto& params = d->genericParams;
-        if (params.size() == cur->genericArgs.size())
-            for (std::size_t i = 0; i < params.size(); ++i)
-                if (params[i]) subst[params[i]->name] = cur->genericArgs[i];
-        for (TypeRef* br : d->baseTypeRefs)
-            if (br)
-                work.push_back(subst.empty() ? br
-                                             : substituteReturnType(br, subst));
-        for (TypeRef* nb : nonSymbolBaseRefsOf(d)) {
-            if (!nb || nb->kind != TypeRef::Kind::Named || nb->declaration) {
-                sawUnmodeled = true;
-                continue;
-            }
-            TypeRef* b = subst.empty() ? nb : substituteReturnType(nb, subst);
-            std::string_view bn = namedTypeSimpleName(b);
-            if (bn != toName && !builtinBorrowingCollectionFullyModeled(bn))
-                sawUnmodeled = true;
-            collectBuiltinAncestorInstantiationsOf(b, toName, impls, owned);
-        }
-    }
+    collectUserBuiltinInstantiationsOf(from, toName, impls, owned,
+                                       &sawUnmodeled);
     if (impls.empty()) return true;  // conformance is userTypeImplements…'s job
     for (TypeRef* impl : impls)
         if (variantGenericAssignable(impl, to, isSubtype, freeNames))

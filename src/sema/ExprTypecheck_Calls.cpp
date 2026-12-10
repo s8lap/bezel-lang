@@ -5373,14 +5373,48 @@ void ExprTC::unifyArgSubst(
             // walk the builtin interface hierarchy instead. Handles a builtin
             // argument (`Array<int>` implements `IList`/`IReadOnlyList`/
             // `ICollection`/`IReadOnlyCollection`/`IEnumerable` transitively,
-            // §26.5) against a builtin-named G. (A user-declared argument
-            // extending a builtin interface generically is a residual this
-            // does not cover — #4147/#4148-class scope, not required by any
-            // of #4183's three repros.)
+            // §26.5) against a builtin-named G.
             std::string_view gName = ptResolved->headName();
-            if (!gName.empty())
+            if (!gName.empty()) {
                 collectBuiltinAncestorInstantiationsOf(argTy, gName, insts,
                                                        builtinOwned);
+                // fix #8534 (§14.5 phase 1, v0.361): a USER class that
+                // DECLARES a builtin generic interface (`class MySeq:
+                // IEnumerable<int>`) against `xs: IEnumerable<T>` reaches NO
+                // instantiation of `IEnumerable` through the table above —
+                // `collectBuiltinAncestorInstantiationsOf` refuses a
+                // user-declared class outright (the §26.5 table models the
+                // BUILTIN collection hierarchy, not a user's base list), so
+                // `T` was never bound and the call was refused with §14.5's
+                // phase-3 inference diagnostic. §14.5's sentence asks for
+                // "the unique instantiation of `G` that the argument's type
+                // IMPLEMENTS OR EXTENDS" — and a user's declared base list
+                // IS how a user type implements an interface (§26.5 rule 1).
+                // The walk is `collectUserBuiltinInstantiationsOf` — the SAME
+                // one §5.1's reference conversion uses for a user type
+                // reaching a builtin head, so the inference and the
+                // assignability check cannot disagree.
+                //
+                // The "more than one" clause is preserved: the walk collects
+                // EVERY distinct instantiation reached, and the caller below
+                // binds only when there is exactly ONE — a class declaring
+                // both `IEnumerable<int>` and `IEnumerable<string>` reaches
+                // two and stays an inference failure (§14.5: "a non-unique
+                // instantiation is never resolved by choice").
+                //
+                // A builtin base whose super-hierarchy the §26.5 table does
+                // not model contributes NO instantiation here (the same scope
+                // the builtin-ARGUMENT path above has always had): the
+                // "unique" is decided over what the compiler's builtin
+                // hierarchy models, exactly as it is for an `Array<int>`
+                // argument — a user base, which the walk follows in full, is
+                // where a user type's own conformance lives.
+                if (argTy->kind == TypeRef::Kind::Named &&
+                    argTy->declaration &&
+                    isUserDeclaredTypeSym(argTy->declaration))
+                    collectUserBuiltinInstantiationsOf(argTy, gName, insts,
+                                                       builtinOwned);
+            }
         }
         // "reaches no instantiation" (insts empty) or "reaches more than
         // one" (insts.size() > 1 — the implemented-twice shape, or a

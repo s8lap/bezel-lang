@@ -2481,6 +2481,17 @@ private:
     // (`C<T>: I<T>, I<int>` — the implemented-twice shape) contributes BOTH
     // entries, deduplicated only by structural identity so diamonds are bounded
     // without merging distinct instantiations. Appends to `out`.
+    //
+    // fix-forward #8534 (§12, v0.361): the walk CUTS a base that re-enters a
+    // declaration already on the PATH it was reached through — the §12
+    // circular-inheritance rule, applied to the walk itself. Without the cut a
+    // GROWING base chain (`interface IA<T>: IA<Array<T>>`) has no finite
+    // ancestor closure: every level is a distinct instantiation, so the
+    // structural dedup never matches and the walk never returns (MEASURED: the
+    // compiler hung >900 s where r30-c1 reports the ill-formed chain and
+    // exits 1). The judgement is per PATH, so the two shapes that must keep
+    // walking are untouched — the SAME interface at two instantiations
+    // (SIBLINGS, each on its own path) and an inherited interface.
     void collectAncestorInstantiationsOf(const TypeRef* classTy,
                                          TypeSymbol* ifaceDecl,
                                          std::vector<TypeRef*>& out);
@@ -2560,6 +2571,55 @@ private:
     bool userTypeBuiltinInstantiationConverts(
         const TypeRef* from, const TypeRef* to,
         const std::unordered_set<std::string_view>* freeNames);
+
+    // fix #8534 (§14.5 phase 1, §5.1, §12.9, v0.361): collect every
+    // instantiation of the BUILTIN generic interface head `headName` (a head
+    // with NO TypeSymbol — `IEnumerable`, `IReadOnlyList`, …) that the
+    // USER-DECLARED type `from` implements or extends.
+    //
+    // THE QUESTION. §14.5 phase 1: "a constructed parameter type
+    // `G<P1, …, Pn>` unifies component-wise and invariantly against an
+    // argument of the same generic type, or against the unique instantiation
+    // of `G` that the argument's type implements or extends". When G is a
+    // BUILTIN head and the ARGUMENT is a USER class that DECLARES that
+    // interface (`class MySeq: IEnumerable<int>` against `xs: IEnumerable<T>`),
+    // this is the question — the class's own declared base list names the
+    // instantiation.
+    //
+    // THE WALK. `from`'s user ancestor graph (the one
+    // `collectAncestorInstantiationsOf` walks, with the same substitution of
+    // each level's concrete args), the declared bases that carry NO TypeSymbol
+    // — the BUILTIN interfaces (`nonSymbolBaseRefsOf`) — re-expressed in the
+    // level's concrete args, and each of those expanded through the §26.5
+    // builtin hierarchy table (`collectBuiltinAncestorInstantiationsOf`).
+    // This is the walk `userTypeBuiltinInstantiationConverts` above has
+    // always performed, so the §14.5 inference and the §5.1 reference
+    // conversion cannot disagree about which instantiations a user type
+    // reaches.
+    //
+    // `out` receives EVERY distinct instantiation reached (the §14.5 "more
+    // than one" clause is decided by the CALLER on the count); `owned` keeps
+    // the synthesised ancestor TypeRefs alive. `sawUnmodeledBase` (optional)
+    // reports that the closure passed through a builtin base whose
+    // super-hierarchy the §26.5 table does not model, so the set found may
+    // be INCOMPLETE — the §5.1 caller's conservative accept, and a soundness
+    // input for a caller that needs the set to be complete.
+    //
+    // fix-forward #8534 (§12, v0.361): the walk CUTS a base that re-enters a
+    // declaration already on the PATH it was reached through — the §12
+    // circular-inheritance rule, applied to the walk itself. Without the cut a
+    // GROWING base chain (`interface IA<T>: IA<Array<T>>`) has no finite
+    // ancestor closure: every level is a distinct instantiation, so the
+    // structural dedup never matches and the walk never returns (MEASURED: the
+    // compiler hung >900 s where r30-c1 reports the ill-formed chain and
+    // exits 1). The judgement is per PATH, so the two shapes that must keep
+    // walking are untouched — the SAME interface at two instantiations
+    // (SIBLINGS, each on its own path) and an inherited interface.
+    void collectUserBuiltinInstantiationsOf(
+        const TypeRef* from, std::string_view headName,
+        std::vector<TypeRef*>& out,
+        std::vector<std::unique_ptr<TypeRef>>& owned,
+        bool* sawUnmodeledBase = nullptr);
 
     // fix-forward #6227 (§22.6, §12.9, v0.339): how `from` reaches the head of
     // the generic `to` (a built-in interface by name, a user generic by
