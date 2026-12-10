@@ -6101,8 +6101,8 @@ static void remapReconstructedExprs(
         }
     }
 
-    // fix #10589 (§19.3 / §22.10, v0.361): the LAMBDA-PARAMETER set — the
-    // parameters a lambda inside the reconstructed expression declares. They
+    // fix-forward #10560 (§19.3 / §22.10, v0.361): the LAMBDA-PARAMETER set —
+    // the parameters a lambda inside the reconstructed expression declares. They
     // have no importer-side counterpart (the closure's own argument carries
     // their value) and must NOT be remapped by NAME onto an imported field of
     // the same name. The SAME set the base-clause path's ParameterSymbol arm
@@ -6139,7 +6139,7 @@ static void remapReconstructedExprs(
         // the object's storage slot, exactly where the LOCAL side's
         // `implicitFieldAddr` reads it from.
         if (dynamic_cast<sema::ParameterSymbol*>(freshSym)) {
-            // fix #10589 (§22.10 / §22.5 / §19.3, v0.361): a LAMBDA's own
+            // fix-forward #10560 (§22.10 / §22.5 / §19.3, v0.361): a LAMBDA's own
             // parameter is NOT a primary-constructor parameter, and it must
             // not be remapped by NAME onto an imported field of the same
             // name.

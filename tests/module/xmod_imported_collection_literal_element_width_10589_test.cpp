@@ -213,6 +213,131 @@ JitResult runApp(const std::string& appBody) {
                          "AppDef");
 }
 
+// ---------------------------------------------------------------------------
+// fix-forward #10589 (§4.2 / §4.3 / §5.1 / §15.4 / §22.5, v0.361): a
+// CROSS-CATEGORY or WIDER-FLOAT element.
+//
+// The first #10589 fix lowered an imported element AT the target type only
+// for a SAME-CATEGORY pair and left every other pair to `lowerExpr`, which
+// truncated it exactly as before. The method and explicit-constructor
+// channels had REJECTED these programs; after #10554 / #10559 they compiled,
+// and printed the truncation (MEASURED, rev-m96-ff1, against the same-module
+// twin): `Array<double> := [5000000000L]` read 705032704, `[4000000000U]`
+// read -294967296, `[0.1f]` read 0.1 (the digits parsed straight at double —
+// §4.3: a literal "denotes the nearest representable value of its type", and
+// `f` makes that type `float`), `[16777217.0f]` read 16777217.
+//
+// The rule now: the literal is lowered at ITS OWN type (its suffix, §4.2 /
+// §4.3) and §5.1's implicit conversion takes it to the element type — what
+// the same-module path does. The expected text below is the SAME-MODULE
+// twin's output (the twin is a conformance-corpus candidate).
+//
+// Element shapes, one per method / constructor parameter:
+//   * `Array<double> := [5000000000L]`    — long → double;
+//   * `Array<double> := [4000000000U]`    — uint → double (UNSIGNED source);
+//   * `Array<double> := [18446744073709551615UL]` — ulong → double (method);
+//   * `Array<float> := [5000000000L]`     — long → float;
+//   * `Array<decimal> := [5000000000L]`   — long → decimal;
+//   * `Array<double> := [0.1f]`, `[16777217.0f]` — float → double;
+//   * `Dictionary<string, double> := ["a": 5000000000L]` — the VALUE slot;
+//   * `Array<double> := [-5000000000L]`   — the FOLDED negative (the wire
+//     text is the unsuffixed "-5000000000");
+//   * `[2]double := [5000000000L, 0.1f]`  — the §15.1 INLINE-array target.
+//     Its expected value (5000000000.1) is §5.1's, NOT the twin's: the
+//     same-module LOCAL inline-array path stores the raw bits (#10620).
+const char* kLibX =
+    "module LibXDef; "
+    "import System; "
+    "public class XM "
+    "  public method D(xs: Array<double> := [5000000000L]): double "
+    "    return xs[0]; "
+    "  end D; "
+    "  public method U(xs: Array<double> := [4000000000U]): double "
+    "    return xs[0]; "
+    "  end U; "
+    "  public method W(xs: Array<double> := [18446744073709551615UL]): double "
+    "    return xs[0]; "
+    "  end W; "
+    "  public method F(xs: Array<float> := [5000000000L]): float "
+    "    return xs[0]; "
+    "  end F; "
+    "  public method C(xs: Array<decimal> := [5000000000L]): decimal "
+    "    return xs[0]; "
+    "  end C; "
+    "  public method G(xs: Array<double> := [0.1f]): double "
+    "    return xs[0]; "
+    "  end G; "
+    "  public method H(xs: Array<double> := [16777217.0f]): double "
+    "    return xs[0]; "
+    "  end H; "
+    "  public method V(d: Dictionary<string, double> := [\"a\": 5000000000L]): double "
+    "    return d[\"a\"]; "
+    "  end V; "
+    "  public method N(xs: Array<double> := [-5000000000L]): double "
+    "    return xs[0]; "
+    "  end N; "
+    "  public method I(xs: [2]double := [5000000000L, 0.1f]): double "
+    "    return xs[0] + xs[1]; "
+    "  end I; "
+    "end XM; "
+    "public class XK "
+    "  public constructor(d: Array<double> := [5000000000L], "
+    "                     u: Array<double> := [4000000000U], "
+    "                     f: Array<float> := [5000000000L], "
+    "                     c: Array<decimal> := [5000000000L], "
+    "                     g: Array<double> := [0.1f], "
+    "                     h: Array<double> := [16777217.0f], "
+    "                     v: Dictionary<string, double> := [\"a\": 5000000000L], "
+    "                     n: Array<double> := [-5000000000L], "
+    "                     i: [2]double := [5000000000L, 0.1f]) "
+    "    Console.WriteLine(d[0].ToString()); "
+    "    Console.WriteLine(u[0].ToString()); "
+    "    Console.WriteLine(f[0].ToString()); "
+    "    Console.WriteLine(c[0].ToString()); "
+    "    Console.WriteLine(g[0].ToString()); "
+    "    Console.WriteLine(h[0].ToString()); "
+    "    Console.WriteLine(v[\"a\"].ToString()); "
+    "    Console.WriteLine(n[0].ToString()); "
+    "    Console.WriteLine((i[0] + i[1]).ToString()); "
+    "  end constructor; "
+    "end XK; "
+    "public class XP(d: Array<double> := [5000000000L], "
+    "                u: Array<double> := [4000000000U], "
+    "                f: Array<float> := [5000000000L], "
+    "                c: Array<decimal> := [5000000000L], "
+    "                g: Array<double> := [0.1f], "
+    "                h: Array<double> := [16777217.0f], "
+    "                v: Dictionary<string, double> := [\"a\": 5000000000L], "
+    "                n: Array<double> := [-5000000000L], "
+    "                i: [2]double := [5000000000L, 0.1f]) "
+    "  public method Show() "
+    "    Console.WriteLine(d[0].ToString()); "
+    "    Console.WriteLine(u[0].ToString()); "
+    "    Console.WriteLine(f[0].ToString()); "
+    "    Console.WriteLine(c[0].ToString()); "
+    "    Console.WriteLine(g[0].ToString()); "
+    "    Console.WriteLine(h[0].ToString()); "
+    "    Console.WriteLine(v[\"a\"].ToString()); "
+    "    Console.WriteLine(n[0].ToString()); "
+    "    Console.WriteLine((i[0] + i[1]).ToString()); "
+    "  end Show; "
+    "end XP; ";
+
+JitResult runAppX(const std::string& appBody) {
+    std::string app =
+        "module AppXDef; "
+        "import System; "
+        "import LibXDef; "
+        "public class Program "
+        "  public static method Main(): int " + appBody +
+        "    return 0; "
+        "  end Main; "
+        "end Program; ";
+    return runAotModules({ModuleSource{"LibXDef", kLibX},
+                          ModuleSource{"AppXDef", app}},
+                         "AppXDef");
+}
+
 } // namespace
 
 // ROW 1 — the §22.5 METHOD-parameter channel: the default's elements are
@@ -295,6 +420,50 @@ BEZEL_TEST(xmod_imported_collection_literal_element_width_10589,
         "    end for; "
         "    Console.WriteLine(n.ToString()); ");
     expectClean(r, 0, std::string("1000000000000\n"));
+}
+
+// ROW 5 — fix-forward #10589, the METHOD channel: each cross-category /
+// wider-float default observes the same-module twin's value.
+//
+// BEFORE: 705032704, -294967296, …, 0.1, 16777217 (the truncations above).
+BEZEL_TEST(xmod_imported_collection_literal_element_width_10589,
+           imported_method_cross_category_elements_convert_from_their_own_type) {
+    JitResult r = runAppX(
+        "    var m := new LibXDef.XM(); "
+        "    Console.WriteLine(m.D().ToString()); "
+        "    Console.WriteLine(m.U().ToString()); "
+        "    Console.WriteLine(m.W().ToString()); "
+        "    Console.WriteLine(m.F().ToString()); "
+        "    Console.WriteLine(m.C().ToString()); "
+        "    Console.WriteLine(m.G().ToString()); "
+        "    Console.WriteLine(m.H().ToString()); "
+        "    Console.WriteLine(m.V().ToString()); "
+        "    Console.WriteLine(m.N().ToString()); "
+        "    Console.WriteLine(m.I().ToString()); ");
+    expectClean(r, 0, std::string("5e+09\n4e+09\n18446744073709552000\n5e+09\n5000000000\n"
+                                   "0.10000000149011612\n16777216\n5e+09\n-5e+09\n"
+                                   "5000000000.1\n"));
+}
+
+// ROW 6 — fix-forward #10589, the EXPLICIT-CONSTRUCTOR channel: the same
+// shapes as constructor-parameter defaults (the constructor body prints).
+BEZEL_TEST(xmod_imported_collection_literal_element_width_10589,
+           imported_ctor_cross_category_elements_convert_from_their_own_type) {
+    JitResult r = runAppX("    var k := new LibXDef.XK(); ");
+    expectClean(r, 0, std::string("5e+09\n4e+09\n5e+09\n5000000000\n"
+                                   "0.10000000149011612\n16777216\n5e+09\n-5e+09\n"
+                                   "5000000000.1\n"));
+}
+
+// ROW 7 — fix-forward #10589, the §22.10 PRIMARY-CONSTRUCTOR channel: the
+// same shapes as primary-constructor defaults. This channel printed the
+// truncations on r30-c1 already (the #10536 path), not only after #10554.
+BEZEL_TEST(xmod_imported_collection_literal_element_width_10589,
+           imported_primary_ctor_cross_category_elements_convert_from_their_own_type) {
+    JitResult r = runAppX("    (new LibXDef.XP()).Show(); ");
+    expectClean(r, 0, std::string("5e+09\n4e+09\n5e+09\n5000000000\n"
+                                   "0.10000000149011612\n16777216\n5e+09\n-5e+09\n"
+                                   "5000000000.1\n"));
 }
 
 } // namespace bezel::module

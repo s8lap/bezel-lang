@@ -14917,7 +14917,7 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                             // when the argument is a collection literal (a
                             // literal has no standalone type — §15.4 — so
                             // every candidate's slot "matches" it), so the
-                            // first-declared candidate wins. With a candidate
+                            // exact-arity candidate wins. With a candidate
                             // whose parameter is NOT a collection target in
                             // that position, the literal cannot target it —
                             // and #10573 turned that into a HARD REJECT:
