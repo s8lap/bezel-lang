@@ -52963,6 +52963,27 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
     // then transitively each base type — first match wins (no
     // ambiguity resolution between base interfaces yet).
     Symbol* member = preferVisibleOverload(lookupMember(targetType, ma.member));
+    // fix #9884 (§27.6 / §26.5 rule 2, v0.360): a CONSTRUCTED generic head
+    // (`Box<int>.Size`) names a type to receive just as `Box.Size` does. Its
+    // target is an IdentifierExpr carrying type arguments, which the
+    // identifier arm types as the instantiated Named TypeRef (#520), so the
+    // receiver arrives here through the typed-target path with
+    // `receiverIsTypeName` unset. The formation is the same, with the
+    // spelled instantiation as the receiver: `(Box<int>) -> int`.
+    //
+    // fix #8360: this computation sits HERE, right after the member lookup,
+    // rather than down at the §27.6 formation block: the type-name check
+    // below needs its answer. The CHECK itself runs after the visibility
+    // check (which reports its own error for an inaccessible member), so
+    // that one mistake is reported once.
+    const auto* headId =
+        ma.target ? dynamic_cast<const ast::IdentifierExpr*>(ma.target.get())
+                  : nullptr;
+    const bool constructedTypeHead =
+        !receiverIsTypeName && targetType && headId &&
+        !headId->typeArgs.empty() &&
+        !targetType->genericParams.empty() &&
+        ctx_.exprSymbol(*headId) == targetType;
     // fix #5403 (§22.10, v0.315): a primary-constructor parameter's capture
     // field is not a declared member. `this.name` is member access (§2.7) and
     // reaches declared members only, never a primary-constructor parameter or
@@ -54991,6 +55012,11 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
     // public. Replaces the old private-only slice S8 check. The helper
     // checkMemberVisibility handles all four levels and the overload-suppression
     // heuristic (a non-private accessible sibling → suppress the error).
+    // fix #8360 (§26.5 rule 2 / §27.6 *No unbound instance-method reference*,
+    // v0.361): the §13.1 visibility check above reports an INACCESSIBLE
+    // member; this flag says it did, so that the type-name check below
+    // stands down for it and one mistake is reported once.
+    bool memberVisibilityError = false;
     if (auto* msym = dynamic_cast<MemberSymbol*>(member)) {
         // §22.10 (v0.307, fix #4868): a CLASS's primary-constructor parameter
         // has a FieldSymbol in `members` so `this.x` / in-body references can
@@ -55027,7 +55053,90 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
         // §26.5 step 1 (v0.183): pass the receiver's type so a rejected
         // access can note a same-named, name-blocked extension.
         const TypeRef* recvTy = ma.target ? ctx_.exprType(*ma.target) : nullptr;
-        checkMemberVisibility(msym, ma.member, ma.span.begin, recvTy);
+        memberVisibilityError =
+            checkMemberVisibility(msym, ma.member, ma.span.begin, recvTy);
+    }
+    // fix #8360 (§26.5 rule 2 / §27.6 *No unbound instance-method reference*,
+    // v0.361): an INSTANCE METHOD reached through a TYPE NAME names no
+    // member — there is no receiver.
+    //
+    // §26.5 rule 2 (v0.361), verbatim: "Through a type name (§2.7 rule 1)
+    // the chain resolves against the type's nested types, enum constants and
+    // static members, declared or inherited — a type parameter's static
+    // members being those its constraints supply (§11.8) — and a call or
+    // read `T.M` that none of them supplies names no member and is the same
+    // compile error: an instance method of the name does not supply it,
+    // there being no receiver, and an extension does not, extensions having
+    // no static-invocation form (rule 4)."
+    //
+    // §27.6 *No unbound instance-method reference* (v0.361), verbatim: "A
+    // type-qualified `T.M` reaches what §26.5 rule 2 lets a type name reach
+    // — a nested type, an enum constant, a static member — or is the
+    // type-qualified formation above over an instance property or an
+    // extension method (`string.Length`, `IEnumerable<int>.Count`), the
+    // unbound references of this section; over an instance METHOD of `T` it
+    // names no member, there being no receiver, and is §26.5's compile error
+    // at the name — `var f := Array<int>.Sort;` and `Array<int>.Sort(a)`
+    // alike. Where `T` declares both a static member and an instance method
+    // named `M`, `T.M` therefore reads the static member. A function taking
+    // the receiver is written as a lambda, `lambda(t: T) => t.M(...)`, or as
+    // a bound reference over a receiver in hand."
+    //
+    // So the instance PROPERTY and the extension method are the ONLY
+    // type-qualified references §27.6 forms, and both are formations — not
+    // accesses. An instance METHOD is neither, so BOTH spellings are compile
+    // errors at the name: the CALL (`K.Foo()`) and the READ (`Box.Get` as a
+    // method reference, which reached codegen and SEGV'd on a null address —
+    // the shape issue #8360's third comment reports).
+    //
+    // The receiver must NAME a type: `receiverIsTypeName` is set by the
+    // TypeSymbol / NestedTypeSymbol / TypeAliasSymbol arms (a class, an
+    // interface, a record, an enum, a choice, a type alias, or a nested type
+    // reached through a type name — §26.5 rule 2's "the type's nested
+    // types"), and `constructedTypeHead` adds the CONSTRUCTED generic head
+    // (`Box<int>.Foo()`), which names a type to receive just as `Box.Foo()`
+    // does (#9884's shape, and §27.6's own `Array<int>.Sort` example).
+    //
+    // A STATIC member is untouched: it is one of the three kinds §26.5 rule
+    // 2's own list reaches ("the type's nested types, enum constants and
+    // static members"), so `K.S()`, `K.StaticProp`, `Box<int>.Make()` and
+    // `I.StaticMethod()` (§11.8) keep compiling. So does a member reached
+    // through a VALUE: `k.Foo()` on a `K`-typed value is ordinary member
+    // access (§2.7 rule 1), and `base.Foo()` is §12.3's base-class access.
+    //
+    // The wording is the type-name family's own (#9915's instance field, the
+    // nearest sibling of this very shape): "cannot access `T.M` through a
+    // type name: `M` is an instance <kind>, and through a type name only
+    // static members are accessed (§26.5 rule 2) … Reach the <kind> through
+    // a value of the type".
+    //
+    // It stands down when the §13.1 visibility check above already reported
+    // the access: an inaccessible member is one mistake, reported once, with
+    // the visibility diagnostic that names the remedy.
+    if (!memberVisibilityError && member &&
+        (receiverIsTypeName || constructedTypeHead)) {
+        if (auto* ms = dynamic_cast<MethodSymbol*>(member)) {
+            const bool isStaticMethod =
+                ms->isOperator ||
+                std::find(ms->modifiers.begin(), ms->modifiers.end(),
+                          std::string_view("static")) != ms->modifiers.end();
+            if (!isStaticMethod) {
+                ctx_.diagnostics().report(
+                    Severity::Error, ma.span.begin,
+                    "cannot access `" + std::string(targetType->name) + "." +
+                        std::string(ma.member) +
+                        "` through a type name: `" + std::string(ma.member) +
+                        "` is an instance method, and through a type name "
+                        "only static members are accessed (\xC2\xA7""26.5 rule 2); "
+                        "an instance method does not supply the name, there "
+                        "being no receiver, and a method is not one of the "
+                        "type-qualified references \xC2\xA7""27.6 forms "
+                        "(\xC2\xA7""27.6 *No unbound instance-method "
+                        "reference*). Reach the method through a value "
+                        "of the type");
+                return;
+            }
+        }
     }
     // fix #9811 (§27.6 / §26.5 rule 2, v0.360): a TYPE NAME naming an
     // INSTANCE property of the type (`Box.Size`) — not as a call's callee —
@@ -55049,14 +55158,10 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
     // receiver arrives here through the typed-target path with
     // `receiverIsTypeName` unset. The formation is the same, with the
     // spelled instantiation as the receiver: `(Box<int>) -> int`.
-    const auto* headId =
-        ma.target ? dynamic_cast<const ast::IdentifierExpr*>(ma.target.get())
-                  : nullptr;
-    const bool constructedTypeHead =
-        !receiverIsTypeName && targetType && headId &&
-        !headId->typeArgs.empty() &&
-        !targetType->genericParams.empty() &&
-        ctx_.exprSymbol(*headId) == targetType;
+    //
+    // fix #8360: `headId` and `constructedTypeHead` are computed just after
+    // the member lookup, above — the type-name instance-method check there
+    // needs the same answer.
     const bool typeNameHead =
         (receiverIsTypeName || constructedTypeHead) && targetType &&
         &ma != calleeOfCallCtx_ && ma.typeArgs.empty();

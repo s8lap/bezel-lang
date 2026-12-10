@@ -31,10 +31,18 @@
 //     DECLARING the name is a separate rule, not this one);
 //   · the CALL spelling over an enum or a choice — rejected already, by its
 //     own §8.7 diagnostic ("`Dispose` is not admitted on an enum value");
-//   · `K.Dispose;` over a CLASS type name and `IDisposable.Dispose;` over an
-//     INTERFACE type name — those are §27.6 method-reference FORMATIONS, and
-//     §27.6's own rule for the name governs them (#7344 / #8065, both OUT OF
-//     SCOPE here) — this fix must not change them;
+//   · `K.Dispose;` over a CLASS type name — the universal member (§8.7) has no
+//     member symbol, so the type name's chain does not supply it and the read
+//     stays admitted, unchanged;
+//   · `IDisposable.Dispose;` over an INTERFACE type name that DECLARES
+//     `method Dispose();` — NOT a control any more. §27.6 *No unbound
+//     instance-method reference* (v0.361) says a type-qualified `T.M` "over an
+//     instance METHOD of `T` it names no member, there being no receiver, and
+//     is §26.5's compile error at the name — `var f := Array<int>.Sort;` and
+//     `Array<int>.Sort(a)` alike", and the owner ruled the same on #8360
+//     (2026-11-26: "over an instance method name no member and are the compile
+//     error"). So the read half — the open spec-question #8065, which v0.361
+//     answered — is a REJECT row now: the lane that closed #8360 flipped it;
 //   · `v.Dispose;` and `v.Dispose();` over a VALUE of a class — the
 //     legitimate universal member (§8.7).
 
@@ -284,9 +292,25 @@ BEZEL_TEST(type_name_dispose_read_8359,
     expectCompiles(p);
 }
 
-// (7b) CONTROL: the same over an INTERFACE type name.
+// (7b) The READ spelling over an INTERFACE type name that DECLARES
+// `method Dispose();` — REJECTED, not a control any more.
+//
+// This row was a CONTROL while the read half was the open spec-question
+// #8065 ("the §27.6 method-reference rule ... governs the CLASS and the
+// INTERFACE type name"). v0.361 ANSWERED it: §27.6 is now *No unbound
+// instance-method reference*, and it says that a type-qualified `T.M` "over
+// an instance METHOD of `T` it names no member, there being no receiver, and
+// is §26.5's compile error at the name — `var f := Array<int>.Sort;` and
+// `Array<int>.Sort(a)` alike". The owner ruled the same on #8360 (2026-11-26:
+// "`K.Foo()`, `I.Foo()` and `IA.DisposeAsync()` over an instance method name no
+// member and are the compile error"), and the issue's third comment named this
+// very spelling as "a compile error at the reference, not a crash".
+//
+// So the flip: the read of an instance method over a type name names no
+// member, and the diagnostic is the type-name family's own (the instance
+// METHOD's): "cannot access `IDisposable.Dispose` through a type name: ...".
 BEZEL_TEST(type_name_dispose_read_8359,
-           interface_type_name_dispose_read_is_out_of_scope_spec_27_6) {
+           interface_type_name_dispose_read_is_rejected_spec_26_5_27_6) {
     const std::string p = prog({
         "module M;",
         "public interface IDisposable",
@@ -299,7 +323,10 @@ BEZEL_TEST(type_name_dispose_read_8359,
         kMainEnd,
         "end Program;",
     });
-    expectCompiles(p);
+    BEZEL_EXPECT_TRUE(rejectedWith(
+        p, "cannot access `IDisposable.Dispose` through a type name"));
+    BEZEL_EXPECT_TRUE(rejectedWith(p, "`Dispose` is an instance method"));
+    BEZEL_EXPECT_TRUE(rejectedWith(p, "\xc2\xa7""26.5 rule 2"));
 }
 
 // (8) CONTROL: `Dispose` on a VALUE of a class is the legitimate universal
