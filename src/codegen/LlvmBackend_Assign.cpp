@@ -20504,6 +20504,57 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
 //
 // Returns the slot address, or null when `target` is not an accessor-mediated
 // location this bracket can drive (caller falls through to #1386).
+//
+// fix #10545 (§22.3 / §14.2 / §23.4, v0.361) — the ERASED-TEMPLATE shape.
+//
+// A `ref`/`out` argument whose operand is an INDEX expression whose RECEIVER's
+// static type is a TYPE PARAMETER is the erased generic body's shape: the
+// generic body is lowered once with the type parameter UNBOUND, purely to keep
+// the module's IR valid — it is dead code, never called; only the
+// per-instantiation specialization (which binds the type parameter and so
+// gives the receiver a CONCRETE type) ever runs.
+//
+// In that erased body the receiver has no addressable representation (a bare
+// type parameter erases to the placeholder, not to an object pointer), so the
+// indexer access has no lowering there: the plain READ degrades to a zero
+// (the `internal:` #2491 announcement) and the direct `:=` store is silent.
+// The §22.3 bracket was the ONLY unlowerable access in that body that turned
+// its degradation into a user-visible ERROR:
+//
+//   * the `ref` spelling needs the getter for the copy-in, found none, and
+//     reached buildOrderedArgs' fallback — whose message ("call to `X` has a
+//     call-site `ref`/`out` mismatch: parameter `p` is `ref` — pass the
+//     argument with `ref` at the call site") MISSTATES the cause: the argument
+//     IS written `ref`;
+//   * the `out` spelling needs no getter (§22.3: "for `out` no getter call
+//     occurs"), so the copy-in succeeded and the failure came later, at the
+//     write-back's setter — reported as the INTERNAL "no setter for the
+//     `ref`/`out` accessor write-back — #1302" backstop.
+//
+// So the bracket DEGRADES here, exactly as every other unlowerable access in
+// that body does: the copy-in leaves the slot zero-initialized (no getter to
+// call) and the write-back has no setter to call (no #1302 backstop). The
+// body that RUNS is the specialization, where the receiver's static type is
+// concrete and the bracket takes the ordinary path — the getter and the setter
+// are the constraint's indexer's, and the write-back reaches the setter
+// through the bound (§22.3 / §14.2).
+//
+// The predicate: the receiver's static type is a bare type parameter AND the
+// active instantiation does not bind it. A MONOMORPHIZED body binds it (the
+// receiver's type resolves to the concrete type there), so the bracket takes
+// the ordinary path — the gate can never swallow a real call.
+namespace {
+
+// fix #10545 (§22.3 / §14.2, v0.361): the erased-template predicate.
+bool isErasedTypeParamIndexerSlot(const sema::TypeRef* recvTy,
+                                   bool substituted) {
+    return recvTy && !substituted &&
+           recvTy->kind == sema::TypeRef::Kind::Named &&
+           !recvTy->declaration && recvTy->isResolvedTypeParam();
+}
+
+}  // namespace
+
 llvm::Value* Emitter::emitAccessorRefArgCopyIn(
     const ast::Expr& target, llvm::Type* paramTy, bool isOut,
     std::vector<AccessorRefArg>& sink, bool calleeStoreOwnsSlot) {
@@ -20654,8 +20705,27 @@ llvm::Value* Emitter::emitAccessorRefArgCopyIn(
     if (strOwnedSlot && smStateStruct_) asyncHandlerSpillSlots_.push_back(slot);
     builder_.CreateStore(llvm::Constant::getNullValue(slotTy), slot);
 
+    // fix #10545 (§22.3 / §14.2, v0.361): the ERASED-TEMPLATE shape — an
+    // index expression whose receiver's static type is a type parameter the
+    // active instantiation does not bind. There is no getter to call in that
+    // body (the receiver has no addressable representation), and every other
+    // unlowerable access there DEGRADES (the plain read degrades to a zero,
+    // the direct `:=` store is silent) — so the bracket degrades too: the
+    // slot stays zero-initialized (the `out` shape's own discipline) and the
+    // write-back has no setter to call. The body that RUNS is the
+    // specialization, where the receiver's type is concrete and the ordinary
+    // getter/setter path applies.
+    const bool erasedTemplateSlot = [&] {
+        const auto* ix = dynamic_cast<const ast::IndexExpr*>(&target);
+        if (!ix || !ix->target) return false;
+        const sema::TypeRef* recvTy = ctx_.exprType(*ix->target);
+        const bool substituted =
+            recvTy && resolveTypeParamRef(recvTy) != recvTy;
+        return isErasedTypeParamIndexerSlot(recvTy, substituted);
+    }();
+
     // --- `ref`: one getter call, into the slot. `out`: no getter (§22.3). ---
-    if (!isOut) {
+    if (!isOut && !erasedTemplateSlot) {
         llvm::Value* cur = lowerExpr(target);
         if (!cur) { unpinAll(); return nullptr; }
         // The callee reads the slot at its PARAMETER's width, so an integer
@@ -21189,11 +21259,27 @@ void Emitter::emitAccessorRefArgWriteBacks(std::vector<AccessorRefArg>& recs,
                        lowerPropertySetValue(*r.target, v) ||
                        lowerImportedPropertySetValue(*r.target, v);
             }
-            if (!done)
-                ctx_.diagnostics().report(
-                    Severity::Error, r.target->span.begin,
-                    "internal: no setter for the `ref`/`out` accessor "
-                    "write-back — #1302");
+            // fix #10545 (§22.3 / §14.2, v0.361): the ERASED-TEMPLATE shape —
+            // an index expression whose receiver's static type is a type
+            // parameter the active instantiation does not bind. There is no
+            // setter to call in that body (the receiver has no addressable
+            // representation), and every other unlowerable access there
+            // DEGRADES — so the write-back degrades too, instead of reporting
+            // the INTERNAL "#1302" backstop to a user program. The body that
+            // RUNS is the specialization, where the receiver's type is
+            // concrete and the setter is the constraint's indexer's.
+            if (!done) {
+                const auto* ix = dynamic_cast<const ast::IndexExpr*>(r.target);
+                const sema::TypeRef* recvTy =
+                    (ix && ix->target) ? ctx_.exprType(*ix->target) : nullptr;
+                const bool substituted =
+                    recvTy && resolveTypeParamRef(recvTy) != recvTy;
+                if (!isErasedTypeParamIndexerSlot(recvTy, substituted))
+                    ctx_.diagnostics().report(
+                        Severity::Error, r.target->span.begin,
+                        "internal: no setter for the `ref`/`out` accessor "
+                        "write-back — #1302");
+            }
         }
 
         // fix #9457 (§22.3 / §28.3 / §28.9, v0.360): the copy-in slot OWNS

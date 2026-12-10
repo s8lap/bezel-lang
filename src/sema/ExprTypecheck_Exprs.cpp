@@ -8268,6 +8268,40 @@ void ExprTC::visitExpr(const ast::Expr& e) {
                                             &e, substituteMemberType(
                                                     rt, ix->target.get(),
                                                     ps->parent));
+                                        // fix #10545 (§14.2 / §23.4 / §22.3,
+                                        // v0.361): attach the resolved indexer
+                                        // PropertySymbol to the IndexExpr,
+                                        // exactly as the CONCRETE-receiver path
+                                        // below does (#2530). The constraint
+                                        // path reached NEITHER consumer of that
+                                        // attachment:
+                                        //   * the §22.3 ref/out operand gate
+                                        //     (`checkRefOutOperandCategory`)
+                                        //     dispatches an IndexExpr through
+                                        //     `exprSymbol(target)` ->
+                                        //     PropertySymbol ->
+                                        //     `checkRefOutPropertyOperand`,
+                                        //     so a `ref`/`out` over a type
+                                        //     parameter's indexer skipped the
+                                        //     "has an accessible setter" and
+                                        //     "has a getter" checks the
+                                        //     concrete spelling runs — the
+                                        //     CONCRETE receiver typed
+                                        //     `IBox` was admitted and the
+                                        //     TYPE-PARAMETER spelling of the
+                                        //     same indexer was not;
+                                        //   * codegen's
+                                        //     `indexAccessReceiverDecl`
+                                        //     recovers the receiver's
+                                        //     DECLARING type from the attached
+                                        //     symbol, and a bare type parameter
+                                        //     has no declaring TypeSymbol of
+                                        //     its own — the CONSTRAINT's is the
+                                        //     type the access dispatches
+                                        //     through (§14.2: "Inside the
+                                        //     generic body, T's surface
+                                        //     includes IFoo's members").
+                                        ctx_.setExprSymbol(&e, ps);
                                         // per §7.4 (v0.182, #1593): a `T[i]`
                                         // indexer access resolved through a
                                         // type-parameter constraint is an
