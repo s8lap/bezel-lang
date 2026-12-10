@@ -29547,6 +29547,31 @@ private:
     llvm::Value* materializeArrayBackedSetLiteral(
         const ast::CollectionLiteralExpr* cl, const sema::TypeRef* setTy);
 
+    // fix #10535 (§5.1 / §15.4, v0.361): the ONE conversion a
+    // COLLECTION-LITERAL ELEMENT undergoes before it is stored — §5.1's
+    // implicit numeric conversion to the TARGET element type (§15.4: the
+    // element is converted to the target element type before it is stored).
+    //
+    // `elemRef` is the target element type (the collection's declared element
+    // type — the RESOLVED one for a monomorphized body) and `elemExpr` the
+    // element expression, whose signedness decides the int→int and int→FP
+    // widening direction (§5.1 / issue #410).
+    //
+    // ONE implementation, so the literal paths cannot drift: the
+    // Array/Stack/Queue literal path calls it, the Set/OwningSet literal path
+    // calls it, and the §5.1 rule is read in one place. Before this helper
+    // the Set path read NO conversion at all, so a `Set<long> := [1, 2]`
+    // stored the 4-byte `int` element in the 8-byte key slot and the §8.3
+    // hash trampoline read 8 bytes out of it — MEASURED: an AddressSanitizer
+    // stack-buffer-overflow in `bz$valkey$hash` (#10535).
+    //
+    // The nullable-VALUE carrier half is the Array path's #10095 rule
+    // (§5.1 / §14.1 / §3.6 rule 2), kept here so the two halves stay one
+    // funnel.
+    llvm::Value* coerceCollectionLiteralElementToTarget(
+        llvm::Value* ev, const sema::TypeRef* elemRef,
+        const ast::Expr* elemExpr);
+
     // per §4.6/§4.7: the resolved LinkedList<T>/OwningLinkedList<T> TypeRef of
     // a local, or null if the local is not a linked list.
     const sema::TypeRef* linkedListTypeOfLocal(const ast::LocalDecl* ld);
