@@ -75,17 +75,19 @@ void expectUnsatisfied(const JitResult& r, std::string_view arg,
 
 // `D<IComparable<int>>.ZY<long>`: `long` is not an `IComparable<int>`.
 BEZEL_TEST(sema_constraint_residual_bare_bound_8777, interface_bound_rejects_a_different_primitive) {
-    expectUnsatisfied(runZY("IComparable<int>", "long", "3L"), "long", "IComparable");
+    expectUnsatisfied(runZY("IComparable<int>", "long", "3L"), "long",
+                    "IComparable<int>");
 }
 
 // `D<IComparable<long>>.ZY<int>`: no numeric widening to the conformance.
 BEZEL_TEST(sema_constraint_residual_bare_bound_8777, interface_bound_rejects_the_narrower_primitive) {
-    expectUnsatisfied(runZY("IComparable<long>", "int", "3"), "int", "IComparable");
+    expectUnsatisfied(runZY("IComparable<long>", "int", "3"), "int",
+                    "IComparable<long>");
 }
 
 // `D<Num?>.ZY<Num>`: "at a nullable substitution for `U` it admits no type".
 BEZEL_TEST(sema_constraint_residual_bare_bound_8777, nullable_class_bound_admits_no_type) {
-    expectUnsatisfied(runZY("Num?", "Num", "new Num()"), "Num", "Num");
+    expectUnsatisfied(runZY("Num?", "Num", "new Num()"), "Num", "Num?");
 }
 
 // `D<int>.ZY<Object>`: "at `U := long` it admits `long` alone", `Object` is no `int`.
@@ -100,12 +102,14 @@ BEZEL_TEST(sema_constraint_residual_bare_bound_8777, disposable_bound_rejects_a_
 
 // `D<IEquatable<Object>>.ZY<int>`: `int` is an `IEquatable<int>` only.
 BEZEL_TEST(sema_constraint_residual_bare_bound_8777, equatable_object_bound_rejects_int) {
-    expectUnsatisfied(runZY("IEquatable<Object>", "int", "3"), "int", "IEquatable");
+    expectUnsatisfied(runZY("IEquatable<Object>", "int", "3"), "int",
+                    "IEquatable<Object>");
 }
 
 // `D<INumber<long>>.ZY<int>`: `int` conforms to `INumber<int>` alone (stdlib §2.19).
 BEZEL_TEST(sema_constraint_residual_bare_bound_8777, static_interface_bound_rejects_a_different_primitive) {
-    expectUnsatisfied(runZY("INumber<long>", "int", "3"), "int", "INumber");
+    expectUnsatisfied(runZY("INumber<long>", "int", "3"), "int",
+                    "INumber<long>");
 }
 
 // The method's own sibling-parameter form of the same check: `F<A, B>() where

@@ -119,7 +119,7 @@ BEZEL_TEST(disposal_family_bound_record_7457,
         boundProgram("IEnumerator", "Res", "R"));
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
     BEZEL_EXPECT_TRUE(hasErrorMessage(
-        r, "does not satisfy the constraint `where T: IEnumerator`"));
+        r, "does not satisfy the constraint `where T: IEnumerator<Res>`"));
 }
 
 // per §9.7 / §14.2 (stdlib §2.10), fix #7457
@@ -129,7 +129,7 @@ BEZEL_TEST(disposal_family_bound_record_7457,
         boundProgram("IAsyncEnumerator", "Res", "R"));
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
     BEZEL_EXPECT_TRUE(hasErrorMessage(
-        r, "does not satisfy the constraint `where T: IAsyncEnumerator`"));
+        r, "does not satisfy the constraint `where T: IAsyncEnumerator<Res>`"));
 }
 
 // ============================================================================
@@ -147,7 +147,7 @@ BEZEL_TEST(disposal_family_bound_record_7457,
         boundProgram("IOwningEnumerable", "Res", "R"));
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
     BEZEL_EXPECT_TRUE(hasErrorMessage(
-        r, "does not satisfy the constraint `where T: IOwningEnumerable`"));
+        r, "does not satisfy the constraint `where T: IOwningEnumerable<Res>`"));
 }
 
 // per §9.7 / §14.2 / §14.4 (stdlib §4.13), fix #7457
@@ -157,7 +157,7 @@ BEZEL_TEST(disposal_family_bound_record_7457,
         boundProgram("IOwningEnumerator", "Res", "R"));
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
     BEZEL_EXPECT_TRUE(hasErrorMessage(
-        r, "does not satisfy the constraint `where T: IOwningEnumerator`"));
+        r, "does not satisfy the constraint `where T: IOwningEnumerator<Res>`"));
 }
 
 // per §9.7 / §14.2 / §14.4 (stdlib §4.13), fix #7457
@@ -168,7 +168,7 @@ BEZEL_TEST(disposal_family_bound_record_7457,
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
     BEZEL_EXPECT_TRUE(hasErrorMessage(
         r,
-        "does not satisfy the constraint `where T: IOwningAsyncEnumerable`"));
+        "does not satisfy the constraint `where T: IOwningAsyncEnumerable<Res>`"));
 }
 
 // per §9.7 / §14.2 / §14.4 (stdlib §4.13), fix #7457
@@ -180,7 +180,7 @@ BEZEL_TEST(disposal_family_bound_record_7457,
     BEZEL_EXPECT_TRUE(
         hasErrorMessage(
             r,
-            "does not satisfy the constraint `where T: IOwningAsyncEnumerator`"));
+            "does not satisfy the constraint `where T: IOwningAsyncEnumerator<Res>`"));
 }
 
 // per §9.7 / §14.2 / §14.4 (stdlib §4.2), fix #7457
@@ -190,7 +190,7 @@ BEZEL_TEST(disposal_family_bound_record_7457,
         boundProgram("IOwningCollection", "Res", "R"));
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
     BEZEL_EXPECT_TRUE(hasErrorMessage(
-        r, "does not satisfy the constraint `where T: IOwningCollection`"));
+        r, "does not satisfy the constraint `where T: IOwningCollection<Res>`"));
 }
 
 // per §9.7 / §14.2 / §14.4 (stdlib §4.2), fix #7457
@@ -200,7 +200,7 @@ BEZEL_TEST(disposal_family_bound_record_7457,
         boundProgram("IOwningList", "Res", "R"));
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
     BEZEL_EXPECT_TRUE(hasErrorMessage(
-        r, "does not satisfy the constraint `where T: IOwningList`"));
+        r, "does not satisfy the constraint `where T: IOwningList<Res>`"));
 }
 
 // ============================================================================
@@ -245,7 +245,7 @@ BEZEL_TEST(disposal_family_bound_record_7457,
         boundProgram("IEnumerator", "R", "R"));
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
     BEZEL_EXPECT_TRUE(hasErrorMessage(
-        r, "does not satisfy the constraint `where T: IEnumerator`"));
+        r, "does not satisfy the constraint `where T: IEnumerator<R>`"));
 }
 
 // per §9.7 / §14.2 / §14.4, fix #7457

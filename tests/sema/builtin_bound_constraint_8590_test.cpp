@@ -173,11 +173,18 @@ std::string out(const std::string& program) {
     return r.stdoutText;
 }
 
-// The §14.2 refusal text every refusing row must carry. The instantiation-site
-// diagnostic names the bound's DECLARATION (its generic arguments are
-// deliberately dropped — the §14.2 diagnostic is written for the common case).
+// The §14.2 refusal text every refusing row must carry. The diagnostic names
+// the bound AS IT STANDS AT THE SITE — with its type arguments
+// (`IComparable<DateTime>`), since the bound's type argument is part of what
+// makes the constraint what it is (§14.1 *Instantiation and its site*,
+// §14.2 *Constraints*). fix #10454.
 const char* kConstraintRefusal =
-    "does not satisfy the constraint `where T: IComparable` (§14.2)";
+    "does not satisfy the constraint `where T: IComparable<DateTime>` (§14.2)";
+
+// The same refusal for the row whose bound names a DIFFERENT built-in
+// instantiation — the type argument is what tells the two apart (fix #10454).
+const char* kConstraintRefusalGuid =
+    "does not satisfy the constraint `where T: IComparable<Guid>` (§14.2)";
 
 }  // namespace
 
@@ -223,7 +230,7 @@ BEZEL_TEST(builtin_bound_constraint_8590,
            a_different_builtin_instantiation_in_the_bound_is_refused) {
     JitResult r = runAot(kOtherBuiltinInstantiation);
     BEZEL_EXPECT_FALSE(r.ran);
-    BEZEL_EXPECT_TRUE(diagnosticMessageContains(r, kConstraintRefusal));
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(r, kConstraintRefusalGuid));
     BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
 }
 

@@ -45,11 +45,10 @@ namespace {
 // <IB>` (§14.2)" — the diagnostic `checkOneConstraint` already emits at
 // the instantiation site for a failed type-bound (see
 // TypeResolution_Names.cpp ~L3793 and TypeResolution_Checks.cpp ~L8200).
-// The bound name is the declaration's bare name — the §14.2
-// instantiation-site diagnostic intentionally drops the bound's generic
-// args (a deliberate spec choice for readability of the common case,
-// not the args a more elaborate spelling would add). Every reject row
-// below asserts the SAME shape.
+// The bound name is the declaration's bare name; since fix #10454 the
+// diagnostic spells the bound AS IT STANDS AT THE SITE, so a bound with a
+// type argument is named with it (`IEquatable<Other>`) — the needle below
+// is the declaration's name, which the richer spelling still contains.
 bool hasUnsatisfiedConstraint(const bezel::test::JitResult& r,
                               std::string_view boundName) {
     for (const auto& d : r.diagnostics.diagnostics())

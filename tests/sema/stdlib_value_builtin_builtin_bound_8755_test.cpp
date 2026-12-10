@@ -96,15 +96,26 @@ namespace {
 
 // The house §14.2 constraint diagnostic, spelled once.
 constexpr const char* kConstraintViolation =
-    "does not satisfy the constraint `where T: IComparable` (\xC2\xA7" "14.2)";
+    "does not satisfy the constraint `where T: IComparable<DateTime>` (\xC2\xA7" "14.2)";
 
 // The same diagnostic for the issue's repro, whose constrained parameter is
 // named `S` (the method's own type parameter).
 constexpr const char* kConstraintViolationS =
-    "does not satisfy the constraint `where S: IComparable` (\xC2\xA7" "14.2)";
+    "does not satisfy the constraint `where S: IComparable<DateTime>` (\xC2\xA7" "14.2)";
+
+// The same diagnostic at an OPEN receiver: the receiver's class argument
+// is a type parameter in scope, so the bound's instantiation is
+// `IComparable<T>` (fix #10454).
+constexpr const char* kConstraintViolationSOpen =
+    "does not satisfy the constraint `where S: IComparable<T>` (\xC2\xA7" "14.2)";
+
+// The same diagnostic for the stdlib value builtin that DECLARES NO
+// interface: the bound names `IComparable<CancellationToken>` (fix #10454).
+constexpr const char* kConstraintViolationCancellation =
+    "does not satisfy the constraint `where T: IComparable<CancellationToken>` (\xC2\xA7" "14.2)";
 
 constexpr const char* kEquatableViolation =
-    "does not satisfy the constraint `where T: IEquatable` (\xC2\xA7" "14.2)";
+    "does not satisfy the constraint `where T: IEquatable<DateTime>` (\xC2\xA7" "14.2)";
 
 // The issue's repro, verbatim in shape (the class-parameter bound `where S:
 // IComparable<Y>` and the EXPLICIT type argument `TimeSpan` at a
@@ -331,7 +342,7 @@ BEZEL_TEST(stdlib_value_builtin_builtin_bound_8755,
     BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
         r, "type argument `CancellationToken` "));
     BEZEL_EXPECT_TRUE(
-        bezel::test::diagnosticMessageContains(r, kConstraintViolation));
+        bezel::test::diagnosticMessageContains(r, kConstraintViolationCancellation));
     BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, ":5:15: "));
     BEZEL_EXPECT_EQ(bezel::test::diagnosticMessageCount(
                         r, "does not satisfy the constraint"),
@@ -364,7 +375,7 @@ BEZEL_TEST(stdlib_value_builtin_builtin_bound_8755,
     BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
         r, "type argument `TimeSpan` "));
     BEZEL_EXPECT_TRUE(
-        bezel::test::diagnosticMessageContains(r, kConstraintViolationS));
+        bezel::test::diagnosticMessageContains(r, kConstraintViolationSOpen));
     BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, ":10:14: "));
     BEZEL_EXPECT_EQ(bezel::test::diagnosticMessageCount(
                         r, "does not satisfy the constraint"),

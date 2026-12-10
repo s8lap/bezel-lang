@@ -112,7 +112,7 @@ BEZEL_TEST(constraint_builtin_bound_function_type_inline_array_10140,
     BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
     BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
         r, "type argument `(int) -> int` does not satisfy the constraint "
-           "`where T: IComparable` (\xC2\xA7" "14.2)"));
+           "`where T: IComparable<int>` (\xC2\xA7" "14.2)"));
     BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, ":5:15: "));
     BEZEL_EXPECT_EQ(bezel::test::diagnosticMessageCount(
                         r, "does not satisfy the constraint"),
@@ -131,7 +131,7 @@ BEZEL_TEST(constraint_builtin_bound_function_type_inline_array_10140,
     BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
     BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
         r, "type argument `[2]int` does not satisfy the constraint "
-           "`where T: IComparable` (\xC2\xA7" "14.2)"));
+           "`where T: IComparable<int>` (\xC2\xA7" "14.2)"));
     BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, ":5:15: "));
     BEZEL_EXPECT_EQ(bezel::test::diagnosticMessageCount(
                         r, "does not satisfy the constraint"),
@@ -150,7 +150,7 @@ BEZEL_TEST(constraint_builtin_bound_function_type_inline_array_10140,
     BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
     BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
         r, "type argument `(int) -> int` does not satisfy the constraint "
-           "`where T: IEnumerable` (\xC2\xA7" "14.2)"));
+           "`where T: IEnumerable<int>` (\xC2\xA7" "14.2)"));
     BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, ":5:15: "));
     BEZEL_EXPECT_EQ(bezel::test::diagnosticMessageCount(
                         r, "does not satisfy the constraint"),
@@ -169,7 +169,7 @@ BEZEL_TEST(constraint_builtin_bound_function_type_inline_array_10140,
     BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
     BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
         r, "type argument `[2]int` does not satisfy the constraint "
-           "`where T: IEnumerable` (\xC2\xA7" "14.2)"));
+           "`where T: IEnumerable<int>` (\xC2\xA7" "14.2)"));
     BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, ":5:15: "));
     BEZEL_EXPECT_EQ(bezel::test::diagnosticMessageCount(
                         r, "does not satisfy the constraint"),

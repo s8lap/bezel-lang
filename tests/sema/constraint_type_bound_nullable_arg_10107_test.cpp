@@ -56,7 +56,7 @@ namespace {
 
 // The house §14.2 constraint diagnostic, spelled once.
 constexpr const char* kConstraintViolation =
-    "does not satisfy the constraint `where T: IComparable` (\xC2\xA7" "14.2)";
+    "does not satisfy the constraint `where T: IComparable<T>` (\xC2\xA7" "14.2)";
 
 }  // namespace
 
@@ -163,7 +163,7 @@ end Program;
     BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
     BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
         r, "type argument `int?` does not satisfy the constraint `where T: "
-           "IEquatable` (\xC2\xA7" "14.2)"));
+           "IEquatable<T>` (\xC2\xA7" "14.2)"));
     BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, ":9:14: "));
     BEZEL_EXPECT_EQ(bezel::test::diagnosticMessageCount(
                         r, "does not satisfy the constraint"),

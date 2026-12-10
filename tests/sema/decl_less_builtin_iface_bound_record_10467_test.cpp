@@ -111,7 +111,7 @@ end Program;
 )");
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
     BEZEL_EXPECT_TRUE(hasErrorContaining(
-        r, "does not satisfy the constraint `where T: IEnumerable`"));
+        r, "does not satisfy the constraint `where T: IEnumerable<int>`"));
     BEZEL_EXPECT_FALSE(r.ran);
 }
 

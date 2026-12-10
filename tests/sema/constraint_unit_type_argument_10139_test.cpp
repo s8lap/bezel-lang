@@ -235,7 +235,7 @@ BEZEL_TEST(constraint_unit_type_argument_10139,
     BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
     BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
         r, "type argument `unit` does not satisfy the constraint "
-           "`where T: IComparable` (\xC2\xA7" "14.2)"));
+           "`where T: IComparable<int>` (\xC2\xA7" "14.2)"));
     BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, ":5:15: "));
     BEZEL_EXPECT_EQ(bezel::test::diagnosticMessageCount(
                         r, "does not satisfy the constraint"),

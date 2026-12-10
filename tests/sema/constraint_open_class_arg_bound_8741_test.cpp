@@ -83,7 +83,7 @@ end P;
 )"));
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(diagnosticMessageContains(
-        r, "type argument `Num2` does not satisfy the constraint `where S: IBox` (\xC2\xA7" "14.2)"));
+        r, "type argument `Num2` does not satisfy the constraint `where S: IBox<T>` (\xC2\xA7" "14.2)"));
 }
 
 // R2 -- the caller's type parameter is ALSO named `S` (the method parameter's name): the receiver's `S` is the caller's, not the constraint's.
@@ -100,7 +100,7 @@ end P;
 )"));
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(diagnosticMessageContains(
-        r, "type argument `Num2` does not satisfy the constraint `where S: IBox` (\xC2\xA7" "14.2)"));
+        r, "type argument `Num2` does not satisfy the constraint `where S: IBox<S>` (\xC2\xA7" "14.2)"));
 }
 
 // R3 -- the same defect through an INFERRED type argument (§14.5: constraints are checked after inference).
@@ -117,7 +117,7 @@ end P;
 )"));
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(diagnosticMessageContains(
-        r, "type argument `Num2` does not satisfy the constraint `where S: IBox` (\xC2\xA7" "14.2)"));
+        r, "type argument `Num2` does not satisfy the constraint `where S: IBox<T>` (\xC2\xA7" "14.2)"));
 }
 
 // R4 -- `class G<A>: D<A>`: an INHERITED member reached through `this`, the class argument being `G`'s own parameter.
@@ -134,7 +134,7 @@ end P;
 )"));
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(diagnosticMessageContains(
-        r, "type argument `Num2` does not satisfy the constraint `where S: IBox` (\xC2\xA7" "14.2)"));
+        r, "type argument `Num2` does not satisfy the constraint `where S: IBox<A>` (\xC2\xA7" "14.2)"));
 }
 
 // R5 -- a call on `this` inside `Q<Y>` itself: `Y` is in scope.
@@ -153,7 +153,7 @@ end P;
 )"));
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(diagnosticMessageContains(
-        r, "type argument `Num2` does not satisfy the constraint `where S: IBox` (\xC2\xA7" "14.2)"));
+        r, "type argument `Num2` does not satisfy the constraint `where S: IBox<Y>` (\xC2\xA7" "14.2)"));
 }
 
 // R6 -- the same with the receiver implicit (`Z<Num2>(...)`).
@@ -172,7 +172,7 @@ end P;
 )"));
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(diagnosticMessageContains(
-        r, "type argument `Num2` does not satisfy the constraint `where S: IBox` (\xC2\xA7" "14.2)"));
+        r, "type argument `Num2` does not satisfy the constraint `where S: IBox<Y>` (\xC2\xA7" "14.2)"));
 }
 
 // R7 -- the qualified static spelling `D<T>.ZS<Num2>(...)` fixes the class instantiation (§14.1: a generic type named in receiver position of a static member access).
@@ -189,7 +189,7 @@ end P;
 )"));
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(diagnosticMessageContains(
-        r, "type argument `Num2` does not satisfy the constraint `where S: IBox` (\xC2\xA7" "14.2)"));
+        r, "type argument `Num2` does not satisfy the constraint `where S: IBox<T>` (\xC2\xA7" "14.2)"));
 }
 
 // R8 -- a null-conditional receiver `d?.Z<Num2>(...)`.
@@ -206,7 +206,7 @@ end P;
 )"));
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(diagnosticMessageContains(
-        r, "type argument `Num2` does not satisfy the constraint `where S: IBox` (\xC2\xA7" "14.2)"));
+        r, "type argument `Num2` does not satisfy the constraint `where S: IBox<T>` (\xC2\xA7" "14.2)"));
 }
 
 // R9 -- the bound IS the class parameter (`where S: Y`) and the class argument is a type parameter in scope: a concrete class is not a subtype of it.
@@ -261,5 +261,5 @@ end P;
 )"));
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(diagnosticMessageContains(
-        r, "type argument `int` does not satisfy the constraint `where S: IComparable` (\xC2\xA7" "14.2)"));
+        r, "type argument `int` does not satisfy the constraint `where S: IComparable<T>` (\xC2\xA7" "14.2)"));
 }

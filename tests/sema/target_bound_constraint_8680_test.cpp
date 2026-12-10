@@ -150,7 +150,7 @@ end Program;
 // satisfy the constraint `where K: IComparable` (§14.2)").
 bool hasConstraintRejection(const JitResult& r) {
     return diagnosticMessageContains(
-               r, "does not satisfy the constraint `where K: IComparable`") &&
+               r, "does not satisfy the constraint `where K: IComparable<K>`") &&
            diagnosticMessageContains(r, "(§14.2)");
 }
 

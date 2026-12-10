@@ -7,5 +7,5 @@
 
 module M; static class F public static method P<T>(s: string): T where T: IParsable<T> return T.Parse(s); end P; end F; class C public static method Main(): int var b := F.P<bool>("true"); return 0; end Main; end C;
 
-// CHECK: :{{[0-9]+}}:{{[0-9]+}}: type argument `bool` does not satisfy the constraint `where T: IParsable`
+// CHECK: :{{[0-9]+}}:{{[0-9]+}}: type argument `bool` does not satisfy the constraint `where T: IParsable<T>`
 // CHECK-SAME: (§14.2)

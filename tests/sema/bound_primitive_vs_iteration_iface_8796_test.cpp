@@ -41,7 +41,7 @@ end P;
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
     BEZEL_EXPECT_TRUE(diagnosticMessageContains(
-        r, "type argument `string` does not satisfy the constraint `where S: IEnumerable` (\xC2\xA7" "14.2)"));
+        r, "type argument `string` does not satisfy the constraint `where S: IEnumerable<int>` (\xC2\xA7" "14.2)"));
 }
 
 // #8796: no primitive other than `string` is an `IEnumerable<...>` at all.
@@ -62,7 +62,7 @@ end P;
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
     BEZEL_EXPECT_TRUE(diagnosticMessageContains(
-        r, "type argument `int` does not satisfy the constraint `where S: IEnumerable` (\xC2\xA7" "14.2)"));
+        r, "type argument `int` does not satisfy the constraint `where S: IEnumerable<int>` (\xC2\xA7" "14.2)"));
 }
 
 // narrow #8796 (CALL-SITE direct arm, §14.2, stdlib §9.6, v0.359): an explicit
@@ -79,7 +79,7 @@ end P;
 )");
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
-    BEZEL_EXPECT_TRUE(diagnosticMessageContains(r, "does not satisfy the constraint `where S: IEnumerable`"));
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(r, "does not satisfy the constraint `where S: IEnumerable<int>`"));
 }
 
 // narrow #8796 (CALL-SITE class-parameter arm): `where S: Y` with the

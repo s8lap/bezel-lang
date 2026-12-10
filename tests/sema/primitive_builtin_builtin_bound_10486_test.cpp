@@ -85,16 +85,21 @@ namespace {
 
 // The house §14.2 constraint diagnostic, spelled once.
 constexpr const char* kConstraintViolation =
-    "does not satisfy the constraint `where T: IComparable` (\xC2\xA7" "14.2)";
+    "does not satisfy the constraint `where T: IComparable<TimeSpan>` (\xC2\xA7" "14.2)";
 
 // The same diagnostic for the issue's repro, whose constrained parameter is
 // named `S` (the method's own type parameter).
 constexpr const char* kConstraintViolationS =
-    "does not satisfy the constraint `where S: IComparable` (\xC2\xA7" "14.2)";
+    "does not satisfy the constraint `where S: IComparable<TimeSpan>` (\xC2\xA7" "14.2)";
 
 // The equality pair (stdlib §2.9) — the same rule, the other interface.
 constexpr const char* kEquatableViolation =
-    "does not satisfy the constraint `where T: IEquatable` (\xC2\xA7" "14.2)";
+    "does not satisfy the constraint `where T: IEquatable<DateTime>` (\xC2\xA7" "14.2)";
+
+// The same diagnostic for the row whose bound names the OTHER stdlib temporal
+// type — the bound's type argument is what tells the two apart (fix #10454).
+constexpr const char* kConstraintViolationDateTime =
+    "does not satisfy the constraint `where T: IComparable<DateTime>` (\xC2\xA7" "14.2)";
 
 // The issue's repro, verbatim: `H.F<int>(default(int))` at
 // `where S: IComparable<TimeSpan>`. The bound names a stdlib temporal type
@@ -259,7 +264,7 @@ BEZEL_TEST(primitive_builtin_builtin_bound_10486,
     BEZEL_EXPECT_TRUE(
         bezel::test::diagnosticMessageContains(r, "type argument `decimal` "));
     BEZEL_EXPECT_TRUE(
-        bezel::test::diagnosticMessageContains(r, kConstraintViolation));
+        bezel::test::diagnosticMessageContains(r, kConstraintViolationDateTime));
     BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, ":6:18: "));
     BEZEL_EXPECT_EQ(bezel::test::diagnosticMessageCount(
                         r, "does not satisfy the constraint"),

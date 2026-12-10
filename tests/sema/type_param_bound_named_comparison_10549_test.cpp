@@ -180,16 +180,16 @@ end Program;
 constexpr const char* kConstraint = "does not satisfy the constraint";
 
 constexpr const char* kComparableViolation =
-    "type argument `int` does not satisfy the constraint `where T: IComparable` "
-    "(§14.2)";
+    "type argument `int` does not satisfy the constraint `where T: "
+    "IComparable<TimeSpan>` (§14.2)";
 
 constexpr const char* kEquatableViolation =
-    "type argument `int` does not satisfy the constraint `where T: IEquatable` "
-    "(§14.2)";
+    "type argument `int` does not satisfy the constraint `where T: "
+    "IEquatable<DateTime>` (§14.2)";
 
 constexpr const char* kStringViolation =
     "type argument `string` does not satisfy the constraint "
-    "`where T: IComparable` (§14.2)";
+    "`where T: IComparable<TimeSpan>` (§14.2)";
 
 // Every diagnostic the harness produced, concatenated — the sanitizer report
 // the AOT harness embeds in the diagnostic message when ASan / LSan fires.

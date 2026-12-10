@@ -98,7 +98,7 @@ BEZEL_TEST(sema_static_interface_no_conformer_5817,
         "    return 1; "
         "  end Run; "
         "end User; ",
-        "IZero"));
+        "IZero<T>"));
 }
 
 // R2 (§14.2 rule 3): the chain IDeep -> IThing -> IZero reaches the statics.
@@ -112,7 +112,7 @@ BEZEL_TEST(sema_static_interface_no_conformer_5817,
         "    return 1; "
         "  end Run; "
         "end User; ",
-        "IZero"));
+        "IZero<T>"));
 }
 
 // R3 (§14.2 rule 3, keyed on the bound): the bound IChildOfZero inherits its
@@ -140,7 +140,7 @@ BEZEL_TEST(sema_static_interface_no_conformer_5817,
         "    return Gen2.UseOp<IOpThing>(); "
         "  end Run; "
         "end User; ",
-        "IOp"));
+        "IOp<T>"));
 }
 
 // R5 (reflexive, literal reading of §14.2 rule 3): the argument IS the

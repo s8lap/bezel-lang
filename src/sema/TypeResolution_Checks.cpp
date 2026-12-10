@@ -16010,22 +16010,26 @@ void Resolver::checkOneConstraint(SourceLocation useSite,
         // cannot dispatch a call at an instantiation an OPEN bound names (see
         // `sema/OpenTypeBound.hpp`).
         const bool boundIsOpen = ::bezel::sema::typeBoundIsOpen(bound);
-        bool boundSubstituted = false;
         if (ownerArgs && !ownerArgs->empty()) {
             SubstArgs sa{ctx_, *ownerArgs};
             if (TypeRef* substituted = sema::substituteGenericArgs(bound, sa))
-                if (substituted != bound) {
+                if (substituted != bound)
                     bound = substituted;
-                    boundSubstituted = true;
-                }
         }
-        // The bound as the diagnostic names it: the FULL spelling (head and
-        // type arguments) when the bound was substituted, the head name
-        // otherwise (the spelling every other §14.2 bound diagnostic uses).
+        // The bound as the diagnostic names it: the FULL spelling — the
+        // bound AS IT STANDS AT THIS SITE (§14.1 *Instantiation and its
+        // site*), WITH its type arguments.
+        //
+        // fix #10454 (§14.2 *Constraints*, v0.361): the spelling used to
+        // be the head name alone whenever the owner's own type arguments
+        // did NOT change the bound, so a bound whose type argument is
+        // already CONCRETE (`IBox<string>` — an instantiation the
+        // substitution leaves untouched) was named `IBox`, dropping the
+        // type argument that is part of what makes the constraint what it
+        // is. The full spelling is correct in BOTH cases: it is the
+        // constraint as the declaration states it.
         auto boundText = [&]() -> std::string {
-            if (boundSubstituted) return spellTypeRefWithArgs(bound);
-            return bound->declaration ? std::string(bound->declaration->name)
-                                      : std::string(bound->headName());
+            return spellTypeRefWithArgs(bound);
         };
         // fix #10107 (§14.2 *Constraints*, v0.361): a type-bound constraint —
         // naming a class or interface — IMPLIES NON-NULL T: "a nullable type

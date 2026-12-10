@@ -42,7 +42,9 @@
 // MEASURED (the issue's own two-module repro, `r30-c1`): the app COMPILED and
 // printed 5; the IDENTICAL declarations in ONE module were rejected with
 // "type argument `Q` does not satisfy the constraint `where S: IBox` (§14.2)".
-// After the fix both reject with that same diagnostic.
+// After the fix both reject with that same diagnostic (since fix #10454 the
+// bound is named with its type argument — `where S: IBox<Num>` — which is the
+// SAME bound the chain inherits at `D: G2<Num>`).
 //
 // The harness is `bezel::test::runAotModules` — the multi-module AOT oracle
 // (#6379): the same run half `runAot` uses and the same forked compile half,
@@ -172,7 +174,8 @@ bool hasSection142ConstraintDiagnostic(const JitResult& r,
 // Pre-fix (r30-c1): the app COMPILED and printed 5 — `r.ran == true`, no
 // diagnostic.
 // Post-fix: rejected at the call, with "type argument `Q` does not satisfy
-// the constraint `where S: IBox` (§14.2)" — the SAME diagnostic the identical
+// the constraint `where S: IBox<Num>` (§14.2)" (since fix #10454 the bound is
+// named with its type argument) — the SAME diagnostic the identical
 // declarations in ONE module produce.
 // // per §14.2 (v0.361)
 // ===========================================================================

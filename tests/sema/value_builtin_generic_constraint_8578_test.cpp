@@ -258,8 +258,14 @@ std::string hashThroughTProgram(const std::string& decls) {
 }
 
 // The §14.2 refusal text every refusing row must carry.
-const char* kConstraintRefusal =
-    "does not satisfy the constraint `where T: IComparable` (§14.2)";
+const char* kConstraintRefusalT =
+    "does not satisfy the constraint `where T: IComparable<T>` (§14.2)";
+
+// The same refusal for the row whose bound names a DIFFERENT stdlib
+// instantiation — the type argument is what tells the two apart
+// (fix #10454).
+const char* kConstraintRefusalDateTime =
+    "does not satisfy the constraint `where T: IComparable<DateTime>` (§14.2)";
 
 }  // namespace
 
@@ -426,7 +432,7 @@ BEZEL_TEST(value_builtin_generic_constraint_8578,
            user_type_named_timespan_is_still_refused) {
     JitResult r = runAot(kUserTypeNamedTimeSpan);
     BEZEL_EXPECT_FALSE(r.ran);
-    BEZEL_EXPECT_TRUE(diagnosticMessageContains(r, kConstraintRefusal));
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(r, kConstraintRefusalT));
     BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
 }
 
@@ -445,6 +451,7 @@ BEZEL_TEST(value_builtin_generic_constraint_8578,
            a_different_icomparable_instantiation_is_still_refused) {
     JitResult r = runAot(kWrongInstantiation);
     BEZEL_EXPECT_FALSE(r.ran);
-    BEZEL_EXPECT_TRUE(diagnosticMessageContains(r, kConstraintRefusal));
+    BEZEL_EXPECT_TRUE(
+        diagnosticMessageContains(r, kConstraintRefusalDateTime));
     BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
 }

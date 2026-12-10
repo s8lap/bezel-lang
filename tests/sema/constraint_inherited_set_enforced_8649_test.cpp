@@ -71,7 +71,7 @@ end P;
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(diagnosticMessageContains(
         r, "type argument `string` does not satisfy the constraint `where S: "
-           "INum` (\xC2\xA7" "14.2)"));
+           "INum<S>` (\xC2\xA7" "14.2)"));
 }
 
 // ---------------------------------------------------------------------------
@@ -100,7 +100,7 @@ end P;
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(diagnosticMessageContains(
         r, "type argument `string` does not satisfy the constraint `where T: "
-           "INumber`"));
+           "INumber<T>`"));
 }
 
 // ---------------------------------------------------------------------------
@@ -128,7 +128,7 @@ end P;
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(diagnosticMessageContains(
         r, "type argument `string` does not satisfy the constraint `where T: "
-           "INumber`"));
+           "INumber<T>`"));
 }
 
 // ---------------------------------------------------------------------------
@@ -167,7 +167,7 @@ end P;
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(diagnosticMessageContains(
         r, "type argument `Num` does not satisfy the constraint `where S: "
-           "IBox`"));
+           "IBox<Num>`"));
 }
 
 // ---------------------------------------------------------------------------
@@ -213,7 +213,7 @@ end P;
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(diagnosticMessageContains(
         r, "type argument `Other` does not satisfy the constraint `where S: "
-           "IBox`"));
+           "IBox<Num>`"));
 }
 
 // ---------------------------------------------------------------------------
@@ -264,7 +264,7 @@ end P;
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(diagnosticMessageContains(
         r, "type argument `Other` does not satisfy the constraint `where S: "
-           "IBox`"));
+           "IBox<Num>`"));
     BEZEL_EXPECT_FALSE(diagnosticMessageContains(r, "type argument `Num`"));
 }
 
@@ -425,7 +425,7 @@ end P;
     BEZEL_EXPECT_FALSE(diagnosticMessageContains(r, "is not available on type parameter"));
     BEZEL_EXPECT_TRUE(diagnosticMessageContains(
         r, "type argument `string` does not satisfy the constraint `where T: "
-           "INumber`"));
+           "INumber<T>`"));
 }
 
 // ---------------------------------------------------------------------------

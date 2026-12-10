@@ -10678,7 +10678,6 @@ void ExprTC::checkGenericMethodConstraints(
                 // enclosing type's" — so the method's map and the
                 // class's map cannot name the same parameter, and
                 // the order carries no meaning.
-                bool boundSubstituted = false;
                 TypeRef* boundSubst = bound;
                 if (bound && !subst.empty()) {
                     std::unordered_map<std::string_view,
@@ -10693,10 +10692,8 @@ void ExprTC::checkGenericMethodConstraints(
                         if (TypeRef* substituted =
                                 sema::substituteGenericArgs(
                                     bound, sa))
-                            if (substituted != bound) {
+                            if (substituted != bound)
                                 boundSubst = substituted;
-                                boundSubstituted = true;
-                            }
                     }
                 }
                 // fix #8663 (§14.1 / §14.2, v0.357): read the
@@ -10850,19 +10847,24 @@ void ExprTC::checkGenericMethodConstraints(
                 // (sema/TypeBoundConformance.hpp) answers false
                 // for such a bound, so the two sites agree.
                 if (typeArgConformsToNoInterface(argRef, bound)) {
-                    // The bound as the diagnostic names it: the
-                    // FULL spelling (head and type arguments) when
-                    // the bound was substituted (#9052), the head
-                    // name otherwise — the spelling every other
-                    // §14.2 bound diagnostic at this site uses.
+                    // The bound as the diagnostic names it: the FULL
+                    // spelling — the bound AS IT STANDS AT THIS SITE
+                    // (§14.1 *Instantiation and its site*), WITH its
+                    // type arguments.
+                    //
+                    // fix #10454 (§14.2 *Constraints*, v0.361): the
+                    // spelling used to be the head name alone
+                    // whenever the call's own type arguments did NOT
+                    // change the bound — so a bound whose type
+                    // argument is already CONCRETE (`IBox<string>`,
+                    // an instantiation the substitution leaves
+                    // untouched) was named `IBox`, dropping the type
+                    // argument that is part of what makes the
+                    // constraint what it is. The full spelling is
+                    // correct in BOTH cases: it is the constraint as
+                    // the declaration states it.
                     const std::string boundText =
-                        boundSubstituted
-                            ? spellTypeRefWithArgs(boundSubst)
-                            : (bound->declaration
-                                   ? std::string(
-                                         bound->declaration->name)
-                                   : std::string(
-                                         bound->headName()));
+                        spellTypeRefWithArgs(boundSubst);
                     ctx_.diagnostics().report(
                         Severity::Error, ce.span.begin,
                         "type argument `" +
@@ -10986,7 +10988,7 @@ void ExprTC::checkGenericMethodConstraints(
                     bound && !bound->declaration &&
                     primitiveNeverConformsToBuiltinIface(
                         bound->headName())) {
-                    report(std::string(bound->headName()));
+                    report(spellTypeRefWithArgs(bound));
                     continue;
                 }
                 // §9.7 (v0.307): records and enums can never implement
@@ -11004,7 +11006,7 @@ void ExprTC::checkGenericMethodConstraints(
                     bound && !bound->declaration &&
                     primitiveNeverConformsToBuiltinIface(
                         bound->headName())) {
-                    report(std::string(bound->headName()));
+                    report(spellTypeRefWithArgs(bound));
                     continue;
                 }
                 // narrow #8796 (§14.2, stdlib §9.6, v0.359): a
@@ -11019,7 +11021,7 @@ void ExprTC::checkGenericMethodConstraints(
                     !bound->isResolvedTypeParam() &&
                     primitiveRejectedByDeclLessIterationIface(
                         argRef, boundSubst ? boundSubst : bound)) {
-                    report(std::string(bound->headName()));
+                    report(spellTypeRefWithArgs(boundSubst ? boundSubst : bound));
                     continue;
                 }
                 // fix #10467 / #10466 (§14.2 *Interface
@@ -11062,7 +11064,7 @@ void ExprTC::checkGenericMethodConstraints(
                     candidateConformsToDeclLessBuiltinIface(
                         argRef, boundSubst ? boundSubst : bound) ==
                         DeclLessBuiltinIfaceConformance::Rejects) {
-                    report(std::string(bound->headName()));
+                    report(spellTypeRefWithArgs(boundSubst ? boundSubst : bound));
                     continue;
                 }
                 // §14.2 type-parameter bound (`where T: U`):
@@ -11115,10 +11117,18 @@ void ExprTC::checkGenericMethodConstraints(
                         uSubst = boundSubst;
                     }
                     if (uSubst) {
+                        // fix #10454 (§14.2 *Constraints*, §14.1
+                        // *Instantiation and its site*, v0.361): the
+                        // bound is named as it stands at this site —
+                        // the SUBSTITUTION the bound's own parameter
+                        // carries, WITH its type arguments
+                        // (`IComparable<TimeSpan>`), not the head
+                        // name alone. A substitution that is still an
+                        // OPEN parameter keeps the bound's own
+                        // parameter name.
                         std::string uName =
                             uSubst->declaration
-                                ? std::string(
-                                      uSubst->declaration->name)
+                                ? spellTypeRefWithArgs(uSubst)
                                 : std::string(
                                       item.boundParamName);
                         if (argRef->nullable) {
@@ -11248,16 +11258,12 @@ void ExprTC::checkGenericMethodConstraints(
                     narrowedOnlyBinding.count(gc.typeParam) &&
                     narrowedOnlyBinding.at(gc.typeParam);
                 if (argRef && argRef->nullable && !narrowedBinding) {
-                    report(boundSubstituted
-                               ? spellTypeRefWithArgs(boundSubst)
-                               : std::string(
-                                     bound && bound->declaration
-                                         ? bound->declaration->name
-                                         : (bound
-                                                ? std::string(
-                                                      bound->headName())
-                                                : std::string(
-                                                      "?"))));
+                    // fix #10454 (§14.2, §14.1 *Instantiation and
+                    // its site*, v0.361): the bound is named as it
+                    // stands at this site, WITH its type arguments —
+                    // a null bound still names itself "?" (the
+                    // head-name-only spelling's own fallback).
+                    report(spellTypeRefWithArgs(boundSubst));
                     continue;
                 }
                 if (!bound || !bound->declaration) continue;
@@ -11329,11 +11335,7 @@ void ExprTC::checkGenericMethodConstraints(
                     if (isConcreteBuiltinGenericRef(argRef) &&
                         isUserDeclaredBoundSym(
                              bound->declaration)) {
-                        report(boundSubstituted
-                                   ? spellTypeRefWithArgs(
-                                         boundSubst)
-                                   : std::string(
-                                         bound->declaration->name));
+                        report(spellTypeRefWithArgs(boundSubst));
                         continue;
                     }
                     // fix #10156 (§14.2 *Interface conformance*,
@@ -11368,11 +11370,7 @@ void ExprTC::checkGenericMethodConstraints(
                     // cannot drift.
                     if (builtinGenericConformsToNoBuiltinIface(
                             argRef, bound)) {
-                        report(boundSubstituted
-                                   ? spellTypeRefWithArgs(
-                                         boundSubst)
-                                   : std::string(
-                                         bound->declaration->name));
+                        report(spellTypeRefWithArgs(boundSubst));
                         continue;
                     }
                     // fix #8755 (spec §14.2 *Interface
@@ -11417,11 +11415,7 @@ void ExprTC::checkGenericMethodConstraints(
                             argRef, boundSubst, &ctx_) ==
                         StdlibValueBuiltinIfaceConformance::
                             Rejects) {
-                        report(boundSubstituted
-                                   ? spellTypeRefWithArgs(
-                                         boundSubst)
-                                   : std::string(
-                                         bound->declaration->name));
+                        report(spellTypeRefWithArgs(boundSubst));
                         continue;
                     }
                     // fix #10564 (§14.2 clause 5, stdlib §2.19, v0.361): the
@@ -11460,7 +11454,7 @@ void ExprTC::checkGenericMethodConstraints(
                     // bad itable slot).
                     if (bound->declaration !=
                         ctx_.builtinInterfaceSym(bn)) {
-                        report(std::string(bn));
+                        report(spellTypeRefWithArgs(boundSubst));
                         continue;
                     }
                     // #1867: the bound IS a synthesized builtin
@@ -11483,7 +11477,7 @@ void ExprTC::checkGenericMethodConstraints(
                     // only at an instantiation naming a concrete
                     // type -- `T`'s constraints establish none.
                     if (openClassArgMarked) {
-                        report(std::string(bn));
+                        report(spellTypeRefWithArgs(boundSubst));
                         continue;
                     }
                     // fix #10486 (spec §14.2 *Interface
@@ -11519,7 +11513,7 @@ void ExprTC::checkGenericMethodConstraints(
                             argRef->primitive, bn,
                             boundSubst->genericArgs) ==
                         PrimStdlibIfaceConformance::Rejects)
-                        report(std::string(bn));
+                        report(spellTypeRefWithArgs(boundSubst));
                     continue;
                 }
                 // fix-forward #5086 (§14.2, v0.307): pass ctx_ so
@@ -11549,17 +11543,13 @@ void ExprTC::checkGenericMethodConstraints(
                 if (!::bezel::sema::argSatisfiesTypeBound(
                         argRef, boundSubst, &ctx_,
                         ::bezel::sema::typeBoundIsOpen(bound)))
-                    // fix #9052 (§14.2, v0.359): name the bound
-                    // AS IT STANDS AT THIS SITE — the FULL
-                    // spelling, with its type argument, when the
-                    // bound was substituted with the call's own
-                    // type arguments (`IEntity<int>`); the head
-                    // name otherwise (the spelling every other
-                    // §14.2 bound diagnostic uses).
-                    report(boundSubstituted
-                               ? spellTypeRefWithArgs(boundSubst)
-                               : std::string(
-                                     bound->declaration->name));
+                    // fix #9052 (§14.2, v0.359) / fix #10454
+                    // (§14.2 *Constraints*, v0.361): name the bound
+                    // AS IT STANDS AT THIS SITE — the FULL spelling,
+                    // WITH its type arguments (`IEntity<int>`,
+                    // `IBox<string>`) — whether or not the call's
+                    // own type arguments changed it.
+                    report(spellTypeRefWithArgs(boundSubst));
             } else if (item.kind == "class") {
                 // §14.2: non-nullable reference type only.
                 //

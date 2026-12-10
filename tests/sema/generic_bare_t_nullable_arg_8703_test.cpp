@@ -311,7 +311,7 @@ BEZEL_TEST(sema_generic_bare_t_nullable_arg_8703,
     BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
     BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
         r, "type argument `int?` does not satisfy the constraint `where T: "
-           "IComparable` (\xC2\xA7" "14.2)"));
+           "IComparable<T>` (\xC2\xA7" "14.2)"));
     BEZEL_EXPECT_EQ(bezel::test::diagnosticMessageCount(
                         r, "does not satisfy the constraint"),
                     1);

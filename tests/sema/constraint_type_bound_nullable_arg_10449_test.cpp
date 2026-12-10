@@ -57,7 +57,7 @@ namespace {
 
 // The house §14.2 constraint diagnostic, spelled once.
 constexpr const char* kConstraintViolation =
-    "does not satisfy the constraint `where T: IComparable` (\xC2\xA7" "14.2)";
+    "does not satisfy the constraint `where T: IComparable<T>` (\xC2\xA7" "14.2)";
 
 // The callee under test: `H.Cmp<T>(x: T) where T: IComparable<T>`.
 constexpr const char* kCallee =

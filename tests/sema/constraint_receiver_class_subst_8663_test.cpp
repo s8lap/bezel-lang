@@ -78,7 +78,7 @@ end P;
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(diagnosticMessageContains(
         r, "type argument `Num2` does not satisfy the constraint `where S: "
-           "IBox` (\xC2\xA7" "14.2)"));
+           "IBox<Num>` (\xC2\xA7" "14.2)"));
 }
 
 // ---------------------------------------------------------------------------
@@ -125,7 +125,7 @@ end P;
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(diagnosticMessageContains(
         r, "type argument `Num2` does not satisfy the constraint `where S: "
-           "IBox`"));
+           "IBox<Num>`"));
 }
 
 // ---------------------------------------------------------------------------
@@ -176,7 +176,7 @@ end P;
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(diagnosticMessageContains(
         r, "type argument `Num2` does not satisfy the constraint `where S: "
-           "IBox`"));
+           "IBox<Num>`"));
 }
 
 // ---------------------------------------------------------------------------
@@ -267,5 +267,5 @@ end P;
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(diagnosticMessageContains(
         r, "type argument `Num2` does not satisfy the constraint `where S: "
-           "IBox`"));
+           "IBox<Num>`"));
 }

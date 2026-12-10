@@ -142,5 +142,5 @@ end P;
     // the call.
     BEZEL_EXPECT_TRUE(diagnosticMessageContains(
         r, "type argument `Num` does not satisfy the constraint `where S: "
-           "IBox`"));
+           "IBox<Num>`"));
 }
