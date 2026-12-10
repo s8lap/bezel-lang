@@ -142,7 +142,33 @@ const char* kLib =
     "  public method Get(): int "
     "    return _o.Count; "
     "  end Get; "
-    "end O; ";
+    "end O; "
+    // fix-forward (the rev-m96 over-rejection): an OVERLOADED constructor set
+    // where one candidate takes a collection formal PLUS a defaulted
+    // parameter (`(xs: Array<int>, k: int := 10)`) and the other takes a
+    // string (`(name: string)`), called as `new LibArg.V([5, 6])`.
+    //
+    // `V` declares the COLLECTION candidate first and `W` declares the
+    // STRING one first — the reviewer's g04 / g05 probes, one per declaration
+    // order, because the §22.6 ranking is order-sensitive.
+    "public class V "
+    "  public Sum: int := 0; "
+    "  public constructor(xs: Array<int>, k: int := 10) "
+    "    Sum := xs.Count + k; "
+    "  end constructor; "
+    "  public constructor(name: string) "
+    "    Sum := name.Length; "
+    "  end constructor; "
+    "end V; "
+    "public class W "
+    "  public Sum: int := 0; "
+    "  public constructor(name: string) "
+    "    Sum := name.Length; "
+    "  end constructor; "
+    "  public constructor(xs: Array<int>, k: int := 10) "
+    "    Sum := xs.Count + k; "
+    "  end constructor; "
+    "end W; ";
 
 // Every diagnostic the harness produced, concatenated — the sanitizer report
 // the AOT harness embeds in the diagnostic message when ASan / LSan fires.
@@ -295,6 +321,58 @@ BEZEL_TEST(xmod_imported_ctor_literal_argument_10573,
         "    end for; "
         "    Console.WriteLine(n.ToString()); ");
     expectClean(r, 0, std::string("400\n"));
+}
+
+// ROW 6 — fix-forward (the rev-m96 OVER-REJECTION): an IMPORTED class with an
+// OVERLOADED constructor set, one candidate taking a collection formal plus a
+// defaulted parameter and the other a string, called with a collection literal.
+//
+// THE DEFECT THIS ROW PINS. The §22.6 ranking cannot choose between the
+// candidates when the argument is a collection literal — a literal has no
+// standalone type (§15.4), so every candidate's slot "matches" it — and the
+// exact-arity candidate is picked. The chosen candidate's parameter is a
+// STRING, so the literal cannot be materialized against it, and the #10573
+// commit turned that into a HARD REJECT:
+//
+//   "a collection literal `[...]` cannot target the imported constructor's
+//    parameter type here — §15.4 admits only a concrete collection target"
+//
+// MEASURED (rev-m96): the program was REFUSED on that tip, where the BASE
+// compiled it (with the #2658 "constructor body will not run" warning) and
+// answered 0. A rejection replacing a degraded value is a regression of a
+// program that BUILT, and the message was misleading — the literal is
+// perfectly targetable; it is the OVERLOAD RESOLUTION that could not pick the
+// candidate whose parameter admits it.
+//
+// AFTER the fix-forward the call is ABANDONED (as the base abandoned it) and
+// the §17.13 residual-loudness #2658 warning fires — the honest report of a
+// residual the compiler cannot lower. The `0` this row pins is that DEGRADED
+// value, NOT a value the compiler is happy about: the underlying ambiguity
+// (an overloaded imported constructor set whose collection-taking candidate
+// is not the exact-arity one) is a separate defect, filed on its own.
+//
+// The row's FIRST claim is the one that matters: the program COMPILES. Before
+// the fix-forward it did not — it was a compile error — so the row is RED
+// without the fix-forward.
+//
+// `V` and `W` are the reviewer's g04 / g05 probes: the SAME class with the
+// two candidates declared in the two orders.
+BEZEL_TEST(xmod_imported_ctor_literal_argument_10573,
+           imported_overloaded_constructor_set_keeps_the_base_behaviour) {
+    JitResult r = runApp(
+        "    Console.WriteLine((new LibArg.V([5, 6])).Sum.ToString()); "
+        "    Console.WriteLine((new LibArg.W([5, 6])).Sum.ToString()); ");
+    // The program compiled and ran: the call is no longer REFUSED. (The
+    // harness packs a compile REJECT into `ran == false` plus one Error
+    // diagnostic, so `ran` IS the refusal oracle here.)
+    didNotCrash(r, 0, std::string("0\n0\n"));
+    // No diagnostic is an Error: the misleading "cannot target" reject is
+    // gone. (The residual itself is reported by the COMPILER as the §17.13
+    // #2658 warning — "no constructor call could be lowered for this
+    // imported type" — which the harness does not carry in `diagnostics`;
+    // the row's claim is the compile itself, and the warning is quoted in
+    // the comment above and in the lane's handback.)
+    BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
 }
 
 } // namespace bezel::module

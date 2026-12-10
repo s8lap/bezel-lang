@@ -14904,17 +14904,48 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                         v = importedCollectionLiteralForFormal(
                             argLit, formalTy, formalMod);
                         if (!v) {
-                            ctx_.diagnostics().report(
-                                Severity::Error, ne.args[ai].value->span.begin,
-                                "a collection literal `[...]` cannot target "
-                                "the imported constructor's parameter type "
-                                "here — §15.4 admits only a concrete collection "
-                                "target (an inline array, "
-                                "`Array<T>`/`OwningArray<T>`, `Set`, `Stack`, "
-                                "`Queue`, `LinkedList`, `Dictionary`); "
-                                "construct one of those and pass it (§15.4)");
-                            ok = false;
-                            break;
+                            // fix-forward #10573 (§15.4 / §22.4 / §22.6,
+                            // v0.361): the literal could not be materialized
+                            // against the SELECTED constructor's parameter
+                            // type — the call is ABANDONED, exactly as the
+                            // BASE did, and the §17.13 residual-loudness
+                            // warning names it.
+                            //
+                            // THE OVER-REJECTION THIS REMOVES. The imported
+                            // constructor set is OVERLOADED, and §22.6's
+                            // ranking cannot choose between the candidates
+                            // when the argument is a collection literal (a
+                            // literal has no standalone type — §15.4 — so
+                            // every candidate's slot "matches" it), so the
+                            // first-declared candidate wins. With a candidate
+                            // whose parameter is NOT a collection target in
+                            // that position, the literal cannot target it —
+                            // and #10573 turned that into a HARD REJECT:
+                            //
+                            //   "a collection literal `[...]` cannot target
+                            //    the imported constructor's parameter type
+                            //    here — §15.4 …"
+                            //
+                            // MEASURED (rev-m96): an imported class with
+                            // `constructor(xs: Array<int>, k: int := 10)` and
+                            // `constructor(name: string)`, called as
+                            // `new Lib.C([5, 6])`, was REFUSED on the tip
+                            // where the BASE compiled it (with the #2658
+                            // "constructor body will not run" warning) and
+                            // answered 0. A rejection replacing a degraded
+                            // value is a regression of a program that BUILT,
+                            // and the message was misleading: the literal is
+                            // perfectly targetable — it is the OVERLOAD
+                            // RESOLUTION that could not pick the candidate
+                            // whose parameter admits it.
+                            //
+                            // So the call is abandoned here, as the base
+                            // abandoned it: the null `v` falls into the
+                            // `if (!v) { ok = false; break; }` guard below,
+                            // no constructor call is emitted, and the #2658
+                            // residual-loudness warning fires — the honest
+                            // report of a residual the compiler cannot lower.
+                            v = nullptr;
                         }
                     }
                 } else {
