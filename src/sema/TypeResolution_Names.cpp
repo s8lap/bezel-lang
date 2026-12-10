@@ -3157,9 +3157,28 @@ static NestedTypeSymbol* findInheritedNestedType(SemaContext& ctx,
     // declaration that this arm can reach.
     std::vector<TypeSymbol*> frontier(link->baseTypes.begin(),
                                       link->baseTypes.end());
+    // fix #10550 (§12.10, v0.361): the base-type chain this walk follows can
+    // CYCLE — two interfaces that inherit from EACH OTHER (`IA<T>: IB<T>` and
+    // `IB<T>: IA<T>`) — and §12.10 rejects that chain ("circular inheritance
+    // detected at `IA` — base-type chain re-enters this type"). The walk had
+    // NO guard, so it followed the cycle without end: the compile never
+    // returned (MEASURED: rc=124 at the 40 s cap, NO output — a busy loop,
+    // not memory growth) instead of the §12.10 refusal. The `base == link`
+    // test only skipped the STARTING type re-entered DIRECTLY, so a cycle of
+    // LENGTH > 1 (the mutual shape) was followed forever.
+    //
+    // The guard is a VISITED SET of declarations. A declaration's nested types
+    // do not depend on the instantiation it is reached through, so visiting
+    // it once is enough, and the FIRST visit keeps §2.7's order ("nearest
+    // base first") — the walk's RESULT is unchanged for every acyclic chain.
+    // `link` is seeded, so the walk still skips the starting type re-entered
+    // directly, exactly as the `base == link` test did.
+    std::unordered_set<TypeSymbol*> seen;
+    seen.insert(link);
     for (std::size_t i = 0; i < frontier.size(); ++i) {
         TypeSymbol* base = frontier[i];
-        if (!base || base == link) continue;
+        if (!base) continue;
+        if (!seen.insert(base).second) continue;
         for (Symbol* m : base->members) {
             auto* nts = dynamic_cast<NestedTypeSymbol*>(m);
             if (!nts || !nts->type || nts->name != name) continue;
@@ -8515,6 +8534,15 @@ void Resolver::recordAsTargetSite(const ast::Type& t, SourceLocation loc) {
 static FieldSymbol* findFieldInTypeChain(TypeSymbol* type,
                                           std::string_view name) {
     std::vector<TypeSymbol*> frontier{type};
+    // fix #10550 (§12.10, v0.361): the same cycle guard as
+    // `findInheritedNestedType` above — the base-type chain can CYCLE (two
+    // interfaces that inherit from each other), and §12.10 rejects that
+    // chain. The walk had no guard, so it followed the cycle without end
+    // (MEASURED: the compile never returns). A VISITED SET of declarations is
+    // enough: a declaration's fields do not depend on the instantiation it is
+    // reached through, and the FIRST visit keeps the walk's order.
+    std::unordered_set<TypeSymbol*> seen;
+    if (type) seen.insert(type);
     for (std::size_t i = 0; i < frontier.size(); ++i) {
         TypeSymbol* t = frontier[i];
         if (!t) continue;
@@ -8522,7 +8550,8 @@ static FieldSymbol* findFieldInTypeChain(TypeSymbol* type,
             if (auto* fs = dynamic_cast<FieldSymbol*>(m))
                 if (fs->name == name) return fs;
         }
-        for (TypeSymbol* b : t->baseTypes) frontier.push_back(b);
+        for (TypeSymbol* b : t->baseTypes)
+            if (b && seen.insert(b).second) frontier.push_back(b);
     }
     return nullptr;
 }

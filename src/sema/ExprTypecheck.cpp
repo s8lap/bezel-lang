@@ -17725,12 +17725,24 @@ void ExprTC::checkRefOutPropertyOperand(PropertySymbol& ps,
 }
 
 // Slice S5: member lookup that walks the base-type chain.
-// BFS over the inheritance graph (no cycle detection — the spec
-// forbids cycles; sema's class-graph validation slice will catch
-// them). First match wins; ambiguity resolution between sibling
-// interfaces is a separate slice.
+// BFS over the inheritance graph. First match wins; ambiguity resolution
+// between sibling interfaces is a separate slice.
+//
+// fix #10550 (§12.10, v0.361): the walk needs a CYCLE GUARD. The spec
+// forbids inheritance cycles and sema's class-graph validation slice
+// (`Resolver::checkInheritanceCycles`) does catch them — but it runs at the END
+// of the RESOLUTION phase, and the expression phase still runs on the program
+// it has already rejected, so this walk still met the cyclic graph: two
+// interfaces that inherit from each other (`IA<T>: IB<T>`, `IB<T>: IA<T>`)
+// sent it around IA → IB → IA forever (MEASURED: the compile never returns,
+// killed at the cap with rc=124 and NO output). The guard is a VISITED SET:
+// a declaration's members do not depend on the instantiation it is reached
+// through, so visiting it once is enough, and the FIRST visit keeps the BFS
+// order the walk's result depends on.
 Symbol* ExprTC::lookupMember(TypeSymbol* type, std::string_view name) const {
     std::vector<TypeSymbol*> frontier{type};
+    std::unordered_set<TypeSymbol*> seen;
+    if (type) seen.insert(type);
     std::size_t i = 0;
     while (i < frontier.size()) {
         TypeSymbol* t = frontier[i++];
@@ -17738,7 +17750,7 @@ Symbol* ExprTC::lookupMember(TypeSymbol* type, std::string_view name) const {
             if (m && m->name == name) return m;
         }
         for (TypeSymbol* b : t->baseTypes) {
-            if (b) frontier.push_back(b);
+            if (b && seen.insert(b).second) frontier.push_back(b);
         }
     }
     return nullptr;
@@ -19864,8 +19876,25 @@ static const TypeRef* extensionFindMatchingAncestor(
         }
     }
     // Walk user-declared receiver's base type chain.
+    //
+    // fix #10550 (§12, v0.361): the walk needs a CYCLE GUARD. The base-type
+    // chain can CYCLE — two interfaces that inherit from EACH OTHER
+    // (`IA<T>: IB<T>`, `IB<T>: IA<T>`) — and §12.10 rejects that chain ("no
+    // type may, directly or transitively, list itself among its base
+    // classes"). The walk had NO guard, so it followed the cycle without end
+    // (MEASURED: the compile never returns; the frontier grows without bound
+    // and the RSS climbs past 3.7 GiB in 24 s) instead of the §12.10 refusal.
+    //
+    // The guard is a VISITED SET of the DECLARATIONS the walk has expanded: a
+    // declaration's base list does not depend on the instantiation it is
+    // reached through, so expanding it once is enough, and the FIRST visit
+    // keeps the walk's order — so the RESULT is unchanged for every acyclic
+    // chain. The DECLARATION (not the TypeRef) is the key, because a generic
+    // base reached through two different instantiations is the same base
+    // list, and the walk reads the DECLARED bases (`baseTypeRefs`) anyway.
     if (recv->kind == TypeRef::Kind::Named && recv->declaration) {
         std::vector<const TypeRef*> frontier;
+        std::unordered_set<const TypeSymbol*> expanded;
         for (const TypeRef* b : recv->declaration->baseTypeRefs)
             if (b) frontier.push_back(b);
         std::size_t i = 0;
@@ -19874,9 +19903,11 @@ static const TypeRef* extensionFindMatchingAncestor(
             if (!anc) continue;
             if (extensionTargetMatchesReceiver(target, anc, freeVars))
                 return anc;
-            if (anc->kind == TypeRef::Kind::Named && anc->declaration)
+            if (anc->kind == TypeRef::Kind::Named && anc->declaration) {
+                if (!expanded.insert(anc->declaration).second) continue;
                 for (const TypeRef* b : anc->declaration->baseTypeRefs)
                     if (b) frontier.push_back(b);
+            }
         }
     }
     // fix #7763 (§26.5 rule 2, §26.2, §30.3, v0.350): `Task<T>` and
@@ -20728,6 +20759,14 @@ static const TypeRef* stdlibLinqApplicableAncestor(
     }
     if (receiver->kind == TypeRef::Kind::Named && receiver->declaration) {
         std::vector<const TypeRef*> frontier;
+        // fix #10550 (§12, v0.361): the same cycle guard as
+        // `extensionFindMatchingAncestor` above — the base-type chain can
+        // CYCLE (two interfaces that inherit from each other), and §12.10
+        // rejects that chain. The walk had no guard, so it followed the cycle
+        // without end (MEASURED: the compile never returns). The guard is a
+        // VISITED SET of the DECLARATIONS the walk has expanded, so the
+        // RESULT is unchanged for every acyclic chain.
+        std::unordered_set<const TypeSymbol*> expanded;
         for (const TypeRef* b : receiver->declaration->baseTypeRefs)
             if (b) frontier.push_back(b);
         std::size_t i = 0;
@@ -20735,9 +20774,11 @@ static const TypeRef* stdlibLinqApplicableAncestor(
             const TypeRef* anc = frontier[i++];
             if (!anc) continue;
             if (isEnumerable(anc)) return anc;
-            if (anc->kind == TypeRef::Kind::Named && anc->declaration)
+            if (anc->kind == TypeRef::Kind::Named && anc->declaration) {
+                if (!expanded.insert(anc->declaration).second) continue;
                 for (const TypeRef* b : anc->declaration->baseTypeRefs)
                     if (b) frontier.push_back(b);
+            }
         }
     }
     return nullptr;
