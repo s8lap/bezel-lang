@@ -6368,7 +6368,48 @@ const TypeRef* ExprTC::formalTypeAtReceiver(const TypeRef* pt,
         for (const auto& [nm, ty] : binding) solved[nm] = ty;
         return substituteReturnType(const_cast<TypeRef*>(pt), solved);
     }
-    if (par->genericParams.empty()) return pt;
+    return memberTypeAtReceiverSubst(pt, cand, recvTarget);
+}
+
+// fix #10426 (§27.6 / §14.1, v0.361): the member's own signature read at the
+// RECEIVER's instantiation.
+//
+// §14.1: "an instantiation is the constructed type or constructed member
+// obtained by substituting type arguments for its type parameters"; §27.6: "A
+// reference's FORMED TYPE is the callee's own signature read as a function
+// type". The callee of a receiver-qualified reference is the member of the
+// receiver's INSTANTIATION, so its signature is read AFTER that substitution:
+// `IA<string>.Get(v: T): T` (T the interface's own parameter) is the member
+// `Get(v: string): string` at the instantiation, and the reference's formed
+// type is `(string) -> string` — not `(T) -> T`.
+//
+// The three sources of the substitution are the ones the CALL's formal check
+// already reads (`formalTypeAtReceiver`, the sibling of this helper):
+//   * a CONCRETE receiver — the declaring type's own instantiation
+//     (`substituteMemberType`; the direct arm at `IA<string>`, the inherited
+//     arm through a base class);
+//   * a BARE type-parameter receiver — the bound's OWN type arguments
+//     (`constraintReceiverSubst`, §14.2: "Inside the generic body, T's surface
+//     includes IFoo's members" — at the bound's own arguments);
+//   * an INTERFACE receiver whose declaration is not the member's declaring
+//     type — the ancestor interface's arguments (`ancestorGenericSubst` with
+//     `throughInterfaces=true`).
+//
+// The method's OWN type parameters are EXCLUDED from every map: a reference to
+// a generic method binds those by its type-argument list (§27.6 / §14.5), and
+// the receiver's instantiation says nothing about them.
+//
+// The function type is substituted whole (`substituteReturnType` recurses into
+// `funcParams` and `funcReturn`), so a formed `(T) -> T` becomes
+// `(string) -> string` — the parameter slots AND the return slot, which is
+// what §27.6's formed type is.
+TypeRef* ExprTC::memberTypeAtReceiverSubst(const TypeRef* pt,
+                                            const MethodSymbol* cand,
+                                            const ast::Expr* recvTarget) {
+    if (!pt || !cand) return const_cast<TypeRef*>(pt);
+    TypeSymbol* par = cand->parent;
+    if (!par || par->genericParams.empty())
+        return const_cast<TypeRef*>(pt);
     std::unordered_set<std::string_view> ownGenerics;
     for (Symbol* gp : cand->genericParams)
         if (gp) ownGenerics.insert(gp->name);
@@ -42692,7 +42733,8 @@ TypeRef* ExprTC::applyMethodRefTypeArgs(const ast::MemberAccessExpr& ma,
             for (MethodSymbol* ov : group)
                 if (ov->genericParams.empty()) fits.push_back(ov);
             if (fits.size() == 1) {
-                if (TypeRef* oft = buildMethodRefType(fits[0])) {
+                if (TypeRef* oft = buildMethodRefType(fits[0],
+                                                      ma.target.get())) {
                     ctx_.setMethodRefSelectedOverload(&ma, fits[0]);
                     return oft;
                 }
@@ -42727,7 +42769,7 @@ TypeRef* ExprTC::applyMethodRefTypeArgs(const ast::MemberAccessExpr& ma,
                 fits.push_back(ov);
         if (fits.size() > 1) return ft;
         if (fits.size() == 1) {
-            TypeRef* oft = buildMethodRefType(fits[0]);
+            TypeRef* oft = buildMethodRefType(fits[0], ma.target.get());
             TypeRef* sub =
                 oft ? substituteMethodRefTypeArgs(ma.typeArgs, *fits[0], oft)
                     : nullptr;
@@ -54790,7 +54832,13 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                 unit->kind = TypeRef::Kind::Unit;
                 ft->funcReturn = unit;
             }
-            if (TypeRef* rt = applyMethodRefTypeArgs(ma, *ims, ft))
+            // fix #10426 (§27.6 / §14.1, v0.361): the formed type is read at
+            // the RECEIVER's instantiation — the same substitution the LOCAL
+            // member branch below applies, so an imported generic interface's
+            // member forms at its own type arguments too.
+            TypeRef* formed =
+                memberTypeAtReceiverSubst(ft, ims, ma.target.get());
+            if (TypeRef* rt = applyMethodRefTypeArgs(ma, *ims, formed))
                 ctx_.setExprType(&ma, rt);
         }
         return;
@@ -55015,7 +55063,19 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
             ft->funcReturn = unit;
         }
         ft->funcReturnOwned = sema::methodReturnsOwned(*ms, ctx_);
-        if (TypeRef* rt = applyMethodRefTypeArgs(ma, *ms, ft))
+        // fix #10426 (§27.6 / §14.1, v0.361): the reference's FORMED TYPE is
+        // the callee's own signature read at the RECEIVER's instantiation —
+        // §14.1: "an instantiation is the constructed type or constructed
+        // member obtained by substituting type arguments for its type
+        // parameters". So `ia.Get` over `ia: IA<string>` forms
+        // `(string) -> string` (the member `IA<string>.Get`), not the erased
+        // `(T) -> T` the DECLARED signature reads as. A bare type parameter
+        // bounded by a generic interface reads the bound's own arguments
+        // (§14.2). Before, the declaring type's own type parameter survived
+        // into the function type and the target slot was never matched.
+        TypeRef* formed =
+            memberTypeAtReceiverSubst(ft, ms, ma.target.get());
+        if (TypeRef* rt = applyMethodRefTypeArgs(ma, *ms, formed))
             ctx_.setExprType(&ma, rt);
     }
 }

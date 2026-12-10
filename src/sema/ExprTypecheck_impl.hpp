@@ -5706,6 +5706,26 @@ private:
     // receiver, interface chain; the method's own type parameters excluded).
     const TypeRef* formalTypeAtReceiver(const TypeRef* pt, MethodSymbol* cand,
                                         const ast::Expr* recvTarget);
+    // fix #10426 (§27.6 / §14.1, v0.361): the member's own signature read at
+    // the RECEIVER's instantiation — the DECLARING TYPE's type parameters
+    // substituted for the receiver's type arguments (a concrete receiver), for
+    // the bound's own type arguments (a bare type-parameter receiver, §14.2),
+    // or for the ancestor interface's arguments (an interface receiver whose
+    // declaration is not the member's declaring type). The method's OWN type
+    // parameters are excluded: they are bound by the reference's type-argument
+    // list (§27.6 / §14.5), never by the receiver.
+    //
+    // §14.1: "an instantiation is the constructed type or constructed member
+    // obtained by substituting type arguments for its type parameters" — and
+    // §27.6: "A reference's FORMED TYPE is the callee's own signature read as
+    // a function type". The callee of a receiver-qualified reference is the
+    // member of the receiver's INSTANTIATION, so its signature is read after
+    // that substitution — the third arm of the family #10097 (the call's
+    // result), #10064 (the call's formals) and this one (the reference's
+    // formed type) each closed.
+    TypeRef* memberTypeAtReceiverSubst(const TypeRef* pt,
+                                        const MethodSymbol* cand,
+                                        const ast::Expr* recvTarget);
     // fix #6667 (§26.5 rule 2, §27.3, v0.359): the free-type-variable
     // binding (T -> the receiver's concrete instantiation) of the extension
     // BLOCK that declares the extension member `m`, for the receiver type
@@ -5799,7 +5819,14 @@ private:
     // candidate per overload without re-running the source-side resolver.
     // Returns nullptr if the symbol lacks enough information (no param types,
     // no return type).
-    TypeRef* buildMethodRefType(const MethodSymbol* ms);
+    //
+    // fix #10426 (§27.6 / §14.1, v0.361): `recvTarget` is the
+    // receiver-qualified reference's receiver (`v.M` / `v?.M`); the formed
+    // type is then read at the RECEIVER's instantiation (the declaring type's
+    // type parameters substituted), null for the type-qualified and bare
+    // spellings, which have no receiver.
+    TypeRef* buildMethodRefType(const MethodSymbol* ms,
+                                const ast::Expr* recvTarget = nullptr);
 
     // §27.6 (v0.355): the candidate set a method reference's overload
     // selection ranks over. For an ordinary method it is the same-name

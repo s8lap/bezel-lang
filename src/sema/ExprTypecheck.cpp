@@ -8181,7 +8181,17 @@ static std::string spellDowncastDiagType(const TypeRef* t, bool withNullable) {
 // opposed to the qualified `C.OnS`/`obj.OnS` spelling resolveMemberAccess
 // already types), which called this under its former name
 // `functionTypeFromBareMethodSymbol`.
-TypeRef* ExprTC::buildMethodRefType(const MethodSymbol* ms) {
+//
+// fix #10426 (§27.6 / §14.1, v0.361): the formed type is the callee's own
+// signature read at the RECEIVER's instantiation. `recvTarget` is the
+// receiver-qualified reference's receiver (`v.M` / `v?.M`); with it, the
+// declaring type's own type parameters are substituted for the receiver's type
+// arguments, so `IA<string>.Get(v: T): T` forms `(string) -> string` and not
+// `(T) -> T` (§14.1: "an instantiation is the constructed type or constructed
+// member obtained by substituting type arguments for its type parameters").
+// Null for the type-qualified and bare spellings, which have no receiver.
+TypeRef* ExprTC::buildMethodRefType(const MethodSymbol* ms,
+                                     const ast::Expr* recvTarget) {
     if (!ms) return nullptr;
     auto* ft = ctx_.makeTypeRef();
     ft->kind = TypeRef::Kind::Function;
@@ -8214,7 +8224,10 @@ TypeRef* ExprTC::buildMethodRefType(const MethodSymbol* ms) {
         unit->kind = TypeRef::Kind::Unit;
         ft->funcReturn = unit;
     }
-    return ft;
+    // fix #10426 (§27.6 / §14.1, v0.361): read the signature at the
+    // receiver's instantiation (the declaring type's type parameters
+    // substituted) — the formed type §27.6 names.
+    return memberTypeAtReceiverSubst(ft, ms, recvTarget);
 }
 
 // fix #9614 (§27.6 / §5.1, v0.360): the `?.` SPELLING of a method reference
@@ -8428,6 +8441,21 @@ static const TypeRef* methodRefReceiverType(const SemaContext& ctx,
     const auto* rma = dynamic_cast<const ast::MemberAccessExpr*>(refExpr);
     if (!rma || !rma->target) return nullptr;
     return ctx.exprType(*rma->target);
+}
+
+// fix #10426 (§27.6 / §14.1, v0.361): the receiver EXPRESSION of a
+// receiver-qualified method reference — `v.M` (the `.` spelling) or `v?.M`
+// (the `?.` spelling, which resolves the member exactly as `v.M` does,
+// §7.5 rule 2). Null for the type-qualified and bare spellings, which name
+// no receiver. The formed type is read at this receiver's instantiation
+// (`memberTypeAtReceiverSubst`), so the reference's own receiver is what the
+// substitution reads.
+static const ast::Expr* methodRefReceiverExpr(const ast::Expr* refExpr) {
+    if (auto* rma = dynamic_cast<const ast::MemberAccessExpr*>(refExpr))
+        return rma->target.get();
+    if (auto* ncm = dynamic_cast<const ast::NullCondMemberExpr*>(refExpr))
+        return ncm->target.get();
+    return nullptr;
 }
 
 // §26.4: the free-var binding (T → the receiver's concrete instantiation) of
@@ -8967,7 +8995,8 @@ ExprTC::selectMethodRefOverload(const ast::Expr* fromExpr,
         // the receiver-qualified one — with the block's free type variables
         // substituted by the formation's binding (§26.4).
         TypeRef* ft = isExt ? buildExtensionRefType(ov, fromExpr, true)
-                             : buildMethodRefType(ov);
+                             : buildMethodRefType(ov,
+                                                  methodRefReceiverExpr(fromExpr));
         if (!ft) continue;
         // The ARITY axis: the candidate's own parameter count. For an ordinary
         // method that is the declared formal count (`formalParamCount`); for an
@@ -9236,7 +9265,8 @@ bool ExprTC::reportUncalledOverloadedMethodRef(const ast::Expr* initExpr,
         // first parameter in the type-qualified spelling).
         TypeRef* ft = ms->extensionDecl
                           ? buildExtensionRefType(ov, initExpr, true)
-                          : buildMethodRefType(ov);
+                          : buildMethodRefType(ov,
+                                               methodRefReceiverExpr(initExpr));
         if (!ft) continue;
         if (!sigs.empty()) sigs += ", ";
         sigs += "`(";
@@ -9752,7 +9782,8 @@ void ExprTC::checkAssignable(
         if (auto* ms = dynamic_cast<MethodSymbol*>(ctx_.exprSymbol(*fromExpr))) {
             if (dynamic_cast<const ast::IdentifierExpr*>(fromExpr) ||
                 nullCondMethodRefIsFormable(fromExpr, ms))
-                from = buildMethodRefType(ms);
+                from = buildMethodRefType(ms,
+                                          methodRefReceiverExpr(fromExpr));
         }
     }
     if (!from || !to) return;
@@ -12130,7 +12161,9 @@ void ExprTC::checkAssignable(
                         TypeRef* ft = isExt
                                           ? buildExtensionRefType(ov, fromExpr,
                                                                   true)
-                                          : buildMethodRefType(ov);
+                                          : buildMethodRefType(
+                                                ov,
+                                                methodRefReceiverExpr(fromExpr));
                         if (!ft) continue;
                         // Only a candidate of the TARGET's arity is a
                         // candidate (§27.6: the reference is resolved by the
