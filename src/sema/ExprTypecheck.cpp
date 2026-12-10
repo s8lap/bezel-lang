@@ -21243,6 +21243,41 @@ Symbol* ExprTC::lookupExtensionMember(
     // extension's value is never produced, and the extension's arity is never
     // what the call is measured against (the house pattern, #7775's rows).
     if (builtinStreamClassDeclaresMember(receiver, name)) return nullptr;
+    // fix #10529 (§26.5 rule 1, §26.5 rule 2, §8.1, §8.7, stdlib §6.1-§6.10 /
+    // §8.1 / §2.11 / §2.15 / §2.16, v0.361): the built-in HEAP CLASSES' OWN
+    // rule-1 commitment — the same commitment the stream classes make just
+    // above, and for the same reason.
+    //
+    // §26.5 rule 1 (v0.361): "If `x`'s declared type (or any base type)
+    // *declares* any instance member named `Foo` — of any arity,
+    // applicability, or accessibility — instance resolution is committed and
+    // extension blocks are **never consulted** for that name on that receiver."
+    //
+    // A `Mutex` receiver's declared type is stdlib §6.2's `Mutex`, a
+    // `CancellationTokenSource` receiver's is stdlib §6.1's
+    // `CancellationTokenSource`, a `TaskScope` receiver's is stdlib §6.10's
+    // `TaskScope`, and so on; each declares instance members by name
+    // (`Acquire` / `Cancel` / `Spawn` / ...), and `Object` — their base
+    // (§2, §12) — declares the universal members (§8.1). So an extension
+    // member of one of those NAMES is not a candidate on such a receiver, for
+    // ANY block's head: instance resolution is committed to the declared
+    // member.
+    //
+    // WHY IT IS NEEDED NOW. The built-in heap classes had NO rule-1
+    // commitment because the `Object`-reachability table
+    // (`builtinHeadReachesObjectExtension`) did not admit them, so no
+    // extension could reach such a receiver at all. fix #10529 admits them —
+    // §26.5 rule 2 searches "extension blocks on `x`'s type, base types, or
+    // implemented interfaces", and `Object` is a base type of a class (§2,
+    // §12) — and with them the commitment is needed: MEASURED on the
+    // reachability-table change ALONE, an `extension Object { method Cancel():
+    // int => 77; }` bound `c.Cancel()` on a `CancellationTokenSource`
+    // receiver, where stdlib §6.1 declares `Cancel`.
+    //
+    // The commitment is the DECLARED member's own, not the extension's: the
+    // extension's value is never produced, and the extension's arity is never
+    // what the call is measured against (the house pattern, #7775's rows).
+    if (builtinHeapClassDeclaresMember(receiver, name)) return nullptr;
     // fix #7763 (§26.5 rule 1, §30.3, §8.1, v0.350): instance members win BY
     // NAME. A task type has no TypeSymbol, so the ordinary member walk cannot
     // tell this lookup that `Task` DECLARES `IsCompleted` / `IsFaulted` /

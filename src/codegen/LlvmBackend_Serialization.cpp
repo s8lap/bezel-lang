@@ -4853,6 +4853,47 @@ bool Emitter::isSerializationCall(const ast::CallExpr& call,
     const std::string_view mn = ma.member;
     if (!ma.target) return false;
 
+    // fix #10529 (§26.5 rule 2, §8.1, §8.3, stdlib §2.15, v0.361): a call
+    // SEMA bound to an EXTENSION member is NOT this handler's.
+    //
+    // The handler below CLAIMS every member call on a serializer receiver and
+    // then lowers only the serialization surface it knows (`ToBytes`,
+    // `WriteInt`, `Dispose`, ...). The claim was harmless while the only
+    // legal callees on such a receiver were the serializer's own declared
+    // members and the universal ones (which the two guards below already
+    // yield): the handler lowered each of them, and nothing else could be
+    // spelled.
+    //
+    // fix #10529 changed that: stdlib §2.15 declares `public class
+    // BinarySerializer: ISerializer` (and `JsonSerializer` beside it), so
+    // §2 ("every type derives from `Object`") and §12 ("if no base class is
+    // specified, the implicit base is `Object`") make `Object` a BASE TYPE of
+    // a serializer, and §26.5 rule 2 searches "extension blocks on `x`'s
+    // type, base types, or implemented interfaces" — so an `extension Object`
+    // block IS a candidate for a serializer receiver, and SEMA binds the call
+    // to that extension's member.
+    //
+    // MEASURED on the tip: the claim SWALLOWED the call. `x.Xyz()` over a
+    // `BinarySerializer` / `JsonSerializer` receiver compiled to NOTHING —
+    // the handler returned "not handled" (a null value) and the caller read
+    // that as "a void call", so the statement degraded to a
+    // zero-initialised slot behind #2434's `internal:` note. That is the
+    // silent-wrong-code shape this handler must never produce: the §26.5
+    // rule-2 candidate was RESOLVED by sema and then dropped by codegen.
+    //
+    // The discriminator is sema's SYMBOL TABLE, never the AST: a callee bound
+    // to an extension method carries `MethodSymbol::extensionDecl` (the
+    // declaring block), and an extension member is by definition NOT part of
+    // the receiver's own surface, so this handler never lowers it. The
+    // ordinary dispatch path lowers it exactly as it lowers every other
+    // extension call.
+    if (call.callee) {
+        if (auto* calleeSym = ctx_.exprSymbol(*call.callee)) {
+            if (auto* ms = dynamic_cast<const sema::MethodSymbol*>(calleeSym))
+                if (ms->extensionDecl) return false;
+        }
+    }
+
     // BinarySerializer / BinaryDeserializer / ISerializer / IDeserializer
     // instance methods.
     auto* recvTy = ctx_.exprType(*ma.target);

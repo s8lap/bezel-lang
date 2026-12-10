@@ -345,6 +345,15 @@ bool builtinHeadReachesObjectExtension(std::string_view head);
 bool builtinStreamClassDeclaresMember(const TypeRef* recvTy,
                                        std::string_view member);
 
+// fix #10529 (§26.5 rule 1, §26.5 rule 2, §8.1, §8.7, stdlib §6.1-§6.10 /
+// §8.1 / §2.11 / §2.15 / §2.16, v0.361): the §26.5 rule-1 test for a
+// built-in HEAP-CLASS receiver — does the receiver's OWN stdlib-declared
+// surface declare this member name? True for the built-in classes only (a
+// user class of the same name keeps its own surface). Definition:
+// ExprTypecheck_Exprs.cpp.
+bool builtinHeapClassDeclaresMember(const TypeRef* recvTy,
+                                    std::string_view member);
+
 // fix #7756 (§26.5 rules 1-2, v0.355): is `head` a built-in whose DECLARED
 // instance surface sema can answer BY NAME — a stdlib §2.5-§2.7 value record
 // or a concrete collection head (stdlib §4.4-§4.11, §4.17-§4.19)? Only such a

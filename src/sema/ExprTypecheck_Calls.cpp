@@ -25299,6 +25299,50 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         return {};
                     };
                     std::string_view rcn = builtinInstName(recvTy);
+                    // fix #10529 (§26.5 rule 2, §26.5 rule 1, §8.1, §8.7,
+                    // stdlib §6.1-§6.10 / §8.1 / §2.11 / §2.15 / §2.16,
+                    // v0.361): does an extension block in scope SUPPLY this
+                    // member name for this receiver?
+                    //
+                    // §26.5 rule 2 (v0.361): "If the receiver's type declares
+                    // no instance member of that name, the compiler searches
+                    // the current module and all imported modules ... for
+                    // extension blocks on `x`'s type, base types, or
+                    // implemented interfaces". The built-in heap classes'
+                    // OWN closed-surface refusals below (the "no member `X`
+                    // on `Mutex`; documented surface: ..." family) are §26.5
+                    // rule 2 verdicts, so they must stand down where rule 2
+                    // DOES supply the name — the house pattern the §5 LINQ
+                    // gate uses (`lookupExtensionMember` as the guard).
+                    //
+                    // WHY IT IS NEEDED NOW: the built-in heap classes had no
+                    // such refusal before fix #10529's reachability-table
+                    // change? They DID — but the refusal was RIGHT then, for
+                    // the wrong reason: the `Object` head was not a candidate
+                    // for such a receiver, so no extension could reach it and
+                    // the refusal named the whole surface. With the table
+                    // admitting these heads (§2 / §12: `Object` is a base type
+                    // of a class), an `extension Object` block IS a candidate,
+                    // and a name it declares is NOT "no member" (§26.5 rule
+                    // 2). MEASURED on the table change ALONE: the refusal
+                    // still fired and the extension never ran.
+                    //
+                    // The guard asks the SAME lookup §26.5 rule 2 uses, with
+                    // the call's own arity (the `lookupExtensionMember` arity
+                    // filter drops a same-named member of a different arity,
+                    // so a wrong-arity call is still refused), and it reads
+                    // the rule-1 commitment `lookupExtensionMember` applies —
+                    // a DECLARED name (stdlib §6.2's `Mutex.Acquire`, §6.1's
+                    // `CancellationTokenSource.Cancel`, ...) is committed to
+                    // the built-in member and is never an extension's.
+                    auto extensionSuppliesMember =
+                        [&](const TypeRef* r, std::string_view name) {
+                            return lookupExtensionMember(
+                                       r, name, nullptr, ce.span.begin,
+                                       /*reportAmbiguity=*/false,
+                                       static_cast<int>(ce.args.size())) !=
+                                   nullptr;
+                        };
                     if (rcn == "DateTime") {
                         // Add*/Subtract(TimeSpan) → DateTime; Subtract(DateTime) →
                         // TimeSpan. AddYears/AddMonths → DateTime. ToUtc/ToLocal →
@@ -25902,11 +25946,15 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                             weakTy->genericArgs.push_back(
                                 const_cast<TypeRef*>(elemTy));
                             ctx_.setExprType(&ce, weakTy);
-                        } else if (m != "Dispose") {
+                        } else if (m != "Dispose" &&
+                                   !extensionSuppliesMember(recvTy, m)) {
                             // §2.16 / #674: Shared<T> exposes only Clone(),
                             // Get(), Downgrade(), and Dispose().  Any other
                             // member is an error.  Dispose is compiler-generated
                             // and must pass silently.
+                            // fix #10529 (§26.5 rule 2, v0.361): a name an
+                            // extension block in scope supplies is not "no
+                            // member" — the refusal stands down.
                             ctx_.diagnostics().report(
                                 Severity::Error, ce.span.begin,
                                 std::string("no member `") + std::string(m) +
@@ -25985,10 +26033,14 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                     const_cast<TypeRef*>(
                                         recvTy->genericArgs[0]));
                             ctx_.setExprType(&ce, sharedTy);
-                        } else if (m != "Dispose") {
+                        } else if (m != "Dispose" &&
+                                   !extensionSuppliesMember(recvTy, m)) {
                             // §2.16 / #674: Weak<T> exposes only TryUpgrade()
                             // and Dispose().  Any other member is an error.
                             // Dispose is compiler-generated and must pass silently.
+                            // fix #10529 (§26.5 rule 2, v0.361): a name an
+                            // extension block in scope supplies is not "no
+                            // member" — the refusal stands down.
                             ctx_.diagnostics().report(
                                 Severity::Error, ce.span.begin,
                                 std::string("no member `") + std::string(m) +
@@ -26175,12 +26227,16 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                             aeTy->genericArgs.push_back(
                                 const_cast<TypeRef*>(elemTy));
                             ctx_.setExprType(&ce, aeTy);
-                        } else if (m != "Dispose") {
+                        } else if (m != "Dispose" &&
+                                   !extensionSuppliesMember(recvTy, m)) {
                             // §6.9 / #640: Channel<T> does not expose `Send` or
                             // `TrySend` (those live on ChannelSender<T>); any other
                             // unknown name is equally invalid.  Emit a diagnostic
                             // pointing to the correct API surface.
                             // `Dispose` is compiler-generated and must silently pass.
+                            // fix #10529 (§26.5 rule 2, v0.361): a name an
+                            // extension block in scope supplies is not "no
+                            // member" — the refusal stands down.
                             std::string hint;
                             if (m == "Send" || m == "TrySend") {
                                 hint = "; `" + std::string(m) + "` is only available "
@@ -26218,10 +26274,14 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                             ann->name.reset(nm);
                             tt->astNode = ann;
                             ctx_.setExprType(&ce, tt);
-                        } else if (m != "Dispose") {
+                        } else if (m != "Dispose" &&
+                                   !extensionSuppliesMember(recvTy, m)) {
                             // §6.9 / #674: ChannelSender<T> exposes only Send(),
                             // SendAsync() and Dispose().  Any other member is an
                             // error.  Dispose is compiler-generated (passes silently).
+                            // fix #10529 (§26.5 rule 2, v0.361): a name an
+                            // extension block in scope supplies is not "no
+                            // member" — the refusal stands down.
                             ctx_.diagnostics().report(
                                 Severity::Error, ce.span.begin,
                                 std::string("no member `") + std::string(m) +
@@ -26282,9 +26342,13 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                             // Raise(payload: T) -> unit (no return type set).
                         } else if (m == "Add" || m == "Remove") {
                             // Add(handler) / Remove(handler) -> unit.
-                        } else if (m != "Dispose") {
+                        } else if (m != "Dispose" &&
+                                   !extensionSuppliesMember(recvTy, m)) {
                             // Dispose is compiler-generated and passes silently;
                             // any other name is not on the producer surface.
+                            // fix #10529 (§26.5 rule 2, v0.361): a name an
+                            // extension block in scope supplies is not "no
+                            // member" — the refusal stands down.
                             ctx_.diagnostics().report(
                                 Severity::Error, ce.span.begin,
                                 std::string("no member `") + std::string(m) +
@@ -26385,11 +26449,15 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                 ctx_.setExprType(&ce,
                                     makeOwnedTaskOf(lockNullable));
                             }
-                        } else if (m != "Dispose") {
+                        } else if (m != "Dispose" &&
+                                   !extensionSuppliesMember(recvTy, m)) {
                             // §6.2 / #674: Mutex exposes only Acquire(),
                             // TryAcquire(), AcquireAsync(), TryAcquireAsync(),
                             // and Dispose().  Any other member is an error.
                             // Dispose is compiler-generated and must pass silently.
+                            // fix #10529 (§26.5 rule 2, v0.361): a name an
+                            // extension block in scope supplies is not "no
+                            // member" — the refusal stands down.
                             ctx_.diagnostics().report(
                                 Severity::Error, ce.span.begin,
                                 std::string("no member `") + std::string(m) +
@@ -26479,10 +26547,14 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                 ctx_.setExprType(&ce,
                                     makeOwnedTaskOf(tokNullable));
                             }
-                        } else if (m != "Dispose") {
+                        } else if (m != "Dispose" &&
+                                   !extensionSuppliesMember(recvTy, m)) {
                             // §6.3 / #674: Semaphore exposes only Acquire(),
                             // TryAcquire(), AcquireAsync(), TryAcquireAsync(),
                             // and Dispose().  Any other member is an error.
+                            // fix #10529 (§26.5 rule 2, v0.361): a name an
+                            // extension block in scope supplies is not "no
+                            // member" — the refusal stands down.
                             ctx_.diagnostics().report(
                                 Severity::Error, ce.span.begin,
                                 std::string("no member `") + std::string(m) +
@@ -26581,7 +26653,10 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         } else if (m == "SetResult" || m == "SetException" ||
                                    m == "SetCancelled" || m == "Dispose") {
                             // Set* / Dispose → unit; no return type set.
-                        } else {
+                        } else if (!extensionSuppliesMember(recvTy, m)) {
+                            // fix #10529 (§26.5 rule 2, v0.361): a name an
+                            // extension block in scope supplies is not "no
+                            // member" — the refusal stands down.
                             ctx_.diagnostics().report(
                                 Severity::Error, ce.span.begin,
                                 std::string("no member `") + std::string(m) +
@@ -26618,7 +26693,10 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         } else if (m == "Spawn" || m == "Cancel" ||
                                    m == "CancelAfter" || m == "Dispose") {
                             // unit; no return type set.
-                        } else {
+                        } else if (!extensionSuppliesMember(recvTy, m)) {
+                            // fix #10529 (§26.5 rule 2, v0.361): a name an
+                            // extension block in scope supplies is not "no
+                            // member" — the refusal stands down.
                             ctx_.diagnostics().report(
                                 Severity::Error, ce.span.begin,
                                 std::string("no member `") + std::string(m) +
@@ -26675,8 +26753,12 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                 ctx_.setExprType(&ce, getElemTy());
                             } else if (m == "Add" && ce.args.size() == 1) {
                                 ctx_.setExprType(&ce, getElemTy());
-                            } else if (m != "Dispose") {
+                            } else if (m != "Dispose" &&
+                                       !extensionSuppliesMember(recvTy, m)) {
                                 // §6.4 / #674: unknown method on AtomicInteger.
+                                // fix #10529 (§26.5 rule 2, v0.361): a name an
+                                // extension block in scope supplies is not "no
+                                // member" — the refusal stands down.
                                 ctx_.diagnostics().report(
                                     Severity::Error, ce.span.begin,
                                     std::string("no member `") + std::string(m) +
@@ -26686,8 +26768,12 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                     "Decrement(), Add(T), Dispose() "
                                     "(stdlib \xC2\xA7""6.4)");
                             }
-                        } else if (m != "Dispose") {
+                        } else if (m != "Dispose" &&
+                                   !extensionSuppliesMember(recvTy, m)) {
                             // §6.4 / #674: unknown method on Atomic<T>.
+                            // fix #10529 (§26.5 rule 2, v0.361): a name an
+                            // extension block in scope supplies is not "no
+                            // member" — the refusal stands down.
                             ctx_.diagnostics().report(
                                 Severity::Error, ce.span.begin,
                                 std::string("no member `") + std::string(m) +
@@ -26751,10 +26837,13 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                             ctx_.setExprType(&ce, ctx_.primitiveTypeRef(PrimitiveType::Bool));
                         } else if (m == "GetHashCode" && ce.args.empty()) {
                             ctx_.setExprType(&ce, ctx_.primitiveTypeRef(PrimitiveType::Int));
-                        } else {
+                        } else if (!extensionSuppliesMember(recvTy, m)) {
                             // §2.15 / #674: BinarySerializer exposes ToBytes()
                             // plus the full ISerializer surface (stdlib §2.14).
                             // Any other member name is an error.
+                            // fix #10529 (§26.5 rule 2, v0.361): a name an
+                            // extension block in scope supplies is not "no
+                            // member" — the refusal stands down.
                             ctx_.diagnostics().report(
                                 Severity::Error, ce.span.begin,
                                 std::string("no member `") + std::string(m) +
@@ -26836,7 +26925,11 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                             (m == "__bezel_assert_exhausted" ||
                              m == "__bezel_begin_document") &&
                             currentType_ && currentType_->isSynthesizedPrelude;
-                        if (!deserSurface && !preludeReserved) {
+                        if (!deserSurface && !preludeReserved &&
+                            // fix #10529 (§26.5 rule 2, v0.361): a name an
+                            // extension block in scope supplies is not "no
+                            // member" — the refusal stands down.
+                            !extensionSuppliesMember(recvTy, m)) {
                             ctx_.diagnostics().report(
                                 Severity::Error, ce.span.begin,
                                 std::string("no member `") + std::string(m) +
@@ -44559,11 +44652,80 @@ bool builtinHeadReachesObjectExtension(std::string_view head) {
     // are deliberately NOT here: a value of either is the i32 standard-stream
     // DESCRIPTOR, not a heap object reference, so their `this: Object` has
     // nothing to carry (#9244's line, kept).
+    //
+    // fix #10529 (§26.5 rule 2, §2, §12, §8.1, stdlib §6.1-§6.10 / §8.1 /
+    // §2.11 / §2.15 / §2.16, v0.361): the remaining built-in HEAP classes
+    // join them.
+    //
+    // The DEFECT. stdlib declares these heads as CLASSES — stdlib §6.2's
+    // `public class Mutex`, §6.3's `public class Semaphore`, §6.1's
+    // `public class CancellationTokenSource`, §6.4's
+    // `public class Atomic<T> where T: value`, §6.5's
+    // `public class EventSource<T>: IEvent<T>`, §6.10's
+    // `public class TaskScope: IAsyncDisposable`, §8.1's
+    // `public class Stopwatch`, §2.11's `public class Subscription`, §2.15's
+    // `public class BinarySerializer: ISerializer`, §2.16's
+    // `public class Shared<T>: IDisposable where T: class` — so §2 ("every
+    // type derives from `Object`") and §12 ("if no base class is specified,
+    // the implicit base is `Object`") make `Object` a BASE TYPE of each, and
+    // §26.5 rule 2 searches "extension blocks on `x`'s type, base types, or
+    // implemented interfaces" — so an `extension Object` block IS a candidate
+    // for such a receiver. The compiler refused the access, per head, in three
+    // different shapes (MEASURED on r30-c1 @ 7015bada8, `bezelc`):
+    //
+    //   * `CancellationTokenSource` — codegen's #2457 backstop ("`Xyz` on
+    //     built-in type `CancellationTokenSource` produced no value, and no
+    //     dispatch arm emitted any code for this call"): sema left the call
+    //     UNTYPED, because the `Object` head was not a candidate for the
+    //     receiver;
+    //   * `Mutex` / `TaskScope` — sema's own closed-surface refusal ("no
+    //     member `Xyz` on `Mutex`; documented surface: Acquire(), ...");
+    //   * `AtomicInteger` / `EventSource` / `BinarySerializer` — the same
+    //     closed-surface refusal, each with its own documented surface.
+    //
+    // THE `Object` VIEW IS SOUND for every head admitted here, and the proof
+    // is ONE: a value of each is a heap object REFERENCE (codegen's
+    // `lowerTypeRef` answers `ptr`), and the runtime stamps the concrete
+    // object's class slot with that class's descriptor — `BZ_BUILTIN_TAG` in
+    // `src/runtime/bezel_runtime_refcounting.cpp` (`bz_mutex`, `bz_cts` /
+    // `bz_tcs`, `bz_lock`, `bz_semaphore`, `bz_semtoken`, `bz_task_scope`,
+    // `bz_stopwatch`, `bz_event_source`, `bz_atomic`, `bz_binser`,
+    // `bz_binder`, `bz_subscription`, `bz_shared`, `bz_weak`, `bz_channel`,
+    // `bz_channel_sender`) — so the ordinary vtable dispatch IS the `Object`
+    // view, exactly the `Random` shape (§2.7) and the `Stream` shape
+    // (#10513, stdlib §7.1 / §7.2), and nothing of the #7822 freed /
+    // foreign-memory hazard the dictionary / set / linked-list families carry.
+    //
+    // THE #7822 EXCLUSION IS KEPT. The dictionary / set / linked-list
+    // families (`bz_dict`, `bz_llist`) and the collection INTERFACE heads
+    // (`IEnumerable` / `IList` / ...) stay OUT: their `Object` view reads
+    // freed or foreign memory (#7822), so admitting them would turn today's
+    // compile error into a run-time fault.
+    //
+    // WHY NOT THE CONSOLE STREAMS (stdlib §7.4's `TextReader` /
+    // `TextWriter`): a value of either is the i32 standard-stream DESCRIPTOR,
+    // not a heap object reference, so their `this: Object` has nothing to
+    // carry (#9244's line, kept — the #10521 lane owns that head).
     return head == "StringBuilder" || head == "Array" ||
            head == "OwningArray" || head == "Stack" || head == "OwningStack" ||
            head == "Queue" || head == "OwningQueue" ||
            head == "DateTime" || head == "DateOnly" || head == "TimeOnly" ||
-           head == "Random" || head == "Stream" || head == "FileStream";
+           head == "Random" || head == "Stream" || head == "FileStream" ||
+           // fix #10529: the built-in HEAP classes (stdlib §6.1-§6.10 /
+           // §8.1 / §2.11 / §2.15 / §2.16) — the ones whose value is a heap
+           // object reference whose class slot carries the runtime descriptor.
+           head == "Mutex" || head == "Lock" || head == "Semaphore" ||
+           head == "SemaphoreToken" || head == "CancellationTokenSource" ||
+           head == "Atomic" || head == "AtomicInteger" ||
+           head == "EventSource" || head == "AsyncEventSource" ||
+           head == "SharedEventSource" || head == "TaskScope" ||
+           head == "Stopwatch" || head == "Subscription" ||
+           head == "Shared" || head == "Weak" ||
+           head == "BinarySerializer" || head == "BinaryDeserializer" ||
+           head == "JsonSerializer" || head == "JsonDeserializer" ||
+           head == "Channel" || head == "ChannelSender" ||
+           head == "TaskCompletionSource" ||
+           head == "OwningTaskCompletionSource";
 }
 
 // fix #7373 (§26.5 rule 1, §27.1, §27.7, v0.350; stdlib §9.6): the NAMED

@@ -3529,6 +3529,232 @@ bool surfaceDeclaresProperty(const ValueRecordSurface& s,
            s.properties.end();
 }
 
+// fix #10529 (§26.5 rule 1, §8.1, §8.7, stdlib §6.1-§6.10 / §8.1 / §2.11 /
+// §2.15 / §2.16, v0.361): the DECLARED instance surface of the built-in HEAP
+// CLASSES — the same idea as the value-record rows above, for the heads whose
+// value is a heap object reference.
+//
+// WHY A TABLE OF ITS OWN, and not rows in `valueRecordSurfaces()` above: that
+// table's rows are read by `builtinStubHeadHasDeclaredSurface`, which decides
+// whether a `builtinClassSym` STUB is a BUILT-IN shape or a USER shape
+// (`extensionTargetMatchesReceiver` refuses to equate the two). A row there
+// would make an `extension Mutex` head match a stub-typed `Mutex` receiver —
+// a verdict change that belongs to its own issue, not to this one. This table
+// is read ONLY by the rule-1 commitment, so the stub classification is
+// untouched.
+//
+// THE ROWS are the stdlib's own declaration blocks, transcribed member by
+// member — the same discipline the value-record rows follow, so the table and
+// the document cannot drift. The §8.1 universal instance members (`ToString`,
+// `Equals`, `GetHashCode`, `GetType`) every class inherits and the §8.7
+// generated `Dispose()` are part of each class's surface, so they are listed
+// with the class's own members.
+//
+// WHY THE HEAP CLASSES NEED IT AT ALL: §26.5 rule 1 (v0.361) — "If `x`'s
+// declared type (or any base type) *declares* any instance member named `Foo`
+// — of any arity, applicability, or accessibility — instance resolution is
+// committed and extension blocks are **never consulted** for that name on that
+// receiver." The built-in heap classes carry no user `TypeDecl`, so the
+// ordinary member walk cannot answer "does the receiver's declared type
+// declare an instance member of that name?" — the same gap the value records
+// have. fix #10529 admits these heads to the `Object`-reachability table
+// (`builtinHeadReachesObjectExtension`), and with that admission the
+// commitment is needed: an `extension Object` member of a DECLARED name (say
+// `Cancel` on a `CancellationTokenSource`) must NOT be a candidate on such a
+// receiver.
+struct HeapClassSurface {
+    std::string_view head;
+    std::vector<std::string_view> members;
+    std::vector<std::string_view> properties;
+};
+
+const std::vector<HeapClassSurface>& heapClassSurfaces() {
+    static const std::vector<HeapClassSurface> kRows = {
+        // stdlib §6.2: `public class Mutex` — Acquire(), TryAcquire(timeout),
+        // AcquireAsync(token), TryAcquireAsync(timeout, token); plus the
+        // §8.7 generated Dispose() and the §8.1 universal members.
+        {"Mutex",
+         {"Acquire", "TryAcquire", "AcquireAsync", "TryAcquireAsync", "Dispose",
+          "ToString", "Equals", "GetHashCode", "GetType"},
+         {}},
+        // stdlib §6.2: `public class Lock` — no public constructor; the
+        // §8.7 generated Dispose() (releases the held lock) is its whole
+        // instance surface.
+        {"Lock",
+         {"Dispose", "ToString", "Equals", "GetHashCode", "GetType"},
+         {}},
+        // stdlib §6.3: `public class Semaphore` — the `Mutex` shape with a
+        // permit count.
+        {"Semaphore",
+         {"Acquire", "TryAcquire", "AcquireAsync", "TryAcquireAsync", "Dispose",
+          "ToString", "Equals", "GetHashCode", "GetType"},
+         {}},
+        // stdlib §6.3: `public class SemaphoreToken` — a held permit; the
+        // §8.7 generated Dispose() returns it.
+        {"SemaphoreToken",
+         {"Dispose", "ToString", "Equals", "GetHashCode", "GetType"},
+         {}},
+        // stdlib §6.1: `public class CancellationTokenSource` — the readonly
+        // properties Token / IsCancellationRequested, the methods Cancel() /
+        // CancelAfter(delay), and the §8.7 generated Dispose(). The STATIC
+        // factories (WithCancelAfter / CreateLinked / CreateLinkedAll) are not
+        // instance members (§22.12), so they are not listed.
+        {"CancellationTokenSource",
+         {"Token", "IsCancellationRequested", "Cancel", "CancelAfter", "Dispose",
+          "ToString", "Equals", "GetHashCode", "GetType"},
+         {"Token", "IsCancellationRequested"}},
+        // stdlib §6.4: `public class Atomic<T> where T: value` — the property
+        // Value (get/set) and the methods Exchange(value) /
+        // CompareExchange(expected, replacement).
+        {"Atomic",
+         {"Value", "Exchange", "CompareExchange", "Dispose", "ToString",
+          "Equals", "GetHashCode", "GetType"},
+         {"Value"}},
+        // stdlib §6.4: `public class AtomicInteger<T> where T: value` — the
+        // `Atomic<T>` surface plus the arithmetic methods Increment() /
+        // Decrement() / Add(delta).
+        {"AtomicInteger",
+         {"Value", "Exchange", "CompareExchange", "Increment", "Decrement",
+          "Add", "Dispose", "ToString", "Equals", "GetHashCode", "GetType"},
+         {"Value"}},
+        // stdlib §6.5: `public class EventSource<T>: IEvent<T>` — Subscribe /
+        // Raise / Add / Remove, and the §8.7 generated Dispose().
+        {"EventSource",
+         {"Subscribe", "Raise", "Add", "Remove", "Dispose", "ToString",
+          "Equals", "GetHashCode", "GetType"},
+         {}},
+        // stdlib §6.5: `public class AsyncEventSource<T>: IAsyncEvent<T>` — the
+        // `EventSource<T>` shape with the async Raise.
+        {"AsyncEventSource",
+         {"Subscribe", "RaiseAsync", "Add", "Remove", "Dispose", "ToString",
+          "Equals", "GetHashCode", "GetType"},
+         {}},
+        // stdlib §6.5: `public sealed class SharedEventSource<T>:
+// ISharedEvent<T>` — the `EventSource<T>` shape.
+        {"SharedEventSource",
+         {"Subscribe", "Raise", "Add", "Remove", "Dispose", "ToString",
+          "Equals", "GetHashCode", "GetType"},
+         {}},
+        // stdlib §6.10: `public class TaskScope: IAsyncDisposable` — the
+        // readonly property Token, the methods CancelAfter(delay) / Cancel() /
+        // Spawn(body) / Join(), and the §8.7 generated Dispose().
+        {"TaskScope",
+         {"Token", "CancelAfter", "Cancel", "Spawn", "Join", "Dispose",
+          "ToString", "Equals", "GetHashCode", "GetType"},
+         {"Token"}},
+        // stdlib §8.1: `public class Stopwatch` — the readonly properties
+        // IsRunning / Elapsed / ElapsedMilliseconds and the methods Start() /
+        // Stop() / Reset(). The STATIC factory StartNew() is not an instance
+        // member (§22.12).
+        {"Stopwatch",
+         {"IsRunning", "Elapsed", "ElapsedMilliseconds", "Start", "Stop",
+          "Reset", "Dispose", "ToString", "Equals", "GetHashCode", "GetType"},
+         {"IsRunning", "Elapsed", "ElapsedMilliseconds"}},
+        // stdlib §2.11: `public class Subscription` — no public constructor;
+        // the §8.7 generated Dispose() (removes the registration) is its whole
+        // instance surface.
+        {"Subscription",
+         {"Dispose", "ToString", "Equals", "GetHashCode", "GetType"},
+         {}},
+        // stdlib §2.16: `public class Shared<T>: IDisposable where T: class` —
+        // Clone() / Get() / Downgrade().
+        {"Shared",
+         {"Clone", "Get", "Downgrade", "Dispose", "ToString", "Equals",
+          "GetHashCode", "GetType"},
+         {}},
+        // stdlib §2.16: `public class Weak<T>: IDisposable where T: class` —
+        // TryUpgrade().
+        {"Weak",
+         {"TryUpgrade", "Dispose", "ToString", "Equals", "GetHashCode",
+          "GetType"},
+         {}},
+        // stdlib §2.15: `public class BinarySerializer: ISerializer` — the
+        // stdlib §2.14 `ISerializer` surface (the class block elides it; the
+        // stdlib §1 convention "Elided interface-required members" makes those
+        // members part of the class's public contract) plus ToBytes().
+        {"BinarySerializer",
+         {"ToBytes", "WriteInt", "WriteUInt", "WriteFloat", "WriteDecimal",
+          "WriteBool", "WriteString", "WriteChar", "WriteNull", "BeginObject",
+          "WriteFieldName", "EndObject", "BeginArray", "EndArray", "Dispose",
+          "ToString", "Equals", "GetHashCode", "GetType"},
+         {}},
+        // stdlib §2.15: `public class BinaryDeserializer: IDeserializer` — the
+        // §2.14 `IDeserializer` surface.
+        {"BinaryDeserializer",
+         {"ReadInt", "ReadUInt", "ReadFloat", "ReadDecimal", "ReadBool",
+          "ReadString", "ReadChar", "TryReadNull", "BeginObject",
+          "ReadFieldName", "SkipValue", "EndObject", "BeginArray", "EndArray",
+          "Dispose", "ToString", "Equals", "GetHashCode", "GetType"},
+         {}},
+        // stdlib §2.15: `public class JsonSerializer: ISerializer` — the
+        // §2.14 `ISerializer` surface plus ToBytes() and the `override
+        // ToString()` the class block declares.
+        {"JsonSerializer",
+         {"ToBytes", "WriteInt", "WriteUInt", "WriteFloat", "WriteDecimal",
+          "WriteBool", "WriteString", "WriteChar", "WriteNull", "BeginObject",
+          "WriteFieldName", "EndObject", "BeginArray", "EndArray", "Dispose",
+          "ToString", "Equals", "GetHashCode", "GetType"},
+         {}},
+        // stdlib §2.15: `public class JsonDeserializer: IDeserializer` — the
+        // §2.14 `IDeserializer` surface.
+        {"JsonDeserializer",
+         {"ReadInt", "ReadUInt", "ReadFloat", "ReadDecimal", "ReadBool",
+          "ReadString", "ReadChar", "TryReadNull", "BeginObject",
+          "ReadFieldName", "SkipValue", "EndObject", "BeginArray", "EndArray",
+          "Dispose", "ToString", "Equals", "GetHashCode", "GetType"},
+         {}},
+        // stdlib §6.9: `public class Channel<T> where T: sendable` — the
+        // readonly properties Count / IsClosed and the methods NewSender() /
+        // Close() / Receive() / TryReceive(out item) / ReceiveAll().
+        {"Channel",
+         {"Count", "IsClosed", "NewSender", "Close", "Receive", "TryReceive",
+          "ReceiveAll", "Dispose", "ToString", "Equals", "GetHashCode",
+          "GetType"},
+         {"Count", "IsClosed"}},
+        // stdlib §6.9: `public class ChannelSender<T> where T: sendable` —
+        // Send(item) / SendAsync(item).
+        {"ChannelSender",
+         {"Send", "SendAsync", "Dispose", "ToString", "Equals", "GetHashCode",
+          "GetType"},
+         {}},
+        // stdlib §6.6: `public class TaskCompletionSource` (the non-generic
+        // form) and `public class TaskCompletionSource<T>` — the readonly
+        // property Task and the methods SetResult / SetException /
+        // SetCancelled / TrySetResult / TrySetException / TrySetCancelled.
+        {"TaskCompletionSource",
+         {"Task", "SetResult", "SetException", "SetCancelled", "TrySetResult",
+          "TrySetException", "TrySetCancelled", "Dispose", "ToString",
+          "Equals", "GetHashCode", "GetType"},
+         {"Task"}},
+        // stdlib §6.6: `public class OwningTaskCompletionSource<T> where T:
+        // class` — the `TaskCompletionSource<T>` shape.
+        {"OwningTaskCompletionSource",
+         {"Task", "SetResult", "SetException", "SetCancelled", "TrySetResult",
+          "TrySetException", "TrySetCancelled", "Dispose", "ToString",
+          "Equals", "GetHashCode", "GetType"},
+         {"Task"}},
+    };
+    return kRows;
+}
+
+const HeapClassSurface* heapClassSurfaceOf(std::string_view head) {
+    if (head.empty()) return nullptr;
+    for (const HeapClassSurface& s : heapClassSurfaces())
+        if (s.head == head) return &s;
+    return nullptr;
+}
+
+bool heapSurfaceDeclares(const HeapClassSurface& s, std::string_view member) {
+    return std::find(s.members.begin(), s.members.end(), member) !=
+           s.members.end();
+}
+
+bool heapSurfaceDeclaresProperty(const HeapClassSurface& s,
+                                  std::string_view member) {
+    return std::find(s.properties.begin(), s.properties.end(), member) !=
+           s.properties.end();
+}
+
 // fix #8047 (§26.5 rule 1, §22.6, stdlib §2.5-§2.7, v0.350): the head name
 // of a by-name built-in VALUE RECORD receiver.
 //
@@ -3641,7 +3867,14 @@ bool builtinSurfaceDeclaresMember(const TypeRef* recvTy,
     if (recvTy->kind != TypeRef::Kind::Named) return false;
     const ValueRecordSurface* s =
         valueRecordSurfaceOf(valueRecordHeadOf(recvTy));
-    return s && surfaceDeclares(*s, member);
+    if (s && surfaceDeclares(*s, member)) return true;
+    // fix #10529 (§26.5 rule 1, §8.1, §8.7, v0.361): the built-in HEAP
+    // CLASSES' declared surface (stdlib §6.1-§6.10 / §8.1 / §2.11 / §2.15 /
+    // §2.16) — the same gap the value records have, for the heads whose value
+    // is a heap object reference.
+    const HeapClassSurface* h =
+        heapClassSurfaceOf(valueRecordHeadOf(recvTy));
+    return h && heapSurfaceDeclares(*h, member);
 }
 
 // fix #7945 (§26.5 rule 1, §22.6, stdlib §3.1, v0.350): the ARITY-0
@@ -3677,7 +3910,14 @@ bool builtinSurfaceDeclaresArity0Member(const TypeRef* recvTy,
     if (recvTy->kind != TypeRef::Kind::Named) return false;
     const ValueRecordSurface* s =
         valueRecordSurfaceOf(valueRecordHeadOf(recvTy));
-    return s && surfaceDeclaresProperty(*s, member);
+    if (s && surfaceDeclaresProperty(*s, member)) return true;
+    // fix #10529 (§26.5 rule 1, §22.6, v0.361): the built-in HEAP CLASSES'
+    // arity-0 properties (stdlib §6.1's `Token` / `IsCancellationRequested`,
+    // §6.4's `Value`, §6.9's `Count` / `IsClosed`, §6.10's `Token`, §8.1's
+    // `IsRunning` / `Elapsed` / `ElapsedMilliseconds`, §6.6's `Task`).
+    const HeapClassSurface* h =
+        heapClassSurfaceOf(valueRecordHeadOf(recvTy));
+    return h && heapSurfaceDeclaresProperty(*h, member);
 }
 
 // fix #8270 (stdlib §2.1, §14.1 / §14.5, v0.355): the DECLARED type of a
@@ -4041,6 +4281,46 @@ bool builtinStreamClassDeclaresMember(const TypeRef* recvTy,
         return builtinIoSurfaceDeclares("Stream", member);
     }
     return false;
+}
+
+// fix #10529 (§26.5 rule 1, §8.1, §8.7, stdlib §6.1-§6.10 / §8.1 / §2.11 /
+// §2.15 / §2.16, v0.361): the §26.5 rule-1 test for a built-in HEAP-CLASS
+// receiver — does the receiver's OWN stdlib-declared surface declare this
+// member name?
+//
+// §26.5 rule 1 (v0.361): "If `x`'s declared type (or any base type) *declares*
+// any instance member named `Foo` — of any arity, applicability, or
+// accessibility — instance resolution is committed and extension blocks are
+// **never consulted** for that name on that receiver." A built-in heap class's
+// declared type is the stdlib's own class block (stdlib §6.2's `Mutex`,
+// §6.1's `CancellationTokenSource`, §6.4's `Atomic<T>`, §6.5's
+// `EventSource<T>`, §6.10's `TaskScope`, §8.1's `Stopwatch`, §2.11's
+// `Subscription`, §2.15's `BinarySerializer`, §2.16's `Shared<T>`, ...), and
+// `Object` — their base (§2, §12) — declares the universal members (§8.1).
+// So an extension member of one of those NAMES is not a candidate on such a
+// receiver — instance resolution is committed to the declared member.
+//
+// WHY IT IS NEEDED NOW. The built-in heap classes had NO rule-1 commitment
+// because the `Object`-reachability table (`builtinHeadReachesObjectExtension`)
+// did not admit them, so no extension could reach such a receiver at all.
+// fix #10529 admits them, and with them the commitment is needed: MEASURED on
+// the reachability-table change ALONE, an `extension Object { method Cancel():
+// int => 77; }` bound `c.Cancel()` on a `CancellationTokenSource` receiver —
+// where stdlib §6.1 declares `Cancel` — and the declared member lost to the
+// extension.
+//
+// SCOPE. The built-in HEAP CLASSES only: the value records, the collection
+// heads and the built-in STREAM classes have their own commitments
+// (`builtinSurfaceDeclaresMember`, `concreteCollectionSurfaces`,
+// `builtinStreamClassDeclaresMember`), and a USER class of the same name keeps
+// its own declaration and its own surface (the null-declaration test excludes
+// it — the same test `builtinIoClassReceiverType` asks for).
+bool builtinHeapClassDeclaresMember(const TypeRef* recvTy,
+                                     std::string_view member) {
+    if (!recvTy || recvTy->kind != TypeRef::Kind::Named || recvTy->declaration)
+        return false;
+    const HeapClassSurface* h = heapClassSurfaceOf(recvTy->headName());
+    return h && heapSurfaceDeclares(*h, member);
 }
 
 // fix #9184: the check itself. Asked for every member access, so it is
@@ -4425,6 +4705,16 @@ void ExprTC::resolveMemberAccessWithRule1(const ast::MemberAccessExpr& ma) {
         if (!t->declaration || isUserDeclaredTypeSym(t->declaration))
             return false;
         const std::string_view head = t->declaration->name;
+        // fix #10529 (§26.5 rule 1, §8.1, §8.7, v0.361): the built-in HEAP
+        // CLASSES' declared surface — read BEFORE the
+        // `builtinStubHeadHasDeclaredSurface` gate below, because that gate
+        // asks "is this stub a built-in shape?", and the heap classes'
+        // admission to the `Object`-reachability table
+        // (`builtinHeadReachesObjectExtension`) is what makes their stubs
+        // built-in shapes — a question this lane does not answer (it would
+        // change which extension heads match a stub-typed receiver).
+        if (const HeapClassSurface* h = heapClassSurfaceOf(head))
+            if (heapSurfaceDeclares(*h, ma.member)) return true;
         if (!builtinStubHeadHasDeclaredSurface(head)) return false;
         if (const ValueRecordSurface* s = valueRecordSurfaceOf(head))
             if (surfaceDeclares(*s, ma.member)) return true;
@@ -4444,6 +4734,14 @@ void ExprTC::resolveMemberAccessWithRule1(const ast::MemberAccessExpr& ma) {
                 const ValueRecordSurface* s =
                     valueRecordSurfaceOf(recvTy->headName());
                 commits = s && surfaceDeclares(*s, ma.member);
+                // fix #10529 (§26.5 rule 1, §8.1, §8.7, v0.361): the built-in
+                // HEAP CLASSES' declared surface (stdlib §6.1-§6.10 / §8.1 /
+                // §2.11 / §2.15 / §2.16).
+                if (!commits) {
+                    const HeapClassSurface* h =
+                        heapClassSurfaceOf(recvTy->headName());
+                    commits = h && heapSurfaceDeclares(*h, ma.member);
+                }
             } else if (recvTy->kind == TypeRef::Kind::Named) {
                 commits = builtinStubCommits(recvTy);
             }
