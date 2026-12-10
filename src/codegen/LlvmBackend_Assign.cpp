@@ -2384,11 +2384,23 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
             const sema::TypeRef* elemTyRef =
                 (recvTy && !recvTy->genericArgs.empty())
                 ? recvTy->genericArgs[0] : nullptr;
-            if (elemTyRef && isNullableValueTy(elemTyRef)) {
-                llvm::StructType* expected = nullableValueStructTy(elemTyRef);
+            // fix #10497 / §7.2 / §14.1 / §3.6 (v0.361): the element's
+            // nullable-VALUE type is resolved through the active
+            // monomorphization (nullableElemValueType — the ONE resolver, the
+            // same one `ensureNullableElementValue` uses), so a `T?` element
+            // at a VALUE-type instantiation is the CONCRETE carrier
+            // (`{i8 hasValue, int}`) and not the bare `T`. Without it the
+            // slot below was allocated from the BARE value's type while the
+            // runtime copied the CARRIER's size — the issue's `3` for a stored
+            // `42`, and an ASan stack-buffer-overflow in the same memcpy.
+            sema::TypeRef elemTyBuf;
+            const sema::TypeRef* elemValueTy =
+                nullableElemValueType(elemTyRef, elemTyBuf);
+            if (elemValueTy) {
+                llvm::StructType* expected = nullableValueStructTy(elemValueTy);
                 if (expected && val->getType() != expected) {
                     if (val->getType()->isPointerTy())
-                        val = nullableValueNull(elemTyRef);  // null → tagged null
+                        val = nullableValueNull(elemValueTy);  // null → tagged null
                     else {
                         // fix #5078 (§5.1 "Nullable conversions", v0.307):
                         // `val` may ALREADY be the tagged `{i8, S}` struct of
@@ -2446,7 +2458,7 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
                             val = coerceNumericToType(
                                 val, payloadTy,
                                 valueExpr && isUnsignedTargetExpr(*valueExpr));
-                        val = wrapNullableValue(elemTyRef, val);  // scalar → {1, val}
+                        val = wrapNullableValue(elemValueTy, val);  // scalar → {1, val}
                         }
                     }
                 }
@@ -7036,13 +7048,20 @@ bool Emitter::lowerCollectionIndexerCompound(const ast::AssignmentStmt& as) {
     // --- Lift nullable-value-typed result (mirrors lowerCollectionIndexerSet
     //     fix #455 / §4.5). ---
     {
-        if (elemTyRef && isNullableValueTy(elemTyRef)) {
-            llvm::StructType* expected = nullableValueStructTy(elemTyRef);
+        // fix #10497 / §7.2 / §14.1 / §3.6 (v0.361): the SAME ONE resolver
+        // the plain indexer-set lift uses (nullableElemValueType), so a `T?`
+        // element at a VALUE-type instantiation is lifted into the CONCRETE
+        // carrier here too.
+        sema::TypeRef elemTyBuf;
+        const sema::TypeRef* elemValueTy =
+            nullableElemValueType(elemTyRef, elemTyBuf);
+        if (elemValueTy) {
+            llvm::StructType* expected = nullableValueStructTy(elemValueTy);
             if (expected && newVal->getType() != expected) {
                 if (newVal->getType()->isPointerTy())
-                    newVal = nullableValueNull(elemTyRef);
+                    newVal = nullableValueNull(elemValueTy);
                 else
-                    newVal = wrapNullableValue(elemTyRef, newVal);
+                    newVal = wrapNullableValue(elemValueTy, newVal);
             }
         }
     }

@@ -76894,13 +76894,15 @@ llvm::Value* Emitter::coerceCollectionLiteralElementToTarget(
         const ast::Expr* elemExpr) {
     if (!ev || !elemRef) return ev;
     // --- half 1: the nullable-value carrier (#10095) ----------------------
-    const sema::TypeRef* elemForCarrier = elemRef;
+    // fix #10497 (§7.2 / §14.1 / §3.6, v0.361): the carrier's element type is
+    // resolved through the ONE resolver (`nullableElemValueType`), so this
+    // literal path and the indexer-set path (LlvmBackend_Assign.cpp) decide
+    // "is this element a nullable VALUE type, and with which payload" the
+    // SAME way — the #10095 rule, stated once.
     sema::TypeRef concreteCarrier;
-    if (elemRef->nullable && !isNullableValueTy(elemRef)) {
-        if (nullableTypeParamConcrete(elemRef, concreteCarrier))
-            elemForCarrier = &concreteCarrier;
-    }
-    if (elemForCarrier && isNullableValueTy(elemForCarrier)) {
+    const sema::TypeRef* elemForCarrier =
+        nullableElemValueType(elemRef, concreteCarrier);
+    if (elemForCarrier) {
         llvm::StructType* expected = nullableValueStructTy(elemForCarrier);
         if (expected && ev->getType() != expected) {
             ev = ev->getType()->isPointerTy()

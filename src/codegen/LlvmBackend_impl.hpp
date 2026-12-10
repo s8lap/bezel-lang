@@ -9443,6 +9443,52 @@ private:
         return v;
     }
 
+    // fix #10497 / §7.2 / §14.1 / §3.6 (v0.361): the ONE resolver for a
+    // COLLECTION ELEMENT's nullable-VALUE type AT THE CURRENT INSTANTIATION.
+    //
+    // A collection's element type inside a generic body is written `T?` — a
+    // NULLABLE BARE TYPE PARAMETER. `isNullableValueTy` cannot classify that
+    // shape (the parameter resolves to no known value type until the active
+    // monomorphization binds it), so a site that decides the element's SLOT
+    // REPRESENTATION from `isNullableValueTy(elemTyRef)` alone reads "not a
+    // nullable value" and keeps the BARE `T` value — while the runtime copies
+    // the ELEMENT SIZE, which is the CARRIER's (`{i8 hasValue, T}`).
+    //
+    // MEASURED (issue #10497): a generic class `H<T>` with an `Array<T?>`
+    // field, instantiated at `int`, stored `ys![1] := v` through the indexer
+    // setter, which allocated the element slot from the BARE `i32` value and
+    // then `bz_array_set(..., esz = 8)` copied EIGHT bytes out of that FOUR-byte
+    // stack slot (ASan: stack-buffer-overflow in `memcpy`). The read-back then
+    // took the payload's low byte as the hasValue tag and the slot's garbage
+    // as the payload — `3` for a stored `42` — and at `double` the tag byte
+    // was 0, so the element read back as `null`.
+    //
+    // The resolution is the #569 mechanism (`nullableTypeParamConcrete` over the
+    // active `genericSubstSemaTy_`): `T?` -> the CONCRETE `int?`, whose
+    // carrier is `{i8 hasValue, i32}` — the SAME carrier the element SIZE
+    // (`collectionElemSize`) and the indexer-get LOAD (`lowerTypeRef`) already
+    // use at this instantiation. So the element's store and its load agree.
+    //
+    // Returns the concrete nullable-value type (a copy in `buf`) when the
+    // element IS one at this instantiation; nullptr otherwise — a reference
+    // element (a nullable reference is a plain pointer, §7.1), a plain value
+    // element, or a parameter with no active binding (the erased template
+    // body, whose placeholder carrier `lowerTypeRef` already fixes).
+    const sema::TypeRef* nullableElemValueType(const sema::TypeRef* elemTyRef,
+                                                sema::TypeRef& buf) {
+        if (!elemTyRef) return nullptr;
+        if (isNullableValueTy(elemTyRef)) return elemTyRef;
+        // fix #569 / §14.1: a BARE nullable type parameter (`T?`) inside a
+        // monomorphized body — resolve it through the active substitution.
+        if (elemTyRef->nullable &&
+            elemTyRef->kind == sema::TypeRef::Kind::Named &&
+            !elemTyRef->declaration && !genericSubstSemaTy_.empty() &&
+            nullableTypeParamConcrete(elemTyRef, buf) &&
+            isNullableValueTy(&buf))
+            return &buf;
+        return nullptr;
+    }
+
     // fix #455 / §4.5, extracted for fix #4579 (§4.6 / §7.2, v0.306): lift a
     // lowered element value `v` into the tagged `{i8 hasValue, T value}` struct
     // an element of nullable-VALUE type `elemTyRef` occupies, so the alloca the
@@ -9465,18 +9511,11 @@ private:
                                             llvm::Value* v) {
         if (!elemTyRef || !v) return v;
         sema::TypeRef nvBuf;
-        const sema::TypeRef* nvTy = nullptr;
-        if (isNullableValueTy(elemTyRef)) {
-            nvTy = elemTyRef;
-        } else if (elemTyRef->nullable &&
-                   elemTyRef->kind == sema::TypeRef::Kind::Named &&
-                   !elemTyRef->declaration && !genericSubstSemaTy_.empty()) {
-            // fix #569 / §14.1: a BARE nullable type parameter (`T?`) inside a
-            // monomorphized body — resolve it through the active substitution.
-            if (nullableTypeParamConcrete(elemTyRef, nvBuf) &&
-                isNullableValueTy(&nvBuf))
-                nvTy = &nvBuf;
-        }
+        // fix #10497 (§7.2 / §14.1 / §3.6, v0.361): the element's
+        // nullable-VALUE type comes from the ONE resolver
+        // (nullableElemValueType), so this lift and the indexer-set lift
+        // (LlvmBackend_Assign.cpp) resolve the `T?` element the SAME way.
+        const sema::TypeRef* nvTy = nullableElemValueType(elemTyRef, nvBuf);
         if (!nvTy) return v;
         llvm::StructType* expected = nullableValueStructTy(nvTy);
         if (!expected || v->getType() == expected) return v;
