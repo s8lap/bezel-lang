@@ -319,7 +319,13 @@ DeclLessBuiltinIfaceConformance candidateConformsToDeclLessBuiltinIface(
 //     does NOT conform: another primitive (`int` at `IComparable<long>`), a
 //     stdlib value builtin (`int` at `IComparable<TimeSpan>`), or any other
 //     concrete named type — the interfaces are INVARIANT, so `int` is not an
-//     `IComparable<TimeSpan>`;
+//     `IComparable<TimeSpan>`; and the ROOT CLASS `Object` at ANY
+//     instantiation of the comparison family — it conforms to NOTHING (§8.1:
+//     it lists no interface in its inheritance clause; stdlib §9 declares no
+//     `Object` record, so its standard-library declaration lists no interface;
+//     stdlib §2.8: "no `IComparable<Object>`/`IEquatable<Object>` view of
+//     them exists"), so the answer does not depend on the instantiation
+//     (fix #10472);
 //   * `Defer` — the question is not this predicate's to answer: the bound's
 //     argument is an OPEN type-parameter marker (`where S: IComparable<T>`),
 //     whose substitution may be this primitive, or the bound's head is not one

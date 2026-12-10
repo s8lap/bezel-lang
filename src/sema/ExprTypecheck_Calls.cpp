@@ -536,8 +536,13 @@ static bool bareBoundSubstitutionRejects(const TypeRef* arg,
 // interfaces only as its stdlib declaration lists them
 // (`primitiveConformsToStdlibIface`, sema/TypeBoundConformance.hpp), the
 // same answers the direct-bound arm reads. Rejects only when the primitive
-// PROVABLY does not conform; an open generic argument, `Object` or any
-// undecided shape stays deferred.
+// PROVABLY does not conform; an open generic argument or any undecided shape
+// stays deferred.
+//
+// fix #10472 (§14.2 *Interface conformance* rules 1 and 5, §8.1, stdlib §2.8
+// / §2.9 / §9, v0.361): `Object` is no longer one of the deferred shapes —
+// the SHARED predicate answers REJECTS for it (it conforms to nothing), so
+// this reader reads that ONE answer.
 //
 // fix #10549 (§14.2 *Type-parameter bounds*, v0.361):
 // the COMPARISON-INTERFACE arm reads the SHARED three-valued predicate
@@ -577,9 +582,22 @@ static bool primitiveRejectedByBuiltinInterfaceSubstitution(
     const TypeRef* arg, const TypeRef* u) {
     if (!arg || !u || arg->kind != TypeRef::Kind::Primitive || arg->nullable)
         return false;
-    if (arg->primitive == PrimitiveType::None ||
-        arg->primitive == PrimitiveType::Object)
-        return false;
+    if (arg->primitive == PrimitiveType::None) return false;
+    // fix #10472 (spec §14.2 *Interface conformance* rules 1 and 5, §8.1,
+    // stdlib §2.8 / §2.9 / §9, v0.361): the root class `Object` is NO LONGER
+    // an undecided shape here. It was deferred because the tables could not
+    // decide it (#8777); the SHARED predicate now answers REJECTS for it —
+    // `Object` conforms to NOTHING (§8.1: it lists no interface in its
+    // inheritance clause; stdlib §9 declares no `Object` record, so its
+    // standard-library declaration lists no interface; stdlib §2.8: "no
+    // `IComparable<Object>`/`IEquatable<Object>` view of them exists") — so
+    // this reader reads that ONE answer, and the four §14.2 / §26.5.1 sites
+    // cannot drift apart.
+    //
+    // The DECLARATION-LESS iteration family keeps its own `Object` guard
+    // (`primitiveRejectedByDeclLessIterationIface`, TypeRef.hpp): that
+    // predicate answers a different question and defers `Object` on its own.
+    //
     // narrow #8796 (§14.2, stdlib §9.6, v0.359): U := a declaration-less
     // built-in iteration interface (`IEnumerable<int>`), decided by the ONE
     // predicate the type-instantiation site reads too (TypeRef.hpp).

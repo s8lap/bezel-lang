@@ -13820,6 +13820,43 @@ static PrimStdlibIfaceConformance primitiveConformsToStaticAbstractionIface(
 // The concrete/concrete question is asked of the ARGUMENT alone, so it needs
 // no conformance walk — the standard library's own declaration table IS the
 // authority (stdlib §9), exactly as §14.2 rule 5 says.
+//
+// fix #10472 (spec §14.2 *Interface conformance* rules 1 and 5, §8.1, stdlib
+// §2.8 / §2.9 / §9, v0.361): the ROOT CLASS `Object` conforms to NOTHING, so
+// it fails the COMPARISON family at every instantiation.
+//
+//   * §8.1 declares `public class Object` with NO inheritance clause and NO
+//     `CompareTo`, so rule 1 ("T is a class that lists I (or any interface
+//     extending I) in its inheritance clause …") does not admit it;
+//   * `Object` is modelled here as a PRIMITIVE lookup key
+//     (`PrimitiveType::Object` — "§4 Object class — treated as a primitive
+//     lookup key", TypeRef.hpp), so rule 5 ("T is a primitive. A primitive
+//     conforms to the interfaces its standard-library declaration lists …") is
+//     the second rule that refuses it: stdlib §9 declares NO `Object` record
+//     at all, so its standard-library declaration lists NO interface;
+//   * stdlib §2.8 (line 556) closes the other door — "no
+//     `IComparable<Object>`/`IEquatable<Object>` view of them exists" — and
+//     §2.9 (line 567) says the same of the equality pair.
+//
+// The answer therefore does NOT depend on the bound's instantiation, and this
+// is the ONE place that says so: the four §14.2 / §26.5.1 sites that read
+// this predicate (the type-NAMING site, the type-argument CALL site, the
+// §14.2 *type-parameter bounds* reader and the §26.5.1 applicability filter)
+// cannot drift apart.
+//
+// WHY IT IS AN ARM HERE AND NOT IN #1867's HISTORICAL TABLE. The table decides
+// the comparison family by an OWN-TYPE rule — "the single generic argument
+// must be exactly the primitive itself" — which is right for every primitive
+// the standard library declares (stdlib §9), and WRONG for `Object`,
+// whose standard-library declaration lists no interface at all. The table is
+// read FIRST, so the arm has to precede it.
+//
+// The two heads no primitive conforms to at all (`IEqualityComparer` /
+// `IReadOnlySpan`) need no arm of their own: the table already rejects them
+// for EVERY primitive. The STATIC ABSTRACTIONS (stdlib §2.19) need none
+// either: their own table above answers REJECTS for `Object` (it conforms to
+// none of the three). A head this predicate does not answer for keeps its own
+// verdict (DEFER) — the contract the declaration states.
 PrimStdlibIfaceConformance primitiveConformsToStdlibIface(
     PrimitiveType p, std::string_view ifaceHead,
     const std::vector<TypeRef*>& boundArgs) {
@@ -13829,6 +13866,12 @@ PrimStdlibIfaceConformance primitiveConformsToStdlibIface(
         ifaceHead == "IParsable")
         return primitiveConformsToStaticAbstractionIface(p, ifaceHead,
                                                          boundArgs);
+    // fix #10472 (§14.2 rules 1 and 5, §8.1, stdlib §2.8 / §2.9 / §9): the
+    // root class conforms to nothing, so it satisfies neither comparison
+    // interface at any instantiation.
+    if (p == PrimitiveType::Object &&
+        (ifaceHead == "IComparable" || ifaceHead == "IEquatable"))
+        return PrimStdlibIfaceConformance::Rejects;
     // The historical table first: it decides the heads it knows and the
     // primitive-argument case outright.
     switch (primitiveConformsToBuiltinInstanceIface(p, ifaceHead, boundArgs)) {
