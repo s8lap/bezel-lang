@@ -7294,9 +7294,10 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 return ncPhi;
             }
         }
-        // fix #8614 (§7.5, stdlib §4.1 / §4.2, v0.360): `c?.IsReadOnly` on a
-        // collection INTERFACE receiver — the `?.` twin of the `.` spelling's
-        // #7017 read.
+        // fix #8614 (§7.5, stdlib §4.1 / §4.2, v0.360) + fix #9162 (§7.5,
+        // stdlib §4.4-§4.8 / §4.10, v0.361): `c?.IsReadOnly` on a collection
+        // INTERFACE head that DECLARES the property, and `xs?.IsReadOnly` /
+        // `xs?.Capacity` on a CONCRETE collection head that DECLARES it.
         //
         // THE DEFECT. A NullCondMemberExpr is a DISTINCT AST node, so the `.`
         // form's #7017 arm (the MemberAccessExpr arm that lowers
@@ -7304,7 +7305,9 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
         // `IOwningList` to the constant `false`) never ran, and the access
         // lowered to NOTHING: the enclosing statement emitted nothing at all —
         // the `internal:` #3079 "failed to lower" warning and an empty stdout
-        // (issue #8614).
+        // (issue #8614). The CONCRETE heads have their own `.`-form arms
+        // (the `IsReadOnly` constant at ~L10396 and the `Capacity` read at
+        // ~L11123), and a `?.` access reaches neither.
         //
         // THE RULE. §7.5 (v0.360): "`x?.M` returns null if `x` is null;
         // otherwise it performs the access. The result type is always
@@ -7313,7 +7316,9 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
         // standard library currently ships no read-only `ICollection<T>`
         // implementation" — the same constant the `.` spelling answers, and
         // §4.2's owning pair is implemented by the owning standard
-        // collections, whose `IsReadOnly` is `false` as well.
+        // collections, whose `IsReadOnly` is `false` as well. stdlib §4.4 /
+        // §4.5 declare `Capacity: int` on the two array types, and the `.`
+        // spelling's arm reads it through `bz_array_capacity`.
         //
         // Lower the receiver ONCE (§7.5: "the receiver is evaluated first; if
         // it is null the access does not occur"); a null receiver yields null,
@@ -7321,16 +7326,33 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
         // whose target is a pinned placeholder carrying the already-lowered
         // receiver (the #6024 / #7423 pattern) — so the two spellings of ONE
         // member cannot disagree about the value.
-        if (nm->member == "IsReadOnly" && ctx_.exprSymbol(e) == nullptr) {
+        if ((nm->member == "IsReadOnly" || nm->member == "Capacity") &&
+            ctx_.exprSymbol(e) == nullptr) {
             const sema::TypeRef* ncIroRcvTy = ctx_.exprType(*nm->target);
             const sema::TypeRef* ncIroResTy = ctx_.exprType(e);
+            // The CONCRETE heads that DECLARE the property — the same set the
+            // `.` form's own arms answer (the `IsReadOnly` constant at ~L10396
+            // and the `Capacity` read at ~L11123), so the two spellings
+            // cannot disagree about WHICH head declares it.
+            const bool ncIroConcrete =
+                nm->member == "Capacity"
+                    ? (ncIroRcvTy->headName() == "Array" ||
+                       ncIroRcvTy->headName() == "OwningArray")
+                    : (ncIroRcvTy->headName() == "Array" ||
+                       ncIroRcvTy->headName() == "OwningArray" ||
+                       ncIroRcvTy->headName() == "LinkedList" ||
+                       ncIroRcvTy->headName() == "OwningLinkedList" ||
+                       ncIroRcvTy->headName() == "Dictionary" ||
+                       ncIroRcvTy->headName() == "Set" ||
+                       ncIroRcvTy->headName() == "OwningSet");
             if (ncIroRcvTy &&
                 ncIroRcvTy->kind == sema::TypeRef::Kind::Named &&
                 !ncIroRcvTy->declaration &&
                 (ncIroRcvTy->headName() == "ICollection" ||
                  ncIroRcvTy->headName() == "IList" ||
                  ncIroRcvTy->headName() == "IOwningCollection" ||
-                 ncIroRcvTy->headName() == "IOwningList") &&
+                 ncIroRcvTy->headName() == "IOwningList" ||
+                 ncIroConcrete) &&
                 ncIroResTy && ncIroResTy->nullable &&
                 isNullableValueTy(ncIroResTy)) {
                 llvm::Value* ncIroRecv = lowerExpr(*nm->target);
@@ -7366,7 +7388,11 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 llvm::Value* ncIroInner = lowerExpr(*ncIroDotted);
                 exprValueOverride_.erase(ncIroKey);
                 nullCondCountSynth_.push_back(std::move(ncIroDotted));
-                if (!ncIroInner || !ncIroInner->getType()->isIntegerTy(1))
+                // `IsReadOnly` is a `bool` (i1) and `Capacity` an `int` (i32) —
+                // the `.` form's own arms' value types (§4.1 / §4.4 / §4.5).
+                if (!ncIroInner ||
+                    (!ncIroInner->getType()->isIntegerTy(1) &&
+                     !ncIroInner->getType()->isIntegerTy(32)))
                     return nullptr;
                 llvm::Value* ncIroWrapped =
                     wrapNullableValue(ncIroResTy, ncIroInner);
@@ -7378,6 +7404,89 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                                       ncIroEntryBB);
                 ncIroPhi->addIncoming(ncIroWrapped, ncIroAccessEnd);
                 return ncIroPhi;
+            }
+        }
+        // fix #9162 (§7.5, §26.5 rule 2, stdlib §4.8 / §4.9, v0.361): the `?.`
+        // spelling of the `Keys` / `Values` PROPERTY of a `Dictionary<K, V>` /
+        // `OwningDictionary<K, V>` receiver — the `?.` twin of the `.`
+        // spelling's own read.
+        //
+        // THE DEFECT. stdlib §4.8 declares
+        //
+        //     public readonly property Keys: IReadOnlyCollection<K>;
+        //     public readonly property Values: IReadOnlyCollection<V>;
+        //
+        // and the `.` spelling PERFORMS the read (the `emitDictKeysSnapshot`
+        // / #556 `Values` arms, which mint the snapshot array the compiler
+        // represents the view with). The `?.` spelling reached NO typing arm:
+        // the `?.` node stayed UNTYPED, codegen lowered the access to
+        // nothing, and the enclosing statement was DROPPED behind the #2434 /
+        // #3079 warnings (exit 0, empty stdout) — a silent drop where the
+        // `.` spelling performs the access (§7.5: "`x?.M` returns null if `x`
+        // is null; otherwise it performs the access. The result type is always
+        // nullable").
+        //
+        // THE FIX. Lower the receiver ONCE (§7.5: "the receiver is evaluated
+        // first; if it is null the access does not occur"); a null receiver
+        // yields null, otherwise the `.` form's OWN lowering runs on a
+        // synthetic `.` node whose target is a pinned placeholder carrying the
+        // already-lowered receiver (the #6024 / #7423 / #8614 pattern) — so
+        // the two spellings of ONE member cannot disagree about the value.
+        // The result is a REFERENCE (the snapshot array), so §7.5's nullable
+        // form is the null pointer itself — the same representation the `.`
+        // spelling's reference results use.
+        if ((nm->member == "Keys" || nm->member == "Values") &&
+            ctx_.exprSymbol(e) == nullptr && nm->target) {
+            const sema::TypeRef* ncKvResTy = ctx_.exprType(e);
+            const sema::TypeRef* ncKvRcvTy = ctx_.exprType(*nm->target);
+            if (ncKvResTy && ncKvRcvTy &&
+                ncKvRcvTy->kind == sema::TypeRef::Kind::Named &&
+                !ncKvRcvTy->declaration && ncKvResTy->nullable &&
+                ncKvResTy->kind == sema::TypeRef::Kind::Named &&
+                isDictTypeName(ncKvRcvTy)) {
+                llvm::Value* ncKvRecv = lowerExpr(*nm->target);
+                if (!ncKvRecv || !ncKvRecv->getType()->isPointerTy())
+                    return nullptr;
+                auto* ncKvEntryBB = builder_.GetInsertBlock();
+                auto* ncKvAccessBB = llvm::BasicBlock::Create(
+                    llvm_, "nckv.access", currentFn_);
+                auto* ncKvEndBB = llvm::BasicBlock::Create(
+                    llvm_, "nckv.end", currentFn_);
+                builder_.CreateCondBr(
+                    builder_.CreateICmpEQ(
+                        ncKvRecv, llvm::ConstantPointerNull::get(ptrTy())),
+                    ncKvEndBB, ncKvAccessBB);
+                builder_.SetInsertPoint(ncKvAccessBB);
+                auto ncKvPlaceholder = std::make_unique<ast::IdentifierExpr>();
+                ncKvPlaceholder->name = "<nullcond-receiver>";  // #6681
+                sema::TypeRef* ncKvPlaceholderTy =
+                    ctx_.makeTypeRef(*ncKvRcvTy);
+                ncKvPlaceholderTy->nullable = false;
+                ctx_.setExprType(ncKvPlaceholder.get(), ncKvPlaceholderTy);
+                exprValueOverride_[ncKvPlaceholder.get()] = ncKvRecv;
+                const ast::Expr* ncKvKey = ncKvPlaceholder.get();
+                auto ncKvDotted = std::make_unique<ast::MemberAccessExpr>();
+                ncKvDotted->span = e.span;
+                ncKvDotted->member = nm->member;
+                ncKvDotted->target = std::move(ncKvPlaceholder);
+                // The `.` form's own type: the member's DECLARED type
+                // (non-nullable); §7.5's nullable is applied to the RESULT.
+                sema::TypeRef* ncKvDotTy = ctx_.makeTypeRef(*ncKvResTy);
+                ncKvDotTy->nullable = false;
+                ctx_.setExprType(ncKvDotted.get(), ncKvDotTy);
+                llvm::Value* ncKvInner = lowerExpr(*ncKvDotted);
+                exprValueOverride_.erase(ncKvKey);
+                nullCondCountSynth_.push_back(std::move(ncKvDotted));
+                if (!ncKvInner || !ncKvInner->getType()->isPointerTy())
+                    return nullptr;
+                auto* ncKvAccessEnd = builder_.GetInsertBlock();
+                builder_.CreateBr(ncKvEndBB);
+                builder_.SetInsertPoint(ncKvEndBB);
+                auto* ncKvPhi = builder_.CreatePHI(ptrTy(), 2);
+                ncKvPhi->addIncoming(llvm::ConstantPointerNull::get(ptrTy()),
+                                     ncKvEntryBB);
+                ncKvPhi->addIncoming(ncKvInner, ncKvAccessEnd);
+                return ncKvPhi;
             }
         }
         // fix #9602 (§7.5 / §7.7 / §27.6, v0.360): `hn?.M` where M is an

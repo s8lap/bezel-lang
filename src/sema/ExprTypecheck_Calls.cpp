@@ -57245,10 +57245,53 @@ void ExprTC::resolveNullCondMember(const ast::NullCondMemberExpr& nm) {
         &nm != calleeOfCallCtx_ && nm.member == "IsReadOnly" &&
         recvTyForDiag->kind == TypeRef::Kind::Named &&
         !recvTyForDiag->declaration &&
-        isDocumentedBuiltinCollectionMember(recvTyForDiag->headName(),
-                                            "IsReadOnly")) {
+        // fix #9162 (§7.5, stdlib §4.4-§4.8 / §4.10, v0.361): the CONCRETE
+        // collection heads that declare `IsReadOnly` join the four interface
+        // heads here. The `.` spelling PERFORMS the read on them (codegen's
+        // #7017 arm lowers it to the constant `false`, stdlib §4.1: "`IsReadOnly`
+        // is `false` for every standard collection implementing
+        // `ICollection<T>`"), while the `?.` spelling reached NO typing arm:
+        // the node stayed UNTYPED and codegen dropped the access behind the
+        // #2434 / #3079 warnings — a silent drop where the `.` spelling
+        // performs the read (§7.5: "otherwise it performs the access"). The
+        // head set is the per-head table the `.` spelling reads
+        // (`concreteCollectionSurfaces`), so the two spellings cannot drift
+        // apart about WHICH head declares the property.
+        (isDocumentedBuiltinCollectionMember(recvTyForDiag->headName(),
+                                            "IsReadOnly") ||
+         isDocumentedConcreteCollectionMember(recvTyForDiag->headName(),
+                                             "IsReadOnly"))) {
         ctx_.setExprType(
             &nm, ctx_.primitiveTypeRef(PrimitiveType::Bool,
+                                       /*nullable=*/true));
+        return;
+    }
+    // fix #9162 (§7.5, stdlib §4.4 / §4.5, v0.361): `xs?.Capacity` on an
+    // `Array<T>` / `OwningArray<T>` receiver — the CONCRETE twin of the `?.`
+    // `Count` / `Length` arm above.
+    //
+    // stdlib §4.4 / §4.5 declare `public property Capacity: int;` on the two
+    // array types; the `.` spelling types and lowers the read (codegen's
+    // `bz_array_capacity` call), while the `?.` spelling reached NO typing
+    // arm: the node stayed UNTYPED and codegen dropped the access behind the
+    // #2434 / #3079 warnings. §7.5: "`x?.M` returns null if `x` is null;
+    // otherwise it performs the access. The result type is always nullable" —
+    // so the `?.` spelling PERFORMS the same read the `.` spelling does, and
+    // its result is `int?`.
+    //
+    // The head set is the per-head table the `.` spelling reads
+    // (`concreteCollectionSurfaces`) — the two rows that declare `Capacity`
+    // are `Array` (§4.4) and `OwningArray` (§4.5).
+    if (!member && recvTyForDiag && currentCallArity_ <= 0 &&
+        nm.member == "Capacity" &&
+        recvTyForDiag->kind == TypeRef::Kind::Named &&
+        !recvTyForDiag->declaration && recvTyForDiag->astNode &&
+        recvTyForDiag->astNode->name &&
+        !recvTyForDiag->astNode->name->parts.empty() &&
+        isDocumentedConcreteCollectionMember(recvTyForDiag->headName(),
+                                             "Capacity")) {
+        ctx_.setExprType(
+            &nm, ctx_.primitiveTypeRef(PrimitiveType::Int,
                                        /*nullable=*/true));
         return;
     }
@@ -57713,7 +57756,23 @@ void ExprTC::resolveNullCondMember(const ast::NullCondMemberExpr& nm) {
                 // tracked as a follow-up. Until then these members fall
                 // through to the #3155 member-not-found mirror, exactly as
                 // they did before #3376.
-                if (cn == "Array" &&
+                //
+                // fix #9162 (§7.5 rule 2, §26.5 rule 2, §27.6, v0.361): the
+                // materializer typing is the CALL form's alone. The BARE form
+                // (`a?.Sorted` with no argument list) is a METHOD REFERENCE,
+                // and the `.` spelling REFUSES it (§27.6, #2470/#2492: "a bare
+                // reference to `Sorted` … is not yet supported on `Array<T>`")
+                // — there is no function value to form for these members.
+                // Typing the bare form here made the `?.` spelling ACCEPT a
+                // shape the `.` spelling refuses, and codegen has no lowering
+                // for it: the access degraded to a zero-initialized slot
+                // behind #2434's warning (exit 0, empty stdout) — a SILENT
+                // DROP where the `.` spelling refuses. Gating the arm on the
+                // CALL form lets the bare form fall through to the `?.` TWIN
+                // arm below, which asks the `.` resolver and KEEPS ITS
+                // REFUSAL (§7.5 rule 2 / §26.5 rule 2: the two spellings of
+                // one member answer alike).
+                if (cn == "Array" && &nm == calleeOfCallCtx_ &&
                     (nm.member == "Sorted" || nm.member == "Reversed" ||
                      nm.member == "Slice" || nm.member == "ToArray")) {
                     isMaterializer = true;
@@ -57949,6 +58008,144 @@ void ExprTC::resolveNullCondMember(const ast::NullCondMemberExpr& nm) {
                         ctx_, nm.member, nmLoc, /*isCallForm=*/false, cn,
                         /*compareToHasResidualDiagnostic=*/true,
                         CollectionSurfaceHeadScope::AllTableHeads);
+                }
+            }
+            // fix #9162 (§7.5 rule 2, §26.5 rule 2, §27.6, v0.361): the `?.`
+            // spelling of a BARE member reference over a CONCRETE built-in
+            // collection head — the `?.` TWIN of the `.` spelling's own
+            // refusal.
+            //
+            // THE DEFECT (issue #9162). §7.5 rule 2 (v0.359): "`x?.M` resolves
+            // `M` as `x.M` does". §26.5 rule 2 (v0.359): "The outcome is the
+            // same for every member access on a value, not only a call — a
+            // property or field read or write, and a method reference, which
+            // resolves its member exactly as the call does — with a `?.` or
+            // postfix-`!` receiver read at its underlying non-nullable type
+            // (§7.5, §7.8)". §27.6 (v0.340) makes the BARE reference to an
+            // instance method a legitimate Bezel formation — and over these
+            // heads the compiler cannot FORM a function value (no per-family
+            // MethodSymbol synthesis), so the honest answer is the `.`
+            // spelling's §27.6 refusal.
+            //
+            // MEASURED on r30-c1 @ 67fd94162 (16 concrete heads x each head's
+            // own declared surface — 170 shapes): the `.` spelling of a BARE
+            // reference to a member the head DECLARES as a METHOD is REFUSED
+            // ("a bare reference to `Add` (language spec §27.6) is not yet
+            // supported on `Dictionary` (stdlib §4.8, #2537): ... no function
+            // value can be formed for it yet -- call it directly instead
+            // (`.Add(...)`)"), while the `?.` spelling of the SAME member was
+            // ACCEPTED: the `?.` node was left UNTYPED, codegen lowered the
+            // access to nothing, and the local it initialised degraded to a
+            // zero-initialized slot behind #2434's warning (exit 0, empty
+            // stdout) — a SILENT DROP where the `.` spelling refuses. The
+            // `?.` spelling's own per-head surface gate (fix #8783, above)
+            // does not cover this direction: it refuses a name the head does
+            // NOT declare, and deliberately leaves a name the head DOES
+            // declare to fall through.
+            //
+            // THE FIX. The `?.` spelling ASKS THE `.` RESOLVER — over a
+            // receiver placeholder carrying the receiver's own (non-nullable)
+            // type, exactly the `#10022` arm's shape above — and KEEPS ITS
+            // REFUSAL. The two spellings of one member therefore cannot
+            // disagree about whether the member EXISTS (§7.5 rule 2 /
+            // §26.5 rule 2), and the `?.` spelling reads the SAME sentence
+            // the `.` spelling quotes — one resolver, one sentence, one
+            // decision.
+            //
+            // The receiver test is the `.` spelling's OWN: a declaration-less
+            // built-in head in the ANNOTATION shape (a Named TypeRef with an
+            // AST node) whose head has a row in the per-head table
+            // (`concreteCollectionSurfaces`) — the shape the `.` spelling's
+            // per-family blocks (#2457 slice 1 / #2470 slice 2 / #2537) test.
+            // §26.5 rule 2 is preserved: the extension blocks were consulted
+            // ABOVE (the `lookupExtensionMember` call in this `if (!member)`
+            // block), so a USER extension that declares the name on the
+            // receiver IS the member and never reaches here.
+            //
+            // When the `.` resolver TYPED the member instead of refusing it,
+            // the `?.` node is left UNTYPED, exactly as before: the twin's
+            // type is a PROPERTY the `.` spelling PERFORMS, and the `?.`
+            // spelling's own lowering for the property members is a separate
+            // channel (the `?.` `Count` / `Length` / `IsReadOnly` /
+            // `Capacity` arms above), which this arm must not pre-empt.
+            if (!ctx_.exprType(nm) && &nm != calleeOfCallCtx_ &&
+                recvTyForDiag &&
+                recvTyForDiag->kind == TypeRef::Kind::Named &&
+                !recvTyForDiag->declaration && recvTyForDiag->astNode &&
+                recvTyForDiag->astNode->name &&
+                !recvTyForDiag->astNode->name->parts.empty() &&
+                concreteCollectionSurfaceRow(recvTyForDiag->headName()) !=
+                    nullptr) {
+                const std::size_t mark =
+                    ctx_.diagnostics().diagnostics().size();
+                const std::size_t errsBefore =
+                    ctx_.diagnostics().errorCount();
+                auto ph = std::make_unique<ast::IdentifierExpr>();
+                ph->name = "<nullcond-receiver>";  // unspellable (#6681)
+                ph->span = nm.target->span;
+                // §26.5 rule 2: the `?.` receiver is read at its underlying
+                // NON-NULLABLE type — the same type the `.` spelling's own
+                // resolver sees for the twin.
+                TypeRef* rcvTy = ctx_.makeTypeRef(*recvTyForDiag);
+                rcvTy->nullable = false;
+                ctx_.setExprType(ph.get(), rcvTy);
+                if (Symbol* targetSym = ctx_.exprSymbol(*nm.target))
+                    ctx_.setExprSymbol(ph.get(), targetSym);
+                auto dot = std::make_unique<ast::MemberAccessExpr>();
+                dot->span = nm.span;
+                dot->span.begin = nmLoc;
+                dot->member = nm.member;
+                dot->target = std::move(ph);
+                const ast::MemberAccessExpr* dotPtr = dot.get();
+                {
+                    const ast::Expr* savedCallee = calleeOfCallCtx_;
+                    // The twin is a BARE reference: it is not a call's callee,
+                    // so the `.` resolver's own "is this the callee?" question
+                    // answers the same way the `.` spelling's bare path does.
+                    calleeOfCallCtx_ = nullptr;
+                    resolveMemberAccess(*dotPtr);
+                    calleeOfCallCtx_ = savedCallee;
+                }
+                const bool refused =
+                    ctx_.diagnostics().errorCount() != errsBefore;
+                // The twin is RETAINED whether or not it refused (#7661: the
+                // context's expression maps are keyed by node address, so a
+                // freed twin let the NEXT twin read back the freed
+                // placeholder's receiver type as its own).
+                TypeRef* ncTwinTy = ctx_.exprType(*dotPtr);
+                nullCondBuiltinMemberSynth_.push_back(std::move(dot));
+                if (refused) return;  // the `.` spelling's own diagnostic
+                ctx_.diagnostics().rollbackTo(mark);
+                // The `.` resolver TYPED the member: it is a PROPERTY the `.`
+                // spelling PERFORMS, so §7.5's "`x?.M` … otherwise it
+                // performs the access. The result type is always nullable"
+                // makes the `?.` spelling perform the SAME read, with the
+                // member's type lifted to nullable. The codegen half is the
+                // `?.` collection-property arm (LlvmBackend_Exprs.cpp), which
+                // lowers the `.` spelling's OWN lowering over the pinned
+                // receiver with a null short-circuit — so the two spellings
+                // of one member cannot disagree about the value.
+                //
+                // The PROPERTIES the twin types are `Keys` / `Values` (stdlib
+                // §4.8 / §4.9) — the two members whose `?.` spelling had NO
+                // typing arm at all (the access stayed untyped and codegen
+                // dropped it behind #2434 / #3079), while the `.` spelling
+                // PERFORMS them (codegen's `emitDictKeysSnapshot` and the
+                // `Values` arms). The OTHER properties the twin types
+                // (`Count`, `Capacity`, `IsReadOnly`, `First`, `Last`,
+                // `FirstNode`, `LastNode`, `FirstKey`, `LastKey`) are typed by
+                // their OWN `?.` arms above — so the twin's type is read only
+                // for the members that have none.
+                if (ncTwinTy && ncTwinTy->kind != TypeRef::Kind::Function &&
+                    (nm.member == "Keys" || nm.member == "Values")) {
+                    if (ncTwinTy->nullable) {
+                        ctx_.setExprType(&nm, ncTwinTy);
+                    } else {
+                        TypeRef* nn = ctx_.makeTypeRef(*ncTwinTy);
+                        nn->nullable = true;
+                        ctx_.setExprType(&nm, nn);
+                    }
+                    return;
                 }
             }
             // Closed-surface value-receiver gate — the primitive arm mirrors
