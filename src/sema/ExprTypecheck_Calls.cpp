@@ -7765,8 +7765,23 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
             if (argTy->kind == TypeRef::Kind::Primitive &&
                 argTy->primitive == PrimitiveType::Object && argTy->nullable)
                 continue;
+            // fix #8682 (§14.5 phase 1 + phase 2, §22.6 "Interaction with
+            // overloading", v0.361): a lambda argument whose body is a BARE
+            // `null` contributes NO return binding — §14.5 phase 2 binds
+            // "the lambda's inferred return type", and a bare-`null` body
+            // has none (§27.3: the body expression's type is the return
+            // type, and a bare `null` has no self-determined one).
+            // `typeCall`'s own inference reads it that way (the
+            // `bindFunctionReturnSlot` argument it passes there), so the
+            // candidate-selection inference here must read it the SAME
+            // way: the two otherwise disagree about which candidates are
+            // applicable, and the disagreement is what kept a candidate
+            // whose inference FAILS in the candidate set.
+            const bool nullBodyLambda =
+                lambdaBodyIsBareNull(arg.value.get(), argTy);
             unifyArgSubst(md->params[j].type.get(), argTy, gpNames,
-                          phase1Subst[c], &conflicts);
+                          phase1Subst[c], &conflicts,
+                          /*bindFunctionReturnSlot=*/!nullBodyLambda);
         }
         if (!conflicts.empty()) phase1Subst[c].clear();
         // fix #6334: record WHICH kind of empty this is. An empty map from a
@@ -8182,6 +8197,223 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
             // survivor this compaction leaves, so it runs here too.
             checkLoneGenericUnboundTypeParam();
             if (cands.size() == 1) return soleSurvivor(0);
+        }
+    }
+    // fix #8682 (§14.5 phase 1 + phase 3, §22.6 "Interaction with
+    // overloading", v0.361): a candidate whose INFERENCE FAILS is
+    // INAPPLICABLE and drops out, and the call then resolves among the
+    // remaining candidates as usual.
+    //
+    // MEASURED on the issue's repro: `Q.F(xs, lambda(v) => null)` over
+    // `F<T, K>(xs: Array<T>, key: (T) -> K)` and
+    // `F<T>(xs: Array<T>, key: (T) -> string?)` selected the FIRST
+    // candidate — the one whose `K` nothing binds — and `typeCall` then
+    // reported "cannot infer the type argument `K` of `F`'s call". The
+    // program is legal and must print `2`: the `F<T, K>` candidate's
+    // inference FAILS (a bare-`null` lambda body contributes no return
+    // binding, §14.5 phase 1 + phase 2), so that candidate is inapplicable
+    // and drops out, and `F<T>` — whose `T` the `xs` argument binds — is
+    // applicable and wins.
+    //
+    // The EVIDENCE must be CERTAIN, because an unbound type parameter is
+    // not by itself a failed inference: `unifyArgSubst` binds only on a
+    // structural head match and never through a §12 subtype step, so a
+    // VALID call (`S<V>(x: IEnumerable<V>)` against a `string`) also leaves
+    // `V` unbound (see #6254's and #6334's comments above). The certain
+    // evidence is §14.5's own rule read on the candidate: the type
+    // parameter was to be bound by a bare-`null` lambda BODY at a
+    // function-typed parameter whose return slot names it, and by nothing
+    // else. So a candidate is dropped only when
+    //   * it is generic and the call carries no EXPLICIT type-argument list
+    //     (§14.5 "Explicit lists are all-or-nothing": a list binds every
+    //     parameter and runs no inference);
+    //   * its phase-1 unification did not CONFLICT (§14.1 "Agreement" is
+    //     `typeCall`'s own diagnostic — this must not duplicate it);
+    //   * one of its type parameters is still UNBOUND after phase 1;
+    //   * that parameter was to be bound by a bare-`null` lambda body at a
+    //     function-typed parameter whose return slot names it;
+    //   * and no TARGET context can supply it (§14.5 phase 3): the call is
+    //     not a target context's call, or the method's declared return type
+    //     does not name it — a target completes a parameter by unifying the
+    //     method's DECLARED return type against the target.
+    //
+    // When EVERY candidate fails, none is dropped: the call is then an
+    // error (§22.6 stage 3), and the error is the §14.5 phase-3 "cannot
+    // infer" one `typeCall` reports for the unchanged selection — the
+    // message and the diagnostic count must not change.
+    {
+        std::vector<bool> failed(cands.size(), false);
+        std::vector<MethodSymbol*> dropped;
+        for (std::size_t c = 0; c < cands.size(); ++c) {
+            if (cands[c]->genericParams.empty()) continue;
+            if (callTypeArgs && !callTypeArgs->empty()) continue;
+            if (phase1Conflicted[c]) continue;
+            // Scope: only a candidate with an AST `MethodDecl` can be
+            // unified this way — the same precondition the phase-1
+            // substitution above requires (`unifyArgSubst` walks the
+            // declared `ast::Type` node).
+            const auto* md = dynamic_cast<const ast::MethodDecl*>(cands[c]->decl);
+            if (!md) continue;
+            // The method's DECLARED return type — the only channel a target
+            // context completes an unbound parameter through (§14.5 phase 3).
+            const TypeRef* retTy =
+                md->returnType ? ctx_.resolvedType(*md->returnType) : nullptr;
+            const bool targetCall = (&ce == phase3TargetCall_);
+            for (Symbol* g : cands[c]->genericParams) {
+                if (!g || g->name.empty()) continue;
+                const std::string_view tname = g->name;
+                // Bound by an argument already? Then nothing is unbound here.
+                if (phase1Subst[c].count(tname)) continue;
+                std::unordered_set<std::string_view> single{tname};
+                // A target context can complete it only through the return
+                // type (§14.5 phase 3).
+                if (targetCall && retTy &&
+                    refOutParamTypeMentionsTypeParam(retTy, single))
+                    continue;
+                // The bound positions whose declared type names it in a
+                // FUNCTION-TYPED return slot — the positions only a bare-`null`
+                // lambda body was to bind.
+                bool bareNullBody = false;
+                const std::size_t np = sema::formalParamCount(*cands[c]);
+                for (std::size_t j = 0; j < np && !bareNullBody; ++j) {
+                    const int ai = binds[c].paramToArg[j];
+                    if (ai < 0 || static_cast<std::size_t>(ai) >= ce.args.size())
+                        continue;
+                    const ast::CallArgument& carg =
+                        ce.args[static_cast<std::size_t>(ai)];
+                    if (!carg.value) continue;
+                    const ast::Type* at0 = sema::formalParamDeclType(*cands[c], j);
+                    const TypeRef* pty =
+                        at0 ? ctx_.resolvedType(*at0)
+                            : sema::formalParamResolvedType(*cands[c], j);
+                    if (!pty || pty->kind != TypeRef::Kind::Function ||
+                        !pty->funcReturn)
+                        continue;
+                    if (!refOutParamTypeMentionsTypeParam(pty->funcReturn, single))
+                        continue;
+                    TypeRef* argTy = ctx_.exprType(*carg.value);
+                    if (!lambdaBodyIsBareNull(carg.value.get(), argTy)) continue;
+                    bareNullBody = true;
+                }
+                if (!bareNullBody) continue;
+                failed[c] = true;
+                dropped.push_back(cands[c]);
+                break;
+            }
+        }
+        // §14.5 phase 2 + §5.1: a bare-`null` lambda body is admitted at a
+        // function-typed parameter only when the SUBSTITUTED return slot is
+        // NULLABLE — "`null` converts only to a nullable type" (§5.1), and
+        // phase 2 admits the lambda "when the lambda's inferred return type
+        // equals the substituted return position, implicitly converts to it
+        // ... otherwise the candidate is inapplicable". A candidate whose
+        // slot is not nullable is inapplicable at that position.
+        //
+        // This is what keeps the drop from turning an ERROR into a silent
+        // acceptance: MEASURED on the conformance case `s14_5_6407`
+        // (`F<T, K>(x: T, key: (T) -> K?): K?` beside `F<T>(x: T, key: (T)
+        // -> int): int?`, called as `Q.F(7, lambda(v) => null)`), dropping the
+        // `F<T, K>` candidate — whose `K` nothing binds — would leave the
+        // `F<T>` candidate, whose `int` slot does NOT admit a bare `null`,
+        // and the call would COMPILE. §22.6 stage 3 makes that call an error
+        // ("when none of the candidates applies, the call is an error"), and
+        // the error is the §14.5 phase-3 "cannot infer" one — the case's own
+        // expected diagnostic. So the drop runs only when a candidate
+        // REMAINS that the bare-`null` body does not rule out.
+        std::vector<bool> nullBodyInapp(cands.size(), false);
+        for (std::size_t c = 0; c < cands.size(); ++c) {
+            if (failed[c]) continue;
+            const std::size_t np = sema::formalParamCount(*cands[c]);
+            for (std::size_t j = 0; j < np && !nullBodyInapp[c]; ++j) {
+                const int ai = binds[c].paramToArg[j];
+                if (ai < 0 || static_cast<std::size_t>(ai) >= ce.args.size())
+                    continue;
+                const ast::CallArgument& carg =
+                    ce.args[static_cast<std::size_t>(ai)];
+                if (!carg.value) continue;
+                const ast::Type* at0 = sema::formalParamDeclType(*cands[c], j);
+                const TypeRef* pty =
+                    at0 ? ctx_.resolvedType(*at0)
+                        : sema::formalParamResolvedType(*cands[c], j);
+                if (!pty || pty->kind != TypeRef::Kind::Function ||
+                    !pty->funcReturn)
+                    continue;
+                TypeRef* argTy = ctx_.exprType(*carg.value);
+                if (!lambdaBodyIsBareNull(carg.value.get(), argTy)) continue;
+                // The SUBSTITUTED return slot — the signature the
+                // applicability check is made against (§22.6 step 3).
+                const TypeRef* slot = pty->funcReturn;
+                if (!phase1Subst[c].empty())
+                    slot = substituteReturnType(const_cast<TypeRef*>(slot),
+                                                phase1Subst[c]);
+                if (!slot) continue;
+                // A slot that still names one of the candidate's own type
+                // parameters is not judged here: the target may still supply
+                // it (§14.5 phase 3), and the verdict would not be certain.
+                std::unordered_set<std::string_view> gp;
+                for (Symbol* g : cands[c]->genericParams)
+                    if (g) gp.insert(g->name);
+                if (!gp.empty() &&
+                    refOutParamTypeMentionsTypeParam(slot, gp))
+                    continue;
+                if (!slot->nullable) nullBodyInapp[c] = true;
+            }
+        }
+        std::size_t nFailed = 0;
+        std::size_t nSurvivor = 0;
+        for (std::size_t c = 0; c < cands.size(); ++c) {
+            if (failed[c]) {
+                ++nFailed;
+                continue;
+            }
+            if (!nullBodyInapp[c]) ++nSurvivor;
+        }
+        // Nothing failed, EVERY candidate failed (the call is then an error
+        // and `typeCall` owns its diagnostic), or every candidate that
+        // remains is one the bare-`null` body rules out (the call is an
+        // error too — §22.6 stage 3 — and the error is the same §14.5
+        // phase-3 one).
+        if (nFailed > 0 && nSurvivor > 0) {
+            std::size_t k = 0;
+            for (std::size_t c = 0; c < cands.size(); ++c) {
+                if (failed[c]) continue;
+                if (k != c) {
+                    cands[k] = cands[c];
+                    binds[k] = std::move(binds[c]);
+                    phase1Subst[k] = std::move(phase1Subst[c]);
+                    phase1Conflicted[k] = phase1Conflicted[c];
+                    paramTypes[k] = std::move(paramTypes[c]);
+                    argTypeRows[k] = std::move(argTypeRows[c]);
+                    argIdxRows[k] = std::move(argIdxRows[c]);
+                    candNames[k] = std::move(candNames[c]);
+                    fillsDefault[k] = fillsDefault[c];
+                    spelledWithTypeParam[k] = spelledWithTypeParam[c];
+                }
+                ++k;
+            }
+            for (auto* v : {&paramTypes, &argTypeRows}) v->resize(k);
+            cands.resize(k);
+            binds.resize(k);
+            phase1Subst.resize(k);
+            phase1Conflicted.resize(k);
+            argIdxRows.resize(k);
+            candNames.resize(k);
+            fillsDefault.resize(k);
+            spelledWithTypeParam.resize(k);
+            // `initial` and `overloads` must not name a dropped candidate:
+            // the arity fallback (`arityFallback`) and the `Undecidable`
+            // arm's last resort both read them, and either would otherwise
+            // hand back the candidate §14.5 dropped.
+            overloads.erase(
+                std::remove_if(overloads.begin(), overloads.end(),
+                               [&](MethodSymbol* o) {
+                                   return std::find(dropped.begin(), dropped.end(),
+                                                    o) != dropped.end();
+                               }),
+                overloads.end());
+            if (std::find(dropped.begin(), dropped.end(), initial) !=
+                dropped.end())
+                initial = cands.front();
         }
     }
     // resolveOverload classifies column i of every candidate against a single
