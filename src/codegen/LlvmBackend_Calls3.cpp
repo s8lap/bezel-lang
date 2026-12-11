@@ -10077,31 +10077,33 @@ llvm::Value* Emitter::tryLowerChannelAndDomainCall(const ast::CallExpr& call) {
                         };
 
                         llvm::Value* cellArg;
-                        std::vector<llvm::Value*> extraSlotVals;
+                        llvm::Value* extraSlotVal = nullptr;
                         if (nExtra == 0) {
                             cellArg = argParam;
                         } else {
+                            // #10424 (stdlib §6.8, §30.14, v0.361): nExtra is
+                            // 0 or 1 — sema refuses a spawn that passes more
+                            // than one `arg` (#10241: "Domain.Spawn takes at
+                            // most one `arg`") and requires the entry lambda's
+                            // arity to EQUAL the number of spawn arguments
+                            // (#10205) — so the packed array holds the closure
+                            // cell at slot 0 and THE ONE `arg` at slot 1. The
+                            // multi-slot unpack this used to loop over is
+                            // unreachable and is gone.
                             llvm::Value* cellSlotPtr =
                                 builder_.CreateInBoundsGEP(
                                     ptrTy(), argParam, builder_.getInt64(0),
                                     "spawn.lam.cellslot");
                             cellArg = builder_.CreateLoad(
                                 ptrTy(), cellSlotPtr, "spawn.lam.cell");
-                            for (std::size_t i = 0; i < nExtra; ++i) {
-                                llvm::Value* slotPtr =
-                                    builder_.CreateInBoundsGEP(
-                                        ptrTy(), argParam,
-                                        builder_.getInt64(
-                                            static_cast<uint64_t>(i + 1)),
-                                        "spawn.lam.argslot" +
-                                            std::to_string(i));
-                                extraSlotVals.push_back(builder_.CreateLoad(
-                                    ptrTy(), slotPtr,
-                                    "spawn.lam.arg" + std::to_string(i)));
-                            }
+                            llvm::Value* slotPtr =
+                                builder_.CreateInBoundsGEP(
+                                    ptrTy(), argParam, builder_.getInt64(1),
+                                    "spawn.lam.argslot");
+                            extraSlotVal = builder_.CreateLoad(
+                                ptrTy(), slotPtr, "spawn.lam.arg");
                             // Free the packed array now that everything is
-                            // loaded out of it (mirrors the static-method
-                            // adapter's multi-arg unpack-then-free below).
+                            // loaded out of it.
                             auto* freeFn = declareC(
                                 "free", llvm::Type::getVoidTy(llvm_),
                                 {ptrTy()});
@@ -10119,15 +10121,15 @@ llvm::Value* Emitter::tryLowerChannelAndDomainCall(const ast::CallExpr& call) {
                         llvm::Value* envPtr = builder_.CreateLoad(
                             ptrTy(), envSlot, "spawn.lam.env");
 
-                        // Invoke lambda: fn_ptr(env_ptr, arg0, arg1, ...).
+                        // Invoke lambda: fn_ptr(env_ptr, arg0) — the entry lambda
+                        // has at most ONE parameter (#10205 / #10424).
                         std::vector<llvm::Value*> callArgs;
                         callArgs.push_back(envPtr);
-                        for (std::size_t i = 0; i < extraSlotVals.size();
-                             ++i) {
-                            llvm::Type* pty = i < lamParamTys.size()
-                                ? lamParamTys[i] : ptrTy();
+                        if (extraSlotVal) {
+                            llvm::Type* pty = lamParamTys.empty()
+                                ? ptrTy() : lamParamTys[0];
                             callArgs.push_back(
-                                castSlotToParamTy(extraSlotVals[i], pty));
+                                castSlotToParamTy(extraSlotVal, pty));
                         }
                         llvm::Value* lamRet =
                             builder_.CreateCall(lamFnTy, fnPtr, callArgs);
@@ -10144,15 +10146,13 @@ llvm::Value* Emitter::tryLowerChannelAndDomainCall(const ast::CallExpr& call) {
                         // arg).
                         auto* freeArgsFn = declareC(
                             "free", llvm::Type::getVoidTy(llvm_), {ptrTy()});
-                        for (std::size_t i = 0; i < extraSlotVals.size();
-                             ++i) {
-                            llvm::Type* pty = i < lamParamTys.size()
-                                ? lamParamTys[i] : nullptr;
+                        if (extraSlotVal) {
+                            llvm::Type* pty = lamParamTys.empty()
+                                ? nullptr : lamParamTys[0];
                             if (pty && (pty->isStructTy() ||
                                         pty->isFloatTy() ||
                                         pty->isDoubleTy())) {
-                                builder_.CreateCall(freeArgsFn,
-                                    {extraSlotVals[i]});
+                                builder_.CreateCall(freeArgsFn, {extraSlotVal});
                             }
                         }
 
@@ -10231,26 +10231,32 @@ llvm::Value* Emitter::tryLowerChannelAndDomainCall(const ast::CallExpr& call) {
 
                     // 4. Lower the Spawn argument(s) and pass to
                     //    bz_domain_spawn. nExtra==0: the closure cell is the
-                    //    arg directly (fix #1228 shape). nExtra>=1: pack the
-                    //    closure cell + extra args into a malloc'd
-                    //    void*[1+nExtra] array; the adapter frees it. Either
-                    //    way ownership of the cell (and any class-typed extra
-                    //    arg — moved per §30.14) transfers to the spawned
-                    //    domain's adapter; no caller-side release.
+                    //    arg directly (fix #1228 shape). nExtra==1: pack the
+                    //    closure cell + THE ONE `arg` into a malloc'd void*[2]
+                    //    array; the adapter frees it. Either way ownership of
+                    //    the cell (and any class-typed extra arg — moved per
+                    //    §30.14) transfers to the spawned domain's adapter; no
+                    //    caller-side release.
                     llvm::Value* spawnArg = closureCell;
-                    if (nExtra >= 1) {
+                    if (nExtra == 1) {
+                        // #10424 (stdlib §6.8, §30.14, v0.361): nExtra is 0 or
+                        // 1 — sema refuses a spawn that passes more than one
+                        // `arg` (#10241: "Domain.Spawn takes at most one
+                        // `arg`") and requires the entry lambda's arity to
+                        // EQUAL the number of spawn arguments (#10205) — so
+                        // the packed array holds the closure cell at slot 0 and
+                        // THE ONE `arg` at slot 1. The multi-slot packing this
+                        // used to loop over is unreachable and is gone.
                         auto* mallocFn = declareC("malloc", ptrTy(), {i64()});
-                        llvm::Value* arrSize = builder_.getInt64(
-                            static_cast<uint64_t>(1 + nExtra) * 8u);
+                        llvm::Value* arrSize = builder_.getInt64(2 * 8u);
                         llvm::Value* arr = builder_.CreateCall(
                             mallocFn, {arrSize}, "spawn.lam.argpack");
                         llvm::Value* cellSlotPtr = builder_.CreateInBoundsGEP(
                             ptrTy(), arr, builder_.getInt64(0),
                             "spawn.lam.cellslot.store");
                         builder_.CreateStore(closureCell, cellSlotPtr);
-                        for (std::size_t i = 0; i < nExtra; ++i) {
-                            const auto& a = call.args[i + 1];
-                            if (!a.value) continue;
+                        const auto& a = call.args[1];
+                        if (a.value) {
                             llvm::Value* val = lowerExpr(*a.value);
                             if (!val) {
                                 // #1386: ICE — lowerExpr returned null for a
@@ -10260,39 +10266,49 @@ llvm::Value* Emitter::tryLowerChannelAndDomainCall(const ast::CallExpr& call) {
                                     Severity::Error, a.value->span.begin,
                                     "internal: lowerExpr returned null for "
                                     "Domain.Spawn argument — #1386");
-                                continue;
+                            } else {
+                                // fix #3237: use the same `spawnValueToVoidPtr`
+                                // unified marshalling the static-method adapter
+                                // uses, so a struct (or float / double) extra
+                                // arg rides on the heap-copy path instead of the
+                                // pre-fix `bitcast → i64` fallback. The fallback
+                                // is invalid IR for any struct not exactly 8
+                                // bytes — a choice like `%choice.CInt { i32,
+                                // {i8}, {i32} }` is 12 bytes, so `bitcast … to
+                                // i64` is `Invalid bitcast`; the inttoptr
+                                // cascade then produces `Referring to an
+                                // argument in another function!` and `Function
+                                // return type does not match operand type of
+                                // return inst!` errors when the receiver (whose
+                                // castSlotToParamTy also needs the struct case
+                                // — fixed below) tries to round-trip the value.
+                                // The expected type is the lambda's user-param
+                                // type so an f64 literal is coerced to an f32
+                                // entry param just like in the static-method fix
+                                // #3239.
+                                llvm::Type* expectedTy = lamParamTys.empty()
+                                    ? nullptr : lamParamTys[0];
+                                llvm::Value* asPtr =
+                                    spawnValueToVoidPtr(val, expectedTy);
+                                llvm::Value* slotPtr =
+                                    builder_.CreateInBoundsGEP(
+                                        ptrTy(), arr, builder_.getInt64(1),
+                                        "spawn.lam.argslot.store");
+                                builder_.CreateStore(asPtr, slotPtr);
                             }
-                            // fix #3237: use the same `spawnValueToVoidPtr`
-                            // unified marshalling the static-method adapter
-                            // uses, so a struct (or float / double) extra arg
-                            // rides on the heap-copy path instead of the
-                            // pre-fix `bitcast → i64` fallback. The fallback
-                            // is invalid IR for any struct not exactly 8
-                            // bytes — a choice like `%choice.CInt { i32, {i8},
-                            // {i32} }` is 12 bytes, so `bitcast … to i64` is
-                            // `Invalid bitcast`; the inttoptr cascade then
-                            // produces `Referring to an argument in another
-                            // function!` and `Function return type does not
-                            // match operand type of return inst!` errors when
-                            // the receiver (whose castSlotToParamTy also
-                            // needs the struct case — fixed below) tries to
-                            // round-trip the value. The expected type is the
-                            // lambda's user-param type so an f64 literal is
-                            // coerced to an f32 entry param just like in the
-                            // static-method fix #3239.
-                            llvm::Type* expectedTy = i < lamParamTys.size()
-                                ? lamParamTys[i] : nullptr;
-                            llvm::Value* asPtr =
-                                spawnValueToVoidPtr(val, expectedTy);
-                            llvm::Value* slotPtr = builder_.CreateInBoundsGEP(
-                                ptrTy(), arr,
-                                builder_.getInt64(
-                                    static_cast<uint64_t>(i + 1)),
-                                "spawn.lam.argslot.store" +
-                                    std::to_string(i));
-                            builder_.CreateStore(asPtr, slotPtr);
                         }
                         spawnArg = arr;
+                    } else if (nExtra >= 2) {
+                        // #10424 (stdlib §6.8, §30.14, v0.361): UNREACHABLE —
+                        // the multi-argument PACKING this branch used to do is
+                        // gone; see the sender-side guard in the static-method
+                        // path below for the full argument.
+                        ctx_.diagnostics().report(
+                            Severity::Error, call.span.begin,
+                            "internal: multi-argument Domain.Spawn reached "
+                            "codegen — stdlib §6.8 declares no Spawn row that "
+                            "binds more than one `arg` (§6.8, §30.14, "
+                            "#10424)");
                     }
 
                     // 5. bz_domain_spawn(adapter, spawnArg, dfe_vtable,
@@ -10323,7 +10339,8 @@ llvm::Value* Emitter::tryLowerChannelAndDomainCall(const ast::CallExpr& call) {
 
             // Compute the number of extra arguments (args beyond pos 0).
             // Each extra arg is owned-transferred into the spawned domain.
-            // §30.14 / #693: all args at pos >= 1 are owned-consumed.
+            // §30.14 / #693: the `arg` at pos 1 is owned-consumed — it is the
+            // ONLY `arg` a stdlib §6.8 row binds (#10424).
             std::size_t nExtra = call.args.size() > 1 ? call.args.size() - 1 : 0;
             std::size_t nOrigParams = origFn->arg_size();
 
@@ -10335,6 +10352,15 @@ llvm::Value* Emitter::tryLowerChannelAndDomainCall(const ast::CallExpr& call) {
             //     free the array, then call origFn(p0, p1, …).
             // Return value: origFn's result cast to void* (or null for void).
             // per §30.14 / #693
+            //
+            // #10424 (stdlib §6.8, §30.14, v0.361): the N>=2 shape used to
+            // serve a MULTI-ARGUMENT spawn, and that is unreachable now — sema
+            // requires the entry's arity to EQUAL the number of spawn
+            // arguments (#10205 for a lambda entry, #10210 for a method
+            // reference) and refuses a spawn that passes more than one `arg`
+            // (#10241), so a spawn entry has at most ONE parameter. The N>=2
+            // arm is kept, because it is still reachable by another route (see
+            // the comment on the arm itself).
             std::string adaptName = "spawn.adapter$" +
                 std::to_string(synthSeq_.spawnAdapter++);
             auto* adaptFnTy = llvm::FunctionType::get(ptrTy(), {ptrTy()}, false);
@@ -10410,6 +10436,28 @@ llvm::Value* Emitter::tryLowerChannelAndDomainCall(const ast::CallExpr& call) {
                         pTy->isDoubleTy())
                         heapCopiesToFree.push_back(argParam);
                 } else if (nOrigParams >= 2) {
+                    // #10424 (stdlib §6.8, §30.14, v0.361): the MULTI-ARGUMENT
+                    // spawn this arm used to serve is UNREACHABLE — sema
+                    // requires a spawn entry's arity to EQUAL the number of
+                    // spawn arguments (#10205 for a lambda entry, #10210 for a
+                    // method reference) and refuses a spawn that passes more
+                    // than one `arg` (#10241), so an entry with two or more
+                    // parameters can no longer be reached with two or more
+                    // spawn arguments.
+                    //
+                    // The arm is KEPT because it is still reachable by a
+                    // DIFFERENT route, which is NOT a multi-argument spawn:
+                    // codegen's `isMain` (LlvmBackend_impl.hpp) is name-based,
+                    // so a static method NAMED `Main` is given the process C
+                    // ABI (argc/argv) even when sema (§33.2) does not make it
+                    // an entry point — its LLVM arity is then 2 while its
+                    // DECLARED arity is 1, and a one-argument spawn of it
+                    // lands here (measured: `Domain.Spawn(C.Main, 1)` lowers
+                    // with nOrigParams == 2 and nExtra == 1). That divergence
+                    // is its own defect (filed separately); removing the arm
+                    // here would only change HOW such a program fails, so the
+                    // arm stays until that defect is fixed.
+                    //
                     // Multi-argument entry: arg is a void*[N] malloc'd array.
                     // Unpack each slot from the array, then free the array
                     // AND any per-slot heap-copies the sender made.
@@ -10547,47 +10595,23 @@ llvm::Value* Emitter::tryLowerChannelAndDomainCall(const ast::CallExpr& call) {
                         "Domain.Spawn argument — #1386");
                 }
             } else if (nExtra >= 2) {
-                // Multi-arg: malloc a void*[nExtra] array and store each arg.
-                // The adapter will free the array after unpacking.
-                auto* mallocFn = declareC("malloc", ptrTy(), {i64()});
-                llvm::Value* arrSize = builder_.getInt64(
-                    static_cast<uint64_t>(nExtra) * 8u);  // nExtra * sizeof(void*)
-                llvm::Value* arr = builder_.CreateCall(mallocFn, {arrSize},
-                                                       "spawn.argpack");
-                for (std::size_t i = 0; i < nExtra; ++i) {
-                    const auto& a = call.args[i + 1];
-                    if (!a.value) continue;
-                    llvm::Value* val = lowerExpr(*a.value);
-                    if (!val) {
-                        // #1386: ICE — lowerExpr returned null for a
-                        // Domain.Spawn extra argument; the expression kind
-                        // is not yet handled by codegen.
-                        ctx_.diagnostics().report(
-                            Severity::Error, a.value->span.begin,
-                            "internal: lowerExpr returned null for "
-                            "Domain.Spawn argument — #1386");
-                        continue;
-                    }
-                    // Cast to void* if needed.
-                    llvm::Value* asPtr;
-                    if (val->getType()->isPointerTy()) {
-                        asPtr = val;
-                    } else if (val->getType()->isIntegerTy(64)) {
-                        asPtr = builder_.CreateIntToPtr(val, ptrTy());
-                    } else if (val->getType()->isIntegerTy()) {
-                        asPtr = builder_.CreateIntToPtr(
-                            builder_.CreateZExt(val, i64()), ptrTy());
-                    } else {
-                        asPtr = builder_.CreateIntToPtr(
-                            builder_.CreateBitCast(val, i64()), ptrTy());
-                    }
-                    llvm::Value* slotPtr = builder_.CreateInBoundsGEP(
-                        ptrTy(), arr,
-                        builder_.getInt64(static_cast<uint64_t>(i)),
-                        "spawn.slot" + std::to_string(i));
-                    builder_.CreateStore(asPtr, slotPtr);
-                }
-                argVal = arr;
+                // #10424 (stdlib §6.8, §30.14, v0.361): UNREACHABLE — the
+                // multi-argument PACKING this branch used to do is gone.
+                // sema refuses a Domain.Spawn that passes more than one `arg`
+                // (#10241: "Domain.Spawn takes at most one `arg`" — stdlib §6.8
+                // declares no row that binds more than one `arg`), and the
+                // driver lowers to codegen only when the front-end is clean
+                // (src/driver/Driver.cpp gates the codegen pass on
+                // `!diagnostics.hasErrors()`), so no multi-argument spawn ever
+                // reaches this lowering. The guard is kept — with the packing
+                // removed — so that a future loosening of the call-site refusal
+                // reports a located diagnostic instead of handing the adapter a
+                // null argument.
+                ctx_.diagnostics().report(
+                    Severity::Error, call.span.begin,
+                    "internal: multi-argument Domain.Spawn reached codegen — "
+                    "stdlib §6.8 declares no Spawn row that binds more than "
+                    "one `arg` (§6.8, §30.14, #10424)");
             }
 
             auto* spawnFn = declareC("bz_domain_spawn", ptrTy(),

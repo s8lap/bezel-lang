@@ -24900,10 +24900,15 @@ bool MethodOwnership::builtinOwnedSinkArg(const ast::Expr* callee,
     // exprType, so match it syntactically before the typed path below.
     if (const auto* tid =
             dynamic_cast<const ast::IdentifierExpr*>(ma->target.get())) {
-        // per §30.14 (#693): Domain.Spawn transfers ALL extra args (pos >= 1)
-        // into the spawned domain — each is an owned-consuming position.
+        // per §30.14 (#10424, stdlib §6.8, v0.361): every row stdlib §6.8
+        // declares binds the entry plus AT MOST ONE `arg` — the entry sits at
+        // argPos 0, the single `arg` at argPos 1 — and sema refuses a spawn
+        // that passes more (#10241: "Domain.Spawn takes at most one `arg`").
+        // So argPos 1 is the ONLY owned-sink position a spawn can have, and
+        // #693's `argPos >= 1` rule narrows to `argPos == 1`: its `argPos >= 2`
+        // half is unreachable, because no stdlib §6.8 row binds a second `arg`.
         if (tid->name == "Domain" && ma->member == "Spawn")
-            return argPos >= 1;
+            return argPos == 1;
         // stdlib §6.7 / §30.10 (#1121): Task.WhenAllOwned<T>(owned tasks:
         // OwningArray<OwningTask<T>>) takes ownership of its argument array (and
         // its tasks) — the documented `await Task.WhenAllOwned(tasks)` form. The

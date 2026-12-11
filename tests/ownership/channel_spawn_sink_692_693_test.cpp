@@ -29,6 +29,16 @@
 // is still pinned by `spawn_one_owned_arg_pos1_accepted_30_14` and
 // `spawn_borrow_at_pos1_rejected_30_14`).  The flipped rows are named in
 // the fix's commit body.
+//
+// #10424 (stdlib §6.8, §30.14, v0.361) — the owned-sink rule itself is
+// narrowed: `builtinOwnedSinkArg` covered EVERY extra argument
+// (`argPos >= 1`, the #693 fix), but stdlib §6.8 binds at most ONE `arg`
+// and sema refuses a spawn that passes more (#10241) — so the only
+// owned-sink position a spawn can have is `argPos == 1`.  The three
+// remaining pos-2 borrow rows are flipped to pin the §6.8 refusal AND to
+// pin that a borrow at pos 2 is no longer an owned-sink violation (they
+// are RED without the fix).  The pos-1 rows are untouched: pos 1 is still
+// an owned sink.
 
 #include "support/ownership_support.hpp"
 #include "test_harness.hpp"
@@ -219,11 +229,17 @@ BEZEL_TEST(channel_spawn_sink_692_693,
         r, "a borrow cannot be passed where an `owned` value is required"));
 }
 
-// §30.14 NEGATIVE: a borrow at pos 2 must also be rejected. This pins the
-// lower bound — argPos >= 1 means every extra arg is an owned sink, so a
-// borrow at pos 2 should be diagnosed just as one at pos 1.
+// #10424 (stdlib §6.8, §30.14, v0.361), FLIPPED from
+// `spawn_borrow_at_pos2_rejected_30_14`: a spawn binds the entry plus AT MOST
+// ONE `arg`, so a borrow at pos 2 is not a reachable owned-sink position any
+// more — the owned-sink rule covers argPos == 1 only. The call binds NO
+// stdlib §6.8 row and is refused at the call site.
+//
+// Shape: Worker.Run(owned tx: ChannelSender<int>, owned tx2: ChannelSender<int>)
+// Domain.Spawn(Worker.Run, move sender1, b2)
+//   → refused: "Domain.Spawn takes at most one `arg`" (stdlib §6.8)
 BEZEL_TEST(channel_spawn_sink_692_693,
-           spawn_borrow_at_pos2_rejected_30_14) {
+           spawn_borrow_at_pos2_refused_stdlib_6_8) {
     auto r = parseAndCheckOwnership(
         "module M; "
         "class Worker "
@@ -238,13 +254,18 @@ BEZEL_TEST(channel_spawn_sink_692_693,
         "  public static async method Main("
         "      owned sender1: ChannelSender<int>, "
         "      b2: ChannelSender<int>): Task<int> "
-        "    using var w := Domain.Spawn(Worker.Run, move sender1, b2); "  // b2 borrow → rejected
+        "    using var w := Domain.Spawn(Worker.Run, move sender1, b2); "
         "    await w; "
         "    return 0; "
         "  end Main; "
         "end Program;");
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
     BEZEL_EXPECT_TRUE(hasErrorMessage(
+        r, "Domain.Spawn takes at most one `arg`"));
+    // #10424: pos 2 is no longer an owned-sink position, so the borrow at
+    // pos 2 is NOT diagnosed as an owned-sink violation — the §6.8 refusal
+    // is the whole verdict.
+    BEZEL_EXPECT_FALSE(hasErrorMessage(
         r, "a borrow cannot be passed where an `owned` value is required"));
 }
 
@@ -284,11 +305,17 @@ BEZEL_TEST(channel_spawn_sink_692_693,
         r, "Domain.Spawn takes at most one `arg`"));
 }
 
-// §30.14 / #693 residual — NEGATIVE boundary: when pos-1 is a `move` and
-// pos-2 is a BORROW (not an owned-producing call), pos-2 must still be
-// rejected. The move at pos-1 must not suppress the owned-sink check at pos-2.
+// #10424 (stdlib §6.8, §30.14, v0.361), FLIPPED from
+// `spawn_move_at_pos1_then_borrow_at_pos2_rejected_30_14`: the move at pos 1
+// is still an owned transfer, but pos 2 is no longer an owned-sink position
+// (the rule covers argPos == 1 only), and the call binds NO stdlib §6.8 row
+// — so it is refused at the call site.
+//
+// Shape: Worker.Run(owned tx1: ChannelSender<int>, owned tx2: ChannelSender<int>)
+// Domain.Spawn(Worker.Run, move sender1, b2)
+//   → refused: "Domain.Spawn takes at most one `arg`" (stdlib §6.8)
 BEZEL_TEST(channel_spawn_sink_692_693,
-           spawn_move_at_pos1_then_borrow_at_pos2_rejected_30_14) {
+           spawn_move_at_pos1_then_borrow_at_pos2_refused_stdlib_6_8) {
     auto r = parseAndCheckOwnership(
         "module M; "
         "class Worker "
@@ -303,13 +330,17 @@ BEZEL_TEST(channel_spawn_sink_692_693,
         "  public static async method Main("
         "      owned sender1: ChannelSender<int>, "
         "      b2: ChannelSender<int>): Task<int> "  // b2 is a borrow
-        "    using var w := Domain.Spawn(Worker.Run, move sender1, b2); "  // b2 → rejected
+        "    using var w := Domain.Spawn(Worker.Run, move sender1, b2); "
         "    await w; "
         "    return 0; "
         "  end Main; "
         "end Program;");
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
     BEZEL_EXPECT_TRUE(hasErrorMessage(
+        r, "Domain.Spawn takes at most one `arg`"));
+    // #10424: pos 2 is no longer an owned-sink position, so the borrow there
+    // is NOT diagnosed as an owned-sink violation.
+    BEZEL_EXPECT_FALSE(hasErrorMessage(
         r, "a borrow cannot be passed where an `owned` value is required"));
 }
 
@@ -387,10 +418,15 @@ BEZEL_TEST(channel_spawn_sink_692_693,
         r, "Domain.Spawn takes at most one `arg`"));
 }
 
-// §30.14 NEGATIVE: a borrow at pos 2 when pos 1 is move-of-clone-bound-local.
-// The move at pos 1 must NOT suppress the owned-sink check at pos 2.
+// #10424 (stdlib §6.8, §30.14, v0.361), FLIPPED from
+// `spawn_move_of_clone_pos1_borrow_at_pos2_rejected_30_14`: pos 2 is no
+// longer an owned-sink position (the rule covers argPos == 1 only) and the
+// call binds NO stdlib §6.8 row — so it is refused at the call site.
+//
+// Shape: Domain.Spawn(Worker.Run, move clone, b)
+//   → refused: "Domain.Spawn takes at most one `arg`" (stdlib §6.8)
 BEZEL_TEST(channel_spawn_sink_692_693,
-           spawn_move_of_clone_pos1_borrow_at_pos2_rejected_30_14) {
+           spawn_move_of_clone_pos1_borrow_at_pos2_refused_stdlib_6_8) {
     auto r = parseAndCheckOwnership(
         "module M; "
         "class Worker "
@@ -406,13 +442,17 @@ BEZEL_TEST(channel_spawn_sink_692_693,
         "      b: ChannelSender<int>): Task<int> "
         "    using var sm := new Shared<Mutex>(new Mutex()); "
         "    var clone := sm.Clone(); "
-        "    using var w := Domain.Spawn(Worker.Run, move clone, b); "  // b borrow → rejected
+        "    using var w := Domain.Spawn(Worker.Run, move clone, b); "
         "    await w; "
         "    return 0; "
         "  end Main; "
         "end Program;");
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
     BEZEL_EXPECT_TRUE(hasErrorMessage(
+        r, "Domain.Spawn takes at most one `arg`"));
+    // #10424: pos 2 is no longer an owned-sink position, so the borrow there
+    // is NOT diagnosed as an owned-sink violation.
+    BEZEL_EXPECT_FALSE(hasErrorMessage(
         r, "a borrow cannot be passed where an `owned` value is required"));
 }
 
