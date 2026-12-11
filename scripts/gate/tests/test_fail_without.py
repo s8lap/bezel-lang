@@ -17,6 +17,11 @@ fake:
     (#10410) -- so a correctness refusal is never masked by an argument error
     (#10411: the banked tool's dirty check sat AFTER 18 `die2` sites, so 10 of
     the 13 reachable refusal paths reported their own error instead);
+  * the DIRTY refusal is the first refusal on the FOUR paths that were still
+    ahead of it (#10599): the tool's own self-copy preamble (it cannot find
+    itself, mktemp failed, the copy failed) and the `--help` arm -- the
+    `--help` arm now prints the usage AFTER the refusal, so a caller that asks
+    for help gets it;
   * a run leaves the worktree EXACTLY as it found it;
   * the row the lane names must be the row that goes RED (#10404's hole 2:
     a filter broad enough to cover a row the fix REPAIRS let a base-green
@@ -271,6 +276,22 @@ def move_the_dirty_check_back(match):
     early, middle, anchor = match.group(1), match.group(2), match.group(3)
     return middle + early + anchor
 
+# M10: the PARENT's fallback DIRTY check.  The tool's self-copy preamble runs
+# in the PARENT -- before the child that holds the dirty check exists -- so the
+# parent's three failures ("cannot find my own script", "mktemp failed",
+# "copy failed") used to report their OWN error instead of the DIRTY refusal:
+# the last refusal paths that could mask it (#10599).  Removing the parent's
+# three `refuse_if_dirty` calls puts the tool back in that state.  The three
+# calls are INDENTED (the child's own check is not), so the mutation cannot
+# reach the child's check.
+PARENT_DIRTY_CHECK_MUTATION = re.compile(r"^[ ]+refuse_if_dirty\n", re.M)
+
+# M11: the DEFERRED `--help` arm.  Restoring the in-parse-loop usage makes
+# the arm print the usage and exit 2 BEFORE the dirty check runs, so on a
+# dirty tree the usage REPLACES the DIRTY refusal -- the state #10599
+# measures.
+DEFERRED_HELP_MUTATION = re.compile(r"DEFERRED_HELP=1; break")
+
 
 # --- the refusal paths the issue lists (#10411) --------------------------------
 #
@@ -409,6 +430,32 @@ class FailWithoutTest(unittest.TestCase):
 
     def out(self, r):
         return r.stdout + r.stderr
+
+    def tool_sourced(self, base, sha, filter="Suite.row",
+                     test_files=("new_test.txt",), script=None, extra=(),
+                     expect_base=None, expect_row="Suite.row", claims=True,
+                     env=None):
+        """The tool SOURCED, so that its "$0" is the sourcing shell's name.
+
+        That is the only way to reach the "cannot find my own script" refusal:
+        the shell resolved the script, but the tool cannot stat it.  The
+        sourced script's "$0" is the sourcing shell's "$0" -- "bash" here --
+        and the tool resolves it against the CWD, where no file called "bash"
+        exists.
+        """
+        s = str(SCRIPTS / "fail_without.sh") if script is None else script
+        args = [base, sha, filter]
+        if claims:
+            args += ["--expect-base", base if expect_base is None else expect_base]
+            args += ["--expect-failing-row", expect_row]
+        for f in test_files:
+            args += ["--test-files", f]
+        args += list(extra)
+        # bash -c '<cmd>' <$0> <$1> ... : "$0" is "bash", "$1" is the tool and
+        # "${@:2}" are the tool's own arguments.
+        cmd = ["bash", "-c", '. "$1" "${@:2}"', "bash", s] + args
+        return subprocess.run(cmd, cwd=str(self.repo.root), env=env or self.env,
+                              capture_output=True, text=True, timeout=180)
 
     def snapshot(self):
         return {
@@ -820,6 +867,190 @@ class FailWithoutTest(unittest.TestCase):
         self.assertEqual(r.returncode, 2, o)
         self.assertIn("<base> is required", o)
         self.assertNotIn("--expect-base needs a value", o)
+
+    # -- the four paths that were still AHEAD of the DIRTY refusal (#10599) --
+    #
+    # #10411 moved the DIRTY-TREE refusal ahead of the 13 argument refusal
+    # paths.  Four paths were still ahead of it, and #10599 names them: the
+    # tool's own self-copy preamble (it cannot find itself, mktemp failed,
+    # the copy failed) and the `--help` arm.
+    #
+    # ⚠ MEASURED, AND THE ISSUE'S TITLE IS STALE FOR `--help`: #10411 moved
+    # the check above the WHOLE parse loop, so the `--help` arm already
+    # FOLLOWED it -- the issue's own table says so ("`--help` | the DIRTY
+    # refusal -- not the usage").  What the `--help` arm still got WRONG is
+    # the other half: on a dirty tree it got the refusal INSTEAD of the
+    # usage, so a caller who asked for help got no help.  The three preamble
+    # exits were the residual: they are in the PARENT, which runs before the
+    # child that holds the check exists.
+
+    def assert_own_error_on_a_clean_tree(self, own_message, r):
+        """On a CLEAN tree the path still reports its OWN error.
+
+        With the bank's exit code: moving the dirty check does not change
+        what a clean invocation is told.
+        """
+        o = self.out(r)
+        self.assertEqual(r.returncode, 2, o)
+        self.assertIn(own_message, o)
+        self.assertNotIn("REFUSING to run", o)
+        return o
+
+    def assert_dirty_refusal(self, own_message, r):
+        """On a DIRTY tree the CORRECTNESS refusal is what the caller is told.
+
+        The path's own error is NOT what the caller is told -- exactly as on
+        the 13 argument paths (#10411).
+        """
+        o = self.out(r)
+        self.assertEqual(r.returncode, 2, o)
+        self.assertIn("REFUSING to run", o)
+        self.assertIn("DIRTY", o)
+        self.assertNotIn(own_message, o)
+        return o
+
+    def assert_dirty_refusal_first_on(self, own_message, run):
+        """Both halves of one refusal path: clean tree, then dirty tree.
+
+        `run` is called twice -- once with the tree clean and once with it
+        dirty -- and must not touch the tree itself.
+        """
+        self.assert_own_error_on_a_clean_tree(own_message, run())
+        (self.repo.root / "wip.txt").write_text("uncommitted work\n")
+        before = self.manifest()
+        dirty = run()
+        o = self.assert_dirty_refusal(own_message, dirty)
+        # And the lane's uncommitted work is still there, byte for byte.
+        self.assertEqual(self.manifest(), before)
+        self.assertTrue((self.repo.root / "wip.txt").exists())
+        (self.repo.root / "wip.txt").unlink(missing_ok=True)
+        return o
+
+    def test_the_dirty_tree_is_reported_first_when_the_tool_cannot_make_its_copy(self):
+        # #10599's path 2.  The tool copies itself out of the tree before it
+        # runs, and the copy lives in $TMPDIR.  When the copy cannot be made
+        # (a $TMPDIR that does not exist) the PARENT used to report "mktemp
+        # failed" instead of the DIRTY refusal.  On a CLEAN tree the path
+        # still reports its own error, with its own exit code.
+        fix = self.add_fix()
+        env = dict(self.env)
+        env["TMPDIR"] = str(pathlib.Path(self._tmp.name) / "no-such-tmpdir")
+        self.assert_dirty_refusal_first_on(
+            "mktemp failed", lambda: self.tool(self.base, fix, env=env))
+
+    def test_the_dirty_tree_is_reported_first_when_the_copy_fails(self):
+        # #10599's path 3.  The copy itself can fail (here: a `cp` that exits
+        # non-zero), and the PARENT used to report "copy failed" instead of
+        # the DIRTY refusal.  On a CLEAN tree the path still reports its own
+        # error, with its own exit code.
+        fix = self.add_fix()
+        bindir = pathlib.Path(self._tmp.name) / "shim"
+        bindir.mkdir()
+        (bindir / "cp").write_text("#!/bin/sh\nexit 1\n")
+        (bindir / "cp").chmod(0o755)
+        env = dict(self.env)
+        env["PATH"] = str(bindir) + os.pathsep + env["PATH"]
+        self.assert_dirty_refusal_first_on(
+            "copy failed", lambda: self.tool(self.base, fix, env=env))
+
+    def test_the_dirty_tree_is_reported_first_when_the_tool_cannot_find_itself(self):
+        # #10599's path 1.  The tool cannot find its own script: the shell
+        # resolved it, but the tool cannot stat it.  The PARENT used to report
+        # that instead of the DIRTY refusal.  On a CLEAN tree the path still
+        # reports its own error, with its own exit code.
+        fix = self.add_fix()
+        self.assert_dirty_refusal_first_on(
+            "cannot find my own script",
+            lambda: self.tool_sourced(self.base, fix))
+
+    def assert_dirty_refusal_then_usage(self, r):
+        """On a DIRTY tree the refusal comes FIRST and the usage FOLLOWS it.
+
+        A caller that asks for the usage gets it -- after the refusal that
+        tells it its work is at risk, never instead of it.
+        """
+        o = self.out(r)
+        self.assertEqual(r.returncode, 2, o)
+        self.assertIn("REFUSING to run", o)
+        self.assertIn("DIRTY", o)
+        self.assertIn("usage: scripts/fail_without.sh", o)
+        self.assertLess(o.index("REFUSING to run"),
+                        o.index("usage: scripts/fail_without.sh"),
+                        "the DIRTY refusal must come BEFORE the usage")
+        return o
+
+    def test_the_help_arm_reports_the_dirty_tree_and_then_the_usage(self):
+        # #10599's path 4.  `--help` asks for the usage and exits 2.  It used
+        # to sit in the parse loop, so on a DIRTY tree the usage REPLACED the
+        # DIRTY refusal: a caller who asked for help got no help, and the
+        # refusal that protects its work went unreported.  The arm now sets
+        # DEFERRED_HELP, so the usage is printed AFTER the refusal.
+        fix = self.add_fix()
+        # (1) On a CLEAN tree the usage is printed and the exit code is 2 --
+        # exactly as before, and no refusal.
+        clean = self.tool(self.base, fix, extra=("--help",))
+        co = self.out(clean)
+        self.assertEqual(clean.returncode, 2, co)
+        self.assertIn("usage: scripts/fail_without.sh", co)
+        self.assertNotIn("REFUSING to run", co)
+        # (2) On a DIRTY tree the CORRECTNESS refusal comes FIRST and the
+        # usage follows it.
+        (self.repo.root / "wip.txt").write_text("uncommitted work\n")
+        before = self.manifest()
+        dirty = self.tool(self.base, fix, extra=("--help",))
+        self.assert_dirty_refusal_then_usage(dirty)
+        # And the lane's uncommitted work is still there, byte for byte.
+        self.assertEqual(self.manifest(), before)
+        self.assertTrue((self.repo.root / "wip.txt").exists())
+        (self.repo.root / "wip.txt").unlink(missing_ok=True)
+
+    # -- the mutation legs for the four paths (#10599) ------------------------
+
+    def test_the_preamble_rows_are_red_when_the_parent_does_not_ask_the_tree_first(self):
+        # M10: the parent's three failures report their OWN error without
+        # asking the tree first -- the state #10599 measured.  Every row that
+        # pins the order must be RED under it, or those rows do not
+        # discriminate.
+        fix = self.add_fix()
+        mutant = self.mutant_repl(PARENT_DIRTY_CHECK_MUTATION, "", expect_n=3)
+        bindir = pathlib.Path(self._tmp.name) / "shim"
+        bindir.mkdir()
+        (bindir / "cp").write_text("#!/bin/sh\nexit 1\n")
+        (bindir / "cp").chmod(0o755)
+        broken_tmp = dict(self.env)
+        broken_tmp["TMPDIR"] = str(pathlib.Path(self._tmp.name) / "no-such-tmpdir")
+        broken_cp = dict(self.env)
+        broken_cp["PATH"] = str(bindir) + os.pathsep + self.env["PATH"]
+        legs = (
+            ("mktemp failed",
+             lambda: self.tool(self.base, fix, env=broken_tmp, script=mutant)),
+            ("copy failed",
+             lambda: self.tool(self.base, fix, env=broken_cp, script=mutant)),
+            ("cannot find my own script",
+             lambda: self.tool_sourced(self.base, fix, script=mutant)),
+        )
+        for own, run in legs:
+            with self.subTest(path=own):
+                (self.repo.root / "wip.txt").write_text("uncommitted work\n")
+                r = run()
+                o = self.out(r)
+                # The mutant reports its OWN error on a dirty tree, so the
+                # row that pins the order is RED under it.
+                self.assertNotIn("REFUSING to run", o)
+                self.assertIn(own, o)
+                (self.repo.root / "wip.txt").unlink(missing_ok=True)
+
+    def test_the_help_row_is_red_when_the_help_arm_prints_the_usage_again(self):
+        # M11: the `--help` arm prints the usage and exits 2 in the parse
+        # loop -- the state #10599 measured.  The row that pins the order
+        # must be RED under it.
+        fix = self.add_fix()
+        mutant = self.mutant_repl(DEFERRED_HELP_MUTATION, "usage; exit 2")
+        (self.repo.root / "wip.txt").write_text("uncommitted work\n")
+        r = self.tool(self.base, fix, extra=("--help",), script=mutant)
+        with self.assertRaises(AssertionError):
+            self.assert_dirty_refusal_then_usage(r)
+        (self.repo.root / "wip.txt").unlink(missing_ok=True)
 
     # -- the `[ FAIL ] ` row format is the repo's own ------------------------
 

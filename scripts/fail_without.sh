@@ -57,6 +57,17 @@
 # DEFERRED_ARG_ERROR below), but no longer as a dirty-guard: they are deferred
 # to keep the order the banked tool shipped.
 #
+# NOTHING IS AHEAD OF IT ANY MORE (#10599).  #10411 left four refusal paths
+# that could still mask the DIRTY refusal: the tool's own self-copy preamble
+# (it cannot find itself, mktemp failed, the copy failed) and the `--help`
+# arm.  The preamble's three now ask the tree FIRST (the parent's failures
+# call refuse_if_dirty before they report their own error), and the `--help`
+# arm now sets DEFERRED_HELP, so the usage is printed AFTER the refusal
+# instead of replacing it.  The refusal's text, its exit code and the whole
+# CLEAN path are unchanged: MEASURED, 20 invocations on a clean tree are
+# byte-identical to the banked tool's, and the 5 that differ are the 5 this
+# issue names, all on a DIRTY tree.
+#
 # USAGE.
 #   scripts/fail_without.sh <base> <sha> <filter> --expect-base <ref>
 #                          --expect-failing-row <row> [--area <group>]
@@ -143,29 +154,222 @@ set -uo pipefail
 
 PROG="fail_without"
 
-# --- re-exec from a private copy OUTSIDE the tree ---------------------------
-# See the note above.  The copy lives in $TMPDIR (never in the repo), and the
-# child removes it on exit.
-if [ "${BEZEL_FAIL_WITHOUT_SELF:-0}" != "1" ]; then
-  self="$0"
-  case "$self" in /*) ;; *) self="$PWD/$self" ;; esac
-  if [ ! -f "$self" ]; then
-    echo "$PROG: cannot find my own script at '$self'" >&2
-    exit 2
-  fi
-  copy="$(mktemp "${TMPDIR:-/var/tmp}/fail_without.XXXXXXXX")" || {
-    echo "$PROG: mktemp failed" >&2; exit 2; }
-  cp -- "$self" "$copy" || { rm -f -- "$copy"; echo "$PROG: copy failed" >&2; exit 2; }
-  export BEZEL_FAIL_WITHOUT_SELF=1
-  export BEZEL_FAIL_WITHOUT_COPY="$copy"
-  exec bash "$copy" "$@"
-fi
-
 # --- small helpers ------------------------------------------------------------
+# They are defined BEFORE the self-copy preamble, because the preamble CALLS
+# them: bash reads a script file LAZILY, so a function defined further down
+# would not exist yet when the preamble runs.
 say()  { printf '%s: %s\n' "$PROG" "$*"; }
 hdr()  { printf '\n== %s: %s ==\n' "$PROG" "$*"; }
 die2() { printf '%s: UNMEASURED: %s\n' "$PROG" "$*" >&2; exit 2; }
 die3() { printf '%s: MISCLAIMED: %s\n' "$PROG" "$*" >&2; exit 3; }
+
+usage() {
+  cat >&2 <<EOF
+usage: scripts/fail_without.sh <base> <sha> <filter> --expect-base <ref>
+                               --expect-failing-row <row> [--area <group>]
+                               [--test-files <path>]...
+
+  <base>        the base ref the lane's branch is based on.  It must resolve
+                to the SAME commit as --expect-base.
+  <sha>         the fix commit to revert for the base leg.
+  <filter>      the gtest filter (suite-or-name substring) to run on both legs.
+  --expect-base the base the lane EXPECTS: it must be the fix's own parent.
+  --expect-failing-row
+                the row the lane EXPECTS to go RED on the base leg.  It must
+                be QUALIFIED as 'Suite.test_name': the bare form matches a row
+                of that name in ANY suite, so it is REFUSED (exit 2).
+  --area        the test area group, passed to scripts/agent_check.sh.
+  --test-files  a test-side file that must survive the revert.  Repeatable
+                and REQUIRED (the script fails closed when it is empty).
+                Paths are relative to the repo root.
+
+exit 0 = the proof held; 1 = the proof did not hold; 2 = UNMEASURED;
+3 = MISCLAIMED (the invocation's claim contradicts what was measured).
+EOF
+}
+
+# --- the DIRTY-TREE refusal, in ONE implementation ---------------------------
+# The refusal is reported from TWO sites -- the child's own check, and the
+# PARENT's three self-copy failures -- so its TEXT and its ORDER live in ONE
+# place, here.  (#10599: the parent's three failures used to report their own
+# error INSTEAD of this refusal, because the parent runs before the child
+# that holds the check exists.)
+#
+# THE REPO ROOT IS RESOLVED QUIETLY HERE.  The loud resolution (and its "not
+# inside a git worktree" refusal) stays where it was, further down, so a
+# CLEAN-tree invocation reports exactly what it reported before: there is no
+# behaviour flip on the clean path.  When there is no worktree there is no
+# dirty tree, so nothing is masked.
+#
+# THE USAGE IS PRINTED AFTER THE REFUSAL, when the caller asked for it: the
+# `--help` arm sets DEFERRED_HELP (see the parse loop), and a caller that asks
+# for the usage gets it -- AFTER the refusal that tells it its work is at
+# risk, never instead of it.
+dirty_status() {
+  # -> the repo root's `git status --short`, or nothing when there is no
+  # worktree at all.  QUIET: the loud resolution is further down.
+  local root
+  root="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+  [ -n "$root" ] || return 1
+  ( cd "$root" 2>/dev/null && git status --short 2>&1 )
+}
+
+refuse_if_dirty() {
+  # The DIRTY-TREE refusal.  It is a CORRECTNESS refusal (step 6 of the proof
+  # runs 'git reset --hard HEAD', which would DESTROY the lane's uncommitted
+  # work), so it is the FIRST refusal this tool reports.
+  local status
+  status="$(dirty_status)" || return 0
+  [ -n "$status" ] || return 0
+  say "REFUSING to run: the working tree is DIRTY."
+  say "  Step 6 of the proof runs 'git reset --hard HEAD', which would DESTROY"
+  say "  the uncommitted work listed below.  Commit it (or move it aside) first."
+  printf '%s\n' "$status" | sed 's/^/    /' >&2
+  # The usage, when the caller asked for it -- AFTER the refusal (#10599).
+  [ -n "$DEFERRED_HELP" ] && usage
+  exit 2
+}
+
+# --- argument parsing ---------------------------------------------------------
+# The parse loop RECORDS the first refusal it meets instead of MAKING it, for
+# TWO reasons:
+#
+#   * the DIRTY-TREE refusal has to come FIRST (#10411), and the parse loop
+#     used to run BELOW it -- so a refusal made here masked it;
+#   * the `--help` arm has to be KNOWN before the DIRTY check runs, so that
+#     the usage can be printed AFTER the refusal (#10599).  A pre-scan of "$@"
+#     cannot do that: it cannot tell an OPTION from an option's VALUE, so
+#     `--expect-failing-row --help` would be misread as a help request.  The
+#     parse loop KNOWS the arity of every option, so the parse loop is what
+#     answers the question -- which is why it runs BEFORE the dirty check and
+#     reports its own refusal afterwards.
+#
+# THE ORDER IS UNCHANGED: the recorded refusal is reported exactly where the
+# parse loop used to make it -- before the required-argument checks and before
+# the repository checks -- and the two NEW options' parse errors stay DEFERRED
+# (see DEFERRED_ARG_ERROR below).
+BASE=""; SHA=""; FILTER=""; AREA=""
+EXPECT_BASE=""; EXPECT_ROW=""
+TEST_FILES=()
+positional=0
+# ORIG_ARGS is the invocation's arguments as they arrived.  The parse loop
+# SHIFTS them, and the PARENT re-execs the copy with them -- so they are
+# captured HERE, before the loop touches them.  (Without this the parent
+# would hand the copy the arguments the loop had already consumed.)
+ORIG_ARGS=("$@")
+# DEFERRED_ARG_ERROR holds the FIRST argument error the two NEW options
+# (#10404's) ran into.  It is NOT reported here: it is reported after the
+# required-argument checks and after the repository checks, so an invocation
+# that is wrong in SEVERAL ways reports the other problem first.  MEASURED
+# (#10410): the banked tool reported the parse error before the dirty-tree
+# refusal, so a lane with uncommitted work and a typo in a new option never
+# saw the refusal that protects its work.  That is now impossible for a
+# different reason: the dirty-tree refusal is the FIRST refusal this tool
+# reports (#10411), so a dirty tree never reaches the recorded errors at all.
+#
+# The SHIPPED options' parse errors are NOT deferred: they are argument
+# errors about arguments this tool has always taken, and the shipped order
+# (parse errors first) is unchanged.  Only the two options #10404 added are
+# deferred, which is exactly the scope #10410 asks for.
+DEFERRED_ARG_ERROR=""
+# DEFERRED_HELP is set when the caller asked for the usage (`-h` / `--help`).
+# It is EMPTY when it was not asked for -- NOT "0": `[ -n "0" ]` is TRUE in
+# bash ("0" is a non-empty string), so a "0" here would take the help arm on
+# every invocation.  The usage is printed AFTER the DIRTY-TREE refusal, never
+# instead of it.
+DEFERRED_HELP=""
+# PARSE_REFUSAL is the refusal the parse loop met, if any; it is reported
+# after the dirty check.  PARSE_REFUSAL_USAGE is 1 when that refusal prints
+# the usage FIRST (the unknown-option arm does; the others do not).
+PARSE_REFUSAL=""
+PARSE_REFUSAL_USAGE=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --area)
+      [ $# -ge 2 ] || { PARSE_REFUSAL="--area needs a value"; break; }
+      AREA="$2"; shift 2 ;;
+    --area=*)
+      AREA="${1#--area=}"; shift ;;
+    --expect-base)
+      if [ $# -lt 2 ]; then
+        DEFERRED_ARG_ERROR="--expect-base needs a value"; break
+      fi
+      EXPECT_BASE="$2"; shift 2 ;;
+    --expect-base=*)
+      EXPECT_BASE="${1#--expect-base=}"; shift ;;
+    --expect-failing-row)
+      if [ $# -lt 2 ]; then
+        DEFERRED_ARG_ERROR="--expect-failing-row needs a value"; break
+      fi
+      EXPECT_ROW="$2"; shift 2 ;;
+    --expect-failing-row=*)
+      EXPECT_ROW="${1#--expect-failing-row=}"; shift ;;
+    --test-files)
+      [ $# -ge 2 ] || { PARSE_REFUSAL="--test-files needs a value"; break; }
+      TEST_FILES+=("$2"); shift 2 ;;
+    --test-files=*)
+      TEST_FILES+=("${1#--test-files=}"); shift ;;
+    -h|--help)
+      DEFERRED_HELP=1; break ;;
+    -*)
+      PARSE_REFUSAL="unknown option '$1'"; PARSE_REFUSAL_USAGE=1; break ;;
+    *)
+      case "$positional" in
+        0) BASE="$1" ;;
+        1) SHA="$1" ;;
+        2) FILTER="$1" ;;
+        *) PARSE_REFUSAL="too many positional arguments ('$1'); the order is <base> <sha> <filter>"; break ;;
+      esac
+      positional=$((positional + 1)); shift ;;
+  esac
+done
+
+# --- re-exec from a private copy OUTSIDE the tree ---------------------------
+# See the note above.  The copy lives in $TMPDIR (never in the repo), and the
+# child removes it on exit.
+#
+# THE PARENT'S THREE FAILURES ASK THE TREE FIRST (#10599).  The parent runs
+# BEFORE the child that holds the DIRTY check exists, so it used to report
+# "cannot find my own script", "mktemp failed" or "copy failed" INSTEAD of the
+# DIRTY refusal: those three were the only refusal paths left that could
+# still mask it.  Each of them now asks whether the tree is DIRTY first, so
+# the CORRECTNESS refusal is what the caller is told -- exactly as on the 13
+# argument paths (#10411).  On a CLEAN tree nothing changes: the parent's own
+# error is still what the caller is told, with the same text and exit code.
+if [ "${BEZEL_FAIL_WITHOUT_SELF:-0}" != "1" ]; then
+  self="$0"
+  case "$self" in /*) ;; *) self="$PWD/$self" ;; esac
+  # The parent's EXIT trap, armed BEFORE the copy: it removes the copy if the
+  # parent exits without exec'ing it.  It does NOT fire on the exec (an exec
+  # replaces the process, so the trap goes with it -- MEASURED), and the child
+  # arms its own trap for the copy.
+  trap 'rc=$?; [ -n "${copy:-}" ] && rm -f -- "$copy"; exit $rc' EXIT
+  if [ ! -f "$self" ]; then
+    refuse_if_dirty
+    echo "$PROG: cannot find my own script at '$self'" >&2
+    exit 2
+  fi
+  # mktemp's and cp's OWN diagnostics are CAPTURED, not printed straight to the
+  # terminal: the DIRTY refusal has to be the FIRST thing the caller reads, so
+  # an unrelated "mktemp: failed to create file ..." may not sit above it.  On
+  # a CLEAN tree the captured text is printed exactly where it was printed
+  # before -- the same bytes, in the same order.
+  mktemp_out="$(mktemp "${TMPDIR:-/var/tmp}/fail_without.XXXXXXXX" 2>&1)" || {
+    mktemp_msg="$mktemp_out"
+    refuse_if_dirty
+    [ -n "$mktemp_msg" ] && printf '%s\n' "$mktemp_msg" >&2
+    echo "$PROG: mktemp failed" >&2; exit 2; }
+  copy="$mktemp_out"
+  cp_out="$(cp -- "$self" "$copy" 2>&1)" || {
+    rm -f -- "$copy"
+    cp_msg="$cp_out"
+    refuse_if_dirty
+    [ -n "$cp_msg" ] && printf '%s\n' "$cp_msg" >&2
+    echo "$PROG: copy failed" >&2; exit 2; }
+  export BEZEL_FAIL_WITHOUT_SELF=1
+  export BEZEL_FAIL_WITHOUT_COPY="$copy"
+  exec bash "$copy" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}
+fi
 
 # The EXIT trap, armed BEFORE the first refusal.
 #
@@ -202,112 +406,31 @@ trap 'rc=$?; [ -n "${BEZEL_FAIL_WITHOUT_COPY:-}" ] && rm -f -- "$BEZEL_FAIL_WITH
 # behaviour flip on the clean path.  When there is no worktree there is no
 # dirty tree, so nothing is masked.
 #
-# THE ONLY THINGS STILL AHEAD OF IT, so a reader knows what can mask the
-# refusal: the tool's own self-copy preamble (it cannot find itself, mktemp
-# failed, the copy failed) and the `--help` arm.  The first three are the
-# tool failing to RUN at all -- there is no invocation to refuse -- and
-# `--help` asks for the usage, which the DIRTY refusal answers as well: the
-# exit code is 2 either way, and the usage is printed as soon as the tree is
-# clean.  MEASURED (#10411): on a CLEAN tree the `--help` arm prints the same
-# usage and exits 2 as it always did.
-dirt_root="$(git rev-parse --show-toplevel 2>/dev/null || true)"
-if [ -n "$dirt_root" ]; then
-  status_before="$(cd "$dirt_root" 2>/dev/null && git status --short 2>&1)"
-  if [ -n "$status_before" ]; then
-    say "REFUSING to run: the working tree is DIRTY."
-    say "  Step 6 of the proof runs 'git reset --hard HEAD', which would DESTROY"
-    say "  the uncommitted work listed below.  Commit it (or move it aside) first."
-    printf '%s\n' "$status_before" | sed 's/^/    /' >&2
-    exit 2
-  fi
-fi
+# NOTHING IS AHEAD OF IT ANY MORE (#10599).  #10411 left four paths that could
+# still mask the refusal -- the tool's own self-copy preamble (it cannot find
+# itself, mktemp failed, the copy failed) and the `--help` arm.  The preamble's
+# three now ask the tree FIRST (see the preamble above), and the `--help` arm
+# now sets DEFERRED_HELP and lets the usage be printed AFTER this refusal, so
+# a caller that asks for the usage gets it -- after the refusal, never instead
+# of it.  The refusal itself, its text and its exit code are unchanged.
+refuse_if_dirty
 # (end of the DIRTY-TREE refusal)
 
-usage() {
-  cat >&2 <<EOF
-usage: scripts/fail_without.sh <base> <sha> <filter> --expect-base <ref>
-                               --expect-failing-row <row> [--area <group>]
-                               [--test-files <path>]...
-
-  <base>        the base ref the lane's branch is based on.  It must resolve
-                to the SAME commit as --expect-base.
-  <sha>         the fix commit to revert for the base leg.
-  <filter>      the gtest filter (suite-or-name substring) to run on both legs.
-  --expect-base the base the lane EXPECTS: it must be the fix's own parent.
-  --expect-failing-row
-                the row the lane EXPECTS to go RED on the base leg.  It must
-                be QUALIFIED as 'Suite.test_name': the bare form matches a row
-                of that name in ANY suite, so it is REFUSED (exit 2).
-  --area        the test area group, passed to scripts/agent_check.sh.
-  --test-files  a test-side file that must survive the revert.  Repeatable
-                and REQUIRED (the script fails closed when it is empty).
-                Paths are relative to the repo root.
-
-exit 0 = the proof held; 1 = the proof did not hold; 2 = UNMEASURED;
-3 = MISCLAIMED (the invocation's claim contradicts what was measured).
-EOF
-}
-
-# --- argument parsing ---------------------------------------------------------
-BASE=""; SHA=""; FILTER=""; AREA=""
-EXPECT_BASE=""; EXPECT_ROW=""
-TEST_FILES=()
-positional=0
-# DEFERRED_ARG_ERROR holds the FIRST argument error the two NEW options
-# (#10404's) ran into.  It is NOT reported here: it is reported after the
-# required-argument checks and after the repository checks, so an invocation
-# that is wrong in SEVERAL ways reports the other problem first.  MEASURED
-# (#10410): the banked tool reported the parse error before the dirty-tree
-# refusal, so a lane with uncommitted work and a typo in a new option never
-# saw the refusal that protects its work.  That is now impossible for a
-# different reason: the dirty-tree refusal is the FIRST refusal this tool
-# reports (#10411), so a dirty tree never reaches the parse loop at all.
-#
-# The SHIPPED options' parse errors are NOT deferred: they are argument
-# errors about arguments this tool has always taken, and the shipped order
-# (parse errors first) is unchanged.  Only the two options #10404 added are
-# deferred, which is exactly the scope #10410 asks for.
-DEFERRED_ARG_ERROR=""
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --area)
-      [ $# -ge 2 ] || die2 "--area needs a value"
-      AREA="$2"; shift 2 ;;
-    --area=*)
-      AREA="${1#--area=}"; shift ;;
-    --expect-base)
-      if [ $# -lt 2 ]; then
-        DEFERRED_ARG_ERROR="--expect-base needs a value"; break
-      fi
-      EXPECT_BASE="$2"; shift 2 ;;
-    --expect-base=*)
-      EXPECT_BASE="${1#--expect-base=}"; shift ;;
-    --expect-failing-row)
-      if [ $# -lt 2 ]; then
-        DEFERRED_ARG_ERROR="--expect-failing-row needs a value"; break
-      fi
-      EXPECT_ROW="$2"; shift 2 ;;
-    --expect-failing-row=*)
-      EXPECT_ROW="${1#--expect-failing-row=}"; shift ;;
-    --test-files)
-      [ $# -ge 2 ] || die2 "--test-files needs a value"
-      TEST_FILES+=("$2"); shift 2 ;;
-    --test-files=*)
-      TEST_FILES+=("${1#--test-files=}"); shift ;;
-    -h|--help)
-      usage; exit 2 ;;
-    -*)
-      usage; die2 "unknown option '$1'" ;;
-    *)
-      case "$positional" in
-        0) BASE="$1" ;;
-        1) SHA="$1" ;;
-        2) FILTER="$1" ;;
-        *) die2 "too many positional arguments ('$1'); the order is <base> <sha> <filter>" ;;
-      esac
-      positional=$((positional + 1)); shift ;;
-  esac
-done
+# --- the refusal the parse loop RECORDED -------------------------------------
+# Reported HERE, and not in the parse loop: the DIRTY-TREE refusal is the
+# FIRST refusal this tool reports (#10411), so the recorded refusal is the
+# SECOND.  It is reported in the ORDER the parse loop used to make it -- before
+# the required-argument checks and before the repository checks -- so a CLEAN
+# tree reports exactly what it reported before.
+if [ -n "$PARSE_REFUSAL" ]; then
+  [ "$PARSE_REFUSAL_USAGE" = "1" ] && usage
+  die2 "$PARSE_REFUSAL"
+fi
+# The usage, when the caller asked for it.  On a CLEAN tree this is where the
+# `--help` arm has always printed it, with the same exit code (2).
+if [ -n "$DEFERRED_HELP" ]; then
+  usage; exit 2
+fi
 
 [ -n "$BASE" ]   || { usage; die2 "<base> is required"; }
 [ -n "$SHA" ]    || { usage; die2 "<sha> is required"; }
@@ -381,9 +504,9 @@ TIP_LOG="$WORKDIR/tip-leg.log"
 #
 # They are NOT deferred to protect the dirty-tree refusal any more: that
 # refusal is now the FIRST refusal this tool reports (#10411), so a dirty tree
-# reaches it before the parse loop runs at all.  The deferral is KEPT because
-# it is the shipped order, and dropping it would flip that order for a clean
-# tree.
+# reaches it before the recorded parse errors are reported.  The deferral is
+# KEPT because it is the shipped order, and dropping it would flip that order
+# for a clean tree.
 #
 # The refusal here is the same exit code (2) and the same stream (stderr) as
 # the banked tool's, and its text is unchanged.
