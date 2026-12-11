@@ -190,6 +190,25 @@ JitResult runApp(const std::string& appBody) {
                          "AppPriv");
 }
 
+// A dependency of the FIX-FORWARD rows: one public class `Q` whose §22.10
+// default `a: int := Q.Pub()` names ONLY the public `Pub`, plus a body text
+// the row supplies (`extra`) naming an UNRELATED non-exported static method
+// whose signature mentions a type the dependency does NOT export.
+JitResult runLibApp(const std::string& lib, const std::string& appBody) {
+    std::string app =
+        "module AppPriv; "
+        "import System; "
+        "import LibHid; "
+        "public class Program "
+        "  public static method Main(): int " + appBody +
+        "    return 0; "
+        "  end Main; "
+        "end Program; ";
+    return runAotModules({ModuleSource{"LibHid", lib},
+                          ModuleSource{"AppPriv", app}},
+                         "AppPriv");
+}
+
 } // namespace
 
 // ROW 1 — the issue's own repro: an imported class whose §22.10 primary-
@@ -273,6 +292,83 @@ BEZEL_TEST(xmod_imported_posparam_default_private_10610,
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(
         bezel::test::diagnosticMessageContains(r, "is private to type `Q`"));
+}
+
+// FIX-FORWARD ROWS (rev-m147's REJECT of d82707f56). The first cut carried
+// the signature of EVERY non-exported static method of a class with a
+// source-text §22.10 default. A carried stub whose signature names a
+// NON-EXPORTED type (an `internal` enum / record) cannot be re-declared by
+// the importer: the synthetic re-parse then fails as a whole and the default
+// is silently dropped — the importing construction observed 0 where the
+// BASE (which carried none of them) observed the right value and the
+// same-module twin prints it (§22.5, §22.10, §2.8.2, v0.361). The default
+// below names only the PUBLIC `Pub`, so the unrelated private static must
+// not reach the wire at all. Each row prints `19` on the base, RED (`0`) on
+// d82707f56.
+
+// ROW 5 — an UNRELATED private static whose parameter is an INTERNAL enum.
+BEZEL_TEST(xmod_imported_posparam_default_private_10610,
+           unrelated_private_static_with_internal_enum_signature_keeps_the_default) {
+    JitResult r = runLibApp(
+        "module LibHid; "
+        "internal enum Col Red, Green; end Col; "
+        "public class Q(a: int := Q.Pub()) "
+        "  public static method Pub(): int return 19; end Pub; "
+        "  private static method Unused(c: Col): int return 1; end Unused; "
+        "  public method A(): int return a; end A; "
+        "end Q; ",
+        "    Console.WriteLine((new LibHid.Q()).A().ToString()); ");
+    expectClean(r, 0, std::string("19\n"));
+}
+
+// ROW 6 — the same with `Array<InternalRecord>` (a hidden type reached
+// through a generic argument).
+BEZEL_TEST(xmod_imported_posparam_default_private_10610,
+           unrelated_private_static_with_array_of_internal_record_keeps_the_default) {
+    JitResult r = runLibApp(
+        "module LibHid; "
+        "internal record Hid(X: int) end Hid; "
+        "public class Q(a: int := Q.Pub()) "
+        "  public static method Pub(): int return 19; end Pub; "
+        "  private static method Unused(c: Array<Hid>): int return 1; end Unused; "
+        "  public method A(): int return a; end A; "
+        "end Q; ",
+        "    Console.WriteLine((new LibHid.Q()).A().ToString()); ");
+    expectClean(r, 0, std::string("19\n"));
+}
+
+// ROW 7 — the default names a PUBLIC `Pub` whose own body reaches a private
+// static with an internal-enum signature: the body is never re-parsed by the
+// importer, so the private callee needs no stub.
+BEZEL_TEST(xmod_imported_posparam_default_private_10610,
+           public_default_callee_reaching_a_hidden_signature_keeps_the_default) {
+    JitResult r = runLibApp(
+        "module LibHid; "
+        "internal enum Col Red, Green; end Col; "
+        "public class Q(a: int := Q.Pub()) "
+        "  public static method Pub(): int return Q.Colr(Col.Green); end Pub; "
+        "  private static method Colr(c: Col): int return 10; end Colr; "
+        "  public method A(): int return a; end A; "
+        "end Q; ",
+        "    Console.WriteLine((new LibHid.Q()).A().ToString()); ");
+    expectClean(r, 0, std::string("10\n"));
+}
+
+// ROW 8 — a NAME the default writes that is also a PRIVATE overload with a
+// hidden signature: `Q.Foo(1)` binds the public `Foo(long)`, and the
+// same-named private `Foo(Col)` must not poison the re-parse.
+BEZEL_TEST(xmod_imported_posparam_default_private_10610,
+           same_named_private_overload_with_hidden_signature_keeps_the_default) {
+    JitResult r = runLibApp(
+        "module LibHid; "
+        "internal enum Col Red, Green; end Col; "
+        "public class Q(a: int := Q.Foo(1)) "
+        "  public static method Foo(x: long): int return 100; end Foo; "
+        "  private static method Foo(c: Col): int return 7; end Foo; "
+        "  public method A(): int return a; end A; "
+        "end Q; ",
+        "    Console.WriteLine((new LibHid.Q()).A().ToString()); ");
+    expectClean(r, 0, std::string("100\n"));
 }
 
 } // namespace bezel::module

@@ -585,6 +585,34 @@ std::string renderImportableDefaultText(const ast::Expr* e,
     return renderCollectionLiteralText(cl, ctx);
 }
 
+// fix #10610 (§22.10 / §13.1 / §2.8.2, v0.361): does a type NAME one of the
+// given non-exported type names anywhere in its structure (a named type, a
+// generic argument such as `Array<InternalRecord>`, an inline-array element, a
+// function type's parameters or return)? Names are compared by their LAST
+// dotted segment.
+bool metaTypeNamesAny(const MetaType& t,
+                      const std::unordered_set<std::string>& names) {
+    if (!t.namedName.empty()) {
+        const std::size_t dot = t.namedName.rfind('.');
+        const std::string last =
+            dot == std::string::npos ? t.namedName : t.namedName.substr(dot + 1);
+        if (names.count(last) != 0) return true;
+    }
+    for (const MetaType& a : t.genericArgs)
+        if (metaTypeNamesAny(a, names)) return true;
+    for (const MetaType& c : t.children)
+        if (metaTypeNamesAny(c, names)) return true;
+    return false;
+}
+
+bool metaMemberSignatureNamesAny(const MetaMember& m,
+                                 const std::unordered_set<std::string>& names) {
+    if (metaTypeNamesAny(m.type, names)) return true;
+    for (const MetaParam& p : m.params)
+        if (metaTypeNamesAny(p.type, names)) return true;
+    return false;
+}
+
 // Try to read a plain non-negative integer from an int-literal expression
 // (§10.2 explicit enum value). Returns true + value on success.
 bool tryEvalIntLiteral(const ast::Expr* e, std::int64_t& out) {
@@ -2780,37 +2808,68 @@ MetaTypeDecl convertTypeDecl(const sema::TypeSymbol& t, sema::SemaContext& ctx,
     // consulted while emitting an interface.
     out.invariants = typeInvariants(t, ctx, source, moduleNameFor(ctx));
 
-    // fix #10610 (§22.10 / §22.5 / §13.1 / §2.8.2, v0.361): does this class
-    // carry a §22.10 primary-constructor default that travels as SOURCE
-    // TEXT — the form the IMPORTER re-parses (the #10560 channel)?
+    // fix #10610 (§22.10 / §22.5 / §13.1 / §2.8.2, v0.361): the NAMES a
+    // §22.10 primary-constructor default that travels as SOURCE TEXT (the
+    // form the IMPORTER re-parses, the #10560 channel) mentions.
     //
     // §22.5 "Permitted default-value expressions" admits a default that
-    // "call[s] static methods" and that "read[s] other static state", and a
-    // default may read the class's OWN non-public static state — `b: int :=
+    // "call[s] static methods" and "read[s] other static state", and a
+    // default may call the class's OWN non-public static method — `b: int :=
     // Q.Priv()` where `Priv` is `private`. The importer re-parses that text
     // in a synthetic re-declaration of the class (ModuleLoader's
-    // `buildSyntheticPosParamDefaultSource`), and the re-parse must be able
-    // to RESOLVE every name the default reads. The §13 exported surface does
-    // NOT carry a `private`/`internal` member (`isExportedMember` drops it),
-    // so the re-parse found no `Priv`, did not typecheck, and the
-    // reconstruction DECLINED to publish the default (its documented failure
-    // policy): the parameter read "no default" and the §22.8 step-0 slot
-    // kept its calloc ZERO — the imported construction observed 0 where the
-    // defining module observed 8.
+    // `buildSyntheticPosParamDefaultSource`), and the re-parse must RESOLVE
+    // every name the default reads. The §13 exported surface does not carry a
+    // `private`/`internal` member (`isExportedMember` drops it), so the
+    // re-parse found no `Priv`, did not typecheck, and the reconstruction
+    // DECLINED to publish the default (its documented failure policy): the
+    // §22.8 step-0 slot kept its calloc ZERO.
+    //
+    // ONLY the non-exported static methods the default's own text NAMES are
+    // carried (see `includeForDefaultHelper` below), not every one: the
+    // re-parse binds exactly the names written in the default text, and the
+    // callee's BODY is never re-parsed (the shared remap maps the call onto
+    // the REAL imported method), so a method the default only reaches
+    // THROUGH another method needs no stub. Carrying an unrelated one is not
+    // free — a stub whose signature names a type the importer cannot resolve
+    // (a non-exported enum/record, `Array<InternalRecord>`) makes the WHOLE
+    // synthetic re-parse fail and the default is silently dropped, a
+    // regression for a program the base compiled correctly.
     //
     // A FOLDED default is not re-parsed (the importer folds the constant), so
-    // it needs no helper; only a default that travels as source text does.
-    bool needsDefaultHelpers = false;
+    // it names nothing here; only a default with no folded rendering does.
+    std::unordered_set<std::string> defaultSourceNames;
     for (sema::Symbol* pm : t.members) {
         auto* pfs = dynamic_cast<sema::FieldSymbol*>(pm);
         if (!pfs || !pfs->posParam || !pfs->posParam->defaultValue) continue;
-        if (!renderImportableDefaultText(pfs->posParam->defaultValue.get(),
-                                         &ctx,
+        const ast::Expr* dv = pfs->posParam->defaultValue.get();
+        if (!renderImportableDefaultText(dv, &ctx,
                                          DefaultTextChannel::Lowerable)
                  .empty())
             continue;  // a FOLDED default — the importer folds it, no re-parse
-        needsDefaultHelpers = true;
-        break;
+        if (source.empty() || dv->span.begin.offset >= dv->span.end.offset ||
+            dv->span.end.offset > source.size())
+            continue;
+        const std::size_t begin = dv->span.begin.offset;
+        for (const CanonicalToken& ct : lexCanonicalTokens(
+                 source.substr(begin, dv->span.end.offset - begin), begin))
+            if (ct.token.kind == TokenKind::Identifier)
+                defaultSourceNames.insert(std::string(ct.token.text));
+    }
+    // The module's NON-EXPORTED type names (a §13.2 internal top-level type,
+    // and this class's own non-public nested types): a carried stub whose
+    // signature names one cannot be re-declared by the importer.
+    std::unordered_set<std::string> hiddenTypeNames;
+    if (!defaultSourceNames.empty()) {
+        if (const sema::ModuleSymbol* modSym = ctx.module())
+            for (sema::Symbol* child : modSym->children)
+                if (auto* cts = dynamic_cast<const sema::TypeSymbol*>(child))
+                    if (!isExportedType(*cts))
+                        hiddenTypeNames.insert(std::string(cts->name));
+        for (sema::Symbol* pm : t.members)
+            if (auto* nts = dynamic_cast<const sema::TypeSymbol*>(pm))
+                if (nts->visibility != ast::Visibility::Public &&
+                    nts->visibility != ast::Visibility::Protected)
+                    hiddenTypeNames.insert(std::string(nts->name));
     }
 
     // Members — the §13 exported surface (public/protected).
@@ -2876,7 +2935,7 @@ MetaTypeDecl convertTypeDecl(const sema::TypeSymbol& t, sema::SemaContext& ctx,
         // fix #10610 (§22.10 / §22.5 / §13.1 / §2.8.2, v0.361): also include
         // private/internal STATIC METHODS of a class whose §22.10
         // primary-constructor default travels as SOURCE TEXT (see
-        // `needsDefaultHelpers` above).
+        // `defaultSourceNames` above).
         //
         // The same carriage #695 (`includeForCtorBody`) and #1224
         // (`includeForMethodBody`) already make for a generic class's
@@ -2903,7 +2962,8 @@ MetaTypeDecl convertTypeDecl(const sema::TypeSymbol& t, sema::SemaContext& ctx,
         // no vtable entry — so carrying one can neither shift the class's
         // physical layout (#2456) nor its vtable.
         bool includeForDefaultHelper = false;
-        if (needsDefaultHelpers && isMethod && !exported) {
+        if (!defaultSourceNames.empty() && isMethod && !exported &&
+            defaultSourceNames.count(std::string(ms->name)) != 0) {
             for (auto mod : member->modifiers) {
                 if (mod != "static") continue;
                 includeForDefaultHelper =
@@ -3041,6 +3101,18 @@ MetaTypeDecl convertTypeDecl(const sema::TypeSymbol& t, sema::SemaContext& ctx,
             continue;
         MetaMember mm;
         if (convertMember(*member, inInterface, ctx, mm, isGenericMonomorphized, source)) {
+            // fix #10610: a stub carried ONLY as a §22.10 default helper whose
+            // signature names a NON-EXPORTED type cannot be re-declared by the
+            // importer (the synthetic re-parse would not resolve the type and
+            // would drop the WHOLE default). Decline to carry it: the default
+            // then behaves exactly as on the base (the name is unbound, never
+            // WORSE than before), and — the case that matters — it cannot
+            // poison a default whose own names resolve (an overload of the
+            // same name with an exported signature).
+            if (includeForDefaultHelper && !includeForCtorBody &&
+                !includeForMethodBody && !includeForConst && !includeForLayout &&
+                metaMemberSignatureNamesAny(mm, hiddenTypeNames))
+                continue;
             // A field included ONLY for layout (not otherwise exported, and
             // not already carried for generic-body name resolution) is
             // name-invisible outside the class — strip the initializer text
