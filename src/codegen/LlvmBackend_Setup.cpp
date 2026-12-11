@@ -40027,6 +40027,18 @@ struct StringEscapeWalker {
     // closure and never hand its cell to anything, so they are not
     // `closureComponentRead`.
     std::unordered_set<const ast::Expr*> calleeChain;
+    // fix #10524 (§22.3 / §9.7 / §28.9, v0.361): the function-typed
+    // component accesses a `ref` argument names. The callee writes through
+    // that location and its store REPLACES the value there, RELEASING the
+    // value it displaces (§22.3: "callee writes are visible through the
+    // caller's location immediately"; §28.9: a function value is released
+    // once, when its last holder lets go), so the access is a DISPLACEMENT,
+    // not a read-out: the cell is not handed to anything that could outlive
+    // the record. They are exempt from `closureComponentRead` (the read-out
+    // that declines the closure release) and counted as a displacement
+    // (`fnComponentStoreSeen`), exactly like the plain `b.F := g` store of
+    // the AssignmentStmt arm.
+    std::unordered_set<const ast::Expr*> displacedMembers;
     void noteCalleeChain(const ast::Expr* c) {
         while (c) {
             calleeChain.insert(c);
@@ -40051,7 +40063,9 @@ struct StringEscapeWalker {
         return false;
     }
     void noteClosureComponentRead(const ast::Expr* e) {
-        if (calleeChain.count(e) || !isRootedAtTarget(e)) return;
+        if (calleeChain.count(e) || displacedMembers.count(e) ||
+            !isRootedAtTarget(e))
+            return;
         const sema::TypeRef* t = ctx.exprType(*e);
         // A primitive component (a string, an int) cannot hold a closure cell.
         // Anything else (a function type, a nested record, an unresolved or
@@ -41812,6 +41826,62 @@ struct StringEscapeWalker {
                 exprCollectionLiteral(cl, callFormalType(ms, i),
                                       StringSlotPolicy::Store::Argument);
                 continue;
+            }
+            // fix #10524 (§22.3 / §9.7 / §28.9, v0.361): a `ref` argument
+            // that names a function-typed COMPONENT of the tracked record (or
+            // of one of its copies) is a DISPLACEMENT, not a read-out. The
+            // callee writes through the caller's location (§22.3: "callee
+            // writes are visible through the caller's location immediately")
+            // and its store releases the value it displaces (§28.9: a
+            // function value is released once, when its last holder lets go),
+            // so the cell is not handed to anything that could outlive the
+            // record — the hazard `closureComponentRead` guards against.
+            // Exempt the access from that read-out (so the record's closure
+            // release can be registered) and count it as a displacement (so
+            // a copy that cannot hold a reference of its own still declines
+            // the release — a leak, never a free).
+            //
+            // WITHOUT this the walk read the `ref` argument as a read-out of
+            // the component and declined the closure release for the whole
+            // family: the record's component was a bare alias, the copy took
+            // no reference of its own, and the callee's store released the
+            // only reference the pair held — the heap-use-after-free of
+            // #10524 (`var c := b; Mut(ref c.F);`).
+            //
+            // The gate is the record walk's own (`recordFieldReleaseMode`),
+            // so the string / dict / grouping / borrowing-Array / choice
+            // walks that reuse this walker keep their verdicts unchanged.
+            if (recordFieldReleaseMode && a.name.empty() &&
+                a.modifier == "ref" && !a.isDiscard && ms &&
+                i < ms->params.size()) {
+                auto* ps =
+                    dynamic_cast<sema::ParameterSymbol*>(ms->params[i]);
+                auto* m =
+                    dynamic_cast<const ast::MemberAccessExpr*>(a.value.get());
+                if (ps && ps->modifier == "ref" && m) {
+                    const sema::TypeRef* mt = ctx.exprType(*m);
+                    sema::Symbol* msym = ctx.exprSymbol(*m);
+                    const sema::TypeSymbol* owner = nullptr;
+                    if (auto* fs = dynamic_cast<sema::FieldSymbol*>(msym))
+                        owner = fs->parent;
+                    else if (msym &&
+                             sema::isAutoPropertyStorageSymbol(msym, ctx))
+                        if (auto* mem =
+                                dynamic_cast<sema::MemberSymbol*>(msym))
+                            owner = mem->parent;
+                    // The OWNER must be a RECORD: the member is then one of
+                    // the record's own closure-bearing components, the +1 slot
+                    // the lane-G discipline gives a reference of its own
+                    // (`recordClosureFields` release / the component store's
+                    // release of the value it displaces). A CLASS field is
+                    // not this family's and keeps its own verdicts.
+                    if (mt && mt->kind == sema::TypeRef::Kind::Function &&
+                        owner && owner->kind == ast::TypeDeclKind::Record &&
+                        isRootedAtTarget(m)) {
+                        displacedMembers.insert(m);
+                        fnComponentStoreSeen = true;
+                    }
+                }
             }
             expr(a.value.get(), safeArg);
         }
