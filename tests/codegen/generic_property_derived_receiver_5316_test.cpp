@@ -107,6 +107,18 @@ constexpr const char* k_derived_generic =
     "end Program;\n";
 
 // Record-typed and nested generic argument through a derived class.
+//
+// fix #10616 (§28.3.11 / §28.3 / §12.8, v0.361): `DB`'s chain argument
+// `base(new Box<string>("q"))` is an unbound owned temporary whose boundary is
+// the §12.8 chain clause; the base's `v` then holds a borrow of a value that
+// dies at that boundary, and `b.Ref()().item` — a read AFTER the construction —
+// would meet the §28.2 backstop. The spec's own remedy for a chain argument the
+// callee stores is the `owned` formal (§28.3.8 *The residual*: "declare the
+// parameter ... `owned` (takes the value)"), so `DB`'s base takes the `Box` as
+// an `owned` value into an `owned` field: the object then owns the `Box` and
+// disposes it with itself, and the read stays sound. The RECORD-typed arm
+// (`DP`) keeps the plain `Holder<Pair>` — a record argument is a value copy,
+// so its chain argument carries no lifetime.
 constexpr const char* k_derived_nested =
     "module M;\n"
     "record Pair(A: int, B: int);\n"
@@ -118,13 +130,18 @@ constexpr const char* k_derived_nested =
     "  public property v: T;\n"
     "  public constructor(t: T) v := t; end constructor;\n"
     "end Holder;\n"
+    "class OwnedHolder<T>\n"
+    "  private owned _v: T;\n"
+    "  public property v: T => _v;\n"
+    "  public constructor(owned t: T) _v := t; end constructor;\n"
+    "end OwnedHolder;\n"
     "class DP : Holder<Pair>\n"
     "  public constructor() base(new Pair(7, 8)); end constructor;\n"
     "  public method Ref(): () -> Pair\n"
     "    return this.v;\n"
     "  end Ref;\n"
     "end DP;\n"
-    "class DB : Holder<Box<string>>\n"
+    "class DB : OwnedHolder<Box<string>>\n"
     "  public constructor() base(new Box<string>(\"q\")); end constructor;\n"
     "  public method Ref(): () -> Box<string>\n"
     "    return this.v;\n"

@@ -31868,6 +31868,39 @@ private:
                           bool nullTransferredOwned = false,
                           std::vector<AccessorRefArg>* accessorRefArgs = nullptr);
 
+    // fix #10616 (§28.3.11 *Unbound owned temporaries* / §28.3 *A callee that
+    // stores a plain argument* / §28.9 / §28.11 / §12.8, v0.361): the ONE
+    // classifier and registrar for a CONSTRUCTOR argument that is a FRESH OWNED
+    // CLASS PRODUCER — the obligation the `new` site discharges
+    // (`buildOrderedArgs`'s class-instance arm) and the §12.8 CHAIN-CALL site
+    // must discharge too.
+    //
+    // `isFreshOwnedClassArgProducer` answers §28.3.11's question ("is this
+    // argument an unbound owned temporary?"); `registerFreshOwnedClassArgTemp`
+    // materializes the discharge (the slot + the `Disposal`) and pushes it onto
+    // `sink` — the CALLER's own registration channel, so the two sites cannot
+    // drift: the enclosing scope (`disposeStack_.back()`) at a `new` site, and
+    // the chain site's `pendingChainOutDisposals_` root-scope channel (the
+    // constructor body's root dispose scope does not exist yet at the leading
+    // `base(...)`/`this(...)` chain call).
+    //
+    // `formalModifier` is the BOUND formal's modifier (§22.5's binding): an
+    // `owned` formal TAKES the value (§28.8), so the CALLEE discharges it and
+    // only the unwind-only transient is registered (the #993 discipline); a
+    // plain (borrow) formal leaves the obligation with the CALLER, which
+    // discharges it at the boundary through the object's own vtable (the
+    // #1019 discipline).
+    //
+    // The registrar returns the slot the discharge was registered for, or null
+    // when the argument is not a class instance (a builtin collection — the
+    // #10173 face — has its own release and is not a vtable dispatch).
+    bool isFreshOwnedClassArgProducer(const ast::Expr* argExpr,
+                                      bool transferredOwnedSlotNulled,
+                                      bool argWrapperMinted);
+    llvm::AllocaInst* registerFreshOwnedClassArgTemp(
+        const ast::Expr* argExpr, llvm::Value* v,
+        std::string_view formalModifier, std::vector<Disposal>& sink);
+
     // #1302 / §22.3: emit the copy-IN half of an accessor-mediated `ref`/`out`
     // argument and record what the copy-OUT half needs. `target` is the
     // argument's lvalue expression (`a[i]`, `d[k]`, `o.P`), `isOut` selects

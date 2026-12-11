@@ -21961,6 +21961,198 @@ bool Emitter::fillOmittedParamDefaults(
 }
 
 
+// fix #10616 (§28.3.11 *Unbound owned temporaries* / §28.3 *A callee that
+// stores a plain argument* / §28.9 / §28.11 / §12.8, v0.361): the ONE
+// classifier and registrar for a CONSTRUCTOR argument that is a FRESH OWNED
+// CLASS PRODUCER.
+//
+// THE DEFECT (#10616). An owned value passed to a BASE-CHAIN constructor call
+// — `base(new Res())` — was DROPPED: `Emitter::emitChainCall` lowers the
+// §12.8 chain call's arguments with its OWN loop (it cannot call
+// `buildOrderedArgs`, whose signature takes an `ast::Param` list while the
+// chain target is a `sema::ConstructorSymbol`), so the class-instance arm
+// below never ran there, no discharge was registered, and the value was owned
+// by NOBODY. MEASURED on r30-c1, the issue's repro verbatim, 200 iterations,
+// under `bezelc --sanitize=address`: "Direct leak of 3200 byte(s) in 200
+// object(s)"; the DIRECT twin (`new Box(new Res())`) is clean.
+//
+// THE RULE. §28.3.11: an unbound owned temporary is "the result of an
+// `owned`-returning call (or other owned producer) that is not bound to any
+// name, not `move`d, and not returned, but used only by *borrowing* operations
+// within the expression — as the receiver of a further call, as a non-`owned`
+// argument, …"; such a temporary "is disposed at the end of the full
+// expression in which it is produced". §28.3's *A callee that stores a plain
+// argument*: "A non-`owned` argument position is a borrowing use whatever the
+// callee's body does with the parameter, and the temporary's disposal at its
+// boundary does not depend on that body." A CONSTRUCTOR argument is exactly
+// such a position, and §12.8's chain call is exactly such a call — so the
+// two spellings must behave alike, and this helper is the ONE place that
+// says how.
+//
+// THE BOUNDARY. The scope end, on both the normal and the unwind edges — the
+// boundary the class-instance arm (#1019) has always used and the one the
+// builtin-collection arm (#10173) uses for the same obligation. §28.3.11
+// rule 1 states the FULL EXPRESSION's end; the scope end is LATER than that,
+// and the fidelity gap is tracked, for every face of this obligation, at
+// #5294. This arm follows its siblings rather than the spec text, so the
+// faces cannot drift.
+//
+// THE TWO REGISTRATION CHANNELS. `buildOrderedArgs` registers on the
+// enclosing scope (`disposeStack_.back()`), which exists at a `new` site.
+// `emitChainCall` runs BEFORE the constructor body's root dispose scope
+// exists (the leading `base(...)`/`this(...)` chain call precedes the first
+// `lowerScopedBlock`), so it registers through `pendingChainOutDisposals_` —
+// the SAME root-scope channel the `out owned var` / `out using var` chain
+// arms use (fix #4975), drained by the first `lowerScopedBlock` into the
+// ROOT scope. The scope that holds the chain call is the constructor body's
+// own scope, so the boundary is the same rule the `new` site applies —
+// "the scope end of the scope the expression is written in" — spelled once.
+//
+// THE `owned` FORMAL. An `owned` formal TAKES the value (§28.8): the CALLEE
+// discharges it, so the caller registers only the UNWIND-ONLY transient (the
+// "a later argument threw" edge) and erases it just before the call — the
+// #993 discipline, unchanged.
+llvm::AllocaInst* Emitter::registerFreshOwnedClassArgTemp(
+    const ast::Expr* argExpr, llvm::Value* v, std::string_view formalModifier,
+    std::vector<Disposal>& sink) {
+    if (!argExpr || !v) return nullptr;
+    if (!v->getType()->isPointerTy()) return nullptr;
+    if (llvm::isa<llvm::ConstantPointerNull>(v)) return nullptr;
+    // fix #6311 / §28.3 *Unbound owned temporaries* + *A callee that stores a
+    // plain argument* (v0.338): the class test must also admit the §31.4
+    // BUILT-IN EXCEPTION classes, which carry NO user TypeSymbol
+    // (`TypeRef::declaration == nullptr`) yet are ordinary owned heap class
+    // instances — `setupBuiltinExceptions` mints each one a real vtable whose
+    // slot 2 is `bz$exDisposeMsg`, exactly what `dynamicDispose` dispatches
+    // through below, and `isBuiltinExceptionTypeRef` is the named recognizer
+    // the owned-field / using-var auto-dispose paths already use for this
+    // same population. Reading the kind off `->declaration` alone answered
+    // "not a class" for every `new IOException("a")` / `new Exception("a")`
+    // argument, so NO disposal was registered and the temporary leaked:
+    // MEASURED on 389ca74b, `q.Nop(new IOException("a"))` at a plain
+    // `Exception` parameter leaked 40 B per call — "SUMMARY:
+    // AddressSanitizer: 36000 byte(s) leaked in 900 allocation(s)" over 300
+    // iterations x 3 arguments. §28.3 states the obligation for a built-in
+    // exception exactly as for any other class in the same position ("A
+    // non-`owned` argument position is a borrowing use whatever the callee's
+    // body does with the parameter, and the temporary's disposal at its
+    // boundary does not depend on that body"), so the twin is admitted, not a
+    // new rule.
+    //
+    // SCOPE — deliberately narrow, and it is the same predicate the sibling
+    // auto-dispose sites gate on, so no other head is swept in:
+    // `isBuiltinExceptionTypeRef` requires a declaration-less Named TypeRef
+    // whose astNode NAME resolves in `builtinVtable_`, i.e. exactly the §31.4
+    // hierarchy. A vtable-less built-in (a collection, a Task, a
+    // `FileStream` — `isVtableLessBuiltinClassName`) is NOT in `builtinVtable_`
+    // and stays excluded, which is what keeps the word-0-as-vtable read away
+    // from a plain C struct.
+    const sema::TypeRef* at = ctx_.exprType(*argExpr);
+    const bool isClassInstance =
+        at && at->kind == sema::TypeRef::Kind::Named &&
+        ((at->declaration &&
+          at->declaration->kind == ast::TypeDeclKind::Class) ||
+         isBuiltinExceptionTypeRef(at));
+    if (!isClassInstance) return nullptr;
+    // fix #9880 (§7.5, §28.3.11, v0.360): the slot is null-initialised in the
+    // entry block (#2733). The scope-end entry registered below also runs on
+    // the receiver-null edge of a `?.` call, where this store never ran
+    // (§7.5: the skipped suffix's arguments are not evaluated), so a bare
+    // alloca was an undef pointer there.
+    llvm::AllocaInst* tslot = entryAllocaNullPtr();
+    builder_.CreateStore(v, tslot);
+    // fix #5286 / §28.3 *Unbound owned temporaries* + *Deferred-activation
+    // callees*, §30.1 (v0.313): in a state-machine body the temporary's
+    // disposal can run AFTER a suspension — `s := s + await b.TakeA(new
+    // Item())` disposes it once the awaited task has settled, on the RESUMED
+    // invocation; `b.Two(new Item(), await P())` likewise (and the #993
+    // unwind-only entry when P faults). The slot must therefore live in the
+    // frame: an entry alloca of the suspended invocation is uninitialised
+    // stack after resume (a garbage Dispose). Same promotion as
+    // registerFfiExprTemp (#2754) and the awaited-task temp.
+    if (smStateStruct_) asyncHandlerSpillSlots_.push_back(tslot);
+    Disposal d{tslot, nullptr};
+    if (formalModifier == "owned") {
+        // #993: an `owned` parameter takes ownership on the normal path, so
+        // this entry is unwind-ONLY (fires only if a LATER argument throws)
+        // and is DISCHARGED before the call — the callee then disposes it
+        // (dispose-exactly-once).
+        d.unwindOnly = true;
+        d.dynamicDispose = false;
+    } else {
+        // #1019: a BORROW parameter does NOT take ownership — the fresh owned
+        // temporary is borrowed for the call duration and must be disposed at
+        // scope end on BOTH the normal and unwind edges. It is NOT added to
+        // `argTempSlots` (the `owned` case's list), so the pre-call discharge
+        // leaves it intact; dynamicDispose dispatches Dispose+reclaim through
+        // the object's own vtable, null-guarded. Only a FRESH producer
+        // (new / move / owned operator / owned call) reaches here — a bound-
+        // local / field / param borrow argument is not one of these shapes, so
+        // it is never disposed (no double-free / UAF).
+        d.dynamicDispose = true;
+    }
+    sink.push_back(d);
+    return tslot;
+}
+
+
+bool Emitter::isFreshOwnedClassArgProducer(const ast::Expr* argExpr,
+                                            bool transferredOwnedSlotNulled,
+                                            bool argWrapperMinted) {
+    if (!argExpr) return false;
+    // fix #1019 (§28.3 *Unbound owned temporaries*, v0.338): the FRESH-PRODUCER
+    // population — a `new` expression, a `move` of an owned reference, an
+    // owned-returning operator result, an `owned`-returning call. A named
+    // local / field / parameter borrow is NOT one of these shapes, so it is
+    // never disposed by the class-instance arm (no double-free /
+    // use-after-free).
+    bool isOwnedTempArg = false;
+    if (transferredOwnedSlotNulled) {
+        // The caller's slot was NULLED by the ownership transfer (#1918), so
+        // the source's own disposal is the single correct site.
+        isOwnedTempArg = false;
+    } else if (dynamic_cast<const ast::NewExpr*>(argExpr)) {
+        isOwnedTempArg = true;
+    } else if (auto* un = dynamic_cast<const ast::UnaryExpr*>(argExpr)) {
+        // `move x` / `move x.f` of an owned reference (not a value-type move).
+        if (un->op == "move") isOwnedTempArg = true;
+    } else if (auto* be = dynamic_cast<const ast::BinaryExpr*>(argExpr)) {
+        // #1019: an owned-returning operator result (`a + b` with
+        // `operator +(...): owned Cell`) is a fresh owned class temporary too.
+        //
+        // fix #3189 (family M2 of umbrella #3152): both-sources marker read.
+        // `ms->isOperator` is the both-sources spelling of the old
+        // `dynamic_cast<ast::OperatorDecl*>(ms->decl) != nullptr`, so the
+        // gate stays exactly as narrow. The CALLEE here is always LOCAL
+        // (this runs inside buildOrderedArgs, reached only with a
+        // `md->params` / `cd->params` list), but the ARGUMENT may be an
+        // imported producer — `f(Lib.Make())`, `f(a + b)` — and that is the
+        // case both arms answered `false` for.
+        if (auto* sym = ctx_.exprSymbol(*be))
+            if (auto* ms = dynamic_cast<sema::MethodSymbol*>(sym))
+                if (ms->isOperator && sema::methodReturnsOwned(*ms, ctx_))
+                    isOwnedTempArg = true;
+    } else if (auto* ce = dynamic_cast<const ast::CallExpr*>(argExpr)) {
+        // #1019: a call to a user method declared `owned`-return produces a
+        // fresh owned class temporary (`f(Make())` with `Make(): owned Cell`).
+        if (common::calleeReturnsOwned(*ce, ctx_)) isOwnedTempArg = true;
+    }
+    // fix #9827 (§28.3 *Unbound owned temporaries*, §28.2, §29.11, v0.360):
+    // when the argument was wrapped at an `IEnumerable<T>` formal, the value
+    // handed over is the §29.11 WRAPPER, not the `new` instance. The wrapper
+    // was minted with `ownsSrc` (a `new` / `move` / owned-call source is no
+    // named owner), so its own slot-1 Dispose, already registered above as an
+    // `iterEnumDispose` scope-end entry (normal AND unwind edges), reclaims
+    // the source instance and its enumerator exactly once. Registering the
+    // #993 / #1019 entry below on top of it disposed the WRAPPER a second
+    // time, through the wrong vtable (`dynamicDispose` reads slot 2, which
+    // on the wrapper is MoveNext) and BEFORE the iterEnumDispose entry ran:
+    // a heap-use-after-free of the 32 B wrapper frame.
+    if (argWrapperMinted) isOwnedTempArg = false;
+    return isOwnedTempArg;
+}
+
+
 bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
                       const std::vector<ast::CallArgument>& args,
                       std::vector<llvm::Value*>& out,
@@ -23369,129 +23561,32 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
         // the single correct site. `move x.F` / a `using var` source is NOT in
         // `transferredOwnedArgSlots` and still needs this transient. per §28.3
         const ast::Expr* av = a.value.get();
-        bool isOwnedTempArg = false;
-        if (transferredOwnedSlotNulled) {
-            isOwnedTempArg = false;
-        } else if (dynamic_cast<const ast::NewExpr*>(av)) {
-            isOwnedTempArg = true;
-        } else if (auto* un = dynamic_cast<const ast::UnaryExpr*>(av)) {
-            // `move x` / `move x.f` of an owned reference (not a value-type move).
-            if (un->op == "move") isOwnedTempArg = true;
-        } else if (auto* be = dynamic_cast<const ast::BinaryExpr*>(av)) {
-            // #1019: an owned-returning operator result (`a + b` with
-            // `operator +(...): owned Cell`) is a fresh owned class temporary too.
-            //
-            // fix #3189 (family M2 of umbrella #3152): both-sources marker read.
-            // `ms->isOperator` is the both-sources spelling of the old
-            // `dynamic_cast<ast::OperatorDecl*>(ms->decl) != nullptr`, so the
-            // gate stays exactly as narrow. The CALLEE here is always LOCAL
-            // (this runs inside buildOrderedArgs, reached only with a
-            // `md->params` / `cd->params` list), but the ARGUMENT may be an
-            // imported producer — `f(Lib.Make())`, `f(a + b)` — and that is the
-            // case both arms answered `false` for.
-            if (auto* sym = ctx_.exprSymbol(*be))
-                if (auto* ms = dynamic_cast<sema::MethodSymbol*>(sym))
-                    if (ms->isOperator && sema::methodReturnsOwned(*ms, ctx_))
-                        isOwnedTempArg = true;
-        } else if (auto* ce = dynamic_cast<const ast::CallExpr*>(av)) {
-            // #1019: a call to a user method declared `owned`-return produces a
-            // fresh owned class temporary (`f(Make())` with `Make(): owned Cell`).
-            if (common::calleeReturnsOwned(*ce, ctx_)) isOwnedTempArg = true;
-        }
-        // fix #9827 (§28.3 *Unbound owned temporaries*, §28.2, §29.11, v0.360):
-        // when the argument was wrapped at an `IEnumerable<T>` formal, `v` is
-        // the §29.11 WRAPPER, not the `new` instance. The wrapper was minted
-        // with `ownsSrc` (a `new` / `move` / owned-call source is no named
-        // owner), so its own slot-1 Dispose, already registered above as an
-        // `iterEnumDispose` scope-end entry (normal AND unwind edges), reclaims
-        // the source instance and its enumerator exactly once. Registering the
-        // #993 / #1019 entry below on top of it disposed the WRAPPER a second
-        // time, through the wrong vtable (`dynamicDispose` reads slot 2, which
-        // on the wrapper is MoveNext) and BEFORE the iterEnumDispose entry ran:
-        // a heap-use-after-free of the 32 B wrapper frame.
-        if (argWrapperMinted) isOwnedTempArg = false;
+        // fix #10616 (§28.3.11 *Unbound owned temporaries* / §28.3 *A callee
+        // that stores a plain argument* / §28.9 / §28.11 / §12.8, v0.361): the
+        // FRESH-PRODUCER classifier and the class-instance registrar now live
+        // in `isFreshOwnedClassArgProducer` / `registerFreshOwnedClassArgTemp`
+        // — the ONE pair the §12.8 chain-call site (`emitChainCall`) reads too,
+        // so a `base(...)` / `this(...)` argument is discharged exactly as a
+        // `new` site's is. Before this extraction the chain site had its own
+        // argument loop and never ran this arm at all, so an owned value
+        // passed to a base-chain constructor call was owned by NOBODY and
+        // leaked (issue #10616: 3200 B in 200 allocations).
+        const bool isOwnedTempArg = isFreshOwnedClassArgProducer(
+            av, transferredOwnedSlotNulled, argWrapperMinted);
         if (isOwnedTempArg && !disposeStack_.empty() &&
             v->getType()->isPointerTy() &&
             !llvm::isa<llvm::ConstantPointerNull>(v)) {
             const sema::TypeRef* at = ctx_.exprType(*av);
-            // fix #6311 / §28.3 *Unbound owned temporaries* + *A callee that
-            // stores a plain argument* (v0.338): the class test must also admit
-            // the §31.4 BUILT-IN EXCEPTION classes, which carry NO user
-            // TypeSymbol (`TypeRef::declaration == nullptr`) yet are ordinary
-            // owned heap class instances — `setupBuiltinExceptions` mints each
-            // one a real vtable whose slot 2 is `bz$exDisposeMsg`, exactly what
-            // `dynamicDispose` dispatches through below, and
-            // `isBuiltinExceptionTypeRef` is the named recognizer the
-            // owned-field / using-var auto-dispose paths already use for this
-            // same population. Reading the kind off `->declaration` alone
-            // answered "not a class" for every `new IOException("a")` /
-            // `new Exception("a")` argument, so NO disposal was registered and
-            // the temporary leaked: MEASURED on 389ca74b,
-            // `q.Nop(new IOException("a"))` at a plain `Exception` parameter
-            // leaked 40 B per call — `SUMMARY: AddressSanitizer: 36000
-            // byte(s) leaked in 900 allocation(s)` over 300 iterations x 3
-            // arguments. §28.3 states the obligation for a built-in exception
-            // exactly as for any other class in the same position ("A
-            // non-`owned` argument position is a borrowing use whatever the
-            // callee's body does with the parameter, and the temporary's
-            // disposal at its boundary does not depend on that body"), so the
-            // twin is admitted, not a new rule.
-            //
-            // SCOPE — deliberately narrow, and it is the same predicate the
-            // sibling auto-dispose sites gate on, so no other head is swept in:
-            // `isBuiltinExceptionTypeRef` requires a declaration-less Named
-            // TypeRef whose astNode NAME resolves in `builtinVtable_`, i.e.
-            // exactly the §31.4 hierarchy. A vtable-less built-in (a
-            // collection, a Task, a `FileStream` — `isVtableLessBuiltinClass-
-            // Name`) is NOT in `builtinVtable_` and stays excluded, which is
-            // what keeps the word-0-as-vtable read away from a plain C struct.
-            bool isClassInstance =
-                at && at->kind == sema::TypeRef::Kind::Named &&
-                ((at->declaration &&
-                  at->declaration->kind == ast::TypeDeclKind::Class) ||
-                 isBuiltinExceptionTypeRef(at));
-            if (isClassInstance) {
-                // fix #9880 (§7.5, §28.3.11, v0.360): the slot is null-initialised
-                // in the entry block (#2733). The scope-end entry registered below
-                // also runs on the receiver-null edge of a `?.` call, where this
-                // store never ran (§7.5: the skipped suffix's arguments are not
-                // evaluated), so a bare alloca was an undef pointer there.
-                llvm::AllocaInst* tslot = entryAllocaNullPtr();
-                builder_.CreateStore(v, tslot);
-                // fix #5286 / §28.3 *Unbound owned temporaries* + *Deferred-
-                // activation callees*, §30.1 (v0.313): in a state-machine body
-                // the temporary's disposal can run AFTER a suspension — `s :=
-                // s + await b.TakeA(new Item())` disposes it once the awaited
-                // task has settled, on the RESUMED invocation; `b.Two(new
-                // Item(), await P())` likewise (and the #993 unwind-only entry
-                // when P faults). The slot must therefore live in the frame:
-                // an entry alloca of the suspended invocation is uninitialised
-                // stack after resume (a garbage Dispose). Same promotion as
-                // registerFfiExprTemp (#2754) and the awaited-task temp.
-                if (smStateStruct_) asyncHandlerSpillSlots_.push_back(tslot);
-                Disposal d{tslot, nullptr};
-                if (params[idx].modifier == "owned") {
-                    // #993: an `owned` parameter takes ownership on the normal
-                    // path, so this entry is unwind-ONLY (fires only if a LATER
-                    // argument throws) and is DISCHARGED below before the call —
-                    // the callee then disposes it (dispose-exactly-once).
-                    d.unwindOnly = true;
-                    d.dynamicDispose = false;
-                    disposeStack_.back().push_back(d);
+            // fix #10616: the class-instance arm's own body (the #9880 slot,
+            // the #5286 frame promotion, the #993 / #1019 discipline) is the
+            // shared registrar now.
+            if (llvm::AllocaInst* tslot = registerFreshOwnedClassArgTemp(
+                    av, v, params[idx].modifier, disposeStack_.back())) {
+                // The `owned` case's slot is DISCHARGED below before the call
+                // (the #993 discipline: the callee then disposes the value),
+                // so it is the one that joins `argTempSlots`.
+                if (params[idx].modifier == "owned")
                     argTempSlots.push_back(tslot);
-                } else {
-                    // #1019: a BORROW parameter does NOT take ownership — the fresh
-                    // owned temporary is borrowed for the call duration and must be
-                    // disposed at scope end on BOTH the normal and unwind edges. It
-                    // is NOT added to argTempSlots, so the pre-call discharge leaves
-                    // it intact; dynamicDispose dispatches Dispose+reclaim through
-                    // the object's own vtable, null-guarded. Only a FRESH producer
-                    // (new / move / owned operator / owned call) reaches here — a
-                    // bound-local / field / param borrow argument is not one of
-                    // these shapes, so it is never disposed (no double-free / UAF).
-                    d.dynamicDispose = true;
-                    disposeStack_.back().push_back(d);
-                }
             } else if (at && at->kind == sema::TypeRef::Kind::Named &&
                        params[idx].modifier.empty() &&
                        isUnboundOwnedBuiltinCollectionNewExpr(av)) {

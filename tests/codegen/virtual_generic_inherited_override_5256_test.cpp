@@ -165,10 +165,20 @@ const char* kFld =
     "    return 40; "
     "  end VB; "
     "end EGO5256; "
+    // fix #10616 (§28.3.11 / §28.3 / §12.8, v0.361): `SubC5256`'s chain
+    // argument `base(new Pt5256(32))` is an unbound owned temporary whose
+    // boundary is the §12.8 chain clause — the base's `Item` field then holds a
+    // borrow of a value that dies at that boundary, and the override's
+    // `Item.Val()` read (which happens AFTER the construction) would meet the
+    // §28.2 backstop. The spec's own remedy for a chain argument the callee
+    // stores is the `owned` formal (§28.3.8 *The residual*: "declare the
+    // parameter ... `owned` (takes the value)"), so `Item` is an `owned` field
+    // and the chain argument is transferred to it: the object then owns the
+    // `Pt5256` and disposes it with itself, and the read stays sound.
     "class EGC5256<X>: GA5256 where X: IV5256F "
-    "  public Item: X; "
+    "  public owned Item: X; "
     "  public Pad: long; "
-    "  public constructor(x: X) Item := x; Pad := 9; end constructor; "
+    "  public constructor(owned x: X) Item := x; Pad := 9; end constructor; "
     "  public override method VB<T>(b: Box5256<T>): int "
     "    return Item.Val() + 1000; "
     "  end VB; "
@@ -210,7 +220,7 @@ BEZEL_TEST(virtual_generic_inherited_override_5256, r7_plain_ego_double_field_sp
 
 BEZEL_TEST(virtual_generic_inherited_override_5256, r8_plain_ego_class_field_spec_12_1) {
     BEZEL_EXPECT_EQ(
-        outF("var p := new Pt5256(31); var g := new EGC5256<Pt5256>(p); "
+        outF("var p := new Pt5256(31); var g := new EGC5256<Pt5256>(move p); "
              "Console.WriteLine($\"g={GA5256.Run(g)}\");"),
         std::string("g=1031\n"));
 }

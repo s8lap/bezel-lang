@@ -16555,6 +16555,18 @@ void Emitter::emitChainCall(const ast::CallExpr* call, bool isThis,
     std::vector<llvm::Value*> sourceVals(call->args.size(), nullptr);
     // narrow #4834: argument-position §8.6 boxes to release after the call.
     std::vector<llvm::Value*> chainArgBoxReleases;
+    // fix #10616 (§28.3.11 *Unbound owned temporaries* / §28.8 / §12.8,
+    // v0.361): the chain arguments that are FRESH OWNED CLASS PRODUCERS at an
+    // `owned` chain-target formal. The callee TAKES those values (§28.8), so
+    // only the unwind-only transient was registered for them — and, exactly as
+    // `buildOrderedArgs` does for the `new` site, that transient is ERASED
+    // just before the call, so the callee's own disposal is the single one
+    // (dispose-exactly-once).
+    std::vector<llvm::AllocaInst*> chainOwnedArgSlots;
+    // Which channel the chain arguments' discharges were registered on: the
+    // root-scope queue when the constructor body's root scope does not exist
+    // yet (the leading chain call), the enclosing scope otherwise.
+    bool chainOwnedArgSlotsOnPending = false;
     for (std::size_t ai = 0; ai < call->args.size(); ++ai) {
         const auto& a = call->args[ai];
         // The bound parameter index for this source argument. A `continue`
@@ -16902,6 +16914,51 @@ void Emitter::emitChainCall(const ast::CallExpr* call, bool isThis,
                 "argument — #1386");
             genericSubstSemaTy_ = std::move(savedSemaForChainArgs);  // #3501
             return;
+        }
+        // fix #10616 (§28.3.11 *Unbound owned temporaries* / §28.3 *A callee
+        // that stores a plain argument* / §28.9 / §28.11 / §12.8, v0.361): a
+        // FRESH OWNED CLASS PRODUCER in chain-argument position is an
+        // unbound owned temporary (§28.3.11) at a BORROW (plain) formal — the
+        // SAME position, and the SAME obligation, as a `new` site's argument,
+        // which `buildOrderedArgs`'s class-instance arm discharges at the
+        // scope end through the object's own vtable (#1019). This site lowers
+        // the chain arguments with its own loop, so before this fix the arm
+        // never ran here: the value was owned by NOBODY and leaked. MEASURED
+        // on r30-c1, issue #10616's repro verbatim (`base(new Res())`, 200
+        // iterations, `bezelc --sanitize=address`): "Direct leak of 3200
+        // byte(s) in 200 object(s)"; the DIRECT twin (`new Box(new Res())`)
+        // is clean.
+        //
+        // THE CLASSIFIER AND THE REGISTRATOR ARE THE SHARED ONES (the same
+        // pair `buildOrderedArgs` reads), so the two spellings cannot drift.
+        // The registration channel is the chain site's own: the leading
+        // `base(...)` / `this(...)` chain call runs BEFORE the constructor
+        // body's root dispose scope exists (the chain call precedes the
+        // first `lowerScopedBlock`), so the discharge is queued on
+        // `pendingChainOutDisposals_` — the SAME root-scope channel the
+        // `out owned var` / `out using var` chain arms use (fix #4975) — and
+        // drained into the ROOT scope by that first `lowerScopedBlock`.
+        //
+        // THE `owned` FORMAL. An `owned` chain-target formal TAKES the value
+        // (§28.8): the CALLEE disposes it, so only the unwind-only transient
+        // is registered — and, exactly as `buildOrderedArgs` does, that
+        // transient is ERASED just before the call, so the callee's own
+        // disposal is the single one (dispose-exactly-once).
+        if (isFreshOwnedClassArgProducer(a.value.get(),
+                                         /*transferredOwnedSlotNulled=*/false,
+                                         /*argWrapperMinted=*/false)) {
+            // The chain target's formal modifier, at the BOUND position (§22.5).
+            std::string_view boundMod;
+            if (auto* ps = dynamic_cast<sema::ParameterSymbol*>(
+                    target->params[pi]))
+                boundMod = ps->modifier;
+            std::vector<Disposal>& sink = disposeStack_.empty()
+                ? pendingChainOutDisposals_ : disposeStack_.back();
+            chainOwnedArgSlotsOnPending = disposeStack_.empty();
+            if (llvm::AllocaInst* tslot = registerFreshOwnedClassArgTemp(
+                    a.value.get(), v, boundMod, sink)) {
+                if (boundMod == "owned") chainOwnedArgSlots.push_back(tslot);
+            }
         }
         sourceVals[ai] = v;
     }
@@ -17317,6 +17374,28 @@ void Emitter::emitChainCall(const ast::CallExpr* call, bool isThis,
         llvm::BasicBlock* savedClArgUnwind = unwindTarget_;
         if (!chainClosureArgs.empty() && !protoUniformFn())
             unwindTarget_ = closureArgUnwindCleanup(chainClosureArgs);
+        // fix #10616 (§28.3 / §28.8 / §12.8, v0.361): the `owned` chain-target
+        // formals' UNWIND-ONLY transients are erased just before the call, the
+        // #993 discipline `buildOrderedArgs` applies at a `new` site: the
+        // callee TAKES those values (§28.8) and disposes them itself, so the
+        // caller's transient must not fire afterwards (dispose-exactly-once).
+        // They fired already on the edge they exist for — a LATER argument
+        // throwing before the call — which unwound through them.
+        if (!chainOwnedArgSlots.empty() &&
+            (chainOwnedArgSlotsOnPending || !disposeStack_.empty())) {
+            std::vector<Disposal>& sink = chainOwnedArgSlotsOnPending
+                ? pendingChainOutDisposals_ : disposeStack_.back();
+            sink.erase(
+                std::remove_if(sink.begin(), sink.end(),
+                               [&](const Disposal& d) {
+                                   return d.unwindOnly &&
+                                          std::find(chainOwnedArgSlots.begin(),
+                                                    chainOwnedArgSlots.end(),
+                                                    d.slot) !=
+                                              chainOwnedArgSlots.end();
+                               }),
+                sink.end());
+        }
         builder_.CreateCall(it->second, args);
         unwindTarget_ = savedClArgUnwind;
         // fix #4077: normal-edge release. The throw / propagate edge already
