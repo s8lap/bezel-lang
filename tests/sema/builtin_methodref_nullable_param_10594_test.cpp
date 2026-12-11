@@ -46,13 +46,30 @@
 // non-nullable formal) or (b) widened the relation past the spec's own rule
 // (row 4's `int.Parse` reference, whose slot is a plain `string`, would then
 // be admitted at a `string?` slot or refused at its own).
+//
+// THE FIX-FORWARD ROWS (#10594, rev-m122's rejection). The `string`-slot
+// relation the fix adds is a relation between two MODIFIER-LESS slots:
+// §27.1.1's parameter bullet makes a `ref`/`out`/`out owned` slot INVARIANT
+// "whatever its type" — "a `(ref Animal) -> ()` value is not usable where
+// `(ref Dog) -> ()` is expected ..., nor an `(out string?) -> ()` value where
+// `(out string) -> ()` is" — so the helper's `string`/`string?` branch must
+// not reach a modifier slot. Rows 5 and 6 are that rule's TWO named cases
+// (the `out` slot and the `ref` slot), REJECT rows: they are RED on the
+// fix-forward-LESS tip (the branch reached the modifier slot, the programs
+// compiled, and the admitted ones stored a `null` into the caller's
+// non-nullable `string` and then SEGFAULTED on `x.Length`). Rows 7 and 8 are
+// the relation's OWN admitted cases — the lambda twin and the return-slot
+// twin — so a wrong fix that over-narrows (deleting the `string` relation
+// altogether, say) is caught too.
 #include <string>
 
-#include "support/aot_result_asserts.hpp"
-#include "support/aot_support.hpp"
+#include "support/aot_result_asserts.hpp"  // failedAtCompileTimeWithRealLocation
+#include "support/aot_support.hpp"          // runAot
 #include "test_harness.hpp"
 
 using bezel::test::JitResult;
+using bezel::test::diagnosticMessageContains;
+using bezel::test::failedAtCompileTimeWithRealLocation;
 using bezel::test::runAot;
 
 namespace {
@@ -132,11 +149,141 @@ public class Program
 end Program;
 )bzl";
 
-// A value row: the program must compile, run, and print exactly `out`.
+// ── THE FIX-FORWARD ROWS: §27.1.1's `ref`/`out` SLOT INVARIANCE ────────────
+
+// The `out` slot case, VERBATIM from §27.1.1's parameter bullet ("nor an
+// `(out string?) -> ()` value where `(out string) -> ()` is"). The value
+// `g` is a `(out string?) -> ()` — its callee writes a `null` through the
+// caller's location — and the target `h` promises a non-nullable `string`.
+// A `ref`/`out` slot is INVARIANT "whatever its type", so the assignment is a
+// COMPILE ERROR.
+//
+// The program is the reviewer's probe (rev-m122's `s1_out_null_launder.bzl`)
+// VERBATIM, run part included: on the fix-forward-LESS tip it COMPILED, the
+// callee stored the `null` into the caller's non-nullable `string`, and the
+// program then SEGFAULTED on `x.Length` — so this row must see a REJECT, not
+// a crash.
+const char kOutSlotInvariant[] = R"bzl(module P;
+public class Program
+  public static method F(out s: string?)
+    s := null;
+  end F;
+  public static method Main(): int
+    var g: (out string?) -> () := F;
+    var h: (out string) -> () := g;
+    var x: string := "init";
+    h(out x);
+    Console.WriteLine($"{x.Length}");
+    return 0;
+  end Main;
+end Program;
+)bzl";
+
+// The `ref` slot case — the same rule, the other modifier: a `ref` slot is
+// invariant too ("A `ref`, `out` or `out owned` slot is invariant, whatever
+// its type"), so a `(ref string?) -> ()` value is not usable where a
+// `(ref string) -> ()` is expected. The reviewer's probe
+// (`s2_ref_null_launder.bzl`) VERBATIM.
+const char kRefSlotInvariant[] = R"bzl(module P;
+public class Program
+  public static method F(ref s: string?)
+    s := null;
+  end F;
+  public static method Main(): int
+    var g: (ref string?) -> () := F;
+    var h: (ref string) -> () := g;
+    var x: string := "init";
+    h(ref x);
+    Console.WriteLine($"{x.Length}");
+    return 0;
+  end Main;
+end Program;
+)bzl";
+
+// The relation's OWN admitted case, parameter side: a `(string?) -> bool`
+// value is usable where a `(string) -> bool` is expected (§27.1.1's
+// parameter bullet: "a `(string?) -> ()` value [is usable] where `(string) ->
+// ()` is"). The LAMBDA spelling is §27.3's "Admission at a target-typed
+// non-call position" — the lambda's written parameter `string?` is judged
+// "as a value's parameter slot under §27.1.1". `Take` calls the predicate
+// with `"x"`, so the first lambda (`s = null`) answers `false` and the
+// second (`s <> null`) answers `true` — 0 and 1.
+//
+// The loop runs the pair 200 times: the row is also the LEAK check for the
+// relation (a formed function value must not leak over its lifetime).
+const char kLambdaStringParamTwin[] = R"bzl(module P;
+public class Helper
+  public static method Take(f: (string) -> bool): int
+    if f("x") then return 1; end if;
+    return 0;
+  end Take;
+end Helper;
+public class Program
+  public static method Main(): int
+    for var i in 0..<200 do
+      Console.WriteLine($"{Helper.Take(lambda(s: string?) => s = null)}");
+      Console.WriteLine($"{Helper.Take(lambda(s: string?) => s <> null)}");
+    end for;
+    return 0;
+  end Main;
+end Program;
+)bzl";
+
+// The relation's OWN admitted case, return side: §27.1.1's return bullet —
+// "a `() -> string` value [is usable] as `() -> string?`" (the covariant
+// direction: the value's `string` reaches the target's `string?` by the
+// nullable lift), while the reverse is not. The formed value `g` keeps its
+// own `() -> string` type; the target `h` is a view of it. The loop runs it
+// 200 times (the row is also the leak check).
+const char kReturnStringToNullable[] = R"bzl(module P;
+public class Program
+  public static method Get(): string
+    return "hello";
+  end Get;
+  public static method Main(): int
+    for var i in 0..<200 do
+      var g: () -> string := Get;
+      var h: () -> string? := g;
+      var r := h();
+      if r <> null then Console.WriteLine(r); end if;
+    end for;
+    return 0;
+  end Main;
+end Program;
+)bzl";
+
+// The harness packs the driver's whole stderr into ONE Diagnostic; a leak or
+// sanitizer report arrives in its message text.
+std::string diagnosticText(const JitResult& r) {
+    std::string out;
+    for (const auto& d : r.diagnostics.diagnostics()) {
+        out += d.message;
+        out += '\n';
+    }
+    return out;
+}
+
+// A value row: the program must compile, run, print exactly `out`, exit 0,
+// and leak nothing (the ASan/LSan leg of this suite reads the report here).
 void expectStdout(const char* program, const std::string& out) {
     auto r = runAot(program);
     BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
     BEZEL_EXPECT_EQ(r.stdoutText, out);
+    const std::string text = diagnosticText(r);
+    BEZEL_EXPECT_TRUE(text.find("ERROR: AddressSanitizer") == std::string::npos);
+    BEZEL_EXPECT_TRUE(text.find("ERROR: LeakSanitizer") == std::string::npos);
+}
+
+// A reject row: the program must fail at COMPILE time, with a real source
+// location, and the diagnostic must name the conversion it refused. The
+// needle is the §5.1 wording the assignment path reports — the same wording
+// the base compiler gives for these programs.
+void expectRejected(const char* program, const char* needle) {
+    auto r = runAot(program);
+    BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(r, needle));
+    BEZEL_EXPECT_FALSE(r.ran);
 }
 
 }  // namespace
@@ -186,4 +333,63 @@ BEZEL_TEST(sema_builtin_methodref_nullable_param_10594,
            int_parse_reference_is_unaffected) {
     // per §27.6 (v0.360) + stdlib §9.2 (v0.355)
     expectStdout(kIntParse, "41\n");
+}
+
+// ── §27.1.1's `ref`/`out` SLOT INVARIANCE (the fix-forward's rows) ──────────
+
+// ROW 5 — the `out` slot. §27.1.1's parameter bullet (v0.361): "A `ref`,
+// `out` or `out owned` slot is invariant, whatever its type: the callee
+// reads and writes the caller's location through it, so its type matches
+// exactly, as a `ref` or `out` argument's referent type does (§22.3) — ...
+// nor an `(out string?) -> ()` value where `(out string) -> ()` is". The
+// `string`-slot relation the #10594 fix adds is a relation between two
+// MODIFIER-LESS slots, so it does not reach this one: the assignment is a
+// compile error.
+//
+// RED on the fix-forward-less tip: the branch reached the `out` slot, the
+// program compiled, the callee stored the `null` into the caller's
+// non-nullable `string`, and the program SEGFAULTED on `x.Length`.
+BEZEL_TEST(sema_builtin_methodref_nullable_param_10594,
+           out_string_slot_is_invariant) {
+    // per §27.1.1 (v0.361) + §22.3 + §7.1
+    expectRejected(kOutSlotInvariant,
+                   "not implicitly convertible to the target type");
+}
+
+// ROW 6 — the `ref` slot, the same rule and the other modifier: a
+// `(ref string?) -> ()` value is not usable where a `(ref string) -> ()` is
+// expected. RED on the fix-forward-less tip in the same way (the program
+// compiled and then SEGFAULTED on `x.Length`).
+BEZEL_TEST(sema_builtin_methodref_nullable_param_10594,
+           ref_string_slot_is_invariant) {
+    // per §27.1.1 (v0.361) + §22.3 + §7.1
+    expectRejected(kRefSlotInvariant,
+                   "not implicitly convertible to the target type");
+}
+
+// ROW 7 — the relation's own admitted case, PARAMETER side: a
+// `(string?) -> bool` value is usable where a `(string) -> bool` is expected
+// (§27.1.1's parameter bullet: "a `(string?) -> ()` value [is usable] where
+// `(string) -> ()` is"), and the LAMBDA spelling of it is judged "as a
+// value's parameter slot under §27.1.1" (§27.3). The row is also the leak
+// check: the pair runs 200 times.
+BEZEL_TEST(sema_builtin_methodref_nullable_param_10594,
+           lambda_string_param_is_usable_at_a_nonnullable_string_slot) {
+    // per §27.1.1 (v0.361) + §27.3 (v0.360)
+    std::string expected;
+    for (int i = 0; i < 200; ++i) expected += "0\n1\n";
+    expectStdout(kLambdaStringParamTwin, expected);
+}
+
+// ROW 8 — the relation's own admitted case, RETURN side: a `() -> string`
+// value is usable as a `() -> string?` (§27.1.1's return bullet: "a `() ->
+// string` value [is usable] as `() -> string?`", the covariant direction);
+// the reverse is not. The row is also the leak check: the pair runs 200
+// times.
+BEZEL_TEST(sema_builtin_methodref_nullable_param_10594,
+           return_string_slot_is_usable_at_a_nullable_string_return) {
+    // per §27.1.1 (v0.361)
+    std::string expected;
+    for (int i = 0; i < 200; ++i) expected += "hello\n";
+    expectStdout(kReturnStringToNullable, expected);
 }

@@ -6633,9 +6633,24 @@ bool functionSlotTypeRefEqual(const TypeRef* a, const TypeRef* b) {
 // does (fix #9108, below). Callers apply this with the operands swapped for a
 // CONTRAVARIANT parameter slot and in-order for a COVARIANT return slot
 // (§27.1.1 first/second bullets).
+//
+// `slotModifier` is the MODIFIER of the slot under comparison ("" for a
+// modifier-less slot; "owned"/"ref"/"out"/"out owned"/"scoped" otherwise —
+// a return slot carries none, its `owned` marker being a separate flag).
+// §27.1.1's parameter bullet makes a `ref`/`out`/`out owned` slot INVARIANT
+// "whatever its type" — "the callee reads and writes the caller's location
+// through it, so its type matches exactly, as a `ref` or `out` argument's
+// referent type does (§22.3)" — so the `string` slot's own nullable-view
+// relation (fix #10594) reaches a MODIFIER-LESS slot only; a modifier slot's
+// type must match EXACTLY, nullability included. The callers that compare two
+// SLOTS pass the modifier they hold; the callers that ask whether a VALUE
+// fits a slot (the event-handler payload check) pass "" — that is a
+// value-acceptance question, not a slot comparison, and a `ref`/`out` location
+// accepts a non-null value as well as a nullable one.
 static bool functionSlotConvertible(
         const TypeRef* from, const TypeRef* to,
-        bool (*isSubtypeFn)(TypeSymbol*, TypeSymbol*)) {
+        bool (*isSubtypeFn)(TypeSymbol*, TypeSymbol*),
+        std::string_view slotModifier) {
     if (!from || !to) return from == to;  // both absent: both `()`-shaped
     if (from->kind == TypeRef::Kind::Named && to->kind == TypeRef::Kind::Named &&
         from->declaration && to->declaration &&
@@ -6723,7 +6738,35 @@ static bool functionSlotConvertible(
     // `ptr` whose null is a real null pointer — so the relation needs no
     // adapter and no call site changes: the formed value keeps its own slot
     // type and the target's slot is a view of it.
-    if (from->kind == TypeRef::Kind::Primitive &&
+    //
+    // fix-forward #10594 (the rev-m122 REJECTION of the #10594 commit): the
+    // relation is between two MODIFIER-LESS slots. §27.1.1's parameter bullet
+    // names the `ref`/`out`/`out owned` slots as INVARIANT "whatever its
+    // type": "A `ref`, `out` or `out owned` slot is invariant, whatever its
+    // type: the callee reads and writes the caller's location through it, so
+    // its type matches exactly, as a `ref` or `out` argument's referent type
+    // does (§22.3) — a `(ref Animal) -> ()` value is not usable where `(ref
+    // Dog) -> ()` is expected (a call through the target would let the callee
+    // store an `Animal` that is not a `Dog` into a `Dog` location), nor an
+    // `(out string?) -> ()` value where `(out string) -> ()` is". The helper
+    // receives only the slot TYPES, and the modifier-equality check lives in
+    // the callers — so the branch below was reached for a `ref`/`out` slot
+    // too, and it admitted `(out string?) -> ()` at `(out string) -> ()` (and
+    // `(ref string?)` at `(ref string)`): a call through the target handed the
+    // callee a location the target's non-nullable `string` type promised, and
+    // the callee stored a `null` there (the admitted program then read
+    // `x.Length` on a null and SEGFAULTED). The branch is therefore entered
+    // for a MODIFIER-LESS slot only; a modifier slot falls through to the
+    // INVARIANT exact-match rule below (`functionSlotTypeRefEqual`), which
+    // compares the nullability too — the rule §27.1.1 names for a `ref`/`out`
+    // slot.
+    //
+    // The pre-existing Named-class analogue of this gap — a `(ref Animal) ->
+    // ()` value at a `(ref Dog) -> ()` target — is NOT touched here: it is
+    // NOT this commit's defect (the class branch predates it and the base
+    // already admitted it) and it is tracked by #6724.
+    if (slotModifier.empty() &&
+        from->kind == TypeRef::Kind::Primitive &&
         to->kind == TypeRef::Kind::Primitive &&
         from->primitive == PrimitiveType::String &&
         to->primitive == PrimitiveType::String) {
@@ -6785,15 +6828,21 @@ static bool functionTypesConvertible(
             return false;
         // §27.1.1's first bullet: a class/interface parameter slot is
         // CONTRAVARIANT — the TARGET's parameter type must reach the VALUE's,
-        // so the operands go in swapped.
+        // so the operands go in swapped. The slot's MODIFIER goes with it:
+        // a `ref`/`out`/`out owned` slot is invariant whatever its type
+        // (§27.1.1's parameter bullet), so the `string` slot's nullable-view
+        // relation must not reach it (fix-forward #10594).
         if (!functionSlotConvertible(to->funcParams[i].type,
-                                     from->funcParams[i].type, isSubtypeFn))
+                                     from->funcParams[i].type, isSubtypeFn,
+                                     from->funcParams[i].modifier))
             return false;
     }
     // §27.1.1's second bullet: a class/interface return slot is COVARIANT —
-    // the VALUE's return type must reach the TARGET's.
+    // the VALUE's return type must reach the TARGET's. A return slot carries
+    // no modifier (its `owned` marker is the separate flag checked below), so
+    // the modifier argument is "".
     if (!functionSlotConvertible(from->funcReturn, to->funcReturn,
-                                 isSubtypeFn))
+                                 isSubtypeFn, ""))
         return false;
     // The return slot's `owned` marker is a modifier slot too (§27.1.1's
     // fourth bullet; §28.3.5 rows 1 and 4): `() -> owned K` and `() -> K`
@@ -12465,7 +12514,7 @@ void ExprTC::checkAssignable(
             auto* lamFrom = dynamic_cast<const ast::LambdaExpr*>(fromExpr);
             if (lamFrom && lamFrom->retType && from->funcReturn &&
                 !functionSlotConvertible(from->funcReturn, to->funcReturn,
-                                         isSubtype)) {
+                                         isSubtype, "")) {
                 ctx_.diagnostics().report(
                     Severity::Error, loc,
                     std::string("the ") + what + " is a lambda whose "
@@ -12567,7 +12616,8 @@ void ExprTC::checkAssignable(
                         continue;
                     if (!functionSlotConvertible(to->funcParams[i].type,
                                                  from->funcParams[i].type,
-                                                 isSubtype)) {
+                                                 isSubtype,
+                                                 from->funcParams[i].modifier)) {
                         ctx_.diagnostics().report(
                             Severity::Error, loc,
                             std::string("the ") + what + " is a lambda whose "
@@ -12590,20 +12640,26 @@ void ExprTC::checkAssignable(
             // Parameter slots are CONTRAVARIANT (§27.1.1 first bullet): the
             // TARGET's declared param type must convert to the VALUE's — a
             // (Animal) -> () value is usable where (Dog) -> () is expected,
-            // so the check is applied with the operands swapped.
+            // so the check is applied with the operands swapped. The slot's
+            // MODIFIER travels with the comparison: a `ref`/`out`/`out owned`
+            // slot is INVARIANT whatever its type (§27.1.1's parameter
+            // bullet), so the `string` slot's nullable-view relation does not
+            // reach it (fix-forward #10594).
             for (std::size_t i = 0; i < from->funcParams.size(); ++i) {
                 if (!functionSlotConvertible(to->funcParams[i].type,
                                              from->funcParams[i].type,
-                                             isSubtype)) {
+                                             isSubtype,
+                                             from->funcParams[i].modifier)) {
                     reportNotConvertible();
                     return;
                 }
             }
             // The return slot is COVARIANT (§27.1.1 second bullet): the
             // VALUE's return type must convert to the TARGET's — a
-            // () -> Dog value is usable as () -> Animal.
+            // () -> Dog value is usable as () -> Animal. A return slot
+            // carries no modifier, so the modifier argument is "".
             if (!functionSlotConvertible(from->funcReturn, to->funcReturn,
-                                         isSubtype)) {
+                                         isSubtype, "")) {
                 reportNotConvertible();
                 return;
             }
@@ -12673,7 +12729,7 @@ void ExprTC::checkAssignable(
                 if (!functionSlotTypeRefEqual(selFrom->funcReturn,
                                               to->funcReturn) &&
                     !functionSlotConvertible(selFrom->funcReturn,
-                                             to->funcReturn, isSubtype)) {
+                                             to->funcReturn, isSubtype, "")) {
                     auto* formed = ctx_.makeTypeRef();
                     *formed = *selFrom;
                     formed->funcReturn = to->funcReturn;
@@ -12733,7 +12789,7 @@ void ExprTC::checkAssignable(
                 if (calleeIsStatic && selFrom->funcReturn && to->funcReturn &&
                     isIterableFamily(selFrom->funcReturn) &&
                     !functionSlotConvertible(selFrom->funcReturn, to->funcReturn,
-                                            isSubtype)) {
+                                            isSubtype, "")) {
                     // §27.6 (#1820): static iterable-factory bridge to a
                     // non-iterable return slot. The retyped face would
                     // erase the iterator convention's frame-mint
@@ -32764,9 +32820,14 @@ void ExprTC::checkEventHandlerArgument(const ast::Expr* value,
         // unconverted — so e.g. an `int?`- or `double`-annotated handler on
         // an EventSource<int> would read the raw `int` bits (measured:
         // garbage / 0). Value-typed and primitive slots are invariant.
-        // The retired payload-less form's one slot is the unit payload.
+        // The retired payload-less form's one slot is the unit payload. The
+        // modifier argument is "" — this is a VALUE-ACCEPTANCE question (does
+        // the payload fit the handler's parameter?), not a comparison of two
+        // slots, so the `ref`/`out` slot invariance of §27.1.1's parameter
+        // bullet does not apply to it (fix-forward #10594).
         if (unitLegacy ? annotated->kind == TypeRef::Kind::Unit
-                       : functionSlotConvertible(payload, annotated, isSubtype))
+                       : functionSlotConvertible(payload, annotated, isSubtype,
+                                                 ""))
             return;
         ctx_.diagnostics().report(
             Severity::Error, value->span.begin,
@@ -32868,9 +32929,12 @@ void ExprTC::checkEventHandlerArgument(const ast::Expr* value,
     if (ctx_.diagnostics().errorCount() != errorsBefore) return;
     // fix #4968: the parameter slot under the function-VALUE rule (see the
     // header) — checkAssignable admitted every §5.1 conversion for a formed
-    // method reference, which no event-position adapter performs.
+    // method reference, which no event-position adapter performs. The
+    // modifier argument is "" — the question is whether the PAYLOAD fits the
+    // handler's parameter, not how two slots relate (fix-forward #10594).
     if (payload && h->funcParams.size() == 1 &&
-        !functionSlotConvertible(payload, h->funcParams[0].type, isSubtype)) {
+        !functionSlotConvertible(payload, h->funcParams[0].type, isSubtype,
+                                 "")) {
         ctx_.diagnostics().report(
             Severity::Error, value->span.begin,
             std::string("the ") + what + " takes `" +
