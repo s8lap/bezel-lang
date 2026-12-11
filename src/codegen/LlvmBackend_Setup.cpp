@@ -6338,33 +6338,43 @@ void Emitter::declareVtables() {
             // (`IEquatable<Point>, IEquatable<int>`) satisfies each obligation
             // with a possibly different overload, but the single itab$C$I
             // above can hold only one. Emit one itab per instantiation, keyed
-            // in the itmap by that instantiation's per-monomorphization
-            // descriptor (instanceDescriptorFor, LinkOnceODR so importer and
-            // exporter agree), placed BEFORE the shared td$I entry. A dispatch
-            // site whose receiver is statically `I<args>` looks up the
-            // instantiation key first and falls back to td$I
-            // (bz_itable_lookup_inst), so every single-instantiation class is
-            // unaffected. Only the method slots differ; the event/property
-            // slots and the trailing owner-kind flag are copied unchanged.
+            // in the itmap by that instantiation's ITAB KEY
+            // (ifaceInstItabKey, LinkOnceODR so importer and exporter agree),
+            // placed BEFORE the shared td$I entry. A dispatch site whose
+            // receiver is statically `I<args>` looks up the instantiation key
+            // first and falls back to td$I (bz_itable_lookup_inst), so every
+            // single-instantiation class is unaffected. Only the method slots
+            // differ; the event/property slots and the trailing owner-kind
+            // flag are copied unchanged.
+            //
+            // fix #10561 (§11.1 / §11.2, v0.361): the key is a DEDICATED
+            // global, NOT the instantiation's runtime type descriptor: the
+            // descriptor is unavailable for a function-typed argument (the
+            // runtime erases it for type identity — §12.7 — and the
+            // descriptor key collapses every function-typed argument onto
+            // one), so a class listing `IA<int>, IA<(string) -> int>` emitted
+            // ONE itab and a call through `IA<(string) -> int>` ran the FIRST
+            // instantiation's witness (issue #10561: a garbage value / SEGV).
+            // The instantiations are therefore read with the ITAB-level
+            // predicate too — a function-typed argument names an
+            // instantiation of its own.
             if (!iface->genericParams.empty() && !ifaceMethods.empty()) {
                 std::vector<std::pair<llvm::GlobalVariable*,
                                       std::vector<const sema::TypeRef*>>>
                     insts;
                 std::unordered_set<llvm::GlobalVariable*> seenInst;
-                for (auto& [bsym, bargs] : collectConcreteGenericBaseInsts(ts)) {
-                    if (bsym != iface || !descArgsConcrete(bargs)) continue;
-                    llvm::GlobalVariable* instTd =
-                        instanceDescriptorFor(iface, bargs);
-                    auto sit = descArray_.find(iface);
-                    if (!instTd ||
-                        (sit != descArray_.end() && instTd == sit->second))
-                        continue;
-                    if (seenInst.insert(instTd).second)
-                        insts.emplace_back(instTd, bargs);
+                for (auto& [bsym, bargs] : collectConcreteGenericBaseInsts(
+                         ts, nullptr, /*itabRelaxed=*/true)) {
+                    if (bsym != iface) continue;
+                    llvm::GlobalVariable* instKey =
+                        ifaceInstItabKey(iface, bargs);
+                    if (!instKey) continue;
+                    if (seenInst.insert(instKey).second)
+                        insts.emplace_back(instKey, bargs);
                 }
                 if (insts.size() >= 2) {
                     unsigned instIdx = 0;
-                    for (auto& [instTd, bargs] : insts) {
+                    for (auto& [instKey, bargs] : insts) {
                         std::vector<llvm::Constant*> instElems = itabElems;
                         for (std::size_t mi = 0; mi < ifaceMethods.size(); ++mi) {
                             sema::MethodSymbol* im = ifaceMethods[mi];
@@ -6387,7 +6397,7 @@ void Emitter::declareVtables() {
                             "itab$" + mangledTypeName(ts) + "$" +
                                 mangledTypeName(iface) + "$inst" +
                                 std::to_string(instIdx++));
-                        itmapElems.push_back(instTd);
+                        itmapElems.push_back(instKey);
                         itmapElems.push_back(
                             llvm::ConstantExpr::getPointerCast(instGV, ptrTy()));
                     }
@@ -10905,21 +10915,24 @@ llvm::GlobalVariable* Emitter::specializedVtableFor(const sema::TypeSymbol* ts) 
                 if (!ownSubst.empty() &&
                     ownSubst.size() == ts->genericParams.size())
                     for (auto& [bsym, bargs] :
-                         collectConcreteGenericBaseInsts(ts, &ownSubst)) {
-                        if (bsym != iface || !descArgsConcrete(bargs))
-                            continue;
-                        llvm::GlobalVariable* instTd =
-                            instanceDescriptorFor(iface, bargs);
-                        auto sit = descArray_.find(iface);
-                        if (!instTd ||
-                            (sit != descArray_.end() && instTd == sit->second))
-                            continue;
-                        if (seenInst.insert(instTd).second)
-                            insts.emplace_back(instTd, bargs);
+                         collectConcreteGenericBaseInsts(
+                             ts, &ownSubst, /*itabRelaxed=*/true)) {
+                        if (bsym != iface) continue;
+                        // fix #10561 (§11.1 / §11.2, v0.361): the DEDICATED
+                        // itab key — the instantiation's runtime type
+                        // descriptor is unavailable for a function-typed
+                        // argument (the runtime erases it for type identity,
+                        // §12.7) and collapses every function-typed argument
+                        // onto one key.
+                        llvm::GlobalVariable* instKey =
+                            ifaceInstItabKey(iface, bargs);
+                        if (!instKey) continue;
+                        if (seenInst.insert(instKey).second)
+                            insts.emplace_back(instKey, bargs);
                     }
                 if (insts.size() >= 2) {
                     unsigned instIdx = 0;
-                    for (auto& [instTd, bargs] : insts) {
+                    for (auto& [instKey, bargs] : insts) {
                         std::vector<llvm::Constant*> instElems = newItabElems;
                         for (unsigned mi = 0;
                              mi < ifaceMethods.size() && mi < numSlots; ++mi) {
@@ -10947,7 +10960,7 @@ llvm::GlobalVariable* Emitter::specializedVtableFor(const sema::TypeSymbol* ts) 
                             "itab$" + mangledTypeName(ts) + "$" +
                                 mangledTypeName(iface) + suffix + "$inst" +
                                 std::to_string(instIdx++));
-                        newItmapElems.push_back(instTd);
+                        newItmapElems.push_back(instKey);
                         newItmapElems.push_back(
                             llvm::ConstantExpr::getPointerCast(instGV, ptrTy()));
                     }
@@ -11366,6 +11379,130 @@ bool Emitter::descArgsConcrete(const std::vector<const sema::TypeRef*>& args) {
     for (const sema::TypeRef* a : args)
         if (!descTypeArgConcrete(a)) return false;
     return true;
+}
+
+
+// fix #10561 (§11.1 / §11.2, v0.361): the ITAB-level concreteness predicate.
+//
+// The runtime erases a FUNCTION type for TYPE IDENTITY (§12.7: a function
+// value carries no runtime type test), so `descTypeArgConcrete` — the oracle
+// that decides whether a per-monomorphization DESCRIPTOR can be minted —
+// refuses a function-typed argument, and `appendDescKey` collapses every
+// function-typed argument onto the single key "F;". The PER-INSTANTIATION
+// ITAB mechanism needs less: it must tell two instantiations of one generic
+// interface APART, and a function type is a STATIC type — `(string) -> int`
+// and `(int) -> int` are two instantiations, each met by its own witness
+// overload (§11.1 / §11.2).
+//
+// The rule is therefore the weaker one: the argument must name no type
+// PARAMETER. A bare declaration-less placeholder anywhere inside it — a
+// function type's parameters and return type included — leaves the itab key
+// ambiguous; a concrete type, function-typed or not, does not.
+//
+// (Mirrors `descTypeArgConcrete`'s shape, but INDEPENDENT of it: the runtime
+// type-identity rules — §12.7 / §12.9 / §17.4 and the #2184 alignment with
+// `sema::typeArgRuntimeReified` — keep refusing a function-typed argument,
+// so no per-monomorphization DESCRIPTOR is minted for one and no `is`/`as`
+// target may name one. The itab key is not a type descriptor: it is the
+// address the runtime compares to pick an itab.)
+static bool itabTypeArgConcrete(const sema::TypeRef* a) {
+    if (!a) return false;
+    switch (a->kind) {
+        case sema::TypeRef::Kind::Named: {
+            // A bare parameter placeholder (no declaration, no arguments)
+            // names no type — the one shape that cannot be keyed.
+            if (!a->declaration && a->genericArgs.empty()) return false;
+            for (const sema::TypeRef* g : a->genericArgs)
+                if (!itabTypeArgConcrete(g)) return false;
+            return true;
+        }
+        case sema::TypeRef::Kind::Function:
+            // §12.7: a function type's identity is its slot types,
+            // modifiers and return type — so its parameters and its return
+            // type are read, and a type PARAMETER inside one leaves the key
+            // ambiguous.
+            for (const auto& p : a->funcParams)
+                if (!itabTypeArgConcrete(p.type)) return false;
+            return itabTypeArgConcrete(a->funcReturn);
+        case sema::TypeRef::Kind::InlineArray:
+            // The folded size is part of the key (mangleTypeRefForSymbol
+            // spells it), so an UNFOLDED size stays ambiguous.
+            return a->arraySizeValue >= 0 &&
+                   itabTypeArgConcrete(a->arrayElement);
+        default:
+            // Primitive / Unit: a single concrete type, exactly as for
+            // `descTypeArgConcrete`.
+            return true;
+    }
+}
+
+
+bool Emitter::ifaceInstArgsConcrete(
+        const std::vector<const sema::TypeRef*>& args) {
+    for (const sema::TypeRef* a : args)
+        if (!itabTypeArgConcrete(a)) return false;
+    return true;
+}
+
+
+// fix #10561 (§11.1 / §11.2, v0.361): the NAME of an instantiation's itab
+// key — the deterministic, linker-safe spelling of (interface, arguments).
+//
+// The interface is named by `mangledTypeName` (module-qualified, §2.8.2
+// clause 3) and each argument by `mangleTypeRefForSymbol` — the same
+// structural mangle the §12.7 function-type identity key uses, which spells
+// a function type's PARAMETERS and RETURN TYPE. So `IA<(string) -> int>` and
+// `IA<(int) -> int>` are two names, and `IA<int>` and `IA<string>` are two
+// names.
+std::string Emitter::ifaceInstItabKeyName(
+        const sema::TypeSymbol* iface,
+        const std::vector<const sema::TypeRef*>& args) {
+    std::string name = "itabkey$";
+    name += mangledTypeName(iface);
+    for (const sema::TypeRef* a : args) {
+        name += "$";
+        name += mangleTypeRefForSymbol(a);
+    }
+    return name;
+}
+
+
+// fix #10561 (§11.1 / §11.2, v0.361): the itab key itself.
+//
+// The key is a DEDICATED global, NOT the instantiation's runtime type
+// descriptor: the descriptor is unavailable for a function-typed argument
+// (the runtime erases it for type identity — §12.7 — and the descriptor key
+// collapses every function-typed argument onto one), and the itab key must
+// tell two function-typed instantiations APART.
+//
+// It is LinkOnceODR under the deterministic name above, so the class's
+// module (which puts the key in the itmap) and the dispatching module (which
+// looks it up) agree on ONE address — the device the `td$` descriptors and
+// `asyncDisposableItabKey` use. Its CONTENTS are never read: only its
+// address is the identity.
+llvm::GlobalVariable* Emitter::ifaceInstItabKey(
+        const sema::TypeSymbol* iface,
+        const std::vector<const sema::TypeRef*>& args) {
+    if (!iface || iface->genericParams.empty() ||
+        args.size() != iface->genericParams.size() ||
+        !ifaceInstArgsConcrete(args))
+        return nullptr;
+    std::string name = ifaceInstItabKeyName(iface, args);
+    auto it = itabInstKeys_.find(name);
+    if (it != itabInstKeys_.end()) return it->second;
+    if (llvm::GlobalVariable* gv = module_->getNamedGlobal(name)) {
+        itabInstKeys_[name] = gv;
+        return gv;
+    }
+    auto* arrTy = llvm::ArrayType::get(ptrTy(), 1);
+    auto* gv = new llvm::GlobalVariable(
+        *module_, arrTy, /*isConstant=*/true,
+        llvm::GlobalValue::LinkOnceODRLinkage,
+        llvm::ConstantArray::get(
+            arrTy, {llvm::ConstantPointerNull::get(ptrTy())}),
+        name);
+    itabInstKeys_[name] = gv;
+    return gv;
 }
 
 
@@ -11819,7 +11956,8 @@ std::vector<std::pair<const sema::TypeSymbol*,
 Emitter::collectConcreteGenericBaseInsts(
         const sema::TypeSymbol* ts,
         const std::unordered_map<std::string_view, const sema::TypeRef*>*
-            initialSubst) {
+            initialSubst,
+        bool itabRelaxed) {
     std::vector<std::pair<const sema::TypeSymbol*,
                           std::vector<const sema::TypeRef*>>> out;
     if (!ts) return out;
@@ -11864,11 +12002,18 @@ Emitter::collectConcreteGenericBaseInsts(
                     args.push_back(a);
                     if (!a) fullConcrete = false;
                 }
-                if (fullConcrete && !descArgsConcrete(args))
+                if (fullConcrete &&
+                    !(itabRelaxed ? ifaceInstArgsConcrete(args)
+                                  : descArgsConcrete(args)))
                     fullConcrete = false;
             }
             if (fullConcrete) {
-                std::string key = descIdentityKey(b, args);
+                // fix #10561 (§11.1 / §11.2, v0.361): the ITAB path dedups
+                // with the ITAB KEY — the strict key collapses every
+                // function-typed argument onto one, so `IA<(string) -> int>`
+                // and `IA<(int) -> int>` would be ONE instantiation there.
+                std::string key = itabRelaxed ? ifaceInstItabKeyName(b, args)
+                                              : descIdentityKey(b, args);
                 if (seenInst.insert(std::move(key)).second) {
                     out.emplace_back(b, args);
                     frontier.push_back(Pending{b, std::move(bm)});

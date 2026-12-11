@@ -28875,7 +28875,7 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
                     // the instantiation this call means.
                     if (!ifaceBoundTy && !ifaceInstArgs.empty() &&
                         ifaceInstArgs.size() == ra.size() &&
-                        descArgsConcrete(ifaceInstArgs))
+                        ifaceInstArgsConcrete(ifaceInstArgs))
                         ra = ifaceInstArgs;
                     // fix #6224 (§11.1 / §22.6, v0.339): inside a generic
                     // body the receiver `IL<X>` names the CALLER's parameter,
@@ -28885,7 +28885,12 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
                     // dispatch reads it). Without this the open `IL<X>`
                     // selected the shared itab, i.e. the class's first
                     // instantiation.
-                    if (!descArgsConcrete(ra)) {
+                    //
+                    // fix #10561 (§11.1 / §11.2, v0.361): the test is the
+                    // ITAB-level predicate — a FUNCTION-typed instantiation is
+                    // concrete for the itab (a function type is a STATIC
+                    // type), so the environment must NOT displace it.
+                    if (!ifaceInstArgsConcrete(ra)) {
                         std::vector<const sema::TypeRef*> env;
                         for (std::string_view n : sema::genericParamNames(iface)) {
                             auto it = genericSubstSemaTy_.find(n);
@@ -28893,11 +28898,11 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
                             env.push_back(it->second);
                         }
                         if (env.size() == sema::genericParamNames(iface).size() &&
-                            descArgsConcrete(env))
+                            ifaceInstArgsConcrete(env))
                             ra = std::move(env);
                     }
                 } else if (!ifaceInstArgs.empty() &&
-                           descArgsConcrete(ifaceInstArgs)) {
+                           ifaceInstArgsConcrete(ifaceInstArgs)) {
                     // fix #10457 (§14.2 / §11.1, v0.361): a BOUND receiver
                     // (`e.Get(x)` where `where E: IGet<string>`) is a CLASS
                     // implementing the interface, so the shared td$I entry
@@ -28920,10 +28925,18 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
                     // was built at the `int` placeholder (§11.1 / §11.2).
                     ra = ifaceDeclArgs;
                 }
-                if (descArgsConcrete(ra)) {
-                    llvm::GlobalVariable* g = instanceDescriptorFor(iface, ra);
-                    if (g && g != descIt->second) instTd = g;
-                }
+                // fix #10561 (§11.1 / §11.2, v0.361): the instantiation is
+                // selected by its DEDICATED itab key, NOT by the
+                // instantiation's runtime type descriptor: the descriptor is
+                // unavailable for a function-typed argument (the runtime
+                // erases it for type identity — §12.7 — and the descriptor
+                // key collapses every function-typed argument onto one), so
+                // a call through `IA<(string) -> int>` found no instantiation
+                // and fell back to the SHARED itab — the class's FIRST
+                // instantiation's witness (issue #10561: a garbage value /
+                // SEGV).
+                if (ifaceInstArgsConcrete(ra))
+                    instTd = ifaceInstItabKey(iface, ra);
             }
             llvm::Value* itab = nullptr;
             if (instTd) {

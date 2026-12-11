@@ -17656,6 +17656,34 @@ private:
     // #1843: are all of `args` concrete (fully-resolved) types — i.e. carry a
     // real identity token, not an unbound generic parameter placeholder?
     bool descArgsConcrete(const std::vector<const sema::TypeRef*>& args);
+    // fix #10561 (§11.1 / §11.2, v0.361): the ITAB-level concreteness
+    // predicate — the weaker one the PER-INSTANTIATION itab mechanism reads.
+    // A FUNCTION-typed argument names a STATIC type (`(string) -> int` and
+    // `(int) -> int` are two instantiations, each with its own witness
+    // overload), so it is concrete for the itab even though the runtime
+    // erases it for TYPE IDENTITY (§12.7) and `descTypeArgConcrete` refuses
+    // it. The rule: the argument must name no type PARAMETER — a bare
+    // declaration-less placeholder anywhere inside it (a function type's
+    // parameters and return type included) leaves the itab key ambiguous.
+    bool ifaceInstArgsConcrete(const std::vector<const sema::TypeRef*>& args);
+    // fix #10561 (§11.1 / §11.2, v0.361): the ITAB KEY of a generic
+    // interface's instantiation — the pointer `bz_itable_lookup_inst`
+    // compares. A DEDICATED global per (interface, instantiation): its
+    // ADDRESS is the identity (its contents are never read), it is
+    // LinkOnceODR under a deterministic name (so an importer and an exporter
+    // agree on one address — the device the `td$` descriptors and
+    // `asyncDisposableItabKey` use), and its NAME spells the
+    // instantiation's arguments STRUCTURALLY, so two function-typed
+    // arguments are two keys.
+    std::string ifaceInstItabKeyName(
+        const sema::TypeSymbol* iface,
+        const std::vector<const sema::TypeRef*>& args);
+    llvm::GlobalVariable* ifaceInstItabKey(
+        const sema::TypeSymbol* iface,
+        const std::vector<const sema::TypeRef*>& args);
+    // The minted itab keys, by name — so one module emits ONE global per
+    // (interface, instantiation) and the emitter and the dispatcher agree.
+    std::unordered_map<std::string, llvm::GlobalVariable*> itabInstKeys_;
 
     // #1939 leg 2 (§12.7/§12.9/§17.4): per-monomorphization BOX vtables for
     // constructed generic RECORDS with concrete args, keyed by descIdentityKey.
@@ -17676,7 +17704,14 @@ private:
     collectConcreteGenericBaseInsts(
         const sema::TypeSymbol* ts,
         const std::unordered_map<std::string_view, const sema::TypeRef*>*
-            initialSubst = nullptr);
+            initialSubst = nullptr,
+        // fix #10561 (§11.1 / §11.2, v0.361): the ITAB path reads the
+        // instantiations with the ITAB-level predicate (a function-typed
+        // argument names an instantiation of its own), and dedups them with
+        // the itab key — the strict key collapses every function-typed
+        // argument onto one. Every other reader keeps the strict predicate
+        // and the strict key.
+        bool itabRelaxed = false);
 
     // fix #10523 (§14.1 / §28.9, v0.361): the cache key of the per-instantiation
     // BASE core disposer. `layout` is the substituted instance-storage TYPE
