@@ -6684,6 +6684,52 @@ static bool functionSlotConvertible(
         if (from->nullable && !to->nullable) return false;
         return true;
     }
+    // fix #10594 (§27.1.1, §27.6, v0.361): a `string` slot is a REFERENCE-TYPE
+    // slot — §4.6 declares `string` a runtime-managed reference and §9.6 the
+    // `String` head's members — and §27.1.1's parameter bullet gives it its
+    // OWN relation, spelled out there: "a `string` slot relates by the nullable
+    // view alone — a `(Animal) -> ()` value is usable where `(Dog) -> ()` is,
+    // and a `(string?) -> ()` value where `(string) -> ()` is, while a
+    // `(string) -> ()` value is not usable where `(string?) -> ()` is expected
+    // (a call through the target would hand a `null` to the non-nullable
+    // parameter, §7.1)".
+    //
+    // The compiler models `string` as the PRIMITIVE `PrimitiveType::String`
+    // (there is no `String` TypeDecl to name), so the class/interface branch
+    // above — which needs a Named declaration — never reached it, and §27.1.1's
+    // third bullet ("Value-typed, record-typed, and primitive slots are
+    // invariant") froze the nullability into the slot: a `(string?) -> ()`
+    // value was NOT usable where a `(string) -> ()` is expected, and a lambda
+    // whose parameter is written `string?` was refused at a `(string) -> ()`
+    // target (the §27.3 "Admission at a target-typed non-call position" rule
+    // judges such a written parameter "as a value's parameter slot under
+    // §27.1.1", and §27.1.1's parameter bullet is the rule that judges it).
+    //
+    // THE RELATION is exactly the class-slot one the #9108 branch above adds
+    // for the root class: the nullable lift in the widening direction only (the
+    // TARGET's `string` reaches the VALUE's `string?`), never its reverse (the
+    // target's `string?` does NOT reach the value's `string` — a call through
+    // the target would hand a `null` to a non-nullable parameter, §7.1). Note
+    // the operand order this helper is called with: for a PARAMETER slot the
+    // operands are (target, value) — the slot is contravariant (§27.1.1's
+    // first bullet) — and for a RETURN slot they are (value, target) — the
+    // slot is covariant (§27.1.1's second bullet), whose `string` case the
+    // spec spells the same way round: "a `() -> string` value [is usable] as
+    // `() -> string?`, ... and a `() -> string?` value is not usable as
+    // `() -> string`".
+    //
+    // The two spellings of the relation share ONE representation — `string` and
+    // `string?` are both a runtime-managed reference (§4.6 / §28.9), a plain
+    // `ptr` whose null is a real null pointer — so the relation needs no
+    // adapter and no call site changes: the formed value keeps its own slot
+    // type and the target's slot is a view of it.
+    if (from->kind == TypeRef::Kind::Primitive &&
+        to->kind == TypeRef::Kind::Primitive &&
+        from->primitive == PrimitiveType::String &&
+        to->primitive == PrimitiveType::String) {
+        if (from->nullable && !to->nullable) return false;
+        return true;
+    }
     return functionSlotTypeRefEqual(from, to);
 }
 

@@ -48095,9 +48095,57 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                         return;
                     }
                     if (mbr == "IsNullOrWhiteSpace") {
-                        // §27.6: `string.IsNullOrWhiteSpace` as a reference is
-                        // `(string) -> bool`.
-                        methodRef({ctx_.primitiveTypeRef(PrimitiveType::String)},
+                        // fix #10594 (stdlib §9.6, §27.6, §27.1.1, v0.361):
+                        // `string.IsNullOrWhiteSpace` as a reference is
+                        // `(string?) -> bool` — the CALLEE'S OWN SIGNATURE,
+                        // which stdlib §9.6 declares as
+                        // `public static pure method IsNullOrWhiteSpace(
+                        // value: string?): bool;`.
+                        //
+                        // THE DEFECT. The formed type DROPPED the declared
+                        // nullability of the parameter — it was
+                        // `(string) -> bool` — and §27.1.1's parameter bullet
+                        // judges a value's parameter slot CONTRAVARIANTLY (the
+                        // TARGET's parameter type must reach the VALUE's), so
+                        // a value of type `(string) -> bool` cannot accept a
+                        // `string?`: the reference was REFUSED at a
+                        // `(string?) -> bool` formal ("the argument `f` to
+                        // call to `Take` has a type that is not implicitly
+                        // convertible to the target type (§5.1)"), while the
+                        // LAMBDA spelling of the very same predicate
+                        // (`lambda(s: string?) => true`) was admitted.
+                        //
+                        // §27.6: "A reference's FORMED TYPE is the callee's
+                        // own signature read as a function type" — and this
+                        // callee's own signature declares `value: string?`.
+                        // The member is TOTAL over `string?` (stdlib §9.6:
+                        // "the nullable parameter admits the null and the
+                        // member answers it, so no narrowing is needed at the
+                        // call"), so the reference carries the nullable slot.
+                        //
+                        // THE COMPANION RULE. §27.1.1 gives a `string` slot
+                        // its OWN relation ("a `string` slot relates by the
+                        // nullable view alone"), so the formed
+                        // `(string?) -> bool` is ALSO usable where a
+                        // `(string) -> bool` is expected — the target's
+                        // `string` reaches the value's `string?` by the
+                        // nullable lift. `functionSlotConvertible`
+                        // (ExprTypecheck.cpp) did not implement that relation
+                        // (it froze a `string` slot's nullability — the #9108
+                        // root-class gap repeated for the `String` head), so
+                        // this formation alone would have REFUSED the
+                        // reference at the non-nullable `(string) -> bool`
+                        // formal the issue measures as compiling. The rule
+                        // lands there, beside the #9108 one.
+                        //
+                        // THE PRECEDENT: fix #9108 (§8.1 / §27.1.1, v0.359)
+                        // did the same for `Object.ReferenceEquals(a: Object?,
+                        // b: Object?): bool` — the formed type is
+                        // `(Object?, Object?) -> bool`, the callee's own
+                        // signature, and not the `(Object, Object) -> bool`
+                        // that a non-nullable slot would spell.
+                        methodRef({ctx_.primitiveTypeRef(PrimitiveType::String,
+                                                         /*nullable=*/true)},
                                   ctx_.primitiveTypeRef(PrimitiveType::Bool));
                         return;
                     }
