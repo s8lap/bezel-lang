@@ -810,7 +810,10 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
         // `isObjectStringFieldLvalue`; the fix splits them, because the
         // SOURCE half is the one it replaces):
         //   * the SOURCE's static type is a bare type parameter the ACTIVE
-        //     substitution binds to `string`;
+        //     substitution binds to `string` — or an `as` conversion of one
+        //     (fix #10212: §17.4's `as` result is a borrow of its OPERAND, so
+        //     the OPERAND decides, exactly as `objectStringSourceIsString`
+        //     reads it for a concrete `string`);
         //   * the TARGET is an Object/interface-typed CLASS instance field /
         //     auto-property — the same location set as the #8214 store, read
         //     through the SAME shared helpers (`isClassFieldStorageLvalue`,
@@ -823,12 +826,46 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
         // A lambda, not a member, to keep LlvmBackend_impl.hpp (160 includers)
         // untouched — the house pattern (see `fillOmittedParamDefaults`'s own
         // `widenNullableArgPayload`).
+        //
+        // fix #10212 (§28.9 / §14.1 / §17.4, v0.361): the SOURCE half of that
+        // gate, in its `as` spelling. `objectStringSourceIsString` (#8214) —
+        // the CONCRETE rule this gate is the type-parameter twin of — reads a
+        // source that is an `as` conversion through its OPERAND: §17.4 says
+        // the `as` result is a BORROW of the operand ("a borrow with the same
+        // source as `x`"), so the value the conversion carries IS the
+        // operand's value, and `x as Object` (result type `Object`) says
+        // nothing about it. The type-parameter half read only the CONVERSION's
+        // own type, so at `T = string` the store `h.O := x as Object` fell
+        // through to the dynamic-box discipline (`lowerDynBoxFieldStore`),
+        // which retains only a BOX and leaves a runtime-managed value RAW —
+        // while the CALLER's own release of the argument (the post-call
+        // release of an unbound +1 producer, #429) then freed the string under
+        // the field: a measured heap-use-after-free (issue #10212).
+        //
+        // §14.1 (v0.361): at `T = string` the operand IS a `string`, a
+        // runtime-managed value (§28.9), so the `Object` slot takes the same
+        // independent +1 the concrete-string store takes — the field owns a
+        // reference of its own, and the caller's release balances its own.
+        // The ACTIVE monomorphization binding is what says `string`
+        // (`isTypeParamBoundToString`, the same resolution the bare-operand
+        // arm reads).
+        auto isTypeParamStringSource = [this](const ast::Expr* e) -> bool {
+            if (!e) return false;
+            if (isTypeParamBoundToString(ctx_.exprType(*e))) return true;
+            // `x as Object` / `x as I` — the OPERAND decides (§17.4).
+            if (auto* tt = dynamic_cast<const ast::TypeTestExpr*>(e))
+                return tt->op == "as" && tt->operand &&
+                       isTypeParamBoundToString(ctx_.exprType(*tt->operand));
+            return false;
+        };
         auto typeParamStringObjectSlot =
-            [this](const ast::Expr* valueExpr, const ast::Expr& target) -> bool {
+            [this, &isTypeParamStringSource](const ast::Expr* valueExpr,
+                                             const ast::Expr& target) -> bool {
             if (!valueExpr) return false;
             // The SOURCE must be a bare type parameter the ACTIVE
-            // substitution binds to `string` (§14.1 / §3.6 rule 2).
-            if (!isTypeParamBoundToString(ctx_.exprType(*valueExpr)))
+            // substitution binds to `string` (§14.1 / §3.6 rule 2), or an `as`
+            // conversion of one (§17.4 — see `isTypeParamStringSource` above).
+            if (!isTypeParamStringSource(valueExpr))
                 return false;
             // The TARGET must be an Object/interface-typed CLASS instance
             // field / auto-property (NOT a local / parameter / ref-out alias /
