@@ -6904,6 +6904,32 @@ void Emitter::setupBuiltinExceptions() {
         llvm::Value* pn = b.CreateLoad(ptrTy(), pnSlot, "ex.param");
         b.CreateCall(relFn, {pn});
         b.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), pnSlot);
+        // fix #10389 (§28.2 / §31.4, v0.361): SET the per-instance disposed
+        // flag. §28.2: "idempotent disposal implies a per-instance disposed
+        // flag", and the flag is what the member-entry guard reads (the
+        // uniform built-in exception block grew one for it — kExcDisposedOffset,
+        // byte 64; the same byte a user subclass's own flag occupies). Until
+        // this, the built-in exception had NO flag at all, so no member access
+        // on a disposed one could be caught.
+        //
+        // WHERE IT IS SET. Here — the exception's OWN disposer — and not at
+        // the reclaim site: the flag is the LOGICAL disposal's record
+        // (§28.2's "logical disposal followed by reclamation"), and this
+        // disposer is dispatched by every disposal path (an explicit
+        // `.Dispose()`, the scope-end release, the catch-arm dispose, the
+        // async fault propagation). Setting it here also keeps it consistent
+        // with the idempotency this disposer already implements (the Message
+        // and ParamName slots are released-and-nulled, so a second dispatch
+        // finds null and skips) — the flag write is idempotent by
+        // construction (it stores 1).
+        //
+        // A USER subclass of a built-in exception has its OWN flag at the
+        // same byte (its mirrored header puts it at struct slot 8 = byte 64),
+        // and its generated Dispose sets that byte; the base disposer below
+        // sets the same byte, so the two agree.
+        llvm::Value* dispSlot = b.CreateGEP(
+            i8Ty, excObj, b.getInt64(kExcDisposedOffset), "ex.disposed.slot");
+        b.CreateStore(llvm::ConstantInt::get(i8Ty, 1), dispSlot);
         // CauseChain@kExcCauseOffset is intentionally NOT touched here — see
         // the #811/#1389 note in the no-op disposer's comment above (it is
         // reclaimed at the terminal reclaim site instead, not in this shared,

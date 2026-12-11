@@ -14327,7 +14327,27 @@ private:
     // what every non-SerializationException instance and every write-side
     // SerializationException carries. User subclasses mirror both 8-byte slots
     // and their disposed flag moves from slot 6 to slot 8.
-    static constexpr int64_t kExcObjSize        = 64;
+    //
+    // fix #10389 (§28.2 / §31.4, v0.361): the per-instance DISPOSED FLAG is
+    // ADDED at byte 64, so the block grows 64 → 72 bytes. §28.2 requires it
+    // ("idempotent disposal implies a per-instance disposed flag … the check
+    // itself is a flag test on member entry"), and the uniform built-in
+    // exception block had NO such byte at all — the flag existed only for a
+    // USER class (disposedFlagIndex: slot 1, or slot 8 for a class deriving
+    // from a built-in exception), so no member entry on a directly-constructed
+    // built-in exception could be guarded. Growing (never moving) keeps every
+    // existing offset intact, the same discipline the InnerException,
+    // SupersededChain and SerializationException slot additions used.
+    //
+    // BYTE 64 IS ALSO WHERE A USER SUBCLASS'S FLAG ALREADY IS. `classStruct`
+    // (LlvmBackend_Layout.cpp) mirrors the header as [1]Message [2]Inner
+    // [3]Cause [4]Param [5]Superseded [6]Offset(i64) [7]Line+Column(i64)
+    // and then the flag at slot 8 — i.e. at byte 8*8 = 64. So the two
+    // layouts agree on the flag's byte, and one guard reads it for both a
+    // built-in exception and a user subclass reached through a built-in-typed
+    // receiver. The block's own size grows to 72 so the flag byte is INSIDE
+    // the allocation (calloc zeroes it: 0 = not disposed).
+    static constexpr int64_t kExcObjSize        = 72;
     static constexpr int64_t kExcMsgOffset      = 8;
     static constexpr int64_t kExcInnerOffset    = 16;
     static constexpr int64_t kExcCauseOffset    = 24;
@@ -14336,6 +14356,26 @@ private:
     static constexpr int64_t kExcSerOffsetOffset  = 48;  // i64, Offset+1
     static constexpr int64_t kExcSerLineOffset    = 56;  // i32, Line
     static constexpr int64_t kExcSerColumnOffset  = 60;  // i32, Column
+    static constexpr int64_t kExcDisposedOffset  = 64;  // i8, §28.2 flag
+
+    // fix #10389 (§28.2 / §31.4, v0.361): the §28.2 member-ENTRY backstop for
+    // a BUILT-IN exception receiver — the flag test on member entry that
+    // §28.2 requires ("any instance member access on a logically-disposed
+    // instance … raises DisposedAccessException"). `recvTy` is the receiver's
+    // STATIC type (already resolved through the active substitution by the
+    // caller); `excObj` is the receiver's VALUE.
+    //
+    // The flag byte lives at kExcDisposedOffset of the uniform §31.4 header —
+    // the same byte a user subclass's own flag occupies (see the layout note
+    // above), so one read covers both. It is emitted ONLY in checked
+    // disposal mode (§28.2: "implementations are expected to omit it
+    // entirely in unchecked builds"), and it is a NO-OP for a receiver that is
+    // not a built-in exception: a user class's own §28.2 backstop is the
+    // class-member-entry test (#10217), and a user subclass of a built-in
+    // exception is reached through a built-in-typed receiver only when the
+    // STATIC type says so.
+    void emitBuiltinExcDisposedGuard(const sema::TypeRef* recvTy,
+                                     llvm::Value* excObj);
 
     // fix-forward #3261 (§31.2 / §31.4, v0.357): the one reader of
     // `Exception.SupersededChain`. A runtime call, not a load of the slot at

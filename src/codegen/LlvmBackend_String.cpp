@@ -4080,6 +4080,15 @@ llvm::Value* Emitter::emitValueToString(llvm::Value* val,
     // as a bz_string.
     if (fieldTy && fieldTy->kind == K::Named && !fieldTy->declaration &&
         val->getType()->isPointerTy()) {
+        // fix #10389 (§28.2 / §31.4, v0.361): the §28.2 member-ENTRY backstop
+        // for a BUILT-IN exception receiver rendered through the §18.5 hole or
+        // the console's argument rendering. §18.5: "a hole without a format
+        // spec formats via the value's ordinary ToString()" — so the hole IS
+        // a method call on the instance, and §28.2's backstop applies to it
+        // exactly as it applies to the `.ToString()` member call. The guard is
+        // a no-op for any other declaration-less Named type (the built-in
+        // exception test inside it).
+        emitBuiltinExcDisposedGuard(fieldTy, val);
         if (llvm::Value* r = lowerObjectToString(val)) return r;
     }
     // Fallback: format by the LLVM shape (string ptr → identity; integer → int).

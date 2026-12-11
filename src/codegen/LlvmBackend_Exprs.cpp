@@ -1035,6 +1035,66 @@ llvm::Value* Emitter::emitExcSupersededChainBorrow(llvm::Value* excObj) {
         "exc.superseded");
 }
 
+// fix #10389 (§28.2 / §31.4, v0.361): the §28.2 member-ENTRY backstop for a
+// BUILT-IN exception receiver.
+//
+// §28.2: "any instance member access on a logically-disposed instance — an
+// instance method call (including interface and virtual dispatch), a property
+// or indexer accessor invocation, or a field access through the reference —
+// raises DisposedAccessException", and "The check itself is a flag test on
+// member entry". The uniform built-in exception block carried NO flag byte at
+// all (the flag existed only for a USER class — `disposedFlagIndex`: slot 1,
+// or slot 8 for a class deriving from a built-in exception), so no member
+// entry on a directly-constructed built-in exception could be guarded: a
+// disposed `Exception` still rendered its `ToString()`, still answered its
+// `Message`, and did so with exit code 0.
+//
+// THE FLAG. Byte kExcDisposedOffset (64) of the uniform §31.4 header — the
+// same byte a user subclass's own flag occupies (its mirrored header puts the
+// flag at struct slot 8 = byte 64), so ONE read covers a built-in exception
+// and a user subclass reached through a built-in-typed receiver alike. The
+// built-in exception's own disposer sets it (bz$exDisposeMsg,
+// LlvmBackend_Setup.cpp); calloc zeroes it, so 0 = not disposed.
+//
+// CHECKED MODE ONLY. §28.2: "implementations are expected to omit it entirely
+// in unchecked builds", and the two modes "give identical observable behavior
+// for every program that never uses a disposed instance". In UNCHECKED mode
+// this emits NOTHING.
+//
+// WHO IT FIRES FOR. `recvTy` is the receiver's STATIC type, already resolved
+// through the active substitution by the caller. A receiver that is not one
+// of the language's BUILT-IN exception types is not guarded here: a user
+// class's own §28.2 backstop is the class-member-entry test (issue #10217),
+// and a user subclass of a built-in exception reached through its own type is
+// that case too. A user subclass reached through a BUILT-IN-typed receiver IS
+// guarded — the flag byte is the same one (byte 64 in both layouts).
+//
+// THE ONE ROAD NOT GUARDED: a receiver typed `Object`. The entry test is
+// keyed on the member's STATIC receiver type, and `Object` carries no
+// exception identity — the dispatch there is dynamic (the vtable's own
+// ToString), so there is no per-type flag to read at the entry. That road is
+// the built-in `Object` member family issue #10217 tracks; it is not a
+// built-in-exception-specific hole.
+void Emitter::emitBuiltinExcDisposedGuard(const sema::TypeRef* recvTy,
+                                          llvm::Value* excObj) {
+    if (!checkedDisposal_) return;
+    if (!excObj || !excObj->getType()->isPointerTy()) return;
+    if (!recvTy || recvTy->kind != sema::TypeRef::Kind::Named) return;
+    // The precise recogniser: the type NAME is one of the §31.4 built-in
+    // exception types (isBuiltinExceptionName walks the hierarchy, so a
+    // non-exception built-in that shares the map — `Object`, which #5340 put
+    // there — is excluded; `Object` has no §31.4 header at all).
+    std::string_view name = builtinTypeName(recvTy);
+    if (name.empty() || !isBuiltinExceptionName(std::string(name))) return;
+    auto* i8Ty = llvm::Type::getInt8Ty(llvm_);
+    llvm::Value* slot = builder_.CreateGEP(
+        i8Ty, excObj, builder_.getInt64(kExcDisposedOffset), "cd.excdis.slot");
+    llvm::Value* flag = builder_.CreateLoad(i8Ty, slot, "cd.excdis");
+    llvm::Value* disposed = builder_.CreateICmpNE(
+        flag, llvm::ConstantInt::get(i8Ty, 0), "cd.excdisposed");
+    emitGuardThrow(disposed, "DisposedAccessException");
+}
+
 // fix #571 / §4.8: the `Dictionary<K,V>.Keys` snapshot — a fresh `Array<K>` of
 // every key, in iteration order — built from the already-lowered table
 // `dictObj` (`dictTy` its type, `keysTy` the `Keys` expression's type). Split
@@ -6992,6 +7052,13 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                     excObj, llvm::ConstantPointerNull::get(ptrTy()));
                 builder_.CreateCondBr(ncIsNull, ncEndBB, ncAccessBB);
                 builder_.SetInsertPoint(ncAccessBB);
+                // fix #10389 (§28.2 / §31.4, v0.361): the §28.2 member-ENTRY
+                // backstop — the `?.` spelling performs the access on a
+                // non-null receiver (§7.5), so it is the same member entry the
+                // `.` spelling guards, and the same §28.2 DisposedAccessException
+                // follows. The receiver is non-null here (the null case
+                // branched to ncEndBB above).
+                emitBuiltinExcDisposedGuard(ncRtt, excObj);
                 // The header GEPs mirror the MemberAccessExpr arm below
                 // (classStruct inserts all four slots at the SAME byte offsets
                 // in a user subclass — Message@8, CauseChain@24, ParamName@32).
@@ -7105,6 +7172,9 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                         excObj, llvm::ConstantPointerNull::get(ptrTy())),
                     locEndBB, locAccessBB);
                 builder_.SetInsertPoint(locAccessBB);
+                // fix #10389 (§28.2 / §31.4, v0.361): the §28.2 member-ENTRY
+                // backstop (see the `?.` §31.4 block above).
+                emitBuiltinExcDisposedGuard(ncRtt, excObj);
                 llvm::Value* locVal = emitExcSerLocationRead(excObj, nm->member);
                 if (!locVal || locVal->getType() != nullVal->getType())
                     return nullptr;
@@ -12065,6 +12135,14 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             if (isBuiltinEx || isUserDerivedEx || isInnerExcChain) {
                 llvm::Value* excObj = lowerExpr(*ma->target);
                 if (!excObj) return nullptr;
+                // fix #10389 (§28.2 / §31.4, v0.361): the §28.2 member-ENTRY
+                // backstop — a field access through a reference to a
+                // logically-disposed instance raises DisposedAccessException.
+                // The built-in exception block carries the per-instance flag
+                // this reads (kExcDisposedOffset); a USER-derived receiver is
+                // not guarded here (its own §28.2 backstop is the class
+                // member-entry test, issue #10217).
+                emitBuiltinExcDisposedGuard(tt, excObj);
                 // The message ptr is always at byte offset 8 — slot 1 of the
                 // raw built-in layout AND slot 1 of the user-class struct
                 // (classStruct inserts it before the disposed flag).
@@ -12102,11 +12180,36 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
         // user subclass — `classStruct` mirrors all four slots).
         if (ma->target) {
             auto* i8Ty = llvm::Type::getInt8Ty(llvm_);
+            // fix #10389 (§28.2 / §31.4, v0.361): the receiver's STATIC type,
+            // for the §28.2 member-ENTRY backstop the surface arms below
+            // emit. It is resolved through the active monomorphization
+            // binding first (a bare type parameter's receiver denotes the
+            // CONCRETE substituted type), exactly as
+            // `isInheritedExcSurfaceAccess` resolves it.
+            auto excSurfaceRecvTy = [&]() -> const sema::TypeRef* {
+                return resolveTypeParamRef(ctx_.exprType(*ma->target));
+            };
             if (ma->member == "StackTrace" && isInheritedExcSurfaceAccess(ma)) {
                 // §31.4 `StackTrace: string` — "formatted; "" when
                 // unavailable". No debug info yet, so the "" stub, exactly as
                 // for a built-in receiver. (The receiver is deliberately NOT
                 // lowered, matching the pre-#2971 behaviour for built-ins.)
+                //
+                // fix #10389 (§28.2 / §31.4, v0.361): NO §28.2 entry test
+                // here, and the omission is deliberate. This arm reads NOTHING
+                // from the instance — it answers a constant — so there is no
+                // disposed-state read to guard. Guarding it would mean
+                // LOWERING the receiver, and the receiver is deliberately not
+                // lowered: evaluating it in checked mode only would make the
+                // two modes disagree on a program that never touches a
+                // disposed instance (§28.2: "The two modes give identical
+                // observable behavior for every program that never uses a
+                // disposed instance"), and evaluating it in BOTH modes is a
+                // change to this arm's long-standing lowering, outside the
+                // scope of the flag this issue adds. The member that DOES read
+                // the instance's bytes — Message, CauseChain, ParamName,
+                // SupersededChain, InnerException, Offset/Line/Column — is
+                // guarded below.
                 return lowerStringLiteral("\"\"", false);
             }
             // fix #8399 (stdlib §6.8, v0.357): `DomainFaultedException.
@@ -12125,6 +12228,10 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             if (ma->member == "CauseChain" && isInheritedExcSurfaceAccess(ma)) {
                 llvm::Value* excObj = lowerExpr(*ma->target);
                 if (!excObj) return nullptr;
+                // fix #10389 (§28.2 / §31.4, v0.361): the §28.2 member-ENTRY
+                // backstop — a property accessor invocation on a
+                // logically-disposed instance raises DisposedAccessException.
+                emitBuiltinExcDisposedGuard(excSurfaceRecvTy(), excObj);
                 // fix #10000 (§7.5 / §31.4, v0.361): read through the runtime,
                 // so the EMPTY chain is the empty ARRAY (§31.4:
                 // `CauseChain: Array<ExceptionInfo>` is non-nullable, "empty
@@ -12151,11 +12258,17 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 isInheritedExcSurfaceAccess(ma)) {
                 llvm::Value* excObj = lowerExpr(*ma->target);
                 if (!excObj) return nullptr;
+                // fix #10389 (§28.2 / §31.4, v0.361): the §28.2 member-entry
+                // backstop (see the CauseChain arm above).
+                emitBuiltinExcDisposedGuard(excSurfaceRecvTy(), excObj);
                 return emitExcSupersededChainBorrow(excObj);
             }
             if (ma->member == "ParamName" && isInheritedExcSurfaceAccess(ma)) {
                 llvm::Value* excObj = lowerExpr(*ma->target);
                 if (!excObj) return nullptr;
+                // fix #10389 (§28.2 / §31.4, v0.361): the §28.2 member-entry
+                // backstop (see the CauseChain arm above).
+                emitBuiltinExcDisposedGuard(excSurfaceRecvTy(), excObj);
                 llvm::Value* pnSlot = builder_.CreateGEP(
                     i8Ty, excObj, builder_.getInt64(kExcParamOffset));
                 return builder_.CreateLoad(ptrTy(), pnSlot, "exc.paramname");
@@ -12174,6 +12287,9 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                      at->primitive == sema::PrimitiveType::Int)) {
                     llvm::Value* excObj = lowerExpr(*ma->target);
                     if (!excObj) return nullptr;
+                    // fix #10389 (§28.2 / §31.4, v0.361): the §28.2
+                    // member-entry backstop (see the CauseChain arm above).
+                    emitBuiltinExcDisposedGuard(excSurfaceRecvTy(), excObj);
                     return emitExcSerLocationRead(excObj, ma->member);
                 }
             }
@@ -12201,6 +12317,9 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             if (isTIE) {
                 llvm::Value* excObj = lowerExpr(*ma->target);
                 if (!excObj) return nullptr;
+                // fix #10389 (§28.2 / §31.4, v0.361): the §28.2 member-ENTRY
+                // backstop (see the CauseChain arm above).
+                emitBuiltinExcDisposedGuard(tt, excObj);
                 auto* i8Ty = llvm::Type::getInt8Ty(llvm_);
                 llvm::Value* innerSlot = builder_.CreateGEP(
                     i8Ty, excObj, builder_.getInt64(16));

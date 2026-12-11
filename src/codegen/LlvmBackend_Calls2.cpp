@@ -15282,6 +15282,22 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                 // that hazard entirely.  per §8.5 / §12 (v0.134).
                 if (cg_isClass || cg_isBuiltinEx) {
                     llvm::Value* cg_recv = lowerExpr(*cg_ma->target);
+                    // fix #10389 (§28.2 / §31.4, v0.361): the §28.2 member-ENTRY
+                    // backstop for a BUILT-IN exception receiver. §28.2: "any
+                    // instance member access on a logically-disposed instance —
+                    // an instance method call (including interface and virtual
+                    // dispatch) … raises DisposedAccessException". A
+                    // `ToString()` on a disposed built-in exception used to
+                    // render the type name and exit 0: the uniform §31.4
+                    // exception block carried no per-instance disposed flag at
+                    // all, so there was nothing to test. The flag now lives at
+                    // kExcDisposedOffset and the built-in exception's disposer
+                    // sets it.
+                    //
+                    // A USER class receiver is NOT guarded here — its own §28.2
+                    // backstop is the class member-entry test (issue #10217).
+                    if (cg_isBuiltinEx)
+                        emitBuiltinExcDisposedGuard(cg_recvTy, cg_recv);
                     if (llvm::Value* cg_r = lowerObjectToString(cg_recv))
                         return cg_r;
                 }

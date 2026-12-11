@@ -200,10 +200,22 @@ private:
 // fix #2337 (stdlib §2.15 Errors, v0.360): SerializationException's
 // fault-location slots are added — Offset+1 (i64) at 48, Line (i32) at 56,
 // Column (i32) at 60, each 0 = null — so the block grows 48 → 64.
-static const int64_t BZ_EXC_OBJ_SIZE = 64;
+//
+// fix #10389 (§28.2 / §31.4, v0.361): the per-instance DISPOSED FLAG is added
+// at byte 64, so the block grows 64 → 72. §28.2 requires a per-instance
+// disposed flag on every class instance ("idempotent disposal implies a
+// per-instance disposed flag"), and the uniform built-in exception block had
+// none — so a member access on a disposed built-in exception could not be
+// guarded at all. The flag byte is the LAST byte of the block, calloc-zeroed
+// (0 = not disposed) and set to 1 by the built-in exception's disposer.
+// Byte 64 is also where a USER SUBCLASS's flag already is (its mirrored
+// header puts the flag at struct slot 8 = byte 64), so the two layouts agree
+// on the flag's byte.
+static const int64_t BZ_EXC_OBJ_SIZE = 72;
 static const int64_t BZ_EXC_SER_OFFSET_OFFSET = 48;
 static const int64_t BZ_EXC_SER_LINE_OFFSET   = 56;
 static const int64_t BZ_EXC_SER_COLUMN_OFFSET = 60;
+static const int64_t BZ_EXC_DISPOSED_OFFSET  = 64;
 static const int64_t BZ_CLOSURE_ENV_OFFSET = 8;
 
 // §27.7.1 (v0.180, #1544): byte offset of the function-value KIND tag inside

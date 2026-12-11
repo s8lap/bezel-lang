@@ -2928,6 +2928,13 @@ llvm::StructType* Emitter::classStruct(const sema::TypeSymbol* t) {
         // Column @60 (each 0 = null). Mirrored for every built-in-exception
         // subclass (not only SerializationException's) so the header stays
         // ONE layout; the disposed flag moves from [6] to [8].
+        //
+        // fix #10389 (§28.2 / §31.4, v0.361): slot [8] — the disposed flag —
+        // is at BYTE 64, which is where the uniform built-in exception block
+        // keeps its own flag (kExcDisposedOffset; the block grew 64 → 72
+        // bytes to hold it). The two layouts therefore agree on the flag's
+        // byte, and ONE guard reads it for a built-in exception and for a user
+        // subclass reached through a built-in-typed receiver alike.
         fieldTys.push_back(llvm::Type::getInt64Ty(llvm_)); // [6] Offset @48
         fieldTys.push_back(llvm::Type::getInt64Ty(llvm_)); // [7] Line/Column @56
     }
