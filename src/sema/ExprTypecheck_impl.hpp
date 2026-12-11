@@ -5887,7 +5887,22 @@ private:
         const std::vector<bool>& isGeneric = std::vector<bool>(),
         const std::vector<bool>& inferenceFailed = std::vector<bool>(),
         bool gradeLambdaArgs = false,
-        bool gradeCollectionArgs = false);
+        bool gradeCollectionArgs = false,
+        const std::vector<bool>& refOutCol = std::vector<bool>());
+    // fix #6593 (a) (§22.6 *The argument's static type*, v0.361): the type
+    // overload resolution grades a BY-VALUE argument at. "The argument's
+    // static type is its type at the call: a read of a binding §7.4 has
+    // narrowed non-null is of its non-nullable type" — so a narrowed read
+    // of a nullable binding answers a non-nullable COPY of `declared` (the
+    // recorded type itself is never rewritten); every other argument
+    // answers `declared`. A `ref`/`out` argument, which "names the
+    // binding's declared location instead", is never routed here: each
+    // caller tests the argument's modifier and keeps `declared`.
+    // The narrowed-read predicate is the one `unifyArgSubst`'s §14.5
+    // binding uses (#10499), so a candidate is graded at the type its
+    // inference binds.
+    const TypeRef* argStaticTypeForOverload(const ast::Expr* e,
+                                            const TypeRef* declared);
     // fix #6642 (§22.6 *Lambda-literal arguments* / *Parameter count at a
     // function-typed position*, v0.359): the grade of a lambda-literal
     // argument `lam` at a candidate's formal `slot`, for `resolveOverload`'s

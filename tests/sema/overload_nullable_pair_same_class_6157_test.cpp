@@ -74,6 +74,13 @@ void expectRejects(const std::string& prog, const char* needle) {
 
 // -- The issue's probe (m1.bzl), verbatim. Pre-fix the right-hand (class
 //    receiver) half of the G and H lines read `66` and `88`.
+//    `sn` and `on` are declared `var sn: string? := "b"` / `var on: int? :=
+//    3`, a declaration "whose initializer is such an `expr`" (§7.4), so
+//    each is narrowed non-null where it is read, and "a read of a binding
+//    §7.4 has narrowed non-null is of its non-nullable type" (§22.6
+//    *The argument's static type*, v0.361): `G(sn)` and `H(on)` select the
+//    non-nullable overloads (5, 7). Flipped by #6593 (a) from "G 56 | 56"
+//    and "H 78 | 78", which graded those reads at the declared type.
 BEZEL_TEST(sema_overload_nullable_pair_same_class_6157,
            issue_probe_m1_exact_overload_runs_spec_22_6) {
     expectRuns(
@@ -123,7 +130,7 @@ BEZEL_TEST(sema_overload_nullable_pair_same_class_6157,
         " using var k := new K(); var ij: IJ := k; var ia2: IA := k;\n"
         " Console.WriteLine(\"IJ \" + ij.N(d).ToString() + ij.N(an).ToString() + ij.M(1, d).ToString() + ia2.M(1, an).ToString() + ia2.M(1, d).ToString() + \" | \" + k.N(d).ToString() + k.N(an).ToString()+ k.M(1, d).ToString() + k.M(1, an).ToString()+ k.M(1, d).ToString());\n"
         " return 0; end Main; end P;\n",
-        "F 123 | 123\nG 56 | 56\nH 78 | 78\nIA 1211 | 1211\n"
+        "F 123 | 123\nG 55 | 55\nH 77 | 77\nIA 1211 | 1211\n"
         "IJ 3231222122 | 3231222122\n");
 }
 

@@ -4074,6 +4074,20 @@ static std::string overloadAmbiguityMessage(
     return msg;
 }
 
+// fix #6593 (a) (§22.6 *The argument's static type*, v0.361): see the header.
+const TypeRef* ExprTC::argStaticTypeForOverload(const ast::Expr* e,
+                                                const TypeRef* declared) {
+    if (!e || !declared || !declared->nullable) return declared;
+    if (!isNarrowedNonNullRead(e) && !ctx_.isNarrowedValueRead(*e))
+        return declared;
+    if (declared->kind == TypeRef::Kind::Primitive)
+        return ctx_.primitiveTypeRef(declared->primitive, /*nullable=*/false);
+    TypeRef* nn = ctx_.makeTypeRef();
+    *nn = *declared;
+    nn->nullable = false;
+    return nn;
+}
+
 // §22.6 overload resolution among same-arity, all-positional candidates.
 ExprTC::OverloadResult ExprTC::resolveOverload(
     const std::vector<std::vector<const TypeRef*>>& paramTypes,
@@ -4084,7 +4098,7 @@ ExprTC::OverloadResult ExprTC::resolveOverload(
     const std::vector<const ast::Expr*>& argExprs,
     const std::vector<bool>& isGeneric,
     const std::vector<bool>& inferenceFailed, bool gradeLambdaArgs,
-    bool gradeCollectionArgs) {
+    bool gradeCollectionArgs, const std::vector<bool>& refOutCol) {
     OverloadResult res;
     const std::size_t nCand = paramTypes.size();
     const std::size_t nArg = argTypes.size();
@@ -4361,19 +4375,22 @@ ExprTC::OverloadResult ExprTC::resolveOverload(
                     argTypes[i]->kind == TypeRef::Kind::Primitive)
                     narrowFromPrim = &argTypes[i]->primitive;
             }
-            // fix #5862 (§7.4 / §22.6, v0.338): grade a built-in exception
-            // argument at the type it is READ at. `classifyArg` sees only the
-            // declared type, which would call a §7.4-narrowed `Exception?`
-            // local nullable and reject it against `Exception`. The ONE
-            // narrowed-read predicate is `isNarrowedNonNullRead`.
-            if (argTy && argTy->nullable && isBuiltinExceptionRef(argTy) &&
-                i < argExprs.size() && argExprs[i] &&
-                isNarrowedNonNullRead(argExprs[i])) {
-                TypeRef* nn = ctx_.makeTypeRef();
-                *nn = *argTy;
-                nn->nullable = false;
-                argTy = nn;
-            }
+            // fix #6593 (a) (§22.6 *The argument's static type*, v0.361):
+            // "a read of a binding §7.4 has narrowed non-null is of its
+            // non-nullable type ... so a narrowed `d: Dog?` is exact at a
+            // `Dog` parameter and converts to an `Animal` or a `Dog?` one —
+            // `L(Dog)` beside `L(Animal)` selects the first, and `F(x: T)`
+            // beside `F(x: T?)` on a narrowed `T?` argument selects `F(T)`".
+            // Every cell is graded at that type, not at the declared one; a
+            // `ref`/`out` argument "names the binding's declared location
+            // instead" and keeps the declared type. This generalizes the
+            // #5862 arm (a narrowed built-in exception argument) and retires
+            // the #6002 regrade below, which graded such a read only when no
+            // candidate applied, and then as a conversion even to its own
+            // non-nullable type.
+            if (argTy && argTy->nullable && i < argExprs.size() &&
+                argExprs[i] && !(i < refOutCol.size() && refOutCol[i]))
+                argTy = argStaticTypeForOverload(argExprs[i], argTy);
             ArgMatch m = classifyArg(argTy, paramTypes[c][i]);
             // fix #6709 (§22.6, §12.9, §5.1, v0.339): `implicitlyConvertible`
             // grades a declared `from` against a declared generic `to` by the
@@ -4534,26 +4551,9 @@ ExprTC::OverloadResult ExprTC::resolveOverload(
         bool regraded = false;
         std::vector<std::vector<ArgMatch>> g2 = grid;
         for (std::size_t i = 0; i < nArg && i < argExprs.size(); ++i) {
-            // fix #6002 (§22.6 / §7.4, v0.338): a §7.4-narrowed read of a
-            // nullable binding is non-null where it is read, so it reaches a
-            // non-nullable parameter its declared type does not (`L(n)` at
-            // `n: Animal?` beside `L(Animal)` / `L(string)`). It is graded
-            // as a CONVERSION even to its own non-null type: whether such a
-            // read is that parameter's exact match is the open question
-            // filed with this fix, and a conversion is the grade that can
-            // only reject (ambiguity), never silently prefer.
-            if (argTypes[i] && argTypes[i]->nullable &&
-                isNarrowedNonNullRead(argExprs[i])) {
-                TypeRef* nn = ctx_.makeTypeRef();
-                *nn = *argTypes[i];
-                nn->nullable = false;
-                regraded = true;
-                for (std::size_t c = 0; c < nCand; ++c)
-                    if (classifyArg(nn, paramTypes[c][i]) !=
-                        ArgMatch::NotApplicable)
-                        g2[c][i] = ArgMatch::Convert;
-                continue;
-            }
+            // A §7.4-narrowed read is no longer regraded here (#6002): the
+            // grid above already grades it at its non-nullable static type
+            // (fix #6593 (a)).
             if (!dynamic_cast<const ast::NullLiteralExpr*>(argExprs[i]))
                 continue;
             regraded = true;
@@ -8044,6 +8044,20 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
             // whose inference FAILS in the candidate set.
             const bool nullBodyLambda =
                 lambdaBodyIsBareNull(arg.value.get(), argTy);
+            // fix #6593 (a) (§22.6 *The argument's static type*, §14.5 phase
+            // 1, v0.361): the candidate is inferred from the argument's
+            // static type — a §7.4-narrowed read binds its non-nullable type,
+            // as `typeCall`'s own inference binds it (#10499). Without this,
+            // `Pick<T>(x: T)` was ranked at `T := int?` while the call then
+            // bound `T := int`, so its row coincided with `Pick<T>(x: T?)`'s
+            // and the call was reported ambiguous. A `ref`/`out` argument
+            // names the declared location (§22.3) and binds the declared
+            // type. A non-nullable COPY is passed rather than the argument
+            // expression, so this per-candidate probe publishes nothing
+            // (`markNarrowedValueRead` is the selected call's to publish).
+            if (!isRefOutArgModifier(amod))
+                argTy = const_cast<TypeRef*>(
+                    argStaticTypeForOverload(arg.value.get(), argTy));
             unifyArgSubst(md->params[j].type.get(), argTy, gpNames,
                           phase1Subst[c], &conflicts,
                           /*bindFunctionReturnSlot=*/!nullBodyLambda);
@@ -9143,6 +9157,33 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
     std::vector<bool> isGenericCand(cands.size());
     for (std::size_t c = 0; c < cands.size(); ++c)
         isGenericCand[c] = !cands[c]->genericParams.empty();
+    // fix #6593 (a) (§22.6 *The argument's static type*, v0.361): every
+    // ranking below grades a by-value argument at its §22.6 static type — a
+    // §7.4-narrowed read at its non-nullable type — while a `ref`/`out`
+    // argument "names the binding's declared location instead" (§22.3).
+    // `refOutCol[i]` marks the latter columns; `rowStaticType(c, i)` is the
+    // graded type of candidate `c`'s row at column `i`. A row a §5.1
+    // constant narrowing re-typed is not nullable, so it passes unchanged.
+    std::vector<bool> refOutCol(argTypes.size(), false);
+    for (std::size_t i = 0; i < argTypes.size() && i < argIdxRows[0].size();
+         ++i) {
+        const int ai = argIdxRows[0][i];
+        if (ai >= 0 && static_cast<std::size_t>(ai) < ce.args.size())
+            refOutCol[i] = isRefOutArgModifier(
+                ce.args[static_cast<std::size_t>(ai)].modifier);
+    }
+    const auto rowStaticType = [&](std::size_t c,
+                                   std::size_t i) -> const TypeRef* {
+        const TypeRef* at = argTypeRows[c][i];
+        if (!at || !at->nullable || i >= refOutCol.size() || refOutCol[i] ||
+            i >= argIdxRows[c].size())
+            return at;
+        const int ai = argIdxRows[c][i];
+        if (ai < 0 || static_cast<std::size_t>(ai) >= ce.args.size())
+            return at;
+        return argStaticTypeForOverload(
+            ce.args[static_cast<std::size_t>(ai)].value.get(), at);
+    };
     OverloadResult r = resolveOverload(
         paramTypes, argTypes, fillsDefault, candNames, ce.span.begin,
         std::string("`") + std::string(initial->name) + "`", extNote,
@@ -9178,7 +9219,9 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
                     if (containsMethodTypeParam(pt, gp)) failed[c] = true;
             }
             return failed;
-        }());
+        }(),
+        /*gradeLambdaArgs=*/false,
+        /*gradeCollectionArgs=*/false, refOutCol);
     // fix #5859 (§22.6 / §5.1 / §31.4, v0.334): §22.6's ranking is
     // `Undecidable` — and so decides NOTHING — whenever an ARGUMENT's type is
     // a BUILT-IN CLASS REFERENCE. Such a type is a `TypeRef::Kind::Named`
@@ -9256,6 +9299,8 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
                 if (targetTypedCol[i] &&
                     isNonIntegerTargetForTargetTypedConstant(pt))
                     return 0;
+                // fix #6593 (a): graded at the argument's §22.6 static type.
+                at = rowStaticType(c, i);
                 // fix #6227: identity by spelling, so `Array<Exception>` is
                 // not `Array<ArgumentException>` (see `sameTypeBySpelling`).
                 if (sameTypeBySpelling(at, pt)) return 2;
@@ -9476,19 +9521,12 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
                         argExpr = a.value.get();
                     }
                     // §7.4 / §22.6 "The argument's static type": a narrowed
-                    // non-null READ's type is its non-nullable one. The
-                    // grid's own regrade shape (`resolveOverload`'s narrowed
-                    // -read regrade): a COPY of the declared type with the
-                    // nullable bit cleared — the RECORDED type is never
-                    // rewritten here.
-                    TypeRef* effAt = const_cast<TypeRef*>(at);
-                    if (argExpr && at->nullable &&
-                        isNarrowedNonNullRead(argExpr)) {
-                        TypeRef* nn = ctx_.makeTypeRef();
-                        *nn = *at;
-                        nn->nullable = false;
-                        effAt = nn;
-                    }
+                    // non-null READ's type is its non-nullable one — the
+                    // grid's own grade (`argStaticTypeForOverload`, fix #6593
+                    // (a)): a COPY of the declared type with the nullable bit
+                    // cleared — the RECORDED type is never rewritten here.
+                    TypeRef* effAt = const_cast<TypeRef*>(
+                        argStaticTypeForOverload(argExpr, at));
                     // A bare `null` literal reaches EVERY nullable parameter
                     // and NO non-nullable one (§7) — the grid's own null
                     // regrade. Asked BEFORE the classifier below, because the
@@ -9928,6 +9966,8 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
                         return isNonIntegerTargetForTargetTypedConstant(pt)
                                    ? kNA
                                    : kUnknown;
+                    // fix #6593 (a): the argument's §22.6 static type.
+                    at = rowStaticType(c, i);
                     if (sameTypeBySpelling(at, pt)) {
                         if (at->nullable == pt->nullable) return kExact;
                         return pt->nullable ? kConv : kNA;
@@ -10103,7 +10143,8 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
                         continue;
                     bool admits = true;
                     for (std::size_t i = 0; i < argTypes.size(); ++i) {
-                        const TypeRef* at = argTypeRows[c][i];
+                        // fix #6593 (a): the argument's §22.6 static type.
+                        const TypeRef* at = rowStaticType(c, i);
                         const TypeRef* pt = paramTypes[c][i];
                         if (!at || !pt) continue;
                         // §5.1 admissibility, using the SAME grade
@@ -33551,8 +33592,17 @@ void ExprTC::checkChainCallApplicability(
     std::vector<const ast::Expr*> argExprs;
     for (int ai : argIdxRows[0])
         argExprs.push_back(chain.args[static_cast<std::size_t>(ai)].value.get());
+    // fix #6593 (a): a `ref`/`out` column keeps the declared type (§22.6).
+    std::vector<bool> refOutCol;
+    for (int ai : argIdxRows[0])
+        refOutCol.push_back(isRefOutArgModifier(
+            chain.args[static_cast<std::size_t>(ai)].modifier));
     (void)resolveOverload(paramTypes, argTypeRows[0], fillsDefault, candNames,
-                          loc, desc, /*extraNote=*/std::string(), argExprs);
+                          loc, desc, /*extraNote=*/std::string(), argExprs,
+                          /*isGeneric=*/std::vector<bool>(),
+                          /*inferenceFailed=*/std::vector<bool>(),
+                          /*gradeLambdaArgs=*/false,
+                          /*gradeCollectionArgs=*/false, refOutCol);
 }
 
 // fix #4484 (§22.5 "Optional parameters and named arguments" / §22.8 step 0 /
@@ -40870,10 +40920,18 @@ bool ExprTC::resolvePrimaryBodyCtorOverload(const ast::NewExpr& ne,
     // looks for an ambiguity, and the call stays on its deferred path, so the
     // argument types are restored afterwards. The deferred lowering then sees
     // exactly what it saw before this check existed.
+    // fix #6593 (a): a `ref`/`out` column keeps the declared type.
+    std::vector<bool> refOutCol(nSupplied, false);
+    for (std::size_t i = 0; i < nSupplied; ++i)
+        refOutCol[i] = isRefOutArgModifier(ne.args[i].modifier);
     OverloadResult res = resolveOverload(
         paramTypes, argTypes, fillsDefault, candNames, ne.span.begin,
         std::string("`new ") + std::string(t->name) + "`",
-        /*extraNote=*/std::string(), argExprs);
+        /*extraNote=*/std::string(), argExprs,
+        /*isGeneric=*/std::vector<bool>(),
+        /*inferenceFailed=*/std::vector<bool>(),
+        /*gradeLambdaArgs=*/false,
+        /*gradeCollectionArgs=*/false, refOutCol);
     for (std::size_t i = 0; i < nSupplied; ++i)
         ctx_.setExprType(const_cast<ast::Expr*>(argExprs[i]),
                          const_cast<TypeRef*>(argTypes[i]));
@@ -41891,7 +41949,16 @@ void ExprTC::checkNewExprArgs(const ast::NewExpr& ne, TypeSymbol* t) {
                         // `Undecidable` (the literal has no standalone type),
                         // no candidate was selected, and codegen's `ctorForArgs`
                         // proxy adopted the exact-arity candidate instead.
-                        /*gradeCollectionArgs=*/true);
+                        /*gradeCollectionArgs=*/true,
+                        // fix #6593 (a): a `ref`/`out` column keeps the
+                        // declared type (§22.6, §22.3).
+                        [&]() {
+                            std::vector<bool> ro;
+                            ro.reserve(ne.args.size());
+                            for (const auto& a : ne.args)
+                                ro.push_back(isRefOutArgModifier(a.modifier));
+                            return ro;
+                        }());
         // fix #4780 (§22.6 stage 7, v0.307): resolveOverload returns
         // Ambiguous when it finds multiple applicable candidates with
         // identical conversions. The caller must not fall through silently.
@@ -42631,6 +42698,10 @@ void ExprTC::checkImportedNewExprArgs(
         // the constructor sema chose instead of re-selecting through
         // `ctorForArgs`'s proxy (which missed generic-parameter and named-arg
         // shapes and silently ran no constructor body).
+        // fix #6593 (a): a `ref`/`out` column keeps the declared type.
+        std::vector<bool> refOutCol(nSupplied, false);
+        for (std::size_t i = 0; i < nSupplied; ++i)
+            refOutCol[i] = isRefOutArgModifier(ne.args[i].modifier);
         OverloadResult impRes = resolveOverload(
             paramTypes, argTypes, fillsDefault, candNames, ne.span.begin,
             newDesc, std::string(), argExprs,
@@ -42647,7 +42718,7 @@ void ExprTC::checkImportedNewExprArgs(
             // adopted the exact-arity candidate — the one whose parameter
             // cannot admit the literal at all.
             /*gradeLambdaArgs=*/false,
-            /*gradeCollectionArgs=*/true);
+            /*gradeCollectionArgs=*/true, refOutCol);
         if (impRes.outcome == OverloadOutcome::Resolved &&
             impRes.winnerIndex < cands.size()) {
             ctx_.setResolvedNewCtor(&ne.args, cands[impRes.winnerIndex]);

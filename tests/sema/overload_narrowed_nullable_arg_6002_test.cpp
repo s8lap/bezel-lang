@@ -15,14 +15,16 @@
 //
 // CAUSE: overload ranking graded the argument at its DECLARED nullable type,
 // which §7 forbids at a non-nullable parameter, so every candidate was
-// inapplicable. When ordinary grading finds no candidate, a narrowed read is
-// now also graded at its non-null type.
+// inapplicable.
 //
-// INTERPRETATION RECORDED (the open half is a filed spec question): such a
-// read is graded as a CONVERSION, even to its own non-null type. So it
-// selects the one candidate that admits it and is ambiguous between two; it
-// never silently prefers. Calls that already resolve (a `T?` overload is
-// present) are not regraded and select what they selected before.
+// The rank of such a read was first recorded as a CONVERSION even to its own
+// non-null type, pending the spec question #6220(a). §22.6 v0.361 (*The
+// argument's static type*) settles it, and #6593 (a) implements it: "a read
+// of a binding §7.4 has narrowed non-null is of its non-nullable type ... so
+// a narrowed `d: Dog?` is exact at a `Dog` parameter and converts to an
+// `Animal` or a `Dog?` one — `L(Dog)` beside `L(Animal)` selects the first,
+// and `F(x: T)` beside `F(x: T?)` on a narrowed `T?` argument selects
+// `F(T)`". The last two rows below were flipped to that verdict.
 
 #include "support/aot_result_asserts.hpp"
 #include "support/aot_support.hpp"
@@ -185,25 +187,28 @@ BEZEL_TEST(sema_overload_narrowed_nullable_arg_6002,
                   "no overload of `L` is applicable");
 }
 
-// -- REJECT: a narrowed `Dog?` beside `L(Dog)` / `L(Animal)` is graded a
-//    conversion to each, so the call is ambiguous (the recorded
-//    interpretation; pre-fix it was the no-candidate error, so this stays a
-//    rejection either way). Pending #6220(a), the narrowed argument's rank.
+// -- A narrowed `Dog?` beside `L(Dog)` / `L(Animal)` is EXACT at `Dog` and
+//    converts to `Animal`, so `L(Dog)` is selected — §22.6 v0.361's own
+//    example. (Flipped by #6593 (a): it was the recorded-interpretation
+//    "ambiguous call to `L`" rejection, pending #6220(a).)
 BEZEL_TEST(sema_overload_narrowed_nullable_arg_6002,
-           narrowed_derived_between_two_admitting_candidates_pending_6220) {
-    expectRejects(prog("Dog", "Animal",
-                       "using var d := S.MkD(); "
-                       "if d <> null then Console.WriteLine(S.L(d)); end if; "),
-                  "ambiguous call to `L`");
+           narrowed_derived_selects_exact_candidate_spec_22_6) {
+    expectRuns(prog("Dog", "Animal",
+                    "using var d := S.MkD(); "
+                    "if d <> null then Console.WriteLine(S.L(d)); end if; "),
+               "1\n");
 }
 
-// -- CONTROL: with a `T?` overload present the call already resolves and is
-//    not regraded: the nullable overload runs, narrowed or not, as before.
+// -- `L(Animal)` beside `L(Animal?)`: the un-narrowed read is exact at
+//    `Animal?` (2); the narrowed read is exact at `Animal` and converts to
+//    `Animal?` (1) — "`F(x: T)` beside `F(x: T?)` on a narrowed `T?`
+//    argument selects `F(T)`" (§22.6 v0.361). (Flipped by #6593 (a): it was
+//    "2\n2\n", the nullable overload on both reads.)
 BEZEL_TEST(sema_overload_narrowed_nullable_arg_6002,
-           nullable_overload_present_selection_unchanged_spec_22_6) {
+           nullable_overload_present_narrowed_read_selects_non_nullable_spec_22_6) {
     expectRuns(prog("Animal", "Animal?",
                     "using var n := S.MkA(); "
                     "Console.WriteLine(S.L(n)); "
                     "if n <> null then Console.WriteLine(S.L(n)); end if; "),
-               "2\n2\n");
+               "2\n1\n");
 }
