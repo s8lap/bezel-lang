@@ -114,6 +114,7 @@ ModuleMetadata buildMathLibWithImportedPurity() {
         square.name = "Square";
         square.visibility = MetaVisibility::Public;
         square.isPure = true;  // <-- the carried purity under test
+        square.modifiers.push_back("static");  // header: public static pure method
         MetaParam n;
         n.name = "n";
         n.type = prim(PrimitiveKind::Int);

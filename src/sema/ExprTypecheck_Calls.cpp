@@ -49132,6 +49132,52 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
         }
         if (tt && tt->kind == TypeRef::Kind::Named) {
             targetType = tt->declaration;
+            //
+            // fix #10555 (§26.5 rule 2 / §2.7, v0.361): the receiver is a
+            // MODULE-QUALIFIED TYPE NAME (`LibX.Pt`), not a value of the
+            // type.
+            //
+            // §2.7 rule 1 (v0.361): a chain that NAMES A TYPE resolves
+            // against the type's members — "If it resolves to a *type* (a
+            // class, an interface, a record, an enum, a choice, a type
+            // parameter), the chain is member access on that type". The
+            // module qualification is a QUALIFIER (§2.2: "The alias is an
+            // additional *qualifier*, not a rename"), not a change of what
+            // the name DENOTES: `LibX.Pt` names the imported record's TYPE
+            // exactly as `Pt` does, so the rule that governs a type name
+            // governs it — §26.5 rule 2's own list ("the type's nested types,
+            // enum constants and static members, declared or inherited") is
+            // the list it resolves against.
+            //
+            // The module-qualified arm above stamps BOTH a symbol (the
+            // imported TypeSymbol) and an exprType (a Named ref carrying
+            // that declaration) on the qualified node — the exprType is what
+            // lets the enclosing access find the type at all — so this
+            // branch is reached WITH a `tt`, and the type-name flag was
+            // never set. §26.5 rule 2 then never ran on that path, and the
+            // INSTANCE method of the name was admitted and dispatched with
+            // no receiver.
+            //
+            // MEASURED on r30-c1 (`57bd9c7d3`) with `bezelc -c`:
+            // `LibX.Pt.Len()` compiled with exit 0 and only the #3079
+            // "failed to lower" warning, so the statement emitted NOTHING —
+            // while the unqualified twin (`Pt.Len()`) was already refused by
+            // the #8360 check. The qualification changed the verdict, and
+            // the admitted side was the wrong one.
+            //
+            // The discriminator is the receiver's SYMBOL: a TYPE NAME
+            // carries a TypeSymbol (a NestedTypeSymbol for a nested type, a
+            // TypeAliasSymbol for an alias), while a VALUE carries a local,
+            // a parameter, a field or a property symbol. So a value receiver
+            // is untouched — §26.5 rule 2 is about the type name's own
+            // surface, and a value's surface is the ordinary member access.
+            if (targetType && !receiverIsTypeName && ma.target) {
+                Symbol* recvSym = ctx_.exprSymbol(*ma.target);
+                if (dynamic_cast<TypeSymbol*>(recvSym) ||
+                    dynamic_cast<NestedTypeSymbol*>(recvSym) ||
+                    dynamic_cast<TypeAliasSymbol*>(recvSym))
+                    receiverIsTypeName = true;
+            }
             // issue #484 / §14.2: when the receiver's TypeRef is a bare type
             // parameter (declaration==null, name is a generic-param name), look
             // the member up through the parameter's where-constraints.  Both the
