@@ -34478,6 +34478,97 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
             }
         }
     }
+    // fix #10428 (§14.1 / §14.2 / §9.2 / §7.5 / §26.5, v0.361): the
+    // RECEIVER'S CONCRETE TYPE, the VALUE kind's STATIC dispatch (§9.2) and
+    // the value type's OWN type parameters.
+    //
+    // §14.1: a generic body is monomorphized per instantiation, and the type
+    // parameter `E` STANDS FOR the concrete type the instantiation binds it
+    // to. §9.2 (v0.361): "The value kinds are implicitly sealed (for
+    // records, §9.6) and have no virtual-dispatch surface of their own, so
+    // the dispatch modifiers carry no meaning on their members; such members
+    // are always dispatched statically" — so a RECORD (or CHOICE / ENUM)
+    // receiver's member is the VALUE TYPE'S OWN member, not the interface
+    // member reached through a virtual dispatch.
+    //
+    // §7.5 (v0.361): "`x?.M` returns null if `x` is null; otherwise it
+    // performs the access", and §26.5: the member is resolved as `x.M` is,
+    // at the receiver's underlying non-nullable type — so the `?.` spelling
+    // performs the SAME access the `.` spelling performs, and the `.`
+    // spelling DEVIRTUALISES a bound member at a value receiver to the value
+    // type's own member and binds the value type's OWN type parameters from
+    // the substituted receiver (the `.` path's #10253 arm).
+    //
+    // THE DEFECT (issue #10428). The `?.` spelling does not go through the
+    // `.` spelling's dispatch (`lowerCallDispatch`): it evaluates the
+    // receiver, null-checks it, and calls `emitMethodCall` directly, so the
+    // `.` spelling's receiver machinery — the devirtualisation and the
+    // receiver shaping — never ran, and `emitMethodCall`'s own #484 guard
+    // (a non-pointer receiver) refused the call. MEASURED on the base
+    // (r30-c1): `e?.Get("q")` at `where E: IGet<string>` with E := R<string>
+    // (a record) compiled to a call that lowered to NOTHING — the enclosing
+    // return degraded to a null behind the #2491 note and the program raised
+    // NullReferenceException (exit 70) — while the CLASS receiver
+    // (E := C<string>) and the `.` spelling of the SAME member at the SAME
+    // receiver printed "q".
+    //
+    // The devirtualisation is done through the SAME shared predicate the `.`
+    // spelling uses (`valueReceiverWitness`, the one §27.6's reference
+    // formation uses too), so the two spellings cannot drift; and the value
+    // type's own type parameters are bound from the substituted receiver's
+    // instantiation, exactly as the `.` spelling's #10253 arm binds them.
+    const sema::TypeRef* ncValueRcvTy = nullptr;
+    {
+        const sema::TypeRef* rt = ctx_.exprType(*nm.target);
+        const sema::TypeRef* concrete = rt;
+        if (rt && rt->nullable && isBareTypeParamRef(rt)) {
+            const sema::TypeRef* c = resolveTypeParamRef(rt);
+            if (c && c != rt) concrete = c;
+        }
+        const bool valueKind =
+            concrete && concrete->kind == sema::TypeRef::Kind::Named &&
+            concrete->declaration &&
+            (concrete->declaration->kind == ast::TypeDeclKind::Record ||
+             concrete->declaration->kind == ast::TypeDeclKind::Choice ||
+             concrete->declaration->kind == ast::TypeDeclKind::Enum);
+        if (valueKind && ms->parent) {
+            if (ms->parent->kind == ast::TypeDeclKind::Interface) {
+                if (sema::MethodSymbol* impl =
+                        valueReceiverWitness(ms, concrete)) {
+                    ms = impl;  // devirtualize to the value type's own member
+                    ncValueRcvTy = concrete;
+                }
+            } else if (ms->parent == concrete->declaration) {
+                // The member IS the value type's own (a record's own method
+                // reached through `?.` on a nullable record receiver).
+                ncValueRcvTy = concrete;
+            }
+        }
+    }
+    // The VALUE TYPE's OWN type parameters (§14.1), bound from the
+    // substituted receiver's instantiation — the `.` spelling's #10253 arm,
+    // read at the same place (the CALLER's substitution is still active, so
+    // the receiver's own arguments resolve in the caller's scope).
+    std::unordered_map<std::string_view, llvm::Type*> ncValueSubst;
+    std::unordered_map<std::string_view, const sema::TypeRef*> ncValueSema;
+    if (ncValueRcvTy && ms->parent) {
+        const std::vector<std::string_view> gpNames =
+            sema::genericParamNames(ms->parent);
+        if (!gpNames.empty() &&
+            gpNames.size() == ncValueRcvTy->genericArgs.size()) {
+            for (std::size_t gi = 0; gi < gpNames.size(); ++gi) {
+                const sema::TypeRef* argSema = substituteTypeRefLocal(
+                    ncValueRcvTy->genericArgs[gi], genericSubstSemaTy_);
+                ncValueSubst[gpNames[gi]] = lowerTypeRef(argSema);
+                ncValueSema[gpNames[gi]] = argSema;
+            }
+        }
+    }
+    auto installNcValueSubst = [&]() {
+        if (ncValueSubst.empty()) return;
+        genericSubst_ = ncValueSubst;
+        genericSubstSemaTy_ = ncValueSema;
+    };
     // fix #10457 (§14.2 / §11.1, v0.361): the BOUND's instantiation, handed to
     // the itable dispatch so it selects that instantiation's itab — the
     // receiver is a CLASS implementing the interface, so the shared td$I entry
@@ -34498,11 +34589,19 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
                                             sema::ifaceBound(&call));
     };
     if (auto* md0 = dynamic_cast<const ast::MethodDecl*>(ms->decl)) {
-        if (!md0->genericParams.empty() || ncExtBnd || ncBoundRecv) {
+        if (!md0->genericParams.empty() || ncExtBnd || ncBoundRecv ||
+            ncValueRcvTy) {
             auto savedShapeSubst = genericSubst_;
             auto savedShapeSema = genericSubstSemaTy_;
             installNcExtBinding();
             installNcBoundRecv();
+            // fix #10428 (§14.1 / §14.2 / §9.2, v0.361): the VALUE TYPE's
+            // own type parameters, for the RESULT SHAPE — the devirtualised
+            // member's declared result is written in the VALUE type's own
+            // parameters (`Get(x: T): T` of `R<T>`), so the result is typed
+            // at the value type's instantiation (`T := string`), exactly as
+            // the `.` spelling types it (#10253).
+            installNcValueSubst();
             // The method's OWN type arguments are spelled in the caller's
             // scope: under a bound-receiver environment they resolve
             // against the saved caller maps, as lowerCallDispatch does.
@@ -34600,6 +34699,41 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
     // `enum?`, `record?`). These lower to a tagged {i8 hasValue; T value}
     // struct, NOT a pointer. Nullness is `hasValue == 0`.
     const sema::TypeRef* recvTy = ctx_.exprType(*nm.target);
+    // fix #10428 (§14.1 / §14.2 / §7.5, v0.361): the RECEIVER'S CONCRETE
+    // TYPE under the active monomorphization.
+    //
+    // §14.1: a generic body is monomorphized per instantiation, and the type
+    // parameter `E` STANDS FOR the concrete type the instantiation binds it
+    // to. This read the SEMANTIC type (`E?` — a bare type parameter), which
+    // is not a known VALUE type, so `isNullableValueTy` was false for a
+    // `?.` call at a `E?` receiver — and the consequences were:
+    //
+    //   (a) THE WRONG REPRESENTATION: a RECORD receiver is a tagged
+    //       `{i8 hasValue; T}` carrier, not a pointer, so the null test
+    //       below must read the TAG. With the type-parameter's own spelling
+    //       the receiver was neither a nullable VALUE nor a pointer, so the
+    //       "fail-fast on non-pointer" guard DROPPED the whole `?.` call —
+    //       it lowered to NOTHING, the enclosing return degraded to a null
+    //       behind the #2491 note, and the program then raised
+    //       NullReferenceException on the unwrap (MEASURED, issue #10428:
+    //       exit 70). The CLASS receiver works because a class is a
+    //       REFERENCE, so its `E?` is a plain pointer and the pointer arm
+    //       of the null test applies.
+    //
+    // The SAME resolution the `?.` spelling's own builtin arm uses
+    // (`lowerNullCondBuiltinCall`'s `substRcvTy`, fix #10033) and the
+    // value-semantics arm uses (fix #10033's `substRecvTy0`), so the three
+    // cannot drift: ONE resolution drives the receiver's VALUE, its TYPE and
+    // its NULL CHECK.
+    sema::TypeRef* substRecvTy = nullptr;
+    if (recvTy && recvTy->nullable && isBareTypeParamRef(recvTy)) {
+        const sema::TypeRef* concrete = resolveTypeParamRef(recvTy);
+        if (concrete && concrete != recvTy) {
+            substRecvTy = ctx_.makeTypeRef(*concrete);
+            substRecvTy->nullable = true;
+        }
+    }
+    if (substRecvTy) recvTy = substRecvTy;
     bool nullableValueRecv = recvTy && isNullableValueTy(recvTy) &&
                              recv->getType()->isStructTy();
     // fix #9243 (§7.5, §26.5 rule 2, §26.1, v0.359): a VALUE-shaped receiver
@@ -34678,6 +34812,23 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
                 builder_.CreateStore(innerVal, tmp);
                 innerVal = tmp;
             }
+        }
+        // fix #10428 (§9.2 / CG29, v0.361): a RECORD (or CHOICE) member
+        // receives `this` as a POINTER to the by-value receiver (so the
+        // body's `this.field` reuses the record field access) — the `.`
+        // spelling's own shaping (lowerCallDispatch's CG29 block), which
+        // the `?.` spelling did not perform: it passed the record VALUE where
+        // the callee expects its ADDRESS, so `emitMethodCall`'s #484
+        // non-pointer-receiver guard refused the call and the `?.` call
+        // lowered to NOTHING (issue #10428). An ENUM member takes `this` by
+        // VALUE (its underlying integer), so it is left alone.
+        if (ncValueRcvTy && ms->parent &&
+            (ms->parent->kind == ast::TypeDeclKind::Record ||
+             ms->parent->kind == ast::TypeDeclKind::Choice) &&
+            !innerVal->getType()->isPointerTy()) {
+            llvm::Value* tmp = entryAlloca(innerVal->getType());
+            builder_.CreateStore(innerVal, tmp);
+            innerVal = tmp;
         }
         args.push_back(innerVal);
     } else {
@@ -35218,6 +35369,12 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
     auto savedNcSemaTy = genericSubstSemaTy_;
     installNcExtBinding();
     installNcBoundRecv();  // fix #10079: see the result-shape block above
+    // fix #10428 (§14.1 / §14.2 / §12.4, v0.361): the VALUE TYPE's own type
+    // parameters, for the CALL — the devirtualised member's formals and its
+    // specialisation are written in the value type's own parameters
+    // (`Get(x: T): T` of `R<T>`), so the call runs the value type's
+    // instantiation (T := string), exactly as the `.` spelling does (#10253).
+    installNcValueSubst();
     ncBoundRecv ? applyMethodGenericSubst(call, ms, &savedNcSubst,
                                           &savedNcSemaTy)
                 : applyMethodGenericSubst(call, ms);
