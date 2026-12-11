@@ -11515,6 +11515,105 @@ bool ExprTC::checkLinqCallbackFormal(const ast::CallExpr& ce,
             break;
         }
     }
+    // fix #10572 (§27.1.1, §5.1, v0.361): THE CONTRAVARIANT PARAMETER RULE AT
+    // A CLASS OR INTERFACE SLOT, applied here, locally, before the house check.
+    //
+    // §27.1.1's parameter bullet: "**Parameter slots** of class or interface
+    // type, nullable or not, are **contravariant**: the target's parameter
+    // type must reach the value's by a reference conversion (§5.1), its
+    // nullable lift or the nullable view of a reference type, never the
+    // view's reverse". §5.1's reference conversions include "any type to
+    // `Object`: reference types (classes including the heap arrays,
+    // interfaces, `string`, function types) directly", a class to a base
+    // class, and a class or interface to an interface it implements or
+    // extends. So over `Array<Sh>` (an interface element) the written
+    // `lambda(s: Object)` is ADMITTED, and over `Array<Array<int>>` the written
+    // `lambda(x: IEnumerable<int>)` is too.
+    //
+    // The house check's slot relation (`functionSlotConvertible`) relates a
+    // class/interface slot only to another NON-GENERIC named class/interface:
+    // it reads an `Object` written type (a primitive in this compiler) and
+    // every generic slot as INVARIANT. That is the open house gap #6724, and
+    // it is not fixed here (it reaches every function-value site). MEASURED
+    // (review rev-m103-ff2, Finding 1): judging a §5 callback with the house
+    // check alone REJECTED `Array<Sh>.Any(lambda(s: Object) => true)` (base:
+    // compiled, printed `True`), and the generic-interface and generic
+    // nullable-lift forms likewise. The §5 path judged NO callback before this
+    // fix, so admitting them here restores the base's verdict on programs
+    // §27.1.1 admits.
+    //
+    // THE RELATION, exactly the bullet's, and nothing wider:
+    //   * the §5 slot is of CLASS or INTERFACE type — a user class or
+    //     interface, or a built-in REFERENCE head (`Array<T>`, a heap
+    //     collection, `IEnumerable<T>`). A value, record, enum, choice,
+    //     primitive or `string` slot, a stdlib value built-in (§2.5's
+    //     `DateTime` …, the span views) and a TYPE PARAMETER slot are NOT
+    //     touched: §27.1.1 makes them invariant ("Value-typed, record-typed,
+    //     and primitive slots are invariant"; "a `string` slot relates by the
+    //     nullable view alone", which the house check already applies,
+    //     fix #10594), so `string` -> `Object` and `int` -> `long` stay
+    //     rejected;
+    //   * the WRITTEN type is itself a reference type the slot can reach — a
+    //     class or interface, or `Object` — and the slot type CONVERTS to it
+    //     under §5.1, decided by the house `checkAssignable` itself, run
+    //     speculatively (its diagnostics rolled back). Between two reference
+    //     types the only §5.1 conversions are the reference conversions and
+    //     the nullable lift, so no value conversion can enter here;
+    //   * never the view's REVERSE: a nullable slot never reaches a
+    //     non-nullable written type (a call would hand a `null` to the
+    //     lambda's non-nullable parameter, §7.1). That is checked explicitly,
+    //     because the house check admits every source at an `Object` target;
+    //   * a MODIFIER-LESS lambda parameter only. A `ref`, `out` or `out owned`
+    //     slot "is invariant, whatever its type" (§27.1.1's parameter bullet)
+    //     — the same restriction fix #10594 put on the `string` slot's
+    //     relation; the §5 formals carry no modifier, so a written modifier is
+    //     left to the house check's modifier rule.
+    //
+    // Where the relation holds, the formal's slot takes the WRITTEN type, so
+    // the house check below sees identity on that slot and judges the rest of
+    // the callback (its other slots, its arity, its return ascription) as
+    // before.
+    if (const auto* lamW = dynamic_cast<const ast::LambdaExpr*>(argExpr)) {
+        auto isClassOrInterfaceSlot = [&](const TypeRef* t) -> bool {
+            if (!t || t->kind != TypeRef::Kind::Named) return false;
+            if (isStdlibValueBuiltinType(t)) return false;
+            if (t->declaration)
+                return t->declaration->kind == ast::TypeDeclKind::Class ||
+                       t->declaration->kind == ast::TypeDeclKind::Interface;
+            // A declaration-less Named is a built-in reference head or a
+            // TYPE PARAMETER; the latter is not a class/interface slot.
+            if (isInScopeTypeParamRef(t)) return false;
+            return !t->headName().empty();
+        };
+        auto isObjectRef = [](const TypeRef* t) -> bool {
+            return t && t->kind == TypeRef::Kind::Primitive &&
+                   t->primitive == PrimitiveType::Object;
+        };
+        const std::size_t n =
+            std::min({lamW->params.size(), argTy->funcParams.size(),
+                      formal->funcParams.size()});
+        for (std::size_t i = 0; i < n; ++i) {
+            const auto& lp = lamW->params[i];
+            if (!lp.type || lp.destructure) continue;
+            if (!argTy->funcParams[i].modifier.empty()) continue;
+            TypeRef* slotT = formal->funcParams[i].type;
+            TypeRef* writtenT = argTy->funcParams[i].type;
+            if (!slotT || !writtenT || slotT == writtenT) continue;
+            if (writtenT->kind == TypeRef::Kind::Error) continue;
+            if (!isClassOrInterfaceSlot(slotT)) continue;
+            if (!isClassOrInterfaceSlot(writtenT) && !isObjectRef(writtenT))
+                continue;
+            if (slotT->nullable && !writtenT->nullable) continue;
+            auto& diags = ctx_.diagnostics();
+            const std::size_t mark = diags.diagnostics().size();
+            const std::size_t errsBefore = diags.errorCount();
+            checkAssignable(slotT, writtenT, argExpr->span.begin,
+                            "parameter slot");
+            const bool reaches = diags.errorCount() == errsBefore;
+            diags.rollbackTo(mark);
+            if (reaches) formal->funcParams[i].type = writtenT;
+        }
+    }
     // The house wording for a call argument that does not convert to its
     // formal's type (`checkAssignable`'s own `what`), with the stdlib's own
     // parameter name and the operator's own name.

@@ -526,3 +526,172 @@ end Program;
 )"),
                      "7");
 }
+
+// ===========================================================================
+// §27.1.1's CONTRAVARIANT PARAMETER RULE AT A CLASS / INTERFACE / `string`
+// SLOT — the callbacks the §5 formals ADMIT although the written parameter
+// type is not the element type.
+//
+// §27.1.1 (v0.361): "**Parameter slots** of class or interface type, nullable
+// or not, are **contravariant**: the target's parameter type must reach the
+// value's by a reference conversion (§5.1), its nullable lift or the nullable
+// view of a reference type, never the view's reverse; a `string` slot relates
+// by the nullable view alone — a `(Animal) -> ()` value is usable where
+// `(Dog) -> ()` is expected, and a `(string?) -> ()` value where
+// `(string) -> ()` is". §5.1 lists "any type to `Object`: reference types
+// (classes including the heap arrays, interfaces, `string`, function types)
+// directly" among the reference conversions.
+//
+// MEASURED (review rev-m103-ff2, Finding 1): the first three #10572 commits
+// judged the callback with the house check alone, whose slot relation reads
+// an `Object` written type and every GENERIC slot as invariant (#6724), and
+// REJECTED every program below; each compiled and ran on the base. The three
+// ADMIT rows are RED on that arm and GREEN with the local contravariant rule
+// in `checkLinqCallbackFormal`. The `string?` row is GREEN on the arm once it
+// sits on fix #10594 (the house check's `string` nullable-view relation) and
+// pins that the §5 path keeps reaching it.
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// ADMIT — an `Object` annotation over an INTERFACE element and over a CLASS
+// element (`Sh` -> `Object`, `Ci` -> `Object`: §5.1 reference conversions).
+// ---------------------------------------------------------------------------
+BEZEL_TEST(linq_lambda_param_types_10572_contravariant,
+           object_annotation_over_class_and_interface_element_admitted_spec_27_1_1) {
+    auto r = runAot(R"(module P;
+public interface Sh
+  method A(): int;
+end Sh;
+public class Ci : Sh
+  public constructor() end constructor;
+  public method A(): int return 4; end A;
+end Ci;
+public class Program
+  public static method Main(): int
+    var a: Array<Sh> := [new Ci(), new Ci()];
+    Console.WriteLine($"{a.Any(lambda(s: Object) => true)}");
+    var c: Array<Ci> := [new Ci()];
+    Console.WriteLine($"{c.Any(lambda(s: Object?) => s <> null)}");
+    var n := a.Where(lambda(s: Object) => true).Count();
+    Console.WriteLine($"{n}");
+    return 0;
+  end Main;
+end Program;
+)");
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, std::string("True\nTrue\n2\n"));
+}
+
+// ---------------------------------------------------------------------------
+// ADMIT — a `string?` annotation over a `string` element: "a `string` slot
+// relates by the nullable view alone", in the widening direction.
+// ---------------------------------------------------------------------------
+BEZEL_TEST(linq_lambda_param_types_10572_contravariant,
+           nullable_string_annotation_over_string_element_admitted_spec_27_1_1) {
+    auto r = runAot(R"(module P;
+public class Program
+  public static method Main(): int
+    var b: Array<string> := ["a", "bb"];
+    Console.WriteLine($"{b.Where(lambda(s: string?) => s <> null).Count()}");
+    Console.WriteLine($"{b.Any(lambda(s: string?) => s = null)}");
+    using var e := b.Select(lambda(s: string?) => s ?? "z");
+    Console.WriteLine($"{e.Count()}");
+    return 0;
+  end Main;
+end Program;
+)");
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, std::string("2\nFalse\n2\n"));
+}
+
+// ---------------------------------------------------------------------------
+// ADMIT — a GENERIC class slot: an implemented interface (`Array<int>` ->
+// `IEnumerable<int>`, a §5.1 reference conversion) and the nullable lift
+// (`Array<int>` -> `Array<int>?`).
+// ---------------------------------------------------------------------------
+BEZEL_TEST(linq_lambda_param_types_10572_contravariant,
+           generic_class_element_supertype_and_nullable_annotations_admitted_spec_27_1_1) {
+    auto r = runAot(R"(module P;
+public class Program
+  public static method Main(): int
+    var a: Array<Array<int>> := [[1, 2], [3]];
+    Console.WriteLine($"{a.Where(lambda(x: IEnumerable<int>) => true).Count()}");
+    Console.WriteLine($"{a.Where(lambda(x: Array<int>?) => x <> null).Count()}");
+    return 0;
+  end Main;
+end Program;
+)");
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, std::string("2\n2\n"));
+}
+
+// ---------------------------------------------------------------------------
+// REJECT — the rule's LIMITS (each a plausible over-wide version of the fix
+// would admit it; each compiled on the base):
+//   * a `string` slot relates by the nullable view ALONE, so `string` ->
+//     `Object` is refused;
+//   * never the view's REVERSE: a NULLABLE class element at a non-nullable
+//     `Object` annotation is refused (the house check admits every source at
+//     an `Object` target, so the local rule checks the nullability itself);
+//   * a VALUE slot is invariant: `int` -> `Object` (a boxing conversion, not
+//     a reference conversion) is refused.
+// ---------------------------------------------------------------------------
+BEZEL_TEST(linq_lambda_param_types_10572,
+           string_element_object_annotation_rejected_spec_27_1_1) {
+    auto r = runAot(R"(module P;
+public class Program
+  public static method Main(): int
+    var b: Array<string> := ["a", "bb"];
+    Console.WriteLine($"{b.Any(lambda(s: Object) => true)}");
+    return 0;
+  end Main;
+end Program;
+)");
+    const auto* d = findDiag(r, lambdaParamNeedle("predicate", "Any", 1));
+    BEZEL_EXPECT_TRUE(d != nullptr);
+    if (!d) return;
+    BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_FALSE(r.ran);
+}
+
+BEZEL_TEST(linq_lambda_param_types_10572,
+           nullable_class_element_nonnullable_object_annotation_rejected_spec_27_1_1) {
+    auto r = runAot(R"(module P;
+public class Ci
+  public constructor() end constructor;
+end Ci;
+public class Program
+  public static method Main(): int
+    var c: Array<Ci?> := [new Ci(), null];
+    Console.WriteLine($"{c.Any(lambda(s: Object) => true)}");
+    return 0;
+  end Main;
+end Program;
+)");
+    const auto* d = findDiag(r, lambdaParamNeedle("predicate", "Any", 1));
+    BEZEL_EXPECT_TRUE(d != nullptr);
+    if (!d) return;
+    BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_FALSE(r.ran);
+}
+
+BEZEL_TEST(linq_lambda_param_types_10572,
+           value_element_object_annotation_rejected_spec_27_1_1) {
+    auto r = runAot(R"(module P;
+public class Program
+  public static method Main(): int
+    var a: Array<int> := [1, 2];
+    Console.WriteLine($"{a.Any(lambda(x: Object) => true)}");
+    return 0;
+  end Main;
+end Program;
+)");
+    const auto* d = findDiag(r, lambdaParamNeedle("predicate", "Any", 1));
+    BEZEL_EXPECT_TRUE(d != nullptr);
+    if (!d) return;
+    BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_FALSE(r.ran);
+}
