@@ -75,8 +75,24 @@ const std::string kMain =
     "end Program;\n";
 
 // The ONE diagnostic the refusal reports, at the naming site.
+//
+// fix #10614 (v0.361): the offending TYPE ARGUMENT is named with its own
+// type arguments — the built-in generic `Array<int>` reads as `Array<int>`,
+// not as the bare head `Array` (§14.1: an instantiation is the constructed
+// type, and its type arguments are part of its identity).
 const char* kRefusal =
-    "type argument `Array` does not satisfy the constraint "
+    "type argument `Array<int>` does not satisfy the constraint "
+    "`where T: IEntity<int>` (\xC2\xA7" "14.2)";
+
+// The SAME refusal for the OTHER built-in generic, `Dictionary<int, int>`.
+const char* kRefusalDictionary =
+    "type argument `Dictionary<int, int>` does not satisfy the constraint "
+    "`where T: IEntity<int>` (\xC2\xA7" "14.2)";
+
+// ... and for the built-in generic over a RUNTIME-MANAGED element type,
+// `Array<string>` — a DIFFERENT instantiation, so a DIFFERENT line.
+const char* kRefusalStringElement =
+    "type argument `Array<string>` does not satisfy the constraint "
     "`where T: IEntity<int>` (\xC2\xA7" "14.2)";
 
 }  // namespace
@@ -172,7 +188,8 @@ BEZEL_TEST(constraint_builtin_generic_argument_10069,
 }
 
 // Row 6 — the OTHER built-in generic, `Dictionary<int, int>` (line 8, column
-// 15): the refusal reads the built-in's HEAD, so it names `Dictionary`.
+// 15): the refusal names the built-in's instantiation whole, so it names
+// `Dictionary<int, int>`.
 BEZEL_TEST(constraint_builtin_generic_argument_10069,
            builtin_dictionary_argument_refused_in_field) {
     auto r = runAot(kPrelude +
@@ -182,8 +199,7 @@ BEZEL_TEST(constraint_builtin_generic_argument_10069,
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
     BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
-        r, "type argument `Dictionary` does not satisfy the constraint "
-           "`where T: IEntity<int>` (\xC2\xA7" "14.2)"));
+        r, kRefusalDictionary));
     BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, ":8:15: "));
     BEZEL_EXPECT_EQ(bezel::test::diagnosticMessageCount(
                         r, "does not satisfy the constraint"),
@@ -192,7 +208,9 @@ BEZEL_TEST(constraint_builtin_generic_argument_10069,
 
 // Row 7 — the built-in generic over a RUNTIME-MANAGED element type,
 // `Array<string>` (line 8, column 15): the element type does not change the
-// verdict — the built-in conforms to no user interface either way.
+// verdict — the built-in conforms to no user interface either way — but it
+// DOES change the line: `Array<string>` is a different instantiation from
+// `Array<int>` (§14.1), so the refusal names this one whole.
 BEZEL_TEST(constraint_builtin_generic_argument_10069,
            builtin_generic_string_element_argument_refused_in_field) {
     auto r = runAot(kPrelude +
@@ -201,7 +219,8 @@ BEZEL_TEST(constraint_builtin_generic_argument_10069,
         "end Use;\n" + kMain);
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
-    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, kRefusal));
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+        r, kRefusalStringElement));
     BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, ":8:15: "));
     BEZEL_EXPECT_EQ(bezel::test::diagnosticMessageCount(
                         r, "does not satisfy the constraint"),

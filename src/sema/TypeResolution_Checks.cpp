@@ -15859,6 +15859,34 @@ std::string typeNodeSpelling(const ast::Type* t, const TypeRef* ref) {
                     out += std::string(t->name->parts[i]);
                 }
             }
+            // fix #10614 (§14.2 *Constraints* / §14.1 *Instantiation and its
+            // site*, v0.361): the offending TYPE ARGUMENT must be named WITH
+            // its own type arguments — `Foo<string>`, not `Foo` — because the
+            // argument's type arguments are part of its identity (§14.1: an
+            // instantiation is the constructed type obtained by substituting
+            // type arguments for its type parameters): `Foo<string>` and
+            // `Foo<bool>` are two DIFFERENT types, and the head name alone
+            // cannot tell the reader which one failed.
+            //
+            // The type arguments are spelled from the AST node — the same
+            // SYNTACTIC source the head is spelled from — so the whole
+            // argument reads as it was WRITTEN (`Foo<Bar<int>>`), and each
+            // nested argument keeps its own type arguments.
+            if (!t->genericArgs.empty()) {
+                out += "<";
+                for (std::size_t i = 0; i < t->genericArgs.size(); ++i) {
+                    if (i) out += ", ";
+                    // The resolved companion, for the shapes whose spelling
+                    // needs a resolved fact (the inline array's folded size,
+                    // §15.1) — the Function arm below reads it the same way.
+                    const TypeRef* sub = nullptr;
+                    if (ref && ref->kind == TypeRef::Kind::Named &&
+                        i < ref->genericArgs.size())
+                        sub = ref->genericArgs[i];
+                    out += typeNodeSpelling(t->genericArgs[i].get(), sub);
+                }
+                out += ">";
+            }
             break;
         case ast::TypeKind::Unit:
             out = "unit";

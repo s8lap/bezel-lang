@@ -177,7 +177,7 @@ BEZEL_TEST(sema_type_param_bound_open_identity_5948,
         "end C;");
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(hasBoundDiagnostic(
-        r, "type argument `Box` does not satisfy the constraint `where T: Box`"));
+        r, "type argument `Box<int>` does not satisfy the constraint `where T: Box`"));
 }
 
 BEZEL_TEST(sema_type_param_bound_open_identity_5948,
@@ -207,7 +207,7 @@ BEZEL_TEST(sema_type_param_bound_open_identity_5948,
         "end C;");
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(hasBoundDiagnostic(
-        r, "type argument `Box` does not satisfy the constraint `where T: Box?`"));
+        r, "type argument `Box<int>` does not satisfy the constraint `where T: Box?`"));
 }
 
 BEZEL_TEST(sema_type_param_bound_open_identity_5948,
@@ -254,7 +254,7 @@ BEZEL_TEST(sema_type_param_bound_open_identity_5948,
         "end C;");
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(hasBoundDiagnostic(
-        r, "type argument `Box` does not satisfy the constraint `where T: Box`"));
+        r, "type argument `Box<A>` does not satisfy the constraint `where T: Box`"));
 }
 
 // Local prelude for the reordered / derived-over-a-different-argument rows: a
@@ -350,7 +350,7 @@ BEZEL_TEST(sema_type_param_bound_open_identity_5948,
         "end C;");
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(hasBoundDiagnostic(
-        r, "type argument `Pair` does not satisfy the constraint `where T: Pair`"));
+        r, "type argument `Pair<A, B>` does not satisfy the constraint `where T: Pair`"));
 }
 
 BEZEL_TEST(sema_type_param_bound_open_identity_5948,
@@ -373,5 +373,5 @@ BEZEL_TEST(sema_type_param_bound_open_identity_5948,
         "end C;");
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(hasBoundDiagnostic(
-        r, "type argument `Sub2` does not satisfy the constraint `where T: Box`"));
+        r, "type argument `Sub2<A>` does not satisfy the constraint `where T: Box`"));
 }

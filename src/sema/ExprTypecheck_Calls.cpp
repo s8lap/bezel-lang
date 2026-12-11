@@ -11952,6 +11952,21 @@ static std::string genericConstraintArgName(const TypeRef* a) {
         return spellTypeRefWithArgs(a);
     }
     else return "the type argument";
+    // fix #10614 (§14.2 *Constraints* / §14.1 *Instantiation and its site*,
+    // v0.361): the offending TYPE ARGUMENT must be named with its OWN type
+    // arguments — `Foo<string>`, not `Foo` — because the argument's type
+    // arguments are part of its identity (§14.1: an instantiation is the
+    // constructed type obtained by substituting type arguments for its type
+    // parameters). Two arguments that differ only in their type arguments
+    // are two DIFFERENT types, and the head name alone cannot tell the
+    // reader which one failed: `Foo<string>` and `Foo<bool>` both print
+    // "type argument `Foo`" without this.
+    //
+    // The suffix is spelled by the SHARED speller
+    // (`spellTypeArgsSuffix`, sema/TypeSpelling.hpp) — the one the head
+    // itself is spelled by — so the argument reads the same way at every
+    // §14.2 site, and a nested argument keeps its own type arguments.
+    base += spellTypeArgsSuffix(a);
     // §7.1 (#741/f13): a nullable type argument displays with its
     // `?` so the diagnostic names the actual offending type
     // (`int?` does not satisfy `value`, not `int`).

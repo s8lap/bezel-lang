@@ -32,6 +32,22 @@
 
 namespace bezel::sema {
 
+// The type-argument SUFFIX of a CONSTRUCTED reference — `<string, int>` —
+// or "" when the reference names no type arguments.
+//
+// fix #10614 (§14.2 *Constraints* / §14.1 *Instantiation and its site*,
+// v0.361): the §14.2 constraint diagnostic names the offending TYPE
+// ARGUMENT, and the argument's OWN type arguments are part of its identity
+// (§14.1: an instantiation is the constructed type obtained by substituting
+// type arguments for its type parameters): `Foo<string>` and `Foo<bool>` are
+// two DIFFERENT types, and the head name alone cannot tell the reader which
+// one failed.
+//
+// The list is spelled HERE, once, and every argument in it by the SAME
+// speller (`spellTypeRefWithArgs`), so a nested argument keeps its own type
+// arguments too (`Foo<Bar<int>>`).
+inline std::string spellTypeArgsSuffix(const TypeRef* t);
+
 // `IEntity<int>`, `Dictionary<string, int>`, `int?`, `[2]int`, `unit` — the
 // resolved reference's own spelling, WITH its type arguments.
 inline std::string spellTypeRefWithArgs(const TypeRef* t) {
@@ -66,14 +82,7 @@ inline std::string spellTypeRefWithArgs(const TypeRef* t) {
             std::string s = t->declaration ? std::string(t->declaration->name)
                                            : std::string(t->headName());
             if (s.empty()) s = "?";
-            if (!t->genericArgs.empty()) {
-                s += "<";
-                for (std::size_t i = 0; i < t->genericArgs.size(); ++i) {
-                    if (i) s += ", ";
-                    s += spellTypeRefWithArgs(t->genericArgs[i]);
-                }
-                s += ">";
-            }
+            s += spellTypeArgsSuffix(t);
             if (t->nullable) s += '?';
             return s;
         }
@@ -110,6 +119,19 @@ inline std::string spellTypeRefWithArgs(const TypeRef* t) {
         }
         default: return "?";
     }
+}
+
+// The type-argument SUFFIX — see the note above the forward declaration.
+inline std::string spellTypeArgsSuffix(const TypeRef* t) {
+    if (!t || t->kind != TypeRef::Kind::Named || t->genericArgs.empty())
+        return "";
+    std::string s = "<";
+    for (std::size_t i = 0; i < t->genericArgs.size(); ++i) {
+        if (i) s += ", ";
+        s += spellTypeRefWithArgs(t->genericArgs[i]);
+    }
+    s += ">";
+    return s;
 }
 
 }  // namespace bezel::sema

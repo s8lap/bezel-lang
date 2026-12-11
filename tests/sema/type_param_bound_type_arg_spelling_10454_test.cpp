@@ -39,6 +39,11 @@
 // constraint was wrong. The fix spells the bound as it stands at the site,
 // WITH its type arguments, in both cases.
 //
+// fix #10614 (v0.361) then fixed the OTHER half of the SAME line — the
+// offending TYPE ARGUMENT's own spelling, which read the bare head `Foo` for
+// the argument written `Foo<int>` — so the two needles below now name the
+// argument whole too.
+//
 // ORACLE NOTE. Rows 1-2 are REJECTION-only: the program is refused at
 // compile time, so it never runs — there is no stdout, no exit code and no
 // allocation to leak (the neighbouring §14.2 rejection rows, #10549's and
@@ -167,12 +172,17 @@ constexpr const char* kConstraint = "does not satisfy the constraint";
 
 // The bound as it stands at the call site: the constraint's own type
 // argument is part of it (§14.1 *Instantiation and its site*, §14.2).
+//
+// fix #10614 (v0.361): the offending TYPE ARGUMENT is named with its own
+// type arguments too — the argument written `Foo<int>` reads as `Foo<int>`,
+// not as the bare head `Foo` (two arguments that differ only in their type
+// arguments are two DIFFERENT types, §14.1).
 constexpr const char* kStringBoundViolation =
-    "type argument `Foo` does not satisfy the constraint "
+    "type argument `Foo<int>` does not satisfy the constraint "
     "`where S: IBox<string>` (§14.2)";
 
 constexpr const char* kNumBoundViolation =
-    "type argument `Foo` does not satisfy the constraint "
+    "type argument `Foo<string>` does not satisfy the constraint "
     "`where S: IBox<int>` (§14.2)";
 
 // Every diagnostic the harness produced, concatenated — the sanitizer report
@@ -209,10 +219,11 @@ void assertNoLeak(const JitResult& r) {
 
 // ---------------------------------------------------------------------------
 // Row 1 — the issue's repro: the rejection names the bound WITH its type
-// argument.
+// argument, and the offending TYPE ARGUMENT with its own type arguments.
 //
 // Before the fix: "type argument `Foo` does not satisfy the constraint
-// `where S: IBox` (§14.2)" — the `<string>` dropped.
+// `where S: IBox` (§14.2)" — the bound's `<string>` and the argument's
+// `<int>` both dropped.
 //
 // The diagnostic lands at the call (line 15, column 14).
 // ---------------------------------------------------------------------------

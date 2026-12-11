@@ -82,7 +82,7 @@ end Program;
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
     BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
-        r, "type argument `Array` "));
+        r, "type argument `Array<int>` "));
     BEZEL_EXPECT_TRUE(
         bezel::test::diagnosticMessageContains(r, kConstraintViolation));
     BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, ":5:15: "));
@@ -116,7 +116,7 @@ end Program;
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
     BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
-        r, "type argument `Array` "));
+        r, "type argument `Array<int>` "));
     BEZEL_EXPECT_TRUE(
         bezel::test::diagnosticMessageContains(r, kConstraintViolation));
     BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, ":9:14: "));
@@ -127,7 +127,8 @@ end Program;
 
 // ---------------------------------------------------------------------------
 // Row 3 — the OTHER built-in generic, `Dictionary<int, int>` (stdlib §4.8):
-// the refusal reads the built-in's HEAD, so it names `Dictionary`. Before the
+// the refusal names the built-in's instantiation whole, so it names
+// `Dictionary<int, int>`. Before the
 // fix: the program COMPILED.
 //
 // The diagnostic lands at the naming (line 5, column 15).
@@ -149,7 +150,7 @@ end Program;
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
     BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
-        r, "type argument `Dictionary` "));
+        r, "type argument `Dictionary<int, int>` "));
     BEZEL_EXPECT_TRUE(
         bezel::test::diagnosticMessageContains(r, kConstraintViolation));
     BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, ":5:15: "));

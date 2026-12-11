@@ -217,7 +217,7 @@ BEZEL_TEST(constraint_collection_member_7086,
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
     BEZEL_EXPECT_TRUE(diagnosticMessageContains(
-        r, "type argument `Array` does not satisfy the constraint "
+        r, "type argument `Array<int>` does not satisfy the constraint "
            "`where T: MyI` (\xC2\xA7" "14.2)"));
     // EXACTLY ONE diagnostic: the conformance refusal. A second one would
     // be the "no member" refusal — i.e. the member surface would no longer

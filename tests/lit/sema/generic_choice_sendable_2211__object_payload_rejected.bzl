@@ -17,4 +17,4 @@ class C
   end Main;
 end C;
 
-// CHECK: :{{[0-9]+}}:{{[0-9]+}}: type argument `Opt` does not satisfy the constraint `where T: sendable` (§14.2): payload `v` of type `Object` is not sendable (§35.12)
+// CHECK: :{{[0-9]+}}:{{[0-9]+}}: type argument `Opt<Object>` does not satisfy the constraint `where T: sendable` (§14.2): payload `v` of type `Object` is not sendable (§35.12)

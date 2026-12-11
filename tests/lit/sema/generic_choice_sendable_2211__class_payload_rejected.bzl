@@ -17,4 +17,4 @@ class C
   end Main;
 end C;
 
-// CHECK: :{{[0-9]+}}:{{[0-9]+}}: type argument `Opt` does not satisfy the constraint `where T: sendable` (§14.2)
+// CHECK: :{{[0-9]+}}:{{[0-9]+}}: type argument `Opt<Res>` does not satisfy the constraint `where T: sendable` (§14.2)

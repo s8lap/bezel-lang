@@ -108,12 +108,17 @@ const std::string kUtilF =
     "\n";
 
 // The ONE diagnostic the refusal reports, at the call site.
+//
+// fix #10614 (v0.361): the offending TYPE ARGUMENT is named with its own
+// type arguments — the built-in generic `Array<int>` reads as `Array<int>`,
+// not as the bare head `Array` (§14.1: an instantiation is the constructed
+// type, and its type arguments are part of its identity).
 const char* kRefusal =
-    "type argument `Array` does not satisfy the constraint "
+    "type argument `Array<int>` does not satisfy the constraint "
     "`where T: IUser` (\xC2\xA7" "14.2)";
 
 const char* kRefusalDictionary =
-    "type argument `Dictionary` does not satisfy the constraint "
+    "type argument `Dictionary<int, int>` does not satisfy the constraint "
     "`where T: IUser` (\xC2\xA7" "14.2)";
 
 }  // namespace
@@ -262,7 +267,7 @@ BEZEL_TEST(constraint_builtin_generic_argument_call_10125,
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
     BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
-        r, "type argument `Array` does not satisfy the constraint "
+        r, "type argument `Array<int>` does not satisfy the constraint "
            "`where T: MyI` (\xC2\xA7" "14.2)"));
     BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, ":15:12: "));
     BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, ":17:14: "));
