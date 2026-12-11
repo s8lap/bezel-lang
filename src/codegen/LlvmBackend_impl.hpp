@@ -18536,6 +18536,14 @@ private:
     void emitLlistObjFnStoreHandoff(llvm::Value* coll, llvm::Value* v,
                                     const sema::TypeRef* collTy,
                                     const ast::Expr* arg);
+    // #10584 (§28.9 / §28.11, v0.361): the READER of a paired collection's
+    // `Object`-typed element slot: the read is a "reference out", so the
+    // reader takes a reference of its own and releases it at its scope end
+    // (the pin), and the slot's reference goes back by the rule when the
+    // container's free gives it back.
+    bool isObjPairedSlotRead(const ast::Expr* e) const;
+    bool armObjSlotReadPin(const ast::LocalDecl* ld, const ast::Expr* init,
+                           llvm::Value* v);
     // The compare step of a scan of a stamped `coll` (`existing` read
     // through the `_tracked` twin, compared with `item` by the occupant's
     // `Equals`): a function-value `item` reaching a user `Equals` lends the

@@ -11556,8 +11556,9 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                     // pointer; an empty list yields a null pointer directly.
                     auto* valF = declareC("bz_llist_node_value_ptr",
                                           ptrTy(), {ptrTy()});
-                    llvm::Value* valPtr =
+                    llvm::CallInst* valCall =
                         builder_.CreateCall(valF, {nodePtr}, "ll.vptr");
+                    llvm::Value* valPtr = valCall;
                     if (elemLLTy->isPointerTy()) {
                         // Read the slot only when the node is present; an empty
                         // list returns a null reference.
@@ -11579,6 +11580,14 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                                 llvm::cast<llvm::PointerType>(elemLLTy)),
                             entryBB);
                         phi->addIncoming(loaded, presentEndBB);
+                        // #10584 (§28.9 / §28.11, v0.361): the read of a paired
+                        // list's `Object`-typed element slot is a LEND (the
+                        // runtime records it), so a reader that takes a
+                        // reference of its own confirms the read through the
+                        // `_tracked` twin (no lend recorded) and the slot's
+                        // reference goes back by the rule.
+                        if (isLlistObjFnSlotPaired(tt))
+                            noteFnSlotLentRead(phi, valCall);
                         return phi;
                     }
                     // Fallback (no resolved nullable result type): load the raw

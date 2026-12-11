@@ -22152,7 +22152,14 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
                 // #9543 lane B (§28.9, v0.361): a `Dequeue()` / `Pop()`
                 // bind's move-out read is confirmed by the reference just
                 // taken.
-                confirmSeqFnTakeOut(v);
+                //
+                // #10584 (§28.9 / §28.11, v0.361): the same for a FUNCTION-
+                // typed slot's reader in general: the reader has taken a
+                // reference of its own, so the slot's reference goes back by
+                // the rule (the read is confirmed through its `_tracked`
+                // twin, which records no lend) instead of being withheld
+                // while a plain copy is out — a leak, never a release.
+                if (!confirmSeqFnTakeOut(v)) confirmFnSlotReadTaken(v);
             } else if (!v)
                 builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()),
                                      slot);
@@ -22374,6 +22381,18 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
         d.boxReleaseState = state;
         disposeStack_.back().push_back(d);
     }
+    // #10584 (§28.9 / §28.11, v0.361): a local bound from a READ of a paired
+    // collection's `Object`-typed element slot takes a reference of its own
+    // (the pin) — the read is a "reference out", so the slot's reference may
+    // go back while the reader still holds the value.
+    //
+    // The pin is armed BEFORE the box-borrow pin below: the read's
+    // confirmation (`confirmFnSlotReadTaken`) must see the reader's own
+    // retain through the read it confirms, and the box-borrow pin's runtime
+    // box/class discriminator emits BRANCHES between the read and the
+    // confirmation, which would leave the read unconfirmed (and the slot's
+    // reference withheld — a leak, never a release).
+    const bool objSlotReadPinned = armObjSlotReadPin(objViewLd, init, v);
     // fix #8444 (§28.9 / §8.6, v0.357): the local's own reference to a box of
     // unknown provenance (a box-storage field read, a call result, a copy).
     armBoxBorrowPin(declNode, declType, init, v);
@@ -22385,7 +22404,10 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
     // fix #10254 (§28.9, v0.361): `var l := x._o;` over a kept field. A
     // `const` local's read is walked as `Use::Other`, which declines the
     // field, so it keeps the uncounted base answer.
-    if (armObjectFieldReadPin(objViewLd, init, v)) {
+    if (objSlotReadPinned) {
+        // The reader's own reference is armed above (#10584); the base
+        // `Object`-slot arms below would retain the value a second time.
+    } else if (armObjectFieldReadPin(objViewLd, init, v)) {
     } else if (!armObjectFnvalLocalPin(objViewLd, declType, init, v) &&
                init) {
         const ast::Expr* src = fnObjectViewSource(init);

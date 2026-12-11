@@ -1011,6 +1011,108 @@ void Emitter::emitLlistObjFnStoreHandoff(llvm::Value* coll, llvm::Value* v,
         {coll, v});
 }
 
+// #10584 (§28.9 / §28.11, v0.361): is `e` a READ of a PAIRED collection slot
+// whose occupant may be a function value — the `Object`-typed VALUE slot of a
+// built-in dictionary, the `Object`-typed element slot of the array-backed
+// family (the `Array` / `Set` slot lane C pairs) or of a node-backed linked
+// list (the slot #10583 pairs)?
+//
+// §28.11's element-slot policy makes such a slot a shared-reference slot:
+// the read is a "reference out" — the reader takes a reference of its own and
+// releases it at its scope end, so the slot's reference may go back while the
+// reader still holds the value. The reader's own reference is what lets the
+// container's free give the slot's reference back (a lent value keeps a
+// reference it kept before the slot was paired — a leak, never a
+// use-after-free).
+//
+// The read that is a plain indexer get of the array-backed family is #10546's
+// (the `Array` / `Set` slot's reader); the dictionary's `Object`-typed KEY
+// slot has no reader of its own (a key is looked up, not read out).
+bool Emitter::isObjPairedSlotRead(const ast::Expr* e) const {
+    if (!e) return false;
+    if (auto* ix = dynamic_cast<const ast::IndexExpr*>(e)) {
+        if (!ix->target) return false;
+        bool vals = false;
+        return isDictObjFnPaired(ctx_.exprType(*ix->target), &vals, nullptr) &&
+               vals;
+    }
+    // The array-backed family's element reads that are not an indexer get:
+    // `First` / `Last` / `ElementAt` (and their `*OrNull` twins).
+    if (auto* call = dynamic_cast<const ast::CallExpr*>(e)) {
+        if (!call->args.empty()) return false;
+        auto* ma =
+            dynamic_cast<const ast::MemberAccessExpr*>(call->callee.get());
+        if (!ma || !ma->target) return false;
+        const std::string_view m = ma->member;
+        if (m != "First" && m != "Last" && m != "ElementAt" &&
+            m != "FirstOrNull" && m != "LastOrNull" &&
+            m != "ElementAtOrNull")
+            return false;
+        return isSeqObjFnSlotPaired(ctx_.exprType(*ma->target));
+    }
+    // A linked list's `First` / `Last` PROPERTY (stdlib §4.6: `T?`).
+    if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(e)) {
+        if (!ma->target) return false;
+        if (ma->member != "First" && ma->member != "Last") return false;
+        return isLlistObjFnSlotPaired(ctx_.exprType(*ma->target));
+    }
+    return false;
+}
+
+// #10584 (§28.9 / §28.11, v0.361): a local bound from a READ of a PAIRED
+// collection's `Object`-typed element slot is a COUNTED slot: it takes a
+// reference of its own on a function-value occupant (a run-time test, so a
+// class instance, a string or a box is left alone) and releases it at its
+// scope end (the pin, the #9061 mechanism). The slot's own reference may
+// then go back while the reader still holds the value (§28.11's *reference
+// out*).
+//
+// The retain goes through the RUNTIME's occupant test
+// (`bz_obj_fnval_retain`), not the inline one: the read's confirmation
+// (`confirmFnSlotReadTaken`) must see the reader's own retain through the
+// read it confirms, so that the slot's reference goes back by the rule
+// instead of as a lent one.
+//
+// Only a local every use of which keeps nothing past its scope qualifies
+// (`dynFnvalMintPinSafe`); a local that may carry the value past its scope
+// keeps the base behaviour (the bounded leak, never a release under a live
+// reader).
+bool Emitter::armObjSlotReadPin(const ast::LocalDecl* ld,
+                                const ast::Expr* init, llvm::Value* v) {
+    if (!ld || !init || !v || !v->getType()->isPointerTy()) return false;
+    if (ld->isUsing || ld->isBindAtomClause) return false;
+    if (ld->initializer.get() != init) return false;
+    // The local's type: `Object` (the read's own type — the element slot's).
+    const sema::TypeRef* it = ctx_.exprType(*init);
+    if (!it || it->kind != sema::TypeRef::Kind::Primitive ||
+        it->primitive != sema::PrimitiveType::Object)
+        return false;
+    if (!isObjPairedSlotRead(init)) return false;
+    if (!currentFn_ || disposeStack_.empty() || smStateStruct_ ||
+        emittingDisposerBody_ || !currentMethod_)
+        return false;
+    auto mf = methodFns_.find(currentMethod_);
+    if (mf == methodFns_.end() || mf->second != currentFn_) return false;
+    llvm::BasicBlock* bb = builder_.GetInsertBlock();
+    if (!bb || terminatorOrNull(bb)) return false;
+    if (!dynFnvalMintPinSafe(ld)) return false;
+    // The reader's own reference (occupant-tested, through the runtime).
+    builder_.CreateCall(
+        declareC("bz_obj_fnval_retain", llvm::Type::getVoidTy(llvm_),
+                 {ptrTy()}),
+        {v});
+    // The read the value came from: the slot's reference goes back by the
+    // rule now that the reader holds one of its own.
+    confirmFnSlotReadTaken(v);
+    // The pin: the scope-end release (on the normal and the unwind path).
+    llvm::AllocaInst* pin = entryAllocaNullPtr();
+    builder_.CreateStore(v, pin);
+    Disposal d{pin, nullptr};
+    d.objectFnvalRelease = true;
+    disposeStack_.back().push_back(d);
+    return true;
+}
+
 // #9543 lane C (§28.9 / §8.1, v0.361): the dictionary twin of the
 // `Array<Object>` pairing above — an `Object` VALUE or KEY slot of a built-in
 // `Dictionary` / `SortedDictionary`. The runtime stamp tests every occupant

@@ -1566,6 +1566,11 @@ bool Emitter::confirmFnSlotReadTaken(llvm::Value* v) {
     // reference: the slot then goes back by the rule instead of as lent.
     else if (f->getName() == "bz_array_get")
         twin = "bz_array_get_tracked";
+    // #10584 (§28.9 / §28.11, v0.361): the same for a linked list's node read
+    // (`First` / `Last`): the `_tracked` twin records no lend, so the slot's
+    // reference goes back by the rule when the reader has taken one of its own.
+    else if (f->getName() == "bz_llist_node_value_ptr")
+        twin = "bz_llist_node_value_ptr_tracked";
     else if (f->getName() == "bz_seq_fnval_drop_out")
         twin = "bz_seq_fnval_let_go";
     // #10546 (§28.9 / §28.11, v0.361): the `Object`-typed element slot's
@@ -9946,9 +9951,15 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             llvm::AllocaInst* out = entryAlloca(retTy);
             auto* getFn = declareC("bz_array_get", llvm::Type::getVoidTy(llvm_),
                                    {ptrTy(), i64(), ptrTy(), i64()});
-            builder_.CreateCall(getFn,
+            llvm::CallInst* getCall = builder_.CreateCall(getFn,
                 {recv, builder_.getInt64(0), out, builder_.getInt64(esz)});
             llvm::Value* fstv = builder_.CreateLoad(retTy, out, "fst.r");
+            // #10584 (§28.9 / §28.11, v0.361): an element of a paired
+            // `Object`-typed slot is LENT by the read unless its consumer
+            // takes a reference of its own right here (the pin), which
+            // confirms it through the `_tracked` twin.
+            if (esz == 8 && isSeqObjFnSlotPaired(recvTy))
+                noteFnSlotLentRead(fstv, getCall);
             // #1930: over a bare GroupBy this returns a live grouping — keep it,
             // free its siblings + the array spine (else free the borrow snapshot).
             freeLazyTemp(keepGroupByGrouping ? fstv : nullptr);
@@ -9966,8 +9977,11 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             llvm::AllocaInst* out = entryAlloca(retTy);
             auto* getFn = declareC("bz_array_get", llvm::Type::getVoidTy(llvm_),
                                    {ptrTy(), i64(), ptrTy(), i64()});
-            builder_.CreateCall(getFn, {recv, idx, out, builder_.getInt64(esz)});
+            llvm::CallInst* getCall = builder_.CreateCall(getFn, {recv, idx, out, builder_.getInt64(esz)});
             llvm::Value* lstv = builder_.CreateLoad(retTy, out, "lst.r");
+            // #10584 (§28.9 / §28.11, v0.361): see the `First` arm above.
+            if (esz == 8 && isSeqObjFnSlotPaired(recvTy))
+                noteFnSlotLentRead(lstv, getCall);
             freeLazyTemp(keepGroupByGrouping ? lstv : nullptr);  // #1930: keep the returned grouping
             freeFreshInputTempForEscapingSlot();  // §28.11: a slot's reference escapes — see the lambda
             return lstv;
