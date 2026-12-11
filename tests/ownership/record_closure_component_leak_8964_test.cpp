@@ -577,4 +577,47 @@ BEZEL_TEST(record_closure_component_leak_8964,
     expectClean(runAotChecked(src), 0, "1400\n");
 }
 
+// #10528 (§28.9 / §9.7, v0.361): a record with a DECLARED constructor whose
+// body stores a closure into a function-typed component.
+//
+// The constructor's `this.g := lambda() => 1;` is a `this.` store into a
+// record component, so it ADOPTS the statement temp (§28.3.11 K8.1): the
+// component is a +1 slot, and the RECORD's own scope-end release
+// (`recordClosureFields`) is what gives that reference back. The record was
+// never admitted to that release — `isFreshRecordConstructionOfExactType`
+// disqualifies every record that declares a constructor ("opaque"), because
+// the constructor's body may store a BORROWED closure into a component — so
+// the adopted cell was released by NOBODY: 64 B per construction, one per
+// iteration of the owning loop.
+//
+// The row's program reads only the `int` component (`p.n`), so the record's
+// function-typed component is never read as a value: the escape walk admits
+// the local, and the release this row pins is the record's own.
+//
+// RED on the base (12800 B / 200 objects leaked — the closure cell, its env
+// block, and the `this` copy the env captured): GREEN with the fix.
+BEZEL_TEST(record_closure_component_leak_8964,
+           declared_constructor_component_store_is_released_by_the_record_10528) {
+    const std::string src =
+        "module P; "
+        "import System; "
+        "record P3(g: () -> int, n: int) "
+        "  public constructor(cb: () -> int) "
+        "    this.g := lambda() => 1; this.n := cb(); "
+        "  end constructor; "
+        "end P3; "
+        "public class Program "
+        "  public static method Main(): int "
+        "    var acc := 0; "
+        "    for var i in 0..<200 do "
+        "      var p := new P3(lambda() => 2); "
+        "      acc := acc + p.n; "
+        "    end; "
+        "    Console.WriteLine(acc); "
+        "    return 0; "
+        "  end Main; "
+        "end Program;";
+    expectClean(runAotChecked(src), 0, "400\n");
+}
+
 }  // namespace

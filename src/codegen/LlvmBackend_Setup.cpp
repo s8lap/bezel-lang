@@ -61399,6 +61399,55 @@ bool Emitter::freshClosureBodyInitsOwned(const ast::Expr* e,
 }
 
 
+// fix #10528 (§28.9 / §9.7, v0.361): does the record's DECLARED constructor
+// own the function-typed components it stores into? See the declaration's
+// comment for the proof and for every shape it DECLINES.
+//
+// The walk is over the constructor's OWN top-level statement list: a nested
+// statement (an `if`, a loop, a `try`) is a DECLINE, never a silent skip —
+// the proof must see every store into a component, and a nested body is a
+// store this walk does not see.
+bool Emitter::recordCtorOwnsFnComponents(const sema::TypeSymbol* recTs) const {
+    if (!recTs) return false;
+    const sema::ConstructorSymbol* ctor = nullptr;
+    for (const sema::Symbol* m : recTs->members) {
+        const auto* cs = dynamic_cast<const sema::ConstructorSymbol*>(m);
+        if (!cs) continue;
+        // Two constructors: which one runs at this construction site is not
+        // decided here — DECLINE.
+        if (ctor) return false;
+        ctor = cs;
+    }
+    if (!ctor || !ctor->decl) return false;
+    // SEAM-ACCESSOR: the constructor's own AST node — an imported record has
+    // none (the null check above), so this cast is the local-path read.
+    const auto* cd = dynamic_cast<const ast::ConstructorDecl*>(ctor->decl);
+    if (!cd) return false;
+    for (const auto& st : cd->body) {
+        const auto* as = dynamic_cast<const ast::AssignmentStmt*>(st.get());
+        if (!as || as->op != ":=" || !as->target || !as->value) return false;
+        const auto* ma =
+            dynamic_cast<const ast::MemberAccessExpr*>(as->target.get());
+        if (!ma || !ma->target) return false;
+        const auto* id =
+            dynamic_cast<const ast::IdentifierExpr*>(ma->target.get());
+        if (!id || id->name != "this") return false;
+        // A right-hand side that mentions `this` can READ a component (a
+        // borrow that outlives the constructor — the record's release would
+        // then free a cell the reader still names) or capture the receiver
+        // (the closure would outlive the value it captured). Neither is
+        // proven here: DECLINE.
+        if (exprMentionsThis(as->value.get())) return false;
+        const sema::TypeRef* mt = ctx_.exprType(*as->target);
+        if (!mt) return false;  // fail closed: an unresolved target
+        if (mt->kind == sema::TypeRef::Kind::Function &&
+            !dynamic_cast<const ast::LambdaExpr*>(as->value.get()))
+            return false;
+    }
+    return true;
+}
+
+
 bool Emitter::isFreshRecordConstructionOfExactType(
         const ast::Expr* expr, const sema::TypeSymbol* recTs,
         const sema::MethodSymbol* enclosingFactory,
@@ -61427,9 +61476,36 @@ bool Emitter::isFreshRecordConstructionOfExactType(
     const bool bodyOnly = !recTs->hasPositionalFields;
     if (bodyOnly && !(requireClosureProducers && ne->args.empty()))
         return false;
+    // fix #10528 (§28.9 / §9.7, v0.361): a record with a DECLARED constructor
+    // is opaque to this proof — the constructor's body may store a BORROWED
+    // closure into a component, and a component that holds a borrow must not
+    // be released by the record (its owner still owns that cell). The STRING
+    // arm keeps that decline unchanged.
+    //
+    // The CLOSURE arm admits it when the constructor's body OWNS the
+    // function-typed components it stores into (recordCtorOwnsFnComponents):
+    // the store adopts the statement temp it was given, so the component is a
+    // +1 slot (§28.3.11 K8.1) and the record's own scope-end release
+    // (`recordClosureFields`) is what gives that reference back. Without the
+    // admission the adopted cell is released by nobody — 64 bytes per
+    // construction, one per iteration of the owning loop (issue #10528).
+    bool explicitCtor = false;
     for (const sema::Symbol* m : recTs->members)
-        if (dynamic_cast<const sema::ConstructorSymbol*>(m))
-            return false;  // explicit constructor — opaque, disqualifies
+        if (dynamic_cast<const sema::ConstructorSymbol*>(m)) {
+            explicitCtor = true;
+            break;
+        }
+    if (explicitCtor) {
+        if (!requireClosureProducers ||
+            !recordCtorOwnsFnComponents(recTs))
+            return false;
+        // The construction's arguments bind the CONSTRUCTOR's parameters
+        // (§9.3), not the record's components: the positional-component
+        // proof below (which reads the arguments against the component
+        // types) does not apply to them, and the constructor's body is what
+        // fills the components (the proof above).
+        return true;
+    }
     const std::vector<const sema::Symbol*> posFields =
         sema::recordPositionalFieldSymbols(recTs);
     if (posFields.empty() && !bodyOnly) return false;

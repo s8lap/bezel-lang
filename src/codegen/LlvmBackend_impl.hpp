@@ -21083,6 +21083,37 @@ private:
         bool admitThisPassthrough = false,
         bool requireClosureProducers = false) const;
 
+    // fix #10528 (§28.9 / §9.7, v0.361): does the record's DECLARED
+    // constructor OWN the function-typed components it stores into?
+    //
+    // A record with a declared constructor is opaque to
+    // `isFreshRecordConstructionOfExactType`: the constructor's body may
+    // store a BORROWED closure into a component (a `scoped` parameter, a
+    // field read), and a component that holds a borrow must NOT be released
+    // by the record (its owner still owns that cell). But a constructor body
+    // that stores an OWNED value into a function-typed component — the
+    // statement temp the store adopts (`protoRecordAdopt`'s temp arm) —
+    // leaves the component a +1 slot (§28.3.11 K8.1), and the record's own
+    // scope-end release (`recordClosureFields`) is what gives that reference
+    // back. Without the admission the adopted cell is released by nobody:
+    // 64 bytes per construction (issue #10528).
+    //
+    // The proof is narrow and fail-closed:
+    //   * the record must declare exactly ONE constructor, and its AST must
+    //     be here (an imported record has none);
+    //   * every statement of its body must be a plain `this.<member> := …;`
+    //     assignment — a nested statement (an `if`, a loop, a `try`) may
+    //     store into a component on a path this walk does not see, so it
+    //     DECLINES;
+    //   * no right-hand side may mention `this`: a mention can READ a
+    //     component (a borrow that outlives the constructor) or capture the
+    //     receiver;
+    //   * a function-typed component's right-hand side must be a LAMBDA
+    //     LITERAL — the statement temp the store adopts. A local read is a
+    //     borrow the store does not take (§28.14's call-bounded tier), and a
+    //     parameter is a borrow by contract, so both DECLINE.
+    bool recordCtorOwnsFnComponents(const sema::TypeSymbol* recTs) const;
+
     // fix-forward #9719 (§28.9 / §35.4 / §9.7, v0.360): the VALUE-LIKE CHOICE
     // component admission of `isFreshRecordConstructionOfExactType` is
     // OPT-IN. A choice copied out of a record (`w.sh`) is a raw copy that
