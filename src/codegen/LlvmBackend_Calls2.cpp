@@ -32537,10 +32537,108 @@ llvm::Value* Emitter::lowerNullCondBuiltinCall(
     if (auto* gbCall = dynamic_cast<const ast::CallExpr*>(nm.target.get()))
         userGroupBy = gbCall->callee && ctx_.exprSymbol(*gbCall->callee) != nullptr;
     const bool groupByRcv = !userGroupBy && isGroupByCall(nm.target.get());
+    // fix #10582 (§7.5, §26.5 rule 2, stdlib §4.8 / §4.9, v0.361): the `?.`
+    // spelling of a §4.8 DICTIONARY VIEW (`q?.Keys`) as the RECEIVER of a `?.`
+    // CALL (`q?.Keys?.ToArray()`) — the SEGMENT is read by the CONTINUATION
+    // (the `.` twin), exactly as the `.` spelling's continuation reads its own
+    // receiver, so the twin sees the `Keys` MemberAccessExpr and the `.`
+    // spelling's own terminal takes the TABLE'S OWN view (#9376's
+    // `lowerDictOwnedKeysView`) — NO snapshot is minted, so none leaks.
+    //
+    // THE DEFECT. The `?.` spelling of the view MINTED the compiler-
+    // materialized snapshot stdlib §4.8's borrowed views are represented with
+    // (`emitDictKeysSnapshot` — `bz_dict_keys_gen` → `bz_array_alloc` /
+    // `bz_array_add`), and NOTHING released it, while the byte-identical `.`
+    // spelling (`d.Keys.ToArray()`) mints NO snapshot at all: its terminal
+    // takes the table's OWN view (the `bz_dict_keys_view_acquire` +
+    // `bz_lazy_own_source` pair). §26.5 rule 2 makes the two spellings of ONE
+    // member the same access, so they may not disagree about a leak.
+    // MEASURED (lane r45-m127, `bezelc --sanitize=address`, 200 evaluations of
+    // the issue's own repro `q?.Keys?.ToArray()` over a `Dictionary<int,int>`):
+    // "SUMMARY: AddressSanitizer: 24800 byte(s) leaked in 400 allocation(s)";
+    // the byte-identical `d.Keys.ToArray()` leaks NOTHING.
+    //
+    // §7.5's Evaluation still holds ("The receiver is evaluated first; if it
+    // is null the access does not occur and nothing to its right in the chain
+    // is evaluated"): the TABLE is evaluated ONCE and null-checked ONCE, and
+    // the view read happens on the path where the chain runs. The view is null
+    // exactly when the table is (stdlib §4.9: the view is "owned by the
+    // collection and handed out as a receiver-sourced borrow"), so the two
+    // null tests are the SAME test.
+    //
+    // THE GATE. Both §4.8 views, because BOTH are read the same way by the
+    // `.` spelling's own terminal:
+    //   * the `Keys` view — #9376's table-owned-view path — mints NO snapshot
+    //     in a terminal position at all (the `bz_dict_keys_view_acquire` +
+    //     `bz_lazy_own_source` pair), so the `?.` spelling must take the same
+    //     view and mint no snapshot either;
+    //   * the `Values` view — no table-owned-view path — DOES mint a snapshot,
+    //     and #10575's fix makes the LAZY SOURCE that reads it OWN that
+    //     snapshot (so `bz_lazy_dispose` reclaims it exactly once). The `?.`
+    //     spelling's twin must therefore see the SAME `Values`
+    //     MemberAccessExpr, or it reaches that reclaim with a placeholder and
+    //     the snapshot is left with no owner at all.
+    // The rest of the gate is the #9162 arm's OWN (LlvmBackend_Exprs.cpp): the
+    // `?.` read of the view is the one that arm handles — a SYMBOL-LESS,
+    // NULLABLE, declaration-less named type over a builtin Dictionary receiver
+    // — plus the table being a PLACE, so that the table outlives the full
+    // expression the view is read in (#9376's `isDictKeysViewPlace`).
+    const ast::NullCondMemberExpr* dictViewSeg = nullptr;
+    if (!groupByRcv && nm.target) {
+        if (auto* seg =
+                dynamic_cast<const ast::NullCondMemberExpr*>(nm.target.get())) {
+            if (seg->target &&
+                (seg->member == "Keys" || seg->member == "Values") &&
+                ctx_.exprSymbol(*seg) == nullptr) {
+                const sema::TypeRef* segResTy = ctx_.exprType(*seg);
+                const sema::TypeRef* segTblTy = ctx_.exprType(*seg->target);
+                if (segResTy && segTblTy &&
+                    segResTy->kind == sema::TypeRef::Kind::Named &&
+                    !segResTy->declaration && segResTy->nullable &&
+                    segTblTy->kind == sema::TypeRef::Kind::Named &&
+                    !segTblTy->declaration && isDictTypeName(segTblTy) &&
+                    isDictKeysViewPlace(*seg->target))
+                    dictViewSeg = seg;
+            }
+        }
+    }
     llvm::Value* rcv = nullptr;
+    // The SEGMENT's `.` twin — the shape the `.` spelling's own receiver has,
+    // so the `.` spelling's own terminal reads the view the same way (and
+    // takes the table's OWN view). Built here; lowered by the twin below.
+    std::unique_ptr<ast::MemberAccessExpr> dictViewTwin;
     if (!groupByRcv) {
-        rcv = lowerExpr(*nm.target);
-        if (!rcv) return nullptr;
+        if (dictViewSeg) {
+            // The TABLE, evaluated once (§7.5). The view read itself is the
+            // twin's business, not this lowering's.
+            rcv = lowerExpr(*dictViewSeg->target);
+            if (!rcv) return nullptr;
+            auto placeholder = std::make_unique<ast::IdentifierExpr>();
+            placeholder->name = "<nullcond-receiver>";  // unspellable (#6681)
+            sema::TypeRef* placeholderTy =
+                ctx_.makeTypeRef(*ctx_.exprType(*dictViewSeg->target));
+            placeholderTy->nullable = false;
+            ctx_.setExprType(placeholder.get(), placeholderTy);
+            // fix #7458 (§7.5, §28.2, v0.350): the placeholder STANDS FOR the
+            // real receiver, so it carries the target's symbol — the `.`
+            // lowering's ownership classifiers key on it (the same reason the
+            // `?.` call's placeholder carries it).
+            if (sema::Symbol* tableSym = ctx_.exprSymbol(*dictViewSeg->target))
+                ctx_.setExprSymbol(placeholder.get(), tableSym);
+            exprValueOverride_[placeholder.get()] = rcv;
+            dictViewTwin = std::make_unique<ast::MemberAccessExpr>();
+            dictViewTwin->span = dictViewSeg->span;
+            dictViewTwin->member = dictViewSeg->member;
+            dictViewTwin->target = std::move(placeholder);
+            // The `.` twin's type: the member's DECLARED type (non-nullable);
+            // §7.5's nullable is applied to the `?.` read's RESULT.
+            sema::TypeRef* twinTy = ctx_.makeTypeRef(*ctx_.exprType(*dictViewSeg));
+            twinTy->nullable = false;
+            ctx_.setExprType(dictViewTwin.get(), twinTy);
+        } else {
+            rcv = lowerExpr(*nm.target);
+            if (!rcv) return nullptr;
+        }
     }
     if (nullableValueRcv && !rcv->getType()->isStructTy()) return nullptr;
     // The unwrapped payload the `.` twin sees (a nullable value receiver only).
@@ -32600,6 +32698,17 @@ llvm::Value* Emitter::lowerNullCondBuiltinCall(
         rcvNodeKey = mutNm.target.get();
         exprValueOverride_[rcvNodeKey] = rcv;
         dotted->target = std::move(mutNm.target);
+    } else if (dictViewTwin) {
+        // fix #10582 (§7.5, §26.5 rule 2, stdlib §4.8, v0.361): the twin's
+        // receiver is the SEGMENT's `.` twin — a `Keys` / `Values`
+        // MemberAccessExpr over a placeholder carrying the TABLE — so the `.`
+        // spelling's own terminal reads the view exactly as it reads the `.`
+        // spelling's own receiver: the `Keys` view is the table's OWN view
+        // (#9376, no snapshot at all) and the `Values` view's snapshot is
+        // OWNED by the lazy source that reads it (#10575, reclaimed exactly
+        // once at its dispose). Either way there is no orphan.
+        placeholderKey = dictViewTwin->target.get();
+        dotted->target = std::move(dictViewTwin);
     } else {
         auto placeholder = std::make_unique<ast::IdentifierExpr>();
         placeholder->name = "<nullcond-receiver>";  // unspellable (#6681)
