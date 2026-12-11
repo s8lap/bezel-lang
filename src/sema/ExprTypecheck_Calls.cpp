@@ -11437,14 +11437,56 @@ bool ExprTC::checkLinqCallbackFormal(const ast::CallExpr& ce,
         }
         case bezel::sema::LinqCallbackFormal::Fold: {
             // `Aggregate<TAccum>(seed: TAccum, fold: (TAccum, T) -> TAccum)`
+            //
+            // TAccum is a TYPE PARAMETER of the operator, not "the seed
+            // expression's type": a fold whose accumulator parameter is
+            // WRITTEN fixes TAccum at that written type, and the seed is an
+            // ordinary argument at the `seed: TAccum` slot — it CONVERTS to
+            // TAccum under §5.1 (a `string` seed at a `string?` accumulator,
+            // an `int` literal seed at a `long` accumulator). Only an
+            // UN-annotated accumulator takes TAccum from the seed (the
+            // parameter seeding `aggregateFoldLambdaParamTypes` gives it the
+            // seed's type, so the lambda's own slot already reads it).
+            //
+            // MEASURED (review rev-m103-ff1, Finding 1): building the formal
+            // as `(seedTy, T) -> seedTy` rejected
+            // `a.Aggregate("n" + "ull", lambda(x: string?, y: string):
+            // string? => x)` over `Array<string>` — a fold the codegen suite
+            // `aggregate_string_accumulator_discharge_6395` pins as admitted
+            // (six rows) — and `a.Aggregate(0, lambda(acc: long, x: int) =>
+            // acc + x)`, which compiled and printed 6 on the base.
+            //
+            // So the formal's accumulator slot (parameter 1 and the return
+            // slot) is the lambda's OWN accumulator slot — the written type,
+            // or the seeded one — and the ELEMENT slot (parameter 2) is
+            // judged against the source's T as for every other operator.
             if (ce.args.empty() || !ce.args[0].value) return false;
-            TypeRef* seedTy = ctx_.exprType(*ce.args[0].value);
+            const ast::Expr* seedExpr = ce.args[0].value.get();
+            TypeRef* seedTy = ctx_.exprType(*seedExpr);
             if (!seedTy || seedTy->kind == TypeRef::Kind::Error) return false;
-            TypeRef::FuncParam seedSlot;
-            seedSlot.type = seedTy;
-            formal->funcParams.push_back(seedSlot);
+            const auto* lam = static_cast<const ast::LambdaExpr*>(argExpr);
+            const bool accWritten =
+                !lam->params.empty() &&
+                (lam->params[0].type || lam->params[0].destructure);
+            TypeRef* accTy = seedTy;
+            if (accWritten && !argTy->funcParams.empty() &&
+                argTy->funcParams[0].type &&
+                argTy->funcParams[0].type->kind != TypeRef::Kind::Error)
+                accTy = argTy->funcParams[0].type;
+            // The `seed: TAccum` slot: a seed that does not convert to the
+            // WRITTEN accumulator type is the argument that disagrees with
+            // the formal — judged with the same house check and wording as
+            // the callback (a `string` seed at an `int` accumulator compiled
+            // clean on the base and the fold read the string as an int).
+            if (accTy != seedTy)
+                checkAssignable(seedTy, accTy, seedExpr->span.begin,
+                                "argument `seed` to call to `Aggregate`",
+                                seedExpr);
+            TypeRef::FuncParam accSlot;
+            accSlot.type = accTy;
+            formal->funcParams.push_back(accSlot);
             formal->funcParams.push_back(elemSlot);
-            formal->funcReturn = seedTy;
+            formal->funcReturn = accTy;
             break;
         }
         case bezel::sema::LinqCallbackFormal::Combine: {

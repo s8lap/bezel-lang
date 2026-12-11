@@ -357,6 +357,77 @@ end Program;
 }
 
 // ===========================================================================
+// THE `Aggregate` SEED SLOT — stdlib §5: `public method Aggregate<TAccum>(
+// seed: TAccum, fold: (TAccum, T) -> TAccum): TAccum;`.
+//
+// TAccum is a TYPE PARAMETER of the operator. A fold whose accumulator
+// parameter is WRITTEN fixes TAccum at that written type, and the seed is an
+// ordinary argument at the `seed: TAccum` slot: it must convert to TAccum
+// under §5.1. (So a `string` seed at a written `string?` accumulator, and an
+// `int` literal seed at a written `long` accumulator, are admitted — the
+// codegen suite `aggregate_string_accumulator_discharge_6395` pins the first.)
+//
+// MEASURED on the campaign base (r30-c1): both programs below compiled clean
+// and SEGFAULTED (rc=139) — the fold read the seed at the accumulator's
+// written type. On the arm this fix-forward sits on (the formal built as
+// `(seedTy, T) -> seedTy`) they were rejected with the PARAMETER-slot
+// sentence instead, judging the written accumulator against the seed — the
+// same formal that falsely rejected the six admitted #6395 folds.
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// REJECT — a `string` seed at a written `int` accumulator.
+// ---------------------------------------------------------------------------
+BEZEL_TEST(linq_lambda_param_types_10572,
+           aggregate_seed_not_convertible_to_written_accumulator_rejected_spec_5_1) {
+    auto r = runAot(R"(module P;
+public class Program
+  public static method Main(): int
+    var a: Array<string> := ["aa", "bb"];
+    var r := a.Aggregate("x", lambda(acc: int, y: string) => acc + 1);
+    Console.WriteLine($"{r}");
+    return 0;
+  end Main;
+end Program;
+)");
+    const auto* d = findDiag(
+        r, "the argument `seed` to call to `Aggregate` has a type that is not "
+           "implicitly convertible to the target type (§5.1)");
+    BEZEL_EXPECT_TRUE(d != nullptr);
+    if (!d) return;
+    BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_FALSE(r.ran);
+}
+
+// ---------------------------------------------------------------------------
+// REJECT — the NULLABLE axis in the narrowing direction: a `string?` seed at
+// a written `string` accumulator (§5.1 has no `T?` -> `T` conversion; the
+// admitted direction, `string` -> `string?`, is the #6395 suite's). The
+// house check reports the nullable axis with its own §7 sentence.
+// ---------------------------------------------------------------------------
+BEZEL_TEST(linq_lambda_param_types_10572,
+           aggregate_nullable_seed_at_non_nullable_accumulator_rejected_spec_7) {
+    auto r = runAot(R"(module P;
+public class Program
+  public static method Main(): int
+    var a: Array<string> := ["aa", "bb"];
+    var seed: string? := null;
+    var r := a.Aggregate(seed, lambda(acc: string, y: string) => acc + y);
+    Console.WriteLine($"{r}");
+    return 0;
+  end Main;
+end Program;
+)");
+    const auto* d = findDiag(
+        r, "the argument `seed` to call to `Aggregate` is nullable but the "
+           "target type is non-nullable (§7)");
+    BEZEL_EXPECT_TRUE(d != nullptr);
+    if (!d) return;
+    BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_FALSE(r.ran);
+}
+
+// ===========================================================================
 // THE BOUNDARY CONTROLS (two, per the suite's budget) — the shapes the §5
 // check must NOT judge, because the call does NOT reach the §5 operator.
 //
