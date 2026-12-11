@@ -6,6 +6,7 @@
 #include "codegen/LlvmBackend_Serialization.hpp"  // fix #10193: the ONE built-in deserializer string-read classifier (lowering + consumer-side classification)
 #include "codegen/LlvmBackend_TextReader.hpp"  // fix #9199: the ONE built-in `TextReader.ReadToEnd()` classifier (lowering + consumer-side classification)
 #include "codegen/LlvmBackend_ValueShapedMRef.hpp"  // fix #9442: the ONE §27.6 value-shaped method-reference predicate (capture ownership + escape walk)
+#include "codegen/LlvmBackend_NullCondMRef.hpp"  // fix #10431: the ONE `?.` §27.6 method-reference receiver gate (formation + producer admission)
 #include "sema/GenericParams.hpp"  // fix #3143: the ONE both-sources generic-param walk (§14.1/§12.9/§2.5)
 #include "sema/DeserializeFactory.hpp"  // recognizedDeserializeFactory — stdlib §2.14 factory shape (#2349)
 
@@ -45965,15 +45966,17 @@ bool Emitter::isPlusOneClosureProducer(const ast::Expr* init) const {
             // fix #9647 (§7.5 / §27.6, v0.360): the gate is the `ncmref`
             // arm's own — a CLASS, INTERFACE or RECORD receiver whose
             // method is declared by the receiver's own kind.
-            if (isStaticMethod(emit) || isExtensionMethod(emit) || !rt ||
-                rt->kind != sema::TypeRef::Kind::Named || !rt->declaration ||
-                !emit->parent)
+            //
+            // fix #10431 (§7.5 / §14.1 / §26.5 / §27.6, v0.361): the gate
+            // reads the receiver's CONCRETE type at the active
+            // instantiation — a bare type parameter `T` resolved through
+            // the monomorphization (§14.1) — and it is the ONE shared
+            // predicate the `ncmref` arm reads
+            // (`nullCondMethodRefReceiverOk`, LlvmBackend_NullCondMRef.hpp),
+            // so the admission and the formation cannot drift.
+            if (isStaticMethod(emit) || isExtensionMethod(emit))
                 return false;
-            const ast::TypeDeclKind rk = rt->declaration->kind;
-            return (rk == ast::TypeDeclKind::Class ||
-                    rk == ast::TypeDeclKind::Interface ||
-                    rk == ast::TypeDeclKind::Record) &&
-                   emit->parent->kind == rk;
+            return nullCondMethodRefReceiverOk(emit, resolveTypeParamRef(rt));
         }
         return propertyReadMintsClosureRef(init);
     }

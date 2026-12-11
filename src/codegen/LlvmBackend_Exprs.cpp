@@ -5,6 +5,7 @@
                                     // path's `e in d` (§17.5) and the CALL
                                     // path's `d.Contains(e)` both read it
 #include "codegen/LlvmBackend_ValueShapedMRef.hpp"  // fix #9442: the ONE §27.6 value-shaped method-reference predicate (capture ownership + escape walk)
+#include "codegen/LlvmBackend_NullCondMRef.hpp"  // fix #10431: the ONE `?.` §27.6 method-reference receiver gate (formation + producer admission)
 #include "common/OwnershipFacts.hpp"  // fix #3189: calleeReturnsOwned — the M2 owned-return channel
 #include "common/BuiltinRegistry.hpp"  // fix #7286 fix-forward: builtinParamIsNonNullable — the §7 gate's own registry
 #include "sema/GenericParams.hpp"  // fix #3143: the ONE both-sources generic-param walk (§14.1/§12.9/§2.5)
@@ -7698,6 +7699,31 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 ctx_.methodRefSelectedOverload(e);
             sema::MethodSymbol* ncMrefEmit =
                 ncMrefChosen ? ncMrefChosen : ncMrefMs;
+            // fix #10431 (§7.5 / §14.1 / §14.2 / §26.5 / §27.6, v0.361):
+            // the receiver's CONCRETE type at the active instantiation — a
+            // bare type parameter `T` resolved through the monomorphization
+            // — is the receiver's SHAPE.
+            //
+            // §14.2 (v0.361): "Inside the generic body, T's surface includes
+            // IFoo's members, regardless of which conformance category T
+            // belongs to; the body cannot tell whether T was satisfied by a
+            // class, a record, an enum, an interface, a primitive, or another
+            // type parameter, and does not need to." — so the body's own
+            // receiver type (the bare `T`) and the INSTANTIATION's (the
+            // substitution) are two different types, and the LOWERING reads
+            // the second one wherever the receiver's shape decides it
+            // (§14.1).
+            //
+            // THE DEFECT. This arm read the BODY's type only, and a bare
+            // type parameter has NO declaration — so the gate below
+            // DECLINED, `lowerLocalDecl`'s #2434 fallback left the local's
+            // slot at the zero value (a NULL function value) and the call
+            // through it SEGFAULTED. §7.5 / §26.5: the `?.` spelling
+            // resolves the member as the `.` spelling does — and the `.`
+            // spelling reads the concrete type (its own `resolveTypeParamRef`
+            // / `concreteReceiverType`).
+            const sema::TypeRef* ncMrefConcreteTy =
+                resolveTypeParamRef(ncMrefRecvTy);
             // fix #9647 (§7.5 / §27.6, v0.360): the receiver is a
             // CLASS (#9602), an INTERFACE or a RECORD, the method one the
             // receiver's own kind declares. §7.5: `x?.M` resolves `M` as
@@ -7705,30 +7731,80 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             // value the `.` form builds — and that form is `makeMethodThunk`
             // for all three (a class / an interface receiver is captured by
             // REFERENCE, a record BY COPY, §27.6). The `?.` producer
-            // admission in LlvmBackend_Setup.cpp reads this same gate.
+            // admission in LlvmBackend_Setup.cpp reads this same gate —
+            // `nullCondMethodRefReceiverOk` (LlvmBackend_NullCondMRef.hpp),
+            // the ONE predicate the two read.
+            //
+            // fix #10431: the gate reads the CONCRETE receiver type, and a
+            // receiver that IMPLEMENTS the member's declaring INTERFACE is
+            // admitted too — the class reaches the member through the
+            // interface it implements (§11.2: "A class implements an
+            // interface implicitly: by declaring matching public members")
+            // and the record / the choice — a VALUE kind — reaches its OWN
+            // member STATICALLY (§9.2: "such members are always dispatched
+            // statically") — the shapes the `.` spelling builds for the
+            // same receiver.
             const auto ncMrefKindOk = [&]() {
-                if (!ncMrefRecvTy || !ncMrefEmit->parent ||
-                    ncMrefRecvTy->kind != sema::TypeRef::Kind::Named ||
-                    !ncMrefRecvTy->declaration)
-                    return false;
-                const ast::TypeDeclKind rk = ncMrefRecvTy->declaration->kind;
-                return (rk == ast::TypeDeclKind::Class ||
-                        rk == ast::TypeDeclKind::Interface ||
-                        rk == ast::TypeDeclKind::Record) &&
-                       ncMrefEmit->parent->kind == rk;
+                return nullCondMethodRefReceiverOk(ncMrefEmit,
+                                                   ncMrefConcreteTy);
             };
             if (!isStaticMethod(ncMrefEmit) && !isExtensionMethod(ncMrefEmit) &&
                 ncMrefKindOk()) {
                 llvm::Value* ncMrefRecv = lowerExpr(*nm->target);
+                // fix #10431: the CARRIER's type is the NULLABLE CONCRETE
+                // type at the instantiation — a nullable bare type parameter
+                // `T?` resolves to the concrete type with the `?` still
+                // applied (§7.4) — the resolution the `.` spelling uses
+                // (`nullableTypeParamConcrete`).
+                sema::TypeRef ncMrefShapeBuf;
+                const sema::TypeRef* ncMrefShapeTy = ncMrefRecvTy;
+                if (ncMrefRecvTy && ncMrefRecvTy->nullable &&
+                    nullableTypeParamConcrete(ncMrefRecvTy, ncMrefShapeBuf))
+                    ncMrefShapeTy = &ncMrefShapeBuf;
                 // A reference receiver is a pointer; a nullable RECORD is the
                 // tagged-optional `{i8 hasValue; T}` carrier (§7.4).
                 llvm::StructType* ncMrefCarrier =
-                    nullableValueStructTy(ncMrefRecvTy);
+                    nullableValueStructTy(ncMrefShapeTy);
                 const bool ncMrefIsCarrier = ncMrefRecv && ncMrefCarrier &&
                     ncMrefRecv->getType() == ncMrefCarrier;
-                if (!ncMrefRecv ||
-                    (!ncMrefIsCarrier && !ncMrefRecv->getType()->isPointerTy()))
+                const bool ncMrefIsPtr = ncMrefRecv &&
+                    ncMrefRecv->getType()->isPointerTy();
+                // fix #10431: a VALUE-shaped receiver — a record / a choice /
+                // an enum at the instantiation (§9.2: the value kinds are
+                // implicitly sealed and "such members are always dispatched
+                // statically") — is NEVER null, so §7.5's null test has no
+                // meaning for it and the `?.` formation forms the delegate
+                // directly, exactly as the `.` spelling forms it.
+                if (!ncMrefRecv)
                     return nullptr;
+                if (!ncMrefIsCarrier && !ncMrefIsPtr) {
+                    // The value-shaped arm: the capture is BY COPY (§27.6:
+                    // "by copy for value-shaped receivers — a record, an enum,
+                    // a copyable choice, …") and the member resolves to the
+                    // value's own WITNESS (§27.6: "the member resolved on the
+                    // value exactly as the call `v.Scaled()` is") — the ONE
+                    // predicate `valueReceiverWitness` the `.` spelling's own
+                    // path uses, so the two agree.
+                    const sema::TypeRef* ncMrefValueTy = ncMrefRecvTy;
+                    if (sema::MethodSymbol* witness =
+                            valueReceiverWitness(ncMrefEmit, ncMrefValueTy)) {
+                        ncMrefEmit = witness;
+                        ncMrefValueTy = concreteReceiverType(ncMrefValueTy);
+                    }
+                    llvm::Value* ncMrefValueCell = makeMethodThunk(
+                        ncMrefEmit, ncMrefRecv, ncMrefValueTy, &e);
+                    if (!ncMrefValueCell)
+                        return nullptr;
+                    installValueShapedMRefCapture(ncMrefValueCell, ncMrefEmit,
+                                                  ncMrefValueTy);
+                    // §28.9 (v0.361): the fresh cell is the STATEMENT TEMP
+                    // (parked by `lowerExpr`), exactly as the join of null
+                    // with the cell is in the reference arm below — the
+                    // producer's own +1 stays with that temp and the slot
+                    // that keeps the value retains it (the #9543 protocol).
+                    freshFnJoin_ = ncMrefValueCell;
+                    return ncMrefValueCell;
+                }
                 auto* ncMrefEntry = builder_.GetInsertBlock();
                 auto* ncMrefAcc = llvm::BasicBlock::Create(
                     llvm_, "ncmref.access", currentFn_);
@@ -7747,10 +7823,27 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 const sema::TypeRef* ncMrefCaptureTy = ncMrefRecvTy;
                 if (ncMrefIsCarrier) {
                     ncMrefRecv = nullablePrimValue(ncMrefRecv);
-                    ncMrefCaptureTy = nonNullableReceiverType(ctx_, ncMrefRecvTy);
+                    ncMrefCaptureTy =
+                        nonNullableReceiverType(ctx_, ncMrefShapeTy);
+                }
+                // fix #10431: the §27.6 reference resolves the member on the
+                // value EXACTLY as the call does (§27.6 / §26.5) — a
+                // value-shaped receiver resolves to the WITNESS of the
+                // interface member, and the capture is BY COPY (§27.6) — the
+                // ONE predicate `valueReceiverWitness` the `.` spelling's own
+                // path uses, so the two spellings cannot drift.
+                const sema::TypeRef* ncMrefThunkTy = ncMrefRecvTy;
+                if (ncMrefRecv && !ncMrefRecv->getType()->isPointerTy()) {
+                    if (sema::MethodSymbol* witness =
+                            valueReceiverWitness(ncMrefEmit, ncMrefCaptureTy)) {
+                        ncMrefEmit = witness;
+                        ncMrefCaptureTy =
+                            concreteReceiverType(ncMrefCaptureTy);
+                        ncMrefThunkTy = ncMrefCaptureTy;
+                    }
                 }
                 llvm::Value* ncMrefCell = makeMethodThunk(
-                    ncMrefEmit, ncMrefRecv, ncMrefRecvTy, &e);
+                    ncMrefEmit, ncMrefRecv, ncMrefThunkTy, &e);
                 if (!ncMrefCell) {
                     // Unrecognised shape: close the CFG, keep the old result.
                     builder_.CreateBr(ncMrefEnd);
