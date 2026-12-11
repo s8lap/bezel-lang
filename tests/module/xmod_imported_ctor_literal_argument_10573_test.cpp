@@ -344,34 +344,30 @@ BEZEL_TEST(xmod_imported_ctor_literal_argument_10573,
 // perfectly targetable; it is the OVERLOAD RESOLUTION that could not pick the
 // candidate whose parameter admits it.
 //
-// AFTER the fix-forward the call is ABANDONED (as the base abandoned it) and
-// the §17.13 residual-loudness #2658 warning fires — the honest report of a
-// residual the compiler cannot lower. The `0` this row pins is that DEGRADED
-// value, NOT a value the compiler is happy about: the underlying ambiguity
-// (an overloaded imported constructor set whose collection-taking candidate
-// is not the exact-arity one) is a separate defect, filed on its own.
+// AFTER the #10573 fix-forward the call was ABANDONED (as the base abandoned
+// it) and the §17.13 residual-loudness #2658 warning fired, and this row
+// pinned the DEGRADED value `0`. #10611 (§15.4, §22.6, v0.361) is the defect
+// that comment named: the ranking now grades the literal per candidate, so
+// the candidate whose parameter admits it (`Array<int>`) is bound and the
+// constructor body runs. The row now pins the CORRECT value, `xs.Count + k`
+// = 2 + 10 = 12, for both declaration orders.
 //
-// The row's FIRST claim is the one that matters: the program COMPILES. Before
-// the fix-forward it did not — it was a compile error — so the row is RED
-// without the fix-forward.
+// The row's FIRST claim stays: the program COMPILES (before the #10573
+// fix-forward it was a compile error); the second is the value, 12.
 //
 // `V` and `W` are the reviewer's g04 / g05 probes: the SAME class with the
 // two candidates declared in the two orders.
 BEZEL_TEST(xmod_imported_ctor_literal_argument_10573,
-           imported_overloaded_constructor_set_keeps_the_base_behaviour) {
+           imported_overloaded_constructor_set_binds_the_collection_candidate_both_orders) {
     JitResult r = runApp(
         "    Console.WriteLine((new LibArg.V([5, 6])).Sum.ToString()); "
         "    Console.WriteLine((new LibArg.W([5, 6])).Sum.ToString()); ");
     // The program compiled and ran: the call is no longer REFUSED. (The
     // harness packs a compile REJECT into `ran == false` plus one Error
     // diagnostic, so `ran` IS the refusal oracle here.)
-    didNotCrash(r, 0, std::string("0\n0\n"));
+    didNotCrash(r, 0, std::string("12\n12\n"));
     // No diagnostic is an Error: the misleading "cannot target" reject is
-    // gone. (The residual itself is reported by the COMPILER as the §17.13
-    // #2658 warning — "no constructor call could be lowered for this
-    // imported type" — which the harness does not carry in `diagnostics`;
-    // the row's claim is the compile itself, and the warning is quoted in
-    // the comment above and in the lane's handback.)
+    // gone, and the #2658 residual warning no longer fires either.
     BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
 }
 

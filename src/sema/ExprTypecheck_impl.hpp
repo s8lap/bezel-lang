@@ -5869,6 +5869,12 @@ private:
     // vector (every call site outside method-call resolution — constructors
     // are never generic, §14.5's "Scope" paragraph) disables the branch
     // entirely and changes nothing for those callers.
+    // `gradeCollectionArgs` (fix #10611, §15.4 / §22.6, v0.361) grades a
+    // COLLECTION-LITERAL argument column per candidate: the literal has no
+    // standalone type (§15.4), so without the column the whole grid is
+    // `Undecidable` and no candidate is selected. Only the CONSTRUCTOR
+    // overload paths pass it (like `gradeLambdaArgs`); the method-call path
+    // keeps its own `Undecidable` arm for these calls.
     OverloadResult resolveOverload(
         const std::vector<std::vector<const TypeRef*>>& paramTypes,
         const std::vector<const TypeRef*>& argTypes,
@@ -5880,7 +5886,8 @@ private:
             std::vector<const ast::Expr*>(),
         const std::vector<bool>& isGeneric = std::vector<bool>(),
         const std::vector<bool>& inferenceFailed = std::vector<bool>(),
-        bool gradeLambdaArgs = false);
+        bool gradeLambdaArgs = false,
+        bool gradeCollectionArgs = false);
     // fix #6642 (§22.6 *Lambda-literal arguments* / *Parameter count at a
     // function-typed position*, v0.359): the grade of a lambda-literal
     // argument `lam` at a candidate's formal `slot`, for `resolveOverload`'s
@@ -5893,6 +5900,40 @@ private:
     enum class LambdaCellGrade { Unknown, NotApplicable, Convert, Exact };
     LambdaCellGrade gradeLambdaLiteralCell(const ast::LambdaExpr& lam,
                                            const TypeRef* slot);
+    // fix #10611 (§15.4 *Collection literals* / §22.6 *Implicit conversions
+    // and tie-breaking*, v0.361): the grade of a COLLECTION-LITERAL argument
+    // `cl` at a candidate's formal `slot`, for `resolveOverload`'s grid when
+    // the caller passes `gradeCollectionArgs` (the constructor overload
+    // path). §15.4: "A collection literal has no standalone type. It is
+    // well-typed only in a context that provides the target type" — so the
+    // literal is well-typed at a position whose target type admits it, and
+    // NOT well-typed at a position whose target type does not; §22.6 step 3
+    // ("Applicability over the (substituted) signatures") then rules the
+    // latter candidate out.
+    //   `Exact`         — the slot is a §15.4 target the literal can be
+    //                     materialized against (the literal's type IS the
+    //                     slot's type — §15.4's context typing).
+    //   `NotApplicable` — the slot is a CONCRETE type that cannot be the
+    //                     literal's target (a primitive, a `string`, a user
+    //                     type with no `FromCollectionLiteral` opt-in, a
+    //                     §15.4 target whose ELEMENT type the literal's
+    //                     elements do not convert to).
+    //   `Unknown`       — the rule's inputs do not decide the cell (an
+    //                     opaque type parameter, an error sentinel, a
+    //                     nested literal whose own target type is not
+    //                     known): one on a candidate that is otherwise
+    //                     applicable leaves the whole call `Undecidable`,
+    //                     exactly as before the column was graded.
+    enum class CollectionCellGrade { Unknown, NotApplicable, Exact };
+    CollectionCellGrade gradeCollectionLiteralCell(
+        const ast::CollectionLiteralExpr& cl, const TypeRef* slot);
+    // fix #10611 (§15.4 / §5.1, v0.361): do the literal's elements convert to
+    // the target's element type? Read WITHOUT the diagnostics
+    // `checkCollectionLiteralElementAssignability` reports (that funnel's
+    // reporting sites are unchanged); `false` means "no", `true` means "yes
+    // or not decidable here".
+    bool collectionLiteralElementsConvert(const ast::CollectionLiteralExpr& cl,
+                                           const TypeRef* elemTy, bool isKey);
 
     // §22.6 method-overload resolution. Given the initially-resolved
     // MethodSymbol for a call and the call site, returns the MethodSymbol

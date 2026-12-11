@@ -3425,9 +3425,16 @@ bool isCollectionLiteralAdmissibleTarget(const TypeRef* t, bool isDict) {
     // V>`"), and `SortedDictionary<K, V>` has no sequence-literal form
     // either (it is not a §15.4.1 conformer). Falling through both checks
     // below correctly returns `false` for it under either literal form.
-    if (!t->astNode || !t->astNode->name || t->astNode->name->parts.empty())
-        return false;
+    //
+    // fix #10611 (§15.4 / §2.8.3 rule 4, v0.361): the head name is read
+    // through `headName()`, which falls back to the IMPORTED name (§2.8.3's
+    // wire carries an imported formal's type by name, in `importedName`).
+    // The previous `astNode`-only lookup answered "not a §15.4 target" for
+    // an IMPORTED formal, so the imported overload set could not tell which
+    // candidate's parameter admits a collection literal. §2.8.3 rule 4: "the
+    // program types the same way whichever artifact declared the type".
     std::string_view n = t->headName();
+    if (n.empty()) return false;
     // §15.4 last paragraph: only the dictionary family accepts the dict form.
     if (n == "Dictionary" || n == "OwningDictionary")
         return isDict;
@@ -3499,9 +3506,13 @@ bool isCollectionLiteralEmptyAdmissibleTarget(const TypeRef* t) {
     // is NOT on §15.4's closed target list (dict form or empty form), so it
     // is deliberately excluded here too — see the sibling exclusion comment
     // on `isCollectionLiteralAdmissibleTarget` above.
-    if (!t->astNode || !t->astNode->name || t->astNode->name->parts.empty())
-        return false;
+    //
+    // fix #10611 (§15.4 / §2.8.3 rule 4, v0.361): the head name is read
+    // through `headName()` (which falls back to the IMPORTED name), so an
+    // IMPORTED formal's type is judged by the same closed list as a local
+    // one — see the sibling predicate's comment.
     std::string_view n = t->headName();
+    if (n.empty()) return false;
     return n == "Array" || n == "OwningArray" || n == "Stack" ||
            n == "OwningStack" || n == "Queue" || n == "OwningQueue" ||
            n == "Set" || n == "OwningSet" || n == "LinkedList" ||
@@ -4072,7 +4083,8 @@ ExprTC::OverloadResult ExprTC::resolveOverload(
     const std::string& calleeDesc, const std::string& extraNote,
     const std::vector<const ast::Expr*>& argExprs,
     const std::vector<bool>& isGeneric,
-    const std::vector<bool>& inferenceFailed, bool gradeLambdaArgs) {
+    const std::vector<bool>& inferenceFailed, bool gradeLambdaArgs,
+    bool gradeCollectionArgs) {
     OverloadResult res;
     const std::size_t nCand = paramTypes.size();
     const std::size_t nArg = argTypes.size();
@@ -4087,6 +4099,22 @@ ExprTC::OverloadResult ExprTC::resolveOverload(
     if (gradeLambdaArgs)
         for (std::size_t i = 0; i < nArg && i < argExprs.size(); ++i)
             lambdaCol[i] = dynamic_cast<const ast::LambdaExpr*>(argExprs[i]);
+    // fix #10611 (§15.4 *Collection literals* / §22.6, v0.361): with
+    // `gradeCollectionArgs`, a COLLECTION-LITERAL argument's column is graded
+    // per candidate by `gradeCollectionLiteralCell` instead of being left
+    // unjudgeable. §15.4: "A collection literal has no standalone type. It is
+    // well-typed only in a context that provides the target type" — so the
+    // literal has no recorded type to grade from, and the `judgeable` guard
+    // below used to declare the WHOLE grid `Undecidable`: no candidate was
+    // selected, sema published no constructor for the `new` site, and
+    // codegen's `ctorForArgs` proxy adopted the first exact-arity candidate
+    // (whose parameter cannot admit the literal at all).
+    std::vector<const ast::CollectionLiteralExpr*> collectionCol(nArg,
+                                                                  nullptr);
+    if (gradeCollectionArgs)
+        for (std::size_t i = 0; i < nArg && i < argExprs.size(); ++i)
+            collectionCol[i] =
+                dynamic_cast<const ast::CollectionLiteralExpr*>(argExprs[i]);
 
     // Undecidable guard: §22.6 ranking is reliable only for the type pairs
     // checkAssignable judges — primitive↔primitive and non-generic
@@ -4114,7 +4142,7 @@ ExprTC::OverloadResult ExprTC::resolveOverload(
         }
     };
     for (std::size_t i = 0; i < nArg; ++i)
-        if (!lambdaCol[i] && !judgeable(argTypes[i])) {
+        if (!lambdaCol[i] && !collectionCol[i] && !judgeable(argTypes[i])) {
             // fix #NNNN (§22.6, v0.298): all candidates are inapplicable when
             // the argument types themselves can't be judged.
             res.applicable.assign(nCand, false);
@@ -4177,9 +4205,45 @@ ExprTC::OverloadResult ExprTC::resolveOverload(
     // them — just reached through the normal classification path.
     // fix #6642: candidate c has a lambda cell this grid cannot judge.
     std::vector<bool> lambdaUnknown(nCand, false);
+    // fix #10611 (§15.4 / §22.6, v0.361): candidate c has a collection-literal
+    // cell this grid cannot judge (`collectionUnknown`), and candidate c's
+    // collection-literal cell ADMITS the literal (`collectionAdmits`) — the
+    // cell the §22.6 ranking needs to tell the collection-taking candidate
+    // from the one whose parameter cannot be the literal's target.
+    std::vector<bool> collectionUnknown(nCand, false);
+    std::vector<bool> collectionAdmits(nCand, false);
+    bool anyCollectionAdmits = false;
+    bool anyCollectionColumn = false;
+    for (std::size_t i = 0; i < nArg; ++i)
+        if (collectionCol[i]) anyCollectionColumn = true;
     for (std::size_t c = 0; c < nCand; ++c) {
         grid[c].resize(nArg);
         for (std::size_t i = 0; i < nArg; ++i) {
+            if (collectionCol[i]) {
+                // fix #10611 (§15.4 / §22.6, v0.361): a COLLECTION-LITERAL
+                // argument is graded against THIS candidate's formal: the
+                // literal is well-typed where the formal's type is a §15.4
+                // target it can be materialized against, and inapplicable
+                // where it is not. The cell is Exact (the literal's type IS
+                // the formal's type — §15.4's context typing).
+                ArgMatch m = ArgMatch::Exact;
+                switch (gradeCollectionLiteralCell(*collectionCol[i],
+                                                   paramTypes[c][i])) {
+                    case CollectionCellGrade::Unknown:
+                        collectionUnknown[c] = true;
+                        break;
+                    case CollectionCellGrade::NotApplicable:
+                        m = ArgMatch::NotApplicable;
+                        break;
+                    case CollectionCellGrade::Exact:
+                        collectionAdmits[c] = true;
+                        anyCollectionAdmits = true;
+                        break;
+                }
+                grid[c][i] = m;
+                if (m == ArgMatch::NotApplicable) res.applicable[c] = false;
+                continue;
+            }
             if (lambdaCol[i]) {
                 ArgMatch m = ArgMatch::Exact;
                 switch (gradeLambdaLiteralCell(*lambdaCol[i],
@@ -4390,6 +4454,34 @@ ExprTC::OverloadResult ExprTC::resolveOverload(
             res.outcome = OverloadOutcome::Undecidable;
             return res;
         }
+
+    // fix #10611 (§15.4 / §22.6, v0.361): the collection-literal column's
+    // two "cannot decide" arms, both of which leave the call EXACTLY as it
+    // was before the column was graded (the `Undecidable` fallback, so the
+    // call keeps the base's behaviour instead of becoming a reject):
+    //
+    //  * a candidate some other cell already ruled out is inapplicable
+    //    whatever its collection cell would be; an otherwise-applicable one
+    //    whose collection cell this grid cannot judge (an opaque type
+    //    parameter, a nested literal with no known target type) leaves the
+    //    ranking undecided — the same posture the lambda column takes
+    //    above;
+    //  * when NO candidate's parameter can be the literal's target, the
+    //    column decides NOTHING: the call was `Undecidable` before (the
+    //    literal has no type to grade from) and stays `Undecidable` now, so
+    //    a program that BUILT on the base still builds — the residual is
+    //    reported by the importer's #2658 loudness warning, as before.
+    for (std::size_t c = 0; c < nCand; ++c)
+        if (res.applicable[c] && collectionUnknown[c]) {
+            res.applicable.assign(nCand, false);
+            res.outcome = OverloadOutcome::Undecidable;
+            return res;
+        }
+    if (gradeCollectionArgs && anyCollectionColumn && !anyCollectionAdmits) {
+        res.applicable.assign(nCand, false);
+        res.outcome = OverloadOutcome::Undecidable;
+        return res;
+    }
 
     std::vector<std::size_t> appl;
     for (std::size_t c = 0; c < nCand; ++c)
@@ -5891,6 +5983,126 @@ ExprTC::LambdaCellGrade ExprTC::gradeLambdaLiteralCell(
     if (isIntegerParamForOverload(r) && isIntegerParamForOverload(sr))
         return G::Unknown;
     return G::NotApplicable;
+}
+
+// fix #10611 (§15.4 *Collection literals* / §22.6 *Implicit conversions and
+// tie-breaking*, v0.361): the grade of a COLLECTION-LITERAL argument at a
+// candidate's formal `slot`, for `resolveOverload`'s grid.
+//
+// §15.4 (v0.361), verbatim: "A collection literal has no standalone type. It
+// is well-typed only in a context that provides the target type". The
+// candidate set IS such a context: each candidate's formal type is a
+// candidate target type for the literal, so the §22.6 applicability step
+// ("Applicability over the (substituted) signatures") can be decided per
+// candidate — the candidate whose formal is a §15.4 target the literal can be
+// materialized against is APPLICABLE at that position, and the candidate whose
+// formal is not is INAPPLICABLE there.
+//
+// Before this rule the literal carried no recorded type at all (it has no
+// standalone type), so `resolveOverload`'s grid could not judge the column:
+// the whole call was `Undecidable`, sema published no constructor for the
+// `new` site, and codegen's `ctorForArgs` proxy adopted the first
+// exact-arity candidate — the one whose parameter cannot admit the literal at
+// all.
+//
+// §15.4's target list is CLOSED (an inline array, the builtin collection
+// heads, or a user type that opted in through `FromCollectionLiteral`), and
+// the literal's FORM must match the target (a dict literal only at the
+// dictionary family; the empty literal at every target on the list). The
+// ELEMENT types must convert to the target's element type (§5.1) — the same
+// per-element rule `checkCollectionLiteralElementAssignability` applies, here
+// read WITHOUT the diagnostics (the reporting sites are unchanged).
+ExprTC::CollectionCellGrade ExprTC::gradeCollectionLiteralCell(
+    const ast::CollectionLiteralExpr& cl, const TypeRef* slot) {
+    using G = CollectionCellGrade;
+    if (!slot) return G::Unknown;
+    // An ERROR sentinel is not a type this rule can judge.
+    if (slot->kind == TypeRef::Kind::Error) return G::Unknown;
+    // An INLINE array (`[N]T`, §15.1) is a §15.4 target for the SEQUENCE
+    // form only, and it needs at least one element (§15.4's last paragraph —
+    // the empty-literal carve-out does not reach an inline array).
+    if (slot->kind == TypeRef::Kind::InlineArray) {
+        if (cl.isDict || cl.elements.empty()) return G::NotApplicable;
+        if (!slot->arrayElement) return G::Unknown;
+        if (!collectionLiteralElementsConvert(cl, slot->arrayElement, false))
+            return G::NotApplicable;
+        return G::Exact;
+    }
+    // A primitive (`string`, `int`, ...), a function type, a unit: §15.4's
+    // closed target list names none of them, so the literal cannot be typed
+    // at such a position.
+    if (slot->kind != TypeRef::Kind::Named) return G::NotApplicable;
+    // An OPAQUE named type — a bare type parameter, a type this module did
+    // not resolve — is not judged here: §14.5's inference may still bind it
+    // to a collection, and this rule's inputs do not decide it. An IMPORTED
+    // type is NOT opaque: §2.8.3's wire carries its name, and `headName()`
+    // reads it (`importedName`).
+    if (!slot->declaration && slot->headName().empty()) return G::Unknown;
+    const bool isEmpty = !cl.isDict && cl.elements.empty();
+    const bool admitted =
+        isEmpty ? isCollectionLiteralEmptyAdmissibleTarget(slot)
+                : isCollectionLiteralAdmissibleTarget(slot, cl.isDict);
+    if (!admitted) return G::NotApplicable;
+    // The element types (§5.1). A builtin collection carries its element type
+    // in `genericArgs[0]` (the dictionary family: the key in `genericArgs[0]`
+    // and the value in `genericArgs[1]`); a `FromCollectionLiteral` user type
+    // exposes no element type, so nothing is decided there.
+    if (slot->declaration) return G::Exact;
+    if (!slot->genericArgs.empty()) {
+        const TypeRef* elemTy = slot->genericArgs[0];
+        if (!elemTy) return G::Unknown;
+        if (slot->headName() == "Dictionary" ||
+            slot->headName() == "OwningDictionary") {
+            if (slot->genericArgs.size() < 2 || !slot->genericArgs[1])
+                return G::Unknown;
+            if (!collectionLiteralElementsConvert(cl, elemTy,
+                                                  /*isKey=*/true))
+                return G::NotApplicable;
+            if (!collectionLiteralElementsConvert(cl, slot->genericArgs[1],
+                                                  /*isKey=*/false))
+                return G::NotApplicable;
+            return G::Exact;
+        }
+        if (!collectionLiteralElementsConvert(cl, elemTy, /*isKey=*/false))
+            return G::NotApplicable;
+    }
+    return G::Exact;
+}
+
+// fix #10611 (§15.4 / §5.1, v0.361): do the literal's elements convert to the
+// target's element type? The SAME §5.1 authority `classifyArg` grades a
+// normal argument with (`implicitlyConvertible`), read WITHOUT the
+// diagnostics `checkCollectionLiteralElementAssignability` reports (that
+// funnel's reporting sites are unchanged). `false` means "no"; a triple of
+// `true` means "yes"; an element this rule cannot judge leaves the answer
+// `true` (the conservative reading: the cell is judged on the TARGET type
+// alone, exactly as §15.4 states it).
+bool ExprTC::collectionLiteralElementsConvert(
+    const ast::CollectionLiteralExpr& cl, const TypeRef* elemTy,
+    bool isKey) {
+    if (!elemTy) return true;
+    // An OPAQUE element type (a bare type parameter) is not judged.
+    if (elemTy->kind == TypeRef::Kind::Named && !elemTy->declaration &&
+        elemTy->headName().empty())
+        return true;
+    const std::vector<std::unique_ptr<ast::Expr>>& els =
+        isKey ? cl.keys : cl.elements;
+    for (const auto& el : els) {
+        if (!el) continue;
+        // A NESTED literal has no type of its own (§15.4) — it is typed
+        // against its own target type, which this rule does not know.
+        if (dynamic_cast<const ast::CollectionLiteralExpr*>(el.get()))
+            return true;
+        const TypeRef* et = ctx_.exprType(*el);
+        if (!et) return true;
+        // The SAME judgment `classifyArg` applies to a normal argument: an
+        // identical type pair is an EXACT match (`implicitlyConvertible`
+        // alone answers "not a conversion" for it — it is called after the
+        // identity case has been ruled out).
+        if (typeRefEqual(et, elemTy)) continue;
+        if (!implicitlyConvertible(et, elemTy)) return false;
+    }
+    return true;
 }
 
 // fix #8626 (§14.5 phase 1 + phase 2 + phase 3, v0.357): the phase-3
@@ -41654,7 +41866,17 @@ void ExprTC::checkNewExprArgs(const ast::NewExpr& ne, TypeSymbol* t) {
                         // fix #6642 (§22.6 *Lambda-literal arguments*,
                         // v0.359): a lambda-literal argument is a ranked
                         // column, not an `Undecidable` one.
-                        /*gradeLambdaArgs=*/true);
+                        /*gradeLambdaArgs=*/true,
+                        // fix #10611 (§15.4 *Collection literals* / §22.6,
+                        // v0.361): a COLLECTION-LITERAL argument is a ranked
+                        // column too — §15.4 gives it the candidate's formal
+                        // type as its target type, so the candidate whose
+                        // parameter admits the literal is the one the call
+                        // binds to. Without this column the whole grid was
+                        // `Undecidable` (the literal has no standalone type),
+                        // no candidate was selected, and codegen's `ctorForArgs`
+                        // proxy adopted the exact-arity candidate instead.
+                        /*gradeCollectionArgs=*/true);
         // fix #4780 (§22.6 stage 7, v0.307): resolveOverload returns
         // Ambiguous when it finds multiple applicable candidates with
         // identical conversions. The caller must not fall through silently.
@@ -42396,7 +42618,21 @@ void ExprTC::checkImportedNewExprArgs(
         // shapes and silently ran no constructor body).
         OverloadResult impRes = resolveOverload(
             paramTypes, argTypes, fillsDefault, candNames, ne.span.begin,
-            newDesc, std::string(), argExprs);
+            newDesc, std::string(), argExprs,
+            /*isGeneric=*/std::vector<bool>(),
+            /*inferenceFailed=*/std::vector<bool>(),
+            // fix #10611 (§15.4 *Collection literals* / §22.6, v0.361): a
+            // COLLECTION-LITERAL argument is a ranked column on the IMPORTED
+            // path too — §15.4 gives it the candidate's formal type as its
+            // target type, and the imported candidate set is the context that
+            // provides it (§2.8.3 rule 4: the program types the same way
+            // whichever artifact declared the type). Without this column the
+            // grid was `Undecidable` (the literal has no standalone type), no
+            // candidate was selected, and codegen's `ctorForArgs` proxy
+            // adopted the exact-arity candidate — the one whose parameter
+            // cannot admit the literal at all.
+            /*gradeLambdaArgs=*/false,
+            /*gradeCollectionArgs=*/true);
         if (impRes.outcome == OverloadOutcome::Resolved &&
             impRes.winnerIndex < cands.size()) {
             ctx_.setResolvedNewCtor(&ne.args, cands[impRes.winnerIndex]);
