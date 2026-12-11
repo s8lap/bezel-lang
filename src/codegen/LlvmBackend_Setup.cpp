@@ -7028,6 +7028,41 @@ void Emitter::setupBuiltinExceptions() {
     // derives from the head (see `builtinIoAncestorsOf`).
     for (const char* ioHead : {"TextWriter", "TextReader", "Stream"}) {
         if (builtinDesc_.find(ioHead) != builtinDesc_.end()) continue;
+        // fix #10608 (§12.7, stdlib §2.1 / §7.4, v0.361): the CONSOLE STREAM
+        // HEADS' descriptor is the RUNTIME'S, not a module-local one.
+        //
+        // §12.7: "`is T` tests whether a value is an instance of `T`". The
+        // console stream's `Object` view is the runtime-owned SINGLETON that
+        // the stream denotes (fix #10521's `bz_console_stream_object`), and
+        // that object's class slot carries the runtime's `TextWriter` /
+        // `TextReader` tag — so the runtime's descriptor is the one the
+        // `is` walk must meet.
+        //
+        // ⇒ TWO DESCRIPTORS FOR ONE TYPE IS THE DEFECT. With a module-local
+        // `btd$TextWriter` here, the `is` test compared the runtime's
+        // `bz_textwriter_desc` against the MODULE's `btd$TextWriter` — two
+        // different addresses for the SAME type — so `o is TextWriter` over
+        // an `Object` carrier holding a console stream answered FALSE (the
+        // walk found no match) while a user class deriving from `TextWriter`
+        // answered TRUE (its chain carries the module's descriptor). ONE
+        // descriptor identity per type is what §12.7's test needs, and the
+        // runtime's is the one the console stream's own class slot carries.
+        //
+        // ⇒ The chain element for a USER class deriving from the head becomes
+        // the runtime's descriptor too (the same `builtinDesc_` entry the
+        // chain builder below reads), so BOTH answers stay true — and a user
+        // class and the console stream are instances of the SAME head.
+        //
+        // `Stream` has NO runtime tag (no runtime object denotes a stream
+        // instance), so it keeps the module-local descriptor below.
+        if (std::string_view(ioHead) == "TextWriter" ||
+            std::string_view(ioHead) == "TextReader") {
+            if (llvm::GlobalVariable* rtDesc =
+                    runtimeBuiltinDescriptorFor(ioHead)) {
+                builtinDesc_[ioHead] = rtDesc;
+                continue;
+            }
+        }
         auto* arrTy = llvm::ArrayType::get(ptrTy(), 3);
         auto* desc = new llvm::GlobalVariable(
             *module_, arrTy, /*isConstant=*/true,

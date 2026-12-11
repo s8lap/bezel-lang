@@ -169,4 +169,70 @@ inline int syntacticConsoleWriterFd(const sema::SemaContext& ctx,
     return ma->member == "Error" ? 2 : 1;
 }
 
+// fix #10608 (§8.1 / §8.6, stdlib §2.1 / §7.4, v0.361): the built-in
+// console-stream PROPERTY READS, as (descriptor, is-reader) pairs.
+//
+//   `Console.Out`   → (1, false)   — the standard output, a `TextWriter`
+//   `Console.Error` → (2, false)   — the standard error,   a `TextWriter`
+//   `Console.In`    → (0, true)    — the standard input,   a `TextReader`
+//
+// WHY A SECOND CLASSIFIER, beside `syntacticConsoleWriterFd` above. That one
+// answers only "which WRITER stream does this receiver denote", and its `0`
+// means "NOT a writer" — the SAME value as `Console.In`'s descriptor (0 =
+// standard input). The console stream's `Object` view has to tell the two
+// apart: the runtime's object is the READER's singleton for `Console.In` and
+// a WRITER's for the other two, so the `kind` argument of
+// `bz_console_stream_object` differs. One classifier, so the two answers
+// about the same read cannot drift.
+//
+// THE RECEIVER. stdlib §2.1 (v0.361) declares the three standard-stream
+// properties on the built-in `Console`:
+//
+//   public static readonly property In: TextReader;
+//   public static readonly property Out: TextWriter;
+//   public static readonly property Error: TextWriter;
+//
+// The read is left UNTYPED by sema outside a call-argument position (§2.1's
+// rule — `consoleStreamArgumentType`), so the receiver is recognised
+// SYNTACTICALLY, exactly as `syntacticConsoleWriterFd` recognises
+// `Console.Out`.
+//
+// ⇒ A VALUE named `Console` is member access, not the built-in class (fix
+// #8126, §2.7 rule 1, v0.355): the receiver test asks sema whether the
+// identifier may reach the built-in static arm.
+//
+// ⇒ A USER class named `Console` has its OWN member surface and its own
+// dispatch: `receiverMayReachBuiltinStaticArm` is false for it, so the
+// classifier declines it.
+struct ConsoleStreamRef {
+    // The standard-stream descriptor: 0 = standard input, 1 = standard
+    // output, 2 = standard error; -1 when the expression is NOT one of the
+    // three built-in console-stream property reads.
+    int fd = -1;
+    // True for `Console.In` — the one `TextReader` stdlib §2.1 declares.
+    bool reader = false;
+};
+
+inline ConsoleStreamRef syntacticConsoleStreamRef(const sema::SemaContext& ctx,
+                                                   const ast::Expr* e) {
+    ConsoleStreamRef r;
+    if (!e) return r;
+    auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(e);
+    if (!ma || !ma->target) return r;
+    if (ma->member != "Out" && ma->member != "Error" && ma->member != "In")
+        return r;
+    auto* id = dynamic_cast<const ast::IdentifierExpr*>(ma->target.get());
+    if (!id || id->name != "Console") return r;
+    // fix #8126 (§2.7 rule 1, v0.355): a VALUE named `Console` is member
+    // access, not the built-in class.
+    if (!sema::receiverMayReachBuiltinStaticArm(ctx.exprSymbol(*id))) return r;
+    if (ma->member == "In") {
+        r.fd = 0;
+        r.reader = true;
+        return r;
+    }
+    r.fd = (ma->member == "Out") ? 1 : 2;
+    return r;
+}
+
 }  // namespace bezel::codegen

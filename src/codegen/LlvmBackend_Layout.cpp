@@ -1,5 +1,6 @@
 #include "codegen/LlvmBackend_impl.hpp"
 #include "codegen/LlvmBackend_ExtHeadThis.hpp"  // fix #10151: the ONE `this`-in-extension-body receiver type (§26.4 positional head binding)
+#include "codegen/LlvmBackend_Console.hpp"  // fix #10608: the ONE built-in console-stream property-read classifier (the `Object` view)
 #include "sema/GenericParams.hpp"  // fix #3143: the ONE both-sources generic-param walk (§14.1/§12.9/§2.5)
 
 namespace bezel::codegen {
@@ -6470,6 +6471,83 @@ llvm::Value* Emitter::boxForTarget(llvm::Value* v, const sema::TypeRef* declTy,
             thisSrcTy.kind = sema::TypeRef::Kind::Named;
             thisSrcTy.declaration = const_cast<sema::TypeSymbol*>(rec);
             srcTy = &thisSrcTy;
+        }
+    }
+    // fix #10608 (§8.1 / §8.6, stdlib §2.1 / §7.4, v0.361): the CONSOLE
+    // STREAM's `Object` VIEW at a general `Object` UPCAST.
+    //
+    // stdlib §7.4 declares `public abstract class TextReader` and `public
+    // abstract class TextWriter` — CLASSES. So §8.1 ("`Object` is the
+    // universal root. Every type derives from it: classes … directly through
+    // the inheritance chain") makes a console stream an `Object` by
+    // INHERITANCE, and §8.6's BOXING rules — which govern VALUE types — do
+    // NOT apply to it: a `TextWriter` in an `Object`-typed position is an
+    // ordinary reference upcast.
+    //
+    // But a console-stream VALUE is the i32 standard-stream DESCRIPTOR
+    // (`lowerTypeRef` answers `i32` for `TextWriter`), NOT a heap reference,
+    // so the upcast had NOTHING to carry: the call site lowered the argument
+    // as `i32` while the callee's `Object` formal is a `ptr` — malformed IR
+    // ("Call parameter type does not match function signature! / IR
+    // verification failed"), and the LOCAL position degraded instead of
+    // failing loudly (a zero-initialised slot behind #2434's note, so
+    // `o.ToString()` emitted nothing at all). MEASURED on r30-c1 @
+    // 012af5805: the issue's literal repro emitted exactly that malformed IR.
+    //
+    // THE `Object` VIEW. It is the runtime-owned SINGLETON that the stream
+    // denotes (`bz_console_stream_object`, fix #10521): stdlib §2.1 / §7.4
+    // admit exactly ONE `TextReader` instance (`Console.In`) and exactly the
+    // two `TextWriter`s (`Console.Out` / `Console.Error`), so the descriptor
+    // decides WHICH object and the object is the SAME one every time —
+    // `Console.Out` and a `TextWriter` local holding it are ONE value, and
+    // §8.3's reference equality says so. The object's class slot carries the
+    // runtime's `TextWriter` / `TextReader` tag, so the ordinary vtable
+    // dispatch IS the `Object` view — exactly the `Random` shape (stdlib
+    // §2.7) and the `Stream` shape (#10513) — and §8.5's class default (the
+    // type's qualified name) is what `o.ToString()` reads.
+    //
+    // OWNERSHIP. The object is STATIC storage in the runtime, so there is
+    // nothing to release: the runtime's `bz_obj_is_tagged_builtin` answers
+    // "a tagged built-in" for it (#10521's `bz_word0_is_builtin_vtable`
+    // entries), and `emitObjectSlotDisposal`'s tagged arm discharges NOTHING
+    // for a tagged built-in that is not an array — so an `Object` slot
+    // holding it is neither disposed nor reclaimed, and the value is a
+    // BORROW of the singleton (§26.7's rule for a value the program does not
+    // own).
+    //
+    // THE TWO SOURCE SHAPES. (a) The SYNTACTIC property read (`Console.Out`
+    // / `Console.Error` / `Console.In`), which sema leaves UNTYPED outside a
+    // call-argument position (§2.1's rule) — so the source type cannot
+    // classify it, and `syntacticConsoleStreamRef` does. (b) The TYPED
+    // source — a `TextWriter` / `TextReader` local, parameter, field or call
+    // result — whose value IS the descriptor. Both produce the SAME object.
+    //
+    // ⇒ THE TARGET is the discriminator: only an `Object` slot (nullable or
+    // not — `Object?` is the same pointer slot) is converted. An interface
+    // target is NOT (a console stream implements no user interface), and a
+    // `TextWriter`-typed slot is NOT (that is the descriptor's own slot —
+    // #7792's general `TextWriter` value, a separate defect).
+    if (declTy->kind == sema::TypeRef::Kind::Primitive &&
+        declTy->primitive == sema::PrimitiveType::Object &&
+        v && v->getType()->isIntegerTy(32)) {
+        bool reader = false;
+        bool isStream = false;
+        ConsoleStreamRef cs = syntacticConsoleStreamRef(ctx_, init);
+        if (cs.fd >= 0) {
+            reader = cs.reader;
+            isStream = true;
+        } else if (srcTy && srcTy->kind == sema::TypeRef::Kind::Named &&
+                   !srcTy->declaration && !srcTy->nullable &&
+                   (srcTy->headName() == "TextWriter" ||
+                    srcTy->headName() == "TextReader")) {
+            reader = srcTy->headName() == "TextReader";
+            isStream = true;
+        }
+        if (isStream) {
+            auto* objFn = declareC("bz_console_stream_object", ptrTy(),
+                                   {i32(), i32()});
+            return builder_.CreateCall(
+                objFn, {v, builder_.getInt32(reader ? 0 : 1)}, "console.obj");
         }
     }
     if (!srcTy) return v;
