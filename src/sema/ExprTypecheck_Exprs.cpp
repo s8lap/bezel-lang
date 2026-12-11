@@ -7089,12 +7089,54 @@ void ExprTC::visitExpr(const ast::Expr& e) {
                 const std::string name(id->name);
                 // Exact match: `MathLib` in `import MathLib;`.
                 if (sourceImports_.count(name)) return true;
+                // fix #10626 (§2.7 rule 2, v0.361): a PROPER PREFIX of a
+                // module name (`A` of the module `A.B`) is a module-name
+                // prefix only while the chain CONTINUES that module's path.
+                //
+                // §2.7 rule 2: "match the longest dotted prefix of the chain
+                // against an imported module's full name (or the current
+                // module's). The remainder then resolves against that
+                // module's public declarations, continuing as in rule 1. A
+                // prefix matching *no* import is an error at `A` (naming the
+                // unresolved segment ...)". So the chain's SECOND segment
+                // decides: `A.B.Color` continues the module path `A.B` (its
+                // second segment is `B`), while `A.Color` does not — the head
+                // `A` then matches NO module at all, and the chain is an
+                // ordinary member access on a name that does not exist:
+                // "unresolved identifier `A`", at the head's own position (the
+                // same diagnostic an unrelated head gets). Before this fix
+                // the head was suppressed and the chain degraded to a zero
+                // value instead (issue #10626).
+                //
+                // The chain's second segment is the member of the member
+                // access this identifier is the target of
+                // (`maTargetHintMember_`). A head that is NOT a chain head (a
+                // bare name in a value position) is not a chain at all and
+                // keeps today's behaviour.
+                const bool chainHead = (&e == maTargetHint_);
+                const std::string_view nextSeg =
+                    chainHead ? maTargetHintMember_ : std::string_view();
+                // Does the module path `mod` — which starts with `name` and a
+                // dot — continue at the chain's second segment? The module's
+                // second segment is the one between the first dot (the one
+                // right after the head) and the next one (or the end).
+                const auto continuesAt = [&](const std::string& mod) {
+                    if (!chainHead) return true;
+                    const std::size_t start = name.size() + 1;
+                    const std::size_t dot = mod.find('.', start);
+                    const std::size_t len =
+                        (dot == std::string::npos ? mod.size() : dot) - start;
+                    return std::string_view(mod.data() + start, len) == nextSeg;
+                };
                 // Prefix match: `BankingApp` when `BankingApp.Txn` is imported.
+                bool properPrefixOfModule = false;
                 for (const std::string& mod : sourceImports_) {
                     if (mod.size() > name.size() &&
                         mod.substr(0, name.size()) == name &&
-                        mod[name.size()] == '.')
-                        return true;
+                        mod[name.size()] == '.') {
+                        properPrefixOfModule = true;
+                        if (continuesAt(mod)) return true;
+                    }
                 }
                 // fix #10540 (§2.7 rule 2, v0.361): the CURRENT MODULE's own
                 // full name is a module name too — §2.7 rule 2 matches "an
@@ -7115,9 +7157,25 @@ void ExprTC::visitExpr(const ast::Expr& e) {
                     if (!selfModuleName_.empty() &&
                         selfModuleName_.size() > name.size() &&
                         selfModuleName_.compare(0, name.size(), name) == 0 &&
-                        selfModuleName_[name.size()] == '.')
-                        return true;
+                        selfModuleName_[name.size()] == '.') {
+                        properPrefixOfModule = true;
+                        if (continuesAt(selfModuleName_)) return true;
+                    }
                 }
+                // fix #10626 (§2.7 rule 2, v0.361): the head is a PROPER
+                // prefix of a module name and the chain continues NONE of
+                // them — so the head matches no module (§2.7 rule 2: "A
+                // prefix matching no import is an error at `A`") and is not a
+                // module-name prefix at all: the ordinary "unresolved
+                // identifier" diagnostic fires, at the head's own position.
+                if (!properPrefixOfModule) return false;
+                // EXEMPT: §2.3's always-available module rows (`System`, ...)
+                // are module names in EVERY file, so a chain headed by one
+                // matches a module and rule 2 claims it. The qualified
+                // built-in spellings under it (`System.Console.WriteLine`)
+                // are the #4691 family — they resolve to nothing today — and
+                // are out of scope here: this arm must not change them.
+                if (common::isAutoImportedModulePath(name)) return true;
                 return false;
             }()) {
             // Module-name prefix: silently pass — resolveMemberAccess will
