@@ -6695,6 +6695,16 @@ struct FnObjSite {
     int arg;                    // positional index of the parameter
     std::string_view param;     // its declared name (a named argument)
     int slot;                   // which type argument of the receiver it is
+    // Does the built-in COMPARE its occupants with this argument? The scan
+    // keep (`keepFnValueAtObjectScan`) is for a compared position only: the
+    // comparison is a user `Equals` / `GetHashCode`, which may keep the
+    // argument anywhere, so the call site keeps a reference of its own
+    // (§28.9, v0.361). A position the built-in only STORES into is not
+    // compared: the store's own take is the slot's reference (§28.11,
+    // v0.361), and a store that does not happen (`TryAdd` on a present key,
+    // stdlib §4.8, v0.361) takes the value by no rule at all — a reference of
+    // its own there is one nothing gives back (#10436).
+    bool compared = true;
 };
 constexpr FnObjSite kFnObjSites[] = {
     {"ICollection", "Add", 0, "item", 0},
@@ -6734,9 +6744,9 @@ constexpr FnObjSite kFnObjSites[] = {
     {"ReadOnlyArraySpan", "Contains", 0, "value", 0},
     {"Dictionary", "[]", 0, "key", 0},
     {"Dictionary", "Add", 0, "key", 0},
-    {"Dictionary", "Add", 1, "value", 1},
+    {"Dictionary", "Add", 1, "value", 1, /*compared=*/false},
     {"Dictionary", "TryAdd", 0, "key", 0},
-    {"Dictionary", "TryAdd", 1, "value", 1},
+    {"Dictionary", "TryAdd", 1, "value", 1, /*compared=*/false},
     {"Dictionary", "ContainsKey", 0, "key", 0},
     {"Dictionary", "Contains", 0, "key", 0},
     {"Dictionary", "Remove", 0, "key", 0},
@@ -6755,14 +6765,19 @@ constexpr FnObjSite kFnObjSites[] = {
 };
 
 // The receiver type argument `(head, member)`'s parameter at position `arg`
-// (or named `name`) is declared at, or -1.
+// (or named `name`) is declared at, or -1. `compared` (when asked) reports
+// whether the built-in COMPARES its occupants with that parameter: the scan
+// keep's condition (`keepFnValueAtObjectScan`).
 int fnObjSiteSlot(std::string_view head, std::string_view member,
-                  std::size_t arg, std::string_view name) {
+                  std::size_t arg, std::string_view name,
+                  bool* compared = nullptr) {
     for (const FnObjSite& s : kFnObjSites) {
         if (s.head != head || s.member != member) continue;
         if (name.empty() ? static_cast<std::size_t>(s.arg) == arg
-                         : s.param == name)
+                         : s.param == name) {
+            if (compared) *compared = s.compared;
             return s.slot;
+        }
     }
     return -1;
 }
@@ -6794,11 +6809,13 @@ void Emitter::noteFnAtObjectArgs(const sema::TypeRef* recv,
     for (std::size_t i = 0; i < args.size(); ++i) {
         const ast::Expr* a = args[i].value.get();
         if (!a) continue;
-        const int slot = fnObjSiteSlot(head, member, i, args[i].name);
+        bool compared = true;
+        const int slot =
+            fnObjSiteSlot(head, member, i, args[i].name, &compared);
         if (slot >= 0 &&
             static_cast<std::size_t>(slot) < recv->genericArgs.size())
             noteFnAtObject(a, recv->genericArgs[slot], /*namedSlot=*/false,
-                           /*scanned=*/true);
+                           /*scanned=*/compared);
     }
 }
 
