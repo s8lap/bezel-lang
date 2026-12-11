@@ -46,9 +46,12 @@
 #              count of issues the range names, which includes the ones that
 #              are already closed and will not be closed again.
 #              The row ALSO NAMES ITS PROVENANCE (#10339): a trailing
-#              [scripts=<checkout> @ <sha> range=<range> tree=<worktree>]
+#              [scripts=<checkout> @ <sha> range=<range> tree=<worktree>
+#               dirty=<yes|no>]
 #              says WHICH checkout's scripts/ produced the figure, the range
-#              that was measured, and the tree the range was read from. Two
+#              that was measured, the tree the range was read from, and
+#              whether the scripts' checkout holds bytes no commit contains
+#              (so the named sha may not be the bytes that ran). Two
 #              checkouts of ONE repository print two different figures for
 #              the same range, and without the name the two rows are
 #              indistinguishable -- a green, confident number about a tree
@@ -312,11 +315,44 @@ probe_staging() {
   # the SCRIPTS' checkout, never the tree: naming the tree alone is the same
   # defect wearing a label, because the figure did not come from the tree's
   # own scripts.
-  local scripts_root scripts_sha staging_root
+  #
+  # THE DIRTY FLAG (#10417). `scripts=<checkout> @ <sha>` says which BYTES ran
+  # -- but a checkout that holds bytes no commit contains runs bytes its sha
+  # does not contain, so the pair does NOT determine the figure: a reader who
+  # checks the named sha out gets a DIFFERENT answer. The row therefore says
+  # whether the SCRIPTS' checkout is dirty, the same question
+  # scripts/ratchet_identity.py asks of its own tree ("dirty=yes|no -- WHETHER
+  # THAT TREE HOLDS BYTES NO COMMIT CONTAINS"), and it is the SCRIPTS'
+  # checkout that is asked, not the measured tree: the figure is read from the
+  # tree's COMMITS, so bytes the tree holds but no commit contains cannot
+  # change it, while bytes the CHECKOUT holds but no commit contains change
+  # every figure it produces.
+  #
+  # THE TWO SHAPES IN WHICH THE ADVERTISED RECIPE DOES NOT REPRODUCE THE
+  # NAMED SHA'S ANSWER. (1) THE CHECKOUT IS DIRTY: the sha names the
+  # checkout's HEAD, and `dirty=yes` says the bytes that ran are not that
+  # sha's. (2) THE CHECKOUT'S HEAD HAS MOVED since the row was printed: the
+  # recipe then runs a revision the sha does not name. The sha is what tells
+  # the reader to compare the checkout's HEAD with it; the dirty flag is what
+  # tells the reader that the comparison is not enough.
+  local scripts_root scripts_sha staging_root scripts_dirty
   scripts_root="$(git -C "$HERE" rev-parse --show-toplevel 2>/dev/null)"
   [ -n "$scripts_root" ] || scripts_root="$HERE"
   scripts_sha="$(git -C "$HERE" rev-parse --short HEAD 2>/dev/null)"
   [ -n "$scripts_sha" ] || scripts_sha="unknown"
+  # Never `unknown`, like ratchet_identity.py's: a tree that is not a git
+  # checkout at all holds no uncommitted bytes, and the reader is better
+  # served by `no` beside a non-git `@ unknown` than by a third value.
+  # Asked in $HERE -- the directory whose run_status.sh ran, so the WORKTREE
+  # that holds those bytes, not the repository's main worktree.
+  # IT CAN OVERSTATE, NEVER UNDERSTATE: dirt OUTSIDE scripts/ cannot change
+  # the figure, so `dirty=yes` may be a false alarm, but dirt INSIDE
+  # scripts/ changes every figure the checkout produces, so `dirty=no` can
+  # never hide it.
+  scripts_dirty=no
+  if [ -n "$(git -C "$HERE" status --porcelain 2>/dev/null)" ]; then
+    scripts_dirty=yes
+  fi
   staging_root="$(git -C "$STAGING" rev-parse --show-toplevel 2>/dev/null)"
   [ -n "$staging_root" ] || staging_root="$STAGING"
   if [ -z "$banked" ]; then
@@ -333,7 +369,11 @@ probe_staging() {
   if [ "$banked" != unknown ] && [ "$banked" -ge "$TARGET" ]; then st=FLAG
     ACTIONS+=("staging: $banked issues GitHub would close (target $TARGET) — run scripts/pregate.sh, then gate")
   fi
-  row staging "$st" "${br:-(detached)} @ $tip | +$ahead over origin/main | closable $banked/$TARGET | fix-named $fixes_named [scripts=$scripts_root @ $scripts_sha range=$range tree=$staging_root]"
+  # THE BASE OF THE RANGE, not a second literal: `range=` names the range that
+  # was measured, and the commit count is read over THAT range, so the label
+  # and the count cannot drift apart (#10417). `${range%%..*}` is the range's
+  # base ("origin/main" for the default range).
+  row staging "$st" "${br:-(detached)} @ $tip | +$ahead over ${range%%..*} | closable $banked/$TARGET | fix-named $fixes_named [scripts=$scripts_root @ $scripts_sha range=$range tree=$staging_root dirty=$scripts_dirty]"
 }
 
 # The LIVE POOL. A claim's CURRENT status is its LAST row (claims.tsv is
