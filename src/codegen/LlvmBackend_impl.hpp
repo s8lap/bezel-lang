@@ -16255,6 +16255,58 @@ private:
                                      currentFn_ == boxReleaseEligibleFn_);
     }
 
+    // fix #4559 / #10438 (§8.1 / §8.3 / §8.6 / §22.6, v0.306 / v0.361): may
+    // the TYPED value comparison of a PRIMITIVE receiver take this argument,
+    // or must the call take §8.1's UNIVERSAL route (`Object.Equals(Object?)`,
+    // boxing per §8.6)?
+    //
+    // THE RULE. `IEquatable<T>.Equals(other: T)` (§9.1) binds `T` to the
+    // RECEIVER's own numeric FAMILY: an int-kind receiver meeting a
+    // wider/narrower int-kind argument is the one widening this comparison
+    // admits, and an FP receiver meets an FP argument. §8.1's universal member
+    // is the OTHER face of the same member — its formal is `Object?` and its
+    // value operand boxes per §8.6 — and §22.6 says a call's applicability is
+    // decided against the RESOLVED signature: an argument that is not of the
+    // receiver's own family (an `Object`, an interface, a class, a `string`, a
+    // NULLABLE form, or the other numeric family) cannot bind that formal and
+    // reaches the universal one instead.
+    //
+    // WHY ONE COPY. The `.` spelling answered this question in its own
+    // primitive-`Equals` lowering (#4559, LlvmBackend_Exprs.cpp), and the
+    // `?.` spelling — which reaches the value-semantics dispatch core
+    // (`lowerValueSemMethodOn`) instead — had no answer at all, so it handed
+    // the argument to the comparison unconverted: the `{ i8 hasValue; T }`
+    // CARRIER of a nullable value (or a foreign value of another shape)
+    // reached a `double`/`int` operand and the compiler ABORTED with malformed
+    // IR (issue #10438). Both spellings now ask THIS predicate, so they
+    // cannot disagree about which face of §8.1's one member a call reaches.
+    //
+    // `argTy` is the argument's type AFTER the active monomorphization has been
+    // applied to it (a bare `T` resolved to its concrete type); `argNullable`
+    // is the NULLABILITY of the argument as DECLARED, kept separately because
+    // the substitution resolves a `T?` to its non-nullable concrete type and
+    // would otherwise lose the `?` — and a nullable argument is never of the
+    // receiver's own type: it is the carrier, and §8.1's universal member is
+    // what a carrier reaches (a null argument answers false there).
+    static bool primitiveEqualsArgSameFamily(const sema::TypeRef* argTy,
+                                             bool argNullable,
+                                             sema::PrimitiveType recvPrim) {
+        using P = sema::PrimitiveType;
+        auto isFP = [](P p) { return p == P::Double || p == P::Float; };
+        auto isInt = [](P p) {
+            return p == P::Int || p == P::Long || p == P::Short ||
+                   p == P::SByte || p == P::Char || p == P::Bool ||
+                   p == P::UInt || p == P::ULong || p == P::UShort ||
+                   p == P::Byte;
+        };
+        if (argNullable || !argTy ||
+            argTy->kind != sema::TypeRef::Kind::Primitive)
+            return false;
+        if (isFP(recvPrim)) return isFP(argTy->primitive);
+        if (isInt(recvPrim)) return isInt(argTy->primitive);
+        return false;   // §9.3's `decimal` and every other primitive
+    }
+
     // fix #3538 (§8.1 / §8.3 / §8.6, v0.283): does the ARGUMENT's static type
     // settle `valueReceiver.Equals(arg)` at False on its own?
     //

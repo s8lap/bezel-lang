@@ -3968,6 +3968,21 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                                 // (`double.Equals(int)`).
                                 const sema::TypeRef* argTy =
                                     ctx_.exprType(*call->args[0].value);
+                                // fix #10438 (§8.1 / §8.3 / §8.6 / §22.6,
+                                // v0.361): the argument's NULLABILITY, read
+                                // BEFORE the substitutions below resolve a
+                                // `T?` to its non-nullable concrete type. A
+                                // nullable argument is the `{ i8 hasValue; T }`
+                                // CARRIER and is never of the receiver's own
+                                // type: it reaches §8.1's UNIVERSAL member,
+                                // which boxes it per §8.6 and answers false
+                                // for a null one. Losing the `?` here let the
+                                // carrier reach the scalar comparison — "SExt
+                                // only operates on integer / %eq.rsx = sext {
+                                // i8, i32 } %5 to i32" — and the compiler
+                                // ABORTED with malformed IR (issue #10438).
+                                const bool argNullable =
+                                    argTy && argTy->nullable;
                                 // Mirror the #730 bare-type-parameter
                                 // substitution applied to `tt` above (same
                                 // predicate, same map) so a generic
@@ -4011,23 +4026,18 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                                                 argTy->headName()))
                                         argTy = p;
                                 }
-                                bool argSameFamily = argTy &&
-                                    !argTy->nullable &&
-                                    argTy->kind ==
-                                        sema::TypeRef::Kind::Primitive &&
-                                    (isFP
-                                         ? (argTy->primitive == P::Double ||
-                                            argTy->primitive == P::Float)
-                                         : (argTy->primitive == P::Int ||
-                                            argTy->primitive == P::Long ||
-                                            argTy->primitive == P::Short ||
-                                            argTy->primitive == P::SByte ||
-                                            argTy->primitive == P::Char ||
-                                            argTy->primitive == P::Bool ||
-                                            argTy->primitive == P::UInt ||
-                                            argTy->primitive == P::ULong ||
-                                            argTy->primitive == P::UShort ||
-                                            argTy->primitive == P::Byte));
+                                // fix #10438 (§8.1 / §8.3 / §8.6 / §22.6,
+                                // v0.361): ONE rule for the two spellings —
+                                // `primitiveEqualsArgSameFamily` is the same
+                                // predicate the `?.` spelling's value-semantics
+                                // dispatch core asks (LlvmBackend_Calls2.cpp's
+                                // `lowerValueSemMethodOn`), so the `.` and the
+                                // `?.` spelling of §8.1's one member cannot
+                                // disagree about which face a call reaches.
+                                bool argSameFamily =
+                                    primitiveEqualsArgSameFamily(argTy,
+                                                                argNullable,
+                                                                pt);
                                 if (!argSameFamily) {
                                     llvm::Value* lhs = lowerExpr(*ma->target);
                                     if (!lhs) return nullptr;

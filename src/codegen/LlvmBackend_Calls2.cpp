@@ -6413,7 +6413,45 @@ llvm::Value* Emitter::lowerValueSemMethodOn(const sema::TypeRef* recvTy,
                 return nullptr;
             return emitValueEquality(recv, other, recvTy);
         }
-        llvm::Value* other = lowerExpr(*call.args[0].value);
+        // fix #10438 (§8.1 / §8.3 / §8.6 / §22.6, v0.361): the ARGUMENT of a
+        // primitive `Equals` must be CLASSIFIED before it is lowered — the
+        // `.` spelling's own primitive-`Equals` lowering has asked this
+        // question since #4559 (LlvmBackend_Exprs.cpp), and this arm — the
+        // `?.` spelling's route into the value-semantics dispatch core — did
+        // not, so the argument reached the comparison UNCONVERTED.
+        //
+        // THE DEFECT (issue #10438). `d?.Equals(d)` over `d: double?` handed
+        // the comparison the `{ i8 hasValue; double }` CARRIER where a
+        // `double` operand was expected, and the compiler ABORTED with
+        // malformed IR — "FPExt only operates on FP / %3 = fpext { i8, double }
+        // %2 to double" — a compiler-crash on a program the `.` spelling of
+        // the same call compiles and answers. The same arm reached the same
+        // abort with a FOREIGN argument (`d?.Equals(s)` over a `string`), the
+        // same conversion applying to a value of another shape.
+        //
+        // THE RULE. §8.1 declares exactly ONE `Equals`, and its two faces are
+        // chosen by the argument's own type: `IEquatable<T>.Equals(other: T)`
+        // (§9.1) binds `T` to the receiver's numeric FAMILY, and anything
+        // else — an `Object`, an interface, a class, a `string`, a NULLABLE
+        // form (the carrier of a nullable value), or the other numeric family
+        // — reaches the universal `Object.Equals(Object?)`, whose value
+        // operand boxes per §8.6. `primitiveEqualsArgSameFamily` is that one
+        // rule (and the `.` spelling's own site asks it too), so the two
+        // spellings of §8.1's one member cannot disagree about which face a
+        // call reaches. §22.5: the argument is classified BEFORE it is
+        // lowered, so the reroute below never lowers it twice.
+        //
+        // The NULLABILITY is read from the argument's DECLARED type, before
+        // the substitution resolves a `T?` to its non-nullable concrete type:
+        // a nullable argument is the carrier, and the carrier is never of the
+        // receiver's own type.
+        const ast::Expr& argE = *call.args[0].value;
+        const sema::TypeRef* rawArgTy = ctx_.exprType(argE);
+        const bool argNullable = rawArgTy && rawArgTy->nullable;
+        const sema::TypeRef* at = resolveTypeParamRef(rawArgTy);
+        if (!primitiveEqualsArgSameFamily(at, argNullable, recvTy->primitive))
+            return lowerValueSemUniversalEquals(recvTy, recv, call);
+        llvm::Value* other = lowerExpr(argE);
         if (!other) return nullptr;
         if (recv->getType()->isFloatingPointTy()) {
             if (other->getType() != recv->getType())
