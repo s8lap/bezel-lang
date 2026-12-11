@@ -17865,8 +17865,12 @@ void ExprTC::visitChildren(const ast::Expr& e) {
         // later lambda binds `nm` exactly when that lambda's formal's RETURN
         // slot names it.  The later argument's formal is the one §22.5 binds
         // it to (`formalIndexOf2`), named arguments included.
+        // fix #10482 (§14.5 phase 2, v0.361): the parameter is a `string_view`
+        // so the §14.5 phase-2 completeness guard below can ask the same
+        // question of a callee type parameter it reads from the callee's own
+        // scope (`calleeOwnGenericNames`, a `string_view` set).
         auto laterLambdaBindsName = [&](std::size_t pos,
-                                        const std::string& nm) -> bool {
+                                        std::string_view nm) -> bool {
             for (std::size_t i = pos + 1; i < ce->args.size(); ++i) {
                 const auto& ea = ce->args[i];
                 if (!ea.value) continue;
@@ -17881,7 +17885,7 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                 std::vector<std::string> names;
                 collectOwnGenericNames(ft->funcReturn, names);
                 for (const std::string& n : names)
-                    if (n == nm) return true;
+                    if (std::string_view(n) == nm) return true;
             }
             return false;
         };
@@ -18769,10 +18773,50 @@ void ExprTC::visitChildren(const ast::Expr& e) {
             // type really binds it is phase 3's question (an unbound `K` is
             // still "cannot infer").
             const TypeRef* lamRet2 = pt->funcReturn;
+            // fix #10482 (§14.5 phase 2, §22.5, §27.4, v0.361): the
+            // completeness guard — "EVERY type parameter of the callee must
+            // be one codegen binds at this call site" — read three sources:
+            // an argument's static type (`codegenBound`), the callee's
+            // DECLARED return type, and THIS lambda's own return slot.
+            //
+            // THE DEFECT. A CHAIN binds a callee type parameter through the
+            // return slot of a LATER lambda: `Run<T, R, S>(f: (T) -> R,
+            // g: (R) -> S, h: (S) -> string, x: T)` binds `S` only through
+            // `g`'s return slot, so at the FIRST lambda's turn (`f`) `S` was
+            // in none of the three sources — the whole chain's inference was
+            // refused, every lambda was lowered at the placeholder, and the
+            // program printed an empty line (the issue's literal repro) or
+            // SEGFAULTed. The chain's own reading is "T=int from `x`, then
+            // R=int from `f`'s return, then S=int from `g`'s return, and the
+            // third lambda is typed `(int) -> string`" — each link's binding
+            // is the PREVIOUS link's inferred return type.
+            //
+            // §14.5 phase 2 (*Function-typed arguments, left to right*):
+            // "the lambda's inferred return type then unifies against the
+            // function type's return position, binding type parameters still
+            // free", and "a later function-typed argument may use bindings an
+            // earlier one produced". So the binding a LATER lambda produces
+            // is one codegen binds at this call site too: codegen's own
+            // monomorphization walks EVERY argument of the call and unifies
+            // each function-typed formal's RETURN slot against that
+            // argument's own function type (#8527's arm in
+            // `applyMethodGenericSubst`, LlvmBackend_Calls2.cpp) — the
+            // argument's ORDER does not matter to it. A callee type
+            // parameter a later lambda-literal argument binds through its
+            // formal's return slot is therefore bound at this call site, and
+            // the guard must not refuse the inference over it.
+            //
+            // The PHASE's order is unchanged: a lambda's own parameter
+            // positions must still be closed at the lambda's OWN turn
+            // (§14.5 phase 2's "if every parameter position of the lambda is
+            // then closed"), and a binding a LATER argument produces still
+            // does not reach back into an EARLIER lambda's parameter
+            // position (#10073's diagnostic, above).
             for (const std::string_view nm : calleeOwnGenericNames)
                 if (!codegenBound.count(nm) &&
                     !codegenReturnReaches2(declRet2, nm) &&
-                    !codegenReturnReaches2(lamRet2, nm))
+                    !codegenReturnReaches2(lamRet2, nm) &&
+                    !laterLambdaBindsName(pos, nm))
                     return nullptr;
             TypeRef* substPt = substituteReturnType(pt, inferred);
             if (!substPt || substPt->kind != TypeRef::Kind::Function ||
