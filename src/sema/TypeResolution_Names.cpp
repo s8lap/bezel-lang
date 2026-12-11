@@ -63,6 +63,21 @@ bool isClosedCompilerKnownClass(std::string_view n) {
     return !common::builtinClassModulePathOf(n).empty();
 }
 
+// The offending TYPE ARGUMENT of a §14.2 constraint, spelled WHOLE — the
+// head AND its own type arguments (`Foo<string>`).
+//
+// fix #10614 (§14.2 *Constraints* / §14.1 *Instantiation and its site*,
+// v0.361): the argument's OWN type arguments are part of its identity
+// (§14.1), so `Foo<string>` and `Foo<bool>` must not both read `Foo`. The
+// tree's ONE speller (`spellTypeRefWithArgs`, src/sema/TypeSpelling.hpp)
+// spells it, as it does the §14.2 BOUND on this path (#10597). A reference
+// that names NOTHING keeps the "<type>" this path has always used.
+std::string typeArgSpelling(const TypeRef* r) {
+    std::string s = spellTypeRefWithArgs(r);
+    if (s == "?") return "<type>";
+    return s;
+}
+
 }  // namespace
 
 // v0.168 (#1372): the owning `Owned*` family was renamed `Owning*` (and the
@@ -7544,7 +7559,8 @@ void Resolver::resolveNamed(const ast::Type& t, Scope* scope, TypeRef& ref) {
                                 }
                                 return "<type>";
                             };
-                            std::string argName = typeRefSpelling(arg);
+                            // fix #10614 (§14.2, v0.361): name it WHOLE.
+                            std::string argName = typeArgSpelling(arg);
 
                             // "type" bound: satisfied when arg conforms to the bound
                             // type (BFS over arg's base types).
