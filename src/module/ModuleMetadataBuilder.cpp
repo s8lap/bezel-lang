@@ -588,15 +588,20 @@ std::string renderImportableDefaultText(const ast::Expr* e,
 // fix #10610 (§22.10 / §13.1 / §2.8.2, v0.361): does a type NAME one of the
 // given non-exported type names anywhere in its structure (a named type, a
 // generic argument such as `Array<InternalRecord>`, an inline-array element, a
-// function type's parameters or return)? Names are compared by their LAST
-// dotted segment.
+// function type's parameters or return)? Every dotted segment of a
+// qualified name is compared (a nested type is reachable only through its
+// containers).
 bool metaTypeNamesAny(const MetaType& t,
                       const std::unordered_set<std::string>& names) {
-    if (!t.namedName.empty()) {
-        const std::size_t dot = t.namedName.rfind('.');
-        const std::string last =
-            dot == std::string::npos ? t.namedName : t.namedName.substr(dot + 1);
-        if (names.count(last) != 0) return true;
+    // EVERY dotted segment: a type reached through a hidden container
+    // (`Hid.N`) is itself unreachable for the importer.
+    std::size_t start = 0;
+    while (start <= t.namedName.size() && !t.namedName.empty()) {
+        std::size_t dot = t.namedName.find('.', start);
+        const std::size_t end = dot == std::string::npos ? t.namedName.size() : dot;
+        if (names.count(t.namedName.substr(start, end - start)) != 0) return true;
+        if (dot == std::string::npos) break;
+        start = dot + 1;
     }
     for (const MetaType& a : t.genericArgs)
         if (metaTypeNamesAny(a, names)) return true;
@@ -2855,21 +2860,37 @@ MetaTypeDecl convertTypeDecl(const sema::TypeSymbol& t, sema::SemaContext& ctx,
             if (ct.token.kind == TokenKind::Identifier)
                 defaultSourceNames.insert(std::string(ct.token.text));
     }
-    // The module's NON-EXPORTED type names (a §13.2 internal top-level type,
-    // and this class's own non-public nested types): a carried stub whose
-    // signature names one cannot be re-declared by the importer.
+    // The module's NON-EXPORTED type names: every §13.2 internal top-level
+    // type, and EVERY non-public NESTED type of any type in the module
+    // (recursively). A carried stub whose signature names one — as the whole
+    // spelling or as ANY dotted SEGMENT of it (`Hid.N` with `Hid` internal,
+    // `Other.Inner` with `Inner` an internal nested class, `Q.H.N` with `H`
+    // private) — cannot be re-declared by the importer, which refuses the
+    // reconstruction ("cannot lower imported Named type"). Decided by name
+    // (the wire carries a type as a name): a name collision with an exported
+    // type only makes the stub decline, which is the base behaviour.
     std::unordered_set<std::string> hiddenTypeNames;
     if (!defaultSourceNames.empty()) {
+        auto collectNested = [&](auto&& self, const sema::TypeSymbol& owner) -> void {
+            // A nested type is a `NestedTypeSymbol` wrapper in `members`
+            // (its visibility is the WRAPPER's; the inner TypeSymbol is
+            // `->type`).
+            for (sema::Symbol* pm : owner.members)
+                if (auto* nts = dynamic_cast<const sema::NestedTypeSymbol*>(pm)) {
+                    if (!nts->type) continue;
+                    if (nts->visibility != ast::Visibility::Public &&
+                        nts->visibility != ast::Visibility::Protected)
+                        hiddenTypeNames.insert(std::string(nts->name));
+                    self(self, *nts->type);
+                }
+        };
         if (const sema::ModuleSymbol* modSym = ctx.module())
             for (sema::Symbol* child : modSym->children)
-                if (auto* cts = dynamic_cast<const sema::TypeSymbol*>(child))
+                if (auto* cts = dynamic_cast<const sema::TypeSymbol*>(child)) {
                     if (!isExportedType(*cts))
                         hiddenTypeNames.insert(std::string(cts->name));
-        for (sema::Symbol* pm : t.members)
-            if (auto* nts = dynamic_cast<const sema::TypeSymbol*>(pm))
-                if (nts->visibility != ast::Visibility::Public &&
-                    nts->visibility != ast::Visibility::Protected)
-                    hiddenTypeNames.insert(std::string(nts->name));
+                    collectNested(collectNested, *cts);
+                }
     }
 
     // Members — the §13 exported surface (public/protected).
