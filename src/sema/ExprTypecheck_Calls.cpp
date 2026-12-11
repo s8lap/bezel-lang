@@ -55412,6 +55412,65 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
         bool isUniversalObjectMember =
             mm == "ToString" || mm == "Equals" || mm == "GetHashCode" ||
             mm == "GetType" || mm == "ReferenceEquals" || mm == "Dispose";
+        //
+        // fix #10542 (§8.1 / §26.5 rule 2 / §27.6, v0.361): the universal
+        // `Object` INSTANCE members reached through a TYPE NAME.
+        //
+        // §8.1 (v0.361) declares the root `Object`:
+        //
+        //   public method GetType(): Type;
+        //   public virtual method Equals(other: Object?): bool;
+        //   public virtual method GetHashCode(): int;
+        //   public virtual method ToString(): string;
+        //   public static method ReferenceEquals(a: Object?, b: Object?): bool;
+        //
+        // — FOUR instance members and ONE static. §8.1: "`Object` is the
+        // universal root. Every type derives from it", so a VALUE of the type
+        // reaches the four (`k.ToString()`), and the compiler-provided names
+        // carry NO `MemberSymbol` — which is exactly why the
+        // universal-member exemption above exists ("§8.1 / §8.7: universal
+        // members present on every type without a MemberSymbol — never
+        // diagnose these as missing").
+        //
+        // A TYPE NAME reaches none of them. §26.5 rule 2 (v0.361): "Through a
+        // type name (§2.7 rule 1) the chain resolves against the type's
+        // nested types, enum constants and static members, declared or
+        // inherited — and a call or read `T.M` that none of them supplies
+        // names no member and is the same compile error: an instance method
+        // of the name does not supply it, there being no receiver". The
+        // universal members are INHERITED INSTANCE members, so they are none
+        // of the three kinds the rule reaches; and §27.6 (v0.361) says the
+        // same for the reference spelling: "over an instance METHOD of `T` it
+        // names no member, there being no receiver, and is §26.5's compile
+        // error at the name".
+        //
+        // MEASURED on r30-c1 (`57bd9c7d3`) with `bezelc -c`: `K.ToString()`,
+        // `K.GetHashCode()` and `K.Equals(1)` each compiled with exit 0 and
+        // only the #3079 "failed to lower" warning, so the statement emitted
+        // NOTHING — a silently wrong program, not a diagnostic.
+        //
+        // The ONE static, `ReferenceEquals`, is §26.5 rule 2's own third
+        // kind and stays admitted through a CLASS type name (§11.7: "`Object`'s
+        // static `ReferenceEquals` (§8.1) is inherited by a static class as
+        // by every class"); the #9021 arm below already refuses it through a
+        // RECORD, an ENUM, a CHOICE and an INTERFACE type name.
+        //
+        // `GetType` is NOT here: it is already refused, by §8.2's own
+        // "reflection is not yet implemented" diagnostic (#3819, #4630), and
+        // that diagnostic is the more specific one.
+        //
+        // The type must NOT DECLARE a member of that name: a declared
+        // `ToString` (an instance one or a static one) is a member of the
+        // type itself, and the #8360 check below reads it (§27.6: "Where `T`
+        // declares both a static member and an instance method named `M`,
+        // `T.M` therefore reads the static member"). So the check stands
+        // down when the lookup found one — and the exemption above is then
+        // the ordinary declared-member path, not the universal one.
+        const bool typeNameUniversalInstance =
+            (receiverIsTypeName || constructedTypeHead) && targetType &&
+            !member &&
+            (mm == "ToString" || mm == "Equals" || mm == "GetHashCode");
+        if (typeNameUniversalInstance) isUniversalObjectMember = false;
         // #7934 (§8.7, v0.350 / §26.5 rule 2, v0.355): through a TYPE NAME
         // the chain resolves against the type's nested types, enum constants
         // and STATIC members — "a call or read `T.M` that none of them
@@ -55442,9 +55501,29 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
         // diagnostic for those kinds (the #7927 type-name arm) is the one
         // that reports the type-name `Dispose` there, and it names the kind's
         // own surface ("the type name has no `Dispose` member").
+        //
+        // fix #10542 (§8.7 / §26.5 rule 2 / §27.6, v0.361): the READ
+        // spelling over a type that declares NO `Dispose` member at all is the
+        // same compile error as the CALL spelling — §26.5 rule 2 covers "a
+        // call or read `T.M`", and §8.7 makes `Dispose()` an INSTANCE
+        // member, so a type name supplies it to neither spelling. MEASURED on
+        // r30-c1 (`57bd9c7d3`): `K.Dispose;` over a CLASS type name compiled
+        // with exit 0 and NO diagnostic at all, while the CALL spelling of
+        // the same name (`K.Dispose()`) was already refused — the asymmetry
+        // issue #10542 reports.
+        //
+        // `!member` is the discriminator: a type that DOES declare the name
+        // (an interface with `method Dispose();` — §8.7) has a real
+        // `MemberSymbol`, and the #8360 check below reads it and reports the
+        // type-name family's own wording ("cannot access `IDisposable.
+        // Dispose` through a type name: `Dispose` is an instance method …").
+        // This arm is only the "the type has no `Dispose` member at all"
+        // case, for which §27.6 (v0.361) selects the no-member diagnostic:
+        // "Where the receiver's type has no `Dispose` member at all (§8.7),
+        // the no-member diagnostic applies instead."
         const bool typeNameDispose =
             receiverIsTypeName && mm == "Dispose" && targetType &&
-            calleeOfCallCtx_ == &ma &&
+            (calleeOfCallCtx_ == &ma || !member) &&
             targetType->kind != ast::TypeDeclKind::Enum &&
             targetType->kind != ast::TypeDeclKind::Choice;
         if (typeNameDispose) isUniversalObjectMember = false;
@@ -55940,6 +56019,20 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                        "`Dispose` member at all; §28.2 (v0.355) forbids a class "
                        "or a record from declaring one, so no type name supplies "
                        "it (§8.7, v0.350) — " + typeNameDisposeRemedy)
+                    : typeNameUniversalInstance
+                    ? (std::string("no member `") + std::string(ma.member) +
+                       "` on type `" + std::string(targetType->name) +
+                       "` (§11.3, §12.1, §26.5 rule 2): through a type name "
+                       "the chain resolves against the type's nested types, "
+                       "enum constants and static members, declared or "
+                       "inherited (§26.5 rule 2) — and `" +
+                       std::string(ma.member) +
+                       "` is none of them: §8.1 declares it as an INSTANCE "
+                       "member of the root `Object`, which every type inherits "
+                       "(§8.1), and an instance method does not supply the "
+                       "name, there being no receiver (§26.5 rule 2; §27.6 *No "
+                       "unbound instance-method reference*) — call it on a "
+                       "VALUE of the type instead")
                     : (targetType->kind == ast::TypeDeclKind::Interface
                         ? (std::string("no member `") + std::string(ma.member) +
                            "` on interface `" + std::string(targetType->name) +

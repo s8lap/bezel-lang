@@ -31,9 +31,11 @@
 //     DECLARING the name is a separate rule, not this one);
 //   · the CALL spelling over an enum or a choice — rejected already, by its
 //     own §8.7 diagnostic ("`Dispose` is not admitted on an enum value");
-//   · `K.Dispose;` over a CLASS type name — the universal member (§8.7) has no
-//     member symbol, so the type name's chain does not supply it and the read
-//     stays admitted, unchanged;
+//   · `K.Dispose;` over a CLASS type name — NOT a control any more. v0.361
+//     answered the read half of §26.5 rule 2 against §27.6's method-reference
+//     formation (the open spec-question #8065): §27.6 is now *No unbound
+//     instance-method reference*, and a type name supplies no instance
+//     method, so the read is a REJECT row now (flipped by #10542);
 //   · `IDisposable.Dispose;` over an INTERFACE type name that DECLARES
 //     `method Dispose();` — NOT a control any more. §27.6 *No unbound
 //     instance-method reference* (v0.361) says a type-qualified `T.M` "over an
@@ -268,13 +270,22 @@ BEZEL_TEST(type_name_dispose_read_8359,
         rejectedWith(p, "`Dispose` is not admitted on a choice value"));
 }
 
-// (7) CONTROL: the READ spelling over a CLASS type name is a §27.6
-// method-reference FORMATION, and §27.6's own rule for the name governs it
-// (#7344; the read half of §26.5 rule 2 against that formation rule is the
-// open spec-question #8065) — both OUT OF SCOPE for this fix, which is about
-// the ENUM and the CHOICE type name. Its verdict is unchanged.
+// (7) The READ spelling over a CLASS type name — FLIPPED by #10542.
+//
+// While the read half of §26.5 rule 2 against §27.6's method-reference
+// formation was the open spec-question #8065, this row was a CONTROL: the
+// read compiled and the row said so. v0.361 ANSWERED it — §27.6 is now
+// *No unbound instance-method reference*, and it says that a type-qualified
+// `T.M` "over an instance METHOD of `T` it names no member, there being no
+// receiver, and is §26.5's compile error at the name". §8.7 makes
+// `Dispose()` a member of a CLASS type's INSTANCE surface, so a type name
+// supplies it to neither spelling.
+//
+// So the flip: `K.Dispose;` is now REJECTED, with the same diagnostic the
+// CALL spelling of the same name already took (#7934): the type name does
+// not supply the name, there being no receiver.
 BEZEL_TEST(type_name_dispose_read_8359,
-           class_type_name_dispose_read_is_out_of_scope_spec_27_6) {
+           class_type_name_dispose_read_is_rejected_spec_26_5_8_7) {
     const std::string p = prog({
         "module M;",
         "public class K",
@@ -289,7 +300,8 @@ BEZEL_TEST(type_name_dispose_read_8359,
         kMainEnd,
         "end Program;",
     });
-    expectCompiles(p);
+    BEZEL_EXPECT_TRUE(rejectedWith(p, "no member `Dispose` on type `K`"));
+    BEZEL_EXPECT_TRUE(rejectedWith(p, "\xc2\xa7""26.5 rule 2"));
 }
 
 // (7b) The READ spelling over an INTERFACE type name that DECLARES

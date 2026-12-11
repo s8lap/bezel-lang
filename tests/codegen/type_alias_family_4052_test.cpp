@@ -260,7 +260,7 @@ BEZEL_TEST(type_alias_family_4052,
 // `Equals` so `calleeSym` is null and the §8.1 arity block is reached
 // — the path the fix actually gates.
 BEZEL_TEST(type_alias_family_4052, class_alias_universal_Equals_0arg) {
-    BEZEL_EXPECT_EQ(run(
+    auto r = runAot(
         "module M; "
         "public class Cls4052 "
         "  destructor end destructor; "
@@ -270,7 +270,11 @@ BEZEL_TEST(type_alias_family_4052, class_alias_universal_Equals_0arg) {
         "  public static method Main(): int "
         "    if AliasCls4052.Equals() then return 1; else return 0; end if; "
         "  end Main; "
-        "end C;"), 0);
+        "end C;");
+    // FLIPPED by #10542 (§26.5 rule 2, §8.1, v0.361): `Equals` is an INSTANCE member of
+    // `Object`, so a TYPE-NAME receiver names no member; the call was formerly dropped silently.
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(r, "no member `Equals` on type"));
 }
 
 // Direct-name anti-regression: the §8.1 universal-member arity check
@@ -278,7 +282,7 @@ BEZEL_TEST(type_alias_family_4052, class_alias_universal_Equals_0arg) {
 // the new TypeAliasSymbol arm did not disturb the existing TypeSymbol
 // arm's static-receiver classification.
 BEZEL_TEST(type_alias_family_4052, class_direct_universal_Equals_0arg_regression) {
-    BEZEL_EXPECT_EQ(run(
+    auto r = runAot(
         "module M; "
         "public class Cls4052b "
         "  destructor end destructor; "
@@ -287,7 +291,11 @@ BEZEL_TEST(type_alias_family_4052, class_direct_universal_Equals_0arg_regression
         "  public static method Main(): int "
         "    if Cls4052b.Equals() then return 1; else return 0; end if; "
         "  end Main; "
-        "end C;"), 0);
+        "end C;");
+    // FLIPPED by #10542 (§26.5 rule 2, §8.1, v0.361): `Equals` is an INSTANCE member of
+    // `Object`, so a TYPE-NAME receiver names no member; the call was formerly dropped silently.
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(r, "no member `Equals` on type"));
 }
 
 // KNOWN-OPEN #4047 control: a CHAINED alias (outer declared textually

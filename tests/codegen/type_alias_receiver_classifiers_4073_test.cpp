@@ -45,6 +45,7 @@
 #include "test_harness.hpp"
 
 using bezel::test::runAot;
+using bezel::test::diagnosticMessageContains;
 using bezel::test::failedAtCompileTimeWithRealLocation;
 
 // ── (1) Universal-member arity gate, alias-as-type-name receiver ───────────
@@ -107,11 +108,12 @@ BEZEL_TEST(type_alias_receiver_classifiers_4073,
     // is dispatchable, so codegen can't lower the call). The alias form
     // must now produce IDENTICAL diagnostics to the direct form — proves
     // the alias is resolved exactly like the direct spelling.
-    BEZEL_EXPECT_TRUE(r.ran);
-    BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
-    // Same value as the direct-name control: the alias form is now
-    // behaviorally indistinguishable from the direct form.
-    BEZEL_EXPECT_EQ(r.exitCode, 0);  // backstop falls through, exit 0
+    // FLIPPED by #10542 (§26.5 rule 2, §8.1, v0.361): `GetHashCode` is an INSTANCE
+    // member of `Object`, so the alias TYPE-NAME receiver names no member and the
+    // call is a compile error (formerly it fell to the #2491 backstop, exit 0). The
+    // alias form must give the SAME rejection as the direct form below.
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(r, "no member `GetHashCode` on type"));
 }
 
 // Direct-name (non-alias) control — pins that the direct spelling has
@@ -130,9 +132,9 @@ BEZEL_TEST(type_alias_receiver_classifiers_4073,
         "    return Foo4073d.GetHashCode(1); "
         "  end Main; "
         "end C;");
-    BEZEL_EXPECT_TRUE(r.ran);
-    BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
-    BEZEL_EXPECT_EQ(r.exitCode, 0);  // backstop falls through, exit 0
+    // FLIPPED by #10542 (§26.5 rule 2, §8.1, v0.361): rejected, as for the alias form.
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(r, "no member `GetHashCode` on type"));
 }
 
 // Anti-regression: an INSTANCE call through an ALIAS-TYPED LOCAL with the
