@@ -181,6 +181,7 @@
 
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/Support/Program.h"        // ExecuteAndWait: the direct ld.lld link (#10517)
 #include "llvm/Support/SHA256.h"         // content-addressed link-cache key
 
 namespace bezel::test {
@@ -1465,21 +1466,293 @@ inline CompileStatus forkedCompileObject(const std::string& srcPath,
         objectPath, "object", ccErrPath);
 }
 
+// ── The direct ld.lld link (#10517) ────────────────────────────────────────
+// The harness's split path (cachedCompile -> forkedLink) links by running the
+// linker clang WOULD run, directly, instead of through the clang driver. A link
+// of a generated program is two process start-ups, not data volume: the driver
+// alone is ~23 ms CPU of a ~57 ms link, and `ld.lld` with the same arguments is
+// ~30 ms (measured, r45-c-prof-helpers, 2026-12-09). The shipping link
+// (Driver::linkExecutableObject, which bezelc and the un-split harness path run)
+// is NOT changed, and neither is the sanitizer link (-fsanitize adds the ASan
+// runtime and its own flags through the driver) nor the self-contained link
+// (which already runs ld.lld directly, #6654).
+//
+// THE RECIPE is derived, not hand-written: Driver::linkCommandLine is run
+// through `clang -###` ONCE per process (in the PARENT, before any fork) and the
+// linker line it prints is kept as an argv with two slots for the per-link
+// object and executable paths. So a flag edited in linkCommandLine still reaches
+// the direct link, and the expansion's distro-specific parts (the gcc version
+// directory, crt1.o/crti.o/crtbegin.o, the -L search path, -lgcc/-lc) are
+// whatever this machine's clang would have used.
+//
+// THE KEY: the expanded argv is the K2 recipe (directLinkRecipeSignature), so a
+// machine whose expansion differs (another gcc directory, a new crt) never
+// shares link products with this one, and a direct product never aliases a
+// clang-driver one ("direct;" tag).
+//
+// FALLBACK: if the derivation fails or the line has an unknown shape (not
+// ld.lld, no crt1.o/crti.o, no `-o` exe slot, ...), the harness keeps linking
+// through the clang driver and says why ONCE on stderr. Never silent.
+// BEZEL_AOT_DIRECT_LINK=0 forces that same fallback (A/B timing, bisecting).
+struct DirectLinkRecipe {
+    bool usable = false;
+    std::string why;                 // why it is not usable
+    std::vector<std::string> argv;   // argv[0] = the linker; slots below
+    std::string runtimeLib;          // the runtime archive path inside argv ("" = none)
+    std::string linkerVersion;       // `ld.lld --version`: part of the key (the
+                                     // toolchain identity hashes `ld`, not lld)
+};
+
+// The object slot is /dev/null: clang drops a NONEXISTENT input from the linker
+// line (and exits 1), but keeps an existing one, so the slot must be a real file.
+inline constexpr const char* kDirectObjSlot = "/dev/null";
+inline constexpr const char* kDirectExeSlot = "bezel-direct-link-EXE-slot";
+
+// Split ONE `clang -###` command line (` "tok" "tok" ...`) into tokens. clang
+// escapes `\` and `"` inside a token with a backslash. Returns false (and an
+// empty vector) when the line is not a sequence of quoted tokens.
+inline bool splitDashDashDashLine(std::string_view line,
+                                  std::vector<std::string>& out) {
+    out.clear();
+    std::size_t i = 0;
+    const std::size_t n = line.size();
+    while (i < n) {
+        if (line[i] == ' ' || line[i] == '\t' || line[i] == '\r') { ++i; continue; }
+        if (line[i] != '"') { out.clear(); return false; }
+        ++i;
+        std::string tok;
+        bool closed = false;
+        while (i < n) {
+            const char c = line[i++];
+            if (c == '\\' && i < n) { tok += line[i++]; continue; }
+            if (c == '"') { closed = true; break; }
+            tok += c;
+        }
+        if (!closed) { out.clear(); return false; }
+        out.push_back(std::move(tok));
+    }
+    return !out.empty();
+}
+
+// PURE: the direct-link recipe out of the text `clang ... -###` printed. The
+// linker line is the LAST line whose first token is a quoted path. `runtimeLib`
+// is the archive linkCommandLine was asked to link ("" if none).
+inline DirectLinkRecipe deriveDirectLinkRecipe(std::string_view dashOutput,
+                                               const std::string& runtimeLib) {
+    DirectLinkRecipe r;
+    r.runtimeLib = runtimeLib;
+    auto fail = [&r](std::string why) {
+        r.usable = false;
+        r.why = std::move(why);
+        r.argv.clear();
+        return r;
+    };
+    std::vector<std::string> best;
+    std::size_t pos = 0;
+    while (pos <= dashOutput.size()) {
+        std::size_t nl = dashOutput.find('\n', pos);
+        if (nl == std::string_view::npos) nl = dashOutput.size();
+        std::string_view line = dashOutput.substr(pos, nl - pos);
+        pos = nl + 1;
+        std::vector<std::string> toks;
+        if (splitDashDashDashLine(line, toks)) {
+            best = std::move(toks);
+        } else if (line.find("error:") != std::string_view::npos) {
+            return fail("clang -### reported: " + std::string(line));
+        }
+    }
+    if (best.empty())
+        return fail("clang -### printed no command line");
+    auto base = [](const std::string& p) {
+        const auto sl = p.rfind('/');
+        return sl == std::string::npos ? p : p.substr(sl + 1);
+    };
+    if (base(best.front()) != "ld.lld" || best.front().front() != '/')
+        return fail("the linker clang runs is `" + best.front() +
+                    "`, not an absolute ld.lld");
+    int objs = 0, exes = 0, crt1 = 0, crti = 0, rts = 0;
+    bool dyn = false;
+    for (std::size_t k = 0; k < best.size(); ++k) {
+        const std::string& a = best[k];
+        if (a == kDirectObjSlot) ++objs;
+        if (a == kDirectExeSlot) {
+            ++exes;
+            if (k == 0 || best[k - 1] != "-o")
+                return fail("the executable slot is not the operand of -o");
+        }
+        if (base(a) == "crt1.o") ++crt1;
+        if (base(a) == "crti.o") ++crti;
+        if (a == "-dynamic-linker") dyn = true;
+        if (!runtimeLib.empty() && a == runtimeLib) ++rts;
+        if (a.rfind("-fsanitize", 0) == 0 || a.find("libclang_rt.asan") != std::string::npos)
+            return fail("the line names a sanitizer (" + a + ")");
+    }
+    if (objs != 1) return fail("the object slot appears " + std::to_string(objs) + " times");
+    if (exes != 1) return fail("the executable slot appears " + std::to_string(exes) + " times");
+    if (!crt1 || !crti) return fail("no crt1.o / crti.o in the expansion");
+    if (!dyn) return fail("no -dynamic-linker in the expansion");
+    if (!runtimeLib.empty() && rts != 1)
+        return fail("the runtime archive appears " + std::to_string(rts) + " times");
+    r.usable = true;
+    r.argv = std::move(best);
+    return r;
+}
+
+// PURE: the K2 recipe text for a direct link — every expanded argument, in
+// order, with the runtime archive's PATH abstracted (it is keyed by content,
+// like Driver::linkRecipeSignature does) and the slots kept as they are.
+inline std::string directLinkRecipeSignatureFor(const DirectLinkRecipe& r) {
+    std::string s = "direct;lld=" + r.linkerVersion + ";";
+    for (const std::string& a : r.argv) {
+        s += (!r.runtimeLib.empty() && a == r.runtimeLib) ? std::string("<RUNTIME>") : a;
+        s += '\x1f';
+    }
+    return s;
+}
+
+// PURE: the argv for one link.
+inline std::vector<std::string> directLinkArgv(const DirectLinkRecipe& r,
+                                               const std::string& objectPath,
+                                               const std::string& exePath) {
+    std::vector<std::string> v = r.argv;
+    for (std::string& a : v) {
+        if (a == kDirectObjSlot) a = objectPath;
+        else if (a == kDirectExeSlot) a = exePath;
+    }
+    return v;
+}
+
+// Derive from the real clang, once per process. Called from the PARENT (a link
+// key or forkedLink), never from inside a fork, or each child would pay it.
+inline DirectLinkRecipe deriveDirectLinkRecipeFromClang() {
+    const std::string cmd =
+        Driver::linkCommandLine(kDirectObjSlot, kDirectExeSlot, /*extraObjects=*/{},
+                                /*sanitizeAddress=*/false,
+                                Driver::runtimeLibraryPath()) +
+        " -### 2>&1";
+    std::string out;
+    if (FILE* p = ::popen(cmd.c_str(), "r")) {
+        char buf[4096];
+        std::size_t k;
+        while ((k = std::fread(buf, 1, sizeof buf, p)) > 0) out.append(buf, k);
+        if (::pclose(p) != 0) {
+            DirectLinkRecipe r;
+            r.why = "`clang -###` failed";
+            return r;
+        }
+    } else {
+        DirectLinkRecipe r;
+        r.why = "could not run `clang -###`";
+        return r;
+    }
+    DirectLinkRecipe r = deriveDirectLinkRecipe(out, Driver::runtimeLibraryPath());
+    if (!r.usable) return r;
+    // The linker's own identity: the toolchain key folds in `ld --version`,
+    // which is not necessarily the lld this line runs.
+    std::string ver;
+    if (FILE* p = ::popen((r.argv.front() + " --version 2>&1").c_str(), "r")) {
+        char buf[256];
+        std::size_t k;
+        while ((k = std::fread(buf, 1, sizeof buf, p)) > 0) ver.append(buf, k);
+        if (::pclose(p) != 0) ver.clear();
+    }
+    if (ver.empty()) {
+        r.usable = false;
+        r.why = "`" + r.argv.front() + " --version` failed";
+        r.argv.clear();
+        return r;
+    }
+    r.linkerVersion = std::move(ver);
+    return r;
+}
+
+inline const DirectLinkRecipe& directLinkRecipe() {
+    static const DirectLinkRecipe* v = [] {
+        auto* r = new DirectLinkRecipe(deriveDirectLinkRecipeFromClang());
+        if (!r->usable)
+            std::fprintf(stderr,
+                         "bezel_tests: direct ld.lld link unavailable (%s); "
+                         "linking through the clang driver (#10517)\n",
+                         r->why.c_str());
+        return r;
+    }();
+    return *v;
+}
+
+inline const std::string& directLinkRecipeSignature() {
+    static const std::string* v =
+        new std::string(directLinkRecipeSignatureFor(directLinkRecipe()));
+    return *v;
+}
+
+// PURE: does a build with `opts` link directly, given a recipe and the kill
+// switch? Sanitized and self-contained builds never do.
+inline bool directLinkChosen(const DirectLinkRecipe& r, bool disabled,
+                             bool sanitizeAddress, bool selfContained) {
+    return r.usable && !disabled && !sanitizeAddress && !selfContained;
+}
+
+inline bool directLinkDisabledByEnv() {
+    static const bool v = [] {
+        const char* e = std::getenv("BEZEL_AOT_DIRECT_LINK");
+        return e && std::string(e) == "0";
+    }();
+    return v;
+}
+
+inline bool useDirectLink(const codegen::CodegenOptions& opts) {
+    if (opts.sanitizeAddress || useSelfContainedLink(opts) ||
+        directLinkDisabledByEnv())
+        return false;   // do not derive (and so never print) for these builds
+    return directLinkChosen(directLinkRecipe(), false, false, false);
+}
+
+// Run the direct link. Same failure line as Driver::linkExecutableObject.
+inline bool runDirectLink(const std::string& objectPath,
+                          const std::string& exePath) {
+    const std::vector<std::string> args =
+        directLinkArgv(directLinkRecipe(), objectPath, exePath);
+    std::vector<llvm::StringRef> argv(args.begin(), args.end());
+    std::string why;
+    const int rc = llvm::sys::ExecuteAndWait(args.front(), argv,
+                                             /*Env=*/std::nullopt,
+                                             /*Redirects=*/{},
+                                             /*SecondsToWait=*/0,
+                                             /*MemoryLimit=*/0, &why);
+    if (rc == 0) return true;
+    std::cerr << "bezelc: link error";
+    if (!why.empty()) std::cerr << ": " << why;
+    std::cerr << "\n";
+    return false;
+}
+
 // The LINK half, isolated identically: object → executable. Forked for the same
 // reason the compile is — a wedged `clang`/`ld` must hit the compile deadline
 // and be SIGKILLed rather than stall the shard to its 300s cap.
-inline CompileStatus forkedLink(const std::string& objectPath,
-                                const std::string& exePath,
-                                const codegen::CodegenOptions& opts,
-                                const std::string& ccErrPath) {
+//
+// `direct` selects the #10517 ld.lld link; forkedLink decides it from `opts`.
+inline CompileStatus forkedLinkVia(bool direct, const std::string& objectPath,
+                                   const std::string& exePath,
+                                   const codegen::CodegenOptions& opts,
+                                   const std::string& ccErrPath) {
     return forkedDriverStep(
         [&] {
+            if (direct) return runDirectLink(objectPath, exePath);
             Driver driver;
             applyLinkMode(driver, opts);  // #6706; no-op by default
             return driver.linkExecutableObject(objectPath, exePath, /*deps=*/{},
                                                opts);
         },
         exePath, "executable", ccErrPath);
+}
+
+inline CompileStatus forkedLink(const std::string& objectPath,
+                                const std::string& exePath,
+                                const codegen::CodegenOptions& opts,
+                                const std::string& ccErrPath) {
+    // Decided (and the recipe derived) HERE, in the parent, before the fork.
+    return forkedLinkVia(useDirectLink(opts), objectPath, exePath, opts,
+                         ccErrPath);
 }
 
 // ── Content-addressed compiled-test cache (the "link-cache") ───────────────
@@ -2595,9 +2868,12 @@ inline std::string computeLinkKey(const std::array<uint8_t, 32>& objectHash,
     const BuildIdentity& id = buildIdentity();
     if (!id.usable || !id.splitUsable) return {};
     // #6706: a self-contained build keys on its own recipe + bundle identity.
+    // #10517: a direct ld.lld link keys on its expanded argv.
     return composeLinkKey(objectHash, id.runtime,
                           useSelfContainedLink(opts)
                               ? selfContainedRecipeSignature()
+                          : useDirectLink(opts)
+                              ? directLinkRecipeSignature()
                               : linkRecipeSignature(opts.sanitizeAddress),
                           id.toolchain);
 }

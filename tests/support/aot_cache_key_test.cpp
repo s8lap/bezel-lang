@@ -30,12 +30,14 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <set>
 #include <string>
 
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "support/build_paths.hpp"  // #5010: the BEZEL_*_PATH / BEZELC_PATH aliases
@@ -497,6 +499,208 @@ BEZEL_TEST(aot_cache_key, link_recipe_names_the_configured_program_linker) {
     other.insert(at, " -fuse-ld=some-other-linker");
     BEZEL_EXPECT_TRUE(composeLinkKey(ident(9), ident(1), sig, kToolchain) !=
                       composeLinkKey(ident(9), ident(1), other, kToolchain));
+}
+
+// ---------------------------------------------------------------------------
+// THE DIRECT ld.lld LINK (#10517): the harness links by running the linker line
+// `clang -###` expands, not through the clang driver. Its recipe, its key, and
+// its fallback to the driver are pinned here.
+// ---------------------------------------------------------------------------
+namespace direct_link {
+
+using bezel::test::aot_detail::DirectLinkRecipe;
+using bezel::test::aot_detail::kDirectExeSlot;
+using bezel::test::aot_detail::kDirectObjSlot;
+
+// What `clang <obj> -o <exe> ... -###` prints on this distro family, with the
+// slots in place and `GCCVER` the gcc version directory.
+std::string dashOutput(const std::string& gccVer = "16",
+                       const std::string& linker = "/usr/bin/ld.lld",
+                       const std::string& crt = "crt1.o",
+                       const std::string& extra = "") {
+    const std::string g = "/usr/bin/../lib/gcc/x86_64-redhat-linux/" + gccVer;
+    return "clang version 23.1.6\nTarget: x86_64-redhat-linux-gnu\n"
+           "Thread model: posix\n"
+           " \"" + linker + "\" \"--hash-style=gnu\" \"--build-id\" "
+           "\"-m\" \"elf_x86_64\" \"-dynamic-linker\" "
+           "\"/lib64/ld-linux-x86-64.so.2\" \"-o\" \"" +
+           std::string(kDirectExeSlot) + "\" \"" + g + "/../../../../lib64/" +
+           crt + "\" \"" + g + "/../../../../lib64/crti.o\" \"" + g +
+           "/crtbegin.o\" \"-L" + g + "\" \"" + kDirectObjSlot +
+           "\" \"-lm\" \"-lpthread\" \"--threads=1\" \"/rt/libbezel_runtime.a\" "
+           "\"-lstdc++\" \"-lgcc\" \"-lc\" \"" + g + "/crtend.o\"" + extra +
+           "\n";
+}
+
+DirectLinkRecipe derive(const std::string& text) {
+    DirectLinkRecipe r = bezel::test::aot_detail::deriveDirectLinkRecipe(
+        text, "/rt/libbezel_runtime.a");
+    if (r.usable) r.linkerVersion = "LLD 23.1.6";
+    return r;
+}
+
+}  // namespace direct_link
+
+// The expansion is parsed into an argv with the two per-link slots and nothing
+// else abstracted: the runtime archive's PATH (keyed by content) is the one path
+// the signature hides.
+BEZEL_TEST(aot_cache_key, direct_link_recipe_is_the_expanded_linker_line) {
+    namespace dl = direct_link;
+    const auto r = dl::derive(dl::dashOutput());
+    BEZEL_EXPECT_TRUE(r.usable);
+    if (!r.usable) return;
+    BEZEL_EXPECT_EQ(r.argv.front(), std::string("/usr/bin/ld.lld"));
+    const auto argv = bezel::test::aot_detail::directLinkArgv(r, "/w/a.o", "/w/a.out");
+    int objs = 0, exes = 0;
+    for (const std::string& a : argv) {
+        objs += (a == "/w/a.o");
+        exes += (a == "/w/a.out");
+        BEZEL_EXPECT_TRUE(a != dl::kDirectObjSlot && a != dl::kDirectExeSlot);
+    }
+    BEZEL_EXPECT_EQ(objs, 1);
+    BEZEL_EXPECT_EQ(exes, 1);
+    const std::string sig = bezel::test::aot_detail::directLinkRecipeSignatureFor(r);
+    BEZEL_EXPECT_TRUE(sig.find("<RUNTIME>") != std::string::npos);
+    BEZEL_EXPECT_TRUE(sig.find("/rt/libbezel_runtime.a") == std::string::npos);
+    BEZEL_EXPECT_TRUE(sig.find("crtbegin.o") != std::string::npos);
+}
+
+// A recipe that EXPANDS differently must miss the link cache: another gcc
+// version directory, another crt, another linker build, another flag. Each is a
+// distinct K2 key; so is the clang-driver recipe for the same program.
+BEZEL_TEST(aot_cache_key, direct_link_key_moves_when_the_expansion_moves) {
+    namespace dl = direct_link;
+    using bezel::test::aot_detail::directLinkRecipeSignatureFor;
+    const auto base = dl::derive(dl::dashOutput());
+    BEZEL_EXPECT_TRUE(base.usable);
+    const std::string sigBase = directLinkRecipeSignatureFor(base);
+    auto key = [](const std::string& recipe) {
+        return composeLinkKey(ident(9), ident(1), recipe, kToolchain);
+    };
+    const dl::DirectLinkRecipe gcc17 = dl::derive(dl::dashOutput("17"));
+    const dl::DirectLinkRecipe flag = dl::derive(dl::dashOutput("16", "/usr/bin/ld.lld", "crt1.o",
+                                                " \"--gc-sections\""));
+    dl::DirectLinkRecipe newLldMut = base;
+    newLldMut.linkerVersion = "LLD 24.0.0";
+    const dl::DirectLinkRecipe& newLld = newLldMut;
+    for (const dl::DirectLinkRecipe* other : {&gcc17, &flag, &newLld}) {
+        BEZEL_EXPECT_TRUE(other->usable);
+        if (!other->usable) continue;
+        const std::string sig = directLinkRecipeSignatureFor(*other);
+        BEZEL_EXPECT_TRUE(sig != sigBase);
+        BEZEL_EXPECT_TRUE(key(sig) != key(sigBase));
+    }
+    BEZEL_EXPECT_TRUE(key(sigBase) != key(Driver::linkRecipeSignature(false)));
+    BEZEL_EXPECT_TRUE(sigBase.rfind("direct;", 0) == 0);
+}
+
+// THE WIRING: computeLinkKey must use the direct recipe for a build that links
+// directly, and the clang-driver recipe for the ones that cannot (sanitized).
+BEZEL_TEST(aot_cache_key, link_key_uses_the_direct_recipe_exactly_when_linking_directly) {
+    namespace ad = bezel::test::aot_detail;
+    const ad::BuildIdentity& id = ad::buildIdentity();
+    if (!id.usable || !id.splitUsable) return;   // no split cache here: no K2
+    CodegenOptions plain, asan;
+    asan.sanitizeAddress = true;
+    const Digest obj = ident(9);
+    const std::string kPlain = ad::computeLinkKey(obj, plain);
+    const std::string kAsan = ad::computeLinkKey(obj, asan);
+    BEZEL_EXPECT_TRUE(!kPlain.empty() && !kAsan.empty());
+    // A sanitized link goes through the clang driver: its own recipe.
+    BEZEL_EXPECT_EQ(kAsan, composeLinkKey(obj, id.runtime,
+                                          Driver::linkRecipeSignature(true),
+                                          id.toolchain));
+    const std::string viaDriver = composeLinkKey(
+        obj, id.runtime, Driver::linkRecipeSignature(false), id.toolchain);
+    if (ad::useDirectLink(plain)) {
+        BEZEL_EXPECT_EQ(kPlain,
+                        composeLinkKey(obj, id.runtime,
+                                       ad::directLinkRecipeSignature(),
+                                       id.toolchain));
+        BEZEL_EXPECT_TRUE(kPlain != viaDriver);
+    } else {
+        BEZEL_EXPECT_EQ(kPlain, viaDriver);   // the fallback keys on the driver recipe
+    }
+}
+
+// FALLBACK: a line of an unknown shape is NOT usable, and an unusable recipe
+// (or a sanitized / self-contained build, or the kill switch) never links
+// directly. Each row names the shape that must be refused.
+BEZEL_TEST(aot_cache_key, direct_link_falls_back_when_the_expansion_is_not_understood) {
+    namespace dl = direct_link;
+    namespace ad = bezel::test::aot_detail;
+    BEZEL_EXPECT_TRUE(dl::derive(dl::dashOutput()).usable);
+    // no linker line at all
+    BEZEL_EXPECT_TRUE(!dl::derive("clang version 23\nTarget: x\n").usable);
+    BEZEL_EXPECT_TRUE(!dl::derive("").usable);
+    // not lld (an unqualified or another linker)
+    BEZEL_EXPECT_TRUE(!dl::derive(dl::dashOutput("16", "/usr/bin/ld")).usable);
+    BEZEL_EXPECT_TRUE(!dl::derive(dl::dashOutput("16", "/usr/bin/ld.mold")).usable);
+    BEZEL_EXPECT_TRUE(!dl::derive(dl::dashOutput("16", "ld.lld")).usable);
+    // no crt1.o
+    BEZEL_EXPECT_TRUE(!dl::derive(dl::dashOutput("16", "/usr/bin/ld.lld", "Scrt1.o")).usable);
+    // a sanitizer runtime in the line
+    BEZEL_EXPECT_TRUE(!dl::derive(dl::dashOutput(
+        "16", "/usr/bin/ld.lld", "crt1.o",
+        " \"/usr/lib/clang/23/lib/linux/libclang_rt.asan.a\"")).usable);
+    // no -o slot / object slot
+    {
+        std::string t = dl::dashOutput();
+        const auto at = t.find(dl::kDirectObjSlot);
+        t.replace(at, std::strlen(dl::kDirectObjSlot), "other.o");
+        BEZEL_EXPECT_TRUE(!dl::derive(t).usable);
+    }
+    // clang reporting an error
+    BEZEL_EXPECT_TRUE(!dl::derive("clang: error: unknown argument: '-foo'\n" +
+                                  dl::dashOutput()).usable);
+    // not a quoted-token line
+    BEZEL_EXPECT_TRUE(!dl::derive(" ld.lld -o x y.o\n").usable);
+
+    dl::DirectLinkRecipe good = dl::derive(dl::dashOutput());
+    const dl::DirectLinkRecipe bad = dl::derive("");
+    BEZEL_EXPECT_TRUE(ad::directLinkChosen(good, /*disabled=*/false, false, false));
+    BEZEL_EXPECT_TRUE(!ad::directLinkChosen(bad, false, false, false));
+    BEZEL_EXPECT_TRUE(!ad::directLinkChosen(good, /*disabled=*/true, false, false));
+    BEZEL_EXPECT_TRUE(!ad::directLinkChosen(good, false, /*sanitize=*/true, false));
+    BEZEL_EXPECT_TRUE(!ad::directLinkChosen(good, false, false, /*selfContained=*/true));
+}
+
+// END-TO-END: the object links and RUNS through BOTH recipes — the direct
+// ld.lld link and the clang-driver link the harness falls back to — and the
+// program behaves the same. (split_build_matches_the_combined_build_byte_for_byte
+// below additionally pins the direct product byte-equal to the shipping link.)
+BEZEL_TEST(aot_cache_key, direct_and_driver_links_both_link_and_run) {
+    namespace ad = bezel::test::aot_detail;
+    const std::string dir = ad::makeWorkDir();
+    BEZEL_EXPECT_TRUE(!dir.empty());
+    if (dir.empty()) return;
+    ad::WorkDir cleanup{dir};
+    const std::string src = dir + "/prog.bzl";
+    { std::ofstream os(src, std::ios::binary); os << kSourceDistinct; }
+    CodegenOptions opts;
+    const std::string obj = dir + "/prog.o", ccErr = dir + "/cc.err";
+    BEZEL_EXPECT_TRUE(ad::forkedCompileObject(src, obj, opts, ccErr).outcome ==
+                      ad::CompileOutcome::Ok);
+
+    auto linkAndRun = [&](bool direct, const std::string& exe) {
+        const auto st = ad::forkedLinkVia(direct, obj, exe, opts, ccErr);
+        BEZEL_EXPECT_TRUE(st.outcome == ad::CompileOutcome::Ok);
+        if (st.outcome != ad::CompileOutcome::Ok) return -1;
+        const int rc = std::system(exe.c_str());
+        return WIFEXITED(rc) ? WEXITSTATUS(rc) : -2;
+    };
+    BEZEL_EXPECT_EQ(linkAndRun(false, dir + "/via_driver"), 42);
+    if (ad::directLinkRecipe().usable) {
+        BEZEL_EXPECT_EQ(linkAndRun(true, dir + "/via_ld_lld"), 42);
+        std::cout << "    direct link: " << ad::directLinkRecipe().argv.front()
+                  << " (" << ad::directLinkRecipe().argv.size() << " args)\n";
+    } else {
+        std::cout << "    (direct recipe unusable here: "
+                  << ad::directLinkRecipe().why << ")\n";
+    }
+    // And the real chooser, for a plain build, picks one of the two and works.
+    BEZEL_EXPECT_TRUE(ad::forkedLink(obj, dir + "/chosen", opts, ccErr).outcome ==
+                      ad::CompileOutcome::Ok);
 }
 
 // ---------------------------------------------------------------------------
