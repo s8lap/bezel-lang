@@ -256,7 +256,17 @@ class Citations(unittest.TestCase):
                           'the reason for `%s` does not name its own §-citation'
                           % head)
         for head in ("Math", "FileStream", "LinkedList", "Shared",
-                     "TimeoutException"):
+                     "JsonDeserializer"):
+            # fix #10598: the sample named `TimeoutException`, whose
+            # NO_OPINION entry fix #8552 (#31.4) RETIRED — the `inner:
+            # Exception` position of its two-argument constructor is
+            # TRANSCRIBED now, so the table carries a type opinion there and
+            # the head has no no-opinion position left.  The entry must not
+            # be re-added: `compare()` skips a NO_OPINION position, which
+            # would stop the §7.3 nullability of that position from being
+            # checked.  `JsonDeserializer` takes its place — a
+            # CONSTRUCTOR position whose reason names its own §-citation,
+            # exactly as `TimeoutException`'s did.
             reasons = [r for k, r in c.NO_OPINION.items() if k[0] == head]
             self.assertTrue(reasons, 'the head `%s` has no reason' % head)
             doc, number, _kind = c.BLOCK_CITATIONS[head]

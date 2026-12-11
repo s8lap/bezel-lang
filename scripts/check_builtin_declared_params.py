@@ -405,6 +405,40 @@ BLOCK_CITATIONS = {
     "UInt16": ("stdlib", "9.1", "mentions"),
     "UInt32": ("stdlib", "9.1", "mentions"),
     "UInt64": ("stdlib", "9.1", "mentions"),
+    # fix #10598: the built-in exception types fix #8552 added to the
+    # KNOWN-UNCOVERED list — their §-numbers are printed too, so they are
+    # citations as much as the covered ones' are, and the map is the ONE
+    # source of truth their reasons derive from.
+    #
+    # The five the STANDARD LIBRARY DECLARES are cited at the section that
+    # declares them; the five the standard library's §7.5 ("IO exception
+    # types") names are cited there; the thirteen the language
+    # specification's §31.4 ("Standard exception types") names are cited
+    # there — which is also the section that states the RULE their rows are
+    # transcribed from.
+    "ChannelClosedException": ("stdlib", "6.9", "declares"),
+    "ChannelFullException": ("stdlib", "6.9", "declares"),
+    "DomainFaultedException": ("stdlib", "6.8", "declares"),
+    "SerializationException": ("stdlib", "2.15", "declares"),
+    "TypeInitializationException": ("stdlib", "2.17", "declares"),
+    "IOException": ("stdlib", "7.5", "mentions"),
+    "FileNotFoundException": ("stdlib", "7.5", "mentions"),
+    "DirectoryNotFoundException": ("stdlib", "7.5", "mentions"),
+    "EndOfStreamException": ("stdlib", "7.5", "mentions"),
+    "PathTooLongException": ("stdlib", "7.5", "mentions"),
+    "ArgumentNullException": ("spec", "31.4", "mentions"),
+    "ArithmeticException": ("spec", "31.4", "mentions"),
+    "DisposedAccessException": ("spec", "31.4", "mentions"),
+    "DivideByZeroException": ("spec", "31.4", "mentions"),
+    "FormatException": ("spec", "31.4", "mentions"),
+    "IndexOutOfRangeException": ("spec", "31.4", "mentions"),
+    "InvalidOperationException": ("spec", "31.4", "mentions"),
+    "MatchFailureException": ("spec", "31.4", "mentions"),
+    "NotImplementedException": ("spec", "31.4", "mentions"),
+    "NullReferenceException": ("spec", "31.4", "mentions"),
+    "OperationCanceledException": ("spec", "31.4", "mentions"),
+    "OverflowException": ("spec", "31.4", "mentions"),
+    "StackOverflowException": ("spec", "31.4", "mentions"),
 }
 
 # The name a head's DECLARATION spells — the class name the block ends with.
@@ -938,14 +972,31 @@ KNOWN_UNCOVERED_RULE_HEADS = (
     "TypeInitializationException",
 )
 
+# fix #10598: the reason below used to HARD-CODE "spec §31.4" for every one
+# of these heads — so it named a section that is not the head's OWN
+# §-citation, and `BLOCK_CITATIONS` carried no entry for the head at all
+# (the gate's own `test_the_reasons_derive_their_sections_from_the_map`
+# read `BLOCK_CITATIONS[head]` and died with a `KeyError`).
+#
+# So the reason now DERIVES both of its §-numbers the way every other
+# reason does: `{sec}` is the head's own §-citation, which `check_citations`
+# verifies against the documents, and `{exceptions}` is the §31.4 RULE the
+# rows are transcribed from, which `check_citations` verifies too.
+_KNOWN_UNCOVERED_RULE_REASON = (
+    "{sec} names this built-in exception type, but the type's own "
+    "DECLARATION shows no constructor — {exceptions} gives every built-in "
+    "exception type whose declaration shows no constructor exactly "
+    "`Exception`'s three constructor forms — so the table's rows for it are "
+    "transcribed from that RULE and not from a declaration block this "
+    "checker parses; the head's rows are NOT checked")
+
+_KNOWN_UNCOVERED_RULE_REASONS = _bind(
+    dict((head, _KNOWN_UNCOVERED_RULE_REASON)
+         for head in KNOWN_UNCOVERED_RULE_HEADS))
+
 for _rule_head in KNOWN_UNCOVERED_RULE_HEADS:
     KNOWN_UNCOVERED_HEADS.setdefault(
-        _rule_head,
-        "spec §31.4 gives this built-in exception type exactly `Exception`'s "
-        "three constructor forms, because its declaration shows no "
-        "constructor — so the table's rows for it are transcribed from that "
-        "RULE and not from a declaration block this checker parses; the "
-        "head's rows are NOT checked")
+        _rule_head, _KNOWN_UNCOVERED_RULE_REASONS[_rule_head])
 
 
 def die(msg, code=2):
@@ -1810,6 +1861,14 @@ SELF_TEST_MUTATIONS = [
     ("Exception", "", 2, 0, ("extra", "int")),
     ("ArgumentException", "", 2, 0, ("extra", "int")),
     ("ExceptionInfo", "", 3, 0, ("extra", "int")),
+    # fix #10598: the two heads fix #8552 added to the COVERED set — one
+    # whose declaration the standard library spells (stdlib §4.8) and one
+    # the specification spells (spec §31.4).  A covered block with no
+    # mutation can be silently wrong, so each carries one: the `message:
+    # string` parameter of the one-argument constructor is re-typed as an
+    # `int`, and the checker must DETECT it and NAME the member.
+    ("KeyNotFoundException", "", 1, 0, ("extra", "int")),
+    ("ContractViolationException", "", 1, 0, ("extra", "int")),
     # fix #7499: the §22.5 NAME column — the column the checker used not to
     # compare at all.  A corrupted name must be DETECTED, and the error must
     # NAME the member and the column.
