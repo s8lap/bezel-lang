@@ -10914,12 +10914,24 @@ void ExprTC::checkGenericMethodConstraints(
                     (bound->headName() == "ISerializable" ||
                      bound->headName() == "IDeserializable")) {
                     const std::string iface(bound->headName());
-                    if (argRef->kind == TypeRef::Kind::Named &&
-                        argDecl &&
-                        argDecl->kind !=
-                            ast::TypeDeclKind::Interface &&
-                        !inheritsBuiltinInterface(argDecl,
-                                                  iface)) {
+                    // fix #10531 (spec §14.2 *Interface conformance*, v0.361):
+                    // the CONFORMANCE half of this arm is the SHARED
+                    // predicate `candidateConformsToDeclLessBuiltinIface`
+                    // (sema/TypeBoundConformance.hpp), which the type NAMING
+                    // site (`Resolver::checkOneConstraint`,
+                    // src/sema/TypeResolution_Checks.cpp) reads too — so the
+                    // two sites cannot drift, and the SAME candidate gets the
+                    // SAME answer wherever it is supplied.
+                    //
+                    // BEFORE THE FIX this arm asked the question itself
+                    // (`inheritsBuiltinInterface`), and the naming site had
+                    // NO answer for it at all: `Repo<PlainRec>` at
+                    // `where T: ISerializable` was ACCEPTED where
+                    // `Helper.Make<PlainRec>()` at the same bound was
+                    // REFUSED — and §14.1 requires the two to agree.
+                    if (candidateConformsToDeclLessBuiltinIface(
+                            argRef, bound) ==
+                        DeclLessBuiltinIfaceConformance::Rejects) {
                         report(iface);
                         continue;
                     }

@@ -14119,24 +14119,116 @@ DeclLessBuiltinIfaceConformance candidateConformsToDeclLessBuiltinIface(
     // of the reserved built-in interface heads.
     if (bound->kind != TypeRef::Kind::Named || bound->declaration)
         return DeclLessBuiltinIfaceConformance::Defer;
-    if (bound->nullable || bound->isResolvedTypeParam())
+    if (bound->isResolvedTypeParam())
         return DeclLessBuiltinIfaceConformance::Defer;
     const std::string_view head = bound->headName();
     if (!common::isBuiltinInterfaceHead(head))
         return DeclLessBuiltinIfaceConformance::Defer;
-    // The SERIALIZATION vocabulary has its own owner: #2349's stdlib §2.14 /
-    // §2.15 arm at the CALL site decides `ISerializable` / `IDeserializable`
-    // by the candidate's own declaration and by its recognized factory, and
-    // the naming site's answer for that pair is a separate question.
-    // Deferring keeps the two sites from answering the same bound
-    // differently.
-    if (head == "ISerializable" || head == "IDeserializable")
+    // A NULLABLE BOUND — `where T: ISerializable?` — is §14.2's own
+    // DECLARATION error ("A bound naming any other type — a primitive,
+    // `string`, a record, an enum, a choice, a function type, an inline
+    // array, or a nullable type — is a compile error at the declaration"),
+    // which this compiler does not enforce. The CONFORMANCE question itself
+    // does not depend on the bound's nullability — "does T conform to
+    // ISerializable?" is the same question whether the bound is spelled
+    // `ISerializable` or `ISerializable?` — and the CALL site's own arm
+    // (#2349's stdlib §2.14 / §2.15 arm) DECIDED the candidate at such a
+    // bound. So the two SERIALIZATION heads are answered here even at a
+    // nullable bound, and every OTHER head keeps its deferral unchanged.
+    //
+    // fix #10531 (§14.2, v0.361): this exemption is what keeps the CALL
+    // site's verdicts UNCHANGED by the routing — without it, a candidate at
+    // `where T: ISerializable?` would flip from REFUSED to ADMITTED at the
+    // call site.
+    if (bound->nullable && head != "ISerializable" &&
+        head != "IDeserializable")
         return DeclLessBuiltinIfaceConformance::Defer;
-    // The CANDIDATE: a CONCRETE Named ref. A NULLABLE argument satisfies no
-    // type bound (§14.2), and the nullable shape's own conformance question
-    // is a separate defect (#10500) — so it defers here.
-    if (arg->kind != TypeRef::Kind::Named || arg->nullable)
+    // The CANDIDATE: a CONCRETE Named ref.
+    //
+    // fix #10531 (spec §14.2 *Type bounds*, v0.361): "A type-bound constraint
+    // — naming a class or interface — implies non-null T ... a class or
+    // interface bound admits only non-nullable substitutions". So a NULLABLE
+    // argument satisfies NO type bound — but at the two SERIALIZATION heads it
+    // is ANSWERED here rather than deferred, because §14.2's answer for it is
+    // already decided: a nullable argument that lists neither head does not
+    // conform, and one that does is admitted (a pre-existing gap of the #10500
+    // kind, unchanged here). Every OTHER head keeps its deferral — the
+    // nullable shape's own conformance question there is a separate defect
+    // (#10500), and a refusal needs a DECIDED answer, never a guess.
+    //
+    // WHY THE SERIALIZATION HEADS ARE THE EXCEPTION. The deferral for a
+    // nullable argument sat BEFORE the serialization arm below, so the CALL
+    // site — which now asks this shared predicate — fell through to
+    // ADMISSION: `Helper.Make<PlainRec?>()` at `where T: ISerializable`
+    // compiled where the base REFUSED it, and `Json.ToText(x)` over
+    // `x: PlainRec?` ran and printed an empty line. §14.1 (*Instantiation and
+    // its site*) requires the two sites to agree, and the base's own answer at
+    // the call site was a REFUSAL for such a candidate.
+    if (arg->kind != TypeRef::Kind::Named ||
+        (arg->nullable && head != "ISerializable" &&
+         head != "IDeserializable"))
         return DeclLessBuiltinIfaceConformance::Defer;
+    // fix #10531 (spec §14.2 *Interface conformance* rules 1, 2, 4 and 7, stdlib
+    // §2.14 / §2.15, v0.361): the SERIALIZATION vocabulary is DECIDED here,
+    // and not deferred to a second copy of this question.
+    //
+    // stdlib §2.14 / §2.15 declare `ISerializable` / `IDeserializable` as the
+    // capability interfaces a serializable type DECLARES, and §9.8 reads a
+    // type's conformance from its OWN declaration ("synthesis for a type that
+    // declares conformance"). So a DECLARED candidate conforms to the
+    // serialization head exactly when it LISTS that head — in its own
+    // inheritance clause, or through a user base that lists it (§14.2 rules
+    // 1, 2, 4 and 7: "lists I (or any interface extending I) in its
+    // inheritance clause") — and a candidate that lists neither does NOT
+    // conform.
+    //
+    // THE DEFECT THIS ANSWERS. The CALL site owned the question in an arm of
+    // its own (#2349's stdlib §2.14 / §2.15 arm) and the NAMING site had no
+    // answer for it at all, so the SAME candidate got OPPOSITE verdicts at the
+    // two sites: `Repo<PlainRec>` at `where T: ISerializable` was ACCEPTED
+    // where `Helper.Make<PlainRec>()` at the same bound was REFUSED — and
+    // §14.1 (*Instantiation and its site*) requires the two to agree ("Wherever
+    // a rule of this specification fires at the instantiation site ... it fires
+    // at every such site"). A generic BODY bounded `where T: ISerializable`
+    // could therefore call `value.Serialize(s)` on a candidate that has no
+    // such member.
+    //
+    // The walk is this file's own §14.2 walk
+    // (`candidateListsBuiltinIfaceExtending`), which for these two heads is
+    // the CALL site's own `inheritsBuiltinInterface` answer: no built-in
+    // interface extends `ISerializable` or `IDeserializable` (the standard
+    // library's extension edges are the collection family and the disposal
+    // family), so the "or any interface extending I" half adds nothing here.
+    //
+    // THE SHAPES THIS ARM DOES NOT DECIDE DEFER, exactly as the CALL site's
+    // own arm did — a refusal needs a DECIDED answer, never a guess:
+    //
+    //   * a PRIMITIVE — §14.2 rule 5's answer (#1867 / #8796 / #10486);
+    //   * a TYPE PARAMETER — §14.2 rule 6's answer;
+    //   * an INTERFACE candidate — §14.2 rule 3 asks about an interface's own
+    //     extension chain, and the CALL site never refused an interface
+    //     candidate here; routing the two sites through ONE predicate must
+    //     not change the CALL site's verdicts, so the rule-3 question at
+    //     these two heads stays open (filed separately);
+    //   * a STDLIB VALUE BUILTIN — no stdlib value builtin lists the
+    //     serialization heads (stdlib §2.5 / §2.6 / §6.1 / §9.8 / §10.0), and
+    //     the compiler's own declaration-less shape carries no inheritance
+    //     clause to read;
+    //   * a DECLARATION-LESS candidate — a built-in generic (`Array<int>`),
+    //     which lists no user interface at all (§14.2 rule 1 reads the
+    //     candidate's own declaration, and it has none).
+    if (head == "ISerializable" || head == "IDeserializable") {
+        const TypeSymbol* decl = arg->declaration;
+        if (!decl || isStdlibValueBuiltinType(arg)) {
+            return DeclLessBuiltinIfaceConformance::Defer;
+        }
+        if (decl->kind == ast::TypeDeclKind::Interface) {
+            return DeclLessBuiltinIfaceConformance::Defer;
+        }
+        return candidateListsBuiltinIfaceExtending(decl, head)
+                   ? DeclLessBuiltinIfaceConformance::Conforms
+                   : DeclLessBuiltinIfaceConformance::Rejects;
+    }
     // A STDLIB VALUE BUILTIN — a compiler-intrinsic value type the standard
     // library declares as a `public record` (§14.2 rule 2, read at the
     // standard library's own declaration).

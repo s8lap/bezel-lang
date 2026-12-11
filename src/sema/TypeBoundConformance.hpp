@@ -240,10 +240,51 @@ StdlibValueBuiltinIfaceConformance stdlibValueBuiltinConformsToBuiltinIface(
 //     (§14.2 rule 5 — the primitives' own standard-library declarations,
 //     #1867 / #8796 / #10486), a TYPE PARAMETER (rule 6), a FUNCTION TYPE /
 //     INLINE ARRAY / UNIT type (#10104 / #10139), a NULLABLE argument (§14.2
-//     admits no nullable argument at a type bound — #10500), a built-in
-//     generic (`Array<int>` — the compiler's own collection table), or the
-//     SERIALIZATION vocabulary (`ISerializable` / `IDeserializable`, which
-//     #2349's stdlib §2.14 / §2.15 arm owns at the call site).
+//     admits no nullable argument at a type bound — #10500 — so a nullable
+//     argument defers at every head BUT the two serialization heads, which
+//     answer it: fix #10531), a built-in
+//     generic (`Array<int>` — the compiler's own collection table), or — at
+//     the SERIALIZATION heads (`ISerializable` / `IDeserializable`) — an
+//     INTERFACE candidate, a STDLIB VALUE BUILTIN or a DECLARATION-LESS
+//     candidate (fix #10531).
+//
+// THE SERIALIZATION VOCABULARY (fix #10531, stdlib §2.14 / §2.15, §9.8,
+// v0.361). `ISerializable` and `IDeserializable` are DECIDED here, by
+// §14.2's rules 1, 2, 4 and 7 — the candidate's OWN declaration's
+// inheritance clause: a DECLARED candidate conforms exactly when it LISTS
+// that head (in its own inheritance clause or through a user base), and a
+// candidate that lists neither does NOT conform. The two §14.2 sites
+// therefore agree: the type NAMING site refuses `Repo<PlainRec>` at
+// `where T: ISerializable` exactly as the type-argument CALL site refuses
+// `Helper.Make<PlainRec>()` at the same bound, which §14.1 (*Instantiation
+// and its site*) requires. Before this, the CALL site asked the question in
+// an arm of its own and the NAMING site had no answer for it at all, so the
+// same candidate got opposite verdicts at the two sites.
+//
+// §14.2 rule 3 — an INTERFACE candidate conforms when the bound's head is in
+// the candidate's own extension chain — is NOT decided at the two
+// serialization heads, and is DEFERRED there: the CALL site's own arm never
+// refused an interface candidate, and routing the two sites through ONE
+// predicate must not change the CALL site's verdicts. A candidate that is an
+// interface is therefore admitted at `where T: ISerializable` whether or not
+// it extends the head — a §14.2 rule-3 gap, filed separately.
+//
+// A NULLABLE BOUND (`where T: ISerializable?`) is a §14.2 DECLARATION error
+// this compiler does not enforce, and the conformance question does not
+// depend on the bound's nullability — so the two serialization heads are
+// answered even at such a bound, which is what keeps the CALL site's verdicts
+// unchanged by the routing (fix #10531).
+//
+// A NULLABLE ARGUMENT at one of the two serialization heads is ANSWERED too,
+// for the same reason (§14.2 *Type bounds*: "a class or interface bound
+// admits only non-nullable substitutions"): the deferral for a nullable
+// argument sat BEFORE the serialization arm, so the CALL site — which asks
+// this shared predicate — fell through to ADMISSION, and `Helper.Make<PlainRec?>()`
+// at `where T: ISerializable` compiled where the base REFUSED it. The answer
+// is the base's own: a nullable argument whose declaration lists neither head
+// does not conform (REFUSED), and one whose declaration lists the head is
+// admitted — a pre-existing gap of the #10500 kind, left unchanged here
+// (fix #10531).
 //
 // THE BUILT-IN INTERFACE HIERARCHY. §14.2 rule 1 admits a class that "lists I
 // (or any interface extending I) in its inheritance clause" — and the
