@@ -38433,6 +38433,16 @@ static bool isBuiltinObjectFunctionElementStore(const ast::Expr* callee,
         row = m == "Push" && i == 0;
     else if (head == "Queue")
         row = m == "Enqueue" && i == 0;
+    // #10583 (§28.9 / §28.11, v0.361): the `LinkedList<Object>` element slot
+    // is the same shared-reference slot in the NODE-BACKED family: the store
+    // takes a reference of its own (`llist_node_alloc`, the occupant-tested
+    // take) and the list's free gives it back. The rows are the list's
+    // inserts: `AddFirst` / `AddLast` take the item at position 0,
+    // `AddBefore` / `AddAfter` take it at position 1 (position 0 is the
+    // anchor node).
+    else if (head == "LinkedList")
+        row = ((m == "AddFirst" || m == "AddLast") && i == 0) ||
+              ((m == "AddBefore" || m == "AddAfter") && i == 1);
     return row;
 }
 
@@ -75653,6 +75663,10 @@ llvm::Value* Emitter::materializeHeapCollectionLiteralImpl(
         stampOwningLlistElemDisposer(ll, er,
                                      common::isOwningPrefixedName(
                                          collTy->headName()));
+        // #10583 (§28.9 / §28.11, v0.361): a `LinkedList<Object>` literal pairs
+        // the function values it holds (stamped while still empty), exactly as
+        // the array-backed `Array<Object>` literal does (lane C).
+        emitLlistObjFnStamp(ll, collTy);
         // fix #8533 (§28.5 / §28.11, v0.357): the erased-disposal record.
         stampErasedDisposalRecord(ll, collTy, /*onlyIfUnset=*/false);
         auto* addFn = declareC("bz_llist_add_last", ptrTy(),
@@ -75694,6 +75708,10 @@ llvm::Value* Emitter::materializeHeapCollectionLiteralImpl(
             llvm::AllocaInst* slot = entryAlloca(ev->getType());
             builder_.CreateStore(ev, slot);
             builder_.CreateCall(addFn, {ll, slot, builder_.getInt64(es)});
+            // #10583 (§28.9 / §28.11, v0.361): a fresh producer's reference
+            // becomes the stamped `LinkedList<Object>` slot's — the array
+            // literal's lane-C hand-off, for the node-backed family.
+            emitLlistObjFnStoreHandoff(ll, ev, collTy, elemPtr.get());
         }
         return ll;
     }

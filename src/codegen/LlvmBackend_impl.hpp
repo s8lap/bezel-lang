@@ -18522,6 +18522,20 @@ private:
     void emitSeqObjFnStoreHandoff(llvm::Value* coll, llvm::Value* v,
                                   const sema::TypeRef* collTy,
                                   const ast::Expr* arg);
+    // #10583 (§28.9 / §28.11, v0.361): the OBJECT pairing of a NODE-BACKED
+    // list (`LinkedList<Object>`, runtime `bz_llist_objfn_pair`, stamp value
+    // 2): the array-backed family's pairing (lane C's `bz_seq_objfn_pair`)
+    // never reaches it, because a linked list's payload lives in the NODE,
+    // not in an array slot. Like lane C's stamp, the stamp decides the
+    // runtime's take and give-back and these only gate codegen's precision
+    // steps. Defined in LlvmBackend_ElementPolicy.cpp.
+    bool isLlistObjFnSlotPaired(const sema::TypeRef* collTy) const;
+    void emitLlistObjFnStamp(llvm::Value* coll, const sema::TypeRef* collTy);
+    // The hand-off half of a store of `v` (spelled `arg`, a FUNCTION-typed
+    // source boxed at the `Object` slot) into a stamped linked list.
+    void emitLlistObjFnStoreHandoff(llvm::Value* coll, llvm::Value* v,
+                                    const sema::TypeRef* collTy,
+                                    const ast::Expr* arg);
     // The compare step of a scan of a stamped `coll` (`existing` read
     // through the `_tracked` twin, compared with `item` by the occupant's
     // `Equals`): a function-value `item` reaching a user `Equals` lends the

@@ -949,6 +949,68 @@ void Emitter::emitSeqObjFnStoreHandoff(llvm::Value* coll, llvm::Value* v,
                         {coll, v});
 }
 
+// #10583 (§28.9 / §28.11, v0.361): the `Object`-typed element slot of a
+// NODE-BACKED list (`LinkedList<Object>`). The array-backed family's pairing
+// (lane C's `bz_seq_objfn_pair`, the occupant test `bz_obj_is_fnval`) never
+// reaches it: a linked list's payload lives in the NODE, not in an array
+// slot, so the pairing has to be built for the node family
+// (`bz_llist_objfn_pair`, stamp value 2).
+//
+// §28.11's element-slot policy gives a runtime-managed reference the same
+// rule in every collection family — "shared references": the slot stores the
+// reference, the removal removes it, the collection's `Dispose()` gives it
+// back invisibly — so the node family answers the same as the array one.
+bool Emitter::isLlistObjFnSlotPaired(const sema::TypeRef* collTy) const {
+    if (!collTy || collTy->kind != sema::TypeRef::Kind::Named ||
+        collTy->declaration || collTy->genericArgs.size() != 1)
+        return false;
+    if (collTy->headName() != "LinkedList") return false;
+    const sema::TypeRef* el = collTy->genericArgs[0];
+    return el && el->kind == sema::TypeRef::Kind::Primitive &&
+           el->primitive == sema::PrimitiveType::Object;
+}
+
+void Emitter::emitLlistObjFnStamp(llvm::Value* coll,
+                                   const sema::TypeRef* collTy) {
+    if (!coll || !coll->getType()->isPointerTy() ||
+        !isLlistObjFnSlotPaired(collTy))
+        return;
+    builder_.CreateCall(
+        declareC("bz_llist_objfn_pair", llvm::Type::getVoidTy(llvm_),
+                 {ptrTy()}),
+        {coll});
+}
+
+// The hand-off half of a store of `v` (spelled `arg`, a FUNCTION-typed
+// source boxed at the `Object` slot) into a stamped linked list: a FRESH
+// producer's reference becomes the slot's (`bz_llist_objfn_adopt`), a bare
+// closure LOCAL that releases its own at its scope end re-counts the slot's
+// reference as one the value always had (`bz_llist_objfn_relieved`).
+void Emitter::emitLlistObjFnStoreHandoff(llvm::Value* coll, llvm::Value* v,
+                                          const sema::TypeRef* collTy,
+                                          const ast::Expr* arg) {
+    if (!arg || !coll || !v || !coll->getType()->isPointerTy() ||
+        !v->getType()->isPointerTy() || !isLlistObjFnSlotPaired(collTy))
+        return;
+    const sema::TypeRef* srcTy = ctx_.exprType(*arg);
+    if (!srcTy || srcTy->kind != sema::TypeRef::Kind::Function) return;
+    if (protoStealTemp(v)) {
+        builder_.CreateCall(
+            declareC("bz_llist_objfn_adopt", llvm::Type::getVoidTy(llvm_),
+                     {ptrTy(), ptrTy()}),
+            {coll, v});
+        return;
+    }
+    // A bare closure LOCAL that releases its own reference at its scope end
+    // (the escape walk's relief): the slot's reference is re-counted as one
+    // the value always had, so the local may release its own.
+    if (!isOwnedFnLocalRead(arg)) return;
+    builder_.CreateCall(
+        declareC("bz_llist_objfn_relieved", llvm::Type::getVoidTy(llvm_),
+                 {ptrTy(), ptrTy()}),
+        {coll, v});
+}
+
 // #9543 lane C (§28.9 / §8.1, v0.361): the dictionary twin of the
 // `Array<Object>` pairing above — an `Object` VALUE or KEY slot of a built-in
 // `Dictionary` / `SortedDictionary`. The runtime stamp tests every occupant

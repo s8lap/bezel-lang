@@ -7114,8 +7114,15 @@ llvm::Value* Emitter::tryLowerLinkedListInstanceCall(const ast::CallExpr& call) 
     // #9543 lane B (§28.9 / §28.11, v0.361): a stamped `LinkedList<F>` node
     // took a reference of its own in the runtime (`llist_node_alloc`); a fresh
     // producer's value hands its reference over to the node.
+    //
+    // #10583 (§28.9 / §28.11, v0.361): the same for a `LinkedList<Object>`'s
+    // `Object`-typed element slot: the node took a reference of its own on a
+    // function-value occupant, and the store's hand-off re-counts it for a
+    // source local that releases its own at its scope end.
     auto llAdoptFn = [&](llvm::Value* v, const ast::Expr* argExpr) {
-        if (!isOwning) emitSeqFnValueStoreHandoff(recv, v, recvTy, argExpr);
+        if (isOwning) return;
+        emitSeqFnValueStoreHandoff(recv, v, recvTy, argExpr);
+        emitLlistObjFnStoreHandoff(recv, v, recvTy, argExpr);
     };
     // fix #2692 / §28.11 / §28.9: the RELEASE half of the same co-ownership, for
     // the removal operations. Every removal below hands the runtime a per-element

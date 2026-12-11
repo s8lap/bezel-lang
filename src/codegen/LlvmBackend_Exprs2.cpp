@@ -11639,6 +11639,10 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                         l, rt->genericArgs.empty() ? nullptr : rt->genericArgs[0],
                         common::isOwningPrefixedName(colName));
                     emitSeqFnValueStamp(l, rt);  // #9543 lane B (§28.9, v0.361)
+                    // #10583 (§28.9 / §28.11, v0.361): a `LinkedList<Object>`'s
+                    // element slot is paired like the array-backed one: the
+                    // stamp is set while the list is still EMPTY.
+                    emitLlistObjFnStamp(l, rt);
                     return l;
                 };
                 if (ne.args.empty() || !ne.args[0].value) return allocEmpty();

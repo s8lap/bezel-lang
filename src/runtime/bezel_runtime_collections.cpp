@@ -3905,10 +3905,27 @@ struct bz_llist_t {
     // #9543 lane B: the function-value pairing of a `LinkedList<F>` — the
     // same three fields, with the same meaning, as `bz_array_t`'s (see
     // *the function VALUE slot of a `Queue<F>`*). Zero is unpaired.
+    //
+    // #10583 (§28.9 / §28.11, v0.361): the same field carries the OBJECT
+    // pairing of a `LinkedList<Object>` (stamp value 2, the array-backed
+    // family's `BZ_SEQ_OBJFN_PAIRED`): the payload lives in the NODE, not in
+    // an array slot, so the array-backed stamp never reaches it and the
+    // pairing has to be built for the node family. Like the array-backed one,
+    // the occupant is only known at run time (a class instance, a string, a
+    // box or a function value's object view), so every take and give-back
+    // tests it (`bz_obj_is_fnval`).
     int8_t  fn_paired;
     int8_t  fn_lent;
     int32_t fn_pins;
 };
+
+// #10583 (§28.9 / §28.11, v0.361): the `Object`-typed ELEMENT slot of a
+// linked list. The array-backed family's twin (lane C's stamp value 2,
+// `BZ_SEQ_OBJFN_PAIRED`): only a function-value occupant holds a reference
+// the slot can pair, so every take and give-back tests the occupant
+// (`bz_obj_is_fnval`) and every other occupant is left exactly as on an
+// unstamped list.
+static const int8_t BZ_LLIST_OBJFN_PAIRED = 2;
 
 static inline void llist_lend(bz_llist_t* l) {
     if (!l || !l->fn_paired) return;
@@ -3931,7 +3948,18 @@ static bz_llist_node_t* llist_node_alloc(bz_llist_t* l, int64_t elem_size,
         memcpy((char*)n + sizeof(bz_llist_node_t), elem, (size_t)elem_size);
     n->owner = l;  // #9543 lane B
     // #9543 lane B: a paired list's slot takes a reference of its own.
-    if (l->fn_paired && elem) bz_dict_fnval_take(*(void* const*)elem);
+    // #10583 (§28.9 / §28.11, v0.361): an `Object`-typed slot pairs only a
+    // function-value occupant (the array-backed family's occupant test), so
+    // every other occupant is stored exactly as on an unstamped list. The
+    // lane-B row (a FUNCTION-typed slot) is unchanged.
+    if (l->fn_paired && elem) {
+        if (l->fn_paired == BZ_LLIST_OBJFN_PAIRED) {
+            void* v = *(void* const*)elem;
+            if (elem_size == 8 && bz_obj_is_fnval(v)) bz_dict_fnval_take(v);
+        } else {
+            bz_dict_fnval_take(*(void* const*)elem);
+        }
+    }
     n->seq = l->next_seq++;  // #869: monotonic insertion order
     l->mod_count++;  // §29.12 / #1232: structural mutation (covers all Add*)
     return n;
@@ -4032,8 +4060,17 @@ static void llist_unlink(bz_llist_t* l, bz_llist_node_t* node,
     l->mod_count++;  // §29.12 / #1232: structural mutation (covers all Remove*/Pop*)
     if (l->fn_paired) {  // #9543 lane B: the slot goes back by the rule
         void* v = llist_node_fn(node);
-        if (v) seq_slot_giveback(llist_is_lent(l), v);
-        dispose_elem = nullptr;
+        // #10583 (§28.9 / §28.11, v0.361): an `Object`-typed slot pairs only a
+        // function-value occupant; every other occupant keeps the caller's
+        // disposer. A paired function value's slot is NULLed, so a disposer
+        // that runs over the remaining occupants cannot reach it.
+        if (v && (l->fn_paired != BZ_LLIST_OBJFN_PAIRED ||
+                  bz_obj_is_fnval(v))) {
+            seq_slot_giveback(llist_is_lent(l), v);
+            if (l->fn_paired == BZ_LLIST_OBJFN_PAIRED)
+                *(void**)((char*)node + sizeof(bz_llist_node_t)) = nullptr;
+        }
+        if (l->fn_paired != BZ_LLIST_OBJFN_PAIRED) dispose_elem = nullptr;
     }
     if (dispose_elem) {
         void* vp = (char*)node + sizeof(bz_llist_node_t);
@@ -4128,6 +4165,17 @@ extern "C" void bz_llist_fnval_pair(void* listp) {
     if (!l || l->count != 0) return;  // only an EMPTY list is stamped
     l->fn_paired = 1;
 }
+// #10583 (§28.9 / §28.11, v0.361): the `Object`-typed element slot of a
+// linked list — the node-backed twin of lane C's `bz_seq_objfn_pair`. The
+// list is stamped while it is still EMPTY, and every take and give-back
+// tests the occupant (`bz_obj_is_fnval`): a function value's object view
+// holds a reference the slot can pair, every other occupant is left exactly
+// as on an unstamped list.
+extern "C" void bz_llist_objfn_pair(void* listp) {
+    auto* l = (bz_llist_t*)listp;
+    if (!l || l->count != 0) return;  // only an EMPTY list is stamped
+    l->fn_paired = BZ_LLIST_OBJFN_PAIRED;
+}
 // The list twins of the queue entry points above (same contracts).
 extern "C" void bz_llist_fnval_adopt(void* listp, void* v) {
     auto* l = (bz_llist_t*)listp;
@@ -4138,6 +4186,27 @@ extern "C" void bz_llist_fnval_relieved(void* listp, void* v) {
     auto* l = (bz_llist_t*)listp;
     if (!l || !v) return;
     seq_fnval_relieved(l->fn_paired != 0, v);
+}
+
+// #10583 (§28.9 / §28.11, v0.361): the hand-off halves of a store into a
+// linked list's `Object`-typed element slot — the node-backed twins of
+// `bz_seq_fnval_adopt` / `bz_seq_fnval_relieved`. A FRESH producer's
+// reference becomes the slot's (the store took an extra one in the runtime);
+// a bare closure LOCAL that releases its own at its scope end re-counts the
+// slot's reference as one the value always had. Both test the OCCUPANT
+// first: an `Object` slot may hold a class instance, a string or a box, and
+// the cell arithmetic is the function value's alone.
+extern "C" void bz_llist_objfn_adopt(void* listp, void* v) {
+    auto* l = (bz_llist_t*)listp;
+    if (!l || l->fn_paired != BZ_LLIST_OBJFN_PAIRED || !v) return;
+    if (!bz_obj_is_fnval(v)) return;  // not a function value: nothing to pair
+    seq_fnval_adopt(v);
+}
+extern "C" void bz_llist_objfn_relieved(void* listp, void* v) {
+    auto* l = (bz_llist_t*)listp;
+    if (!l || l->fn_paired != BZ_LLIST_OBJFN_PAIRED || !v) return;
+    if (!bz_obj_is_fnval(v)) return;  // not a function value: nothing to pair
+    seq_fnval_relieved(/*paired=*/true, v);
 }
 
 void* bz_llist_node_next(void* nodep) {
@@ -4197,9 +4266,19 @@ static void bz_llist_release_contents(bz_llist_t* l,
         const bool lent = llist_is_lent(l);
         for (bz_llist_node_t* p = l->tail; p; p = p->prev) {
             void* v = llist_node_fn(p);
-            if (v) seq_slot_giveback(lent, v);
+            if (!v) continue;
+            // #10583 (§28.9 / §28.11, v0.361): an `Object`-typed slot pairs
+            // only a function-value occupant; every other occupant keeps the
+            // caller's disposer. A paired function value's slot is NULLed, so
+            // the disposer below cannot reach it.
+            if (l->fn_paired != BZ_LLIST_OBJFN_PAIRED ||
+                bz_obj_is_fnval(v)) {
+                seq_slot_giveback(lent, v);
+                if (l->fn_paired == BZ_LLIST_OBJFN_PAIRED)
+                    *(void**)((char*)p + sizeof(bz_llist_node_t)) = nullptr;
+            }
         }
-        dispose_elem = nullptr;
+        if (l->fn_paired != BZ_LLIST_OBJFN_PAIRED) dispose_elem = nullptr;
     }
     // §28.11 (#869): dispose elements in REVERSE-INSERTION order — last-inserted
     // first. The positional tail→head walk only equals reverse-insertion when
