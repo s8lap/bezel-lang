@@ -57,6 +57,15 @@
 // applicable class-slot candidate silently dropped, a pick flip. All three
 // print `1` now.
 //
+// BOUNDARY CONTROLS (lane contract §7). Both rows below are GREEN on the base
+// `r30-c1`: they pin the drop-out block this fix adds, not a base defect.
+// They are this suite's two controls, each RED under a plausible wrong fix
+// the review measured:
+// - `a12`: RED under the #8682 drop-out that removes only a candidate whose
+//   inference FAILS (7b1e7a432 alone), which printed `1`.
+// - `c02`: RED under the same wrong fix, which compiled the program and
+//   SEGVed reading a `null` out of a non-nullable `string` local.
+//
 // THE VALUES. The accepted rows assert the program's EXACT stdout, so a
 // candidate that was admitted but not lowered (a degraded slot) fails the
 // row, and the rows run the call 200 times so the sanitizer leg has a leak
@@ -153,41 +162,12 @@ const char* kOverloadsGenericFirst =
 // program is kept there as `8682_BASEGREEN_b07_int_slots.bzl`.)
 
 // The CLASS type parameter in the return slot — the review's probes
-// `h04` / `h05` / `h01`. `Holder<S>`'s `F` returns through the ENCLOSING
-// type's own type parameter, so §22.6 (v0.361), *Implicit conversions and
-// tie-breaking*, "Generic candidates" — "a member of a generic type is not a
-// generic candidate by its type's parameters ... the call is judged at the
-// receiver's instantiation" — judges the slot at `Holder<string?>`, where
-// `S` is `string?` and the slot `(Box) -> string?` DOES admit a bare `null`
-// body (§5.1: "`null` converts only to a nullable type").
-//
-// The first overload's `xs` is `Array<Box>` (the argument's own type), so it
-// applies; the second's is `Array<string>`, which does not apply to an
-// `Array<Box>` argument (§12.9: `Array` is invariant in its element).
-const char* kHolderClassSlot =
-    "public class Holder<S> "
-    "  public method F(xs: Array<Box>, key: (Box) -> S): int return 1; end F; "
-    "  public method F(xs: Array<string>, key: (Box) -> Box?): int return 2; end F; "
-    "  public constructor() end constructor; "
-    "end Holder; ";
-
-// The SAME overload set with the declarations SWAPPED: the pick must not
-// depend on the order the two candidates are declared in.
-const char* kHolderClassSlotSwapped =
-    "public class Holder<S> "
-    "  public method F(xs: Array<string>, key: (Box) -> Box?): int return 2; end F; "
-    "  public method F(xs: Array<Box>, key: (Box) -> S): int return 1; end F; "
-    "  public constructor() end constructor; "
-    "end Holder; ";
-
-// The same shape with BOTH overloads applicable (`h01`): the class-slot
-// candidate is declared first and is picked.
-const char* kHolderClassSlotBoth =
-    "public class Holder<S> "
-    "  public method F(xs: Array<Box>, key: (Box) -> S): int return 1; end F; "
-    "  public method F(xs: Array<Box>, key: (Box) -> Box?): int return 2; end F; "
-    "  public constructor() end constructor; "
-    "end Holder; ";
+// `h04` / `h05` / `h01` (FIX-FORWARD 2 above). These three programs are GREEN
+// on the base `r30-c1` and were moved to the conformance-corpus candidates
+// (lane contract §7: at most two base-green rows per suite):
+// `8682_ADMIT_class_slot_h04_prints_1.bzl`,
+// `8682_ADMIT_class_slot_h05_declared_second_prints_1.bzl` and
+// `8682_ADMIT_class_slot_h01_both_applicable_prints_1.bzl`.
 
 // The program: the overload set plus a `Main` that calls it `loops` times
 // and prints the LAST result. `loops` of 1 keeps the cheap rows cheap; the
@@ -207,24 +187,6 @@ std::string program(const std::string& overloads, const std::string& dArg,
            "end Program;";
 }
 
-// The program for the class-type-parameter slot: the overload set plus a
-// `Main` that calls it on a `Holder<string?>` `loops` times and prints the
-// LAST result.
-std::string holderProgram(const std::string& holder, int loops) {
-    return std::string("module M8682FF; ") + kBox + holder +
-           "public class Program "
-           "  public static method Main() "
-           "    var xs: Array<Box> := [new Box(\"ann\", 30), new Box(\"dan\", 35)]; "
-           "    var h := new Holder<string?>(); "
-           "    var last: int := 0; "
-           "    for var i in 0..<" + std::to_string(loops) + " do "
-           "      last := h.F(xs, lambda(v) => null); "
-           "    end for; "
-           "    Console.WriteLine(last); "
-           "  end Main; "
-           "end Program;";
-}
-
 }  // namespace
 
 // ── THE REVIEW'S PROBE `a12` ────────────────────────────────────────────────
@@ -238,53 +200,6 @@ BEZEL_TEST(overload_candidate_judged_after_inference_8682,
            other_argument_binds_k_candidate_is_still_judged_spec_5_1_22_6) {
     JitResult r = runAot(program(kOverloadsGenericFirst, "\"x\"", 200));
     didNotCrash(r, 0, "2\n");
-    assertNoLeak(r);
-}
-
-// ── THE REVIEW'S PROBES `h04` / `h05` / `h01` ─────────────────────────────────
-// §22.6 (v0.361), *Implicit conversions and tie-breaking*, "Generic
-// candidates": "A member of a generic type is not a generic candidate by its
-// type's parameters ... the call is judged at the receiver's
-// instantiation." `Holder<S>`'s `F` returns through the ENCLOSING class's own
-// type parameter, so its return slot is judged at the receiver's
-// instantiation — `Holder<string?>`, where `S` is `string?` and the slot is
-// `(Box) -> string?`, which §5.1's "`null` converts only to a nullable type"
-// admits.
-//
-// MEASURED on the tip this lane started from: the call was REJECTED — "the
-// argument `xs` to call to `F` has a type that is not implicitly convertible
-// to the target type (§5.1)" — the APPLICABLE candidate having been ruled
-// out on the UNSUBSTITUTED slot (the class's `S` read as a non-nullable
-// `S`), so only the INAPPLICABLE one was left. The program is legal.
-BEZEL_TEST(overload_candidate_judged_after_inference_8682,
-           class_type_param_slot_is_judged_at_the_receiver_instantiation_spec_22_6) {
-    JitResult r = runAot(holderProgram(kHolderClassSlot, 200));
-    didNotCrash(r, 0, "1\n");
-    assertNoLeak(r);
-}
-
-// The same shape with the two overloads declared in the other order: the
-// pick must not depend on the declaration order.
-//
-// MEASURED on the tip this lane started from: the same §5.1 rejection.
-BEZEL_TEST(overload_candidate_judged_after_inference_8682,
-           class_type_param_slot_declared_second_spec_22_6) {
-    JitResult r = runAot(holderProgram(kHolderClassSlotSwapped, 200));
-    didNotCrash(r, 0, "1\n");
-    assertNoLeak(r);
-}
-
-// The shape where BOTH overloads apply (`h01`): the class-slot candidate is
-// declared first and is picked — its substituted signature at
-// `Holder<string?>` is `(Array<Box>, (Box) -> string?) -> int`, which differs
-// from the other candidate's, so §22.6's ordinary resolution picks it.
-//
-// MEASURED on the tip this lane started from: printed `2` — the applicable
-// class-slot candidate had been silently dropped and the other picked.
-BEZEL_TEST(overload_candidate_judged_after_inference_8682,
-           class_type_param_slot_wins_over_the_nullable_slot_spec_22_6) {
-    JitResult r = runAot(holderProgram(kHolderClassSlotBoth, 200));
-    didNotCrash(r, 0, "1\n");
     assertNoLeak(r);
 }
 
