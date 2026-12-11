@@ -4719,6 +4719,52 @@ void Emitter::ensureOutVarSlots(const ast::CallExpr& call) {
         } else if (fnRecipient && ms && smStateStruct_ && loc->decl) {
             fnRecipientsWithoutOwner_.insert(
                 static_cast<const void*>(loc->decl));
+            // fix #10264 (§22.4 / §29.3 / §28.9, v0.361): the recipient of an
+            // inline `out var` in a STATE-MACHINE body is a variable of that
+            // body (§22.4: "The variable's scope is the enclosing block, from
+            // the call onward"), so §29.3's translation into the equivalent
+            // `IEnumerator<T>` state machine must carry it across a `yield`
+            // exactly as it carries any other local of the body
+            // (collectSuspendLocals gives every LocalDecl a frame field; the
+            // yield handler spills it into the frame and the next activation
+            // restores it — LlvmBackend_Stmts.cpp's yield spill).
+            //
+            // The frame field for this recipient is ALREADY RESERVED:
+            // collectOutVarSuspendLocals pushes a pointer-wide field for every
+            // inline `out var` / `out using var` recipient (fix #3981), and
+            // mapCapturedOutVarSuspendLocal (fix #9742) wires it for the
+            // CAPTURED twin. An UNCAPTURED recipient's field stayed
+            // unwired, so `slot`'s alloca was local to ONE MoveNext
+            // activation: the next activation read a fresh (null) slot, and
+            // the function value the callee stored was gone — the issue's
+            // SEGV (a read of address 8 in `bz$iter$M.Program$Gen$MoveNext`).
+            // Wire the field for the function-typed recipient, whose slot is
+            // pointer-wide (`() -> int` lowers to a pointer), exactly as the
+            // field's width.
+            mapSuspendLocalSlot(id, slot);
+            // fix #10264 (§28.9, v0.361): "every reference to a function value
+            // is given back exactly once". The slot holds the +1 the CALLEE's
+            // store adopted (§22.3's copy-out), and the recipient is a local of
+            // this body (§22.4), so the body's scope end gives that reference
+            // back. Without a scope-end release the closure leaked once per
+            // enumeration (measured: 15200 bytes in 600 allocations over 200
+            // enumerations — the closure env, the closure itself and its
+            // capture cell, the env's destructor being the only thing that
+            // frees the cell).
+            //
+            // The CAPTURED twin keeps its own owner and is NOT given a second
+            // one: `fnRecipientsWithoutOwner_` records that the capture cell
+            // takes the slot's reference over (protoAdoptFnCell releases the
+            // cell at the recipient's declaring scope), so a scope-end release
+            // on the slot would be a second owner of one reference.
+            if (!frameCapturedLocals_.count(
+                    static_cast<const void*>(loc->decl)) &&
+                !disposeStack_.empty()) {
+                Disposal d{slot, nullptr};
+                d.closureRelease = true;
+                d.nullSlotAfterRelease = true;
+                outVarDisposeScope().push_back(d);
+            }
         }
         // fix #3842 (§22.4, v0.289 L2; §28.3, §28.11): `out owned var x` is
         // RETIRED, and `out var x` is now the sole inline owned form — it
