@@ -9394,6 +9394,46 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
         ms->parent->kind == ast::TypeDeclKind::Choice;
     if (choiceRecvRef && receiverVal->getType()->isPointerTy())
         receiverVal = builder_.CreateLoad(choiceStruct(ms->parent), receiverVal);
+    // fix #10538 (§27.6, v0.361): the SAME by-copy capture holds for an
+    // EXTENSION method over a RECORD — §27.6: "the instance is captured at
+    // formation — by reference for class- or interface-typed receivers, by
+    // copy for value-shaped receivers — a record, …". So the env block holds
+    // the record's VALUE (struct bytes), never a pointer, and the thunk's own
+    // extension arm (#1636's, below) reloads the struct and spills it to hand
+    // origFn its `this` (a pointer to a spilled copy, §26.1 / #433).
+    //
+    // A receiver lowered as a POINTER — the `this`-qualified (or the bare)
+    // spelling INSIDE the extension's own body, where `this` IS the pointer
+    // to the spilled record copy (§26.1 / #433 — `extensionThisType` gives a
+    // record extension's `this` the pointer form) — is loaded to its value
+    // here, so the capture is a COPY that outlives the frame and the cached
+    // thunk sees ONE env shape.
+    //
+    // WITHOUT this the env held the receiver's POINTER (8 bytes) while the
+    // thunk loaded the record's STRUCT from it: the pointer's low half was
+    // read as the record's first field. MEASURED on r30-c1 (issue #10538):
+    // `Console.WriteLine(h.Run())` printed -1205993216 where 6 was
+    // expected (and 10357600 / 1512208288 on later runs — the value is not
+    // deterministic; one run raised System.OverflowException, exit 70), and a
+    // record extension over a record with a `string` field SEGVed (139) and,
+    // under ASan, reported a stack-buffer-overflow READ of size 8 in
+    // `bz$ext$M.N$Shout` through `thunk$0`.
+    //
+    // The load is the SAME one the #5237 arm above performs for a record's
+    // OWN method: the two differ only in where the record's declaration is
+    // read from (the member's declaring type vs the extension block's head).
+    if (instMethod && receiverVal && isExtensionMethod(ms) &&
+        receiverVal->getType()->isPointerTy()) {
+        if (const ast::Type* tt = ms->extensionDecl
+                ? ms->extensionDecl->targetType.get() : nullptr) {
+            const sema::TypeRef* rt = ctx_.resolvedType(*tt);
+            if (rt && rt->kind == sema::TypeRef::Kind::Named &&
+                rt->declaration &&
+                rt->declaration->kind == ast::TypeDeclKind::Record)
+                receiverVal = builder_.CreateLoad(
+                    recordStruct(rt->declaration), receiverVal);
+        }
+    }
     auto ifaceIt = ifaceMethodIndex_.find(ms);
     auto vtSlotIt = vtableSlot_.find(ms);
     bool dynamicDispatch = instMethod &&
