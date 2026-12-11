@@ -210,7 +210,7 @@ dirty_status() {
   # worktree at all.  QUIET: the loud resolution is further down.
   local root
   root="$(git rev-parse --show-toplevel 2>/dev/null || true)"
-  [ -n "$root" ] || return 1
+  [ -n "$root" ] || return 0
   ( cd "$root" 2>/dev/null && git status --short 2>&1 )
 }
 
@@ -219,7 +219,10 @@ refuse_if_dirty() {
   # runs 'git reset --hard HEAD', which would DESTROY the lane's uncommitted
   # work), so it is the FIRST refusal this tool reports.
   local status
-  status="$(dirty_status)" || return 0
+  # FAIL-CLOSED: a `git status` that itself FAILS (bad config, corrupt index)
+  # prints its error text, and that non-empty text counts as DIRTY below.  The
+  # exit code is deliberately ignored: only an EMPTY status proves a clean tree.
+  status="$(dirty_status)" || true
   [ -n "$status" ] || return 0
   say "REFUSING to run: the working tree is DIRTY."
   say "  Step 6 of the proof runs 'git reset --hard HEAD', which would DESTROY"

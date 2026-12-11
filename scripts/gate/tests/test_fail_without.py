@@ -583,6 +583,48 @@ class FailWithoutTest(unittest.TestCase):
         self.assertEqual(self.snapshot(), before)
         self.assertTrue((self.repo.root / "wip.txt").exists())
 
+    def _three_kinds_of_uncommitted_work(self):
+        """A modified tracked file, a STAGED new file and an untracked file."""
+        (self.repo.root / "fix.txt").write_text("uncommitted edit\n")
+        (self.repo.root / "staged.txt").write_text("staged work\n")
+        self.repo.git("add", "--", "staged.txt")
+        (self.repo.root / "untracked_wip.txt").write_text("untracked work\n")
+
+    def _assert_the_three_kinds_survive(self):
+        self.assertEqual((self.repo.root / "fix.txt").read_text(),
+                         "uncommitted edit\n")
+        self.assertEqual((self.repo.root / "staged.txt").read_text(),
+                         "staged work\n")
+        self.assertEqual((self.repo.root / "untracked_wip.txt").read_text(),
+                         "untracked work\n")
+
+    def test_the_dirty_guard_fails_closed_when_git_status_fails_on_bad_config(self):
+        # #10599 fix-forward: `git status` exits 128 here (invalid untracked
+        # files mode) while `rev-parse --show-toplevel` still works.  A guard
+        # that read status's exit code as "clean" ran `git reset --hard HEAD`
+        # over the lane's work.  Any inability to PROVE the tree clean refuses.
+        fix = self.add_fix()
+        self._three_kinds_of_uncommitted_work()
+        self.repo.git("config", "status.showUntrackedFiles", "bogus")
+        r = self.tool(self.base, fix)
+        o = self.out(r)
+        self.assertEqual(r.returncode, 2, o)
+        self.assertIn("REFUSING to run", o)
+        self._assert_the_three_kinds_survive()
+
+    def test_the_dirty_guard_fails_closed_when_the_index_is_corrupt(self):
+        fix = self.add_fix()
+        self._three_kinds_of_uncommitted_work()
+        (self.repo.root / ".git" / "index").write_bytes(b"not an index\n")
+        r = self.tool(self.base, fix)
+        o = self.out(r)
+        self.assertNotEqual(r.returncode, 0, o)
+        self.assertIn("REFUSING to run", o)
+        self.assertEqual((self.repo.root / "fix.txt").read_text(),
+                         "uncommitted edit\n")
+        self.assertEqual((self.repo.root / "untracked_wip.txt").read_text(),
+                         "untracked work\n")
+
     def test_an_empty_test_file_list_is_refused(self):
         # The repo has no marker for "this file is a test file", so the list
         # is an explicit argument -- and an empty list is UNMEASURED, never a
