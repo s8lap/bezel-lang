@@ -4680,21 +4680,62 @@ llvm::Function* Emitter::ensureNullableWideningThunk(
     // parameter is such an erased `T` whose substitution lowers to exactly
     // the impl's carrier, this is the §14.1 generic-erasure case the
     // call-site rebuild in emitMethodCall already handles, so no thunk is
-    // emitted. Anything not proven (no direct clause, an open argument, a
-    // mixed mismatch) keeps the widening logic below unchanged.
+    // emitted. fix #10456 (§11.1 / §11.2, v0.361) extends the resolution to
+    // a DERIVED generic interface (`D: IDer<int?>`, `IDer<U>: IGet<U>`),
+    // where the argument reaches the base interface through the derived
+    // interface's own substitution. Anything not proven (no clause at all,
+    // an open argument, a mixed mismatch) keeps the widening logic below
+    // unchanged.
     if (implMs->parent && ifaceMs->parent &&
         !ifaceMs->parent->genericParams.empty()) {
         const sema::TypeSymbol* implCls = implMs->parent;
-        const sema::TypeRef* ifaceRef = nullptr;
+        // The interface's type ARGUMENTS as this class reaches it. The
+        // DIRECT clause names the interface itself (`K: IId<int?>`); a
+        // DERIVED one reaches the interface one hop further down
+        // (`D: IDer<int?>`, where `IDer<U>: IGet<U>`), so the direct
+        // lookup finds nothing and the arguments come from the chain.
+        std::vector<const sema::TypeRef*> ifaceArgs;
+        bool haveIfaceArgs = false;
         for (std::size_t bi = 0; bi < implCls->baseTypes.size(); ++bi)
             if (implCls->baseTypes[bi] == ifaceMs->parent) {
-                ifaceRef = bi < implCls->baseTypeRefs.size()
-                               ? implCls->baseTypeRefs[bi] : nullptr;
+                const sema::TypeRef* iref =
+                    bi < implCls->baseTypeRefs.size()
+                        ? implCls->baseTypeRefs[bi] : nullptr;
+                if (iref) {
+                    ifaceArgs.assign(iref->genericArgs.begin(),
+                                     iref->genericArgs.end());
+                    haveIfaceArgs = true;
+                }
                 break;
             }
+        // fix #10456 (§11.1 / §11.2, v0.361): a DERIVED generic interface
+        // supplies the base interface's argument through its OWN
+        // substitution (`IDer<U>: IGet<U>` at `U := int?` reaches
+        // `IGet<int?>`), so the direct-clause lookup above finds nothing.
+        // The §11.2 widening check below then mistook the erased `T` for a
+        // widening and emitted a thunk that returned the implementation's
+        // `{i8, i32}` carrier from an `i32` function — malformed IR
+        // ("Function return type does not match operand type of return
+        // inst!"). The chain walk (collectConcreteGenericBaseInsts, the
+        // same one findInterfaceImpl reads) gives the CONCRETE
+        // instantiation, so the erased `T` resolves to the substitution
+        // the derived interface supplies.
+        if (!haveIfaceArgs) {
+            std::size_t nInst = 0;
+            for (const auto& inst : collectConcreteGenericBaseInsts(implCls))
+                if (inst.first == ifaceMs->parent) {
+                    ++nInst;
+                    ifaceArgs = inst.second;
+                }
+            // Two or more concrete instantiations of the SAME interface
+            // get their own per-instantiation tables (#5115), and this
+            // function is not told which one it is filling — leave those
+            // to that path.
+            haveIfaceArgs = (nInst == 1);
+        }
         const std::vector<std::string_view> ifaceParams =
             sema::genericParamNames(ifaceMs->parent);
-        if (ifaceRef && ifaceParams.size() == ifaceRef->genericArgs.size()) {
+        if (haveIfaceArgs && ifaceParams.size() == ifaceArgs.size()) {
             bool allErasedNullableSubst = true;
             for (unsigned ci = 1;
                  ci < ifaceTy->getNumParams() && allErasedNullableSubst; ++ci) {
@@ -4715,7 +4756,7 @@ llvm::Function* Emitter::ensureNullableWideningThunk(
                 if (ipr && isBareTypeParamRef(ipr) && !ipr->nullable) {
                     for (std::size_t gi = 0; gi < ifaceParams.size(); ++gi)
                         if (ifaceParams[gi] == ipr->headName()) {
-                            sub = ifaceRef->genericArgs[gi];
+                            sub = ifaceArgs[gi];
                             break;
                         }
                 }
