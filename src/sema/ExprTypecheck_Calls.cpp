@@ -11439,14 +11439,27 @@ bool ExprTC::checkLinqCallbackFormal(const ast::CallExpr& ce,
             // `Aggregate<TAccum>(seed: TAccum, fold: (TAccum, T) -> TAccum)`
             //
             // TAccum is a TYPE PARAMETER of the operator, not "the seed
-            // expression's type": a fold whose accumulator parameter is
-            // WRITTEN fixes TAccum at that written type, and the seed is an
-            // ordinary argument at the `seed: TAccum` slot — it CONVERTS to
-            // TAccum under §5.1 (a `string` seed at a `string?` accumulator,
-            // an `int` literal seed at a `long` accumulator). Only an
-            // UN-annotated accumulator takes TAccum from the seed (the
-            // parameter seeding `aggregateFoldLambdaParamTypes` gives it the
-            // seed's type, so the lambda's own slot already reads it).
+            // expression's type". This arm judges a fold whose accumulator
+            // parameter is WRITTEN against that written type, and judges the
+            // seed at the `seed: TAccum` slot by §5.1 conversion: a seed that
+            // does NOT convert is rejected here. Only an UN-annotated
+            // accumulator takes TAccum from the seed (the parameter seeding
+            // `aggregateFoldLambdaParamTypes` gives it the seed's type, so
+            // the lambda's own slot already reads it).
+            //
+            // What this arm does NOT do is enforce §14.5's *Agreement*
+            // (v0.361): phase 1 binds TAccum from the seed AND from the
+            // annotated accumulator parameter, and "All bindings a type
+            // parameter receives … must be the same type … an `X` bound `int`
+            // at one position and `int?` at another is an inference failure,
+            // not a widening". By that rule a `string` seed at a written
+            // `string?` accumulator, and an `int` literal seed at a written
+            // `long` accumulator, are inference FAILURES. They compiled on the
+            // base and they still compile here (the arm admits a seed that
+            // converts): a PRE-EXISTING silent acceptance, not admitted by the
+            // spec, tracked by #10635. The codegen suite
+            // `aggregate_string_accumulator_discharge_6395` pins the MEMORY
+            // behaviour of the first shape, not its admission.
             //
             // MEASURED (review rev-m103-ff1, Finding 1): building the formal
             // as `(seedTy, T) -> seedTy` rejected

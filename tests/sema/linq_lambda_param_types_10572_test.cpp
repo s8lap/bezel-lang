@@ -360,12 +360,18 @@ end Program;
 // THE `Aggregate` SEED SLOT — stdlib §5: `public method Aggregate<TAccum>(
 // seed: TAccum, fold: (TAccum, T) -> TAccum): TAccum;`.
 //
-// TAccum is a TYPE PARAMETER of the operator. A fold whose accumulator
-// parameter is WRITTEN fixes TAccum at that written type, and the seed is an
-// ordinary argument at the `seed: TAccum` slot: it must convert to TAccum
-// under §5.1. (So a `string` seed at a written `string?` accumulator, and an
-// `int` literal seed at a written `long` accumulator, are admitted — the
-// codegen suite `aggregate_string_accumulator_discharge_6395` pins the first.)
+// TAccum is a TYPE PARAMETER of the operator. The check judges a fold whose
+// accumulator parameter is WRITTEN against that written type, and judges the
+// seed at the `seed: TAccum` slot: a seed that does not CONVERT to the written
+// accumulator is rejected (the two rows below). Neither row is an admission
+// oracle for the converting shapes: §14.5's *Agreement* (v0.361) binds TAccum
+// from the seed AND the annotated accumulator and requires the SAME type, so
+// a `string` seed at a written `string?` accumulator and an `int` literal
+// seed at a written `long` accumulator are inference failures by the spec.
+// Both still compile (as on the base) — a pre-existing silent acceptance,
+// tracked by #10635; the codegen suite
+// `aggregate_string_accumulator_discharge_6395` pins the first shape's memory
+// behaviour, not its admission.
 //
 // MEASURED on the campaign base (r30-c1): both programs below compiled clean
 // and SEGFAULTED (rc=139) — the fold read the seed at the accumulator's
