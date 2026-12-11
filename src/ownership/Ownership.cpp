@@ -23799,7 +23799,8 @@ bool isBuiltinClassTypeRef(const sema::TypeRef* rt) {
 // fields take this rule through their element type. An inline-array field is
 // defaultable exactly when its element type is (§17.11 — the owning forms
 // included)". The record row (a field whose type is a record with a
-// non-defaultable component) stays deferred — it is not this fix's scope.
+// non-defaultable component) stays deferred — it is not this fix's scope (it
+// lands in fix #10539, below).
 // §7.9 (v0.361) / §17.11 (v0.361): the §7.9 must-initialize classification of
 // a STORAGE TYPE — the ONE place the field screen and the auto-property
 // screen below ask the question, so the two cannot drift.
@@ -23822,7 +23823,8 @@ bool isBuiltinClassTypeRef(const sema::TypeRef* rt) {
 // fields take this rule through their element type. An inline-array field is
 // defaultable exactly when its element type is (§17.11 — the owning forms
 // included)". The record row (a field whose type is a record with a
-// non-defaultable component) stays deferred — it is not this fix's scope.
+// non-defaultable component) stays deferred — it is not this fix's scope (it
+// lands in fix #10539, below).
 //
 // fix #10527 (§7.9, §15.1, §17.11, §22.7, v0.361): the AUTO-PROPERTY screen
 // reaches this function too, so the auto-property pair mirrors the field pair
@@ -23833,6 +23835,14 @@ bool isBuiltinClassTypeRef(const sema::TypeRef* rt) {
 // first read of `b.P[0]` read an unset reference (issue #10527's measured
 // repro). The field twin `public v: [3]Cell;` was refused by #10441's fix
 // all along.
+//
+// fix #10539 (§7.9, §9.9, §17.11, §22.7, v0.361): the last of the three
+// deferred rows — the CONSTRUCTOR-ONLY-RECORD row — is folded in here too,
+// so the auto-property screen carries it exactly as the field screen does.
+// It was absent from BOTH of this pass's screens, so `public property P:
+// Port;` (Port a constructor-only record) in a class with NO constructor
+// compiled clean, and the synthesized default construction left the backing
+// slot unset (issue #10539's measured repro).
 static bool nonNullableReferenceStorageType(const sema::TypeRef* rt,
                                             sema::SemaContext& ctx,
                                             const ast::TypeDecl& owner) {
@@ -23876,6 +23886,30 @@ static bool nonNullableReferenceStorageType(const sema::TypeRef* rt,
                     enumHasZeroConstant(*rt->declaration);
                 return hasZero && !*hasZero;
             }
+            // fix #10539 (§9.9, v0.307, proposal 0107; §7.9, §17.11, §22.7,
+            // v0.361): a constructor-only record has no well-defined zero
+            // value (§17.11's "Not defaultable" list names it directly) — so
+            // default initialization of `R`-typed storage (§7.9) leaves the
+            // slot holding a value with no constructor behind it, in
+            // violation of §9.9's provenance property. §7.9-strict: the
+            // constructor must assign it on every normal-exit path. The
+            // record's fields may all be defaultable value types (the
+            // cycle-23 s9_9_0006 case is exactly that — `record Port {
+            // readonly property Value: int; … }`), so this is NOT covered by
+            // the existing "fields non-defaultable" chain (which would
+            // otherwise subsume it).
+            //
+            // fix #10539: this row now lives in the SHARED classification
+            // above, so the AUTO-PROPERTY screen reaches it too — §22.7
+            // makes an auto-property's backing storage a field, so §7.9's
+            // must-initialize rule reaches it exactly as it reaches the
+            // field (issue #10539's measured repro: `public property P:
+            // Port;` in a class with NO constructor compiled clean, and the
+            // synthesized default construction left the backing slot unset).
+            if (rt->declaration->kind == ast::TypeDeclKind::Record &&
+                sema::recordIsConstructorOnly(rt->declaration)) {
+                return true;
+            }
             return rt->declaration->kind == ast::TypeDeclKind::Class ||
                    rt->declaration->kind == ast::TypeDeclKind::Interface;
         case sema::TypeRef::Kind::InlineArray:
@@ -23913,6 +23947,14 @@ static bool nonNullableReferenceStorageType(const sema::TypeRef* rt,
 // The §7.9-strict classification of a FIELD's storage (fix #10182, §7.10,
 // §7.9, v0.361: `owner` is the declaration the field belongs to) — the rule
 // nonNullableReferenceStorageType above reads.
+//
+// fix #10539 (§9.9, v0.307, proposal 0107; §7.9, §17.11, v0.361): the
+// CONSTRUCTOR-ONLY-RECORD row now lives in the SHARED classification above,
+// so this screen carries it as the auto-property screen does. This screen's
+// own verdict CHANGES with that: a class with NO constructor and a field of
+// a constructor-only record type was admitted (nothing assigns the field, and
+// the synthesized default construction cannot supply a value), and is now
+// refused — §7.9's must-initialize rule, read on the shared authority.
 bool isNonNullableReferenceField(const ast::FieldDecl& f,
                                  sema::SemaContext& ctx,
                                  const ast::TypeDecl& owner) {
@@ -23978,6 +24020,16 @@ bool isNonNullableReferenceField(const ast::FieldDecl& f,
 // no default. §22.7 makes an auto-property's backing storage a field, so
 // §7.9's must-initialize rule — and §7.10's bare-type-parameter row — reach
 // it exactly as they reach the field (issue #10527).
+//
+// fix #10539 (§7.9, §9.9, §17.11, §22.7, v0.361): the auto-property screen
+// now asks the CONSTRUCTOR-ONLY-RECORD question too — the row that the
+// ownership pass carried in neither of its screens. So an auto-property of a
+// constructor-only record type (`public property P: Port;`) in a class with
+// NO constructor is §7.9-strict backing storage, and this screen refuses it.
+// §9.9's provenance property and §17.11's "Not defaultable" list make a
+// constructor-only record's storage undefaultable, and §22.7 makes an
+// auto-property's backing storage a field — so the rule reaches it exactly
+// as it reaches the field (issue #10539).
 bool isNonNullableReferenceAutoProp(const ast::PropertyDecl& p,
                                      sema::SemaContext& ctx,
                                      const ast::TypeDecl& owner) {

@@ -96,7 +96,8 @@ bool isBuiltinClassTypeRef(const sema::TypeRef* rt) {
 // through their element type. An inline-array field is defaultable exactly
 // when its element type is (§17.11 — the owning forms included)". The
 // record row (a field whose type is a record with a non-defaultable
-// component) stays deferred — it is not this fix's scope.
+// component) stays deferred — it is not this fix's scope (it lands in fix
+// #10539, below).
 //
 // §7.9 (v0.361) / §17.11 (v0.361): the §7.9 must-initialize classification of
 // a STORAGE TYPE — the ONE place the field screen and the auto-property
@@ -121,7 +122,8 @@ bool isBuiltinClassTypeRef(const sema::TypeRef* rt) {
 // fields take this rule through their element type. An inline-array field is
 // defaultable exactly when its element type is (§17.11 — the owning forms
 // included)". The record row (a field whose type is a record with a
-// non-defaultable component) stays deferred — it is not this fix's scope.
+// non-defaultable component) stays deferred — it is not this fix's scope (it
+// lands in fix #10539, below).
 //
 // fix #10527 (§7.9, §15.1, §17.11, §22.7, v0.361): the AUTO-PROPERTY screen
 // reaches this function too, so the auto-property pair mirrors the field pair
@@ -132,6 +134,15 @@ bool isBuiltinClassTypeRef(const sema::TypeRef* rt) {
 // first read of `b.P[0]` read an unset reference (issue #10527's measured
 // repro). The field twin `public v: [3]Cell;` was refused by #10441's fix
 // all along.
+//
+// fix #10539 (§7.9, §9.9, §17.11, §22.7, v0.361): the last of the three
+// deferred rows — the CONSTRUCTOR-ONLY-RECORD row — is folded in here too,
+// so the auto-property screen carries it exactly as the field screen does.
+// It lived in the field screen alone, so `public property P: Port;` (Port a
+// constructor-only record) compiled clean with no initializer and no
+// assigning constructor, and the backing slot was then observed unset
+// (issue #10539's measured repro). The field twin `public v: Port;` was
+// refused by #4699's fix all along.
 static bool sevenNineStrictStorageType(const TypeRef* rt, SemaContext& ctx,
                                         const ast::TypeDecl& owner) {
     switch (rt->kind) {
@@ -177,6 +188,30 @@ static bool sevenNineStrictStorageType(const TypeRef* rt, SemaContext& ctx,
                 std::optional<bool> hasZero =
                     enumHasZeroConstant(*rt->declaration);
                 return hasZero && !*hasZero;
+            }
+            // fix #10539 (§9.9, v0.307, proposal 0107; §7.9, §17.11, §22.7,
+            // v0.361): a constructor-only record has no well-defined zero
+            // value (§17.11's "Not defaultable" list names it directly) — so
+            // default initialization of `R`-typed storage (§7.9) leaves the
+            // slot holding a value with no constructor behind it, in
+            // violation of §9.9's provenance property. §7.9-strict: the
+            // constructor must assign it on every normal-exit path. The
+            // record's fields may all be defaultable value types (the
+            // cycle-23 s9_9_0006 case is exactly that — `record Port {
+            // readonly property Value: int; … }`), so this is NOT covered by
+            // the existing "fields non-defaultable" chain (which would
+            // otherwise subsume it).
+            //
+            // fix #10539: this row now lives in the SHARED classification
+            // above, so the AUTO-PROPERTY screen reaches it too — §22.7
+            // makes an auto-property's backing storage a field, so §7.9's
+            // must-initialize rule reaches it exactly as it reaches the
+            // field (issue #10539's measured repro: `public property P:
+            // Port;` compiled clean with no initializer and no assigning
+            // constructor, and the backing slot was then observed unset).
+            if (rt->declaration->kind == ast::TypeDeclKind::Record &&
+                recordIsConstructorOnly(rt->declaration)) {
+                return true;
             }
             return rt->declaration->kind == ast::TypeDeclKind::Class ||
                    rt->declaration->kind == ast::TypeDeclKind::Interface;
@@ -227,6 +262,17 @@ static bool sevenNineStrictStorageType(const TypeRef* rt, SemaContext& ctx,
 // The §7.9-strict classification of a FIELD's storage. `owner` is the
 // declaration the field belongs to (fix #10182, §7.10, §7.9, v0.361) — the
 // rule sevenNineStrictStorageType above reads.
+//
+// fix #10539 (§9.9, v0.307, proposal 0107; §7.9, §17.11, §22.7, v0.361):
+// #4699's CONSTRUCTOR-ONLY-RECORD row used to live here, in the field
+// screen only, so the auto-property screen never carried it (issue
+// #10539's measured repro: `public property P: Port;` compiled clean with
+// no initializer and no assigning constructor). The row now lives in the
+// SHARED classification sevenNineStrictStorageType above, so the field
+// screen and the auto-property screen cannot drift — §22.7 makes an
+// auto-property's backing storage a field. This screen's own verdict is
+// unchanged: a Record declaration is neither a type parameter, nor a
+// builtin, nor an enum, so the row fires at the same place it did before.
 bool isSevenNineStrictField(const ast::FieldDecl& f, SemaContext& ctx,
                             const ast::TypeDecl& owner) {
     for (auto m : f.modifiers)
@@ -235,26 +281,6 @@ bool isSevenNineStrictField(const ast::FieldDecl& f, SemaContext& ctx,
     if (!f.type) return false;
     auto* rt = ctx.resolvedType(*f.type);
     if (!rt || rt->nullable) return false;
-    // fix #4699 (§9.9, v0.307, proposal 0107): a constructor-only
-    // record has no well-defined zero value (§17.11's "Not
-    // defaultable" list names it directly) — so default
-    // initialization of `R`-typed storage (§7.9) leaves the slot
-    // holding a value with no constructor behind it, in violation
-    // of §9.9's provenance property. §7.9-strict: the constructor
-    // must assign it on every normal-exit path. The fields may all
-    // be defaultable value types (the cycle-23 s9_9_0006 case is
-    // exactly that — `record Port { readonly property Value: int; … }`),
-    // so this is NOT covered by the existing "fields non-defaultable"
-    // chain (which would otherwise subsume it).
-    //
-    // This ONE row stays in the field screen: the auto-property screen has
-    // never carried it (an auto-property of a constructor-only record type is
-    // its own separate gap, not this fix's scope).
-    if (rt->kind == TypeRef::Kind::Named && rt->declaration &&
-        rt->declaration->kind == ast::TypeDeclKind::Record &&
-        recordIsConstructorOnly(rt->declaration)) {
-        return true;
-    }
     return sevenNineStrictStorageType(rt, ctx, owner);
 }
 
@@ -291,6 +317,17 @@ bool isSevenNineStrictField(const ast::FieldDecl& f, SemaContext& ctx,
 // no default. §22.7 makes an auto-property's backing storage a field, so
 // §7.9's must-initialize rule — and §7.10's bare-type-parameter row — reach
 // it exactly as they reach the field (issue #10527).
+//
+// fix #10539 (§7.9, §9.9, §17.11, §22.7, v0.361): the auto-property screen
+// now asks the CONSTRUCTOR-ONLY-RECORD question too — the row #4699's fix
+// carried in the FIELD screen alone. So an auto-property of a
+// constructor-only record type (`public property P: Port;`) is §7.9-strict
+// backing storage: the constructor must assign it on every normal-exit path,
+// and the §7.9 diagnostic names the §9.9 reason (the field twin's exact
+// diagnostic). §9.9's provenance property and §17.11's "Not defaultable"
+// list make a constructor-only record's storage undefaultable, and §22.7
+// makes an auto-property's backing storage a field — so the rule reaches it
+// exactly as it reaches the field (issue #10539).
 bool isSevenNineStrictAutoProp(const ast::PropertyDecl& p, SemaContext& ctx,
                                 const ast::TypeDecl& owner) {
     if (p.bodyKind != ast::PropertyBodyKind::Auto) return false;
