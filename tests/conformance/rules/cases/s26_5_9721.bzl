@@ -11,6 +11,7 @@
 //!   a091273df and d8973dfea). The source also asserted that exactly one diagnostic is issued; the
 //!   corpus runner matches a diagnostic's text only, so that half is not carried.
 module Conf;
+import System.Threading;
 // trace: Mutex (stdlib 6.2) declares Acquire, TryAcquire, AcquireAsync, TryAcquireAsync and Dispose and no `Zed`; no extension supplies it: the access names no member and is a compile error at `Zed`.
 public class Program
   public static method Main()
