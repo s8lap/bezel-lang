@@ -9277,13 +9277,46 @@ llvm::Function* Emitter::literalRootFlatValueFreer(const ast::Node* declNode,
 llvm::Function* Emitter::specializedDisposerCoreFor(const sema::TypeSymbol* ts) {
     std::vector<const sema::Symbol*> storage;
     collectInstanceStorage(ts, storage);
-    std::vector<llvm::Type*> specFieldTys;
-    specFieldTys.push_back(ptrTy());
-    specFieldTys.push_back(disposedFlagTy());
+    SpecializedDisposerCoreKey coreKey;
+    coreKey.layout.push_back(ptrTy());
+    coreKey.layout.push_back(disposedFlagTy());
     for (const sema::Symbol* m : storage)
-        specFieldTys.push_back(storageType(m));
+        coreKey.layout.push_back(storageType(m));
+    // fix #10523 (§14.1 / §28.9, v0.361): the key carries the SEMANTIC identity
+    // of the ACTIVE substitution, not the substituted field LAYOUT alone. The
+    // layout is what the OLD key held, and it is a LAYOUT: two instantiations of
+    // ONE generic base whose substituted field types coincide (`Box<string>` and
+    // `Box<Res>` are both {ptr,i8,ptr} — a string is a pointer and a class
+    // instance is a pointer) collided onto ONE core, so the second
+    // instantiation was disposed with the FIRST one's field conventions: the
+    // core's body classifies each field under the substitution that was active
+    // when the core was MINTED, so a class instance was released with string
+    // semantics — a §28.9 refcount over-release that aborts the process.
+    // §14.1 ("Instantiation and its site"): an instantiation is per TYPE
+    // ARGUMENT, so the key must be the
+    // type arguments. The identity is taken per PARAMETER (the parameters are
+    // sorted by name so the key does not depend on the unordered_map's
+    // iteration order), and it is the SEMANTIC identity of the argument
+    // (typeRefIdentityKey), because the LLVM type alone cannot tell a string
+    // from a class instance. The layout stays in the key too: it is what
+    // decides the field OFFSETS the core GEPs, so a different layout must
+    // still get its own core.
+    {
+        std::vector<std::pair<std::string_view, const sema::TypeRef*>> binds;
+        binds.reserve(genericSubstSemaTy_.size());
+        for (const auto& [nm, ty] : genericSubstSemaTy_)
+            binds.emplace_back(nm, ty);
+        std::sort(binds.begin(), binds.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+        for (const auto& [nm, ty] : binds) {
+            coreKey.subst += nm;
+            coreKey.subst += '=';
+            coreKey.subst += typeRefIdentityKey(ty);
+            coreKey.subst += ';';
+        }
+    }
     auto& specMap = specializedDisposerCores_[ts];
-    auto sit = specMap.find(specFieldTys);
+    auto sit = specMap.find(coreKey);
     if (sit != specMap.end()) return sit->second;
 
     std::string suffix = "$baseSpec" + std::to_string(specMap.size());
@@ -9298,7 +9331,7 @@ llvm::Function* Emitter::specializedDisposerCoreFor(const sema::TypeSymbol* ts) 
     auto* coreFn = llvm::Function::Create(
         fnType, llvm::Function::InternalLinkage,
         "bz$" + mangledTypeName(ts) + "$DisposeCore" + suffix, module_.get());
-    specMap[specFieldTys] = coreFn;  // register before emit (self/diamond safety)
+    specMap[coreKey] = coreFn;  // register before emit (self/diamond safety)
 
     // Save the caller's (derived-disposer) emit state + insert point.
     llvm::Function* savedFn = currentFn_;

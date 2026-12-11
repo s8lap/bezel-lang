@@ -17454,13 +17454,35 @@ private:
         const std::unordered_map<std::string_view, const sema::TypeRef*>*
             initialSubst = nullptr);
 
+    // fix #10523 (§14.1 / §28.9, v0.361): the cache key of the per-instantiation
+    // BASE core disposer. `layout` is the substituted instance-storage TYPE
+    // sequence (the LLVM layout) and `subst` is the semantic identity of the
+    // SUBSTITUTION the core is emitted under. The old key was the layout ALONE,
+    // so two instantiations of ONE generic base whose substituted layouts
+    // COINCIDE (`Box<string>` and `Box<Res>` are both {ptr,i8,ptr}) shared ONE
+    // core, and the second instantiation was then disposed with the FIRST
+    // one's field conventions — a §28.9 refcount over-release that aborts the
+    // process. `subst` is the substitution's TYPE-ARGUMENT identity (§14.1's
+    // "Instantiation and its site": an
+    // instantiation is per type argument), so the two get their own cores.
+    struct SpecializedDisposerCoreKey {
+        std::vector<llvm::Type*> layout;
+        std::string subst;
+        bool operator<(const SpecializedDisposerCoreKey& o) const {
+            if (layout != o.layout) return layout < o.layout;
+            return subst < o.subst;
+        }
+    };
+
     // #816: per-instantiation CORE disposer (unguarded destructor body + owned-
     // field disposal + base chain) for a class reached as a BASE of a specialized
     // derived class. emitBaseDisposeChain calls this (instead of the shared,
     // type-erased disposerCoreFns_[base]) so the base's owned type-parameter
-    // field is disposed with the substitution active. Keyed like specializedVtables_.
+    // field is disposed with the substitution active. Keyed like
+    // specializedVtables_ (by the substituted field layout) PLUS the
+    // substitution's identity (fix #10523).
     std::map<const sema::TypeSymbol*,
-             std::map<std::vector<llvm::Type*>, llvm::Function*>>
+             std::map<SpecializedDisposerCoreKey, llvm::Function*>>
         specializedDisposerCores_;
     llvm::Function* specializedDisposerCoreFor(const sema::TypeSymbol* ts);
 
