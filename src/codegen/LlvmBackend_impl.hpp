@@ -5990,6 +5990,19 @@ private:
     // dispatch shape, whose reading of the receiver's type is the CONCRETE
     // receiver's — not this bound.
     const sema::TypeRef* pendingIfaceBoundTy_ = nullptr;
+    // fix #10512 (§11.1 / §11.2 / §14.1, v0.361): the instantiation arguments
+    // of the member's DECLARING interface, threaded through the INHERITANCE
+    // chain (`IChild<string>` -> `IGet<string>`). Set by lowerCallDispatch's
+    // receiver-binding arm (the CALLER's scope, where the receiver's written
+    // arguments are still resolvable) and consumed (cleared) at
+    // emitMethodCall's entry, exactly like pendingIfaceInstArgs_.
+    //
+    // The itable dispatch needs it to select the DECLARING interface's
+    // instantiation itab: the receiver's own arguments describe the receiver's
+    // interface (`IChild<string>`), not the one that DECLARES the member
+    // (`IGet<string>`), and the shared `td$IGet` entry is the ERASED
+    // descriptor — the one whose witness runs at the `int` placeholder.
+    std::vector<const sema::TypeRef*> pendingIfaceDeclArgs_;
     // fix #6779 (§14.1 / §2.8.3 rule 4, v0.340): the call expression lowerCall
     // (or lowerNullCondCall) is about to hand to emitMethodCall, so the #1943
     // gate can read its explicit type-argument list. Same lifetime as
@@ -34704,6 +34717,53 @@ private:
         const sema::TypeRef* recvTy, const sema::TypeSymbol* ancestor,
         std::unordered_map<std::string_view, llvm::Type*>& outSubst,
         std::unordered_map<std::string_view, const sema::TypeRef*>& outSema);
+
+    // fix #10512 (§14.1 / §11.2 / §12, v0.361): the instantiation arguments of
+    // an INHERITED generic interface's member, threaded through the INHERITANCE
+    // chain. `computeAncestorGenericSubst` (above) answers the CLASS question
+    // ("a derived CLASS receiver; what does the ancestor CLASS's `T` bind to?")
+    // and walks only CLASS bases (`baseClassOf`), so an INTERFACE link is
+    // invisible to it: a member INHERITED from a generic interface
+    // (`IChild<T>: IGet<T>`, called on a receiver typed `IChild<string>`) kept
+    // the interface's own open `T`, and the call was lowered against the ERASED
+    // placeholder (`int`, an `i32`) instead of the instantiation's `string` (a
+    // pointer) — a silent wrong-code lowering that crashes at run time.
+    //
+    // `recvTy` is the RECEIVER's static type (its declaration roots the walk);
+    // `recvArgs` are the receiver's OWN arguments, already resolved in the
+    // CALLER's scope (the scope the receiver's type was written in — §14.1);
+    // `ancestor` is the member's DECLARING interface. `out` receives that
+    // interface's arguments, keyed by its own parameter names.
+    //
+    // The walk is a breadth-first search over the base chain (CLASS and
+    // INTERFACE bases alike), composing each level's arguments through the
+    // level below, so a DIAMOND (`ITop<T>: ILeft<T>, IRight<T>`, both extending
+    // `IBase<T>`) resolves as a search rather than a chain (§11.2 requires
+    // every path to agree on the instantiation). A link whose arguments cannot
+    // be resolved (an IMPORTED interface's base clause, which the loader does
+    // not reconstruct) SKIPS that path instead of refusing the whole walk.
+    //
+    // The CALLER refuses to install a substitution whose binding is still a
+    // bare type-parameter reference — the "never install a substitution we
+    // cannot prove" discipline `computeAncestorGenericSubst` keeps — so an
+    // ERASED template body (whose `T` is still open) keeps the placeholder
+    // layout.
+    bool ancestorIfaceInstArgs(
+        const sema::TypeRef* recvTy,
+        const std::vector<const sema::TypeRef*>& recvArgs,
+        const sema::TypeSymbol* ancestor,
+        std::unordered_map<std::string_view, const sema::TypeRef*>& out);
+
+    // fix #10512 (§14.1 / §11.2 / §23.4, v0.361): the DECLARING interface's
+    // instantiation arguments for an INTERFACE-typed receiver, in the
+    // declaring interface's own parameter order. The receiver's own arguments
+    // describe the RECEIVER's interface; a member INHERITED from a base
+    // interface (`IChild<T>: IGet<T>`) is declared by the BASE, and the base's
+    // instantiation is the one the member's signature is substituted at (§14.1
+    // / §11.2). Empty when the receiver does not reach the declaring
+    // interface, or when the chain does not resolve.
+    std::vector<const sema::TypeRef*> ifaceDeclInstArgs(
+        const sema::TypeRef* recvTy, const sema::TypeSymbol* declIface);
 
     // fix #6349 (§14.1 / §23.4 / §12.1, v0.338): the substitution that a class
     // `t`'s OWN base clause induces on its generic ancestors, with no receiver

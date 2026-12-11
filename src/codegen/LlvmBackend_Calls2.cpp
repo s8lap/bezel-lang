@@ -20575,6 +20575,16 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
     // emitMethodCall, which needs the instantiation to select that
     // instantiation's itab. Empty when that arm does not apply.
     std::vector<const sema::TypeRef*> recvInstArgs;
+    // fix #10512 (§11.1 / §11.2 / §14.1, v0.361): the instantiation arguments
+    // of the member's DECLARING interface, threaded through the INHERITANCE
+    // chain (`IChild<string>` -> `IGet<string>`). The receiver's own arguments
+    // describe the receiver's interface, not the one that DECLARES the member,
+    // and the itable dispatch needs the DECLARING interface's instantiation to
+    // select that instantiation's itab. Filled by the receiver-binding arm
+    // below (the CALLER's scope, where the receiver's written arguments are
+    // still resolvable) and handed to emitMethodCall as
+    // `pendingIfaceDeclArgs_`.
+    std::vector<const sema::TypeRef*> declInstArgs;
     if (!isStaticMethod(ms) && ms->parent && !args.empty()) {
         // Find the receiver expression to get its type.
         const ast::Expr* recvExpr = nullptr;
@@ -20772,6 +20782,66 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                                                 ancSema)) {
                     genericSubst_ = std::move(ancSubst);
                     genericSubstSemaTy_ = std::move(ancSema);
+                } else {
+                    // fix #10512 (§14.1 / §11.2 / §12, v0.361): the member is
+                    // INHERITED from a generic INTERFACE (`IChild<T>: IGet<T>`)
+                    // and the receiver is typed at the DERIVED interface
+                    // (`IChild<string>`). The class walk above cannot answer
+                    // that question — `baseClassOf` reads only CLASS bases, so
+                    // an INTERFACE link is invisible to it — and the inherited
+                    // member then ran at the ERASED placeholder: the call's
+                    // result was the `int` placeholder (an `i32`) where the
+                    // instantiation's `string` (a pointer) belongs, and the
+                    // next call dereferenced it (a SEGV).
+                    //
+                    // The declaring interface's arguments are threaded through
+                    // the inheritance chain (`IChild<string>` ->
+                    // `IGet<string>`), so the inherited member's signature is
+                    // substituted at the CALL SITE exactly as the direct
+                    // spelling's is (§14.1).
+                    std::unordered_map<std::string_view, const sema::TypeRef*>
+                        declArgs;
+                    std::vector<const sema::TypeRef*> recvArgs;
+                    const std::vector<std::string_view> recvParams =
+                        sema::genericParamNames(recvTy->declaration);
+                    if (recvParams.size() == recvTy->genericArgs.size())
+                        for (const sema::TypeRef* a : recvTy->genericArgs)
+                            recvArgs.push_back(substituteTypeRefLocal(
+                                a, genericSubstSemaTy_));
+                    if (ancestorIfaceInstArgs(recvTy, recvArgs, ms->parent,
+                                              declArgs)) {
+                        // the "never install a substitution we cannot prove"
+                        // discipline of #2840/#2860/#2873/#2882: a binding
+                        // that is still a bare type-parameter reference means
+                        // the chain asked for a parameter the receiver never
+                        // pinned (the ERASED template's own open `T`), and the
+                        // placeholder layout is the right one there.
+                        bool provable = true;
+                        for (const sema::Symbol* gp : ms->parent->genericParams) {
+                            auto it = declArgs.find(gp->name);
+                            if (it == declArgs.end() || !it->second ||
+                                isBareTypeParamRef(it->second) ||
+                                it->second->isResolvedTypeParam()) {
+                                provable = false;
+                                break;
+                            }
+                            ancSubst[gp->name] = lowerTypeRef(it->second);
+                            ancSema[gp->name] = it->second;
+                        }
+                        if (provable && !ancSubst.empty()) {
+                            genericSubst_ = ancSubst;
+                            genericSubstSemaTy_ = ancSema;
+                            // the DECLARING interface's instantiation, in the
+                            // DECLARING interface's own parameter order — the
+                            // itable dispatch selects that instantiation's itab
+                            // with it (§11.1).
+                            for (const sema::Symbol* gp : ms->parent->genericParams) {
+                                auto it = declArgs.find(gp->name);
+                                if (it == declArgs.end() || !it->second) break;
+                                declInstArgs.push_back(it->second);
+                            }
+                        }
+                    }
                 }
             } else if (!recvTy && !ms->parent->genericParams.empty()) {
                 // §12 / §14 (#747 R42): an INHERITED method declared on a generic
@@ -21352,11 +21422,20 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
     // the right instantiation's itab; resolving them there by NAME would
     // capture the caller's type-parameter names (issue #6631).
     pendingIfaceInstArgs_.clear();
+    // fix #10512 (§11.1 / §11.2 / §14.1, v0.361): and the DECLARING
+    // interface's instantiation arguments, threaded through the inheritance
+    // chain (`IChild<string>` -> `IGet<string>`). The itable dispatch needs
+    // them to select the DECLARING interface's instantiation itab: the
+    // receiver's own arguments describe the receiver's interface, and the
+    // shared `td$IGet` entry is the ERASED descriptor — the one whose witness
+    // runs at the `int` placeholder.
+    pendingIfaceDeclArgs_.clear();
     if (auto* rma = dynamic_cast<const ast::MemberAccessExpr*>(
             call.callee.get()))
         if (rma->target) {
             pendingIfaceRecvTy_ = ctx_.exprType(*rma->target);
             pendingIfaceInstArgs_ = std::move(recvInstArgs);
+            pendingIfaceDeclArgs_ = std::move(declInstArgs);
         }
     // fix #10112 (§14.2 *Type-parameter bounds* / §11.1 / §11.2, v0.361): a
     // call whose RECEIVER is a BARE TYPE PARAMETER reaches its member through
@@ -24137,6 +24216,137 @@ bool Emitter::computeAncestorGenericSubst(
         outSema[gp->name] = it->second;
     }
     return !outSubst.empty();
+}
+
+
+// fix #10512 (§14.1 / §11.2 / §12, v0.361): the instantiation arguments of an
+// INHERITED generic interface's member, threaded through the INHERITANCE chain.
+// See the declaration comment in LlvmBackend_impl.hpp for the shape.
+//
+// THE WALK. A breadth-first search over the receiver's base chain — CLASS and
+// INTERFACE bases alike — composing each level's arguments through the level
+// below. `IChild<T>: IGet<T>` binds `IGet`'s `T` to `IChild`'s `T`, which the
+// receiver's own arguments (`IChild<string>`) bind to `string`; the answer is
+// `IGet<string>`. A DIAMOND (`ITop<T>: ILeft<T>, IRight<T>`, both extending
+// `IBase<T>`) is a SEARCH, not a chain: every base is expanded, and the first
+// path that reaches the declaring interface wins (§11.2 requires every path to
+// agree on the instantiation, so the paths cannot disagree in a well-formed
+// program).
+//
+// A LINK WHOSE ARGUMENTS CANNOT BE RESOLVED (an IMPORTED interface's base
+// clause, which the loader does not reconstruct — no parallel `baseTypeRefs`
+// entry) SKIPS that path rather than refusing the whole walk: another path
+// may still reach the declaring interface. The CALLER refuses a binding that
+// is still a bare type-parameter reference, so an ERASED template body keeps
+// the placeholder layout.
+bool Emitter::ancestorIfaceInstArgs(
+        const sema::TypeRef* recvTy,
+        const std::vector<const sema::TypeRef*>& recvArgs,
+        const sema::TypeSymbol* ancestor,
+        std::unordered_map<std::string_view, const sema::TypeRef*>& out) {
+    out.clear();
+    if (!recvTy || recvTy->kind != sema::TypeRef::Kind::Named ||
+        !recvTy->declaration || !ancestor || ancestor->genericParams.empty())
+        return false;
+    const sema::TypeSymbol* root = recvTy->declaration;
+    if (root == ancestor) return false;  // declared directly on the receiver
+    // The receiver's OWN arguments: the seed of the walk. They are resolved in
+    // the CALLER's scope by the caller (the scope the receiver's type was
+    // written in — §14.1), so they are concrete here.
+    std::unordered_map<std::string_view, const sema::TypeRef*> rootArgs;
+    {
+        const std::vector<std::string_view> rootParams =
+            sema::genericParamNames(root);
+        if (rootParams.size() != recvArgs.size()) return false;
+        for (std::size_t gi = 0; gi < rootParams.size(); ++gi)
+            rootArgs[rootParams[gi]] = recvArgs[gi];
+    }
+    struct Level {
+        const sema::TypeSymbol* sym;
+        std::unordered_map<std::string_view, const sema::TypeRef*> args;
+    };
+    std::vector<Level> work;
+    work.push_back(Level{root, std::move(rootArgs)});
+    std::unordered_set<const sema::TypeSymbol*> visited;
+    for (std::size_t i = 0; i < work.size(); ++i) {
+        const sema::TypeSymbol* sym = work[i].sym;
+        // a copy: `work` grows inside the loop
+        const std::unordered_map<std::string_view, const sema::TypeRef*> argsAt =
+            work[i].args;
+        if (!sym || !visited.insert(sym).second) continue;
+        for (std::size_t bi = 0; bi < sym->baseTypes.size(); ++bi) {
+            const sema::TypeSymbol* base = sym->baseTypes[bi];
+            if (!base) continue;
+            const sema::TypeRef* baseRef =
+                bi < sym->baseTypeRefs.size() ? sym->baseTypeRefs[bi] : nullptr;
+            const std::vector<std::string_view> baseParams =
+                sema::genericParamNames(base);
+            std::unordered_map<std::string_view, const sema::TypeRef*> nextArgs;
+            if (!baseParams.empty()) {
+                if (!baseRef || baseRef->genericArgs.size() != baseParams.size())
+                    continue;  // unresolvable generic link: skip this path
+                // The parameters THIS level declares — the scope the base
+                // clause's bare spellings were written in (§14.1). A spelling
+                // that is NOT one of them is a built-in that merely shares a
+                // name, and must not be substituted.
+                const std::vector<std::string_view> levelParams =
+                    sema::genericParamNames(sym);
+                for (std::size_t gi = 0; gi < baseParams.size(); ++gi) {
+                    const sema::TypeRef* arg = baseRef->genericArgs[gi];
+                    if (!arg) { nextArgs.clear(); break; }
+                    if (isLevelParamRef(arg, levelParams)) {
+                        auto it = argsAt.find(arg->headName());
+                        if (it != argsAt.end())
+                            arg = substituteTypeRefLocal(arg, argsAt);
+                    } else if (const sema::TypeRef* sub =
+                                   substituteTypeRefLocal(arg, argsAt)) {
+                        // a CONSTRUCTED argument that wraps this level's
+                        // parameter is COMPOSED, not merely matched (§14.1):
+                        // `Mid<U>: AbsG<Pair<U>>` binds `AbsG`'s argument to
+                        // the CONCRETE `Pair<long>`.
+                        arg = sub;
+                    }
+                    nextArgs[baseParams[gi]] = arg;
+                }
+                if (nextArgs.size() != baseParams.size()) continue;
+            }
+            if (base == ancestor) {
+                out = std::move(nextArgs);
+                return true;
+            }
+            work.push_back(Level{base, std::move(nextArgs)});
+        }
+    }
+    return false;
+}
+
+
+// fix #10512 (§14.1 / §11.2 / §23.4, v0.361): the DECLARING interface's
+// instantiation arguments for an INTERFACE-typed receiver — the receiver's own
+// arguments when the receiver IS typed at the declaring interface, and the
+// arguments the INHERITANCE chain composes when it is not (`IChild<string>`
+// -> `IGet<string>`). See the declaration comment in LlvmBackend_impl.hpp.
+std::vector<const sema::TypeRef*> Emitter::ifaceDeclInstArgs(
+        const sema::TypeRef* recvTy, const sema::TypeSymbol* declIface) {
+    std::vector<const sema::TypeRef*> out;
+    if (!recvTy || recvTy->kind != sema::TypeRef::Kind::Named ||
+        !recvTy->declaration || !declIface)
+        return out;
+    if (recvTy->declaration == declIface) {
+        out.assign(recvTy->genericArgs.begin(), recvTy->genericArgs.end());
+        return out;
+    }
+    std::unordered_map<std::string_view, const sema::TypeRef*> amap;
+    std::vector<const sema::TypeRef*> recvArgs;
+    recvArgs.assign(recvTy->genericArgs.begin(), recvTy->genericArgs.end());
+    if (!ancestorIfaceInstArgs(recvTy, recvArgs, declIface, amap))
+        return out;
+    for (const sema::Symbol* gp : declIface->genericParams) {
+        auto it = amap.find(gp->name);
+        if (it == amap.end() || !it->second) return {};
+        out.push_back(it->second);
+    }
+    return out;
 }
 
 
@@ -27720,6 +27930,12 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
     std::vector<const sema::TypeRef*> ifaceInstArgs =
         std::move(pendingIfaceInstArgs_);
     pendingIfaceInstArgs_.clear();
+    // fix #10512 (§11.1 / §11.2 / §14.1, v0.361): consume the DECLARING
+    // interface's instantiation arguments, threaded through the inheritance
+    // chain (lowerCallDispatch's receiver-binding arm).
+    std::vector<const sema::TypeRef*> ifaceDeclArgs =
+        std::move(pendingIfaceDeclArgs_);
+    pendingIfaceDeclArgs_.clear();
     // fix #6779: consume the call expression lowerCall recorded (if any).
     const ast::CallExpr* callExpr = pendingMethodCallExpr_;
     pendingMethodCallExpr_ = nullptr;
@@ -28611,6 +28827,20 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
                     // the BOUND names the instantiation the call runs (§14.2),
                     // and its itab is the one to select (§11.1 / §11.2).
                     ra = ifaceInstArgs;
+                } else if (!ifaceDeclArgs.empty() &&
+                           descArgsConcrete(ifaceDeclArgs)) {
+                    // fix #10512 (§11.1 / §11.2 / §14.1, v0.361): the member is
+                    // INHERITED from a generic interface (`IChild<T>: IGet<T>`)
+                    // and the receiver is typed at the DERIVED interface
+                    // (`IChild<string>`), so the receiver's own arguments name
+                    // the RECEIVER's instantiation, not the DECLARING
+                    // interface's. The declaring interface's instantiation,
+                    // threaded through the inheritance chain
+                    // (`IChild<string>` -> `IGet<string>`), is the one whose
+                    // itab holds the witness this call runs — the shared
+                    // `td$IGet` entry is the ERASED descriptor, whose witness
+                    // was built at the `int` placeholder (§11.1 / §11.2).
+                    ra = ifaceDeclArgs;
                 }
                 if (descArgsConcrete(ra)) {
                     llvm::GlobalVariable* g = instanceDescriptorFor(iface, ra);

@@ -292,9 +292,18 @@ bool indexTargetIsBase(const ast::IndexExpr& ix) {
 // substitution before lowering the signature; lowerType(T) otherwise returns
 // the non-null i32 generic-erasure placeholder and locks the call to the wrong
 // ABI. This covers both local AST declarations and imported side-table types.
+//
+// fix #10512 (§14.1 / §11.2 / §23.4, v0.361): `iface` is the DECLARING
+// interface (the one that declares the indexer) and `instArgs` its
+// instantiation arguments, POSITIONALLY aligned with its own parameter list.
+// For an indexer INHERITED from a base interface (`IChild<T>: IGet<T>`) the
+// receiver's own arguments describe `IChild`, not `IGet`, and the indexer's
+// element type is `IGet`'s parameter — so the substitution must be read at
+// the DECLARING interface's instantiation.
 const sema::TypeRef* interfaceIndexerElementType(
     sema::SemaContext& ctx, const ast::IndexExpr& ix,
-    const sema::TypeSymbol* iface, const sema::PropertySymbol* ps) {
+    const sema::TypeSymbol* iface, const sema::PropertySymbol* ps,
+    const std::vector<const sema::TypeRef*>& instArgs) {
     if (!iface || !ps || !ix.target) return nullptr;
     const sema::TypeRef* elem = nullptr;
     if (auto* pd = dynamic_cast<const ast::PropertyDecl*>(ps->decl)) {
@@ -305,14 +314,12 @@ const sema::TypeRef* interfaceIndexerElementType(
     if (!elem || elem->kind != sema::TypeRef::Kind::Named ||
         elem->declaration || iface->genericParams.empty())
         return elem;
-    const sema::TypeRef* recvTy = ctx.exprType(*ix.target);
-    if (!recvTy || recvTy->genericArgs.empty()) return elem;
     const std::string_view elemName = elem->headName();
     for (std::size_t i = 0; i < iface->genericParams.size(); ++i) {
         auto* gp = dynamic_cast<const sema::GenericParamSymbol*>(
             iface->genericParams[i]);
-        if (gp && gp->name == elemName && i < recvTy->genericArgs.size())
-            return recvTy->genericArgs[i];
+        if (gp && gp->name == elemName && i < instArgs.size())
+            return instArgs[i];
     }
     return elem;
 }
@@ -3882,9 +3889,22 @@ llvm::Value* Emitter::lowerIndexerGet(const ast::IndexExpr& ix) {
     // as `T get(ptr this, idx...)`.
     if (recvDecl->kind == ast::TypeDeclKind::Interface) {
         auto ifIt = ifacePropertyGetIndex_.find(ps);
-        auto descIt = descArray_.find(recvDecl);
+        // fix #10512 (§14.1 / §11.2 / §23.4, v0.361): the itab is the
+        // DECLARING interface's — the one whose member list the slot index
+        // (`ifacePropertyGetIndex_`) numbers. An indexer INHERITED from a base
+        // interface (`IChild<T>: IGet<T>`) is declared by `IGet`, and the
+        // receiver's own interface (`IChild`) has no such slot: reading the
+        // receiver's itab at the declaring interface's slot index ran a
+        // DIFFERENT member's witness (a SEGV).
+        const sema::TypeSymbol* declIface =
+            ps->parent ? ps->parent : recvDecl;
+        auto descIt = descArray_.find(declIface);
         if (ifIt == ifacePropertyGetIndex_.end() || descIt == descArray_.end())
             return nullptr;
+        // the DECLARING interface's instantiation — the arguments the indexer's
+        // element type is substituted at (§14.1 / §11.2).
+        const std::vector<const sema::TypeRef*> declArgs =
+            ifaceDeclInstArgs(ctx_.exprType(*ix.target), declIface);
         // fix #2422 (§23.4/§11.2, v0.236): an imported interface indexer
         // carries its element type in ctx_.importedMemberType rather than an AST.
         // fix #2528 (§23.4/§11.2/§14.1, v0.236): resolve an interface generic
@@ -3892,7 +3912,7 @@ llvm::Value* Emitter::lowerIndexerGet(const ast::IndexExpr& ix) {
         // lowerTypeRef on the declared bare T yields a non-null i32 placeholder,
         // so a null-only fallback can never recover `IFlag<bool>`'s i1 ABI.
         const sema::TypeRef* retRef = interfaceIndexerElementType(
-            ctx_, ix, recvDecl, ps);
+            ctx_, ix, declIface, ps, declArgs);
         llvm::Type* retTy = lowerTypeRef(resolveTypeParamRef(retRef));
         if (!retTy) retTy = i32();
         const std::size_t nparams = indexerParamCount(ps);
@@ -3917,13 +3937,34 @@ llvm::Value* Emitter::lowerIndexerGet(const ast::IndexExpr& ix) {
             ix.target.get(), obj, ctx_.exprType(ix),
             /*calleeReturnsOwned=*/false);
         llvm::Value* vptr = builder_.CreateLoad(ptrTy(), obj);
-        auto* lookupFn =
-            declareC("bz_itable_lookup", ptrTy(), {ptrTy(), ptrTy()});
         llvm::Value* itmapPtr = builder_.CreateLoad(
             ptrTy(), builder_.CreateGEP(ptrTy(), vptr, {builder_.getInt32(1)}));
-        llvm::Value* itab = builder_.CreateCall(
-            llvm::FunctionType::get(ptrTy(), {ptrTy(), ptrTy()}, false),
-            lookupFn, {itmapPtr, descIt->second}, "itab");
+        llvm::Value* itab = nullptr;
+        // fix #10512 (§11.1 / §11.2 / §14.1, v0.361): the DECLARING
+        // interface's INSTANTIATION itab, when the declaring interface is
+        // generic and the receiver names its instantiation — the same
+        // selection the method dispatch makes (bz_itable_lookup_inst), so an
+        // implementing class that lists the interface at two instantiations
+        // runs the witness of the one the receiver names.
+        llvm::GlobalVariable* declInstTd = nullptr;
+        if (!declIface->genericParams.empty() && !declArgs.empty() &&
+            descArgsConcrete(declArgs))
+            declInstTd = instanceDescriptorFor(declIface, declArgs);
+        if (declInstTd && declInstTd != descIt->second) {
+            auto* instLookupFn = declareC("bz_itable_lookup_inst", ptrTy(),
+                                          {ptrTy(), ptrTy(), ptrTy()});
+            itab = builder_.CreateCall(
+                llvm::FunctionType::get(ptrTy(),
+                                        {ptrTy(), ptrTy(), ptrTy()}, false),
+                instLookupFn,
+                {itmapPtr, declInstTd, descIt->second}, "itab");
+        } else {
+            auto* lookupFn =
+                declareC("bz_itable_lookup", ptrTy(), {ptrTy(), ptrTy()});
+            itab = builder_.CreateCall(
+                llvm::FunctionType::get(ptrTy(), {ptrTy(), ptrTy()}, false),
+                lookupFn, {itmapPtr, descIt->second}, "itab");
+        }
         llvm::Value* fnPtr = builder_.CreateLoad(
             ptrTy(),
             builder_.CreateGEP(ptrTy(), itab,
@@ -4951,14 +4992,22 @@ bool Emitter::lowerIndexerSet(const ast::IndexExpr& ix, llvm::Value* val,
     // `void set(ptr this, idx..., value)`.
     if (recvDecl->kind == ast::TypeDeclKind::Interface) {
         auto ifIt = ifacePropertySetIndex_.find(ps);
-        auto descIt = descArray_.find(recvDecl);
+        // fix #10512 (§14.1 / §11.2 / §23.4, v0.361): the itab is the
+        // DECLARING interface's — the one whose member list the slot index
+        // (`ifacePropertySetIndex_`) numbers (the getter twin's comment).
+        const sema::TypeSymbol* declIface =
+            ps->parent ? ps->parent : recvDecl;
+        auto descIt = descArray_.find(declIface);
         if (ifIt == ifacePropertySetIndex_.end() || descIt == descArray_.end())
             return false;
+        // the DECLARING interface's instantiation (§14.1 / §11.2).
+        const std::vector<const sema::TypeRef*> declArgs =
+            ifaceDeclInstArgs(ctx_.exprType(*ix.target), declIface);
         // fix #2422 (§23.4/§11.2, v0.236): imported-interface signature
         // reconstruction; fix #2528: the setter's implicit value has the same
         // receiver-instantiated generic type as the getter return (per §14.1).
         const sema::TypeRef* valRef = interfaceIndexerElementType(
-            ctx_, ix, recvDecl, ps);
+            ctx_, ix, declIface, ps, declArgs);
         llvm::Type* valTy = lowerTypeRef(resolveTypeParamRef(valRef));
         if (!valTy) valTy = i32();
         const std::size_t nparams = indexerParamCount(ps);
@@ -4980,13 +5029,30 @@ bool Emitter::lowerIndexerSet(const ast::IndexExpr& ix, llvm::Value* val,
         llvm::Value* obj = lowerExpr(*ix.target);
         if (!obj || !obj->getType()->isPointerTy()) return false;
         llvm::Value* vptr = builder_.CreateLoad(ptrTy(), obj);
-        auto* lookupFn =
-            declareC("bz_itable_lookup", ptrTy(), {ptrTy(), ptrTy()});
         llvm::Value* itmapPtr = builder_.CreateLoad(
             ptrTy(), builder_.CreateGEP(ptrTy(), vptr, {builder_.getInt32(1)}));
-        llvm::Value* itab = builder_.CreateCall(
-            llvm::FunctionType::get(ptrTy(), {ptrTy(), ptrTy()}, false),
-            lookupFn, {itmapPtr, descIt->second}, "itab");
+        llvm::Value* itab = nullptr;
+        // fix #10512 (§11.1 / §11.2 / §14.1, v0.361): the DECLARING
+        // interface's INSTANTIATION itab (the getter twin's rationale).
+        llvm::GlobalVariable* declInstTd = nullptr;
+        if (!declIface->genericParams.empty() && !declArgs.empty() &&
+            descArgsConcrete(declArgs))
+            declInstTd = instanceDescriptorFor(declIface, declArgs);
+        if (declInstTd && declInstTd != descIt->second) {
+            auto* instLookupFn = declareC("bz_itable_lookup_inst", ptrTy(),
+                                          {ptrTy(), ptrTy(), ptrTy()});
+            itab = builder_.CreateCall(
+                llvm::FunctionType::get(ptrTy(),
+                                        {ptrTy(), ptrTy(), ptrTy()}, false),
+                instLookupFn,
+                {itmapPtr, declInstTd, descIt->second}, "itab");
+        } else {
+            auto* lookupFn =
+                declareC("bz_itable_lookup", ptrTy(), {ptrTy(), ptrTy()});
+            itab = builder_.CreateCall(
+                llvm::FunctionType::get(ptrTy(), {ptrTy(), ptrTy()}, false),
+                lookupFn, {itmapPtr, descIt->second}, "itab");
+        }
         llvm::Value* fnPtr = builder_.CreateLoad(
             ptrTy(),
             builder_.CreateGEP(ptrTy(), itab,
@@ -5944,14 +6010,21 @@ bool Emitter::lowerIndexerCompoundCore(const ast::Expr& targetExpr,
     if (recvDecl->kind == ast::TypeDeclKind::Interface) {
         auto gIt = ifacePropertyGetIndex_.find(ps);
         auto sIt = ifacePropertySetIndex_.find(ps);
-        auto descIt = descArray_.find(recvDecl);
+        // fix #10512 (§14.1 / §11.2 / §23.4, v0.361): the itab is the
+        // DECLARING interface's (the getter/setter twins' rationale).
+        const sema::TypeSymbol* declIface =
+            ps->parent ? ps->parent : recvDecl;
+        auto descIt = descArray_.find(declIface);
         if (gIt == ifacePropertyGetIndex_.end() ||
             sIt == ifacePropertySetIndex_.end() ||
             descIt == descArray_.end()) return false;
+        // the DECLARING interface's instantiation (§14.1 / §11.2).
+        const std::vector<const sema::TypeRef*> declArgs =
+            ifaceDeclInstArgs(ctx_.exprType(*ix->target), declIface);
         // fix #2528's resolution: an interface generic parameter is resolved
         // against the receiver instantiation BEFORE LLVM lowering.
         const sema::TypeRef* elemRef =
-            interfaceIndexerElementType(ctx_, *ix, recvDecl, ps);
+            interfaceIndexerElementType(ctx_, *ix, declIface, ps, declArgs);
         llvm::Type* elemTy = lowerTypeRef(resolveTypeParamRef(elemRef));
         if (!elemTy) elemTy = i32();
         const std::size_t nparams = indexerParamCount(ps);
@@ -5996,13 +6069,30 @@ bool Emitter::lowerIndexerCompoundCore(const ast::Expr& targetExpr,
         };
 
         llvm::Value* vptr = builder_.CreateLoad(ptrTy(), obj);
-        auto* lookupFn =
-            declareC("bz_itable_lookup", ptrTy(), {ptrTy(), ptrTy()});
         llvm::Value* itmapPtr = builder_.CreateLoad(
             ptrTy(), builder_.CreateGEP(ptrTy(), vptr, {builder_.getInt32(1)}));
-        llvm::Value* itab = builder_.CreateCall(
-            llvm::FunctionType::get(ptrTy(), {ptrTy(), ptrTy()}, false),
-            lookupFn, {itmapPtr, descIt->second}, "itab");
+        llvm::Value* itab = nullptr;
+        // fix #10512 (§11.1 / §11.2 / §14.1, v0.361): the DECLARING
+        // interface's INSTANTIATION itab (the getter/setter twins' rationale).
+        llvm::GlobalVariable* declInstTd = nullptr;
+        if (!declIface->genericParams.empty() && !declArgs.empty() &&
+            descArgsConcrete(declArgs))
+            declInstTd = instanceDescriptorFor(declIface, declArgs);
+        if (declInstTd && declInstTd != descIt->second) {
+            auto* instLookupFn = declareC("bz_itable_lookup_inst", ptrTy(),
+                                          {ptrTy(), ptrTy(), ptrTy()});
+            itab = builder_.CreateCall(
+                llvm::FunctionType::get(ptrTy(),
+                                        {ptrTy(), ptrTy(), ptrTy()}, false),
+                instLookupFn,
+                {itmapPtr, declInstTd, descIt->second}, "itab");
+        } else {
+            auto* lookupFn =
+                declareC("bz_itable_lookup", ptrTy(), {ptrTy(), ptrTy()});
+            itab = builder_.CreateCall(
+                llvm::FunctionType::get(ptrTy(), {ptrTy(), ptrTy()}, false),
+                lookupFn, {itmapPtr, descIt->second}, "itab");
+        }
 
         llvm::Value* getPtr = builder_.CreateLoad(
             ptrTy(),

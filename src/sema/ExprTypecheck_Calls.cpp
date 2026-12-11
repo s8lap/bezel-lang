@@ -43675,10 +43675,33 @@ TypeRef* ExprTC::substituteMemberType(TypeRef* declared,
         // which reproduces the inline loop it replaces EXACTLY — only a Class
         // base is traversable, and a class has at most one — so no program that
         // compiled through this arm before compiles differently now.
+        //
+        // fix #10512 (§14.1 / §11.2 / §12, v0.361): a member INHERITED from a
+        // generic INTERFACE (`IChild<T>: IGet<T>`, called on a receiver typed
+        // `IChild<string>`) needs the INTERFACE chain, and the walk above
+        // reads only CLASS bases — an interface link is invisible to it. The
+        // member's declared type therefore kept the interface's own open `T`,
+        // and the call was typed `?` (the unresolved form): a binary operator
+        // over the result was refused ("operator `+` is not defined for type
+        // `?`"), and the call's RESULT was the `int` placeholder in codegen
+        // while the callee's witness ran at the instantiation's `string` — the
+        // silent wrong-code lowering of issue #10512.
+        //
+        // The interface walk is a FALLBACK: it runs only where the class walk
+        // found nothing, i.e. only where the member's type was left
+        // UNSUBSTITUTED before. A program that resolved through the class
+        // walk keeps its exact resolution, so this arm can only ADD a
+        // substitution the class walk could not prove — the same
+        // "substitute what can be proved" direction the class arm takes.
         if (!ancestorGenericSubst(ctx_, recvTy, derived, parent,
                                   /*throughInterfaces=*/false, classSubst,
-                                  excludeNames))
-            return declared;  // ancestor not reached / unresolvable generic link
+                                  excludeNames)) {
+            classSubst.clear();
+            if (!ancestorGenericSubst(ctx_, recvTy, derived, parent,
+                                      /*throughInterfaces=*/true, classSubst,
+                                      excludeNames))
+                return declared;  // ancestor not reached / unresolvable link
+        }
     }
     if (classSubst.empty()) return declared;
     // substituteReturnType handles both the bare-param case (with the `T?`
