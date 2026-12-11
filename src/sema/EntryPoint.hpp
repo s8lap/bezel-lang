@@ -27,4 +27,21 @@ namespace bezel::sema {
 // Intended to be called by the driver for executable builds only.
 bool checkEntryPoint(const ast::SourceFile& src, SemaContext& ctx);
 
+// per §33.2: does `ms` match one of the EIGHT accepted entry-point
+// signatures? public + static + a parameter list that is empty or a single
+// `Array<string>` + a matching return type (none / `int` for the sync
+// forms, `Task` / `Task<int>` for the async ones). A method named `Main`
+// that fails any of these is an ORDINARY method (§33.2) and is not an
+// entry point.
+//
+// This is the ONE predicate that decides the entry point: `checkEntryPoint`
+// selects the candidate set with it, and codegen asks it the SAME question
+// (fix #10631, §33.2 / §33.5, v0.361) — so the process C ABI and the
+// `main` symbol belong to the qualifying entry point and to nothing else.
+// A name test cannot stand in for it: a static method named `Main` whose
+// signature is not one of the eight is an ordinary method, and lowering it
+// with the process ABI both miscompiles it and lets it take over the
+// program's entry point.
+bool isQualifyingMain(const MethodSymbol& ms);
+
 }  // namespace bezel::sema

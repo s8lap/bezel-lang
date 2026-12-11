@@ -47,12 +47,21 @@ bool isTaskOrTaskInt(const ast::Type* t) {
     return isPlainNamed(t->genericArgs.front().get(), "int");  // `Task<int>`
 }
 
+}  // namespace
+
 // per §33.2: does `ms` match one of the eight accepted entry-point
 // signatures? Requires public + static, a parameter list that is either
 // empty or a single `Array<string>`, and a return type that matches the
 // sync set (none / `int`) or, when `async`, the async set (`Task` /
 // `Task<int>`). A method named `Main` that fails any of these is an ordinary
 // method (§33.2) and is not an entry point.
+//
+// fix #10631 (§33.2 / §33.5, v0.361): this predicate is the ONE decision on
+// "is this method the program's entry point", so it lives here (sema) and is
+// READ by codegen (src/codegen/LlvmBackend_impl.hpp `Emitter::isMain`)
+// instead of being re-derived there. Codegen's former NAME test admitted
+// every static method called `Main`, so a non-qualifying one was lowered
+// with the process C ABI and could take over the program's entry point.
 bool isQualifyingMain(const MethodSymbol& ms) {
     if (ms.name != "Main") return false;
     if (ms.visibility != ast::Visibility::Public) return false;  // §33.2
@@ -81,8 +90,6 @@ bool isQualifyingMain(const MethodSymbol& ms) {
     if (ret == nullptr) return true;          // `Main()` / `Main(args)`
     return isPlainNamed(ret, "int");          // `Main(): int`
 }
-
-}  // namespace
 
 bool checkEntryPoint(const ast::SourceFile& /*src*/, SemaContext& ctx) {
     // per §33.5: collect every qualifying entry point across all classes.

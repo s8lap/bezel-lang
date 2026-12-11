@@ -34,6 +34,7 @@
 #include "common/IntLiteral.hpp"       // #2936: the one integer-literal parser
 #include "common/OwnershipFacts.hpp"   // fix #3634: common::isCapturedOwnedPrimaryParam
 #include "sema/SemaContext.hpp"
+#include "sema/EntryPoint.hpp"  // fix #10631: the §33.2 entry-point predicate codegen READS
 #include "sema/TypeResolution.hpp"  // typeRefEqual — §2.8.3 rule 4 exact type identity
 #include "sema/GenericParams.hpp"  // fix #3530: sema::genericParamNames (both-sources walk, #3143)
 #include "sema/Symbol.hpp"
@@ -6419,8 +6420,20 @@ private:
     // §2.5 — a same-shaped `Main` is an ordinary method: no native `main`
     // symbol, no argc/argv ABI, no process-boundary unwind handling. Not
     // `static` (was, pre-#1563) since it now reads instance state.
+    //
+    // fix #10631 (§33.2 / §33.5, v0.361): "is the entry point" is sema's
+    // decision, not a NAME test. `sema::isQualifyingMain` is the §33.2
+    // predicate (public + static + the eight accepted signatures), and it is
+    // the SAME predicate `sema::checkEntryPoint` selects the program's entry
+    // point with — so it is READ here, not re-derived. The former name test
+    // (`ms->name == "Main"`) admitted EVERY static method named `Main`, and
+    // each of them was then lowered with the process C ABI (`main` symbol,
+    // `(i32 argc, ptr argv)`): an ordinary call to such a method emitted
+    // malformed IR, and a non-qualifying `Main` declared before the real
+    // entry point took the process entry over (§33.2: "a method named `Main`
+    // with a non-qualifying signature is an ordinary method").
     bool isMain(sema::MethodSymbol* ms) const {
-        return isMainModule_ && ms->name == "Main" && isStaticMethod(ms);
+        return isMainModule_ && sema::isQualifyingMain(*ms);
     }
 
     static bool isStaticField(const sema::FieldSymbol* fs) {
