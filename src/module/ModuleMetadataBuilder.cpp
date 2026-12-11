@@ -2780,6 +2780,39 @@ MetaTypeDecl convertTypeDecl(const sema::TypeSymbol& t, sema::SemaContext& ctx,
     // consulted while emitting an interface.
     out.invariants = typeInvariants(t, ctx, source, moduleNameFor(ctx));
 
+    // fix #10610 (§22.10 / §22.5 / §13.1 / §2.8.2, v0.361): does this class
+    // carry a §22.10 primary-constructor default that travels as SOURCE
+    // TEXT — the form the IMPORTER re-parses (the #10560 channel)?
+    //
+    // §22.5 "Permitted default-value expressions" admits a default that
+    // "call[s] static methods" and that "read[s] other static state", and a
+    // default may read the class's OWN non-public static state — `b: int :=
+    // Q.Priv()` where `Priv` is `private`. The importer re-parses that text
+    // in a synthetic re-declaration of the class (ModuleLoader's
+    // `buildSyntheticPosParamDefaultSource`), and the re-parse must be able
+    // to RESOLVE every name the default reads. The §13 exported surface does
+    // NOT carry a `private`/`internal` member (`isExportedMember` drops it),
+    // so the re-parse found no `Priv`, did not typecheck, and the
+    // reconstruction DECLINED to publish the default (its documented failure
+    // policy): the parameter read "no default" and the §22.8 step-0 slot
+    // kept its calloc ZERO — the imported construction observed 0 where the
+    // defining module observed 8.
+    //
+    // A FOLDED default is not re-parsed (the importer folds the constant), so
+    // it needs no helper; only a default that travels as source text does.
+    bool needsDefaultHelpers = false;
+    for (sema::Symbol* pm : t.members) {
+        auto* pfs = dynamic_cast<sema::FieldSymbol*>(pm);
+        if (!pfs || !pfs->posParam || !pfs->posParam->defaultValue) continue;
+        if (!renderImportableDefaultText(pfs->posParam->defaultValue.get(),
+                                         &ctx,
+                                         DefaultTextChannel::Lowerable)
+                 .empty())
+            continue;  // a FOLDED default — the importer folds it, no re-parse
+        needsDefaultHelpers = true;
+        break;
+    }
+
     // Members — the §13 exported surface (public/protected).
     // §14/#662c / #695: for generic classes, also include private METHOD
     // signatures so the importer can reconstruct stubs for re-parsing the
@@ -2840,6 +2873,45 @@ MetaTypeDecl convertTypeDecl(const sema::TypeSymbol& t, sema::SemaContext& ctx,
             !exported &&
             (member->visibility == ast::Visibility::Private ||
              member->visibility == ast::Visibility::Internal);
+        // fix #10610 (§22.10 / §22.5 / §13.1 / §2.8.2, v0.361): also include
+        // private/internal STATIC METHODS of a class whose §22.10
+        // primary-constructor default travels as SOURCE TEXT (see
+        // `needsDefaultHelpers` above).
+        //
+        // The same carriage #695 (`includeForCtorBody`) and #1224
+        // (`includeForMethodBody`) already make for a generic class's
+        // private methods and fields: SIGNATURES ONLY, so the stub is used
+        // solely for name-resolution inside the re-parsed text, and the
+        // private-member contract is preserved — the consumer's SOURCE still
+        // cannot NAME the member (§13.1's visibility filter reads the
+        // imported symbol's own visibility), and no body text and no ABI
+        // change crosses.
+        //
+        // What the stub buys here is the VALUE: the re-parsed default's CALL
+        // is remapped onto the REAL imported method (the shared remap's
+        // self-method arm), so the importer lowers a call to the DEFINING
+        // module's own `bz$<Class>$<method>` symbol — the defining module
+        // evaluates the default, and the imported construction observes the
+        // defining module's value (§22.5 "Where a default is evaluated":
+        // "It is evaluated by the callee, or by code generated at the call
+        // site against the callee's signature"; "Evaluation timing" makes it
+        // FRESH per call).
+        //
+        // STATIC methods only: a §22.5 default may not reference instance
+        // state ("a default-value expression may not ... reference instance
+        // state"), and a static method has no §22.8 instance-layout slot and
+        // no vtable entry — so carrying one can neither shift the class's
+        // physical layout (#2456) nor its vtable.
+        bool includeForDefaultHelper = false;
+        if (needsDefaultHelpers && isMethod && !exported) {
+            for (auto mod : member->modifiers) {
+                if (mod != "static") continue;
+                includeForDefaultHelper =
+                    member->visibility == ast::Visibility::Private ||
+                    member->visibility == ast::Visibility::Internal;
+                break;
+            }
+        }
         // fix #4572 (§15.1 / §2.8.3 rule 3, v0.306): for a generic class or
         // record, also include private/internal CONST members. #4514 taught
         // `buildConstStubs` (ModuleLoader.cpp) to declare every `MetaMemberKind
@@ -2964,7 +3036,8 @@ MetaTypeDecl convertTypeDecl(const sema::TypeSymbol& t, sema::SemaContext& ctx,
             (t.kind == ast::TypeDeclKind::Class ||
              t.kind == ast::TypeDeclKind::Record);
         if (!exported && !includeForCtorBody && !includeForMethodBody &&
-            !includeForConst && !includeForLayout)
+            !includeForConst && !includeForLayout &&
+            !includeForDefaultHelper)
             continue;
         MetaMember mm;
         if (convertMember(*member, inInterface, ctx, mm, isGenericMonomorphized, source)) {
