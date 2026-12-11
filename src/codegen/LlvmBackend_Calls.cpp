@@ -13714,9 +13714,84 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             bool srcIsArrayBacked =
                 !srcHead.empty() && !srcIsSetFamily &&
                 common::isArrayBackedCollectionName(srcHead);
+            // fix #10578 (stdlib §4.4 / §4.5, spec §12.9, v0.361): the
+            // SOURCE's element type. `srcTy` is the argument's static type;
+            // for an ARRAY-BACKED source (`Array<int>`, `Stack<T>`,
+            // `OwningArray<T>`, …) its FIRST generic argument IS the element
+            // type — the same slot the non-array-backed normalizer path below
+            // reads as `srcElemRef`.
+            const sema::TypeRef* srcElemTy =
+                (srcTy && !srcTy->genericArgs.empty()) ? srcTy->genericArgs[0]
+                                                      : nullptr;
             llvm::Value* other = nullptr;
             llvm::Value* snapToFree = nullptr;   // non-null ⇒ free the shell below
             if (arrIsOwning || srcIsArrayBacked) {
+                // fix #10578 (stdlib §4.4 / §4.5, spec §12.9, v0.361): THE
+                // ELEMENT-TYPE GUARD, on the RAW path too.
+                //
+                // THE DEFECT. The raw path copies the SOURCE's element slots
+                // into the receiver's slots BYTE-WISE, at the RECEIVER's
+                // element stride (`bz_array_ptr_at(other, idx, esz)` +
+                // `bz_array_add(recv, ep, esz)`). When the source's element
+                // type differs from the receiver's, the bytes copied are the
+                // SOURCE's encoding and the receiver's slot reads them back as
+                // the RECEIVER's element type — a wrong number, and (when the
+                // two strides differ) an OUT-OF-BOUNDS READ of the source's
+                // backing buffer.
+                //
+                // MEASURED on the base (r30-c1, b5f331eff):
+                //   `Array<double>.AddRange(Array<int>)`  -> 4.2439915824e-314
+                //        (must be 1; the issue measured 5e-324 — the exact
+                //        garbage is uninitialised-memory dependent)
+                //   `Array<double>.AddRange(Array<long>)` -> 5e-324 (must be 1)
+                //   `Array<float>.AddRange(Array<int>)`   -> 1e-45 (must be 1)
+                //   and, under ASan, over a 3-element source:
+                //     ERROR: AddressSanitizer: heap-buffer-overflow
+                //     READ of size 8 ... in memcpy <- bz_array_add
+                //     0 bytes after a 12-byte region
+                //
+                // THE PROGRAM IS ILL-TYPED. stdlib §4.4 declares
+                // `AddRange(items: IEnumerable<T>)`, and spec §12.9's variance
+                // rule admits `IEnumerable<S>` at an `IEnumerable<T>` position
+                // only for a REFERENCE-typed argument (a covariant
+                // conversion); for a VALUE-typed T the only legal assignment
+                // is `IEnumerable<T>` itself, so `Array<int>` is NOT an
+                // `IEnumerable<double>`. Sema has no method model for the
+                // builtin collections (they have no TypeSymbol), so the call
+                // is ADMITTED unchecked and reaches this arm.
+                //
+                // THE REMEDY IS THE DIAGNOSTIC the non-array-backed source
+                // path already emits below: the two source paths must AGREE
+                // on the same program (a lazy source of `int` is rejected
+                // today; an array-backed source of `int` must be rejected
+                // too). §5.1's implicit-conversion table is a table of VALUE
+                // conversions and holds no collection-level element-wise
+                // conversion, so CONVERTING the source's elements is not a
+                // remedy the spec offers — and the receiver's element type is
+                // the one the source's elements would have to become.
+                //
+                // Only a POSITIVE mismatch is diagnosed — when the source's
+                // element type is unknown (an unparameterised collection, or a
+                // source that is not array-backed) the raw path is left as it
+                // was, and widening that into a rejection would be a false
+                // reject. The comparison is the LAYOUT comparison the sibling
+                // guard below uses (the lowered LLVM type), not a type
+                // identity: a covariant `Array<Widget>` at an
+                // `Array<Object>` receiver is ADMITTED by §12.9 and both lower
+                // to a pointer, so a type-identity test would false-reject it.
+                if (srcIsArrayBacked && srcElemTy && arrElemRef &&
+                    lowerTypeRef(srcElemTy) != lowerTypeRef(arrElemRef)) {
+                    ctx_.diagnostics().report(
+                        Severity::Error, call.span.begin,
+                        arrIsOwning
+                            ? "stdlib §4.5: 'OwningArray<T>.AddRange(owned "
+                              "items: OwningArray<T>)' requires a source whose "
+                              "element type is T"
+                            : "stdlib §4.4: 'Array<T>.AddRange(items: "
+                              "IEnumerable<T>)' requires an enumerable source "
+                              "whose element type is T");
+                    return llvm::ConstantInt::get(i32(), 0);
+                }
                 other = lowerExpr(*call.args[0].value);
             } else {
                 sema::TypeRef* srcElemRef = nullptr;
