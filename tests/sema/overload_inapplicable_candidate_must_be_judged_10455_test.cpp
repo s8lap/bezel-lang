@@ -30,12 +30,17 @@
 // the call and the argument check never ran again.
 //
 // THE FIX is in `resolveMethodOverload` (src/sema/ExprTypecheck_Calls.cpp):
-// only the CERTAINLY-inapplicable candidates are dropped, and the one that
-// remains is selected only when its own arguments are CERTAINLY reachable;
-// otherwise the call stays the error it was.
+// the undecidable arm's `reaches` ladder (#10511) judges EVERY argument of
+// every candidate on its substituted signature, so a candidate whose argument
+// certainly does not reach its parameter — a `string` at `int`, an `Array`
+// at a user generic head `Wrap<T>` it can never reach — fails, and when every
+// candidate fails the call is the §22.6 stage-3 error.
 //
 // ORACLE. `runAot`. Each row asserts that the program is REJECTED at compile
-// time, with the §5.1 diagnostic, at a real source location.
+// time, with the §22.6 stage-3 error and the §5.1 diagnostic, at a real
+// source location.
+
+#include <string>
 
 #include "support/aot_result_asserts.hpp"
 #include "support/aot_support.hpp"
@@ -61,15 +66,27 @@ std::string diagnosticText(const JitResult& r) {
     return out;
 }
 
-// The program is REJECTED at compile time — it never runs — with the §5.1
-// diagnostic on the argument the call cannot reach, at a real location.
-void rejectedWithConvertibilityError(const JitResult& r) {
+// The program is REJECTED at compile time — it never runs — with the §22.6
+// stage-3 "no overload applies" error and the §5.1 diagnostic on the argument
+// the selected candidate cannot reach (`argName`), at a real location.
+//
+// INTEGRATION (r45-c-m40m55): over #10511's `reaches` ladder the undecidable
+// arm reports the stage-3 sentence itself, and the per-argument §5.1 report
+// names the argument the call reaches FURTHEST — `s` for `c15` (the generic
+// candidate fails at its second argument), where the base named `xs` (the
+// non-generic candidate's first). The verdict (REJECTED) is unchanged.
+void rejectedWithConvertibilityError(const JitResult& r,
+                                     const std::string& argName) {
     BEZEL_EXPECT_FALSE(checkedToolchainSkipped(r));
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
     BEZEL_EXPECT_TRUE(diagnosticMessageContains(
-        r, "the argument `xs` to call to `F` has a type that is not "
-           "implicitly convertible to the target type (§5.1)"));
+        r, "no overload of `F` is applicable to these arguments"));
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(
+        r, ("the argument `" + argName +
+            "` to call to `F` has a type that is not "
+            "implicitly convertible to the target type (§5.1)")
+               .c_str()));
     BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
     // The program never ran, so no sanitizer report can name it.
     BEZEL_EXPECT_TRUE(diagnosticText(r).find("ERROR: AddressSanitizer") ==
@@ -116,7 +133,7 @@ BEZEL_TEST(overload_inapplicable_candidate_must_be_judged_10455,
         "    Console.WriteLine(Q.F(xs, \"z\")); "
         "  end Main; "
         "end Program; ");
-    rejectedWithConvertibilityError(r);
+    rejectedWithConvertibilityError(r, "s");
 }
 
 // ── THE REVIEW'S PROBE `c12` ────────────────────────────────────────────────
@@ -148,5 +165,5 @@ BEZEL_TEST(overload_inapplicable_candidate_must_be_judged_10455,
         "    Console.WriteLine(Q.F(xs, out var r)); "
         "  end Main; "
         "end Program; ");
-    rejectedWithConvertibilityError(r);
+    rejectedWithConvertibilityError(r, "xs");
 }

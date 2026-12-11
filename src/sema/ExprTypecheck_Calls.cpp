@@ -9338,6 +9338,43 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
                         case GenericHeadReach::OtherArgs: return kFails;
                         case GenericHeadReach::Unknown: break;
                     }
+                    // fix-forward #10455 (§12, §5.1, §22.6 stage 3, v0.361):
+                    // a USER-declared generic head the argument's type can
+                    // NEVER reach, whatever the row's free type parameters
+                    // are bound to. §5.1's reference conversions reach a
+                    // user type only from itself or from a type that names
+                    // it among its §12 ancestors; a primitive boxes only into
+                    // the BUILT-IN interfaces (§8.6), and a built-in
+                    // constructed type (`Array<Animal>`) derives from no user
+                    // type. So `Array<Animal>` at `Wrap<T>` fails for every
+                    // `T`, and the candidate is certainly inapplicable.
+                    //
+                    // MEASURED (the review rev-m40-ff2's probe `c12`):
+                    // `F(xs: Array<string>, out r: int)` beside
+                    // `F<T>(xs: Wrap<T>, out r: int)`, called as
+                    // `Q.F(xs: Array<Animal>, out var r)`. Without this
+                    // verdict the generic row was UNJUDGED (the free `T`
+                    // makes `genericHeadReach` decline), the non-generic one
+                    // failed, and the survivor was taken as applicable: the
+                    // call compiled and printed `2` — an `Array` passed as a
+                    // `Wrap`. A declaration-less Named argument WITHOUT type
+                    // arguments may be a type parameter in scope (whose
+                    // constraint may reach the head), so it declines.
+                    if (pt->kind == TypeRef::Kind::Named && pt->declaration &&
+                        !pt->genericArgs.empty() &&
+                        isUserDeclaredBoundSym(pt->declaration)) {
+                        if (effAt->kind == TypeRef::Kind::Primitive)
+                            return kFails;
+                        if (effAt->kind == TypeRef::Kind::Named) {
+                            if (!effAt->declaration) {
+                                if (!effAt->genericArgs.empty()) return kFails;
+                            } else if (effAt->declaration != pt->declaration &&
+                                       !isSubtype(effAt->declaration,
+                                                  pt->declaration)) {
+                                return kFails;
+                            }
+                        }
+                    }
                     // §5.1's reference conversions: a named ancestor the §12
                     // walk finds.
                     if (effAt->kind == TypeRef::Kind::Named &&
