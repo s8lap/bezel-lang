@@ -3836,13 +3836,69 @@ static bool headsAgreeDeep(const TypeRef* a, const TypeRef* b) {
 static bool sameTypeBySpelling(const TypeRef* a, const TypeRef* b) {
     return typeRefEqual(a, b) && headsAgreeDeep(a, b);
 }
+// fix #10511 fix-forward (§14.5 / §12.9, v0.361): does `t` MENTION one of
+// `freeNames` — a type parameter that is still FREE (not substituted) at this
+// point? A type that still names one is not a determined instantiation, so a
+// verdict that reads it as a CONCRETE type is not certain evidence. The walk
+// is recursive (`Array<Array<T>>` mentions `T` at depth two) and covers the
+// three type shapes that can carry a type argument: a Named head, an inline
+// array's element and a function's parameters and return.
+//
+// A free name is recognised the way `isFreeGenericTypeVarRef` recognises one
+// in ExprTypecheck.cpp (file-local there) and the way `substituteReturnType`'s
+// bare-parameter branch recognises one: a Named ref with no type arguments
+// whose SIMPLE name is in the set. The resolver's OWN record is the
+// authority where it has one — fix #8213's tri-state `isResolvedTypeParam`
+// says the spelling named a TYPE PARAMETER at that site, and
+// `isResolvedNonTypeParam` says it named a concrete type with the same
+// spelling (a built-in, a module type) — so a same-spelled built-in is never
+// mistaken for a free variable. A ref the resolver never recorded falls back
+// to the declaration-less bare-param shape.
+static bool mentionsFreeTypeVar(
+    const TypeRef* t, const std::unordered_set<std::string_view>* freeNames) {
+    if (!t || !freeNames || freeNames->empty()) return false;
+    switch (t->kind) {
+        case TypeRef::Kind::Named: {
+            if (t->genericArgs.empty()) {
+                const std::string_view nm = callsNamedTypeSimpleName(t);
+                if (!nm.empty() && freeNames->count(nm)) {
+                    if (t->isResolvedTypeParam()) return true;
+                    if (!t->declaration) return true;
+                }
+            }
+            for (const TypeRef* g : t->genericArgs)
+                if (mentionsFreeTypeVar(g, freeNames)) return true;
+            return false;
+        }
+        case TypeRef::Kind::InlineArray:
+            return mentionsFreeTypeVar(t->arrayElement, freeNames);
+        case TypeRef::Kind::Function: {
+            for (const TypeRef::FuncParam& p : t->funcParams)
+                if (mentionsFreeTypeVar(p.type, freeNames)) return true;
+            return mentionsFreeTypeVar(t->funcReturn, freeNames);
+        }
+        default:
+            return false;
+    }
+}
 // fix #6227 (§12.9, v0.339): `a` and `b` are two DIFFERENT instantiations of
 // the same generic head, and that head is invariant in its arguments: the
 // built-in `Array`, or a user class or record (the set #6312's
 // `definitelyInapplicable` treats as invariant). Interfaces and delegates may
 // declare `in`/`out` variance and are never judged here.
-static bool differentInvariantInstantiations(const TypeRef* a,
-                                             const TypeRef* b) {
+//
+// fix #10511 fix-forward (§14.5 / §12.9, v0.361): `freeNames` names the type
+// parameters that are still FREE in the row being judged (the candidate's own
+// method type parameters, which an unbound inference leaves in the row). A
+// type argument that still names one of them is NOT a determined
+// instantiation, so the pair is not CERTAINLY different — the inference that
+// would bind it to the argument's own type argument has not happened (or
+// cannot happen) here, and the verdict would be a guess. With `freeNames`
+// null (the other call sites, which judge a row with no free name in it)
+// the comparison is the pre-existing one.
+static bool differentInvariantInstantiations(
+    const TypeRef* a, const TypeRef* b,
+    const std::unordered_set<std::string_view>* freeNames = nullptr) {
     if (!a || !b || a->kind != TypeRef::Kind::Named ||
         b->kind != TypeRef::Kind::Named || a->genericArgs.empty() ||
         a->genericArgs.size() != b->genericArgs.size() ||
@@ -3854,9 +3910,13 @@ static bool differentInvariantInstantiations(const TypeRef* a,
                a->declaration->kind == ast::TypeDeclKind::Record)
             : a->headName() == "Array";
     if (!invariant) return false;
-    for (std::size_t i = 0; i < a->genericArgs.size(); ++i)
+    for (std::size_t i = 0; i < a->genericArgs.size(); ++i) {
+        if (mentionsFreeTypeVar(a->genericArgs[i], freeNames) ||
+            mentionsFreeTypeVar(b->genericArgs[i], freeNames))
+            continue;
         if (!sameTypeBySpelling(a->genericArgs[i], b->genericArgs[i]))
             return true;
+    }
     return false;
 }
 
@@ -8730,6 +8790,326 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
                     return arityFallback();
                 }
             }
+            // fix #10511 (§22.6 stage 3 "Applicability over the (substituted)
+            // signatures", §5.1, v0.361): the applicability grid is
+            // UNDECIDABLE whenever an argument's OWN type is one `judgeable`
+            // does not admit — a generic instantiation, an unresolved type, an
+            // inline-array or function type. `resolveOverload` then marks
+            // EVERY candidate inapplicable WITHOUT judging a single cell, so
+            // the §5.1 argument check never runs for the candidate this arm
+            // picks, and an argument that reaches NO candidate's parameter is
+            // accepted SILENTLY.
+            //
+            // MEASURED on the issue's repro: `Q.F(xs, v)` with
+            // `xs: Array<Animal>` and `v: string`, against
+            // `F(xs: Array<string>, p: int)` and `F<T>(xs: Array<T>, p: int)`,
+            // COMPILED and printed `2` — the generic candidate, whose
+            // substituted signature is `(Array<Animal>, int)`. §5.1 admits no
+            // conversion from a `string` to an `int`, so that candidate does
+            // not apply either, and §22.6 stage 3 makes the call an ERROR
+            // ("when none of the candidates applies, the call is an error").
+            //
+            // THE FIX judges what the grid could not: EVERY argument is
+            // checked against the candidate's SUBSTITUTED parameter type
+            // (§22.6 stage 3), and a candidate one of them CERTAINLY fails is
+            // INAPPLICABLE and drops out. Only CERTAIN evidence drops a
+            // candidate — the ladder the #6332 block below already uses for
+            // admissibility (identity, else a §12 ancestor step) plus §5.1's
+            // own conversion table for two primitives and §12.9's invariance
+            // for two instantiations of one invariant head; anything less
+            // certain (a free type parameter, a function type, an unmodeled
+            // pair) DECLINES, and the candidate keeps the pre-existing
+            // verdict. An argument the grid could NOT judge is never guessed
+            // into a decision — that is the DECLINE case.
+            //
+            // The judging runs only where the grid judged NOTHING (every
+            // candidate arrived inapplicable): where the grid DID judge, its
+            // own verdicts stand and this block does not touch them.
+            std::vector<bool> failsBySignature(cands.size(), false);
+            std::vector<std::size_t> failPos(cands.size(), 0);
+            // The grid judged NOTHING on this path only when EVERY candidate
+            // arrived inapplicable. Where the grid DID judge (the
+            // lambda-column arm, which leaves the other columns graded), its
+            // own verdicts stand and this block does not touch them.
+            bool gridJudgedNothing = !r.applicable.empty();
+            for (std::size_t c = 0; c < r.applicable.size(); ++c)
+                if (r.applicable[c]) {
+                    gridJudgedNothing = false;
+                    break;
+                }
+            if (gridJudgedNothing) {
+                // The candidate's own free type-parameter names: a row that
+                // still names one is not fully substituted (§14.5), so a
+                // generic-head verdict on it is not certain.
+                std::vector<std::unordered_set<std::string_view>> freeNames(
+                    cands.size());
+                for (std::size_t c = 0; c < cands.size(); ++c)
+                    for (Symbol* g : cands[c]->genericParams)
+                        if (g) freeNames[c].insert(g->name);
+                enum : int { kReaches = 0, kFails = 1, kUnjudged = 2 };
+                // The grid's own `judgeable` predicate (`resolveOverload`'s):
+                // a primitive, a unit, or a resolved non-generic named type
+                // (plus a built-in exception class reference). A pair the grid
+                // would have judged is judged HERE by the grid's own
+                // classifier; a pair it would not have judged is decided only
+                // by evidence that cannot be wrong.
+                const auto judgeableType = [](const TypeRef* t) {
+                    if (!t) return false;
+                    switch (t->kind) {
+                        case TypeRef::Kind::Primitive:
+                        case TypeRef::Kind::Unit:
+                            return true;
+                        case TypeRef::Kind::Named:
+                            return (t->declaration != nullptr &&
+                                    t->genericArgs.empty()) ||
+                                   isBuiltinExceptionRef(t);
+                        default:
+                            return false;
+                    }
+                };
+                // §22.6 stage 3: does the argument at row position `i`
+                // CERTAINLY reach this candidate's substituted parameter type?
+                const auto reaches = [&](std::size_t c, std::size_t i) -> int {
+                    const TypeRef* at = argTypeRows[c][i];
+                    const TypeRef* pt = paramTypes[c][i];
+                    if (!at || !pt) return kUnjudged;
+                    const int ai = i < argIdxRows[c].size() ? argIdxRows[c][i] : -1;
+                    const ast::Expr* argExpr = nullptr;
+                    if (ai >= 0 &&
+                        static_cast<std::size_t>(ai) < ce.args.size()) {
+                        const ast::CallArgument& a =
+                            ce.args[static_cast<std::size_t>(ai)];
+                        // A `ref`/`out` argument ALIASES the caller's storage
+                        // (§22.3), so §14.5's exact-match rule — not §5.1's
+                        // conversion table — governs that position, and the
+                        // phase-1 binding loop and `checkArgsAgainstParams`'
+                        // §22.3 exact-match check own it. An inline `out var`
+                        // argument has NO type of its own (§22.4 infers it
+                        // FROM the method's `out` parameter declaration), so
+                        // the row's argument type there is the callee's own
+                        // PLACEHOLDER: comparing it with the substituted
+                        // formal proves nothing about applicability. Both are
+                        // skipped here, exactly as those two checks skip them.
+                        if (a.modifier == "ref" || a.modifier == "out" ||
+                            a.modifier == "out var" ||
+                            a.modifier == "out using var" ||
+                            a.modifier == "out owned" ||
+                            a.modifier == "out owned var")
+                            return kUnjudged;
+                        argExpr = a.value.get();
+                    }
+                    // §7.4 / §22.6 "The argument's static type": a narrowed
+                    // non-null READ's type is its non-nullable one. The
+                    // grid's own regrade shape (`resolveOverload`'s narrowed
+                    // -read regrade): a COPY of the declared type with the
+                    // nullable bit cleared — the RECORDED type is never
+                    // rewritten here.
+                    TypeRef* effAt = const_cast<TypeRef*>(at);
+                    if (argExpr && at->nullable &&
+                        isNarrowedNonNullRead(argExpr)) {
+                        TypeRef* nn = ctx_.makeTypeRef();
+                        *nn = *at;
+                        nn->nullable = false;
+                        effAt = nn;
+                    }
+                    // A bare `null` literal reaches EVERY nullable parameter
+                    // and NO non-nullable one (§7) — the grid's own null
+                    // regrade. Asked BEFORE the classifier below, because the
+                    // literal's own recorded type is the nullable-`Object`
+                    // sentinel, which `classifyArg` relates to no nullable
+                    // parameter but `Object?` itself.
+                    if (argExpr &&
+                        dynamic_cast<const ast::NullLiteralExpr*>(argExpr))
+                        return pt->nullable ? kReaches : kFails;
+                    // §5.1 identity — certain for every pair.
+                    if (sameTypeBySpelling(effAt, pt)) return kReaches;
+                    // §7: a nullable source does not reach a non-nullable
+                    // target.
+                    if (effAt->nullable && !pt->nullable) return kFails;
+                    // THE GRID'S OWN VERDICT, where the grid would have
+                    // judged the pair: both sides are judgeable, so
+                    // `classifyArg` — the classifier the grid ranks with — is
+                    // the answer §22.6 ranks on, and it is as certain here as
+                    // it is there.
+                    if (judgeableType(effAt) && judgeableType(pt)) {
+                        // §5.1's CONSTANT NARROWING, asked WITHOUT the
+                        // rewrite: an in-range compile-time integer constant
+                        // reaches a narrower integer target. The two-pass
+                        // shape is the one the builtin-overload probe uses
+                        // (`admitsByConstantNarrowing`): the argument's
+                        // recorded type is never rewritten here. Asked FIRST,
+                        // because it is a conversion of its own — §5.1's
+                        // widening table does not admit it (a `3` at a `byte`
+                        // target), so the classifier below would refuse the
+                        // pair the narrowing admits.
+                        if (effAt->kind == TypeRef::Kind::Primitive &&
+                            pt->kind == TypeRef::Kind::Primitive &&
+                            argExpr && !effAt->nullable &&
+                            isIntegerPrimitiveTypeForOverload(
+                                effAt->primitive) &&
+                            isIntegerPrimitiveTypeForOverload(pt->primitive)) {
+                            if (auto cv = foldIntConstExprTC(*argExpr))
+                                if (fitsInIntType(*cv, pt->primitive))
+                                    return kReaches;
+                        }
+                        // §5.1 IN FULL, through the grid's OWN classifier:
+                        // identity, the numeric/char widening table, the
+                        // nullable view (§7) and the REFERENCE conversions
+                        // (§5.1 "Reference conversions" — "any type to
+                        // `Object`", value types by boxing).
+                        //
+                        // fix #10511 fix-forward (§22.6 stage 3, §5.1,
+                        // v0.361): the numeric table alone does NOT decide
+                        // every Primitive x Primitive pair. `Object` is a
+                        // `Primitive` TypeRef (`PrimitiveType::Object`), so a
+                        // `string` / `int` / `bool` at an `Object` or
+                        // `Object?` parameter is a Primitive x Primitive
+                        // pair, and the widening table relates no two of its
+                        // kinds — while §5.1's reference conversions admit
+                        // the pair outright ("any type to `Object`"). A
+                        // branch that answered `kFails` from the widening
+                        // table alone therefore REJECTED a legal call (the
+                        // review rev-m55's blocker: `Q.F(xs, "s")` beside
+                        // `F(xs: Array<string>, p: Object)` and
+                        // `F<T>(xs: Array<T>, p: Object)`).
+                        //
+                        // `classifyArg` is what the grid itself grades a cell
+                        // with (`resolveOverload`'s per-cell classification),
+                        // so its verdict is the verdict §22.6 ranks on — and
+                        // it decides the pairs the grid CAN judge (a
+                        // `string` at an `int` parameter: NotApplicable, so
+                        // the candidate is certainly inapplicable).
+                        return classifyArg(effAt, pt) == ArgMatch::NotApplicable
+                                   ? kFails
+                                   : kReaches;
+                    }
+                    // The pairs the grid does NOT judge: only CERTAIN
+                    // evidence decides, and an argument the grid could not
+                    // judge is never guessed into a decision.
+                    //
+                    // §12.9: two instantiations of ONE invariant head whose
+                    // type arguments do not convert (§5.1 admits no such
+                    // conversion).
+                    //
+                    // fix #10511 fix-forward (§14.5 / §12.9, v0.361): the
+                    // row's own free type-parameter names are passed, so a
+                    // row that still names one (`Array<T>` with `T` left
+                    // unbound by the inference) is NOT read as a concrete
+                    // instantiation that differs from the argument's. That
+                    // pair is not certain evidence — the inference that
+                    // would bind `T` has not happened here — so it DECLINES
+                    // and the candidate keeps its pre-existing verdict.
+                    if (differentInvariantInstantiations(effAt, pt,
+                                                         &freeNames[c]))
+                        return kFails;
+                    // §12: a generic head the argument reaches at ANOTHER
+                    // instantiation is unreachable; one it reaches at THIS
+                    // instantiation converts.
+                    switch (genericHeadReach(effAt, pt, &freeNames[c])) {
+                        case GenericHeadReach::Converts: return kReaches;
+                        case GenericHeadReach::OtherArgs: return kFails;
+                        case GenericHeadReach::Unknown: break;
+                    }
+                    // §5.1's reference conversions: a named ancestor the §12
+                    // walk finds.
+                    if (effAt->kind == TypeRef::Kind::Named &&
+                        pt->kind == TypeRef::Kind::Named &&
+                        pt->genericArgs.empty() &&
+                        hasNamedAncestor(effAt, namedRefSimpleName(pt)))
+                        return kReaches;
+                    return kUnjudged;
+                };
+                for (std::size_t c = 0; c < cands.size(); ++c) {
+                    for (std::size_t i = 0; i < paramTypes[c].size(); ++i) {
+                        if (i >= argTypeRows[c].size()) continue;
+                        if (reaches(c, i) != kFails) continue;
+                        failsBySignature[c] = true;
+                        failPos[c] = i;
+                        break;
+                    }
+                }
+            }
+            std::size_t nFails = 0;
+            for (std::size_t c = 0; c < cands.size(); ++c)
+                if (failsBySignature[c]) ++nFails;
+            // `initial` is `lookupMember`'s first same-name member, which is
+            // not necessarily `cands[0]` (a candidate that does not §22.5-bind
+            // is dropped from `cands`), so its own row is looked up.
+            bool initialFails = false;
+            for (std::size_t c = 0; c < cands.size(); ++c)
+                if (cands[c] == initial) {
+                    initialFails = failsBySignature[c];
+                    break;
+                }
+            if (nFails > 0 && nFails == cands.size()) {
+                // §22.6 stage 3: NO candidate applies — the call is an ERROR.
+                // The house's own no-applicable-overload diagnostic comes
+                // first: `resolveOverload` reports exactly this sentence when
+                // the grid judged and found no applicable candidate, and the
+                // shape of the report is the same here — every candidate
+                // failed at least one argument, so every candidate would
+                // require a conversion that §5.1 does not admit as implicit.
+                ctx_.diagnostics().report(
+                    Severity::Error, ce.span.begin,
+                    "no overload of `" + std::string(initial->name) +
+                        "` is applicable to these arguments; every candidate "
+                        "would require a conversion that §5.1 does not admit "
+                        "as implicit (§22.6)" + extNote);
+                //
+                // The per-argument diagnostic names the argument that reaches
+                // NO parameter. The candidate it is read from is the one the
+                // call reaches FURTHEST — the last argument it fails at — so
+                // the message names the argument that reaches no parameter
+                // (the issue's repro: the generic candidate's substituted
+                // signature `(Array<Animal>, int)` fails at the SECOND
+                // argument, while the non-generic one fails at the first).
+                //
+                // It is reported HERE only when the candidate this arm returns
+                // is GENERIC: a non-generic chosen overload is re-checked by
+                // `typeCall`'s multi-overload arm (`checkArgsAgainstParams`),
+                // which reports the house's own per-argument diagnostic for
+                // it — reporting it here as well would double-report.
+                std::size_t best = cands.size();
+                std::size_t bestPos = 0;
+                for (std::size_t c = 0; c < cands.size(); ++c) {
+                    if (!failsBySignature[c]) continue;
+                    if (best == cands.size() || failPos[c] > bestPos) {
+                        best = c;
+                        bestPos = failPos[c];
+                    }
+                }
+                const int ai = bestPos < argIdxRows[best].size()
+                                   ? argIdxRows[best][bestPos]
+                                   : -1;
+                std::string pname;
+                if (best < binds.size())
+                    for (std::size_t j = 0; j < binds[best].paramToArg.size(); ++j)
+                        if (binds[best].paramToArg[j] == ai) {
+                            pname = std::string(sema::formalParamName(*cands[best], j));
+                            break;
+                        }
+                SourceLocation loc = ce.span.begin;
+                if (ai >= 0 && static_cast<std::size_t>(ai) < ce.args.size() &&
+                    ce.args[static_cast<std::size_t>(ai)].value)
+                    loc = ce.args[static_cast<std::size_t>(ai)].value->span.begin;
+                if (!pname.empty() && !cands[best]->genericParams.empty()) {
+                    ctx_.diagnostics().report(
+                        Severity::Error, loc,
+                        "the argument `" + pname + "` to call to `" +
+                            std::string(initial->name) +
+                            "` has a type that is not implicitly convertible "
+                            "to the target type (§5.1)");
+                }
+                return cands[best];
+            }
+            if (nFails > 0) {
+                // At least one candidate survives: the survivors are the
+                // applicable ones (§22.6 stage 3) and the selection below
+                // runs among them. The grid judged NOTHING, so the survivors'
+                // applicability rests on this block's own judgement.
+                for (std::size_t c = 0; c < cands.size(); ++c)
+                    r.applicable[c] = !failsBySignature[c];
+            }
             // fix #6702 (§22.6, v0.340): "two candidates that both require an
             // implicit conversion at the same position are **equally ranked**
             // there, regardless of which conversion each uses" and "If no
@@ -8866,6 +9246,12 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
                 std::size_t best = cands.size();
                 bool contested = false;
                 for (std::size_t cx = 0; cx < cands.size(); ++cx) {
+                    // fix #10511 (§22.6 stage 3, §5.1, v0.361): a candidate
+                    // whose substituted signature one of the arguments
+                    // CERTAINLY does not reach is INAPPLICABLE and is not a
+                    // winner, whatever the identity-then-supertype grade
+                    // says about it.
+                    if (failsBySignature[cx]) continue;
                     bool dominatesAll = true;
                     for (std::size_t cy = 0; cy < cands.size(); ++cy) {
                         if (cx == cy) continue;
@@ -8923,6 +9309,11 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
                 std::size_t pick = cands.size();
                 bool ambiguousNonGeneric = false;
                 for (std::size_t c = 0; c < cands.size(); ++c) {
+                    // fix #10511 (§22.6 stage 3, §5.1, v0.361): a candidate
+                    // whose substituted signature one of the arguments
+                    // CERTAINLY does not reach is INAPPLICABLE and cannot be
+                    // the non-generic candidate §22.6's last tie-break picks.
+                    if (failsBySignature[c]) continue;
                     if (!cands[c]->genericParams.empty()) continue;
                     if (sema::formalParamCount(*cands[c]) != ce.args.size())
                         continue;
@@ -8981,7 +9372,24 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
                     }
                 }
             } else {
-                if (canBindTo(*initial) && r.applicable[0]) return initial;
+                // fix #10511 (§22.6 stage 3, §5.1, v0.361): the candidate the
+                // fallback names must itself be one the arguments reach: the
+                // grid judged NOTHING on this path, so `r.applicable` says
+                // nothing about it, and the #10511 block's own judgement
+                // does.
+                //
+                // fix #10511 fix-forward (§22.6 stage 3, v0.361): the guard
+                // is the #10511 block's judgement ONLY where that block ran.
+                // Where the grid DID judge some cells (the lambda-column arm)
+                // the block did not run, `failsBySignature` is all false and
+                // `initialFails` is vacuously false — so it must NOT stand in
+                // for the grid's own verdict, which is the pre-existing
+                // `r.applicable[0]` this replaced.
+                const bool initialApplicable =
+                    gridJudgedNothing
+                        ? !initialFails
+                        : (!r.applicable.empty() && r.applicable[0]);
+                if (canBindTo(*initial) && initialApplicable) return initial;
                 for (std::size_t c = 0; c < cands.size(); ++c) {
                     if (canBindTo(*cands[c]) && r.applicable[c])
                         return pickCand(c);
