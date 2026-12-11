@@ -48985,6 +48985,81 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
             }
         }
     }
+    // fix #10543 (§3.4 / §26.5 rule 2 / §27.6, v0.361): a BUILT-IN head's
+    // INSTANCE method reached through its TYPE NAME (`DateTime.AddDays(1)`,
+    // `StringBuilder.Append("x")`).
+    //
+    // §26.5 rule 2 (v0.361): "Through a type name (§2.7 rule 1) the chain
+    // resolves against the type's nested types, enum constants and static
+    // members, declared or inherited — and a call or read `T.M` that none of
+    // them supplies names no member and is the same compile error: an
+    // instance method of the name does not supply it, there being no
+    // receiver". A built-in head's INSTANCE method is none of the three
+    // kinds, so it names no member through the type name — and §27.6
+    // (v0.361) says the same of the reference spelling ("over an instance
+    // METHOD of `T` it names no member, there being no receiver, and is
+    // §26.5's compile error at the name").
+    //
+    // The built-in heads have NO `MemberSymbol` for their members (they are
+    // synthetic `TypeSymbol`s with a null declaration), so the ordinary
+    // member lookup finds NOTHING and the access was admitted as an unknown
+    // member. MEASURED on the base r30-c1 (`57bd9c7d3`) with `bezelc -c`:
+    // `DateTime.AddDays(1)` and `StringBuilder.Append("x")` each compiled
+    // with exit 0 and only the #3079 "failed to lower" warning, so the
+    // statement emitted NOTHING — a silently wrong program, not a
+    // diagnostic.
+    //
+    // The authority is the registry's METHOD declaration table
+    // (`common::builtinDeclaredMethod`) — the property table's twin
+    // (fix #7543 / #7984), which carries the stdlib's own `static` marking
+    // per member. So a STATIC built-in member (`DateTime.Now`,
+    // `DateTime.Parse`, `Guid.NewGuid`, `TimeSpan.FromDays`) is never
+    // refused, and only the head that DECLARES the name as an INSTANCE
+    // method is.
+    //
+    // The head must be the BUILT-IN class, not a user type of the same name
+    // (§2.3: the always-available names are shadowable) — the same
+    // discrimination #9541's instance-property arm above makes: the
+    // receiver's SYMBOL is the built-in class's `TypeSymbol` (a declaration-
+    // less, module-less one), while a VALUE receiver's symbol is a local, a
+    // parameter, a field or a property symbol, never a type's.
+    //
+    // The check sits HERE, beside #9541's: both read the built-in head's own
+    // surface BY NAME (the built-in heads carry no member symbols at all),
+    // and both stand where the head's members are still untyped. The
+    // type-name rule then reaches BOTH spellings — the CALL
+    // (`DateTime.AddDays(1)`) and the READ (`var f := DateTime.AddDays;`,
+    // §27.6) — which the #8360 method arm below cannot: it reads a
+    // `MethodSymbol`, and a built-in head has none.
+    if (ma.target) {
+        auto* tid = dynamic_cast<const ast::IdentifierExpr*>(
+            ma.target.get());
+        auto* tsym = dynamic_cast<const TypeSymbol*>(
+            ctx_.exprSymbol(*ma.target));
+        if (tid && tsym && tid->typeArgs.empty() &&
+            receiverMayReachBuiltinStaticArm(tsym)) {
+            const common::BuiltinMethodDecl* d =
+                common::builtinDeclaredMethod(tid->name, ma.member);
+            if (d && !d->isStatic) {
+                ctx_.diagnostics().report(
+                    Severity::Error, ma.span.begin,
+                    "'" + std::string(tid->name) +
+                        "' has no static method or property '" +
+                        std::string(ma.member) +
+                        "' (\xC2\xA7""3.4) — \xC2\xA7""26.5 rule 2: through a "
+                        "type name the chain resolves against the type's "
+                        "nested types, enum constants and static members, "
+                        "declared or inherited, so an instance method names "
+                        "no member, there being no receiver; `" +
+                        std::string(ma.member) +
+                        "` is an instance member of `" +
+                        std::string(tid->name) + "` (stdlib \xC2\xA7" +
+                        std::string(d->section) +
+                        ") — call it on a VALUE of the type instead");
+                return;
+            }
+        }
+    }
     if (ma.target && receiverMayReachBuiltinStaticArm(ctx_.exprSymbol(*ma.target))) {
         if (auto* did = dynamic_cast<const ast::IdentifierExpr*>(
                 ma.target.get())) {

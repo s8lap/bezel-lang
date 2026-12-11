@@ -3760,6 +3760,141 @@ const BuiltinPropertyDecl* builtinDeclaredProperty(std::string_view head,
     return nullptr;
 }  // per §26.5 rule 1 / §27.1 / §27.7, fix #7543 + #7984
 
+// fix #10543 (stdlib §2.5 / §2.6 / §2.7 / §3.1 / §8.1 / §8.7,
+// §26.5 rule 2 / §27.6, v0.361): the built-in heads' declared METHODS — the
+// property table's twin.
+//
+// THE ROWS are the stdlib's own declaration blocks, transcribed member by
+// member: the `section` column names the stdlib section that DECLARES the
+// member, and the `isStatic` bit is the stdlib's own marking (a `public static
+// method` declaration is static; every other declaration is an instance
+// method).
+//
+// THE HEADS are the by-name built-in value records and classes whose members
+// sema types BY NAME rather than from a declaration — `DateTime`, `TimeSpan`,
+// `DateOnly`, `TimeOnly` (§2.5), `Guid` (§2.6), `Random` (§2.7) and
+// `StringBuilder` (§3.1). A `public static class` head (`Console`, `Math`,
+// `Convert`, …) declares no instance member at all (§3.4), so it needs no
+// row, and a head with no row keeps the compiler's existing behaviour.
+//
+// THE §8.1 / §8.7 ROWS are the members every head INHERITS rather than
+// declares: §8.1's four universal instance members (`ToString`, `Equals`,
+// `GetHashCode` — "`Object` is the universal root. Every type derives from
+// it", so the built-in heads inherit them too) and §8.7's `Dispose()` on the
+// two CLASS heads ("`Dispose()` is a member of a class type, of an interface
+// type that is or extends `IDisposable` … and of nothing else").
+//
+// THE AUTHORITY IS THE TABLE, NOT A NAME LIST: the question §26.5 rule 2
+// asks is "does the type name reach this member", and the answer is the
+// stdlib's own marking — a static method IS reached (it is one of the rule's
+// three kinds), an instance method is NOT (there is no receiver).
+namespace {
+const std::vector<BuiltinMethodDecl>& builtinMethodDecls() {
+    static const std::vector<BuiltinMethodDecl> kRows = {
+        // §2.5 DateTime.
+        {"DateTime", "CompareTo", "2.5", false},
+        {"DateTime", "ToUnixTimeSeconds", "2.5", false},
+        {"DateTime", "AddYears", "2.5", false},
+        {"DateTime", "AddMonths", "2.5", false},
+        {"DateTime", "AddDays", "2.5", false},
+        {"DateTime", "AddHours", "2.5", false},
+        {"DateTime", "AddMinutes", "2.5", false},
+        {"DateTime", "AddSeconds", "2.5", false},
+        {"DateTime", "AddMilliseconds", "2.5", false},
+        {"DateTime", "Add", "2.5", false},
+        {"DateTime", "Subtract", "2.5", false},
+        {"DateTime", "ToUtc", "2.5", false},
+        {"DateTime", "ToLocal", "2.5", false},
+        {"DateTime", "FromTicks", "2.5", true},
+        {"DateTime", "FromUnixTimeSeconds", "2.5", true},
+        {"DateTime", "Parse", "2.5", true},
+        {"DateTime", "TryParse", "2.5", true},
+        {"DateTime", "ParseOrNull", "2.5", true},
+        // §2.5 TimeSpan.
+        {"TimeSpan", "CompareTo", "2.5", false},
+        {"TimeSpan", "FromTicks", "2.5", true},
+        {"TimeSpan", "FromDays", "2.5", true},
+        {"TimeSpan", "FromHours", "2.5", true},
+        {"TimeSpan", "FromMinutes", "2.5", true},
+        {"TimeSpan", "FromSeconds", "2.5", true},
+        {"TimeSpan", "FromMilliseconds", "2.5", true},
+        // §2.5 DateOnly.
+        {"DateOnly", "CompareTo", "2.5", false},
+        {"DateOnly", "ToDateTime", "2.5", false},
+        {"DateOnly", "Parse", "2.5", true},
+        {"DateOnly", "TryParse", "2.5", true},
+        {"DateOnly", "ParseOrNull", "2.5", true},
+        // §2.5 TimeOnly.
+        {"TimeOnly", "CompareTo", "2.5", false},
+        {"TimeOnly", "Parse", "2.5", true},
+        {"TimeOnly", "TryParse", "2.5", true},
+        {"TimeOnly", "ParseOrNull", "2.5", true},
+        // §2.6 Guid.
+        {"Guid", "CompareTo", "2.6", false},
+        {"Guid", "ToByteArray", "2.6", false},
+        {"Guid", "FromByteArray", "2.6", true},
+        {"Guid", "NewGuid", "2.6", true},
+        {"Guid", "Parse", "2.6", true},
+        {"Guid", "TryParse", "2.6", true},
+        {"Guid", "ParseOrNull", "2.6", true},
+        // §2.7 Random.
+        {"Random", "Next", "2.7", false},
+        {"Random", "NextInt64", "2.7", false},
+        {"Random", "NextDouble", "2.7", false},
+        {"Random", "NextBytes", "2.7", false},
+        {"Random", "NextBoolean", "2.7", false},
+        // §3.1 StringBuilder.
+        {"StringBuilder", "Append", "3.1", false},
+        {"StringBuilder", "AppendLine", "3.1", false},
+        {"StringBuilder", "AppendFormat", "3.1", false},
+        {"StringBuilder", "Insert", "3.1", false},
+        {"StringBuilder", "Remove", "3.1", false},
+        {"StringBuilder", "Replace", "3.1", false},
+        {"StringBuilder", "Clear", "3.1", false},
+        // §8.1 — the root `Object`'s universal INSTANCE members, which every
+        // type inherits (the built-in heads included). A head whose own
+        // declaration block redeclares one (`DateTime.ToString`, §2.5) cites
+        // that block instead.
+        {"DateTime", "ToString", "2.5", false},
+        {"DateTime", "Equals", "8.1", false},
+        {"DateTime", "GetHashCode", "8.1", false},
+        {"TimeSpan", "ToString", "2.5", false},
+        {"TimeSpan", "Equals", "8.1", false},
+        {"TimeSpan", "GetHashCode", "8.1", false},
+        {"DateOnly", "ToString", "2.5", false},
+        {"DateOnly", "Equals", "8.1", false},
+        {"DateOnly", "GetHashCode", "8.1", false},
+        {"TimeOnly", "ToString", "2.5", false},
+        {"TimeOnly", "Equals", "8.1", false},
+        {"TimeOnly", "GetHashCode", "8.1", false},
+        {"Guid", "ToString", "2.6", false},
+        {"Guid", "Equals", "8.1", false},
+        {"Guid", "GetHashCode", "8.1", false},
+        {"Random", "ToString", "8.1", false},
+        {"Random", "Equals", "8.1", false},
+        {"Random", "GetHashCode", "8.1", false},
+        {"StringBuilder", "ToString", "3.1", false},
+        {"StringBuilder", "Equals", "8.1", false},
+        {"StringBuilder", "GetHashCode", "8.1", false},
+        // §8.7 — `Dispose()` is a member of a CLASS type's instance surface,
+        // so the two class heads carry it (the §2.5 / §2.6 records have no
+        // `Dispose` member at all — §28.2 forbids declaring one).
+        {"Random", "Dispose", "8.7", false},
+        {"StringBuilder", "Dispose", "8.7", false},
+    };
+    return kRows;
+}
+}  // namespace
+
+const BuiltinMethodDecl* builtinDeclaredMethod(std::string_view head,
+                                                std::string_view member) {
+    for (const auto& r : builtinMethodDecls()) {
+        if (r.head != head || r.member != member) continue;
+        return &r;
+    }
+    return nullptr;
+}  // per §26.5 rule 2 / §27.6, fix #10543
+
 // fix #9393 + #9480 (stdlib §7.1 / §7.2 / §4.4 / §2.5 / §9.8 / §3.2 /
 // §8.1, §23.3 / §17.6, v0.360): the built-in heads' READ-ONLY DECLARED
 // properties.

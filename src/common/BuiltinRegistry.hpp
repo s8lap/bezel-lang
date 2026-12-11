@@ -1622,6 +1622,48 @@ struct BuiltinPropertyDecl {
 const BuiltinPropertyDecl* builtinDeclaredProperty(std::string_view head,
                                                    std::string_view member);
 
+// fix #10543 (stdlib §2.5 / §2.6 / §2.7 / §3.1 / §8.1 / §8.7,
+// §26.5 rule 2, v0.361): the built-in heads' declared METHODS — the property
+// table's twin.
+//
+// WHY THE TABLE. §26.5 rule 2 (v0.361) resolves a TYPE NAME's chain
+// against "the type's nested types, enum constants and static members,
+// declared or inherited" — so an INSTANCE method of a built-in head names no
+// member through its type name, there being no receiver. The built-in heads
+// have NO `MemberSymbol` for their members (they are synthetic `TypeSymbol`s
+// with a null declaration), so the ordinary member lookup finds nothing and
+// the access was admitted: `DateTime.AddDays(1)` compiled with only the
+// #3079 "failed to lower" warning, so the statement emitted NOTHING.
+//
+// The PROPERTY table already carries the `isStatic` bit the question needs
+// (fix #7543 / #7984), and fix #9541 reads it for the built-in heads'
+// instance PROPERTY. The METHOD table is the same shape for the same
+// reason: the `isStatic` bit is the stdlib's own marking, and a head that
+// declares the name STATICALLY is reachable through the type name while a
+// head that declares it as an INSTANCE method is not.
+//
+// THE ROWS are the stdlib's own declaration blocks, transcribed member by
+// member (the `section` column names the stdlib section that DECLARES the
+// member). The table covers the by-name built-in heads whose members sema
+// types BY NAME — `DateTime`, `TimeSpan`, `DateOnly`, `TimeOnly` (§2.5),
+// `Guid` (§2.6), `Random` (§2.7) and `StringBuilder` (§3.1) — plus the
+// members every head INHERITS: §8.1's universal instance members and §8.7's
+// `Dispose()` on the two class heads. A `public static class` head
+// (§3.4: `Console`, `Math`, `Convert`, `Environment`, `BitConverter`, `Json`,
+// `Binary`) declares no instance member at all, so it needs no row, and a
+// head with no row keeps the compiler's existing behaviour.
+struct BuiltinMethodDecl {
+    std::string_view head;    // the built-in head the method is declared on
+    std::string_view member;  // the method's name
+    std::string_view section; // the stdlib section that declares it
+    bool isStatic = false;    // the stdlib declares it `static`
+};
+
+// The declared METHOD `member` of the built-in head `head`, or nullptr when
+// the head declares no method of that name.
+const BuiltinMethodDecl* builtinDeclaredMethod(std::string_view head,
+                                                std::string_view member);
+
 // fix #9393 + #9480 (stdlib §7.1 / §7.2 / §4.4 / §2.5 / §9.8 / §3.2 /
 // §8.1, §23.3, §17.6, v0.360): does the built-in head `head` DECLARE the
 // property `member` READ-ONLY?
