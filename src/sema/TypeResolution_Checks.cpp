@@ -16183,21 +16183,36 @@ void Resolver::checkOneConstraint(SourceLocation useSite,
         // the reader sees the constraint as it stands at this site (§14.2
         // names the constraint; the type argument is part of it).
         //
-        // fix-forward #10112 (§14.2 *Type-parameter bounds*, v0.361): the
-        // bound's OPENNESS is read from the DECLARED bound, BEFORE the
-        // substitution below: a bound whose arguments still name an enclosing
-        // type parameter (`where T: IEntity<K>`) is OPEN, and an OPEN bound
-        // may only be satisfied at the FIRST instantiation of the bound's
-        // declaration in the candidate's conformance chain — the codegen
-        // cannot dispatch a call at an instantiation an OPEN bound names (see
+        // fix-forward #10112 (§14.2 *Type-parameter bounds*, v0.361): a bound
+        // whose arguments still name an enclosing type parameter
+        // (`where T: IEntity<K>`) is OPEN, and an OPEN bound may only be
+        // satisfied at the FIRST instantiation of the bound's declaration in
+        // the candidate's conformance chain — the codegen cannot dispatch a
+        // call at an instantiation an OPEN bound names (see
         // `sema/OpenTypeBound.hpp`).
-        const bool boundIsOpen = ::bezel::sema::typeBoundIsOpen(bound);
+        //
+        // fix #10562 (§14.2 *Type-parameter bounds* / §11.1 / §11.2, v0.361):
+        // the OPENNESS is read from the bound AS IT STANDS AT THIS SITE — AFTER
+        // the substitution below, not before it. A bound the instantiation site
+        // has made CONCRETE (`IEntity<K>` at `Repo<int, User>` → `IEntity<int>`)
+        // names an instantiation the codegen CAN dispatch, so the §14.2 walk
+        // may satisfy it at ANY instantiation of the bound's declaration — not
+        // only at the candidate's FIRST one. Reading the openness from the
+        // DECLARED bound refused a conforming candidate whose SECOND
+        // instantiation was the one the bound names (`D<int, Impl2>` over
+        // `class Impl2: IA<string>, IA<int>` at `where E: IA<T>`), where the
+        // program had been admitted but the call would have run the FIRST
+        // instantiation's witness. The constrained parameter itself is not in
+        // `ownerArgs` (it substitutes to the CANDIDATE, which the walk
+        // applies), so the SELF bound `where T: IComparable<T>` keeps its
+        // marker and stays OPEN.
         if (ownerArgs && !ownerArgs->empty()) {
             SubstArgs sa{ctx_, *ownerArgs};
             if (TypeRef* substituted = sema::substituteGenericArgs(bound, sa))
                 if (substituted != bound)
                     bound = substituted;
         }
+        const bool boundIsOpen = ::bezel::sema::typeBoundIsOpen(bound);
         // The bound as the diagnostic names it: the FULL spelling — the
         // bound AS IT STANDS AT THIS SITE (§14.1 *Instantiation and its
         // site*), WITH its type arguments.

@@ -439,24 +439,31 @@ BEZEL_TEST(constraint_same_generic_interface_two_bounds_10112,
     assertNoLeak(r);
 }
 
-// fix-forward #10112 (review R1) — an OPEN bound (its arguments still name an
-// enclosing type parameter) may only be satisfied at the FIRST instantiation
-// of the bound's declaration in the candidate's conformance chain, because
-// the codegen cannot dispatch a call at an instantiation an OPEN bound names
-// (the itable hand-off drops a non-concrete bound, and the SHARED interface
-// descriptor selects the class's FIRST instantiation of that interface).
+// fix #10562 (§14.2 *Type-parameter bounds* / §11.1 / §11.2, v0.361) — the
+// OPEN bound (`where E: IA<T>`, whose argument still names an enclosing type
+// parameter as written) is now read AT THE INSTANTIATION SITE: the
+// monomorphized body of `D<int, Impl2>` knows `T := int`, so the bound there
+// is the CONCRETE `IA<int>`, and the candidate conforms to it (§11.1: it
+// lists `IA<int>`; §11.2: `Get(v: int)` is its witness).
 //
-// The program therefore stays REJECTED, exactly as it was on r30-c1.
+// The program is therefore ADMITTED, and it prints 42 — `IA<int>`'s witness,
+// NOT the class's FIRST instantiation's (`IA<string>`'s, which would read the
+// `int` argument as a `string`).
 //
-// MEASURED on the reviewer's tree (0d696e490): ADMITTED, and it printed 7 —
-// `IA<string>`'s witness (`Get(v: string)`) run with an `int` argument,
-// where §11.1 / §11.2 require 42. MEASURED on r30-c1: REJECTED.
+// The #10112 narrowing this row used to pin — an OPEN bound may only be
+// satisfied at the FIRST instantiation of its declaration — is GONE: it was
+// the verdict the codegen could not back (the itable hand-off can name a
+// CONCRETE bound, and this site HAS one). A bound the site leaves OPEN keeps
+// the narrowing.
+//
+// MEASURED before the fix: REJECTED — "type argument `Impl2` does not
+// satisfy the constraint `where E: IA<int>` (§14.2)". MEASURED after it:
+// ADMITTED, printing 42.
 BEZEL_TEST(constraint_same_generic_interface_two_bounds_10112,
-           open_bound_is_not_satisfied_at_a_later_instantiation_spec_14_2) {
+           open_bound_is_satisfied_at_the_instantiation_the_site_names_spec_14_2) {
     JitResult r = runAot(programOpenBoundSingle());
-    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
-    BEZEL_EXPECT_FALSE(r.ran);
-    BEZEL_EXPECT_TRUE(mentions(r, "does not satisfy the constraint"));
+    didNotCrash(r, 0, "42\n");
+    assertNoLeak(r);
 }
 
 // fix-forward #10112 (review R1) — the same OPEN bound beside a CONCRETE

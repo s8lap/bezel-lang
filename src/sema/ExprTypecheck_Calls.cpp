@@ -13175,10 +13175,9 @@ void ExprTC::checkGenericMethodConstraints(
                 //
                 // fix-forward #10112 (§14.2 *Type-parameter
                 // bounds*, v0.361): the walk is told whether the
-                // DECLARED bound (`bound`, as written) is OPEN —
-                // its type arguments still name an enclosing type
-                // parameter (`where E: IA<T>`). An OPEN bound
-                // names no instantiation the codegen could
+                // bound is OPEN — its type arguments still name an
+                // enclosing type parameter (`where E: IA<T>`). An
+                // OPEN bound names no instantiation the codegen could
                 // dispatch the call at (the itable hand-off can
                 // only name a CONCRETE bound, and the SHARED
                 // interface descriptor selects the class's FIRST
@@ -13186,9 +13185,25 @@ void ExprTC::checkGenericMethodConstraints(
                 // only be satisfied at that FIRST instantiation —
                 // the verdict the pre-#10112 walk gave. See
                 // `sema/OpenTypeBound.hpp`.
+                //
+                // fix #10562 (§14.2 *Type-parameter bounds* / §11.1 /
+                // §11.2, v0.361): the openness is read from the bound
+                // AS IT STANDS AT THIS SITE — `boundSubst`, the bound
+                // under the CALL's own type arguments — and not from
+                // the DECLARED bound. The monomorphized body knows
+                // `T := int`, so the bound there is `IA<int>`: a
+                // CONCRETE instantiation the codegen CAN dispatch, and
+                // the walk may therefore satisfy the candidate at ANY
+                // instantiation of the bound's declaration, not only at
+                // its FIRST one. Reading the openness from the
+                // DECLARED bound refused a conforming candidate whose
+                // SECOND instantiation was the one the bound names
+                // (`D<int, Impl2>` over `class Impl2: IA<string>,
+                // IA<int>` at `where E: IA<T>`) — a program the
+                // monomorphized body dispatches correctly.
                 if (!::bezel::sema::argSatisfiesTypeBound(
                         argRef, boundSubst, &ctx_,
-                        ::bezel::sema::typeBoundIsOpen(bound)))
+                        ::bezel::sema::typeBoundIsOpen(boundSubst)))
                     // fix #9052 (§14.2, v0.359) / fix #10454
                     // (§14.2 *Constraints*, v0.361): name the bound
                     // AS IT STANDS AT THIS SITE — the FULL spelling,
