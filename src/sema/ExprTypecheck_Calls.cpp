@@ -15684,6 +15684,17 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         if (!md->params[pi].type || !ce.args[pi].value) continue;
                         TypeRef* argTy = ctx_.exprType(*ce.args[pi].value);
                         if (!argTy) continue;
+                        // §14.5 phase 1 / §22.6 *The argument's static type*
+                        // (v0.361): a §7.4-narrowed by-value read binds its
+                        // non-nullable type, as the call's own inference
+                        // binds it (#10499), so `Fill<T>(x: T, out y: T)`
+                        // at a narrowed `int?` declares `out var z` as `int`
+                        // (§22.4: inferred from the matched `out` parameter).
+                        // A `ref`/`out` argument binds its declared location.
+                        if (!isRefOutArgModifier(amod))
+                            argTy = const_cast<TypeRef*>(
+                                argStaticTypeForOverload(
+                                    ce.args[pi].value.get(), argTy));
                         unifyArgSubst(md->params[pi].type.get(), argTy,
                                       paramNames, outSubst);
                     }
