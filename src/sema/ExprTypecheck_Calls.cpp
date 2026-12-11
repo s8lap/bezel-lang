@@ -7669,6 +7669,13 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
     // it is a separate concern.
     std::vector<std::unordered_map<std::string_view, TypeRef*>> phase1Subst(
         cands.size());
+    // fix-forward #8682 (A3, §14.5 phase 1, v0.361): did the phase-1
+    // unification RUN for this candidate? Only a candidate whose declared
+    // parameter types were walked can be judged on the evidence of an
+    // UNBOUND type parameter — for a candidate the unification never reached
+    // (an imported generic, whose `MemberSymbol::decl` is null) an unbound
+    // parameter says nothing about its inference.
+    std::vector<bool> phase1Unified(cands.size(), false);
     // fix #6334: did phase-1 unification fail by DISAGREEMENT (§14.1
     // "Agreement", reported by `typeCall`) rather than by matching nothing?
     std::vector<bool> phase1Conflicted(cands.size(), false);
@@ -7726,6 +7733,15 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
         // substitution itself is not (yet) widened to it.
         const auto* md = dynamic_cast<const ast::MethodDecl*>(cands[c]->decl);
         if (!md || md->genericParams.empty()) continue;
+        // fix-forward #8682 (A3, §14.5 phase 1, v0.361): record that the
+        // phase-1 unification RAN for this candidate. The drop-out block below
+        // reads a candidate's UNBOUND type parameters as evidence that its
+        // inference FAILED — an inference that never ran proves nothing — so
+        // it needs to know which candidates were unified. Recording it HERE
+        // keeps the class-3 `MemberSymbol::decl` read at this ONE site (the
+        // one this file already carries for the unification itself) instead
+        // of adding a second read in the drop-out block.
+        phase1Unified[c] = true;
         std::unordered_set<std::string_view> gpNames;
         for (const auto& gp : md->genericParams) gpNames.insert(gp.name);
         std::unordered_set<std::string_view> conflicts;
@@ -8248,16 +8264,20 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
             if (cands[c]->genericParams.empty()) continue;
             if (callTypeArgs && !callTypeArgs->empty()) continue;
             if (phase1Conflicted[c]) continue;
-            // Scope: only a candidate with an AST `MethodDecl` can be
-            // unified this way — the same precondition the phase-1
-            // substitution above requires (`unifyArgSubst` walks the
-            // declared `ast::Type` node).
-            const auto* md = dynamic_cast<const ast::MethodDecl*>(cands[c]->decl);
-            if (!md) continue;
+            // Scope: only a candidate the phase-1 unification REACHED can be
+            // judged on the evidence of an unbound type parameter — the same
+            // precondition the phase-1 substitution itself requires
+            // (`unifyArgSubst` walks the declared `ast::Type` node). The
+            // flag is recorded by that unification, so this block reads no
+            // `MemberSymbol::decl` of its own (fix-forward #8682, A3).
+            if (!phase1Unified[c]) continue;
             // The method's DECLARED return type — the only channel a target
             // context completes an unbound parameter through (§14.5 phase 3).
+            // Read through the both-sources accessor `methodReturnResolvedType`
+            // (the AST arm for a local candidate, the loader's wire entry for
+            // an imported one) — the same shape the accessor was built for.
             const TypeRef* retTy =
-                md->returnType ? ctx_.resolvedType(*md->returnType) : nullptr;
+                sema::methodReturnResolvedType(*cands[c], ctx_);
             const bool targetCall = (&ce == phase3TargetCall_);
             for (Symbol* g : cands[c]->genericParams) {
                 if (!g || g->name.empty()) continue;
@@ -8335,8 +8355,30 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
                 const TypeRef* pty =
                     at0 ? ctx_.resolvedType(*at0)
                         : sema::formalParamResolvedType(*cands[c], j);
-                if (!pty || pty->kind != TypeRef::Kind::Function ||
-                    !pty->funcReturn)
+                if (!pty) continue;
+                // fix-forward #8682 (§22.6 "Generic candidates" — "the call
+                // is judged at the receiver's instantiation", v0.361): the
+                // slot is judged at the RECEIVER'S INSTANTIATION, so the
+                // ENCLOSING CLASS's own type parameter is substituted with
+                // the receiver's type argument BEFORE the nullability
+                // judgement — the same substitution the applicability
+                // ranking applies to this candidate's own formal
+                // (`paramTypeAtReceiver`, the §22.6 "substituted
+                // signatures" the applicability check is made against).
+                //
+                // MEASURED on the tip this lane started from: judged on the
+                // DECLARED slot, the class's `S` was read as a non-nullable
+                // `S`, so the candidate was ruled out and a VALID program
+                // was REJECTED — "the argument `xs` to call to `F` has a
+                // type that is not implicitly convertible to the target type
+                // (§5.1)" — at a receiver whose instantiation (`Holder<
+                // string?>`) makes the slot `(Box) -> string?`, which a bare
+                // `null` DOES reach.
+                const TypeRef* ptyAtReceiver = paramTypeAtReceiver(
+                    pty, cands[c],
+                    c < candBounds.size() ? candBounds[c] : nullptr);
+                if (ptyAtReceiver) pty = ptyAtReceiver;
+                if (pty->kind != TypeRef::Kind::Function || !pty->funcReturn)
                     continue;
                 TypeRef* argTy = ctx_.exprType(*carg.value);
                 if (!lambdaBodyIsBareNull(carg.value.get(), argTy)) continue;
@@ -8353,41 +8395,82 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
                 std::unordered_set<std::string_view> gp;
                 for (Symbol* g : cands[c]->genericParams)
                     if (g) gp.insert(g->name);
+                // ... and neither is a slot that still names a type
+                // parameter of the ENCLOSING type: the receiver's
+                // instantiation did not supply it (the receiver is an OPEN
+                // type parameter, or the member is reached through `this`),
+                // so the slot's nullability is not certain here either —
+                // §22.6 judges the member at the receiver's instantiation,
+                // and this receiver has none.
+                if (TypeSymbol* par = cands[c]->parent)
+                    for (Symbol* g : par->genericParams)
+                        if (g) gp.insert(g->name);
                 if (!gp.empty() &&
                     refOutParamTypeMentionsTypeParam(slot, gp))
                     continue;
                 if (!slot->nullable) nullBodyInapp[c] = true;
             }
         }
-        std::size_t nFailed = 0;
         std::size_t nSurvivor = 0;
         for (std::size_t c = 0; c < cands.size(); ++c) {
-            if (failed[c]) {
-                ++nFailed;
-                continue;
-            }
+            if (failed[c]) continue;
             if (!nullBodyInapp[c]) ++nSurvivor;
         }
-        // Nothing failed, EVERY candidate failed (the call is then an error
-        // and `typeCall` owns its diagnostic), or every candidate that
-        // remains is one the bare-`null` body rules out (the call is an
-        // error too — §22.6 stage 3 — and the error is the same §14.5
-        // phase-3 one).
-        if (nFailed > 0 && nSurvivor > 0) {
+        // fix-forward #8682 (A1, §14.5 phase 2 + §5.1 + §22.6 step 3,
+        // v0.361): a candidate that INFERRED SUCCESSFULLY is still JUDGED for
+        // applicability, and a candidate the judgement rules out drops out
+        // like any other inapplicable candidate.
+        //
+        // MEASURED on the review's probe `a12`: `F<T, K>(xs: Array<T>, key:
+        // (T) -> K, d: K)` beside `F<T>(xs: Array<T>, key: (T) -> string?,
+        // d: string?)`, called as `Q.F(xs, lambda(v) => null, "x")`. The
+        // `d` argument binds `K := string`, so this candidate's inference
+        // SUCCEEDS — but the bare-`null` lambda body is then judged at the
+        // SUBSTITUTED slot `(T) -> string`, whose return is NOT nullable, and
+        // §5.1 admits "`null` converts only to a nullable type" only. The
+        // candidate is therefore INAPPLICABLE and drops out; the `F<T>`
+        // candidate (slot `string?`) applies and the call prints `2`.
+        //
+        // The pre-fix code computed that judgement (`nullBodyInapp`) and then
+        // THREW IT AWAY: it dropped only the candidates whose inference
+        // FAILED, so a candidate whose inference SUCCEEDED kept its place
+        // whatever the judgement said, and the resolver selected it — the
+        // "changed pick of an already-accepted program" the review measured
+        // (base `2`, tip `1`).
+        //
+        // The guard is the same one the failure-drop already used: the drop
+        // runs only when a candidate REMAINS that the bare-`null` body does
+        // not rule out. When every candidate is ruled out (the `s14_5_6407`
+        // shape, where the surviving candidate's `int` slot does not admit a
+        // bare `null` either) NOTHING is dropped and the call stays the §14.5
+        // phase-3 "cannot infer" error — the drop never turns an error into a
+        // silent acceptance.
+        if (nSurvivor > 0) {
             std::size_t k = 0;
             for (std::size_t c = 0; c < cands.size(); ++c) {
-                if (failed[c]) continue;
+                if (failed[c] || nullBodyInapp[c]) {
+                    // A candidate whose inference FAILED is already recorded
+                    // in `dropped` (see the detection loop above); one the
+                    // judgement ruled out is recorded here.
+                    if (!failed[c]) dropped.push_back(cands[c]);
+                    continue;
+                }
                 if (k != c) {
                     cands[k] = cands[c];
                     binds[k] = std::move(binds[c]);
                     phase1Subst[k] = std::move(phase1Subst[c]);
                     phase1Conflicted[k] = phase1Conflicted[c];
+                    phase1Unified[k] = phase1Unified[c];
                     paramTypes[k] = std::move(paramTypes[c]);
                     argTypeRows[k] = std::move(argTypeRows[c]);
                     argIdxRows[k] = std::move(argIdxRows[c]);
                     candNames[k] = std::move(candNames[c]);
                     fillsDefault[k] = fillsDefault[c];
                     spelledWithTypeParam[k] = spelledWithTypeParam[c];
+                    // fix #10112 (§14.2, v0.361): the candidate's §14.2 bound
+                    // travels with it, as in the compaction above.
+                    if (k < candBounds.size() && c < candBounds.size())
+                        candBounds[k] = candBounds[c];
                 }
                 ++k;
             }
@@ -8396,10 +8479,12 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
             binds.resize(k);
             phase1Subst.resize(k);
             phase1Conflicted.resize(k);
+            phase1Unified.resize(k);
             argIdxRows.resize(k);
             candNames.resize(k);
             fillsDefault.resize(k);
             spelledWithTypeParam.resize(k);
+            if (candBounds.size() > k) candBounds.resize(k);
             // `initial` and `overloads` must not name a dropped candidate:
             // the arity fallback (`arityFallback`) and the `Undecidable`
             // arm's last resort both read them, and either would otherwise
