@@ -21112,7 +21112,45 @@ private:
     //     LITERAL — the statement temp the store adopts. A local read is a
     //     borrow the store does not take (§28.14's call-bounded tier), and a
     //     parameter is a borrow by contract, so both DECLINE.
-    bool recordCtorOwnsFnComponents(const sema::TypeSymbol* recTs) const;
+    //   * fix-forward #10528 (§28.9 / §9.7 / §28.14, v0.361): a RECORD-typed
+    //     component's right-hand side must be a FRESH `new` of EXACTLY that
+    //     record type, proven by the same proof the construction site uses
+    //     (`freshClosureRecordOwnsItsComponents`, recursively). The holder's
+    //     scope-end release walks INTO a nested record component
+    //     (`recordClosureFields` recurses into a record component that has
+    //     closure fields), so the holder must OWN the nested record's
+    //     closures. An identifier, a PARAMETER (§28.14 — a parameter is a
+    //     borrow) or a member read is a borrow: the cell belongs to its own
+    //     owner, and the holder's release would free it a second time (the
+    //     over-release the review measured: `refcount over-release
+    //     (closure)` / heap-use-after-free). Those DECLINE.
+    //
+    // NOT `const`: the nested-record proof needs the body-member initializer
+    // proof (`freshClosureBodyInitsOwned`), which installs a
+    // `RecordSubstGuard` — a scoped save/restore of the Emitter's
+    // substitution map — and is therefore not a const query.
+    bool recordCtorOwnsFnComponents(const sema::TypeSymbol* recTs,
+                                    int depth = 0);
+
+    // fix-forward #10528 (§28.9 / §9.7 / §28.14, v0.361): does the
+    // construction `ne` of the record type `tr` produce a record that OWNS
+    // every closure reference its components hold — so the holder's scope-end
+    // release (`recordClosureFields`, which walks INTO a nested record
+    // component) discharges each of them exactly once (§28.9)?
+    //
+    // This is the CLOSURE-release admission's ownership proof. For a record
+    // with NO declared constructor it is the base's proof, unchanged: the
+    // positional arguments are +1 producers (`isFreshRecordConstructionOf-
+    // ExactType`'s function-typed arm) and the body members' initializers are
+    // owned (`freshClosureBodyInitsOwned`). For a record WITH a declared
+    // constructor the components are filled by the constructor's body, so the
+    // proof is the constructor's own (`recordCtorOwnsFnComponents`).
+    //
+    // NOT `const`: the declared-constructor arm calls
+    // `recordCtorOwnsFnComponents`, which is not const (see above).
+    bool freshClosureRecordOwnsItsComponents(const ast::Expr* ne,
+                                              const sema::TypeRef* tr,
+                                              int depth = 0);
 
     // fix-forward #9719 (§28.9 / §35.4 / §9.7, v0.360): the VALUE-LIKE CHOICE
     // component admission of `isFreshRecordConstructionOfExactType` is

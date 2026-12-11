@@ -60375,13 +60375,21 @@ void Emitter::collectRecordCallResultReleaseEligible(
                     // candidate (see recordClosureFnLocalReads_).
                     std::vector<const ast::Expr*> fnLocalReads;
                     freshClosureFnLocalReads_ = &fnLocalReads;
+                    // fix-forward #10528 (§28.9 / §9.7 / §28.14, v0.361): the
+                    // CLOSURE release's ownership proof, in ONE place: the
+                    // base's positional proof for a record with no declared
+                    // constructor, and the CONSTRUCTOR's own proof for a
+                    // record with one. The #10528 first cut put that second
+                    // arm inside `isFreshRecordConstructionOfExactType`, which
+                    // is a `const` query and cannot carry it — and which would
+                    // have let the other consumers of that predicate admit a
+                    // record whose declared constructor stores a BORROWED
+                    // record into a component (the holder's release would
+                    // then free a closure cell its owner still holds).
                     const bool closureFresh =
                         tr && isRecordWithClosureFieldsTypeRef(tr) &&
                         ne->type &&
-                        isFreshRecordConstructionOfExactType(
-                            ne, tr->declaration, nullptr, false,
-                            /*requireClosureProducers=*/true) &&
-                        freshClosureBodyInitsOwned(ne, tr);
+                        freshClosureRecordOwnsItsComponents(ne, tr);
                     freshClosureFnLocalReads_ = nullptr;
                     if (closureFresh) {
                         addCandidate(s, 2);
@@ -61400,14 +61408,16 @@ bool Emitter::freshClosureBodyInitsOwned(const ast::Expr* e,
 
 
 // fix #10528 (§28.9 / §9.7, v0.361): does the record's DECLARED constructor
-// own the function-typed components it stores into? See the declaration's
-// comment for the proof and for every shape it DECLINES.
+// own the components it stores into? See the declaration's comment for the
+// proof and for every shape it DECLINES.
 //
 // The walk is over the constructor's OWN top-level statement list: a nested
 // statement (an `if`, a loop, a `try`) is a DECLINE, never a silent skip —
 // the proof must see every store into a component, and a nested body is a
 // store this walk does not see.
-bool Emitter::recordCtorOwnsFnComponents(const sema::TypeSymbol* recTs) const {
+bool Emitter::recordCtorOwnsFnComponents(const sema::TypeSymbol* recTs,
+                                         int depth) {
+    if (depth > 32) return false;
     if (!recTs) return false;
     const sema::ConstructorSymbol* ctor = nullptr;
     for (const sema::Symbol* m : recTs->members) {
@@ -61440,11 +61450,124 @@ bool Emitter::recordCtorOwnsFnComponents(const sema::TypeSymbol* recTs) const {
         if (exprMentionsThis(as->value.get())) return false;
         const sema::TypeRef* mt = ctx_.exprType(*as->target);
         if (!mt) return false;  // fail closed: an unresolved target
-        if (mt->kind == sema::TypeRef::Kind::Function &&
-            !dynamic_cast<const ast::LambdaExpr*>(as->value.get()))
-            return false;
+        if (mt->kind == sema::TypeRef::Kind::Function) {
+            // A function-typed component holds a CLOSURE CELL: the record's
+            // scope-end release (`recordClosureFields`) discharges it, so
+            // the store must have given the record a reference of its own —
+            // a LAMBDA LITERAL (the statement temp the store adopts,
+            // §28.3.11 K8.1). A local read is a borrow the store does not
+            // take, and a parameter is a borrow by contract (§28.14): both
+            // DECLINE.
+            if (!dynamic_cast<const ast::LambdaExpr*>(as->value.get()))
+                return false;
+            continue;
+        }
+        // fix-forward #10528 (§28.9 / §9.7 / §28.14, v0.361): a RECORD-typed
+        // component. The holder's scope-end release walks INTO the nested
+        // record (`recordClosureFields` recurses into a record component
+        // that has closure fields) and discharges the closure cells it finds
+        // there — so the holder must OWN the nested record's closures. The
+        // right-hand side must therefore be a FRESH `new` of EXACTLY this
+        // component's type, proven by the construction site's own proof
+        // (`freshClosureRecordOwnsItsComponents`, recursively). An
+        // identifier, a PARAMETER (§28.14 — a parameter is a borrow) or a
+        // member read is a BORROW: the cell belongs to its own owner, and
+        // the holder's release would free it a second time (the
+        // over-release the review measured: `refcount over-release
+        // (closure)` / heap-use-after-free). DECLINE — the base's
+        // behaviour (a leak, never a wrong release).
+        if (mt->kind == sema::TypeRef::Kind::Named && mt->declaration &&
+            mt->declaration->kind == ast::TypeDeclKind::Record) {
+            auto* ne = dynamic_cast<const ast::NewExpr*>(as->value.get());
+            if (!ne || !ne->type) return false;  // not a fresh construction
+            const sema::TypeRef* nty = ctx_.resolvedType(*ne->type);
+            if (!nty || nty->kind != sema::TypeRef::Kind::Named ||
+                !nty->declaration || nty->declaration != mt->declaration)
+                return false;  // not EXACTLY the component's type
+            if (!freshClosureRecordOwnsItsComponents(ne, mt, depth + 1))
+                return false;
+            continue;
+        }
+        // fix-forward #10528: a component whose type is a BARE TYPE PARAMETER
+        // (`record Box<T>(x: T)`) cannot be classified here: what T binds to
+        // at this construction site is not decided by this walk, and a
+        // record-with-closures binding would make the holder's release walk
+        // into it. Fail closed: DECLINE.
+        if (isBareTypeParamRef(mt)) return false;
+        // Any other component type (a primitive, a string, a choice) holds
+        // no reference the holder's closure release discharges: that release
+        // walks function-typed components and record components only
+        // (`emitRecordClosureFieldReleases`), and the STRING release is not
+        // admitted for a record with a declared constructor (the STRING arm
+        // of the freshness predicate declines it, unchanged). Nothing to
+        // prove here.
     }
     return true;
+}
+
+
+// fix-forward #10528 (§28.9 / §9.7 / §28.14, v0.361): does the construction
+// `ne` of the record type `tr` produce a record that OWNS every closure
+// reference its components hold — so the holder's scope-end release
+// (`recordClosureFields`, which walks INTO a nested record component)
+// discharges each of them exactly once (§28.9)?
+//
+// This is the CLOSURE release's ownership proof, and it has two arms:
+//
+//   * a record with NO declared constructor: the base's proof, unchanged —
+//     the positional arguments are +1 producers (`isFreshRecordConstruction-
+//     OfExactType`'s function-typed arm) and the body members' initializers
+//     are owned (`freshClosureBodyInitsOwned`);
+//   * a record WITH a declared constructor: its components are filled by the
+//     constructor's body, so the proof is the constructor's own
+//     (`recordCtorOwnsFnComponents`) — the body's stores are what decide
+//     whether the record owns its components.
+//
+// The declared-constructor arm used to live inside
+// `isFreshRecordConstructionOfExactType` (the #10528 first cut). It is HERE
+// instead because that predicate is a `const` query and this proof is not:
+// the body-member initializer proof (`freshClosureBodyInitsOwned`) installs
+// a `RecordSubstGuard`, a scoped save/restore of the Emitter's substitution
+// map. Keeping the declared-constructor admission out of the shared
+// predicate ALSO keeps the OTHER consumers of that predicate (the STRING
+// release's admission, the factory-method proof, the nested-argument
+// recursion) declining a record with a declared constructor — the base's
+// behaviour, and the conservative direction.
+bool Emitter::freshClosureRecordOwnsItsComponents(const ast::Expr* ne,
+                                                   const sema::TypeRef* tr,
+                                                   int depth) {
+    if (depth > 32) return false;
+    if (!ne || !tr || tr->kind != sema::TypeRef::Kind::Named ||
+        !tr->declaration ||
+        tr->declaration->kind != ast::TypeDeclKind::Record)
+        return false;
+    const sema::TypeSymbol* ts = tr->declaration;
+    // The construction must be of EXACTLY this type (the freshness
+    // predicate's own first check).
+    auto* newExpr = dynamic_cast<const ast::NewExpr*>(ne);
+    if (!newExpr || !newExpr->type) return false;
+    const sema::TypeRef* nty = ctx_.resolvedType(*newExpr->type);
+    if (!nty || nty->kind != sema::TypeRef::Kind::Named || !nty->declaration ||
+        nty->declaration != ts)
+        return false;
+    bool explicitCtor = false;
+    for (const sema::Symbol* m : ts->members)
+        if (dynamic_cast<const sema::ConstructorSymbol*>(m)) {
+            explicitCtor = true;
+            break;
+        }
+    if (!explicitCtor) {
+        // The POSITIONAL shape: the base's proof, unchanged.
+        return isFreshRecordConstructionOfExactType(
+                   ne, ts, nullptr, false, /*requireClosureProducers=*/true) &&
+               freshClosureBodyInitsOwned(ne, tr, depth);
+    }
+    // The DECLARED-CONSTRUCTOR shape: the components are filled by the
+    // constructor's body, so the constructor's own proof decides — plus the
+    // body members' initializers (a member the constructor does not assign
+    // keeps the value its initializer gave it).
+    return recordCtorOwnsFnComponents(ts, depth) &&
+           freshClosureBodyInitsOwned(ne, tr, depth);
 }
 
 
@@ -61482,30 +61605,21 @@ bool Emitter::isFreshRecordConstructionOfExactType(
     // be released by the record (its owner still owns that cell). The STRING
     // arm keeps that decline unchanged.
     //
-    // The CLOSURE arm admits it when the constructor's body OWNS the
-    // function-typed components it stores into (recordCtorOwnsFnComponents):
-    // the store adopts the statement temp it was given, so the component is a
-    // +1 slot (§28.3.11 K8.1) and the record's own scope-end release
-    // (`recordClosureFields`) is what gives that reference back. Without the
-    // admission the adopted cell is released by nobody — 64 bytes per
-    // construction, one per iteration of the owning loop (issue #10528).
-    bool explicitCtor = false;
+    // fix-forward #10528 (§28.9 / §9.7 / §28.14, v0.361): the
+    // DECLARED-CONSTRUCTOR admission the #10528 first cut put HERE has MOVED
+    // to the CLOSURE release's own ownership proof
+    // (`freshClosureRecordOwnsItsComponents`), which is where the proof
+    // belongs: this predicate is a `const` query and that proof is not (the
+    // body-member initializer proof installs a `RecordSubstGuard`), and
+    // keeping the admission here would let the OTHER consumers of this
+    // predicate — the STRING release's admission, the factory-method proof,
+    // the nested-argument recursion — admit a record whose declared
+    // constructor stores a BORROWED record into a component: the holder's
+    // release walks into that nested record and frees a closure cell its
+    // owner still holds (the over-release the review measured).
     for (const sema::Symbol* m : recTs->members)
-        if (dynamic_cast<const sema::ConstructorSymbol*>(m)) {
-            explicitCtor = true;
-            break;
-        }
-    if (explicitCtor) {
-        if (!requireClosureProducers ||
-            !recordCtorOwnsFnComponents(recTs))
-            return false;
-        // The construction's arguments bind the CONSTRUCTOR's parameters
-        // (§9.3), not the record's components: the positional-component
-        // proof below (which reads the arguments against the component
-        // types) does not apply to them, and the constructor's body is what
-        // fills the components (the proof above).
-        return true;
-    }
+        if (dynamic_cast<const sema::ConstructorSymbol*>(m))
+            return false;  // explicit constructor — opaque, disqualifies
     const std::vector<const sema::Symbol*> posFields =
         sema::recordPositionalFieldSymbols(recTs);
     if (posFields.empty() && !bodyOnly) return false;

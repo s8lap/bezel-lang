@@ -620,4 +620,111 @@ BEZEL_TEST(record_closure_component_leak_8964,
     expectClean(runAotChecked(src), 0, "400\n");
 }
 
+// #10528 fix-forward (§28.9 / §9.7 / §28.14, v0.361): a record whose
+// DECLARED constructor stores a BORROWED record parameter into a record-typed
+// component.
+//
+// The holder's scope-end release (`recordClosureFields`) walks INTO a record
+// component that has closure fields and discharges the closure cells it finds
+// there. A constructor parameter is a BORROW (§28.14), so the nested record
+// the holder stores is NOT the holder's to release: the owner's cell would be
+// freed a second time — the over-release the #10528 first cut introduced.
+//
+// RED on 6af316b03 (the #10528 first cut): `bezel: fatal: refcount
+// over-release (closure) — two releases for one reference; terminating per
+// §28.9`, exit 134. GREEN with the fix-forward: the holder's release is
+// declined, which is the base's behaviour (a leak, never a wrong release).
+//
+// The program LEAKS on the base (64 B / 1 allocation — the inner record's
+// closure cell): it READS the component as a value (`a.f()`), and a component
+// read declines the local's own closure release (issue #10505's "component
+// READ as a value", a separate defect). So the leak sentinel is OFF here
+// (the generated-code ASan stays on): what this row pins is that the HOLDER
+// does not release the borrowed record's cell — "no crash, no double free,
+// right value".
+BEZEL_TEST(record_closure_component_leak_8964,
+           borrowed_record_parameter_stored_by_a_declared_constructor_is_not_released_by_the_holder_10528) {
+    const std::string src =
+        "module P; "
+        "import System; "
+        "record Inner(f: () -> int); "
+        "record Outer(inner: Inner, n: int) "
+        "  public constructor(i: Inner) "
+        "    this.inner := i; "
+        "    this.n := 5; "
+        "  end constructor; "
+        "end Outer; "
+        "public class Program "
+        "  public static method Make(a: Inner): int "
+        "    var o := new Outer(a); "
+        "    return o.n; "
+        "  end Make; "
+        "  public static method Main(): int "
+        "    var acc := 0; "
+        "    var a := new Inner(lambda() => 7); "
+        "    for var i in 0..<200 do "
+        "      acc := acc + Make(a); "
+        "    end; "
+        "    acc := acc + a.f(); "
+        "    Console.WriteLine(acc); "
+        "    return 0; "
+        "  end Main; "
+        "end Program;";
+    const JitResult r = runAotCheckedLenient(src);
+    BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(r));
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, "1007\n");
+    BEZEL_EXPECT_TRUE(diagnosticText(r).find("ERROR: AddressSanitizer") ==
+                      std::string::npos);
+}
+
+// #10528 fix-forward, second shape (§28.9 / §9.7 / §28.14, v0.361): the same
+// borrowed store, but the HOLDER's scope ends INSIDE the loop (an inner `if`
+// scope) and the owner calls its own component AFTER the holder is gone.
+//
+// RED on 6af316b03 (the #10528 first cut): `AddressSanitizer: heap-use-after-
+// free`, freed by `bz_closure_release` (src/runtime/bezel_runtime_refcounting.
+// cpp:1030) — the owner's call reads the cell the holder already freed.
+// GREEN with the fix-forward: the holder's release is declined (the base's
+// behaviour).
+//
+// Lenient oracle: the generated-code ASan is active, the leak sentinel off
+// (the component READ is a leak by design — issue #10505).
+BEZEL_TEST(record_closure_component_leak_8964,
+           borrowed_record_parameter_stored_by_a_declared_constructor_in_an_inner_scope_is_not_released_by_the_holder_10528) {
+    const std::string src =
+        "module P; "
+        "import System; "
+        "record Inner(f: () -> int); "
+        "record Outer(inner: Inner, n: int) "
+        "  public constructor(i: Inner) "
+        "    this.inner := i; "
+        "    this.n := 5; "
+        "  end constructor; "
+        "end Outer; "
+        "public class Program "
+        "  public static method Main(): int "
+        "    var acc := 0; "
+        "    for var i in 0..<200 do "
+        "      var a := new Inner(lambda() => 7); "
+        "      if i >= 0 then "
+        "        var o := new Outer(a); "
+        "        acc := acc + o.n; "
+        "      end; "
+        "      acc := acc + a.f(); "
+        "    end; "
+        "    Console.WriteLine(acc); "
+        "    return 0; "
+        "  end Main; "
+        "end Program;";
+    const JitResult r = runAotCheckedLenient(src);
+    BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(r));
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, "2400\n");
+    BEZEL_EXPECT_TRUE(diagnosticText(r).find("ERROR: AddressSanitizer") ==
+                      std::string::npos);
+}
+
 }  // namespace
