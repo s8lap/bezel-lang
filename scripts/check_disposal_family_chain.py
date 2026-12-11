@@ -52,10 +52,9 @@ EXIT CODES:
      interface's name and its base list (#7669). It also includes a document
      whose block-comment DELIMITERS do not BALANCE — an unterminated `/*` or
      a `*/` that closes nothing (#10281). The scanner that strips the
-     comments is delimiter-only, so a `/*` that is really the text of a
-     string literal opens a block comment that swallows the declarations
-     after it; rather than read the document with those declarations
-     silently dropped, the checker REFUSES it.
+     comments is STRING-AWARE (spec §18.4 / §18.5 / §18.6 / §18.7), so a
+     `/*` that is the text of a string literal is not a comment opener and
+     opens no comment that swallows the declarations after it (#10290).
 
 Usage: scripts/check_disposal_family_chain.py [--strict] [--self-test]
 
@@ -207,6 +206,115 @@ def header_continues(header, nxt):
     return False
 
 
+def _char_literal_end(ln, i):
+    """The index just past the CHAR LITERAL that opens at `ln[i]`, or None.
+
+    Appendix A.3: `CharLiteral ::= "'" CharContent "'"`, and `CharContent`
+    is ONE Unicode scalar or ONE escape sequence — so a char literal can
+    never hold a two-character comment delimiter, and skipping it as a unit
+    is enough. It matters for one shape: a char literal that holds a double
+    quote (`'"'`) would otherwise be read as the start of a string.
+    """
+    n = len(ln)
+    if i + 2 < n and ln[i + 1] == "\\":
+        # one escape sequence: a backslash and the character it escapes
+        return i + 4 if i + 3 < n and ln[i + 3] == "'" else None
+    return i + 3 if i + 2 < n and ln[i + 2] == "'" else None
+
+
+def _hole_end(ln, i):
+    """The index just past the `}` that closes the interpolation hole that
+    opens at `ln[i]`, or None when the hole is not closed on this line.
+
+    A hole's own braces and its nested strings do not end the literal
+    (spec §18.5), so both are skipped as units.
+    """
+    n = len(ln)
+    depth = 0
+    j = i
+    while j < n:
+        c = ln[j]
+        if c == '"':
+            k = _string_end(ln, j)
+            if k is None:
+                return None
+            j = k
+            continue
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return j + 1
+        j += 1
+    return None
+
+
+def _string_end(ln, i):
+    """The index just past the STRING LITERAL that opens at `ln[i]`, or None
+    when there is no literal there or it is not closed on this line.
+
+    Appendix A.3 gives FOUR string forms and every one of them can hold a
+    comment delimiter, so all four are recognised:
+
+      * `"…"`   — a plain string (spec §18.4): a `\\` escapes the next
+        character.
+      * `@"…"`  — a verbatim string (spec §18.6): there is no `\\` escape and
+        `""` denotes a single `"`.
+      * `$"…"`  — an interpolated string (spec §18.5): a `\\` escapes the next
+        character and a `{…}` hole is skipped as a unit.
+      * `$@"…"` — a verbatim interpolated string (spec §18.7).
+
+    A literal must be CLOSED ON ITS LINE. The document the checker reads is
+    MARKDOWN, so a `"` in prose is a quotation mark and not a string: a quote
+    with no closing quote on its own line is ordinary text, and the scan
+    continues after it. That keeps a prose quote from swallowing the rest of
+    the document — the failure #10281's remedy warns about — and a
+    documentation code sample's literal is closed on its line anyway.
+    """
+    n = len(ln)
+    if ln.startswith('@"', i):
+        verbatim, start, interp = True, i + 2, False
+    elif ln.startswith('$@"', i):
+        verbatim, start, interp = True, i + 3, True
+    elif ln.startswith('$"', i):
+        verbatim, start, interp = False, i + 2, True
+    elif ln[i:i + 1] == '"':
+        verbatim, start, interp = False, i + 1, False
+    else:
+        return None
+    j = start
+    while j < n:
+        c = ln[j]
+        if verbatim:
+            if c == '"':
+                if j + 1 < n and ln[j + 1] == '"':
+                    j += 2          # `""` is one literal quote
+                    continue
+                return j + 1
+            if interp and c == "{":
+                k = _hole_end(ln, j)
+                if k is None:
+                    return None
+                j = k
+                continue
+            j += 1
+            continue
+        if c == "\\":
+            j += 2                  # the escaped character
+            continue
+        if c == '"':
+            return j + 1
+        if interp and c == "{":
+            k = _hole_end(ln, j)
+            if k is None:
+                return None
+            j = k
+            continue
+        j += 1
+    return None
+
+
 def _strip_comments(text):
     """Every line of `text` with its COMMENTS removed, and the block-comment
     DELIMITER LEDGER.
@@ -217,15 +325,22 @@ def _strip_comments(text):
     one line and close on another, so the block-comment state is threaded
     through the whole document: a line inside one carries no code at all.
 
+    The scanner is STRING-AWARE: a comment delimiter inside a string literal
+    is TEXT, not a delimiter (spec §18.4 / §18.5 / §18.6 / §18.7), so a `/*`
+    that is the text of a literal never opens a comment. The compiler's lexer
+    is string-aware too, so the two agree on where a comment starts (#10290).
+    Before that, a `/*` inside a literal opened a block comment that swallowed
+    the declarations after it, and the loose-detector cross-check could not
+    see it either (it counts on the SAME stripped text) — so a checker that
+    swallowed a declaration reported CLEAN: the fail-open measured on the
+    #10271 tip and left as #10290's residual by #10281's balance count.
+
     The LEDGER records every block-comment delimiter the scanner saw — an
     "open", a "close", a "stray" (a `*/` that closed nothing) and an
     "unterminated" (an opener whose comment is still open at the end of the
-    document) — so the caller can check that they BALANCE. The scanner is
-    DELIMITER-ONLY: it does not know about string literals, so a `/*` that is
-    really the text of a string literal opens a block comment that swallows
-    the rest of the document, taking every declaration after it with it. The
-    ledger is what lets the caller REFUSE such a document instead of silently
-    losing those declarations (#10281).
+    document) — so the caller can check that they BALANCE. A REAL unbalanced
+    comment is still refused (#10281): the count is what catches a `/*` with
+    no `*/` after it, and a `*/` that closes nothing.
 
     Returns (codes, ledger): `codes` is one comment-free line per input
     line, and `ledger` is a list of (kind, line_no) in the order the events
@@ -248,6 +363,18 @@ def _strip_comments(text):
                     i += 2
                 else:
                     i += 1
+                continue
+            # A LITERAL is scanned before the comment forms: a `/*` or `//`
+            # inside a string literal is TEXT (spec §18.4), so it opens no
+            # comment and is recorded in no ledger row (#10290).
+            lit = None
+            if ln[i] in '"@$':
+                lit = _string_end(ln, i)
+            elif ln[i] == "'":
+                lit = _char_literal_end(ln, i)
+            if lit is not None:
+                out.append(ln[i:lit])
+                i = lit
                 continue
             if ln.startswith("//", i):
                 break
@@ -299,13 +426,20 @@ def _require_balanced_comments(ledger, what):
       * "unterminated" — a `/*` whose comment is still open at the end of
         the document.
 
-    WHY THE CHECKER FAILS CLOSED HERE. The scanner is delimiter-only, so a
-    `/*` that is really the text of a string literal opens a block comment
-    that swallows the rest of the document, taking every declaration after it
-    with it. The loose-detector cross-check cannot see it either — it counts
+    WHY THE CHECKER FAILS CLOSED HERE. A `/*` that opens a comment and a `*/`
+    that closes one must PAIR: a real block comment that is never closed
+    swallows the rest of the document, taking every declaration after it with
+    it, and the loose-detector cross-check cannot see it either — it counts
     on the SAME stripped text — so a checker that swallowed a declaration
     then reported CLEAN: a fail-open, measured on the #10271 tip (#10281).
     An unbalanced document is therefore REFUSED, never reported clean.
+
+    Since #10290 the scanner is string-AWARE, so a `/*` that is the text of a
+    string literal is not a comment opener at all: the count no longer has to
+    catch that shape, and a document whose only "unbalanced" delimiter is
+    inside a literal is READ (with its declarations read), not refused. The
+    count still catches a REAL unbalanced comment — a `/*` with no `*/` after
+    it, and a `*/` that closes nothing.
 
     The compiler holds the same line: an unterminated block comment is an
     error (src/lexer/Lexer.cpp: "unterminated block comment"), and a `*/`
@@ -319,11 +453,10 @@ def _require_balanced_comments(ledger, what):
         if kind == "unterminated":
             die("the block comment opened on line %d is never closed (`/*` "
                 "with no `*/` after it) — the comment delimiters do not "
-                "balance in %s — FAIL CLOSED. A `/*` that is the text of a "
-                "string literal is not a comment opener, but this scanner "
-                "cannot tell, so the document is refused rather than read "
-                "with the declarations after it silently dropped"
-                % (line_no, what))
+                "balance in %s — FAIL CLOSED. A real block comment that is "
+                "never closed swallows the declarations after it, so the "
+                "document is refused rather than read with them silently "
+                "dropped" % (line_no, what))
 
 
 def _is_skippable(code):
@@ -355,12 +488,15 @@ def parse_declarations(text, what="the stdlib document"):
     Every line is scanned with its COMMENTS removed (spec §1.5): the
     compiler does not see a declaration that sits inside a comment, so
     neither does this parser — and a trailing comment on the base-list line
-    does not hide the rest of the base list (#10271).
+    does not hide the rest of the base list (#10271). The scanner is
+    STRING-AWARE (spec §18.4 / §18.5 / §18.6 / §18.7), so a `/*` that is
+    the text of a string literal opens no comment at all (#10290).
 
     The document's block-comment DELIMITERS must BALANCE, or the document is
-    REFUSED (rc=2, FAIL CLOSED): a scanner that cannot tell a real `/*` from
-    a `/*` inside a string literal would otherwise swallow the declarations
-    after it and report CLEAN (#10281).
+    REFUSED (rc=2, FAIL CLOSED): a real block comment that is never closed
+    swallows the declarations after it, and the loose-detector cross-check
+    cannot see it (it counts on the SAME stripped text), so a checker that
+    swallowed a declaration would report CLEAN (#10281).
     """
     lines = text.splitlines()
     # Each line with its comments removed. A `/* ... */` comment may span
@@ -923,23 +1059,17 @@ def self_test():
             die("SELF-TEST FAILED: %s in the BuiltinRegistry.hpp family "
                 "block was NOT detected" % label)
     # (h) #10281: a document whose block-comment DELIMITERS do not BALANCE
-    # must FAIL CLOSED (rc=2), never be reported clean. The scanner that
-    # strips the comments is delimiter-only, so a `/*` that is NOT a comment
-    # opener — the text of a string literal — opens a block comment that
-    # swallows the declarations after it. The loose-detector cross-check
-    # cannot see it (it counts on the SAME stripped text), so a checker that
-    # swallowed them reported CLEAN: the fail-open measured on the #10271
-    # tip. Each fixture below must be refused, and refused for the RIGHT
-    # reason (the unbalanced-comment diagnostic), so none of them is a
-    # vacuous pass.
+    # must FAIL CLOSED (rc=2), never be reported clean. A REAL block comment
+    # that is never closed swallows the declarations after it, and the
+    # loose-detector cross-check cannot see it (it counts on the SAME
+    # stripped text), so a checker that swallowed them reported CLEAN: the
+    # fail-open measured on the #10271 tip. Each fixture below must be
+    # refused, and refused for the RIGHT reason (the unbalanced-comment
+    # diagnostic), so none of them is a vacuous pass. Since #10290 the
+    # scanner is string-AWARE, so a `/*` that is the TEXT of a string
+    # literal is not a comment opener at all — that shape moved to (j),
+    # where it must be READ.
     unbalanced = {
-        "P1 a `/*` inside a string literal in the prose between two "
-        "declarations":
-            "public interface IFakeProbe: IDisposable\n"
-            "  method Dispose();\nend IFakeProbe;\n\n"
-            'Some prose with the text "/*" in it.\n\n'
-            "public interface IFakeProbe2: IDisposable\n"
-            "  method Dispose();\nend IFakeProbe2;\n",
         "P2 an unterminated `/*` at the end of a line":
             "public interface IFakeProbe: IDisposable\n"
             "  method Dispose();\n"
@@ -989,6 +1119,59 @@ def self_test():
     if names != ["IFakeProbe", "IFakeProbe2"]:
         die("SELF-TEST FAILED: a balanced multi-line block comment changed "
             "the declarations read: %r" % (names,))
+    # (j) #10290: a comment delimiter inside a STRING LITERAL is TEXT, not a
+    # delimiter (spec §18.4 / §18.5 / §18.6 / §18.7), so a `/*` that is the
+    # text of a literal opens NO comment. The compiler's lexer is
+    # string-aware, so the checker and the compiler agree on where a comment
+    # starts — and the checker must READ such a document, with every
+    # declaration in it, instead of refusing it (#10281's count caught the
+    # shape by refusing it) or swallowing the declarations after the phantom
+    # opener (the fail-open: the loose-detector cross-check counts on the
+    # SAME stripped text, so it cannot see a swallowed declaration either,
+    # and the checker said CLEAN).
+    #
+    # Q1 is #10281's own P1 fixture, whose expectation FLIPS: it was
+    # REFUSED (the count fired on the phantom opener), and it must now be
+    # READ with both of its declarations. Q2 is #10290's literal repro: a
+    # phantom opener in a string literal and a REAL `/* ... */` comment
+    # LATER in the document — the counts balance, so the document is read
+    # and the declaration between them is read too.
+    literals = {
+        "Q1 a `/*` inside a string literal between two declarations":
+            "public interface IFakeProbe: IDisposable\n"
+            "  method Dispose();\nend IFakeProbe;\n\n"
+            'Some prose with the text "/*" in it.\n\n'
+            "public interface IFakeProbe2: IDisposable\n"
+            "  method Dispose();\nend IFakeProbe2;\n",
+        "Q2 a `/*` inside a string literal, then a real block comment later":
+            'Some prose with the text "/*" in it.\n\n'
+            "public interface IFakeProbe: IDisposable\n"
+            "  method Dispose();\nend IFakeProbe;\n\n"
+            "/* a real block comment in the document */\n\n"
+            "public interface IFakeProbe2: IDisposable\n"
+            "  method Dispose();\nend IFakeProbe2;\n",
+    }
+    for label, snippet in literals.items():
+        mutated = doc.rstrip("\n") + "\n\n" + snippet
+        try:
+            got = parse_declarations(mutated, "the %s fixture" % label)
+        except SystemExit as exc:
+            die("SELF-TEST FAILED: fixture %s was REFUSED (exit %r) — a "
+                "comment delimiter inside a string literal is TEXT, not a "
+                "delimiter (spec §18.4), so the document must be read"
+                % (label, exc.code))
+        names = [d["name"] for d in got if d["name"].startswith("IFakeProbe")]
+        if names != ["IFakeProbe", "IFakeProbe2"]:
+            die("SELF-TEST FAILED: fixture %s read %r, expected both "
+                "declarations — a `/*` inside a string literal opened a "
+                "comment and swallowed them" % (label, names))
+        # The fail-open itself: the declarations must be DETECTED, not
+        # reported clean.
+        found = compare(mutated, src)
+        if not any("IFakeProbe" in p for p in found):
+            die("SELF-TEST FAILED: fixture %s (a new interface extending "
+                "`IDisposable`) was NOT detected — the checker said CLEAN "
+                "with the declaration swallowed" % label)
     print("check_disposal_family_chain --self-test: OK (the .hpp family block "
           "is compared too: %d rows read; a removed member, a "
           "changed parent, a deleted comment row and a wrong § attribution "
@@ -997,14 +1180,16 @@ def self_test():
           "own-line //, /* ... */ or multi-line /* ... */ comment before the "
           "base list, and a trailing // or /* ... */ comment on the base-list "
           "line) are parsed and detected, an unreadable header fails "
-          "closed, %d unbalanced-comment fixtures (a `/*` inside a string "
-          "literal, an unterminated `/*`, a `*/` with no opener) are REFUSED "
-          "rather than read with the declarations after them swallowed, and a "
-          "balanced multi-line /* ... */ comment is still handled exactly as "
-          "before; the real document and the real source agree on %d family "
-          "members out of %d parsed interfaces)" % (len(hrows), len(fixtures),
-                                                     len(unbalanced),
-                                                     len(parents), base_n))
+          "closed, %d unbalanced-comment fixtures (an unterminated `/*`, a "
+          "`*/` with no opener) are REFUSED rather than read with the "
+          "declarations after them swallowed, a balanced multi-line "
+          "/* ... */ comment is still handled exactly as before, and %d "
+          "string-literal fixtures (a `/*` inside a string literal, with and "
+          "without a real block comment after it) are READ with every "
+          "declaration in them; the real document and the real source agree "
+          "on %d family members out of %d parsed interfaces)"
+          % (len(hrows), len(fixtures), len(unbalanced), len(literals),
+             len(parents), base_n))
     return 0
 
 
