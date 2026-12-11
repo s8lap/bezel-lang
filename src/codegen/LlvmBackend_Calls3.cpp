@@ -8473,6 +8473,18 @@ llvm::Value* Emitter::tryLowerArraySpanCall(const ast::CallExpr& call) {
         call.args.size() == 1 && call.args[0].value) {
         llvm::Value* v = lowerExpr(*call.args[0].value);
         if (!v) return nullptr;
+        // fix #10570 (§5.1, v0.361): the fill value reaches every slot in the
+        // span's DECLARED element type, so it is CONVERTED to it — §5.1's
+        // implicit numeric conversion, the SAME shared helper the `.Add` /
+        // `.Push` / `.Enqueue` / `.Insert` arms and the indexer setter apply
+        // (`coerceArrayElementToElementType`). Without it the fill value kept
+        // its SOURCE width and the store into the element-typed slot was a
+        // width mismatch (an `int` fill at a `double` element) or a misdecoded
+        // read back (MEASURED on the base, r30-c1: `span.Fill(1)` at an
+        // `ArraySpan<double>` stored the `int` BITS and the read back decoded
+        // them as a `double`).
+        v = coerceArrayElementToElementType(v, spanElemRef,
+                                            call.args[0].value.get());
         int64_t esz = spanElemSize();
         llvm::Value* src  = loadSource();
         llvm::Value* base = loadStart();

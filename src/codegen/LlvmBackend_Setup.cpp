@@ -77376,6 +77376,16 @@ llvm::Value* Emitter::coerceCollectionLiteralElementToTarget(
     if (elemForCarrier) {
         llvm::StructType* expected = nullableValueStructTy(elemForCarrier);
         if (expected && ev->getType() != expected) {
+            // fix #10570 (§5.1, v0.361): §5.1's widening applies to the
+            // CARRIER'S PAYLOAD — the inner `T` of the tagged
+            // `{i8 hasValue; T}` carrier — the same rule the array-backed
+            // ELEMENT SLOT applies (`coerceNumericToNullablePayload`, the
+            // ONE helper both call). Without it an `int` source sat in the
+            // low 4 bytes of the carrier's `i64` payload and the read back
+            // decoded the payload's high bytes as the value (MEASURED on the
+            // base, r30-c1: `Array<long?> := [1]` read back
+            // 140393890971649, must be 1).
+            ev = coerceNumericToNullablePayload(ev, elemForCarrier, elemExpr);
             ev = ev->getType()->isPointerTy()
                      ? nullableValueNull(elemForCarrier)
                      : wrapNullableValue(elemForCarrier, ev);

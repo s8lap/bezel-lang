@@ -12180,26 +12180,40 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // fix #6317 (§9.1/§35.1, v0.338): a record/choice `this` is the
             // receiver's ADDRESS; the element slot stores the VALUE.
             v = loadThisValueIfRecv(v);
-            // fix #5201 (§5.1, v0.313): the slot's allocated type must equal
-            // the element's LLVM type so the runtime memcpy of `esz` bytes
-            // reads exactly the slot's bytes. `lowerExpr` returns the source
-            // expression's declared width (`int` literal → i32), so when the
-            // element is a wider non-nullable primitive integer we coerce to
-            // the element's LLVM type here. §5.1's table admits int→long (the
-            // literal-int case the issue reports) and uint→long; signedness of
-            // the source selects ZExt vs SExt (#410). `coerceNumericToType`
-            // itself returns `v` unchanged when the types match, so every
+            // fix #5201 / fix #10570 (§5.1, v0.313 / v0.361): the slot's
+            // allocated type must equal the element's LLVM type so the
+            // runtime memcpy of `esz` bytes reads exactly the slot's bytes.
+            // `lowerExpr` returns the source expression's declared width
+            // (`int` literal → i32), so the element is CONVERTED to the
+            // collection's DECLARED element type here — §5.1's implicit
+            // numeric conversion.
+            //
+            // fix #5201 covered the INTEGER half only (`isIntegerTy()` plus a
+            // bit-width comparison, which is meaningless between an integer
+            // and a floating-point type), so an `int` source against a
+            // `double` / `float` element was NEVER converted: the 4-byte
+            // `int` 1 was stored in the 8-byte slot the `double` occupies and
+            // the read back decoded those 8 bytes as a `double` — MEASURED on
+            // the base (r30-c1): `Array<double>.Add(1)` read back
+            // -3.381803357954176e-233 (must be 1), `Array<float>.Add(1)` read
+            // back 1e-45, `Queue<double>.Enqueue(1)` read back
+            // -8.718298190841723e+185 and `Stack<double>.Push(1)` read back
+            // 2.36641195306232e-39. `float` → `double` was equally
+            // unconverted.
+            //
+            // The conversion is the ONE shared helper
+            // `coerceArrayElementToElementType` — the SAME
+            // `coerceNumericToTargetType` the collection-literal element path
+            // (fix #10535) and the dictionary's VALUE slot (fix #10556) apply
+            // — so the three slots cannot drift. §5.1's table admits int→long
+            // (the literal-int case #5201 reported) and uint→long; the
+            // source's signedness selects ZExt vs SExt (#410).
+            // `coerceNumericToType` returns `v` unchanged when the types
+            // match and for every pair §5.1 does not relate, so every
             // already-correct shape (`Array<int>.Add(7)`, an Object element,
             // a long source) is unchanged.
-            if (v && arrElemRef && !arrElemRef->nullable &&
-                arrElemRef->kind == sema::TypeRef::Kind::Primitive &&
-                v->getType()->isIntegerTy() &&
-                v->getType()->getIntegerBitWidth() <
-                    lowerTypeRef(arrElemRef)->getIntegerBitWidth()) {
-                v = coerceNumericToType(
-                    v, lowerTypeRef(arrElemRef),
-                    isUnsignedTargetExpr(*call.args[0].value));
-            }
+            v = coerceArrayElementToElementType(v, arrElemRef,
+                                                call.args[0].value.get());
             v = ensureNullableElem(v);
             // #819 / §14.4: an element bound to an INTERFACE/Object element slot
             // must be heap-boxed when it is a value type (record/enum/primitive)
@@ -12871,6 +12885,17 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 emitGuardThrow(builder_.CreateOr(insNeg, insOor, "ins.oob"),
                                "IndexOutOfRangeException");
             }
+            // fix #10570 (§5.1, v0.361): the inserted value reaches the element
+            // slot in the collection's DECLARED element type, so it is
+            // CONVERTED to it — §5.1's implicit numeric conversion, the SAME
+            // shared helper the `.Add` / `.Push` / `.Enqueue` arm above
+            // applies (`coerceArrayElementToElementType`). Without it an
+            // `int` against a `double` element kept its 4-byte width and the
+            // read back decoded those bytes as a `double` (MEASURED on the
+            // base, r30-c1: `Array<double>.Insert(0, 1)` read back
+            // -3.381803357954176e-233, must be 1).
+            v = coerceArrayElementToElementType(v, arrElemRef,
+                                                call.args[1].value.get());
             v = ensureNullableElem(v);
             // fix #8037 (spec §8.6, v0.355): the inserted value reaches the
             // element slot in the ELEMENT type's representation. When that type
@@ -13027,6 +13052,17 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             llvm::Value* v   = lowerExpr(*call.args[1].value);
             if (!idx || !v) return nullptr;
             idx = builder_.CreateSExt(idx, i64());
+            // fix #10570 (§5.1, v0.361): the value reaches the element slot in
+            // the collection's DECLARED element type, so it is CONVERTED to it
+            // — §5.1's implicit numeric conversion, the SAME shared helper the
+            // `.Add` / `.Push` / `.Enqueue` arm applies
+            // (`coerceArrayElementToElementType`). Without it an `int` against
+            // a `double` element kept its 4-byte width and the read back
+            // decoded those bytes as a `double` (MEASURED on the base,
+            // r30-c1: `Array<double>.Set(0, 1)` read back -3.381803357954176e-233,
+            // must be 1).
+            v = coerceArrayElementToElementType(v, arrElemRef,
+                                                call.args[1].value.get());
             v = ensureNullableElem(v);  // fix #455: lift inner type to tagged struct
             // #602 / #429 / §4.6 / §28.9 / §28.11 v0.134: .Set(i, v) OVERWRITES
             // slot i on a borrowing Array<string> — release the displaced old

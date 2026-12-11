@@ -2254,6 +2254,18 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
             builder_.CreateSExt(base, i64()),
             builder_.CreateSExt(idx,  i64()), "sp.absi");
         int64_t esz = collectionElemSize(recvTy);
+        // fix #10570 (§5.1, v0.361): the stored value reaches the element slot
+        // in the span's DECLARED element type, so it is CONVERTED to it — §5.1's
+        // implicit numeric conversion, the SAME shared helper the `.Add` /
+        // `.Push` / `.Enqueue` / `.Insert` arms and the array indexer setter
+        // apply (`coerceArrayElementToElementType`). Without it an `int`
+        // against a `double` element kept its 4-byte width and the read back
+        // decoded those bytes as a `double` (MEASURED on the base, r30-c1).
+        {
+            const sema::TypeRef* spElemTy =
+                (!recvTy->genericArgs.empty()) ? recvTy->genericArgs[0] : nullptr;
+            val = coerceArrayElementToElementType(val, spElemTy, valueExpr);
+        }
         llvm::AllocaInst* valSlot = entryAlloca(val->getType());
         builder_.CreateStore(val, valSlot);
         // §4.14 (#779): for an owning Span<classT> the displaced owner must be
@@ -2373,6 +2385,27 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
         llvm::Value* oor = builder_.CreateICmpUGE(idx, len, "ix.oor");
         emitGuardThrow(oor, "IndexOutOfRangeException");
         int64_t esz = collectionElemSize(recvTy);
+        // fix #10570 (§5.1, v0.361): the stored value reaches the element slot
+        // in the collection's DECLARED element type, so it is CONVERTED to it
+        // — §5.1's implicit numeric conversion, the SAME shared helper the
+        // `.Add` / `.Push` / `.Enqueue` / `.Insert` arms apply
+        // (`coerceArrayElementToElementType`). Without it an `int` against a
+        // `double` element kept its 4-byte width and the read back decoded
+        // those bytes as a `double` (MEASURED on the base, r30-c1:
+        // `Array<double>[0] := 1` read back -3.381803357954176e-233, must be
+        // 1).
+        //
+        // The conversion runs BEFORE the nullable-carrier lift below, which
+        // owns the §17.5 tagged `{i8 hasValue; T}` payload rule for a NULLABLE
+        // element (that rule widens the PAYLOAD, not the carrier) — so this
+        // call is a no-op for a nullable element and the two rules cannot
+        // disagree.
+        {
+            const sema::TypeRef* elemTyRef =
+                (recvTy && !recvTy->genericArgs.empty())
+                ? recvTy->genericArgs[0] : nullptr;
+            val = coerceArrayElementToElementType(val, elemTyRef, valueExpr);
+        }
         // fix #455 / §4.5: when the element type is a nullable value type
         // (int?, bool?, enum?, record?) the lowered val may be the inner
         // primitive rather than the full tagged {i8 hasValue; T} struct.

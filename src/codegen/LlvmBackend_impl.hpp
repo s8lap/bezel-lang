@@ -8283,6 +8283,102 @@ private:
                                          valueExpr);
     }
 
+    // fix #10570 (§5.1, v0.361): §5.1's numeric widening to a NULLABLE-VALUE
+    // slot's PAYLOAD width — the inner `T` of the tagged `{i8 hasValue; T}`
+    // carrier (§17.5) the slot occupies.
+    //
+    // The carrier is a STRUCT, so §5.1's widening applies to the PAYLOAD: an
+    // `int` source at an `Array<long?>` element must reach the carrier's `i64`
+    // payload (a SIGN extension), not sit in its low 4 bytes. MEASURED on the
+    // base (r30-c1, 170155535): `Array<long?>.Add(1)` read back
+    // 140698833649665 (must be 1) — the payload's high 4 bytes were whatever
+    // the stack held.
+    //
+    // `nvTy` is the NULLABLE VALUE type (the carrier's own type) and `srcExpr`
+    // the source expression, whose SIGNEDNESS decides the direction (§5.1 /
+    // issue #410: int → long SIGN-extends, int → double SIGN-converts).
+    //
+    // Returns `v` unchanged for a value already at the payload width, for a
+    // source that is not a scalar (a tagged carrier of ANOTHER nullable type —
+    // the caller's own lift, `liftNullableValueToSlot`, owns that shape), and
+    // for a carrier this helper cannot resolve.
+    llvm::Value* coerceNumericToNullablePayload(llvm::Value* v,
+                                                 const sema::TypeRef* nvTy,
+                                                 const ast::Expr* srcExpr) {
+        if (!v || !nvTy) return v;
+        llvm::StructType* st = nullableValueStructTy(nvTy);
+        if (!st || v->getType() == st) return v;
+        if (!(v->getType()->isIntegerTy() || v->getType()->isFloatingPointTy()))
+            return v;
+        llvm::Type* payload = st->getElementType(1);
+        if (!payload || v->getType() == payload) return v;
+        return coerceNumericToType(v, payload,
+                                   srcExpr && isUnsignedTargetExpr(*srcExpr));
+    }
+
+    // fix #10570 (§5.1, v0.361): the ONE conversion an ARRAY-BACKED
+    // collection's ELEMENT undergoes before it is stored into the element
+    // slot — §5.1's implicit numeric conversion to the collection's DECLARED
+    // element type.
+    //
+    // `elemRef` is the element type (the collection's `genericArgs[0]` — the
+    // RESOLVED one for a monomorphized body) and `elemExpr` the element
+    // expression, whose SIGNEDNESS decides the int→int and int→FP widening
+    // direction (§5.1 / issue #410).
+    //
+    // ONE implementation, so the element slot cannot drift from the sibling
+    // slots: it is `coerceNumericToTargetType` — the SAME helper the
+    // collection-literal element path (fix #10535) and the dictionary's VALUE
+    // slot (fix #10556) apply. Before this helper the array-backed element
+    // slot applied only the INTEGER half of §5.1 (fix #5201's
+    // `isIntegerTy()` guard), so `Array<double>.Add(1)` stored the 4-byte
+    // `int` 1 in the 8-byte slot the `double` occupies and the read back
+    // decoded those 8 bytes as a `double` — MEASURED on the base (r30-c1):
+    // -3.381803357954176e-233. `Queue<double>.Enqueue(1)` and
+    // `Stack<double>.Push(1)` read back the same garbage, and `float` → `double`
+    // was equally unconverted.
+    //
+    // §5.1's CONSTANT NARROWING is the mirror and stays decided in sema: a
+    // constant that does NOT fit the element type's range is a compile error at
+    // the conversion site, and a constant that DOES fit is RE-TYPED to the
+    // element type (`narrowIntConstantToTarget`), so `lowerExpr` lowers it at
+    // the narrowed width — so no Trunc is emitted here, and a non-constant
+    // narrowing is on §5.1's never-implicit list and is rejected before
+    // codegen.
+    //
+    // A pair §5.1's table does not relate is returned UNCHANGED — a reference /
+    // record / string element is never reinterpreted, and an already-matching
+    // pair is a no-op.
+    llvm::Value* coerceArrayElementToElementType(llvm::Value* v,
+                                                  const sema::TypeRef* elemRef,
+                                                  const ast::Expr* elemExpr) {
+        if (!v || !elemRef) return v;
+        // A NULLABLE-VALUE element occupies the tagged `{i8 hasValue; T}`
+        // carrier (§17.5), so §5.1's widening applies to the CARRIER'S
+        // PAYLOAD — the same rule the indexer setter applies (fix #5005's
+        // `S → T → T?` widening). The carrier itself is lifted by the call
+        // site (`ensureNullableElem` / the indexer setter's own block), so
+        // this returns the widened PAYLOAD value.
+        //
+        // The element's nullable-VALUE type comes from the ONE resolver
+        // (`nullableElemValueType`, fix #10497), the same one the carrier lift
+        // (`ensureNullableElementValue`) and the indexer-set lift use, so the
+        // payload rule and the carrier rule resolve a `T?` element the SAME
+        // way and cannot disagree.
+        sema::TypeRef nvBuf;
+        const sema::TypeRef* nvTy = nullableElemValueType(elemRef, nvBuf);
+        if (nvTy)
+            return coerceNumericToNullablePayload(v, nvTy, elemExpr);
+        // §14.1: inside a monomorphized generic body the collection's element
+        // type is still the PLACEHOLDER type parameter (`T`), so it is
+        // resolved through the ACTIVE substitution before the target's LLVM
+        // type is read — the same resolution the dictionary's VALUE slot does
+        // (fix #10556) and `genericBackingType` does for the element slot
+        // (fix #567).
+        return coerceNumericToTargetType(v, resolveTypeParamRef(elemRef),
+                                         elemExpr);
+    }
+
     // fix #10023 (spec §17.5, stdlib §4.8, v0.361): §4.8's ENTRY-SHAPED
     // `Dictionary<K, V>` members — the `ICollection<DictionaryEntry<K, V>>`
     // forms (`Add(entry)` / `Contains(entry)` / `Remove(entry)`) — are ONE

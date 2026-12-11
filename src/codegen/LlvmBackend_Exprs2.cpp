@@ -12052,6 +12052,23 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                             elemLlvmTy = et;
                     llvm::Value* fillVal = lowerExpr(*ne.args[fillArgIdx].value);
                     if (fillVal) {
+                        // fix #10570 (§5.1, v0.361): the fill value reaches
+                        // every slot in the collection's DECLARED element
+                        // type, so it is CONVERTED to it — §5.1's implicit
+                        // numeric conversion, the SAME shared helper the
+                        // `.Add` / `.Push` / `.Enqueue` / `.Insert` arms and
+                        // the indexer setter apply
+                        // (`coerceArrayElementToElementType`). Without it the
+                        // fill value kept its SOURCE width and the store
+                        // into the element-typed slot was a width mismatch
+                        // (an `int` fill at a `double` element) or a
+                        // misdecoded read back (MEASURED on the base, r30-c1:
+                        // `new Array<double>(2, 1)` stored the `int` BITS and
+                        // the read back decoded them as a `double`).
+                        if (!rt->genericArgs.empty() && rt->genericArgs[0])
+                            fillVal = coerceArrayElementToElementType(
+                                fillVal, rt->genericArgs[0],
+                                ne.args[fillArgIdx].value.get());
                         // fix #8037 (spec §8.6, v0.355): the fill value reaches
                         // every slot in the ELEMENT type's representation. When
                         // that type is `Object` (or an interface) and the fill
