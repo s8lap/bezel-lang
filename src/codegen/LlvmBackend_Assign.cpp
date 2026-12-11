@@ -19230,6 +19230,11 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
     bool mcChecked = false;
     std::vector<const sema::TypeSymbol*> mcRoots;
     std::vector<EnumGenericArm> mcGenArms;  // fix #9907
+    // fix #10055: the source is a GENERIC class whose `GetEnumerator` names
+    // SEVERAL enumerator classes; the wrapper's key then carries the
+    // source's own instantiation, so `Two<int>` and `Two<string>` never
+    // share one wrapper (the arms' descriptors are per instantiation).
+    bool gsSourceSet = false;
     if (!enumTs) {
         // GetEnumerator() declares return type as builtin IEnumerator<T> (the
         // ONLY spelling admissible for an interface implementation — §11.2/§12.1
@@ -19282,6 +19287,31 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
         if (!structurallyIsEnumerator(srcTs))
             cands = possibleEnumeratorClasses(getEnumSym, getEnumDecl, srcTs,
                                               candElemTy, &candInfo);
+        // fix #10055 (spec §29.2, §14.1, §14.2, v0.361): a GENERIC source's
+        // `GetEnumerator` can name SEVERAL enumerator classes, one per return
+        // expression, each at the source's own type parameter
+        // (`return new EnA<T>(_v);` in `Two<T>`). `possibleEnumeratorClasses`
+        // gives NO set for a generic source (an instance carries a
+        // per-instantiation descriptor, #9907), so without this arm the
+        // wrapper fell through to #9841's `returnedEnumeratorClass` — "the
+        // FIRST class the return expressions name" — a GUESS — and drove
+        // EVERY enumerator as that one class (MEASURED on issue #10055's
+        // literal repro: the `IEnumerable<int>` parameter's sum printed `0`
+        // where `12` is expected, because the `EnB` enumerator was read
+        // through `EnA`'s members).
+        //
+        // The set is read here, at the source's own instantiation, and each
+        // arm is tested at run time against its per-instantiation descriptor
+        // (§14.2) by the same `emitEnumeratorClassSwitch` the for-in path
+        // uses. The DIRECT `for x in src` site got this in #9995
+        // (`lowerIEnumerableFor`); the §29.2 WRAPPER — the shape a user class
+        // takes when it is passed as an `IEnumerable<T>` argument, bound to
+        // an `IEnumerable<T>` local, or drained by a §5 terminal — did not,
+        // so the two faces of one protocol disagreed.
+        std::vector<EnumGenericArm> gsArms;
+        if (!structurallyIsEnumerator(srcTs))
+            gsArms = genericSourceEnumeratorArms(getEnumSym, getEnumDecl, srcTs,
+                                                 srcTy);
         if (structurallyIsEnumerator(srcTs)) {
             enumTs = const_cast<sema::TypeSymbol*>(srcTs);
         } else if (candInfo.checked && candInfo.representative) {
@@ -19292,6 +19322,12 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
             mcRoots = std::move(candInfo.roots);
             mcGenArms = std::move(candInfo.genericArms);
             mcChecked = true;
+        } else if (!gsArms.empty()) {
+            // fix #10055: the generic source's enumerator SET.
+            enumTs = const_cast<sema::TypeSymbol*>(gsArms[0].cls);
+            mcGenArms = std::move(gsArms);
+            mcChecked = true;
+            gsSourceSet = true;
         } else if (!cands.empty()) {
             // fix #9858: every class the returned object can be. One is
             // driven directly; two or more are told apart at run time.
@@ -19835,6 +19871,13 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
     // fix #9810: the wrapper family is keyed by the instantiation it drives.
     if (srcSpecUsed) key += "$S<" + srcInst.key + ">";
     if (enumSpecUsed) key += "$E<" + enumInst.key + ">";
+    // fix #10055: the GENERIC SOURCE's enumerator SET is per instantiation
+    // too — each arm's descriptor is the per-instantiation one (§14.2) — so
+    // the key carries the source's own instantiation even when the
+    // specialized `GetEnumerator` could not be built (without it,
+    // `Two<int>` and `Two<string>` would share one wrapper, and the second
+    // would test the first's descriptors).
+    if (gsSourceSet) key += "$G<" + srcInst.key + ">";
     std::string prefix = "bz$userenumenum$" + key + "$";
     auto getOrCreate = [&](const std::string& name, llvm::FunctionType* ft,
                            std::function<void(llvm::Function*)> fill)
