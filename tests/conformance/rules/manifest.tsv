@@ -10510,6 +10510,12 @@ l4_4_6511	stdlib	4.4	run	program	`new Array<string>(size, fill)` over a produced
 l4_4_8434	stdlib	4.4	run	program	a throw-expression body is admitted as the Sort comparer	public method Sort(comparer: (T, T) -> int);  // in place	17.12, 27.3, 27.1.1	caught	8434			
 l4_4_8435	stdlib	4.4	run	program	the three ADMITTED comparer forms of Array<T>.Sort keep sorting	public method Sort(comparer: (T, T) -> int);  // in place	27.1.1, 27.3, 27.4, 14.5	all:1 2 3\n1 2 3\n1 2 3	8434			
 l4_4_8436	stdlib	4.4	run	program	the ADMITTED Sorted(comparer) copy-form and the ?.Sort spelling	public method Sorted(comparer: (T, T) -> int): owned Array<T>;  // fresh sorted copy	7.5, 27.1.1, 27.3, 27.4	all:1 2 3\n1 2 3	8434			
+l4_4_9701	stdlib	4.4	run	program	an Array<bool?> built with a null fill holds null in every slot until it is assigned	Count = size, every slot = fill (#1375);	4.4, 7.2	all:False\nTrue\nTrue				
+l4_4_9702	stdlib	4.4	run	program	an Array<Enum?> built with a null fill holds null in every slot	Count = size, every slot = fill (#1375);	4.4, 7.2	True				
+l4_4_9703	stdlib	4.4	run	program	an Array<Record?> built with a record fill holds that record in every slot	Count = size, every slot = fill (#1375);	4.4, 7.2	5				
+l4_4_9704	stdlib	4.4	run	program	an Array<Choice?> built with a null fill and one with a payload fill read back as specified	Count = size, every slot = fill (#1375);	4.4, 7.2	all:True\n9				
+l4_4_9705	stdlib	4.4	run	program	an Array<int?> built with an int? variable as its fill holds that value in every slot	Count = size, every slot = fill (#1375);	4.4, 7.2	9				
+l4_4_9706	stdlib	4.4	run	program	an Array<T?> built with a fill over an imported record and enum holds that fill in every slot	Count = size, every slot = fill (#1375);	4.4, 7.2, 2.8.2	all:True\n2\n3\n1\nTrue		lib.bzl		
 l4_4_9920	stdlib	4.4	run	program	Array<enum>.Sort() orders by the enum's own CompareTo, not by its integer value	natural-order comparer is that type's own `CompareTo`	4.4, 2.8, 10.5	210	8652			
 l4_4_9921	stdlib	4.4	run	program	Array<enum>.Sorted() orders by CompareTo and leaves the receiver unchanged	natural-order comparer is that type's own `CompareTo`	4.4, 2.8, 10.5	021/210	8652			
 l4_4_9922	stdlib	4.4	run	program	Sort() and Sorted() in a generic IComparable<T> helper use the enum CompareTo	natural-order comparer is that type's own `CompareTo`	4.4, 14.2, 10.5	all:210\n210	8652			
