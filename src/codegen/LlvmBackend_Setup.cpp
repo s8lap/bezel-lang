@@ -13003,8 +13003,77 @@ void Emitter::emitFunctionBody(sema::MethodSymbol* ms, llvm::Function* fn) {
             // `arrowBodyLoweredAsUnit` is the shared predicate for this face
             // and the generic-specialization one (#2924: this message is
             // already hand-copied four times — do not make it five).
+            //
+            // fix #10591 (§14.1, §3.6 rule 2, v0.361): the ARROW-BODY twin
+            // of #10577's RETURN-statement gate. #10577 gated the
+            // `return expr;` face's #2491 report on `!emittingGenericTemplate-
+            // Body_`; this is the OTHER face of the same statement — the
+            // `method M(): int => expr;` spelling — and it was still
+            // ungated, so the dead generic TEMPLATE's arrow body kept
+            // emitting the note.
+            //
+            // WHY THE TEMPLATE'S DEGRADE CANNOT MATTER. A generic body's
+            // UNSPECIALIZED TEMPLATE is written against the ABSTRACT type
+            // parameter: `this.V[0]` on a bare `T` has no indexer to lower
+            // to, so the template's arrow value ALWAYS degrades to the
+            // zero/null fallback. §3.6 rule 2 evaluates every generic
+            // requirement PER INSTANTIATION, at the instantiation site
+            // (§14.1 *Instantiation and its site*), and the instantiation is
+            // what the LIVE call binds — the specialization
+            // (`buildSpecializedMethodFn`, which CLEARS this flag) or the
+            // inlined instantiation with the substitution bound. What the
+            // ABSTRACT body fails to lower says nothing about any
+            // instantiation's result, while #2491's diagnostic exists
+            // precisely to expose a lowering failure that CAN MATTER.
+            //
+            // MEASURED on the base (r30-c1), the issue's literal repro
+            // printed exactly this one `internal:` line while the program
+            // itself printed `10` and exited 0 — the SPECIALIZATION is
+            // lowered correctly and is what runs; only the DEAD template's
+            // copy degraded.
+            //
+            // THE ZERO/NULL DEGRADE IS UNCHANGED: the fallback is outside
+            // this branch, so the template's arrow body still yields the
+            // zero/null its dead body needs to verify. Only the REPORT is
+            // suppressed, and only in the template body — the LIVE
+            // specialization's own arrow body keeps its #2491 note, which is
+            // reported from `buildSpecializedMethodFn`'s own copy of this
+            // message (src/codegen/LlvmBackend_Calls2.cpp), where the flag is
+            // already FALSE.
+            //
+            // ⚠ THE ONE EXCEPTION, measured rather than assumed (the same one
+            // #10577 recorded): an IMPORTED generic method is NOT dead across
+            // a module boundary — the importer binds the erased template
+            // itself (#6907), so the template body IS the live code there. The
+            // flag cannot distinguish that case (it is a fact about the
+            // IMPORTING module, not about the body being emitted), so this
+            // suppression also silences the template's warning in that one
+            // shape; the wrong answer that shape can produce is a
+            // PRE-EXISTING defect of the erased-template dispatch path (the
+            // importer calls the ERASED TEMPLATE — #7261; and #2477's note on
+            // the same path), NOT of this site.
+            //
+            // ⚠ AND THE EXCEPTION IS WIDER THAN "IMPORTED" — MEASURED while
+            // landing this fix, and filed as #10617: a METHOD-LEVEL generic
+            // of a NON-generic class, called with an INFERRED type argument
+            // (`class C { public method Get<T>(x: T): int => x[0]; }` +
+            // `c.Get(1)`), binds the ERASED TEMPLATE in the SAME module too
+            // — the IR shows `bz$M.C$Main` calling `bz$M.C$Get` (whose `T`
+            // parameter is the `i32` placeholder) with NO clone built at all,
+            // so the template's degraded value IS the program's result. The
+            // flag cannot see that either (it is a fact about the CALL SITE's
+            // type-argument inference, not about the body being emitted), so
+            // this suppression silences the only note about a LIVE degrade
+            // there. The BLOCK-bodied twin of the same program DOES build a
+            // clone (`C$Get$spec`), so #10577's RETURN-path gate keeps its
+            // live copy's note — the loss is SPECIFIC to this ARROW face,
+            // where no clone is built. The right fix for that shape belongs to
+            // the erased-template dispatch path (#7261's family; #10617), NOT
+            // to this gate: the generic-CLASS shape this gate silences really
+            // is dead code, and its silence is correct.
             if (ci.exprBody && !v && !ctx_.diagnostics().hasErrors() &&
-                !arrowBodyLoweredAsUnit(ci.exprBody, ci.returnType)) {
+                !arrowBodyLoweredAsUnit(ci.exprBody, ci.returnType) &&
+                !emittingGenericTemplateBody_) {
                 ctx_.diagnostics().report(
                     Severity::Warning, ci.exprBody->span.begin,
                     "internal: return-value expression failed to lower to a "

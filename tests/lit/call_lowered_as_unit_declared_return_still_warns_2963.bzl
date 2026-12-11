@@ -36,14 +36,46 @@
 // receiver's declared type, so that shape is now a COMPILE ERROR and never
 // reaches codegen. The subject of this case — #2963's gate — is unchanged.
 //
+// ⚠ THE TRIGGER WAS RE-BASED AGAIN BY fix #10591 (§14.1, §3.6 rule 2,
+// v0.361). The re-based program above was a generic METHOD of a
+// NON-generic class, called with an INFERRED type argument (`c.Get(1)`).
+// MEASURED on the base (r30-c1), that call does NOT bind a monomorphised
+// clone at all: the IR shows `bz$M.C$Main` calling the ERASED TEMPLATE
+// `bz$M.C$Get` (whose `T` parameter is the `i32` placeholder) directly —
+// so the ONLY body the compiler emitted for `Get` was the UNSPECIALISED
+// TEMPLATE, and the note this file pinned was the TEMPLATE's dead copy.
+//
+// fix #10591 established that the dead template's ARROW-BODY degrade must be
+// SILENT — the same gate #10577 put on the RETURN-statement twin — so the
+// template's copy of this note is gone, and this file would have pinned
+// nothing but dead code.
+//
+// ⇒ THE TRIGGER IS NOW THE LIVE MONOMORPHISED CLONE. `Get` is VIRTUAL, so
+// the live dispatch builds the per-instantiation clone `C$Get$spec` (the
+// IR shows it next to the template), and the clone's own arrow body — the
+// same `x[0]` on a bare `T`, now bound at `T = int` — DECLINES for the
+// same reason the template's did: an `int` has no indexer to dispatch to.
+// That degrade IS live code, so its note must keep being emitted — the
+// subject of this case is unchanged (#2963's gate: a callable whose
+// DECLARED return type produces a VALUE must keep saying so when its arrow
+// body produced none), only the shape that reaches it moved, to the one
+// legal shape that still does.
+//
+// MEASURED: on the base this program emits TWO #2491 lines (the dead
+// TEMPLATE's copy and the live CLONE's copy); with fix #10591 it emits
+// exactly ONE — the live one. The DEAD template's silence is pinned by the
+// sibling cases this dir/:
+// tests/lit/generic_template_arrow_body_no_internal_degrade_10591.bzl and
+// tests/lit/generic_template_expression_getter_no_internal_degrade_10591.bzl.
+//
 // RUN: %bezelc -c %s 2>&1 | FileCheck %s
 
 module M;
 class C
-  public method Get<T>(x: T): int => x[0];
+  public virtual method Get<T>(x: T): int => x[0];
   public static method Main(): int
     using var c := new C();
-    return c.Get(1);
+    return c.Get<int>(1);
   end Main;
 end C;
 

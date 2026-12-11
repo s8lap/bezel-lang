@@ -9476,7 +9476,86 @@ llvm::Function* Emitter::ensurePropertyAccessorFn(const sema::TypeSymbol* cls,
                 // `ret 0` here with zero diagnostic). See the ReturnStmt site
                 // in LlvmBackend_Stmts.cpp for the full rationale (Warning +
                 // !hasErrors() guard). The zero/null ret still happens below.
-                if (!v && !ctx_.diagnostics().hasErrors()) {
+                //
+                // fix #10591 (§14.1, §3.6 rule 2, v0.361): the
+                // EXPRESSION-GETTER twin of #10577's RETURN-statement gate.
+                // This site is the getter face of the same statement: the
+                // getter's `=> expr` body bypasses `emitReturn` and calls
+                // `CreateRet` directly, so it carries its OWN copy of the
+                // #2491 note — and #10577's gate could not reach it.
+                //
+                // WHY IT NEEDS ITS OWN PREDICATE (measured, not assumed):
+                // `emittingGenericTemplateBody_` is NOT raised on this path.
+                // That flag is raised by `emitFunctionBody` (a METHOD body)
+                // and, for accessors, only by the BLOCK-getter arm a few
+                // hundred lines below (#2944's `accessorSpecTagNow() == 0 &&
+                // !cls->genericParams.empty()`); the expression-getter arm
+                // never sets it, so #10577's `!emittingGenericTemplateBody_`
+                // gate is inert here. This face therefore asks its OWN
+                // question — "is THIS emission the shared/erased TEMPLATE of a
+                // GENERIC class?" — with the SAME shape the block-getter arm
+                // and #2944's narrow coercion already use:
+                //
+                //   * `std::get<2>(key) == 0` — the accessor is built under
+                //     the SHARED/ERASED tag (the memo key's tag element,
+                //     `accessorSpecTagNow()` at ENTRY), i.e. WITHOUT an
+                //     active per-instantiation substitution. A non-zero tag
+                //     names the per-instantiation accessor
+                //     (`buildSpecializedAccessorFn`), and THAT one is live
+                //     code — its own degrade must keep its warning.
+                //     ⚠ THE ENTRY TAG, NOT the live `accessorSpecTagNow()`:
+                //     that helper deliberately degrades to 0 the moment the
+                //     live substitution stops matching the tag's snapshot,
+                //     and an accessor body CAN rebind the substitution
+                //     mid-emission (the helper's own comment says so). A
+                //     report-site read of the LIVE helper could therefore
+                //     answer 0 for an emission that is NOT the template —
+                //     and would silence a LIVE specialization's warning. The
+                //     KEY's tag is the emission's identity: it is what names
+                //     the function (`$spec<N>`) and what keys the memo.
+                //   * `!cls->genericParams.empty()` — the owner class is
+                //     GENERIC. For a NON-generic class the tag-0 accessor is
+                //     the ONLY accessor and it IS live code, so its degrade
+                //     must keep its warning; this is #2944's own NARROW
+                //     restriction, applied here for the same reason.
+                //
+                // WHY THE TEMPLATE'S DEGRADE CANNOT MATTER. A generic
+                // class's accessor body is written against the ABSTRACT type
+                // parameter: `this.V[0]` on a bare `T` has no indexer to
+                // lower to, so the TEMPLATE's getter value ALWAYS degrades.
+                // §3.6 rule 2 evaluates every generic requirement PER
+                // INSTANTIATION, at the instantiation site (§14.1
+                // *Instantiation and its site*), and the instantiation is
+                // what the LIVE call binds — the per-instantiation accessor
+                // (`buildSpecializedAccessorFn`) or the inlined
+                // instantiation with the substitution bound. What the
+                // ABSTRACT body fails to lower says nothing about any
+                // instantiation's result, while #2491's diagnostic exists
+                // precisely to expose a lowering failure that CAN MATTER.
+                //
+                // MEASURED on the base (r30-c1), the issue's literal repro
+                // printed exactly this one `internal:` line while the program
+                // itself printed `10` and exited 0 — the PER-INSTANTIATION
+                // accessor is lowered correctly and is what runs; only the
+                // DEAD template's copy degraded.
+                //
+                // THE ZERO/NULL DEGRADE IS UNCHANGED: the fallback is outside
+                // this branch, so the template's getter still yields the
+                // zero/null its dead body needs to verify. Only the REPORT is
+                // suppressed, and only for the erased template of a generic
+                // class — the LIVE specialization's own copy keeps its #2491
+                // note.
+                //
+                // ⚠ THE ONE EXCEPTION, measured rather than assumed (the same
+                // one #10577 recorded): an IMPORTED generic class's erased
+                // template IS live for the importer (the importer binds the
+                // ERASED TEMPLATE — #7261; and #2477's note on the same
+                // path), so the wrong answer that shape can produce is a
+                // PRE-EXISTING defect of the erased-template dispatch path,
+                // NOT of this site. The ARROW-body twin of this gate has the
+                // same caveat, and its own measurement is filed as #10617.
+                if (!v && !ctx_.diagnostics().hasErrors() &&
+                    !(std::get<2>(key) == 0 && !cls->genericParams.empty())) {
                     ctx_.diagnostics().report(
                         Severity::Warning, getterExpr->span.begin,
                         "internal: return-value expression failed to lower to a "
