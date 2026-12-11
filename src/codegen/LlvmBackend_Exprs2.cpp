@@ -22514,6 +22514,81 @@ llvm::Value* Emitter::emitEquals(llvm::Value* a, llvm::Value* b,
 }
 
 
+// fix #10056 (spec §20 / §5.1 / §29.2 / §29.11, v0.361): a join ARM
+// CONVERTED TO THE JOIN'S COMMON TYPE.
+//
+// §20: the common type of two branch types is "whichever of the two the
+// other implicitly converts into ... a subtype into its base class or
+// implemented interface (a §5.1 reference conversion)". So the join of a
+// USER CLASS and an `IEnumerable<T>`-typed value has the INTERFACE as its
+// common type -- and the class arm must be CONVERTED to that interface's
+// view, because §29.2 / §29.11 make the view a DIFFERENT representation
+// from the class instance (the builtin `IEnumerable<T>` carries no itable
+// dispatch slot, so the view is the §29.2 vtable-backed wrapper).
+//
+// THE DEFECT (MEASURED on r30-c1, issue #10056's repro): `lowerConditional`
+// coerced each arm only NUMERICALLY (`coerceNumericToType`), so the join's
+// PHI mixed the two representations -- the class arm kept the raw class
+// instance, the interface arm kept the §29.2 wrapper. The `for`-in over the
+// joined value then read slot 4 (`GetEnumerator`) of the CLASS vtable
+// ([0]=td,[1]=itmap,[2]=Dispose,[3]=tostr,[4]=eq,[5]=hash): `eq` was called
+// as `GetEnumerator` -> an ASan SEGV (and, in the variant whose arms were
+// `new` expressions, the "lowerLocalDecl ... degraded to zero-initialized"
+// warning of the #2434 family, then a SEGV on the null page).
+//
+// THE CONVERSION is the compiler's own §29.2 wrapper
+// (`wrapUserClassAsIEnumerable`, the same one the argument, local-decl and
+// §5-drain faces use) -- one protocol, one answer.
+//
+// THE DISPOSAL. The wrapper is a heap frame that owns the enumerator it
+// minted eagerly (§29.11) and, for an unbound producer source, the source
+// itself (§28.2: "every heap object is disposed exactly once"). So the
+// wrapper's own disposal is registered in the enclosing scope, on a slot
+// that is null-initialised in the entry block and filled only on the arm
+// that ran (§28.3's producers row: "exactly one arm's value is produced at
+// runtime and is discharged once"). The other arm's slot stays null and its
+// disposal is a no-op.
+llvm::Value* Emitter::coerceJoinArmToCommonType(llvm::Value* v,
+                                                 const ast::Expr* arm,
+                                                 const sema::TypeRef* commonTy) {
+    if (!v || !arm || !commonTy) return v;
+    // The join's common type must be the §29.2 iterator-format interface
+    // (`IEnumerable<T>` / `IOwningEnumerable<T>`): a declaration-less Named
+    // with that head. The compiler has no other interface view, so no other
+    // §5.1 reference conversion is realizable here.
+    if (commonTy->kind != sema::TypeRef::Kind::Named || commonTy->declaration ||
+        commonTy->headName().empty() ||
+        !common::isSyncIterFormatEnumerableHead(commonTy->headName()))
+        return v;
+    // The arm's own type must be a USER CLASS: only then does the arm hold
+    // a raw class instance where the common type wants the §29.2 wrapper.
+    // An interface-typed arm already holds the view (and an arm of a
+    // builtin's type has no class view to convert).
+    const sema::TypeRef* armTy = ctx_.exprType(*arm);
+    if (!armTy || armTy->kind != sema::TypeRef::Kind::Named ||
+        !armTy->declaration)
+        return v;
+    bool made = false;
+    llvm::Value* w = wrapAsIEnumerableForTarget(
+        v, commonTy, arm,
+        /*ownLazyPipeline=*/false, &made,
+        /*srcOwnedByCallee=*/false,
+        /*lazyArgDeferred=*/false);
+    if (!made || !w || w == v) return v;
+    // The wrapper's own disposal (§28.2): the frame, the enumerator it
+    // minted eagerly, and -- for an unbound producer source -- the source
+    // itself.
+    if (!disposeStack_.empty()) {
+        llvm::AllocaInst* slot = entryAllocaNullPtr();
+        builder_.CreateStore(w, slot);
+        Disposal d{slot, nullptr};
+        d.iterEnumDispose = true;  // slot-1 Dispose: the §29.2 wrapper.
+        disposeStack_.back().push_back(d);
+    }
+    return w;
+}
+
+
 llvm::Value* Emitter::lowerConditional(const ast::ConditionalExpr& c) {
     if (!c.condition || !c.thenValue || !c.elseValue) return nullptr;
     llvm::Value* cond = lowerExpr(*c.condition);
@@ -22581,6 +22656,16 @@ llvm::Value* Emitter::lowerConditional(const ast::ConditionalExpr& c) {
     llvm::Value* tv = lowerExpr(*c.thenValue);
     --conditionalOperandDepth_;
     bool thenDiv = diverged_;  // CG40: e.g. `cond ? throw E : b`
+    // fix #10056 (spec §20 / §5.1 / §29.2 / §29.11, v0.361): the arm is
+    // CONVERTED TO THE JOIN'S COMMON TYPE. A join of a user class and an
+    // `IEnumerable<T>`-typed value has the INTERFACE as its common type
+    // (§20's reference conversion), and the interface's view of a user class
+    // is the §29.2 wrapper -- a DIFFERENT representation from the class
+    // instance. Without the conversion the join's PHI mixed the two and the
+    // `for`-in over the joined value called the class vtable's `eq` slot as
+    // `GetEnumerator` (an ASan SEGV).
+    if (tv && !thenDiv)
+        tv = coerceJoinArmToCommonType(tv, c.thenValue.get(), resultSemaType);
     if (tv && resultTy && !thenDiv)
         tv = coerceNumericToType(tv, resultTy,
                                  isUnsignedTargetExpr(*c.thenValue));
@@ -22592,6 +22677,10 @@ llvm::Value* Emitter::lowerConditional(const ast::ConditionalExpr& c) {
     llvm::Value* ev = lowerExpr(*c.elseValue);
     --conditionalOperandDepth_;
     bool elseDiv = diverged_;
+    // fix #10056: the else arm is converted to the join's common type, like
+    // the then arm above.
+    if (ev && !elseDiv)
+        ev = coerceJoinArmToCommonType(ev, c.elseValue.get(), resultSemaType);
     if (ev && resultTy && !elseDiv)
         ev = coerceNumericToType(ev, resultTy,
                                  isUnsignedTargetExpr(*c.elseValue));

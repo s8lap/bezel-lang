@@ -35348,6 +35348,32 @@ private:
 
     llvm::Value* lowerConditional(const ast::ConditionalExpr& c);
 
+    // fix #10056 (spec §20 / §5.1 / §29.2 / §29.11, v0.361): a join ARM
+    // CONVERTED TO THE JOIN'S COMMON TYPE.
+    //
+    // §20: "Both branches must have a common type" -- the common type of two
+    // branch types is "whichever of the two the other implicitly converts
+    // into ... a subtype into its base class or implemented interface (a §5.1
+    // reference conversion)". So a join of a USER CLASS and an
+    // `IEnumerable<T>`-typed value has the INTERFACE as its common type, and
+    // the class arm must therefore be CONVERTED to that interface's view.
+    //
+    // §29.2 / §29.11: the `IEnumerable<T>` view of a user class IS the
+    // §29.2 vtable-backed wrapper (`wrapUserClassAsIEnumerable`) -- the
+    // builtin `IEnumerable<T>` carries no itable dispatch slot, so the view
+    // and the class instance are DIFFERENT representations. A join that kept
+    // the class arm RAW mixed the two in its PHI, and the `for`-in over the
+    // joined value then read slot 4 (`GetEnumerator`) of the CLASS vtable
+    // ([0]=td,[1]=itmap,[2]=Dispose,[3]=tostr,[4]=eq,[5]=hash) -- `eq` called
+    // as `GetEnumerator` (MEASURED: an ASan SEGV on issue #10056's repro).
+    //
+    // The conversion is realized for the enumerable family alone -- the one
+    // interface view the compiler has. `v` is returned unchanged when the
+    // join's common type is not that family, or when the arm's own type is
+    // not a user class (an interface-typed arm already holds the view).
+    llvm::Value* coerceJoinArmToCommonType(llvm::Value* v, const ast::Expr* arm,
+                                           const sema::TypeRef* commonTy);
+
     // §11.1 / #873: before emitInstanceInit runs a class's field initializers,
     // pre-populate the positional-param field slots of every base class in the
     // hierarchy so that initializers like `_field := v` (where `v` is a
