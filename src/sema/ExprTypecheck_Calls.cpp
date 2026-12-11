@@ -992,6 +992,12 @@ std::string closedValueSurfaceMemberReason(const TypeRef* recvTy,
 // degradation turns into a zero value behind exit 0 (`DateTime.AddTicks`,
 // `Random.Shared` — the silent-acceptance inversion the issue measured).
 //
+// fix #10609 (stdlib §10.0, language spec §32.7, v0.361) adds the two
+// FFI-boundary pointer-sized integer records, `IntPtr` and `UIntPtr` — the
+// same shape (a compiler-intrinsic value type with no user declaration, whose
+// member surface is exactly what stdlib §10.0 documents) and the same defect
+// (a bogus static member over them was ADMITTED and silently zero-degraded).
+//
 // The lists are the stdlib declaration blocks transcribed mechanically (every
 // `method|property <Name>` under the block's head; operators are not named
 // members). Always admitted, and so never answered here: §8.1's universal
@@ -999,6 +1005,10 @@ std::string closedValueSurfaceMemberReason(const TypeRef* recvTy,
 // and `Dispose` — on the two classes it is §8.7's generated member (§2.7 names
 // `Random`'s no-op `Dispose`), and on the records codegen's own "`Dispose` on
 // built-in type ... produced no value" reject already answers it.
+//
+// Each row carries the stdlib revision its block was transcribed at, so a row
+// added later cites the revision it was read at (the surface is a property of
+// the stdlib document, and the document is revised).
 //
 // Returns the diagnostic text when `mbr` is outside `head`'s surface, or an
 // empty string when `head` is not one of these built-ins or `mbr` is on it.
@@ -1012,10 +1022,11 @@ std::string builtinRecordSurfaceReason(std::string_view head,
     struct Surface {
         std::string_view head;
         std::string_view section;
+        std::string_view revision;
         std::vector<std::string_view> members;
     };
     static const Surface kSurfaces[] = {
-        {"DateTime", "2.5",
+        {"DateTime", "2.5", "v0.361",
          {"CompareTo", "Ticks", "FromTicks", "ToUnixTimeSeconds",
           "FromUnixTimeSeconds", "Year", "Month", "Day", "Hour", "Minute",
           "Second", "Millisecond", "DayOfWeek", "DayOfYear", "Kind", "Date",
@@ -1023,26 +1034,51 @@ std::string builtinRecordSurfaceReason(std::string_view head,
           "AddYears", "AddMonths", "AddDays", "AddHours", "AddMinutes",
           "AddSeconds", "AddMilliseconds", "Add", "Subtract", "ToUtc",
           "ToLocal", "Parse", "TryParse", "ParseOrNull"}},
-        {"TimeSpan", "2.5",
+        {"TimeSpan", "2.5", "v0.361",
          {"CompareTo", "Ticks", "FromTicks", "Days", "Hours", "Minutes",
           "Seconds", "Milliseconds", "TotalDays", "TotalHours", "TotalMinutes",
           "TotalSeconds", "TotalMilliseconds", "FromDays", "FromHours",
           "FromMinutes", "FromSeconds", "FromMilliseconds", "Zero", "MinValue",
           "MaxValue"}},
-        {"DateOnly", "2.5",
+        {"DateOnly", "2.5", "v0.361",
          {"Year", "Month", "Day", "CompareTo", "ToDateTime", "Parse",
           "TryParse", "ParseOrNull"}},
-        {"TimeOnly", "2.5",
+        {"TimeOnly", "2.5", "v0.361",
          {"Hour", "Minute", "Second", "Millisecond", "CompareTo", "Parse",
           "TryParse", "ParseOrNull"}},
-        {"Guid", "2.6",
+        {"Guid", "2.6", "v0.361",
          {"CompareTo", "FromByteArray", "Empty", "NewGuid", "Parse",
           "TryParse", "ParseOrNull", "ToByteArray"}},
-        {"Random", "2.7",
+        {"Random", "2.7", "v0.361",
          {"Next", "NextInt64", "NextDouble", "NextBytes", "NextBoolean"}},
-        {"StringBuilder", "3.1",
+        {"StringBuilder", "3.1", "v0.361",
          {"Length", "Capacity", "Append", "AppendLine", "AppendFormat",
           "Insert", "Remove", "Replace", "Clear"}},
+        // fix #10609 (§32.7, stdlib §10.0, v0.361): the FFI-boundary
+        // pointer-sized integer records. stdlib §10.0 declares each of them
+        // with a CLOSED member surface, transcribed here mechanically like
+        // the rows above (every `method|property <Name>` under the block's
+        // head; the `=` / `<>` operators are not named members):
+        //
+        //   public record IntPtr
+        //     public static readonly property Zero: IntPtr;
+        //     public method Equals(other: IntPtr): bool;
+        //     public override method GetHashCode(): int;
+        //     public static method operator =(a: IntPtr, b: IntPtr): bool;
+        //     public static method operator <>(a: IntPtr, b: IntPtr): bool;
+        //   end IntPtr;
+        //
+        // (`UIntPtr` declares the same members under its own type.) So `Zero`
+        // is the ONLY named STATIC member of either type, and a name outside
+        // the block names no member of the type at all — the refusal the
+        // `Math.Nope` / `Guid.Nope` / `Random.Nope` spellings already get.
+        // Before this row the pair had NO table, so `IntPtr.Nope` was
+        // ADMITTED and the read silently zero-degraded behind #2434's
+        // `internal:` note (issue #10609).
+        {"IntPtr", "10.0", "v0.361",
+         {"Zero", "Equals", "GetHashCode"}},
+        {"UIntPtr", "10.0", "v0.361",
+         {"Zero", "Equals", "GetHashCode"}},
     };
     for (const Surface& s : kSurfaces) {
         if (s.head != head) continue;
@@ -1051,7 +1087,8 @@ std::string builtinRecordSurfaceReason(std::string_view head,
         const std::string h(head), m(mbr);
         return "no member `" + m + "` on built-in type `" + h +
                "`: stdlib \xC2\xA7" + std::string(s.section) +
-               " (v0.361) declares `" + h + "` with a closed member "
+               " (" + std::string(s.revision) + ") declares `" + h +
+               "` with a closed member "
                "surface and `" + m + "` is not on it, no \xC2\xA7""26.5 "
                "extension block whose head applies to `" + h + "` declares "
                "a member named `" + m + "`, and the "
@@ -42115,10 +42152,22 @@ TypeSymbol* ExprTC::memberTargetType(const ast::Expr* target) {
 //     built-in's own `builtinClassSym`, directly or through a `type` alias.
 // A user declaration that shadows the name (§2.3) carries its own TypeSymbol,
 // so the identity tests never match it, local or imported.
+//
+// fix #10609 (stdlib §10.0, language spec §32.7, v0.361) adds the two
+// FFI-boundary pointer-sized integer records, `IntPtr` and `UIntPtr`. They
+// carry NO symbol at the identifier head (the #1512 arm that types
+// `IntPtr.Zero` says so: "The target `IntPtr`/`UIntPtr` identifier carries no
+// symbol (silently passed at the identifier head)"), so the TYPE-NAME arm
+// above sees nothing for them and they need the SYMBOL-LESS arm below.
 std::string_view ExprTC::builtinClosedRecordHead(const ast::Expr* target) {
     static constexpr std::string_view kHeads[] = {
         "DateTime", "TimeSpan", "DateOnly", "TimeOnly",
-        "Guid", "Random", "StringBuilder"};
+        "Guid", "Random", "StringBuilder", "IntPtr", "UIntPtr"};
+    // fix #10609 (§32.7, stdlib §10.0, v0.361): the heads that carry neither
+    // a symbol nor a type at the identifier head, so their TYPE-NAME spelling
+    // (`IntPtr.Nope`) is recognised by the identifier's own name.
+    static constexpr std::string_view kSymbolLessHeads[] = {
+        "IntPtr", "UIntPtr"};
     auto inSet = [](std::string_view h) -> std::string_view {
         for (std::string_view k : kHeads)
             if (k == h) return k;
@@ -42166,6 +42215,25 @@ std::string_view ExprTC::builtinClosedRecordHead(const ast::Expr* target) {
         if (const auto* ad = dynamic_cast<const ast::TypeAlias*>(as->decl))
             if (ad->aliasedType)
                 return headOfType(ctx_.resolvedType(*ad->aliasedType));
+    }
+    // fix #10609 (§32.7, stdlib §10.0, v0.361): the SYMBOL-LESS arm — the
+    // FFI-boundary value types reach a program as a bare identifier that
+    // sema stamps NOTHING on (no symbol, no type), so the two arms above see
+    // nothing for `IntPtr.Nope` and the closed-surface check had no head to
+    // read. §2.7 rule 1 resolves that identifier to the always-available
+    // FFI-boundary type before §2.7 rule 2's module-prefix match, so the
+    // chain is an ordinary member access on `IntPtr` and not on a module.
+    //
+    // The discriminator is the SAME one the `IntPtr.Zero` typing arm uses
+    // (#8019): a LOCAL named `IntPtr` carries a symbol, so it is a VALUE
+    // (§2.7 rule 1) and the chain is member access on it; a USER type named
+    // `IntPtr` carries its own TypeSymbol, which the arm above rejects. Only
+    // the built-in — the identifier sema stamped nothing on — reaches here.
+    if (!sym) {
+        if (const auto* id = dynamic_cast<const ast::IdentifierExpr*>(target)) {
+            for (std::string_view k : kSymbolLessHeads)
+                if (k == id->name) return k;
+        }
     }
     return {};
 }
