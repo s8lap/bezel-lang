@@ -54,6 +54,7 @@
 #include "test_harness.hpp"
 
 using bezel::test::runAot;
+using bezel::test::runAotOut;  // the boundary controls' stdout channel
 
 namespace {
 
@@ -353,4 +354,98 @@ end Program;
     if (!d) return;
     BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
     BEZEL_EXPECT_FALSE(r.ran);
+}
+
+// ===========================================================================
+// THE BOUNDARY CONTROLS (two, per the suite's budget) — the shapes the §5
+// check must NOT judge, because the call does NOT reach the §5 operator.
+//
+// A §5 callback is judged against the §5 operator's DECLARED formal — but
+// only when the call RESOLVED to the §5 operator. A USER method that merely
+// shares an operator's name owns the call in two ways:
+//
+//   * §26.5 rule 1 (v0.361): "If `x`'s declared type (or any base type)
+//     *declares* any instance member named `Foo` — of any arity,
+//     applicability, or accessibility — instance resolution is committed and
+//     extension blocks are **never consulted** for that name on that
+//     receiver." So a class's own `Where` takes the call, and the callback is
+//     judged against the USER's own formal — by the ordinary user-call path
+//     (§22.5's `checkArgsAgainstParams`, §27.1.1 / §27.3);
+//   * §26.5.1's ranking (v0.278): the APPLICABLE extension candidates are
+//     ranked by the specificity of their declared heads, so a USER extension
+//     declared over the ARRAY type is more specific than the stdlib's own
+//     extension block for the enumerable head and takes the call.
+//
+// In BOTH cases the §5 operator's `(T) -> bool` formal is a formal the call
+// NEVER reaches, so judging the callback against it draws a diagnostic that
+// names a parameter the user's method does not have.
+//
+// MEASURED on the 19cc99a4f arm (the arm this fix-forward sits on): both
+// programs were REJECTED with "the argument `predicate` to call to `Where` /
+// `Any` is a lambda whose parameter 1 type annotation does not agree with the
+// target function type's parameter slot" — the §5 parameter name and the §5
+// formal, for a USER method that has neither.
+//
+// These two rows are the suite's boundary controls: they are GREEN on the
+// campaign base (r30-c1 — the programs are valid there and have always been)
+// and RED on the 19cc99a4f arm, so they pin the fix-forward's SCOPE: the §5
+// check judges the §5 operator's callback and nothing else.
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// ADMIT 1/2 — a USER class's OWN instance member named like a §5 operator.
+// §26.5 rule 1 commits the call to the class's own `Where(f: (string) ->
+// bool): int`; the `lambda(s: string)` fits THAT formal, so the program runs
+// and prints the user's own answer (1).
+// ---------------------------------------------------------------------------
+BEZEL_TEST(linq_lambda_param_types_10572,
+           user_instance_member_own_where_is_not_judged_spec_26_5_rule_1) {
+    BEZEL_EXPECT_EQ(runAotOut(R"(module P;
+public class Bag : IEnumerable<int>
+  public constructor() end constructor;
+  public method GetEnumerator(): IEnumerator<int>
+    yield return 1;
+    yield return 2;
+  end GetEnumerator;
+  public method Where(f: (string) -> bool): int
+    if f("x") then return 1; end if;
+    return 0;
+  end Where;
+end Bag;
+public class Program
+  public static method Main(): int
+    var b := new Bag();
+    Console.WriteLine($"{b.Where(lambda(s: string) => s.Length > 0)}");
+    return 0;
+  end Main;
+end Program;
+)"),
+                     "1");
+}
+
+// ---------------------------------------------------------------------------
+// ADMIT 2/2 — a USER extension block on `Array<int>` declaring an operator
+// name. §26.5.1's ranking makes the user's `extension Array<int>` block more
+// specific than stdlib §5's `extension IEnumerable<T>` block, so the call is
+// the USER's `Any(f: (string) -> bool): int`; the `lambda(s: string)` fits it
+// and the program prints the user's own answer (7).
+// ---------------------------------------------------------------------------
+BEZEL_TEST(linq_lambda_param_types_10572,
+           user_extension_any_is_not_judged_spec_26_5_1) {
+    BEZEL_EXPECT_EQ(runAotOut(R"(module P;
+extension Array<int>
+  public method Any(f: (string) -> bool): int
+    if f("ab") then return 7; end if;
+    return 0;
+  end Any;
+end;
+public class Program
+  public static method Main(): int
+    var a: Array<int> := [3, 1];
+    Console.WriteLine($"{a.Any(lambda(s: string) => s.Length > 1)}");
+    return 0;
+  end Main;
+end Program;
+)"),
+                     "7");
 }

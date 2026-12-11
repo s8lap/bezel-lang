@@ -11303,6 +11303,52 @@ bool ExprTC::checkSortComparerFormal(const ast::CallExpr& ce,
 // type — U IS the callback's return type, so there is nothing to judge on
 // that slot. The formal slots that stdlib §5 FIXES (`predicate: (T) -> bool`,
 // `fold: (TAccum, T) -> TAccum`) are judged as written.
+//
+// THE SCOPE — TWO GATES, both read inside the check:
+//
+//   * the callback must be a LAMBDA LITERAL (§27.1.1's last paragraph and
+//     §27.3 judge a WRITTEN parameter type, and only a lambda literal has
+//     one), and
+//   * the call must have RESOLVED TO THE STDLIB §5 OPERATOR — a USER method
+//     that shares the operator's name owns the call (§26.5 rule 1 / §26.5.1)
+//     and is judged against the USER's own formal by the ordinary user-call
+//     path.
+//
+// Both gates are stated, with their measurements, at their sites below.
+
+// fix #10572 (stdlib §5 / §26.5 rule 1 / §26.5.1, v0.361): does the CALLEE
+// node carry a USER-declared METHOD symbol?
+//
+// The stdlib §5 operators carry NO MethodDecl and NO MethodSymbol — the
+// compiler provides them and dispatches them structurally — so the callee node
+// carries NO symbol for them. A USER method does: `resolveMemberAccess`'s
+// instance-member path publishes the resolved member on the callee node
+// (`ctx_.setExprSymbol(&ma, member)`), `resolveExtensionMember` publishes a
+// USER extension block's member the same way, and `resolveNullCondMember`
+// publishes it on the `?.` node.
+//
+// §26.5 rule 1 (v0.361) commits the lookup to the receiver's own DECLARED
+// instance member ("instance resolution is committed and extension blocks are
+// never consulted for that name on that receiver"), and §26.5 rule 3 /
+// §26.5.1's ranking give the more specific APPLICABLE extension block the
+// call — so a USER block declared over the ARRAY type takes the call over
+// stdlib §5's own extension block (the one declared for the enumerable
+// head, `extension IEnumerable<T>`). In BOTH cases the callback is judged
+// against the USER's own formal by the ordinary user-call path (§22.5's
+// `checkArgsAgainstParams`), and stdlib §5's formal is a formal the call never
+// reaches.
+//
+// The stdlib §5 candidate is admitted to the extension lookup for the
+// AMBIGUITY diagnostic only, and it carries no member of its own: when it
+// WINS the ranking the lookup reports NO extension (`lookupExtensionMember`
+// returns null for it), so the callee node carries no symbol and the §5
+// operator's own callback IS judged here.
+static bool calleeCarriesUserMethod(const ast::Expr* callee,
+                                     const SemaContext& ctx) {
+    if (!callee) return false;
+    return dynamic_cast<MethodSymbol*>(ctx.exprSymbol(*callee)) != nullptr;
+}
+
 bool ExprTC::checkLinqCallbackFormal(const ast::CallExpr& ce,
                                      std::size_t argIndex,
                                      const ast::Expr* argExpr) {
@@ -11313,6 +11359,47 @@ bool ExprTC::checkLinqCallbackFormal(const ast::CallExpr& ce,
         lc.member, static_cast<std::ptrdiff_t>(ce.args.size()),
         static_cast<std::ptrdiff_t>(argIndex));
     if (!cb) return false;
+    // ONLY A LAMBDA LITERAL is judged here (§27.1.1 / §27.3).
+    //
+    // THE RULE this check applies is §27.1.1's LAST PARAGRAPH read with
+    // §27.3: "the admission of a **lambda literal** at a target-typed
+    // non-call position … is the one other site-typed bridge — the literal,
+    // like a formed reference, is typed at the site: its body's inferred
+    // return type converts to the target's return slot under §5.1, while **a
+    // written parameter type or return ascription is judged as a value's slot
+    // under this subsection** (§27.3)". It is a rule about a WRITTEN parameter
+    // type, and only a lambda literal HAS one: a FORMED function VALUE — a
+    // method reference (`string.IsNullOrWhiteSpace`), a function-typed
+    // variable — is a VALUE, and §27.1.1's parameter bullet judges a value's
+    // OWN parameter slots (the ones its formation gives it), not a written
+    // annotation.
+    //
+    // MEASURED (review rev-m103, Finding 1): judging the formed VALUE broke
+    // the pinned row
+    // `sema_isnullorempty_removed_3854.accept_isnullorwhitespace_bare_reference_still_works`
+    // — `a.Select(string.IsNullOrWhiteSpace)` over `Array<string?>` was
+    // rejected against §5's `(string?) -> bool` formal, because the builtin's
+    // FORMED type carries a `string` parameter. The §5 operator path judged
+    // NO formed value before this fix either (the §5 operators carry no
+    // MethodDecl, so §22.5's `checkArgsAgainstParams` never ran for them), so
+    // leaving the formed value unjudged here RESTORES the pre-fix verdict
+    // rather than introducing one.
+    if (!dynamic_cast<const ast::LambdaExpr*>(argExpr)) return false;
+    // THE CALL MUST HAVE RESOLVED TO THE STDLIB §5 OPERATOR — not to a
+    // USER-declared method that merely shares the operator's name (§26.5 rule
+    // 1's instance member, or a USER extension block that §26.5.1's ranking
+    // prefers). Such a call is judged against the USER's own formal by the
+    // ordinary user-call path, and stdlib §5's formal is a formal the call
+    // never reaches — judging it there drew a diagnostic naming a parameter
+    // the USER's method does not have.
+    //
+    // MEASURED (review rev-m103, Finding 2): a class implementing
+    // `IEnumerable<int>` that declares its OWN `Where(f: (string) -> bool)`
+    // and an `extension Array<int> { Any(f: (string) -> bool): int }` were
+    // both rejected with "the argument `predicate` to call to `Where` / `Any`
+    // is a lambda whose parameter 1 type annotation does not agree with the
+    // target function type's parameter slot".
+    if (calleeCarriesUserMethod(ce.callee.get(), ctx_)) return false;
     TypeRef* argTy = ctx_.exprType(*argExpr);
     // An UNRESOLVED argument carries no shape to judge; the error that left
     // it unresolved is the one to report.
