@@ -2634,6 +2634,40 @@ llvm::Function* Emitter::buildLinqHashTrampoline(llvm::Type* elemTy,
     // aborting on the value and the other not existing.
     if (elemRef && elemRef->kind == sema::TypeRef::Kind::InlineArray)
         return buildValueHashTrampoline(elemRef);
+    // fix #10437 (stdlib §4.8 / §4.10 / §5, spec §3.6 / §8.3 / §9.1, v0.361):
+    // the builtin `DictionaryEntry<K, V>` is a POSITIONAL RECORD (stdlib §4.8:
+    // `public record DictionaryEntry<K, V>(Key: K, Value: V);`), so §3.6's
+    // hashable row admits it and stdlib §5's `ToSet()` — declared in the
+    // `where T: hashable` block — admits it as a set element: the set
+    // (stdlib §4.10) dedupes by the element's own hash/equality. It is the
+    // key type of the `Dictionary<DictionaryEntry<string, int>, V>` shape the
+    // rule corpus already exercises (case `l4_20_9901`), so it is a legal
+    // element.
+    //
+    // The entry carries NO TypeSymbol (isDictEntryRecordTy's comment: neither
+    // spelling of the compiler-builtin TypeRef has a declaration), so the
+    // `elemRec` test above — which asks for one — never sees it, and the
+    // entry fell through to the identity-hash fallback below. That fallback's
+    // tail is `CreateZExtOrBitCast(v, i64())`, and `ZExt` accepts only integer
+    // and pointer operands — the entry's two-field struct `{ ptr, i32 }`
+    // reaching it tripped the verifier at "ZExt only operates on integer /
+    // %1 = zext { ptr, i32 } %hash.v to i64", aborting the compile.
+    //
+    // MEASURED on this fix's parent (012af5805), `d.ToArray().ToSet()` over a
+    // `Dictionary<string, int>`: exactly that abort. `Union`/`Intersect`/
+    // `Except` (whose membership dict is dict-backed, so their hash trampoline
+    // is not dead code) abort the same way over the same element.
+    //
+    // The fix routes the entry to `buildValueHashTrampoline`, whose
+    // `emitValueHashCode` owns the entry's fold (fix #10168): the record fold
+    // (seed 17, `h = h*31 + memberHash`) over the two components' DECLARED
+    // types — the `Key` by §4.6's CONTENT when it is a `string`, the `Value` by
+    // its bits. That is the SAME fold the dictionary-key path uses, and the
+    // same one the equality half uses (`emitValueEquality`'s entry arm), so
+    // §8.3's "if `a.Equals(b)` then `a.GetHashCode() = b.GetHashCode()`" holds
+    // inside the membership dict — the invariant the set's dedup depends on.
+    if (elemRef && isDictEntryRecordTy(elemRef))
+        return buildValueHashTrampoline(elemRef);
     // Fallback: hash the element bytes by loading the pointer-width value and
     // returning its bit pattern as a uint64. For a class pointer `T*` this is
     // identity hash (pointer value), consistent with reference equality.
