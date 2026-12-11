@@ -39,6 +39,16 @@
 // (§2.8.2 clause 3), so the importer's reference to the exporter's method
 // carries the arity component too.
 //
+// fix #10625 (§2.7 rule 2, v0.361) FLIPPED the first half of ROW 3: the
+// importer now MONOMORPHIZES an imported STATIC method locally (as it
+// already did for the imported CONSTRUCTOR and for the BARE spelling), so
+// the MODULE-QUALIFIED spelling leaves no reference to the exporter's static
+// method any more. ROW 3 now witnesses the importer-side reference with the
+// TYPE-ALIAS spelling (which does not instantiate the class at the call
+// site) and asserts the qualified spelling's new behaviour beside it. The
+// row's own claim — the arity component in the shared name, and the two
+// sides agreeing on the whole family — is unchanged.
+//
 // NOT IN SCOPE. The `ts->name`-based families (`bz$Box$Dispose$spec0`,
 // `vt$Box$spec0`, the `descReadableMangle` per-instantiation descriptors
 // `td$Box_int`) are a DIFFERENT naming scheme: they are InternalLinkage (the
@@ -301,6 +311,27 @@ BEZEL_TEST(mangled_generic_arity_import_10445,
 // exporter's type is DEFINED by the exporter (the two sides agree).
 //
 // RED on the base: the shared name carries no arity component.
+//
+// fix #10625 (§2.7 rule 2, v0.361) FLIPPED the first half of this row, and
+// the row now says so:
+//
+//   * PRE-#10625, the importer left an UNDEFINED reference to the exporter's
+//     STATIC method (`bz$Lib.Box.1$Val`) — the static method was the one
+//     member the importer did not reconstruct, because the MODULE-QUALIFIED
+//     spelling did not install the class substitution at the call site.
+//   * POST-#10625, the importer MONOMORPHIZES that static method locally —
+//     exactly as it already did for the imported CONSTRUCTOR
+//     (`new Lib.Box<int>(…)`) and for the BARE spelling `Box<int>.Val()`.
+//     §2.7 rule 2: the qualified spelling and the bare one name the SAME
+//     entity, so they cannot differ in where that entity's code is
+//     instantiated.
+//
+// So the importer-side reference is now witnessed by the TYPE-ALIAS spelling
+// (`type B := Lib.Box<int>; B.Val();`), which does NOT instantiate the class
+// at the call site — the alias carries no type arguments of its own — and
+// THAT reference carries the arity component too, which is what this row
+// decides. The MODULE-QUALIFIED spelling is asserted to NOT leave the
+// reference any more, and NOT to collide with the exporter's namespace.
 BEZEL_TEST(mangled_generic_arity_import_10445,
            imported_generic_type_references_the_arity_keyed_exporter_name) {
     using namespace bezel::codegen;
@@ -311,6 +342,8 @@ BEZEL_TEST(mangled_generic_arity_import_10445,
     TempFile libObj((dir / (stem + "_lib.o")).string());
     TempFile appSrc((dir / (stem + "_app.bzl")).string());
     TempFile appObj((dir / (stem + "_app.o")).string());
+    TempFile aliasSrc((dir / (stem + "_alias.bzl")).string());
+    TempFile aliasObj((dir / (stem + "_alias.o")).string());
 
     writeSource(libSrc.path,
         "module Lib; "
@@ -324,15 +357,24 @@ BEZEL_TEST(mangled_generic_arity_import_10445,
         "class Main "
         "  public static method Main(): int return Lib.Box<int>.Val(); end Main; "
         "end Main; ");
+    writeSource(aliasSrc.path,
+        "module App; "
+        "import Lib; "
+        "type B := Lib.Box<int>; "
+        "class Main "
+        "  public static method Main(): int return B.Val(); end Main; "
+        "end Main; ");
 
     BEZEL_EXPECT_TRUE(compileToObject(libSrc.path, libObj.path));
 
     std::vector<bezel::Dependency> deps;
     deps.push_back(bezel::Dependency{libObj.path, libObj.path});
     BEZEL_EXPECT_TRUE(compileToObject(appSrc.path, appObj.path, deps));
+    BEZEL_EXPECT_TRUE(compileToObject(aliasSrc.path, aliasObj.path, deps));
 
     std::vector<NmSym> libSyms = nmSymbols(libObj.path);
     std::vector<NmSym> appSyms = nmSymbols(appObj.path);
+    std::vector<NmSym> aliasSyms = nmSymbols(aliasObj.path);
 
     std::set<std::string> libDefined;
     for (const NmSym& s : libSyms)
@@ -340,22 +382,40 @@ BEZEL_TEST(mangled_generic_arity_import_10445,
 
     // The exporter DEFINES the arity-keyed name ...
     BEZEL_EXPECT_TRUE(libDefined.count("bz$Lib.Box.1$Val") == 1);
-    // ... and the importer REFERENCES the very same name.
+    // ... and the importer that crosses the boundary BY NAME REFERENCES the
+    // very same name (the TYPE-ALIAS spelling, above).
+    bool aliasReferences = false;
+    for (const NmSym& s : aliasSyms)
+        if (s.kind == "U" && s.name == "bz$Lib.Box.1$Val") aliasReferences = true;
+    BEZEL_EXPECT_TRUE(aliasReferences);
+
+    // fix #10625 (§2.7 rule 2, v0.361): the MODULE-QUALIFIED spelling leaves
+    // NO reference to the exporter's static method any more — the importer
+    // MONOMORPHIZES it locally, as the BARE spelling and the CONSTRUCTOR
+    // spelling always did.
     bool appReferences = false;
     for (const NmSym& s : appSyms)
         if (s.kind == "U" && s.name == "bz$Lib.Box.1$Val") appReferences = true;
-    BEZEL_EXPECT_TRUE(appReferences);
+    BEZEL_EXPECT_FALSE(appReferences);
+    // ... and it does not COLLIDE with the exporter's namespace either: the
+    // two artifacts stay in different linker namespaces for the one type
+    // (§2.8.3 rule 3).
+    for (const NmSym& s : appSyms)
+        if (s.kind != "U")
+            BEZEL_EXPECT_TRUE(s.name != "bz$Lib.Box.1$Val");
 
     // §2.8.2 clause 3: every name the importer leaves undefined for the
     // exporter's generic type is DEFINED by the exporter — the two sides
     // agree on the whole family, not just on one method.
-    for (const NmSym& s : appSyms) {
-        if (s.kind != "U") continue;
-        if (s.name.find("Lib.Box") == std::string::npos) continue;
-        if (libDefined.count(s.name) == 0) {
-            std::cout << "    importer references an undefined exporter name: "
-                      << s.name << "\n";
+    for (const std::vector<NmSym>* syms : {&appSyms, &aliasSyms}) {
+        for (const NmSym& s : *syms) {
+            if (s.kind != "U") continue;
+            if (s.name.find("Lib.Box") == std::string::npos) continue;
+            if (libDefined.count(s.name) == 0) {
+                std::cout << "    importer references an undefined exporter "
+                             "name: " << s.name << "\n";
+            }
+            BEZEL_EXPECT_TRUE(libDefined.count(s.name) == 1);
         }
-        BEZEL_EXPECT_TRUE(libDefined.count(s.name) == 1);
     }
 }

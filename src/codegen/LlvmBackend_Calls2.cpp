@@ -21151,18 +21151,42 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
     // accessed via explicit receiver type args (`Registry<int>.Make(7)`) has no
     // instance receiver to derive the substitution from — the `!isStaticMethod`
     // guard above skips it.  Instead, recover the concrete type args from the
-    // callee's MemberAccessExpr target, which is an IdentifierExpr with a
-    // non-empty `typeArgs` vector and an exprType of kind Named whose
-    // genericArgs were populated by sema's IdentifierExpr visitor.
+    // callee's MemberAccessExpr target, whose exprType is of kind Named whose
+    // genericArgs were populated by sema.
     if (isStaticMethod(ms) && ms->parent) {
         if (auto* callMa = dynamic_cast<const ast::MemberAccessExpr*>(
                 call.callee.get())) {
-            if (auto* recvId = dynamic_cast<const ast::IdentifierExpr*>(
-                    callMa->target.get())) {
-                if (!recvId->typeArgs.empty()) {
-                    // The sema IdentifierExpr visitor built an instantiated
-                    // TypeRef on the receiver; read its genericArgs directly.
-                    sema::TypeRef* recvTy = ctx_.exprType(*recvId);
+            // fix #10625 (§2.7 rule 2, §14.1, v0.361): the receiver of a
+            // static call on a generic class is the TYPE REFERENCE the static
+            // member is reached through, and §2.7 rule 2 gives that reference
+            // more than one spelling:
+            //   * the BARE spelling (`Box<int>.Make(7)`) — an IdentifierExpr
+            //     carrying the reference's type arguments;
+            //   * the MODULE-QUALIFIED spelling (`ModX.Box<int>.Make(7)`,
+            //     `Lib.Box<int>.Make(7)`, `A.B.Box<int>.Make(7)`) — a
+            //     MemberAccessExpr whose target is the module name.
+            // Pre-fix only the FIRST spelling was read, so a qualified static
+            // call ran its body with NO class substitution: the body was
+            // lowered against the T→i32 placeholder layout, the `new Box<T>(v)`
+            // inside it minted the UNSPECIALIZED object (the shared
+            // descriptor, not the instantiation's), and `o is Box<int>` was
+            // FALSE for the value the qualified call produced.
+            //
+            // So the receiver is read by its RESOLVED TYPE, not by its
+            // syntactic shape: sema built the instantiated TypeRef for it,
+            // and its `genericArgs` are the reference's type arguments. The
+            // `declaration == ms->parent` test below declines a receiver that
+            // is not a reference to this class (an ordinary value), exactly as
+            // it declined one before.
+            const ast::Expr* recvExpr = callMa->target.get();
+            const ast::IdentifierExpr* recvId =
+                dynamic_cast<const ast::IdentifierExpr*>(recvExpr);
+            if (recvId || dynamic_cast<const ast::MemberAccessExpr*>(
+                               recvExpr)) {
+                if (!recvId || !recvId->typeArgs.empty()) {
+                    // The sema visitor built an instantiated TypeRef on the
+                    // receiver; read its genericArgs directly.
+                    sema::TypeRef* recvTy = ctx_.exprType(*recvExpr);
                     if (recvTy && recvTy->kind == sema::TypeRef::Kind::Named &&
                         recvTy->declaration == ms->parent &&
                         !recvTy->genericArgs.empty()) {

@@ -48182,6 +48182,53 @@ static TypeRef* builtinTextReaderMemberType(SemaContext& ctx,
 // module-prefix arms) owes the SAME rule and must not disagree with this
 // one about which export a qualified name reaches (fix #10485).
 
+// fix #10625 (§2.7 rule 2, §14.1 / §14.2, v0.361): the MODULE-QUALIFIED
+// spelling of a generic type with EXPLICIT type arguments
+// (`ModX.Box<int>.Make(7)`, `Lib.Box<int>.Make(7)`) must carry those type
+// arguments into the INSTANTIATED TypeRef — exactly as the BARE spelling
+// (`Box<int>.Make(7)`) does.
+//
+// Pre-fix the three module-prefix arms of `ExprTC::resolveMemberAccess` (the
+// import-alias arm, the single-segment module-name arm, and the partial-
+// module-path arm) built the receiver's TypeRef with `declaration = ts` and
+// NO `genericArgs`: the reference's type arguments were DROPPED, so the
+// receiver's `T` stayed UNBOUND. `substituteMemberType` reads the receiver's
+// `genericArgs` to build the class substitution, so with none it substituted
+// nothing — `b.Value` typed as `?` (§14.1: a member's type is its declared
+// type with the receiver's arguments substituted), and the static call's own
+// instantiation was erased. §2.7 rule 2: the qualified spelling and the bare
+// spelling name the SAME entity, so they cannot differ in what the entity is
+// instantiated WITH.
+//
+// The §14.2 constraint check runs here too, at the SAME site the bare
+// spelling checks it (fix #3160, `ExprTypecheck_Exprs.cpp`'s
+// IdentifierExpr-as-type-name arm) and the nested-type receiver checks it
+// (fix #7135) — so the three spellings cannot disagree about whether
+// `Box<string>` satisfies `where T: INumber<T>`.
+//
+// The arity has already been checked by the caller
+// (`checkQualifiedTypeArity`), so `ma.typeArgs.size()` is either the declared
+// parameter count or the reference was refused.
+static TypeRef* qualifiedGenericInstantiation(SemaContext& ctx,
+                                               const ast::MemberAccessExpr& ma,
+                                               TypeSymbol* ts) {
+    auto* tr = ctx.makeTypeRef();
+    tr->kind = TypeRef::Kind::Named;
+    tr->declaration = ts;
+    if (ma.typeArgs.empty()) return tr;
+    std::vector<const ast::Type*> argAsts;
+    argAsts.reserve(ma.typeArgs.size());
+    for (const auto& ta : ma.typeArgs) {
+        tr->genericArgs.push_back(ta ? ctx.resolvedType(*ta) : nullptr);
+        argAsts.push_back(ta.get());
+    }
+    // §14.2: the constraint check at this instantiation site — the same
+    // dispatch the bare spelling and the nested-type receiver run.
+    checkGenericConstraintsAtExpr(ctx, ma.span.begin, argAsts, tr->genericArgs,
+                                   ts);
+    return tr;
+}
+
 void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
     // fix #9605 (§26.5 rule 1, §22.6, §27.1, §27.7, stdlib §9.8, v0.360): the
     // rule-1 commitment for the built-in `Range<T>`. stdlib §9.8 declares SIX
@@ -49029,9 +49076,11 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                                                      maTargetHint_ == &ma))
                             return;
                         // ma resolves to the imported type `ts`.
-                        auto* tr = ctx_.makeTypeRef();
-                        tr->kind = TypeRef::Kind::Named;
-                        tr->declaration = ts;
+                        // fix #10625 (§2.7 rule 2, §14.1, v0.361): the
+                        // reference's type arguments ride on the INSTANTIATED
+                        // TypeRef, as they do in the bare spelling.
+                        auto* tr =
+                            qualifiedGenericInstantiation(ctx_, ma, ts);
                         ctx_.setExprType(&ma, tr);
                         ctx_.setExprSymbol(&ma, ts);
                         return;
@@ -49194,9 +49243,8 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                                                          ma.typeArgs.size(),
                                                          maTargetHint_ == &ma))
                                 return;
-                            auto* tr = ctx_.makeTypeRef();
-                            tr->kind = TypeRef::Kind::Named;
-                            tr->declaration = ts;
+                            auto* tr =
+                                qualifiedGenericInstantiation(ctx_, ma, ts);
                             ctx_.setExprType(&ma, tr);
                             ctx_.setExprSymbol(&ma, ts);
                             return;
@@ -49402,9 +49450,7 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                                                      ts, ma.typeArgs.size(),
                                                      maTargetHint_ == &ma))
                             return;
-                        auto* tr = ctx_.makeTypeRef();
-                        tr->kind = TypeRef::Kind::Named;
-                        tr->declaration = ts;
+                        auto* tr = qualifiedGenericInstantiation(ctx_, ma, ts);
                         ctx_.setExprType(&ma, tr);
                         ctx_.setExprSymbol(&ma, ts);
                         return;
