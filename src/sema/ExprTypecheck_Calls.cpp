@@ -1231,6 +1231,10 @@ bool truncatedDoubleFits(double t, PrimitiveType pt) {
 
 }  // namespace
 
+// fix-forward #10511 (§14.5 *Agreement*): defined below; the undecidable arm
+// of `resolveMethodOverload` reads a type parameter through both spellings.
+static bool bareTypeParamRef(const TypeRef* t);
+
 // fix #8181 (spec §14.2, v0.355): see the declaration in ExprTypecheck_impl.hpp.
 // §14.2 *A type parameter as the type argument*: "Where a constraint's
 // satisfaction turns on a type parameter in scope, it is decided ... by the
@@ -8827,6 +8831,13 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
             // own verdicts stand and this block does not touch them.
             std::vector<bool> failsBySignature(cands.size(), false);
             std::vector<std::size_t> failPos(cands.size(), 0);
+            // fix-forward #10511 (§14.5 *Agreement*, v0.361): a generic
+            // candidate whose type parameter the arguments bind to two
+            // DIFFERENT types (the type parameter, and the first binding it
+            // received, recorded for the report below).
+            std::vector<bool> failsByAgreement(cands.size(), false);
+            std::vector<std::string_view> agreementParam(cands.size());
+            std::vector<const TypeRef*> agreementFirst(cands.size(), nullptr);
             // The grid judged NOTHING on this path only when EVERY candidate
             // arrived inapplicable. Where the grid DID judge (the
             // lambda-column arm, which leaves the other columns graded), its
@@ -9028,6 +9039,148 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
                         break;
                     }
                 }
+                // fix-forward #10511 (§14.5 *Agreement* and *Interaction with
+                // overloading*, §22.6 "Generic candidates", v0.361): "All
+                // bindings a type parameter receives — across arguments,
+                // lambda returns, and the target — must be the same type. Two
+                // different bindings are an inference failure", and "a
+                // candidate whose inference fails is inapplicable and drops
+                // out".
+                //
+                // The ladder above DECLINES a row that still names a free
+                // type parameter (`Array<T>` beside an `Array<Animal>`
+                // argument), because one row alone is not certain evidence:
+                // the binding it implies may be the right one. Two rows
+                // together can be: `F<T>(xs: Array<T>, p: Array<T>)` called
+                // with an `Array<Animal>` and an `Array<string>` binds `T` to
+                // `Animal` AND to `string`, and no substitution makes that
+                // candidate applicable. Without this check such a candidate
+                // SURVIVED the ladder, won the call, and — for an IMPORTED
+                // generic, whose call `typeCall` binds through
+                // `unifyReturnAgainstTarget` and abandons silently on a
+                // disagreement — compiled and RAN (the review rev-m55-ff1's
+                // blocker; the one-module twin was caught only by
+                // `typeCall`'s own #896 check, after the selection).
+                //
+                // The agreement is judged HERE, for every generic candidate,
+                // on the candidate's DECLARED formals read through the
+                // both-sources accessors (the AST node for a local candidate,
+                // the loader's resolved type for an imported one) — so the
+                // local and the imported candidate are judged by the same
+                // rule in the same place.
+                //
+                // The bindings are §14.5 phase 1's, and only the CERTAIN
+                // ones: a BARE type parameter binds the argument's static
+                // type (a §7.4-narrowed read is of its non-nullable type,
+                // §22.6; an `X?` formal binds a nullable argument's
+                // non-nullable type), and a constructed formal unifies
+                // component-wise against an argument of the SAME generic
+                // head. Every other shape — a function-typed formal or
+                // argument (a lambda's return is phase 2's), a reach through
+                // a §12 ancestor, a bare `null` (phase 1: "contributes no
+                // binding"), an inline `out var` (§22.4: no type of its own)
+                // — binds NOTHING here, so it can only hide a disagreement,
+                // never invent one: each binding recorded here is one
+                // `unifyArgSubst` records too. An explicit type-argument list
+                // runs no inference (§14.5), so it is not judged.
+                const bool explicitTypeArgList =
+                    callTypeArgs && !callTypeArgs->empty();
+                for (std::size_t c = 0;
+                     !explicitTypeArgList && c < cands.size(); ++c) {
+                    if (failsBySignature[c] || freeNames[c].empty() ||
+                        c >= binds.size())
+                        continue;
+                    std::unordered_map<std::string_view, const TypeRef*> bound;
+                    std::string_view conflictParam;
+                    const TypeRef* conflictFirst = nullptr;
+                    const auto bindRow = [&](const auto& self, const TypeRef* ft,
+                                             const TypeRef* at,
+                                             const ast::Expr* peelExpr) -> void {
+                        if (!ft || !at || !conflictParam.empty()) return;
+                        if (at->kind == TypeRef::Kind::Error ||
+                            at->kind == TypeRef::Kind::Function)
+                            return;
+                        if (bareTypeParamRef(ft) &&
+                            freeNames[c].count(ft->headName())) {
+                            const std::string_view nm = ft->headName();
+                            const TypeRef* b = at;
+                            if (at->nullable &&
+                                (ft->nullable ||
+                                 (peelExpr &&
+                                  (isNarrowedNonNullRead(peelExpr) ||
+                                   ctx_.isNarrowedValueRead(*peelExpr))))) {
+                                TypeRef* nn = ctx_.makeTypeRef(*at);
+                                nn->nullable = false;
+                                b = nn;
+                            }
+                            auto it = bound.find(nm);
+                            if (it == bound.end()) {
+                                bound.emplace(nm, b);
+                            } else if (!typeRefEqual(it->second, b)) {
+                                conflictParam = nm;
+                                conflictFirst = it->second;
+                            }
+                            return;
+                        }
+                        if (ft->kind != TypeRef::Kind::Named ||
+                            at->kind != TypeRef::Kind::Named ||
+                            ft->genericArgs.empty() ||
+                            ft->genericArgs.size() != at->genericArgs.size())
+                            return;
+                        const bool sameHead =
+                            ft->declaration
+                                ? ft->declaration == at->declaration
+                                : (!at->declaration &&
+                                   ft->headName() == at->headName());
+                        if (!sameHead) return;
+                        for (std::size_t g = 0; g < ft->genericArgs.size(); ++g)
+                            self(self, ft->genericArgs[g], at->genericArgs[g],
+                                 nullptr);
+                    };
+                    const std::size_t np = sema::formalParamCount(*cands[c]);
+                    for (std::size_t j = 0;
+                         j < np && j < binds[c].paramToArg.size() &&
+                         conflictParam.empty();
+                         ++j) {
+                        const int ai = binds[c].paramToArg[j];
+                        if (ai < 0 ||
+                            static_cast<std::size_t>(ai) >= ce.args.size())
+                            continue;
+                        const ast::CallArgument& a =
+                            ce.args[static_cast<std::size_t>(ai)];
+                        if (!a.value) continue;
+                        if (a.modifier == "out var" ||
+                            a.modifier == "out using var" ||
+                            a.modifier == "out owned var")
+                            continue;
+                        const ast::Type* declTy =
+                            sema::formalParamDeclType(*cands[c], j);
+                        const TypeRef* ft =
+                            declTy ? ctx_.resolvedType(*declTy)
+                                   : sema::formalParamResolvedType(*cands[c], j);
+                        if (!ft || ft->kind == TypeRef::Kind::Function) continue;
+                        const TypeRef* at = ctx_.exprType(*a.value);
+                        if (!at) continue;
+                        // §14.5 phase 1: a bare `null` (the nullable-`Object`
+                        // sentinel) contributes no binding.
+                        if (at->kind == TypeRef::Kind::Primitive &&
+                            at->primitive == PrimitiveType::Object &&
+                            at->nullable)
+                            continue;
+                        // A `ref`/`out` argument names the binding's declared
+                        // location, so §7.4's narrowing does not apply there
+                        // (the peel `typeCall`'s own binding loop skips too).
+                        bindRow(bindRow, ft, at,
+                                isRefOutArgModifier(a.modifier) ? nullptr
+                                                                : a.value.get());
+                    }
+                    if (conflictParam.empty()) continue;
+                    failsBySignature[c] = true;
+                    failsByAgreement[c] = true;
+                    agreementParam[c] = conflictParam;
+                    agreementFirst[c] = conflictFirst;
+                    failPos[c] = 0;
+                }
             }
             std::size_t nFails = 0;
             for (std::size_t c = 0; c < cands.size(); ++c)
@@ -9042,6 +9195,34 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
                     break;
                 }
             if (nFails > 0 && nFails == cands.size()) {
+                // fix-forward #10511 (§14.5 *Agreement*, v0.361): when a
+                // generic candidate failed by a DISAGREEING inference, the
+                // call's error is that inference failure — the house's own
+                // §14.1 / #896 report, the cause the base names for the
+                // one-module call. A LOCAL candidate is returned for
+                // `typeCall`, whose own §14.5 unification reports it (a
+                // second report here would double it). An IMPORTED one is
+                // reported HERE, in the same words: `typeCall` binds an
+                // imported generic through `unifyReturnAgainstTarget` and
+                // abandons the substitution silently on a disagreement, so
+                // without this report the call compiled (rev-m55-ff1).
+                for (std::size_t c = 0; c < cands.size(); ++c) {
+                    if (!failsByAgreement[c]) continue;
+                    bool hasAstFormal = false;
+                    const std::size_t np = sema::formalParamCount(*cands[c]);
+                    for (std::size_t j = 0; j < np && !hasAstFormal; ++j)
+                        hasAstFormal = sema::formalParamDeclType(*cands[c], j);
+                    if (!hasAstFormal)
+                        ctx_.diagnostics().report(
+                            Severity::Error, ce.span.begin,
+                            "inconsistent type-argument inference: type "
+                            "parameter `" + std::string(agreementParam[c]) +
+                                "` cannot be bound to both `" +
+                                spellTypeRefForDiag(agreementFirst[c]) +
+                                "` and a different type — all arguments for "
+                                "a type parameter must agree (§14.1, #896)");
+                    return cands[c];
+                }
                 // §22.6 stage 3: NO candidate applies — the call is an ERROR.
                 // The house's own no-applicable-overload diagnostic comes
                 // first: `resolveOverload` reports exactly this sentence when

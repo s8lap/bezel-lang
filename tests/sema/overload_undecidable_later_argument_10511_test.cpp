@@ -168,8 +168,8 @@ BEZEL_TEST(overload_undecidable_later_argument_10511,
 
 // ── §5.1 "Reference conversions" — "any type to `Object`" ────────────────────
 //
-// The counter-shape the fix-forward #10511 repairs. The three rows below are
-// the LEGAL programs the review rev-m55 named: the same two candidates, the
+// The counter-shape the fix-forward #10511 repairs. The two rows below are
+// LEGAL programs the review rev-m55 named: the same two candidates, the
 // same `Array<Animal>` argument (which leaves the applicability grid
 // UNDECIDABLE), and a LATER argument that §5.1's reference conversions
 // admit at the second parameter:
@@ -184,8 +184,19 @@ BEZEL_TEST(overload_undecidable_later_argument_10511,
 // `Object` is a `Primitive` TypeRef, so every one of these pairs reaches the
 // Primitive x Primitive arm of the applicability ladder — an arm that
 // answers from §5.1's NUMERIC widening table alone, and therefore REJECTED
-// all three. They are RED on the rejected commit 54809803d ("no overload of
+// them. They are RED on the rejected commit 54809803d ("no overload of
 // `F` is applicable to these arguments") and GREEN here.
+//
+// BOUNDARY CONTROLS (lane contract §7). These rows are GREEN on the base
+// `r30-c1`, which never judged the later argument at all. They are kept as
+// the suite's two controls because each is RED under the plausible wrong fix
+// 54809803d — the ladder's Primitive x Primitive arm answering from §5.1's
+// numeric widening table alone, which rejects a reference conversion to
+// `Object` (row 3) and a boxing conversion (row 4) — and that is the arm the
+// §5.1-reach judgement of this fix lives in. The third such program, a
+// `string?` local at an `Object?` parameter (§5.1 nullable lifting), travels
+// as the corpus candidate
+// `s22_6_10511_nullable_string_local_at_nullable_object_param_ADMIT.bzl`.
 //
 // The 200x loop exercises the argument conversion (the boxing of the `int`,
 // the reference conversion of the `string`) hundreds of times, so a leak of
@@ -243,18 +254,5 @@ BEZEL_TEST(overload_undecidable_later_argument_10511,
 BEZEL_TEST(overload_undecidable_later_argument_10511,
            int_boxes_into_object_param_spec_5_1) {
     JitResult r = runAot(objectParamProgram("Object?", "", "3"));
-    ranWith(r, 0, std::string("2\n"));
-}
-
-// A `string?` at an `Object?` parameter: §5.1's nullable lifting admits
-// `S?` at `T?` whenever `S` converts to `T`, and a nullable value converts
-// at most to `Object?` — never to `Object`.
-//
-// MEASURED on the rejected commit 54809803d: REJECTED ("no overload of `F`
-// is applicable to these arguments").
-BEZEL_TEST(overload_undecidable_later_argument_10511,
-           nullable_string_reaches_object_param_spec_5_1) {
-    JitResult r = runAot(objectParamProgram("Object?", "var v: string? := \"s\"; ",
-                                            "v"));
     ranWith(r, 0, std::string("2\n"));
 }
