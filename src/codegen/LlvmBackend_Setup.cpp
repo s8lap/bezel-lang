@@ -6927,9 +6927,39 @@ void Emitter::setupBuiltinExceptions() {
         // same byte (its mirrored header puts it at struct slot 8 = byte 64),
         // and its generated Dispose sets that byte; the base disposer below
         // sets the same byte, so the two agree.
+        //
+        // fix-forward #10389 (§22.7 / §28.2, v0.361): a RUNTIME-OWNED instance
+        // is NEVER flagged. §22.7 requires the cached TypeInitializationException
+        // (and the generic-instantiation static-init fault cached the same way)
+        // to be the SAME instance rethrown on every later access of the failed
+        // type; it is marked runtime-owned (bz_exc_mark_runtime_owned) so no
+        // handler reclaims it, but the catch-arm reclaim still dispatches THIS
+        // disposer before its terminal free skips the block. Storing the flag
+        // there made the shared instance read as disposed after the FIRST
+        // catch, so a second catch's `e.InnerException` / `e.ToString()`
+        // raised DisposedAccessException in checked mode — on a program that
+        // never disposes anything, against §28.2's "identical observable
+        // behavior for every program that never uses a disposed instance".
+        // The test lives HERE, not in emitReclaimBlock, because this disposer
+        // is also reached from runtime-side dispose paths and an explicit
+        // `.Dispose()`; one guard at the flag's only writer covers them all.
+        // (The Message/ParamName release above is unchanged by this fix.)
+        llvm::Value* isRO = b.CreateCall(
+            declareC("bz_exc_is_runtime_owned", llvm::Type::getInt8Ty(llvm_),
+                     {ptrTy()}),
+            {excObj}, "ex.ro");
+        auto* setFlagBB = llvm::BasicBlock::Create(
+            llvm_, "ex.setdisposed", builtinExceptionDisposeFn_);
+        auto* doneBB = llvm::BasicBlock::Create(
+            llvm_, "ex.dispose.done", builtinExceptionDisposeFn_);
+        b.CreateCondBr(b.CreateICmpEQ(isRO, b.getInt8(0), "ex.notro"),
+                       setFlagBB, doneBB);
+        b.SetInsertPoint(setFlagBB);
         llvm::Value* dispSlot = b.CreateGEP(
             i8Ty, excObj, b.getInt64(kExcDisposedOffset), "ex.disposed.slot");
         b.CreateStore(llvm::ConstantInt::get(i8Ty, 1), dispSlot);
+        b.CreateBr(doneBB);
+        b.SetInsertPoint(doneBB);
         // CauseChain@kExcCauseOffset is intentionally NOT touched here — see
         // the #811/#1389 note in the no-op disposer's comment above (it is
         // reclaimed at the terminal reclaim site instead, not in this shared,

@@ -1090,8 +1090,38 @@ void Emitter::emitBuiltinExcDisposedGuard(const sema::TypeRef* recvTy,
     llvm::Value* slot = builder_.CreateGEP(
         i8Ty, excObj, builder_.getInt64(kExcDisposedOffset), "cd.excdis.slot");
     llvm::Value* flag = builder_.CreateLoad(i8Ty, slot, "cd.excdis");
-    llvm::Value* disposed = builder_.CreateICmpNE(
-        flag, llvm::ConstantInt::get(i8Ty, 0), "cd.excdisposed");
+    llvm::Value* flagSet = builder_.CreateICmpNE(
+        flag, llvm::ConstantInt::get(i8Ty, 0), "cd.excflag");
+    // fix-forward #10389 (§22.7 / §28.2, v0.361): a RUNTIME-OWNED instance is
+    // never logically disposed. §22.7's cached static-init fault is the SAME
+    // instance rethrown on every later access of the failed type, and every
+    // catch arm that takes it dispatches its disposer (the terminal free is
+    // skipped for it, the dispose is not). bz$exDisposeMsg no longer flags a
+    // runtime-owned instance, but a USER subclass's own generated Dispose
+    // writes the same byte 64, so the entry test itself exempts the
+    // runtime-owned registry too. Without this, a second catch of the cached
+    // instance raised DisposedAccessException on a program that never
+    // disposes anything — §28.2: the two modes "give identical observable
+    // behavior for every program that never uses a disposed instance". The
+    // registry is consulted only when the flag is SET, so the common path
+    // stays one byte load.
+    llvm::BasicBlock* entryBB = builder_.GetInsertBlock();
+    auto* roBB = llvm::BasicBlock::Create(llvm_, "cd.excro", currentFn_);
+    auto* joinBB = llvm::BasicBlock::Create(llvm_, "cd.excjoin", currentFn_);
+    builder_.CreateCondBr(flagSet, roBB, joinBB);
+    builder_.SetInsertPoint(roBB);
+    llvm::Value* isRO = builder_.CreateCall(
+        declareC("bz_exc_is_runtime_owned", llvm::Type::getInt8Ty(llvm_),
+                 {ptrTy()}),
+        {excObj}, "cd.excisro");
+    llvm::Value* notRO = builder_.CreateICmpEQ(
+        isRO, builder_.getInt8(0), "cd.excnotro");
+    builder_.CreateBr(joinBB);
+    builder_.SetInsertPoint(joinBB);
+    llvm::PHINode* disposed = builder_.CreatePHI(
+        builder_.getInt1Ty(), 2, "cd.excdisposed");
+    disposed->addIncoming(builder_.getFalse(), entryBB);
+    disposed->addIncoming(notRO, roBB);
     emitGuardThrow(disposed, "DisposedAccessException");
 }
 

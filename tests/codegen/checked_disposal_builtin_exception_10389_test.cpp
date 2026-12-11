@@ -115,3 +115,137 @@ BEZEL_TEST(codegen_checked_disposal_builtin_exception_10389,
     BEZEL_EXPECT_EQ(r.exitCode, 1);
     BEZEL_EXPECT_EQ(r.stdoutText, std::string("caught\n"));
 }
+
+
+// ── §22.7 / §28.2: the RUNTIME-OWNED cached TypeInitializationException ───
+//
+// fix-forward #10389. §22.7 requires the FIRST TypeInitializationException a
+// failed static initializer raised to be cached and rethrown, the SAME
+// instance, on every later access of the type. The runtime marks that instance
+// RUNTIME-OWNED (bz_exc_mark_runtime_owned) so no catch-arm reclaim frees it —
+// but the catch-arm reclaim still dispatched the built-in exception disposer
+// (bz$exDisposeMsg), and #10389 made that disposer store the per-instance
+// disposed flag. So after the FIRST catch arm the shared cached instance read
+// as disposed, and the SECOND catch's `e.InnerException` raised
+// DisposedAccessException in checked mode — on a program that never disposes
+// anything itself. §28.2: the two modes "give identical observable behavior
+// for every program that never uses a disposed instance".
+//
+// MEASURED (rev-m152 repro p12c_tie3.bzl) on the branch tip before the fix:
+// `iter 0` / `inner static-init`, then `Unhandled exception:
+// System.DisposedAccessException`, exit 70. The pre-#10389 base and this fix
+// print all three iterations and exit 0.
+
+BEZEL_TEST(codegen_checked_disposal_builtin_exception_10389,
+           spec_22_7_cached_tie_rethrow_inner_not_disposed_checked) {
+    JitResult r = runChecked(
+        "module M; "
+        "class S "
+        "  public static readonly V: int := S.Boom(); "
+        "  public static method Boom(): int "
+        "    throw new InvalidOperationException(\"static-init\"); "
+        "  end Boom; "
+        "end S; "
+        "class Program "
+        "  public static method Main(): int "
+        "    var total := 0; "
+        "    for var i in 0..<3 do "
+        "      try "
+        "        total := total + S.V; "
+        "      catch "
+        "        var e: TypeInitializationException => "
+        "          do "
+        "            Console.WriteLine(\"iter \" + i.ToString()); "
+        "            Console.WriteLine(\"inner \" + (if e.InnerException <> null "
+        "              then e.InnerException!.Message else \"NULL\")); "
+        "          end, "
+        "      end try; "
+        "    end for; "
+        "    Console.WriteLine(total); "
+        "    return 0; "
+        "  end Main; "
+        "end Program;");
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText,
+                    std::string("iter 0\ninner static-init\n"
+                                "iter 1\ninner static-init\n"
+                                "iter 2\ninner static-init\n0\n"));
+}
+
+
+// ── §22.7 / §28.2: a GENERIC instantiation's cached static-init fault ──────
+//
+// fix-forward #10389. A generic class's per-instantiation static initializer
+// caches the fault it raised the same way (its own failB site marks it
+// runtime-owned), and the instance is again re-raised on every access. Two
+// writers of the disposed byte must both be neutral for it: the BUILT-IN
+// disposer (an `InvalidOperationException`) and a USER subclass's own
+// generated Dispose (`MyErr`, whose flag shares byte 64), the latter read
+// through an `Exception`-typed receiver, which #10389's entry test guards.
+// MEASURED on the branch tip before the fix (bezelc --checked-disposal): the
+// second catch raised DisposedAccessException, exit 70, in both shapes; the
+// unchecked build ran all iterations. Each row reads `CauseChain` (a guarded
+// member entry) on every iteration.
+
+BEZEL_TEST(codegen_checked_disposal_builtin_exception_10389,
+           spec_22_7_generic_cached_fault_builtin_not_disposed_checked) {
+    JitResult r = runChecked(
+        "module M; "
+        "class G<T> "
+        "  public static readonly V: int := G<T>.Boom(); "
+        "  public static method Boom(): int "
+        "    throw new InvalidOperationException(\"generic-init\"); "
+        "  end Boom; "
+        "end G; "
+        "class Program "
+        "  public static method Main(): int "
+        "    var n := 0; "
+        "    for var i in 0..<50 do "
+        "      try "
+        "        n := n + G<int>.V; "
+        "      catch "
+        "        var e: Exception => "
+        "          do n := n + 1 + e.CauseChain.Count; end, "
+        "      end try; "
+        "    end for; "
+        "    Console.WriteLine(n); "
+        "    return 0; "
+        "  end Main; "
+        "end Program;");
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, std::string("50\n"));
+}
+
+BEZEL_TEST(codegen_checked_disposal_builtin_exception_10389,
+           spec_22_7_generic_cached_fault_user_subclass_not_disposed_checked) {
+    JitResult r = runChecked(
+        "module M; "
+        "class MyErr(message: string): Exception(message) "
+        "end MyErr; "
+        "class G<T> "
+        "  public static readonly V: int := G<T>.Boom(); "
+        "  public static method Boom(): int "
+        "    throw new MyErr(\"user-init\"); "
+        "  end Boom; "
+        "end G; "
+        "class Program "
+        "  public static method Main(): int "
+        "    var n := 0; "
+        "    for var i in 0..<50 do "
+        "      try "
+        "        n := n + G<int>.V; "
+        "      catch "
+        "        var e: Exception => "
+        "          do n := n + 1 + e.CauseChain.Count; end, "
+        "      end try; "
+        "    end for; "
+        "    Console.WriteLine(n); "
+        "    return 0; "
+        "  end Main; "
+        "end Program;");
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, std::string("50\n"));
+}
