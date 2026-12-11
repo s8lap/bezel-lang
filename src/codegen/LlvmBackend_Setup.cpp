@@ -64478,6 +64478,37 @@ void Emitter::collectBorrowingArrayFreeEligible(
 // closures is a separate fix. A `new Array<T>(...)` / alias / materializer
 // initializer is not a CollectionLiteralExpr, so it is not matched (those are
 // handled elsewhere, or carry their own disposal obligation).
+//
+// fix #10557 / §28.9 / §28.11 / §15.4 (v0.361): the BORROWING, bz_array_t-
+// backed COLLECTION-LITERAL heads are not just `Array<T>` — `Stack<T>` and
+// `Queue<T>` (stdlib §4.11) are the same shape, and their literal locals were
+// NEVER reclaimed: the `name-head exactly "Array"` test above declined them,
+// so the `bz_array_t` the literal built was leaked at scope end (measured on
+// `r30-c1`: 184 B / 2 allocations for `var q: Queue<int> := [1, 2];`, the same
+// for `Stack<int>`). The `Array` / `Set` / `Dictionary` literal twins were
+// already reclaimed — this widens the recognizer to the two missing heads.
+//
+// WHY EXACTLY THESE THREE HEADS. All three are `bz_array_t`-backed
+// (`kArrayBackedCollections`) and BORROWING (stdlib §4.11: a borrowing
+// collection never owns its elements), so their scope-end reclaim is the SAME
+// `bz_array_free(backing, elemDisposer)` the `Array` arm already emits, and
+// the per-element disposer derivation in `lowerLocalDecl` reads the element
+// type off the collection's own `genericArgs[0]` — head-independent. The
+// heads this test still DECLINES are declined for cause, not for accident:
+//   * `OwningStack` / `OwningQueue` — the OWNING family: their literal local
+//     is discharged by the ownership pass's auto-drop, so admitting them here
+//     would give the slot TWO scope-end frees;
+//   * `Set` / `OwningSet` / `SortedSet` — hash-backed (`bz_dict_t*`), so their
+//     free is `bz_dict_free`, not `bz_array_free` (they have their own
+//     recognizer, `isBorrowingSetLiteralLocal`, and their own eligibility
+//     set for that reason);
+//   * `LinkedList` / `OwningLinkedList` — `bz_llist_t*-backed
+//     (`isLinkedListTypeName`): a third runtime free again. Issue #7738 is the
+//     LinkedList half and stays a separate defect — a `bz_array_free` over a
+//     `bz_llist_t*` would be a type-confused free, so this test must not
+//     widen to it;
+//   * `FrozenArray` / `OwningBuffer` — no sequence-literal construction form,
+//     so they never reach this recognizer at all.
 bool Emitter::isBorrowingArrayLiteralLocal(const LocalDeclInitView& view) {
     if (view.isUsing || !view.init) return false;
     const sema::TypeRef* rt = nullptr;
@@ -64485,7 +64516,13 @@ bool Emitter::isBorrowingArrayLiteralLocal(const LocalDeclInitView& view) {
     if (!rt) rt = ctx_.exprType(*view.init);
     if (!rt || rt->kind != sema::TypeRef::Kind::Named || rt->declaration)
         return false;
-    if (builtinTypeName(rt) != "Array") return false;
+    // fix #10557 (§28.9 / §28.11 / §15.4, v0.361): the borrowing array-backed
+    // literal heads — `Array<T>` (#1871) plus `Stack<T>` / `Queue<T>`
+    // (stdlib §4.11). See the header comment above for why exactly these
+    // three, and why `OwningStack` / `OwningQueue` / the hash-backed and
+    // linked-list families stay out.
+    const std::string_view head = builtinTypeName(rt);
+    if (head != "Array" && head != "Stack" && head != "Queue") return false;
     auto* lit = dynamic_cast<const ast::CollectionLiteralExpr*>(
         view.init);
     if (!lit || lit->isDict) return false;
