@@ -20,7 +20,7 @@
 //       public method Xyz(): int => 1;
 //     end;
 //     ...
-//     var s: Stream := new FileStream("/tmp/x.bin", FileMode.Open);
+//     var s: Stream := new FileStream("x.bin", FileMode.Open);
 //     var v := s.Xyz();
 //
 // MEASURED on the base (r30-c1 @ 0d768ee4d, `bezelc`): the access is
@@ -112,7 +112,7 @@ const char* kStreamTypedLoop =
     "    var i := 0;\n"
     "    while i < 200 do\n"
     "      using var s: Stream := "
-    "new FileStream(\"/tmp/x.bin\", FileMode.Open);\n"
+    "new FileStream(\"x.bin\", FileMode.Open);\n"
     "      total := total + s.Xyz();\n"
     "      i := i + 1;\n"
     "    end;\n"
@@ -129,7 +129,7 @@ const char* kFileStreamTypedLoop =
     "    var i := 0;\n"
     "    while i < 200 do\n"
     "      using var fs: FileStream := "
-    "new FileStream(\"/tmp/x.bin\", FileMode.Open);\n"
+    "new FileStream(\"x.bin\", FileMode.Open);\n"
     "      total := total + fs.Xyz();\n"
     "      i := i + 1;\n"
     "    end;\n"
