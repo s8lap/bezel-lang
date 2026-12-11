@@ -39855,6 +39855,76 @@ static bool isBareTypeParamRef(const TypeRef* t) {
            !t->astNode->aliasQualifiedBuiltin && t->genericArgs.empty();
 }
 
+// fix-forward #10512 (§8.1 / §8.3 / §9.2 / §14.2, v0.361): does this call
+// reach the OBJECT SLOT's `Equals` — the member that FILLS the `Object` slot
+// of a record that lists `IEquatable<Self>`?
+//
+// §9.2: "On every value kind the `Equals` is the one taking the kind's own
+// type ... declared `override` or plain, the two spellings declaring one
+// member: the one member that fills the kind's `Object` slot"; "An interface
+// member at that signature ... is satisfied by the kind's own member for that
+// slot, declared or generated" (§14.2). stdlib §2.9: "Records implement this
+// implicitly" — the generated member is the one that answers
+// `IEquatable<Self>`. So the `Equals` a record listing `IEquatable<Self>`
+// resolves to IS the record's own member filling the `Object` slot, and the
+// argument that reaches it reaches the SLOT.
+//
+// §8.3 on that slot: "To §22.6 the member is one candidate, applicable at
+// every argument"; "Through the slot an argument that is not a `C`, `null`
+// included, compares unequal without the body running, so a `C?`- or
+// `Object?`-typed argument reaches the member the same way" (§9.2 says the
+// same of a value kind: "Through the slot — a boxed receiver, or `Object`'s
+// surface reached with an argument that is not a `T`, `null` included — the
+// member runs only on a `T` payload and any other argument compares unequal
+// without the body running"). The argument is therefore NOT converted to the
+// record's own type: the slot's parameter is the universal one (§8.1:
+// `Equals(other: Object?)`), and a value kind's member is reached through it.
+//
+// THE DEFECT THIS RESTORES. fix #10512 taught `substituteMemberType` to walk
+// the INTERFACE chain, so the inherited `IEquatable<T>.Equals(other: T)` is
+// now substituted at the receiver to the record's own type. That is the right
+// member SIGNATURE — but the member the CALL reaches is the slot's, whose
+// parameter is the universal one. With the substituted VALUE-typed parameter
+// in place, the §3/§5.1 rule ("an `Object` does not implicitly convert to a
+// value type") refused `p.Equals(o)` at `o: Object` — a program that compiled
+// and ran on the base (MEASURED on r30-c1: exit 0) and that the UNLISTED
+// record's own slot member still admits.
+//
+// SCOPE — the three shapes that stay out, each for its own reason:
+//   * a CLASS's own `Equals(other: C)` (§8.3's own-typed spelling on a
+//     reference type): the compiler lowers THAT member with a `C` parameter,
+//     so the slot's universal parameter is not its parameter — the call keeps
+//     its §5.1 check (and it was refused before #10512 too);
+//   * a record that DECLARES its own `Equals`: the callee is then the
+//     record's member, not the interface's — the declaring type is the record
+//     and not the built-in `IEquatable`;
+//   * an INTERFACE-typed receiver (`e: IEquatable<Point>`): the member there
+//     is the interface's own declaration and its parameter is the interface's
+//     `T`; the slot's own-typed spelling is spelled at the RECEIVER's own
+//     type, and an interface receiver has none.
+static bool callReachesSynthesizedObjectSlotEquals(
+    const SemaContext& ctx, const ast::MethodDecl* md, TypeSymbol* classParent,
+    const ast::Expr* classTarget) {
+    if (!md || md->name != "Equals" || md->params.size() != 1)
+        return false;
+    // The built-in `IEquatable<T>` — the one interface whose `Equals` a
+    // record's synthesized witness answers (stdlib §2.9). Read by IDENTITY:
+    // a user interface named `IEquatable` is a different declaration. The
+    // NON-creating lookup is the right one here: the cache is populated when
+    // the record's base clause `IEquatable<Self>` resolved, which happens
+    // before any call is type-checked, and the creating form would push into
+    // `symbols_` (a push_back can reallocate).
+    const TypeSymbol* ieq = ctx.builtinInterfaceSymIfCached("IEquatable");
+    if (!ieq || classParent != ieq) return false;
+    // The RECEIVER must be the record itself.
+    if (!classTarget) return false;
+    const TypeRef* recvTy = ctx.exprType(*classTarget);
+    if (!recvTy || recvTy->kind != TypeRef::Kind::Named ||
+        !recvTy->declaration)
+        return false;
+    return recvTy->declaration->kind == ast::TypeDeclKind::Record;
+}
+
 // Slices T5/T6/T7: shared check of an argument list against a parameter
 // list — §22.5 binding (positional then named, arity, no-duplicate,
 // required-supplied), then per-argument assignability over the bound
@@ -39938,6 +40008,15 @@ void ExprTC::checkArgsAgainstParams(
     if (classParent)
         for (auto* cgp : classParent->genericParams)
             if (cgp) calleeFreeParamNames.erase(cgp->name);
+    // fix-forward #10512 (§8.1 / §8.3 / §9.2, v0.361): the OBJECT SLOT's
+    // `Equals` — the member that fills the `Object` slot of a record that
+    // lists `IEquatable<Self>` — takes the SLOT's argument, not the
+    // interface's own-typed one (the helper's header states the rule and the
+    // three shapes that stay out of it). The check below therefore reads the
+    // parameter as `Object?` for that member, exactly as the UNLISTED
+    // record's own slot member is checked.
+    const bool objectSlotEquals = callReachesSynthesizedObjectSlotEquals(
+        ctx_, calleeMethodDecl, classParent, classTarget);
     // per §5.1: each bound argument must be assignable to its parameter.
     // Iterate in parameter order so a reordered named-arg call checks each
     // argument against the parameter it actually fills.
@@ -40277,6 +40356,21 @@ void ExprTC::checkArgsAgainstParams(
             !(isBareTypeParamRef(assignTargetTy) &&
               calleeMethodGenericParamNames.count(assignTargetTy->headName())))
             assignTargetTy = substituteReturnType(assignTargetTy, *inferredSubst);
+        // fix-forward #10512 (§8.1 / §8.3 / §9.2, v0.361): the OBJECT
+        // SLOT's parameter — `Object?` (§8.1's `Equals(other: Object?)`), the
+        // parameter of the member the call actually reaches (the record's own
+        // member filling the `Object` slot). §8.3: the slot's member "is one
+        // candidate, applicable at every argument"; "Through the slot an
+        // argument that is not a `C`, `null` included, compares unequal
+        // without the body running, so a `C?`- or `Object?`-typed argument
+        // reaches the member the same way". The argument is therefore NOT
+        // converted to the record's own type — which is what fix #10512's
+        // interface-chain substitution produced, and what the §3/§5.1 "an
+        // `Object` does not implicitly convert to a value type" rule then
+        // refused.
+        if (objectSlotEquals)
+            assignTargetTy =
+                ctx_.primitiveTypeRef(PrimitiveType::Object, /*nullable=*/true);
         // fix #6998 review: a call argument admits `Range<T>` ->
         // `IEnumerable<T>`; a record field / choice payload does not (#7029).
         RangeIEnumSite rangeSite(
