@@ -3320,6 +3320,36 @@ const sema::TypeRef* Emitter::recordMemberType(const sema::Symbol* m) {
 // declared member. // per stdlib §3.1 / §8.5 / §18.5
 llvm::Value* Emitter::emitStringBuilderToString(llvm::Value* sb) {
     if (!sb || !sb->getType()->isPointerTy()) return nullptr;
+    // fix #10390 (§28.2, v0.361): the §28.2 member-ENTRY backstop. §28.2:
+    // "any instance member access on a logically-disposed instance — an
+    // instance method call …, a property or indexer accessor invocation, or a
+    // field access through the reference — raises DisposedAccessException".
+    //
+    // The builder IS a `bz_array_t` (its parts list), so the flag is the
+    // array header's `disposed` byte — the very byte `bz_array_is_disposed`
+    // reads, the same helper the collection family's member guard uses
+    // (LlvmBackend_Calls.cpp's `isArr` block). This is the ONE funnel every
+    // rendering of a builder's content reaches: the member call
+    // `sb.ToString()` (stdlib §3.1's declared member) and the §18.5
+    // interpolation hole `$"{sb}"` (which "formats via the value's ordinary
+    // ToString()"), so one guard covers both spellings of the one operation.
+    //
+    // Without it the read reached a DISPOSED builder's parts — whose data
+    // buffer the disposal already freed — and the render was a use-after-free
+    // (SIGSEGV in bz_sb_content_cps) rather than the deterministic fault the
+    // mode exists to produce.
+    //
+    // CHECKED MODE ONLY: §28.2 — "implementations are expected to omit it
+    // entirely in unchecked builds", where use-after-dispose is undefined
+    // behaviour.
+    if (checkedDisposal_) {
+        auto* i8Ty = llvm::Type::getInt8Ty(llvm_);
+        auto* isFn = declareC("bz_array_is_disposed", i8Ty, {ptrTy()});
+        llvm::Value* flag = builder_.CreateCall(isFn, {sb}, "cd.sbdis");
+        llvm::Value* disposed = builder_.CreateICmpNE(
+            flag, llvm::ConstantInt::get(i8Ty, 0), "cd.sbdisposed");
+        emitGuardThrow(disposed, "DisposedAccessException");
+    }
     // fix #7229 (spec §4.6 / stdlib §3.1, v0.344): the builder's content is
     // flattened in the CODE-POINT domain and packed at ONE width — the
     // narrowest that fits the largest code point in the value (§4.6) — and the

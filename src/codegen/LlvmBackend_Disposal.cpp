@@ -5025,10 +5025,36 @@ bool Emitter::emitVtablelessBuiltinRelease(std::string_view bn,
     switch (classifyVtablelessBuiltinRelease(bn)) {
     // stdlib §3.1 / #1185: a StringBuilder IS a `bz_array_t*` of string parts
     // and owns a +1 per part; the string-element release thunk discharges each.
+    //
+    // fix #10390 (§28.2, v0.361): in CHECKED disposal mode the release
+    // QUARANTINES the header instead of freeing it. §28.2: "the split between
+    // logical disposal and physical reclamation (§28.12) gives the
+    // implementation latitude to defer reclaiming a disposed instance's memory
+    // in checked mode (quarantine, delayed free) so that the flag remains
+    // readable after disposal".
+    //
+    // WHY IT MATTERS HERE, and why this arm was the wrong one. The builder's
+    // header IS a `bz_array_t`, and the header's `disposed` byte is what the
+    // §28.2 member-entry guard reads — but the guard can only read it if the
+    // header SURVIVES the disposal. `bz_array_free` frees the header, so a
+    // later member access on the builder read FREED memory: `sb.Dispose();`
+    // followed by `alias.ToString()` SIGSEGV'd in bz_sb_content_cps (the
+    // freed header's `data` pointer), where the mode's whole purpose is to
+    // turn that use-after-dispose into a deterministic
+    // DisposedAccessException. `bz_array_mark_disposed` is the collection
+    // family's checked-mode release (the same one the explicit-`Dispose()`
+    // arm of every array-backed collection uses —
+    // LlvmBackend_Calls2.cpp): it runs the element disposal, frees the DATA
+    // buffer, sets `disposed = 1` and LEAVES the header alive for the flag
+    // test. Unchecked mode keeps the immediate free — use-after-dispose is
+    // undefined there (§28.2's checked/unchecked split).
     case VtablelessBuiltinReleaseArm::StringBuilder: {
         llvm::Value* disp = stringElementReleaseThunk();
+        const char* freeName = checkedDisposal_
+            ? "bz_array_mark_disposed"
+            : "bz_array_free";
         builder_.CreateCall(
-            declareC("bz_array_free", llvm::Type::getVoidTy(llvm_),
+            declareC(freeName, llvm::Type::getVoidTy(llvm_),
                      {ptrTy(), ptrTy()}),
             {recv, disp ? disp
                         : llvm::cast<llvm::Value>(
