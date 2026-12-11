@@ -487,6 +487,9 @@ void injectStdlibPrelude(ast::SourceFile& unit) {
 // fix #7680 (stdlib §2.5 / §7.1-§7.2, spec §2.8.3 rule 3, v0.355): make the
 // auto-imported stdlib prelude ENUMS one type across modules.
 //
+// fix #10514 (stdlib §2.20 / §9 / §19, v0.361): the same for the auto-imported
+// stdlib prelude CHOICE (`Result<T, E>`) — see the choice paragraph below.
+//
 // WHY. The driver injects the stdlib prelude declarations into EVERY
 // compilation unit (`injectStdlibPrelude` above), so every module parses its
 // own copy of `DayOfWeek` / `DateTimeKind` (stdlib §2.5) and of
@@ -537,10 +540,42 @@ void injectStdlibPrelude(ast::SourceFile& unit) {
 // `src/module/ModuleLoader.cpp`'s `Loader::convert`), which is outside this
 // lane's grant; the shape is measured as row r15 in the handback.
 //
-// The prelude CHOICE (`Result<T, E>`, stdlib §2.20) is NOT bound here: it is
-// not an enum, and its cross-module identity is a separate question (the
-// choice's cases are matched, not compared) — measured as row r11.
-void bindImportedPreludeEnums(sema::SemaContext& ctx) {
+// The prelude CHOICE (`Result<T, E>`, stdlib §2.20) IS bound here, and for
+// the SAME reason the ENUMS are (#10514, §2.20 / §9 / §19, v0.361).
+//
+// THE DEFECT #10514 MEASURED. `module Lib; public record RS(r: Result<int,
+// string>)` exported to an importer left the imported `Result<int, string>`
+// reference UNBOUND: the loader's `lookupNamed` cannot find "Result" (the
+// prelude decl is not exported — `ModuleMetadataBuilder` skips an
+// `isSynthesizedPrelude` type), so the reference arrives with
+// `declaration == nullptr` and `importedName == "Result"`, and
+// `Emitter::lowerTypeRef` has no arm for it: it falls through every one to
+// the `i32` placeholder. The importer therefore laid the imported record's
+// component out in FOUR bytes where the exporter's concrete generic choice
+// `Result<int, string>` is SIXTEEN (`{i32 tag, {i32} ok, {ptr} error}`), and
+// the importer's own 16-byte store of the `Result<int, string>.Ok(i)` argument
+// overflowed its own 4-byte slot — ASan: "stack-buffer-overflow WRITE of size
+// 16" at the importer's construction site, in a program whose single-module
+// twin is clean.
+//
+// THE FIX. Bind the imported reference to the importing module's OWN copy of
+// the prelude choice — the very symbol its own `Result<int, string>.Ok(1)`
+// resolves to — so the two are ONE type (§2.8.3 rule 3, and stdlib §2.20's
+// ONE `Result<T, E>`): the importer's layout is then the exporter's layout,
+// byte for byte, because both are the same declaration lowered under the same
+// substitution.
+//
+// The ARITY is checked, because the prelude choice is GENERIC: a reference
+// that fixes a different number of type arguments is not this choice (and an
+// ill-formed one is the exporting module's to report — Appendix C.1).
+//
+// THE LIMIT THIS SEAM CANNOT CROSS is the one above, unchanged: the artifact
+// interface carries a type by its QUALIFIED NAME only, so a dependency that
+// declares its OWN non-exported type named `Result` is indistinguishable on
+// the wire from the dependency's own prelude copy. This binding then re-types
+// that reference as the stdlib choice, where the pre-fix compiler left it
+// opaque.
+void bindImportedPreludeTypes(sema::SemaContext& ctx) {
     sema::ModuleSymbol* mod = ctx.module();
     if (!mod) return;
     // The imported symbols, once. `hasImports()` is NOT the gate: a dependency
@@ -548,18 +583,23 @@ void bindImportedPreludeEnums(sema::SemaContext& ctx) {
     // yet its extension members' signatures carry types too.
     std::vector<sema::Symbol*> imported = ctx.importedSymbols();
     if (imported.empty()) return;
-    // The prelude enums THIS module carries. `isSynthesizedPrelude` is the
+    // The prelude types THIS module carries. `isSynthesizedPrelude` is the
     // marker (the same one `ExprTypecheck_Calls.cpp`'s DateTime property and
     // `LlvmBackend_impl.hpp`'s §8.5 rendering read), so a USER type of the
     // same name is never mistaken for the stdlib one.
     std::unordered_map<std::string_view, sema::TypeSymbol*> preludeEnums;
+    // The prelude CHOICE (`Result<T, E>`, stdlib §2.20) — #10514's half of
+    // the same seam (see the declaration comment).
+    std::unordered_map<std::string_view, sema::TypeSymbol*> preludeChoices;
     for (sema::Symbol* child : mod->children) {
         auto* ts = dynamic_cast<sema::TypeSymbol*>(child);
         if (!ts || !ts->isSynthesizedPrelude) continue;
-        if (ts->kind != ast::TypeDeclKind::Enum) continue;
-        preludeEnums.emplace(ts->name, ts);
+        if (ts->kind == ast::TypeDeclKind::Enum)
+            preludeEnums.emplace(ts->name, ts);
+        else if (ts->kind == ast::TypeDeclKind::Choice)
+            preludeChoices.emplace(ts->name, ts);
     }
-    if (preludeEnums.empty()) return;
+    if (preludeEnums.empty() && preludeChoices.empty()) return;
 
     // Every type an IMPORTED signature carries: a method's return type, a
     // member's type, a formal's type, a choice payload's type and a base
@@ -614,6 +654,17 @@ void bindImportedPreludeEnums(sema::SemaContext& ctx) {
                     // eagerly: every reader that prefers `declaration` and
                     // falls back to `importedName` sees one consistent state.
                     t->importedName = std::string_view{};
+                } else {
+                    // #10514: the prelude CHOICE, bound the same way. The
+                    // ARITY must match: the prelude choice is generic, so a
+                    // reference that fixes a different number of type
+                    // arguments is not this choice.
+                    auto cit = preludeChoices.find(t->importedName);
+                    if (cit != preludeChoices.end() &&
+                        t->genericArgs.size() == cit->second->genericArity) {
+                        t->declaration = cit->second;
+                        t->importedName = std::string_view{};
+                    }
                 }
             }
             for (sema::TypeRef* arg : t->genericArgs) pending.push_back(arg);
@@ -678,14 +729,15 @@ std::vector<SourceLocation> collectScopedAwaitBindSites(
                                              &failedPath, rootName))
             return sites;   // the real run reports it; stay silent here
     }
-    // fix #7680 (stdlib §2.5 / §7.1-§7.2, spec §2.8.3 rule 3, v0.355): the
-    // stdlib prelude enums are ONE type program-wide, so an imported
-    // reference to one binds to this module's own copy of it. After the
-    // loader (which is what leaves such a reference unbound), before type
-    // resolution (which is what reads the bound symbol). This scratch run
-    // mirrors compileExecutableObject's phase sequence verbatim, so the bind
-    // belongs here too.
-    bindImportedPreludeEnums(ctx);
+    // fix #7680 (stdlib §2.5 / §7.1-§7.2, spec §2.8.3 rule 3, v0.355) and
+    // fix #10514 (stdlib §2.20 / §9 / §19, v0.361): the stdlib prelude types
+    // are ONE type program-wide, so an imported reference to one binds to
+    // this module's own copy of it. After the loader (which is what leaves
+    // such a reference unbound), before type resolution (which is what reads
+    // the bound symbol). This scratch run mirrors
+    // compileExecutableObject's phase sequence verbatim, so the bind belongs
+    // here too.
+    bindImportedPreludeTypes(ctx);
     sema::resolveTypes(*unit, ctx);
     // fix #10593 (§12.10 / §2.6, v0.361): the §12.10 circular-inheritance
     // refusal is FATAL — see the comment at compileExecutableObject's own
@@ -1200,12 +1252,13 @@ CompileResult Driver::compileExecutableObject(
                 return CompileResult{false, 1};
             }
         }
-        // fix #7680 (stdlib §2.5 / §7.1-§7.2, spec §2.8.3 rule 3, v0.355): the
-        // stdlib prelude enums are ONE type program-wide, so an imported
-        // reference to one binds to this module's own copy of it. After the
-        // loader (which is what leaves such a reference unbound), before type
-        // resolution (which is what reads the bound symbol).
-        bindImportedPreludeEnums(semaCtx);
+        // fix #7680 (stdlib §2.5 / §7.1-§7.2, spec §2.8.3 rule 3, v0.355) and
+        // fix #10514 (stdlib §2.20 / §9 / §19, v0.361): the stdlib prelude
+        // types are ONE type program-wide, so an imported reference to one
+        // binds to this module's own copy of it. After the loader (which is
+        // what leaves such a reference unbound), before type resolution (which
+        // is what reads the bound symbol).
+        bindImportedPreludeTypes(semaCtx);
         sema::resolveTypes(*unit, semaCtx);
         // fix #10593 (§12.10 / §2.6, v0.361): the §12.10 circular-inheritance
         // refusal is FATAL, and the front-end STOPS at it.
@@ -1420,12 +1473,13 @@ CompileResult Driver::compileObject(const std::string& path,
                 return CompileResult{false, 1};
             }
         }
-        // fix #7680 (stdlib §2.5 / §7.1-§7.2, spec §2.8.3 rule 3, v0.355): the
-        // stdlib prelude enums are ONE type program-wide, so an imported
-        // reference to one binds to this module's own copy of it. After the
-        // loader (which is what leaves such a reference unbound), before type
-        // resolution (which is what reads the bound symbol).
-        bindImportedPreludeEnums(semaCtx);
+        // fix #7680 (stdlib §2.5 / §7.1-§7.2, spec §2.8.3 rule 3, v0.355) and
+        // fix #10514 (stdlib §2.20 / §9 / §19, v0.361): the stdlib prelude
+        // types are ONE type program-wide, so an imported reference to one
+        // binds to this module's own copy of it. After the loader (which is
+        // what leaves such a reference unbound), before type resolution (which
+        // is what reads the bound symbol).
+        bindImportedPreludeTypes(semaCtx);
         sema::resolveTypes(*unit, semaCtx);
         // fix #10593 (§12.10 / §2.6, v0.361): the §12.10 circular-inheritance
         // refusal is FATAL and the front-end STOPS at it — see
