@@ -15372,6 +15372,40 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
     }
     if (!enumTyRef) return false;
 
+    // fix #10027 (spec §14.1, §14.2, §29.2, stdlib §5, v0.361): the ELEMENT
+    // type of the source's `GetEnumerator` at the SOURCE's OWN instantiation
+    // (§14.1) — the `IEnumerator<E>` argument with the source's bindings
+    // applied. A GENERIC source at a concrete instantiation
+    // (`AbsG<string>`) DECLARES `IEnumerator<T>`; read off the declaration,
+    // `T` is the class's OPEN parameter and lowers to the `i32` PLACEHOLDER
+    // (the very erasure #9838's own note names), so every element type read
+    // from it was the placeholder: the loop variable's slot was an `i32` and
+    // the body read the string pointer's low 32 bits (MEASURED
+    // `1936879984`), and an `IEnumerator<int>` class in the same module was
+    // admitted as this source's enumerator class (its `Current` lowers to the
+    // placeholder too) and driven over the string loop.
+    //
+    // The DECLARED return type stays the authority for a DISPATCHED
+    // `GetEnumerator` (an `abstract` / `virtual` / `override` one runs a
+    // concrete override's body): the override's return type must match the
+    // declaration's, so the element type the loop drives is the declared one
+    // at the source's instantiation. Only the BODY of a dispatched method
+    // belongs to another class — which is why `enumSourceInstSubst` refuses
+    // to specialize one, and why the bindings are read here with that
+    // refusal lifted.
+    sema::TypeRef* enumElemRef = nullptr;
+    if (!enumTyRef->genericArgs.empty() && enumTyRef->genericArgs[0])
+        enumElemRef = enumTyRef->genericArgs[0];
+    if (enumElemRef) {
+        EnumInstSubst srcInst = enumSourceInstSubst(
+            ts, iterTy, getEnumSym, /*allowDispatched=*/true);
+        if (srcInst.active()) {
+            const sema::TypeRef* sub =
+                substituteTypeRefLocal(enumElemRef, srcInst.sm);
+            if (sub) enumElemRef = const_cast<sema::TypeRef*>(sub);
+        }
+    }
+
     // Try to get the concrete TypeSymbol from the return type's declaration.
     auto* enumTs = (enumTyRef->kind == sema::TypeRef::Kind::Named)
                    ? enumTyRef->declaration : nullptr;
@@ -15424,9 +15458,10 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
             return hasMoveNext && hasCurrent;
         };
         // fix #9858: the element type is the `IEnumerator<T>` head's argument.
+        // fix #10027: at the SOURCE's own instantiation (§14.1), so a generic
+        // source read at a concrete instantiation names its own element type.
         llvm::Type* candElemTy = nullptr;
-        if (!enumTyRef->genericArgs.empty() && enumTyRef->genericArgs[0])
-            candElemTy = lowerTypeRef(enumTyRef->genericArgs[0]);
+        if (enumElemRef) candElemTy = lowerTypeRef(enumElemRef);
         std::vector<const sema::TypeSymbol*> cands;
         EnumCandidateInfo candInfo;
         if (!structurallyIsEnumerator(ts))
@@ -15568,9 +15603,8 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
              t = baseClassOf(t))
             if (!t->genericParams.empty()) rootGenericChain = true;
         if (rootGenericChain) {
-            llvm::Type* rootElemTy2 =
-                (!enumTyRef->genericArgs.empty() && enumTyRef->genericArgs[0])
-                    ? lowerTypeRef(enumTyRef->genericArgs[0]) : nullptr;
+            llvm::Type* rootElemTy2 = enumElemRef ? lowerTypeRef(enumElemRef)
+                                                  : nullptr;
             EnumArmCallee mnC, curC;
             if (!rootElemTy2 ||
                 !enumeratorRootCallees(root, rootElemTy2, mnC, curC))
@@ -15583,8 +15617,7 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
         if (r.currentProp) {
             auto it = propGetSlot_.find(r.currentProp);
             llvm::Type* rootElemTy =
-                (!enumTyRef->genericArgs.empty() && enumTyRef->genericArgs[0])
-                    ? lowerTypeRef(enumTyRef->genericArgs[0]) : nullptr;
+                enumElemRef ? lowerTypeRef(enumElemRef) : nullptr;
             if (it != propGetSlot_.end() && rootElemTy) {
                 r.slotCurrent.slot = it->second;
                 r.slotCurrent.ty =
@@ -15993,6 +16026,14 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
     }
 
     // Determine the loop variable's element type.
+    // fix #10027 (spec §14.1, §29.2, v0.361): the element type is read at the
+    // SOURCE's own instantiation (§14.1) — the `IEnumerator<E>` argument with
+    // the source's bindings applied — so a GENERIC source read at a concrete
+    // instantiation names its own element type (`string`) and not the class's
+    // OPEN parameter, which lowers to the `i32` PLACEHOLDER. The fallback
+    // below then has nothing to overwrite: a `string` element lowers to
+    // `ptrTy()`, which the fallback's own `ga != ptrTy()` guard declines to
+    // replace.
     llvm::Type* elemTy = ptrTy();  // default: reference type
     if (currentSym) {
         auto* curDecl = dynamic_cast<const ast::MethodDecl*>(currentSym->decl);
@@ -16010,11 +16051,12 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
     // fix #9907: a checked set's `enumTs` only names the loop's shape (it may
     // be a generic class whose `Current` is its parameter); every arm's
     // `Current` lowers to the `IEnumerator<T>` head's argument.
-    if (mcChecked && !enumTyRef->genericArgs.empty() && enumTyRef->genericArgs[0])
-        if (llvm::Type* ga = lowerTypeRef(enumTyRef->genericArgs[0])) elemTy = ga;
+    // fix #10027: that argument at the SOURCE's own instantiation (§14.1).
+    if (mcChecked && enumElemRef)
+        if (llvm::Type* ga = lowerTypeRef(enumElemRef)) elemTy = ga;
     // Fall back to first generic arg of enumerator's return type.
-    if (elemTy == ptrTy() && !enumTyRef->genericArgs.empty() && enumTyRef->genericArgs[0]) {
-        llvm::Type* ga = lowerTypeRef(enumTyRef->genericArgs[0]);
+    if (elemTy == ptrTy() && enumElemRef) {
+        llvm::Type* ga = lowerTypeRef(enumElemRef);
         if (ga != ptrTy()) elemTy = ga;
     }
 

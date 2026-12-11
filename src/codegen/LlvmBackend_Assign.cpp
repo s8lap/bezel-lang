@@ -18607,14 +18607,24 @@ bool Emitter::isDispatchedUserMethod(const sema::MethodSymbol* ms) {
 // source's `GetEnumerator` runs under at the instantiation `srcTy` names;
 // inactive when `srcTy` is absent, is not the source class, or names an
 // argument that is still an open type parameter.
+//
+// fix #10027 (spec §14.1, §14.2, §29.2, stdlib §5, v0.361): `allowDispatched`
+// lifts the "a dispatched method has no body to specialize" refusal for the
+// BINDINGS alone. The refusal is right for the BODY — a dispatched
+// `GetEnumerator` runs a concrete override's body, not this one's — but the
+// source's own instantiation still binds the DECLARED return type's element
+// parameter (`AbsG<string>` declares `GetEnumerator(): owned IEnumerator<T>`),
+// and the element type the loop drives is read from that declaration. A
+// caller that wants the bindings for the TYPE passes true.
 Emitter::EnumInstSubst Emitter::enumSourceInstSubst(
     const sema::TypeSymbol* srcTs, const sema::TypeRef* srcTy,
-    sema::MethodSymbol* getEnumSym) {
+    sema::MethodSymbol* getEnumSym, bool allowDispatched) {
     EnumInstSubst srcInst;
     if (srcTy && srcTy->kind == sema::TypeRef::Kind::Named &&
         srcTy->declaration == srcTs && getEnumSym->parent &&
         !getEnumSym->parent->genericParams.empty() &&
-        !isDispatchedUserMethod(getEnumSym) && !ctx_.isImported(srcTs)) {
+        (allowDispatched || !isDispatchedUserMethod(getEnumSym)) &&
+        !ctx_.isImported(srcTs)) {
         EnumInstSubst is;
         bool ok = true;
         if (getEnumSym->parent == srcTs) {

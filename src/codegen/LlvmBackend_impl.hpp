@@ -17050,9 +17050,19 @@ private:
     // A dispatched (`virtual` / `override` / `abstract`) or imported method
     // has no body to specialize.
     static bool isDispatchedUserMethod(const sema::MethodSymbol* ms);
+    // fix #10027 (spec §14.1, §14.2, §29.2, stdlib §5, v0.361): `allowDispatched`
+    // lifts the "a DISPATCHED `GetEnumerator` has no body to specialize"
+    // refusal for the BINDINGS alone. The refusal is right for the BODY (a
+    // dispatched method runs a concrete override's body, not this one's), but
+    // the source's own instantiation still binds the DECLARED return type's
+    // element parameter — `AbsG<string>` declares `GetEnumerator(): owned
+    // IEnumerator<T>`, and at that instantiation the declared element type is
+    // `string`. A caller that wants the bindings for the TYPE (not for a
+    // body) passes true.
     EnumInstSubst enumSourceInstSubst(const sema::TypeSymbol* srcTs,
                                       const sema::TypeRef* srcTy,
-                                      sema::MethodSymbol* getEnumSym);
+                                      sema::MethodSymbol* getEnumSym,
+                                      bool allowDispatched = false);
     EnumInstSubst enumEnumeratorInstSubst(const sema::TypeSymbol* enumTs,
                                           const sema::TypeSymbol* srcTs,
                                           const EnumInstSubst& srcInst,
