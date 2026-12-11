@@ -105,6 +105,18 @@ IFACE_RE = re.compile(
 # them on the lines below the declaration).
 WHERE_CONT_RE = re.compile(r"^\s+where\b")
 
+# A `where` clause at the START of a continuation line: the header's
+# CONSTRAINT region, which Appendix A.3 places AFTER the extension clause.
+WHERE_CLAUSE_RE = re.compile(r"where\b")
+
+# The BINDING colon of a constraint clause: Appendix A.3's
+# `GenericConstraints ::= "where" Identifier ":" Constraint ("," Constraint)* ","?"`.
+# A Type is a qualified name with optional generic arguments
+# (`Type ::= TypeNoNullable "?"?`), so a Type never carries a colon: every
+# OTHER colon in the constraint region is an extension clause that FOLLOWS
+# the constraint.
+CONSTRAINT_BIND_RE = re.compile(r"\bwhere\s+[A-Za-z_][A-Za-z0-9_]*\s*:")
+
 # A numbered stdlib section heading — `### 4.2 Owning collection interfaces`.
 SECTION_RE = re.compile(r"^#{3,4}\s+(\d+\.\d+)\b")
 
@@ -190,6 +202,12 @@ def header_continues(header, nxt):
     STARTS with a `,` continues the list (#10279). The `":" in h` guard keeps
     the "no extension clause yet" shape (a comma with no `:`) out of the
     join, so it stays a no-base-list declaration.
+
+    A `where` clause is part of the header too (#10284): the header's
+    CONSTRAINT region follows the extension clause, so the join must REACH
+    it — and reach what comes after it — or the extension clause that
+    follows a constraint is never seen and is dropped silently. The join
+    stops at a `where` line no more.
     """
     h = header.rstrip()
     s = nxt.strip()
@@ -203,7 +221,40 @@ def header_continues(header, nxt):
         return True
     if s.startswith(",") and ":" in h:
         return True
+    if WHERE_CLAUSE_RE.match(s):
+        return True
     return False
+
+
+def _extension_clause_in_constraints(text):
+    """The extension clause that FOLLOWS a constraint, or None.
+
+    Appendix A.3 puts `Inheritance?` BEFORE `GenericConstraints*`:
+
+        InterfaceDecl ::= Visibility? "interface" Identifier GenericParams?
+                          Inheritance? GenericConstraints*
+                          InterfaceMember* "end" Identifier? ";"
+
+    so the constraint region holds the BINDING colon of each `where` clause
+    and nothing else — a Type is a qualified name with optional generic
+    arguments, so it never carries a colon. Any other colon is an extension
+    clause that follows the constraint: a shape the grammar does not admit
+    and the compiler REJECTS (MEASURED: `expected 'method', 'property',
+    'event', or 'static method'/'static operator' in interface body`).
+
+    Returns the offending text, or None when the constraint region is a legal
+    one.
+    """
+    pos = 0
+    while True:
+        m = CONSTRAINT_BIND_RE.search(text, pos)
+        if not m:
+            tail = text[pos:]
+            return tail if ":" in tail else None
+        head = text[pos:m.start()]
+        if ":" in head:
+            return head
+        pos = m.end()
 
 
 def _char_literal_end(ln, i):
@@ -554,7 +605,35 @@ def parse_declarations(text, what="the stdlib document"):
         header = rest
         wm = re.search(r"\bwhere\b", header)
         if wm:
+            # The header's CONSTRAINT region follows the extension clause
+            # (Appendix A.3: `Inheritance?` precedes `GenericConstraints*`),
+            # so the extension clause is what comes BEFORE the `where` and
+            # the constraint region is what comes after it. The region is a
+            # CONSTRAINT, not an extension clause, and the compiler reads it
+            # as one: `Parser::parseInheritance` runs BEFORE
+            # `Parser::parseGenericConstraints` (src/parser/Parser_Decls.cpp
+            # :499 / :503), so a comma-leading list after a `where` clause is
+            # the next ConstraintItem, never an InheritItem (MEASURED: a
+            # `where T: IDisposable` constraint on an interface that extends
+            # `IDisposable` after the constraint is NOT satisfied, while the
+            # same spelling without the constraint IS).
+            #
+            # What the constraint region must NOT carry is an EXTENSION
+            # CLAUSE: the grammar puts `Inheritance?` first, and the
+            # compiler REJECTS such a declaration. Dropping it silently
+            # would read the declaration with NO base list — it would drop
+            # out of the disposal family and the checker would say CLEAN —
+            # so the document is REFUSED (#10284).
+            constraints = header[wm.start():]
             header = header[:wm.start()]
+            stray = _extension_clause_in_constraints(constraints)
+            if stray is not None:
+                die("the extension clause %r follows a `where` clause in the "
+                    "declaration of `%s` (stdlib line %d) — Appendix A.3 "
+                    "places `Inheritance?` BEFORE `GenericConstraints*`, so a "
+                    "base list cannot follow a constraint, and the compiler "
+                    "REJECTS such a declaration — FAIL CLOSED"
+                    % (stray.strip(), name, i + 1))
         header = header.strip()
         bases = []
         if header.startswith(":"):
@@ -1172,6 +1251,82 @@ def self_test():
             die("SELF-TEST FAILED: fixture %s (a new interface extending "
                 "`IDisposable`) was NOT detected — the checker said CLEAN "
                 "with the declaration swallowed" % label)
+    # (k) #10284: a base list that FOLLOWS a `where` clause is not a base
+    # list at all. Appendix A.3 puts `Inheritance?` BEFORE
+    # `GenericConstraints*`, and the compiler reads the base list BEFORE the
+    # constraint region (`Parser::parseInheritance` runs before
+    # `Parser::parseGenericConstraints`, src/parser/Parser_Decls.cpp:499 /
+    # :503), so a comma-leading list after a `where` clause is the next
+    # ConstraintItem — never an InheritItem — and an EXTENSION CLAUSE after
+    # one is REJECTED (the compiler: "expected 'method', 'property',
+    # 'event', or 'static method'/'static operator' in interface body").
+    # Each fixture below must be REFUSED rather than read with its base list
+    # dropped: a dropped base list reads the declaration with NO bases, it
+    # drops out of the disposal family, and the checker says CLEAN.
+    ill_formed = {
+        "R1 a base list after an own-line `where` clause":
+            "public interface IFakeProbe: IEquatable<int>\n"
+            "  where T: class\n"
+            "  : IDisposable\n"
+            "  method Dispose();\nend IFakeProbe;\n",
+        "R2 a base list after a same-line `where` clause":
+            "public interface IFakeProbe: IEquatable<int> where T: class\n"
+            "  : IDisposable\n"
+            "  method Dispose();\nend IFakeProbe;\n",
+    }
+    for label, snippet in ill_formed.items():
+        mutated = doc.rstrip("\n") + "\n\n" + snippet
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err):
+                parse_declarations(mutated, "the %s fixture" % label)
+        except SystemExit as exc:
+            if exc.code != 2:
+                die("SELF-TEST FAILED: fixture %s exited %r, not 2"
+                    % (label, exc.code))
+        else:
+            die("SELF-TEST FAILED: fixture %s (a base list after a `where` "
+                "clause) was silently accepted — the checker read the "
+                "declaration with its base list DROPPED, so it dropped out "
+                "of the disposal family and the checker said CLEAN" % label)
+        if "Inheritance?" not in err.getvalue():
+            die("SELF-TEST FAILED: fixture %s failed closed, but NOT with the "
+                "extension-clause-after-a-constraint diagnostic: %r"
+                % (label, err.getvalue()))
+    # (l) the CONTROL for (k): the shape #10284 NAMES — a comma-leading list
+    # after a `where` clause — is a CONSTRAINT list, and the compiler reads
+    # it as one. MEASURED on the compiler: an interface whose
+    # `, IDisposable` follows a `where` clause does NOT satisfy a
+    # `where T: IDisposable` constraint, while the same spelling WITHOUT
+    # the `where` clause does. So the checker must read the same base set the
+    # compiler reads (`IEquatable` alone) and must NOT read the
+    # comma-leading list as a base list — and it must not refuse the
+    # document either.
+    controls = {
+        "S1 a comma-leading list after a same-line `where` clause":
+            "public interface IFakeProbe: IEquatable<int> where T: class\n"
+            "  , IDisposable\n"
+            "  method Dispose();\nend IFakeProbe;\n",
+        "S2 a comma-leading list after an own-line `where` clause":
+            "public interface IFakeProbe: IEquatable<int>\n"
+            "  where T: class\n"
+            "  , IDisposable\n"
+            "  method Dispose();\nend IFakeProbe;\n",
+    }
+    for label, snippet in controls.items():
+        mutated = doc.rstrip("\n") + "\n\n" + snippet
+        try:
+            got = parse_declarations(mutated, "the %s fixture" % label)
+        except SystemExit as exc:
+            die("SELF-TEST FAILED: fixture %s was REFUSED (exit %r) — a "
+                "comma-leading list after a `where` clause is the next "
+                "ConstraintItem, not a base list (Appendix A.3), and the "
+                "compiler reads it that way" % (label, exc.code))
+        mine = [d for d in got if d["name"] == "IFakeProbe"]
+        if not mine or tuple(mine[0]["bases"]) != ("IEquatable",):
+            die("SELF-TEST FAILED: fixture %s read the bases %r, expected "
+                "('IEquatable',) — the constraint region is not an extension "
+                "clause" % (label, mine[0]["bases"] if mine else None))
     print("check_disposal_family_chain --self-test: OK (the .hpp family block "
           "is compared too: %d rows read; a removed member, a "
           "changed parent, a deleted comment row and a wrong § attribution "
@@ -1183,13 +1338,16 @@ def self_test():
           "closed, %d unbalanced-comment fixtures (an unterminated `/*`, a "
           "`*/` with no opener) are REFUSED rather than read with the "
           "declarations after them swallowed, a balanced multi-line "
-          "/* ... */ comment is still handled exactly as before, and %d "
+          "/* ... */ comment is still handled exactly as before, %d "
           "string-literal fixtures (a `/*` inside a string literal, with and "
           "without a real block comment after it) are READ with every "
-          "declaration in them; the real document and the real source agree "
-          "on %d family members out of %d parsed interfaces)"
+          "declaration in them, %d base-list-after-a-constraint fixtures are "
+          "REFUSED rather than read with the base list dropped, and %d "
+          "comma-leading-after-a-constraint controls keep reading the base "
+          "set the compiler reads; the real document and the real source "
+          "agree on %d family members out of %d parsed interfaces)"
           % (len(hrows), len(fixtures), len(unbalanced), len(literals),
-             len(parents), base_n))
+             len(ill_formed), len(controls), len(parents), base_n))
     return 0
 
 
