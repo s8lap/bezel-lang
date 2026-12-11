@@ -1,7 +1,7 @@
 //! case: s14_5_9702
 //! doc: spec
 //! section: 14.5
-//! title: the drop-out of the open generic overload does not depend on declaration order
+//! title: swapping the two overload declarations leaves the closed overload selected
 //! rule: each generic candidate infers against the call independently ... a candidate whose inference
 //!   fails is inapplicable and drops out (the call then resolves among the remaining candidates as
 //!   usual)
