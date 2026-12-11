@@ -11255,6 +11255,133 @@ bool ExprTC::checkSortComparerFormal(const ast::CallExpr& ce,
     return ctx_.diagnostics().errorCount() != errsBefore;
 }
 
+// fix #10572 (stdlib §5 / §27.1.1 / §27.3, v0.361): the stdlib §5 operator's
+// FUNCTION-TYPED argument — the callback — judged against the operator's
+// DECLARED formal.
+//
+// THE DEFECT. The §5 operators carry NO MethodDecl and NO MethodSymbol (the
+// compiler provides them), so §22.5's `checkArgsAgainstParams` never ran for
+// them and their DECLARED formals were never read: a callback whose WRITTEN
+// parameter type CONTRADICTED the source element type compiled clean and was
+// then called through the one-argument trampoline with the WRONG types.
+//
+// MEASURED on this branch's base (issue #10572's repro, verbatim):
+// `Array<int>.Select(lambda(x: string) => x)` compiled with NO diagnostic
+// (rc=0) and the program died with SEGV (rc=139) — the closure read the
+// `int` element as a `string`. The USER-call twin REJECTS the same lambda:
+// `Take(f: (int, int) -> int)` called with `lambda(x: string, y: string) =>
+// 0` draws "the argument `f` to call to `Take` is a lambda whose parameter 1
+// type annotation does not agree with the target function type's parameter
+// slot". The two disagreed because the §5 operator's rule was MISSING — the
+// operator's argument never reached the house check (`checkAssignable`), the
+// way a USER call's function-typed argument does.
+//
+// THE RULE. §27.1.1's last paragraph: "the admission of a **lambda literal**
+// at a target-typed non-call position … is the one other site-typed bridge —
+// the literal, like a formed reference, is typed at the site: its body's
+// inferred return type converts to the target's return slot under §5.1, while
+// **a written parameter type or return ascription is judged as a value's slot
+// under this subsection** (§27.3)". §27.3's *Admission at a target-typed
+// non-call position*: "an explicitly written parameter type is judged as a
+// value's parameter slot under §27.1.1: the target's parameter type must be
+// identical to it or reach it as §27.1.1's parameter bullet states at a
+// class, interface or `string` slot". A §5 operator's callback is a CALL
+// ARGUMENT (§14.5 phase 2 / §22.6 *Lambda-literal arguments*), so the same
+// rule governs it.
+//
+// THE FIX. ONE shared path: the callback is judged with `checkAssignable` —
+// the SAME house check a USER call's function-typed argument is judged with,
+// and the same one #10552's `Sort` comparer family uses — against the formal
+// stdlib §5 DECLARES for it (the signature table in
+// `sema/LinqStdlibOverloads.hpp`'s `kStdlibLinqCallbacks`). The table is the
+// stdlib's own signatures; the RULE is applied once, here, so every operator
+// and every spelling answers with ONE rule and ONE wording.
+//
+// The RETURN slot of a formal whose result type is INFERRED from the callback
+// (`Select<U>(selector: (T) -> U)`, `OrderBy<TKey>(key: (T) -> TKey)`,
+// `Zip<U, R>(other, combine: (T, U) -> R)`) is that callback's own return
+// type — U IS the callback's return type, so there is nothing to judge on
+// that slot. The formal slots that stdlib §5 FIXES (`predicate: (T) -> bool`,
+// `fold: (TAccum, T) -> TAccum`) are judged as written.
+bool ExprTC::checkLinqCallbackFormal(const ast::CallExpr& ce,
+                                     std::size_t argIndex,
+                                     const ast::Expr* argExpr) {
+    const LinqCallee lc = linqCalleeOf(ce.callee.get());
+    if (!lc.target || lc.member.empty()) return false;
+    // The §5 operator's own row: the callback this argument position carries.
+    const auto* cb = bezel::sema::stdlibLinqCallbackLookup(
+        lc.member, static_cast<std::ptrdiff_t>(ce.args.size()),
+        static_cast<std::ptrdiff_t>(argIndex));
+    if (!cb) return false;
+    TypeRef* argTy = ctx_.exprType(*argExpr);
+    // An UNRESOLVED argument carries no shape to judge; the error that left
+    // it unresolved is the one to report.
+    if (!argTy || argTy->kind == TypeRef::Kind::Error) return false;
+    // A non-function argument is not a callback at all — the §5 arm that
+    // requires a function-typed argument owns that rejection (and its
+    // wording); this check judges the SLOTS of a callback.
+    if (argTy->kind != TypeRef::Kind::Function) return false;
+    // The receiver's source element type T (stdlib §5's
+    // `extension IEnumerable<T>`) — read through the ONE recognizer the
+    // parameter seeding reads (`linqSourceElementType`), so the seeded
+    // parameter type and the judged one can never drift apart.
+    TypeRef* elemT = linqSourceElementType(ctx_.exprType(*lc.target));
+    if (!elemT) return false;
+    // The DECLARED formal of this operator's callback.
+    auto* formal = ctx_.makeTypeRef();
+    formal->kind = TypeRef::Kind::Function;
+    TypeRef::FuncParam elemSlot;
+    elemSlot.type = elemT;
+    switch (cb->formal) {
+        case bezel::sema::LinqCallbackFormal::Predicate: {
+            // `predicate: (T) -> bool`
+            formal->funcParams.push_back(elemSlot);
+            formal->funcReturn = ctx_.primitiveTypeRef(PrimitiveType::Bool);
+            break;
+        }
+        case bezel::sema::LinqCallbackFormal::Selector:
+        case bezel::sema::LinqCallbackFormal::Key: {
+            // `selector: (T) -> U` / `key: (T) -> TKey` — U / TKey is
+            // INFERRED from the callback, so the return slot is the
+            // callback's own return type and there is nothing to judge there.
+            formal->funcParams.push_back(elemSlot);
+            formal->funcReturn = argTy->funcReturn;
+            break;
+        }
+        case bezel::sema::LinqCallbackFormal::Fold: {
+            // `Aggregate<TAccum>(seed: TAccum, fold: (TAccum, T) -> TAccum)`
+            if (ce.args.empty() || !ce.args[0].value) return false;
+            TypeRef* seedTy = ctx_.exprType(*ce.args[0].value);
+            if (!seedTy || seedTy->kind == TypeRef::Kind::Error) return false;
+            TypeRef::FuncParam seedSlot;
+            seedSlot.type = seedTy;
+            formal->funcParams.push_back(seedSlot);
+            formal->funcParams.push_back(elemSlot);
+            formal->funcReturn = seedTy;
+            break;
+        }
+        case bezel::sema::LinqCallbackFormal::Combine: {
+            // `Zip<U, R>(other: IEnumerable<U>, combine: (T, U) -> R)`
+            if (ce.args.empty() || !ce.args[0].value) return false;
+            TypeRef* otherT = linqSourceElementType(ctx_.exprType(*ce.args[0].value));
+            if (!otherT) return false;
+            TypeRef::FuncParam otherSlot;
+            otherSlot.type = otherT;
+            formal->funcParams.push_back(elemSlot);
+            formal->funcParams.push_back(otherSlot);
+            formal->funcReturn = argTy->funcReturn;
+            break;
+        }
+    }
+    // The house wording for a call argument that does not convert to its
+    // formal's type (`checkAssignable`'s own `what`), with the stdlib's own
+    // parameter name and the operator's own name.
+    const std::string what = std::string("argument `") + cb->param +
+                              "` to call to `" + std::string(lc.member) + "`";
+    checkAssignable(argTy, formal, argExpr->span.begin, what, argExpr);
+    return true;
+}
+
 // fix #8680 (§14.5 phase 3 / §14.2, v0.361): the §14.2 type-argument
 // SPELLER and the reference/value CLASSIFIER, lifted out of `typeCall` so
 // the §14.5 phase-3 completion path (which binds a type parameter from the

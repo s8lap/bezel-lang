@@ -2035,6 +2035,32 @@ private:
     bool checkSortComparerFormal(const ast::CallExpr& ce, const TypeRef* recvTy,
                                  std::string_view head);
 
+    // fix #10572 (stdlib §5 / §27.1.1 / §27.3, v0.361): the stdlib §5
+    // operator's FUNCTION-TYPED argument — the callback — is the operator's
+    // DECLARED formal (stdlib §5: `Where(predicate: (T) -> bool)`,
+    // `Select<U>(selector: (T) -> U)`, `Aggregate<TAccum>(seed: TAccum, fold:
+    // (TAccum, T) -> TAccum)`, `Zip<U, R>(other: IEnumerable<U>, combine: (T,
+    // U) -> R)`, …). The §5 operators carry NO MethodDecl and NO
+    // MethodSymbol — the compiler provides them — so §22.5's
+    // `checkArgsAgainstParams` never ran for them and their declared formals
+    // were never read: a callback whose WRITTEN parameter type contradicted
+    // the source element type compiled clean and was then called through the
+    // trampoline with the WRONG types (issue #10572: `Array<int>.Select(
+    // lambda(x: string) => x)` compiled clean and SEGFAULTED).
+    //
+    // THIS is the one shared path: the argument is judged with
+    // `checkAssignable` — the SAME house check a USER call's function-typed
+    // argument is judged with, and the same one #10552's `Sort` comparer
+    // family uses — against the formal the §5 signature table
+    // (`sema/LinqStdlibOverloads.hpp`'s `kStdlibLinqCallbacks`) declares. One
+    // rule, one wording, every operator and every spelling.
+    //
+    // `argIndex` is the argument's position and `argExpr` the argument
+    // itself (the lambda literal). Returns true when the argument was
+    // rejected (a diagnostic was reported).
+    bool checkLinqCallbackFormal(const ast::CallExpr& ce, std::size_t argIndex,
+                                 const ast::Expr* argExpr);
+
     // §2.3: cache of synthetic TypeSymbol objects for always-available
     // built-in classes (Console, Math, Convert, Environment).
     std::unordered_map<std::string, TypeSymbol*> builtinClassCache_;

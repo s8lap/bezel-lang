@@ -20014,11 +20014,51 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                         argScope2->names.erase(it);
                     }
                 }
+                // fix #10572 (stdlib §5 / §27.1.1 / §27.3, v0.361): the
+                // error count BEFORE this argument is visited — the §5
+                // operator's callback check below runs only when the
+                // argument's own visit reported nothing.
+                const std::size_t errsBeforeArg =
+                    ctx_.diagnostics().errorCount();
                 visitExpr(*a.value);
                 if (argScope2)
                     for (const auto& h : hiddenOutNames2)
                         argScope2->names[h.first] = h.second;
                 refOutArgTargetNode_ = savedRefOut;
+                // fix #10572 (stdlib §5 / §27.1.1 / §27.3, v0.361): the stdlib
+                // §5 operator's FUNCTION-TYPED argument — the callback — is
+                // the operator's DECLARED formal (`Where(predicate: (T) ->
+                // bool)`, `Select<U>(selector: (T) -> U)`, `Aggregate<TAccum>(
+                // seed: TAccum, fold: (TAccum, T) -> TAccum)`, `Zip<U, R>(
+                // other: IEnumerable<U>, combine: (T, U) -> R)`, …), and the
+                // callback's WRITTEN parameter type is judged as a value's
+                // parameter slot under §27.1.1 — the SAME rule, and the SAME
+                // wording, a USER call's function-typed argument is judged
+                // with.
+                //
+                // THE DEFECT. The §5 operators carry NO MethodDecl and NO
+                // MethodSymbol (the compiler provides them), so §22.5's
+                // `checkArgsAgainstParams` never ran for them and their
+                // declared formals were never read. MEASURED on this branch's
+                // base (issue #10572's repro, verbatim): `Array<int>.Select(
+                // lambda(x: string) => x)` compiled with NO diagnostic (rc=0)
+                // and the program SEGFAULTED (rc=139) — the closure read the
+                // `int` element as a `string`. The USER-call twin REJECTS the
+                // same lambda (`Take(f: (int, int) -> int)` called with
+                // `lambda(x: string, y: string) => 0`), so the two disagreed:
+                // the §5 operator's argument never reached the house check.
+                //
+                // The check runs HERE — after the argument is visited (so the
+                // callback's own type is known) and only when the argument's
+                // own visit reported NOTHING (so a body that is already
+                // rejected draws no SECOND diagnostic for the same callback).
+                // `checkLinqCallbackFormal` is the ONE shared path: it reads
+                // the §5 signature table (`sema/LinqStdlibOverloads.hpp`'s
+                // `kStdlibLinqCallbacks`) and judges the argument with
+                // `checkAssignable`, so every operator, every overload and
+                // every spelling answers with ONE rule and ONE wording.
+                if (ctx_.diagnostics().errorCount() == errsBeforeArg)
+                    checkLinqCallbackFormal(*ce, pos2, a.value.get());
                 // fix #8270 (§14.1 / §14.5, stdlib §2.1, v0.355): the CALL
                 // ARGUMENT position is a VALUE position, exactly like the
                 // `??` / `if` / `case` operand positions (narrow #7792) and

@@ -160,4 +160,126 @@ inline bool stdlibLinqMemberMatches(std::string_view name,
     return stdlibLinqLookup(name, arity) != nullptr;
 }
 
+// fix #10572 (stdlib §5 / §27.1.1 / §27.3, v0.361): the FUNCTION-TYPED
+// argument each stdlib §5 operator takes — the callback — and the DECLARED
+// formal stdlib §5 gives it.
+//
+// THE RULE. §27.1.1's last paragraph: "the admission of a **lambda literal**
+// at a target-typed non-call position … is the one other site-typed bridge —
+// the literal, like a formed reference, is typed at the site: its body's
+// inferred return type converts to the target's return slot under §5.1, while
+// **a written parameter type or return ascription is judged as a value's slot
+// under this subsection** (§27.3)". §27.3's *Admission at a target-typed
+// non-call position* says the same of the parameter type: "an explicitly
+// written parameter type is judged as a value's parameter slot under §27.1.1:
+// the target's parameter type must be identical to it or reach it as §27.1.1's
+// parameter bullet states at a class, interface or `string` slot".
+//
+// A §5 operator's callback argument is a CALL ARGUMENT (spec §14.5 phase 2 /
+// §22.6 *Lambda-literal arguments*), so the same rule governs it: the
+// callback's WRITTEN parameter type is judged against the operator's DECLARED
+// parameter slot. The §5 operators carry NO MethodDecl and NO MethodSymbol —
+// the compiler provides them — so `checkArgsAgainstParams` (§22.5) never runs
+// for them and their declared formals were never read: a callback whose
+// written parameter type CONTRADICTED the source element type compiled clean
+// and was then called through the one-argument trampoline with the WRONG types
+// (issue #10572: `Array<int>.Select(lambda(x: string) => x)` compiled clean
+// and SEGFAULTED).
+//
+// The rows below are stdlib §5's own declarations, transcribed — the operator
+// name, the overload's arity, WHICH argument carries the callback, the
+// stdlib's own parameter NAME for it (the diagnostic's wording names it), and
+// the shape of its declared formal. They are a TABLE of the stdlib's
+// signatures, not a copy of the rule: the rule itself is applied by ONE
+// shared check (`ExprTC::checkLinqCallbackFormal`, which judges the argument
+// with `checkAssignable` — the same house check a USER call's function-typed
+// argument is judged with), so every row and every spelling answers with ONE
+// rule and ONE wording.
+//
+// `Average` is listed with the SELECTOR shape: stdlib §5 declares SEVEN
+// `Average(selector: (T) -> int): double` … `Average(selector: (T) ->
+// decimal): decimal` overloads, whose RETURN slot is fixed per overload and
+// whose overload is picked by the selector's own return type. The row judges
+// the PARAMETER slot (T), which is the same in all seven; the return slot is
+// not judged here (that is a different question — which of the seven
+// overloads the selector's return selects — and this table does not answer
+// it).
+enum class LinqCallbackFormal {
+    Predicate,  // (T) -> bool
+    Selector,   // (T) -> U        — U is INFERRED from the callback
+    Key,        // (T) -> TKey     — TKey is INFERRED from the callback
+    Fold,       // (TAccum, T) -> TAccum
+    Combine,    // (T, U) -> R     — R is INFERRED from the callback
+};
+
+struct StdlibLinqCallback {
+    const char* name;
+    int arity;      // the §5 overload's arity — one row per overload
+    int argIndex;   // which argument carries the callback
+    const char* param;  // the stdlib's own parameter name for it
+    LinqCallbackFormal formal;
+};
+
+inline constexpr StdlibLinqCallback kStdlibLinqCallbacks[] = {
+    // Filtering — `Where(predicate: (T) -> bool): IEnumerable<T>`
+    {"Where", 1, 0, "predicate", LinqCallbackFormal::Predicate},
+    // Projection — `Select<U>(selector: (T) -> U): IEnumerable<U>`,
+    // `SelectMany<U>(selector: (T) -> IEnumerable<U>): IEnumerable<U>`
+    {"Select", 1, 0, "selector", LinqCallbackFormal::Selector},
+    {"SelectMany", 1, 0, "selector", LinqCallbackFormal::Selector},
+    // Quantifiers — `Any(predicate: (T) -> bool): bool`,
+    // `All(predicate: (T) -> bool): bool`,
+    // `Count(predicate: (T) -> bool): int`
+    {"Any", 1, 0, "predicate", LinqCallbackFormal::Predicate},
+    {"All", 1, 0, "predicate", LinqCallbackFormal::Predicate},
+    {"Count", 1, 0, "predicate", LinqCallbackFormal::Predicate},
+    // Element access — the PREDICATE forms of `First` / `FirstOrNull` /
+    // `Last` / `LastOrNull` / `Single` / `SingleOrNull`
+    {"First", 1, 0, "predicate", LinqCallbackFormal::Predicate},
+    {"FirstOrNull", 1, 0, "predicate", LinqCallbackFormal::Predicate},
+    {"Last", 1, 0, "predicate", LinqCallbackFormal::Predicate},
+    {"LastOrNull", 1, 0, "predicate", LinqCallbackFormal::Predicate},
+    {"Single", 1, 0, "predicate", LinqCallbackFormal::Predicate},
+    {"SingleOrNull", 1, 0, "predicate", LinqCallbackFormal::Predicate},
+    // Aggregation — the SELECTOR forms of `Sum` / `Min` / `Max` / `Average`
+    {"Sum", 1, 0, "selector", LinqCallbackFormal::Selector},
+    {"Min", 1, 0, "selector", LinqCallbackFormal::Selector},
+    {"Max", 1, 0, "selector", LinqCallbackFormal::Selector},
+    {"Average", 1, 0, "selector", LinqCallbackFormal::Selector},
+    // Ordering — `OrderBy<TKey>(key: (T) -> TKey)` and its `Descending` /
+    // `ThenBy` / `ThenByDescending` twins
+    {"OrderBy", 1, 0, "key", LinqCallbackFormal::Key},
+    {"OrderByDescending", 1, 0, "key", LinqCallbackFormal::Key},
+    {"ThenBy", 1, 0, "key", LinqCallbackFormal::Key},
+    {"ThenByDescending", 1, 0, "key", LinqCallbackFormal::Key},
+    // Slicing — `TakeWhile(predicate: (T) -> bool)` /
+    // `SkipWhile(predicate: (T) -> bool)`
+    {"TakeWhile", 1, 0, "predicate", LinqCallbackFormal::Predicate},
+    {"SkipWhile", 1, 0, "predicate", LinqCallbackFormal::Predicate},
+    // Combination — `Zip<U, R>(other: IEnumerable<U>, combine: (T, U) -> R)`
+    {"Zip", 2, 1, "combine", LinqCallbackFormal::Combine},
+    // Grouping — `GroupBy<TKey>(key: (T) -> TKey)`
+    {"GroupBy", 1, 0, "key", LinqCallbackFormal::Key},
+    // Materialization — `ToDictionary<TKey>(key: (T) -> TKey)` and
+    // `ToDictionary<TKey, TValue>(key: (T) -> TKey, value: (T) -> TValue)`
+    {"ToDictionary", 1, 0, "key", LinqCallbackFormal::Key},
+    {"ToDictionary", 2, 0, "key", LinqCallbackFormal::Key},
+    {"ToDictionary", 2, 1, "value", LinqCallbackFormal::Selector},
+    // Aggregation — `Aggregate<TAccum>(seed: TAccum, fold: (TAccum, T) ->
+    // TAccum)`
+    {"Aggregate", 2, 1, "fold", LinqCallbackFormal::Fold},
+};
+
+// Look up the §5 operator's callback row: the `(name, arity, argIndex)`
+// triple must match exactly. Returns nullptr when the operator takes no
+// callback at that argument position (a callback-free operator, or an
+// argument that is not the callback).
+inline const StdlibLinqCallback* stdlibLinqCallbackLookup(
+    std::string_view name, std::ptrdiff_t arity, std::ptrdiff_t argIndex) {
+    for (const auto& e : kStdlibLinqCallbacks)
+        if (name == e.name && e.arity == arity && e.argIndex == argIndex)
+            return &e;
+    return nullptr;
+}
+
 }  // namespace bezel::sema
