@@ -21274,6 +21274,68 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                 "function type has a task-family return (\xc2\xa7""30.6, "
                 "\xc2\xa7""30.1; \xc2\xa7""27.3 v0.217)");
         }
+        // fix #10581 (\xc2\xa7""30.6, \xc2\xa7""30.1, \xc2\xa7""27.3,
+        // \xc2\xa7""27.1.1, \xc2\xa7""5.1, v0.361): an `async` lambda's
+        // FUNCTION TYPE has a task-family return \xe2\x80\x94 \xc2\xa7""30.6's
+        // first sentence: "The function type of an async lambda has a `Task`,
+        // `Task<T>`, or `OwningTask<T>` return type" \xe2\x80\x94 so a target
+        // return slot that names anything ELSE cannot receive it.
+        //
+        // \xc2\xa7""30.6 *Which wrapper, and from where* source (2) makes a
+        // CLOSED target return slot NAME the wrapper, "and the body must
+        // conform to the named type exactly as an `async` method's body
+        // conforms to its declared type under \xc2\xa7""30.1" \xe2\x80\x94 whose
+        // declared return is itself task-family. A slot naming `int` therefore
+        // names a wrapper the async form does not have, and \xc2\xa7""27.1.1's
+        // function-type conversion (the return slot is covariant, \xc2\xa7""5.1)
+        // refuses `Task<int>` -> `int`: the Task POINTER is not an `int`.
+        //
+        // MEASURED on r30-c1 (57deb1c2e): `async lambda(x, y) => x - y` was
+        // admitted at a `(int, int) -> int` slot \xe2\x80\x94 a user
+        // `method Take(f: (int, int) -> int): int` and `Array<int>.Sort`'s
+        // `(T, T) -> int` comparer alike \xe2\x80\x94 and the call site read
+        // the closure's `Task<int>` pointer AS the `int` (a pointer-sized
+        // garbage number, e.g. `57754160`), leaving the array unsorted. Every
+        // \xc2\xa7""27.3 target check in this visitor was gated
+        // `!lam->isAsync`, so the Task wrapper was never compared with the
+        // target's return slot at all.
+        //
+        // The check fires only for a CLOSED slot \xe2\x80\x94 one containing no
+        // free type parameter. \xc2\xa7""30.6 source (3) hands the wrapper to
+        // the BODY alone when the target's return slot still contains a free
+        // type parameter, and the inferred `Task<T>` then unifies against that
+        // slot under \xc2\xa7""14.5 phase 2 as any lambda's inferred return
+        // type does. An OVERLOADED callee's formal is one candidate's, not the
+        // resolution's pick (\xc2\xa7""22.6), so an ambiguous target is left to
+        // the overload resolution.
+        //
+        // The task-family test is the HEAD NAME (`Task` / `OwningTask`),
+        // nullability-stripped, rather than `isTaskShapedRef`: a target slot
+        // only has to NAME the wrapper family (the slot's own nullability is
+        // a separate question, and \xc2\xa7""27.1.1's covariance is what
+        // judges it), and a slot that reached sema from module METADATA
+        // carries no `astNode` for `isTaskShapedRef` to read. The ASCRIPTION
+        // site above stays strict \xe2\x80\x94 it judges the DECLARED wrapper
+        // (\xc2\xa7""30.1), which is a different question.
+        //
+        // An ascription that already names no task family has been reported
+        // above, so this check stays silent in that case rather than piling a
+        // second diagnostic on the same position.
+        const bool targetNamesTaskFamily =
+            lamTargetRet && lamTargetRet->kind == TypeRef::Kind::Named &&
+            common::isTaskFamilyHead(lamTargetRet->headName());
+        const bool ascriptionNamesTaskFamily =
+            hasAscription && isTaskShapedRef(ascribedRet);
+        if (lam->isAsync && lamTargetRet && !lamTargetAmbiguous &&
+            !ascriptionNamesTaskFamily && !targetNamesTaskFamily &&
+            !refMentionsTypeVariable(lamTargetRet)) {
+            ctx_.diagnostics().report(
+                Severity::Error, lam->span.begin,
+                "an `async` lambda's target return type must be `Task`, "
+                "`Task<T>`, or `OwningTask<T>` \xe2\x80\x94 the async form's "
+                "function type has a task-family return (\xc2\xa7""30.6, "
+                "\xc2\xa7""30.1; \xc2\xa7""27.3, \xc2\xa7""27.1.1 v0.361)");
+        }
         Scope lamScope;
         lamScope.parent = currentScope_;
         std::vector<sema::Symbol*> lamParamSyms;
