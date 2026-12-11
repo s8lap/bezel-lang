@@ -42738,6 +42738,45 @@ void ExprTC::checkImportedNewExprArgs(
             // named-argument lowering reorders to declaration order.
             ctx_.setNewExprPositionalBinding(
                 &ne, binds[impRes.winnerIndex].paramToArg);
+            // fix #10655 (§22.6 *The argument's static type* / §7.4, v0.361;
+            // §2.8.3 rule 4): "a read of a binding §7.4 has narrowed non-null
+            // is of its non-nullable type". Sema keeps such a read's exprType
+            // at its declared `T?` and PUBLISHES it where it meets a
+            // non-nullable value position, so `Emitter::lowerExpr` extracts
+            // the payload of the `{i8 hasValue; T}` carrier the read still
+            // loads (SemaContext::markNarrowedValueRead). `checkAssignable`
+            // is that publishing site (#6674), and the single-constructor
+            // arm below runs it per argument; this arm only ranked the
+            // candidates and published the winner — so a narrowed `int?`
+            // reaching the winner's `int` formal was handed to the imported
+            // constructor as the raw carrier and the LLVM verifier refused
+            // the module.
+            // Judge exactly those arguments against the WINNER's formal (the
+            // winner is applicable, so no diagnostic follows; the call only
+            // publishes the read).
+            ConstructorSymbol* win = cands[impRes.winnerIndex];
+            const auto& winP2A = binds[impRes.winnerIndex].paramToArg;
+            for (std::size_t j = 0;
+                 j < winP2A.size() && j < win->params.size(); ++j) {
+                const int ai = winP2A[j];
+                if (ai < 0 || static_cast<std::size_t>(ai) >= nSupplied)
+                    continue;
+                const ast::Expr* av =
+                    ne.args[static_cast<std::size_t>(ai)].value.get();
+                if (!av) continue;
+                TypeRef* at = ctx_.exprType(*av);
+                if (!at || !at->nullable || !isNarrowedNonNullRead(av))
+                    continue;
+                auto* ps = dynamic_cast<ParameterSymbol*>(win->params[j]);
+                if (!ps || !ps->resolvedDeclType) continue;
+                TypeRef* formal =
+                    substituteMemberType(ps->resolvedDeclType, &ne, t);
+                if (!formal || formal->nullable) continue;
+                checkAssignable(at, formal, av->span.begin,
+                                newDesc + ": argument " +
+                                    std::to_string(j + 1),
+                                av);  // per §7.4 / §22.6 (#10655)
+            }
         }
         return;
     }
