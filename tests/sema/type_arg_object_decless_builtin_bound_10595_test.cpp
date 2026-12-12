@@ -67,7 +67,9 @@
 //
 // Rows 6 and 7 are the named BOUNDARY CONTROL — the admitting twin of row 1
 // (the SAME bound, an argument that DOES conform: `Array<int>`, whose
-// standard-library declaration lists `IEnumerable<int>` — stdlib §4.4),
+// standard-library declaration of `Array<T>` (stdlib §4.4) lists
+// `IList<int>` (stdlib §4.1), and `IList<T>` extends
+// `IEnumerable<T>` (stdlib §4.12)),
 // over 200 iterations, so a per-iteration leak cannot hide under the
 // sanitizer's noise. They are green on the BASE and on this tip: a spec
 // sentence decides their verdict (stdlib §4.4's own declaration, §14.2 rule
