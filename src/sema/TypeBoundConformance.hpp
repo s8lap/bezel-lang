@@ -314,6 +314,17 @@ StdlibValueBuiltinIfaceConformance stdlibValueBuiltinConformsToBuiltinIface(
 // names: §14.2's rule asks the CANDIDATE, and `Object` is a candidate that
 // conforms to nothing.
 //
+// fix-forward of #10595 (spec §14.2 *Interface conformance* rules 1 and 5,
+// §8.1, stdlib §2.14 / §9, v0.361): the "every OTHER head" bullet covers the
+// SERIALIZATION vocabulary too — `ISerializable` / `IDeserializable` are NOT
+// an exception for `Object`. Rule 1 reads `Object`'s inheritance clause
+// (§8.1 lists no interface, and the only implicit conformance rule 1 grants
+// is the `IDisposable` one, §28.2), rule 5 reads the standard-library
+// declaration (stdlib §9 declares no `Object` record), and stdlib §2.14 says
+// the same from the other side — `ISerializable` / `IDeserializable` are "the
+// capability interfaces a serializable type DECLARES", so a type opts in by
+// listing them (§9.8). `Object` lists neither, so it conforms to neither.
+//
 // The two §14.2 sites read the same answer for `Object`.
 //
 // THE BUILT-IN INTERFACE HIERARCHY. §14.2 rule 1 admits a class that "lists I

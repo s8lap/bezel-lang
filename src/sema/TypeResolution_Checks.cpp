@@ -14635,13 +14635,9 @@ DeclLessBuiltinIfaceConformance candidateConformsToDeclLessBuiltinIface(
         // `IDisposable` ALONE, not the whole disposal family.
         if (head == "IDisposable")
             return DeclLessBuiltinIfaceConformance::Conforms;
-        // The SERIALIZATION vocabulary (`ISerializable` / `IDeserializable`)
-        // is UNCHANGED by #10595: `Object` stays deferred (admitted) there, as
-        // on the base — a separate question (merge note: after #10531 the
-        // serialization heads are decided below this arm, not above it).
-        if (head == "ISerializable" || head == "IDeserializable")
-            return DeclLessBuiltinIfaceConformance::Defer;
-        // Every OTHER head: §14.2 rules 1 and 5 — `Object` lists NO interface
+        // Every OTHER head — the SERIALIZATION vocabulary
+        // (`ISerializable` / `IDeserializable`) INCLUDED: §14.2 rules 1 and 5
+        // — `Object` lists NO interface
         // in its inheritance clause (§8.1) and stdlib §9 declares NO `Object`
         // record, so its standard-library declaration lists NO interface, so
         // it conforms to nothing else.
@@ -14656,10 +14652,40 @@ DeclLessBuiltinIfaceConformance candidateConformsToDeclLessBuiltinIface(
         // conforms to NO declaration-less built-in interface but
         // `IDisposable`.
         //
+        // THE SERIALIZATION HEADS ARE NO EXCEPTION (fix-forward of #10595).
+        // The two capability interfaces are DECIDED by the same two rules:
+        //
+        //   * rule 1 — `Object` is a CLASS (§8.1: `public class Object`) whose
+        //     inheritance clause lists NO interface, so it does not conform by
+        //     listing; the ONLY implicit conformance rule 1 grants is the
+        //     `IDisposable` one ("every class conforms to `IDisposable` without
+        //     listing it", §28.2), and this head is not that head;
+        //   * rule 5 — the primitives' own standard-library declaration lists
+        //     the interfaces a primitive conforms to, and stdlib §9 declares
+        //     NO `Object` record, so that declaration lists none either.
+        //
+        // stdlib §2.14 says the same from the other side: `ISerializable` /
+        // `IDeserializable` are "the capability interfaces a serializable type
+        // DECLARES" — a type opts in by listing them (§9.8 reads a type's
+        // conformance from its OWN declaration), and `Object` lists neither.
+        //
+        // The DEFER that used to sit here ("the serialization vocabulary is
+        // UNCHANGED by #10595") was the ONE place where this predicate's own
+        // documented contract ("`Rejects` — every OTHER head",
+        // sema/TypeBoundConformance.hpp) did not hold, and it made the tip
+        // INCONSISTENT with the answer every other candidate gets at the same
+        // bound: a user class that lists nothing (`PlainClass`) is REFUSED at
+        // `where T: ISerializable`, and so is a record — while `Object`, also a
+        // class that lists nothing (§8.1), was ADMITTED. The tip already
+        // refuses `Object` at the two AGENT interfaces of the same vocabulary
+        // (`ISerializer` / `IDeserializer`, #10595), so the refusal here makes
+        // the whole serialization vocabulary answer one question.
+        //
         // The two §14.2 sites read this ONE answer, so the naming site and the
         // type-argument CALL site cannot drift: `C<Object>` at
         // `where T: IEnumerable<int>` and `W.Id<Object>(x)` at the same bound
-        // are both REFUSED, with the same spelling (#10472's).
+        // are both REFUSED, with the same spelling (#10472's) — and so are
+        // `S<Object>` at `where T: ISerializable` and `W.Ser<Object>(x)`.
         return DeclLessBuiltinIfaceConformance::Rejects;
     }
     // The CANDIDATE: a CONCRETE Named ref.

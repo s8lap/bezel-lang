@@ -58,12 +58,23 @@
 // it is not this issue's: rule 1's implicit clause admits every CLASS to
 // `IDisposable` (§28.2; stdlib §2.10), so `Object` CONFORMS there (#10596).
 //
-// ORACLE NOTE. Rows 1-5 are REJECTION-only: the program is refused at compile
-// time, so it never runs — there is no stdout, no exit code and no allocation
-// to leak (the neighbouring §14.2 rejection rows — #10472's, #10486's,
-// #10467's, #8796's — assert the same way). What each row pins is the ONE
-// diagnostic, its line:column and its text, and that the program did NOT run:
-// a green row here is a row whose program was REJECTED.
+// ORACLE NOTE. Rows 1-5 and 8-10 are REJECTION-only: the program is refused at
+// compile time, so it never runs — there is no stdout, no exit code and no
+// allocation to leak (the neighbouring §14.2 rejection rows — #10472's,
+// #10486's, #10467's, #8796's — assert the same way). What each row pins is
+// the ONE diagnostic, its line:column and its text, and that the program did
+// NOT run: a green row here is a row whose program was REJECTED.
+//
+// Rows 8-10 pin the SERIALIZATION vocabulary — the two CAPABILITY interfaces
+// of stdlib §2.14 (`ISerializable` / `IDeserializable`) — at the three §14.2
+// sites: the type NAMING site, the type-argument CALL site and the §14.2
+// *Type-parameter bounds* form. `Object` conforms to neither: rule 1 reads
+// its inheritance clause (§8.1 lists no interface, and the only implicit
+// conformance rule 1 grants is the `IDisposable` one, §28.2), rule 5 reads
+// its standard-library declaration (stdlib §9 declares no `Object` record),
+// and stdlib §2.14 says the same from the other side — the two capability
+// interfaces are "the capability interfaces a serializable type DECLARES",
+// so a type opts in by LISTING them (§9.8).
 //
 // Rows 6 and 7 are the named BOUNDARY CONTROL — the admitting twin of row 1
 // (the SAME bound, an argument that DOES conform: `Array<int>`, whose
@@ -138,8 +149,8 @@ end Program;
 // head the bound names — §14.2's rule asks the CANDIDATE, and `Object` is a
 // candidate that conforms to nothing.
 //
-// The diagnostic lands at the type annotation (line 6, column 12) and at the
-// second one (line 7, column 12).
+// The diagnostic lands at the type annotation (line 8, column 12) and at the
+// second one (line 9, column 12).
 constexpr const char* kOtherHeadsRepro = R"(module M;
 public class A<T> where T: IFormattable
 end A;
@@ -150,6 +161,80 @@ public class Program
     var a: A<Object>? := null;
     var b: B<Object>? := null;
     Console.WriteLine("ok");
+    return 0;
+  end Main;
+end Program;
+)";
+
+// The SERIALIZATION vocabulary — the two CAPABILITY interfaces of stdlib
+// §2.14 (`ISerializable` / `IDeserializable`) — is part of the same
+// declaration-less family, and `Object` conforms to neither.
+//
+// §14.2 *Interface conformance* rule 1 (v0.361) reads the CANDIDATE's own
+// inheritance clause, and §8.1's `public class Object` lists NO interface —
+// the only implicit conformance rule 1 grants is the `IDisposable` one (§28.2),
+// and this is not that head. Rule 5 reads a primitive's standard-library
+// declaration, and stdlib §9 declares NO `Object` record, so that declaration
+// lists no interface either. stdlib §2.14 says the same from the other side:
+// `ISerializable` / `IDeserializable` are "the capability interfaces a
+// serializable type DECLARES" — a type opts in by LISTING them (§9.8), and
+// `Object` lists neither.
+//
+// So the answer is the same one every other candidate gets at the same bound:
+// a user class that lists nothing is REFUSED there, and so is `Object`.
+//
+// The diagnostic lands at the type annotation (line 8, column 12) and at the
+// second one (line 9, column 12).
+constexpr const char* kSerializationHeadsRepro = R"(module M;
+public class S<T> where T: ISerializable
+end S;
+public class D<T> where T: IDeserializable
+end D;
+public class Program
+  public static method Main(): int
+    var s: S<Object>? := null;
+    var d: D<Object>? := null;
+    Console.WriteLine("ok");
+    return 0;
+  end Main;
+end Program;
+)";
+
+// The type-argument CALL site at the same head: `W.Ser<Object>(x)` at
+// `where T: ISerializable` does not satisfy the constraint either — §14.1
+// (*Instantiation and its site*) requires the two §14.2 sites to agree.
+//
+// The diagnostic lands at the call (line 10, column 23).
+constexpr const char* kSerializationCallSiteRepro = R"(module M;
+public class W
+  public static method Ser<T>(a: T): T where T: ISerializable
+    return a;
+  end Ser;
+end W;
+public class Program
+  public static method Main(): int
+    var x: Object := 1;
+    Console.WriteLine(W.Ser<Object>(x));
+    return 0;
+  end Main;
+end Program;
+)";
+
+// The §14.2 *Type-parameter bounds* form at the same head: the bound names
+// another type PARAMETER (`where T: U`) and `U` is substituted by
+// `ISerializable` at the call.
+//
+// The diagnostic lands at the call (line 10, column 23).
+constexpr const char* kSerializationTypeParamBoundRepro = R"(module M;
+public static class H
+  public static method F<T, U>(a: T): int where T: U
+    return 1;
+  end F;
+end H;
+public class Program
+  public static method Main(): int
+    var x: Object := 1;
+    Console.WriteLine(H.F<Object, ISerializable>(x));
     return 0;
   end Main;
 end Program;
@@ -214,6 +299,14 @@ constexpr const char* kConstraint = "does not satisfy the constraint";
 constexpr const char* kEnumerableViolation =
     "type argument `Object` does not satisfy the constraint `where T: "
     "IEnumerable<int>` (§14.2)";
+
+constexpr const char* kSerializableViolation =
+    "type argument `Object` does not satisfy the constraint `where T: "
+    "ISerializable` (§14.2)";
+
+constexpr const char* kDeserializableViolation =
+    "type argument `Object` does not satisfy the constraint `where T: "
+    "IDeserializable` (§14.2)";
 
 // Every diagnostic the harness produced, concatenated — the sanitizer report
 // the AOT harness embeds in the diagnostic message when ASan / LSan fires.
@@ -375,4 +468,84 @@ BEZEL_TEST(type_arg_object_decless_builtin_bound_10595,
     BEZEL_EXPECT_EQ(r.exitCode, 0);
     BEZEL_EXPECT_EQ(r.stdoutText, "200\n");
     assertNoLeak(r);
+}
+
+// ---------------------------------------------------------------------------
+// Row 8 — the SERIALIZATION vocabulary is part of the same declaration-less
+// family, and `Object` conforms to neither capability interface.
+//
+// §14.2 *Interface conformance* rule 1 (v0.361) reads the CANDIDATE's own
+// inheritance clause — §8.1's `public class Object` lists NO interface, and
+// the only implicit conformance rule 1 grants is the `IDisposable` one (§28.2).
+// Rule 5 reads a primitive's standard-library declaration, and stdlib §9
+// declares NO `Object` record, so that declaration lists no interface either.
+// stdlib §2.14 says the same from the other side: `ISerializable` /
+// `IDeserializable` are "the capability interfaces a serializable type
+// DECLARES", so a type opts in by LISTING them (§9.8) — and `Object` lists
+// neither.
+//
+// Before the fix: the program COMPILED with no diagnostic at all.
+//
+// The diagnostics land at the two type annotations (lines 8 and 9, column 12).
+// ---------------------------------------------------------------------------
+BEZEL_TEST(type_arg_object_decless_builtin_bound_10595,
+           the_serialization_heads_refuse_object_too) {
+    const JitResult r = runAot(kSerializationHeadsRepro);
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, kConstraint));
+    BEZEL_EXPECT_TRUE(
+        bezel::test::diagnosticMessageContains(r, kSerializableViolation));
+    BEZEL_EXPECT_TRUE(
+        bezel::test::diagnosticMessageContains(r, kDeserializableViolation));
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, ":8:12: "));
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, ":9:12: "));
+    BEZEL_EXPECT_EQ(bezel::test::diagnosticMessageCount(r, kConstraint), 2);
+}
+
+// ---------------------------------------------------------------------------
+// Row 9 — the type-argument CALL site at the same head: §14.1
+// (*Instantiation and its site*) requires the two §14.2 sites to AGREE about a
+// candidate, so `W.Ser<Object>(x)` at `where T: ISerializable` is REFUSED
+// exactly as the naming site refuses it.
+//
+// Before the fix: the program COMPILED with no diagnostic at all.
+//
+// The diagnostic lands at the call (line 10, column 23).
+// ---------------------------------------------------------------------------
+BEZEL_TEST(type_arg_object_decless_builtin_bound_10595,
+           the_serialization_head_refuses_object_at_the_call_site_too) {
+    const JitResult r = runAot(kSerializationCallSiteRepro);
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, kConstraint));
+    BEZEL_EXPECT_TRUE(
+        bezel::test::diagnosticMessageContains(r, kSerializableViolation));
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, ":10:23: "));
+    BEZEL_EXPECT_EQ(bezel::test::diagnosticMessageCount(r, kConstraint), 1);
+}
+
+// ---------------------------------------------------------------------------
+// Row 10 — the §14.2 *Type-parameter bounds* form at the same head: the bound
+// names another type PARAMETER (`where T: U`) and `U` is substituted by
+// `ISerializable` at the call. §14.2: "a substitution S ... satisfies
+// `where T: U` exactly when S is non-nullable and is a subtype of the
+// substitution for U — identical, a subclass, or an interface conformance" —
+// `Object` is none of them (it conforms to no interface at all), so the call
+// is REFUSED.
+//
+// Before the fix: the program COMPILED with no diagnostic at all.
+//
+// The diagnostic lands at the call (line 10, column 23).
+// ---------------------------------------------------------------------------
+BEZEL_TEST(type_arg_object_decless_builtin_bound_10595,
+           the_serialization_head_refuses_object_in_the_type_parameter_bound_form) {
+    const JitResult r = runAot(kSerializationTypeParamBoundRepro);
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, kConstraint));
+    BEZEL_EXPECT_TRUE(
+        bezel::test::diagnosticMessageContains(r, kSerializableViolation));
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, ":10:23: "));
+    BEZEL_EXPECT_EQ(bezel::test::diagnosticMessageCount(r, kConstraint), 1);
 }
