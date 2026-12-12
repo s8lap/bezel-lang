@@ -8536,6 +8536,12 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                         auto* ncVpd = dynamic_cast<const ast::PropertyDecl*>(
                             ncVirtSym->decl);
                         llvm::Type* ncVValTy = nullptr;
+                        // The property's DECLARED type, as a TypeRef: the
+                        // local declaration's resolved type, or — for an
+                        // IMPORTED property, whose declaration the importer
+                        // does not have — the wire-loaded member type (the
+                        // same two sources `lowerVirtualPropertyGet` reads).
+                        const sema::TypeRef* ncVDeclTy = nullptr;
                         if (ncVpd) {
                             // fix #10459 (§7.5 / §14.1 / §28.3 clause 1,
                             // v0.361): the slot's result type is the
@@ -8551,13 +8557,84 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                             // nor released.
                             auto ncVSavedSubst = setupReceiverGenericSubst(
                                 nm->target.get(), ncVirtSym->parent);
+                            ncVDeclTy = ctx_.resolvedType(*ncVpd->type);
                             ncVValTy = lowerType(ncVpd->type.get());
                             genericSubst_ = std::move(ncVSavedSubst.subst);
                             genericSubstSemaTy_ =
                                 std::move(ncVSavedSubst.semaTy);
                         } else if (sema::TypeRef* tr =
                                        ctx_.importedMemberType(ncVirtSym)) {
+                            ncVDeclTy = tr;
                             ncVValTy = lowerTypeRef(tr);
+                        }
+                        // fix #10641 (§14.2 / §23.3, v0.361): the §14.2 BOUND's
+                        // INSTANTIATION — the getter's return type at a member
+                        // read whose receiver is a BARE TYPE PARAMETER.
+                        //
+                        // §14.2: "Inside the generic body, T's surface includes
+                        // IFoo's members" — so `e?.Last` under
+                        // `where E: IGet<string>` reads `IGet<string>.Last`,
+                        // whose declared type is `string`, NOT the interface's
+                        // own `T`. §23.3 gives a property its declared type, and
+                        // at the BOUND that type is the BOUND'S instantiation
+                        // of it.
+                        //
+                        // THE DEFECT. The getter's return type came from the
+                        // interface DECLARATION's `T` (`ncVpd->type`), which
+                        // the erased placeholder types as `i32` (§14.1): the
+                        // dispatch was emitted `call i32 %pget(ptr %2)`
+                        // against a witness that returns a `string` (a `ptr`),
+                        // and the §7.5 lift built the nullable carrier of the
+                        // erased `i32` (`{ i8, i32 }`) where the enclosing
+                        // function returns the nullable `string` (a `ptr`) —
+                        // the module failed IR verification ("Function return
+                        // type does not match operand type of return inst!
+                        // ret { i8, i32 } %11"). MEASURED on r30-c1 @
+                        // 5ab6195481ae79339436104d7a62435a8e2f48c3.
+                        //
+                        // THE FIX. The bound's instantiation supplies the
+                        // interface's type parameters (`T` -> `string`), read
+                        // through the SAME helper the bound CALL's dispatch
+                        // reads (#10457's `boundIfaceInstArgs10457`, which walks
+                        // the receiver's type parameter's constraint chain and
+                        // composes an ancestor interface's instantiation). The
+                        // property's declared type is then substituted through
+                        // that map, so the getter call is typed as the witness
+                        // really is — ONE answer for the `?.` and the `.`
+                        // spelling of the same read.
+                        if (ncVIsIface && ncVDeclTy) {
+                            const sema::TypeRef* ncVRecvTy =
+                                ctx_.exprType(*nm->target);
+                            if (ncVRecvTy) {
+                                const std::vector<const sema::TypeRef*>
+                                    ncVArgs = boundIfaceInstArgs10457(
+                                        ncVRecvTy, ncVirtSym->parent);
+                                const std::vector<std::string_view> ncVNames =
+                                    sema::genericParamNames(ncVirtSym->parent);
+                                if (!ncVArgs.empty() &&
+                                    ncVNames.size() == ncVArgs.size()) {
+                                    std::unordered_map<std::string_view,
+                                        const sema::TypeRef*> ncVMap;
+                                    for (std::size_t k = 0;
+                                         k < ncVNames.size(); ++k)
+                                        ncVMap[ncVNames[k]] = ncVArgs[k];
+                                    const sema::TypeRef* ncVSubTy =
+                                        substituteTypeRefLocal(ncVDeclTy,
+                                                               ncVMap);
+                                    // The bound's arguments are written in the
+                                    // ENCLOSING declaration's scope (§14.2), so
+                                    // a bound that names the enclosing method's
+                                    // own type parameter is resolved through
+                                    // the ACTIVE substitution too.
+                                    if (ncVSubTy && ncVSubTy != ncVDeclTy)
+                                        ncVSubTy = substituteTypeRefLocal(
+                                            ncVSubTy, genericSubstSemaTy_);
+                                    if (ncVSubTy && ncVSubTy != ncVDeclTy)
+                                        if (llvm::Type* ncVBoundTy =
+                                                lowerTypeRef(ncVSubTy))
+                                            ncVValTy = ncVBoundTy;
+                                }
+                            }
                         }
                         if (!ncVValTy) ncVValTy = i32();
                         llvm::Value* obj = lowerExpr(*nm->target);
