@@ -24800,6 +24800,35 @@ private:
                         if (m == rc) return rc;
                 }
             }
+            // fix #10672 (§22.6 *The argument's static type* / §22.7 /
+            // §22.10, v0.361): a target with BOTH a §22.10 PRIMARY
+            // constructor and DECLARED ones (the COMBINED form) is ranked by
+            // §22.6 over all of them together — the primary is a
+            // constructor (§22.7), so it is a candidate at `new C(...)` like
+            // any body constructor. Sema's own ranking of that set publishes
+            // its answer (`SemaContext::setNewCtorSelection`, written by
+            // `ExprTC::resolvePrimaryBodyCtorOverload`); the proxy below
+            // re-derives the choice from the argument's DECLARED type, so a
+            // §7.4-narrowed `int?` argument — whose §22.6 STATIC type is
+            // `int` — read as `int?` and selected the DECLARED `(x: int?)`
+            // constructor over the exact PRIMARY `(X: int)`.
+            //
+            // Adopt sema's answer: the PRIMARY is the invoked constructor, so
+            // this proxy must report "no explicit constructor matches" —
+            // which is exactly what a null return means to every caller
+            // (`directPrimaryNew`, `lowerNew`'s ctor-call section,
+            // `emitChainCall`'s primary arm).
+            //
+            // Restricted to a CLASS: a RECORD's combined form reaches its
+            // own lowering path (`buildRecordValue`), and §9.3's ruling for
+            // a record's body constructor is not this one. Only a LOCAL class
+            // reaches here with a published selection (an imported class's
+            // `new` is lowered by `checkImportedNewExprArgs`, which does not
+            // run that ranking).
+            if (cls->kind == ast::TypeDeclKind::Class &&
+                ctx_.newCtorSelection(&args) ==
+                    sema::SemaContext::NewCtorSelection::Primary)
+                return nullptr;
         }
         // fix #3760 (§22.10 / §12.8 / §22.8, v0.287): a SINGLE explicit
         // constructor whose arity matches the chain call still has to

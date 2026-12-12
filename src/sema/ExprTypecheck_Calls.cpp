@@ -41007,6 +41007,42 @@ bool ExprTC::resolvePrimaryBodyCtorOverload(const ast::NewExpr& ne,
         ctx_.setNewCtorSelection(&ne.args,
                                  SemaContext::NewCtorSelection::Unknown);
     }
+    // fix #10672 (§7.4 / §22.6 *The argument's static type*, v0.361): when the
+    // PRIMARY is the invoked constructor, the call's arguments are read at
+    // their §22.6 STATIC type — "a read of a binding §7.4 has narrowed
+    // non-null is of its non-nullable type". The read still LOADS the
+    // `{i8 hasValue; T}` carrier, and codegen extracts the payload only for
+    // the reads sema PUBLISHES (`SemaContext::markNarrowedValueRead`; the
+    // codegen half is `Emitter::lowerExpr`'s #6674 arm). The combined form
+    // DEFERS to codegen, so nothing published it: the primary's field slot
+    // received the carrier's FLAG word, and the primary's parameter read as
+    // 1 instead of the value it names.
+    //
+    // Publish the read for every argument bound to a NON-NULLABLE primary
+    // parameter whose own type is nullable — exactly the position at which
+    // the read is at its non-nullable type (§22.6), and the position the
+    // primary-only path's `checkPositionalNewArgsFromSymbols` publishes it
+    // at too (so the two paths agree on the value the primary receives).
+    if (res.outcome == OverloadOutcome::Resolved &&
+        res.winnerIndex < candCtors.size() && !candCtors[res.winnerIndex] &&
+        !cands.empty() && !binds.empty()) {
+        const auto& primaryParams = *cands[0];
+        for (std::size_t j = 0; j < primaryParams.size(); ++j) {
+            if (j >= binds[0].paramToArg.size()) break;
+            const int ai = binds[0].paramToArg[j];
+            if (ai < 0 || static_cast<std::size_t>(ai) >= ne.args.size())
+                continue;
+            const ast::CallArgument& a = ne.args[static_cast<std::size_t>(ai)];
+            if (!a.value || !primaryParams[j].type) continue;
+            TypeRef* pty = substituteMemberType(
+                ctx_.resolvedType(*primaryParams[j].type), &ne, t);
+            if (!pty || pty->nullable) continue;
+            TypeRef* aty = ctx_.exprType(*a.value);
+            if (!aty || !aty->nullable) continue;
+            if (isNarrowedNonNullRead(a.value.get()))
+                ctx_.markNarrowedValueRead(a.value.get());
+        }
+    }
     return res.outcome == OverloadOutcome::Ambiguous ||
            res.outcome == OverloadOutcome::Unreachable;
 }
