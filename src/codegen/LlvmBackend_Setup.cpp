@@ -12753,6 +12753,14 @@ void Emitter::emitFunctionBody(sema::MethodSymbol* ms, llvm::Function* fn) {
         retainAssignedStringParams(*ci.stmts, ms->params,
                                    /*setterValueAnchor=*/nullptr,
                                    /*armScopeEndRelease=*/!hasEnsuresClause(ms));
+    // fix #10673 (§22.16 / §28.9, v0.361): the member's DECLARATION, read
+    // ONCE here and handed to retainAssignedClosureParams below, which
+    // decides the scope-end release PER PARAMETER. This is the SAME AST-gated
+    // read the requires prologue below makes — hoisted so that the read COUNT
+    // does not rise (the site moves, it does not multiply).
+    // SEAM-ACCESSOR: gated on the `ms->decl` test on this very line -- never
+    // null when reached; not a bug. #3152
+    const ast::MethodDecl* md = (ms && ms->decl) ? dynamic_cast<const ast::MethodDecl*>(ms->decl) : nullptr;
     // fix #4174 follow-up: the closure twin of the retain just above — see
     // retainAssignedClosureParams' own comment. Paired with the
     // collectClosureReleaseEligible(*ci.stmts) / closureReleaseEligibleFn_ =
@@ -12764,9 +12772,17 @@ void Emitter::emitFunctionBody(sema::MethodSymbol* ms, llvm::Function* fn) {
     // the queued release, so arm it — unless an `ensures` clause could read
     // the parameter after that release (§22.16's epilogue runs after the
     // body's scope-end disposals).
+    //
+    // fix #10673 (§22.16 / §28.9, v0.361): that gate is PER MEMBER, but the
+    // requirement is PER PARAMETER — a clause that reads none of the
+    // parameters cannot read the one whose value the frame released, so the
+    // release stands and the value the callee left in an `out` slot is given
+    // back instead of leaking once per call. `ensuresDecl` is the member's own
+    // declaration (read once above), so the decision is made per parameter.
     if (ci.bodyKind == ast::MethodBodyKind::Block && ci.stmts)
         retainAssignedClosureParams(*ci.stmts, ms->params,
-                                    /*armScopeEndRelease=*/!hasEnsuresClause(ms));
+                                    /*armScopeEndRelease=*/!hasEnsuresClause(ms),
+                                    /*ensuresDecl=*/md);
 
     // §22.16 (v0.203, #2053): the requires prologue. A `requires` clause
     // evaluates on EVERY invocation, AFTER argument binding completes and
@@ -12778,9 +12794,9 @@ void Emitter::emitFunctionBody(sema::MethodSymbol* ms, llvm::Function* fn) {
     // semantics"). Static methods and entry points are admitted — clauses on
     // them evaluate the same way.
     if (ms->decl) {
-        // SEAM-ACCESSOR: gated on the outer `if (ms->decl)` just above --
-        // never null when reached; not a bug. #3152
-        if (auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl)) {
+        // fix #10673: the declaration was read ONCE above (the SEAM-ACCESSOR
+        // site), so this block uses that value — the read COUNT does not rise.
+        if (md) {
             // §22.16 (v0.250, #3038): allocate one frame slot per
             // `old(E)` CallExpr in the entry block. Must run BEFORE the
             // requires prologue so the allocas are placed at the top of
@@ -38402,6 +38418,142 @@ void Emitter::retainAssignedStringParams(
 }
 
 
+// fix #10673 (§22.16 / §28.9, v0.361): does any `ensures` clause of the
+// member DECLARATION `md` READ the parameter `param`?
+//
+// THE RULE. §22.16 (v0.361): a member's `ensures` epilogue runs AFTER the
+// body's scope-end disposals, so a parameter whose final value is released at
+// the body's scope end must still be ALIVE when a clause reads it. That is
+// why `retainAssignedClosureParams` declines the scope-end release for a
+// member that carries an `ensures` clause AT ALL (#8764's conservative gate,
+// #8858).
+//
+// THE REFINEMENT. The gate is PER MEMBER; the requirement is PER PARAMETER: a
+// clause that reads no parameter cannot read the one whose value the frame
+// released. §28.9 (v0.361), "Runtime-managed types": the closure object is
+// "released once, when its last holder lets go" — the frame that holds the
+// last reference drops it at its scope end. So a member whose clauses read
+// NONE of its parameters keeps the release, and the value the callee left in
+// an `out` slot (§28.3's "a location reached through a `ref` or `out`
+// parameter" is a function-typed holder) is given back.
+//
+// MEASURED (the issue's own twin program, 200 iterations, `bezelc
+// --sanitize=address`, on r30-c1 @ 5ab619548): "15200 byte(s) leaked in 600
+// allocation(s)" — the closure the callee left in the `out` slot, plus its
+// two capture cells, once per iteration.
+//
+// CONSERVATIVE BY CONSTRUCTION. An expression kind this walk does not know is
+// answered "reads" (the release is declined — the pre-#10673 behaviour), so a
+// gap in the walk can only keep the old (leaking) shape; it can never free a
+// value a clause still reads.
+static bool ensuresClauseReadsParam(const sema::SemaContext& ctx,
+                                    const ast::MethodDecl* md,
+                                    const sema::Symbol* param) {
+    if (!md || !param) return true;  // unknown: conservatively "reads"
+    for (const ast::ContractClause& c : md->contractClauses) {
+        if (c.kind != ast::ContractClause::Kind::Ensures) continue;
+        if (!c.expr) continue;
+        std::function<bool(const ast::Expr&)> reads =
+            [&](const ast::Expr& e) -> bool {
+            // An identifier that resolves to the parameter IS a read of it.
+            if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(&e))
+                return ctx.exprSymbol(*id) == param;
+            // Literals and the other read-nothing forms.
+            if (dynamic_cast<const ast::IntLiteralExpr*>(&e)) return false;
+            if (dynamic_cast<const ast::FloatLiteralExpr*>(&e)) return false;
+            if (dynamic_cast<const ast::CharLiteralExpr*>(&e)) return false;
+            if (dynamic_cast<const ast::StringLiteralExpr*>(&e)) return false;
+            if (dynamic_cast<const ast::VerbatimStringExpr*>(&e)) return false;
+            if (dynamic_cast<const ast::BoolLiteralExpr*>(&e)) return false;
+            if (dynamic_cast<const ast::NullLiteralExpr*>(&e)) return false;
+            if (dynamic_cast<const ast::UnitExpr*>(&e)) return false;
+            if (dynamic_cast<const ast::TypeOfExpr*>(&e)) return false;
+            if (dynamic_cast<const ast::NameOfExpr*>(&e)) return false;
+            if (dynamic_cast<const ast::DefaultExpr*>(&e)) return false;
+            if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(&e))
+                return ma->target && reads(*ma->target);
+            if (auto* nm = dynamic_cast<const ast::NullCondMemberExpr*>(&e))
+                return nm->target && reads(*nm->target);
+            if (auto* c2 = dynamic_cast<const ast::CallExpr*>(&e)) {
+                if (c2->callee && reads(*c2->callee)) return true;
+                for (const auto& a : c2->args)
+                    if (a.value && reads(*a.value)) return true;
+                return false;
+            }
+            if (auto* c2 = dynamic_cast<const ast::NullCondCallExpr*>(&e)) {
+                if (c2->callee && reads(*c2->callee)) return true;
+                for (const auto& a : c2->args)
+                    if (a.value && reads(*a.value)) return true;
+                return false;
+            }
+            if (auto* ix = dynamic_cast<const ast::IndexExpr*>(&e)) {
+                if (ix->target && reads(*ix->target)) return true;
+                for (const auto& i : ix->indices)
+                    if (i.value && reads(*i.value)) return true;
+                return false;
+            }
+            if (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(&e))
+                return pb->operand && reads(*pb->operand);
+            if (auto* nw = dynamic_cast<const ast::NewExpr*>(&e)) {
+                for (const auto& a : nw->args)
+                    if (a.value && reads(*a.value)) return true;
+                return false;
+            }
+            if (auto* b = dynamic_cast<const ast::BinaryExpr*>(&e)) {
+                if (b->left && reads(*b->left)) return true;
+                if (b->right && reads(*b->right)) return true;
+                return false;
+            }
+            if (auto* u = dynamic_cast<const ast::UnaryExpr*>(&e))
+                return u->operand && reads(*u->operand);
+            if (auto* t = dynamic_cast<const ast::TypeTestExpr*>(&e))
+                return t->operand && reads(*t->operand);
+            if (auto* c2 = dynamic_cast<const ast::ConditionalExpr*>(&e)) {
+                if (c2->condition && reads(*c2->condition)) return true;
+                if (c2->thenValue && reads(*c2->thenValue)) return true;
+                if (c2->elseValue && reads(*c2->elseValue)) return true;
+                return false;
+            }
+            if (auto* t = dynamic_cast<const ast::ThrowExpr*>(&e))
+                return t->operand && reads(*t->operand);
+            if (auto* r = dynamic_cast<const ast::RangeExpr*>(&e)) {
+                if (r->lo && reads(*r->lo)) return true;
+                if (r->hi && reads(*r->hi)) return true;
+                if (r->step && reads(*r->step)) return true;
+                return false;
+            }
+            if (auto* w = dynamic_cast<const ast::WithExpr*>(&e)) {
+                if (w->source && reads(*w->source)) return true;
+                for (const auto& a : w->assigns)
+                    if (a.value && reads(*a.value)) return true;
+                return false;
+            }
+            if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(&e)) {
+                for (const auto& k : cl->keys)
+                    if (k && reads(*k)) return true;
+                for (const auto& el : cl->elements)
+                    if (el && reads(*el)) return true;
+                return false;
+            }
+            if (auto* is = dynamic_cast<const ast::InterpolatedStringExpr*>(&e)) {
+                for (const auto& p : is->parts)
+                    if (p.expr && reads(*p.expr)) return true;
+                return false;
+            }
+            // A LAMBDA in a clause is not walked: a clause that carries one is
+            // answered "reads" (the conservative direction — the release is
+            // declined, the pre-#10673 behaviour).
+            if (dynamic_cast<const ast::LambdaExpr*>(&e)) return true;
+            // UNKNOWN expression kind: "reads" (the conservative direction).
+            return true;
+        };
+        if (reads(*c.expr)) return true;
+    }
+    return false;
+}
+
+
+
 // fix #4174 follow-up (review NEEDS-FIX) / §28.1: the closure twin of
 // retainAssignedStringParams (above) — a non-nullable function-typed
 // PARAMETER that this body ASSIGNS TO is retained at bind, so its slot owns
@@ -38450,7 +38602,8 @@ void Emitter::retainAssignedStringParams(
 void Emitter::retainAssignedClosureParams(
     const std::vector<std::unique_ptr<ast::Stmt>>& body,
     const std::vector<sema::Symbol*>& params,
-    bool armScopeEndRelease) {
+    bool armScopeEndRelease,
+    const ast::MethodDecl* ensuresDecl) {
     // 0. CO-GATE WITH THE RELEASE. lowerClosureLocalReassign's own call site
     //    (LlvmBackend_Stmts.cpp) is gated on `currentFn_ ==
     //    closureReleaseEligibleFn_`, mirroring retainAssignedStringParams'
@@ -38558,7 +38711,24 @@ void Emitter::retainAssignedClosureParams(
         // lowerScopedBlock follows directly asks for it — the same constraint
         // the `string` twin's `armScopeEndRelease` carries.
         if (protoUniformFn()) protoOwnedFnDecls_.insert(sym);  // #9543
-        if (armScopeEndRelease &&
+        // fix #10673 (§22.16 / §28.9, v0.361): the scope-end release is
+        // decided PER PARAMETER, not per member. The caller's flag declines it
+        // when the member carries an `ensures` clause (§22.16's epilogue runs
+        // after the body's scope-end disposals, so a clause that READS the
+        // parameter needs the value alive there). A clause that reads NO
+        // parameter cannot read the one the frame released, so the release
+        // stands — and the value the callee left in the parameter's slot (an
+        // `out` argument's store, §28.3's function-typed holder) is given
+        // back instead of leaking once per call.
+        //
+        // MEASURED on r30-c1 @ 5ab619548 (the issue's own twin program, 200
+        // iterations, `bezelc --sanitize=address`): "15200 byte(s) leaked in
+        // 600 allocation(s)" — the closure the callee left in the `out` slot
+        // and its two capture cells, once per iteration.
+        bool armed = armScopeEndRelease;
+        if (!armed && ensuresDecl)
+            armed = !ensuresClauseReadsParam(ctx_, ensuresDecl, sym);
+        if (armed &&
             (protoUniformFn() || closureParamReleaseEligible(sym, body))) {
             Disposal d{slot, nullptr};
             d.closureRelease = true;

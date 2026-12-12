@@ -26062,10 +26062,22 @@ private:
     // sibling does — call right after bindParameters, paired 1:1 with every
     // collectClosureReleaseEligible / closureReleaseEligibleFn_ pin (see the
     // .cpp for the full argument and the CO-GATE rationale).
+    // fix #10673 (§22.16 / §28.9, v0.361): `ensuresDecl` is the member's own
+    // DECLARATION (the same `ast::MethodDecl*` the requires prologue reads),
+    // handed over so the scope-end release can be decided PER PARAMETER: a
+    // member whose `ensures` clauses read NONE of its parameters keeps the
+    // release (the frame's reference is given back at scope end), while a
+    // clause that DOES read a parameter keeps the pre-#10673 behaviour (no
+    // release — the clause's epilogue runs after the body's scope-end
+    // disposals, §22.16, so the value must still be alive there).
+    //
+    // Null for every caller that does not drain the queued release (a lambda,
+    // an iterator or an async body): there the flag alone decides.
     void retainAssignedClosureParams(
         const std::vector<std::unique_ptr<ast::Stmt>>& body,
         const std::vector<sema::Symbol*>& params,
-        bool armScopeEndRelease = false);
+        bool armScopeEndRelease = false,
+        const ast::MethodDecl* ensuresDecl = nullptr);
     // fix #8764 (§28.9, v0.359): the ClosureEscapeWalker verdict for a
     // closure-typed PARAMETER (keyed on its symbol rather than a LocalDecl) —
     // the closure twin of stringParamReleaseEligible (fix #5253). A `true`
