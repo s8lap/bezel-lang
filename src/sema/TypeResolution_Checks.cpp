@@ -14052,25 +14052,42 @@ PrimStdlibIfaceConformance primitiveConformsToStdlibIface(
 // (`IEnumerable<out T>` is the root of the iteration family — stdlib §4.12 —
 // and `IEnumerator<out T>` extends `IDisposable` (stdlib §4.12), which is the
 // disposal table's edge.)
+//
+// fix #10532 (spec §14.2 *Interface conformance* rules 1-4 and 7, §14.1
+// *Instantiation and its site*, stdlib §4.1 / §4.2 / §4.12 / §5, v0.361): the
+// edge also carries the TYPE ARGUMENT it passes up — the ANCESTOR's
+// instantiation is the one the extension edge carries, and it is not always
+// the descendant's FIRST argument.
+//
+// §14.1 (*Instantiation and its site*): "An instantiation of a generic
+// declaration is the constructed type ... obtained by SUBSTITUTING type
+// arguments for its type parameters", so `IList<int>` extends
+// `IEnumerable<int>` — the element type rides the edge — and NOT
+// `IEnumerable<char>`. Every collection edge passes its FIRST argument up;
+// `IGrouping<TKey, T>` extends `IEnumerable<T>` (stdlib §5), so THAT edge
+// passes its SECOND argument up, and the two are told apart here.
 struct BuiltinInterfaceEdge {
     std::string_view head;    // the built-in interface that extends
     std::string_view parent;  // the built-in interface it extends
+    std::size_t parentArity;  // the parent's type-argument count
+    std::size_t argIndex;     // which of the head's arguments fills it
 };
 constexpr std::array<BuiltinInterfaceEdge, 10> kBuiltinInterfaceExtensionEdges = {{
     // §4.1 — the borrowing collection family.
-    {"IReadOnlyCollection", "IEnumerable"},
-    {"IReadOnlyList", "IReadOnlyCollection"},
-    {"ICollection", "IReadOnlyCollection"},
-    {"IList", "IReadOnlyList"},
-    {"IList", "ICollection"},
+    {"IReadOnlyCollection", "IEnumerable", 1, 0},
+    {"IReadOnlyList", "IReadOnlyCollection", 1, 0},
+    {"ICollection", "IReadOnlyCollection", 1, 0},
+    {"IList", "IReadOnlyList", 1, 0},
+    {"IList", "ICollection", 1, 0},
     // §4.2 — the owning collection family. The `IDisposable` edge of
     // `IOwningCollection` is the disposal table's, not a second copy here.
-    {"IOwningCollection", "IReadOnlyCollection"},
-    {"IOwningList", "IReadOnlyList"},
-    {"IOwningList", "IOwningCollection"},
-    // §5 — the LINQ grouping and ordering interfaces.
-    {"IGrouping", "IEnumerable"},
-    {"IOrderedEnumerable", "IEnumerable"},
+    {"IOwningCollection", "IReadOnlyCollection", 1, 0},
+    {"IOwningList", "IReadOnlyList", 1, 0},
+    {"IOwningList", "IOwningCollection", 1, 0},
+    // §5 — the LINQ grouping and ordering interfaces. `IGrouping<TKey, T>`
+    // extends `IEnumerable<T>` — the SECOND argument rides the edge.
+    {"IGrouping", "IEnumerable", 1, 1},
+    {"IOrderedEnumerable", "IEnumerable", 1, 0},
 }};
 
 // fix #10467 (spec §14.2 *Interface conformance* rules 1-4 and 7, stdlib §4.1
@@ -14103,10 +14120,103 @@ static bool builtinInterfaceExtends(std::string_view head, std::string_view ance
     return false;
 }
 
+// fix #10532 (spec §14.2 *Interface conformance* rules 1-4 and 7, §14.1
+// *Instantiation and its site*, stdlib §4.1 / §4.2 / §4.12 / §5, v0.361): the
+// type arguments the ANCESTOR head takes, given the DESCENDANT's own.
+//
+// §14.2 rule 1 ("lists I (or any interface extending I) in its inheritance
+// clause") reads the candidate's inheritance clause AT THE INSTANTIATION
+// (§14.1: "An instantiation of a generic declaration is the constructed type
+// ... obtained by SUBSTITUTING type arguments for its type parameters"), so a
+// candidate that lists `IList<int>` conforms to `IEnumerable<int>` — the
+// element type rides the extension edge — and NOT to `IEnumerable<char>`.
+//
+// The edge carries the POSITION it passes up (`kBuiltinInterfaceExtensionEdges`:
+// every collection edge passes its FIRST argument up, and `IGrouping<TKey, T>`
+// extends `IEnumerable<T>` — so THAT edge passes its SECOND up), so the walk
+// composes a slot map from the descendant's arguments to the ancestor's.
+//
+// The walk is bounded (the table is a DAG of ten edges; a malformed cyclic
+// table terminates rather than spins), exactly as `builtinInterfaceExtends`
+// above bounds its own.
+static bool builtinIfaceAncestorArgs(std::string_view descendant,
+                                     std::string_view ancestor,
+                                     const std::vector<TypeRef*>& descendantArgs,
+                                     std::vector<TypeRef*>& out) {
+    struct Node {
+        std::string_view head;
+        std::vector<std::size_t> slots;  // ancestor-slot -> descendant-slot
+    };
+    std::vector<Node> frontier;
+    Node root;
+    root.head = descendant;
+    root.slots.resize(descendantArgs.size());
+    for (std::size_t i = 0; i < descendantArgs.size(); ++i) root.slots[i] = i;
+    frontier.push_back(std::move(root));
+    std::unordered_set<std::string_view> seen{descendant};
+    const std::size_t kMaxWalk = 64;  // defensive: the table is ten edges
+    for (std::size_t i = 0; i < frontier.size() && i < kMaxWalk; ++i) {
+        const Node node = frontier[i];  // a copy: `frontier` may reallocate
+        for (const auto& e : kBuiltinInterfaceExtensionEdges) {
+            if (e.head != node.head) continue;
+            if (e.argIndex >= node.slots.size()) continue;  // malformed
+            if (!seen.insert(e.parent).second) continue;
+            Node next;
+            next.head = e.parent;
+            next.slots.resize(e.parentArity);
+            for (std::size_t j = 0; j < e.parentArity; ++j)
+                next.slots[j] = node.slots[e.argIndex];
+            if (next.head == ancestor) {
+                out.clear();
+                for (std::size_t j = 0; j < next.slots.size(); ++j)
+                    out.push_back(descendantArgs[next.slots[j]]);
+                return true;
+            }
+            frontier.push_back(std::move(next));
+        }
+    }
+    return false;
+}
+
+// fix #10532 (spec §14.2 *Interface conformance* rules 1-4 and 7, §14.1
+// *Instantiation and its site*, stdlib §4.1 / §4.12, v0.361): do the
+// candidate's LISTED type arguments and the BOUND's own name the SAME types?
+//
+// The rule reads what the candidate LISTS: `record R: IEnumerable<char>` lists
+// `IEnumerable<char>`, NOT `IEnumerable<int>`, so it does not conform at
+// `where T: IEnumerable<int>`.
+//
+// The bound's argument may name the CONSTRAINT'S OWN type parameter
+// (`where T: IEnumerable<T>`): §14.2's substitution puts the CANDIDATE there,
+// so the instantiation the candidate must list is the one naming the candidate
+// itself — the same rule the user-declared interface walk reads
+// (`isBoundParamMarker` / `sameBoundInstantiationArg` below).
+//
+// A NON-GENERIC bound names its head alone, so any instantiation of that head
+// satisfies it — §14.2's own rule for a non-generic interface bound (the same
+// rule the user-declared interface walk reads).
+static bool builtinIfaceArgsMatch(const std::vector<TypeRef*>& listedArgs,
+                                  const std::vector<TypeRef*>& boundArgs,
+                                  const TypeRef* candidate) {
+    if (boundArgs.empty()) return true;  // a non-generic bound
+    if (listedArgs.size() != boundArgs.size()) return false;
+    for (std::size_t i = 0; i < boundArgs.size(); ++i) {
+        const TypeRef* bArg = boundArgs[i];
+        const TypeRef* lArg = listedArgs[i];
+        if (!bArg || !lArg) return false;
+        if (isBoundParamMarker(bArg)) {
+            if (!typeRefEqual(candidate, lArg)) return false;
+            continue;
+        }
+        if (!typeRefEqual(bArg, lArg)) return false;
+    }
+    return true;
+}
+
 // fix #10467 (spec §14.2 *Interface conformance* rules 1-4 and 7, stdlib §4.1
 // / §4.2 / §4.12 / §5 / §2.10, v0.361): does the CANDIDATE `t` — or any type
 // in its USER-base closure — declare the built-in interface `boundHead`, or a
-// built-in interface that EXTENDS it?
+// built-in interface that EXTENDS it, AT THE INSTANTIATION the bound spells?
 //
 // The user-base closure is the walk `inheritsBuiltinInterface`
 // (src/sema/SymbolCollection.cpp) makes: §14.2 rules 1-4 and 7 read the
@@ -14117,27 +14227,64 @@ static bool builtinInterfaceExtends(std::string_view head, std::string_view ance
 // carry no user `TypeSymbol`), and each is closed over the standard library's
 // extension edges by `builtinInterfaceExtends`.
 //
+// fix #10532 (§14.2 rules 1-4 and 7, §14.1, v0.361): the comparison is at the
+// INSTANTIATION, not at the head alone. The listed base's own type arguments
+// are compared with the bound's (`builtinIfaceArgsMatch`), and an interface
+// EXTENDING the bound's head contributes the instantiation its extension edge
+// carries (`builtinIfaceAncestorArgs`).
+//
 // The NAME is read with `namedLeafName` (the alias-transparent LEAF name),
 // the convention this file's own §14.2 walk uses for a built-in base
 // (`baseLeafName`, `disposalInterfaceAncestor`): the qualified spelling
 // `System.Collections.Generic.IList<int>` names "System" first, and
 // `TypeRef::headName` reads the FIRST part.
 static bool candidateListsBuiltinIfaceExtending(const TypeSymbol* t,
-                                                std::string_view boundHead) {
-    if (!t || boundHead.empty()) return false;
+                                                const TypeRef* bound,
+                                                const TypeRef* candidate) {
+    if (!t || !bound) return false;
+    const std::string_view boundHead = bound->headName();
+    if (boundHead.empty()) return false;
     std::vector<const TypeSymbol*> queue{t};
     std::unordered_set<const TypeSymbol*> seen{t};
     for (std::size_t qi = 0; qi < queue.size(); ++qi) {
         const TypeSymbol* cur = queue[qi];
         if (!cur) continue;
-        // The head ITSELF — the house's own accessor, which answers by
-        // IDENTITY for the synthesized family and by name for the rest.
-        if (declaresBuiltinInterface(cur, boundHead)) return true;
-        // A built-in head that EXTENDS the bound's head.
+        // The BUILT-IN bases the type LISTS (`nonSymbolBaseRefs`), read at
+        // their own instantiation.
         for (const TypeRef* b : nonSymbolBaseRefsOf(cur)) {
             if (!b) continue;
-            if (builtinInterfaceExtends(namedLeafName(b), boundHead)) return true;
+            if (b->headName() == boundHead) {
+                // The head ITSELF.
+                if (builtinIfaceArgsMatch(b->genericArgs, bound->genericArgs,
+                                          candidate))
+                    return true;
+                continue;
+            }
+            // A built-in head that EXTENDS the bound's head: the ancestor's
+            // instantiation is the one the extension edge carries.
+            const std::string_view leaf = namedLeafName(b);
+            if (!builtinInterfaceExtends(leaf, boundHead)) continue;
+            // A NON-GENERIC bound names its head alone, so any instantiation
+            // of that head satisfies it (§14.2's own rule for a non-generic
+            // interface bound) — and the disposal family's chain
+            // (`IAsyncDisposable` : `IDisposable`, stdlib §2.10) is such a
+            // chain, its ancestors taking no type argument at all.
+            if (bound->genericArgs.empty()) return true;
+            std::vector<TypeRef*> ancestorArgs;
+            if (!builtinIfaceAncestorArgs(leaf, boundHead, b->genericArgs,
+                                          ancestorArgs))
+                continue;
+            if (builtinIfaceArgsMatch(ancestorArgs, bound->genericArgs,
+                                      candidate))
+                return true;
         }
+        // The SYNTHESIZED built-in interfaces — the closed set
+        // `SemaContext::builtinInterfaceSym` mints a declaration for — ride
+        // `baseTypes` on both sides, and they are never a DECLARATION-LESS
+        // bound's head, so the name-only answer stands for them.
+        for (const TypeSymbol* b : cur->baseTypes)
+            if (b && b->isSynthesizedBuiltinInterface && b->name == boundHead)
+                return true;
         for (const TypeSymbol* b : cur->baseTypes)
             if (b && seen.insert(b).second) queue.push_back(b);
     }
@@ -14189,12 +14336,13 @@ static bool candidateListsBuiltinIfaceExtending(const TypeSymbol* t,
 // here, and the member-shape question is a separate one that a refusal here
 // would answer by accident.
 //
-// The INSTANTIATION is not compared either — the head is the whole question
-// this predicate asks, so a candidate that lists `IEnumerable<char>` at
-// `IEnumerable<int>` is admitted here exactly as it is today. The
-// instantiation-level question ("a type satisfies an interface bound only by
-// conforming to that interface at that instantiation", §14.2) is a separate
-// defect.
+// fix #10532 (spec §14.2 *Interface conformance* rules 1-4 and 7, §14.1
+// *Instantiation and its site*, stdlib §4.1 / §4.12, v0.361): the
+// INSTANTIATION is compared now. The rule reads what the candidate LISTS, and
+// `record R: IEnumerable<char>` lists `IEnumerable<char>` — NOT
+// `IEnumerable<int>` — so a candidate that lists `IEnumerable<char>` is
+// REFUSED at `where T: IEnumerable<int>`, and one that lists
+// `IEnumerable<int>` is refused at `where T: IEnumerable<char>`.
 DeclLessBuiltinIfaceConformance candidateConformsToDeclLessBuiltinIface(
     const TypeRef* arg, const TypeRef* bound) {
     if (!arg || !bound) return DeclLessBuiltinIfaceConformance::Defer;
@@ -14308,7 +14456,7 @@ DeclLessBuiltinIfaceConformance candidateConformsToDeclLessBuiltinIface(
         if (decl->kind == ast::TypeDeclKind::Interface) {
             return DeclLessBuiltinIfaceConformance::Defer;
         }
-        return candidateListsBuiltinIfaceExtending(decl, head)
+        return candidateListsBuiltinIfaceExtending(decl, bound, arg)
                    ? DeclLessBuiltinIfaceConformance::Conforms
                    : DeclLessBuiltinIfaceConformance::Rejects;
     }
@@ -14324,9 +14472,21 @@ DeclLessBuiltinIfaceConformance candidateConformsToDeclLessBuiltinIface(
         const std::string_view n = namedLeafName(arg);
         // stdlib §9.8: `public record Range<T>: IEnumerable<T>` — the ONLY
         // stdlib value builtin that lists a built-in interface.
-        if (head == "IEnumerable")
-            return n == "Range" ? DeclLessBuiltinIfaceConformance::Conforms
-                                 : DeclLessBuiltinIfaceConformance::Rejects;
+        if (head == "IEnumerable") {
+            if (n != "Range")
+                return DeclLessBuiltinIfaceConformance::Rejects;
+            // fix #10532 (spec §14.2 *Interface conformance* rule 2, §14.1
+            // *Instantiation and its site*, stdlib §9.8, v0.361): the element
+            // type is the one the standard library's own declaration carries,
+            // so `Range<int>` conforms to `IEnumerable<int>` and to no other
+            // instantiation — the same rule the user-declared candidate's arm
+            // reads below.
+            if (arg->genericArgs.size() == 1 &&
+                !builtinIfaceArgsMatch(arg->genericArgs, bound->genericArgs,
+                                       arg))
+                return DeclLessBuiltinIfaceConformance::Rejects;
+            return DeclLessBuiltinIfaceConformance::Conforms;
+        }
         // stdlib §2.18: "The primitive and temporal types are intrinsically
         // formattable (they behave as conforming implementations without
         // declaring the interface)".
@@ -14385,7 +14545,12 @@ DeclLessBuiltinIfaceConformance candidateConformsToDeclLessBuiltinIface(
     // disposal family's own chain): a candidate that lists `IList<int>`
     // conforms to `IEnumerable<int>` (stdlib §4.1 and §4.12) and one that
     // lists `IAsyncDisposable` conforms to `IDisposable` (stdlib §2.10).
-    return candidateListsBuiltinIfaceExtending(decl, head)
+    //
+    // fix #10532 (spec §14.2 *Interface conformance* rules 1-4 and 7, §14.1
+    // *Instantiation and its site*, stdlib §4.1 / §4.12, v0.361): the
+    // comparison is at the INSTANTIATION — the candidate that lists
+    // `IEnumerable<char>` does not conform at `where T: IEnumerable<int>`.
+    return candidateListsBuiltinIfaceExtending(decl, bound, arg)
                ? DeclLessBuiltinIfaceConformance::Conforms
                : DeclLessBuiltinIfaceConformance::Rejects;
 }
