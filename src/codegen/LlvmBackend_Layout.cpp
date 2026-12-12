@@ -10121,7 +10121,7 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
             // use). The box carries the primitive's own itable
             // (`itmap$prim$<T>`, whose slot is `bz$primcmp$<T>`) — the
             // primitive's §14.2 conformance to `IComparable<T>` /
-            // `IEquatable<T>` (stdlib §2.8) — so the dispatch below reaches
+            // `IEquatable<T>` (stdlib §2.9) — so the dispatch below reaches
             // the same implementation the compiler's own boxed-primitive
             // interface calls reach.
             llvm::Value* savedBoxMint = lastBoxMint_;
