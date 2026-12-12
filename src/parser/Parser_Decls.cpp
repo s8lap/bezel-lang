@@ -499,6 +499,74 @@ std::unique_ptr<ast::TypeDecl> Parser::parseTypeOrInterfaceDecl(
             decl->baseTypes = parseInheritance(decl.get());
         }
         decl->genericConstraints = parseGenericConstraints();
+        // fix #10637 (Appendix A.3, §11.1 / §11.2 / §9.6, v0.361): a base
+        // list may not FOLLOW a `where` clause. Appendix A.3's declaration
+        // productions put the inheritance list BEFORE the generic-constraint
+        // list:
+        //
+        //   InterfaceDecl ::= Visibility? "interface" Identifier GenericParams?
+        //                     Inheritance?
+        //                     GenericConstraints*
+        //                     InterfaceMember* "end" Identifier? ";"
+        //
+        // so the inheritance region is CLOSED before the constraint region
+        // opens, and a `:` here opens a base list the grammar does not
+        // admit. The base list is REFUSED with its own diagnostic: left to
+        // the member parser it drew the confusing "expected 'method',
+        // 'property', 'event', or 'static method'/'static operator' (§11.8)
+        // in interface body" (or, in a class, "expected member visibility"),
+        // which names the declaration's MEMBERS for a fault in its HEADER.
+        //
+        // The COMMA-leading spelling of the same shape (`, IDisposable`
+        // after a `where` clause) is NOT this case and is NOT touched here:
+        // Appendix A.3's `GenericConstraints ::= "where" Identifier ":"
+        // Constraint ("," Constraint)* ","?` makes the comma a CONSTRAINT
+        // separator, so `where E: class, IDisposable` is the ordinary
+        // combined-constraint form (§14.2) and stays admitted.
+        if (!decl->genericConstraints.empty() && isPunctuator(":")) {
+            diagnostics_.report(
+                Severity::Error, current_.location,
+                "a base list cannot follow a `where` clause — per Appendix "
+                "A.3, the inheritance list comes BEFORE the generic-constraint "
+                "list (v0.361)");
+            // Consume the ill-formed base list so the body that follows
+            // parses: ONE diagnostic for the fault, not one per token. The
+            // base is DISCARDED, not recorded — the declaration is refused,
+            // so the base it names is never resolved.
+            advance();  // past ':'
+            auto discardBaseItem = [&]() {
+                parseType();  // the item's type — parsed, then discarded
+                if (isPunctuator("(")) {
+                    // An `InheritItem`'s optional argument list (`Base(99)`)
+                    // is skipped as a balanced group, the same way
+                    // `parseInheritance` discards it.
+                    int depth = 1;
+                    advance();
+                    while (depth > 0 &&
+                           current_.kind != TokenKind::EndOfFile &&
+                           !isKeyword("end")) {
+                        if (isPunctuator("("))      ++depth;
+                        else if (isPunctuator(")")) --depth;
+                        advance();
+                    }
+                }
+            };
+            // the inheritance region ends at the first token that cannot
+            // begin a Type — the same rule `parseInheritance` uses, so an
+            // ill-formed list with a trailing `,` ends the region too.
+            const auto canStartType = [&]() {
+                return !((current_.kind == TokenKind::Keyword &&
+                          !isPrimitiveTypeKeyword(current_.text)) ||
+                         (current_.kind == TokenKind::Punctuator &&
+                          current_.text != "(" && current_.text != "["));
+            };
+            if (canStartType()) discardBaseItem();
+            while (isPunctuator(",")) {
+                advance();
+                if (!canStartType()) break;
+                discardBaseItem();
+            }
+        }
     }
 
     // §A.3 RecordDecl shorthand body: `record Foo(...) ;` (no `end`).
