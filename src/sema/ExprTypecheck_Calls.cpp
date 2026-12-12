@@ -41685,18 +41685,45 @@ void ExprTC::checkNewExprArgs(const ast::NewExpr& ne, TypeSymbol* t) {
                 &ne, t);
             return;
         }
-        // A call-site modifier on an argument is outside §22.6's ranking;
-        // skip resolution in that case.
-        for (const auto& a : ne.args)
-            if (!a.modifier.empty() || a.isDiscard) return;
+        // §22.6 *The argument's static type* (v0.361): a `ref`/`out` argument
+        // DOES take part in §22.6's ranking — it "names the binding's
+        // declared location instead" (§22.3), so it is graded at the
+        // DECLARED type of that location, and §22.3's *Exact referent type*
+        // makes a `ref`/`out` formal inapplicable unless the two types are
+        // EQUAL. The two filters below are §22.6 stage 3 for this column:
+        // the `refOutMatch` filter grades the MODIFIER and the
+        // exact-referent-type filter grades the TYPE; the ranking's
+        // `refOutCol` (fix #6593 (a)) then keeps the column at the declared
+        // type instead of re-grading it at a §7.4-narrowed read.
+        //
+        // Before this, ANY call-site modifier made the call leave
+        // `checkNewExprArgs` here, with NOTHING published for codegen — so
+        // codegen's `ctorForArgs` proxy (#4853) picked the FIRST DECLARED
+        // candidate that type-matched, which for an overloaded local class
+        // could be an INAPPLICABLE one: `new E(ref m)` against
+        // `constructor(ref x: int)` / `constructor(ref x: int?)` with
+        // `m: int?` selected `(ref x: int)` — inapplicable under §22.3
+        // (the location's type is `int?`, not `int`) — and the write through
+        // the alias was lost (#10662).
+        //
+        // Any OTHER call-site modifier (`scoped`) is still outside §22.6's
+        // ranking: defer, as before. A discard (`out _`) has no argument
+        // expression to grade: defer, as before.
+        bool anyRefOutArg = false;
+        for (const auto& a : ne.args) {
+            if (a.isDiscard) return;
+            if (!a.modifier.empty()) {
+                if (!isRefOutArgModifier(a.modifier)) return;
+                anyRefOutArg = true;
+            }
+        }
         // fix #4949 (§22.6 "Resolution pipeline" step 3 / §22.3, v0.307):
-        // every argument here carries NO call-site modifier (the loop just
-        // above returned otherwise), but a candidate can still declare a
-        // `ref`/`out` FORMAL at a bound position — and step 3 of §22.6's
-        // pipeline ("Applicability over the (substituted) signatures:
-        // parameter types under the implicit conversions and the ref/out
-        // modifiers") makes such a candidate INAPPLICABLE to a modifier-free
-        // argument, before step 5's exact-match ranking ever runs. Pre-fix,
+        // a candidate can declare a `ref`/`out` FORMAL at a bound position —
+        // and step 3 of §22.6's pipeline ("Applicability over the
+        // (substituted) signatures: parameter types under the implicit
+        // conversions and the ref/out modifiers") makes such a candidate
+        // INAPPLICABLE to a modifier-free argument, before step 5's
+        // exact-match ranking ever runs. Pre-fix,
         // `resolveOverload`/`classifyArg` judge Exact vs Convert on TYPE
         // alone and have no notion of parameter modifiers, so `new J(n, 5)`
         // against `constructor(ref y: int, x: int)` / `constructor(y: long,
@@ -41731,6 +41758,14 @@ void ExprTC::checkNewExprArgs(const ast::NewExpr& ne, TypeSymbol* t) {
                 }
             }
             if (fdecls.empty()) {
+                if (anyRefOutArg) {
+                    // A `ref`/`out` call that NO candidate's formal matches:
+                    // §22.3 makes every candidate inapplicable. The §22.3
+                    // diagnostic for that shape is the single-candidate
+                    // arm's — this arm reports nothing NEW and defers, as
+                    // the pre-fix path did for every modified argument.
+                    return;
+                }
                 // Every candidate needs a `ref`/`out` this modifier-free call
                 // does not supply — a genuine §22.3 violation. Report it off
                 // the first candidate, exactly as the single-candidate arm
@@ -41741,6 +41776,84 @@ void ExprTC::checkNewExprArgs(const ast::NewExpr& ne, TypeSymbol* t) {
             decls.swap(fdecls);
             declSyms.swap(fdeclSyms);
             binds.swap(fbinds);
+        }
+        // §22.3 *Exact referent type* (v0.361): "The argument's static type
+        // must be exactly the parameter's referent type. Because the
+        // parameter aliases the caller's location, no §5.1 implicit
+        // conversion is admitted — not even a widening one that an ordinary
+        // by-value argument would take at the §22.6 applicability check."
+        //
+        // §22.6's ranking grades an ordinary cell Exact-or-Convert
+        // (`classifyArg`), so a `ref`/`out` column would admit a Convert
+        // cell the spec forbids: `ref x: long` at a `ref i: int` location is
+        // a Convert there, and §22.3 calls it INAPPLICABLE — the parameter
+        // aliases the caller's storage, so an int location cannot be read as
+        // a long. Filter the candidates whose `ref`/`out` formal at a bound
+        // position does not match the argument's location type exactly, the
+        // same rule `checkArgsAgainstParams` enforces for the
+        // single-candidate arm (its "does not match the parameter's referent
+        // type" diagnostic).
+        //
+        // The argument's static type at a `ref`/`out` position is the
+        // variable's DECLARED type — §22.3 *A bare variable names its
+        // declared location*: "No flow narrowing applies to it, neither
+        // §7.4's non-null narrowing nor §12.7's type narrowing" — so the
+        // location's own type is read here, never a narrowed read of it.
+        // A location whose type cannot be read at this site is NOT filtered:
+        // an inline `out var` recipient's type is INFERRED from the
+        // parameter (§22.4), so it matches by construction and the candidate
+        // stands.
+        {
+            std::vector<const ast::ConstructorDecl*> edecls;
+            std::vector<ConstructorSymbol*> edeclSyms;
+            std::vector<BindResult> ebinds;
+            for (std::size_t c = 0; c < decls.size(); ++c) {
+                bool ok = true;
+                const auto& params = decls[c]->params;
+                for (std::size_t j = 0; j < params.size() && ok; ++j) {
+                    const std::string_view pm = params[j].modifier;
+                    if (pm != "ref" && pm != "out" && pm != "out owned")
+                        continue;
+                    const int ai = binds[c].paramToArg[j];
+                    if (ai < 0) continue;  // defaulted: no argument binds
+                    const ast::CallArgument& a =
+                        ne.args[static_cast<std::size_t>(ai)];
+                    if (!a.value) continue;
+                    // §22.4: an inline `out var` / `out using var` /
+                    // `out owned var` recipient takes the parameter's own
+                    // type, so it matches the referent type by construction.
+                    if (a.modifier == "out var" ||
+                        a.modifier == "out using var" ||
+                        a.modifier == "out owned var")
+                        continue;
+                    if (!params[j].type) continue;
+                    TypeRef* formalTy = substituteMemberType(
+                        ctx_.resolvedType(*params[j].type), &ne, t);
+                    TypeRef* argTy = ctx_.exprType(*a.value);
+                    if (!formalTy || !argTy) continue;
+                    if (!typeRefEqual(argTy, formalTy)) ok = false;
+                }
+                if (ok) {
+                    edecls.push_back(decls[c]);
+                    edeclSyms.push_back(declSyms[c]);
+                    ebinds.push_back(binds[c]);
+                }
+            }
+            if (edecls.empty()) {
+                // NO candidate's `ref`/`out` formal matches its argument's
+                // declared location type — §22.3 makes every candidate
+                // inapplicable. The call is NOT resolved here: the §22.3
+                // diagnostic belongs to the single-candidate arm (and to
+                // `checkArgsAgainstParams`), and a second text for the same
+                // shape would be a new needle. Defer, as the pre-fix path
+                // did for every modified argument.
+                return;
+            }
+            if (edecls.size() != decls.size()) {
+                decls.swap(edecls);
+                declSyms.swap(edeclSyms);
+                binds.swap(ebinds);
+            }
         }
         // fix #6243 (§22.6 *Lambda-literal arguments*, v0.339): a
         // certain-inapplicability filter, like the `ref`/`out` one above — a
