@@ -32426,6 +32426,8 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
     // `string?` interpolation hole leaked it, #5290). The result is a +1
     // producer for the nullable spelling exactly as for the non-nullable one.
     if (auto* ce = dynamic_cast<const ast::CaseExpr*>(init)) {
+        // fix-forward #10459 (§14.1, §19.2, §28.3, v0.361): see the definition.
+        if (typeParamStringArmMeet(*ce)) return true;
         const sema::TypeRef* rt = ctx_.exprType(*ce);
         return rt && rt->kind == sema::TypeRef::Kind::Primitive &&
                rt->primitive == sema::PrimitiveType::String;
@@ -32436,6 +32438,8 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
     // b` row" (v0.184). lowerConditional normalizes each branch to +1, for a
     // `string?` result as well (#2200; see the case/when arm above, #5290).
     if (auto* cond = dynamic_cast<const ast::ConditionalExpr*>(init)) {
+        // fix-forward #10459 (§14.1, §20, §28.3, v0.361): see the definition.
+        if (typeParamStringArmMeet(*cond)) return true;
         const sema::TypeRef* rt = ctx_.exprType(*cond);
         return rt && rt->kind == sema::TypeRef::Kind::Primitive &&
                rt->primitive == sema::PrimitiveType::String;
@@ -32822,8 +32826,31 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
                                         ctx_.exprSymbol(*call->callee)))
                                     return true;
                                 break;
+                            case P::String:
+                                // fix-forward #10459 (§28.9, §14.1,
+                                // stdlib §9.6, v0.361): `string.ToString()` is
+                                // the IDENTITY — the lowering hands back the
+                                // receiver's own pointer and mints nothing
+                                // (`emitPrimitiveToString`'s `P::String` arm).
+                                // So the call's ownership is its RECEIVER's: a
+                                // borrow over a borrow, and the receiver's +1
+                                // over a +1 producer. Answering "borrow" for
+                                // both stranded a producer receiver's
+                                // reference — nobody else can name it —
+                                // MEASURED on r30-c1: `(s + "x").ToString()`
+                                // leaks 7490 B in 400 allocations over 200
+                                // calls; and since the #10459 read face makes
+                                // `b.Get()` over a `B<string>` a +1,
+                                // `b.Get().ToString()` joined it (clean on
+                                // r30-c1, 7290 B / 400 allocations on
+                                // 196c5853d).
+                                if (call->args.empty() &&
+                                    !calleeResolvedBySema(*call, ctx_))
+                                    return isPlusOneStringProducer(
+                                        ma->target.get());
+                                break;
                             default:
-                                break;  // Bool → sentinel; String → identity
+                                break;  // Bool → sentinel
                         }
                     }
                     // fix #7312 (stdlib §9.1 / §2.18, v0.344): the Named and
@@ -35092,13 +35119,277 @@ static const ast::Expr* indexerGetterBodyForRead(const ast::PropertyDecl* pd) {
 }
 
 // fix #10459: see the declaration in LlvmBackend_impl.hpp.
+//
+// fix-forward #10459 (§12, §14.1, §23.2, §28.3 *Bare-type-parameter returns*
+// clause 1, v0.361): a SELF receiver — `this`, `base`, or the bare spelling's
+// implicit `this` (a null `target`) — carries no expression type (sema types
+// neither keyword), so `setupReceiverGenericSubst` had nothing to read and
+// the body was classified under whatever substitution was in force. That is
+// the body's own vocabulary only when the reader IS the declaring class. A
+// reader in a DERIVED generic class (`class DG<X>: B<X>` reading B's
+// `PA: T => this.Get()`) is lowered under `{X}`; the body's `this.Get()`
+// is typed `T` there, `T` is unbound, and the read looked like a borrow —
+// while the lowering of that same inlined body calls `B.Get` at `T = string`
+// (the call site recovers the enclosing class and walks the inheritance
+// clause, `computeAncestorGenericSubst`), which mints +1 under the read-face
+// rule. Reader and lowering disagreed, and every reader retained on top of
+// the callee's reference (MEASURED on the first commit of this fix: 7253 B
+// in 398 allocations over 200 reads, for `this.PA`, bare `PA`, `base.PA`, a
+// two-level `DG2<Y>: DG<Y>`, an `extension DG<X>` body and an app-local
+// `DG<X>` over an imported `B<T>`; the base was clean).
+//
+// The receiver is therefore recovered the way the lowering recovers it:
+//   1. inside a body this classifier has already entered, the receiver is
+//      that body's owner (`classifiedBodyOwner_`) — the substitution in force
+//      is in ITS vocabulary, so a nested `this.P` walks from it;
+//   2. an extension body's `this` / `base` / chain is typed by the block's
+//      head (`memberReadReceiverType`, the read site's own recovery);
+//   3. a class body's `this` is the class of the method being lowered — the
+//      same recovery, in the same order, as the method-call site's keyword
+//      and bare-receiver arms (LlvmBackend_Calls2.cpp), seeded from the
+//      substitution in force.
+// A walk that cannot be completed installs nothing, as before.
+// fix-forward #10459 (§14.1, §19.2, §20, §28.3 producers table, §28.9,
+// v0.361): an `if` or `case` EXPRESSION typed by a bare type parameter the
+// ACTIVE substitution binds to `string` (`(if k > 0 then b.Get() else h.S)`
+// in `F<U>` at `U = string`) is the `string` arm-meet.
+//
+// §28.3's producers table makes the result the arm-meet of the branches,
+// "discharged once", and §14.1 makes the specialized body the body with
+// `string` written for `U` — so the merge must carry ONE ownership on
+// whichever path ran, exactly as the spelled-`string` expression does
+// (#1948 / #1934). The three places that implement that rule each keyed on
+// the expression's SPELLED type and did not see this one:
+//
+//   * `lowerConditional` / `lowerCaseExpr` normalize every arm to +1 (a
+//     producer arm keeps its reference, any other arm is retained);
+//   * `isPlusOneStringProducer` reports the whole expression a +1 producer,
+//     so the consumer transfers the merged reference;
+//   * `StringEscapeWalker::isStringResultArmMeet` treats a tracked local read
+//     as an arm as a BORROW (the arm retains it), so the local keeps its own
+//     scope-end release.
+//
+// All three now ask this ONE predicate, so they cannot disagree. Before the
+// #10459 read face every arm of such an expression was a borrow inside a
+// specialized body (a `U`-typed call result took no reference there), so a
+// merge with no single ownership could not arise; with it, a producer arm's
+// reference was stranded (MEASURED on 196c5853d: `var q := (if k > 0 then
+// b.Get() else h.S);` leaks 7255 B in 398 allocations over 200 calls, and a
+// tracked `U` local read as an arm — `var q := b.Get(); return (if k > 5
+// then q else b.Get());` — leaks 7290 B in 400; both clean on r30-c1).
+bool Emitter::typeParamStringArmMeet(const ast::Expr& e) const {
+    return isTypeParamBoundToString(ctx_.exprType(e));
+}
+
+// fix-forward #10459: see the declaration in LlvmBackend_impl.hpp.
+Emitter::BodyMapsOwner Emitter::loweredBodyMapsOwner() {
+    BodyMapsOwner o;
+    if (!thisReceiverFrames_.empty() &&
+        thisReceiverFrames_.back().fn == currentFn_) {
+        const ThisReceiverFrame& f = thisReceiverFrames_.back();
+        if (f.type) {
+            o.type = f.type;
+        } else if (f.direct) {
+            // An inlined generic EXTENSION method: its block's head, closed
+            // through the active binding where that binding is closed.
+            const sema::TypeRef* head = extensionReceiverHead();
+            o.ref = head ? head : f.direct;
+        }
+        return o;
+    }
+    const ThisReceiverOwner owner = thisReceiverOwner();
+    if (owner.methodClass) {
+        o.type = owner.methodClass;
+        return o;
+    }
+    if (currentFn_) {
+        auto lit = lambdaFnEnclosingType_.find(currentFn_);
+        if (lit != lambdaFnEnclosingType_.end() && lit->second) {
+            o.type = lit->second;
+            return o;
+        }
+    }
+    // A generic extension block's own (block-bodied) member: `this` is typed
+    // by the block's head (§26.4 *Type-parameter binding*).
+    if (const sema::TypeRef* head = extensionReceiverHead()) {
+        o.ref = head;
+        return o;
+    }
+    if (owner.type) o.type = owner.type;
+    else o.ref = owner.direct;
+    return o;
+}
+
+// fix-forward #10459: see the declaration in LlvmBackend_impl.hpp.
+const sema::TypeSymbol* Emitter::selfSubstOwner() const {
+    if (thisReceiverFrames_.empty()) return nullptr;
+    const ThisReceiverFrame& f = thisReceiverFrames_.back();
+    return (f.fn == currentFn_ && f.substIsOwn) ? f.type : nullptr;
+}
+
+// fix-forward #10459: see `ComputedGetterInlineScope` in LlvmBackend_impl.hpp.
+Emitter::ComputedGetterInlineScope::SelfReceiverSubst::SelfReceiverSubst(
+        Emitter& e, const sema::PropertySymbol* ps)
+    : e_(e) {
+    if (!ps || !ps->parent || sema::genericParamCount(ps->parent) == 0) return;
+    const sema::TypeSymbol* const parent = ps->parent;
+    const BodyMapsOwner reader = e_.loweredBodyMapsOwner();
+    std::unordered_map<std::string_view, llvm::Type*> sub;
+    std::unordered_map<std::string_view, const sema::TypeRef*> subSema;
+    bool have = false;
+    if (reader.type) {
+        // The reading body is `parent`'s own: its substitution already is
+        // the getter's. Otherwise the declaring class's instantiation is
+        // the one the reading class's inheritance clauses name (§14.1).
+        if (reader.type == parent) return;
+        sema::TypeRef synth;
+        synth.kind = sema::TypeRef::Kind::Named;
+        synth.declaration = const_cast<sema::TypeSymbol*>(reader.type);
+        have = e_.computeAncestorGenericSubst(&synth, parent, sub, subSema);
+    } else if (reader.ref &&
+               reader.ref->kind == sema::TypeRef::Kind::Named &&
+               reader.ref->declaration) {
+        // An extension body binds its HEAD's arguments (§26.4
+        // *Type-parameter binding*): positionally when the head is the
+        // declaring class itself, through its inheritance otherwise.
+        if (reader.ref->declaration != parent) {
+            have = e_.computeAncestorGenericSubst(reader.ref, parent, sub,
+                                                  subSema);
+        } else {
+            const std::vector<std::string_view> gpNames =
+                sema::genericParamNames(parent);
+            if (!gpNames.empty() &&
+                gpNames.size() == reader.ref->genericArgs.size()) {
+                for (std::size_t gi = 0; gi < gpNames.size(); ++gi) {
+                    const sema::TypeRef* arg = reader.ref->genericArgs[gi];
+                    sub[gpNames[gi]] = e_.lowerTypeRef(arg);
+                    subSema[gpNames[gi]] = e_.resolveTypeParamRef(arg);
+                }
+                have = true;
+            }
+        }
+    }
+    if (!have) return;
+    savedSubst_ = std::move(e_.genericSubst_);
+    savedSemaTy_ = std::move(e_.genericSubstSemaTy_);
+    e_.genericSubst_ = std::move(sub);
+    e_.genericSubstSemaTy_ = std::move(subSema);
+    installed_ = true;
+}
+
+Emitter::ComputedGetterInlineScope::SelfReceiverSubst::~SelfReceiverSubst() {
+    if (!installed_) return;
+    e_.genericSubst_ = std::move(savedSubst_);
+    e_.genericSubstSemaTy_ = std::move(savedSemaTy_);
+}
+
+bool Emitter::isPlusOneStringProducerUnder(
+        const ast::Expr* e,
+        const std::unordered_map<std::string_view, llvm::Type*>& subst,
+        const std::unordered_map<std::string_view, const sema::TypeRef*>&
+            semaTy) {
+    if (!e) return false;
+    auto savedSubst = std::move(genericSubst_);
+    auto savedSemaTy = std::move(genericSubstSemaTy_);
+    genericSubst_ = subst;
+    genericSubstSemaTy_ = semaTy;
+    const bool r = isPlusOneStringProducer(e);
+    genericSubst_ = std::move(savedSubst);
+    genericSubstSemaTy_ = std::move(savedSemaTy);
+    return r;
+}
+
 bool Emitter::classifiedUnderReceiverSubst(
         const ast::Expr* target, const sema::TypeSymbol* parent,
         const std::function<bool()>& classify) const {
-    if (!target || !parent) return classify();
+    if (!parent) return classify();
     auto* self = const_cast<Emitter*>(this);
-    SavedReceiverSubst saved = self->setupReceiverGenericSubst(target, parent);
+    const sema::TypeSymbol* const outerOwner = classifiedBodyOwner_;
+    SavedReceiverSubst saved;
+    if (target && ctx_.exprType(*target)) {
+        saved = self->setupReceiverGenericSubst(target, parent);
+    } else {
+        saved.subst = genericSubst_;
+        saved.semaTy = genericSubstSemaTy_;
+        auto* kw = dynamic_cast<const ast::IdentifierExpr*>(target);
+        const bool selfRecv =
+            !target || (kw && (kw->name == "this" || kw->name == "base"));
+        std::unordered_map<std::string_view, llvm::Type*> sub;
+        std::unordered_map<std::string_view, const sema::TypeRef*> subSema;
+        bool have = false;
+        auto walkFrom = [&](const sema::TypeSymbol* owner) {
+            if (!owner || owner == parent) return;
+            sema::TypeRef synth;
+            synth.kind = sema::TypeRef::Kind::Named;
+            synth.declaration = const_cast<sema::TypeSymbol*>(owner);
+            have = self->computeAncestorGenericSubst(&synth, parent, sub,
+                                                     subSema);
+        };
+        const sema::TypeRef* recvTy = nullptr;
+        if (selfRecv && outerOwner) {
+            walkFrom(outerOwner);                                   // (1)
+        } else if ((recvTy = target ? self->memberReadReceiverType(target)
+                                    : self->extensionReceiverHead()) &&
+                   recvTy->kind == sema::TypeRef::Kind::Named &&
+                   recvTy->declaration) {                           // (2)
+            if (recvTy->declaration != parent) {
+                have = self->computeAncestorGenericSubst(recvTy, parent, sub,
+                                                         subSema);
+            } else if (!recvTy->genericArgs.empty()) {
+                const std::vector<std::string_view> gpNames =
+                    sema::genericParamNames(parent);
+                if (gpNames.size() == recvTy->genericArgs.size()) {
+                    for (std::size_t gi = 0; gi < gpNames.size(); ++gi) {
+                        const sema::TypeRef* arg = recvTy->genericArgs[gi];
+                        sub[gpNames[gi]] = self->lowerTypeRef(arg);
+                        subSema[gpNames[gi]] = self->resolveTypeParamRef(arg);
+                    }
+                    have = !gpNames.empty();
+                }
+            }
+        } else if (selfRecv && sema::genericParamCount(parent) != 0) {  // (3)
+            const sema::TypeSymbol* enclosing = nullptr;
+            const ThisReceiverOwner owner = self->thisReceiverOwner();
+            if (target) {
+                enclosing = self->indexReceiverDecl(target);
+                if (owner.methodClass && owner.methodClass != parent)
+                    enclosing = owner.methodClass;
+            } else if (currentFn_) {
+                if (currentSpecMethodSymbol_ && currentSpecMethodSymbol_->parent)
+                    enclosing = currentSpecMethodSymbol_->parent;
+                if (!enclosing) {
+                    auto lit = lambdaFnEnclosingType_.find(currentFn_);
+                    if (lit != lambdaFnEnclosingType_.end())
+                        enclosing = lit->second;
+                }
+                if (!enclosing)
+                    for (const auto& [m2, fn] : methodFns_)
+                        if (fn == currentFn_ && m2->parent) {
+                            enclosing = m2->parent;
+                            break;
+                        }
+            }
+            if (!enclosing) enclosing = owner.type;
+            // An extension body over a NON-generic head (`extension DS` with
+            // `DS: B<string>`): the head binds nothing, so recovery (2) has
+            // no instantiation to offer, and `this` is the head's own class —
+            // what `indexReceiverDecl(this)` answers for the nested call.
+            if (!enclosing && owner.direct &&
+                owner.direct->kind == sema::TypeRef::Kind::Named &&
+                owner.direct->declaration && owner.direct->genericArgs.empty())
+                enclosing = owner.direct->declaration;
+            walkFrom(enclosing);
+        }
+        if (have) {
+            self->genericSubst_ = std::move(sub);
+            self->genericSubstSemaTy_ = std::move(subSema);
+        }
+    }
+    // The body about to be classified is `parent`'s: once its parameters are
+    // bound, the substitution in force is in its vocabulary.
+    if (receiverSubstIsLive(parent)) classifiedBodyOwner_ = parent;
     const bool r = classify();
+    classifiedBodyOwner_ = outerOwner;
     self->genericSubst_ = std::move(saved.subst);
     self->genericSubstSemaTy_ = std::move(saved.semaTy);
     return r;
@@ -35911,7 +36202,25 @@ bool Emitter::lowerStringLocalReassign(const ast::Expr& target,
     const bool refAlias =
         !isStringExprType(target) &&
         typeParamRefStringAliasHolders_.count(localSlot(target)) != 0;
-    if (!isStringExprType(target) && !refAlias &&
+    // fix-forward #10459 (§14.1, §28.9, §28.3 *Bare-type-parameter returns*
+    // clause 1, v0.361): a LOCAL declared by a bare type parameter the active
+    // substitution binds to `string`, whose slot OWNS a reference (the
+    // `collectStringReleaseEligible` scan classified it: a producer local
+    // `var g := b.Get();`, or a borrow local it admitted because the body
+    // assigns a +1 into it). §14.1 makes the body at `U = string` the body
+    // with `string` written for `U`, so the write is the `string` local's
+    // write: transfer a producer's reference (retain a borrow), release the
+    // displaced one. Declining it left a plain store, and since the #10459
+    // read face hands `b.Get()` back as +1 the displaced reference AND the
+    // stored one were both stranded (MEASURED on 196c5853d: `var g :=
+    // b.Get(); g := b.Get(); return g;` in `F<U>` at `U = string`, 7290 B in
+    // 400 allocations over 200 calls; clean on r30-c1). A `U` local that owns
+    // nothing (`var g := h.S;`, never assigned a +1) keeps the plain store.
+    const bool typeParamOwned =
+        !isStringExprType(target) && !refAlias &&
+        isTypeParamBoundToString(ctx_.exprType(target)) &&
+        stringLocalSlotOwnsRef(target);
+    if (!isStringExprType(target) && !refAlias && !typeParamOwned &&
         !typeParamStringCellHolders_.count(localSlot(target)))
         return false;                              // not string-typed
     // fix #5245 (§4.6 / §28.9, v0.313): a nullable `string?` target lowers to a
@@ -39750,6 +40059,11 @@ struct StringEscapeWalker {
     // reassigned alias ⇒ reachable double-free). They leave this false; only the two
     // string call sites in collectStringReleaseEligible set it true.
     bool stringReleaseMode = false;
+    // fix-forward #10459 (§14.1, §28.3, v0.361): OPT-IN — the emitter's
+    // verdict on an `if` / `case` expression typed by a bare type parameter
+    // bound to `string` under the substitution the walked body is emitted
+    // with (see isStringResultArmMeet). Set by the string-release walks only.
+    const std::function<bool(const ast::Expr*)>* typeParamArmMeet = nullptr;
     // fix #9372 / §28.9 / §28.11 (v0.359): OPT-IN gate for the
     // DictionaryEntry-KEY walk's TWO relaxations. Each relaxation corresponds
     // to a place where the rebuilt Key's single producer +1 is NOT orphaned
@@ -40783,7 +41097,15 @@ struct StringEscapeWalker {
     // is null-safe, so a `null` arm simply no-ops. A non-string arm-meet
     // likewise keeps the conservative treatment (no codegen retain ⇒ no
     // relaxation).
+    //
+    // fix-forward #10459 (§14.1, §28.3, v0.361): an arm-meet typed by a bare
+    // type parameter the active substitution binds to `string` is the same
+    // expression, and codegen retains its arms the same way — the answer
+    // comes from the emitter through `typeParamArmMeet`
+    // (`Emitter::typeParamStringArmMeet`), the predicate the retain itself
+    // is keyed on.
     bool isStringResultArmMeet(const ast::Expr* e) {
+        if (typeParamArmMeet && (*typeParamArmMeet)(e)) return true;
         const sema::TypeRef* rt = ctx.exprType(*e);
         return rt &&
                rt->kind == sema::TypeRef::Kind::Primitive &&
@@ -58499,6 +58821,78 @@ void Emitter::collectStringReleaseEligible(
     // walk (run below, conservative mode) gates scope-end release on the value
     // never being copied / returned / captured / case-matched / arg-passed.
     std::vector<const ast::Node*> valueLikeChoiceCandidates;
+    // fix-forward #10459 (§14.1, §28.9, §28.3 *Bare-type-parameter returns*
+    // clause 1, v0.361): the locals declared by a bare type parameter the
+    // active substitution binds to `string` that this body ASSIGNS a +1
+    // `string` into (`var g := h.S; g := b.Get();` in `F<U>` at `U =
+    // string`). Such a local is the `string` local §14.1's substitution makes
+    // it, and it has to OWN what it holds: the assigned value is a reference
+    // the callee minted for this caller (the #10459 read face), no other
+    // binding names it, and a slot that owns nothing can neither keep it nor
+    // drop it. They are admitted below as BORROW locals (retain at bind,
+    // retain-new / release-old on a write, a scope-end release when the walk
+    // proves no escape) — the #9007 arm's treatment of a COPY of a tracked
+    // local, and narrowed the same way: a `U` local that is never assigned a
+    // +1 keeps the long-settled unowned slot.
+    //
+    // MEASURED on 196c5853d (clean on r30-c1, where `b.Get()` at a bare `U`
+    // was a borrow inside a specialized body): 7290 B in 400 allocations
+    // over 200 calls of `var g := h.S; g := b.Get(); return 3;`.
+    std::unordered_set<const void*> typeParamLocalsAssignedPlusOne;
+    if (!genericSubstSemaTy_.empty()) {
+        std::function<void(const ast::Stmt*)> pre = [&](const ast::Stmt* s) {
+            if (!s) return;
+            if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(s)) {
+                auto* id = as->op == ":=" && as->value
+                    ? dynamic_cast<const ast::IdentifierExpr*>(as->target.get())
+                    : nullptr;
+                auto* loc = id ? dynamic_cast<sema::LocalSymbol*>(
+                                     ctx_.exprSymbol(*id))
+                               : nullptr;
+                // ... or a COPY of another such local (`g := q;`), which may
+                // be the tracked holder of a +1: the escape walk lets `q` keep
+                // its scope-end release across the copy only when the target
+                // slot takes a reference of its own (its
+                // `borrowRetainedAliases` arm), so the target has to be an
+                // owning slot too — the assignment twin of the #9007
+                // declaration copy.
+                auto* srcId = dynamic_cast<const ast::IdentifierExpr*>(
+                    as->value.get());
+                auto* srcLoc = srcId ? dynamic_cast<sema::LocalSymbol*>(
+                                           ctx_.exprSymbol(*srcId))
+                                     : nullptr;
+                const bool copiesTypeParamLocal =
+                    srcLoc && srcLoc->decl &&
+                    isTypeParamBoundToString(ctx_.exprType(*srcId));
+                if (loc && loc->decl &&
+                    isTypeParamBoundToString(ctx_.exprType(*id)) &&
+                    (copiesTypeParamLocal ||
+                     isPlusOneStringProducer(as->value.get())))
+                    typeParamLocalsAssignedPlusOne.insert(
+                        static_cast<const void*>(loc->decl));
+            }
+            if (auto* is = dynamic_cast<const ast::IfStmt*>(s)) {
+                for (auto& b : is->ifBranch.body) pre(b.get());
+                for (auto& br : is->elifBranches)
+                    for (auto& b : br.body) pre(b.get());
+                for (auto& b : is->elseBody) pre(b.get());
+            } else if (auto* ws = dynamic_cast<const ast::WhileStmt*>(s)) {
+                for (auto& b : ws->body) pre(b.get());
+            } else if (auto* fs = dynamic_cast<const ast::ForStmt*>(s)) {
+                for (auto& b : fs->body) pre(b.get());
+            } else if (auto* d = dynamic_cast<const ast::DoEndBlock*>(s)) {
+                for (auto& b : d->body) pre(b.get());
+            } else if (auto* ts = dynamic_cast<const ast::TryStmt*>(s)) {
+                for (auto& b : ts->body) pre(b.get());
+                for (auto& c : ts->catches) pre(c.body.get());
+                for (auto& b : ts->finallyBody) pre(b.get());
+            } else if (auto* cs = dynamic_cast<const ast::CaseStmt*>(s)) {
+                for (auto& arm : cs->arms)
+                    for (auto& a : arm.stmts) pre(a.get());
+            }
+        };
+        for (auto& s : body) pre(s.get());
+    }
     std::function<void(const ast::Stmt*)> scan = [&](const ast::Stmt* s) {
         if (!s) return;
         {
@@ -58758,9 +59152,17 @@ void Emitter::collectStringReleaseEligible(
                         ? dynamic_cast<sema::LocalSymbol*>(
                               ctx_.exprSymbol(*copyOf))
                         : nullptr;
-                    if (lt && copySrc && copySrc->decl &&
-                        stringLocalCandidates_.count(
-                            static_cast<const void*>(copySrc->decl)) &&
+                    // fix-forward #10459 (§14.1, §28.9, v0.361): and a `U`
+                    // local this body ASSIGNS a +1 into is typed the same
+                    // way — see `typeParamLocalsAssignedPlusOne` above.
+                    const bool assignedPlusOne =
+                        typeParamLocalsAssignedPlusOne.count(
+                            static_cast<const void*>(s)) != 0;
+                    if (lt &&
+                        ((copySrc && copySrc->decl &&
+                          stringLocalCandidates_.count(
+                              static_cast<const void*>(copySrc->decl))) ||
+                         (assignedPlusOne && !lt->nullable)) &&
                         !genericSubstSemaTy_.empty() &&
                         isBareTypeParamRef(lt) &&
                         !lambdaCalleeOwnTParams_.count(lt->headName())) {
@@ -58823,6 +59225,15 @@ void Emitter::collectStringReleaseEligible(
                 // scope-end release when the walk below proves it never
                 // escapes.
                 const sema::TypeRef* lt = ctx_.resolvedType(*v.type);
+                // fix-forward #10459 (§14.1, §28.9, v0.361): the
+                // no-initializer spelling of a `U` local this body assigns a
+                // +1 into (`var g: U; g := b.Get();`) — see
+                // `typeParamLocalsAssignedPlusOne` above.
+                if (lt && !lt->nullable &&
+                    typeParamLocalsAssignedPlusOne.count(
+                        static_cast<const void*>(s)) &&
+                    isTypeParamBoundToString(lt))
+                    lt = resolveTypeParamRef(lt);
                 if (lt && lt->kind == sema::TypeRef::Kind::Primitive &&
                     lt->primitive == sema::PrimitiveType::String) {
                     borrowCandidates.push_back(s);
@@ -59103,6 +59514,7 @@ void Emitter::collectStringReleaseEligible(
     for (const ast::Node* ld : producerCandidates) {
         StringEscapeWalker w{ctx_, static_cast<const void*>(ld)};
         w.stringReleaseMode = true;  // #1997: OPT-IN the plain-`:=` relaxation
+        w.typeParamArmMeet = &typeParamArmMeetFn_;  // fix-forward #10459
         // fix #9361 (§28.11 / §28.9, v0.360): the collection-literal slot
         // policy — the element of a literal whose slot takes a reference of
         // its own is a BORROW of the source local, not an escape.
@@ -59160,6 +59572,7 @@ void Emitter::collectStringReleaseEligible(
     for (const ast::Node* ld : borrowCandidates) {
         StringEscapeWalker w{ctx_, static_cast<const void*>(ld)};
         w.stringReleaseMode = true;  // #1997: OPT-IN the plain-`:=` relaxation
+        w.typeParamArmMeet = &typeParamArmMeetFn_;  // fix-forward #10459
         // fix #9361 (§28.11 / §28.9, v0.360): mirrors the producer loop above
         // — the collection-literal slot policy. A BORROW-initialized string
         // local that a literal's element slot stores takes the slot's OWN +1
@@ -59217,6 +59630,7 @@ bool Emitter::stringParamReleaseEligible(
     StringEscapeWalker w{ctx_, nullptr};
     w.targetSym = sym;
     w.stringReleaseMode = true;
+    w.typeParamArmMeet = &typeParamArmMeetFn_;  // fix-forward #10459
     w.scrutineeBorrowMode = true;
     w.borrowRetainedAliases = &stringBorrowAll_;
     w.objectStringBorrowAliases = &objectStringBorrowAll_;
@@ -59311,6 +59725,7 @@ bool Emitter::outVarStringReleaseEligible(const ast::IdentifierExpr* id) {
     if (!stringReleaseAnalyzedBody_ && !stringReleaseAnalyzedExpr_) return false;
     StringEscapeWalker w{ctx_, static_cast<const void*>(id)};
     w.stringReleaseMode = true;      // #1997
+    w.typeParamArmMeet = &typeParamArmMeetFn_;  // fix-forward #10459
     w.scrutineeBorrowMode = true;    // fix #2481
     w.borrowRetainedAliases = &stringBorrowAll_;          // fix #2764
     w.objectStringBorrowAliases = &objectStringBorrowAll_;  // fix #2900
@@ -68485,6 +68900,7 @@ void Emitter::collectObjectStringReleaseEligible(
     for (const ast::Node* ld : candidates) {
         StringEscapeWalker w{ctx_, static_cast<const void*>(ld)};
         w.stringReleaseMode = true;
+        w.typeParamArmMeet = &typeParamArmMeetFn_;  // fix-forward #10459
         w.scrutineeBorrowMode = true;
         w.borrowRetainedAliases = &stringBorrowAll_;
         w.objectStringBorrowAliases = &objectStringBorrowAll_;

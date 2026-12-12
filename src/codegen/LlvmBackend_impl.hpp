@@ -10388,6 +10388,19 @@ private:
         const llvm::Function* fn;
         const sema::TypeSymbol* type;
         const sema::TypeRef* direct;
+        // fix-forward #10459 (§12, §14.1, v0.361): the ACTIVE substitution
+        // is `type`'s own instantiation — set by an inlined getter read
+        // (`ComputedGetterInlineScope`) whose site or scope installed it.
+        // See `selfSubstOwner`.
+        bool substIsOwn = false;
+    };
+    // fix-forward #10459 (§12, §14.1, §26.4, v0.361): whose vocabulary the
+    // active substitution is expressed in — a class, or a generic extension
+    // block's head. See `loweredBodyMapsOwner`.
+    struct BodyMapsOwner {
+        const sema::TypeSymbol* type = nullptr;
+        const sema::TypeRef* ref = nullptr;
+        explicit operator bool() const { return type || ref; }
     };
     std::vector<ThisReceiverFrame> thisReceiverFrames_;
     // RAII push for `thisReceiverFrames_`. `close()` pops early (at the point
@@ -10396,7 +10409,12 @@ private:
         ThisReceiverScope(Emitter& e, const sema::TypeSymbol* ts,
                           const sema::TypeRef* direct = nullptr)
             : e_(e), depth_(e.thisReceiverFrames_.size()) {
-            e_.thisReceiverFrames_.push_back({e_.currentFn_, ts, direct});
+            // fix-forward #10459: a body of the SAME class lowered inside a
+            // body whose substitution is that class's own (`substIsOwn`) —
+            // a nested getter, an indexer accessor — runs under a
+            // substitution of that class too.
+            const bool own = ts && !direct && e_.selfSubstOwner() == ts;
+            e_.thisReceiverFrames_.push_back({e_.currentFn_, ts, direct, own});
         }
         void close() {
             if (closed_) return;
@@ -10733,18 +10751,80 @@ private:
     // owner as the receiver type of the inlined body (`thisReceiverFrames_`),
     // because the inline runs in the CALLER's function, where every other
     // receiver lookup answers with the caller's type.
+    //
+    // fix-forward #10459 (§12, §14.1, v0.361): `selfReceiver` says the read
+    // is through `this` / `base` / a bare member name, for which the read
+    // site installs no receiver instantiation: an INHERITED getter's body —
+    // written in its declaring class's type parameters — was lowered under
+    // the READING class's substitution. `DG<X>: B<X>` at `X = string`
+    // lowered `B<T>`'s `PN: T => this.Id(this.PA)` under `{X = string}`, in
+    // which the body's own `T` is bound to nothing: every question "is this
+    // `T` a string here" the read-face rule asks about the body's
+    // expressions (an argument temporary, an interpolation hole, a
+    // conditional's arms, a generic call's explicit `<T>`) answered NO for a
+    // value the callee had minted, or instantiated the callee at the wrong
+    // type. MEASURED against the base over two getter-body matrices
+    // (1878 probes): 893 clean -> leak and 3 clean -> over-release on
+    // fc057fa67. A typed receiver of the same class (`o.PN`, `o: DG<X>`)
+    // never had the defect: its read site installs the declaring class's
+    // instantiation, named by the receiver class's inheritance clauses
+    // (§14.1). The scope does the same for a self receiver, for the
+    // duration of the inlined body only, starting from the class (or
+    // extension head) whose body is being lowered.
     struct ComputedGetterInlineScope {
-        ComputedGetterInlineScope(Emitter& e, sema::PropertySymbol* ps)
-            : e_(e), recv_(e, ps ? ps->parent : nullptr) {
+        // `receiverSubstInstalled`: the read site has already installed the
+        // declaring class's instantiation from a TYPED receiver. Either way
+        // the body then runs under its declaring class's own substitution,
+        // which the frame records (`substIsOwn`): a per-member recovery
+        // inside the body must not resolve the READING class's inheritance
+        // clause under it a second time (`computeAncestorGenericSubst`).
+        ComputedGetterInlineScope(Emitter& e, sema::PropertySymbol* ps,
+                                  bool selfReceiver = false,
+                                  bool receiverSubstInstalled = false)
+            : e_(e), self_(e, selfReceiver ? ps : nullptr),
+              recv_(e, ps ? ps->parent : nullptr) {
+            if ((self_.installed_ || receiverSubstInstalled) && ps &&
+                ps->parent && !e_.thisReceiverFrames_.empty())
+                e_.thisReceiverFrames_.back().substIsOwn = true;
             e_.computedGetterInlining_.push_back(ps);
         }
         ~ComputedGetterInlineScope() { e_.computedGetterInlining_.pop_back(); }
         ComputedGetterInlineScope(const ComputedGetterInlineScope&) = delete;
         ComputedGetterInlineScope& operator=(const ComputedGetterInlineScope&) =
             delete;
+        // Declared BEFORE `recv_`: the reading body's owner is recovered
+        // before the getter's own frame is pushed, and the substitution is
+        // restored after that frame is popped.
+        struct SelfReceiverSubst {
+            SelfReceiverSubst(Emitter& e, const sema::PropertySymbol* ps);
+            ~SelfReceiverSubst();
+            SelfReceiverSubst(const SelfReceiverSubst&) = delete;
+            SelfReceiverSubst& operator=(const SelfReceiverSubst&) = delete;
+            Emitter& e_;
+            bool installed_ = false;
+            std::unordered_map<std::string_view, llvm::Type*> savedSubst_;
+            std::unordered_map<std::string_view, const sema::TypeRef*>
+                savedSemaTy_;
+        };
         Emitter& e_;
+        SelfReceiverSubst self_;
         ThisReceiverScope recv_;
     };
+    // fix-forward #10459 (§12, §14.1, §26.4, v0.361): the class in whose
+    // vocabulary the active substitution is expressed for the body being
+    // lowered right now — the innermost frame's own type, else the class of
+    // the method / lambda being lowered, else the generic extension block's
+    // head. Empty when it cannot be recovered.
+    BodyMapsOwner loweredBodyMapsOwner();
+    // fix-forward #10459 (§12, §14.1, v0.361): the class whose OWN
+    // instantiation the active substitution is, when the body being lowered
+    // is an inlined getter under an installed receiver instantiation; null
+    // otherwise. Inside such a body the method being lowered is still the
+    // READING class's, but the maps are the getter's declaring class's.
+    // Consumed by
+    // `computeAncestorGenericSubst`, which answers a walk from the reading
+    // class's current instantiation from this class instead.
+    const sema::TypeSymbol* selfSubstOwner() const;
 
     // fix #5319: lower a self/mutual read of an expression-bodied property as
     // a CALL to its standalone getter (`T get(ptr this)`, or no argument for a
@@ -18170,11 +18250,28 @@ private:
     // `?.` spelling passes the value it read at its own entry). It is read
     // only for the METHOD callee: the function-VALUE callee's alias
     // suppression is armed for EVERY shape (see the definition).
+    //
+    // fix-forward #10459 (§14.1, §28.3 *Bare-type-parameter returns* clause
+    // 1, v0.361): `callerSubst` / `callerSemaTy` are the CALLER's
+    // substitution — the one the argument expressions were written and
+    // lowered under. A method callee's call site has replaced the active maps
+    // with the CALLEE's by the time the release set is computed, and an
+    // argument expression is in the caller's vocabulary: `b.LenT(b.Get())` in
+    // `F<U>(b: B<U>)` types its argument `U`, which the callee's `{T}` map
+    // does not bind. The producer predicate is therefore asked under the
+    // caller's maps when they are handed in; the gates that read the CALLEE's
+    // formals keep the active (callee) maps. Null (the function-value callee,
+    // whose call site installs nothing) means "the active maps are the
+    // caller's".
     std::vector<llvm::Value*> prepareCallArgProducerRelease(
         sema::MethodSymbol* ms, const sema::TypeRef* fnType,
         const std::vector<llvm::Value*>& args,
         const std::vector<const ast::Expr*>& argExprs,
-        bool wasRecordCallResultInitOutermost);
+        bool wasRecordCallResultInitOutermost,
+        const std::unordered_map<std::string_view, llvm::Type*>* callerSubst =
+            nullptr,
+        const std::unordered_map<std::string_view, const sema::TypeRef*>*
+            callerSemaTy = nullptr);
 
     // fix #8867 (§28.14 / §28.9 / §30.1, v0.359): does the ASYNC callee's
     // frame hold its own +1 on the function-typed formal at parameter index
@@ -26700,6 +26797,31 @@ private:
     // ambiguity, unlike a string-returning call). Used both to gate release
     // eligibility and to release intermediate concat operands.
     bool isPlusOneStringProducer(const ast::Expr* init) const;
+    // fix-forward #10459 (§14.1, §19.2, §20, §28.3, v0.361): an `if` / `case`
+    // expression typed by a bare type parameter the active substitution binds
+    // to `string` is the `string` arm-meet — the ONE predicate its per-arm
+    // normalization, its producer classification and the escape walk's arm
+    // relaxation share (see the definition, LlvmBackend_Setup.cpp).
+    bool typeParamStringArmMeet(const ast::Expr& e) const;
+    // The same predicate in the shape `StringEscapeWalker::typeParamArmMeet`
+    // takes; a member so every string-release walk hands out one object.
+    const std::function<bool(const ast::Expr*)> typeParamArmMeetFn_ =
+        [this](const ast::Expr* e) { return e && typeParamStringArmMeet(*e); };
+    // fix-forward #10459 (§14.1, §28.3 *Bare-type-parameter returns* clause
+    // 1, v0.361): the SAME predicate, asked in the vocabulary the expression
+    // was WRITTEN in. A call or `new` site replaces the active substitution
+    // with the CALLEE's (the receiver's or the constructed class's
+    // parameters) before it decides which argument temporaries it releases,
+    // and an argument expression is spelled in the CALLER's type parameters:
+    // `b.LenT(b.Get())` / `new Cell<U>(b.Get())` in `F<U>(b: B<U>)` type the
+    // argument `U`, which the callee's `{T}` map does not bind. `subst` /
+    // `semaTy` are the maps the argument was lowered under (the site's own
+    // saved copies); the active maps are restored before this returns.
+    bool isPlusOneStringProducerUnder(
+        const ast::Expr* e,
+        const std::unordered_map<std::string_view, llvm::Type*>& subst,
+        const std::unordered_map<std::string_view, const sema::TypeRef*>&
+            semaTy);
     // fix #10459 (§28.3 *Bare-type-parameter returns* clauses 1-3, §23.2,
     // §23.4, §28.9, v0.361): the READ-FACE RULE's helpers. The rule itself
     // is stated once, above their definitions in LlvmBackend_Setup.cpp.
@@ -26711,10 +26833,22 @@ private:
     // answered at the type the body is lowered at (`string`), not at the
     // unsubstituted `T`. Classification only: both maps are restored before
     // returning, which is why a const predicate may call it. A null `target`
-    // is the implicit `this` (the substitution in force is already the one).
+    // is the implicit `this`.
+    //
+    // fix-forward #10459 (§12, §14.1, v0.361): a SELF receiver (`this`,
+    // `base`, a null `target`) has no expression type, so its instantiation
+    // of `parent` is recovered as the lowering recovers it — from the
+    // extension block's head, or from the class whose body is being lowered
+    // through its inheritance clauses (the definition states the order).
     bool classifiedUnderReceiverSubst(
             const ast::Expr* target, const sema::TypeSymbol* parent,
             const std::function<bool()>& classify) const;
+    // The declaring type of the accessor body `classifiedUnderReceiverSubst`
+    // is classifying, i.e. the type whose parameters the substitution in
+    // force binds while that body is judged. A self receiver NESTED in the
+    // body (`PB: T => this.PA`) is an instance of it, not of the class whose
+    // method the outer read sits in. Null outside a classification.
+    mutable const sema::TypeSymbol* classifiedBodyOwner_ = nullptr;
     // A NON-DYNAMIC read of the property `ps` (`target.P`, `target?.P`, or a
     // bare `P` with a null `target`) whose value is a +1 `string`: a block
     // getter (a call of the standalone getter, +1 at every `return`), an

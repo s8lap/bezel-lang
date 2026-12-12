@@ -12607,6 +12607,13 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             // that fields accessed inside the getter use the right struct.
             auto savedSubst = genericSubst_;
             auto savedSemaTy = genericSubstSemaTy_;
+            // fix-forward #10459 (§12, §14.1, v0.361): did this read install
+            // the receiver's instantiation for the getter body? A `this` /
+            // `base` receiver has no expression type, so neither branch
+            // below fires for it; the inline scope then installs the
+            // declaring class's instantiation for the body it lowers
+            // (`ComputedGetterInlineScope`, `selfReceiver`).
+            bool recvSubstInstalled10459 = false;
             // fix #10233 / #10243 / #10242 (§26.4 *Type-parameter binding*,
             // §12, §14.1, v0.361): the getter's body belongs to the CLASS (or
             // ancestor) that declares the property, so its type parameters
@@ -12689,6 +12696,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                                 }
                                 genericSubst_ = std::move(newSubst);
                                 genericSubstSemaTy_ = std::move(newSema);
+                                recvSubstInstalled10459 = true;
                             }
                         } else if (recvTy &&
                                    recvTy->kind == sema::TypeRef::Kind::Named &&
@@ -12722,6 +12730,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                                                             ancSubst, ancSema)) {
                                 genericSubst_ = std::move(ancSubst);
                                 genericSubstSemaTy_ = std::move(ancSema);
+                                recvSubstInstalled10459 = true;
                             }
                         }
                     }
@@ -12813,7 +12822,14 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 v = callComputedGetterFn(propSym, obj, ma);
                 emitPendingCheck();  // §31.1/§31.2 (FINDING [4])
             } else {
-                ComputedGetterInlineScope inlineScope(*this, propSym);
+                auto* selfKw10459 = dynamic_cast<const ast::IdentifierExpr*>(
+                    ma->target.get());
+                ComputedGetterInlineScope inlineScope(
+                    *this, propSym,
+                    !recvSubstInstalled10459 && selfKw10459 &&
+                        (selfKw10459->name == "this" ||
+                         selfKw10459->name == "base"),
+                    /*receiverSubstInstalled=*/recvSubstInstalled10459);
                 v = lowerExpr(*getter);
             }
             // §23.2/§23.3 (#1168): a `T?`-declared expression-bodied property
@@ -13757,7 +13773,11 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 raw = callComputedGetterFn(barePropSym, currentThis_, &e);
                 emitPendingCheck();  // §31.1/§31.2 (FINDING [4])
             } else {
-                ComputedGetterInlineScope inlineScope(*this, barePropSym);
+                // fix-forward #10459 (§12, §14.1, v0.361): a bare member
+                // name is the implicit `this` — the scope installs the
+                // declaring class's instantiation for the inlined body.
+                ComputedGetterInlineScope inlineScope(*this, barePropSym,
+                                                      /*selfReceiver=*/true);
                 raw = lowerExpr(*getter);
             }
             // §23.2/§23.3 (#1168): wrap a bare-inner `T` body result to the

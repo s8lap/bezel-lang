@@ -55,6 +55,15 @@
 // ROWS. Every row is RED on the base except the two named controls at the
 // end, which are green on the base and RED under the wrong fix each one
 // names (both wrong fixes are the refuted fix-forward 3, 6db05d2d5).
+//
+// The eight rows before the controls belong to the fix-forward of fc057fa67
+// (refuted by rev-m45-ff4): their figures were MEASURED on r30-c1 @
+// a117ab5d8 and on fc057fa67 with the same program under
+// `--sanitize=address`. The first three are RED on fc057fa67 for the
+// regression it introduced and RED on the base for a lambda read in the
+// same class / extension, which fc057fa67 had fixed. The last two pin the
+// instantiation an inlined getter's body runs under when its receiver is
+// TYPED (#10669): RED on the base and on fc057fa67.
 
 #include <string>
 #include <vector>
@@ -1263,6 +1272,446 @@ BEZEL_TEST(imported_generic_interface_string_return_leak_10459,
         "  end Main;\n"
         "end Program;\n");
     ranWith(r, "690\n");
+    assertNoLeak(r);
+}
+
+// ---------------------------------------------------------------------------
+// FIX-FORWARD (rev-m45-ff4's refutation of fc057fa67). `DG<X>: B<X>` at
+// `X = string` reading INHERITED `T` properties from its own code through
+// every self receiver: `this.PA` in a block body, bare `PN`, `this.PH`,
+// `base.PQ`, a bound `this.PU`. §12: a derived class inherits its base's
+// members; §14.1: the base's `T` is the argument the inheritance clause
+// names; §28.3 caller-side clause 3 / §28.9: the read yields a `string` of
+// the reader's own. The getter bodies are written in `B`'s `T`, so the
+// inlined body must be lowered — and its temporaries judged — under `B`'s
+// instantiation, not under the reader's `{X = string}` (an argument
+// temporary `this.Id(this.PA)`, an interpolation hole, an `if` expression's
+// arms (§20), a generic call's explicit `<T>`).
+// RED on the base: the lambda body `this.Get()` in `G` leaks (7.2 KB,
+// `d_dg_get_lam`); the five direct reads are clean there. RED on fc057fa67,
+// where `G` is clean and the direct reads leak 7.2 KB (MEASURED: the same
+// program without `G` is clean on the base and leaks on fc057fa67).
+// ---------------------------------------------------------------------------
+BEZEL_TEST(imported_generic_interface_string_return_leak_10459,
+           derived_generic_self_reads_of_inherited_t_property_spec_12_14_1_28_3) {
+    JitResult r = bezel::test::runAotChecked(
+        "module M;\n"
+        "public class B<T>\n"
+        "  protected _v: T;\n"
+        "  protected _k: int := 1;\n"
+        "  public constructor(v: T) _v := v; end constructor;\n"
+        "  public method Get(): T\n"
+        "    return _v;\n"
+        "  end Get;\n"
+        "  public method Id(x: T): T\n"
+        "    return x;\n"
+        "  end Id;\n"
+        "  public property PA: T => this.Get();\n"
+        "  public property PN: T => this.Id(this.PA);\n"
+        "  public property PH: string => $\"<{this.Get()}>\";\n"
+        "  public property PQ: T => (if _k > 5 then this.Get() else _v);\n"
+        "  public property PU: T => Program.Mk<T>(this.Get());\n"
+        "end B;\n"
+        "public class DG<X>: B<X>\n"
+        "  public constructor(v: X) base(v); end constructor;\n"
+        "  public method I(): X\n"
+        "    return this.PA;\n"
+        "  end I;\n"
+        "  public method J(): X => PN;\n"
+        "  public method K(): string => this.PH;\n"
+        "  public method L(): X => base.PQ;\n"
+        "  public method M(): X\n"
+        "    var u := this.PU;\n"
+        "    return u;\n"
+        "  end M;\n"
+        "  public method G(): X\n"
+        "    var f: () -> X := lambda() => this.Get();\n"
+        "    return f();\n"
+        "  end G;\n"
+        "end DG;\n"
+        "public class Program\n"
+        "  public static method Mk<T>(x: T): T => x;\n"
+        "  public static method Main(): int\n"
+        "    var t := 0;\n"
+        "    for var i in 0..<200 do\n"
+        "      var s := \"w\" + i.ToString();\n"
+        "      using var d := new DG<string>(s);\n"
+        "      t := t + d.I().Length + d.J().Length + d.K().Length + d.L().Length + d.M().Length;\n"
+        "      t := t + d.G().Length;\n"
+        "    end for;\n"
+        "    Console.WriteLine(t);\n"
+        "    return 0;\n"
+        "  end Main;\n"
+        "end Program;\n");
+    ranWith(r, "4540\n");
+    assertNoLeak(r);
+}
+
+// ---------------------------------------------------------------------------
+// The extension twin: `extension DG<X>` reading `B<T>`'s inherited getters
+// through its receiver — `this.PA`, a bound bare `PN` in a block body,
+// `this.PH`. §26.4 *Type-parameter binding*: the block's `X` is bound by the
+// receiver's head `DG<X>`, whose inheritance clause names `B`'s `T` (§14.1).
+// RED on the base: the lambda body `this.Get()` in `EG` leaks (7.2 KB,
+// `d_ext_get_lam`). RED on fc057fa67, where `EG` is clean and the three
+// direct reads leak 7.2 KB (MEASURED without `EG`: clean on the base, leak
+// on fc057fa67).
+// ---------------------------------------------------------------------------
+BEZEL_TEST(imported_generic_interface_string_return_leak_10459,
+           extension_on_derived_generic_reads_inherited_t_property_spec_26_4_28_3) {
+    JitResult r = bezel::test::runAotChecked(
+        "module M;\n"
+        "public class B<T>\n"
+        "  protected _v: T;\n"
+        "  protected _k: int := 1;\n"
+        "  public constructor(v: T) _v := v; end constructor;\n"
+        "  public method Get(): T\n"
+        "    return _v;\n"
+        "  end Get;\n"
+        "  public method Id(x: T): T\n"
+        "    return x;\n"
+        "  end Id;\n"
+        "  public property PA: T => this.Get();\n"
+        "  public property PN: T => this.Id(this.PA);\n"
+        "  public property PH: string => $\"<{this.Get()}>\";\n"
+        "  public property PQ: T => (if _k > 5 then this.Get() else _v);\n"
+        "end B;\n"
+        "public class DG<X>: B<X>\n"
+        "  public constructor(v: X) base(v); end constructor;\n"
+        "end DG;\n"
+        "public extension DG<X>\n"
+        "  public method EI(): X => this.PA;\n"
+        "  public method EJ(): X\n"
+        "    var q := PN;\n"
+        "    return q;\n"
+        "  end EJ;\n"
+        "  public method EK(): string => this.PH;\n"
+        "  public method EG(): X\n"
+        "    var f: () -> X := lambda() => this.Get();\n"
+        "    return f();\n"
+        "  end EG;\n"
+        "end extension;\n"
+        "public class Program\n"
+        "  public static method Main(): int\n"
+        "    var t := 0;\n"
+        "    for var i in 0..<200 do\n"
+        "      var s := \"w\" + i.ToString();\n"
+        "      using var d := new DG<string>(s);\n"
+        "      t := t + d.EI().Length + d.EJ().Length + d.EK().Length;\n"
+        "      t := t + d.EG().Length;\n"
+        "    end for;\n"
+        "    Console.WriteLine(t);\n"
+        "    return 0;\n"
+        "  end Main;\n"
+        "end Program;\n");
+    ranWith(r, "3160\n");
+    assertNoLeak(r);
+}
+
+// ---------------------------------------------------------------------------
+// The two-module twin: an app-local `DG<X>` over an IMPORTED `B<T>`. The
+// getters cross the module boundary as exported accessors (§2.8.2); the
+// reader's judgement is the same §28.3 one. RED on the base: the lambda
+// body `this.Get()` in `G` leaks (7.2 KB). RED on fc057fa67, where `G` is
+// clean and the three direct reads leak 7.2 KB (MEASURED without `G`: clean
+// on the base, leak on fc057fa67).
+// ---------------------------------------------------------------------------
+BEZEL_TEST(imported_generic_interface_string_return_leak_10459,
+           two_module_derived_generic_reads_imported_t_property_spec_2_8_2_28_3) {
+    std::vector<ModuleSource> mods;
+    mods.push_back({"Lib",
+                    "module Lib;\n"
+                    "public class B<T>\n"
+                    "  protected _v: T;\n"
+                    "  protected _k: int := 1;\n"
+                    "  public constructor(v: T) _v := v; end constructor;\n"
+                    "  public method Get(): T\n"
+                    "    return _v;\n"
+                    "  end Get;\n"
+                    "  public method Id(x: T): T\n"
+                    "    return x;\n"
+                    "  end Id;\n"
+                    "  public property PA: T => this.Get();\n"
+                    "  public property PN: T => this.Id(this.PA);\n"
+                    "  public property PH: string => $\"<{this.Get()}>\";\n"
+                    "  public property PQ: T => (if _k > 5 then this.Get() else _v);\n"
+                    "end B;\n"});
+    mods.push_back({"App",
+                    "module App;\n"
+                    "import Lib;\n"
+                    "public class DG<X>: B<X>\n"
+                    "  public constructor(v: X) base(v); end constructor;\n"
+                    "  public method I(): X\n"
+                    "    return this.PA;\n"
+                    "  end I;\n"
+                    "  public method K(): string => this.PH;\n"
+                    "  public method L(): X => base.PQ;\n"
+                    "  public method G(): X\n"
+                    "    var f: () -> X := lambda() => this.Get();\n"
+                    "    return f();\n"
+                    "  end G;\n"
+                    "end DG;\n"
+                    "public class Prog\n"
+                    "  public static method Main(): int\n"
+                    "    var t := 0;\n"
+                    "    for var i in 0..<200 do\n"
+                    "      var s := \"w\" + i.ToString();\n"
+                    "      using var d := new DG<string>(s);\n"
+                    "      t := t + d.I().Length + d.K().Length + d.L().Length;\n"
+                    "      t := t + d.G().Length;\n"
+                    "    end for;\n"
+                    "    Console.WriteLine(t);\n"
+                    "    return 0;\n"
+                    "  end Main;\n"
+                    "end Prog;\n"});
+    JitResult r =
+        bezel::test::runAotModulesChecked(std::move(mods), "App");
+    ranWith(r, "3160\n");
+    assertNoLeak(r);
+}
+
+// ---------------------------------------------------------------------------
+// A lambda in `DG<X>` whose body reads the inherited `T` PROPERTY: §27.5, a
+// lambda body's `this` is the enclosing method's; the closure's `X` result
+// is the reader's own `string` (§28.3 caller-side clause 3). RED on the
+// base AND on fc057fa67: 7.2 KB leaked (the lambda's return was judged
+// with no receiver instantiation at all).
+// ---------------------------------------------------------------------------
+BEZEL_TEST(imported_generic_interface_string_return_leak_10459,
+           lambda_in_derived_generic_reads_inherited_t_property_spec_27_5_28_3) {
+    JitResult r = bezel::test::runAotChecked(
+        "module M;\n"
+        "public class B<T>\n"
+        "  protected _v: T;\n"
+        "  public constructor(v: T) _v := v; end constructor;\n"
+        "  public method Get(): T\n"
+        "    return _v;\n"
+        "  end Get;\n"
+        "  public property PA: T => this.Get();\n"
+        "end B;\n"
+        "public class DG<X>: B<X>\n"
+        "  public constructor(v: X) base(v); end constructor;\n"
+        "  public method I(): X\n"
+        "    var f: () -> X := lambda() => this.PA;\n"
+        "    return f();\n"
+        "  end I;\n"
+        "end DG;\n"
+        "public class Program\n"
+        "  public static method Main(): int\n"
+        "    var t := 0;\n"
+        "    for var i in 0..<200 do\n"
+        "      var s := \"w\" + i.ToString();\n"
+        "      using var d := new DG<string>(s);\n"
+        "      var r := d.I();\n"
+        "      t := t + r.Length;\n"
+        "    end for;\n"
+        "    Console.WriteLine(t);\n"
+        "    return 0;\n"
+        "  end Main;\n"
+        "end Program;\n");
+    ranWith(r, "690\n");
+    assertNoLeak(r);
+}
+
+// ---------------------------------------------------------------------------
+// A generic method `F<U>` consuming `B<U>`'s `T` results in its OWN
+// vocabulary: a lambda body, a call argument, a constructor argument, a
+// reassigned `U` local, an `if` expression whose arms meet at `U` (§20) and
+// a returned `if`. §28.3 clause 1 keys the rule on the DECLARED type "at
+// every call site, instantiation and callee kind": each consumer must ask
+// whether its `U` is `string` here, not whether the spelled type is. RED on
+// the base (7.1 KB leaked) and on fc057fa67 (7.2 KB).
+// ---------------------------------------------------------------------------
+BEZEL_TEST(imported_generic_interface_string_return_leak_10459,
+           generic_caller_consumes_t_results_in_its_own_vocabulary_spec_28_3_20) {
+    JitResult r = bezel::test::runAotChecked(
+        "module M;\n"
+        "public class B<T>\n"
+        "  protected _v: T;\n"
+        "  public constructor(v: T) _v := v; end constructor;\n"
+        "  public method Get(): T\n"
+        "    return _v;\n"
+        "  end Get;\n"
+        "  public method LenT(x: T): int\n"
+        "    return 3;\n"
+        "  end LenT;\n"
+        "  public property PA: T => this.Get();\n"
+        "end B;\n"
+        "public class Cell<T>\n"
+        "  public V: T;\n"
+        "  public constructor(v: T) V := v; end constructor;\n"
+        "end Cell;\n"
+        "public class Hold<T>\n"
+        "  public S: T;\n"
+        "  public constructor(v: T) S := v; end constructor;\n"
+        "end Hold;\n"
+        "public class Program\n"
+        "  static method F<U>(b: B<U>, h: Hold<U>, k: int): U\n"
+        "    var f: () -> U := lambda() => b.PA;\n"
+        "    var n := b.LenT(b.Get());\n"
+        "    using var c := new Cell<U>(b.Get());\n"
+        "    var g := h.S;\n"
+        "    g := b.Get();\n"
+        "    var q := (if k > n then f() else g);\n"
+        "    return (if k > 100 then q else b.Get());\n"
+        "  end F;\n"
+        "  public static method Main(): int\n"
+        "    var t := 0;\n"
+        "    for var i in 0..<200 do\n"
+        "      var s := \"w\" + i.ToString();\n"
+        "      using var d := new B<string>(s);\n"
+        "      using var h := new Hold<string>(\"h\" + i.ToString());\n"
+        "      t := t + Program.F<string>(d, h, i).Length;\n"
+        "    end for;\n"
+        "    Console.WriteLine(t);\n"
+        "    return 0;\n"
+        "  end Main;\n"
+        "end Program;\n");
+    ranWith(r, "690\n");
+    assertNoLeak(r);
+}
+
+// ---------------------------------------------------------------------------
+// `string.ToString()` is the identity (stdlib §9.6 `String`:
+// "public pure override method ToString(): string;  // returns this"), so
+// `e.ToString()` is as much a +1 producer as `e` is: a concatenation, and
+// a `T`-returning call at `T = string`.
+// RED on the base (7.4 KB leaked: the concatenation's temporary) and on
+// fc057fa67 (14.7 KB: both).
+// ---------------------------------------------------------------------------
+BEZEL_TEST(imported_generic_interface_string_return_leak_10459,
+           identity_tostring_of_a_plus_one_string_spec_28_3_28_9) {
+    JitResult r = bezel::test::runAotChecked(
+        "module M;\n"
+        "public class B<T>\n"
+        "  protected _v: T;\n"
+        "  public constructor(v: T) _v := v; end constructor;\n"
+        "  public method Get(): T\n"
+        "    return _v;\n"
+        "  end Get;\n"
+        "end B;\n"
+        "public class Program\n"
+        "  static method F(b: B<string>, s: string): int\n"
+        "    var y := (s + \"x\").ToString();\n"
+        "    var z := b.Get().ToString();\n"
+        "    return y.Length + z.Length;\n"
+        "  end F;\n"
+        "  public static method Main(): int\n"
+        "    var t := 0;\n"
+        "    for var i in 0..<200 do\n"
+        "      var s := \"w\" + i.ToString();\n"
+        "      using var d := new B<string>(s);\n"
+        "      t := t + Program.F(d, s);\n"
+        "    end for;\n"
+        "    Console.WriteLine(t);\n"
+        "    return 0;\n"
+        "  end Main;\n"
+        "end Program;\n");
+    ranWith(r, "1580\n");
+    assertNoLeak(r);
+}
+
+// ---------------------------------------------------------------------------
+// A TYPED receiver inside a derived generic whose base clause wraps its own
+// same-named parameter (`DY<T>: B<Two<T>>`, §14.1 *Instantiation and its
+// site*: the base clause names `B<Two<T>>`). The read site installs `B`'s
+// instantiation `{T = Two<int>}` for the inlined getter body; a per-member
+// recovery inside the body then walked from the READING method's class
+// (`DY`) under those maps and resolved the base clause a second time, to
+// `B<Two<Two<int>>>` — `_after` and `_s` were read past a `_v` twice as
+// large. RED on the base, on fc057fa67 and on this lane's first fix-forward
+// (a SEGV under ASan; `o.PF` alone prints 0) — #10669. The first
+// fix-forward gave the SELF receivers (`this.PF`, bare, `base.PF`) the same
+// defect by installing the declaring class's maps for them too; they are
+// the corpus control `wrapped_derived_generic_self_reads_inherited_getters`.
+// ---------------------------------------------------------------------------
+BEZEL_TEST(imported_generic_interface_string_return_leak_10459,
+           typed_receiver_reads_inherited_getters_in_wrapped_derived_generic_spec_14_1) {
+    JitResult r = bezel::test::runAotChecked(
+        "module M;\n"
+        "public record Two<E>(A: E, B: E);\n"
+        "public class B<T>\n"
+        "  protected _v: T;\n"
+        "  protected _after: int := 41;\n"
+        "  protected _s: string := \"tail\";\n"
+        "  public constructor(v: T) _v := v; end constructor;\n"
+        "  public method After(): int\n"
+        "    return _after;\n"
+        "  end After;\n"
+        "  public method Tail(): string\n"
+        "    return _s;\n"
+        "  end Tail;\n"
+        "  public property PF: int => _after;\n"
+        "  public property PM: int => this.After();\n"
+        "  public property PS: string => _s;\n"
+        "  public property PT: string => this.Tail();\n"
+        "end B;\n"
+        "public class DY<T>: B<Two<T>>\n"
+        "  public W: T;\n"
+        "  public constructor(c: Two<T>, w: T) base(c); W := w; end constructor;\n"
+        "  public method I(o: DY<T>): int => o.PF + o.PM + o.PS.Length + o.PT.Length;\n"
+        "end DY;\n"
+        "public class Program\n"
+        "  public static method Main(): int\n"
+        "    var t := 0;\n"
+        "    for var i in 0..<200 do\n"
+        "      using var d := new DY<int>(new Two<int>(3, 4), 5);\n"
+        "      using var e := new DY<long>(new Two<long>(3, 4), 5);\n"
+        "      t := t + d.I(d) + e.I(e);\n"
+        "    end for;\n"
+        "    Console.WriteLine(t);\n"
+        "    return 0;\n"
+        "  end Main;\n"
+        "end Program;\n");
+    ranWith(r, "36000\n");
+    assertNoLeak(r);
+}
+
+// ---------------------------------------------------------------------------
+// A TYPED receiver reading a getter whose body reaches the GRANDPARENT's
+// members (`DG<X>: B<X>`, `B<T>: A<T>`, `A<S>`): inside `B`'s inlined body
+// (`{T = string}`) the calls to `A`'s `GA(): S` / `CA(x: S)` recovered `S`
+// by walking from the reading class `DG` — whose `X` those maps do not bind
+// — and ran at the erased instantiation. RED on the base (`o.PAG`: IR
+// verification failure) and on fc057fa67 (`o.PAC` too: the read-face rule
+// released the erased `i32` result as a string).
+// ---------------------------------------------------------------------------
+BEZEL_TEST(imported_generic_interface_string_return_leak_10459,
+           typed_receiver_getter_reaches_grandparent_members_spec_14_1_28_3) {
+    JitResult r = bezel::test::runAotChecked(
+        "module M;\n"
+        "public class A<S>\n"
+        "  protected _a: S;\n"
+        "  public constructor(a: S) _a := a; end constructor;\n"
+        "  public method GA(): S\n"
+        "    return _a;\n"
+        "  end GA;\n"
+        "  public method CA(x: S): int\n"
+        "    return 5;\n"
+        "  end CA;\n"
+        "end A;\n"
+        "public class B<T>: A<T>\n"
+        "  public constructor(v: T) base(v); end constructor;\n"
+        "  public property PAG: T => this.GA();\n"
+        "  public property PAC: int => this.CA(this.GA()) + CA(_a);\n"
+        "end B;\n"
+        "public class DG<X>: B<X>\n"
+        "  public constructor(c: X) base(c); end constructor;\n"
+        "  public method I(o: DG<X>): int => o.PAC;\n"
+        "  public method J(o: DG<X>): X => o.PAG;\n"
+        "end DG;\n"
+        "public class Program\n"
+        "  public static method Main(): int\n"
+        "    var t := 0;\n"
+        "    for var i in 0..<200 do\n"
+        "      using var d := new DG<string>(\"a\" + i.ToString());\n"
+        "      t := t + d.I(d) + d.J(d).Length;\n"
+        "    end for;\n"
+        "    Console.WriteLine(t);\n"
+        "    return 0;\n"
+        "  end Main;\n"
+        "end Program;\n");
+    ranWith(r, "2690\n");
     assertNoLeak(r);
 }
 

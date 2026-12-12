@@ -14425,8 +14425,12 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                 if (!diverged_) {
                     for (std::size_t ai = 1;
                          ai < args.size() && ai < ctorArgExprs.size() + 1; ++ai) {
+                        // fix-forward #10459 (§14.1, §28.3, v0.361): the
+                        // argument is in the vocabulary of the `new` SITE
+                        // (`savedSubst`), not of the constructed class.
                         if (!ctorArgExprs[ai - 1] ||
-                            !isPlusOneStringProducer(ctorArgExprs[ai - 1]))
+                            !isPlusOneStringProducerUnder(
+                                ctorArgExprs[ai - 1], savedSubst, savedSemaTy))
                             continue;
                         // fix #8307 (§28.9 / §8.6, v0.357): a field store of
                         // an `Object`/interface formal does NOT retain (its
@@ -15689,8 +15693,12 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                 if (!diverged_) {
                     for (std::size_t ai = 1;
                          ai < args.size() && ai < ctorArgExprs.size() + 1; ++ai) {
+                        // fix-forward #10459 (§14.1, §28.3, v0.361): the
+                        // argument is in the vocabulary of the `new` SITE
+                        // (`savedSubst`), not of the constructed class.
                         if (!ctorArgExprs[ai - 1] ||
-                            !isPlusOneStringProducer(ctorArgExprs[ai - 1]))
+                            !isPlusOneStringProducerUnder(
+                                ctorArgExprs[ai - 1], savedSubst, savedSemaTy))
                             continue;
                         // fix #8307 (§28.9 / §8.6, v0.357): the same gate the
                         // normal-edge release below applies — a field store of
@@ -19514,9 +19522,15 @@ llvm::Value* Emitter::lowerCaseExpr(const ast::CaseExpr& ce) {
             // makes the nullable one balanced; bz_string_retain is null-safe,
             // so the `null` arm simply no-ops. // per #1951, #2200, §28.3,
             // §28.9
-            if (v && resultSemaTy &&
-                resultSemaTy->kind == sema::TypeRef::Kind::Primitive &&
-                resultSemaTy->primitive == sema::PrimitiveType::String &&
+            //
+            // fix-forward #10459 (§14.1, §19.2, §28.3, v0.361): and for a
+            // result typed by a bare type parameter the active substitution
+            // binds to `string` — see `typeParamStringArmMeet`.
+            if (v &&
+                ((resultSemaTy &&
+                  resultSemaTy->kind == sema::TypeRef::Kind::Primitive &&
+                  resultSemaTy->primitive == sema::PrimitiveType::String) ||
+                 typeParamStringArmMeet(ce)) &&
                 v->getType()->isPointerTy() &&
                 !isPlusOneStringProducer(arm.exprBody.get()))
                 emitStringRetain(v);
@@ -22841,9 +22855,14 @@ llvm::Value* Emitter::lowerConditional(const ast::ConditionalExpr& c) {
     // isStringResultArmMeet) closes the leak a `string?` conditional-escape
     // caused. bz_string_retain is null-safe, so a `null` branch is a no-op.
     // // per #1951, #2200, §28.3, §28.9
-    if (resultSemaType &&
-        resultSemaType->kind == sema::TypeRef::Kind::Primitive &&
-        resultSemaType->primitive == sema::PrimitiveType::String) {
+    //
+    // fix-forward #10459 (§14.1, §20, §28.3, v0.361): the same normalization
+    // for a result typed by a bare type parameter the active substitution
+    // binds to `string` — see `typeParamStringArmMeet`.
+    if ((resultSemaType &&
+         resultSemaType->kind == sema::TypeRef::Kind::Primitive &&
+         resultSemaType->primitive == sema::PrimitiveType::String) ||
+        typeParamStringArmMeet(c)) {
         if (tv && !thenDiv && tv->getType()->isPointerTy() &&
             !isPlusOneStringProducer(c.thenValue.get())) {
             builder_.SetInsertPoint(thenEnd);

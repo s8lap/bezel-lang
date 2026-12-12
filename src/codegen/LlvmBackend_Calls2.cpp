@@ -11728,9 +11728,42 @@ std::vector<llvm::Value*> Emitter::prepareCallArgProducerRelease(
     sema::MethodSymbol* ms, const sema::TypeRef* fnType,
     const std::vector<llvm::Value*>& args,
     const std::vector<const ast::Expr*>& argExprs,
-    bool wasRecordCallResultInitOutermost) {
+    bool wasRecordCallResultInitOutermost,
+    const std::unordered_map<std::string_view, llvm::Type*>* callerSubst,
+    const std::unordered_map<std::string_view, const sema::TypeRef*>*
+        callerSemaTy) {
     std::vector<llvm::Value*> temps;
     if (diverged_ || args.empty()) return temps;
+    // fix-forward #10459 (§14.1, §28.3 *Bare-type-parameter returns* clause
+    // 1, §28.9, v0.361): the PRODUCER question is asked in the CALLER's
+    // vocabulary.
+    //
+    // An argument expression is written — and was lowered — in the caller, so
+    // its type and the receivers it names are spelled in the caller's type
+    // parameters. The call site has, by now, replaced the active substitution
+    // with the CALLEE's (the receiver-class block and `applyMethodGenericSubst`
+    // above the two `.` / `?.` call sites): the right maps for the gates
+    // below that read the callee's formals, and the wrong ones for the
+    // argument. `b.LenT(b.Get())` in `F<U>(b: B<U>)` at `U := string` types
+    // `b.Get()` as `U`; `LenT`'s maps bind `T` only, so the predicate read the
+    // argument as "not a string" and the +1 that `B<string>.Get` hands back
+    // under the #10459 read-face rule was never released (MEASURED: 7 290
+    // bytes in 400 allocations over 200 iterations, where the same program
+    // with the caller's parameter ALSO named `T` was clean — the two names
+    // agreed by accident). The same holds for `this.LenT(this.Get())` inside
+    // `DG<X>: B<X>`.
+    //
+    // The predicate's verdicts are computed once, here, under the caller's
+    // maps, and the loop below consumes them; everything else in the loop is
+    // unchanged and keeps the callee's maps.
+    std::vector<char> argIsProducer(argExprs.size(), 0);
+    for (std::size_t ai = 0; ai < argExprs.size(); ++ai)
+        argIsProducer[ai] =
+            argExprs[ai] &&
+            (callerSubst && callerSemaTy
+                 ? isPlusOneStringProducerUnder(argExprs[ai], *callerSubst,
+                                                *callerSemaTy)
+                 : isPlusOneStringProducer(argExprs[ai]));
     // fix #10262 (§7.6, v0.361): the `?(args)` callee is a FUNCTION VALUE, so
     // `args[0]` is the closure ENV pointer (not an argument) and the user
     // arguments start at index 1 — exactly as an instance method's do. A
@@ -11819,7 +11852,7 @@ std::vector<llvm::Value*> Emitter::prepareCallArgProducerRelease(
               true);
     for (std::size_t ai = argOffset; ai < args.size() && ai < argExprs.size();
          ++ai) {
-        if (!argExprs[ai] || !isPlusOneStringProducer(argExprs[ai]) ||
+        if (!argExprs[ai] || !argIsProducer[ai] ||
             suppressForCallResultClaim)
             continue;
         // fix #8307 (§28.9 / §8.6 / §28.3, v0.357): the "the callee's
@@ -21678,7 +21711,8 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
     // release below drops.
     const std::vector<llvm::Value*> argProducerReleaseTemps =
         prepareCallArgProducerRelease(ms, /*fnType=*/nullptr, args, argExprs,
-                                      wasRecordCallResultInitOutermost);
+                                      wasRecordCallResultInitOutermost,
+                                      &savedSubst, &savedSemaTy);
 
     // fix #7538: the caller's owning-choice argument slots are zeroed HERE, at
     // the "call about to run" point, so the store dominates the callee's throw
@@ -24034,6 +24068,59 @@ bool Emitter::computeAncestorGenericSubst(
         return false;
     const sema::TypeSymbol* cur = recvTy->declaration;
     if (cur == ancestor) return false;  // declared directly on receiver class
+
+    // fix-forward #10459 (§12, §14.1, v0.361): a walk that starts from a
+    // class's CURRENT instantiation (a generic class named without
+    // arguments: "the instantiation the active substitution describes")
+    // reads that class's parameters from the active substitution. Inside an
+    // inlined getter whose receiver instantiation is installed the active
+    // substitution is the getter's DECLARING class's own (`selfSubstOwner`),
+    // not the reading
+    // class's — and the per-member recoveries (#10433) start from the
+    // reading class, a strict descendant. Its inheritance clause would then
+    // be resolved under maps that no longer bind its parameters: with
+    // `DY<T>: B<Two<T>>` and B's `{T = Two<int>}` it names
+    // `B<Two<Two<int>>>` (MEASURED: a field after `_v` read at the wrong
+    // offset — a silent wrong value at `int`, a heap-buffer overflow under
+    // ASan for a `string` field). The instantiation of the declaring class
+    // is the active substitution itself, and an ancestor of the declaring
+    // class is reached from IT under that substitution.
+    if (recvTy->genericArgs.empty() && !cur->genericParams.empty()) {
+        if (const sema::TypeSymbol* own = selfSubstOwner()) {
+            bool below = false;  // `cur` strictly derives from `own`
+            for (const sema::TypeSymbol* c = baseClassOf(cur); c;
+                 c = baseClassOf(c))
+                if (c == own) { below = true; break; }
+            if (below) {
+                if (ancestor == own) {
+                    std::unordered_map<std::string_view, llvm::Type*> idSubst;
+                    std::unordered_map<std::string_view, const sema::TypeRef*>
+                        idSema;
+                    bool all = true;
+                    for (std::string_view n : sema::genericParamNames(own)) {
+                        auto it = genericSubst_.find(n);
+                        if (it == genericSubst_.end()) { all = false; break; }
+                        idSubst[n] = it->second;
+                        auto sit = genericSubstSemaTy_.find(n);
+                        if (sit != genericSubstSemaTy_.end())
+                            idSema[n] = sit->second;
+                    }
+                    if (all) {
+                        outSubst = std::move(idSubst);
+                        outSema = std::move(idSema);
+                        return true;
+                    }
+                } else {
+                    sema::TypeRef ownRef;
+                    ownRef.kind = sema::TypeRef::Kind::Named;
+                    ownRef.declaration = const_cast<sema::TypeSymbol*>(own);
+                    if (computeAncestorGenericSubst(&ownRef, ancestor,
+                                                    outSubst, outSema))
+                        return true;
+                }
+            }
+        }
+    }
 
     // §14.1 / §2.5 (fix #711): an IMPORTED type has NO ast::TypeDecl — its
     // generic parameter names live on the TypeSymbol (built by
@@ -35651,7 +35738,8 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
     // `unwindTarget_ = clRel.savedUnwindTarget;` does.
     const std::vector<llvm::Value*> argProducerReleaseTemps =
         prepareCallArgProducerRelease(ms, /*fnType=*/nullptr, args, argExprs,
-                                      wasRecordCallResultInitOutermost);
+                                      wasRecordCallResultInitOutermost,
+                                      &savedNcSubst, &savedNcSemaTy);
     // fix #7722 (§15.3 *Parameter passing*, §28.1 clause 1, v0.359): the `?.`
     // twin of the ordinary path's PLAIN move-only mark. This path has NO
     // post-dispatch sweep (the ordinary path's runs in `lowerCall`, AFTER the
