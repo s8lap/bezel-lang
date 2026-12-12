@@ -21587,11 +21587,13 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                     // signature forms `T?` at the element type.
                     //
                     // The gate is placed HERE, before the `listIfaceSkip`
-                    // decision below, because the members the list-interface
-                    // path leaves UNTYPED (the `*OrNull` accessors are not in
-                    // `kLoweredOnListIface`) never reach the §5 typing arms
-                    // — so a gate placed there would never fire.
-                    // MEASURED at the base commit: `IList<[3]int>.FirstOrNull()`
+                    // decision below, so it fires for EVERY member of the tier
+                    // — the ones this path TYPES (the `*OrNull` accessors, fix
+                    // #10258) and the ones it leaves UNTYPED alike — and it
+                    // fires ONCE: a report here sets `listIfaceSkip`, so the
+                    // §5 typing arms below (which carry the same gate) do not
+                    // run for this call.
+                    // MEASURED at the base commit: `IList<[3]int].FirstOrNull()`
                     // compiled clean (rc=0) with no diagnostic, and using the
                     // result SEGFAULTED the compiler (rc=139).
                     //
@@ -21611,6 +21613,35 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                     // array-backed list interface as the same lazy ARRAY
                     // source as `Array<T>` (lowerToLazyEnumerator), so every
                     // name below reaches the one existing lazy pipeline.
+                    //
+                    // fix #10258 (stdlib §5 / §4.1 / §1 "Conditional
+                    // members", v0.361): the `*OrNull` TIER is lowered on this
+                    // head too, so it belongs in this table. Codegen's
+                    // array-receiver arm (`LlvmBackend_Calls.cpp`'s `isArr`
+                    // block, which folds the borrowing list interface in
+                    // with `isBorrowingListIface` — the runtime value of an
+                    // `IList<T>` IS the `bz_array_t*` of the `Array<T>` that
+                    // implements it) carries `FirstOrNull` / `LastOrNull` /
+                    // `SingleOrNull` / `ElementAtOrNull` and forms the `T?`
+                    // at the ELEMENT type, exactly as it does for the
+                    // concrete `Array<T>`.
+                    //
+                    // The table above named only the NON-nullable accessors,
+                    // so the tier's calls were left UNTYPED on this head — and
+                    // an UNTYPED read-out carries no function type, so the
+                    // CALL of a FUNCTION element had no lowering arm: the
+                    // store was dropped and the program answered 0 where the
+                    // element's value was expected (issue #10258).
+                    // MEASURED at the base commit: `IList<Fn>.FirstOrNull()`
+                    // emitted the §5 element-access lowering (the same
+                    // `bz_array_get` read the concrete head emits — the
+                    // ELEMENT read is identical) but the CALL of the read-out
+                    // was NOT emitted at all, because the callee-kind gate
+                    // reads the callee's STATIC type and an untyped read-out
+                    // has none. The same missing type cost the read-out its
+                    // owned-alias classification (issue #9998), so the
+                    // read-out named the SLOT's reference instead of taking
+                    // one of its own.
                     static const char* const kLoweredOnListIface[] = {
                         "ToArray", "Any",  "All", "Count",  "First",
                         "Last",    "Single", "ElementAt", "Min", "Max",
@@ -21619,7 +21650,9 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         "TakeWhile", "SkipWhile", "Distinct", "OrderBy",
                         "OrderByDescending", "Concat", "Zip", "Union",
                         "Intersect", "Except", "Reverse", "ToSet",
-                        "GroupBy", "ToDictionary"};
+                        "GroupBy", "ToDictionary",
+                        "FirstOrNull", "LastOrNull", "SingleOrNull",
+                        "ElementAtOrNull"};
                     bool lowered = false;
                     for (const char* n : kLoweredOnListIface)
                         if (m == n) lowered = true;
