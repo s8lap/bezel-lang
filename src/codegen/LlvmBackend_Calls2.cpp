@@ -34876,33 +34876,64 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
                                             ms, ncBoundInstArgs,
                                             sema::ifaceBound(&call));
     };
-    if (auto* md0 = dynamic_cast<const ast::MethodDecl*>(ms->decl)) {
-        if (!md0->genericParams.empty() || ncExtBnd || ncBoundRecv ||
-            ncValueRcvTy) {
-            auto savedShapeSubst = genericSubst_;
-            auto savedShapeSema = genericSubstSemaTy_;
-            installNcExtBinding();
-            installNcBoundRecv();
-            // fix #10428 (§14.1 / §14.2 / §9.2, v0.361): the VALUE TYPE's
-            // own type parameters, for the RESULT SHAPE — the devirtualised
-            // member's declared result is written in the VALUE type's own
-            // parameters (`Get(x: T): T` of `R<T>`), so the result is typed
-            // at the value type's instantiation (`T := string`), exactly as
-            // the `.` spelling types it (#10253).
-            installNcValueSubst();
-            // The method's OWN type arguments are spelled in the caller's
-            // scope: under a bound-receiver environment they resolve
-            // against the saved caller maps, as lowerCallDispatch does.
-            if (!md0->genericParams.empty())
-                ncBoundRecv ? applyMethodGenericSubst(call, ms,
-                                                      &savedShapeSubst,
-                                                      &savedShapeSema)
-                            : applyMethodGenericSubst(call, ms);
-            if (auto* specFnTy = methodFnType(ms))
-                retTy = specFnTy->getReturnType();
-            genericSubst_ = std::move(savedShapeSubst);
-            genericSubstSemaTy_ = std::move(savedShapeSema);
-        }
+    // fix #10461 (§14.2 / §7.5 / §7.10 / §2.8.2, v0.361): the RESULT SHAPE is
+    // computed under the SAME environment the CALL is made in — the call site
+    // below installs `installNcBoundRecv` a second time — so it must NOT be
+    // gated on the callee carrying an AST decl. An IMPORTED method has none
+    // (the loader reconstructs the symbol from the metadata and attaches a
+    // decl only for a body it re-parses), so at an IMPORTED interface's bound
+    // call the whole block was skipped: the interface's own type parameter
+    // stayed ERASED and the shape was built from the i32 placeholder — the
+    // §7.5 nullable-VALUE carrier `{i8, i32}` — in a function whose declared
+    // result is `string?` (`ptr`), which the IR verifier rejects.
+    //
+    // MEASURED: `e?.Get("n")` under `where E: IGet<string>` with `IGet`
+    // imported IR-failed ("Function return type does not match operand type of
+    // return inst!"), while the same program in ONE module — and the
+    // cross-module `.` spelling, whose receiver-binding arm is NOT gated on the
+    // decl — compiled and printed `n!`. §2.8.2: "An external instantiation
+    // behaves identically to a same-module instantiation of the same generic at
+    // the same arguments", and §7.5: "`x?.M` returns null if `x` is null;
+    // otherwise it performs the access" — the SAME access the `.` spelling
+    // performs.
+    //
+    // The method's OWN type parameters are still read from the AST decl (an
+    // imported method's own type arguments are not substituted here — that is
+    // the pre-existing behaviour for that shape, and not this fix's business).
+    //
+    // fix #10428 (§14.1 / §14.2 / §9.2, v0.361): the `ncValueRcvTy` term and
+    // the `installNcValueSubst()` call below are the #10428 fix's, kept here:
+    // the VALUE receiver's own type parameters are read from the RECEIVER's
+    // instantiation (`ncValueRcvTy->genericArgs`), not from the erased
+    // placeholder, and the block must be entered for a VALUE receiver even
+    // when the callee carries no AST decl.
+    const ast::MethodDecl* ncMd0 =
+        dynamic_cast<const ast::MethodDecl*>(ms->decl);
+    const bool ncMdOwnTypeParams = ncMd0 && !ncMd0->genericParams.empty();
+    if (ncMdOwnTypeParams || ncExtBnd || ncBoundRecv || ncValueRcvTy) {
+        auto savedShapeSubst = genericSubst_;
+        auto savedShapeSema = genericSubstSemaTy_;
+        installNcExtBinding();
+        installNcBoundRecv();
+        // fix #10428 (§14.1 / §14.2 / §9.2, v0.361): the VALUE TYPE's
+        // own type parameters, for the RESULT SHAPE — the devirtualised
+        // member's declared result is written in the VALUE type's own
+        // parameters (`Get(x: T): T` of `R<T>`), so the result is typed
+        // at the value type's instantiation (`T := string`), exactly as
+        // the `.` spelling types it (#10253).
+        installNcValueSubst();
+        // The method's OWN type arguments are spelled in the caller's
+        // scope: under a bound-receiver environment they resolve
+        // against the saved caller maps, as lowerCallDispatch does.
+        if (ncMdOwnTypeParams)
+            ncBoundRecv ? applyMethodGenericSubst(call, ms,
+                                                  &savedShapeSubst,
+                                                  &savedShapeSema)
+                        : applyMethodGenericSubst(call, ms);
+        if (auto* specFnTy = methodFnType(ms))
+            retTy = specFnTy->getReturnType();
+        genericSubst_ = std::move(savedShapeSubst);
+        genericSubstSemaTy_ = std::move(savedShapeSema);
     }
     bool refResult = retTy->isPointerTy();
     bool voidResult = retTy->isVoidTy();
