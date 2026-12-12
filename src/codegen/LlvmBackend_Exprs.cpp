@@ -3573,7 +3573,39 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                             if (isCollectionTypeName(concTy) ||
                                 (!memberIsEnumerator &&
                                  isListInterfaceName(concTy, &concOwning) &&
-                                 !concOwning)) {
+                                 !concOwning) ||
+                                // fix #10645 (§4.4 / §14.2, stdlib §9.3,
+                                // v0.361): a DECIMAL receiver. The builtin
+                                // value-class block that lowers decimal's
+                                // instance methods (CompareTo / Round /
+                                // ToString, `tryLowerBuiltinClassCall`) reads
+                                // the receiver's STATIC type, and a receiver
+                                // typed as a BARE TYPE PARAMETER names no
+                                // instantiation -- so the type-parameter
+                                // spelling of the same call reached no
+                                // lowering at all and degraded to a zero/null
+                                // return value (the internal #2491
+                                // diagnostic). The primitive fast path admits
+                                // the SCALAR primitives only
+                                // (`isSignedInt || isUnsignedInt || isFP`),
+                                // and `decimal` is none of them (§4.4: a
+                                // 128-bit {i32 x 4} struct, not an LLVM
+                                // integer or float), so the call had no other
+                                // lowering either.
+                                //
+                                // The receiver's CONCRETE type is restated for
+                                // the duration of this call's lowering -- the
+                                // #7086 mechanism, one line wider -- so the
+                                // builtin value-class block lowers the decimal
+                                // case exactly as it lowers the DIRECT
+                                // spelling (`d.CompareTo(x)` with `d: decimal`):
+                                // the same `bz_decimal_cmp` arbiter (§4.4),
+                                // the same spill shape, ONE lowering for the
+                                // rule.
+                                (concTy->kind ==
+                                     sema::TypeRef::Kind::Primitive &&
+                                 concTy->primitive ==
+                                     sema::PrimitiveType::Decimal)) {
                                 callRecvExpr = ma->target.get();
                                 callRecvConcreteTy = concTy;
                             } else if (isCollectionSurfaceMemberName(ma->member) &&
