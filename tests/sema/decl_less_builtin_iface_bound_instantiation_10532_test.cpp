@@ -55,12 +55,22 @@
 // Four REJECT rows, each RED on the base (the program compiled with NO
 // diagnostic) and GREEN with the fix (the §14.2 diagnostic fires at the
 // instantiation site). The ADMITTING TWINS — a record that lists
-// `IEnumerable<int>` (stdlib §4.12) at `where T: IEnumerable<int>`, a class
-// that lists `IList<int>` (stdlib §4.1) at `where T: IEnumerable<int>`, a
-// `string` (stdlib §9.6) at `IEnumerable<char>` and an `Array<int>`
-// (stdlib §4.4) at `IEnumerable<int>` (stdlib §4.12) — are GREEN on the base,
-// so they are NOT gtest rows (lane contract §7): they are harvested into the
-// conformance corpus from this lane's probe directory (`corpus-candidates/`).
+// `IEnumerable<int>` (stdlib §4.12) AND DECLARES the interface's matching
+// member, at `where T: IEnumerable<int>`, a class that lists `IList<int>`
+// (stdlib §4.1) at `where T: IEnumerable<int>`, a `string` (stdlib §9.6) at
+// `IEnumerable<char>` and an `Array<int>` (stdlib §4.4) at `IEnumerable<int>`
+// (stdlib §4.12) — are GREEN on the base, so they are NOT gtest rows (lane
+// contract §7): they are harvested into the conformance corpus from this
+// lane's probe directory (`corpus-candidates/`).
+//
+// **⇒ THE RECORD TWIN NEEDS ITS MEMBER DECLARED.** A record that lists
+// `IEnumerable<int>` and declares NONE of that interface's members is REFUSED
+// by the MEMBER half of this composed rule — the #10533 commit on this stack
+// (spec §14.2 rule 2: "T is a record that lists I (or any interface extending
+// I) in its inheritance clause AND DECLARES MATCHING MEMBERS"). The rows here
+// are the INSTANTIATION half, which does not change that: the record twin is
+// admitted only WITH its member declared, and the seeded corpus artifact
+// (`s14_2_m169a.bzl`) declares `GetEnumerator`, so it stays admitted.
 //
 // Every row's program LOOPS 200 times and prints on each turn, so the
 // "the program did not run" assertion is an observation and not a tautology:

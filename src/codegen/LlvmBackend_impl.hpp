@@ -26023,8 +26023,10 @@ private:
     }
     // fix #8764 (§28.9, v0.359): the constructor twin of the method overload
     // above — §22.16 gives a constructor an `ensures` clause too ("`ensures`
-    // over a constructor evaluates at body completion"), and that epilogue
-    // runs AFTER the body's scope-end disposals, so a parameter it reads must
+    // over a constructor evaluates at body completion"), and the COMPILER runs
+    // that epilogue AFTER the body's scope-end disposals (spec §22.16's
+    // normal-return-edge row and Appendix C.15 put it BEFORE — an observable
+    // divergence, held as an open spec-question), so a parameter it reads must
     // keep its reference. Same conservative answer for an unknown callee.
     //
     // The parameter is the DECL, not the symbol: `emitConstructorBody` already
@@ -26076,8 +26078,10 @@ private:
     // member whose `ensures` clauses read NONE of its parameters keeps the
     // release (the frame's reference is given back at scope end), while a
     // clause that DOES read a parameter keeps the pre-#10673 behaviour (no
-    // release — the clause's epilogue runs after the body's scope-end
-    // disposals, §22.16, so the value must still be alive there).
+    // release — the COMPILER runs the clause's epilogue after the body's
+    // scope-end disposals; spec §22.16's normal-return-edge row and Appendix
+    // C.15 put it BEFORE — an observable divergence, held as an open
+    // spec-question — so the value must still be alive there).
     //
     // Null for every caller that does not drain the queued release (a lambda,
     // an iterator or an async body): there the flag alone decides.

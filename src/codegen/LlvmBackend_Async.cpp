@@ -2430,9 +2430,11 @@ void Emitter::emitAsyncMethod(sema::MethodSymbol* ms, llvm::Function* fn,
         // The synchronous twin of the same body (`static method Take`) does NOT
         // leak, which is what isolates this to the async routing.
         //
-        // `!hasEnsuresClause(ms)` mirrors both existing call sites: an `ensures`
-        // epilogue runs AFTER the body's scope-end disposals (§22.16), so a
-        // parameter it reads must keep its reference.
+        // `!hasEnsuresClause(ms)` mirrors both existing call sites: the COMPILER
+        // runs an `ensures` epilogue AFTER the body's scope-end disposals (spec
+        // §22.16's normal-return-edge row and Appendix C.15 put it BEFORE — an
+        // observable divergence, held as an open spec-question), so a parameter
+        // it reads must keep its reference.
         retainAssignedStringParams(*ci.stmts, ms->params,
                                    /*setterValueAnchor=*/nullptr,
                                    /*armScopeEndRelease=*/!hasEnsuresClause(ms));
@@ -2454,8 +2456,10 @@ void Emitter::emitAsyncMethod(sema::MethodSymbol* ms, llvm::Function* fn,
         // `armScopeEndRelease` above. The drain added at the body's
         // disposeStack_.emplace_back() below is the async counterpart; it
         // must pair with the gate opened here. `!hasEnsuresClause(ms)`
-        // mirrors both existing call sites: an `ensures` epilogue runs AFTER
-        // the body's scope-end disposals (§22.16), so a parameter it reads
+        // mirrors both existing call sites: the COMPILER runs an `ensures`
+        // epilogue AFTER the body's scope-end disposals (spec §22.16's
+        // normal-return-edge row and Appendix C.15 put it BEFORE — an observable
+        // divergence, held as an open spec-question), so a parameter it reads
         // must keep its reference.
         retainAssignedClosureParams(*ci.stmts, ms->params,
                                     /*armScopeEndRelease=*/!hasEnsuresClause(ms));

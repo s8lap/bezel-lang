@@ -12747,8 +12747,10 @@ void Emitter::emitFunctionBody(sema::MethodSymbol* ms, llvm::Function* fn) {
     // expression body has no assignment statement.
     // fix #5253: this body's root lowerScopedBlock (below) drains the
     // parameter's scope-end release, so arm it — unless an `ensures` clause
-    // could read the parameter after that release (§22.16's epilogue runs
-    // after the body's scope-end disposals).
+    // could read the parameter after that release (the COMPILER runs the
+    // epilogue after the body's scope-end disposals; spec §22.16's
+    // normal-return-edge row and Appendix C.15 put it BEFORE — an observable
+    // divergence, held as an open spec-question).
     if (ci.bodyKind == ast::MethodBodyKind::Block && ci.stmts)
         retainAssignedStringParams(*ci.stmts, ms->params,
                                    /*setterValueAnchor=*/nullptr,
@@ -12770,8 +12772,10 @@ void Emitter::emitFunctionBody(sema::MethodSymbol* ms, llvm::Function* fn) {
     // FINAL value — the closure twin of the string twin's own
     // `armScopeEndRelease` above. This body's root lowerScopedBlock drains
     // the queued release, so arm it — unless an `ensures` clause could read
-    // the parameter after that release (§22.16's epilogue runs after the
-    // body's scope-end disposals).
+    // the parameter after that release (the COMPILER runs the epilogue after
+    // the body's scope-end disposals; spec §22.16's normal-return-edge row and
+    // Appendix C.15 put it BEFORE — an observable divergence, held as an open
+    // spec-question).
     //
     // fix #10673 (§22.16 / §28.9, v0.361): that gate is PER MEMBER, but the
     // requirement is PER PARAMETER — a clause that reads none of the
@@ -38421,9 +38425,11 @@ void Emitter::retainAssignedStringParams(
 // fix #10673 (§22.16 / §28.9, v0.361): does any `ensures` clause of the
 // member DECLARATION `md` READ the parameter `param`?
 //
-// THE RULE. §22.16 (v0.361): a member's `ensures` epilogue runs AFTER the
-// body's scope-end disposals, so a parameter whose final value is released at
-// the body's scope end must still be ALIVE when a clause reads it. That is
+// THE RULE. The COMPILER (v0.361) runs a member's `ensures` epilogue AFTER the
+// body's scope-end disposals — spec §22.16's normal-return-edge row and
+// Appendix C.15 put it BEFORE, which is an observable divergence held as an
+// open spec-question — so a parameter whose final value is released at the
+// body's scope end must still be ALIVE when a clause reads it. That is
 // why `retainAssignedClosureParams` declines the scope-end release for a
 // member that carries an `ensures` clause AT ALL (#8764's conservative gate,
 // #8858).
@@ -38713,8 +38719,10 @@ void Emitter::retainAssignedClosureParams(
         if (protoUniformFn()) protoOwnedFnDecls_.insert(sym);  // #9543
         // fix #10673 (§22.16 / §28.9, v0.361): the scope-end release is
         // decided PER PARAMETER, not per member. The caller's flag declines it
-        // when the member carries an `ensures` clause (§22.16's epilogue runs
-        // after the body's scope-end disposals, so a clause that READS the
+        // when the member carries an `ensures` clause (the COMPILER runs the
+        // epilogue after the body's scope-end disposals — spec §22.16's
+        // normal-return-edge row and Appendix C.15 put it BEFORE, an observable
+        // divergence held as an open spec-question — so a clause that READS the
         // parameter needs the value alive there). A clause that reads NO
         // parameter cannot read the one the frame released, so the release
         // stands — and the value the callee left in the parameter's slot (an

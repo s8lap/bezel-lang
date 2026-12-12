@@ -30497,8 +30497,10 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
         // `armScopeEndRelease` above. The root lowerScopedBlock below drains
         // the queued release (pendingChainOutDisposals_ is saved/cleared
         // above), so arm it — unless an `ensures` clause could read the
-        // parameter after that release (§22.16's epilogue runs after the
-        // body's scope-end disposals).
+        // parameter after that release (the COMPILER runs the epilogue after the
+        // body's scope-end disposals; spec §22.16's normal-return-edge row and
+        // Appendix C.15 put it BEFORE — an observable divergence, held as an open
+        // spec-question).
         retainAssignedClosureParams(*ci.stmts, ms->params,
                                     /*armScopeEndRelease=*/!hasEnsuresClause(ms));
     }

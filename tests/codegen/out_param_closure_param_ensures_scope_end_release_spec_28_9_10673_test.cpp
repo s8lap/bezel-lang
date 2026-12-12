@@ -15,8 +15,10 @@
 //   the value the CALLEE leaves in such a slot is the CALLER's recipient's to
 //   give back.
 //
-//   §22.16 (v0.361): a member's `ensures` epilogue runs AFTER the body's
-//   scope-end disposals. That ordering is why the scope-end release of a
+//   The COMPILER (v0.361) runs a member's `ensures` epilogue AFTER the body's
+//   scope-end disposals — spec §22.16's normal-return-edge row and Appendix
+//   C.15 put it BEFORE, which is an observable divergence held as an open
+//   spec-question. That ordering is why the scope-end release of a
 //   function-typed parameter's FINAL value was gated OFF for a member that
 //   carries an `ensures` clause AT ALL (#8764's conservative gate, #8858) —
 //   the clause might read the parameter after the release.
