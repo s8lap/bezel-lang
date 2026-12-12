@@ -12745,6 +12745,28 @@ void ExprTC::checkGenericMethodConstraints(
                 // (§9.7) — so every built-in the standard
                 // library DECLARES as implementing the interface
                 // keeps its admission.
+                //
+                // fix #10595 (spec §14.2 *Interface conformance*
+                // rules 1 and 5, §8.1, stdlib §9, v0.361): the
+                // ROOT CLASS `Object` is the candidate this arm
+                // reads a DECIDED verdict for. The compiler models
+                // it as a PRIMITIVE lookup key (`PrimitiveType::
+                // Object`, TypeRef.hpp), but the spec declares it a
+                // CLASS (§8.1: `public class Object`), and it lists
+                // NO interface in its inheritance clause (rule 1)
+                // while stdlib §9 declares NO `Object` record, so its
+                // standard-library declaration lists none either
+                // (rule 5): it conforms to NOTHING, and every
+                // declaration-less built-in interface bound refuses
+                // it — the same verdict the SYNTHESIZED comparison
+                // family already gives it (#10472), and the same
+                // spelling.
+                //
+                // The DISPOSAL FAMILY is the one exception, and it is
+                // #10596's: rule 1's implicit clause admits every
+                // CLASS to `IDisposable` ("every class conforms to
+                // `IDisposable` without listing it", §28.2; stdlib
+                // §2.10), so `Object` CONFORMS there.
                 if (bound &&
                     candidateConformsToDeclLessBuiltinIface(
                         argRef, boundSubst ? boundSubst : bound) ==

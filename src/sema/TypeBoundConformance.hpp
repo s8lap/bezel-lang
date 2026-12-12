@@ -238,7 +238,9 @@ StdlibValueBuiltinIfaceConformance stdlibValueBuiltinConformsToBuiltinIface(
 //   * `Defer` — the question is not this predicate's to answer: the bound is
 //     not a declaration-less built-in interface, the candidate is a PRIMITIVE
 //     (§14.2 rule 5 — the primitives' own standard-library declarations,
-//     #1867 / #8796 / #10486), a TYPE PARAMETER (rule 6), a FUNCTION TYPE /
+//     #1867 / #8796 / #10486; the ROOT CLASS `Object` is the one primitive
+//     this predicate DOES answer for — see the fix #10596 / #10595 note
+//     below), a TYPE PARAMETER (rule 6), a FUNCTION TYPE /
 //     INLINE ARRAY / UNIT type (#10104 / #10139), a NULLABLE argument (§14.2
 //     admits no nullable argument at a type bound — #10500 — so a nullable
 //     argument defers at every head BUT the two serialization heads, which
@@ -297,10 +299,18 @@ StdlibValueBuiltinIfaceConformance stdlibValueBuiltinConformsToBuiltinIface(
 //     without listing it" (§28.2), and stdlib §2.10 states the bound as one:
 //     "The constraint `where T: IDisposable` admits every class …". `Object`
 //     is a class, so it conforms — exactly as a user-declared class does;
-//   * `Defer` — every OTHER head. `Object` lists NO interface in its
+//   * `Rejects` — every OTHER head. `Object` lists NO interface in its
 //     inheritance clause (§8.1) and stdlib §9 declares NO `Object` record, so
 //     its standard-library declaration lists NO interface: it conforms to
-//     nothing else. That half of the question is #10595's.
+//     nothing else.
+//
+// fix #10595 (spec §14.2 *Interface conformance* rules 1 and 5, §8.1, stdlib
+// §9, v0.361): that second bullet is now REJECTS, not DEFER — the question is
+// DECIDED (rule 1 reads the inheritance clause, rule 5 reads the
+// standard-library declaration, and both read NOTHING for `Object`), so the
+// refusal needs no guess. The verdict does not depend on WHICH head the bound
+// names: §14.2's rule asks the CANDIDATE, and `Object` is a candidate that
+// conforms to nothing.
 //
 // So `Object` is judged by the SAME predicate as a user-declared class, and
 // the two §14.2 sites read the same answer for it.

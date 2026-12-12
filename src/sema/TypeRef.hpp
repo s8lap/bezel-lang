@@ -345,9 +345,11 @@ inline bool primitiveNeverConformsToBuiltinIface(std::string_view head) {
 // (`public class String: IEnumerable<char>, IComparable<string>,
 // IEquatable<string>`, stdlib §9.6) lists `IEnumerable<char>` and no other.
 // True only when the primitive PROVABLY does not conform; an undecided shape
-// stays deferred: `Object` (as #8777), a bound argument that is a built-in
-// name or a type parameter (no declaration to decide it by), a nullable or
-// missing argument.
+// stays deferred: `Object` (as #8777 — and, since #10595, the SHARED
+// predicate `candidateConformsToDeclLessBuiltinIface` decides it: `Object`
+// conforms to nothing, so it is refused there), a bound argument that is a
+// built-in name or a type parameter (no declaration to decide it by), a
+// nullable or missing argument.
 //
 // The ONE predicate both §14.2 sites read: the type-instantiation site
 // (`Resolver::checkOneConstraint`) and the call site (`typeCall`'s bound

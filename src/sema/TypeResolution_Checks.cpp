@@ -14632,11 +14632,32 @@ DeclLessBuiltinIfaceConformance candidateConformsToDeclLessBuiltinIface(
         arg->primitive == PrimitiveType::Object && !arg->nullable) {
         if (common::isBuiltinDisposalFamilyHead(head))
             return DeclLessBuiltinIfaceConformance::Conforms;
+        // The SERIALIZATION vocabulary (`ISerializable` / `IDeserializable`)
+        // is UNCHANGED by #10595: `Object` stays deferred (admitted) there, as
+        // on the base — a separate question (merge note: after #10531 the
+        // serialization heads are decided below this arm, not above it).
+        if (head == "ISerializable" || head == "IDeserializable")
+            return DeclLessBuiltinIfaceConformance::Defer;
         // Every OTHER head: §14.2 rules 1 and 5 — `Object` lists NO interface
         // in its inheritance clause (§8.1) and stdlib §9 declares NO `Object`
         // record, so its standard-library declaration lists NO interface, so
-        // it conforms to nothing else. That half of the question is #10595's.
-        return DeclLessBuiltinIfaceConformance::Defer;
+        // it conforms to nothing else.
+        //
+        // fix #10595 (spec §14.2 *Interface conformance* rules 1 and 5, §8.1,
+        // stdlib §9, v0.361): the answer is REJECTS, not DEFER — the question
+        // is DECIDED here, so the refusal needs no guess (the house rule: a
+        // refusal needs a DECIDED answer, never a deferral). `Object` is the
+        // ROOT CLASS: rule 1 reads its inheritance clause (§8.1 lists none) and
+        // rule 5 reads its standard-library declaration (stdlib §9 declares no
+        // `Object` record, so that declaration lists no interface), so it
+        // conforms to NO declaration-less built-in interface outside the
+        // disposal family.
+        //
+        // The two §14.2 sites read this ONE answer, so the naming site and the
+        // type-argument CALL site cannot drift: `C<Object>` at
+        // `where T: IEnumerable<int>` and `W.Id<Object>(x)` at the same bound
+        // are both REFUSED, with the same spelling (#10472's).
+        return DeclLessBuiltinIfaceConformance::Rejects;
     }
     // The CANDIDATE: a CONCRETE Named ref.
     //
@@ -16910,6 +16931,23 @@ void Resolver::checkOneConstraint(SourceLocation useSite,
         // built-in the standard library DECLARES as implementing the
         // interface keeps its admission, and only the ones it does not
         // declare are refused.
+        //
+        // fix #10595 (spec §14.2 *Interface conformance* rules 1 and 5, §8.1,
+        // stdlib §9, v0.361): the ROOT CLASS `Object` is the candidate this
+        // arm reads a DECIDED verdict for. The compiler models it as a
+        // PRIMITIVE lookup key (`PrimitiveType::Object`, TypeRef.hpp), but
+        // the spec declares it a CLASS (§8.1: `public class Object`), and it
+        // lists NO interface in its inheritance clause (rule 1) while stdlib
+        // §9 declares NO `Object` record, so its standard-library declaration
+        // lists none either (rule 5): it conforms to NOTHING, and every
+        // declaration-less built-in interface bound refuses it — the same
+        // verdict the SYNTHESIZED comparison family already gives it
+        // (#10472), and the same spelling.
+        //
+        // The DISPOSAL FAMILY is the one exception, and it is #10596's:
+        // rule 1's implicit clause admits every CLASS to `IDisposable`
+        // ("every class conforms to `IDisposable` without listing it", §28.2;
+        // stdlib §2.10), so `Object` CONFORMS there.
         if (candidateConformsToDeclLessBuiltinIface(arg, bound) ==
             DeclLessBuiltinIfaceConformance::Rejects) {
             report(boundText());
