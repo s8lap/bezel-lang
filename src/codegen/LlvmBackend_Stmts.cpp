@@ -5814,9 +5814,16 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
             if (inStandalonePropBlockGetter_ && v && rs->value &&
                 v->getType()->isPointerTy()) {
                 const sema::TypeRef* accRetTy6449 = ctx_.resolvedType(*accRet6449);
-                if (accRetTy6449 &&
-                    accRetTy6449->kind == sema::TypeRef::Kind::Primitive &&
-                    accRetTy6449->primitive == sema::PrimitiveType::String &&
+                // fix #10459 (§28.3 *Bare-type-parameter
+                // returns* clause 1 / §14.1, v0.361): a getter declared at its
+                // type's bare parameter (`PD: T get => do return _v; end;`)
+                // is a `string` getter at a `string` instantiation — the
+                // getter is emitted under the receiver's substitution, and
+                // the reader's #6449 classification already counts its read
+                // +1 there. Testing the DECLARED type raw left the exit
+                // un-minted: MEASURED on r30-c1 and on 232e23a2c alike,
+                // `refcount over-release (string)` (rc=134).
+                if (accRetTy6449 && stringUnderActiveSubst(accRetTy6449) &&
                     !isPlusOneStringProducer(rs->value.get()) &&
                     !returnedStringLocalOwnsPlusOne(rs->value.get())) {
                     emitStringRetain(v);
@@ -5959,6 +5966,72 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                 !returnedStringLocalOwnsPlusOne(rs->value.get())) {
                 emitStringRetain(v);
                 retMintedString = true;
+            }
+            // fix #10494 (§28.3 *Bare-type-parameter returns* clause 1 / §28.9,
+            // v0.361): the ENCLOSING-type-parameter COPY — the §28.3 clause-1
+            // "returning a parameter COPIES the value" at a RUNTIME-MANAGED
+            // substitution, for a member of a GENERIC TYPE whose declared
+            // result is that type's OWN bare type parameter
+            // (`class LG<E>: IGet<E> { method Get(x: E): E }`, `Get`'s body
+            // `return x;`).
+            //
+            // WHY THE CALLEE, AND WHY IT IS THE ONLY MINT FOR THIS SHAPE. The
+            // arm above mints for a DECLARED `string` result; this one's
+            // declared result is the bare `E`, which §28.3's clause 1 keys
+            // PRE-substitution, so the arm above cannot see it. And the copy
+            // cannot be minted at the CALL SITE: the callee is reached through
+            // an INTERFACE SLOT (`e.Get(s)` at `e: IGet<string>`), and the slot
+            // cannot know which implementer runs behind it — the implementer
+            // may be a concrete `Get(x: string): string` (which mints its own
+            // fresh string), a pass-through `Get(x: string): string { return
+            // x; }` (which retains its borrow), or this generic implementer
+            // (which copies its parameter). All three hand the caller exactly
+            // +1, so the caller must TRANSFER that one reference
+            // (§28.3's caller-side clause 3: "At a value or runtime-managed
+            // instantiation the result is not a borrow") and the callee is the
+            // only place that can mint the copy uniformly.
+            //
+            // MEASURED (on r30-c1): without this mint
+            // the generic implementer's `return x;` hands the caller a +0
+            // borrow of the ARGUMENT, and the #10459 fix — which makes the
+            // importer TRANSFER the callee's reference instead of retaining a
+            // borrow on top of it — left the caller releasing a reference
+            // nobody had minted: `bezel: fatal: refcount over-release (string)`
+            // (a local `LG<E>` implementer reached through an imported
+            // `IGet<string>`) and a SEGV (the same-module twin).
+            //
+            // fix #10459 (§28.3 *Bare-type-parameter returns*
+            // clauses 1-3, v0.361): the OWN-type-parameter shape
+            // (`F<U>(b: B<U>): U  return b.Get();`) takes this arm too. Its
+            // copy used to be minted at the CALL SITE (#5301), on the premise
+            // that the specialized body handed back +0 — but a body whose
+            // returned value is ITSELF a +1 under the active instantiation
+            // (`b.Get()` above, `e.Get(x)` through an interface, `f()` over a
+            // `() -> U`) handed back +1, and the call site's copy then left
+            // one reference nobody released (MEASURED: 7000 B in 400
+            // allocations over 200 iterations). So the callee mints for both
+            // shapes, the call site mints nothing, and the caller transfers —
+            // ONE convention, read through ONE predicate
+            // (`bareTypeParamResultIsCopiedString`) by every face and by the
+            // caller-side classifier. The transfer exclusions below are the
+            // spelled-`string` arm's: a value that is already a +1 at this
+            // instantiation hands that reference over instead of a second one.
+            if (!retMintedString && declRet && isBareTypeParamRef(declRet) &&
+                currentSpecMethodSymbol_ &&
+                bareTypeParamResultIsCopiedString(currentSpecMethodSymbol_,
+                                                  declRet)) {
+                // The substitution is read off the ACTIVE instantiation: the
+                // declared `E` resolves through `genericSubstSemaTy_` to the
+                // concrete type this specialization is for. Only a
+                // runtime-managed (`string` / `string?`) substitution takes the
+                // copy — at a class substitution §28.3's callee-side clause 2
+                // admits a BORROW of the source, and the caller-side clause 1
+                // reads it as one.
+                if (!isPlusOneStringProducer(rs->value.get()) &&
+                    !returnedStringLocalOwnsPlusOne(rs->value.get())) {
+                    emitStringRetain(v);
+                    retMintedString = true;
+                }
             }
             // fix #8537 (§28.9 / §8.6, v0.357): the method whose DECLARED
             // return type is `Object`/an interface, returning a `string`

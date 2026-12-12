@@ -2350,9 +2350,10 @@ private:
     // has a default, so a call site that has a symbol in scope cannot
     // silently drop the key.
     const sema::PropertySymbol* currentAccessorPropSym_ = nullptr;
-    // fix #6449 (§23.3 / §28.9, v0.338): true ONLY while
-    // `ensurePropertyBlockGetter` is emitting a STANDALONE block-bodied
-    // property getter body — the `get => do … end;` spelling that every read
+    // fix #6449 (§23.3 / §28.9, v0.338), widened by #10459 (see the emitter
+    // list below): true while a block-bodied getter whose EVERY exit must
+    // hand back +1 is being emitted — first of all the STANDALONE
+    // property getter body, the `get => do … end;` spelling that every read
     // site lowers to a CALL (`bz$prop$<name>$get`). It is what opens the
     // `string` +1 mint in `lowerReturn`, and `isPlusOneStringProducer`'s
     // `inlinedGetterBody` block arm is the classification that makes a
@@ -2361,26 +2362,26 @@ private:
     // normalized +1, and every read of one is classified +1.
     //
     // WHY A DEDICATED FLAG AND NOT `accessorReturnTypeNode_` /
-    // `accessorReturnTypeFn_`. Those are set by THREE emitters —
-    // `ensurePropertyBlockGetter`, `ensurePropertyAccessorFn` (the vtable /
-    // itable slot filler) and `ensureIndexerBlockGetter` — and they are
-    // DIFFERENT read faces with their own normalization each: a slot read goes
-    // through `ensureVirtualStringGetterOwnershipThunk` (#4952) and an indexer
-    // read has no normalizer at all. This fix claims ONLY the standalone face,
-    // so minting on the shared `accessorReturnTypeNode_` would hand the other
-    // two a second reference that nothing there is contracted to drop.
-    //
-    // The slot face's own normalization is NOT claimed to be complete, and
-    // this flag does not paper over it: MEASURED on both legs of this fix, a
-    // `virtual` string property whose accessor body has MORE THAN ONE
-    // statement leaks one string per call whatever that body is — an
-    // ALL-PRODUCER body leaks `8000 byte(s) in 400 allocation(s)` and so does
-    // the mixed body, both attributed to `bz$C$Tag$propget`, byte-identical
-    // with and without this change. The thunk reads a block getter's body only
-    // when it is EXACTLY one `return <expr>;`, so a multi-statement body
-    // answers "unknown", takes the wrap, and retains on top of a +1 the
-    // accessor already transferred. That is a separate defect with a separate
-    // owner; see the commit body.
+    // `accessorReturnTypeFn_`. Those are set by every accessor emitter, and
+    // an emitter whose function is read through a face with its OWN
+    // normalization must not also mint at each exit: a vtable / itable slot
+    // getter whose body is exactly one `return <expr>;` is normalized by
+    // `ensureVirtualStringGetterOwnershipThunk` (#4952), which reads that one
+    // expression. So the flag is set, emitter by emitter, exactly where the
+    // function's contract is "every exit hands back +1":
+    //   * `ensurePropertyBlockGetter` — the standalone face (#6449);
+    //   * `ensureIndexerBlockGetter` — an indexer's block getter (#10459:
+    //     an indexer read is classified by `userIndexerReadIsPlusOneString`);
+    //   * `ensurePropertyAccessorFn` — a slot getter whose block body is NOT
+    //     exactly one `return <expr>;` (#10459). The thunk could not read such
+    //     a body, answered "unknown" and retained on top of whatever each exit
+    //     yielded, so an all-producer body leaked one string per call; the
+    //     function is recorded in `exitNormalizedSlotGetters_` and the thunk
+    //     leaves it alone.
+    // In every case the type the mint is judged on is the getter's declared
+    // type under the active substitution (`stringUnderActiveSubst`, `string`
+    // and `string?` alike), so a getter declared `T` at `T = string` is a
+    // `string` getter (§14.1).
     //
     // A MEMBER of `NestedBodyScope` (saved + nulled + restored by that one
     // guard): a nested body emission inside a getter — a lambda body, a nested
@@ -6049,6 +6050,22 @@ private:
     // extra key dimension is needed for the generic-instantiation case.
     std::unordered_map<llvm::Function*, llvm::Function*>
         virtualStringGetterOwnershipThunks_;
+    // fix #10459 (§23.2 / §28.3 clause 1 / §28.9, v0.361): a slot getter
+    // whose DECLARED type is a bare type parameter and whose result is a
+    // `string` under the substitution its body was lowered under, recorded
+    // by `ensurePropertyAccessorFn` at the moment that substitution is in
+    // force. `ensureVirtualStringGetterOwnershipThunk` runs at slot-fill
+    // time, where the instantiation's substitution is not reliably
+    // installed; it reads the verdict from here instead of re-deriving it.
+    struct SubstStringSlotGetter {
+        bool nullable = false;           // the bound type is `string?`
+        bool bodyYieldsPlusOne = false;  // the body already hands back +1
+    };
+    std::unordered_map<const llvm::Function*, SubstStringSlotGetter>
+        substStringSlotGetters_;
+    // fix #10459: slot getters whose block body `ensurePropertyAccessorFn`
+    // normalized to +1 at every exit; the slot-fill thunk leaves them alone.
+    std::unordered_set<const llvm::Function*> exitNormalizedSlotGetters_;
     // fix #5342 (§2.5 / §23.2 / §14.1 / §28.9, v0.313): the SAME normalization
     // as the map above, but for a NULLABLE `string?` getter, which the
     // vtable/itable sites deliberately leave alone (fix #5290 kept
@@ -26683,6 +26700,47 @@ private:
     // ambiguity, unlike a string-returning call). Used both to gate release
     // eligibility and to release intermediate concat operands.
     bool isPlusOneStringProducer(const ast::Expr* init) const;
+    // fix #10459 (§28.3 *Bare-type-parameter returns* clauses 1-3, §23.2,
+    // §23.4, §28.9, v0.361): the READ-FACE RULE's helpers. The rule itself
+    // is stated once, above their definitions in LlvmBackend_Setup.cpp.
+    //
+    // Run `classify` with the RECEIVER's instantiation of `parent` installed
+    // as the active substitution — the substitution the read site installs
+    // when it INLINES an accessor body (`setupReceiverGenericSubst`), so a
+    // producer question asked of that body (`this.Get()` typed `T`) is
+    // answered at the type the body is lowered at (`string`), not at the
+    // unsubstituted `T`. Classification only: both maps are restored before
+    // returning, which is why a const predicate may call it. A null `target`
+    // is the implicit `this` (the substitution in force is already the one).
+    bool classifiedUnderReceiverSubst(
+            const ast::Expr* target, const sema::TypeSymbol* parent,
+            const std::function<bool()>& classify) const;
+    // A NON-DYNAMIC read of the property `ps` (`target.P`, `target?.P`, or a
+    // bare `P` with a null `target`) whose value is a +1 `string`: a block
+    // getter (a call of the standalone getter, +1 at every `return`), an
+    // expression getter whose body is a +1 producer under the receiver's
+    // instantiation, or — with no body in this module and
+    // `mayReadThroughImportedStub` — a read through the exporter's
+    // normalized `$propget` stub. The caller has already judged the read's
+    // TYPE (`stringUnderActiveSubst`) and ruled out a vtable / itable slot.
+    bool directPropertyReadIsPlusOneString(
+            const sema::PropertySymbol* ps, const ast::Expr* target,
+            bool mayReadThroughImportedStub) const;
+    // Does the getter a vtable / itable SLOT is filled with already hand
+    // back +1 (an expression body, or a single-`return` block, that is a +1
+    // producer under the substitution in force)? When it does not,
+    // `ensureVirtualStringGetterOwnershipThunk` wraps it in the retaining
+    // thunk, so every slot holds the +1 the dynamic read transfers.
+    bool slotGetterBodyYieldsPlusOneString(
+            const sema::PropertySymbol* impl) const;
+    // A read of a USER indexer (`b[i]`), as `lowerIndexerGet` lowers it,
+    // whose value is a +1 `string` / `string?` under the receiver's
+    // instantiation: any function-boundary face (itable slot, vtable slot,
+    // imported `$idxget` stub, standalone block getter), or an inlined
+    // expression body that is a +1 producer under the receiver's
+    // instantiation. `lowerIndexerCompoundCore` reads it too, to drop the
+    // getter's reference once the compound value is computed.
+    bool userIndexerReadIsPlusOneString(const ast::IndexExpr& ix) const;
 
     // fix #5849 (§8.5 / §28.3 / §28.9): is `expr` a CG27c ToString() call on a
     // NUMERIC or CHAR primitive (emitPrimitiveToString / emitValueToString both
@@ -26704,6 +26762,21 @@ private:
     // NOT go through this module's ReturnStmt minting), which keep their prior
     // borrow-with-leak handling. Operators / constructors are excluded too.
     bool isUserMethodStringReturnCall(const ast::Expr* init) const;
+
+    // fix #10459 (§28.3 *Bare-type-parameter returns* clauses 1-3, §28.9,
+    // v0.361): the METHOD face of the read-face rule. True when `ms`
+    // DECLARES a bare type parameter as its result (not `owned`; whose
+    // parameter it is — the method's own, the enclosing type's, an extension
+    // block's — is deliberately not asked) and `resultTy` is a `string`
+    // under the active substitution. `resultTy` is the result's type as THIS
+    // emission sees it: the declared `T` on the callee side (under the
+    // callee's own substitution, the one its body is lowered under), the
+    // call's expression type on the caller side (under the caller's). When
+    // it answers yes the CALLEE mints the clause-1 copy at every exit and the
+    // CALLER transfers that one reference (clause 3: "the result is not a
+    // borrow"). Definition in LlvmBackend_Setup.cpp.
+    bool bareTypeParamResultIsCopiedString(const sema::MethodSymbol* ms,
+                                           const sema::TypeRef* resultTy) const;
 
     // fix #3302 (§31.4, v0.360): is `e` the call `base.ToString()` (no
     // arguments) inside a class that derives from a built-in exception while

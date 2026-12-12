@@ -21141,7 +21141,19 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                 for (const auto& [nm, ty] : *bnd) {
                     if (!ty) continue;
                     newSubst[nm] = lowerTypeRef(ty);
-                    newSema[nm] = ty;
+                    // fix #10459 (§14.1, §28.3, v0.361): the binding sema
+                    // records is written in the CALLER's terms (`T -> U`
+                    // inside a generic `F<U>`, or the block's own `T` inside
+                    // a delegating member). The callee's substitution is the
+                    // COMPOSITION through the caller's active one — the
+                    // LLVM half above already composes (`lowerTypeRef`
+                    // resolves through `genericSubst_`), and the generic
+                    // method-reference thunk composes the sema half the same
+                    // way. Left raw, the callee judged "is my `T` result a
+                    // `string`?" against `U` while the caller judged the
+                    // same call against `string`: one side transferred a +1
+                    // the other never minted.
+                    newSema[nm] = substituteTypeRefLocal(ty, genericSubstSemaTy_);
                 }
             }
             // fix #4293 (cont.): bind the receiver CLASS's free variables from
@@ -21181,7 +21193,9 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                                     recvTy->genericArgs[gi];
                                 if (!arg) continue;
                                 newSubst[pn] = lowerTypeRef(arg);
-                                newSema[pn] = arg;
+                                // fix #10459: composed, as the binding above.
+                                newSema[pn] = substituteTypeRefLocal(
+                                    arg, genericSubstSemaTy_);
                             }
                         }
                     }
@@ -21821,48 +21835,25 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
     // (a second, unrelated +1-producer argument to the same call ALSO loses
     // its release — leaking instead of being reclaimed — the pre-existing
     // leak-over-UAF safe default), not per-argument.
-    // fix #5301 (§14.1 / §28.3 *Bare-type-parameter returns* / §28.9, v0.313):
-    // the COPY a bare-type-parameter return takes at a RUNTIME-MANAGED
-    // substitution, minted HERE at the call rather than in the callee body.
+    // fix #5301 (§14.1 / §28.3 *Bare-type-parameter returns* / §28.9, v0.313)
+    // minted the COPY a bare-type-parameter return takes at a RUNTIME-MANAGED
+    // substitution HERE, at the call, before the argument's own discharge
+    // below (at `T = string` the two are the same allocation: #5301 measured
+    // a `heap-use-after-free` on `var x := Mk<string>("w" + i.ToString())`
+    // when that order was inverted).
     //
-    // §28.3's callee-side rule 1 is explicit that the value- and
-    // runtime-managed substitutions are where "returning a parameter COPIES the
-    // value" — so `Mk<string>(p)` hands the caller a FRESH reference, not the
-    // argument's own pointer and not a borrow of it. The compiler must mint
-    // that +1, and it must mint it BEFORE the argument's own discharge below
-    // (the unbound +1-producer release), because at `T = string` the two are
-    // the same allocation: #5301 measured a `heap-use-after-free` on
-    // `var x := Mk<string>("w" + i.ToString())` from exactly that inversion
-    // (7253 B / 398 allocations' sibling issue #5300 leaked instead, because a
-    // NAMED argument's own scope-end release is what the escape walk had
-    // suppressed).
-    //
-    // WHY HERE AND NOT IN THE CALLEE. The callee body is not a reliable place:
-    // the identity `Mk<T>(x: T): T => x` is never emitted at all (there is no
-    // `Program$Mk$spec` in the module for that body form), so a body-side mint
-    // is simply absent for the very shape the issue reports. The call site is
-    // where the classification is decided anyway — `isUserMethodStringReturnCall`
-    // (LlvmBackend_Setup.cpp, the caller-side half of this same change) is what
-    // tells the bind to TRANSFER rather than retain — so the mint and the
-    // transfer cannot drift apart. A block-bodied generic specialization
-    // (`var y: T := x; return y;`) does get emitted, and mints nothing here or
-    // there: the two are alternatives, never both, so exactly one +1 is minted
-    // for every such call.
-    //
-    // Gated on the CALL SITE's substituted result type, not the declaration's:
-    // at `T = SomeClass` §28.3 caller-side clause 1 makes the result a BORROW
-    // (no +1 is minted, and none is owed — the callee's own field stores
-    // retain), and at `T = int` the result is not a pointer at all. So this is
-    // exactly the runtime-managed instantiation the rule speaks about, and
-    // `bz_string_retain`'s existing null-safety (a no-op on a null or an
-    // immortal literal) covers a `T?` substitution's `null`.
-    if (!diverged_ && result && result->getType()->isPointerTy() &&
-        methodReturnsBareTypeParam(ctx_, ms)) {
-        if (const sema::TypeRef* rt = ctx_.exprType(call))
-            if (rt->kind == sema::TypeRef::Kind::Primitive &&
-                rt->primitive == sema::PrimitiveType::String)
-                emitStringRetain(result);
-    }
+    // fix #10459 (§28.3 *Bare-type-parameter returns* clauses
+    // 1-3, v0.361): that copy is minted by the CALLEE now — the specialized
+    // body's ReturnStmt arm (LlvmBackend_Stmts.cpp), the inlined arrow face
+    // (`emitInlineGenericMethod`) and the monomorphized arrow face
+    // (`buildSpecializedMethodFn`) — and nothing is minted here. The call-site
+    // mint keyed on the call's AST type, which inside a specialized body is
+    // the unsubstituted `U`: `F<U>(b: B<U>): U  return b.Get();` handed back
+    // the +1 its enclosing-`T` callee minted, and F's call site then copied
+    // it AGAIN (one string leaked per call). The callee's mint still precedes
+    // the argument discharge below — it runs inside the callee, before the
+    // call returns. The caller-side classifier reads the same predicate
+    // (`bareTypeParamResultIsCopiedString`), so the two halves agree.
     if (!diverged_ && !args.empty()) {
         std::size_t argOffset = isStaticMethod(ms) ? 0 : 1;
         // fix #9992 (§28.3 *Exception-path discharge*, §28.9, v0.361): the
@@ -30500,13 +30491,53 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
             // or an owned local transfers its own reference). A bare
             // type-parameter result (`Id<T>(x: T): T => x` at `T = string`)
             // never reaches this arm: its declared type is not the primitive
-            // `string`, and its copy is minted at the call site (#5301).
+            // `string`, and its copy is minted by the bare-type-parameter arm
+            // below (fix #10459; #5301 minted it at the call).
             if (rv && currentReturnTypeNode_ && rv->getType()->isPointerTy()) {
                 const sema::TypeRef* declRetStr =
                     ctx_.resolvedType(*currentReturnTypeNode_);
                 if (declRetStr &&
                     declRetStr->kind == sema::TypeRef::Kind::Primitive &&
                     declRetStr->primitive == sema::PrimitiveType::String &&
+                    !isPlusOneStringProducer(ci.exprBody) &&
+                    !returnedStringLocalOwnsPlusOne(ci.exprBody))
+                    emitStringRetain(rv);
+            }
+            // fix #10494 (§28.3 *Bare-type-parameter returns* clause 1 / §28.9,
+            // v0.361): the ENCLOSING-type-parameter COPY — the MONOMORPHIZED
+            // arrow twin of the ReturnStmt arm's mint (LlvmBackend_Stmts.cpp).
+            // A member of a GENERIC TYPE whose declared result is that type's
+            // OWN bare type parameter (`class LG<E>: IGet<E> { method
+            // Get(x: E): E => x; }`) copies the value at a RUNTIME-MANAGED
+            // substitution: §28.3's clause 1 reads "returning a parameter
+            // COPIES the value", and the caller-side clause 3 reads "At a
+            // value or runtime-managed instantiation the result is not a
+            // borrow" — so the caller TRANSFERS the callee's one reference and
+            // the callee mints it.
+            //
+            // WHY THIS ARM IS NEEDED, AND WHY IT IS NOT #9921's. This face is
+            // the MONOMORPHIZED one, and it is where an arrow-bodied generic
+            // CLASS member lands — #9921's arm above mints the declared
+            // `string` result, and it EXCLUDES a bare type-parameter result
+            // ("its copy is minted at the call site, #5301"), which is true
+            // for the OWN-type-parameter shape (`Id<T>(x: T): T => x`) but not
+            // for this one: the call here is through an INTERFACE SLOT, which
+            // cannot know which implementer runs behind it and therefore
+            // cannot mint. MEASURED (on r30-c1): with
+            // only the block-body mint, the arrow-bodied implementer still
+            // aborted with "bezel: fatal: refcount over-release (string)".
+            //
+            // fix #10459 (§28.3 *Bare-type-parameter returns*
+            // clauses 1-3, v0.361): the OWN-type-parameter shape takes this
+            // arm too — the callee mints the copy for both shapes and the call
+            // site mints nothing (the ReturnStmt arm's note has the measured
+            // reason). The decision is the ONE predicate the caller-side
+            // classifier reads (`bareTypeParamResultIsCopiedString`).
+            if (rv && currentReturnTypeNode_ && rv->getType()->isPointerTy()) {
+                const sema::TypeRef* declRet =
+                    ctx_.resolvedType(*currentReturnTypeNode_);
+                if (declRet && isBareTypeParamRef(declRet) &&
+                    bareTypeParamResultIsCopiedString(ms, declRet) &&
                     !isPlusOneStringProducer(ci.exprBody) &&
                     !returnedStringLocalOwnsPlusOne(ci.exprBody))
                     emitStringRetain(rv);
@@ -32567,6 +32598,35 @@ llvm::Value* Emitter::emitInlineGenericMethod(
                 !isPlusOneStringProducer(ci.exprBody) &&
                 !returnedStringLocalOwnsPlusOne(ci.exprBody))
                 emitStringRetain(result);
+            // fix #10494 (§28.3 *Bare-type-parameter returns* clause 1 / §28.9,
+            // v0.361): the ENCLOSING-type-parameter COPY — the expression-body
+            // twin of the ReturnStmt arm's mint (LlvmBackend_Stmts.cpp). A
+            // member of a GENERIC TYPE whose declared result is that type's
+            // OWN bare type parameter (`class B<T> { method Get(): T => _v; }`)
+            // copies the value at a RUNTIME-MANAGED substitution: §28.3's
+            // clause 1 reads "returning a parameter COPIES the value", and the
+            // caller-side clause 3 reads "At a value or runtime-managed
+            // instantiation the result is not a borrow" — so the caller
+            // TRANSFERS the callee's one reference and the callee mints it.
+            //
+            // An expression body is inlined HERE, never through a `return`
+            // statement, so this is the only place its copy can be minted.
+            //
+            // fix #10459 (§28.3 *Bare-type-parameter returns*
+            // clauses 1-3, v0.361): the OWN-type-parameter shape
+            // (`Mk<T>(x: T): T => x`) takes this arm too. Its copy used to be
+            // minted at the CALL SITE (#5301); it is minted by the callee now
+            // for both shapes, and the caller transfers it (the ReturnStmt
+            // arm's note has the measured reason). The decision is the ONE
+            // predicate the caller-side classifier reads
+            // (`bareTypeParamResultIsCopiedString`), judged under the
+            // substitution this inline installed.
+            if (declRet && isBareTypeParamRef(declRet) &&
+                result->getType()->isPointerTy() &&
+                bareTypeParamResultIsCopiedString(ms, declRet) &&
+                !isPlusOneStringProducer(ci.exprBody) &&
+                !returnedStringLocalOwnsPlusOne(ci.exprBody))
+                emitStringRetain(result);
         }
         // fix #9874 (§28.3.11 *The return slot*, K8, v0.360): the body's
         // unbound temporaries outlive the mint above. Inlined into a caller's
@@ -34585,7 +34645,9 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
         for (const auto& [bn, bty] : *ncExtBnd) {
             if (!bty) continue;
             extSubst[bn] = lowerTypeRef(bty);
-            extSema[bn] = bty;
+            // fix #10459: composed through the caller's substitution, as the
+            // `.` spelling's extension arm in `lowerCallDispatch` does.
+            extSema[bn] = substituteTypeRefLocal(bty, genericSubstSemaTy_);
         }
         if (!extSubst.empty()) {
             genericSubst_ = std::move(extSubst);

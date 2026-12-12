@@ -5194,45 +5194,44 @@ llvm::Function* Emitter::ensureVirtualStringGetterOwnershipThunk(
     const sema::TypeRef* retTy =
         pd ? (pd->type ? ctx_.resolvedType(*pd->type) : nullptr)
            : ctx_.importedMemberType(impl);
-    if (!retTy || retTy->kind != sema::TypeRef::Kind::Primitive ||
-        retTy->primitive != sema::PrimitiveType::String ||
-        (retTy->nullable && !allowNullableResult))
-        return fn;
-
-    // Find the getter body the SAME way isPlusOneStringProducer's own
-    // MemberAccessExpr arm does (LlvmBackend_Setup.cpp, the #2304/#2704 fix
-    // block), so "already +1" here agrees exactly with what a DIRECT read of
-    // this same body would have concluded: an expression-bodied property /
-    // accessor-block getter, or a block getter whose body is exactly one
-    // `return <expr>;`. Both helpers key off `impl->decl` and answer null
-    // for an imported `impl` (no AST body to inspect), so an imported
-    // getter always falls through to "wrap" below — the safe default
-    // established just above.
-    auto* mutableImpl = const_cast<sema::PropertySymbol*>(impl);
-    const ast::Expr* getter = computedGetterOf(mutableImpl);
-    if (!getter) {
-        if (const ast::PropertyAccessor* blk = blockGetterOf(mutableImpl)) {
-            if (blk->bodyKind == ast::PropertyAccessorBodyKind::Block &&
-                blk->stmts.size() == 1) {
-                if (auto* rs =
-                        dynamic_cast<const ast::ReturnStmt*>(blk->stmts[0].get()))
-                    if (rs->value) getter = rs->value.get();
-            }
-        }
-    }
-    // fix #5320: `allowNullableResult=true` means the caller passed it
-    // specifically because a `string?` slot was found. Even if the body's
-    // already +1 for `string`, the slot dispatch always goes through the
-    // thunk and the consumer always releases (fast path returns `true` for
-    // this slot), so ALWAYS wrap: bz_string_retain is null-safe and a
-    // null return is a no-op.
-    (void)allowNullableResult;
-    if (getter && isPlusOneStringProducer(getter)) {
-        // The compiled body already hands back a fresh +1 (the same
-        // conclusion a direct/inlined read of this exact body would reach) —
-        // wrapping again would leak one reference on every dynamic call.
-        // Install the raw function directly; no thunk needed.
-        return fn;
+    const bool declaredString =
+        retTy && retTy->kind == sema::TypeRef::Kind::Primitive &&
+        retTy->primitive == sema::PrimitiveType::String;
+    // fix #10459 (§23.2 / §28.3 clause 1 / §28.9, v0.361): a getter whose
+    // block body was normalized at every exit (`ensurePropertyAccessorFn`,
+    // `exitNormalizedSlotGetters_`) already hands back +1.
+    if (exitNormalizedSlotGetters_.count(fn)) return fn;
+    if (declaredString) {
+        if (retTy->nullable && !allowNullableResult) return fn;
+        // "Already +1" is decided the SAME way `isPlusOneStringProducer`'s
+        // own property arm decides a DIRECT read of this body: an
+        // expression body, or a block that is exactly one `return <expr>;`
+        // (`slotGetterBodyYieldsPlusOneString`). The helper keys off
+        // `impl->decl` and answers "no" for an imported `impl` (no AST body
+        // to inspect), so an imported getter always falls through to "wrap"
+        // — the safe default established just above. Wrapping a body that
+        // already hands back a fresh +1 would leak one reference on every
+        // dynamic call, so such a getter is installed raw.
+        if (slotGetterBodyYieldsPlusOneString(impl)) return fn;
+    } else {
+        // fix #10459 (§23.2 / §28.3 clause 1 / §28.9, v0.361): the callee
+        // half of the read-face rule for a getter DECLARED `T`. The dynamic
+        // read is judged on its own type under the reader's substitution
+        // (`IHas<string>.P` is a `string`, so the reader transfers +1); the
+        // slot must therefore hold +1 whenever the getter's result is a
+        // `string` under the substitution its body was lowered under. That
+        // judgement was recorded when the body was emitted
+        // (`substStringSlotGetters_`) — this function runs at slot-fill
+        // time, when that substitution may already have been restored.
+        // This gate used to read the DECLARED type, so a `T` getter filled
+        // the slot with its body's raw value, and every dynamic read of a
+        // borrow-bodied one released a reference nobody had taken (MEASURED
+        // on r30-c1: `g.P` through `IHas<string>` over `property P: T =>
+        // _v;` aborted with a refcount over-release).
+        auto recIt = substStringSlotGetters_.find(fn);
+        if (recIt == substStringSlotGetters_.end()) return fn;
+        if (recIt->second.nullable && !allowNullableResult) return fn;
+        if (recIt->second.bodyYieldsPlusOne) return fn;
     }
 
     std::string name = "bz$vsg$" +
@@ -32503,6 +32502,9 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
                 return tt && tt->kind == sema::TypeRef::Kind::Primitive &&
                        tt->primitive == sema::PrimitiveType::String;
             }
+            // fix #10459: a USER indexer whose body yields a +1
+            // `string` at this instantiation (see the definition).
+            if (userIndexerReadIsPlusOneString(*ix)) return true;
         }
     }
     // #429 (OPERATOR-OPERAND category) / §4.6 / §28.9: a CALL to the inline
@@ -34431,8 +34433,10 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
         if (auto* ps = dynamic_cast<sema::PropertySymbol*>(sym)) {
             if (!ps->isIndexer) {
                 const sema::TypeRef* ty = ctx_.exprType(*init);
-                if (ty && ty->kind == sema::TypeRef::Kind::Primitive &&
-                    ty->primitive == sema::PrimitiveType::String) {
+                // fix #10459 (§14.1 / §28.3, v0.361): a read
+                // typed `U` inside a specialized body (`FP<U>(b: B<U>): U =>
+                // b.PA;` at `U = string`) is a `string` read too.
+                if (stringUnderActiveSubst(ty)) {
                     // fix #4952 (§4.6 / §28.3 / §28.9, v0.307): a
                     // DYNAMICALLY DISPATCHED property read — `ps` (the
                     // symbol this MemberAccessExpr resolved to) has a
@@ -34599,12 +34603,28 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
                     // (string)" (exit 134) on `SStr2885.Name += "!"`, where
                     // `get => _h.v` is a plain borrow. Gate on exactly the
                     // shape this fix normalized.
-                    if (!isStaticProperty(ps) &&
-                        (importedPropGetterFns_.count(ps) ||
-                         importedPropGetterDirectFns_.count(ps)))
+                    // fix #10459 (§23.2 / §28.3 clause 1 / §28.9, v0.361):
+                    // the non-dynamic tail, through the ONE property-read
+                    // helper the `?.` and bare-identifier spellings below
+                    // also read. Two things changed with it:
+                    //   * the LOCAL BODY is consulted BEFORE the imported
+                    //     stub, as the read site consults it: an imported
+                    //     GENERIC class's property is lowered from its own
+                    //     body in THIS module (inlined, or its standalone
+                    //     block getter), never through the exporter's erased
+                    //     `$propget` stub, so classifying it by the stub's +1
+                    //     released a borrow (`PA: E => _v` over an imported
+                    //     `B<string>` aborted with a refcount over-release);
+                    //   * an inlined body is classified under the RECEIVER's
+                    //     instantiation, the one it is lowered under (`PB: T
+                    //     => this.Get();` over `B<string>` yields the +1 `Get`
+                    //     minted; read at the unsubstituted `T` it looked
+                    //     like a borrow and every reader retained a second
+                    //     reference).
+                    if (directPropertyReadIsPlusOneString(
+                            ps, ma->target.get(),
+                            /*mayReadThroughImportedStub=*/true))
                         return true;
-                    const ast::Expr* getter = inlinedGetterBody(ps);
-                    if (getter && isPlusOneStringProducer(getter)) return true;
                 }
             }
         }
@@ -34619,6 +34639,38 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
     // virtual `?.` read keeps the borrow classification.
     if (auto* nm = dynamic_cast<const ast::NullCondMemberExpr*>(init)) {
         auto* ps = dynamic_cast<sema::PropertySymbol*>(ctx_.exprSymbol(*nm));
+        // fix #10459 (§7.5 / §23.2 / §28.9, v0.361): a `?.` read that
+        // dispatches through a vtable / itable SLOT (the conditions the
+        // null-conditional lowering tests) reads the slot's +1, as the `.`
+        // spelling of the same read does. It was classified a borrow, so a
+        // slot holding +1 leaked one string per `q?.P` (MEASURED on r30-c1:
+        // 7290 B in 400 allocations over 200 reads of a `virtual` `string`
+        // property, and the same over a `virtual` `string?` one, whose slot
+        // every slot-fill site fills with +1 as well).
+        if (ps && !ps->isIndexer &&
+            (propGetSlot_.count(ps) || ifacePropertyGetIndex_.count(ps))) {
+            const bool viaIface =
+                ps->parent && ps->parent->kind == ast::TypeDeclKind::Interface;
+            const bool dynamicSlot =
+                viaIface ? (ifacePropertyGetIndex_.count(ps) != 0 &&
+                            descArray_.count(ps->parent) != 0)
+                         : propGetSlot_.count(ps) != 0;
+            // SEAM-ACCESSOR: both-sources read - a LOCAL property's declared
+            // type is its PropertyDecl's; an IMPORTED one has no decl and
+            // takes the loader's `importedMemberType` side table.
+            auto* spd = dynamic_cast<const ast::PropertyDecl*>(ps->decl);
+            const sema::TypeRef* declTy =
+                spd ? (spd->type ? ctx_.resolvedType(*spd->type) : nullptr)
+                    : ctx_.importedMemberType(ps);
+            // The declared type is judged under the RECEIVER's
+            // instantiation (`IHas<string>.P` declared `T`): the read's own
+            // type is always nullable here and cannot say.
+            if (dynamicSlot && declTy &&
+                classifiedUnderReceiverSubst(
+                    nm->target.get(), ps->parent,
+                    [&] { return stringUnderActiveSubst(declTy); }))
+                return true;
+        }
         if (ps && !ps->isIndexer && !propGetSlot_.count(ps) &&
             !ifacePropertyGetIndex_.count(ps)) {
             // fix #5342 (§2.5 / §23.2 / §14.1 / §28.9, v0.313): the `?.`
@@ -34633,24 +34685,20 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
             // clean shape dirty. The declared-type test below answers null for
             // an imported property (no PropertyDecl, the #3152 SEAM-ACCESSOR
             // note), which is exactly why the check has to come FIRST here.
+            //
+            // fix #10459 (§7.5 / §23.2 / §28.3 clause 1, v0.361): `q?.P` is
+            // `q.P` when `q` is non-null (§7.5), so it reads the SAME helper
+            // the `.` spelling reads, on the read's type under the active
+            // substitution. It used to test the DECLARED type for a spelled
+            // `string`, which kept a `T`-typed getter over `B<string>` a
+            // borrow whatever its body yields — sound only while no such
+            // body ever yielded +1, i.e. never (`PB: T => this.Get();`).
             const sema::TypeRef* ity = ctx_.exprType(*nm);
-            bool isStrRead =
-                ity && ity->kind == sema::TypeRef::Kind::Primitive &&
-                ity->primitive == sema::PrimitiveType::String;
-            if (isStrRead && !isStaticProperty(ps) &&
-                (importedPropGetterFns_.count(ps) ||
-                 importedPropGetterDirectFns_.count(ps)))
+            if (stringUnderActiveSubst(ity) &&
+                directPropertyReadIsPlusOneString(
+                    ps, nm->target.get(),
+                    /*mayReadThroughImportedStub=*/true))
                 return true;
-            // SEAM-ACCESSOR: an imported property has no PropertyDecl, so
-            // inlinedGetterBody answers null and the read stays a borrow. #3152
-            auto* pd = dynamic_cast<const ast::PropertyDecl*>(ps->decl);
-            const sema::TypeRef* pty =
-                pd && pd->type ? ctx_.resolvedType(*pd->type) : nullptr;
-            if (pty && pty->kind == sema::TypeRef::Kind::Primitive &&
-                pty->primitive == sema::PrimitiveType::String) {
-                const ast::Expr* getter = inlinedGetterBody(ps);
-                if (getter && isPlusOneStringProducer(getter)) return true;
-            }
         }
     }
     // fix #3961 / §30.3 / §30.5 (v0.295): `<task>.Result` on a Task<string> is
@@ -34813,45 +34861,35 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
                                             ps->modifiers.end(),
                                             [](const auto& m){ return m == "static"; });
                 if (!isStatic) {
+                    // fix #10459 (§23.2 / §28.3 clause 1 / §28.9, v0.361):
+                    // the bare spelling is `this.P`, so it reads the SAME
+                    // helper the `.` spelling reads (a null target is the
+                    // implicit `this`: the body is classified under the
+                    // substitution already in force). Two holes close with
+                    // it: the read's type is judged under the active
+                    // substitution (a `T`-typed getter inside `B<string>`),
+                    // and a BLOCK getter is the +1 its standalone function
+                    // mints at every `return` (#6449) — this arm classified
+                    // a block by its single returned expression, so a bare
+                    // read of `get => do return _v; end` retained on top of
+                    // the getter's mint (MEASURED on r30-c1: 7290 B in 400
+                    // allocations over 200 reads). The imported-stub arm is
+                    // not consulted: this spelling never had it.
+                    //
+                    // A `virtual` property is read through its vtable SLOT
+                    // in this spelling too, so it is the slot's +1, exactly
+                    // as `this.P` is in the arm above: classified by the
+                    // body of the symbol sema resolved (the BASE's `=> _v`),
+                    // the read retained on top of the +1 every slot holds
+                    // (MEASURED on r30-c1: 7290 B in 400 allocations over
+                    // 200 bare reads of a `virtual` `string` property).
                     const sema::TypeRef* ty = ctx_.exprType(*id);
-                    if (ty && ty->kind == sema::TypeRef::Kind::Primitive &&
-                        ty->primitive == sema::PrimitiveType::String) {
-                        // Inline inlinedGetterBody(ps) — same predicate as the
-                        // MemberAccessExpr arm's lambda (duplicated here because
-                        // this arm is added after that lambda's scope ends).
-                        // SEAM-DEBT: #5324 — a class-3 read on ps->decl. The
-                        // distinction this arm needs (is the property an indexer,
-                        // and is its body an expression) lives on ast::PropertyDecl
-                        // and has no sanctioned TypeSymbol accessor; the
-                        // sema::TypeSymbol route cannot answer either question.
-                        auto* pd = dynamic_cast<const ast::PropertyDecl*>(ps->decl);
-                        const ast::Expr* getter = nullptr;
-                        if (pd && !pd->isIndexer) {
-                            if (pd->bodyKind == ast::PropertyBodyKind::Expression)
-                                getter = pd->exprBody.get();
-                            else if (pd->bodyKind == ast::PropertyBodyKind::Block) {
-                                for (const auto& acc : pd->accessors) {
-                                    if (!acc.isSet &&
-                                        acc.bodyKind ==
-                                            ast::PropertyAccessorBodyKind::Expression) {
-                                        getter = acc.exprBody.get();
-                                        break;
-                                    }
-                                    if (!acc.isSet &&
-                                        acc.bodyKind ==
-                                            ast::PropertyAccessorBodyKind::Block &&
-                                        acc.stmts.size() == 1) {
-                                        auto* rs = dynamic_cast<const ast::ReturnStmt*>(
-                                            acc.stmts[0].get());
-                                        if (rs && rs->value)
-                                            getter = rs->value.get();
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        if (getter && isPlusOneStringProducer(getter)) return true;
-                    }
+                    if (stringUnderActiveSubst(ty) &&
+                        (propGetSlot_.count(ps) ||
+                         directPropertyReadIsPlusOneString(
+                             ps, /*target=*/nullptr,
+                             /*mayReadThroughImportedStub=*/false)))
+                        return true;
                 }
             }
         }
@@ -34975,36 +35013,231 @@ bool Emitter::isPrimitiveToStringCG27c(const ast::Expr* expr) const {
 }
 
 
-// fix #10080 (§14.2 / §28.9, v0.361): the ENCLOSING-type twin of
-// `methodReturnsBareTypeParam` (LlvmBackend_impl.hpp) — a member of a GENERIC
-// type whose declared result is that type's OWN bare type parameter. A generic
-// interface's member declares no type parameters of its own, so
-// `methodReturnsBareTypeParam` cannot see the parameter it returns; here the
-// parameter belongs to the ENCLOSING type (`IGet<T>.Get(x: T): T`).
+// fix #10459 (§28.3 *Bare-type-parameter returns* clauses 1-3, §23.2, §23.4,
+// §28.9, v0.361): THE READ-FACE RULE, in one place.
 //
-// The shape test is the one `methodReturnsBareTypeParam` uses, with the
-// enclosing type's parameter list in place of the method's own: the declared
-// result resolves to a bare (no declaration, no type arguments) named type
-// whose name is one of the enclosing type's parameter names. The `owned`
-// marker is excluded for `methodReturnsBareTypeParam`'s reason (§28.3 clause 1
-// excludes an `owned T` return — it is the ordinary ownership-transferring
-// return, §28.8), and an imported method is excluded because its AST is never
-// reconstructed (nothing to read).
-static bool methodReturnsEnclosingTypeParam(const sema::SemaContext& ctx,
-                                             const sema::MethodSymbol* ms) {
-    if (!ms || !ms->parent || ms->parent->genericParams.empty() ||
-        ctx.isImported(ms) || ms->isOperator)
+// A read face is a method call, a property read or an indexer read. Its
+// result type is judged ONCE, under the substitution of the DECLARATION that
+// produces the value (the callee's own, composed substitution): a concrete
+// `string`, or a bare type parameter that substitution binds to `string`
+// (`stringUnderActiveSubst`). When that judgement says `string`:
+//
+//   * a face that crosses a FUNCTION BOUNDARY — a standalone or specialized
+//     method body, a standalone block getter, a vtable / itable slot, an
+//     exported accessor stub — hands back exactly +1, at every exit;
+//   * an INLINED expression-bodied accessor hands back its body's own value,
+//     and that body is classified by this same classifier under the
+//     RECEIVER's substitution (the one the read site installs to inline it).
+//
+// The callee side evaluates the judgement on its DECLARED result type while
+// its own substitution is active (the bodies below it are lowered under that
+// substitution, so it is the one in force); the caller side evaluates it on
+// the READ's expression type, which sema wrote in the caller's terms and the
+// caller's active substitution resolves. The two agree because every
+// substitution a call site installs is COMPOSED through the caller's (the
+// extension-block arm of `lowerCallDispatch` and its `?.` twin were the two
+// that were not; see there).
+//
+// No member SHAPE is consulted. The two refuted attempts kept a list (own
+// parameter, enclosing type's parameter, extension block's parameter, an
+// imported interface's parameter, a single-`return` indexer body) and each
+// list had a hole: a delegating extension member, a generic caller, a
+// multi-exit block indexer, an app-local read of an imported generic
+// property. What is left is the declaration (is the declared result a bare
+// type parameter, and not `owned`?) and the substitution.
+
+// The getter body a PROPERTY read is lowered through, as the read sites pick
+// it: the expression body, or the block sentinel (a block getter is a CALL
+// of the standalone getter, which mints +1 at every `return`, #6449).
+static const ast::Expr* const kBlockGetterSentinel10459 =
+    reinterpret_cast<const ast::Expr*>(1);
+
+static const ast::Expr* propertyGetterBodyForRead(
+        const sema::PropertySymbol* ps) {
+    // SEAM-DEBT: #5324 the accessor's body kind lives on ast::PropertyDecl
+    // and has no TypeSymbol accessor; this is the read `inlinedGetterBody`
+    // made.
+    auto* pd = ps ? dynamic_cast<const ast::PropertyDecl*>(ps->decl) : nullptr;
+    if (!pd || pd->isIndexer) return nullptr;
+    if (pd->bodyKind == ast::PropertyBodyKind::Expression)
+        return pd->exprBody.get();
+    if (pd->bodyKind != ast::PropertyBodyKind::Block) return nullptr;
+    for (const auto& acc : pd->accessors) {
+        if (acc.isSet) continue;
+        if (acc.bodyKind == ast::PropertyAccessorBodyKind::Expression)
+            return acc.exprBody.get();
+        if (acc.bodyKind == ast::PropertyAccessorBodyKind::Block &&
+            !acc.stmts.empty())
+            return kBlockGetterSentinel10459;
+    }
+    return nullptr;
+}
+
+// The INDEXER twin: `lowerIndexerGet` reads the first getter accessor, and a
+// block accessor is a call of `ensureIndexerBlockGetter` whatever its length.
+static const ast::Expr* indexerGetterBodyForRead(const ast::PropertyDecl* pd) {
+    if (!pd || !pd->isIndexer) return nullptr;
+    const ast::Expr* body = nullptr;
+    if (pd->bodyKind == ast::PropertyBodyKind::Expression && pd->exprBody)
+        body = pd->exprBody.get();
+    for (const auto& acc : pd->accessors) {
+        if (acc.isSet) continue;
+        if (acc.bodyKind == ast::PropertyAccessorBodyKind::Block)
+            body = kBlockGetterSentinel10459;
+        else if (acc.exprBody)
+            body = acc.exprBody.get();
+        break;
+    }
+    return body;
+}
+
+// fix #10459: see the declaration in LlvmBackend_impl.hpp.
+bool Emitter::classifiedUnderReceiverSubst(
+        const ast::Expr* target, const sema::TypeSymbol* parent,
+        const std::function<bool()>& classify) const {
+    if (!target || !parent) return classify();
+    auto* self = const_cast<Emitter*>(this);
+    SavedReceiverSubst saved = self->setupReceiverGenericSubst(target, parent);
+    const bool r = classify();
+    self->genericSubst_ = std::move(saved.subst);
+    self->genericSubstSemaTy_ = std::move(saved.semaTy);
+    return r;
+}
+
+// fix #10459: see the declaration in LlvmBackend_impl.hpp.
+bool Emitter::directPropertyReadIsPlusOneString(
+        const sema::PropertySymbol* ps, const ast::Expr* target,
+        bool mayReadThroughImportedStub) const {
+    if (!ps || ps->isIndexer) return false;
+    const ast::Expr* getter = propertyGetterBodyForRead(ps);
+    if (!getter) {
+        // No body in this module: an auto-property (a storage read, a
+        // borrow) or an imported property read through the exporter's
+        // `$propget` stub, which the exporter normalizes to +1. An imported
+        // GENERIC class's field-backed property is not read through the stub
+        // — the read site loads the instantiated slot directly — so it is a
+        // borrow like any other storage read.
+        if (!mayReadThroughImportedStub || isStaticProperty(ps)) return false;
+        if (!importedPropGetterFns_.count(ps) &&
+            !importedPropGetterDirectFns_.count(ps))
+            return false;
+        if (ps->parent && !ps->parent->genericParams.empty() &&
+            fieldIndex_.count(ps))
+            return false;
+        return true;
+    }
+    if (getter == kBlockGetterSentinel10459) return true;
+    return classifiedUnderReceiverSubst(
+        target, ps->parent, [&] { return isPlusOneStringProducer(getter); });
+}
+
+// fix #10459: see the declaration in LlvmBackend_impl.hpp.
+bool Emitter::slotGetterBodyYieldsPlusOneString(
+        const sema::PropertySymbol* impl) const {
+    auto* mutableImpl = const_cast<sema::PropertySymbol*>(impl);
+    auto* self = const_cast<Emitter*>(this);
+    const ast::Expr* getter = self->computedGetterOf(mutableImpl);
+    if (!getter) {
+        if (const ast::PropertyAccessor* blk = self->blockGetterOf(mutableImpl)) {
+            if (blk->bodyKind == ast::PropertyAccessorBodyKind::Block &&
+                blk->stmts.size() == 1) {
+                if (auto* rs =
+                        dynamic_cast<const ast::ReturnStmt*>(blk->stmts[0].get()))
+                    if (rs->value) getter = rs->value.get();
+            }
+        }
+    }
+    return getter && isPlusOneStringProducer(getter);
+}
+
+// fix #10459: see the declaration in LlvmBackend_impl.hpp. Mirrors
+// `lowerIndexerGet`'s path selection, branch for branch.
+bool Emitter::userIndexerReadIsPlusOneString(const ast::IndexExpr& ix) const {
+    if (!ix.target || ix.indices.empty() || !ix.indices[0].value) return false;
+    auto* self = const_cast<Emitter*>(this);
+    // The receiver recovery `indexAccessReceiverDecl` performs, minus its
+    // diagnostic (a classifier must not report): a `base` receiver names the
+    // class base (§12.3), and a keyword receiver whose type could not be
+    // recovered falls back to sema's resolved indexer symbol (#2530).
+    auto* tid = dynamic_cast<const ast::IdentifierExpr*>(ix.target.get());
+    const bool viaBase = tid && tid->name == "base";
+    const bool viaKeyword = tid && (tid->name == "this" || viaBase);
+    const sema::TypeSymbol* recvDecl = self->indexReceiverDecl(ix.target.get());
+    if (recvDecl && viaBase) {
+        const sema::TypeSymbol* classBase = nullptr;
+        for (const sema::TypeSymbol* b : recvDecl->baseTypes)
+            if (b && b->kind == ast::TypeDeclKind::Class) { classBase = b; break; }
+        recvDecl = classBase;
+    }
+    if (!recvDecl && viaKeyword)
+        if (auto* sps = dynamic_cast<const sema::PropertySymbol*>(
+                ctx_.exprSymbol(ix)))
+            if (sps->isIndexer && sps->parent) recvDecl = sps->parent;
+    if (!recvDecl) return false;
+    const sema::PropertySymbol* ps = selectIndexer(recvDecl, ix);
+    if (!ps || !ps->isIndexer || !ps->parent) return false;
+    // The judgement. An indexer's function-boundary faces mint for a
+    // `string` / `string?` result (`ensureIndexerGetterFn`,
+    // `ensureIndexerBlockGetter`), as a property's standalone block getter
+    // does (#6449). The getter decides that on the indexer's DECLARED type
+    // under the receiver's instantiation, so the reader asks the same
+    // question of the same declaration; the read expression's own type under
+    // the reader's substitution is the second witness of the same fact, for a
+    // receiver whose instantiation is not spelled on its expression (`base`).
+    // SEAM-ACCESSOR: both-sources read - a LOCAL indexer's declared type is
+    // its PropertyDecl's; an IMPORTED one has no decl, takes the loader's
+    // `importedMemberType` side table, and is handled as imported below.
+    auto* pd = dynamic_cast<const ast::PropertyDecl*>(ps->decl);
+    const sema::TypeRef* declTy =
+        pd ? (pd->type ? ctx_.resolvedType(*pd->type) : nullptr)
+           : ctx_.importedMemberType(ps);
+    const bool declaredString =
+        declTy && classifiedUnderReceiverSubst(
+                      ix.target.get(), ps->parent,
+                      [&] { return stringUnderActiveSubst(declTy); });
+    if (!declaredString && !stringUnderActiveSubst(ctx_.exprType(ix)))
         return false;
-    // The declared result and its `owned` marker are read through sema's
-    // both-sources accessors (sema/Symbol.hpp), not off the declaration node.
-    if (sema::methodReturnsOwned(*ms, ctx)) return false;
-    const sema::TypeRef* rt = sema::methodReturnResolvedType(*ms, ctx);
-    if (!rt || rt->kind != sema::TypeRef::Kind::Named || rt->declaration ||
-        !rt->genericArgs.empty() || rt->headName().empty())
+    const bool isInterface = recvDecl->kind == ast::TypeDeclKind::Interface;
+    if (!pd && !isInterface) {
+        // An IMPORTED indexer: the exporter's `$idxget` stub (it wraps the
+        // exporter's `ensureIndexerGetterFn`, a function boundary).
+        if (recvDecl->kind != ast::TypeDeclKind::Class &&
+            recvDecl->kind != ast::TypeDeclKind::Record)
+            return false;
+        if (viaBase && isVirtualIndexer(ps) &&
+            importedIndexerGetterDirectFns_.count(ps))
+            return true;
+        return importedIndexerGetterFns_.count(ps) != 0;
+    }
+    if (isInterface)                               // an itable slot
+        return ifacePropertyGetIndex_.count(ps) != 0 &&
+               descArray_.count(recvDecl) != 0;
+    if (recvDecl->kind == ast::TypeDeclKind::Class && !viaBase &&
+        propGetSlot_.count(ps))
+        return true;                               // a vtable slot
+    const ast::Expr* body = indexerGetterBodyForRead(pd);
+    if (!body) return false;
+    if (body == kBlockGetterSentinel10459) return true;   // a block getter call
+    return classifiedUnderReceiverSubst(
+        ix.target.get(), ps->parent,
+        [&] { return isPlusOneStringProducer(body); });
+}
+
+// fix #10459: see the declaration in LlvmBackend_impl.hpp.
+bool Emitter::bareTypeParamResultIsCopiedString(
+        const sema::MethodSymbol* ms, const sema::TypeRef* resultTy) const {
+    if (!ms || ms->isOperator) return false;
+    const bool imported = ctx_.isImported(ms);
+    // `owned T` is the ordinary ownership-transferring return (§28.8), not a
+    // bare-type-parameter return (§28.3 clause 1).
+    if (imported ? ctx_.importedReturnOwned(ms)
+                 : sema::methodReturnsOwned(*ms, ctx_))
         return false;
-    for (const sema::Symbol* gp : ms->parent->genericParams)
-        if (gp && gp->name == rt->headName()) return true;
-    return false;
+    const sema::TypeRef* declared =
+        imported ? ctx_.importedReturnType(ms)
+                 : sema::methodReturnResolvedType(*ms, ctx_);
+    if (!isBareTypeParamRef(declared)) return false;
+    return stringUnderActiveSubst(resultTy);
 }
 
 
@@ -35068,9 +35301,22 @@ bool Emitter::isUserMethodStringReturnCall(const ast::Expr* init) const {
         // null-safe). The caller receives +1 and must release at scope end, not
         // borrow-retain. Treat it as a +1 producer.
         const sema::TypeRef* rt = ctx_.importedReturnType(ms);
-        return rt &&
-               rt->kind == sema::TypeRef::Kind::Primitive &&
-               rt->primitive == sema::PrimitiveType::String;
+        if (rt && rt->kind == sema::TypeRef::Kind::Primitive &&
+            rt->primitive == sema::PrimitiveType::String)
+            return true;
+        // fix #10459 (§14.2 / §28.3 / §28.9, v0.361): an IMPORTED member
+        // whose declared result is a bare type parameter
+        // (`interface IGet<T> { method Get(x: T): T; }`). Its wire return
+        // type is the Named ref `T`, not a `Primitive::String`, so the arm
+        // above cannot see it — and the importer classified the result as a
+        // BORROW and RETAINED it on top of the +1 the implementer's own
+        // `return` had minted (MEASURED: `AddressSanitizer: 35 byte(s) leaked
+        // in 2 allocation(s)` per call for `IGet<string>.Get` on an imported
+        // implementer, while the same program in one module was clean).
+        // Judged by the read-face rule (see `bareTypeParamResultIsCopiedString`):
+        // the declaration says "bare type parameter", the call's type under
+        // the active substitution says `string`.
+        return bareTypeParamResultIsCopiedString(ms, ctx_.exprType(*init));
     }
     // Must be a locally-compiled body — backed by an ast::MethodDecl whose body
     // codegen lowers (so its ReturnStmt runs the +1 mint). An abstract/interface
@@ -35082,79 +35328,33 @@ bool Emitter::isUserMethodStringReturnCall(const ast::Expr* init) const {
     auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl);
     if (!md || !md->returnType) return false;
     const sema::TypeRef* rt = ctx_.resolvedType(*md->returnType);
-    // fix #5300 / #5301 (§14.1 / §28.3 *Bare-type-parameter returns* /
-    // §28.9, v0.313): the bare-type-parameter RETURN signature at a
-    // RUNTIME-MANAGED substitution. §28.3's callee-side rule 1 makes the
-    // return-path check vacuous there and says what happens instead —
-    // "returning a parameter COPIES the value" — and the call site's mint
-    // (the sibling half of this change, in `lowerCallDispatch`,
-    // LlvmBackend_Calls2.cpp) now takes that copy at `T = string`. So the call
-    // hands the caller exactly +1, and this predicate must say so: the caller
-    // TRANSFERS it (no bind-time retain), exactly as it does for a spelled
-    // `string` return. The mint cannot live in the callee BODY — the
-    // expression-bodied identity is never emitted at all — which is why it is
-    // here at the classification site instead, where the two halves meet.
+    // fix #5300 / #5301 / #10080 / #10459 (§14.1, §14.2, §28.3
+    // *Bare-type-parameter returns* clauses 1-3, §28.9, v0.361): a declared
+    // BARE TYPE PARAMETER result at a runtime-managed substitution. §28.3's
+    // callee-side clause 1 reads "returning a parameter COPIES the value" and
+    // its caller-side clause 3 "at a value or runtime-managed instantiation
+    // the result is not a borrow": the callee mints the copy in its own body
+    // (the ReturnStmt arm and the two arrow faces) and the caller TRANSFERS
+    // that one reference, exactly as it does for a spelled `string` return.
     //
-    // The gate is the CALL SITE's expression type, not the declaration's: at
-    // `T = SomeClass` §28.3 caller-side clause 1 makes the result a BORROW
-    // (which mints no +1, and is not this predicate's business), and at
-    // `T = int` the value is not a pointer at all. Reading the substituted
-    // expression type is what keeps the two apart — the same pre-substitution
-    // keying the return-side mint resolves through `genericSubstSemaTy_`.
-    if (methodReturnsBareTypeParam(ctx_, ms)) {
-        const sema::TypeRef* et = ctx_.exprType(*init);
-        return et && et->kind == sema::TypeRef::Kind::Primitive &&
-               et->primitive == sema::PrimitiveType::String;
-    }
-    // fix #10080 (§14.2 / §28.3 / §28.9, v0.361): the BOUND-MEMBER twin of the
-    // branch above — a member of a GENERIC type, declared with the ENCLOSING
-    // type's own parameter. `where E: IGet<string>` with `interface IGet<T>
-    // { method Get(x: T): T; }` declares `Get`'s result as the INTERFACE's
-    // parameter `T`, not as a `string`; the branch above cannot see it, because
-    // `methodReturnsBareTypeParam` looks for the bare parameter among the
-    // METHOD's OWN type parameters, and a generic interface's member declares
-    // none of its own — the parameter belongs to the enclosing type.
+    // This is the caller half of the read-face rule, and it reads the SAME
+    // predicate the callee faces read. The predicate asks two things only:
+    // is the DECLARED result a bare type parameter (whose parameter it is —
+    // the method's own, the enclosing type's, an extension block's — is not
+    // asked), and is the result a `string` under the substitution in force.
+    // The callee asks the second of its declared `T` under its own
+    // substitution; this side asks it of the call's expression type under
+    // the caller's. At `T = SomeClass` clause 1 makes the result a BORROW
+    // and at `T = int` it is not a pointer at all: neither is this
+    // predicate's business, and the substituted type keeps them apart.
     //
-    // The DELEGATED member is the case, and only the delegated member: a
-    // member of an INTERFACE is implemented by the concrete type, and it is
-    // the IMPLEMENTATION's own return rules that say what the caller
-    // receives — a concrete `Get(x: string): string` hands its caller exactly
-    // +1 (§28.3's callee-side rule: it either TRANSFERS a fresh mint or
-    // RETAINS a borrow). A member of a CLASS or a RECORD is not delegated:
-    // §28.3's producers table reads a bare-type-parameter return as a BORROW
-    // (row 5), so the consumer must retain it — the shape
-    // `generic_string_field_set_does_not_dangle_4946` and
-    // `generic_indexer_asT_bang_4914` pin, and the branch above must not
-    // reach them.
-    //
-    // So the call was classified as a BORROW, and every consumer (the return
-    // site's own mint, a bind, a field store) minted a SECOND +1 on top of
-    // the callee's: MEASURED on r30-c1, `e.Get("x")` at a RECORD receiver
-    // (devirtualised to the record's own `Get(x: string): string`, whose
-    // ReturnStmt lowering hands the caller exactly +1) leaked ONE string per
-    // call — 7000 B in 400 allocations over 200 iterations. §28: every heap
-    // object is disposed exactly once.
-    //
-    // The call DOES hand the caller exactly +1 here, so the consumer must
-    // TRANSFER that single reference — the same hand-off the non-generic
-    // interface twin (`IB { method Get(s: string): string; }`) already gets.
-    // §14.2 puts the bound's members on `E`'s surface, and the bound member is
-    // devirtualised to the concrete type's own member at a record/enum/choice
-    // instantiation (the #10062 devirtualisation), and THAT member's ReturnStmt
-    // lowering mints the +1 the caller owns (§28.3's callee-side rule).
-    //
-    // The gate is the CALL SITE's result type, exactly as in the branch above:
-    // at `E = IGet<string>` the result is a runtime-managed `string` (the
-    // consumer transfers its +1); at `E = IGet<int>` it is not a pointer at
-    // all, and at `E = IGet<SomeClass>` §28.3's caller-side clause 1 makes the
-    // result a BORROW — neither is this predicate's business.
-    if (ms->parent &&
-        ms->parent->kind == ast::TypeDeclKind::Interface &&
-        methodReturnsEnclosingTypeParam(ctx_, ms)) {
-        const sema::TypeRef* et = ctx_.exprType(*init);
-        return et && et->kind == sema::TypeRef::Kind::Primitive &&
-               et->primitive == sema::PrimitiveType::String;
-    }
+    // History the rule replaces: #5301 minted the copy at the call site for
+    // the method's OWN parameter only; #10080 added an interface member's
+    // ENCLOSING parameter; a class member's (`B<T>.Get(): T`) stayed a
+    // borrow, so an interface slot filled by `B<T>.Get` and by a spelled
+    // `Get(): string` held two conventions at once — the #10459 leak.
+    if (bareTypeParamResultIsCopiedString(ms, ctx_.exprType(*init)))
+        return true;
     // fix #2196 / §4.6 / §28.9: the locally-compiled-body leg also extends to
     // `string?` — the SAME return-mint above (now nullable-aware) runs in the
     // callee, so the caller receives exactly +1. Excluding nullable here would
@@ -35448,8 +35648,16 @@ bool Emitter::returnedStringLocalOwnsPlusOne(const ast::Expr* e) const {
         // second reference that nobody released (`var r: string? := "x" + s;
         // return r;` leaked one string per call on r23-c28), and the #5290
         // fix-forward widened the producer set (`var r := n ?? p;`).
-        return lt && lt->kind == sema::TypeRef::Kind::Primitive &&
-               lt->primitive == sema::PrimitiveType::String;
+        //
+        // fix #10459 (§28.3 *Bare-type-parameter returns*
+        // clauses 1-3, v0.361): the local's type is judged under the ACTIVE
+        // instantiation, as the producer classification of its initializer
+        // is (`bareTypeParamResultIsCopiedString`). Inside a specialized body
+        // `var t := this.Get(); return t;` types `t` as the unsubstituted
+        // `T`, so the raw test answered "not a string" and the `return`
+        // minted a second reference on top of the +1 `Get` handed the slot
+        // (MEASURED: 6965-7000 B in 398-400 allocations over 200 iterations).
+        return stringUnderActiveSubst(lt);
     }
     return false;
 }

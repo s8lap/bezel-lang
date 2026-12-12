@@ -5609,6 +5609,21 @@ bool Emitter::lowerIndexerCompoundCore(const ast::Expr& targetExpr,
     if (!recvDecl) return false;
     auto* ps = selectIndexer(recvDecl, *ix);  // per §23.4 (#1172)
     if (!ps) return false;
+    // fix #10459 (§17.6 / §23.4 / §28.9, v0.361): `a[i] OP= v` reads `a[i]`
+    // through the SAME getter face a plain read uses, so when that read is a
+    // +1 `string` (`userIndexerReadIsPlusOneString`, judged here under the
+    // CALLER's substitution, before any receiver substitution is installed)
+    // the compound owns the getter's reference and drops it once the new
+    // value is computed — the concatenation copies `cur`'s bytes and adopts
+    // nothing. No arm did: every `h[i] += "x"` over a +1 getter leaked the
+    // old value (MEASURED on r30-c1 for `[i: int]: string => this.Own();`).
+    const bool curIsPlusOneString = userIndexerReadIsPlusOneString(*ix);
+    auto dropGetterStringRef = [&](llvm::Value* cur, llvm::Value* newVal) {
+        if (!curIsPlusOneString || !cur || cur == newVal) return;
+        if (!cur->getType()->isPointerTy() || diverged_) return;
+        if (terminatorOrNull(builder_.GetInsertBlock())) return;
+        emitStringRelease(cur);
+    };
     // fix #9264 (§5.1 / §23.4 / §27.3, v0.359): the COMPOUND twin of
     // lowerIndexerGet's `lowerIndexArg` — the METHOD path's own adapter
     // (`buildOrderedArgs`) applied to the INDEX path. See
@@ -5681,6 +5696,7 @@ bool Emitter::lowerIndexerCompoundCore(const ast::Expr& targetExpr,
             isUnsignedTargetExpr(targetExpr),
             isCharTargetExpr(targetExpr), rhsUnsigned, recorded);
         if (!newVal) return false;
+        dropGetterStringRef(cur, newVal);  // fix #10459
         auto* setFnTy = setFn->getFunctionType();
         std::vector<llvm::Value*> setArgs;
         setArgs.push_back(obj);
@@ -5839,6 +5855,7 @@ bool Emitter::lowerIndexerCompoundCore(const ast::Expr& targetExpr,
             isCharTargetExpr(targetExpr),      // §6.6/§5.2 #1961
             rhsUnsigned, recorded);                      // §6.2 #2140 rUns
         if (!newVal) return false;
+        dropGetterStringRef(cur, newVal);  // fix #10459
 
         // --- Call setter with the new value + shared receiver/indices. ---
         auto* setFnTy = setFn->getFunctionType();
@@ -6108,6 +6125,7 @@ bool Emitter::lowerIndexerCompoundCore(const ast::Expr& targetExpr,
         llvm::Value* rhs = nullptr;
         llvm::Value* newVal = emitCompoundValue(cur, rhs);
         if (!newVal) return false;
+        dropGetterStringRef(cur, newVal);  // fix #10459
 
         llvm::Value* setPtr = builder_.CreateLoad(
             ptrTy(),
@@ -6325,6 +6343,7 @@ bool Emitter::lowerIndexerCompoundCore(const ast::Expr& targetExpr,
                 llvm::Value* rhs = nullptr;
                 llvm::Value* newVal = emitCompoundValue(cur, rhs);
                 if (!newVal) return false;
+                dropGetterStringRef(cur, newVal);  // fix #10459
 
                 llvm::Value* setPtr = builder_.CreateLoad(
                     ptrTy(),
@@ -6720,6 +6739,7 @@ bool Emitter::lowerIndexerCompoundCore(const ast::Expr& targetExpr,
         isCharTargetExpr(targetExpr),      // §6.6/§5.2 #1961
         rhsUnsigned, recorded);                      // §6.2 #2140 rUns
     if (!newVal) return false;
+    dropGetterStringRef(cur, newVal);  // fix #10459
 
     // --- Call setter with the new value and the pre-computed receiver/params. ---
     llvm::Value* savedThis = currentThis_;
@@ -9279,6 +9299,45 @@ llvm::Function* Emitter::ensurePropertyAccessorFn(const sema::TypeSymbol* cls,
     auto* fn = llvm::Function::Create(
         fnTy, llvm::GlobalValue::InternalLinkage, mangled, *module_);
     propAccessorFns_[key] = fn;
+    // fix #10459 (§23.2 / §28.3 clause 1 / §28.9, v0.361): the callee half
+    // of the read-face rule for a vtable / itable SLOT. A getter declared
+    // `T` whose result is a `string` under the substitution in force (the
+    // one this body is lowered under) must fill its slot with +1, exactly
+    // as a getter declared `string` does; the slot-fill thunk reads this
+    // record (see `substStringSlotGetters_`).
+    if (!isSet && retTyRef && isBareTypeParamRef(retTyRef) &&
+        stringUnderActiveSubst(retTyRef)) {
+        SubstStringSlotGetter rec;
+        auto boundIt = substSemaFind(retTyRef);
+        rec.nullable = retTyRef->nullable ||
+                       (boundIt != genericSubstSemaTy_.end() &&
+                        boundIt->second && boundIt->second->nullable);
+        rec.bodyYieldsPlusOne = slotGetterBodyYieldsPlusOneString(ps);
+        substStringSlotGetters_[fn] = rec;
+    }
+    // fix #10459 (§23.2 / §28.3 clause 1 / §28.9, v0.361): a block getter
+    // the slot-fill thunk cannot read — anything but exactly one
+    // `return <expr>;` — is normalized at EVERY exit instead, the way the
+    // standalone block getter is (#6449): a borrow is minted, a producer is
+    // transferred. The thunk's answer for such a body was "unknown, wrap",
+    // which retains on top of whatever an exit yields: an exit that returns
+    // a +1 (`return this.Get();`) then leaked one string per call, for a
+    // getter declared `string` (the defect #6449's note records) and, once
+    // a `T` getter bound to `string` takes the same thunk, for that too.
+    // `string?` included: every slot-fill site asks for the thunk with
+    // `allowNullableResult`, so a `string?` slot holds +1 exactly as a
+    // `string` slot does and its multi-exit body leaked the same way.
+    bool normalizeSlotGetterExits = false;
+    if (!isSet && !isStaticProp && blockGet && retTyRef &&
+        blockGet->bodyKind == ast::PropertyAccessorBodyKind::Block &&
+        stringUnderActiveSubst(retTyRef)) {
+        const ast::ReturnStmt* soleReturn =
+            blockGet->stmts.size() == 1
+                ? dynamic_cast<const ast::ReturnStmt*>(blockGet->stmts[0].get())
+                : nullptr;
+        normalizeSlotGetterExits = !(soleReturn && soleReturn->value);
+    }
+    if (normalizeSlotGetterExits) exitNormalizedSlotGetters_.insert(fn);
 
     auto* entryBB = llvm::BasicBlock::Create(llvm_, "entry", fn);
 
@@ -9828,7 +9887,13 @@ llvm::Function* Emitter::ensurePropertyAccessorFn(const sema::TypeSymbol* cls,
                 setLiteralFreeEligibleFn_ = fn;            // #2142
                 dictLiteralFreeEligibleFn_ = fn;           // #2143
                 takeCurrentDictFreeEligibleFn_ = fn;       // #3880
+                // fix #10459: see `normalizeSlotGetterExits` above. Scoped
+                // to this body; `NestedBodyScope` cleared it on entry.
+                const bool savedStandaloneSlotGetter =
+                    inStandalonePropBlockGetter_;
+                inStandalonePropBlockGetter_ = normalizeSlotGetterExits;
                 lowerScopedBlock(blockGet->stmts);
+                inStandalonePropBlockGetter_ = savedStandaloneSlotGetter;
             }
             if (!terminatorOrNull(builder_.GetInsertBlock()))
                 emitImplicitReturn(fn);
@@ -10202,6 +10267,19 @@ llvm::Function* Emitter::ensureIndexerBlockGetter(
     // body is now represented against exactly the type it must `ret`.
     accessorReturnTypeNode_ = pd->type.get();
     accessorReturnTypeFn_   = fn;
+    // fix #10459 (§23.4 / §28.3 clause 1 / §28.9, v0.361): the standalone
+    // block getter of an INDEXER is a function-boundary face, like a
+    // property's (#6449): for a `string` / `string?` result under the
+    // substitution in force, EVERY `return` hands back +1 (the ReturnStmt
+    // accessor arm mints a borrow and transfers a producer). Without it a
+    // multi-exit body — `if ... return this.Own(); end if; return _v;` —
+    // yields +1 on one path and a borrow on the other, and no reader can be
+    // right about both. Opened here, after `NestedBodyScope` (which clears
+    // it), and closed by the explicit restore below, for
+    // `ensurePropertyBlockGetter`'s reasons.
+    const bool savedStandaloneIdxBlockGetter = inStandalonePropBlockGetter_;
+    inStandalonePropBlockGetter_ =
+        pd->type && stringUnderActiveSubst(ctx_.resolvedType(*pd->type));
 
     // --- Emit body ---
     {
@@ -10268,6 +10346,7 @@ llvm::Function* Emitter::ensureIndexerBlockGetter(
     genericSubst_       = std::move(savedGSubst);
     // The #2694 return-contract pair and the #2170/#2701 state-machine fields
     // are restored by ~NestedBodyScope, which runs after this block.
+    inStandalonePropBlockGetter_ = savedStandaloneIdxBlockGetter;  // fix #10459
     if (savedBB) builder_.SetInsertPoint(savedBB, savedBBOffset);
 
     return fn;
@@ -10700,6 +10779,22 @@ llvm::Function* Emitter::ensureIndexerGetterFn(const sema::TypeSymbol* cls,
         paramSlots_[ps->indexerParams[k]] = slot;
     }
     llvm::Value* result = lowerExpr(*getterExpr);
+    // fix #10459 (§23.4 / §28.3 clause 1 / §28.9, v0.361): this function is
+    // a FUNCTION-BOUNDARY face of the indexer — it fills the vtable / itable
+    // slot and backs the exported `$idxget` stub — so for a `string` /
+    // `string?` result (declared, or a `T` this instantiation binds to
+    // one) it hands back exactly +1: an expression body that is not
+    // already a +1 producer is retained. A slot used to hold whatever the
+    // body yielded, +1 for `=> this.Own()` and a borrow for `=> _v`, and the
+    // one dynamic read site cannot serve both (MEASURED on r30-c1: `g[1]`
+    // through an interface over `[i: int]: string => this.Own();` leaked
+    // 7290 B in 400 allocations over 200 reads). The reader's half is
+    // `userIndexerReadIsPlusOneString`.
+    if (result && result->getType()->isPointerTy() && pd->type &&
+        !terminatorOrNull(builder_.GetInsertBlock()) &&
+        stringUnderActiveSubst(ctx_.resolvedType(*pd->type)) &&
+        !isPlusOneStringProducer(getterExpr))
+        emitStringRetain(result);
     // fix #2761 (§8.6 "Boxing" / §23.4 "Indexers", v0.240): the ITABLE face of
     // an expression-bodied INDEXER getter — the indexer spelling of the
     // property arm in ensurePropertyAccessorFn above. LIVE when this emitter is
@@ -12586,6 +12681,16 @@ bool Emitter::lowerAccessorNullCoalescingAssign(const ast::AssignmentStmt& as) {
     if (!terminatorOrNull(builder_.GetInsertBlock()))
         builder_.CreateBr(endBB);
     builder_.SetInsertPoint(endBB);
+    // fix #10459 (§6.6 / §23.3 / §23.4 / §28.9, v0.361): `t ??= v` reads `t`
+    // through its getter exactly as a plain read does, so when that read is
+    // a +1 `string?` (a block getter, a producer-bodied accessor) the
+    // statement owns the reference it tested and drops it here, on both
+    // arms — the null arm's release is a no-op. Nothing dropped it: MEASURED
+    // on r30-c1, `b.Q ??= "z"` over a block getter and `b[1] ??= "z"` over
+    // `get => this.Own();` each leaked the current value once per statement.
+    if (!diverged_ && cur->getType()->isPointerTy() &&
+        isPlusOneStringProducer(as.target.get()))
+        emitStringRelease(cur);
     // fix #9134 (§28.14 / §28.9 / §6.6, v0.359): the `??=` path's OWN
     // discharge of the index argument's CLOSURE producer.
     //

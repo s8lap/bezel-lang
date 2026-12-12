@@ -8537,7 +8537,24 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                             ncVirtSym->decl);
                         llvm::Type* ncVValTy = nullptr;
                         if (ncVpd) {
+                            // fix #10459 (§7.5 / §14.1 / §28.3 clause 1,
+                            // v0.361): the slot's result type is the
+                            // property's declared type under the RECEIVER's
+                            // instantiation, as the `.` spelling of the same
+                            // read lowers it. Lowered under the caller's
+                            // substitution, `q?.P` over `VB<string>` with
+                            // `P: T` called the slot at the erased `i32`
+                            // placeholder and wrapped the truncated pointer as
+                            // an `int?` (MEASURED on r30-c1: `call i32
+                            // %slot(ptr %q)` into a `{ i8, i32 }`), so the
+                            // string the slot hands back was neither usable
+                            // nor released.
+                            auto ncVSavedSubst = setupReceiverGenericSubst(
+                                nm->target.get(), ncVirtSym->parent);
                             ncVValTy = lowerType(ncVpd->type.get());
+                            genericSubst_ = std::move(ncVSavedSubst.subst);
+                            genericSubstSemaTy_ =
+                                std::move(ncVSavedSubst.semaTy);
                         } else if (sema::TypeRef* tr =
                                        ctx_.importedMemberType(ncVirtSym)) {
                             ncVValTy = lowerTypeRef(tr);
