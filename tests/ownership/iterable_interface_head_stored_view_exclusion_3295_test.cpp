@@ -275,6 +275,16 @@ BEZEL_TEST(iterable_interface_head_stored_view_exclusion_3295,
 // implementing both `IEnumerable<T>` and `IEnumerator<T>` may `return this;`
 // from its own `GetEnumerator()` body. The non-reclaiming disposal is what
 // makes it sound where the receiver is a borrow the caller does not own.
+//
+// The class implements the members the built-in `IEnumerator<T>` head carries
+// (stdlib §4.12: `readonly property Current: T;` and `method MoveNext(): bool;`)
+// — §14.2 rule 1 makes a class that "lists I (or any interface extending I) in
+// its inheritance clause" conform to I, so the §12.5 obligation the built-in
+// head carries reaches the class, and a class that lists `IEnumerator<T>`
+// without those members is refused (the same obligation, the same walk). The
+// row's subject is the A15 ADMISSION (the §28.3 borrow-return rule admits the
+// self-return), so the program carries the members the head declares and the
+// `BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors())` is unchanged.
 BEZEL_TEST(iterable_interface_head_stored_view_exclusion_3295,
            self_returning_enumerator_return_this_admitted) {
     auto r = parseAndCheckOwnership(
@@ -283,6 +293,10 @@ BEZEL_TEST(iterable_interface_head_stored_view_exclusion_3295,
         "  public method GetEnumerator(): IEnumerator<int> "
         "    return this; "
         "  end GetEnumerator; "
+        "  public method MoveNext(): bool "
+        "    return false; "
+        "  end MoveNext; "
+        "  public property Current: int => 0; "
         "end C;");
     BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
 }

@@ -143,12 +143,25 @@ BEZEL_TEST(variant_generic_user_builtin_reject_1935, user_iface_to_transitive_ie
 // (6) Conformance through a USER-declared intermediate: a class extends a user
 // interface which extends the builtin `IList<T>`. Both `IList<Dog>` and its
 // builtin super `IEnumerable<Dog>` must be reachable and accepted.
+//
+// `MyList<T>` IMPLEMENTS the built-in head's member it inherits through the
+// user interface: §14.2 rule 1 makes a class that "lists I (or any interface
+// extending I) in its inheritance clause" conform to I, so the §12.5
+// obligation the built-in head carries reaches the class through the user
+// interface — exactly as it reaches a class through a user interface that
+// extends a USER interface (the same obligation, the same walk). The row's
+// subject is the ASSIGNABILITY expansion, so the class carries the member and
+// the assignments stay admitted.
 BEZEL_TEST(variant_generic_user_builtin_reject_1935, user_class_multihop_to_ilist_and_ienumerable_accepted) {
     auto r = parseSemaAll(
         "module M;\n"
         "class Dog end Dog;\n"
         "interface IMyList<T>: IList<T> end IMyList;\n"
-        "class MyList<T>: IMyList<T> end MyList;\n"
+        "class MyList<T>: IMyList<T>\n"
+        "  public method GetEnumerator(): owned IEnumerator<T>\n"
+        "    return new Array<T>(0).GetEnumerator();\n"
+        "  end GetEnumerator;\n"
+        "end MyList;\n"
         "class C\n"
         "  public method M(a: MyList<Dog>)\n"
         "    var x: IList<Dog> := a;\n"

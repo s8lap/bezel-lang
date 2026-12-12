@@ -108,7 +108,14 @@ static const char* kForInNestedSpecialization =
     "  destructor "
     "  end destructor; "
     "end Item; "
-    "class Container<T>: IEnumerable<T> "
+    // The class does NOT declare `IEnumerable<T>`: it never implemented that
+    // head's member, and a class that lists a built-in interface head without
+    // implementing the head's member is exactly the §12.5 omission this
+    // repository now refuses (the same omission the `for`-in over it SEGFAULTs
+    // on). Its ENUMERATION is reached through `GetAll()`, whose declared
+    // return type IS the built-in `IEnumerable<T>` — the nested iterator-method
+    // specialization this row pins is unaffected by the class's own base list.
+    "class Container<T> "
     "  private _val: T; "
     "  public constructor(v: T) _val := v; end constructor; "
     "  public method GetAll(): IEnumerable<T> "

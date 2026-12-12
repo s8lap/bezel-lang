@@ -5,6 +5,7 @@
 
 #include "sema/CircularInheritance.hpp"  // §12.10 — the refusal's message prefix (#10593)
 #include "sema/ConstFold.hpp"
+#include "sema/BuiltinInterfaceAncestors.hpp"  // namedTypeSimpleName — fix #10541
 #include "sema/CollectionShape.hpp"  // serializationSequenceCollectionElement — §9.8 (#8391)
 #include "sema/EnumValues.hpp"  // enumHasZeroConstant — §17.11 default(E) (#3044)
 #include "sema/FieldSymbolAccessors.hpp"  // fieldDeclTypeOf — §28.9/§15.1.1 (#3650)
@@ -9749,6 +9750,129 @@ static bool builtinAbstractSurface(std::string_view cls,
     return false;
 }
 
+// fix #10541 (§12.5 / §14.2 rule 1 / §26.5 rule 1 / stdlib §4.12 / §4.13 /
+// §5, v0.361): the BUILT-IN INTERFACE heads, and the members the standard
+// library declares for them.
+//
+// A built-in interface head carries NO user TypeSymbol (`declaration ==
+// nullptr`), so it never reaches `TypeSymbol::baseTypes` — the list the
+// abstract-member BFS in `checkAbstractImplementations` walks — and lands on
+// the deriving class's `nonSymbolBaseRefs` instead (the #3139 side list, "the
+// only place this family lives" — Symbol.hpp). The §12.5 completeness check
+// therefore collected NO obligation for a built-in head AT ALL: a user class
+// that lists one in its base list and implements none of its members was
+// accepted, and the first call through the head reached a member the class
+// does not have. MEASURED (the issue's repro): `class Bad: IEnumerable<int>`
+// with no `GetEnumerator` compiles clean and SEGFAULTs (rc 139) at the first
+// `for`-in, while the same omission against a USER interface is refused with
+// §12.5's wording.
+//
+// THE TABLE. One entry per built-in interface head the check enforces,
+// carrying the member's PARAMETER COUNT (the arity the completeness check
+// matches on) and, for the PROPERTIES, the property NAME — the same shape the
+// `builtinAbstractSurface` table above uses for the built-in CLASS bases
+// (#9336). §12.5 draws no distinction between a method and a property for the
+// obligation, so the table carries both.
+//
+// THE ENFORCED SET is the ENUMERATION protocol — the interfaces the for /
+// await-for desugarings name (stdlib §4.12, §4.13) and the two §5 LINQ
+// interfaces that extend them — plus, for a §4 COLLECTION head, the
+// enumeration obligation it INHERITS: the borrowing collection chain
+// (stdlib §4.1's `IReadOnlyCollection<T>`) and so on up the chain to the
+// §4.12 enumeration head. The collection family's OWN members (`Count`, the
+// indexer, `Add`, `Clear`, ...) are NOT
+// enforced here: those are the itable family's business (#7063 — a CONFORMING
+// user class behind a built-in collection interface reads the WRONG values
+// for every member, because the head has no itable), and refusing such a
+// class would reject programs the runtime does not honour anyway. That half
+// is deferred to a follow-up issue.
+//
+// NOT IN THE TABLE, and why: `IDisposable` (every class conforms implicitly —
+// the compiler generates the `Dispose`, §28.2); `IAsyncDisposable` (its own
+// dedicated check, §28.12); `IFormattable` (§18.5's own admission check); the
+// serializer family (§9.8's own check); and the synthesized family
+// (`IComparable`, `IEquatable`, `IEqualityComparer`, `INumber`, ...) — those DO
+// carry a user TypeSymbol, so the BFS already collects their obligations.
+static bool builtinInterfaceAbstractSurface(std::string_view iface,
+                                            BuiltinAbstractSurface& out) {
+    // stdlib §4.12: `public interface IEnumerable<out T>
+    //   method GetEnumerator(): owned IEnumerator<T>; end IEnumerable;`
+    if (iface == "IEnumerable") {
+        out.methods = {{"GetEnumerator", 0}};
+        return true;
+    }
+    // stdlib §4.12: `public interface IEnumerator<out T>: IDisposable
+    //   readonly property Current: T;
+    //   method MoveNext(): bool; end IEnumerator;`
+    if (iface == "IEnumerator") {
+        out.methods = {{"MoveNext", 0}};
+        out.properties = {"Current"};
+        return true;
+    }
+    // stdlib §4.12: `public interface IAsyncEnumerable<out T>
+    //   method GetAsyncEnumerator(token: CancellationToken := CancellationToken.None):
+    //     owned IAsyncEnumerator<T>; end IAsyncEnumerable;`
+    if (iface == "IAsyncEnumerable") {
+        out.methods = {{"GetAsyncEnumerator", 1}};
+        return true;
+    }
+    // stdlib §4.12: `public interface IAsyncEnumerator<out T>: IAsyncDisposable
+    //   readonly property Current: T;
+    //   method MoveNextAsync(): Task<bool>; end IAsyncEnumerator;`
+    if (iface == "IAsyncEnumerator") {
+        out.methods = {{"MoveNextAsync", 0}};
+        out.properties = {"Current"};
+        return true;
+    }
+    // stdlib §4.13: `public interface IOwningEnumerable<T>: IDisposable where T: class
+    //   method GetOwningEnumerator(): owned IOwningEnumerator<T>; end IOwningEnumerable;`
+    if (iface == "IOwningEnumerable") {
+        out.methods = {{"GetOwningEnumerator", 0}};
+        return true;
+    }
+    // stdlib §4.13: `public interface IOwningEnumerator<T>: IDisposable where T: class
+    //   method TakeCurrent(): owned T;
+    //   method MoveNext(): bool; end IOwningEnumerator;`
+    if (iface == "IOwningEnumerator") {
+        out.methods = {{"TakeCurrent", 0}, {"MoveNext", 0}};
+        return true;
+    }
+    // stdlib §4.13: the async owning pair.
+    if (iface == "IOwningAsyncEnumerable") {
+        out.methods = {{"GetOwningAsyncEnumerator", 1}};
+        return true;
+    }
+    if (iface == "IOwningAsyncEnumerator") {
+        out.methods = {{"TakeCurrent", 0}, {"MoveNextAsync", 0}};
+        return true;
+    }
+    // stdlib §5: `public interface IGrouping<TKey, T>: IEnumerable<T>
+    //   readonly property Key: TKey; end IGrouping;` — the enumeration
+    // obligation it inherits, plus its own `Key`.
+    if (iface == "IGrouping") {
+        out.methods = {{"GetEnumerator", 0}};
+        out.properties = {"Key"};
+        return true;
+    }
+    // stdlib §5: `public interface IOrderedEnumerable<T>: IEnumerable<T>
+    // end IOrderedEnumerable;` — the enumeration obligation it inherits.
+    if (iface == "IOrderedEnumerable") {
+        out.methods = {{"GetEnumerator", 0}};
+        return true;
+    }
+    // stdlib §4.1 / §4.2: the COLLECTION heads. The enforced obligation is
+    // the ENUMERATION one they inherit — the borrowing collection chain of
+    // stdlib §4.1 (`IReadOnlyCollection<T>`) and so on up the chain — NOT the
+    // collection members they declare: see the comment above.
+    if (iface == "IReadOnlyCollection" || iface == "IReadOnlyList" ||
+        iface == "ICollection" || iface == "IList" ||
+        iface == "IOwningCollection" || iface == "IOwningList") {
+        out.methods = {{"GetEnumerator", 0}};
+        return true;
+    }
+    return false;
+}
+
 bool Resolver::methodIsAbstract(MethodSymbol* ms) {
     if (ms->parent &&
         ms->parent->kind == ast::TypeDeclKind::Interface) {
@@ -10285,6 +10409,21 @@ void Resolver::checkAbstractImplementations() {
         // set (like `abstractNames`), not `ifaceIndexerObligations`'
         // anonymous-obligation vector.
         std::unordered_set<std::string_view> abstractPropertyNames;
+        // fix #10541 (§12.5 / stdlib §4.12, v0.361): the PROPERTY
+        // obligations a BUILT-IN INTERFACE head carries (`IEnumerator<T>`'s
+        // `Current`, `IGrouping`'s `Key`). They are kept apart from
+        // `abstractPropertyNames` because their match is by NAME only: a
+        // member of that name discharges the obligation whether it is spelled
+        // as a property or as a method. §11.2's exact matching would want the
+        // property form, but the corpus pins BOTH spellings as legal for the
+        // built-in enumerator (`Current` as a method:
+        // tests/codegen/user_enumerable_fresh_string_current_drain_9866_test.cpp
+        // — the runtime honours that spelling), so refusing the method form
+        // here would reject a program the runtime runs correctly. The
+        // obligation is therefore "the class provides a member named `X`",
+        // which is the shape the issue's defect needs and the shape the
+        // runtime dispatches.
+        std::unordered_set<std::string_view> builtinAbstractPropertyNames;
         // R39 / §11.2: also remember the PropertySymbol (and, for interface
         // members, the declaring interface) so the implementing property's TYPE
         // can be checked against the interface's — return/property types must
@@ -10719,7 +10858,35 @@ void Resolver::checkAbstractImplementations() {
                 if (!br || br->kind != TypeRef::Kind::Named || br->declaration)
                     continue;
                 BuiltinAbstractSurface surf;
-                if (!builtinAbstractSurface(br->headName(), surf)) continue;
+                if (!builtinAbstractSurface(br->headName(), surf)) {
+                    // fix #10541 (§12.5 / §14.2 rule 1 / §26.5 rule 1 / stdlib
+                    // §4.12, v0.361): a BUILT-IN INTERFACE head is the same
+                    // kind of obligation, and it lands in the SAME list — the
+                    // built-in interfaces have no user TypeSymbol, so they
+                    // never reach `baseTypes` and the BFS above never saw
+                    // them. `class Bad: IEnumerable<int>` with no
+                    // `GetEnumerator` was therefore CONCRETE and instantiable
+                    // with no obligation at all, and the first call through
+                    // the head SEGFAULTed (the issue's repro, rc 139).
+                    //
+                    // The head's name is read with `namedTypeSimpleName`
+                    // (BuiltinInterfaceAncestors.hpp), not `headName()`: the
+                    // simple name is the identity of the built-in head
+                    // (§2.3's shadow rule), and that read also sees through
+                    // a type ALIAS to the built-in it names (§27.8) and
+                    // through a QUALIFIED spelling (`parts.back()`, where
+                    // `headName()`'s `parts[0]` would answer the module).
+                    if (!builtinInterfaceAbstractSurface(
+                            namedTypeSimpleName(br), surf))
+                        continue;
+                    for (const auto& [nm, ar] : surf.methods) {
+                        abstractNames.insert(nm);
+                        abstractArities[nm].insert(ar);
+                    }
+                    for (std::string_view pn : surf.properties)
+                        builtinAbstractPropertyNames.insert(pn);
+                    continue;
+                }
                 for (const auto& [nm, ar] : surf.methods) {
                     abstractNames.insert(nm);
                     abstractArities[nm].insert(ar);
@@ -10823,6 +10990,24 @@ void Resolver::checkAbstractImplementations() {
         // fixed sibling).
         for (auto name : abstractPropertyNames) {
             if (!witnessOnly && !concretePropertyNames.count(name)) {
+                ctx_.diagnostics().report(
+                    Severity::Error, t->declLoc,
+                    std::string("concrete ") + kindWord + " `" +
+                    std::string(t->name) +
+                    "` does not implement inherited abstract member `" +
+                    std::string(name) + "` (§12.5)");
+            }
+        }
+        // fix #10541 (§12.5 / stdlib §4.12, v0.361): the BUILT-IN INTERFACE
+        // head's PROPERTY obligations (`IEnumerator<T>`'s `Current`,
+        // `IGrouping`'s `Key`). The wording is the §12.5 one the loops above
+        // use; the match is by NAME and accepts either spelling (a property
+        // or a method) — see `builtinAbstractPropertyNames`' declaration
+        // comment for why the method form is honoured.
+        for (auto name : builtinAbstractPropertyNames) {
+            if (isEnum) continue;
+            if (!witnessOnly && !concretePropertyNames.count(name) &&
+                !concreteNames.count(name)) {
                 ctx_.diagnostics().report(
                     Severity::Error, t->declLoc,
                     std::string("concrete ") + kindWord + " `" +
