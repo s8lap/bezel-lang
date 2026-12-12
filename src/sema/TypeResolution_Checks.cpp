@@ -14090,6 +14090,112 @@ constexpr std::array<BuiltinInterfaceEdge, 10> kBuiltinInterfaceExtensionEdges =
     {"IOrderedEnumerable", "IEnumerable", 1, 0},
 }};
 
+// fix #10533 (spec §14.2 *Interface conformance* rule 2, stdlib §2.10 / §2.14
+// / §2.15 / §2.18 / §4.1 / §4.2 / §4.12 / §4.13 / §5 / §6.5, v0.361): the
+// members each DECLARATION-LESS built-in interface DECLARES — the half of
+// §14.2 rule 2 that says "and DECLARES MATCHING MEMBERS".
+//
+// The built-in interfaces carry NO synthesized declaration, so the §14.2 walk
+// has no interface list to read and no member list either; this table IS that
+// list, read from the standard library's own declarations (the §-citation is
+// the section that declares the member).
+//
+// The member is matched by NAME and by PARAMETER COUNT, and an INDEXER is
+// matched by being an indexer (the symbol's own name for an indexer is the
+// house-wide ".this" — src/sema/SymbolCollection.cpp).
+//
+// THE TWO CAPABILITY HEADS ARE NOT HERE. `ISerializable` and `IDeserializable`
+// are answered by their OWN arm of the shared predicate (fix #10531), where the
+// standard library SYNTHESIZES the member for a type that DECLARES the
+// conformance (spec §9.8: "synthesis for a type that declares conformance") —
+// so no member is required of the conforming type there.
+struct BuiltinIfaceMember {
+    std::string_view iface;    // the built-in interface that DECLARES the member
+    std::string_view member;   // the member's name (".this" for an INDEXER)
+    std::size_t arity;         // the member's parameter count
+    bool isProperty;           // a PROPERTY (an indexer is a property too)
+};
+constexpr std::array<BuiltinIfaceMember, 63> kBuiltinIfaceMembers = {{
+    // §2.10 — the disposal family. `Dispose` is the class's IMPLICIT member
+    // (§28.2: "every class conforms to `IDisposable` without listing it"), so
+    // the reader exempts it for a class.
+    {"IDisposable", "Dispose", 0, false},
+    {"IAsyncDisposable", "DisposeAsync", 0, false},
+    // §2.14 / §2.15 — the serialization vocabulary. `ISerializable` declares
+    // `Serialize(s: ISerializer)`; `IDeserializable` declares NO member (its
+    // reconstruction entry point is a static factory, recognized by name —
+    // stdlib §2.15).
+    {"ISerializer", "WriteInt", 1, false},
+    {"ISerializer", "WriteUInt", 1, false},
+    {"ISerializer", "WriteFloat", 1, false},
+    {"ISerializer", "WriteDecimal", 1, false},
+    {"ISerializer", "WriteBool", 1, false},
+    {"ISerializer", "WriteString", 1, false},
+    {"ISerializer", "WriteChar", 1, false},
+    {"ISerializer", "WriteNull", 0, false},
+    {"ISerializer", "BeginObject", 1, false},
+    {"ISerializer", "WriteFieldName", 1, false},
+    {"ISerializer", "EndObject", 0, false},
+    {"ISerializer", "BeginArray", 1, false},
+    {"ISerializer", "EndArray", 0, false},
+    {"IDeserializer", "ReadInt", 0, false},
+    {"IDeserializer", "ReadUInt", 0, false},
+    {"IDeserializer", "ReadFloat", 0, false},
+    {"IDeserializer", "ReadDecimal", 0, false},
+    {"IDeserializer", "ReadBool", 0, false},
+    {"IDeserializer", "ReadString", 0, false},
+    {"IDeserializer", "ReadChar", 0, false},
+    {"IDeserializer", "TryReadNull", 0, false},
+    {"IDeserializer", "BeginObject", 0, false},
+    {"IDeserializer", "ReadFieldName", 0, false},
+    {"IDeserializer", "SkipValue", 0, false},
+    {"IDeserializer", "EndObject", 0, false},
+    {"IDeserializer", "BeginArray", 0, false},
+    {"IDeserializer", "HasMoreElements", 0, false},
+    {"IDeserializer", "EndArray", 0, false},
+    // §2.18 — the formattability face. `ToString(format: string): string` is
+    // NOT one of `Object`'s virtual-member spellings (§8.1's `ToString()`), so
+    // it is a member the conforming type must DECLARE.
+    {"IFormattable", "ToString", 1, false},
+    // §4.12 — the borrowing enumeration interfaces.
+    {"IEnumerable", "GetEnumerator", 0, false},
+    {"IEnumerator", "Current", 0, true},
+    {"IEnumerator", "MoveNext", 0, false},
+    {"IAsyncEnumerable", "GetAsyncEnumerator", 1, false},
+    {"IAsyncEnumerator", "Current", 0, true},
+    {"IAsyncEnumerator", "MoveNextAsync", 0, false},
+    // §4.13 — the owning enumeration interfaces.
+    {"IOwningEnumerable", "GetOwningEnumerator", 0, false},
+    {"IOwningEnumerator", "TakeCurrent", 0, false},
+    {"IOwningEnumerator", "MoveNext", 0, false},
+    {"IOwningAsyncEnumerable", "GetOwningAsyncEnumerator", 1, false},
+    {"IOwningAsyncEnumerator", "TakeCurrent", 0, false},
+    {"IOwningAsyncEnumerator", "MoveNextAsync", 0, false},
+    // §4.1 / §4.2 — the borrowing and owning collection families.
+    {"IReadOnlyCollection", "Count", 0, true},
+    {"IReadOnlyList", ".this", 1, true},
+    {"ICollection", "IsReadOnly", 0, true},
+    {"ICollection", "Add", 1, false},
+    {"ICollection", "Clear", 0, false},
+    {"ICollection", "Contains", 1, false},
+    {"ICollection", "Remove", 1, false},
+    {"IList", ".this", 1, true},
+    {"IList", "Insert", 2, false},
+    {"IOwningCollection", "IsReadOnly", 0, true},
+    {"IOwningCollection", "Add", 1, false},
+    {"IOwningCollection", "Clear", 0, false},
+    {"IOwningCollection", "Contains", 1, false},
+    {"IOwningCollection", "Remove", 1, false},
+    {"IOwningList", ".this", 1, true},
+    {"IOwningList", "Insert", 2, false},
+    // §5 — the LINQ grouping and ordering interfaces.
+    {"IGrouping", "Key", 0, true},
+    // §6.5 — the event faces.
+    {"IEvent", "Subscribe", 1, false},
+    {"IAsyncEvent", "Subscribe", 1, false},
+    {"ISharedEvent", "Subscribe", 1, false},
+}};
+
 // fix #10467 (spec §14.2 *Interface conformance* rules 1-4 and 7, stdlib §4.1
 // / §4.2 / §4.12 / §5 / §2.10, v0.361): does the built-in interface `head`
 // EXTEND the built-in interface `ancestor` — directly or transitively — over
@@ -14289,6 +14395,128 @@ static bool candidateListsBuiltinIfaceExtending(const TypeSymbol* t,
             if (b && seen.insert(b).second) queue.push_back(b);
     }
     return false;
+}
+
+// fix #10533 (spec §14.2 *Interface conformance* rule 2, stdlib §2.18 /
+// §4.12, v0.361): the DECLARATION-LESS built-in interfaces the CANDIDATE — or
+// any type in its USER-base closure — LISTS.
+//
+// The walk is the same closure the conformance walk reads (§14.2 rules 1-4
+// and 7 read the candidate's own inheritance clause and the chain of USER
+// interfaces it extends), so a class that extends a user interface that lists
+// `IList<int>` lists `IList<int>` too.
+static void collectCandidateBuiltinBases(const TypeSymbol* t,
+                                         std::vector<const TypeRef*>& out) {
+    if (!t) return;
+    std::vector<const TypeSymbol*> queue{t};
+    std::unordered_set<const TypeSymbol*> seen{t};
+    for (std::size_t qi = 0; qi < queue.size(); ++qi) {
+        const TypeSymbol* cur = queue[qi];
+        if (!cur) continue;
+        for (const TypeRef* b : nonSymbolBaseRefsOf(cur))
+            if (b) out.push_back(b);
+        for (const TypeSymbol* b : cur->baseTypes)
+            if (b && seen.insert(b).second) queue.push_back(b);
+    }
+}
+
+// fix #10533 (spec §14.2 *Interface conformance* rule 2, stdlib §2.10 /
+// §4.1 / §4.12 / §5, v0.361): the members a built-in interface DECLARES — its
+// own members plus those of its built-in ANCESTORS (the same closure the
+// conformance walk reads over the standard library's extension edges).
+static void collectBuiltinIfaceMembers(std::string_view iface,
+                                       std::vector<const BuiltinIfaceMember*>& out) {
+    if (iface.empty()) return;
+    std::vector<std::string_view> frontier{iface};
+    std::unordered_set<std::string_view> seen{iface};
+    for (std::size_t i = 0; i < frontier.size(); ++i) {
+        const std::string_view cur = frontier[i];
+        for (const auto& m : kBuiltinIfaceMembers)
+            if (m.iface == cur) out.push_back(&m);
+        for (const auto& e : kBuiltinInterfaceExtensionEdges)
+            if (e.head == cur && seen.insert(e.parent).second)
+                frontier.push_back(e.parent);
+        const std::string_view dp = common::builtinDisposalFamilyParent(cur);
+        if (!dp.empty() && seen.insert(dp).second) frontier.push_back(dp);
+    }
+}
+
+// fix #10533 (spec §14.2 *Interface conformance* rule 2, v0.361): does the
+// CANDIDATE declare a member matching `req`?
+//
+// A METHOD matches by name and parameter count; a PROPERTY by name; an
+// INDEXER by being an indexer of the same parameter count (the symbol's own
+// name for an indexer is the house-wide ".this" — src/sema/SymbolCollection.cpp).
+//
+// The match is by NAME and ARITY only — §14.2's own matching rule
+// ("the same name, the same arity (parameter count), … parameter types that
+// are exactly equal under the interface's substitution") asks more, and a
+// member that matches by name and arity but not by parameter type is a
+// MISMATCH the compiler reports at the implementing type's declaration
+// (§14.2's "A mismatch in any position is a compile error at the implementing
+// class") — a question this conformance check does not re-open.
+//
+// The search is DIRECT only: the candidates this check reads are the VALUE
+// KINDS — a record (sealed, §9.6), an enum (§10.5) or a choice (§35.8) — and
+// each of them declares its own members, so no base class contributes one.
+static bool candidateDeclaresMember(const TypeSymbol* decl,
+                                     const BuiltinIfaceMember& req) {
+    if (!decl) return false;
+    for (const Symbol* mem : decl->members) {
+        if (!mem) continue;
+        if (const auto* ms = dynamic_cast<const MethodSymbol*>(mem)) {
+            if (req.isProperty) continue;
+            if (ms->name == req.member && ms->params.size() == req.arity)
+                return true;
+        } else if (const auto* ps = dynamic_cast<const PropertySymbol*>(mem)) {
+            if (!req.isProperty) continue;
+            if (req.member == ".this") {
+                // An INDEXER matches an indexer — and by its parameter
+                // count (§14.2's own matching rule: "the same arity
+                // (parameter count)").
+                if (ps->isIndexer && ps->indexerParams.size() == req.arity)
+                    return true;
+                continue;
+            }
+            if (!ps->isIndexer && ps->name == req.member) return true;
+        }
+    }
+    return false;
+}
+
+// fix #10533 (spec §14.2 *Interface conformance* rules 2, 4 and 7, stdlib
+// §2.18 / §4.1 / §4.12 / §5, v0.361): does the CANDIDATE declare the
+// members the built-in interfaces it LISTS declare?
+//
+// §14.2 rule 2: "**T is a record** that lists I (or any interface extending I)
+// in its inheritance clause and DECLARES MATCHING MEMBERS". Rule 4 says the
+// same of an enum ("declares the matching public members", §10.5) and rule 7
+// of a choice (§35.8) — the three VALUE KINDS, whose conformance is always
+// DIRECT (§9.6, §10.5, §35.8).
+//
+// The built-in interfaces carry NO synthesized declaration, so the compiler's
+// own table (`kBuiltinIfaceMembers` above) is the member list; a record that
+// lists `IFormattable` and declares no `ToString(format: string): string` does
+// NOT conform to `IFormattable` (stdlib §2.18).
+//
+// THE CLASS SIDE (rule 1) IS NOT READ HERE. Rule 1's own wording puts the
+// member requirement in a parenthetical about the IMPLEMENTATION ("direct (the
+// class declares the matching members), inherited (a base class declares
+// them), or compiler-generated (the implicit `Dispose`)") and admits the
+// conformance through an INHERITED conforming class as well — a question of
+// its own, filed separately. This check answers the rules that STATE the
+// requirement, and the issue that filed it names rule 2.
+static bool candidateDeclaresBuiltinIfaceMembers(const TypeSymbol* decl) {
+    if (!decl) return true;
+    std::vector<const TypeRef*> listed;
+    collectCandidateBuiltinBases(decl, listed);
+    std::vector<const BuiltinIfaceMember*> required;
+    for (const TypeRef* b : listed)
+        collectBuiltinIfaceMembers(namedLeafName(b), required);
+    if (required.empty()) return true;
+    for (const BuiltinIfaceMember* m : required)
+        if (!candidateDeclaresMember(decl, *m)) return false;
+    return true;
 }
 
 // fix #10467 / #10466 (spec §14.2 *Interface conformance* rules 1-4 and 7,
@@ -14550,9 +14778,29 @@ DeclLessBuiltinIfaceConformance candidateConformsToDeclLessBuiltinIface(
     // *Instantiation and its site*, stdlib §4.1 / §4.12, v0.361): the
     // comparison is at the INSTANTIATION — the candidate that lists
     // `IEnumerable<char>` does not conform at `where T: IEnumerable<int>`.
-    return candidateListsBuiltinIfaceExtending(decl, bound, arg)
-               ? DeclLessBuiltinIfaceConformance::Conforms
-               : DeclLessBuiltinIfaceConformance::Rejects;
+    if (!candidateListsBuiltinIfaceExtending(decl, bound, arg))
+        return DeclLessBuiltinIfaceConformance::Rejects;
+    // fix #10533 (spec §14.2 *Interface conformance* rules 2, 4 and 7,
+    // stdlib §2.18 / §4.12, v0.361): the OTHER half of rules 2, 4 and 7 —
+    // "and DECLARES MATCHING MEMBERS". A record that lists `IFormattable`
+    // and declares no `ToString(format: string): string` does not conform to
+    // `IFormattable` (stdlib §2.18), and a generic BODY bounded
+    // `where T: IFormattable` may then call `x.ToString("F2")` on a candidate
+    // that has no such member.
+    //
+    // The VALUE KINDS are the ones whose rule STATES the requirement: rule 2
+    // (a record), rule 4 (an enum) and rule 7 (a choice). Rule 1 (a class)
+    // admits the conformance through an INHERITED conforming class as well and
+    // puts the member requirement in a parenthetical about the implementation
+    // — a question of its own, filed separately. Rule 3 (an INTERFACE
+    // candidate) asks only about the extension chain, so the member half does
+    // not apply to it either.
+    if ((decl->kind == ast::TypeDeclKind::Record ||
+         decl->kind == ast::TypeDeclKind::Enum ||
+         decl->kind == ast::TypeDeclKind::Choice) &&
+        !candidateDeclaresBuiltinIfaceMembers(decl))
+        return DeclLessBuiltinIfaceConformance::Rejects;
+    return DeclLessBuiltinIfaceConformance::Conforms;
 }
 
 // fix #8590 (spec §14.2 *Interface conformance* rule 2, v0.357): do the bound's
