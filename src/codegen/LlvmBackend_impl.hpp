@@ -18917,6 +18917,14 @@ private:
     bool isObjPairedSlotRead(const ast::Expr* e) const;
     bool armObjSlotReadPin(const ast::LocalDecl* ld, const ast::Expr* init,
                            llvm::Value* v);
+    // #10624 (§28.9 / §28.11, v0.361): the ITERATION read of a paired
+    // collection's `Object`-typed element slot — the linked list's node walk
+    // and the dictionary's `.Values` snapshot. The read is a "reference out"
+    // too, so the reader takes a reference of its own (the occupant-tested
+    // retain) and gives it back when the loop variable is re-bound and at the
+    // loop's end; `curSlot` holds the element the reader currently holds.
+    void armObjSlotIterationRead(llvm::AllocaInst* curSlot, llvm::Value* elem);
+    void releaseObjSlotIterationRead(llvm::AllocaInst* curSlot);
     // The compare step of a scan of a stamped `coll` (`existing` read
     // through the `_tracked` twin, compared with `item` by the occupant's
     // `Equals`): a function-value `item` reaching a user `Equals` lends the

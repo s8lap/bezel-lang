@@ -1113,6 +1113,64 @@ bool Emitter::armObjSlotReadPin(const ast::LocalDecl* ld,
     return true;
 }
 
+// #10624 (§28.9 / §28.11, v0.361): the ITERATION read of a paired
+// collection's `Object`-typed element slot is a "reference out" too — §28.11's
+// element-slot policy names "indexer-get / default iteration" together, and
+// the shared-reference column answers both with "reference out": the reader
+// takes a reference of its own and releases it at its scope end, so the
+// slot's reference may go back while the reader still holds the value.
+//
+// The iteration read is a different path from the terminal reads #10584
+// covers: the linked list's node walk (`bz_llist_node_value_ptr`) and the
+// dictionary's `.Values` snapshot (`bz_dict_values_str` / `_gen`) each record
+// a LEND — the runtime's hand-out marker. At the container's disposal the
+// give-back sees the lent container and WITHHOLDS the reference the value
+// always had (§28.9's rule: a lent value keeps, at worst, a reference it
+// kept before the slot was paired — a leak, never a use-after-free). So
+// every read of a function value out of a paired slot leaked the closure.
+//
+// The fix has the two halves #10584's terminal-read fix has: the reader takes
+// a reference of its own (the occupant-tested `bz_obj_fnval_retain`, so a
+// class instance, a string or a box occupant is left alone), and the read
+// records NO lend (the `_tracked` twin of the read), so the slot's reference
+// goes back by the rule at the container's disposal.
+//
+// `curSlot` holds the element the reader currently holds: the reference goes
+// back when the loop variable is RE-BOUND (§21.4 re-binds it on every
+// iteration) and at the loop's end.
+void Emitter::armObjSlotIterationRead(llvm::AllocaInst* curSlot,
+                                      llvm::Value* elem) {
+    if (!curSlot || !elem || !elem->getType()->isPointerTy()) return;
+    // The reader's own reference (occupant-tested, through the runtime).
+    builder_.CreateCall(
+        declareC("bz_obj_fnval_retain", llvm::Type::getVoidTy(llvm_),
+                 {ptrTy()}),
+        {elem});
+    // The PREVIOUS element's reader-reference goes back: the loop variable is
+    // re-bound on every iteration, so the reader no longer holds it. The
+    // release comes AFTER the retain above, so a value that appears in two
+    // slots is never released below its own reference.
+    llvm::Value* prev = builder_.CreateLoad(ptrTy(), curSlot, "obj.iter.prev");
+    builder_.CreateCall(
+        declareC("bz_obj_fnval_release", llvm::Type::getVoidTy(llvm_),
+                 {ptrTy()}),
+        {prev});
+    builder_.CreateStore(elem, curSlot);
+}
+
+// #10624 (§28.9 / §28.11, v0.361): the reader's own reference goes back at
+// the END of the last iteration — the loop variable's scope end. The slot is
+// nulled so a second call (there is none today) cannot release it twice.
+void Emitter::releaseObjSlotIterationRead(llvm::AllocaInst* curSlot) {
+    if (!curSlot) return;
+    llvm::Value* cur = builder_.CreateLoad(ptrTy(), curSlot, "obj.iter.last");
+    builder_.CreateCall(
+        declareC("bz_obj_fnval_release", llvm::Type::getVoidTy(llvm_),
+                 {ptrTy()}),
+        {cur});
+    builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), curSlot);
+}
+
 // #9543 lane C (§28.9 / §8.1, v0.361): the dictionary twin of the
 // `Array<Object>` pairing above — an `Object` VALUE or KEY slot of a built-in
 // `Dictionary` / `SortedDictionary`. The runtime stamp tests every occupant

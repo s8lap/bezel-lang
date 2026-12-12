@@ -11625,7 +11625,27 @@ bool Emitter::lowerLinkedListFor(const ast::ForStmt& fs) {
     if (iterTy && !iterTy->genericArgs.empty() && iterTy->genericArgs[0])
         elemTy = lowerTypeRef(iterTy->genericArgs[0]);
     auto* firstFn = declareC("bz_llist_first_node", ptrTy(), {ptrTy()});
-    auto* valFn = declareC("bz_llist_node_value_ptr", ptrTy(), {ptrTy()});
+    // #10624 (§28.9 / §28.11, v0.361): the ITERATION read of a paired
+    // `Object`-typed element slot is a "reference out" (§28.11's element-slot
+    // policy names "indexer-get / default iteration" together): the reader
+    // takes a reference of its own and gives it back when the loop variable is
+    // re-bound, so the read must record NO LEND — the runtime's give-back at
+    // the container's disposal withholds the slot's reference while a lend is
+    // outstanding (§28.9: a lent value keeps, at worst, a reference it kept
+    // before the slot was paired — a leak, never a use-after-free).
+    //
+    // Armed only when the body uses the iteration variable ONLY by invoking
+    // it — the fail-closed escape walk the array-backed family's own pin
+    // uses (`stmtsUseNameOnlyByInvocationOrCastCallee`): a copy of the value
+    // that outlived the iteration would be left without a reference.
+    const bool objSlotIterationRead =
+        isLlistObjFnSlotPaired(iterTy) && elemTy->isPointerTy() &&
+        !fs.isAwait && !fs.withExpr &&
+        stmtsUseNameOnlyByInvocationOrCastCallee(fs.body, fs.varName);
+    auto* valFn = declareC(objSlotIterationRead
+                                ? "bz_llist_node_value_ptr_tracked"
+                                : "bz_llist_node_value_ptr",
+                            ptrTy(), {ptrTy()});
     auto* nextFn = declareC("bz_llist_node_next", ptrTy(), {ptrTy()});
     // §29.12 / issue #1232: capture modification epoch before first node fetch.
     auto* getModLlistFn = declareC("bz_llist_get_mod", i64(), {ptrTy()});
@@ -11636,9 +11656,14 @@ bool Emitter::lowerLinkedListFor(const ast::ForStmt& fs) {
     builder_.CreateStore(builder_.CreateCall(firstFn, {listObj}), nodeSlot);
     auto* varSlot = entryAlloca(elemTy);
     locals_[&fs] = varSlot;
+    // #10624 (§28.9 / §28.11, v0.361): the slot that holds the element the
+    // reader currently holds (the reader's own reference goes back when the
+    // loop variable is re-bound, and at the loop's end).
+    llvm::AllocaInst* curElemSlot = nullptr;
+    if (objSlotIterationRead) curElemSlot = entryAllocaNullPtr();
     // #747 R42 + §29.12/#1232: spill node, loop-var, and epoch into the async
     // frame so they survive a yield/await suspend in the body.
-    registerForLoopSpillSlots(fs, {nodeSlot, varSlot, llEpochSlot});
+    registerForLoopSpillSlots(fs, {nodeSlot, varSlot, llEpochSlot, curElemSlot});
     auto* condBB = llvm::BasicBlock::Create(llvm_, "ll.cond", currentFn_);
     auto* bodyBB = llvm::BasicBlock::Create(llvm_, "ll.body", currentFn_);
     auto* incBB = llvm::BasicBlock::Create(llvm_, "ll.inc", currentFn_);
@@ -11659,7 +11684,13 @@ bool Emitter::lowerLinkedListFor(const ast::ForStmt& fs) {
     builder_.SetInsertPoint(bodyBB);
     llvm::Value* nodeB = builder_.CreateLoad(ptrTy(), nodeSlot);
     llvm::Value* vp = builder_.CreateCall(valFn, {nodeB});
-    builder_.CreateStore(builder_.CreateLoad(elemTy, vp), varSlot);
+    llvm::Value* elem = builder_.CreateLoad(elemTy, vp);
+    builder_.CreateStore(elem, varSlot);
+    // #10624 (§28.9 / §28.11, v0.361): the reader takes a reference of its
+    // own of the element it now holds (the "reference out"), and the previous
+    // element's reference goes back — the loop variable is re-bound on every
+    // iteration (§21.4).
+    if (objSlotIterationRead) armObjSlotIterationRead(curElemSlot, elem);
     loopStack_.push_back({incBB, endBB, disposeStack_.size()});
     bool term = lowerForBody(fs);
     loopStack_.pop_back();
@@ -11669,6 +11700,12 @@ bool Emitter::lowerLinkedListFor(const ast::ForStmt& fs) {
     builder_.CreateStore(builder_.CreateCall(nextFn, {nodeC}), nodeSlot);
     builder_.CreateBr(condBB);
     builder_.SetInsertPoint(endBB);
+    // #10624 (§28.9 / §28.11, v0.361): the reader's own reference of the LAST
+    // element goes back here — the loop variable's scope end. `endBB` is
+    // reached by the normal completion and by `break`; a `return` out of the
+    // body diverges before this point, and the reference leaks then (the safe
+    // direction, the same limitation the array path's unpin documents).
+    if (objSlotIterationRead) releaseObjSlotIterationRead(curElemSlot);
     // fix #6341 (§28.3, §28.9, §29.2, stdlib §4.6/§4.7, v0.338): the LinkedList
     // twin of the array for-in path's reclaim (the `freeUnboundOwnedBorrowingArrayTemp`
     // call at lowerArrayFor's `endBB`, #1055). A fresh `owned LinkedList<T>`
@@ -12604,14 +12641,36 @@ bool Emitter::lowerDictValuesFor(const ast::ForStmt& fs) {
     auto* cntSlot     = entryAlloca(i64());
 
     bool useGen = genericBackingType(dictTy, 0, /*isSet=*/false, nullptr) != nullptr;
+    // #10624 (§28.9 / §28.11, v0.361): the ITERATION read of a paired
+    // `Object`-typed VALUE slot is a "reference out" (§28.11's element-slot
+    // policy names "indexer-get / default iteration" together): the reader
+    // takes a reference of its own and gives it back when the loop variable is
+    // re-bound, so the snapshot must record NO LEND — the runtime's give-back
+    // at the table's disposal withholds the slot's reference while a lend is
+    // outstanding (§28.9: a lent value keeps, at worst, a reference it kept
+    // before the slot was paired — a leak, never a use-after-free).
+    //
+    // Armed only when the body uses the iteration variable ONLY by invoking
+    // it — the fail-closed escape walk the array-backed family's own pin
+    // uses (`stmtsUseNameOnlyByInvocationOrCastCallee`): a copy of the value
+    // that outlived the iteration would be left without a reference.
+    bool dictValsPaired = false;
+    const bool objSlotIterationRead =
+        isDictObjFnPaired(dictTy, &dictValsPaired, nullptr) && dictValsPaired &&
+        valLlvm->isPointerTy() && !fs.isAwait && !fs.withExpr &&
+        stmtsUseNameOnlyByInvocationOrCastCallee(fs.body, fs.varName);
     if (useGen) {
         // Generic-key dict: bz_dict_values_gen(dict, void*** vals_out, int64_t* n)
-        auto* fn = declareC("bz_dict_values_gen", llvm::Type::getVoidTy(llvm_),
+        auto* fn = declareC(objSlotIterationRead ? "bz_dict_values_gen_tracked"
+                                                  : "bz_dict_values_gen",
+                            llvm::Type::getVoidTy(llvm_),
                             {ptrTy(), ptrTy(), ptrTy()});
         builder_.CreateCall(fn, {dictObj, valsOutSlot, cntSlot});
     } else {
         // String-key dict: bz_dict_values_str(dict, void*** vals_out, int64_t* n)
-        auto* fn = declareC("bz_dict_values_str", llvm::Type::getVoidTy(llvm_),
+        auto* fn = declareC(objSlotIterationRead ? "bz_dict_values_str_tracked"
+                                                  : "bz_dict_values_str",
+                            llvm::Type::getVoidTy(llvm_),
                             {ptrTy(), ptrTy(), ptrTy()});
         builder_.CreateCall(fn, {dictObj, valsOutSlot, cntSlot});
     }
@@ -12632,8 +12691,13 @@ bool Emitter::lowerDictValuesFor(const ast::ForStmt& fs) {
     // issue #539: nullable value types lower to a tagged struct — same: valLlvm.
     auto* varSlot = entryAlloca(valLlvm);
     locals_[&fs] = varSlot;
+    // #10624 (§28.9 / §28.11, v0.361): the slot that holds the element the
+    // reader currently holds (the reader's own reference goes back when the
+    // loop variable is re-bound, and at the loop's end).
+    llvm::AllocaInst* curElemSlot = nullptr;
+    if (objSlotIterationRead) curElemSlot = entryAllocaNullPtr();
     registerForLoopSpillSlots(fs, {dvEpochSlot, valsOutSlot, cntSlot,
-                                   idxSlot, varSlot});
+                                   idxSlot, varSlot, curElemSlot});
 
     auto* condBB = llvm::BasicBlock::Create(llvm_, "dv.cond", currentFn_);
     auto* bodyBB = llvm::BasicBlock::Create(llvm_, "dv.body", currentFn_);
@@ -12664,6 +12728,11 @@ bool Emitter::lowerDictValuesFor(const ast::ForStmt& fs) {
     // the dict and must not be freed here — this only reads its bytes.
     llvm::Value* decoded = decodeDictValueAt(valLlvm, valsArr, idxB, "dv.val");
     builder_.CreateStore(decoded, varSlot);
+    // #10624 (§28.9 / §28.11, v0.361): the reader takes a reference of its
+    // own of the element it now holds (the "reference out"), and the previous
+    // element's reference goes back — the loop variable is re-bound on every
+    // iteration (§21.4).
+    if (objSlotIterationRead) armObjSlotIterationRead(curElemSlot, decoded);
 
     loopStack_.push_back({incBB, endBB, disposeStack_.size()});
     bool term = lowerForBody(fs);
@@ -12676,6 +12745,12 @@ bool Emitter::lowerDictValuesFor(const ast::ForStmt& fs) {
     builder_.CreateBr(condBB);
 
     builder_.SetInsertPoint(endBB);
+    // #10624 (§28.9 / §28.11, v0.361): the reader's own reference of the LAST
+    // element goes back here — the loop variable's scope end. `endBB` is
+    // reached by the normal completion and by `break`; a `return` out of the
+    // body diverges before this point, and the reference leaks then (the safe
+    // direction, the same limitation the array path's unpin documents).
+    if (objSlotIterationRead) releaseObjSlotIterationRead(curElemSlot);
     builder_.CreateCall(freeFn, {valsArr});  // free the snapshot array itself
     if (qmarkContBB) {
         // The `?.` spelling's null arm rejoins here (fix #10574).
