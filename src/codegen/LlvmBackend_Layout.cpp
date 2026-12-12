@@ -9788,7 +9788,7 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
     //
     // SCOPE. The arm is admitted only where the primitive really
     // conforms to the member's interface — the builtin `IComparable<T>`
-    // (except `bool`, §9.4) and `IEquatable<T>` — checked by IDENTITY
+    // (except `bool`, spec §3.5) and `IEquatable<T>` — checked by IDENTITY
     // against the compiler's own builtin interface symbols (the same test
     // `isSynthesizedIEquatableEquals` uses), so §13's itable lookup can
     // never miss ("returning NULL here is unreachable for a typed
@@ -9830,7 +9830,7 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
         }
         if (primRecvTy) {
             // The primitive must REALLY conform to the member's interface
-            // — the builtin `IComparable<T>` (except `bool`, §9.4) and
+            // — the builtin `IComparable<T>` (except `bool`, spec §3.5) and
             // `IEquatable<T>` — checked by IDENTITY against the
             // compiler's own builtin interface symbols (the test
             // `isSynthesizedIEquatableEquals` uses). Those are exactly
@@ -9846,7 +9846,7 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
             bool conforms = false;
             if (cmpIface && ms->parent == cmpIface)
                 conforms = primRecvTy->primitive !=
-                           sema::PrimitiveType::Bool;  // §9.4
+                           sema::PrimitiveType::Bool;  // spec §3.5
             else if (eqIface && ms->parent == eqIface)
                 conforms = true;
             // … and §8.6 must have a BOX for it (`isBoxableValueType` /

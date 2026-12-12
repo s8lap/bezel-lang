@@ -2969,7 +2969,7 @@ private:
     // part of the key too. A §27.6 reference whose receiver is a PRIMITIVE
     // dispatches through that primitive's BOXED view (§8.6), and the box's
     // conformance is the primitive's OWN: `bz$primcmp$int` orders SIGNED and
-    // `bz$primcmp$uint` orders UNSIGNED (§4.4 / stdlib §2.8), so the two are
+    // `bz$primcmp$uint` orders UNSIGNED (spec §4.2 / §3.5 / stdlib §2.8), so the two are
     // not the same thunk. The LLVM signature alone does not separate them —
     // `int`, `uint` and `char` are all `i32` — and the ERASED template's thunk
     // (the placeholder `int`, §11.8) is emitted FIRST, so a `uint`
