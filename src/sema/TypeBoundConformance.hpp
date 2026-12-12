@@ -286,6 +286,25 @@ StdlibValueBuiltinIfaceConformance stdlibValueBuiltinConformsToBuiltinIface(
 // admitted — a pre-existing gap of the #10500 kind, left unchanged here
 // (fix #10531).
 //
+// fix #10596 (spec §14.2 *Interface conformance* rule 1, §8.1, §28.2, stdlib
+// §2.10, v0.361): the ROOT CLASS `Object` is a candidate this predicate
+// ANSWERS for, though the compiler models it as a PRIMITIVE lookup key
+// (`PrimitiveType::Object`, TypeRef.hpp) — the spec declares it a CLASS
+// (§8.1: `public class Object`), so rule 1 decides it, not rule 5:
+//
+//   * `Conforms` — the bound names the built-in DISPOSAL FAMILY: "T is a class
+//     that … conforms implicitly — every class conforms to `IDisposable`
+//     without listing it" (§28.2), and stdlib §2.10 states the bound as one:
+//     "The constraint `where T: IDisposable` admits every class …". `Object`
+//     is a class, so it conforms — exactly as a user-declared class does;
+//   * `Defer` — every OTHER head. `Object` lists NO interface in its
+//     inheritance clause (§8.1) and stdlib §9 declares NO `Object` record, so
+//     its standard-library declaration lists NO interface: it conforms to
+//     nothing else. That half of the question is #10595's.
+//
+// So `Object` is judged by the SAME predicate as a user-declared class, and
+// the two §14.2 sites read the same answer for it.
+//
 // THE BUILT-IN INTERFACE HIERARCHY. §14.2 rule 1 admits a class that "lists I
 // (or any interface extending I) in its inheritance clause" — and the
 // standard library's built-in interfaces EXTEND one another (stdlib §4.1:

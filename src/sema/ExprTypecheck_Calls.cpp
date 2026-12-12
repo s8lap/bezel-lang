@@ -516,9 +516,22 @@ static bool bareBoundSubstitutionRejects(const TypeRef* arg,
     // (`IDisposable` and the rest of the disposal family). A primitive, a
     // record or an enum "can never" conform to it (§9.7), so none is a
     // subtype of the substitution.
+    //
+    // fix #10596 (§14.2 *Type-parameter bounds* + *Interface conformance*
+    // rule 1, §8.1, §28.2, stdlib §2.10, v0.361): `Object` is NOT one of
+    // those primitives — the compiler models it as a PRIMITIVE lookup key
+    // (`PrimitiveType::Object`, TypeRef.hpp), but the spec declares it a
+    // CLASS (§8.1: `public class Object`), and rule 1 admits every class to
+    // the disposal family implicitly ("every class conforms to `IDisposable`
+    // without listing it", §28.2; stdlib §2.10). A substitution S satisfies
+    // `where T: U` when it "is a subtype of the substitution for U — identical,
+    // a subclass, or an interface conformance", and `Object` IS an interface
+    // conformance of `IDisposable` — so it is not rejected here.
     if (u->kind == TypeRef::Kind::Named && !u->declaration && !u->nullable &&
         primitiveNeverConformsToBuiltinIface(u->headName())) {
-        if (argPrim) return arg->primitive != PrimitiveType::None;
+        if (argPrim)
+            return arg->primitive != PrimitiveType::None &&
+                   arg->primitive != PrimitiveType::Object;
         return arg->kind == TypeRef::Kind::Named && arg->declaration &&
                (arg->declaration->kind == ast::TypeDeclKind::Record ||
                 arg->declaration->kind == ast::TypeDeclKind::Enum);
@@ -12629,8 +12642,34 @@ void ExprTC::checkGenericMethodConstraints(
                 // synthesized declaration, so without this
                 // they would fall through the type-parameter-
                 // bound branch below to a silent defer.
+                //
+                // fix #10596 (§14.2 *Interface conformance*
+                // rule 1, §8.1, §28.2, stdlib §2.10, v0.361):
+                // `Object` is NOT one of those primitives. The
+                // compiler models it as a PRIMITIVE lookup key
+                // (`PrimitiveType::Object`, TypeRef.hpp), but
+                // the spec declares it a CLASS (§8.1: `public
+                // class Object`) and rule 1 admits every class
+                // to the built-in DISPOSAL FAMILY implicitly
+                // ("every class conforms to `IDisposable`
+                // without listing it", §28.2; stdlib §2.10). So
+                // a NON-NULLABLE `Object` is judged by the SHARED
+                // predicate (`candidateConformsToDeclLessBuiltinIface`,
+                // sema/TypeBoundConformance.hpp) — the ONE answer
+                // the type NAMING site reads too — which
+                // answers CONFORMS for it there.
+                //
+                // A NULLABLE `Object?` is still refused HERE: a
+                // nullable type argument satisfies NO type bound
+                // (§14.2 case 2, #10107), and at a declaration-less
+                // bound this arm is where that refusal lands.
+                const bool objIsClass =
+                    argRef &&
+                    argRef->primitive == PrimitiveType::Object &&
+                    !argRef->nullable;
                 if (argRef->kind ==
                         TypeRef::Kind::Primitive &&
+                    !objIsClass &&
                     bound && !bound->declaration &&
                     primitiveNeverConformsToBuiltinIface(
                         bound->headName())) {

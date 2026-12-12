@@ -14557,6 +14557,17 @@ static bool candidateDeclaresBuiltinIfaceMembers(const TypeSymbol* decl) {
 //     types' intrinsic `IFormattable` (stdlib §2.18); it never conforms to
 //     the disposal family (they are records, §9.7).
 //
+// fix #10596 (§14.2 *Interface conformance* rule 1, §8.1, §28.2, stdlib
+// §2.10, v0.361): the ROOT CLASS `Object` is a CANDIDATE this predicate
+// ANSWERS for, though the compiler models it as a PRIMITIVE lookup key
+// (`PrimitiveType::Object`, TypeRef.hpp) — the spec declares it a CLASS
+// (§8.1: `public class Object`), so rule 1 decides it, not rule 5:
+// "T is a class that … conforms implicitly — every class conforms to
+// `IDisposable` without listing it" (§28.2), and stdlib §2.10 states the
+// bound as one ("The constraint `where T: IDisposable` admits every class
+// …"). So `Object` conforms to the built-in DISPOSAL FAMILY, exactly as a
+// user-declared class does; every OTHER head is #10595's question.
+//
 // WHAT IS NOT CHECKED HERE, AND WHY. §14.2 rule 2 also requires the record to
 // "declare matching members" — the member-shape half of the rule, which no
 // arm of either site reads for a declaration-less bound. It is left alone:
@@ -14602,6 +14613,31 @@ DeclLessBuiltinIfaceConformance candidateConformsToDeclLessBuiltinIface(
     if (bound->nullable && head != "ISerializable" &&
         head != "IDeserializable")
         return DeclLessBuiltinIfaceConformance::Defer;
+    // fix #10596 (§14.2 *Interface conformance* rule 1, §8.1, §28.2, stdlib
+    // §2.10, v0.361): `Object` is the ONE primitive the spec declares a CLASS
+    // (§8.1: `public class Object`), so rule 1 — not the primitives' own
+    // tables — decides it. "T is a class that ... conforms implicitly — every
+    // class conforms to `IDisposable` without listing it" (§28.2), and stdlib
+    // §2.10 states the bound as one: "The constraint `where T: IDisposable`
+    // admits every class ...". `Object` is a class, so it conforms to the
+    // built-in DISPOSAL FAMILY, exactly as a user-declared class does (the
+    // `ast::TypeDeclKind::Class` arm below). A NULLABLE `Object?` satisfies no
+    // type bound (§14.2) and stays deferred.
+    //
+    // §8.7 *`Dispose` is not on `Object`* is a SEPARATE question and does not
+    // make `Object` a non-conformer: the member-shape half of the conformance
+    // question is not this predicate's, and a generic body's `t.Dispose()` at
+    // `T := Object` has no witness — read at the instantiation, not here.
+    if (arg->kind == TypeRef::Kind::Primitive &&
+        arg->primitive == PrimitiveType::Object && !arg->nullable) {
+        if (common::isBuiltinDisposalFamilyHead(head))
+            return DeclLessBuiltinIfaceConformance::Conforms;
+        // Every OTHER head: §14.2 rules 1 and 5 — `Object` lists NO interface
+        // in its inheritance clause (§8.1) and stdlib §9 declares NO `Object`
+        // record, so its standard-library declaration lists NO interface, so
+        // it conforms to nothing else. That half of the question is #10595's.
+        return DeclLessBuiltinIfaceConformance::Defer;
+    }
     // The CANDIDATE: a CONCRETE Named ref.
     //
     // fix #10531 (spec §14.2 *Type bounds*, v0.361): "A type-bound constraint
@@ -16751,7 +16787,28 @@ void Resolver::checkOneConstraint(SourceLocation useSite,
         // Named TypeRef WITHOUT a synthesized declaration, so without this they
         // would fall through the decl-null defer below. Mirrors the method-call-
         // site check in ExprTypecheck_Calls.cpp.
+        //
+        // fix #10596 (§14.2 *Interface conformance* rule 1, §8.1, §28.2,
+        // stdlib §2.10, v0.361): `Object` is NOT one of those primitives. The
+        // compiler models it as a PRIMITIVE lookup key
+        // (`PrimitiveType::Object`, TypeRef.hpp), but the spec declares it a
+        // CLASS (§8.1: `public class Object`) and rule 1 admits every class to
+        // the built-in DISPOSAL FAMILY implicitly ("every class conforms to
+        // `IDisposable` without listing it", §28.2; stdlib §2.10). So a
+        // NON-NULLABLE `Object` is judged by the SHARED predicate
+        // (`candidateConformsToDeclLessBuiltinIface`, sema/
+        // TypeBoundConformance.hpp), which answers CONFORMS for it there —
+        // the ONE answer the type-argument CALL site reads too, so the two
+        // cannot drift.
+        //
+        // A NULLABLE `Object?` is still refused HERE: a nullable type
+        // argument satisfies NO type bound (§14.2 case 2, #10107). The
+        // nullable check above already refused it on this site; the clause
+        // keeps the two sites' arms textually the same.
+        const bool objIsClass =
+            arg && arg->primitive == PrimitiveType::Object && !arg->nullable;
         if (arg->kind == TypeRef::Kind::Primitive &&
+            !objIsClass &&
             bound->kind == TypeRef::Kind::Named && !bound->declaration &&
             primitiveNeverConformsToBuiltinIface(bound->headName())) {
             report(boundText());
