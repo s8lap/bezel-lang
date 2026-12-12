@@ -2965,7 +2965,19 @@ private:
     // first instantiation's thunk serve all of them, truncating a reference
     // argument to 32 bits. Two references with the SAME instantiated signature
     // still share one thunk, so #1170's `event -= OnTick` identity is preserved.
-    std::map<std::tuple<sema::MethodSymbol*, bool, llvm::FunctionType*>,
+    // fix #10477 (§27.6 / §14.2 / §8.6, v0.361): the RECEIVER'S PRIMITIVE is
+    // part of the key too. A §27.6 reference whose receiver is a PRIMITIVE
+    // dispatches through that primitive's BOXED view (§8.6), and the box's
+    // conformance is the primitive's OWN: `bz$primcmp$int` orders SIGNED and
+    // `bz$primcmp$uint` orders UNSIGNED (§4.4 / stdlib §2.8), so the two are
+    // not the same thunk. The LLVM signature alone does not separate them —
+    // `int`, `uint` and `char` are all `i32` — and the ERASED template's thunk
+    // (the placeholder `int`, §11.8) is emitted FIRST, so a `uint`
+    // instantiation would have inherited the signed one and answered the
+    // unsigned comparison wrongly. `PrimitiveType::None` is the key of every
+    // NON-primitive receiver, whose thunks are unchanged.
+    std::map<std::tuple<sema::MethodSymbol*, bool, llvm::FunctionType*,
+                        sema::PrimitiveType>,
              llvm::Function*> methodThunks_;
     // §27.6 (v0.184, #1758): cached thunk per primitive-intrinsic static method
     // reference, keyed by (primitive kind, member name). A primitive intrinsic
@@ -33549,16 +33561,37 @@ private:
     // (`genericParamSoundAtI32ForPlaceholder`); otherwise nullptr.
     sema::TypeRef* templatePlaceholderNullableIntFor(
         const sema::TypeRef* t) {
-        if (!emittingGenericTemplateBody_ || !genericSubstSemaTy_.empty())
-            return nullptr;
-        if (!t || !t->nullable || !isBareTypeParamRef(t)) return nullptr;
-        if (!templateGenericParamNames_.count(t->headName())) return nullptr;
-        sema::TypeRef* p = genericParamSoundAtI32ForPlaceholder(
-            ctx_, currentMethod_, t->headName());
+        if (!t || !t->nullable) return nullptr;
+        sema::TypeRef* p = templatePlaceholderIntFor(t);
         if (!p) return nullptr;
         sema::TypeRef* n = ctx_.makeTypeRef(*p);
         n->nullable = true;
         return n;
+    }
+
+    // fix #10477 (§14.1 / §14.2 / §27.6, v0.361): the ERASED TEMPLATE's
+    // reading of a bare type parameter `T` — the `int` the template's i32
+    // placeholder stands for. The NON-NULLABLE twin of
+    // `templatePlaceholderNullableIntFor` (fix #10493) and the SAME authority
+    // for the erased template's placeholder primitive: the erased body has NO
+    // active substitution, so the only question a value-shaped receiver can
+    // ask is "which primitive does this template's placeholder stand for",
+    // and `genericParamSoundAtI32ForPlaceholder` (the ONE resolver for that,
+    // also read by the direct call's primitive path) is its answer.
+    //
+    // The erased template is LIVE for the binding that crosses a module
+    // boundary (§14.1 / §11.8 — the exported `bz$M.Program$D` body), so a
+    // §27.6 reference formed in it must lower as the `T = int` specialization
+    // does — otherwise the exported body dispatches the placeholder as an
+    // object. Only a parameter of the method being emitted whose bounds are
+    // sound at i32 qualifies; otherwise nullptr.
+    sema::TypeRef* templatePlaceholderIntFor(const sema::TypeRef* t) {
+        if (!emittingGenericTemplateBody_ || !genericSubstSemaTy_.empty())
+            return nullptr;
+        if (!isBareTypeParamRef(t)) return nullptr;
+        if (!templateGenericParamNames_.count(t->headName())) return nullptr;
+        return genericParamSoundAtI32ForPlaceholder(
+            ctx_, currentMethod_, t->headName());
     }
 
     bool isBareTypeParamRef(const sema::TypeRef* t) const {
