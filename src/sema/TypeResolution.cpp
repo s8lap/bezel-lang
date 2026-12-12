@@ -932,6 +932,10 @@ void Resolver::run(const ast::SourceFile& src) {
     checkRecordAndStaticClassInvariantMembers();
     // §14.2 (#746): contradictory generic constraints (e.g. class + value).
     checkGenericConstraintConsistency();
+    // fix #10636 (§14.2, §26.4, Appendix A.3, v0.361): a `where` clause that
+    // names no type parameter of its declaration constrains nothing and is
+    // rejected at the declaration.
+    checkGenericConstraintTargets();
     // Slice S33: method body-presence rules (§12.5 / §11.2).
     checkMethodBodies();
     // fix #4026 (§12.5, v0.295): an abstract Auto-shorthand property's

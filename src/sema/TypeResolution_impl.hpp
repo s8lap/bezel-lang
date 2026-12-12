@@ -622,6 +622,12 @@ private:
     // (type + method `where` clauses), independent of instantiation.
     void checkGenericConstraintConsistency();
 
+    // fix #10636 (§14.2, §26.4, Appendix A.3, v0.361): a `where` clause names
+    // a type parameter of the declaration it is written on. A clause naming
+    // any other identifier constrains nothing and is rejected at the
+    // declaration, with the ordinary unresolved-name error (#6585's ruling).
+    void checkGenericConstraintTargets();
+
     // Slice S30 (§22.12): a `const` declaration requires a primitive
     // value type or `string`. Object, named types, arrays, functions,
     // and unit are rejected. Only the explicit-ascription case is

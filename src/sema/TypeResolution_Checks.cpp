@@ -2856,6 +2856,89 @@ void Resolver::checkGenericConstraintConsistency() {
     }
 }
 
+void Resolver::checkGenericConstraintTargets() {
+    // fix #10636 (§14.2, §26.4, Appendix A.3, v0.361): a `where` clause
+    // names a type parameter of the declaration it is written on.
+    //
+    // Appendix A.3's `GenericConstraints ::= "where" Identifier ":"
+    // Constraint ("," Constraint)* ","?` binds the constrained identifier to
+    // a type parameter, and §14.2's constraint is a requirement on the
+    // declaration's OWN parameters ("The `where` clause restricts the
+    // substitutions a type parameter accepts"). A clause naming any other
+    // identifier constrains NOTHING: the constraint is keyed by parameter
+    // NAME (SymbolCollection's `collectGenericParams` re-keys each clause
+    // onto the parameter symbol of the same name), so a clause whose name
+    // matches no parameter finds no parameter and is dropped — the
+    // declaration then admits exactly the type arguments the author believed
+    // it excluded. The member-level twin of this rule is #3330's (a method's
+    // `where` clause may constrain only the method's own type parameters),
+    // which is why a METHOD's clause is not checked here: it is already
+    // rejected, with its own message.
+    //
+    // §26.4's exclusivity sentence — and #6585's 2026-10-19 ruling, which
+    // asks for exactly this measurement — make the diagnostic the ORDINARY
+    // unresolved-name error: a bare identifier in a `where` clause's
+    // parameter position must resolve (to a type parameter of the
+    // declaration) or it is "unresolved type name `X`". No other position
+    // binds implicitly (§26.4: "This is the only implicit type-parameter
+    // binding in the language"), so a name that resolves to nothing here is
+    // an unresolved name, not a fresh parameter.
+    //
+    // The declaration's OWN type parameters are the only ones a clause may
+    // name: §11.6 puts an enclosing type's parameters out of scope in a
+    // nested type's DECLARATION (they are in scope in its body), so a
+    // nested type naming one names nothing here either.
+    //
+    // The diagnostic lands on the DECLARATION, not on the clause: the AST
+    // carries no location for an individual `where` clause (A.3's
+    // `GenericConstraints` has no span of its own), and adding one would
+    // change a header every translation unit includes — a machine-wide
+    // rebuild for a diagnostic's column. The message names the offending
+    // identifier, which is what the reader needs.
+    if (!ctx_.module()) return;
+    auto checkTargets = [&](const std::vector<ast::GenericConstraint>& gcs,
+                            const std::vector<std::string_view>& ownParams,
+                            SourceLocation declLoc) {
+        std::unordered_set<std::string> reported;
+        for (const auto& gc : gcs) {
+            if (gc.typeParam.empty()) continue;
+            if (std::find(ownParams.begin(), ownParams.end(), gc.typeParam) !=
+                ownParams.end())
+                continue;
+            // one diagnostic per offending identifier
+            if (!reported.insert(std::string(gc.typeParam)).second) continue;
+            ctx_.diagnostics().report(
+                Severity::Error, declLoc,
+                "unresolved type name `" + std::string(gc.typeParam) + "`");
+        }
+    };
+
+    // Types — module-level and nested, at every depth (§11.6's one walk).
+    forEachTypeAndNested([&](TypeSymbol* t) {
+        // SEAM-ACCESSOR: `t` is drawn from `forEachTypeAndNested` (#3574),
+        // which walks only this module's own declaration tree — never an
+        // imported symbol (#3152). A clause of an IMPORTED type was checked
+        // in that module's OWN compilation, and the importing compilation
+        // has no AST for it to read.
+        auto* td = dynamic_cast<const ast::TypeDecl*>(t->decl);
+        if (!td) return;
+        std::vector<std::string_view> ownParams;
+        for (const auto& gp : td->genericParams) ownParams.push_back(gp.name);
+        checkTargets(td->genericConstraints, ownParams, td->span.begin);
+    });
+
+    // Type aliases (§27.8): the alias's own parameters, and only those.
+    for (Symbol* child : ctx_.module()->children) {
+        auto* alias = dynamic_cast<TypeAliasSymbol*>(child);
+        if (!alias || !alias->decl) continue;
+        auto* ad = dynamic_cast<const ast::TypeAlias*>(alias->decl);
+        if (!ad) continue;
+        std::vector<std::string_view> ownParams;
+        for (const auto& gp : ad->genericParams) ownParams.push_back(gp.name);
+        checkTargets(ad->genericConstraints, ownParams, ad->span.begin);
+    }
+}
+
 void Resolver::checkConstTypes() {
     // fix #3574: routed through the ONE recursive nested-type walk
     // (§11.6, v0.286) -- this rule applies at every nesting depth.
