@@ -55,9 +55,22 @@
 // defined in src/sema/TypeResolution_Checks.cpp) — the predicate the type
 // NAMING site and the type-argument CALL site both read, so the two cannot
 // drift — now answers for the `Object` candidate: §14.2 rule 1 admits it to
-// the built-in DISPOSAL FAMILY, exactly as a user-declared class does. The
-// arms that had judged `Object` as a primitive stop judging it, and the §14.2
+// `IDisposable` — that head ALONE. The arms that had judged `Object` as a
+// primitive stop judging it AT THE `IDisposable` HEAD, and the §14.2
 // *type-parameter bounds* reader reads the same answer.
+//
+// THE NARROWING (review rev-m156, REJECT of the first form of this fix). The
+// first form admitted `Object` at the WHOLE built-in disposal family. Rule 1's
+// implicit clause names `IDisposable` ALONE ("every class conforms to
+// `IDisposable` without listing it", §28.2): nothing in the spec gives a class
+// implicit conformance to `IAsyncDisposable`, `IEnumerator<T>`,
+// `IAsyncEnumerator<T>` or the `IOwning*` heads — rule 1 requires the class to
+// LIST such an interface, and `Object` (§8.1) lists none. The stdlib §2.10
+// sentence about those heads says which INTERFACES a `where T: IDisposable`
+// bound admits (rule 3), not which classes conform to `where T: IAsyncDisposable`.
+// The base REFUSED `Object` at those nine heads and that refusal is correct, so
+// the first form's flip to ADMITTED was a silent acceptance; row 3 pins the
+// refusal.
 //
 // A NULLABLE `Object?` is still refused: a nullable type argument satisfies
 // NO type bound (§14.2 case 2). The rows below pin that too.
@@ -84,6 +97,7 @@
 #include "support/aot_support.hpp"
 #include "test_harness.hpp"
 
+using bezel::test::failedAtCompileTimeWithRealLocation;
 using bezel::test::JitResult;
 using bezel::test::runAot;
 using bezel::test::runAotChecked;
@@ -125,21 +139,56 @@ public class Program
 end Program;
 )";
 
-// The WHOLE built-in DISPOSAL FAMILY (stdlib §2.10: "`where T: IDisposable`
-// admits every class … and the interfaces that extend `IDisposable` directly or
-// transitively — including `IAsyncDisposable`, `IEnumerator<T>`,
-// `IAsyncEnumerator<T>`") — rule 1's implicit class conformance is the
-// family's closure, and the SAME predicate answers for every head of it.
-constexpr const char* kDisposalFamilyRepro = R"(module M;
-public class A<T> where T: IAsyncDisposable
-end A;
-public class B<T> where T: IEnumerator<int>
-end B;
+// The REST of the built-in disposal family (see row 3): nine heads at the
+// type-NAMING site, two at the CALL site, one in the *type-parameter bounds*
+// form. Each must stay REFUSED for `Object`.
+constexpr const char* kRestOfFamilyRepro = R"(module M;
+public class K
+end K;
+public class A1<T> where T: IAsyncDisposable
+end A1;
+public class A2<T> where T: IEnumerator<int>
+end A2;
+public class A3<T> where T: IAsyncEnumerator<int>
+end A3;
+public class A4<T> where T: IOwningEnumerator<K>
+end A4;
+public class A5<T> where T: IOwningList<K>
+end A5;
+public class A6<T> where T: IOwningCollection<K>
+end A6;
+public class A7<T> where T: IOwningEnumerable<K>
+end A7;
+public class A8<T> where T: IOwningAsyncEnumerable<K>
+end A8;
+public class A9<T> where T: IOwningAsyncEnumerator<K>
+end A9;
+public static class H
+  public static method F<T, U>(a: T): int where T: U
+    return 1;
+  end F;
+  public static method G1<T>(a: T): int where T: IAsyncDisposable
+    return 1;
+  end G1;
+  public static method G2<T>(a: T): int where T: IEnumerator<int>
+    return 1;
+  end G2;
+end H;
 public class Program
   public static method Main(): int
-    var a: A<Object>? := null;
-    var b: B<Object>? := null;
-    Console.WriteLine("ok");
+    var a1: A1<Object>? := null;
+    var a2: A2<Object>? := null;
+    var a3: A3<Object>? := null;
+    var a4: A4<Object>? := null;
+    var a5: A5<Object>? := null;
+    var a6: A6<Object>? := null;
+    var a7: A7<Object>? := null;
+    var a8: A8<Object>? := null;
+    var a9: A9<Object>? := null;
+    var x: Object := 1;
+    Console.WriteLine(H.G1<Object>(x));
+    Console.WriteLine(H.G2<Object>(x));
+    Console.WriteLine(H.F<Object, IAsyncDisposable>(x));
     return 0;
   end Main;
 end Program;
@@ -168,7 +217,9 @@ end Program;
 
 // The ASan leg's program: the admitted generic, exercised 200 times, so a
 // per-iteration leak cannot hide under the sanitizer's noise. The stdout and
-// the exit code are asserted.
+// the exit code are asserted. Each iteration really INSTANTIATES the generic at
+// `Object` (`new C<Object>()`): a bare `var c: C<Object>? := null;` names the
+// type but constructs nothing, so it would exercise no instantiation.
 constexpr const char* kLoopRepro = R"(module M;
 public class C<T> where T: IDisposable
   public method Use(t: T): int
@@ -180,8 +231,9 @@ public class Program
     var total := 0;
     var i := 0;
     while i < 200 do
-      var c: C<Object>? := null;
-      total := total + 1;
+      var c := new C<Object>();
+      var o: Object := i;
+      total := total + c.Use(o);
       i := i + 1;
     end;
     Console.WriteLine(total);
@@ -189,6 +241,9 @@ public class Program
   end Main;
 end Program;
 )";
+
+// The §14.2 *Constraints* diagnostic.
+constexpr const char* kConstraint = "does not satisfy the constraint";
 
 // Every diagnostic the harness produced, concatenated — the sanitizer report
 // the AOT harness embeds in the diagnostic message when ASan / LSan fires.
@@ -256,19 +311,40 @@ BEZEL_TEST(type_arg_object_disposal_family_bound_10596,
 }
 
 // ---------------------------------------------------------------------------
-// Row 3 — the WHOLE built-in DISPOSAL FAMILY: `Object` is admitted at
-// `IAsyncDisposable` and at `IEnumerator<int>` too (stdlib §2.10; §14.2
-// rule 1's implicit class conformance is the family's closure).
+// Row 3 — the REST of the built-in disposal family stays REFUSED for `Object`:
+// §14.2 rule 1's implicit clause names `IDisposable` ALONE, and `Object` (§8.1)
+// lists no interface, so it conforms to none of `IAsyncDisposable`,
+// `IEnumerator<T>`, `IAsyncEnumerator<T>` nor the six `IOwning*` heads. One
+// program reads all three §14.2 arms that exempt `Object` at `IDisposable`:
+// the type-NAMING site (all nine heads), the type-argument CALL site and the
+// §14.2 *type-parameter bounds* form.
 //
-// Before the fix: both were REFUSED.
+// GREEN on the BASE r30-c1 (which refuses `Object` there, correctly) and RED on
+// the first form of #10596 (c880c23ed), which admitted all of them: this is
+// the boundary control of the narrowing (lane contract §7: one of at most two
+// in this suite), red under that plausible wrong fix.
 // ---------------------------------------------------------------------------
 BEZEL_TEST(type_arg_object_disposal_family_bound_10596,
-           the_whole_disposal_family_admits_object) {
-    const JitResult r = runAot(kDisposalFamilyRepro);
-    BEZEL_EXPECT_TRUE(r.ran);
-    BEZEL_EXPECT_EQ(r.exitCode, 0);
-    BEZEL_EXPECT_EQ(r.stdoutText, "ok\n");
-    BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
+           the_rest_of_the_disposal_family_refuses_object) {
+    const JitResult r = runAot(kRestOfFamilyRepro);
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
+    // 9 naming-site + 2 call-site + 1 type-parameter-bound diagnostics.
+    BEZEL_EXPECT_EQ(bezel::test::diagnosticMessageCount(r, kConstraint), 12);
+    for (const char* head :
+         {"IAsyncDisposable", "IEnumerator<int>", "IAsyncEnumerator<int>",
+          "IOwningEnumerator<K>", "IOwningList<K>", "IOwningCollection<K>",
+          "IOwningEnumerable<K>", "IOwningAsyncEnumerable<K>",
+          "IOwningAsyncEnumerator<K>"}) {
+        const std::string want = std::string("type argument `Object` does not "
+                                             "satisfy the constraint `where T: ") +
+                                 head + "` (§14.2)";
+        BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, want.c_str()));
+    }
+    // the call site and the type-parameter-bound form
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, ":45:23: "));
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, ":46:23: "));
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, ":47:23: "));
 }
 
 // ---------------------------------------------------------------------------

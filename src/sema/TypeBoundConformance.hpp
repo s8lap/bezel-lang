@@ -294,7 +294,9 @@ StdlibValueBuiltinIfaceConformance stdlibValueBuiltinConformsToBuiltinIface(
 // (`PrimitiveType::Object`, TypeRef.hpp) — the spec declares it a CLASS
 // (§8.1: `public class Object`), so rule 1 decides it, not rule 5:
 //
-//   * `Conforms` — the bound names the built-in DISPOSAL FAMILY: "T is a class
+//   * `Conforms` — the bound names `IDisposable` ALONE (narrow #10596: the
+//     implicit clause names that head only, not the rest of the disposal
+//     family, which `Object` does not list): "T is a class
 //     that … conforms implicitly — every class conforms to `IDisposable`
 //     without listing it" (§28.2), and stdlib §2.10 states the bound as one:
 //     "The constraint `where T: IDisposable` admits every class …". `Object`
@@ -312,8 +314,7 @@ StdlibValueBuiltinIfaceConformance stdlibValueBuiltinConformsToBuiltinIface(
 // names: §14.2's rule asks the CANDIDATE, and `Object` is a candidate that
 // conforms to nothing.
 //
-// So `Object` is judged by the SAME predicate as a user-declared class, and
-// the two §14.2 sites read the same answer for it.
+// The two §14.2 sites read the same answer for `Object`.
 //
 // THE BUILT-IN INTERFACE HIERARCHY. §14.2 rule 1 admits a class that "lists I
 // (or any interface extending I) in its inheritance clause" — and the

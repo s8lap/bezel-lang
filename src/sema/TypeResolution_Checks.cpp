@@ -14565,8 +14565,9 @@ static bool candidateDeclaresBuiltinIfaceMembers(const TypeSymbol* decl) {
 // "T is a class that … conforms implicitly — every class conforms to
 // `IDisposable` without listing it" (§28.2), and stdlib §2.10 states the
 // bound as one ("The constraint `where T: IDisposable` admits every class
-// …"). So `Object` conforms to the built-in DISPOSAL FAMILY, exactly as a
-// user-declared class does; every OTHER head is #10595's question.
+// …"). So `Object` conforms to `IDisposable` — and to that head ALONE: the
+// implicit clause names `IDisposable` only, so every OTHER head (the rest of
+// the disposal family included) is refused as #10595 decides it.
 //
 // WHAT IS NOT CHECKED HERE, AND WHY. §14.2 rule 2 also requires the record to
 // "declare matching members" — the member-shape half of the rule, which no
@@ -14620,9 +14621,9 @@ DeclLessBuiltinIfaceConformance candidateConformsToDeclLessBuiltinIface(
     // class conforms to `IDisposable` without listing it" (§28.2), and stdlib
     // §2.10 states the bound as one: "The constraint `where T: IDisposable`
     // admits every class ...". `Object` is a class, so it conforms to the
-    // built-in DISPOSAL FAMILY, exactly as a user-declared class does (the
-    // `ast::TypeDeclKind::Class` arm below). A NULLABLE `Object?` satisfies no
-    // type bound (§14.2) and stays deferred.
+    // `IDisposable`; the implicit clause names that head ALONE (narrow
+    // #10596), so the rest of the disposal family is refused below. A NULLABLE
+    // `Object?` satisfies no type bound (§14.2) and stays deferred.
     //
     // §8.7 *`Dispose` is not on `Object`* is a SEPARATE question and does not
     // make `Object` a non-conformer: the member-shape half of the conformance
@@ -14630,7 +14631,9 @@ DeclLessBuiltinIfaceConformance candidateConformsToDeclLessBuiltinIface(
     // `T := Object` has no witness — read at the instantiation, not here.
     if (arg->kind == TypeRef::Kind::Primitive &&
         arg->primitive == PrimitiveType::Object && !arg->nullable) {
-        if (common::isBuiltinDisposalFamilyHead(head))
+        // narrow #10596 (§14.2 rule 1, v0.361): the implicit clause names
+        // `IDisposable` ALONE, not the whole disposal family.
+        if (head == "IDisposable")
             return DeclLessBuiltinIfaceConformance::Conforms;
         // The SERIALIZATION vocabulary (`ISerializable` / `IDeserializable`)
         // is UNCHANGED by #10595: `Object` stays deferred (admitted) there, as
@@ -14650,8 +14653,8 @@ DeclLessBuiltinIfaceConformance candidateConformsToDeclLessBuiltinIface(
         // ROOT CLASS: rule 1 reads its inheritance clause (§8.1 lists none) and
         // rule 5 reads its standard-library declaration (stdlib §9 declares no
         // `Object` record, so that declaration lists no interface), so it
-        // conforms to NO declaration-less built-in interface outside the
-        // disposal family.
+        // conforms to NO declaration-less built-in interface but
+        // `IDisposable`.
         //
         // The two §14.2 sites read this ONE answer, so the naming site and the
         // type-argument CALL site cannot drift: `C<Object>` at
@@ -16814,9 +16817,10 @@ void Resolver::checkOneConstraint(SourceLocation useSite,
         // compiler models it as a PRIMITIVE lookup key
         // (`PrimitiveType::Object`, TypeRef.hpp), but the spec declares it a
         // CLASS (§8.1: `public class Object`) and rule 1 admits every class to
-        // the built-in DISPOSAL FAMILY implicitly ("every class conforms to
-        // `IDisposable` without listing it", §28.2; stdlib §2.10). So a
-        // NON-NULLABLE `Object` is judged by the SHARED predicate
+        // `IDisposable` implicitly ("every class conforms to
+        // `IDisposable` without listing it", §28.2; stdlib §2.10) — that head
+        // ALONE (narrow #10596). So a NON-NULLABLE `Object` at `IDisposable`
+        // is judged by the SHARED predicate
         // (`candidateConformsToDeclLessBuiltinIface`, sema/
         // TypeBoundConformance.hpp), which answers CONFORMS for it there —
         // the ONE answer the type-argument CALL site reads too, so the two
@@ -16826,8 +16830,17 @@ void Resolver::checkOneConstraint(SourceLocation useSite,
         // argument satisfies NO type bound (§14.2 case 2, #10107). The
         // nullable check above already refused it on this site; the clause
         // keeps the two sites' arms textually the same.
+        //
+        // narrow #10596 (§14.2 *Interface conformance* rule 1, v0.361): the
+        // implicit clause names `IDisposable` ALONE ("every class conforms to
+        // `IDisposable` without listing it"), so the exemption is the
+        // `IDisposable` head only. `IAsyncDisposable`, `IEnumerator<T>`,
+        // `IAsyncEnumerator<T>` and the `IOwning*` heads stay refused for
+        // `Object`: it lists none of them.
         const bool objIsClass =
-            arg && arg->primitive == PrimitiveType::Object && !arg->nullable;
+            arg && arg->primitive == PrimitiveType::Object && !arg->nullable &&
+            bound->kind == TypeRef::Kind::Named &&
+            bound->headName() == "IDisposable";
         if (arg->kind == TypeRef::Kind::Primitive &&
             !objIsClass &&
             bound->kind == TypeRef::Kind::Named && !bound->declaration &&
@@ -16944,7 +16957,7 @@ void Resolver::checkOneConstraint(SourceLocation useSite,
         // verdict the SYNTHESIZED comparison family already gives it
         // (#10472), and the same spelling.
         //
-        // The DISPOSAL FAMILY is the one exception, and it is #10596's:
+        // `IDisposable` is the one exception, and it is #10596's:
         // rule 1's implicit clause admits every CLASS to `IDisposable`
         // ("every class conforms to `IDisposable` without listing it", §28.2;
         // stdlib §2.10), so `Object` CONFORMS there.

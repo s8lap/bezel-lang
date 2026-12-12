@@ -522,16 +522,20 @@ static bool bareBoundSubstitutionRejects(const TypeRef* arg,
     // those primitives — the compiler models it as a PRIMITIVE lookup key
     // (`PrimitiveType::Object`, TypeRef.hpp), but the spec declares it a
     // CLASS (§8.1: `public class Object`), and rule 1 admits every class to
-    // the disposal family implicitly ("every class conforms to `IDisposable`
-    // without listing it", §28.2; stdlib §2.10). A substitution S satisfies
+    // `IDisposable` implicitly — that head alone, narrow #10596 ("every class
+    // conforms to `IDisposable` without listing it", §28.2; stdlib §2.10). A
+    // substitution S satisfies
     // `where T: U` when it "is a subtype of the substitution for U — identical,
     // a subclass, or an interface conformance", and `Object` IS an interface
     // conformance of `IDisposable` — so it is not rejected here.
     if (u->kind == TypeRef::Kind::Named && !u->declaration && !u->nullable &&
         primitiveNeverConformsToBuiltinIface(u->headName())) {
+        // narrow #10596 (§14.2 rule 1, v0.361): only the `IDisposable` head
+        // is implicit for a class; `Object` stays refused at the others.
         if (argPrim)
             return arg->primitive != PrimitiveType::None &&
-                   arg->primitive != PrimitiveType::Object;
+                   !(arg->primitive == PrimitiveType::Object &&
+                     u->headName() == "IDisposable");
         return arg->kind == TypeRef::Kind::Named && arg->declaration &&
                (arg->declaration->kind == ast::TypeDeclKind::Record ||
                 arg->declaration->kind == ast::TypeDeclKind::Enum);
@@ -12650,10 +12654,10 @@ void ExprTC::checkGenericMethodConstraints(
                 // (`PrimitiveType::Object`, TypeRef.hpp), but
                 // the spec declares it a CLASS (§8.1: `public
                 // class Object`) and rule 1 admits every class
-                // to the built-in DISPOSAL FAMILY implicitly
-                // ("every class conforms to `IDisposable`
+                // to `IDisposable` implicitly (that head ALONE,
+                // narrow #10596; "every class conforms to `IDisposable`
                 // without listing it", §28.2; stdlib §2.10). So
-                // a NON-NULLABLE `Object` is judged by the SHARED
+                // a NON-NULLABLE `Object` at `IDisposable` is judged by the SHARED
                 // predicate (`candidateConformsToDeclLessBuiltinIface`,
                 // sema/TypeBoundConformance.hpp) — the ONE answer
                 // the type NAMING site reads too — which
@@ -12663,10 +12667,17 @@ void ExprTC::checkGenericMethodConstraints(
                 // nullable type argument satisfies NO type bound
                 // (§14.2 case 2, #10107), and at a declaration-less
                 // bound this arm is where that refusal lands.
+                //
+                // narrow #10596 (§14.2 *Interface conformance* rule 1,
+                // v0.361): the implicit clause names `IDisposable` ALONE, so
+                // the exemption is the `IDisposable` head only; every other
+                // disposal-family head stays refused for `Object`.
                 const bool objIsClass =
                     argRef &&
                     argRef->primitive == PrimitiveType::Object &&
-                    !argRef->nullable;
+                    !argRef->nullable && bound &&
+                    bound->kind == TypeRef::Kind::Named &&
+                    bound->headName() == "IDisposable";
                 if (argRef->kind ==
                         TypeRef::Kind::Primitive &&
                     !objIsClass &&
@@ -12762,7 +12773,7 @@ void ExprTC::checkGenericMethodConstraints(
                 // family already gives it (#10472), and the same
                 // spelling.
                 //
-                // The DISPOSAL FAMILY is the one exception, and it is
+                // `IDisposable` is the one exception, and it is
                 // #10596's: rule 1's implicit clause admits every
                 // CLASS to `IDisposable` ("every class conforms to
                 // `IDisposable` without listing it", §28.2; stdlib
