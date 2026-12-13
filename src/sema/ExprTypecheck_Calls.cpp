@@ -50567,8 +50567,13 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                     // to the §3.4 "no static method" diagnostic. (Codegen lowers
                     // the call alongside bool.Parse / bool.TryParse.)
                     if (mbr == "ParseOrNull") {
-                        ctx_.setExprType(&ma, ctx_.primitiveTypeRef(
-                            PrimitiveType::Bool, /*nullable=*/true));
+                        // §27.6 (v0.361): a reference's formed type is the
+                        // callee's own signature read as a function type, so
+                        // `bool.ParseOrNull` as a reference is
+                        // `(string) -> bool?` — NOT the scalar `bool?`.
+                        methodRef({ctx_.primitiveTypeRef(PrimitiveType::String)},
+                                  ctx_.primitiveTypeRef(PrimitiveType::Bool,
+                                                     /*nullable=*/true));
                         return;
                     }
                 }
@@ -50587,8 +50592,12 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                         return;
                     }
                     if (mbr == "ParseOrNull") {
-                        ctx_.setExprType(&ma, ctx_.primitiveTypeRef(
-                            PrimitiveType::Char, /*nullable=*/true));
+                        // §27.6 (v0.361): as a reference, `char.ParseOrNull` is
+                        // `(string) -> char?` — the callee's own signature read
+                        // as a function type, not the scalar `char?`.
+                        methodRef({ctx_.primitiveTypeRef(PrimitiveType::String)},
+                                  ctx_.primitiveTypeRef(PrimitiveType::Char,
+                                                     /*nullable=*/true));
                         return;
                     }
                 }
@@ -50625,9 +50634,12 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                     // radix or span duals"); the §5.1 argument gate owns the
                     // argument's type (the registry's row for every one of
                     // these heads declares exactly `ParseOrNull(s: string)`).
+                    // §27.6 (v0.361): as a reference, `T.ParseOrNull` is
+                    // `(string) -> T?` — the callee's own signature read as a
+                    // function type, not the scalar `T?`.
                     if (mbr == "ParseOrNull") {
-                        ctx_.setExprType(&ma, ctx_.primitiveTypeRef(
-                            pt, /*nullable=*/true));
+                        methodRef({ctx_.primitiveTypeRef(PrimitiveType::String)},
+                                  ctx_.primitiveTypeRef(pt, /*nullable=*/true));
                         return;
                     }
                 }
@@ -50650,9 +50662,12 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                     // shape"; §5.9 of the codegen document lists
                     // `ParseOrNull` for both. String input only (§9.2
                     // declares no span form of it).
+                    // §27.6 (v0.361): as a reference, `T.ParseOrNull` is
+                    // `(string) -> T?` — the callee's own signature read as a
+                    // function type, not the scalar `T?`.
                     if (mbr == "ParseOrNull") {
-                        ctx_.setExprType(&ma, ctx_.primitiveTypeRef(
-                            pt, /*nullable=*/true));
+                        methodRef({ctx_.primitiveTypeRef(PrimitiveType::String)},
+                                  ctx_.primitiveTypeRef(pt, /*nullable=*/true));
                         return;
                     }
                 }
@@ -50670,9 +50685,12 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                     // where `decimal.Parse(s)` raises (FormatException for the
                     // §9.3 grammar, ParseRangeException for the range), and
                     // the parsed value otherwise. String input only.
+                    // §27.6 (v0.361): as a reference, `decimal.ParseOrNull` is
+                    // `(string) -> decimal?` — the callee's own signature read
+                    // as a function type, not the scalar `decimal?`.
                     if (mbr == "ParseOrNull") {
-                        ctx_.setExprType(&ma, ctx_.primitiveTypeRef(
-                            pt, /*nullable=*/true));
+                        methodRef({ctx_.primitiveTypeRef(PrimitiveType::String)},
+                                  ctx_.primitiveTypeRef(pt, /*nullable=*/true));
                         return;
                     }
                 }
