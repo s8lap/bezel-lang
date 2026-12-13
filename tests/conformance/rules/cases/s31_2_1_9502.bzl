@@ -10,6 +10,7 @@
 //! notes: Harvested from the r45-m47-ff1
 //!   (admit_cause_is_interface_catch_arm_binding) review (corpus-candidates).
 module Conf;
+import System.Threading;
 // trace: TimeoutException is declared `TimeoutException: Exception, IFailure` (stdlib TimeoutException), so
 //   the arm `var f: IFailure` takes it and binds f at Exception; new Exception("w", f) chains it as a cause
 //   (31.2.1): CauseChain.Count = 1 per iteration, 200 iterations = 200.

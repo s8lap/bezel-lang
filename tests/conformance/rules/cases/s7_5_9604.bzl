@@ -9,6 +9,7 @@
 //! stdout: a
 //! notes: Harvested from rev-m108 (s7_5_CAND2).
 module Conf;
+import System.IO;
 // trace: w1 is Console.Out (non-null): w1?.Write(s) performs the access and writes "a". w2 is
 //   null: w2?.Write(t) returns null and performs nothing, so "b" is never written. Output "a".
 

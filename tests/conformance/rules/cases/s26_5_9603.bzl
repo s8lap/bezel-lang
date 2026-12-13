@@ -11,6 +11,7 @@
 //!   type (section 8.1), so a heap class from the standard library with no member Xyz takes
 //!   the Object extension's.
 module Conf;
+import System.Threading;
 // trace: Mutex, CancellationTokenSource and AtomicInteger<int> are classes with no instance member
 //   named Xyz, so rule 1 does not commit instance resolution. Rule 2 searches extension blocks
 //   on the receiver's type, base types (Object) or interfaces, so extension Object supplies

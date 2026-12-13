@@ -11,6 +11,7 @@
 //! notes: Harvested from rev-m77 (rev_m77_c; #10529). The extension Cancel returns 77 and would
 //!   not cancel, so a mis-resolved call leaves IsCancellationRequested False.
 module Conf;
+import System.Threading;
 // trace: CancellationTokenSource declares an instance method Cancel (stdlib listing), so instance
 //   resolution is committed for the name Cancel and the extension Object.Cancel is never
 //   consulted. c.Cancel() runs the declared Cancel, after which IsCancellationRequested is
