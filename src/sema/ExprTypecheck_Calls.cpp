@@ -10282,10 +10282,12 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
 bool ExprTC::checkGenericRefOutExactUnification(const ast::CallExpr& ce,
                                                 const ast::MethodDecl* md) {
     if (!md || md->genericParams.empty()) return false;
+    // The ONE predicate for the `ref`/`out` argument-modifier family
+    // (ExprTypecheck_impl.hpp): this channel's binding sites and the call's
+    // own phase-1 binding must agree on which spellings name a location, so
+    // they read the SAME predicate.
     auto isRefOutMod = [](std::string_view m) {
-        return m == "ref" || m == "out" || m == "out var" ||
-               m == "out using var" || m == "out owned var" ||
-               m == "out owned";
+        return ExprTC::isRefOutArgModifier(m);
     };
     // Fast bail: no ref/out parameter at all — §14.5's ref/out exactness
     // rule has nothing to check for this call.
@@ -10355,8 +10357,35 @@ bool ExprTC::checkGenericRefOutExactUnification(const ast::CallExpr& ce,
             if (argTy && argTy->kind == TypeRef::Kind::Primitive &&
                 argTy->primitive == PrimitiveType::Object && argTy->nullable)
                 continue;
+            // fix #10450 (#10476) (§22.6 *The argument's static type* /
+            // §14.5 phase 1, v0.361): this channel builds the call's OWN
+            // type-argument substitution, so it must bind a §7.4-NARROWED
+            // read the SAME way the call's own phase-1 binding binds it —
+            // at the argument's §22.6 STATIC TYPE, which for a narrowed read
+            // is its NON-nullable type ("a read of a binding §7.4 has
+            // narrowed non-null is of its non-nullable type").
+            //
+            // WITHOUT IT the two channels DISAGREE about one type parameter:
+            // this channel bound the DECLARED type (`int?`) while the call's
+            // own inference bound the narrowed read's static type (`int`).
+            // MEASURED: a legal call is REFUSED — `Pair<T>(ref a: T, b: T)`
+            // called with `ref a` (an `int` location) and a narrowed
+            // `b: int?`: both bindings are `int` (§22.6), so §14.5
+            // *Agreement* holds, yet this channel compared the DECLARED
+            // `int?` against the `int` and reported a disagreement.
+            //
+            // A `ref`/`out` argument names the binding's declared location
+            // (§22.6, §22.3), so the §22.6 static-type rule does NOT apply
+            // there — the SAME `isRefOutArgModifier` predicate the call's own
+            // phase-1 binding uses. (A `ref` argument also INVALIDATES the
+            // narrowing of the binding it names (§7.4), so a narrowed read
+            // passed at another position of the SAME call is not narrowed
+            // there either — that is the §7.4 rule, not this one.)
+            const ast::Expr* peelExpr =
+                isRefOutArgModifier(amod) ? nullptr : ce.args[pi].value.get();
             unifyArgSubst(md->params[pi].type.get(), argTy, gpNames, subst,
-                          &conflicts);
+                          &conflicts, /*bindFunctionReturnSlot=*/true,
+                          peelExpr);
         }
         if (!conflicts.empty()) {
             for (std::string_view cnm : conflicts) {
