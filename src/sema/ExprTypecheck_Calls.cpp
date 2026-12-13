@@ -1017,11 +1017,31 @@ std::string closedValueSurfaceMemberReason(const TypeRef* recvTy,
 //
 // The lists are the stdlib declaration blocks transcribed mechanically (every
 // `method|property <Name>` under the block's head; operators are not named
-// members). Always admitted, and so never answered here: §8.1's universal
-// members (`ToString`, `Equals`, `GetHashCode`, `GetType`, `ReferenceEquals`)
-// and `Dispose` — on the two classes it is §8.7's generated member (§2.7 names
-// `Random`'s no-op `Dispose`), and on the records codegen's own "`Dispose` on
-// built-in type ... produced no value" reject already answers it.
+// members).
+//
+// fix #10684 (§8.7, §26.5 rule 2, v0.361): the universal-member exemption
+// above this table was ONE LIST for EVERY head and EVERY receiver, and it was
+// over-broad. It is now split by the RECEIVER'S KIND.
+//
+//   * `Dispose` — §8.7 (v0.361): "`Dispose()` is class-only. The compiler
+//     generates `IDisposable` on every non-static class. Static classes,
+//     records, enums, choices, primitives, and inline arrays do not implement
+//     `IDisposable`." So `Dispose` is an INSTANCE member of a class type and
+//     of nothing else, and §26.5 rule 2 (v0.361) says a TYPE NAME supplies
+//     it to no spelling at all: "Through a type name (§2.7 rule 1) the chain
+//     resolves against the type's nested types, enum constants and static
+//     members, declared or inherited — and a call or read `T.M` that none of
+//     them supplies names no member and is the same compile error: an
+//     instance method of the name does not supply it, there being no
+//     receiver."
+//
+// The comment this replaces claimed the `Dispose` half was justified because
+// "on the records codegen's own '`Dispose` on built-in type ... produced no
+// value' reject already answers it". That claim is FALSE as measured: the
+// codegen backstop fires only on a VALUE receiver and only for some heads
+// (`IntPtr.Zero.Dispose()` gets it; `Guid.Empty.Dispose()` gets NOTHING —
+// exit 0, no diagnostic), and the TYPE-NAME spelling never reaches codegen
+// at all.
 //
 // Each row carries the stdlib revision its block was transcribed at, so a row
 // added later cites the revision it was read at (the surface is a property of
@@ -1031,11 +1051,32 @@ std::string closedValueSurfaceMemberReason(const TypeRef* recvTy,
 // empty string when `head` is not one of these built-ins or `mbr` is on it.
 // The caller decides that the receiver IS the built-in (never a user type
 // that shadows the name) and that no §26.5 extension declares `mbr`.
+//
+// `typeNameReceiver` says whether the receiver is the head's TYPE NAME
+// (`Guid.Dispose` — §26.5 rule 2's "through a type name") or a VALUE of it
+// (`guid.Dispose`). The caller decides it, because it is what tells a type
+// name from a value: a member a type name supplies and a member a value
+// supplies are not the same set (§26.5 rule 2 against §8.1 / §8.7).
 std::string builtinRecordSurfaceReason(std::string_view head,
-                                       std::string_view mbr) {
+                                       std::string_view mbr,
+                                       bool typeNameReceiver) {
+    // §8.1's universal INSTANCE members — `ToString`, `Equals`, `GetHashCode`,
+    // `GetType` — are members of every type, so a VALUE receiver reaches them
+    // and a TYPE NAME does not (§26.5 rule 2: "an instance method of the name
+    // does not supply it, there being no receiver"). The #10542 refusal
+    // already draws the type-name half, so they stay admitted here.
     if (mbr == "ToString" || mbr == "Equals" || mbr == "GetHashCode" ||
-        mbr == "GetType" || mbr == "ReferenceEquals" || mbr == "Dispose")
+        mbr == "GetType" || mbr == "ReferenceEquals")
         return {};
+    // fix #10684 (§8.7, §26.5 rule 2, v0.361): `Dispose` is class-only and
+    // an INSTANCE member (§8.7), so a TYPE NAME supplies it to NO head.
+    //
+    // A VALUE receiver keeps the exemption: §8.7's generated `Dispose()` IS
+    // a member of a class type's instance surface (`new Random().Dispose()`),
+    // and the RECORD value's half — §8.7's class-only rule on a record
+    // receiver — is issue #7022's own open question, which this table does
+    // not answer.
+    if (mbr == "Dispose" && !typeNameReceiver) return {};
     struct Surface {
         std::string_view head;
         std::string_view section;
@@ -43397,7 +43438,37 @@ std::string ExprTC::builtinClosedRecordMemberReason(const ast::Expr* target,
                "§3.1, v0.350) but is not yet implemented by this "
                "compiler, so a read is refused rather than degraded to a "
                "zero value";
-    std::string reason = builtinRecordSurfaceReason(head, mbr);
+    // fix #10684 / #10685 (§26.5 rule 2, §8.7, v0.361): the receiver's KIND
+    // — a TYPE NAME or a VALUE of the built-in. §26.5 rule 2's question is
+    // the type name's ("Through a type name (§2.7 rule 1) the chain resolves
+    // against the type's nested types, enum constants and static members"),
+    // and §8.7's `Dispose` and §8.1's `ReferenceEquals` answer it
+    // differently from the value's — so the closed-surface table must be told
+    // which receiver it is asked about.
+    //
+    // The discriminator is the receiver's SYMBOL, the same one
+    // `resolveMemberAccess` reads for its own `receiverIsTypeName`: a TYPE
+    // NAME carries a type symbol (a built-in class stub, a nested type) or a
+    // type ALIAS, while a VALUE carries a local, a parameter, a field or a
+    // property symbol.
+    //
+    // The FFI-boundary value types reach a program as a bare identifier that
+    // sema stamps NOTHING on (no symbol, no type — #10609's own record), so
+    // their type-name spelling is recognised by the identifier's own name
+    // (`builtinClosedRecordHead`'s symbol-less arm) and the absence of both a
+    // symbol and a type is what tells it apart here.
+    bool typeNameReceiver = false;
+    if (target) {
+        Symbol* recvSym = ctx_.exprSymbol(*target);
+        if (dynamic_cast<TypeSymbol*>(recvSym) ||
+            dynamic_cast<NestedTypeSymbol*>(recvSym) ||
+            dynamic_cast<TypeAliasSymbol*>(recvSym))
+            typeNameReceiver = true;
+        else if (!recvSym && !ctx_.exprType(*target))
+            typeNameReceiver = true;
+    }
+    std::string reason =
+        builtinRecordSurfaceReason(head, mbr, typeNameReceiver);
     if (reason.empty()) return {};
     // fix #7951 (§26.5 rule 2, v0.350): only an extension block whose head
     // is applicable to this receiver excuses the name.
