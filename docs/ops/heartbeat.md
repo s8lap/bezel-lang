@@ -325,16 +325,16 @@ proof-must-be-able-to-fail rule, and the 2056 recovery. Read it THERE, not here.
      day was **0**.
 
 
-## R46 (2026-12-13 → 2026-12-15) — the MiniMax-only instance (pool 7, harness-dispatched)
+## R46 (2026-12-13 → 2026-12-15) — the MiniMax-only instance (pool 4 as of 2026-12-14, harness-dispatched)
 
 **This instance continues R45's staging ref `r30-c1` and inherits R44's MiniMax-only pattern with
 four differences. Three are this run's owner's decisions of 2026-12-13 (the pool size, the lane
 mechanism, the campaign scope); the fourth is the standing gate cadence. None of them is a new
 rule — a later run follows the standing rule unless its own owner says otherwise.**
 
-1. **The pool is 7 MiniMax-M3.1-Flash lanes — producers AND reviewers.** The owner's directive of
-   2026-12-13 sets the pool at **7** (R44 ran 4) and says every model in the run is the same
-   MiniMax M3.1 Flash. **A MiniMax verdict is a pick verdict in this run.** This overrides
+1. **The pool is 4 MiniMax-M3.1-Flash lanes — producers AND reviewers.** The owner's directive of
+   2026-12-13 set the pool at **7**; the owner's directive of **2026-12-14** lowered it to **4** and
+   every model in the run is the same MiniMax M3.1 Flash. **A MiniMax verdict is a pick verdict in this run.** This overrides
    `CLAUDE.md`'s "OpenCode lanes are PRODUCERS ONLY" for this run, the same override R44
    recorded.
 2. **THE LANE MECHANISM IS THE HARNESS `Agent` TOOL, NOT `scripts/lane_dispatch.sh`.** The
@@ -381,8 +381,8 @@ RECORDED, not hidden.**
 - **Coordinator scratch:** `/var/tmp/bezel-scratch/r46-coord/` — `STATE.md` is the authoritative
   run log, `briefs/` holds the lane briefs, `logs/` holds the handbacks and review reports.
 - **Parked work:** `/var/tmp/bezel-scratch/r46-coord/parked-uniform-plus-one.tsv`.
-- **Heartbeat:** a **CronCreate** job, id **`1fc82fec`**, at `7,27,47 * * * *`, session-only,
-  **the run ends 2026-12-15 01:30 NZDT**.
+- **Heartbeat:** a **CronCreate** job, id **`ed7cdada`**, at `7,27,47 * * * *`, session-only,
+  **the run ends 2026-12-15 16:00 NZDT** (the owner's 2026-12-14 directive extended R46's end from 01:30 to 16:00 the same day).
 - **Out of scope:** the **#9543** campaign (`campaign:uniform-plus-one`) — no issue, lane,
   review or pick of a #9543 commit, and **never touch `/mnt/fast/worktrees/r44-w10`**.
 
@@ -393,13 +393,13 @@ HEARTBEAT for the R46 Bezel run (continues R45's staging ref r30-c1). STATUS CHE
 
 Every tick, in this order - NEVER report-and-stop:
 
-1. STATUS. Run `scripts/run_status.sh --claims /var/tmp/bezel-scratch/r46-coord/claims.tsv --pool 7` FROM THE STAGING WORKTREE (/mnt/fast/worktrees/r28-staging) - the main checkout's scripts print the RAW closable figure. Read the table and every ACTION line.
-2. COUNT. The pool target is 7 LIVE lanes. A lane whose last claims.tsv row is `live` is a CLAIM, not an agent - the measurement is the agent list (ListAgents) reconciled against the ledger (phantom = live row with no agent; unrecorded = a running agent with no live row). scripts/live_lanes.py exits 3 on a mismatch.
-3. REKINDLE. If fewer than 7 lanes are live, DISPATCH lanes IN THE SAME TICK - pairs, staggered, never the whole pool in one burst. A lane that dies counts as a slot that freed. Refill priority: (a) a PRODUCER'S REVIEWER first (a producer's handback frees its slot for its reviewer), (b) REVIEW of landed-but-unpicked in-scope work, (c) new producers on unclaimed open issues that are NOT campaign:uniform-plus-one.
+1. STATUS. Run `scripts/run_status.sh --claims /var/tmp/bezel-scratch/r46-coord/claims.tsv --pool 4` FROM THE STAGING WORKTREE (/mnt/fast/worktrees/r28-staging) - the main checkout's scripts print the RAW closable figure. Read the table and every ACTION line.
+2. COUNT. The pool target is 4 LIVE lanes. A lane whose last claims.tsv row is `live` is a CLAIM, not an agent - the measurement is the agent list (ListAgents) reconciled against the ledger (phantom = live row with no agent; unrecorded = a running agent with no live row). scripts/live_lanes.py exits 3 on a mismatch.
+3. REKINDLE. If fewer than 4 lanes are live, DISPATCH lanes IN THE SAME TICK - pairs, staggered, never the whole pool in one burst. A lane that dies counts as a slot that freed. Refill priority: (a) a PRODUCER'S REVIEWER first (a producer's handback frees its slot for its reviewer), (b) REVIEW of landed-but-unpicked in-scope work, (c) new producers on unclaimed open issues that are NOT campaign:uniform-plus-one.
 4. THE SCOPE. The #9543 campaign (campaign:uniform-plus-one) is PARKED: no lane, no review, no pick, no issue work on it. Its landed-but-unpicked branches are listed in /var/tmp/bezel-scratch/r46-coord/parked-uniform-plus-one.tsv - leave them there. Never touch /mnt/fast/worktrees/r44-w10.
 5. PICKS. When a lane's handback has a non-author review ending in a final `VERDICT:` line, pick it with `scripts/pick_stage.sh --branch r30-c1 --pool r46 --lane <branch> --reviewer <id> --verdict ACCEPT|ACCEPT-W-NOTES --kind fix|test|bank|infra <sha>...` - ancestor first, and verify the REF (`git log -1 <branch>`; `git merge-base --is-ancestor r30-c1 <branch>`), not the SHA the handback names. Every staging commit needs a pick note; UNATTRIBUTED 0 is a gate precondition.
 6. THE MODEL. Every lane is MiniMax-M3.1-Flash, dispatched with the harness Agent tool - OpenCode lanes are FORBIDDEN by the owner's directive. Every commit's trailer is exactly `Co-Authored-By: MiniMax-M3.1-Flash <noreply@anthropic.com>`, one line, nothing else.
-7. NEVER: launch a gate, push to origin, edit the staging worktree, run the full suite, or run more than 7 lanes.
+7. NEVER: launch a gate, push to origin, edit the staging worktree, run the full suite, or run more than 4 lanes.
 
-The run ends 2026-12-15 01:30 NZDT (48 hours from 2026-12-13 02:30). ONE gate, near the end, carrying 100+ closures, is the standing cadence - but the heartbeat NEVER launches it: the coordinator does, after the pool is drained, with scripts/gate_and_push.sh, and only after scripts/pregate.sh says READY.
+The run ends 2026-12-15 16:00 NZDT (4 pm Tuesday; the owner's 2026-12-14 directive extended R46's end from 01:30 to 16:00 the same day). ONE gate, near the end, carrying 100+ closures, is the standing cadence - but the heartbeat NEVER launches it: the coordinator does, after the pool is drained, with scripts/gate_and_push.sh, and only after scripts/pregate.sh says READY. **⇒ THE POOL TARGET IS 4, NOT 7 (owner directive 2026-12-14).**
 ```
