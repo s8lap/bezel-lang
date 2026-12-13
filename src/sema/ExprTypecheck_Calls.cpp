@@ -1019,9 +1019,25 @@ std::string closedValueSurfaceMemberReason(const TypeRef* recvTy,
 // `method|property <Name>` under the block's head; operators are not named
 // members).
 //
-// fix #10684 (§8.7, §26.5 rule 2, v0.361): the universal-member exemption
-// above this table was ONE LIST for EVERY head and EVERY receiver, and it was
-// over-broad. It is now split by the RECEIVER'S KIND.
+// fix #10685 (§8.7, §11.7, v0.361): is the built-in head `head` a CLASS?
+//
+// §11.7 (v0.361) has every CLASS inherit the root's ONE static
+// `ReferenceEquals` (§8.1), and §8.7 (v0.361) gives every non-static CLASS
+// the generated `Dispose()`. The registry's method table
+// (`common::builtinDeclaredMethod`) carries the `Dispose` row for the CLASS
+// heads only -- stdlib §2.7's `Random` and stdlib §3.1's `StringBuilder` --
+// because §8.7 gives a RECORD no `Dispose` member at all ("Static classes,
+// records, enums, choices, primitives, and inline arrays do not implement
+// `IDisposable`"). So that row IS the class/record discriminator for the
+// heads this table knows.
+bool builtinHeadIsClass(std::string_view head) {
+    return common::builtinDeclaredMethod(head, "Dispose") != nullptr;
+}
+
+// fix #10684 / #10685 (§8.7, §8.1, §11.7, §8.6, §26.5 rule 2, v0.361): the
+// universal-member exemption above this table was ONE LIST for EVERY head and
+// EVERY receiver, and it was over-broad. It is now split by the RECEIVER'S
+// KIND and by the HEAD'S KIND.
 //
 //   * `Dispose` — §8.7 (v0.361): "`Dispose()` is class-only. The compiler
 //     generates `IDisposable` on every non-static class. Static classes,
@@ -1034,6 +1050,13 @@ std::string closedValueSurfaceMemberReason(const TypeRef* recvTy,
 //     them supplies names no member and is the same compile error: an
 //     instance method of the name does not supply it, there being no
 //     receiver."
+//   * `ReferenceEquals` — §8.1 (v0.361) declares it as the root's ONE
+//     static, and §11.7 (v0.361) has every CLASS inherit it ("`Object`'s
+//     static `ReferenceEquals` (§8.1) is inherited by a static class as by
+//     every class"), so a CLASS type name supplies it. A RECORD reaches
+//     `Object` by BOXING (§8.6), in an `Object`-typed position and not
+//     through an inheritance chain, so it inherits NO static — a RECORD type
+//     name supplies it NOT.
 //
 // The comment this replaces claimed the `Dispose` half was justified because
 // "on the records codegen's own '`Dispose` on built-in type ... produced no
@@ -1066,7 +1089,7 @@ std::string builtinRecordSurfaceReason(std::string_view head,
     // does not supply it, there being no receiver"). The #10542 refusal
     // already draws the type-name half, so they stay admitted here.
     if (mbr == "ToString" || mbr == "Equals" || mbr == "GetHashCode" ||
-        mbr == "GetType" || mbr == "ReferenceEquals")
+        mbr == "GetType")
         return {};
     // fix #10684 (§8.7, §26.5 rule 2, v0.361): `Dispose` is class-only and
     // an INSTANCE member (§8.7), so a TYPE NAME supplies it to NO head.
@@ -1077,6 +1100,20 @@ std::string builtinRecordSurfaceReason(std::string_view head,
     // receiver — is issue #7022's own open question, which this table does
     // not answer.
     if (mbr == "Dispose" && !typeNameReceiver) return {};
+    // fix #10685 (§8.1, §11.7, §8.6, §26.5 rule 2, v0.361): `ReferenceEquals`
+    // is §8.1's ONE static, and §11.7 has every CLASS inherit it — so a
+    // CLASS type name supplies it (`Random.ReferenceEquals(a, b)`). A RECORD
+    // reaches `Object` by BOXING (§8.6), in an `Object`-typed position and
+    // not through an inheritance chain, so it inherits NO static and its type
+    // name supplies it NOT (`Guid.ReferenceEquals(a, b)`).
+    //
+    // A VALUE receiver keeps the exemption: §22.12's static-through-an-
+    // instance rule refuses `ReferenceEquals` through a value elsewhere
+    // ("cannot call the static member `ReferenceEquals` through an instance
+    // of `Guid`").
+    if (mbr == "ReferenceEquals" &&
+        (!typeNameReceiver || builtinHeadIsClass(head)))
+        return {};
     struct Surface {
         std::string_view head;
         std::string_view section;
