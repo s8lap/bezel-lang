@@ -10790,16 +10790,113 @@ llvm::Value* Emitter::makePrimIntrinsicThunk(const ast::MemberAccessExpr& ma,
         return resolveTypeParamRef(fnTy->funcParams[i].type);
     };
 
+    // fix #10607 (§27.6 / §5.1, v0.361): the FORMATION-SITE ADAPTER plan.
+    // A built-in member reference formed at a slot that bridges a §5.1
+    // conversion gets the same adapter the user-method path records (#5208):
+    // the thunk's user-visible signature is the TARGET's, each parameter is
+    // converted from the target's type to the callee's, and the result is
+    // converted back. Without it the thunk keeps the CALLEE's own signature
+    // and the caller hands the target's representation straight to it — the
+    // #10607 reproducer: `double.IsNaN` at a `(float) -> bool` slot answered
+    // `False` for `NaN`, because the float's bits were read as a double.
+    //
+    // The plan is read from the formation sema recorded for THIS reference
+    // (`SemaContext::setMethodRefFormation`, the #5208 record). A reference
+    // with no formation keeps the callee's own signature — the ordinary case.
+    struct PrimSlotPlan {
+        MrSlotAdapt kind = MrSlotAdapt::None;
+        const sema::TypeRef* from = nullptr;  // the TARGET's type
+        const sema::TypeRef* to = nullptr;    // the CALLEE's type
+    };
+    std::vector<PrimSlotPlan> primParamPlan;
+    PrimSlotPlan primRetPlan;
+    const sema::TypeRef* formationSrc = nullptr;
+    const sema::TypeRef* formationTgt = nullptr;
+    if (const auto* mf = ctx_.methodRefFormation(ma)) {
+        formationSrc = mf->source;
+        formationTgt = mf->target;
+    }
+    if (formationSrc && formationTgt &&
+        formationSrc->kind == sema::TypeRef::Kind::Function &&
+        formationTgt->kind == sema::TypeRef::Kind::Function &&
+        formationSrc->funcParams.size() == formationTgt->funcParams.size() &&
+        formationSrc->funcParams.size() == fnTy->funcParams.size()) {
+        primParamPlan.resize(formationSrc->funcParams.size());
+        for (std::size_t i = 0; i < formationSrc->funcParams.size(); ++i) {
+            // A modifier slot is part of a function signature's identity
+            // (§27.1) and is never bridged — sema refuses such a formation
+            // before this point, so nothing to plan.
+            if (!formationSrc->funcParams[i].modifier.empty() ||
+                !formationTgt->funcParams[i].modifier.empty())
+                continue;
+            PrimSlotPlan sp;
+            // The RESOLVED types (the active monomorphization's) — the same
+            // reading the thunk's own signature takes (resolvedParamTy below),
+            // so the value handed to the conversion and the value the thunk
+            // declares have ONE type.
+            sp.from = resolveTypeParamRef(formationTgt->funcParams[i].type);
+            sp.to = resolveTypeParamRef(formationSrc->funcParams[i].type);
+            sp.kind = classifyMethodRefSlot(sp.from, sp.to);
+            if (sp.kind == MrSlotAdapt::None) continue;
+            if (sp.kind == MrSlotAdapt::Unsupported ||
+                sp.kind == MrSlotAdapt::Box) {
+                ctx_.diagnostics().report(
+                    Severity::Error, ma.span.begin,
+                    "the built-in member reference `" +
+                        std::string(ma.member) +
+                        "` needs a conversion between its parameter/return "
+                        "types and the target function type that this "
+                        "compiler cannot yet bridge with a formation-site "
+                        "adapter (\xC2\xA7""27.6 v0.361, \xC2\xA7""5.1; "
+                        "fix #10607): it would pass a value of the wrong "
+                        "representation; write a lambda that converts "
+                        "explicitly");
+                return nullptr;
+            }
+            primParamPlan[i] = sp;
+        }
+        // The RETURN slot: the callee's result becomes the target's result.
+        primRetPlan.from = resolveTypeParamRef(formationSrc->funcReturn);
+        primRetPlan.to = resolveTypeParamRef(formationTgt->funcReturn);
+        primRetPlan.kind =
+            classifyMethodRefSlot(primRetPlan.from, primRetPlan.to);
+        if (primRetPlan.kind == MrSlotAdapt::Box ||
+            primRetPlan.kind == MrSlotAdapt::Unsupported) {
+            ctx_.diagnostics().report(
+                Severity::Error, ma.span.begin,
+                "the built-in member reference `" + std::string(ma.member) +
+                    "` needs a conversion between its parameter/return types "
+                    "and the target function type that this compiler cannot "
+                    "yet bridge with a formation-site adapter (\xC2\xA7""27.6 "
+                    "v0.361, \xC2\xA7""5.1; fix #10607): it would return a "
+                    "value of the wrong representation; write a lambda that "
+                    "converts explicitly");
+            return nullptr;
+        }
+    }
+
     // Thunk signature: ret (ptr env, params…) — the closure ABI the LINQ
     // trampolines and the general function-value call site expect (fn(env, args)).
     // env is null for this static reference (no captures); the thunk ignores it.
-    llvm::Type* retTy = fnTy->funcReturn
-        ? lowerTypeRef(resolveTypeParamRef(fnTy->funcReturn))
+    //
+    // fix #10607: with a formation, the signature is the TARGET's (the
+    // adapter is the function value — §27.6: "the adapter is the function
+    // value: its formed type is the target's"), and each parameter is
+    // converted to the callee's type inside the thunk.
+    const sema::TypeRef* sigRetTy = formationTgt && formationTgt->funcReturn
+        ? formationTgt->funcReturn
+        : fnTy->funcReturn;
+    llvm::Type* retTy = sigRetTy
+        ? lowerTypeRef(resolveTypeParamRef(sigRetTy))
         : llvm::Type::getVoidTy(llvm_);
     std::vector<llvm::Type*> thunkParamTys;
     thunkParamTys.push_back(ptrTy());  // env (ignored)
     for (std::size_t i = 0; i < fnTy->funcParams.size(); ++i) {
-        const sema::TypeRef* paramTy = resolvedParamTy(i);
+        const sema::TypeRef* paramTy =
+            (i < primParamPlan.size() &&
+             primParamPlan[i].kind != MrSlotAdapt::None)
+                ? primParamPlan[i].from   // the TARGET's type
+                : resolvedParamTy(i);      // the callee's own type
         thunkParamTys.push_back(paramTy ? lowerTypeRef(paramTy) : ptrTy());
     }
     auto* thunkFnTy = llvm::FunctionType::get(retTy, thunkParamTys, false);
@@ -10810,6 +10907,15 @@ llvm::Value* Emitter::makePrimIntrinsicThunk(const ast::MemberAccessExpr& ma,
     std::pair<int, std::string> key{static_cast<int>(pt), std::string(ma.member)};
     if (isMath && !fnTy->funcParams.empty())
         key.second += "|" + typeRefIdentityKey(resolvedParamTy(0));
+    // fix #10607: a BRIDGED thunk is not the unbridged one — the target's
+    // signature is part of the key, exactly as the user-method path keys its
+    // thunk on the bridged signature (makeMethodThunk's `thunkSig`).
+    if (formationTgt) {
+        key.second += "|t:";
+        for (const auto& p : formationTgt->funcParams)
+            key.second += typeRefIdentityKey(p.type) + ",";
+        key.second += "->" + typeRefIdentityKey(formationTgt->funcReturn);
+    }
     if (auto cit = primIntrinsicThunks_.find(key);
         cit != primIntrinsicThunks_.end())
         return buildMethodClosureCell(cit->second, /*instMethod=*/false,
@@ -10872,7 +10978,18 @@ llvm::Value* Emitter::makePrimIntrinsicThunk(const ast::MemberAccessExpr& ma,
         auto argExpr = std::make_unique<ast::IdentifierExpr>();
         argExpr->name = ma.member;  // unused; the value comes from the override
         // Thunk arg 0 is env; user params start at 1.
-        exprValueOverride_[argExpr.get()] = thunk->getArg(static_cast<unsigned>(i) + 1);
+        //
+        // fix #10607: with a formation-site adapter, the thunk's incoming
+        // parameter carries the TARGET's type and the callee wants its own —
+        // convert here, before the intrinsic lowering consumes the value.
+        llvm::Value* incoming = thunk->getArg(static_cast<unsigned>(i) + 1);
+        if (i < primParamPlan.size() &&
+            primParamPlan[i].kind != MrSlotAdapt::None) {
+            const PrimSlotPlan& sp = primParamPlan[i];
+            incoming = applyMethodRefSlotAdapt(sp.kind, incoming, sp.from,
+                                               sp.to);
+        }
+        exprValueOverride_[argExpr.get()] = incoming;
         // Some intrinsic handlers (numeric Parse) inspect the arg's exprType to
         // select the string-parse branch — give the synthetic arg its param type.
         //
@@ -10900,6 +11017,11 @@ llvm::Value* Emitter::makePrimIntrinsicThunk(const ast::MemberAccessExpr& ma,
     primIntrinsicSynthCalls_.push_back(std::move(synthCall));
 
     if (!result && !retTy->isVoidTy()) result = llvm::PoisonValue::get(retTy);
+    // fix #10607 (§27.6): the RETURN slot of a formation-site adapter — the
+    // callee's result becomes the target's result.
+    if (result && primRetPlan.kind != MrSlotAdapt::None)
+        result = applyMethodRefSlotAdapt(primRetPlan.kind, result,
+                                         primRetPlan.from, primRetPlan.to);
     if (retTy->isVoidTy()) builder_.CreateRetVoid();
     else builder_.CreateRet(result);
 

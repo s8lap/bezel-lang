@@ -9871,6 +9871,45 @@ void ExprTC::checkTextWriterTypeTest(const TypeRef* operandTy,
     }
 }
 
+// fix #10607 (§27.6 / §5.1, v0.361): is this expression a BUILT-IN member
+// reference — a §27.6 FORMATION over a member that has no user declaration?
+//
+// A built-in member is NAME-RECOGNIZED: `double.IsNaN` resolves to the
+// built-in `Double.IsNaN` (stdlib §9.2), so the access carries NO
+// MethodSymbol — there is no `ast::MethodDecl` to bind one to. §27.1.1
+// (v0.361) draws the line that decides this: "forming a reference from a
+// named method against a target type may bridge any §5.1 implicit conversion
+// at a by-value slot, because the compiler synthesizes the adapter at the
+// formation site; once formed, the value obeys the narrower rule above." A
+// formation test that recognises a formation by its MethodSymbol cannot see a
+// built-in formation, so the reference is judged as an ALREADY-FORMED VALUE —
+// where §27.1.1's narrower rule holds a primitive slot INVARIANT — and a
+// widening that §27.6 admits at the formation site is REFUSED.
+//
+// The shape recognised here is the one codegen backs with the
+// primitive-intrinsic thunk (Emitter::isPrimIntrinsicMethodRef): a member
+// access over a TYPE NAME (a primitive head, `Math`, or a class type name)
+// that carries NO symbol and whose type is a FUNCTION type (sema formed it as
+// a reference VALUE). An already-formed VALUE is never one of these: a local,
+// parameter, field or property read carries its own symbol, and the
+// type-qualified property reference (`string.Length`) is a separate formation
+// (§27.6, #9811) that keeps its own path.
+static bool isBuiltinMemberReference(const SemaContext& ctx,
+                                     const ast::Expr* e) {
+    auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(e);
+    if (!ma || !ma->target) return false;
+    if (ctx.exprSymbol(*e)) return false;          // a real member symbol
+    const TypeRef* t = ctx.exprType(*e);           // sema typed it as a value
+    if (!t || t->kind != TypeRef::Kind::Function) return false;
+    auto* id = dynamic_cast<const ast::IdentifierExpr*>(ma->target.get());
+    if (!id) return false;                         // not a TYPE-NAME receiver
+    if (primitiveFromName(id->name) != PrimitiveType::None) return true;
+    if (id->name == "Math") return true;
+    // the class-type-name spelling (`K.ReferenceEquals`, #9028) — the
+    // receiver there is a TYPE name, not a value.
+    return dynamic_cast<TypeSymbol*>(ctx.exprSymbol(*id)) != nullptr;
+}
+
 void ExprTC::checkAssignable(
     TypeRef* from, TypeRef* to, SourceLocation loc, const std::string& what,
     const ast::Expr* fromExpr,
@@ -12214,13 +12253,25 @@ void ExprTC::checkAssignable(
         // that record, and takes the formation-site §5.1 slot check below
         // ("Where a slot needs a §5.1 conversion, formation synthesizes an
         // adapter, and the adapter is the function value").
+        // fix #10607 (§27.6 / §5.1, v0.361): a BUILT-IN member reference is a
+        // §27.6 FORMATION too. It carries no MethodSymbol (a primitive head
+        // has no user declaration to bind one to), so the symbol-keyed test
+        // above does not see it and the reference is judged as an
+        // ALREADY-FORMED VALUE — §27.1.1's narrower rule, where a primitive
+        // slot is INVARIANT — and a widening that §27.6 admits at the
+        // formation site is REFUSED (the #10607 reproducer: the built-in
+        // `double.IsNaN` at a `(float) -> bool` slot was refused where the
+        // identical USER reference was admitted). It is recognised by its
+        // BUILT-IN-MEMBER SHAPE instead (isBuiltinMemberReference above) —
+        // the same shape codegen backs with the primitive-intrinsic thunk.
         bool freshReferenceFormation = fromExpr &&
             (((dynamic_cast<const ast::IdentifierExpr*>(fromExpr) ||
                dynamic_cast<const ast::MemberAccessExpr*>(fromExpr) ||
                nullCondMethodRef) &&
               (dynamic_cast<MethodSymbol*>(ctx_.exprSymbol(*fromExpr)) ||
                dynamic_cast<PropertySymbol*>(ctx_.exprSymbol(*fromExpr)))) ||
-             ctx_.typeQualifiedPropertyRef(fromExpr));
+             ctx_.typeQualifiedPropertyRef(fromExpr) ||
+             isBuiltinMemberReference(ctx_, fromExpr));
         // §27.6 / fix #4978 (v0.307): default to `from`; the overload-selector
         // below may rewrite it to the chosen overload's Function TypeRef for
         // the §5.1 formation-site check, and the #1820 iterable-family fence
