@@ -468,6 +468,21 @@ def generic_call_names(code):
     return names
 
 
+def always_available_names(index, module_of_type):
+    """The names §2.3 makes available without an import.
+
+    The documented types that need no import are the always-available names
+    (spec §2.3, v0.361): the documented types that no import-requiring
+    module declares, plus the primitive type names and the language's own.
+    The types that DO live in such a module are the ones the difference
+    between this set and the whole index is made of.
+
+    The gate resolves every case against this set, so a self-test that
+    resolves against a WIDER set exercises a language the gate never runs,
+    and can be green while the gate is red (issue #10703)."""
+    return ((set(index) - set(module_of_type)) | PRIMITIVES | LANGUAGE)
+
+
 def check_source(source, index, module_of_type=None, always_available=None):
     own_types = declared_in(source)
     # A local or parameter the case declares under a documented type's name
@@ -478,9 +493,12 @@ def check_source(source, index, module_of_type=None, always_available=None):
     if always_available is None:
         # The documented types that need no import are the always-available
         # names (spec §2.3); the caller passes the set so that the corpus
-        # computes it once rather than once per case.
-        always_available = ((set(index) - set(module_of_type)) | PRIMITIVES
-                            | LANGUAGE)
+        # computes it once rather than once per case. A caller that passes
+        # NO module map gets the default set — every documented type, which
+        # is WIDER than the gate's set by the documented types that need an
+        # import (#10703). The gate's own set is `always_available_names(
+        # index, module_of_type)` with the real module map.
+        always_available = always_available_names(index, module_of_type)
     # A module qualifier (`System.Exception`, `System.Threading.Task`) is not a
     # type name: §2.3 v0.338 reaches an always-available type "by its module's
     # qualified name". Strip the qualifier, longest module first, and check the
@@ -578,8 +596,7 @@ def main(argv, base_dir=None):
     # The documented types that need no import are the always-available names
     # (spec §2.3): rule 1 finds one of them before rule 2's module qualifier
     # is consulted, so a module named after one of them is not a qualifier.
-    always_available = ((set(index) - set(module_of_type)) | PRIMITIVES
-                        | LANGUAGE)
+    always_available = always_available_names(index, module_of_type)
     cases_dir = os.path.join(base, "cases")
     expects, sections, diagnostics = {}, {}, {}
     manifest = os.path.join(base, "manifest.tsv")
