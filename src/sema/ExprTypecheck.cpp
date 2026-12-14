@@ -13993,6 +13993,117 @@ void ExprTC::checkAssignable(
             }
         }
     }
+    // fix #10722 (§5.1 "Reference conversions", §14.2 rules 1-4 and 7, §7,
+    // stdlib §2.14 / §2.15 / §9, v0.361): a value converted to one of the
+    // FOUR §2.14 HEADS — `ISerializer` and `IDeserializer` (the two AGENT
+    // surfaces, stdlib §2.14) and `ISerializable` and `IDeserializable` (the
+    // two CAPABILITY heads, stdlib §2.15).
+    //
+    // THE DEFECT. These four heads carry NO user declaration and NO
+    // TypeSymbol (the compiler mints a declaration for a closed set of
+    // built-in interfaces only — `SemaContext::isSynthesizedBuiltinInterface-
+    // Name`), so the declaration-keyed Named↔Named block above never sees the
+    // pair, and §5.1's row "a type to an interface it implements or conforms
+    // to" was never ASKED for them. MEASURED on the base: a class that
+    // declares NONE of the §2.14 members was ADMITTED at a binding whose
+    // declared type is `ISerializer` — no diagnostic at all — and the program
+    // then SEGFAULTED (exit 139) inside `bz_binser_write_string`, a NULL
+    // dispatch on a receiver that has no such member. The same shape was
+    // admitted at an argument site, at a return site and through a nullable
+    // source, and the `ISerializer` / `IDeserializer` / `ISerializable` /
+    // `IDeserializable` heads were ALL admitted — the trigger is the §2.14
+    // DECLARATION of those four, not one of them.
+    //
+    // THE QUESTION, AND THE HOUSE'S ANSWER. §14.2 rules 1-4 and 7 decide the
+    // conformance ("T is a class that lists I (or any interface extending I)
+    // in its inheritance clause, that inherits from a class which conforms to
+    // I, or that conforms implicitly"), and the house answers that question
+    // for a DECLARATION-LESS built-in interface head in exactly ONE place:
+    // `candidateConformsToDeclLessBuiltinIface` (sema/TypeBoundConformance-
+    // .hpp), the predicate the type-NAMING site and the type-argument CALL
+    // site already read (#10467 / #10531 / #10533 / #10659). This site reads
+    // the SAME answer, so the three cannot drift — it is not a second
+    // conformance engine.
+    //
+    // THE §11.2 SPLIT, AND WHY THIS SITE MUST NOT PREEMPT IT. §11.2 puts the
+    // MEMBER obligation at the IMPLEMENTING CLASS ("A mismatch in any
+    // position is a compile error at the implementing class"), and the §2.14
+    // member surface is discharged there — the backend's
+    // `checkAgentSurfaceConformance` (#10244), which asks
+    // `sema::inheritsBuiltinInterface` of the same class the itable pass
+    // asks it of (LlvmBackend_Setup.cpp). So a source that LISTS the head
+    // but does not implement it is ALREADY refused at its own declaration, and
+    // this site must say nothing about it: the class claims the head, so the
+    // §11.2 error stands. A source that LISTS NOTHING is a different
+    // question — it does not conform at all — so §5.1's row is unavailable
+    // and this site refuses the conversion.
+    {
+        const std::string_view toH =
+            (to->kind == TypeRef::Kind::Named && !to->declaration &&
+             to->genericArgs.empty() && !to->isResolvedTypeParam())
+                ? to->headName()
+                : std::string_view();
+        if (toH == "ISerializer" || toH == "IDeserializer" ||
+            toH == "ISerializable" || toH == "IDeserializable") {
+            // The CONFORMANCE question does not depend on the source's
+            // NULLABILITY. §14.2's rule that "a class or interface bound
+            // admits only non-nullable substitutions" is a BOUND rule, and
+            // the nullability of a §5.1 CONVERSION is §7's own question,
+            // asked below.
+            TypeRef stripped;
+            const TypeRef* src = from;
+            if (from->nullable) {
+                stripped = *from;
+                stripped.nullable = false;
+                src = &stripped;
+            }
+            const DeclLessBuiltinIfaceConformance verdict =
+                candidateConformsToDeclLessBuiltinIface(src, to);
+            // "Does this type NAME the head among its own bases?" — the
+            // house's own answer (`inheritsBuiltinInterface`, Symbol.hpp),
+            // which the §2.14 itable pass already asks before it builds an
+            // itable (LlvmBackend_Setup.cpp). It reads the identity of the
+            // listed head, not its spelling.
+            const bool claimsHead =
+                from->declaration &&
+                inheritsBuiltinInterface(from->declaration, toH);
+            if (verdict == DeclLessBuiltinIfaceConformance::Rejects &&
+                !claimsHead) {
+                reportNotConvertible();
+                return;
+            }
+            // §14.2 rule 5 (stdlib §9): a PRIMITIVE conforms exactly to the
+            // interfaces its own standard-library declaration lists — the
+            // comparison pair — so NO primitive conforms to the §2.14
+            // vocabulary. The shared predicate DEFERS a primitive (rule 5's
+            // answer is the primitives' own table, which covers the
+            // comparison family only), and a primitive that reached this
+            // head was ADMITTED: `var s: ISerializer := "x";` compiled and
+            // the program then SEGFAULTED, and `var s: ISerializer := 5;`
+            // compiled into IR the LLVM verifier REJECTED. `Object` is not
+            // here — the spec declares it a CLASS (§8.1), so rule 1 decides
+            // it, and the shared predicate answers it (REFUSED at every head
+            // but `IDisposable`).
+            if (from->kind == TypeRef::Kind::Primitive &&
+                from->primitive != PrimitiveType::Object) {
+                reportNotConvertible(
+                    "a primitive conforms to the interfaces its own "
+                    "standard-library declaration lists (§14.2 rule 5, "
+                    "stdlib §9), and none of them lists `" +
+                    std::string(toH) + "`");
+                return;
+            }
+            // §7: a nullable source at a non-nullable target. The ordinary
+            // (user-interface) path asks this in the Named↔Named block, which
+            // a declaration-less target never reaches — so a nullable source
+            // was admitted here too, and the NULL receiver SEGFAULTED on the
+            // first member call.
+            if (from->nullable && !to->nullable) {
+                reportNullable();
+                return;
+            }
+        }
+    }
     // Mixed / generic-parameter / null-literal cases: skip.
 }
 
