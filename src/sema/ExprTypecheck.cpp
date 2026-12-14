@@ -14036,7 +14036,8 @@ void ExprTC::checkAssignable(
     // this site must say nothing about it: the class claims the head, so the
     // §11.2 error stands. A source that LISTS NOTHING is a different
     // question — it does not conform at all — so §5.1's row is unavailable
-    // and this site refuses the conversion.
+    // and this site refuses the conversion — EXCEPT for a declaration-less
+    // built-in CLASS source, which is NOT refused here (see the note below).
     {
         const std::string_view toH =
             (to->kind == TypeRef::Kind::Named && !to->declaration &&
@@ -14082,8 +14083,21 @@ void ExprTC::checkAssignable(
             // the program then SEGFAULTED, and `var s: ISerializer := 5;`
             // compiled into IR the LLVM verifier REJECTED. `Object` is not
             // here — the spec declares it a CLASS (§8.1), so rule 1 decides
-            // it, and the shared predicate answers it (REFUSED at every head
-            // but `IDisposable`).
+            // it, and the shared predicate DOES answer it (REFUSED at every
+            // head but `IDisposable`) — BUT THIS ARM NEVER ASKS:
+            // `checkAssignable`'s own `Object`-source arm returns early on a
+            // target that is not rejectable, and a declaration-less built-in
+            // interface target is not rejectable, so an `Object` source never
+            // reaches the §5.1 conversion checks below — this arm included.
+            // `var s: ISerializer := new Object();` is therefore still
+            // ADMITTED and still SEGFAULTS, and the shared predicate's
+            // `Rejects` answer for `Object` is never consulted here. A
+            // declaration-less built-in CLASS source such as `StringBuilder`
+            // DOES reach this arm, but the shared predicate DEFERS a
+            // candidate with no declaration for rule 1 to read, so it refuses
+            // nothing there either. That residual — a declaration-less
+            // built-in class source at a declaration-less built-in interface
+            // target — is tracked as #10723.
             if (from->kind == TypeRef::Kind::Primitive &&
                 from->primitive != PrimitiveType::Object) {
                 reportNotConvertible(
