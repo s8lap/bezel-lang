@@ -112,7 +112,8 @@ void expectCompiledAndRan(const JitResult& r) {
 // RED on the tip (the program is REFUSED there) and GREEN with the fix.
 // ============================================================================
 
-// per §14.2 rule 2 and *Type-parameter bounds*, stdlib §4.12 (v0.361), fix #10687
+// per §14.2 rule 2 and *Type-parameter bounds*, stdlib §4.12 (`IEnumerable`,
+// `GetEnumerator`; v0.361), fix #10687
 BEZEL_TEST(builtin_iface_bound_scoped_obligation_10687,
            record_listing_two_heads_conforms_at_the_head_whose_member_it_declares_14_2) {
     auto r = runAot(R"(
@@ -157,7 +158,8 @@ end Program;
 // RED on the tip (the program is REFUSED there) and GREEN with the fix.
 // ============================================================================
 
-// per §14.2 rule 2 and *Type-parameter bounds*, stdlib §2.18 (v0.361), fix #10687
+// per §14.2 rule 2 and *Type-parameter bounds*, stdlib §2.18 (`IFormattable`,
+// `ToString`; v0.361), fix #10687
 BEZEL_TEST(builtin_iface_bound_scoped_obligation_10687,
            record_listing_two_heads_conforms_at_the_second_head_14_2) {
     auto r = runAot(R"(
