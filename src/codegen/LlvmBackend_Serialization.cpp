@@ -5035,8 +5035,31 @@ bool Emitter::lowerSerializerWriteMethod(llvm::Value* ser,
     if (methodName == "WriteFloat" && call.args.size() == 1 && call.args[0].value) {
         llvm::Value* v = lowerExpr(*call.args[0].value);
         if (!v) return true;
-        if (!v->getType()->isDoubleTy())
+        // fix #10704 (§5.1, stdlib §2.14, v0.361): the §2.14 surface's
+        // `WriteFloat(value: double)` takes a `double`, and §5.1's widening
+        // table admits an INTEGER source there (`sbyte`, `byte`, `short`,
+        // `ushort`, `int`, `uint`, `long`, `ulong`, `char` all widen to
+        // `double`).  The conversion carries the source's VALUE, so an
+        // integer source reaches a `double` through `sitofp` (a signed
+        // source) or `uitofp` (an unsigned one) — the house predicate
+        // `isUnsignedTargetExpr` (#7242) picks which, exactly as it picks
+        // the instruction at every other §5.1 numeric widening.
+        //
+        // `CreateFPExt` is the FLOAT-extend: it operates on a floating
+        // value, so handing it an integer is invalid LLVM whatever the
+        // integer's signedness ("FPExt only operates on FP"), and the
+        // compiler ABORTED with "IR verification failed (malformed IR
+        // emitted)".  A `float` source keeps its `fpext` — the one
+        // binary-float widening §5.1 admits.
+        if (v->getType()->isIntegerTy() && !v->getType()->isIntegerTy(1)) {
+            const bool srcUns = isUnsignedTargetExpr(*call.args[0].value);
+            v = srcUns ? builder_.CreateUIToFP(v, llvm::Type::getDoubleTy(llvm_),
+                                                "wrflt.v")
+                       : builder_.CreateSIToFP(v, llvm::Type::getDoubleTy(llvm_),
+                                               "wrflt.v");
+        } else if (!v->getType()->isDoubleTy()) {
             v = builder_.CreateFPExt(v, llvm::Type::getDoubleTy(llvm_), "wrflt.v");
+        }
         auto* fn = declareC("bz_binser_write_float", voidTy,
             {ptrTy(), llvm::Type::getDoubleTy(llvm_)});
         builder_.CreateCall(fn, {ser, v});
