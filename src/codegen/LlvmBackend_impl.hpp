@@ -1413,6 +1413,23 @@ inline SlotResolved resolveSlotParam(const sema::TypeRef* tr,
     return {tr, frame};
 }
 
+// fix #10244 (spec §11.2, stdlib §2.14, v0.361): one member of the
+// §2.14 AGENT surface — the built-in `ISerializer` write surface (§2.14) and
+// the mirror `IDeserializer` read surface (§2.14).
+//
+// The built-in agent interfaces carry NO user declaration, so sema's §14.2
+// walk over an interface's OWN members never sees them: the surface is
+// stated in the backend, and the §11.2 conformance check and the dispatch
+// are both made against it.
+//
+// `param` is the parameter's type (`PrimitiveType::None`: the member takes no
+// parameter) and `ret` the return type (`None`: unit).
+struct AgentSurfaceMember {
+    const char* name;
+    sema::PrimitiveType param;
+    sema::PrimitiveType ret;
+};
+
 // Per-module emitter. Holds the LLVM context/module/builder and lowers the
 // checked AST. Grows one expression/statement kind per codegen slice.
 class Emitter {
@@ -8788,6 +8805,73 @@ private:
     // substitution for a `T.Deserialize(d)` receiver (stdlib §2.14, §2.15, #2349).
     const sema::TypeSymbol* serializationFactoryTarget(
         const ast::MemberAccessExpr& ma) const;
+
+    // fix #10244 (spec §11.2 / §11.1, stdlib §2.14, v0.361): the
+    // §2.14 AGENT SURFACES — the per-class itables that let a member call on
+    // a receiver statically typed as the built-in `ISerializer` /
+    // `IDeserializer` reach the RECEIVER'S OWN declared member (§11.2) when
+    // the receiver's runtime class implements the interface, instead of the
+    // built-in format's binder.
+    //
+    // The built-in agent interfaces carry NO user declaration, so sema's
+    // §14.2 walk over an interface's own members never sees them: the §2.14
+    // surface is stated in the backend (LlvmBackend_Serialization.cpp), and
+    // both the conformance refusal and the dispatch are made against it.
+    //
+    // The itmap KEY of each agent's dispatch entry — its address is the
+    // identity `bz_itable_lookup` compares, so it is LinkOnceODR under one
+    // fixed name (the `asyncDisposableItabKey` precedent) and every module
+    // that builds an itmap or performs the lookup agrees on it.
+    llvm::GlobalVariable* agentItabKey(bool serializer);
+    // The §11.2 conformance check at the implementing class: does the class
+    // carry the WHOLE §2.14 surface (every member, with the §2.14 signature,
+    // public, and — §14.2 rule 1 — possibly inherited from a base class)?
+    // Reports the §11.2 diagnostic and returns false when it does not.
+    bool checkAgentSurfaceConformance(const sema::TypeSymbol* ts,
+                                      bool serializer);
+    // The class's match for one §2.14 surface member: the member itself (null
+    // when there is none), whether §11.2 rule 1's `T?` widening applies, and
+    // whether a member of that name was seen at all (public / non-public) —
+    // the three facts the §11.2 refusal's wording reads.
+    bool agentSurfaceMemberMatch(const sema::TypeSymbol* ts,
+                                 const AgentSurfaceMember& m,
+                                 sema::MethodSymbol*& outMember,
+                                 bool& outWidened,
+                                 bool& outSawPublic,
+                                 bool& outSawNonPublic);
+    // The member's parameter type and return type, read from the face the
+    // symbol offers: the AST for a local member, the symbol side tables for
+    // an imported one (whose `decl` is null).
+    bool agentMemberTypes(const sema::MethodSymbol* ms,
+                          const sema::TypeRef*& paramTy,
+                          llvm::Type*& paramLlvm,
+                          std::string_view& paramMod,
+                          const sema::TypeRef*& retTy,
+                          llvm::Type*& retLlvm);
+    // The per-class itable for the §2.14 agent surface: the implementing
+    // class's own §2.14 members, in the interface's declaration order.  Null
+    // when the class does not carry the WHOLE surface — then the receiver is
+    // not a user implementation and the built-in format's binder keeps the
+    // call.
+    llvm::GlobalVariable* buildAgentSurfaceItab(const sema::TypeSymbol* ts,
+                                                 bool serializer);
+    // The dispatch of a §2.14 member on an `ISerializer` / `IDeserializer`-
+    // typed receiver: the receiver's own itmap is asked for the agent's
+    // per-class itable, and the member is called through it when the
+    // receiver's runtime class implements the interface; otherwise the
+    // built-in format's binder runs (unchanged).  Sets `handled` iff the
+    // agent surface owns the member (the return value is then the member's
+    // value, or null for a void member).
+    llvm::Value* lowerAgentSurfaceCall(llvm::Value* recv,
+                                       std::string_view member,
+                                       bool serializer,
+                                       const ast::CallExpr& call,
+                                       bool& handled);
+    // fix #10244: a §2.14 agent member's argument, converted to the member's
+    // §2.14 parameter type (§22.6's integer widening; a `decimal` may arrive
+    // as a pointer to its 16-byte value).
+    llvm::Value* agentConvertArg(llvm::Value* v, llvm::Type* want,
+                                 bool wantUnsigned);
 
     // fix #1397 / §2.14: the ISerializer write/structure surface, forwarded to
     // the bz_binser_* runtime.  Shared by the concrete BinarySerializer /

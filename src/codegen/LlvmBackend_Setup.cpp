@@ -6156,6 +6156,27 @@ void Emitter::declareVtables() {
         auto* ts = dynamic_cast<const sema::TypeSymbol*>(sym.get());
         if (!ts || ts->kind != ast::TypeDeclKind::Class) continue;
 
+        // fix #10244 (spec §11.2 / §14.2 rule 1, stdlib §2.14,
+        // v0.361): the §11.2 agent-surface conformance check AT THE
+        // IMPLEMENTING CLASS.  A class that lists `ISerializer` /
+        // `IDeserializer` must carry the WHOLE §2.14 surface (§11.2: "A
+        // mismatch in any position is a compile error at the implementing
+        // class"), and §14.2 rule 1 admits the members as "direct (the class
+        // declares the matching members), inherited (a base class declares
+        // them)" — so an IMPORTED base class counts too.
+        //
+        // The check is made HERE, where the §2.14 surface is stated, because
+        // the built-in agent interfaces carry no `TypeDecl` and sema's §14.2
+        // walk over an interface's own members never sees them.
+        //
+        // Only a class that LISTS the interface (or inherits it through a
+        // base class — §14.2 rule 1) is checked: a class that lists neither
+        // is not an implementation of it and §11.2 says nothing about it.
+        if (sema::inheritsBuiltinInterface(ts, "ISerializer"))
+            checkAgentSurfaceConformance(ts, /*serializer=*/true);
+        if (sema::inheritsBuiltinInterface(ts, "IDeserializer"))
+            checkAgentSurfaceConformance(ts, /*serializer=*/false);
+
         // Collect the interfaces that C (transitively) implements. For each
         // interface I, build itab$C$I: an array of fn-ptrs in I's non-static
         // method declaration order. Then assemble itmap$C.
@@ -33333,7 +33354,7 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
             }
         }
     }
-    // fix #10193 (stdlib §2.14 / §2.15 / §4.6 / §28.3 / §28.9, v0.361): the
+    // fix #10193 (stdlib §2.14 / §4.6 / §28.3 / §28.9, v0.361): the
     // built-in deserializers' STRING-returning read members — `ReadString()`
     // and `ReadFieldName()` — are +1 string PRODUCERS.
     //

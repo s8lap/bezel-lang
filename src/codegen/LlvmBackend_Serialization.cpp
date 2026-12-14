@@ -5278,6 +5278,276 @@ llvm::Value* Emitter::lowerDeserializerReadMethod(llvm::Value* der,
 // unwind release). Lowered to bz_binder_begin_document; it never raises.
 // Returns true iff `methodName` was one of the reserved members.
 // ---------------------------------------------------------------------------
+//
+// ---------------------------------------------------------------------------
+// fix #10244 (spec §11.2 / §11.1, stdlib §2.14, v0.361): the §2.14
+// AGENT SURFACES.
+//
+// §2.14 declares the `ISerializer` write surface and the mirror
+// `IDeserializer` read surface.  §11.2 makes a class implement an interface
+// "by declaring matching public members", and §14.2 rule 1 admits the
+// implementation as "direct (the class declares the matching members),
+// inherited (a base class declares them), or compiler-generated".
+//
+// The built-in agent interfaces carry NO user declaration, so sema's §14.2
+// walk over an interface's OWN members never sees them — the surface is
+// stated HERE, once, and both the conformance refusal and the dispatch are
+// made against it.
+// ---------------------------------------------------------------------------
+
+// stdlib §2.14 — the `ISerializer` write surface.  Every member returns unit
+// and takes at most one parameter.
+constexpr AgentSurfaceMember kSerializerSurface[] = {
+    {"WriteInt",       sema::PrimitiveType::Long,    sema::PrimitiveType::None},
+    {"WriteUInt",      sema::PrimitiveType::ULong,   sema::PrimitiveType::None},
+    {"WriteFloat",     sema::PrimitiveType::Double,  sema::PrimitiveType::None},
+    {"WriteDecimal",   sema::PrimitiveType::Decimal, sema::PrimitiveType::None},
+    {"WriteBool",      sema::PrimitiveType::Bool,    sema::PrimitiveType::None},
+    {"WriteString",    sema::PrimitiveType::String,  sema::PrimitiveType::None},
+    {"WriteChar",      sema::PrimitiveType::Char,    sema::PrimitiveType::None},
+    {"WriteNull",      sema::PrimitiveType::None,    sema::PrimitiveType::None},
+    {"BeginObject",    sema::PrimitiveType::Int,     sema::PrimitiveType::None},
+    {"WriteFieldName", sema::PrimitiveType::String,  sema::PrimitiveType::None},
+    {"EndObject",      sema::PrimitiveType::None,    sema::PrimitiveType::None},
+    {"BeginArray",     sema::PrimitiveType::Int,     sema::PrimitiveType::None},
+    {"EndArray",       sema::PrimitiveType::None,    sema::PrimitiveType::None},
+};
+
+// stdlib §2.14 — the `IDeserializer` read surface, the mirror of the write
+// surface: every member takes NO parameter and returns a value.
+constexpr AgentSurfaceMember kDeserializerSurface[] = {
+    {"ReadInt",         sema::PrimitiveType::None, sema::PrimitiveType::Long},
+    {"ReadUInt",        sema::PrimitiveType::None, sema::PrimitiveType::ULong},
+    {"ReadFloat",       sema::PrimitiveType::None, sema::PrimitiveType::Double},
+    {"ReadDecimal",     sema::PrimitiveType::None, sema::PrimitiveType::Decimal},
+    {"ReadBool",        sema::PrimitiveType::None, sema::PrimitiveType::Bool},
+    {"ReadString",      sema::PrimitiveType::None, sema::PrimitiveType::String},
+    {"ReadChar",        sema::PrimitiveType::None, sema::PrimitiveType::Char},
+    {"TryReadNull",     sema::PrimitiveType::None, sema::PrimitiveType::Bool},
+    {"BeginObject",     sema::PrimitiveType::None, sema::PrimitiveType::Int},
+    {"ReadFieldName",   sema::PrimitiveType::None, sema::PrimitiveType::String},
+    {"SkipValue",       sema::PrimitiveType::None, sema::PrimitiveType::None},
+    {"EndObject",       sema::PrimitiveType::None, sema::PrimitiveType::None},
+    {"BeginArray",      sema::PrimitiveType::None, sema::PrimitiveType::Int},
+    {"HasMoreElements", sema::PrimitiveType::None, sema::PrimitiveType::Bool},
+    {"EndArray",        sema::PrimitiveType::None, sema::PrimitiveType::None},
+};
+
+// fix #10244: the §2.14 surface of one agent, and its size.
+const AgentSurfaceMember* agentSurfaceOf(bool serializer, std::size_t& count) {
+    if (serializer) {
+        count = sizeof(kSerializerSurface) / sizeof(kSerializerSurface[0]);
+        return kSerializerSurface;
+    }
+    count = sizeof(kDeserializerSurface) / sizeof(kDeserializerSurface[0]);
+    return kDeserializerSurface;
+}
+
+// fix #10244 (§12.5): is the class ABSTRACT?  §12.5: "An abstract class need
+// not override every abstract member of its base" — an abstract class that
+// lists an agent interface without carrying all of it is completed by a
+// concrete subclass, which is where §11.2's requirement lands.
+static bool isAbstractAgentClass(const sema::TypeSymbol* ts) {
+    if (!ts) return false;
+    for (auto mod : ts->modifiers)
+        if (mod == "abstract") return true;
+    return false;
+}
+
+// fix #10244 (§11.2 / §14.2 rule 1, stdlib §2.14, v0.361): the §11.2
+// conformance refusal AT THE IMPLEMENTING CLASS.
+//
+// §11.2: "A class implements an interface implicitly: by declaring matching
+// public members" and "A mismatch in any position is a compile error at the
+// implementing class."  A class that lists `ISerializer` / `IDeserializer`
+// must therefore carry the WHOLE §2.14 surface, with the §2.14 signatures.
+//
+// §14.2 rule 1 admits the implementation as "direct (the class declares the
+// matching members), inherited (a base class declares them), or
+// compiler-generated" — so the members are looked for in the class AND in its
+// base classes, and an IMPORTED base class counts (its members are the
+// importer's own `MethodSymbol`s, read through the SYMBOL face below).
+//
+// §12.5: an ABSTRACT class is never refused here — its concrete subclass
+// carries the surface, and that is where §11.2's requirement lands.
+bool Emitter::checkAgentSurfaceConformance(const sema::TypeSymbol* ts,
+                                            bool serializer) {
+    if (!ts || isAbstractAgentClass(ts)) return true;
+    std::size_t n = 0;
+    const AgentSurfaceMember* surface = agentSurfaceOf(serializer, n);
+    for (std::size_t i = 0; i < n; ++i) {
+        sema::MethodSymbol* member = nullptr;
+        bool widened = false;
+        bool sawPublic = false;
+        bool sawNonPublic = false;
+        if (agentSurfaceMemberMatch(ts, surface[i], member, widened, sawPublic,
+                                    sawNonPublic))
+            continue;
+        const char* what =
+            sawPublic
+                ? "does not match the stdlib §2.14 signature"
+                : (sawNonPublic ? "does not declare it public"
+                                : "does not declare it");
+        ctx_.diagnostics().report(
+            Severity::Error, ts->declLoc,
+            "class `" + std::string(ts->name) + "` implements `" +
+                (serializer ? "ISerializer" : "IDeserializer") + "` but " +
+                what + " (`" + surface[i].name +
+                "`); §11.2 requires an implementing class to declare the "
+                "interface's members with matching signatures (stdlib "
+                "§2.14).");
+        return false;
+    }
+    return true;
+}
+
+// fix #10244 (§11.2 / §14.2 rule 1, stdlib §2.14, v0.361): the class's
+// match for one §2.14 surface member.
+//
+// The member is RESOLVED, not taken as the first method of that name: §11.2
+// matches by name AND arity (§22.6's overloads are distinct members), so a
+// class implementing BOTH agent interfaces carries `BeginObject(fieldCount:
+// int)` and `BeginObject(): int`, each the match of ONE interface.
+//
+// The class's OWN declaration is preferred, then its base classes' — §14.2
+// rule 1's "inherited (a base class declares them)", and the base may be an
+// IMPORTED class.
+//
+// WHAT IS COMPARED, and what is not: the member's NAME, its ARITY, its
+// parameter type and its return type.  §11.2 rule 1 admits the ONE
+// difference — a parameter declared `T?` where the surface says `T` — and
+// rule 2 admits no difference in the return type.  A BY-REFERENCE parameter
+// (`ref` / `out`) is a different parameter KIND (it is passed by pointer),
+// so it is not the surface's by-value parameter and does not match.
+bool Emitter::agentSurfaceMemberMatch(const sema::TypeSymbol* ts,
+                                       const AgentSurfaceMember& m,
+                                       sema::MethodSymbol*& outMember,
+                                       bool& outWidened,
+                                       bool& outSawPublic,
+                                       bool& outSawNonPublic) {
+    outMember = nullptr;
+    outWidened = false;
+    outSawPublic = false;
+    outSawNonPublic = false;
+    const std::size_t wantArgs =
+        (m.param == sema::PrimitiveType::None) ? 0u : 1u;
+    llvm::Type* wantParam =
+        wantArgs ? lowerTypeRef(ctx_.primitiveTypeRef(m.param)) : nullptr;
+    llvm::Type* wantRet = (m.ret == sema::PrimitiveType::None)
+        ? llvm::Type::getVoidTy(llvm_)
+        : lowerTypeRef(ctx_.primitiveTypeRef(m.ret));
+    for (const sema::TypeSymbol* t = ts; t && !outMember; t = baseClassOf(t)) {
+        for (sema::Symbol* sym : t->members) {
+            auto* ms = dynamic_cast<sema::MethodSymbol*>(sym);
+            if (!ms || isStaticMethod(ms) || ms->name != m.name) continue;
+            // §11.2: "by declaring matching PUBLIC members" — a member that is
+            // not public does not implement the interface, so it is not a
+            // candidate (§13.3: every class member declares its visibility
+            // explicitly, so the keyword is always spelled).
+            if (ms->visibility != ast::Visibility::Public) {
+                outSawNonPublic = true;
+                continue;
+            }
+            outSawPublic = true;
+            // §11.2: the same name, the same arity.
+            if (ms->params.size() != wantArgs) continue;
+            const sema::TypeRef* paramTy = nullptr;
+            llvm::Type* paramLlvm = nullptr;
+            std::string_view paramMod;
+            const sema::TypeRef* retTy = nullptr;
+            llvm::Type* retLlvm = nullptr;
+            if (!agentMemberTypes(ms, paramTy, paramLlvm, paramMod, retTy,
+                                  retLlvm))
+                continue;
+            bool widened = false;
+            if (wantArgs == 1) {
+                if (isByRefMod(paramMod)) continue;
+                if (!paramLlvm || !wantParam) continue;
+                if (paramLlvm != wantParam) {
+                    // §11.2 rule 1 (Nullability widening on parameters): an
+                    // implementation may declare a parameter as `T?` where
+                    // the interface requires `T`.  A `T?` VALUE type lowers
+                    // to the tagged `{i8, T}` struct, which the call site's
+                    // plain `T` argument reaches through an adapter thunk.
+                    const bool byValue = paramMod.empty() ||
+                                         paramMod == "owned" ||
+                                         paramMod == "scoped";
+                    if (!byValue || !paramTy || !paramTy->nullable ||
+                        !isNullableValueTy(paramTy))
+                        continue;
+                    llvm::StructType* nst = nullableValueStructTy(paramTy);
+                    if (!nst || nst != paramLlvm ||
+                        nst->getNumElements() != 2 ||
+                        nst->getElementType(1) != wantParam)
+                        continue;
+                    widened = true;
+                }
+            }
+            // §11.2 rule 2: the return type matches exactly.
+            if (!retLlvm || !wantRet || retLlvm != wantRet) continue;
+            outMember = ms;
+            outWidened = widened;
+            break;
+        }
+    }
+    return outMember != nullptr;
+}
+
+// fix #10244 (§11.2, stdlib §2.14, v0.361): the member's parameter
+// type and return type, read from the face the SYMBOL offers.
+//
+// THE AST FACE — a LOCAL member carries its declaration, so the parameter and
+// the return are read from it.
+//
+// THE SYMBOL FACE — an IMPORTED member carries NO declaration: the loader
+// re-parses a member's body only for the members whose body it needs, and a
+// plain member's `decl` stays null, so `callableInfo` cannot answer.  The
+// signature then rides the SYMBOL: the parameter symbols' resolved declared
+// types and the imported return type.  Those are the SAME two sources
+// `declareImportedFunctions` uses to DECLARE the imported function, so the
+// type read here is the type the imported function actually has — and the
+// itable slot built from it is the imported function's own signature.
+//
+// MEASURED (the seam this fixes): on the base, with an imported base class
+// carrying the surface, the walk read the imported member's `decl`, found it
+// NULL, skipped the member, and refused the class with a diagnostic that
+// asserted a signature mismatch that did not exist.
+bool Emitter::agentMemberTypes(const sema::MethodSymbol* ms,
+                                const sema::TypeRef*& paramTy,
+                                llvm::Type*& paramLlvm,
+                                std::string_view& paramMod,
+                                const sema::TypeRef*& retTy,
+                                llvm::Type*& retLlvm) {
+    paramTy = nullptr;
+    paramLlvm = nullptr;
+    paramMod = std::string_view();
+    retTy = nullptr;
+    retLlvm = nullptr;
+    CallableInfo ci;
+    if (callableInfo(ms, ci) && ci.params) {
+        if (!ci.params->empty()) {
+            const ast::Param& p = ci.params->at(0);
+            paramTy = p.type ? ctx_.resolvedType(*p.type) : nullptr;
+            paramLlvm = lowerParamType(p.type.get());
+            paramMod = p.modifier;
+        }
+        retTy = ci.returnType ? ctx_.resolvedType(*ci.returnType) : nullptr;
+        retLlvm = ci.returnType ? lowerType(ci.returnType)
+                                : llvm::Type::getVoidTy(llvm_);
+        return true;
+    }
+    if (ms->params.size() > 1) return false;
+    if (!ms->params.empty()) {
+        auto* ps = dynamic_cast<const sema::ParameterSymbol*>(ms->params[0]);
+        paramTy = ps ? ps->resolvedDeclType : nullptr;
+        paramLlvm = paramTy ? lowerParamTypeRef(paramTy) : nullptr;
+        paramMod = ps ? ps->modifier : std::string_view();
+    }
+    retTy = ctx_.importedReturnType(ms);
+    retLlvm = retTy ? lowerTypeRef(retTy) : llvm::Type::getVoidTy(llvm_);
+    return true;
+}
+
 bool Emitter::lowerFacadeExhaustionAssert(llvm::Value* der,
                                           std::string_view methodName,
                                           const ast::CallExpr& call) {
