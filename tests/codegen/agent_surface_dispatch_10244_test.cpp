@@ -139,6 +139,34 @@ constexpr const char* kGenericBaseSerializerClass =
     "  public method EndArray() Console.WriteLine(\"ea\"); end EndArray;\n"
     "end GBase;\n";
 
+// The §2.14 `ISerializer` surface, member for member, held by a VIRTUAL BASE
+// (stdlib §2.14).  Every member is declared `virtual`, so a derived class may
+// `override` it — §12.1 (v0.361): "To override a virtual member in a derived
+// class, mark the matching member `override`".
+//
+// The shape is the one the fix-forward's defect needs: a class that inherits
+// the §2.14 surface from a base and OVERRIDES one of its members.  §12.1
+// (v0.361): "an override matches against the *nearest* overridden
+// declaration" — so the overriding member is the one that matches, and
+// §14.2 rule 1 (v0.361) ("inherited (a base class declares them)") is what
+// lets the other twelve be satisfied by the base.
+constexpr const char* kVirtualBaseSerializerClass =
+    "public class VBase\n"
+    "  public virtual method WriteInt(value: long) Console.WriteLine(\"vbase-int\"); end WriteInt;\n"
+    "  public virtual method WriteUInt(value: ulong) Console.WriteLine(\"vbase-uint\"); end WriteUInt;\n"
+    "  public virtual method WriteFloat(value: double) Console.WriteLine(\"vbase-float\"); end WriteFloat;\n"
+    "  public virtual method WriteDecimal(value: decimal) Console.WriteLine(\"vbase-dec\"); end WriteDecimal;\n"
+    "  public virtual method WriteBool(value: bool) Console.WriteLine(\"vbase-bool\"); end WriteBool;\n"
+    "  public virtual method WriteString(value: string) Console.WriteLine(\"vbase-str:\" + value); end WriteString;\n"
+    "  public virtual method WriteChar(value: char) Console.WriteLine(\"vbase-char\"); end WriteChar;\n"
+    "  public virtual method WriteNull() Console.WriteLine(\"vbase-null\"); end WriteNull;\n"
+    "  public virtual method BeginObject(fieldCount: int) Console.WriteLine(\"vbase-bo\"); end BeginObject;\n"
+    "  public virtual method WriteFieldName(name: string) Console.WriteLine(\"vbase-fn\"); end WriteFieldName;\n"
+    "  public virtual method EndObject() Console.WriteLine(\"vbase-eo\"); end EndObject;\n"
+    "  public virtual method BeginArray(elementCount: int) Console.WriteLine(\"vbase-ba\"); end BeginArray;\n"
+    "  public virtual method EndArray() Console.WriteLine(\"vbase-ea\"); end EndArray;\n"
+    "end VBase;\n";
+
 // The §5.1 refusal at an agent-interface-typed CALL SITE: the program must
 // be rejected, and the diagnostic must be the compiler's own §5.1 sentence
 // with the §5.1 sub-rule that fired.
@@ -332,4 +360,114 @@ BEZEL_TEST(agent_surface_dispatch_10244,
         "end Program;\n");
     expectRefusedWithSection51(r, "WriteInt",
                                 "between integers and `bool` is never implicit");
+}
+
+// ---------------------------------------------------------------------------
+// #10244 fix-forward: the §11.2 match must find the MOST-DERIVED member.
+//
+// THE DEFECT.  The agent-surface matcher walked the class chain but broke only
+// the INNER (members) loop, so the OUTER (levels) loop kept going and the
+// MOST-BASE matching declaration overwrote the most-derived one.  On a
+// `virtual` base whose member is overridden, the itable slot therefore held
+// the BASE's function and the call ran the base's body.
+//
+// THE SPEC.  §12.1 (v0.361): "an override matches against the *nearest*
+// overridden declaration"; §12.1 (v0.361): "To override a virtual member in a
+// derived class, mark the matching member `override`"; §14.2 rule 1
+// (v0.361): "Implementation may be direct (the class declares the matching
+// members), inherited (a base class declares them), or compiler-generated".
+// The ordinary interface path's own matcher (`findInterfaceImpl`) returns on
+// the FIRST match with the chain scanned most-derived first, and the widen
+// pass outermost; the agent path now selects the same declaration.
+//
+// THE ORACLE.  The program is ADMITTED and prints the OVERRIDE's output —
+// `subv-int`, not the base's `vbase-int` — plus the inherited member's
+// `vbase-str:ab`, then `done`, 200 times.  On the stack's tip the program
+// compiles and runs and prints `vbase-int`, so the row is RED there for the
+// right reason: the WRONG BODY ran, not a failed compile.
+//
+// The admitting twins of this shape — a base with NO virtual member, and an
+// override reached through the BASE's own type — are NOT here: they are
+// green on both arms, so they belong to the conformance corpus (see the
+// handback's corpus-candidates).
+BEZEL_TEST(agent_surface_dispatch_10244,
+           serializer_overriding_a_virtual_base_member_reaches_the_override) {
+    const JitResult r = runAot(
+        std::string("module M; import System.Serialization;\n") +
+        kVirtualBaseSerializerClass +
+        "public class SubV: VBase, ISerializer\n"
+        "  public override method WriteInt(value: long) Console.WriteLine(\"subv-int\"); end WriteInt;\n"
+        "end SubV;\n"
+        "public class Program\n"
+        "  public static method Main(): int\n"
+        "    for var i in 0..<200 do\n"
+        "      var s: ISerializer := new SubV();\n"
+        "      s.WriteInt(5);\n"
+        "      s.WriteString(\"ab\");\n"
+        "      Console.WriteLine(\"done\");\n"
+        "    end for;\n"
+        "    return 0;\n"
+        "  end Main;\n"
+        "end Program;\n");
+    expectClean(r, repeated("subv-int\nvbase-str:ab\ndone", 200));
+}
+
+// The TWO-LEVEL chain: the override sits in the MIDDLE class, so the match
+// must survive one more level of inheritance.  §12.1 (v0.361) "an override
+// matches against the *nearest* overridden declaration" — the nearest
+// declaration of `WriteInt` is `MidV`'s, not `VBase`'s.
+BEZEL_TEST(agent_surface_dispatch_10244,
+           serializer_overriding_a_virtual_base_two_levels_down_reaches_the_override) {
+    const JitResult r = runAot(
+        std::string("module M; import System.Serialization;\n") +
+        kVirtualBaseSerializerClass +
+        "public class MidV: VBase\n"
+        "  public override method WriteInt(value: long) Console.WriteLine(\"midv-int\"); end WriteInt;\n"
+        "end MidV;\n"
+        "public class SubV: MidV, ISerializer\n"
+        "end SubV;\n"
+        "public class Program\n"
+        "  public static method Main(): int\n"
+        "    for var i in 0..<200 do\n"
+        "      var s: ISerializer := new SubV();\n"
+        "      s.WriteInt(5);\n"
+        "      s.WriteString(\"ab\");\n"
+        "      Console.WriteLine(\"done\");\n"
+        "    end for;\n"
+        "    return 0;\n"
+        "  end Main;\n"
+        "end Program;\n");
+    expectClean(r, repeated("midv-int\nvbase-str:ab\ndone", 200));
+}
+
+// The CROSS-MODULE twin: the virtual base is an IMPORTED class, so its
+// members are read through the SYMBOL face and the overriding member is the
+// importer's own.  §14.2 rule 1 (v0.361) "inherited (a base class declares
+// them)" + §12.1 (v0.361) "an override matches against the *nearest*
+// overridden declaration".
+BEZEL_TEST(agent_surface_dispatch_10244,
+           serializer_overriding_an_imported_virtual_base_member_reaches_the_override) {
+    const std::string lib =
+        std::string("module LibV; import System.Serialization;\n") +
+        kVirtualBaseSerializerClass;
+    const std::string app =
+        "module App; import LibV; import System.Serialization;\n"
+        "public class SubV: VBase, ISerializer\n"
+        "  public override method WriteInt(value: long) Console.WriteLine(\"subv-int\"); end WriteInt;\n"
+        "end SubV;\n"
+        "public class Program\n"
+        "  public static method Main(): int\n"
+        "    for var i in 0..<200 do\n"
+        "      var s: ISerializer := new SubV();\n"
+        "      s.WriteInt(5);\n"
+        "      s.WriteString(\"ab\");\n"
+        "      Console.WriteLine(\"done\");\n"
+        "    end for;\n"
+        "    return 0;\n"
+        "  end Main;\n"
+        "end Program;\n";
+    const JitResult r = runAotModules({ModuleSource{"LibV", lib},
+                                        ModuleSource{"App", app}},
+                                       "App");
+    expectClean(r, repeated("subv-int\nvbase-str:ab\ndone", 200));
 }

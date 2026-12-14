@@ -5376,6 +5376,16 @@ bool Emitter::checkAgentSurfaceConformance(const sema::TypeSymbol* ts,
 // rule 1's "inherited (a base class declares them)", and the base may be an
 // IMPORTED class.
 //
+// THE PREFERENCE IS THE ORDINARY INTERFACE PATH'S PREFERENCE, IN ITS SHAPE
+// (`findInterfaceImpl`, src/codegen/LlvmBackend_impl.hpp): the chain is
+// scanned MOST-DERIVED FIRST and the FIRST match is RETURNED, so an
+// `override` wins over the virtual member it overrides — §12.1: "an
+// override matches against the *nearest* overridden declaration" — and the
+// WIDEN pass is the OUTER one, so the narrowest match wins wherever it sits
+// in the chain.  A later, more-base level must NOT overwrite the match an
+// earlier, more-derived level found: that would run the base's body where
+// dispatch runs the override's.
+//
 // WHAT IS COMPARED, and what is not: the member's NAME, its VISIBILITY, its
 // ARITY, its own TYPE-PARAMETER COUNT, its parameter modifier, its parameter
 // type and its return type.  §11.2 rule 1 admits the ONE difference in the
@@ -5426,98 +5436,106 @@ bool Emitter::agentSurfaceMemberMatch(const sema::TypeSymbol* ts,
     // the base clause below it.  `slotChainLevels` is the compiler's own
     // chain machinery (the same one the vtable-slot machinery reads).
     const std::vector<SlotChainLevel> levels = slotChainLevels(ts);
-    for (const SlotChainLevel& lv : levels) {
-        const sema::TypeSymbol* t = lv.type;
-        for (sema::Symbol* sym : t->members) {
-            auto* ms = dynamic_cast<sema::MethodSymbol*>(sym);
-            if (!ms || isStaticMethod(ms) || ms->name != m.name) continue;
-            // §11.2: "by declaring matching PUBLIC members" — a member that is
-            // not public does not implement the interface, so it is not a
-            // candidate (§13.3: every class member declares its visibility
-            // explicitly, so the keyword is always spelled).
-            if (ms->visibility != ast::Visibility::Public) {
-                outSawNonPublic = true;
-                continue;
-            }
-            outSawPublic = true;
-            // §11.2: the same name, the same arity.
-            if (ms->params.size() != wantArgs) continue;
-            // §11.2 (*Generic members*): "the same number of type parameters
-            // of its own"; "A candidate declaring a different number of type
-            // parameters of its own does not match".  The §2.14 surface
-            // members declare NONE, so a candidate that declares any does not
-            // match — and a candidate that declares none matches whatever the
-            // class's own type parameters are.
-            if (!ms->genericParams.empty()) continue;
-            const sema::TypeRef* paramTy = nullptr;
-            std::string_view paramMod;
-            const sema::TypeRef* retTy = nullptr;
-            if (!agentMemberTypes(ms, paramTy, paramMod, retTy)) continue;
-            // §11.2 rule 2: "Parameter modifiers must match exactly: an
-            // interface declaring `out T` requires the implementation to
-            // declare `out T`, and the same applies to `ref`, `owned`, and
-            // `scoped`."  The §2.14 surface declares a BY-VALUE parameter, so
-            // the implementation must declare one with NO modifier.  (`owned`
-            // and `scoped` cannot reach here at all — §28.1 refuses `owned`
-            // on a primitive or `string` parameter and §22.3 refuses
-            // `scoped` on one — but the rule is stated as §11.2 states it,
-            // rather than as a list of the modifiers that happen to reach
-            // this surface.)
-            if (wantArgs == 1 && !paramMod.empty()) continue;
-            // §12.1 / §14.1: the base clause's type-argument substitution.
-            paramTy = agentSubstitutedType(paramTy, lv.subst);
-            retTy = agentSubstitutedType(retTy, lv.subst);
-            bool widened = false;
-            if (wantArgs == 1) {
-                // §11.2 rule 1: "parameter types that are exactly equal
-                // under the interface's substitution", with the ONE admitted
-                // difference: "An implementation may declare a parameter as
-                // `T?` where the interface requires `T`".
-                if (!paramTy ||
-                    paramTy->kind != sema::TypeRef::Kind::Primitive)
+    for (int widen = 0; widen < 2; ++widen) {
+        for (const SlotChainLevel& lv : levels) {
+            const sema::TypeSymbol* t = lv.type;
+            for (sema::Symbol* sym : t->members) {
+                auto* ms = dynamic_cast<sema::MethodSymbol*>(sym);
+                if (!ms || isStaticMethod(ms) || ms->name != m.name) continue;
+                // §11.2: "by declaring matching PUBLIC members" — a member that is
+                // not public does not implement the interface, so it is not a
+                // candidate (§13.3: every class member declares its visibility
+                // explicitly, so the keyword is always spelled).
+                if (ms->visibility != ast::Visibility::Public) {
+                    outSawNonPublic = true;
                     continue;
-                if (paramTy->primitive != m.param) continue;
-                if (paramTy->nullable) {
-                    // The nullability widening.  A nullable VALUE type lowers
-                    // to the tagged `{i8, T}` struct, so the ABI differs from
-                    // the surface's plain `T` and the itable slot needs an
-                    // adapter thunk; a nullable REFERENCE type (`string?`)
-                    // lowers to the same pointer and needs none.
-                    llvm::Type* pll = lowerTypeRef(paramTy);
-                    llvm::Type* want = lowerTypeRef(ctx_.primitiveTypeRef(m.param));
-                    if (!pll || !want) continue;
-                    if (pll == want) {
-                        widened = false;
-                    } else {
-                        llvm::StructType* nst = nullableValueStructTy(paramTy);
-                        if (!nst || nst != pll || nst->getNumElements() != 2 ||
-                            nst->getElementType(1) != want)
-                            continue;
-                        widened = true;
+                }
+                outSawPublic = true;
+                // §11.2: the same name, the same arity.
+                if (ms->params.size() != wantArgs) continue;
+                // §11.2 (*Generic members*): "the same number of type parameters
+                // of its own"; "A candidate declaring a different number of type
+                // parameters of its own does not match".  The §2.14 surface
+                // members declare NONE, so a candidate that declares any does not
+                // match — and a candidate that declares none matches whatever the
+                // class's own type parameters are.
+                if (!ms->genericParams.empty()) continue;
+                const sema::TypeRef* paramTy = nullptr;
+                std::string_view paramMod;
+                const sema::TypeRef* retTy = nullptr;
+                if (!agentMemberTypes(ms, paramTy, paramMod, retTy)) continue;
+                // §11.2 rule 2: "Parameter modifiers must match exactly: an
+                // interface declaring `out T` requires the implementation to
+                // declare `out T`, and the same applies to `ref`, `owned`, and
+                // `scoped`."  The §2.14 surface declares a BY-VALUE parameter, so
+                // the implementation must declare one with NO modifier.  (`owned`
+                // and `scoped` cannot reach here at all — §28.1 refuses `owned`
+                // on a primitive or `string` parameter and §22.3 refuses
+                // `scoped` on one — but the rule is stated as §11.2 states it,
+                // rather than as a list of the modifiers that happen to reach
+                // this surface.)
+                if (wantArgs == 1 && !paramMod.empty()) continue;
+                // §12.1 / §14.1: the base clause's type-argument substitution.
+                paramTy = agentSubstitutedType(paramTy, lv.subst);
+                retTy = agentSubstitutedType(retTy, lv.subst);
+                bool widened = false;
+                if (wantArgs == 1) {
+                    // §11.2 rule 1: "parameter types that are exactly equal
+                    // under the interface's substitution", with the ONE admitted
+                    // difference: "An implementation may declare a parameter as
+                    // `T?` where the interface requires `T`".
+                    if (!paramTy ||
+                        paramTy->kind != sema::TypeRef::Kind::Primitive)
+                        continue;
+                    if (paramTy->primitive != m.param) continue;
+                    if (paramTy->nullable) {
+                        // §11.2 rule 1's widening is admitted only in the WIDE
+                        // pass, as the ordinary path's widen bit admits it
+                        // (`witnessParamEqualUnder`: a nullability difference is
+                        // refused unless the widen bit is set, and it is set
+                        // only when the candidate is the nullable one).
+                        if (!widen) continue;
+                        // The nullability widening.  A nullable VALUE type lowers
+                        // to the tagged `{i8, T}` struct, so the ABI differs from
+                        // the surface's plain `T` and the itable slot needs an
+                        // adapter thunk; a nullable REFERENCE type (`string?`)
+                        // lowers to the same pointer and needs none.
+                        llvm::Type* pll = lowerTypeRef(paramTy);
+                        llvm::Type* want = lowerTypeRef(ctx_.primitiveTypeRef(m.param));
+                        if (!pll || !want) continue;
+                        if (pll == want) {
+                            widened = false;
+                        } else {
+                            llvm::StructType* nst = nullableValueStructTy(paramTy);
+                            if (!nst || nst != pll || nst->getNumElements() != 2 ||
+                                nst->getElementType(1) != want)
+                                continue;
+                            widened = true;
+                        }
                     }
                 }
+                // §11.2 rule 2: "Return types must match exactly (no covariance
+                // in this version)."  A nullable return does not match a
+                // non-nullable one (`ReadString(): string?` is not `ReadString():
+                // string`).
+                if (m.ret == sema::PrimitiveType::None) {
+                    if (retTy && retTy->kind != sema::TypeRef::Kind::Unit)
+                        continue;
+                } else {
+                    if (!retTy ||
+                        retTy->kind != sema::TypeRef::Kind::Primitive)
+                        continue;
+                    if (retTy->primitive != m.ret || retTy->nullable) continue;
+                }
+                outMember = ms;
+                outParamTy = paramTy;
+                outRetTy = retTy;
+                outWidened = widened;
+                return true;
             }
-            // §11.2 rule 2: "Return types must match exactly (no covariance
-            // in this version)."  A nullable return does not match a
-            // non-nullable one (`ReadString(): string?` is not `ReadString():
-            // string`).
-            if (m.ret == sema::PrimitiveType::None) {
-                if (retTy && retTy->kind != sema::TypeRef::Kind::Unit)
-                    continue;
-            } else {
-                if (!retTy ||
-                    retTy->kind != sema::TypeRef::Kind::Primitive)
-                    continue;
-                if (retTy->primitive != m.ret || retTy->nullable) continue;
-            }
-            outMember = ms;
-            outParamTy = paramTy;
-            outRetTy = retTy;
-            outWidened = widened;
-            break;
         }
     }
-    return outMember != nullptr;
+    return false;
 }
 
 // fix #10244 (§12.1 / §14.1, v0.361): a member's declared type, under the
