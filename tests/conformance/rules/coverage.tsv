@@ -9,14 +9,14 @@ spec	1.6	Statements and termination	3	2	9	4	0	5	0	0	covered
 spec	2	Modules and Compilation	0	0	0	0	0	0	0	0	n/a
 spec	2.1	Module declarations	0	0	1	1	0	0	0	0	covered
 spec	2.2	Imports	2	0	17	4	0	5	0	8	covered
-spec	2.3	Always-available names	1	0	42	1	0	7	0	34	covered
+spec	2.3	Always-available names	1	0	43	1	0	7	0	35	covered
 spec	2.4	Compilation unit	0	0	0	0	0	0	0	0	n/a
 spec	2.5	Dependency resolution	0	0	0	0	0	0	0	0	n/a
 spec	2.6	Build phases	0	0	0	0	0	0	0	0	n/a
-spec	2.7	Name resolution for dotted names	8	0	41	0	0	10	3	28	covered
-spec	2.8	Module identity, artifact interface, and program assembly	0	0	0	0	0	0	0	0	n/a
+spec	2.7	Name resolution for dotted names	8	0	60	0	0	13	3	44	covered
+spec	2.8	Module identity, artifact interface, and program assembly	0	0	1	0	0	0	0	1	covered
 spec	2.8.1	Module identity and closure	2	3	7	2	0	4	0	1	covered
-spec	2.8.2	The artifact interface is a semantic requirement	2	3	17	1	0	1	0	15	covered
+spec	2.8.2	The artifact interface is a semantic requirement	2	3	21	1	0	2	0	18	covered
 spec	2.8.3	Transitive dependencies and cross-artifact type identity	0	4	17	0	0	8	0	9	covered
 spec	2.8.4	Program assembly: artifact kind, entry point, one copy per process	2	2	3	0	0	0	0	3	covered
 spec	2.8.5	Non-goals of this section	0	0	0	0	0	0	0	0	n/a
@@ -27,7 +27,7 @@ spec	3.2	Reference vs. value types	0	0	18	0	0	0	0	18	covered
 spec	3.3	Nullability	0	0	4	0	0	0	0	4	covered
 spec	3.4	Keyword aliases for built-in types	3	0	22	2	0	10	0	10	covered
 spec	3.5	Operators on primitive types	4	1	4	2	0	2	0	0	covered
-spec	3.6	Derived type properties	7	16	35	2	0	14	0	19	covered
+spec	3.6	Derived type properties	7	16	36	2	0	15	0	19	covered
 spec	4	Built-in Types	0	0	0	0	0	0	0	0	n/a
 spec	4.1	bool	0	0	9	1	0	6	0	2	covered
 spec	4.2	Integer types	3	0	9	1	0	4	0	4	covered
@@ -39,7 +39,7 @@ spec	4.6	string	4	1	53	2	0	8	0	43	covered
 spec	4.7	The unit type	0	0	1	1	0	0	0	0	covered
 spec	4.8	FFI-only primitive types	0	0	1	1	0	0	0	0	covered
 spec	5	Type Conversions	0	0	0	0	0	0	0	0	n/a
-spec	5.1	Implicit conversions	4	5	172	26	0	98	0	48	covered
+spec	5.1	Implicit conversions	4	5	179	26	0	103	0	50	covered
 spec	5.2	Explicit conversions	9	1	14	0	0	4	0	10	covered
 spec	5.3	Nullable casts	3	1	6	0	0	1	0	5	covered
 spec	5.4	Enum casts	4	3	8	0	0	1	0	7	covered
@@ -55,12 +55,12 @@ spec	7.1	Non-nullable and nullable types	0	0	21	0	0	14	0	7	covered
 spec	7.2	Nullable value types	0	0	14	0	0	0	0	14	covered
 spec	7.3	Assigning null	1	0	9	0	0	6	0	3	covered
 spec	7.4	Member access on nullable values	8	4	193	0	0	95	0	98	covered
-spec	7.5	Null-conditional access (?.)	0	0	185	0	0	9	0	176	covered
+spec	7.5	Null-conditional access (?.)	0	0	191	0	0	11	0	180	covered
 spec	7.6	Null-conditional call (?(args))	0	0	9	0	0	0	0	9	covered
 spec	7.7	Null-coalescing (?? and ??=)	3	0	66	0	2	12	3	49	covered
-spec	7.8	Null-forgiving (!)	0	0	9	0	0	0	0	9	covered
-spec	7.9	Definite assignment for non-nullable fields	3	4	16	1	0	5	0	10	covered
-spec	7.10	Generics and nullability	2	2	26	2	0	9	0	15	covered
+spec	7.8	Null-forgiving (!)	0	0	10	0	0	0	0	10	covered
+spec	7.9	Definite assignment for non-nullable fields	3	4	29	1	0	12	0	16	covered
+spec	7.10	Generics and nullability	2	2	34	2	0	9	0	23	covered
 spec	7.11	Operators over nullable operands	4	1	19	0	0	9	0	10	covered
 spec	8	The Object Class	0	0	0	0	0	0	0	0	n/a
 spec	8.1	Definition	1	0	16	2	0	8	0	6	covered
@@ -74,7 +74,7 @@ spec	9	Records	0	0	0	0	0	0	0	0	n/a
 spec	9.1	Positional records	1	0	9	2	0	3	0	4	covered
 spec	9.2	Body records	0	7	44	0	0	17	0	27	covered
 spec	9.3	Combined form	7	1	14	0	0	5	0	9	covered
-spec	9.4	Mutability	0	4	74	2	0	27	0	45	covered
+spec	9.4	Mutability	0	4	90	2	0	32	0	56	covered
 spec	9.5	Non-destructive update: with	6	2	39	1	0	12	0	26	covered
 spec	9.6	Records and inheritance	1	1	4	1	0	2	0	1	covered
 spec	9.7	Records and disposal	19	8	121	11	0	34	0	76	covered
@@ -84,20 +84,20 @@ spec	10	Enums	0	0	0	0	0	0	0	0	n/a
 spec	10.1	Basic syntax	0	0	1	0	0	0	0	1	covered
 spec	10.2	Explicit values	4	2	4	1	1	1	0	1	covered
 spec	10.3	Underlying type	1	0	2	1	0	1	0	0	covered
-spec	10.4	Methods, properties, static members	3	0	8	1	1	1	1	4	covered
-spec	10.5	Restrictions	7	3	20	5	0	12	0	3	covered
+spec	10.4	Methods, properties, static members	3	0	9	1	1	1	1	5	covered
+spec	10.5	Restrictions	7	3	21	5	0	13	0	3	covered
 spec	10.6	Case matching	0	1	1	0	0	0	0	1	covered
 spec	11	Classes and Interfaces	0	0	0	0	0	0	0	0	n/a
 spec	11.1	Class declaration	0	0	11	1	0	2	0	8	covered
-spec	11.2	Interface declaration	7	2	111	15	0	50	0	46	covered
+spec	11.2	Interface declaration	7	2	123	15	0	54	0	54	covered
 spec	11.3	Member body	2	2	11	5	0	6	0	0	covered
 spec	11.4	Block endings	0	0	0	0	0	0	0	0	n/a
 spec	11.5	Modifier order	1	1	8	2	0	6	0	0	covered
-spec	11.6	Nested types	3	1	25	6	0	7	0	12	covered
+spec	11.6	Nested types	3	1	29	6	0	9	0	14	covered
 spec	11.7	Static classes	11	2	22	2	0	13	0	7	covered
 spec	11.8	Static interface members	5	1	9	1	0	5	0	3	covered
 spec	12	Inheritance and Dispatch	0	0	0	0	0	0	0	0	n/a
-spec	12.1	Members are non-virtual by default	10	1	49	5	0	19	0	25	covered
+spec	12.1	Members are non-virtual by default	10	1	53	5	0	19	0	29	covered
 spec	12.2	Hiding is not allowed	3	3	8	2	0	5	0	1	covered
 spec	12.3	base.Member	0	0	1	0	0	0	0	1	covered
 spec	12.4	Sealing	3	1	9	2	0	4	0	3	covered
@@ -105,8 +105,8 @@ spec	12.5	Abstract classes and members	1	1	20	7	0	9	0	4	covered
 spec	12.6	async and abstract	1	0	1	0	0	1	0	0	covered
 spec	12.7	Type tests: is, is not, as	6	4	30	1	0	5	0	24	covered
 spec	12.8	Constructor chaining	3	2	4	1	0	3	0	0	covered
-spec	12.9	Variance	6	1	30	5	0	19	0	6	covered
-spec	12.10	Inheritance cycles	2	1	6	0	0	5	0	1	covered
+spec	12.9	Variance	6	1	32	5	0	21	0	6	covered
+spec	12.10	Inheritance cycles	2	1	10	0	0	9	0	1	covered
 spec	13	Visibility	0	0	0	0	0	0	0	0	n/a
 spec	13.1	Levels	0	0	7	2	0	4	0	1	covered
 spec	13.2	Top-level types	1	0	2	1	0	1	0	0	covered
@@ -116,11 +116,11 @@ spec	13.5	No combined visibilities	0	0	2	1	0	1	0	0	covered
 spec	13.6	Accessor visibility	2	0	2	1	0	1	0	0	covered
 spec	13.7	Visibility and inheritance	5	0	7	3	0	3	0	1	covered
 spec	14	Generics	0	0	0	0	0	0	0	0	n/a
-spec	14.1	Generic declarations	5	6	76	1	0	19	0	56	covered
-spec	14.2	Constraints	7	15	408	41	0	194	0	173	covered
+spec	14.1	Generic declarations	5	6	84	1	0	19	0	64	covered
+spec	14.2	Constraints	7	15	481	42	0	224	0	215	covered
 spec	14.3	Variance	0	0	0	0	0	0	0	0	n/a
 spec	14.4	owned and generic type arguments	0	2	10	4	0	6	0	0	covered
-spec	14.5	Type-argument inference for generic methods	11	2	140	0	0	54	0	86	covered
+spec	14.5	Type-argument inference for generic methods	11	2	160	0	0	62	0	98	covered
 spec	14.6	Recursive instantiation	4	1	5	1	0	3	0	1	covered
 spec	15	Arrays	0	0	0	0	0	0	0	0	n/a
 spec	15.1	Inline arrays	12	4	30	0	0	20	0	10	covered
@@ -189,10 +189,10 @@ spec	21.10	Local type declarations	13	1	44	0	0	18	0	26	covered
 spec	22	Methods and Constructors	0	0	0	0	0	0	0	0	n/a
 spec	22.1	Method declarations	2	1	2	2	0	0	0	0	covered
 spec	22.2	Expression-bodied methods	1	0	21	4	1	5	1	10	covered
-spec	22.3	Parameter modifiers	7	4	135	17	0	24	0	94	covered
+spec	22.3	Parameter modifiers	7	4	143	17	0	25	0	101	covered
 spec	22.4	Inline out declarations	6	3	58	2	0	4	0	52	covered
 spec	22.5	Optional parameters and named arguments	3	1	146	0	0	47	0	99	covered
-spec	22.6	Overloading	0	7	120	2	0	51	0	67	covered
+spec	22.6	Overloading	0	7	127	2	0	53	0	72	covered
 spec	22.7	Constructors	4	4	22	2	0	6	0	14	covered
 spec	22.8	Field initializers	10	2	31	6	0	17	0	8	covered
 spec	22.9	Owned fields and exception safety	0	1	7	0	0	0	0	7	covered
@@ -219,14 +219,14 @@ spec	26	Extension Blocks	0	0	0	0	0	0	0	0	n/a
 spec	26.1	Declaration	0	0	9	2	0	0	0	7	covered
 spec	26.2	What can be extended	3	0	3	1	0	2	0	0	covered
 spec	26.3	Restrictions	5	1	8	0	0	7	0	1	covered
-spec	26.4	Generic extensions	5	4	69	17	0	18	0	34	covered
-spec	26.5	Resolution	4	0	198	0	0	100	0	98	covered
+spec	26.4	Generic extensions	5	4	71	17	0	19	0	35	covered
+spec	26.5	Resolution	4	0	207	0	0	104	0	103	covered
 spec	26.5.1	Specificity ordering	2	0	84	0	0	11	0	73	covered
 spec	26.6	Multiple blocks for the same type	1	0	3	0	0	1	0	2	covered
 spec	26.7	Ownership in extensions	1	0	44	3	0	22	0	19	covered
 spec	27	Lambdas and Function Types	0	0	6	0	0	0	0	6	covered
 spec	27.1	Function types	1	0	7	3	0	1	0	3	covered
-spec	27.1.1	Function-type assignability	3	1	45	4	0	30	0	11	covered
+spec	27.1.1	Function-type assignability	3	1	49	4	0	32	0	13	covered
 spec	27.2	Nullable function types	0	0	6	0	0	3	0	3	covered
 spec	27.3	Lambda expressions	7	1	106	3	0	37	0	66	covered
 spec	27.4	Parameter type inference	1	0	6	0	0	3	0	3	covered
@@ -234,7 +234,7 @@ spec	27.5	Closures	5	3	487	2	0	8	0	477	covered
 spec	27.6	Method references	14	6	170	4	0	51	0	115	covered
 spec	27.7	Calling function values	1	0	6	0	0	0	0	6	covered
 spec	27.7.1	Equality of function values	3	1	44	0	0	0	0	44	covered
-spec	27.8	Type aliases	1	1	35	0	0	6	0	29	covered
+spec	27.8	Type aliases	1	1	37	0	0	7	0	30	covered
 spec	28	Resource Management	2	0	9	0	1	0	0	8	covered
 spec	28.1	Where the owned modifier can appear	1	2	18	9	0	6	0	3	covered
 spec	28.2	The IDisposable contract	0	6	115	8	0	47	0	60	covered
@@ -246,7 +246,7 @@ spec	28.3.4	Producers	7	0	2	0	0	0	0	2	covered
 spec	28.3.5	The announcement table	10	0	44	2	0	11	0	31	covered
 spec	28.3.6	Factory methods and sourceless returns	20	0	14	0	0	5	0	9	covered
 spec	28.3.7	Move semantics for owned locals	3	0	54	0	0	34	0	20	covered
-spec	28.3.8	Borrow lifetime rules	32	0	150	3	0	62	0	85	covered
+spec	28.3.8	Borrow lifetime rules	32	0	178	13	0	76	0	89	covered
 spec	28.3.9	The consume-site freeze	8	0	47	0	0	24	0	23	covered
 spec	28.3.10	Owned-local discharge requirement	1	0	50	0	0	2	0	48	covered
 spec	28.3.11	Unbound owned temporaries	9	0	86	0	0	6	0	80	covered
@@ -258,12 +258,12 @@ spec	28.6	Leak prevention	3	5	106	17	0	70	0	19	covered
 spec	28.7	Reassigning owned fields and locals — drop-on-overwrite	4	4	58	0	0	12	0	46	covered
 spec	28.8	Ownership transfer	1	1	25	1	1	12	0	11	covered
 spec	28.8.1	The move expression	2	2	65	7	0	30	0	28	covered
-spec	28.9	Runtime-managed types	9	6	402	1	11	5	9	376	covered
+spec	28.9	Runtime-managed types	9	6	407	1	11	5	9	381	covered
 spec	28.10	using var	8	4	88	4	1	28	0	55	covered
 spec	28.11	Collection element ownership	0	4	142	10	3	42	9	78	covered
 spec	28.12	Asynchronous disposal	1	7	81	0	1	5	2	73	covered
 spec	28.13	Shared ownership: Shared<T> and Weak<T>	2	1	11	0	0	3	0	8	covered
-spec	28.14	Scoped callback parameters: storage-bounded capture	23	10	173	2	1	82	1	87	covered
+spec	28.14	Scoped callback parameters: storage-bounded capture	23	10	178	2	1	87	1	87	covered
 spec	28.15	Borrow-bearing classes	17	0	16	0	8	0	8	0	covered
 spec	29	Iteration	0	0	0	0	0	0	0	0	n/a
 spec	29.1	The protocol	1	1	12	0	0	1	1	10	covered
@@ -296,9 +296,9 @@ spec	30.13	Runtime model	0	0	7	0	0	0	0	7	covered
 spec	30.14	Multiple domains and sendable types	0	1	27	10	0	11	0	6	covered
 spec	30.15	Channels	5	0	15	0	0	1	0	14	covered
 spec	31	Exception Handling	0	0	0	0	0	0	0	0	n/a
-spec	31.1	Throwing	2	1	49	0	0	27	0	22	covered
+spec	31.1	Throwing	2	1	52	1	0	29	0	22	covered
 spec	31.2	try/catch/finally	5	1	22	0	0	4	0	18	covered
-spec	31.2.1	Arm patterns	4	3	18	1	0	7	0	10	covered
+spec	31.2.1	Arm patterns	4	3	20	1	0	7	0	12	covered
 spec	31.2.2	Arm bodies	0	0	9	0	0	3	0	6	covered
 spec	31.2.3	Catch ordering and exhaustiveness	1	0	8	0	4	0	2	2	covered
 spec	31.2.4	Bare re-raise	1	0	3	0	0	1	0	2	covered
@@ -352,14 +352,14 @@ stdlib	2.4	Environment	2	0	37	0	0	14	0	23	covered
 stdlib	2.5	DateTime, TimeSpan, DateOnly, TimeOnly	9	0	102	0	0	22	0	80	covered
 stdlib	2.6	Guid	8	0	25	0	0	2	0	23	covered
 stdlib	2.7	Random	3	0	6	0	0	0	0	6	covered
-stdlib	2.8	IComparable<T>	0	0	28	1	0	11	0	16	covered
+stdlib	2.8	IComparable<T>	0	0	32	1	0	11	0	20	covered
 stdlib	2.9	IEquatable<T>	0	0	3	0	0	1	0	2	covered
 stdlib	2.10	IDisposable and IAsyncDisposable	1	0	8	2	0	2	0	4	covered
 stdlib	2.11	Subscription	1	0	2	0	0	1	0	1	covered
 stdlib	2.12	BitConverter	5	0	4	0	0	0	0	4	covered
 stdlib	2.13	The Type class	4	0	9	1	1	0	0	7	covered
 stdlib	2.14	Serialization vocabulary	6	0	17	4	0	3	0	10	covered
-stdlib	2.15	Concrete serialization formats	11	0	67	3	0	7	0	57	covered
+stdlib	2.15	Concrete serialization formats	11	0	68	3	0	7	0	58	covered
 stdlib	2.16	Shared<T> and Weak<T>	0	0	14	1	0	1	0	12	covered
 stdlib	2.17	Built-in exception types (cross-reference)	2	0	2	0	0	0	0	2	covered
 stdlib	2.18	IFormattable and format specifiers (#812/#1339)	3	0	48	0	0	6	0	42	covered
@@ -375,7 +375,7 @@ stdlib	4	System.Collections.Generic (auto-imported)	1	0	4	0	0	1	0	3	covered
 stdlib	4.1	Borrowing collection interfaces	0	0	20	0	0	6	0	14	covered
 stdlib	4.2	Owning collection interfaces	1	0	8	2	0	4	0	2	covered
 stdlib	4.3	How the borrowing and owning hierarchies relate	3	0	7	1	0	2	0	4	covered
-stdlib	4.4	Array<T>	2	0	74	1	0	15	0	58	covered
+stdlib	4.4	Array<T>	2	0	80	1	0	15	0	64	covered
 stdlib	4.5	OwningArray<T>	4	0	17	0	2	1	1	13	covered
 stdlib	4.6	LinkedList<T>	0	0	6	0	0	0	0	6	covered
 stdlib	4.7	OwningLinkedList<T>	1	0	5	1	0	1	0	3	covered
