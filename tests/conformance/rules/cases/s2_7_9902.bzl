@@ -9,7 +9,7 @@
 //!   rule), then import aliases. — §2.3 (spec line 164): "every other always-available name may be
 //!   shadowed by local declarations under the normal name-resolution rules, and stands in those
 //!   rules where an imported bare name does"
-//! cites: 2.7, 2.3, 27.6
+//! cites: 2.7, 2.2, 2.3, 27.6
 //! expect: run
 //! stdout: 99
 //! notes: Harvested from the #10712 review's own harvest probes (r46-rev-10710-10712,

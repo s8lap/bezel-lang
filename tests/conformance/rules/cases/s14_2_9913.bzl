@@ -7,7 +7,7 @@
 //!   conforms to `IDisposable` without listing it ([§28.2](#sec-the-idisposable-contract)).
 //!   Implementation may be direct (the class declares the matching members), inherited (a base
 //!   class declares them), or compiler-generated (the implicit `Dispose`).
-//! cites: 14.2, 2.18, 11.2
+//! cites: 14.2, 11.1, 11.2, 11.8, 2.18
 //! expect: run
 //! stdout: ok
 //! notes: Harvested from the #10659 review's corpus candidates (r46-prod-10659,

@@ -3,10 +3,10 @@
 //! section: 27.6
 //! title: a method reference bound to a value-typed slot is rejected, the formed type being a
 //!   function type
-//! rule: The reference's signature must be compatible with the target function type: its parameter
-//!   and return types unify with the target's under the standard implicit-conversion rules
-//!   ([§5.1](#sec-implicit-conversions)) — §5.1 (spec line 701) "A value of one type implicitly
-//!   converts to another when no programmer-visible information is lost"
+//! rule: §5.1 (spec line 701) "A value of one type implicitly converts to another when no
+//!   programmer-visible information is lost" — The reference's signature must be compatible with
+//!   the target function type: its parameter and return types unify with the target's under the
+//!   standard implicit-conversion rules ([§5.1](#sec-implicit-conversions))
 //! cites: 27.6, 5.1, 2.6
 //! expect: reject
 //! diagnostic: not implicitly convertible

@@ -3,8 +3,9 @@
 //! section: 2.7
 //! title: the own module's name qualifies its own declaration when the name is a stdlib type
 //! rule: 2. **Otherwise, match the longest dotted prefix of the chain against an imported
-//!   module's full name — and §2.3 (spec line 164): "All other library modules require explicit
-//!   `import`."
+//!   module's full name** (or the current module's). The remainder then resolves against that
+//!   module's public declarations — and §2.3 (spec line 164): "All other library modules require
+//!   explicit `import`."
 //! cites: 2.7, 2.3, 2.2
 //! expect: quiet
 //! notes: Harvested from the queued item of the r46-rev-10703 review (the coordinator's
