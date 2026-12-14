@@ -1090,8 +1090,103 @@ class TestNamesIndexGaps(unittest.TestCase):
 
     def test_the_committed_corpus_reports_nothing(self):
         base = os.path.dirname(os.path.abspath(__file__))
-        rc = names.main(["--strict"], base_dir=base)
-        self.assertEqual(rc, 0)
+        # The checker's report names every case it finds, so the failure
+        # message names them too: "1 != 0" alone says nothing about WHICH
+        # cases are wrong, and this is the gate-blocking row.
+        report = io.StringIO()
+        with unittest.mock.patch("sys.stdout", report):
+            rc = names.main(["--strict"], base_dir=base)
+        self.assertEqual(rc, 0, report.getvalue())
+
+
+class TestOwnModuleQualifier(unittest.TestCase):
+    """Spec §2.7 rule 2 (v0.361) reaches the current module's own name only
+    where rule 1 resolved nothing: "**Otherwise**, match the longest dotted
+    prefix of the chain against an imported module's full name (or the
+    current module's)." The word is "Otherwise" — rule 1 resolves the head
+    as a bare name FIRST, so a head that resolves to a name takes the chain
+    and the module qualifier is never consulted.
+
+    The corpus's own §2.7 cases say so: a module named `Math` leaves the
+    always-available `System.Math` to rule 1 (s2_7_9729), and a nested type
+    named like the module is found first (s2_7_9726).
+    """
+
+    def setUp(self):
+        base = os.path.dirname(os.path.abspath(__file__))
+        repo = os.path.dirname(os.path.dirname(os.path.dirname(base)))
+        self.index = names.build_index(os.path.join(repo, "docs"))
+
+    def types(self, body):
+        return names.check_source(body, self.index)
+
+    def test_the_own_module_qualifier_applies_where_rule_1_resolves_nothing(self):
+        # `Conf.Nope` in `module Conf;`: `Conf` resolves to no bare name, so
+        # rule 2 matches the current module and the REMAINDER is the type
+        # under test. Before the fix the checker read `Conf` itself as the
+        # type — the module's own name reported as an invented type.
+        body = ("module Conf;\n\n"
+                "public class Program\n"
+                "  public static method Main(): int\n"
+                "    var x: Conf.Nope;\n"
+                "    return 0;\n"
+                "  end Main;\n"
+                "end Program;\n")
+        self.assertEqual(self.types(body), (["Nope"], []))
+
+    def test_a_dotted_own_module_is_stripped_whole(self):
+        # `module A.B.C;` names ONE module — spec §2.1: "The dotted form is a
+        # single name; it does not establish nesting" — so the whole dotted
+        # name is the qualifier, and the remainder is the type under test.
+        body = ("module A.B.C;\n\n"
+                "public class Program\n"
+                "  public static method Main(): int\n"
+                "    var x: A.B.C.Nope;\n"
+                "    return 0;\n"
+                "  end Main;\n"
+                "end Program;\n")
+        self.assertEqual(self.types(body), (["Nope"], []))
+
+    def test_an_always_available_head_is_not_the_own_module_qualifier(self):
+        # The anchor that keeps the fix from going blind: in `module Math;`
+        # the head `Math` resolves in rule 1 to the always-available class
+        # `System.Math` (§2.3), so `Math.Nope` is an unknown MEMBER of that
+        # type, not an own-module qualification. A fix that strips the
+        # module's own name unconditionally reports NOTHING here — which is
+        # why the corpus case s2_7_9738 does not catch it: the reject-case
+        # filter drops that finding by name.
+        body = ("module Math;\n\n"
+                "public class Program\n"
+                "  public static method Main(): int\n"
+                "    var x := Math.Nope;\n"
+                "    return 0;\n"
+                "  end Main;\n"
+                "end Program;\n")
+        self.assertEqual(self.types(body), ([], ["Math.Nope"]))
+
+    def test_the_admitting_twin_of_that_control_reports_nothing(self):
+        # `Math.Sqrt` IS a member of `System.Math`, so the same shape with a
+        # real member reports nothing — the other half of that control.
+        body = ("module Math;\n\n"
+                "public class Program\n"
+                "  public static method Main(): int\n"
+                "    var x := Math.Sqrt(4.0);\n"
+                "    return 0;\n"
+                "  end Main;\n"
+                "end Program;\n")
+        self.assertEqual(self.types(body), ([], []))
+
+    def test_a_name_that_only_prefixes_the_own_module_is_not_its_qualifier(self):
+        # `ModXY` is not the module `ModX`: stripping `ModX` from `ModXY`
+        # would silence a real finding, so the qualifier is matched whole.
+        body = ("module ModX;\n\n"
+                "public class Program\n"
+                "  public static method Main(): int\n"
+                "    var x: ModXY.Nope;\n"
+                "    return 0;\n"
+                "  end Main;\n"
+                "end Program;\n")
+        self.assertEqual(self.types(body), (["ModXY"], []))
 
 
 class TestTopLevelMember(unittest.TestCase):

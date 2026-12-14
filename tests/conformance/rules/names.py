@@ -328,6 +328,21 @@ PARAM_RE = re.compile(r'^\s*(?:ref\s+|out\s+owned\s+|out\s+|owned\s+|scoped\s+)?
                       r'([A-Za-z_]\w*)\s*:')
 MEMBER_DECL_RE = re.compile(
     r'\b(?:method|property|const)\s+(?:operator\s+\S+|([A-Za-z_]\w*))')
+# A field declaration binds its name in the enclosing type's scope — rule 1's
+# second step, "the enclosing type's accessible members" (spec §2.7, v0.361).
+# `public static ModX: int := 3;` is the shape s2_7_9725 has: the head `ModX`
+# is found there, so the module qualifier is never consulted.
+FIELD_RE = re.compile(
+    r'^\s*(?:public\s+|internal\s+|private\s+|protected\s+)?'
+    r'(?:static\s+|readonly\s+|const\s+|volatile\s+|property\s+)*'
+    r'([A-Za-z_]\w*)\s*:')
+# The module the source declares (Appendix A.2's `ModuleDecl ::= "module"
+# QualifiedName ";"`). Spec §2.1: "Every source file declares its module on
+# its first non-comment line", and "A module name is a single identifier or
+# a sequence of identifiers separated by dots. The dotted form is a single
+# name; it does not establish nesting."
+MODULE_DECL_RE = re.compile(
+    r'^\s*module\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*;')
 
 
 def members_declared_in(source):
@@ -351,6 +366,54 @@ def locals_declared_in(source):
                 if m:
                     found.add(m.group(1))
     return found
+
+
+def own_module(source):
+    """The module the source declares, or None.
+
+    Spec §2.1 puts the declaration on the source's first non-comment line,
+    so only that line is read: a `module X;` inside a string literal or a
+    comment is not the declaration. The name is the WHOLE dotted name — the
+    dotted form is a single name and does not establish nesting (§2.1) — so
+    `module A.B.C;` declares the module `A.B.C`, not a module `A` with a
+    member `B.C`.
+    """
+    for line in source.split("\n"):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("//"):
+            continue
+        m = MODULE_DECL_RE.match(line)
+        return m.group(1) if m else None
+    return None
+
+
+def bound_bare_names(source, always_available=(), declared=(), locals=()):
+    """The names a chain's head can resolve to in rule 1.
+
+    Spec §2.7 rule 1 (v0.361): "Resolve the leftmost segment `A` as a bare
+    name: local scope, then the enclosing type's accessible members in the
+    position given below, then the current module's declarations, then
+    unambiguous imported bare names (per §2.2's collision rule), then import
+    aliases."
+
+    `declared` and `locals` are the case's own type declarations and its
+    locals and parameters — the sets the caller already has. The enclosing
+    type's FIELD and METHOD declarations are read here, because they bind a
+    name in the enclosing scope too (§2.7 rule 1's second step).
+
+    The checker reads a FILE, not a scope: it cannot know which binding is in
+    scope at which point, so it takes the union of the file's bindings. That
+    union is the safe direction — a name it takes for bound is one it
+    declines to treat as a module qualifier, which leaves the finding it
+    reports today rather than inventing one.
+    """
+    names = set(always_available) | set(declared) | set(locals)
+    for line in source.split("\n"):
+        code = STRING_RE.sub('""', line.split("//")[0])
+        names.update(m.group(1) for m in FIELD_RE.finditer(code))
+        names.update(m.group(1) for m in MEMBER_DECL_RE.finditer(code)
+                     if m.group(1))
+    return names
 
 
 def reserved_declarations(source):
@@ -405,24 +468,53 @@ def generic_call_names(code):
     return names
 
 
-def check_source(source, index, modules=()):
+def check_source(source, index, module_of_type=None, always_available=None):
     own_types = declared_in(source)
+    # A local or parameter the case declares under a documented type's name
+    # (`using var Path := new StringBuilder();`) shadows that type (§2.7), so
+    # `Path.Insert(...)` is a member of the local's value, not of `Path`.
+    own_values = locals_declared_in(source)
+    module_of_type = module_of_type or {}
+    if always_available is None:
+        # The documented types that need no import are the always-available
+        # names (spec §2.3); the caller passes the set so that the corpus
+        # computes it once rather than once per case.
+        always_available = ((set(index) - set(module_of_type)) | PRIMITIVES
+                            | LANGUAGE)
     # A module qualifier (`System.Exception`, `System.Threading.Task`) is not a
     # type name: §2.3 v0.338 reaches an always-available type "by its module's
     # qualified name". Strip the qualifier, longest module first, and check the
     # type it qualifies.
     # The auto-imported modules are §2.3's table rows; the rest come from the
     # module index.
-    qualifiers = sorted(set(modules) | {"System", "System.Text",
-                                        "System.Collections.Generic",
-                                        "System.Collections.Linq"},
+    qualifiers = sorted(set(module_of_type.values()) |
+                        {"System", "System.Text",
+                         "System.Collections.Generic",
+                         "System.Collections.Linq"},
                         key=len, reverse=True)
+    # The source's OWN module qualifies its own declarations (spec §2.7 rule
+    # 2, v0.361: "match the longest dotted prefix of the chain against an
+    # imported module's full name (or the current module's)") — but rule 2 is
+    # reached only where rule 1 resolved NOTHING: the rule's word is
+    # "Otherwise", and rule 1 resolves the head as a bare name first. The own
+    # module's name is therefore a qualifier only where its head is not bound:
+    # a local, a member of the enclosing type, a declaration of the module, or
+    # an always-available name (spec §2.3) takes the chain first.
+    # The corpus's own §2.7 cases say so: a module named `Math` leaves the
+    # always-available `System.Math` to rule 1 (s2_7_9729), and a nested type
+    # named like the module is found first (s2_7_9726).
+    own = own_module(source)
+    own_qualifier = None
+    if own:
+        # Rule 1 resolves the LEFTMOST segment, so that is the segment whose
+        # binding decides: `module A.B.C;` names ONE module (§2.1), and a head
+        # `A` that resolves as a bare name shadows the whole dotted prefix.
+        if own.split(".")[0] not in bound_bare_names(source,
+                                                      always_available,
+                                                      own_types, own_values):
+            own_qualifier = own
     known_types = own_types | PRIMITIVES | LANGUAGE | set(index)
     known_members = UNIVERSAL_MEMBERS | members_declared_in(source)
-    # A local or parameter the case declares under a documented type's name
-    # (`using var Path := new StringBuilder();`) shadows that type (§2.7), so
-    # `Path.Insert(...)` is a member of the local's value, not of `Path`.
-    own_values = locals_declared_in(source)
     unknown_types = set()
     unknown_members = set()
     for line in source.split("\n"):
@@ -432,6 +524,13 @@ def check_source(source, index, modules=()):
         code = STRING_RE.sub('""', code)
         if re.match(r'\s*(module|import)\b', code):
             continue
+        if own_qualifier:
+            # The own module's qualifier is the HEAD of a chain, so it cannot
+            # follow a dot: `foo.ModX.Bar` is a member read, not a
+            # qualification. The WHOLE dotted name is matched, so `A.B.C.` is
+            # stripped and `A.B.` (a different module) is not.
+            code = re.sub(r'(?<![.\w])' + re.escape(own_qualifier)
+                          + r'\.(?=[A-Z])', '', code)
         for mod in qualifiers:
             code = re.sub(r'\b' + re.escape(mod) + r'\.(?=[A-Z])', '', code)
         generic_calls = generic_call_names(code)
@@ -476,6 +575,11 @@ def main(argv, base_dir=None):
 
     index = build_index(args.docs)
     module_of_type = build_module_index(args.docs)
+    # The documented types that need no import are the always-available names
+    # (spec §2.3): rule 1 finds one of them before rule 2's module qualifier
+    # is consulted, so a module named after one of them is not a qualifier.
+    always_available = ((set(index) - set(module_of_type)) | PRIMITIVES
+                        | LANGUAGE)
     cases_dir = os.path.join(base, "cases")
     expects, sections, diagnostics = {}, {}, {}
     manifest = os.path.join(base, "manifest.tsv")
@@ -493,8 +597,8 @@ def main(argv, base_dir=None):
             continue
         with open(os.path.join(cases_dir, name), encoding="utf-8") as f:
             source = corpus.strip_header(f.read())
-        types, members = check_source(source, index,
-                                      set(module_of_type.values()))
+        types, members = check_source(source, index, module_of_type,
+                                      always_available)
         imports = [] if sections.get(case_id) in IMPORT_RULE_SECTIONS \
             else missing_imports(source, module_of_type)
         # A reject case may be ABOUT declaring a reserved name; only a case that
