@@ -14795,22 +14795,54 @@ static bool isCompilerGeneratedDisposeMember(const BuiltinIfaceMember& m) {
 // declarations, not implementations, and an interface member that the class
 // has not implemented is §12.5's business at the DECLARATION.
 //
-// The base-class walk is BOUNDED: a class hierarchy is acyclic (§11.x refuses
-// a cycle), but a malformed input must not spin here.
+// The base-class walk has NO DEPTH LIMIT (fix #10716, spec §14.2 *Interface
+// conformance* rule 1 and §12.10 *Inheritance cycles*, v0.361). It used to
+// stop at 64 levels of base edges and REPORT THE OBLIGATION AS UNMET past
+// that depth, so a LEGAL hierarchy deeper than 64 levels was REFUSED at the
+// bound with the §14.2 constraint diagnostic — a false rejection, and the
+// diagnostic named the constraint rather than the cutoff, so the reader had no
+// way to tell a non-conforming candidate from a legal deep one. The spec puts
+// NO limit on a hierarchy's depth: §12.10 refuses a CYCLE ("An inheritance
+// cycle is a compile error"), not a deep chain.
+//
+// The walk is a WORKLIST over the candidate's BASE-CLASS CLOSURE with a
+// VISITED set — the cycle guard, and the reason the walk terminates.
 static bool candidateOrBaseDeclaresMember(const TypeSymbol* decl,
-                                          const BuiltinIfaceMember& req,
-                                          std::size_t depth = 0) {
+                                          const BuiltinIfaceMember& req) {
     if (!decl) return false;
-    const std::size_t kMaxWalk = 64;  // defensive: the hierarchy is acyclic
-    if (depth > kMaxWalk) return false;
-    // The class's OWN members — matched by the house's own member predicate,
-    // with the ABSTRACT half skipped (an abstract declaration is a promise,
-    // not an implementation).
-    if (candidateDeclaresMember(decl, req, /*skipAbstract=*/true)) return true;
-    if (decl->kind != ast::TypeDeclKind::Class) return false;  // sealed
-    for (const TypeSymbol* b : decl->baseTypes) {
-        if (!b || b->kind != ast::TypeDeclKind::Class) continue;
-        if (candidateOrBaseDeclaresMember(b, req, depth + 1)) return true;
+    // THE TERMINATION ARGUMENT. The walk READS the base-type graph; it never
+    // CREATES a symbol, so the graph it traverses is FIXED and FINITE, and the
+    // set of class declarations it can reach is finite. The visited set admits
+    // each of them ONCE, and the worklist can only lose entries — so the walk
+    // runs at most (number of reachable declarations) iterations and returns.
+    // A CYCLIC base chain is cut by the visited set at the second visit of
+    // the class that closes the cycle, so it terminates too: §12.10 refuses an
+    // inheritance cycle, but that refusal and this reading of the bound are
+    // INDEPENDENT checks, and the walk may not rely on their order.
+    //
+    // THE VERDICT IS THE UNBOUNDED WALK'S VERDICT. The question is a
+    // DISJUNCTION over the closure ("does SOME class of the closure declare
+    // the member?"), and each class's own answer depends on nothing but that
+    // class — `candidateDeclaresMember` reads `decl->members` alone — so
+    // looking at a class twice cannot change the verdict. The visited set
+    // therefore skips work and nothing else, and it makes the walk LINEAR in
+    // the closure's size instead of exponential in a diamond-shaped hierarchy.
+    std::vector<const TypeSymbol*> worklist{decl};
+    std::unordered_set<const TypeSymbol*> visited;
+    while (!worklist.empty()) {
+        const TypeSymbol* cur = worklist.back();
+        worklist.pop_back();
+        if (!cur) continue;
+        if (!visited.insert(cur).second) continue;  // already looked at
+        // The class's OWN members — matched by the house's own member
+        // predicate, with the ABSTRACT half skipped (an abstract declaration
+        // is a promise, not an implementation).
+        if (candidateDeclaresMember(cur, req, /*skipAbstract=*/true)) return true;
+        if (cur->kind != ast::TypeDeclKind::Class) continue;  // sealed
+        for (const TypeSymbol* b : cur->baseTypes) {
+            if (!b || b->kind != ast::TypeDeclKind::Class) continue;
+            worklist.push_back(b);
+        }
     }
     return false;
 }
