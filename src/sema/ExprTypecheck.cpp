@@ -3622,7 +3622,8 @@ static bool armCoversDeterminedLeaf(
 // `isFreeGenericTypeVarRef`'s comment. Null means none (ground-truth
 // conservative default).
 static bool variantGenericAssignable(
-    const TypeRef*, const TypeRef*, bool (*)(TypeSymbol*, TypeSymbol*),
+    SemaContext&, const TypeRef*, const TypeRef*,
+    bool (*)(TypeSymbol*, TypeSymbol*),
     const std::unordered_set<std::string_view>* freeNames);
 
 // §19.6 v0.196 (#1874/#1912): does an unguarded typed binding `var x: bt` cover
@@ -3644,7 +3645,8 @@ bool ExprTC::typedBindingCoversAllValues(const TypeRef* proj,
     // matches ~50 null-declaration stdlib builtins — #4199's actual defect).
     std::unordered_set<std::string_view> freeNames =
         currentScopeGenericParamNames();
-    bool covers = variantGenericAssignable(proj, bt, isSubtype, &freeNames);
+    bool covers = variantGenericAssignable(ctx_, proj, bt, isSubtype,
+                                           &freeNames);
     if (covers && proj->genericArgs.size() == bt->genericArgs.size()) {
         for (std::size_t gi = 0; gi < proj->genericArgs.size(); ++gi) {
             const TypeRef* sa = proj->genericArgs[gi];
@@ -6427,7 +6429,8 @@ std::string ExprTC::primitiveNeverImplicitReason(const ast::Expr* fromExpr,
 // All are defined after builtinInterfaceAncestorsOf (the §26.5 hierarchy
 // section), which they depend on.
 static bool variantGenericAssignable(
-    const TypeRef*, const TypeRef*, bool (*)(TypeSymbol*, TypeSymbol*),
+    SemaContext&, const TypeRef*, const TypeRef*,
+    bool (*)(TypeSymbol*, TypeSymbol*),
     const std::unordered_set<std::string_view>* freeNames);
 // fix #8257 (§5.1, v0.355): `ExprTC::checkAssignable` asks this predicate
 // which BUILTIN-stub source may skip the declared-base walk, and it is
@@ -8552,7 +8555,7 @@ std::vector<MethodSymbol*> ExprTC::methodRefOverloadCandidates(
 // (forward declarations — the definitions are further down this file; the
 // free-var binding below reuses the lookup's own two helpers.)
 static const TypeRef* extensionFindMatchingAncestor(
-    const TypeRef* target, const TypeRef* recv,
+    SemaContext& ctx, const TypeRef* target, const TypeRef* recv,
     const std::unordered_set<std::string_view>& freeVars,
     std::vector<std::unique_ptr<TypeRef>>& owned);
 static void collectFreeVarBinding(
@@ -8600,7 +8603,7 @@ static const ast::Expr* methodRefReceiverExpr(const ast::Expr* refExpr) {
 // type-qualified spelling, whose binding the lookup records from the
 // qualifier's own type arguments.
 static std::vector<std::pair<std::string, TypeRef*>> extensionBlockBinding(
-    const SemaContext& ctx, const MethodSymbol* m, const TypeRef* recv) {
+    SemaContext& ctx, const MethodSymbol* m, const TypeRef* recv) {
     std::vector<std::pair<std::string, TypeRef*>> out;
     if (!m || !m->extensionDecl || !m->extensionDecl->targetType || !recv)
         return out;
@@ -8633,7 +8636,7 @@ static std::vector<std::pair<std::string, TypeRef*>> extensionBlockBinding(
     if (freeVars.empty()) return out;
     std::vector<std::unique_ptr<TypeRef>> ownedAncs;
     const TypeRef* matchedAnc =
-        extensionFindMatchingAncestor(target, recv, freeVars, ownedAncs);
+        extensionFindMatchingAncestor(ctx, target, recv, freeVars, ownedAncs);
     if (!matchedAnc) return out;
     collectFreeVarBinding(target, matchedAnc, freeVars, out);
     return out;
@@ -11459,7 +11462,8 @@ void ExprTC::checkAssignable(
                 !from->genericArgs.empty() &&
                 from->genericArgs.size() == to->genericArgs.size()) {
                 // Same-declaration: enforce declared variance per §12.9.
-                if (!variantGenericAssignable(from, to, isSubtype, freeTypeParamNames)) {
+                if (!variantGenericAssignable(ctx_, from, to, isSubtype,
+                                             freeTypeParamNames)) {
                     reportNotConvertible();
                     return;
                 }
@@ -11537,7 +11541,7 @@ void ExprTC::checkAssignable(
                 if (!impls.empty()) {
                     bool anyConverts = false;
                     for (TypeRef* impl : impls)
-                        if (variantGenericAssignable(impl, to, isSubtype,
+                        if (variantGenericAssignable(ctx_, impl, to, isSubtype,
                                                      freeTypeParamNames)) {
                             anyConverts = true;
                             break;
@@ -11964,7 +11968,8 @@ void ExprTC::checkAssignable(
                 genericIfaceInstantiationMismatchReason(from, to));
             return;
         }
-        if (!variantGenericAssignable(from, to, isSubtype, freeTypeParamNames)) {
+        if (!variantGenericAssignable(ctx_, from, to, isSubtype,
+                                      freeTypeParamNames)) {
             // fix #4676 (stdlib §6.5, v0.307): EventSource<T> and SharedEventSource<T>
             // are classes and therefore INVARIANT in their payload type
             // (§12.9). The variance check above is correctly rejecting the
@@ -14579,7 +14584,7 @@ TypeRef* ExprTC::commonTypeOf(TypeRef* a, TypeRef* b) {
                         // Same declaration: §12.9's variance over the
                         // arguments (a class's parameter is invariant, so
                         // `Gen<int>` and `Gen<string>` are not convertible).
-                        return variantGenericAssignable(from, to, isSubtype,
+                        return variantGenericAssignable(ctx_, from, to, isSubtype,
                                                         &freeNames);
                     }
                     // Different declarations: the nominal relation must hold.
@@ -14595,7 +14600,7 @@ TypeRef* ExprTC::commonTypeOf(TypeRef* a, TypeRef* b) {
                                                     impls);
                     if (impls.empty()) return true;
                     for (TypeRef* impl : impls)
-                        if (variantGenericAssignable(impl, to, isSubtype,
+                        if (variantGenericAssignable(ctx_, impl, to, isSubtype,
                                                      &freeNames))
                             return true;
                     return false;
@@ -18266,7 +18271,7 @@ void ExprTC::collectBuiltinAncestorInstantiationsOf(
     };
     if (namedTypeSimpleName(classTy) == ifaceName)
         pushDeduped(const_cast<TypeRef*>(classTy));
-    for (const TypeRef* anc : builtinInterfaceAncestorsOf(classTy, owned))
+    for (const TypeRef* anc : builtinInterfaceAncestorsOf(ctx_, classTy, owned))
         if (namedTypeSimpleName(anc) == ifaceName)
             pushDeduped(const_cast<TypeRef*>(anc));
 }
@@ -18780,7 +18785,7 @@ static bool typeArgReachesBuiltinException(const TypeRef* fromArg,
 }
 
 static bool typeArgCovariantAssignable(
-    const TypeRef* fromArg, const TypeRef* toArg,
+    SemaContext& ctx, const TypeRef* fromArg, const TypeRef* toArg,
     bool (*isSubtypeFn)(TypeSymbol*, TypeSymbol*),
     const std::unordered_set<std::string_view>* freeNames) {
     if (!fromArg || !toArg) return fromArg == toArg;
@@ -18809,7 +18814,8 @@ static bool typeArgCovariantAssignable(
     // variantGenericAssignable, which reads the declared/hardcoded variance and
     // requires argument identity for an invariant base (e.g. Array).
     if (typeArgSameBase(fromArg, toArg))
-        return variantGenericAssignable(fromArg, toArg, isSubtypeFn, freeNames);
+        return variantGenericAssignable(ctx, fromArg, toArg, isSubtypeFn,
+                                       freeNames);
     // Different base, both builtin: `fromArg`'s base must reference-convert to
     // `toArg`'s base via the builtin interface hierarchy (e.g.
     // Array<Dog>→IEnumerable<Dog>). Find the ancestor whose base matches
@@ -18821,9 +18827,9 @@ static bool typeArgCovariantAssignable(
     if (!fromArg->declaration && !toArg->declaration) {
         std::string_view toName = namedTypeSimpleName(toArg);
         std::vector<std::unique_ptr<TypeRef>> owned;
-        for (const TypeRef* anc : builtinInterfaceAncestorsOf(fromArg, owned))
+        for (const TypeRef* anc : builtinInterfaceAncestorsOf(ctx, fromArg, owned))
             if (namedTypeSimpleName(anc) == toName)
-                return variantGenericAssignable(anc, toArg, isSubtypeFn,
+                return variantGenericAssignable(ctx, anc, toArg, isSubtypeFn,
                                                 freeNames);
         return false;
     }
@@ -18916,7 +18922,8 @@ bool ExprTC::userTypeImplementsBuiltinIface(TypeRef* from,
             if (!builtinBorrowingCollectionFullyModeled(curName))
                 sawUnmodeledBuiltinBase = true;
             for (const TypeRef* anc : builtinInterfaceAncestors(
-                     curName, const_cast<std::vector<TypeRef*>&>(cur->genericArgs),
+                     ctx_, curName,
+                     const_cast<std::vector<TypeRef*>&>(cur->genericArgs),
                      owned))
                 queue.push_back(anc);
         }
@@ -18941,7 +18948,7 @@ bool ExprTC::userTypeImplementsBuiltinIface(TypeRef* from,
 //      builtin `to`; the type-argument variance on the matched base stays a
 //      conservatively-accepted residual (deferred to the full §12.9 milestone).
 static bool variantGenericAssignable(
-    const TypeRef* from, const TypeRef* to,
+    SemaContext& ctx, const TypeRef* from, const TypeRef* to,
     bool (*isSubtypeFn)(TypeSymbol*, TypeSymbol*),
     const std::unordered_set<std::string_view>* freeNames) {
     if (!from || !to) return true;
@@ -19008,7 +19015,7 @@ static bool variantGenericAssignable(
                 candidate = from;   // same builtin — compare args directly
             } else {
                 // Walk the builtin interface hierarchy to find the matching ancestor.
-                auto ancs = builtinInterfaceAncestorsOf(from, owned);
+                auto ancs = builtinInterfaceAncestorsOf(ctx, from, owned);
                 for (const TypeRef* anc : ancs) {
                     if (namedTypeSimpleName(anc) == toName) {
                         candidate = anc;
@@ -19114,7 +19121,7 @@ static bool variantGenericAssignable(
                      fromArg->nullable == toArg->nullable &&
                      typeArgIdentical(fromArg, toArg, freeNames);
             } else {
-                ok = typeArgCovariantAssignable(fromArg, toArg, isSubtypeFn,
+                ok = typeArgCovariantAssignable(ctx, fromArg, toArg, isSubtypeFn,
                                                 freeNames);
             }
         } else if (variance == "in") {
@@ -19129,7 +19136,7 @@ static bool variantGenericAssignable(
                      fromArg->nullable == toArg->nullable &&
                      typeArgIdentical(fromArg, toArg, freeNames);
             } else {
-                ok = typeArgCovariantAssignable(toArg, fromArg, isSubtypeFn,
+                ok = typeArgCovariantAssignable(ctx, toArg, fromArg, isSubtypeFn,
                                                 freeNames);
             }
         } else {
@@ -19246,8 +19253,8 @@ bool ExprTC::typeTestGenericInstantiationImpossible(const TypeRef* scrutTy,
     // "rigid" here.
     std::unordered_set<std::string_view> freeNames =
         currentScopeGenericParamNames();
-    if (variantGenericAssignable(a, b, isSubtype, &freeNames) ||
-        variantGenericAssignable(b, a, isSubtype, &freeNames))
+    if (variantGenericAssignable(ctx_, a, b, isSubtype, &freeNames) ||
+        variantGenericAssignable(ctx_, b, a, isSubtype, &freeNames))
         return false;
     return true;  // provably incompatible instantiation — reject
 }
@@ -19405,7 +19412,7 @@ bool ExprTC::userTypeBuiltinInstantiationConverts(
                                        &sawUnmodeled);
     if (impls.empty()) return true;  // conformance is userTypeImplements…'s job
     for (TypeRef* impl : impls)
-        if (variantGenericAssignable(impl, to, isSubtype, freeNames))
+        if (variantGenericAssignable(ctx_, impl, to, isSubtype, freeNames))
             return true;
     return sawUnmodeled;
 }
@@ -19443,7 +19450,7 @@ ExprTC::GenericHeadReach ExprTC::genericHeadReach(
         collectBuiltinAncestorInstantiationsOf(from, toName, impls, owned);
         if (impls.empty()) return R::Unknown;
         for (TypeRef* impl : impls)
-            if (variantGenericAssignable(impl, to, isSubtype, freeNames))
+            if (variantGenericAssignable(ctx_, impl, to, isSubtype, freeNames))
                 return R::Converts;
         return R::OtherArgs;
     }
@@ -19452,7 +19459,7 @@ ExprTC::GenericHeadReach ExprTC::genericHeadReach(
     if (!from->declaration) return R::Unknown;
     if (from->declaration == to->declaration)
         return from->genericArgs.size() == to->genericArgs.size() &&
-                       !variantGenericAssignable(from, to, isSubtype,
+                       !variantGenericAssignable(ctx_, from, to, isSubtype,
                                                  freeNames)
                    ? R::OtherArgs
                    : R::Unknown;
@@ -19461,7 +19468,7 @@ ExprTC::GenericHeadReach ExprTC::genericHeadReach(
     collectAncestorInstantiationsOf(from, to->declaration, impls);
     if (impls.empty()) return R::Unknown;
     for (TypeRef* impl : impls)
-        if (variantGenericAssignable(impl, to, isSubtype, freeNames))
+        if (variantGenericAssignable(ctx_, impl, to, isSubtype, freeNames))
             return R::Unknown;
     return R::OtherArgs;
 }
@@ -19522,8 +19529,10 @@ bool ExprTC::typeTestInterfaceInstantiationImpossible(const TypeRef* scrutTy,
     std::unordered_set<std::string_view> freeNames =
         currentScopeGenericParamNames();
     for (TypeRef* impl : impls)
-        if (variantGenericAssignable(impl, scrutTy, isSubtype, &freeNames) ||
-            variantGenericAssignable(scrutTy, impl, isSubtype, &freeNames))
+        if (variantGenericAssignable(ctx_, impl, scrutTy, isSubtype,
+                                     &freeNames) ||
+            variantGenericAssignable(ctx_, scrutTy, impl, isSubtype,
+                                     &freeNames))
             return false;  // a compatible implementation exists — admit
     return true;  // every implemented instantiation is incompatible — reject
 }
@@ -19908,8 +19917,10 @@ ExprTC::IfaceBindReject ExprTC::typeTestInterfaceBindAmbiguous(
         std::unordered_set<std::string_view> freeNames =
             currentScopeGenericParamNames();
         for (TypeRef* impl : concImpls)
-            if (variantGenericAssignable(impl, scrutTy, isSubtype, &freeNames) ||
-                variantGenericAssignable(scrutTy, impl, isSubtype, &freeNames))
+            if (variantGenericAssignable(ctx_, impl, scrutTy, isSubtype,
+                                         &freeNames) ||
+                variantGenericAssignable(ctx_, scrutTy, impl, isSubtype,
+                                         &freeNames))
                 return IfaceBindReject::None;  // conforms — LIVE + precise, admit.
         return IfaceBindReject::Unreachable;   // DEAD arm.
     }
@@ -20088,7 +20099,7 @@ bool ExprTC::typeArgRuntimeReified(const TypeRef* t) {
 // (Array<T>→IList<T>→…→IEnumerable<T>). The returned ancestor's genericArgs
 // carry the concrete type bindings (e.g. IEnumerable<int> when T=int).
 static const TypeRef* extensionFindMatchingAncestor(
-    const TypeRef* target, const TypeRef* recv,
+    SemaContext& ctx, const TypeRef* target, const TypeRef* recv,
     const std::unordered_set<std::string_view>& freeVars,
     std::vector<std::unique_ptr<TypeRef>>& owned) {
     if (!target || !recv) return nullptr;
@@ -20284,7 +20295,7 @@ static const TypeRef* extensionFindMatchingAncestor(
         // inapplicable. The stdlib §5 LINQ operators over a range are
         // unaffected: they have their OWN dedicated route (`isRangeLinqRecv`,
         // issue #775), which does not consult this walk.
-        auto builtinAncs = builtinInterfaceAncestorsOf(recv, owned);
+        auto builtinAncs = builtinInterfaceAncestorsOf(ctx, recv, owned);
         for (const TypeRef* anc : builtinAncs)
             if (extensionTargetMatchesReceiver(target, anc, freeVars))
                 return anc;
@@ -21047,7 +21058,7 @@ bool ExprTC::stdlibLinqCandidateApplicable(std::string_view name,
 // closure — no need to fabricate a synthetic `IEnumerable<T>` target with
 // a free-var TypeRef just to admit the stdlib §5 block.
 static const TypeRef* stdlibLinqApplicableAncestor(
-    const TypeRef* receiver,
+    SemaContext& ctx, const TypeRef* receiver,
     std::vector<std::unique_ptr<TypeRef>>& owned) {
     if (!receiver) return nullptr;
     auto isEnumerable = [](const TypeRef* t) -> bool {
@@ -21057,7 +21068,7 @@ static const TypeRef* stdlibLinqApplicableAncestor(
     };
     if (isEnumerable(receiver)) return receiver;
     if (receiver->kind == TypeRef::Kind::Named && !receiver->declaration) {
-        for (const TypeRef* anc : builtinInterfaceAncestorsOf(receiver, owned))
+        for (const TypeRef* anc : builtinInterfaceAncestorsOf(ctx, receiver, owned))
             if (isEnumerable(anc)) return anc;
     }
     if (receiver->kind == TypeRef::Kind::Named && receiver->declaration) {
@@ -21196,8 +21207,9 @@ bool ExprTC::anyExtensionAppliesToBuiltin(const TypeRef* recv,
             std::unordered_set<std::string_view> objectFreeVars;
             for (const auto& gc : decl->genericConstraints)
                 objectFreeVars.insert(gc.typeParam);
-            return extensionFindMatchingAncestor(target, recv, objectFreeVars,
-                                                  owned) != nullptr;
+            return extensionFindMatchingAncestor(ctx_, target, recv,
+                                                  objectFreeVars, owned) !=
+                   nullptr;
         }
         if (target->kind == TypeRef::Kind::Named &&
             namedTypeSimpleName(target) == head)
@@ -21216,8 +21228,8 @@ bool ExprTC::anyExtensionAppliesToBuiltin(const TypeRef* recv,
         std::unordered_set<std::string_view> freeVars;
         for (const auto& gc : decl->genericConstraints)
             freeVars.insert(gc.typeParam);
-        return extensionFindMatchingAncestor(target, recv, freeVars, owned) !=
-               nullptr;
+        return extensionFindMatchingAncestor(ctx_, target, recv, freeVars,
+                                             owned) != nullptr;
     };
     auto declares = [&](const ExtensionSymbol* e) {
         for (const Symbol* m : e->members)
@@ -21910,7 +21922,7 @@ Symbol* ExprTC::lookupExtensionMember(
     bool objectBaseFallback = false;
     if (const StdlibLinqOverload* e = stdlibLinqLookup(name, arity)) {
         const TypeRef* enumAnc =
-            stdlibLinqApplicableAncestor(receiver, ownedAncs);
+            stdlibLinqApplicableAncestor(ctx_, receiver, ownedAncs);
         const TypeRef* elemTy =
             (enumAnc && !enumAnc->genericArgs.empty() && enumAnc->genericArgs[0])
                 ? enumAnc->genericArgs[0]
@@ -22012,7 +22024,7 @@ Symbol* ExprTC::lookupExtensionMember(
         // per §26.5.1 (#1307), it IS the receiver-substituted head the
         // specificity ranking below compares.
         const TypeRef* matchedAnc = extensionFindMatchingAncestor(
-            target, receiver, freeVars, ownedAncs);
+            ctx_, target, receiver, freeVars, ownedAncs);
         // fix #8329 (§26.5 rule 2, §26.5.1, §2, stdlib §5.1, v0.355): the
         // `Object` base of a BUILTIN COLLECTION-INTERFACE receiver, admitted
         // ONLY where stdlib §5's own candidate for the called name is
@@ -22316,7 +22328,7 @@ Symbol* ExprTC::lookupExtensionMember(
     // the diagnostic path, never the resolution path.
     if (!found.empty() && stdlibLinqMemberMatches(name, arity)) {
         if (const TypeRef* enumAnc =
-                stdlibLinqApplicableAncestor(receiver, ownedAncs)) {
+                stdlibLinqApplicableAncestor(ctx_, receiver, ownedAncs)) {
             // The lookup above finds the receiver-substituted IEnumerable<T>
             // ancestor — that T is the actual concrete element type at the
             // call site (e.g. `int` for `Array<int>`), and the stdlib §5
@@ -22567,7 +22579,7 @@ Symbol* ExprTC::lookupExtensionMember(
             base->primitive == PrimitiveType::Object)
             return true;
         return extensionFindMatchingAncestor(
-                   base, sub, std::unordered_set<std::string_view>{},
+                   ctx_, base, sub, std::unordered_set<std::string_view>{},
                    ownedAncs) != nullptr;
     };
     auto moreSpecific = [&](std::size_t i, std::size_t j) {

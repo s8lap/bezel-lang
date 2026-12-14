@@ -26,6 +26,7 @@
 #include <string_view>
 
 #include "ast/Node.hpp"
+#include "sema/DictionaryElem.hpp"
 #include "sema/EnumerableElem.hpp"
 #include "sema/GroupingElem.hpp"
 #include "sema/SemaContext.hpp"
@@ -137,15 +138,11 @@ inline TypeRef* forInElementType(SemaContext& ctx, const ast::ForStmt* fs,
                     // user TypeSymbol; represent it as a synthetic Named
                     // TypeRef with importedName="DictionaryEntry" and
                     // genericArgs=[K, V] so sema can type e.Key/e.Value.
-                    static const char kDictEntryName[] = "DictionaryEntry";
-                    auto* entryTy = ctx.makeTypeRef();
-                    entryTy->kind = TypeRef::Kind::Named;
-                    entryTy->declaration = nullptr;
-                    entryTy->astNode = nullptr;
-                    entryTy->importedName = kDictEntryName;
-                    entryTy->genericArgs.push_back(tt->genericArgs[0]); // K
-                    entryTy->genericArgs.push_back(tt->genericArgs[1]); // V
-                    elem = entryTy;
+                    // The ONE shared builder (sema/DictionaryElem.hpp) spells
+                    // it, so this reader and the §26.5 builtin-interface
+                    // table see the SAME element type (fix #10708/#10721).
+                    elem = dictionaryEntryElementTypeOf(
+                        ctx, tt->genericArgs[0], tt->genericArgs[1]);
                 } else if (colTypeName == "OwningDictionary") {
                     // per §4.9 (v0.135): OwningDictionary direct iteration
                     // is not provided (#530 diagnostic, narrowed from

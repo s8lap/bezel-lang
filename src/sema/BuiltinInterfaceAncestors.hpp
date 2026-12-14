@@ -20,6 +20,8 @@
 #include <string_view>
 #include <vector>
 
+#include "sema/DictionaryElem.hpp"  // the DictionaryEntry element
+#include "sema/SemaContext.hpp"     // makeTypeRef — the CONTEXT owner
 #include "sema/Symbol.hpp"  // isUserDeclaredTypeSym (§26.5 rule 2)
 #include "sema/TypeRef.hpp"
 
@@ -117,14 +119,27 @@ inline std::string_view namedTypeSimpleName(const TypeRef* ref) {
 // `IEnumerable<DictionaryEntry<int, int>>` and to NO other instantiation of
 // that head.
 //
-// The element type is built HERE, in the one place that models the standard
-// library's collection-to-interface relation, and it has the SAME shape as the
-// element type the two other readers build (`dictionaryEntryElementType`,
-// sema/DictionaryElem.hpp, and the `for`-in element inference,
-// sema/ForElem.hpp): a declaration-less Named ref whose name is carried in
-// `importedName`, with the receiver's own K and V as its type arguments — so
-// §12.9's variance check and §5.1's conversion arms see ONE representation of
-// the element type, whichever spelling produced it.
+// The element type is the ONE the three readers share
+// (`dictionaryEntryElementTypeOf`, sema/DictionaryElem.hpp — read by the
+// entry-shaped member check there, by the `for`-in element inference in
+// sema/ForElem.hpp, and by the arity-2 rows HERE, in the one place that
+// models the standard library's collection-to-interface relation): a
+// declaration-less Named ref whose name is carried in `importedName`, with the
+// receiver's own K and V as its type arguments — so §12.9's variance check
+// and §5.1's conversion arms see ONE representation of the element type,
+// whichever spelling produced it.
+//
+// fix #10721 (fix #10708, v0.361): the element is built by the ONE shared
+// builder (`dictionaryEntryElementTypeOf`, sema/DictionaryElem.hpp) — so all
+// three readers see ONE element type — and it is CONTEXT-owned
+// (`ctx.makeTypeRef()`: "Returned pointer is stable for the lifetime of the
+// context"), NOT owned by the walk's `owned` vector. The arity-2 row's
+// element is PUBLISHED: `unifyArgSubst` binds a parameter's type argument to
+// it, and that substitution map — and every type built from it — outlives
+// this walk, so a walk-local owner left a DANGLING pointer in the map and the
+// compiler segfaulted reading it (#10721). The `SemaContext` outlives the
+// substitution map (the map lives in an `ExprTC` pass; the context outlives
+// the pass), so the published element stays valid for every later reader.
 //
 // The owning map (`OwningDictionary<K, V>`, stdlib §4.9) is NOT here: it lists
 // `IDisposable` alone ("The interface conformance is `IDisposable` only — not
@@ -138,7 +153,8 @@ inline std::string_view namedTypeSimpleName(const TypeRef* ref) {
 // (`IEnumerable<DictionaryEntry<K, int>>`, stdlib §4.20), so the §4.8 row
 // must not answer for it.
 inline std::vector<const TypeRef*> builtinInterfaceAncestors(
-    std::string_view name, const std::vector<TypeRef*>& genericArgs,
+    SemaContext& ctx, std::string_view name,
+    const std::vector<TypeRef*>& genericArgs,
     std::vector<std::unique_ptr<TypeRef>>& owned) {
     // Helper to create a synthesised null-declaration Named TypeRef.
     // ifaceName MUST be a string-literal (static lifetime) so the
@@ -177,9 +193,19 @@ inline std::vector<const TypeRef*> builtinInterfaceAncestors(
         // carried in `importedName` — the shape `dictionaryEntryElementType`
         // (sema/DictionaryElem.hpp) and the `for`-in element inference
         // (sema/ForElem.hpp) build, so all three readers see ONE element
-        // type. `makeBuiltin` takes the name as a string-literal (static
-        // lifetime), so the `importedName` string_view stays valid.
-        TypeRef* entry = makeBuiltin("DictionaryEntry", {T, V});
+        // type.
+        //
+        // fix #10721 (fix #10708, v0.361): the element is built by the ONE
+        // shared builder (`dictionaryEntryElementTypeOf` →
+        // `ctx.makeTypeRef()`), so it is CONTEXT-owned and NOT owned by the
+        // walk's `owned` vector. The arity-2 row's element is PUBLISHED —
+        // `unifyArgSubst` binds the parameter's type argument to it and the
+        // substitution map outlives this walk — so a walk-local owner left a
+        // DANGLING pointer in the map, and the compiler segfaulted reading
+        // it. The CONTEXT outlives the map (the map lives in an `ExprTC`
+        // pass; the `SemaContext` outlives the pass), so the published ref
+        // stays valid for every later reader.
+        TypeRef* entry = dictionaryEntryElementTypeOf(ctx, T, V);
         // stdlib §4.8: `Dictionary<K, V>: ICollection<DictionaryEntry<K, V>>`
         // — the MUTATING borrowing collection, so the read-only chain
         // (ICollection → IReadOnlyCollection → IEnumerable, stdlib §4.1 /
@@ -263,7 +289,7 @@ inline std::vector<const TypeRef*> builtinInterfaceAncestors(
         if (anc->kind == TypeRef::Kind::Named && !anc->importedName.empty()) {
             std::vector<std::unique_ptr<TypeRef>> childOwned;
             auto children = builtinInterfaceAncestors(
-                anc->importedName, anc->genericArgs, childOwned);
+                ctx, anc->importedName, anc->genericArgs, childOwned);
             for (auto& u : childOwned) owned.push_back(std::move(u));
             for (const TypeRef* c : children) frontier.push_back(c);
         }
@@ -274,7 +300,7 @@ inline std::vector<const TypeRef*> builtinInterfaceAncestors(
 // §26.5 (#714): convenience wrapper — same as above but derives name and args
 // from the receiver TypeRef directly (must be a null-decl Named builtin).
 inline std::vector<const TypeRef*> builtinInterfaceAncestorsOf(
-    const TypeRef* recv,
+    SemaContext& ctx, const TypeRef* recv,
     std::vector<std::unique_ptr<TypeRef>>& owned) {
     if (!recv || recv->kind != TypeRef::Kind::Named) return {};
     // fix #8103 (§26.5 rule 2, v0.355): the `builtinClassSym` stub a static
@@ -295,7 +321,7 @@ inline std::vector<const TypeRef*> builtinInterfaceAncestorsOf(
     if (recv->counterView) return {};
     std::string_view name = namedTypeSimpleName(recv);
     if (name.empty()) return {};
-    return builtinInterfaceAncestors(name,
+    return builtinInterfaceAncestors(ctx, name,
         const_cast<std::vector<TypeRef*>&>(recv->genericArgs), owned);
 }
 }  // namespace bezel::sema

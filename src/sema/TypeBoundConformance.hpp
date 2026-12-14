@@ -20,6 +20,7 @@
 //
 // The definitions live in src/sema/TypeResolution_Checks.cpp.
 
+#include "sema/SemaContext.hpp"  // SemaContext — the CONTEXT owner
 #include "sema/Symbol.hpp"  // TypeSymbol, isUserDeclaredTypeSym
 #include "sema/TypeRef.hpp"  // TypeRef
 
@@ -407,7 +408,7 @@ StdlibValueBuiltinIfaceConformance stdlibValueBuiltinConformsToBuiltinIface(
 enum class DeclLessBuiltinIfaceConformance { Conforms, Rejects, Defer };
 
 DeclLessBuiltinIfaceConformance candidateConformsToDeclLessBuiltinIface(
-    const TypeRef* arg, const TypeRef* bound);
+    SemaContext& ctx, const TypeRef* arg, const TypeRef* bound);
 
 // fix #10486 / #10564 (spec §14.2 *Interface conformance* rule 5, stdlib §2.8
 // / §2.9 / §2.19 / §9, v0.361): does this PRIMITIVE type argument conform to

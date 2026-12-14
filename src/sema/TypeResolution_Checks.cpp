@@ -15080,7 +15080,7 @@ static bool candidateClassDeclaresBuiltinIfaceMembers(const TypeSymbol* decl,
 // REFUSED at `where T: IEnumerable<int>`, and one that lists
 // `IEnumerable<int>` is refused at `where T: IEnumerable<char>`.
 DeclLessBuiltinIfaceConformance candidateConformsToDeclLessBuiltinIface(
-    const TypeRef* arg, const TypeRef* bound) {
+    SemaContext& ctx, const TypeRef* arg, const TypeRef* bound) {
     if (!arg || !bound) return DeclLessBuiltinIfaceConformance::Defer;
     // The BOUND: a Named ref with NO synthesized declaration whose head is one
     // of the reserved built-in interface heads.
@@ -15340,7 +15340,7 @@ DeclLessBuiltinIfaceConformance candidateConformsToDeclLessBuiltinIface(
     // no hierarchy to read, so it defers as before.
     if (isConcreteBuiltinGenericRef(arg) && !arg->genericArgs.empty()) {
         std::vector<std::unique_ptr<TypeRef>> owned;
-        for (const TypeRef* anc : builtinInterfaceAncestorsOf(arg, owned)) {
+        for (const TypeRef* anc : builtinInterfaceAncestorsOf(ctx, arg, owned)) {
             if (!anc || anc->kind != TypeRef::Kind::Named) continue;
             if (anc->headName() != head) continue;
             // The head is REACHED, so the candidate conforms at that head iff
@@ -17549,7 +17549,7 @@ void Resolver::checkOneConstraint(SourceLocation useSite,
         // rule 1's implicit clause admits every CLASS to `IDisposable`
         // ("every class conforms to `IDisposable` without listing it", §28.2;
         // stdlib §2.10), so `Object` CONFORMS there.
-        if (candidateConformsToDeclLessBuiltinIface(arg, bound) ==
+        if (candidateConformsToDeclLessBuiltinIface(ctx_, arg, bound) ==
             DeclLessBuiltinIfaceConformance::Rejects) {
             report(boundText());
             return;

@@ -46,6 +46,29 @@
 
 namespace bezel::sema {
 
+// The `DictionaryEntry<K, V>` ELEMENT type of a `Dictionary<K, V>` (stdlib
+// §4.8) or of a `SortedDictionary<K, V>` (stdlib §4.17) — the ONE construction
+// every reader uses, so the §26.5 builtin-interface table
+// (sema/BuiltinInterfaceAncestors.hpp), the receiver-based check below and the
+// `for`-in element inference (sema/ForElem.hpp) all see ONE element type.
+//
+// The ref is CONTEXT-owned (`makeTypeRef` — "Returned pointer is stable for
+// the lifetime of the context"): the §26.5 table's copy is PUBLISHED into a
+// type-argument substitution map whose values outlive the walk that built it
+// (fix #10708 / #10721), so a walk-local owner left a dangling pointer in
+// that map and the compiler crashed reading it (#10721).
+inline TypeRef* dictionaryEntryElementTypeOf(SemaContext& ctx, TypeRef* k,
+                                             TypeRef* v) {
+    TypeRef* elem = ctx.makeTypeRef();
+    elem->kind = TypeRef::Kind::Named;
+    elem->declaration = nullptr;
+    elem->astNode = nullptr;
+    elem->importedName = "DictionaryEntry";
+    elem->genericArgs.push_back(k);  // K
+    elem->genericArgs.push_back(v);  // V
+    return elem;
+}
+
 // The `DictionaryEntry<K, V>` ELEMENT type of a `Dictionary<K, V>` receiver,
 // or nullptr when `rt` is not one.
 //
@@ -72,14 +95,8 @@ inline TypeRef* dictionaryEntryElementType(SemaContext& ctx, TypeRef* rt) {
     if (rt->headName() != "Dictionary") return nullptr;
     if (rt->genericArgs.size() < 2) return nullptr;
     if (!rt->genericArgs[0] || !rt->genericArgs[1]) return nullptr;
-    TypeRef* elem = ctx.makeTypeRef();
-    elem->kind = TypeRef::Kind::Named;
-    elem->declaration = nullptr;
-    elem->astNode = nullptr;
-    elem->importedName = "DictionaryEntry";
-    elem->genericArgs.push_back(rt->genericArgs[0]);  // K
-    elem->genericArgs.push_back(rt->genericArgs[1]);  // V
-    return elem;
+    return dictionaryEntryElementTypeOf(ctx, rt->genericArgs[0],
+                                        rt->genericArgs[1]);
 }
 
 }  // namespace bezel::sema

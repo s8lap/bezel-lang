@@ -12671,7 +12671,7 @@ void ExprTC::checkGenericMethodConstraints(
                     // `Helper.Make<PlainRec>()` at the same bound was
                     // REFUSED — and §14.1 requires the two to agree.
                     if (candidateConformsToDeclLessBuiltinIface(
-                            argRef, bound) ==
+                            ctx_, argRef, bound) ==
                         DeclLessBuiltinIfaceConformance::Rejects) {
                         report(iface);
                         continue;
@@ -12888,7 +12888,7 @@ void ExprTC::checkGenericMethodConstraints(
                 // §2.10), so `Object` CONFORMS there.
                 if (bound &&
                     candidateConformsToDeclLessBuiltinIface(
-                        argRef, boundSubst ? boundSubst : bound) ==
+                        ctx_, argRef, boundSubst ? boundSubst : bound) ==
                         DeclLessBuiltinIfaceConformance::Rejects) {
                     report(spellTypeRefWithArgs(boundSubst ? boundSubst : bound));
                     continue;

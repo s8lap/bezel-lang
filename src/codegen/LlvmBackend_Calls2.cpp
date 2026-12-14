@@ -27671,7 +27671,7 @@ bool Emitter::rejectNonIntPlaceholderTypeArg6779(
             // shared with sema (sema/BuiltinInterfaceAncestors.hpp).
             std::vector<std::unique_ptr<sema::TypeRef>> owned;
             for (const sema::TypeRef* anc :
-                 sema::builtinInterfaceAncestorsOf(a, owned)) {
+                 sema::builtinInterfaceAncestorsOf(ctx_, a, owned)) {
                 if (sema::namedTypeSimpleName(anc) != f->headName()) continue;
                 // The §26.5 hierarchy has DIAMONDS (`IList` reaches
                 // `IReadOnlyCollection` through BOTH `IReadOnlyList` and
