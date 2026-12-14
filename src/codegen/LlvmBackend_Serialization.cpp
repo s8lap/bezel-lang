@@ -5548,6 +5548,322 @@ bool Emitter::agentMemberTypes(const sema::MethodSymbol* ms,
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// fix #10244 (spec §11.2 / §11.1, stdlib §2.14, v0.361): the DISPATCH.
+//
+// A member call on a receiver statically typed as the built-in `ISerializer` /
+// `IDeserializer` reaches the RECEIVER'S OWN declared member when the
+// receiver's runtime class implements the interface (§11.2: "A class
+// implements an interface implicitly: by declaring matching public members"),
+// and the built-in format's binder otherwise.
+//
+// The MECHANISM.  The receiver's class vtable carries an itmap (slot 1); a
+// class that implements an agent interface carries that interface's PER-CLASS
+// ITABLE in its itmap, under the agent's own key (the `IAsyncDisposable`
+// dispatch entry's shape).  The call site asks the OBJECT for that itable:
+// present ⇒ the class's own §2.14 member runs; absent ⇒ the receiver is a
+// built-in format handle and the built-in binder runs, unchanged.
+//
+// THE BUILT-IN HANDLES CARRY THE SHARED EMPTY ITMAP (`bz_builtin_itmap` —
+// the runtime's own vtable tag), so the lookup finds nothing there and their
+// own behaviour is untouched, byte for byte.
+// ---------------------------------------------------------------------------
+
+// fix #10244: the itmap KEY of an agent's dispatch entry.  Its ADDRESS is the
+// identity `bz_itable_lookup` compares, so it is LinkOnceODR under one fixed
+// name (the `asyncDisposableItabKey` precedent) and every module that builds
+// an itmap or performs the lookup agrees on it.  It is only ever compared,
+// never read, so its contents are a placeholder.
+llvm::GlobalVariable* Emitter::agentItabKey(bool serializer) {
+    static constexpr const char* kSerializerName = "td$bz$ISerializer";
+    static constexpr const char* kDeserializerName = "td$bz$IDeserializer";
+    const char* kName = serializer ? kSerializerName : kDeserializerName;
+    if (llvm::GlobalVariable* gv = module_->getNamedGlobal(kName)) return gv;
+    auto* arrTy = llvm::ArrayType::get(ptrTy(), 1);
+    return new llvm::GlobalVariable(
+        *module_, arrTy, /*isConstant=*/true,
+        llvm::GlobalValue::LinkOnceODRLinkage,
+        llvm::ConstantArray::get(
+            arrTy, {llvm::ConstantPointerNull::get(ptrTy())}),
+        kName);
+}
+
+// fix #10244: the per-class itable for the §2.14 agent surface — the
+// implementing class's OWN members, in the interface's declaration order.
+//
+// The §2.14 member's LLVM signature — `(this, <the §2.14 parameter>) -> <the
+// §2.14 return>` — is the SAME one `declareFunctions` /
+// `declareImportedFunctions` give the member's own function, so a member with
+// the §2.14 signature is exactly this type and the slot can hold it directly.
+//
+// A member that widens a parameter to `T?` (§11.2 rule 1) has a different
+// ABI, so its slot holds an adapter thunk instead.
+llvm::GlobalVariable* Emitter::buildAgentSurfaceItab(
+        const sema::TypeSymbol* ts, bool serializer) {
+    if (!ts) return nullptr;
+    std::size_t n = 0;
+    const AgentSurfaceMember* surface = agentSurfaceOf(serializer, n);
+    const char* iname = serializer ? "ISerializer" : "IDeserializer";
+    // §12.5: an abstract class need not carry the whole surface — its
+    // concrete subclass does, and that is where §11.2's requirement lands.
+    // An abstract class is never instantiated, so it carries no itable.
+    if (isAbstractAgentClass(ts)) return nullptr;
+    std::vector<llvm::Constant*> elems;
+    elems.reserve(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        const AgentSurfaceMember& m = surface[i];
+        sema::MethodSymbol* member = nullptr;
+        bool widened = false;
+        bool sawPublic = false;
+        bool sawNonPublic = false;
+        if (!agentSurfaceMemberMatch(ts, m, member, widened, sawPublic,
+                                    sawNonPublic))
+            return nullptr;
+        // The BODY: the member's own function, when this module knows it.
+        // An IMPORTED member's function is DECLARED (not defined) here, with
+        // the exporter's own external symbol, so the slot may hold it.
+        llvm::Constant* fp = llvm::ConstantPointerNull::get(ptrTy());
+        auto fit = methodFns_.find(member);
+        if (fit != methodFns_.end() && fit->second) {
+            llvm::Function* implFn = fit->second;
+            if (widened) {
+                // §11.2 rule 1 adapter: the itable slot has the §2.14
+                // signature `(this, T) -> R`; the implementing member takes
+                // `T?`, so the thunk wraps the argument `{i8 1, T}` before
+                // forwarding.
+                const std::size_t wantArgs =
+                    (m.param == sema::PrimitiveType::None) ? 0u : 1u;
+                llvm::Type* wantParam =
+                    wantArgs ? lowerTypeRef(ctx_.primitiveTypeRef(m.param))
+                             : nullptr;
+                llvm::Type* wantRet =
+                    (m.ret == sema::PrimitiveType::None)
+                        ? llvm::Type::getVoidTy(llvm_)
+                        : lowerTypeRef(ctx_.primitiveTypeRef(m.ret));
+                const std::string tname = "bz$agentnw$" +
+                                          mangledTypeName(ts) + "$" +
+                                          std::string(m.name);
+                llvm::Function* thunk = module_->getFunction(tname);
+                if (!thunk && wantParam && wantRet) {
+                    auto* thunkTy = llvm::FunctionType::get(
+                        wantRet, {ptrTy(), wantParam}, /*isVarArg=*/false);
+                    thunk = llvm::Function::Create(
+                        thunkTy, llvm::GlobalValue::InternalLinkage, tname,
+                        module_.get());
+                    const sema::TypeRef* paramTy = nullptr;
+                    llvm::Type* paramLlvm = nullptr;
+                    std::string_view paramMod;
+                    const sema::TypeRef* retTy = nullptr;
+                    llvm::Type* retLlvm = nullptr;
+                    agentMemberTypes(member, paramTy, paramLlvm, paramMod,
+                                     retTy, retLlvm);
+                    llvm::Function* savedFn = currentFn_;
+                    llvm::BasicBlock* savedBB = builder_.GetInsertBlock();
+                    currentFn_ = thunk;
+                    builder_.SetInsertPoint(
+                        llvm::BasicBlock::Create(llvm_, "entry", thunk));
+                    llvm::Value* wrapped =
+                        wrapNullableValue(paramTy, thunk->getArg(1));
+                    llvm::Value* r = builder_.CreateCall(
+                        implFn->getFunctionType(), implFn,
+                        {thunk->getArg(0), wrapped},
+                        wantRet->isVoidTy() ? llvm::Twine() : "agent.nw");
+                    if (wantRet->isVoidTy()) builder_.CreateRetVoid();
+                    else builder_.CreateRet(r);
+                    currentFn_ = savedFn;
+                    if (savedBB) builder_.SetInsertPoint(savedBB);
+                }
+                if (thunk) fp = thunk;
+            } else {
+                fp = llvm::cast<llvm::Constant>(implFn);
+            }
+        }
+        elems.push_back(fp);
+    }
+    auto* arrTy = llvm::ArrayType::get(ptrTy(), elems.size());
+    return new llvm::GlobalVariable(
+        *module_, arrTy, /*isConstant=*/true,
+        llvm::GlobalValue::InternalLinkage,
+        llvm::ConstantArray::get(arrTy, elems),
+        "itab$" + mangledTypeName(ts) + "$bz$" + iname);
+}
+
+// fix #10244: can an argument of LLVM type `have` be passed where the §2.14
+// member's parameter type `want` is expected?  The §22.6 widening (an `int`
+// literal for a `long` parameter) is the only shape beyond the exact one.
+static bool agentArgConvertible(llvm::Type* have, llvm::Type* want) {
+    if (!have || !want) return false;
+    if (have == want) return true;
+    if (have->isIntegerTy() && want->isIntegerTy()) return true;
+    if (have->isFloatingPointTy() && want->isDoubleTy()) return true;
+    // A `decimal` argument may arrive as a pointer to its 16-byte value.
+    if (want->isStructTy() && have->isPointerTy()) return true;
+    return false;
+}
+
+// fix #10244: the §2.14 agent member's argument, converted to the member's
+// §2.14 parameter type (§22.6's integer widening; a `decimal` may arrive as
+// a pointer to its 16-byte value).
+llvm::Value* Emitter::agentConvertArg(llvm::Value* v, llvm::Type* want,
+                                       bool wantUnsigned) {
+    if (!v || !want) return v;
+    llvm::Type* have = v->getType();
+    if (have == want) return v;
+    if (have->isIntegerTy() && want->isIntegerTy()) {
+        return wantUnsigned ? builder_.CreateZExtOrTrunc(v, want, "agent.arg")
+                            : builder_.CreateSExtOrTrunc(v, want, "agent.arg");
+    }
+    if (have->isFloatingPointTy() && want->isDoubleTy())
+        return builder_.CreateFPExt(v, want, "agent.arg");
+    if (want->isStructTy() && have->isPointerTy())
+        return builder_.CreateLoad(want, v, "agent.arg");
+    return v;
+}
+
+// fix #10244: the dispatch of a §2.14 member on an `ISerializer` /
+// `IDeserializer`-typed receiver.
+//
+// The receiver's OWN itmap (its class vtable's slot 1) is asked for the
+// agent's per-class itable.  Present ⇒ the receiver's runtime class
+// implements the interface ⇒ the class's own §2.14 member runs (§11.2).
+// Absent ⇒ the receiver is a built-in format handle ⇒ the built-in binder
+// runs, unchanged.
+//
+// The two arms MERGE through an alloca rather than a PHI: the built-in arm
+// can end in a block of its own (a pending-exception check branches), and a
+// PHI would then have to name the block that actually reaches the join.
+llvm::Value* Emitter::lowerAgentSurfaceCall(
+        llvm::Value* recv, std::string_view member, bool serializer,
+        const ast::CallExpr& call, bool& handled) {
+    handled = false;
+    std::size_t n = 0;
+    const AgentSurfaceMember* surface = agentSurfaceOf(serializer, n);
+    const AgentSurfaceMember* m = nullptr;
+    std::size_t slot = 0;
+    for (std::size_t i = 0; i < n; ++i)
+        if (surface[i].name == member) {
+            m = &surface[i];
+            slot = i;
+            break;
+        }
+    if (!m) return nullptr;
+
+    // The §2.14 arity: every write member takes exactly one parameter, every
+    // read member takes none (§2.14).
+    const ast::Expr* argExpr = nullptr;
+    if (m->param != sema::PrimitiveType::None) {
+        if (call.args.size() != 1 || !call.args[0].value) return nullptr;
+        argExpr = call.args[0].value.get();
+    } else if (!call.args.empty()) {
+        return nullptr;
+    }
+
+    llvm::Type* paramTy = nullptr;
+    if (argExpr) {
+        paramTy = lowerTypeRef(ctx_.primitiveTypeRef(m->param));
+        if (!paramTy) return nullptr;
+        // The argument's STATIC type must be passable where the §2.14
+        // parameter type is expected; otherwise this is not this member's
+        // call and the built-in binder keeps it (today's behaviour).  An
+        // argument of UNKNOWN static type is admitted — the value-level
+        // conversion below then decides, and sema has already typed the
+        // argument against the interface's own declaration of the member.
+        const sema::TypeRef* aty = ctx_.exprType(*argExpr);
+        llvm::Type* have = aty ? lowerTypeRef(aty) : nullptr;
+        if (have && !agentArgConvertible(have, paramTy)) return nullptr;
+    }
+    llvm::Type* retTy = llvm::Type::getVoidTy(llvm_);
+    if (m->ret != sema::PrimitiveType::None) {
+        retTy = lowerTypeRef(ctx_.primitiveTypeRef(m->ret));
+        if (!retTy) return nullptr;
+    }
+    const bool returnsValue = (m->ret != sema::PrimitiveType::None);
+
+    // The OBJECT is asked, through its itmap (vtable slot 1), for the agent's
+    // per-class itable.
+    auto* lookupFn = declareC("bz_itable_lookup", ptrTy(), {ptrTy(), ptrTy()});
+    llvm::Value* vptr = builder_.CreateLoad(ptrTy(), recv, "agent.vptr");
+    llvm::Value* itmap = builder_.CreateLoad(
+        ptrTy(), builder_.CreateGEP(ptrTy(), vptr, {builder_.getInt32(1)}),
+        "agent.itmap");
+    llvm::Value* itab = builder_.CreateCall(
+        lookupFn, {itmap, agentItabKey(serializer)}, "agent.itab");
+    llvm::Value* noItab =
+        builder_.CreateICmpEQ(itab, llvm::ConstantPointerNull::get(ptrTy()));
+
+    llvm::BasicBlock* slotBB =
+        llvm::BasicBlock::Create(llvm_, "agent.slot", currentFn_);
+    llvm::BasicBlock* userBB =
+        llvm::BasicBlock::Create(llvm_, "agent.user", currentFn_);
+    llvm::BasicBlock* builtinBB =
+        llvm::BasicBlock::Create(llvm_, "agent.builtin", currentFn_);
+    llvm::BasicBlock* joinBB =
+        llvm::BasicBlock::Create(llvm_, "agent.join", currentFn_);
+    builder_.CreateCondBr(noItab, builtinBB, slotBB);
+
+    // The member's own slot: NULL when the receiver's runtime class does not
+    // carry that §2.14 member (a class that implements only part of the
+    // interface) — and the whole itab is absent for a built-in format handle.
+    builder_.SetInsertPoint(slotBB);
+    llvm::Value* fn = builder_.CreateLoad(
+        ptrTy(),
+        builder_.CreateGEP(ptrTy(), itab, {builder_.getInt32((int)slot)}),
+        "agent.fn");
+    llvm::Value* noMember =
+        builder_.CreateICmpEQ(fn, llvm::ConstantPointerNull::get(ptrTy()));
+    builder_.CreateCondBr(noMember, builtinBB, userBB);
+
+    // ---- the RECEIVER'S OWN declared member (§11.2) ----
+    builder_.SetInsertPoint(userBB);
+    std::vector<llvm::Value*> args;
+    args.push_back(recv);
+    if (argExpr) {
+        llvm::Value* v = lowerExpr(*argExpr);
+        if (!v) v = llvm::PoisonValue::get(paramTy);
+        v = agentConvertArg(v, paramTy, isUnsignedPrim(m->param));
+        args.push_back(v);
+    }
+    std::vector<llvm::Type*> fnParamTys;
+    fnParamTys.push_back(ptrTy());
+    if (paramTy) fnParamTys.push_back(paramTy);
+    auto* fnTy = llvm::FunctionType::get(retTy, fnParamTys, /*isVarArg=*/false);
+    llvm::Value* userVal =
+        builder_.CreateCall(fnTy, fn, args, returnsValue ? "agent.call" : "");
+    emitPendingCheck();
+    llvm::AllocaInst* valueSlot = nullptr;
+    if (returnsValue) {
+        valueSlot = entryAlloca(retTy);
+        builder_.CreateStore(userVal, valueSlot);
+    }
+    builder_.CreateBr(joinBB);
+
+    // ---- the BUILT-IN format's binder (unchanged) ----
+    builder_.SetInsertPoint(builtinBB);
+    llvm::Value* builtinVal = nullptr;
+    if (serializer) {
+        lowerSerializerWriteMethod(recv, member, call);
+    } else {
+        bool innerHandled = false;
+        builtinVal = lowerDeserializerReadMethod(recv, member, call,
+                                                  innerHandled);
+    }
+    // The built-in arm can end in a block of its own (a pending-exception
+    // check branches), so the join is taken from wherever it ended.
+    llvm::BasicBlock* builtinEnd = builder_.GetInsertBlock();
+    builder_.SetInsertPoint(builtinEnd);
+    if (returnsValue) {
+        if (!builtinVal) builtinVal = llvm::Constant::getNullValue(retTy);
+        builder_.CreateStore(builtinVal, valueSlot);
+    }
+    builder_.CreateBr(joinBB);
+
+    // ---- the join ----
+    builder_.SetInsertPoint(joinBB);
+    handled = true;
+    if (!returnsValue) return nullptr;
+    return builder_.CreateLoad(retTy, valueSlot, "agent.val");
+}
+
 bool Emitter::lowerFacadeExhaustionAssert(llvm::Value* der,
                                           std::string_view methodName,
                                           const ast::CallExpr& call) {
@@ -5690,6 +6006,13 @@ llvm::Value* Emitter::tryLowerSerializationCall(const ast::CallExpr& call) {
             // else §8.5's qualified name), as the `Object` carrier does.
             if (methodName == "ToString" && call.args.empty())
                 return lowerObjectToString(ser);
+            // fix #10244 (spec §11.2, stdlib §2.14, v0.361): the RECEIVER'S
+            // OWN member when the receiver's runtime class implements the
+            // interface; the built-in format's binder otherwise.
+            bool agentHandled = false;
+            llvm::Value* agentVal = lowerAgentSurfaceCall(
+                ser, methodName, /*serializer=*/true, call, agentHandled);
+            if (agentHandled) return agentVal;
             lowerSerializerWriteMethod(ser, methodName, call);
             return nullptr;
         }
@@ -5703,6 +6026,13 @@ llvm::Value* Emitter::tryLowerSerializationCall(const ast::CallExpr& call) {
             // fix #9775 (spec §8.1 / §8.5, v0.360): see ISerializer above.
             if (methodName == "ToString" && call.args.empty())
                 return lowerObjectToString(der);
+            // fix #10244 (spec §11.2, stdlib §2.15, v0.361): the RECEIVER'S
+            // OWN member when the receiver's runtime class implements the
+            // interface; the built-in format's binder otherwise.
+            bool agentHandled = false;
+            llvm::Value* agentVal = lowerAgentSurfaceCall(
+                der, methodName, /*serializer=*/false, call, agentHandled);
+            if (agentHandled) return agentVal;
             bool handled = false;
             llvm::Value* v = lowerDeserializerReadMethod(der, methodName, call, handled);
             if (handled) return v;

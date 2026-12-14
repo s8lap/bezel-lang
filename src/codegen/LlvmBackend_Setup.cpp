@@ -6484,6 +6484,35 @@ void Emitter::declareVtables() {
                     llvm::ConstantExpr::getPointerCast(adGV, ptrTy()));
             }
         }
+        // fix #10244 (spec §11.1 / §11.2, stdlib §2.14, v0.361): the
+        // §2.14 AGENT interfaces' per-class itables.
+        //
+        // §11.2: "A class implements an interface implicitly: by declaring
+        // matching public members" — and stdlib §2.15 names the agent
+        // interfaces the extension point ("custom `ISerializer` /
+        // `IDeserializer` formats, hand-driven §2.14 conformances").  A class
+        // that implements one of them therefore carries that interface's
+        // PER-CLASS ITABLE in its own itmap, under the agent's own key (the
+        // `IAsyncDisposable` dispatch entry's shape).  A member call on a
+        // receiver statically typed as the agent interface asks the OBJECT for
+        // that itable: present ⇒ the class's own §2.14 member runs; absent ⇒
+        // the receiver is a built-in format handle and the built-in binder
+        // keeps the call.
+        //
+        // The built-in format handles carry the shared EMPTY itmap
+        // (`bz_builtin_itmap`), so the lookup finds nothing there and their
+        // own behaviour is untouched.
+        for (int agent = 0; agent < 2; ++agent) {
+            const bool serializer = (agent == 0);
+            const char* iname = serializer ? "ISerializer" : "IDeserializer";
+            if (!sema::inheritsBuiltinInterface(ts, iname)) continue;
+            llvm::GlobalVariable* agentItab =
+                buildAgentSurfaceItab(ts, serializer);
+            if (!agentItab) continue;
+            itmapElems.push_back(agentItabKey(serializer));
+            itmapElems.push_back(
+                llvm::ConstantExpr::getPointerCast(agentItab, ptrTy()));
+        }
         // Null terminator.
         itmapElems.push_back(llvm::ConstantPointerNull::get(ptrTy()));
         auto* itmapArrTy = llvm::ArrayType::get(ptrTy(), itmapElems.size());
@@ -33354,7 +33383,7 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
             }
         }
     }
-    // fix #10193 (stdlib §2.14 / §4.6 / §28.3 / §28.9, v0.361): the
+    // fix #10193 (stdlib §2.14 / §2.15 / §4.6 / §28.3 / §28.9, v0.361): the
     // built-in deserializers' STRING-returning read members — `ReadString()`
     // and `ReadFieldName()` — are +1 string PRODUCERS.
     //
