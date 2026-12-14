@@ -14063,8 +14063,63 @@ void ExprTC::checkAssignable(
                 stripped.nullable = false;
                 src = &stripped;
             }
+            // fix-forward of the sibling-pick merge collision (fix #10721
+            // against fix #10722): the SHARED predicate takes the
+            // `SemaContext&` it needs. This is the ONLY call site that
+            // still passed the old two-argument form, so the merged tree
+            // did not compile; #10721 changed the DECLARATION and updated
+            // its OWN call sites, and this one — a different lane's — was
+            // left behind.
+            //
+            // WHAT THE CONTEXT IS FOR. The predicate reads it in ONE place
+            // only: its `isConcreteBuiltinGenericRef` arm calls
+            // `builtinInterfaceAncestorsOf` (sema/BuiltinInterfaceAncestors-
+            // .hpp), the §26.5 collection-to-interface table walker, and
+            // that walker uses the context to allocate the ARITY-2 map row's
+            // ELEMENT TYPE — `dictionaryEntryElementTypeOf` (sema/
+            // DictionaryElem.hpp) builds `DictionaryEntry<K, V>` with
+            // `ctx.makeTypeRef()`, i.e. CONTEXT-owned (fix #10708 /
+            // #10721: `unifyArgSubst` PUBLISHES that element into a
+            // substitution map that outlives the walk, so a walk-local
+            // owner left a DANGLING pointer there and the compiler
+            // segfaulted reading it).
+            //
+            // WHY `ctx_` IS THE RIGHT OWNER HERE. `ctx_` is the
+            // `SemaContext&` that `typecheckExpressions` was GIVEN by its
+            // caller and that `ExprTC` holds BY REFERENCE — `ExprTC` does
+            // not own it, so the context outlives this pass and everything
+            // this pass publishes. `makeTypeRef` documents the contract it
+            // relies on ("Returned pointer is stable for the lifetime of the
+            // context"), so an element type allocated from `ctx_` stays
+            // valid at least as long as every other type this pass
+            // publishes — which is exactly the property #10721 required.
+            // It is the SAME context the two other `ExprTypecheck_Calls-
+            // .cpp` sites and the `TypeResolution_Checks.cpp` naming site
+            // pass, so all four sites read ONE answer.
+            //
+            // AND NOTHING PUBLISHED HERE OUTLIVES `ctx_`. The question the
+            // context answers at THIS site escapes nowhere: the predicate
+            // returns a three-valued VERDICT, and no `TypeRef` leaves it —
+            // the §26.5 table's arity-2 element type is read and compared
+            // inside the predicate and then dropped. So the element type
+            // this site causes to be allocated needs an owner that outlives
+            // the READ, and `ctx_` does; a walk-local owner would not.
+            //
+            // WHY THE VERDICT CANNOT MOVE. The context changes the element
+            // type's OWNER, not its SHAPE, and the verdict reads only the
+            // shape (§14.2 rule 1, §14.1, stdlib §4.8 / §4.17, v0.361) —
+            // `builtinIfaceArgsMatch` compares the ancestor's type ARGUMENTS
+            // by `sameInstantiationArg`, which reads the declaration and
+            // the leaf name, never the owner. More than that: at THIS site
+            // the bound is one of the four §2.14 heads, and the §26.5 table
+            // lists NO §2.14 head, so the context-using arm can only ever
+            // DEFER here — the two CAPABILITY heads (`ISerializable` /
+            // `IDeserializable`) are DECIDED by the serialization arm
+            // before it, and the two AGENT heads (`ISerializer` /
+            // `IDeserializer`) reach the arm and find no matching ancestor.
+            // MEASURED: see the commit body.
             const DeclLessBuiltinIfaceConformance verdict =
-                candidateConformsToDeclLessBuiltinIface(src, to);
+                candidateConformsToDeclLessBuiltinIface(ctx_, src, to);
             // "Does this type NAME the head among its own bases?" — the
             // house's own answer (`inheritsBuiltinInterface`, Symbol.hpp),
             // which the §2.14 itable pass already asks before it builds an
