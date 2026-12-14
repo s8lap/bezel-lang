@@ -14691,13 +14691,68 @@ static bool candidateDeclaresMember(const TypeSymbol* decl,
 // conformance through an INHERITED conforming class as well — a question of
 // its own, filed separately. This check answers the rules that STATE the
 // requirement, and the issue that filed it names rule 2.
-static bool candidateDeclaresBuiltinIfaceMembers(const TypeSymbol* decl) {
+//
+// fix #10687 (spec §14.2 *Interface conformance* rule 2 and *Type-parameter
+// bounds*, v0.361): THE OBLIGATION IS SCOPED TO THE BOUND'S OWN HEAD.
+//
+// The conformance predicate is PER-I. The question asked at
+// `where T: IEnumerable<char>` is "does R conform to `IEnumerable<char>`?", and
+// the answer reads `IEnumerable<char>`'s member set — NOT `IFormattable`'s.
+// §14.2 (*Type-parameter bounds*): "`where T: IFoo` admits exactly the
+// substitutions for which T conforms to `IFoo` per the rule above", and rule 2
+// is read AT that `IFoo`.
+//
+// The collection this function used to make was over EVERY built-in head the
+// candidate LISTS (`collectCandidateBuiltinBases` walks the whole user-base
+// closure), so a record that lists `IEnumerable<char>` AND `IFormattable` was
+// charged `IFormattable`'s `ToString(format: string): string` at the
+// `IEnumerable<char>` bound — a constraint the record SATISFIES — and the
+// diagnostic named that satisfied constraint. MEASURED (the issue's own
+// program): the record declares `GetEnumerator` — `IEnumerable<char>`'s only
+// member (stdlib §4.12) — and is REFUSED at `where T: IEnumerable<char>`
+// ("type argument `R` does not satisfy the constraint `where T:
+// IEnumerable<char>` (§14.2)") because `IFormattable`'s member is missing.
+//
+// The scope is the bound's head AND the heads that EXTEND it among those the
+// candidate lists: a candidate that lists `IList<int>` conforms to
+// `IEnumerable<int>` (stdlib §4.1 / §4.12), and the members it must
+// declare for THAT conformance are `IList<int>`'s own — the conservative
+// reading, and the one that leaves the §4 collection family's own members
+// exactly where #10639 left them. A head that does NOT extend the bound's head
+// contributes nothing: it is a DIFFERENT question, asked at its own bound.
+//
+// THE TWO READINGS, and the one taken. Rule 2's "and declares matching
+// members" names the members of the interface the conformance is about. Read
+// strictly, a candidate that lists `IList<int>` and declares only
+// `GetEnumerator` conforms to `IEnumerable<int>` (it declares `IEnumerable`'s
+// member) though it does not conform to `IList<int>`. This function takes the
+// STRICTLY-PERMISSIVE reading — the candidate must declare the members of
+// the head it lists, not only those of the bound's head — because the §4
+// collection family's own members are DELIBERATELY not enforced (#10639), and
+// the permissive reading would drop them from the `IList<int>` bound too.
+// The reading is recorded here (lane-contract item 13).
+//
+// The members are matched against the candidate's OWN declaration only: the
+// value kinds are sealed (§9.6, §10.5, §35.8), so no base type contributes
+// one.
+static bool candidateDeclaresBuiltinIfaceMembers(const TypeSymbol* decl,
+                                                 std::string_view boundHead) {
     if (!decl) return true;
     std::vector<const TypeRef*> listed;
     collectCandidateBuiltinBases(decl, listed);
     std::vector<const BuiltinIfaceMember*> required;
-    for (const TypeRef* b : listed)
-        collectBuiltinIfaceMembers(namedLeafName(b), required);
+    // The BOUND's own head — the member set the conformance question reads.
+    collectBuiltinIfaceMembers(boundHead, required);
+    // A head the candidate lists that EXTENDS the bound's head: its own
+    // members are part of the same obligation (the candidate lists it, so it
+    // must conform to it as well).
+    for (const TypeRef* b : listed) {
+        if (!b) continue;
+        const std::string_view leaf = namedLeafName(b);
+        if (leaf == boundHead) continue;  // already collected above
+        if (!builtinInterfaceExtends(leaf, boundHead)) continue;
+        collectBuiltinIfaceMembers(leaf, required);
+    }
     if (required.empty()) return true;
     for (const BuiltinIfaceMember* m : required)
         if (!candidateDeclaresMember(decl, *m)) return false;
@@ -15115,7 +15170,7 @@ DeclLessBuiltinIfaceConformance candidateConformsToDeclLessBuiltinIface(
     if ((decl->kind == ast::TypeDeclKind::Record ||
          decl->kind == ast::TypeDeclKind::Enum ||
          decl->kind == ast::TypeDeclKind::Choice) &&
-        !candidateDeclaresBuiltinIfaceMembers(decl))
+        !candidateDeclaresBuiltinIfaceMembers(decl, head))
         return DeclLessBuiltinIfaceConformance::Rejects;
     return DeclLessBuiltinIfaceConformance::Conforms;
 }
