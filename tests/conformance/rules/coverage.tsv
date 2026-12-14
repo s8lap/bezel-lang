@@ -39,7 +39,7 @@ spec	4.6	string	4	1	53	2	0	8	0	43	covered
 spec	4.7	The unit type	0	0	1	1	0	0	0	0	covered
 spec	4.8	FFI-only primitive types	0	0	1	1	0	0	0	0	covered
 spec	5	Type Conversions	0	0	0	0	0	0	0	0	n/a
-spec	5.1	Implicit conversions	4	5	179	26	0	103	0	50	covered
+spec	5.1	Implicit conversions	4	5	187	26	0	111	0	50	covered
 spec	5.2	Explicit conversions	9	1	14	0	0	4	0	10	covered
 spec	5.3	Nullable casts	3	1	6	0	0	1	0	5	covered
 spec	5.4	Enum casts	4	3	8	0	0	1	0	7	covered
@@ -117,10 +117,10 @@ spec	13.6	Accessor visibility	2	0	2	1	0	1	0	0	covered
 spec	13.7	Visibility and inheritance	5	0	7	3	0	3	0	1	covered
 spec	14	Generics	0	0	0	0	0	0	0	0	n/a
 spec	14.1	Generic declarations	5	6	84	1	0	19	0	64	covered
-spec	14.2	Constraints	7	15	484	42	0	224	0	218	covered
+spec	14.2	Constraints	7	15	489	42	0	225	0	222	covered
 spec	14.3	Variance	0	0	0	0	0	0	0	0	n/a
 spec	14.4	owned and generic type arguments	0	2	10	4	0	6	0	0	covered
-spec	14.5	Type-argument inference for generic methods	11	2	160	0	0	62	0	98	covered
+spec	14.5	Type-argument inference for generic methods	11	2	161	0	0	62	0	99	covered
 spec	14.6	Recursive instantiation	4	1	5	1	0	3	0	1	covered
 spec	15	Arrays	0	0	0	0	0	0	0	0	n/a
 spec	15.1	Inline arrays	12	4	30	0	0	20	0	10	covered
@@ -220,7 +220,7 @@ spec	26.1	Declaration	0	0	9	2	0	0	0	7	covered
 spec	26.2	What can be extended	3	0	3	1	0	2	0	0	covered
 spec	26.3	Restrictions	5	1	8	0	0	7	0	1	covered
 spec	26.4	Generic extensions	5	4	71	17	0	19	0	35	covered
-spec	26.5	Resolution	4	0	207	0	0	104	0	103	covered
+spec	26.5	Resolution	4	0	208	0	0	104	0	104	covered
 spec	26.5.1	Specificity ordering	2	0	84	0	0	11	0	73	covered
 spec	26.6	Multiple blocks for the same type	1	0	3	0	0	1	0	2	covered
 spec	26.7	Ownership in extensions	1	0	44	3	0	22	0	19	covered
@@ -379,7 +379,7 @@ stdlib	4.4	Array<T>	2	0	80	1	0	15	0	64	covered
 stdlib	4.5	OwningArray<T>	4	0	17	0	2	1	1	13	covered
 stdlib	4.6	LinkedList<T>	0	0	6	0	0	0	0	6	covered
 stdlib	4.7	OwningLinkedList<T>	1	0	5	1	0	1	0	3	covered
-stdlib	4.8	Dictionary<K, V>	9	0	61	1	0	6	0	54	covered
+stdlib	4.8	Dictionary<K, V>	9	0	62	1	0	6	0	55	covered
 stdlib	4.9	OwningDictionary<K, V>	4	0	33	2	0	17	0	14	covered
 stdlib	4.10	Set<T> and OwningSet<T>	1	0	13	0	0	2	0	11	covered
 stdlib	4.11	Stack<T>, OwningStack<T>, Queue<T>, and OwningQueue<T>	2	0	16	0	0	3	0	13	covered
