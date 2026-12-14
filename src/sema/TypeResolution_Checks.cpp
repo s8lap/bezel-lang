@@ -14469,6 +14469,41 @@ static bool builtinIfaceAncestorArgs(std::string_view descendant,
     return false;
 }
 
+// fix #10708 (spec §14.2 *Interface conformance* rule 1, §14.1 *Instantiation
+// and its site*, stdlib §4.8 / §4.17, v0.361): do two instantiation ARGUMENTS
+// name the SAME type — at the HEAD and at every NESTED argument?
+//
+// `Resolver::typeRefEqual` compares a Named ref's DECLARATION first, so two
+// DECLARATION-LESS refs (both nullptr) are EQUAL whatever their names — the
+// blind spot #6315 documents ("the declaration compare below equates any two
+// of them (`Array<U>` with `Array<V>`)"). The arity-2 built-in maps' ELEMENT
+// type is the CONSTRUCTED `DictionaryEntry<K, V>` (stdlib §4.8) — a
+// DECLARATION-LESS name — so the blind spot bites at the element type: the
+// candidate's `DictionaryEntry<int, int>` (stdlib §4.8) must NOT compare EQUAL
+// to a bound that spells `DrainedEntry<int, int>` (stdlib §4.9) — the same
+// arguments, a DIFFERENT head.
+//
+// The shape is `sameBoundInstantiationArg`'s (the reader the bound's OWN
+// spelling uses, #8590, below): the LEAF NAME of a declaration-less ref must
+// agree, and the arguments are compared RECURSIVELY, so a nested
+// declaration-less name is compared the same way.
+static bool sameInstantiationArg(const TypeRef* a, const TypeRef* b) {
+    if (!a || !b) return false;
+    if (a->kind != b->kind || a->nullable != b->nullable) return false;
+    if (a->kind != TypeRef::Kind::Named) return typeRefEqual(a, b);
+    if (a->declaration != b->declaration) return false;
+    // stdlib §4.20 (#8472): `Counter<K>` and `Dictionary<K, int>` share a
+    // representation, not a TYPE — the bit `typeRefEqual` compares is read
+    // here too, so the two never name the same type.
+    if (a->counterView != b->counterView) return false;
+    if (!a->declaration && namedLeafName(a) != namedLeafName(b)) return false;
+    if (a->genericArgs.size() != b->genericArgs.size()) return false;
+    for (std::size_t i = 0; i < a->genericArgs.size(); ++i)
+        if (!sameInstantiationArg(a->genericArgs[i], b->genericArgs[i]))
+            return false;
+    return true;
+}
+
 // fix #10532 (spec §14.2 *Interface conformance* rules 1-4 and 7, §14.1
 // *Instantiation and its site*, stdlib §4.1 / §4.12, v0.361): do the
 // candidate's LISTED type arguments and the BOUND's own name the SAME types?
@@ -14486,6 +14521,16 @@ static bool builtinIfaceAncestorArgs(std::string_view descendant,
 // A NON-GENERIC bound names its head alone, so any instantiation of that head
 // satisfies it — §14.2's own rule for a non-generic interface bound (the same
 // rule the user-declared interface walk reads).
+//
+// fix #10708 (spec §14.2 rule 1, §14.1, stdlib §4.8 / §4.17, v0.361): the
+// comparison is `sameInstantiationArg` — the HEAD and every NESTED argument
+// compared BY NAME for a declaration-less ref. The arity-2 built-in maps'
+// element type is the CONSTRUCTED `DictionaryEntry<K, V>` (stdlib §4.8) — a
+// declaration-less name — so `typeRefEqual`'s declaration-only compare would
+// equate the candidate's `DictionaryEntry<int, int>` with a bound that spells
+// a DIFFERENT declaration-less head, and would equate the candidate's
+// `Dictionary<int, int>` with the map's own `DictionaryEntry<int, int>`
+// element. The name-aware compare answers both correctly.
 static bool builtinIfaceArgsMatch(const std::vector<TypeRef*>& listedArgs,
                                   const std::vector<TypeRef*>& boundArgs,
                                   const TypeRef* candidate) {
@@ -14496,10 +14541,10 @@ static bool builtinIfaceArgsMatch(const std::vector<TypeRef*>& listedArgs,
         const TypeRef* lArg = listedArgs[i];
         if (!bArg || !lArg) return false;
         if (isBoundParamMarker(bArg)) {
-            if (!typeRefEqual(candidate, lArg)) return false;
+            if (!sameInstantiationArg(candidate, lArg)) return false;
             continue;
         }
-        if (!typeRefEqual(bArg, lArg)) return false;
+        if (!sameInstantiationArg(bArg, lArg)) return false;
     }
     return true;
 }

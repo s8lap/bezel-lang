@@ -87,6 +87,8 @@ inline std::string_view namedTypeSimpleName(const TypeRef* ref) {
 //   IOwningCollection<T>    : IReadOnlyCollection<T>
 //   IReadOnlyCollection<T> : IEnumerable<T>
 //   IEnumerable<T>         : (root)
+//   Dictionary<K,V>        : ICollection<DictionaryEntry<K,V>>   // §4.8 (arity 2)
+//   SortedDictionary<K,V>  : IReadOnlyCollection<DictionaryEntry<K,V>>  // §4.17 (arity 2)
 // The concrete borrowing collections above each implement exactly one collection
 // interface (transitively closed here to the full read-only chain), so their
 // complete generic-interface set is captured — this is what
@@ -96,8 +98,45 @@ inline std::string_view namedTypeSimpleName(const TypeRef* ref) {
 // owning graph — IOwningEnumerable etc. — is not modeled), so they are NOT
 // treated as fully modeled and retain conservative-accept.
 //
-// Only arity-1 types are covered here; types without standard covariant element
-// chains (e.g. Dictionary<K,V>) are not in scope for this helper.
+// fix #10708 (spec §14.2 *Interface conformance* rule 1, §14.1 *Instantiation
+// and its site*, stdlib §4.8 / §4.17, v0.361): the ARITY-2 built-in MAPS are
+// covered here too — they are the only arity-2 built-in generics the standard
+// library declares that LIST a collection interface:
+//
+//   Dictionary<K,V>       : ICollection<DictionaryEntry<K,V>>
+//   SortedDictionary<K,V> : IReadOnlyCollection<DictionaryEntry<K,V>>
+//
+// (stdlib §4.8: "public class Dictionary<K, V>: ICollection<DictionaryEntry<K,
+// V>>"; stdlib §4.17: "public class SortedDictionary<K, V>:
+// IReadOnlyCollection<DictionaryEntry<K, V>>"). Their ELEMENT TYPE is the
+// CONSTRUCTED `DictionaryEntry<K, V>` — NOT `K` and NOT `V` — and §14.1
+// ("An instantiation of a generic declaration is the constructed type ...
+// obtained by SUBSTITUTING type arguments for its type parameters") makes the
+// reading exact: `Dictionary<int, int>` lists
+// `ICollection<DictionaryEntry<int, int>>`, so it conforms to
+// `IEnumerable<DictionaryEntry<int, int>>` and to NO other instantiation of
+// that head.
+//
+// The element type is built HERE, in the one place that models the standard
+// library's collection-to-interface relation, and it has the SAME shape as the
+// element type the two other readers build (`dictionaryEntryElementType`,
+// sema/DictionaryElem.hpp, and the `for`-in element inference,
+// sema/ForElem.hpp): a declaration-less Named ref whose name is carried in
+// `importedName`, with the receiver's own K and V as its type arguments — so
+// §12.9's variance check and §5.1's conversion arms see ONE representation of
+// the element type, whichever spelling produced it.
+//
+// The owning map (`OwningDictionary<K, V>`, stdlib §4.9) is NOT here: it lists
+// `IDisposable` alone ("The interface conformance is `IDisposable` only — not
+// `IOwningCollection<DictionaryEntry<K, V>>`", stdlib §4.9), so it reaches no
+// collection interface at all.
+//
+// `Counter<K>` (stdlib §4.20) is NOT here either: it is a VIEW of the
+// `Dictionary<K, int>` machinery — its head reads `Dictionary` — but it is a
+// DIFFERENT type ("`Counter<K>` and `Dictionary<K, int>` share a
+// representation, not a type", stdlib §4.20) with its OWN declaration
+// (`IEnumerable<DictionaryEntry<K, int>>`, stdlib §4.20), so the §4.8 row
+// must not answer for it.
 inline std::vector<const TypeRef*> builtinInterfaceAncestors(
     std::string_view name, const std::vector<TypeRef*>& genericArgs,
     std::vector<std::unique_ptr<TypeRef>>& owned) {
@@ -115,16 +154,45 @@ inline std::vector<const TypeRef*> builtinInterfaceAncestors(
         owned.push_back(std::move(ref));
         return raw;
     };
-    // Only handle arity-1 types with a meaningful interface chain.
-    if (genericArgs.size() != 1) return {};
+    // Only handle arity-1 and arity-2 types with a meaningful interface chain.
+    if (genericArgs.size() != 1 && genericArgs.size() != 2) return {};
     TypeRef* T = genericArgs[0];
     if (!T) return {};
     // Build the transitive ancestor list in breadth-first order (topmost
     // interfaces first so the BFS in extensionTargetMatchesReceiverOrBase
     // encounters them in the most-specific → least-specific direction).
     std::vector<const TypeRef*> ancestors;
+    if (genericArgs.size() == 2) {
+        // fix #10708 (spec §14.2 *Interface conformance* rule 1, §14.1
+        // *Instantiation and its site*, stdlib §4.8 / §4.17, v0.361): the
+        // ARITY-2 built-in MAPS. Their element type is the CONSTRUCTED
+        // `DictionaryEntry<K, V>` (stdlib §4.8) — NOT `K` and NOT `V` — and
+        // §14.1 substitutes the receiver's OWN arguments into it, so
+        // `Dictionary<int, int>` lists
+        // `ICollection<DictionaryEntry<int, int>>`.
+        TypeRef* V = genericArgs[1];
+        if (!V) return {};
+        if (name != "Dictionary" && name != "SortedDictionary") return {};
+        // The element type is a DECLARATION-LESS Named ref whose name is
+        // carried in `importedName` — the shape `dictionaryEntryElementType`
+        // (sema/DictionaryElem.hpp) and the `for`-in element inference
+        // (sema/ForElem.hpp) build, so all three readers see ONE element
+        // type. `makeBuiltin` takes the name as a string-literal (static
+        // lifetime), so the `importedName` string_view stays valid.
+        TypeRef* entry = makeBuiltin("DictionaryEntry", {T, V});
+        // stdlib §4.8: `Dictionary<K, V>: ICollection<DictionaryEntry<K, V>>`
+        // — the MUTATING borrowing collection, so the read-only chain
+        // (ICollection → IReadOnlyCollection → IEnumerable, stdlib §4.1 /
+        // §4.12) is reachable transitively.
+        // stdlib §4.17: `SortedDictionary<K, V>:
+        // IReadOnlyCollection<DictionaryEntry<K, V>>` — the READ-ONLY chain
+        // only (no mutating `ICollection`).
+        ancestors.push_back(makeBuiltin(
+            name == "Dictionary" ? "ICollection" : "IReadOnlyCollection",
+            {entry}));
+    }
     // Tier 1 parents of the concrete collection types.
-    if (name == "Array")
+    else if (name == "Array")
         ancestors.push_back(makeBuiltin("IList", {T}));
     else if (name == "OwningArray")
         ancestors.push_back(makeBuiltin("IOwningList", {T}));
@@ -214,6 +282,17 @@ inline std::vector<const TypeRef*> builtinInterfaceAncestorsOf(
     // is the same built-in type as the declaration-less annotation shape.
     if (recv->declaration && isUserDeclaredTypeSym(recv->declaration))
         return {};
+    // fix #10708 (spec §14.2 *Interface conformance* rule 1, §14.1, stdlib
+    // §4.8 / §4.20, v0.361): `Counter<K>` is a VIEW of the `Dictionary<K, int>`
+    // machinery — its head reads `Dictionary` — but it is a DIFFERENT type
+    // ("`Counter<K>` and `Dictionary<K, int>` share a representation, not a
+    // type", stdlib §4.20) with its OWN declaration
+    // (`IEnumerable<DictionaryEntry<K, int>>`, stdlib §4.20). So the §4.8
+    // `Dictionary<K, V>` row must not answer for it: the map's element type
+    // is `DictionaryEntry<K, V>` while the counter's is
+    // `DictionaryEntry<K, int>`, and §14.1 substitutes the receiver's own
+    // arguments.
+    if (recv->counterView) return {};
     std::string_view name = namedTypeSimpleName(recv);
     if (name.empty()) return {};
     return builtinInterfaceAncestors(name,

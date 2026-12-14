@@ -18429,9 +18429,18 @@ void ExprTC::collectUserBuiltinInstantiationsOf(
 //
 // Deliberately EXCLUDED (retain conservative-accept): the owning family
 // (Owning*, IOwning*) whose owning graph — IOwningEnumerable, IOwningEnumerator
-// — is not modeled here, and the arity-2 maps (Dictionary, SortedDictionary)
-// whose element interface carries DictionaryEntry rather than the receiver's own
-// arg. Those non-conformances remain a residual (tracked separately).
+// — is not modeled here.
+//
+// The arity-2 maps (Dictionary, SortedDictionary) are MODELED now — fix #10708
+// teaches the table their element interface, which carries the CONSTRUCTED
+// `DictionaryEntry<K,V>` rather than the receiver's own arg (stdlib §4.8 /
+// §4.17) — but they stay out of this SET: a head a map does NOT reach is still
+// a conservative-accept residual here, tracked separately — the sorted map
+// reaches only the read-only chain (stdlib §4.17) and the unsorted map the
+// mutating one as well (stdlib §4.8), but a head NEITHER reaches stays a
+// conservative accept. The heads the maps DO reach carry the instantiation, so
+// the variance check reads the element type there (a `Dictionary<int,int>` is
+// not an `IEnumerable<int>` — §5.1 / §12.9).
 static bool builtinBorrowingCollectionFullyModeled(std::string_view name) {
     return name == "Array" || name == "LinkedList" || name == "Set" ||
            name == "Stack" || name == "Queue" || name == "SortedSet" ||
@@ -18859,8 +18868,8 @@ bool ExprTC::userTypeImplementsBuiltinIface(TypeRef* from,
     // If ANY builtin base encountered lies OUTSIDE the fully-modeled collection
     // family (e.g. IGrouping<K,T>/IOrderedEnumerable<T>, whose `: IEnumerable<T>`
     // super is not in builtinInterfaceAncestors, or an arity-2 / owning base),
-    // its builtin super-closure is unknown here — so a not-found result is not
-    // proof of non-conformance and we must conservatively accept.
+    // its builtin super-closure is not PROVEN COMPLETE here — so a not-found
+    // result is not proof of non-conformance and we must conservatively accept.
     bool sawUnmodeledBuiltinBase = false;
     const std::size_t kMaxWalk = 8192;  // defensive bound; base sets are shallow
     std::size_t walked = 0;
