@@ -297,8 +297,43 @@ DEFERRED_HELP_MUTATION = re.compile(r"DEFERRED_HELP=1; break")
 # wrong fix: it leaves the rest of the stack in place, so the base leg
 # measures a tree that still has most of the stack and the proof is a
 # fiction.  The row that pins the range form must be RED under it.
+#
+# THE MUTATION IS THE RANGE BRANCH'S OWN ASSIGNMENT, so it is
+# RANGE-SPECIFIC and it models the COMMENT exactly (the range's RIGHT end
+# only).  The mutation this replaces -- deleting the `revert_out=` line --
+# was neither: it deleted the revert in BOTH forms, so it turned SEVEN
+# pre-existing single-commit rows red and pinned nothing about the range
+# form on its own (MEASURED, rev-n131).
 RANGE_REVERT_MUTATION = re.compile(
-    r'revert_out="\$\(git revert -n --no-edit "\$REVERT_ARG" 2>&1\)"')
+    r'  REVERT_ARG="\$range_start_sha\.\.\$range_tip_sha"')
+RANGE_REVERT_REPLACEMENT = '  REVERT_ARG="$range_tip_sha"'
+
+# M13: the RANGE form's FILE SET.  The union over every commit of the
+# range of the paths it touched, replaced by the NET DIFF of the range.
+# The net diff MISSES a file one commit of the range touched and a later
+# commit restored to its base content, so with it the guard checks less
+# and a file the range left unrestored goes unnoticed (MEASURED, rev-n131).
+RANGE_FILE_SET_MUTATION = re.compile(
+    r'RANGE_FILE_SET="\$\(git rev-list "\$range_start_sha\.\.\$range_tip_sha" 2>/dev/null \\\n'
+    r'    \| while IFS= read -r c; do git diff-tree --no-commit-id --name-only -r "\$c" 2>/dev/null; done \\\n'
+    r'    \| sort -u\)"')
+RANGE_FILE_SET_REPLACEMENT = (
+    'RANGE_FILE_SET="$(git diff --name-only "$base_sha" "$range_tip_sha" 2>/dev/null)"')
+
+# M14: a FIXTURE, not a guard -- the state the 'created by the range'
+# branch exists for.  That branch catches a file the range CREATED that is
+# still in the worktree afterwards.  A range's own revert cannot produce
+# that state (it removes the file from the index AND the worktree), so the
+# state is produced by a mutation that leaves an UNTRACKED copy behind:
+# `git diff` does not see an untracked path, so the union guard cannot
+# catch it and the branch is the only guard that can (MEASURED, rev-n131).
+CREATED_LEAK_MUTATION = re.compile(
+    r'  if \[ "\$IS_RANGE" = "1" \]; then\n'
+    r'    if ! git cat-file -e "\$base_sha:\$f" 2>/dev/null; then\n')
+CREATED_LEAK_REPLACEMENT = (
+    '  if [ "$IS_RANGE" = "1" ]; then\n'
+    '    if [ "$f" = "ephemeral.txt" ]; then echo LEAKED > ephemeral.txt; fi\n'
+    '    if ! git cat-file -e "$base_sha:$f" 2>/dev/null; then\n')
 
 
 # --- the refusal paths the issue lists (#10411) --------------------------------
@@ -455,6 +490,87 @@ class FailWithoutTest(unittest.TestCase):
                          + WANT, ["stack_test.txt"])
         tip = self.repo.out("rev-parse", "HEAD")
         return fix, tip
+
+    def add_ancestor_stack(self):
+        """The shape the ANCESTOR hole needs (MEASURED, rev-n131).
+
+          A -- the ANCESTOR: fix.txt is UNFIXED, so the row is RED there
+          U -- an UNREVIEWED commit that applies the marker (fix.txt FIXED)
+          C1, C2 -- the lane's OWN stack, which does NOT touch the marker
+
+        The lane's REAL base is U (C1's parent), and the honest base leg is
+        GREEN there -- the unreviewed commit already applied the marker --
+        so the honest measurement REFUSES the proof (exit 1).  The ancestor
+        leg (base A, range A..C2) is measured against A's tree, where the
+        row is RED, so a tool that only compares the three names would
+        CERTIFY it (exit 0).
+
+        Returns (the ancestor, the lane's real base, the stack's first
+        commit, the stack's tip).
+        """
+        self.repo.write("fix.txt", "FIXED\n")
+        self.repo.commit("U: an UNREVIEWED commit that applies the marker\n\n"
+                         + WANT, ["fix.txt"])
+        unreviewed = self.repo.out("rev-parse", "HEAD")
+        self.repo.write("work.txt", "c1\n")
+        self.repo.commit("C1: the lane's first reviewed commit\n\n" + WANT,
+                         ["work.txt"])
+        first = self.repo.out("rev-parse", "HEAD")
+        self.repo.write("work.txt", "c1\nc2\n")
+        self.repo.commit("C2: the lane's second reviewed commit\n\n" + WANT,
+                         ["work.txt"])
+        tip = self.repo.out("rev-parse", "HEAD")
+        return self.base, unreviewed, first, tip
+
+    def add_restored_file_stack(self):
+        """A stack whose FIRST commit changes a file and whose SECOND
+        restores it to its base content.
+
+        The file EXISTS at the base (a commit adds it), so the net diff of
+        the range MISSES it -- it reads the same at both ends -- while the
+        union over the range's commits has it.  That difference is what the
+        union guard exists for: with the net diff, a file the range touched
+        and left unrestored is not checked at all (MEASURED, rev-n131).
+
+        Returns (the base, the stack's first commit, the stack's tip).
+        """
+        self.repo.write("g.txt", "G-base\n")
+        self.repo.commit("the base of the restored-file fixture\n\n" + WANT,
+                         ["g.txt"])
+        base = self.repo.out("rev-parse", "HEAD")
+        self.repo.write("g.txt", "G-changed\n")
+        self.repo.commit("C1: the lane's first commit -- changes g.txt\n\n"
+                         + WANT, ["g.txt"])
+        first = self.repo.out("rev-parse", "HEAD")
+        self.repo.write("g.txt", "G-base\n")
+        self.repo.write("fix.txt", "FIXED\n")
+        self.repo.commit("C2: the lane's second commit -- restores g.txt and "
+                         "applies the marker\n\n" + WANT, ["g.txt", "fix.txt"])
+        tip = self.repo.out("rev-parse", "HEAD")
+        return base, first, tip
+
+    def add_created_and_deleted_stack(self):
+        """A stack whose FIRST commit CREATES a file and whose SECOND
+        DELETES it again.
+
+        The file is then absent at the base AND at the tip, so the net diff
+        of the range misses it and so does `git diff` (the file is not in
+        the tree at all).  The 'created by the range' branch is what
+        catches a copy of it left behind in the worktree (MEASURED,
+        rev-n131).
+
+        Returns (the base, the stack's first commit, the stack's tip).
+        """
+        self.repo.write("ephemeral.txt", "created then deleted\n")
+        self.repo.commit("C1: the lane's first commit -- creates ephemeral.txt\n\n"
+                         + WANT, ["ephemeral.txt"])
+        first = self.repo.out("rev-parse", "HEAD")
+        self.repo.git("rm", "-q", "ephemeral.txt")
+        self.repo.write("fix.txt", "FIXED\n")
+        self.repo.commit("C2: the lane's second commit -- deletes ephemeral.txt "
+                         "and applies the marker\n\n" + WANT, ["fix.txt"])
+        tip = self.repo.out("rev-parse", "HEAD")
+        return self.base, first, tip
 
     # -- running the tool --------------------------------------------------
     def tool(self, base, sha, filter="Suite.row", test_files=("new_test.txt",),
@@ -1214,9 +1330,13 @@ class FailWithoutTest(unittest.TestCase):
         # A refused run must leave the worktree exactly as it was.
         self.assertEqual(self.manifest(), before)
 
-        # The RANGE form measures it: base RED, tip GREEN.
+        # The RANGE form measures it: base RED, tip GREEN.  The lane's FIRST
+        # REVIEWED COMMIT is named, because a range of more than one commit
+        # is only CERTIFIED when the tool can check the range's extent
+        # against the stack the lane claims.
         r = self.tool(self.base, "%s..%s" % (self.base, tip),
-                      test_files=("stack_test.txt",))
+                      test_files=("stack_test.txt",),
+                      extra=("--expect-first-reviewed-commit", fix))
         o = self.assert_proof_held(r)
         self.assertIn("fix range:", o)
         # The row that went RED is reported BY NAME.
@@ -1264,10 +1384,12 @@ class FailWithoutTest(unittest.TestCase):
     def test_a_range_that_reaches_back_over_an_ancestor_is_misclaimed(self):
         # A range whose LEFT end is merely an ANCESTOR of the stack's first
         # commit is not the base the lane claimed: the base leg would
-        # measure a tree the lane did not start from.  This is the hole the
-        # single-commit form closes by requiring the base to be the fix's
-        # OWN parent, and the range form must close it too -- its base is
-        # DERIVED from the range (the range's LEFT end), not chosen.
+        # measure a tree the lane did not start from.  Here the base
+        # ARGUMENT and --expect-base still name the lane's base, so the
+        # range's own left end disagrees with them, and that disagreement
+        # is refused.  (The shape where all THREE names agree on the
+        # ancestor is the next row: nothing in the repository tells the
+        # tool which commit the lane reviewed, so the lane has to name it.)
         self.use_stack_rows()
         fix, tip = self.add_stack()
         older = self.repo.out("rev-parse", "HEAD~3")
@@ -1275,18 +1397,123 @@ class FailWithoutTest(unittest.TestCase):
                       test_files=("stack_test.txt",))
         self.assert_misclaimed(r, "not the range's LEFT end")
 
+    def test_a_range_whose_base_is_an_ancestor_of_the_stack_is_not_certified(self):
+        # The ANCESTOR hole (MEASURED, rev-n131): all THREE names agree on
+        # the ancestor -- the base argument, --expect-base and the range's
+        # own left end -- so the three consistency checks pass, and the
+        # range that is measured and CERTIFIED is WIDER than the lane's
+        # stack: it reaches back over a commit the lane never reviewed.
+        #
+        # The lane's REAL base refuses the same proof (the unreviewed
+        # commit applied the marker, so the honest base leg is GREEN), so
+        # the ancestor leg certifies a proof about a tree the lane never
+        # started from.  The tool must NOT certify it.
+        ancestor, real_base, first, tip = self.add_ancestor_stack()
+        honest = self.tool(real_base, "%s..%s" % (real_base, tip))
+        o = self.out(honest)
+        self.assertEqual(honest.returncode, 1, o)
+        self.assertIn("the base leg was NOT RED", o)
+
+        r = self.tool(ancestor, "%s..%s" % (ancestor, tip))
+        o = self.out(r)
+        self.assertEqual(r.returncode, 3, o)
+        self.assertIn("MISCLAIMED", o)
+        self.assertNotIn("THE FAIL-WITHOUT PROOF HELD", o)
+
+    def test_a_range_whose_base_is_an_ancestor_is_misclaimed_when_the_first_reviewed_commit_is_named(self):
+        # The same ancestor hole, with the lane's FIRST REVIEWED COMMIT
+        # named: the range's left end is then checked against that commit's
+        # PARENT (the rule docs/ops/review-contract.md check 12 states), and
+        # the ancestor is not that parent -- so it is REFUSED, by name.
+        ancestor, real_base, first, tip = self.add_ancestor_stack()
+        r = self.tool(ancestor, "%s..%s" % (ancestor, tip),
+                      extra=("--expect-first-reviewed-commit", first))
+        self.assert_misclaimed(r, "not the PARENT of the first reviewed commit")
+
+    def test_a_range_of_more_than_one_commit_is_not_certified_without_the_first_reviewed_commit(self):
+        # The tool does not certify a proof about a range whose EXTENT the
+        # caller chose: the base and the extent slide together, so a range
+        # that reaches back over a commit the lane never reviewed would be
+        # measured -- and certified -- against a tree the lane never
+        # started from (MEASURED, rev-n131).  The legs are still measured
+        # and printed; only the CERTIFICATE is withheld.
+        self.use_stack_rows()
+        fix, tip = self.add_stack()
+        r = self.tool(self.base, "%s..%s" % (self.base, tip),
+                      test_files=("stack_test.txt",))
+        o = self.out(r)
+        self.assertEqual(r.returncode, 3, o)
+        self.assertIn("MISCLAIMED", o)
+        self.assertNotIn("THE FAIL-WITHOUT PROOF HELD", o)
+        # The measurement itself is real and printed: both legs ran.
+        self.assertRegex(o, r"base leg:\s+RED")
+        self.assertRegex(o, r"tip leg:\s+GREEN")
+
+    def test_the_first_reviewed_commit_claim_is_refused_in_the_single_commit_form(self):
+        # A claim the tool cannot CHECK must not be silently dropped: the
+        # single-commit form derives its base from the fix, so there is no
+        # range whose extent the claim could pin.  It is REFUSED (exit 2),
+        # not ignored.
+        fix = self.add_fix()
+        r = self.tool(self.base, fix,
+                      extra=("--expect-first-reviewed-commit", fix))
+        o = self.out(r)
+        self.assertEqual(r.returncode, 2, o)
+        self.assertIn("only meaningful in the RANGE form", o)
+        self.assertNotIn("THE FAIL-WITHOUT PROOF HELD", o)
+
     def test_the_range_row_is_red_when_the_range_is_reverted_as_one_commit(self):
         # M12: the range form that reverts only the range's RIGHT end.  That
         # leaves the rest of the stack in place, so the base leg measures a
         # tree that still has most of the stack -- and the row that pins the
-        # range form must be RED under it.
+        # range form must be RED under it.  The mutation is the range
+        # branch's own assignment, so it is range-specific: the
+        # single-commit rows stay green under it.
         self.use_stack_rows()
         fix, tip = self.add_stack()
-        mutant = self.mutant(RANGE_REVERT_MUTATION)
+        mutant = self.mutant_repl(RANGE_REVERT_MUTATION,
+                                  RANGE_REVERT_REPLACEMENT)
         r = self.tool(self.base, "%s..%s" % (self.base, tip),
-                      test_files=("stack_test.txt",), script=mutant)
+                      test_files=("stack_test.txt",), script=mutant,
+                      extra=("--expect-first-reviewed-commit", fix))
         with self.assertRaises(AssertionError):
             self.assert_proof_held(r)
+
+    def test_the_union_row_is_red_when_the_range_file_set_becomes_the_net_diff(self):
+        # M13: the union over the range's commits replaced by the range's
+        # NET DIFF.  g.txt is touched by the range's FIRST commit and
+        # restored to its base content by its SECOND, so the net diff
+        # MISSES it while the union has it.  With a PARTIAL revert (the
+        # range's RIGHT end only) g.txt is left at the middle value: the
+        # union guard refuses it (exit 2) and the net-diff guard does not
+        # (the tool would certify), so this row is RED under the net-diff
+        # mutation.
+        base, fix, tip = self.add_restored_file_stack()
+        mutant = self.mutant_repl(RANGE_REVERT_MUTATION,
+                                  RANGE_REVERT_REPLACEMENT)
+        r = self.tool(base, "%s..%s" % (base, tip), script=mutant,
+                      extra=("--expect-first-reviewed-commit", fix))
+        with self.assertRaises(AssertionError):
+            self.assert_proof_held(r)
+
+    def test_the_created_by_the_range_row_is_red_when_that_branch_is_dropped(self):
+        # The 'created by the range' branch: a file the range CREATED must
+        # be absent from the index AND the worktree after the revert.  The
+        # fixture is a range that creates ephemeral.txt and then deletes it
+        # again, and a mutation that leaves an UNTRACKED copy behind --
+        # `git diff` does not see an untracked path, so the union guard
+        # cannot catch that state and this branch is the only guard that
+        # can.  The row is RED when the branch is dropped, because the tool
+        # would then certify a base leg that still carried the leftover.
+        base, fix, tip = self.add_created_and_deleted_stack()
+        mutant = self.mutant_repl(CREATED_LEAK_MUTATION,
+                                  CREATED_LEAK_REPLACEMENT)
+        r = self.tool(base, "%s..%s" % (base, tip), script=mutant,
+                      extra=("--expect-first-reviewed-commit", fix))
+        o = self.out(r)
+        self.assertEqual(r.returncode, 2, o)
+        self.assertIn("created by the range", o)
+        self.assertNotIn("THE FAIL-WITHOUT PROOF HELD", o)
 
     # -- the mutation legs --------------------------------------------------
 

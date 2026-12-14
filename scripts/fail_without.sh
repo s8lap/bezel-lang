@@ -85,23 +85,47 @@
 # disappears cleanly.  Reverting them one at a time, newest first, would
 # delete the file and then fail to modify it.
 #
-# THE CLAIMS DO NOT WEAKEN IN THE RANGE FORM.  The single-commit form
-# certifies ONE thing about the base: --expect-base must be the fix's own
-# parent (`git rev-parse <sha>^`), so the base leg measures "the tip minus
-# the fix" and the base is DERIVED, not chosen -- MEASURED (rev-n123), the
-# shipped tool accepted an ancestor thousands of commits old and still
-# exited 0.  The range form derives its base the SAME way: it is the range's
-# own LEFT END, the commit the range SITS ON, and the tree the base leg
-# measures.  So a base that differs from the range's left end is REFUSED,
-# exactly as a base that differs from the fix's parent is refused: the
-# caller cannot name one base and measure another.
+# THE BASE IS DERIVED IN BOTH FORMS -- FROM WHAT THE INVOCATION NAMES.
+# The single-commit form certifies ONE thing about the base: --expect-base
+# must be the fix's own parent (`git rev-parse <sha>^`), so the base leg
+# measures "the tip minus the fix" and the base is DERIVED, not chosen --
+# MEASURED (rev-n123), the shipped tool accepted an ancestor thousands of
+# commits old and still exited 0.  The range form derives its base the SAME
+# way, from the RANGE it is given: the base is the range's own LEFT END, the
+# commit the range SITS ON, and the tree the base leg measures.  So a base
+# that DIFFERS from the range's left end is REFUSED, exactly as a base that
+# differs from the fix's parent is refused: the caller cannot name one base
+# and measure another.
 #
-# WHAT THE CALLER STILL OWNS IS THE EXTENT of the measurement.  In the
-# single-commit form the extent is ONE commit and the tool reverts it; in
-# the range form the extent is the range the caller names, and the tool
-# reverts exactly that range -- so the transcript NAMES the range's FIRST
-# commit, and a reviewer checks, as docs/ops/review-contract.md check 12
-# requires, that the range sits directly on the base the lane claimed.
+# BUT IN THE RANGE FORM THE BASE AND THE EXTENT SLIDE TOGETHER, and that is
+# the hole this tool closes.  The caller names the RANGE, and the base is
+# that range's left end: a caller who names an ANCESTOR as the left end
+# also WIDENS the range, and the widened range is then measured -- and
+# CERTIFIED.  MEASURED (rev-n131, the ancestor leg): on a stack whose real
+# base is B, the invocation "base=A, range=A..C2, --expect-base=A" (A an
+# ancestor of B) exited 0 with 'THE FAIL-WITHOUT PROOF HELD' -- a proof
+# about A's tree, which the lane's REAL base B refuses (exit 1).  The tool
+# CANNOT tell the two apart by itself: in the honest case the range's first
+# commit is the lane's first reviewed commit, and in the ancestor case it is
+# an unreviewed commit the caller pulled in, and the repository does not say
+# which is which.  (The obvious check does NOT close it: "the range's left
+# end is the parent of the range's FIRST commit" HOLDS in the ancestor case
+# too, because the ancestor's own child is the range's first commit.
+# MEASURED: with that check added, the ancestor leg still exited 0 with the
+# proof HELD.)
+#
+# SO THE CALLER NAMES THE LANE'S FIRST REVIEWED COMMIT:
+# --expect-first-reviewed-commit.  The tool then checks the rule
+# docs/ops/review-contract.md check 12 states -- the range's LEFT endpoint
+# is the FIRST reviewed commit's PARENT -- and REFUSES a range whose left
+# end is not that parent.  The reviewer's own procedure already names that
+# commit (the `-m 1` list form of the range revert), so the claim costs the
+# caller nothing.  WITHOUT the claim the tool still MEASURES the range (the
+# base leg, the tip leg and the transcript are unchanged) but it does not
+# CERTIFY a proof about a range whose extent the caller chose: every other
+# outcome of the range form is already fail-closed (exit 1: the proof did
+# not hold; exit 2: UNMEASURED), and only the certification needs the
+# claim.
 #
 # EVERY FAIL-CLOSED GUARD SURVIVES THE RANGE FORM, and each one is
 # GENERALIZED to the range rather than weakened:
@@ -125,6 +149,7 @@
 #   scripts/fail_without.sh <base> <sha> <filter> --expect-base <ref>
 #                          --expect-failing-row <row> [--area <group>]
 #                          [--test-files <path>]...
+#                          [--expect-first-reviewed-commit <ref>]
 #
 #   <sha> is EITHER a single commit OR a RANGE "<base>..<tip>".
 #
@@ -161,6 +186,19 @@
 #                 REPEATABLE, and REQUIRED: this script fails closed when
 #                 the list is empty.  Paths are relative to the REPO ROOT.
 #                 (See THE TEST-FILE QUESTION below.)
+#   --expect-first-reviewed-commit
+#                 the lane's FIRST REVIEWED COMMIT of the stack, named
+#                 explicitly.  REQUIRED to CERTIFY a proof about a RANGE of
+#                 more than one commit, and REFUSED when the range's LEFT
+#                 end is not that commit's PARENT -- the rule
+#                 docs/ops/review-contract.md check 12 states.  MEASURED
+#                 (rev-n131): without it, a range whose left end is an
+#                 ANCESTOR of the lane's real base was accepted and
+#                 CERTIFIED ('THE FAIL-WITHOUT PROOF HELD', exit 0), while
+#                 the lane's real base refuses the same proof (exit 1).
+#                 The range form is the only form that needs it: a range of
+#                 ONE commit derives its own base (that commit's parent),
+#                 and the single-commit form derives its base from the fix.
 #
 # THE TEST-FILE QUESTION IS STILL OPEN.  The repo has no marker for "this
 # file is a test file", and issue #10324 says the answer "determines whether
@@ -223,6 +261,7 @@ usage() {
 usage: scripts/fail_without.sh <base> <sha> <filter> --expect-base <ref>
                                --expect-failing-row <row> [--area <group>]
                                [--test-files <path>]...
+                               [--expect-first-reviewed-commit <ref>]
 
   <base>        the base ref the lane's branch is based on.  It must resolve
                 to the SAME commit as --expect-base (and, for a RANGE, to
@@ -233,11 +272,10 @@ usage: scripts/fail_without.sh <base> <sha> <filter> --expect-base <ref>
                 method docs/ops/review-contract.md check 2 prescribes for a
                 stack.  A range's LEFT end must be the SAME commit as
                 <base> and --expect-base: the base leg then measures the
-                tree the RANGE sits on, and the transcript names the range's
-                FIRST commit, so a reviewer can check that the range sits
-                directly on the base the lane claimed.
+                tree the RANGE sits on.
   <filter>      the gtest filter (suite-or-name substring) to run on both legs.
-  --expect-base the base the lane EXPECTS: it must be the fix's own parent.
+  --expect-base the base the lane EXPECTS: it must be the fix's own parent
+                (the range's LEFT end, for a RANGE).
   --expect-failing-row
                 the row the lane EXPECTS to go RED on the base leg.  It must
                 be QUALIFIED as 'Suite.test_name': the bare form matches a row
@@ -246,6 +284,17 @@ usage: scripts/fail_without.sh <base> <sha> <filter> --expect-base <ref>
   --test-files  a test-side file that must survive the revert.  Repeatable
                 and REQUIRED (the script fails closed when it is empty).
                 Paths are relative to the repo root.
+  --expect-first-reviewed-commit
+                the lane's FIRST REVIEWED COMMIT of the stack.  It is
+                REQUIRED to CERTIFY a proof about a RANGE of more than one
+                commit: the range's LEFT end must be that commit's PARENT,
+                which is the rule docs/ops/review-contract.md check 12
+                states.  Without it the range form still measures both legs
+                and prints the transcript, but it refuses to certify a
+                proof about a range whose EXTENT the caller chose (a range
+                whose left end is an ancestor of the lane's real base would
+                otherwise be measured -- and certified -- against a tree
+                the lane never started from).
 
 exit 0 = the proof held; 1 = the proof did not hold; 2 = UNMEASURED;
 3 = MISCLAIMED (the invocation's claim contradicts what was measured).
@@ -317,6 +366,7 @@ refuse_if_dirty() {
 # (see DEFERRED_ARG_ERROR below).
 BASE=""; SHA=""; FILTER=""; AREA=""
 EXPECT_BASE=""; EXPECT_ROW=""
+EXPECT_FIRST_REVIEWED=""
 TEST_FILES=()
 positional=0
 # ORIG_ARGS is the invocation's arguments as they arrived.  The parse loop
@@ -419,6 +469,13 @@ while [ $# -gt 0 ]; do
       EXPECT_ROW="$2"; shift 2 ;;
     --expect-failing-row=*)
       EXPECT_ROW="${1#--expect-failing-row=}"; shift ;;
+    --expect-first-reviewed-commit)
+      if [ $# -lt 2 ]; then
+        DEFERRED_ARG_ERROR="--expect-first-reviewed-commit needs a value"; break
+      fi
+      EXPECT_FIRST_REVIEWED="$2"; shift 2 ;;
+    --expect-first-reviewed-commit=*)
+      EXPECT_FIRST_REVIEWED="${1#--expect-first-reviewed-commit=}"; shift ;;
     --test-files)
       [ $# -ge 2 ] || { PARSE_REFUSAL="--test-files needs a value"; break; }
       TEST_FILES+=("$2"); shift 2 ;;
@@ -591,13 +648,18 @@ git merge-base --is-ancestor "$base_sha" "$sha_sha" \
 git merge-base --is-ancestor "$sha_sha" HEAD \
   || die2 "the fix '$SHA' ($sha_sha) is not in this tree (HEAD is $(git rev-parse HEAD)): there is nothing to revert"
 
-# The range must name at least one commit, and its LEFT end must sit
-# DIRECTLY on the base.  A range whose left end is merely an ancestor would
-# revert commits the lane never had reviewed -- the same hole the
-# single-commit form closes by requiring the base to be the fix's OWN parent
-# (MEASURED, rev-n123: the shipped tool accepted an ancestor thousands of
-# commits old and still exited 0).  Both are refused before the tree is
-# touched.
+# The range must name at least one commit.  An EMPTY range is refused here,
+# before the tree is touched.
+#
+# THE RANGE'S LEFT END IS NOT CHECKED AGAINST THE BASE HERE, because in the
+# range form the base IS the range's left end: the two names must agree (the
+# base guard below), and a range whose left end is an ANCESTOR of the lane's
+# real base is INDISTINGUISHABLE from an honest one by anything the
+# repository says -- the caller names the range, and the base slides with it
+# (MEASURED, rev-n131: the ancestor leg was accepted and CERTIFIED).  The
+# hole is closed where it CAN be closed: at the claim check below, which
+# takes the lane's FIRST REVIEWED COMMIT and checks the range's left end
+# against its parent.
 range_count=0
 if [ "$IS_RANGE" = "1" ]; then
   range_count="$(git rev-list --count "$range_start_sha..$range_tip_sha" 2>/dev/null || echo 0)"
@@ -691,7 +753,7 @@ fi
 [ -n "$EXPECT_BASE" ] || {
   usage
   if [ "$IS_RANGE" = "1" ]; then
-    die3 "--expect-base is REQUIRED: the tool must know which base the lane claims.  This tool measures a RANGE, so the base it can certify is the range's LEFT end -- the commit the range sits on, and the tree the base leg measures; a base that is merely AN ancestor is not the base.  (MEASURED: #10404's hole 3 -- the shipped tool accepted an ancestor thousands of commits old and exited 0.)"
+    die3 "--expect-base is REQUIRED: the tool must know which base the lane claims.  This tool measures a RANGE, so the base it can certify is the range's LEFT end -- the commit the range sits on, and the tree the base leg measures; --expect-base must name that SAME commit.  (A range's left end that is merely AN ancestor of the lane's real base is NOT caught by that agreement alone: the caller names the range, and the base slides with it.  Name the lane's FIRST REVIEWED COMMIT with --expect-first-reviewed-commit and the tool checks the range's left end against that commit's parent.  MEASURED: rev-n131 -- the ancestor leg exited 0 and CERTIFIED the proof, while the lane's real base refused the same proof with exit 1.)"
   fi
   die3 "--expect-base is REQUIRED: the tool must know which base the lane claims.  This tool measures ONE commit, so the base it can certify is that commit's own parent (git rev-parse <sha>^); a base that is merely AN ancestor is not the base.  (MEASURED: #10404's hole 3 -- the shipped tool accepted an ancestor thousands of commits old and exited 0.)"
 }
@@ -736,10 +798,11 @@ else
   fi
   GROUND_REF="$parent_sha"
 fi
-# THE CLAIM DOES NOT WEAKE IN THE RANGE FORM.  In the single-commit form
-# the base is DERIVED -- it is the fix's own parent -- so a base that is
-# merely AN ancestor could not be passed (MEASURED, rev-n123: the banked
-# tool accepted an ancestor thousands of commits old and still exited 0).
+# THE BASE IS DERIVED IN BOTH FORMS -- FROM WHAT THE INVOCATION NAMES.
+# In the single-commit form the base is DERIVED -- it is the fix's own
+# parent -- so a base that is merely AN ancestor could not be passed
+# (MEASURED, rev-n123: the banked tool accepted an ancestor thousands of
+# commits old and still exited 0).
 # In the range form the base is derived the same way: it is the range's
 # OWN LEFT END, the commit the range SITS ON, and the tree the base leg
 # measures ($parent_sha IS the range's left end in that form).  So a base
@@ -747,13 +810,20 @@ fi
 # that differs from the fix's parent is refused there -- the caller cannot
 # name one base and measure another.
 #
-# WHAT THE CALLER STILL OWNS: the EXTENT of the measurement.  In the
-# single-commit form the extent is ONE commit and the tool reverts it; in
-# the range form the extent is the range the caller names, and the tool
-# reverts exactly that range.  The transcript therefore NAMES the range's
-# FIRST commit, so a reviewer can check -- as docs/ops/review-contract.md
-# check 12 requires -- that the range sits directly on the base the lane
-# claimed.
+# WHAT THE CALLER STILL OWNS: the EXTENT of the measurement -- AND, IN THE
+# RANGE FORM, THE BASE WITH IT.  In the single-commit form the extent is
+# ONE commit, the tool reverts it, and the base is that commit's parent, so
+# the extent and the base are pinned together by the one sha the caller
+# named.  In the range form the extent is the range the caller names AND
+# the base is that range's left end: the two SLIDE TOGETHER, so a caller
+# who names an ancestor as the left end measures -- and would have
+# CERTIFIED -- a wider range than the lane's stack (MEASURED, rev-n131: the
+# ancestor leg exited 0 with 'THE FAIL-WITHOUT PROOF HELD', while the
+# lane's real base refused the same proof with exit 1).  That hole is NOT
+# closed by the three names agreeing, and it is NOT closed by "the range's
+# left end is the parent of the range's first commit" either (that HOLDS in
+# the ancestor case too).  It is closed by the FIRST REVIEWED COMMIT claim
+# below.
 if [ "$base_sha" != "$expect_base_sha" ]; then
   die3 "the base argument ($BASE -> $base_sha) and --expect-base ($EXPECT_BASE -> $expect_base_sha) name DIFFERENT commits; they must be the same commit, or the transcript would record two bases"
 fi
@@ -762,6 +832,64 @@ if [ "$expect_base_sha" != "$parent_sha" ]; then
     die3 "the expected base ($expect_base_sha) is not the range's LEFT end ($parent_sha): this tool reverts the range '$SHA', so the base leg measures 'the tip minus the whole range', and the ground truth of that tree is the range's own LEFT end -- the commit the range sits on.  A base that differs from it would make the transcript record two bases."
   fi
   die3 "the expected base ($expect_base_sha) is not the fix's parent ($parent_sha): this tool reverts exactly one commit, so the base leg measures 'the tip minus $sha_sha', and the ground truth of that tree is the commit's own parent.  A base that is merely AN ancestor is not the base."
+fi
+
+# --- the FIRST REVIEWED COMMIT (the range form) ------------------------------
+# THE CLAIM THAT PINS THE RANGE'S EXTENT TO THE LANE'S STACK.
+#
+# In the single-commit form the extent is ONE commit and the base is that
+# commit's parent, so both are DERIVED from the sha the caller named.  In
+# the range form the caller names a RANGE and the base is that range's left
+# end: the extent and the base slide together, so a caller who names an
+# ANCESTOR as the left end gets a wider range measured -- and CERTIFIED --
+# against a tree the lane never started from.  MEASURED (rev-n131, the
+# ancestor leg): "base=A, range=A..C2, --expect-base=A", with A an ancestor
+# of the lane's real base B, exited 0 with 'THE FAIL-WITHOUT PROOF HELD',
+# while the lane's real base B refuses the same proof (exit 1).
+#
+# THE TOOL CANNOT SEE THE LANE'S STACK: nothing in the repository says which
+# commits the lane reviewed.  So the caller NAMES it -- the lane's first
+# reviewed commit -- and the tool checks the rule
+# docs/ops/review-contract.md check 12 states: THE RANGE'S LEFT ENDPOINT IS
+# THE FIRST REVIEWED COMMIT'S PARENT.  A range whose left end is anything
+# else (an ancestor, or a commit that is not the first reviewed commit's
+# parent) is REFUSED here, before the tree is touched.
+#
+# A RANGE OF ONE COMMIT NEEDS NO CLAIM: its left end is that commit's
+# parent (the range's own left end IS the parent of the range's only
+# commit), so the base is derived exactly as the single-commit form derives
+# it.  A range of MORE than one commit needs the claim, and WITHOUT it the
+# tool still measures both legs and prints the transcript -- but it does not
+# CERTIFY: see the certification gate at the end of this script.
+expect_first_sha=""
+RANGE_EXTENT_UNVERIFIED=0
+if [ "$IS_RANGE" != "1" ] && [ -n "$EXPECT_FIRST_REVIEWED" ]; then
+  # A claim the tool cannot check must not be silently DROPPED: the
+  # single-commit form derives its base from the fix, so there is no range
+  # whose extent this claim could pin.  (MEASURED, rev-n131, hole 2's
+  # class: a claim that is accepted and not honoured is worse than one that
+  # is refused.)
+  die2 "--expect-first-reviewed-commit is only meaningful in the RANGE form: this invocation reverts ONE commit ('$SHA'), whose base is that commit's own parent, so there is no range whose extent the claim could pin.  It is REFUSED rather than ignored, because a claim the tool does not check is not a claim."
+fi
+if [ "$IS_RANGE" = "1" ]; then
+  if [ -n "$EXPECT_FIRST_REVIEWED" ]; then
+    expect_first_sha="$(git rev-parse --verify --quiet "$EXPECT_FIRST_REVIEWED^{commit}" 2>/dev/null || true)"
+    if [ -z "$expect_first_sha" ]; then
+      die3 "cannot resolve --expect-first-reviewed-commit '$EXPECT_FIRST_REVIEWED' to a commit, so the claim it makes cannot be checked"
+    fi
+    first_parent_sha="$(git rev-parse --verify --quiet "$expect_first_sha^" 2>/dev/null || true)"
+    if [ -z "$first_parent_sha" ]; then
+      die3 "the first reviewed commit '$EXPECT_FIRST_REVIEWED' ($expect_first_sha) has no parent commit, so there is no base it can sit on"
+    fi
+    if [ "$first_parent_sha" != "$range_start_sha" ]; then
+      die3 "the range's LEFT end ($range_start_sha) is not the PARENT of the first reviewed commit ($expect_first_sha, whose parent is $first_parent_sha): the rule docs/ops/review-contract.md check 12 states is that a range's left endpoint is the FIRST reviewed commit's parent, so the base leg measures the tree the lane's stack sits on.  A range whose left end is an ANCESTOR of that parent reverts commits the lane never reviewed, and the proof certified against that tree is not the lane's proof.  (MEASURED: rev-n131 -- the shipped tool accepted such a range and exited 0 and CERTIFIED the proof, while the lane's real base refused the same proof with exit 1.)"
+    fi
+    if ! git merge-base --is-ancestor "$expect_first_sha" "$range_tip_sha"; then
+      die3 "the first reviewed commit ($expect_first_sha) is not in the range '$SHA': it is not an ancestor of the range's tip ($range_tip_sha), so the range does not cover the stack the lane claims"
+    fi
+  elif [ "$range_count" -gt 1 ]; then
+    RANGE_EXTENT_UNVERIFIED=1
+  fi
 fi
 
 tip_sha="$(git rev-parse HEAD)"
@@ -795,6 +923,19 @@ say "filter:         $FILTER"
 say "expected row:   $EXPECT_ROW"
 say "area:           ${AREA:-<the runner default>}"
 say "test files:     ${TEST_FILES[*]}"
+# The range-only lines, ADDED and never SUBSTITUTED: the single-commit
+# transcript is byte-for-byte what it was.
+if [ "$IS_RANGE" = "1" ]; then
+  if [ -n "$expect_first_sha" ]; then
+    say "first reviewed: $expect_first_sha -- the range's LEFT end is its parent: $range_start_sha"
+  elif [ "$RANGE_EXTENT_UNVERIFIED" = "1" ]; then
+    say "first reviewed: (NOT NAMED) -- this range names $range_count commits, and the"
+    say "                lane's first reviewed commit was not named, so the EXTENT of"
+    say "                this measurement is the caller's alone.  The legs below are"
+    say "                measured and printed, but this tool will not CERTIFY a proof"
+    say "                about a range whose extent it cannot check."
+  fi
+fi
 
 # --- step 2: revert the fix ----------------------------------------------------
 hdr "$REVERT_HDR"
@@ -905,7 +1046,33 @@ $RANGE_FILE_SET
 EOF
 if [ -n "$unrestored" ]; then
   say "$H3B_FAIL"
-  for f in $unrestored; do say "    $f"; done
+  # ONE ENTRY PER LINE.  The list is space-separated -- a file name, and for
+  # a file the range CREATED a note that says which branch caught it -- so
+  # the words are rejoined into entries here: a word that opens with "("
+  # starts the note of the file before it, and the note ends at its ")".
+  # (Printed word by word, the note was split across eight lines and the
+  # reader could not see which file it belonged to.)
+  entry=""
+  last=""
+  for word in $unrestored; do
+    case "$word" in
+      "("*)
+        entry="$word"
+        continue ;;
+    esac
+    if [ -n "$entry" ]; then
+      entry="$entry $word"
+      case "$entry" in
+        *")")
+          say "    $last $entry"
+          entry=""; last="" ;;
+      esac
+      continue
+    fi
+    [ -z "$last" ] || say "    $last"
+    last="$word"
+  done
+  [ -z "$last" ] || say "    $last"
   say "  The base leg would measure a tree that is neither the tip nor the base."
   restore_tree
   exit 2
@@ -1139,6 +1306,34 @@ else
 fi
 
 if [ "$b_fail" -gt 0 ] && [ "$t_fail" -eq 0 ] && [ "$t_pass" -gt 0 ]; then
+  # THE CERTIFICATION GATE.  Every OTHER outcome of this tool is already
+  # fail-closed: exit 1 says the proof did NOT hold, exit 2 says nothing was
+  # measured, and both of them refuse the lane's claim.  Only exit 0 hands
+  # the lane a CERTIFICATE, so only exit 0 needs the one claim the tool
+  # cannot check by itself: WHICH commits the lane reviewed.
+  #
+  # In the range form the base and the extent slide together (the caller
+  # names the range and the base is that range's left end), so a range whose
+  # left end is an ANCESTOR of the lane's real base measures -- and would
+  # certify -- a tree the lane never started from.  MEASURED (rev-n131): that
+  # invocation exited 0 with 'THE FAIL-WITHOUT PROOF HELD', while the lane's
+  # real base refused the same proof with exit 1.  So the certification of a
+  # range of MORE than one commit REQUIRES the lane's first reviewed commit
+  # (--expect-first-reviewed-commit), and the claim is CHECKED against the
+  # range's left end before the tree is touched.  Without it the measurement
+  # above is real and printed, but it is not a certificate.
+  if [ "$RANGE_EXTENT_UNVERIFIED" = "1" ]; then
+    say "MISCLAIMED: the measurement above is real, but this tool does not CERTIFY a"
+    say "  proof about a RANGE whose extent the caller chose.  The range names"
+    say "  $range_count commits and the lane's FIRST REVIEWED COMMIT was not named, so"
+    say "  the base leg was measured against the range's LEFT end -- a commit the"
+    say "  lane may never have reviewed.  Name it with"
+    say "  --expect-first-reviewed-commit <ref> (the range's LEFT end must be that"
+    say "  commit's parent) and the tool certifies the range, or measures it as it"
+    say "  does now and refuses to certify."
+    restore_tree
+    exit 3
+  fi
   say "THE FAIL-WITHOUT PROOF HELD: the row is RED with the fix reverted and GREEN with it."
   exit 0
 fi
