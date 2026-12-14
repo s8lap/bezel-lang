@@ -14626,6 +14626,25 @@ static void collectBuiltinIfaceMembers(std::string_view iface,
     }
 }
 
+// fix #10659 (spec §14.2 *Interface conformance* rule 1, v0.361): an ABSTRACT
+// member declaration does NOT discharge an obligation — it is a promise the
+// class has not kept, and §12.5 refuses the concrete class that leaves it
+// abstract ("a class containing one or more abstract members must itself be
+// `abstract` (or `closed`)").
+//
+// The MODIFIER list is the channel, and it is the channel the house's own
+// predicate reads first: `Resolver::methodIsAbstract` (the §12.5 completeness
+// check's predicate) scans `MemberSymbol::modifiers` for `abstract` and only
+// then widens to the AST, because `ModuleLoader::convertMember` wires a
+// member's modifiers on BOTH sides — so an IMPORTED abstract member carries
+// the modifier too.
+static bool memberIsAbstractDeclaration(const MemberSymbol* m) {
+    if (!m) return false;
+    for (std::string_view mod : m->modifiers)
+        if (mod == "abstract") return true;
+    return false;
+}
+
 // fix #10533 (spec §14.2 *Interface conformance* rule 2, v0.361): does the
 // CANDIDATE declare a member matching `req`?
 //
@@ -14644,17 +14663,27 @@ static void collectBuiltinIfaceMembers(std::string_view iface,
 // The search is DIRECT only: the candidates this check reads are the VALUE
 // KINDS — a record (sealed, §9.6), an enum (§10.5) or a choice (§35.8) — and
 // each of them declares its own members, so no base class contributes one.
+//
+// fix #10659 (spec §14.2 *Interface conformance* rule 1, v0.361): the
+// `skipAbstract` arm is the CLASS side's. A class may declare an ABSTRACT
+// member, and an abstract declaration is a promise the class has not kept —
+// it does not discharge the obligation (the class's own §12.5 completeness
+// check refuses the concrete class that leaves it abstract). The value kinds
+// cannot declare an abstract member at all, so their arm is unchanged.
 static bool candidateDeclaresMember(const TypeSymbol* decl,
-                                     const BuiltinIfaceMember& req) {
+                                     const BuiltinIfaceMember& req,
+                                     bool skipAbstract = false) {
     if (!decl) return false;
     for (const Symbol* mem : decl->members) {
         if (!mem) continue;
         if (const auto* ms = dynamic_cast<const MethodSymbol*>(mem)) {
             if (req.isProperty) continue;
+            if (skipAbstract && memberIsAbstractDeclaration(ms)) continue;
             if (ms->name == req.member && ms->params.size() == req.arity)
                 return true;
         } else if (const auto* ps = dynamic_cast<const PropertySymbol*>(mem)) {
             if (!req.isProperty) continue;
+            if (skipAbstract && memberIsAbstractDeclaration(ps)) continue;
             if (req.member == ".this") {
                 // An INDEXER matches an indexer — and by its parameter
                 // count (§14.2's own matching rule: "the same arity
@@ -14665,6 +14694,123 @@ static bool candidateDeclaresMember(const TypeSymbol* decl,
             }
             if (!ps->isIndexer && ps->name == req.member) return true;
         }
+    }
+    return false;
+}
+
+// fix #10687 (spec §14.2 *Interface conformance* rule 2 and
+// *Type-parameter bounds*, v0.361) — and fix #10659 (the same section's rule
+// 1, the CLASS side): the member set the conformance question at `boundHead`
+// reads — the BOUND's own head, plus the heads that EXTEND it among those the
+// candidate LISTS.
+//
+// The bound's own head is the question's subject: "`where T: IFoo` admits
+// exactly the substitutions for which T conforms to `IFoo` per the rule above"
+// (§14.2 *Type-parameter bounds*), and rule 2 is read AT that `IFoo`. A head
+// that does NOT extend the bound's head is a DIFFERENT question, asked at its
+// own bound, and contributes nothing here.
+//
+// The heads that DO extend it are collected with their own members: a
+// candidate that lists `IList<int>` conforms to `IEnumerable<int>` (stdlib
+// §4.1 / §4.12), so it owes `IList<int>`'s own members for that
+// conformance too.
+//
+// THE MULTI-HEAD READING IS OPEN (#10711, a spec-question awaiting the owner's
+// ruling): whether a candidate listing TWO built-in heads owes the LISTED
+// head's own members at a bound naming the other one. This collector keeps
+// the #10687 reading exactly — the bound's own head plus the heads that
+// EXTEND it — and #10659 does not settle the question.
+static void collectBoundScopedBuiltinIfaceMembers(const TypeSymbol* decl,
+                                                  std::string_view boundHead,
+                                                  std::vector<const BuiltinIfaceMember*>& out) {
+    if (!decl) return;
+    collectBuiltinIfaceMembers(boundHead, out);
+    std::vector<const TypeRef*> listed;
+    collectCandidateBuiltinBases(decl, listed);
+    for (const TypeRef* b : listed) {
+        if (!b) continue;
+        const std::string_view leaf = namedLeafName(b);
+        if (leaf == boundHead) continue;  // already collected above
+        if (!builtinInterfaceExtends(leaf, boundHead)) continue;
+        collectBuiltinIfaceMembers(leaf, out);
+    }
+}
+
+// fix #10659 (spec §14.2 *Interface conformance* rule 1, stdlib §2.18,
+// v0.361): the §4 COLLECTION family's OWN members — `Count`, the indexer,
+// `Add`, `Clear`, `Contains`, `Remove`, `Insert` — are DEFERRED (#10639) and
+// are not part of the CLASS side's obligation.
+//
+// #10541's table records the reason: those members are the ITABLE family's
+// business (#7063 — a CONFORMING user class behind a built-in collection
+// interface reads the WRONG values for every member, because the head has no
+// itable), and "refusing such a class would reject programs the runtime does
+// not honour anyway". #10639 names the ~13 pinned rows that shape sits in
+// (tests/sema/constraint_collection_member_7086_test.cpp among them), so
+// enforcing it here would refuse them.
+//
+// The ENUMERATION protocol's members (`GetEnumerator`, `MoveNext`, `Current`,
+// …) are NOT deferred — §12.5's completeness check refuses them at the
+// DECLARATION (fix #10541) — so they stay in the set.
+static bool isDeferredCollectionFamilyMember(const BuiltinIfaceMember& m) {
+    return m.iface == "IReadOnlyCollection" || m.iface == "IReadOnlyList" ||
+           m.iface == "ICollection" || m.iface == "IList" ||
+           m.iface == "IOwningCollection" || m.iface == "IOwningList";
+}
+
+// fix #10659 (spec §14.2 *Interface conformance* rule 1, §28.2, v0.361): the
+// COMPILER-GENERATED `Dispose` is never owed by a class.
+//
+// §14.2 rule 1's own sentence names the three implementation shapes: "direct
+// (the class declares the matching members), inherited (a base class declares
+// them), or COMPILER-GENERATED (the implicit `Dispose`)". Every class
+// conforms to `IDisposable` without listing it (§28.2), so the `Dispose` the
+// disposal family's heads declare is satisfied by the compiler's own — and a
+// class may not even DECLARE one: "class `C` may not declare a `Dispose`
+// method directly (§28.2): the compiler synthesises `Dispose()` from the
+// `destructor`".
+//
+// The shape that reaches it: the disposal family's chain is walked by
+// `collectBuiltinIfaceMembers`, so a candidate that lists `IOwningList<T>`
+// (stdlib §4.2) has `IDisposable` (stdlib §2.10) in that head's built-in
+// closure, and `IOwningList` EXTENDS `IEnumerable` (stdlib §4.2 / §4.12), so
+// a bound at `IEnumerable` collects the head's member set — `Dispose`
+// included.
+// MEASURED (r30-c1 + this fix, before the exemption): a class listing
+// `IOwningList<El>` that declares only `GetEnumerator` was REFUSED at
+// `where T: IEnumerable<El>` for a member no class can declare.
+static bool isCompilerGeneratedDisposeMember(const BuiltinIfaceMember& m) {
+    return m.iface == "IDisposable" && m.member == "Dispose";
+}
+
+// fix #10659 (spec §14.2 *Interface conformance* rule 1, v0.361): does the
+// CLASS — or a class in its BASE-CLASS closure — declare a member matching
+// `req`?
+//
+// §14.2 rule 1: "Implementation may be direct (the class declares the matching
+// members), INHERITED (a base class declares them), or compiler-generated (the
+// implicit `Dispose`)", so an INHERITED member discharges the obligation.
+//
+// The walk stops at the CLASSES: an INTERFACE's members are abstract
+// declarations, not implementations, and an interface member that the class
+// has not implemented is §12.5's business at the DECLARATION.
+//
+// The base-class walk is BOUNDED: a class hierarchy is acyclic (§11.x refuses
+// a cycle), but a malformed input must not spin here.
+static bool candidateOrBaseDeclaresMember(const TypeSymbol* decl,
+                                          const BuiltinIfaceMember& req,
+                                          std::size_t depth = 0) {
+    if (!decl) return false;
+    const std::size_t kMaxWalk = 64;  // defensive: the hierarchy is acyclic
+    if (depth > kMaxWalk) return false;
+    // The class's OWN members — matched by the house's own member predicate,
+    // with the ABSTRACT half skipped (an abstract declaration is a promise,
+    // not an implementation).
+    if (candidateDeclaresMember(decl, req, /*skipAbstract=*/true)) return true;
+    if (decl->kind != ast::TypeDeclKind::Class) return false;  // sealed
+    for (const TypeSymbol* b : decl->baseTypes) {
+        if (!b || b->kind != ast::TypeDeclKind::Class) continue;
+        if (candidateOrBaseDeclaresMember(b, req, depth + 1)) return true;
     }
     return false;
 }
@@ -14738,24 +14884,57 @@ static bool candidateDeclaresMember(const TypeSymbol* decl,
 static bool candidateDeclaresBuiltinIfaceMembers(const TypeSymbol* decl,
                                                  std::string_view boundHead) {
     if (!decl) return true;
-    std::vector<const TypeRef*> listed;
-    collectCandidateBuiltinBases(decl, listed);
     std::vector<const BuiltinIfaceMember*> required;
-    // The BOUND's own head — the member set the conformance question reads.
-    collectBuiltinIfaceMembers(boundHead, required);
-    // A head the candidate lists that EXTENDS the bound's head: its own
-    // members are part of the same obligation (the candidate lists it, so it
-    // must conform to it as well).
-    for (const TypeRef* b : listed) {
-        if (!b) continue;
-        const std::string_view leaf = namedLeafName(b);
-        if (leaf == boundHead) continue;  // already collected above
-        if (!builtinInterfaceExtends(leaf, boundHead)) continue;
-        collectBuiltinIfaceMembers(leaf, required);
-    }
+    collectBoundScopedBuiltinIfaceMembers(decl, boundHead, required);
     if (required.empty()) return true;
     for (const BuiltinIfaceMember* m : required)
         if (!candidateDeclaresMember(decl, *m)) return false;
+    return true;
+}
+
+// fix #10659 (spec §14.2 *Interface conformance* rule 1, stdlib §2.18,
+// v0.361): the CLASS side of the member obligation — rule 1's "Implementation
+// may be direct (the class declares the matching members), INHERITED (a base
+// class declares them), or compiler-generated (the implicit `Dispose`)".
+//
+// So the search here is over the class AND its base-class closure, not over the
+// class's own members alone — a class that INHERITS the member conforms, and
+// refusing it would refuse a program §14.2 rule 1 admits.
+//
+// An ABSTRACT or `closed` class need not implement every obligation (§12.5,
+// §11.7) — the same reading the declaration-time completeness check takes
+// (its `witnessOnly`), so the obligation is not read for one.
+//
+// The §4 COLLECTION family's OWN members (`Count`, the indexer, `Add`,
+// `Clear`, `Contains`, `Remove`, `Insert`) are NOT part of this obligation:
+// #10541's table records why ("the itable family's business — #7063 …
+// refusing such a class would reject programs the runtime does not honour
+// anyway"), and that half is DEFERRED to #10639. This fix does not touch it,
+// and the class side must not start enforcing it by the back door — the
+// members that ARE enforced are the ENUMERATION protocol's (`GetEnumerator`,
+// `MoveNext`, `Current`, …), which §12.5's completeness check refuses at the
+// DECLARATION (fix #10541) and which this predicate therefore agrees with.
+//
+// The DISPOSAL family's own HEADS admit every class (stdlib §2.10), so a bound
+// at one of them is answered before the member half is reached. The family's
+// `Dispose` MEMBER can still be COLLECTED — through a head that extends a
+// non-disposal bound (stdlib §4.2's `IOwningList<T>` extends `IEnumerable<T>`)
+// — and it is exempted below, because it is the compiler-generated one.
+static bool candidateClassDeclaresBuiltinIfaceMembers(const TypeSymbol* decl,
+                                                      std::string_view boundHead) {
+    if (!decl) return true;
+    if (typeIsAbstractOrClosed(decl)) return true;
+    std::vector<const BuiltinIfaceMember*> required;
+    collectBoundScopedBuiltinIfaceMembers(decl, boundHead, required);
+    std::vector<const BuiltinIfaceMember*> enforced;
+    for (const BuiltinIfaceMember* m : required) {
+        if (isDeferredCollectionFamilyMember(*m)) continue;
+        if (isCompilerGeneratedDisposeMember(*m)) continue;
+        enforced.push_back(m);
+    }
+    if (enforced.empty()) return true;
+    for (const BuiltinIfaceMember* m : enforced)
+        if (!candidateOrBaseDeclaresMember(decl, *m)) return false;
     return true;
 }
 
@@ -15171,6 +15350,26 @@ DeclLessBuiltinIfaceConformance candidateConformsToDeclLessBuiltinIface(
          decl->kind == ast::TypeDeclKind::Enum ||
          decl->kind == ast::TypeDeclKind::Choice) &&
         !candidateDeclaresBuiltinIfaceMembers(decl, head))
+        return DeclLessBuiltinIfaceConformance::Rejects;
+    // fix #10659 (spec §14.2 *Interface conformance* rule 1, stdlib §2.18,
+    // v0.361): the CLASS side of the member half.
+    //
+    // §14.2 rule 1: "**T is a class** that lists I (or any interface extending
+    // I) in its inheritance clause, that inherits from a class which conforms
+    // to I, or that conforms implicitly … Implementation may be direct (the
+    // class declares the matching members), inherited (a base class declares
+    // them), or compiler-generated (the implicit `Dispose`)." The last
+    // sentence is the member half, and it is read at the BOUND's own head,
+    // exactly as the value kinds' half is.
+    //
+    // MEASURED on the base (r30-c1): `class C: IFormattable` with no
+    // `ToString(format: string): string` was ADMITTED at
+    // `where T: IFormattable` — no diagnostic at the DECLARATION, and the
+    // type argument admitted at the bound — so a generic BODY bounded
+    // `where T: IFormattable` could call `x.ToString("F2")` on a candidate
+    // that has no such member.
+    if (decl->kind == ast::TypeDeclKind::Class &&
+        !candidateClassDeclaresBuiltinIfaceMembers(decl, head))
         return DeclLessBuiltinIfaceConformance::Rejects;
     return DeclLessBuiltinIfaceConformance::Conforms;
 }
