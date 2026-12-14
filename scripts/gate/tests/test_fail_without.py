@@ -292,6 +292,14 @@ PARENT_DIRTY_CHECK_MUTATION = re.compile(r"^[ ]+refuse_if_dirty\n", re.M)
 # measures.
 DEFERRED_HELP_MUTATION = re.compile(r"DEFERRED_HELP=1; break")
 
+# M12: the RANGE form's revert.  Reverting only the range's RIGHT end --
+# "the last commit is the one that carries the change" -- is the plausible
+# wrong fix: it leaves the rest of the stack in place, so the base leg
+# measures a tree that still has most of the stack and the proof is a
+# fiction.  The row that pins the range form must be RED under it.
+RANGE_REVERT_MUTATION = re.compile(
+    r'revert_out="\$\(git revert -n --no-edit "\$REVERT_ARG" 2>&1\)"')
+
 
 # --- the refusal paths the issue lists (#10411) --------------------------------
 #
@@ -412,8 +420,43 @@ class FailWithoutTest(unittest.TestCase):
                          ["rows.txt", "other_test.txt"])
         self.base = self.repo.out("rev-parse", "HEAD")
 
-    # -- running the tool --------------------------------------------------
+    def use_stack_rows(self):
+        """The row table the STACK fixture needs.
 
+        The row's file is CREATED by the fix, so the row does not exist at
+        the base -- it exists only once the stack has been reverted and step
+        4 has restored the file from the stack's tip.  The commit becomes
+        the new BASE, so the stack that follows still sits directly on it.
+        """
+        self.repo.write("rows.txt", "Suite.row fix stack_test.txt\n")
+        self.repo.commit("rows for the stack fixture\n\n" + WANT, ["rows.txt"])
+        self.base = self.repo.out("rev-parse", "HEAD")
+
+    def add_stack(self):
+        """A TWO-COMMIT stack in the #10687 SHAPE.
+
+        The fix CREATES a test-side file and the fix-forward MODIFIES that
+        same file.  Reverting the fix ALONE is therefore a modify/delete
+        conflict -- the file was created by the commit being reverted and
+        changed by the commit after it -- so this stack cannot be measured
+        one commit at a time and can only be measured as a RANGE.
+
+        Returns (the fix's sha, the stack's tip sha).
+        """
+        self.repo.write("fix.txt", "FIXED\n")
+        self.repo.write("stack_test.txt", "the stack row\n")
+        self.repo.commit("fix: the marker\n\n" + WANT,
+                         ["fix.txt", "stack_test.txt"])
+        fix = self.repo.out("rev-parse", "HEAD")
+        self.repo.write("stack_test.txt",
+                        "# the fix-forward touched this file\n"
+                        "the stack row\n")
+        self.repo.commit("fix-forward: a comment in the fix's own test file\n\n"
+                         + WANT, ["stack_test.txt"])
+        tip = self.repo.out("rev-parse", "HEAD")
+        return fix, tip
+
+    # -- running the tool --------------------------------------------------
     def tool(self, base, sha, filter="Suite.row", test_files=("new_test.txt",),
              script=None, extra=(), expect_base=None, expect_row="Suite.row",
              claims=True, env=None):
@@ -1150,6 +1193,100 @@ class FailWithoutTest(unittest.TestCase):
         self.assertEqual(leftovers, [],
                          "the tool left a copy of itself in $TMPDIR after an "
                          "early exit: %s" % leftovers)
+
+    # -- the RANGE form ------------------------------------------------------
+
+    def test_a_two_commit_stack_is_measured_as_a_range(self):
+        # The shape the range form exists for: a fix that CREATES a test-side
+        # file and a fix-forward that MODIFIES that same file (the #10687
+        # stack).  Reverting the fix ALONE is a modify/delete conflict, so
+        # the single-commit form cannot measure this stack -- and it must say
+        # so (exit 2, UNMEASURED) rather than report a proof.
+        self.use_stack_rows()
+        fix, tip = self.add_stack()
+        before = self.manifest()
+
+        single = self.tool(self.base, fix, test_files=("stack_test.txt",))
+        o = self.out(single)
+        self.assertEqual(single.returncode, 2, o)
+        self.assertIn("UNMEASURED", o)
+        self.assertNotIn("THE FAIL-WITHOUT PROOF HELD", o)
+        # A refused run must leave the worktree exactly as it was.
+        self.assertEqual(self.manifest(), before)
+
+        # The RANGE form measures it: base RED, tip GREEN.
+        r = self.tool(self.base, "%s..%s" % (self.base, tip),
+                      test_files=("stack_test.txt",))
+        o = self.assert_proof_held(r)
+        self.assertIn("fix range:", o)
+        # The row that went RED is reported BY NAME.
+        self.assertIn("the row that went RED: Suite.row", o)
+        # And the worktree is exactly as it was found.
+        self.assertEqual(self.manifest(), before)
+
+    def test_a_range_that_does_not_measure_is_unmeasured(self):
+        # A range whose revert CONFLICTS -- here the stack's tip is followed
+        # by a commit that touches the file the stack's fix created, so the
+        # range cannot be reverted onto the tree.  The three-way exit is the
+        # contract: 0 = the proof held, 1 = it did not, 2 = UNMEASURED.  A
+        # range that cannot be measured is UNMEASURED, and it must not be
+        # reported as a proof.
+        self.use_stack_rows()
+        fix, tip = self.add_stack()
+        # A commit AFTER the stack's tip that modifies the file the stack's
+        # fix created: the range's revert is now a modify/delete conflict.
+        self.repo.write("stack_test.txt", "changed after the stack\n")
+        self.repo.commit("after the stack\n\n" + WANT, ["stack_test.txt"])
+        before = self.manifest()
+        r = self.tool(self.base, "%s..%s" % (self.base, tip),
+                      test_files=("stack_test.txt",))
+        o = self.out(r)
+        self.assertEqual(r.returncode, 2, o)
+        self.assertIn("UNMEASURED", o)
+        self.assertIn("the revert ERRORED", o)
+        self.assertNotIn("THE FAIL-WITHOUT PROOF HELD", o)
+        self.assertEqual(self.manifest(), before)
+
+    def test_a_malformed_range_is_refused(self):
+        # A range this tool does not measure is REFUSED, not guessed at.
+        # The three-dot form is git's SYMMETRIC DIFFERENCE and the one-dot
+        # forms are not ranges at all.
+        fix = self.add_fix()
+        for bad in ("%s...%s" % (self.base, fix), "%s.." % self.base,
+                    "..%s" % fix):
+            with self.subTest(range=bad):
+                r = self.tool(self.base, bad)
+                o = self.out(r)
+                self.assertEqual(r.returncode, 2, o)
+                self.assertIn("is not a range this tool can measure", o)
+                self.assertNotIn("THE FAIL-WITHOUT PROOF HELD", o)
+
+    def test_a_range_that_reaches_back_over_an_ancestor_is_misclaimed(self):
+        # A range whose LEFT end is merely an ANCESTOR of the stack's first
+        # commit is not the base the lane claimed: the base leg would
+        # measure a tree the lane did not start from.  This is the hole the
+        # single-commit form closes by requiring the base to be the fix's
+        # OWN parent, and the range form must close it too -- its base is
+        # DERIVED from the range (the range's LEFT end), not chosen.
+        self.use_stack_rows()
+        fix, tip = self.add_stack()
+        older = self.repo.out("rev-parse", "HEAD~3")
+        r = self.tool(self.base, "%s..%s" % (older, tip),
+                      test_files=("stack_test.txt",))
+        self.assert_misclaimed(r, "not the range's LEFT end")
+
+    def test_the_range_row_is_red_when_the_range_is_reverted_as_one_commit(self):
+        # M12: the range form that reverts only the range's RIGHT end.  That
+        # leaves the rest of the stack in place, so the base leg measures a
+        # tree that still has most of the stack -- and the row that pins the
+        # range form must be RED under it.
+        self.use_stack_rows()
+        fix, tip = self.add_stack()
+        mutant = self.mutant(RANGE_REVERT_MUTATION)
+        r = self.tool(self.base, "%s..%s" % (self.base, tip),
+                      test_files=("stack_test.txt",), script=mutant)
+        with self.assertRaises(AssertionError):
+            self.assert_proof_held(r)
 
     # -- the mutation legs --------------------------------------------------
 

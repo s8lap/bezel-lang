@@ -68,10 +68,65 @@
 # byte-identical to the banked tool's, and the 5 that differ are the 5 this
 # issue names, all on a DIRTY tree.
 #
+# THE RANGE FORM.  A stack of two or more commits is reverted as a RANGE,
+# not one commit at a time: `git revert -n --no-edit <base>..<tip>`.  That is
+# the method docs/ops/review-contract.md check 2 prescribes, and it is the
+# method the reviewer of the #10687 stack used by hand when this tool could
+# not measure that stack (MEASURED: the tool reverts exactly ONE commit, so
+# reverting the fix of a `fix` + `fix-forward` stack whose fix-forward
+# MODIFIES the file the fix CREATED is a modify/delete conflict -- the tool
+# exits 2 (UNMEASURED), correctly, but the reviewer is left with NO
+# fail-without evidence from the tool).
+#
+# WHY A RANGE IS A DIFFERENT MEASUREMENT, NOT JUST A DIFFERENT SPELLING.
+# Reverting a range is not "revert each commit in turn": the range revert
+# runs the reverts in one sequencer pass, so a commit that CREATED a file
+# and a LATER commit that MODIFIED it are undone TOGETHER and the file
+# disappears cleanly.  Reverting them one at a time, newest first, would
+# delete the file and then fail to modify it.
+#
+# THE CLAIMS DO NOT WEAKEN IN THE RANGE FORM.  The single-commit form
+# certifies ONE thing about the base: --expect-base must be the fix's own
+# parent (`git rev-parse <sha>^`), so the base leg measures "the tip minus
+# the fix" and the base is DERIVED, not chosen -- MEASURED (rev-n123), the
+# shipped tool accepted an ancestor thousands of commits old and still
+# exited 0.  The range form derives its base the SAME way: it is the range's
+# own LEFT END, the commit the range SITS ON, and the tree the base leg
+# measures.  So a base that differs from the range's left end is REFUSED,
+# exactly as a base that differs from the fix's parent is refused: the
+# caller cannot name one base and measure another.
+#
+# WHAT THE CALLER STILL OWNS IS THE EXTENT of the measurement.  In the
+# single-commit form the extent is ONE commit and the tool reverts it; in
+# the range form the extent is the range the caller names, and the tool
+# reverts exactly that range -- so the transcript NAMES the range's FIRST
+# commit, and a reviewer checks, as docs/ops/review-contract.md check 12
+# requires, that the range sits directly on the base the lane claimed.
+#
+# EVERY FAIL-CLOSED GUARD SURVIVES THE RANGE FORM, and each one is
+# GENERALIZED to the range rather than weakened:
+#   * the status must be NON-EMPTY;
+#   * `git write-tree` must NOT equal the tip's tree;
+#   * the revert must NOT have errored (the range revert can CONFLICT, and
+#     a conflict is UNMEASURED, never a pass);
+#   * the revert must have restored the RANGE's own files -- EVERY file ANY
+#     commit in the range touched -- to their state at the BASE.  A file
+#     one commit of the range CREATED and a later commit MODIFIED must end
+#     up as the base has it (absent at the base => absent after the
+#     revert), NOT left deleted and NOT left modified;
+#   * the test-side files must be restorable from the range's TIP, and the
+#     filter must match zero tests -> UNMEASURED.
+# A RANGE THAT DOES NOT MEASURE IS NOT AN ACCEPTANCE: the exit codes are
+# unchanged (0 = the proof held, 1 = it did not, 2 = UNMEASURED, 3 =
+# MISCLAIMED), so a range that cannot be measured exits 2, like every other
+# unmeasured leg.
+#
 # USAGE.
 #   scripts/fail_without.sh <base> <sha> <filter> --expect-base <ref>
 #                          --expect-failing-row <row> [--area <group>]
 #                          [--test-files <path>]...
+#
+#   <sha> is EITHER a single commit OR a RANGE "<base>..<tip>".
 #
 #   <base>        the ref the lane's branch is based on.  It must resolve to
 #                 the SAME commit as --expect-base, and that commit must be
@@ -170,8 +225,17 @@ usage: scripts/fail_without.sh <base> <sha> <filter> --expect-base <ref>
                                [--test-files <path>]...
 
   <base>        the base ref the lane's branch is based on.  It must resolve
-                to the SAME commit as --expect-base.
-  <sha>         the fix commit to revert for the base leg.
+                to the SAME commit as --expect-base (and, for a RANGE, to
+                the range's LEFT end).
+  <sha>         the fix commit to revert for the base leg, OR a RANGE
+                "<base>..<tip>" to revert a stack of two or more commits
+                as a range: "git revert -n --no-edit <base>..<tip>", the
+                method docs/ops/review-contract.md check 2 prescribes for a
+                stack.  A range's LEFT end must be the SAME commit as
+                <base> and --expect-base: the base leg then measures the
+                tree the RANGE sits on, and the transcript names the range's
+                FIRST commit, so a reviewer can check that the range sits
+                directly on the base the lane claimed.
   <filter>      the gtest filter (suite-or-name substring) to run on both legs.
   --expect-base the base the lane EXPECTS: it must be the fix's own parent.
   --expect-failing-row
@@ -286,6 +350,54 @@ DEFERRED_HELP=""
 # the usage FIRST (the unknown-option arm does; the others do not).
 PARSE_REFUSAL=""
 PARSE_REFUSAL_USAGE=0
+
+# --- the RANGE form ------------------------------------------------------------
+# <sha> may name a RANGE ("<base>..<tip>") instead of a single commit, so a
+# stack of two or more commits is reverted in ONE sequencer pass:
+#
+#     git revert -n --no-edit <base>..<tip>
+#
+# which is the method docs/ops/review-contract.md check 2 prescribes for a
+# stack.  MEASURED (the #10687 stack 1e4d4100e + 6a82409d1): reverting the
+# two commits ONE AT A TIME is a modify/delete conflict -- the first commit
+# CREATES the test file and the second MODIFIES it -- so the single-commit
+# form of this tool could not measure that stack at all and said so (exit 2,
+# UNMEASURED).  The range form measures it.
+#
+# The split happens INSIDE the parse loop, so a MALFORMED range is refused by
+# the parse loop's own machinery -- which reports AFTER the dirty-tree
+# refusal, like every other argument error (#10411, #10599).
+#
+# A git range is "<left>..<right>".  git also accepts the three-dot
+# "<left>...<right>" (the SYMMETRIC DIFFERENCE) and the one-dot forms
+# "<left>." / ".<right>", none of which this tool measures: all three are
+# REFUSED rather than guessed at, because a tool that cannot measure
+# something must not report it as a pass.
+#
+# IS_RANGE is 1 when the <sha> argument named a range and 0 otherwise.  EVERY
+# range-only decision below is guarded by it, so a one-commit run is
+# byte-for-byte unchanged.
+IS_RANGE=0
+RANGE_START=""
+RANGE_TIP=""
+split_range() {   # $1 = the <sha> argument -> 0 ok, 1 malformed
+  local arg="$1"
+  case "$arg" in
+    *...*) return 1 ;;
+    *..*)
+      RANGE_START="${arg%%..*}"
+      RANGE_TIP="${arg#*..}"
+      case "$RANGE_START" in *..*) return 1 ;; esac
+      case "$RANGE_TIP" in *..*) return 1 ;; esac
+      [ -n "$RANGE_START" ] || return 1
+      [ -n "$RANGE_TIP" ] || return 1
+      IS_RANGE=1
+      return 0
+      ;;
+  esac
+  return 0
+}
+
 while [ $# -gt 0 ]; do
   case "$1" in
     --area)
@@ -319,7 +431,13 @@ while [ $# -gt 0 ]; do
     *)
       case "$positional" in
         0) BASE="$1" ;;
-        1) SHA="$1" ;;
+        1) SHA="$1"
+           if ! split_range "$1"; then
+             PARSE_REFUSAL="the sha '$1' is not a range this tool can measure: a range is written '<base>..<tip>' (the two-dot form only -- the three-dot symmetric difference and the one-dot forms are not measured)"
+             PARSE_REFUSAL_USAGE=1
+             break
+           fi
+           ;;
         2) FILTER="$1" ;;
         *) PARSE_REFUSAL="too many positional arguments ('$1'); the order is <base> <sha> <filter>"; break ;;
       esac
@@ -452,24 +570,64 @@ RUNNER="$ROOT/scripts/agent_check.sh"
 
 base_sha="$(git rev-parse --verify --quiet "$BASE^{commit}")" \
   || die2 "cannot resolve base '$BASE' to a commit"
-sha_sha="$(git rev-parse --verify --quiet "$SHA^{commit}")" \
-  || die2 "cannot resolve sha '$SHA' to a commit"
+# The range's endpoints.  sha_sha is the range's RIGHT end (the tip) in the
+# range form, so the single-commit code paths that name "the fix" still name
+# the commit the base leg is measured against.
+range_start_sha=""
+range_tip_sha=""
+if [ "$IS_RANGE" = "1" ]; then
+  range_start_sha="$(git rev-parse --verify --quiet "$RANGE_START^{commit}")" \
+    || die2 "cannot resolve the range's LEFT end '$RANGE_START' to a commit"
+  range_tip_sha="$(git rev-parse --verify --quiet "$RANGE_TIP^{commit}")" \
+    || die2 "cannot resolve the range's RIGHT end '$RANGE_TIP' to a commit"
+  sha_sha="$range_tip_sha"
+else
+  sha_sha="$(git rev-parse --verify --quiet "$SHA^{commit}")" \
+    || die2 "cannot resolve sha '$SHA' to a commit"
+fi
 
 git merge-base --is-ancestor "$base_sha" "$sha_sha" \
   || die2 "base '$BASE' ($base_sha) is not an ancestor of the fix '$SHA' ($sha_sha): the fail-without leg would be measured against a tree the lane did not start from"
 git merge-base --is-ancestor "$sha_sha" HEAD \
   || die2 "the fix '$SHA' ($sha_sha) is not in this tree (HEAD is $(git rev-parse HEAD)): there is nothing to revert"
 
+# The range must name at least one commit, and its LEFT end must sit
+# DIRECTLY on the base.  A range whose left end is merely an ancestor would
+# revert commits the lane never had reviewed -- the same hole the
+# single-commit form closes by requiring the base to be the fix's OWN parent
+# (MEASURED, rev-n123: the shipped tool accepted an ancestor thousands of
+# commits old and still exited 0).  Both are refused before the tree is
+# touched.
+range_count=0
+if [ "$IS_RANGE" = "1" ]; then
+  range_count="$(git rev-list --count "$range_start_sha..$range_tip_sha" 2>/dev/null || echo 0)"
+  if [ "$range_count" -eq 0 ]; then
+    die2 "the range '$SHA' names NO commits ($range_start_sha..$range_tip_sha is empty): there is nothing to revert, so the base leg could not be measured"
+  fi
+fi
+
 # --- the test-side files must be real ------------------------------------------
 # Checked BEFORE the tree is touched, so a typo costs nothing.  A path that
 # is not tracked, or that the fix commit does not contain, could not be
 # restored in step 4 — the new row would simply not exist and the base leg
 # would be measuring nothing.
+#
+# In the RANGE form the file must be present in the RANGE'S TIP: step 4
+# restores it from there, and that is the revision the base leg must run
+# against (a file one commit of the range CREATED and a later commit MODIFIED
+# is present in the tip, and restoring it from any earlier commit of the
+# range would restore a version the tip never had).
+RESTORE_SRC="$sha_sha"
+RESTORE_SRC_WHO="the fix commit $sha_sha"
+if [ "$IS_RANGE" = "1" ]; then
+  RESTORE_SRC="$range_tip_sha"
+  RESTORE_SRC_WHO="the range's tip $range_tip_sha"
+fi
 for f in ${TEST_FILES[@]+"${TEST_FILES[@]}"}; do
   git ls-files --error-unmatch -- "$f" >/dev/null 2>&1 \
     || die2 "the test-side file '$f' is not tracked in this tree"
-  if [ -z "$(git ls-tree --name-only "$sha_sha" -- "$f" 2>/dev/null)" ]; then
-    die2 "the test-side file '$f' is not present in the fix commit $sha_sha, so step 4 could not restore it"
+  if [ -z "$(git ls-tree --name-only "$RESTORE_SRC" -- "$f" 2>/dev/null)" ]; then
+    die2 "the test-side file '$f' is not present in $RESTORE_SRC_WHO, so step 4 could not restore it"
   fi
 done
 
@@ -532,6 +690,9 @@ fi
 # CHECKED, not merely recorded.
 [ -n "$EXPECT_BASE" ] || {
   usage
+  if [ "$IS_RANGE" = "1" ]; then
+    die3 "--expect-base is REQUIRED: the tool must know which base the lane claims.  This tool measures a RANGE, so the base it can certify is the range's LEFT end -- the commit the range sits on, and the tree the base leg measures; a base that is merely AN ancestor is not the base.  (MEASURED: #10404's hole 3 -- the shipped tool accepted an ancestor thousands of commits old and exited 0.)"
+  fi
   die3 "--expect-base is REQUIRED: the tool must know which base the lane claims.  This tool measures ONE commit, so the base it can certify is that commit's own parent (git rev-parse <sha>^); a base that is merely AN ancestor is not the base.  (MEASURED: #10404's hole 3 -- the shipped tool accepted an ancestor thousands of commits old and exited 0.)"
 }
 [ -n "$EXPECT_ROW" ] || {
@@ -554,14 +715,52 @@ expect_base_sha="$(git rev-parse --verify --quiet "$EXPECT_BASE^{commit}" 2>/dev
 if [ -z "$expect_base_sha" ]; then
   die3 "cannot resolve --expect-base '$EXPECT_BASE' to a commit, so the claim it makes cannot be checked"
 fi
-parent_sha="$(git rev-parse --verify --quiet "$sha_sha^" 2>/dev/null || true)"
-if [ -z "$parent_sha" ]; then
-  die2 "the fix '$SHA' has no parent commit to compare against, so there is no base this tool can certify"
+# THE BASE THE BASE LEG IS CHECKED AGAINST.  In the single-commit form it is
+# the fix's own parent; in the range form it is the range's LEFT end, whose
+# claim is checked below to be the PARENT of the range's FIRST commit.  Either
+# way it is the ground truth of the tree the base leg measures.
+parent_sha=""
+range_first_sha=""
+GROUND_REF=""
+if [ "$IS_RANGE" = "1" ]; then
+  range_first_sha="$(git rev-list --reverse --topo-order "$range_start_sha..$range_tip_sha" 2>/dev/null | head -1)"
+  if [ -z "$range_first_sha" ]; then
+    die2 "the range '$SHA' names no commits, so there is no first commit to name in the transcript"
+  fi
+  parent_sha="$range_start_sha"
+  GROUND_REF="$base_sha"
+else
+  parent_sha="$(git rev-parse --verify --quiet "$sha_sha^" 2>/dev/null || true)"
+  if [ -z "$parent_sha" ]; then
+    die2 "the fix '$SHA' has no parent commit to compare against, so there is no base this tool can certify"
+  fi
+  GROUND_REF="$parent_sha"
 fi
+# THE CLAIM DOES NOT WEAKE IN THE RANGE FORM.  In the single-commit form
+# the base is DERIVED -- it is the fix's own parent -- so a base that is
+# merely AN ancestor could not be passed (MEASURED, rev-n123: the banked
+# tool accepted an ancestor thousands of commits old and still exited 0).
+# In the range form the base is derived the same way: it is the range's
+# OWN LEFT END, the commit the range SITS ON, and the tree the base leg
+# measures ($parent_sha IS the range's left end in that form).  So a base
+# that differs from the range's left end is refused here, exactly as a base
+# that differs from the fix's parent is refused there -- the caller cannot
+# name one base and measure another.
+#
+# WHAT THE CALLER STILL OWNS: the EXTENT of the measurement.  In the
+# single-commit form the extent is ONE commit and the tool reverts it; in
+# the range form the extent is the range the caller names, and the tool
+# reverts exactly that range.  The transcript therefore NAMES the range's
+# FIRST commit, so a reviewer can check -- as docs/ops/review-contract.md
+# check 12 requires -- that the range sits directly on the base the lane
+# claimed.
 if [ "$base_sha" != "$expect_base_sha" ]; then
   die3 "the base argument ($BASE -> $base_sha) and --expect-base ($EXPECT_BASE -> $expect_base_sha) name DIFFERENT commits; they must be the same commit, or the transcript would record two bases"
 fi
 if [ "$expect_base_sha" != "$parent_sha" ]; then
+  if [ "$IS_RANGE" = "1" ]; then
+    die3 "the expected base ($expect_base_sha) is not the range's LEFT end ($parent_sha): this tool reverts the range '$SHA', so the base leg measures 'the tip minus the whole range', and the ground truth of that tree is the range's own LEFT end -- the commit the range sits on.  A base that differs from it would make the transcript record two bases."
+  fi
   die3 "the expected base ($expect_base_sha) is not the fix's parent ($parent_sha): this tool reverts exactly one commit, so the base leg measures 'the tip minus $sha_sha', and the ground truth of that tree is the commit's own parent.  A base that is merely AN ancestor is not the base."
 fi
 
@@ -569,26 +768,42 @@ tip_sha="$(git rev-parse HEAD)"
 tip_tree="$(git rev-parse HEAD^{tree})"
 
 # --- the transcript -----------------------------------------------------------
-hdr "fail-without proof for $SHA ($sha_sha) against base $BASE ($base_sha)"
+# The range-only lines are ADDED, never SUBSTITUTED: the single-commit
+# transcript is byte-for-byte what it was, and the range form names the
+# range where the single-commit form names the fix.
+if [ "$IS_RANGE" = "1" ]; then
+  SUBJ_HDR="fail-without proof for the RANGE $SHA ($range_start_sha..$range_tip_sha) against base $BASE ($base_sha)"
+  SUBJ_LINE="fix range:      $range_start_sha..$range_tip_sha ($range_count commit(s); the first is $range_first_sha)"
+  BASE_ROLE="the range's LEFT end, the commit the range sits on: $range_start_sha"
+  REVERT_ARG="$range_start_sha..$range_tip_sha"
+  REVERT_HDR="step 2 — revert the range (git revert -n --no-edit $range_start_sha..$range_tip_sha)"
+else
+  SUBJ_HDR="fail-without proof for $SHA ($sha_sha) against base $BASE ($base_sha)"
+  SUBJ_LINE="fix commit:     $sha_sha (parent $(git rev-parse --verify --quiet "$sha_sha^" 2>/dev/null || echo '?'))"
+  BASE_ROLE="the fix's own parent: $parent_sha"
+  REVERT_ARG="$sha_sha"
+  REVERT_HDR="step 2 — revert the fix (git revert -n --no-edit $sha_sha)"
+fi
+hdr "$SUBJ_HDR"
 say "repo root:      $ROOT"
 say "tip commit:     $tip_sha"
 say "tip tree:       $tip_tree"
-say "fix commit:     $sha_sha (parent $(git rev-parse --verify --quiet "$sha_sha^" 2>/dev/null || echo '?'))"
+say "$SUBJ_LINE"
 say "base:           $BASE ($base_sha)"
-say "expected base:  $EXPECT_BASE ($expect_base_sha) -- the fix's own parent: $parent_sha"
+say "expected base:  $EXPECT_BASE ($expect_base_sha) -- $BASE_ROLE"
 say "filter:         $FILTER"
 say "expected row:   $EXPECT_ROW"
 say "area:           ${AREA:-<the runner default>}"
 say "test files:     ${TEST_FILES[*]}"
 
 # --- step 2: revert the fix ----------------------------------------------------
-hdr "step 2 — revert the fix (git revert -n --no-edit $sha_sha)"
-echo "\$ git revert -n --no-edit $sha_sha"
+hdr "$REVERT_HDR"
+echo "\$ git revert -n --no-edit $REVERT_ARG"
 # The tree is about to be mutated, so the restore must be armed FIRST: if the
 # revert succeeds and something LATER fails, the trap has to put the tree
 # back.
 MUTATED=1
-revert_out="$(git revert -n --no-edit "$sha_sha" 2>&1)"
+revert_out="$(git revert -n --no-edit "$REVERT_ARG" 2>&1)"
 revert_rc=$?
 if [ -n "$revert_out" ]; then printf '%s\n' "$revert_out" | sed 's/^/  /'; fi
 say "exit status: $revert_rc"
@@ -627,10 +842,36 @@ fi
 # files half-reverted would measure a tree that is neither the tip nor the
 # base.  Every file the fix touched (other than the test files step 4
 # restores on purpose) must now equal its pre-fix content.
-hdr "step 3b — the revert must have restored the fix's own files"
-# $parent_sha is the fix's own parent, resolved and CHECKED against the
-# expected base before the tree was touched (see the base guard above).  The
-# "no parent commit" case is refused there, so this step can use it.
+#
+# IN THE RANGE FORM THE FILE SET IS THE WHOLE RANGE'S.  It is the UNION over
+# every commit in the range of the paths that commit touched -- NOT the net
+# diff of the range, which MISSES a file one commit of the range touched and
+# a later commit of the range restored to its base content (MEASURED).  Each
+# such file must equal its state at the BASE.  A file one commit of the
+# range CREATED and a later commit MODIFIED is ABSENT at the base, so after
+# the revert it must be absent from the index AND from the worktree -- not
+# deleted-and-left-behind, and not left modified.
+if [ "$IS_RANGE" = "1" ]; then
+  H3B_HDR="step 3b — the revert must have restored the RANGE's own files"
+  H3B_FAIL="UNMEASURED: the revert did not restore the range's own files to their base content:"
+  H3B_OK1="every file the RANGE touched (other than the restored test files) equals its"
+  H3B_OK2="base content: the base leg really is 'the range removed'."
+  # The union over every commit in the range of the paths it touched.
+  RANGE_FILE_SET="$(git rev-list "$range_start_sha..$range_tip_sha" 2>/dev/null \
+    | while IFS= read -r c; do git diff-tree --no-commit-id --name-only -r "$c" 2>/dev/null; done \
+    | sort -u)"
+else
+  H3B_HDR="step 3b — the revert must have restored the fix's own files"
+  H3B_FAIL="UNMEASURED: the revert did not restore the fix's own files to their pre-fix content:"
+  H3B_OK1="every file the fix touched (other than the restored test files) equals its"
+  H3B_OK2="pre-fix content: the base leg really is 'the fix removed'."
+  RANGE_FILE_SET="$(git diff --name-only "$parent_sha" "$sha_sha" 2>/dev/null)"
+fi
+hdr "$H3B_HDR"
+# $GROUND_REF is the commit the base leg's tree is checked against: the fix's
+# own parent in the single-commit form, the base in the range form.  It is
+# resolved and CHECKED against the expected base before the tree was touched
+# (see the base guard above), so this step can use it.
 is_test_file() {
   local p="$1" t
   for t in ${TEST_FILES[@]+"${TEST_FILES[@]}"}; do
@@ -642,31 +883,49 @@ unrestored=""
 while IFS= read -r f; do
   [ -n "$f" ] || continue
   if is_test_file "$f"; then continue; fi
-  if ! git diff --quiet "$parent_sha" -- "$f" 2>/dev/null; then
+  if ! git diff --quiet "$GROUND_REF" -- "$f" 2>/dev/null; then
     unrestored="$unrestored $f"
   fi
+  # A file the range CREATED is ABSENT at the base, so after the revert it
+  # must be absent from the index AND from the worktree.  `git diff` cannot
+  # see an untracked file, so the index membership is checked as well; this
+  # is the difference between "restored to its state at the BASE" and
+  # "left behind".
+  if [ "$IS_RANGE" = "1" ]; then
+    if ! git cat-file -e "$base_sha:$f" 2>/dev/null; then
+      if git ls-files --error-unmatch -- "$f" >/dev/null 2>&1; then
+        unrestored="$unrestored $f (created by the range, still in the index)"
+      elif [ -e "$f" ]; then
+        unrestored="$unrestored $f (created by the range, still in the worktree)"
+      fi
+    fi
+  fi
 done <<EOF
-$(git diff --name-only "$parent_sha" "$sha_sha" 2>/dev/null)
+$RANGE_FILE_SET
 EOF
 if [ -n "$unrestored" ]; then
-  say "UNMEASURED: the revert did not restore the fix's own files to their pre-fix content:"
+  say "$H3B_FAIL"
   for f in $unrestored; do say "    $f"; done
   say "  The base leg would measure a tree that is neither the tip nor the base."
   restore_tree
   exit 2
 fi
-say "every file the fix touched (other than the restored test files) equals its"
-say "pre-fix content: the base leg really is 'the fix removed'."
+say "$H3B_OK1"
+say "$H3B_OK2"
 
 # --- step 4: restore the test-side files --------------------------------------
+# The restore source is the fix commit in the single-commit form and the
+# RANGE'S TIP in the range form: a file one commit of the range CREATED and
+# a later commit MODIFIED exists only at the tip's content, and the base leg
+# must run THAT row.
 hdr "step 4 — restore the test-side files so the new row still EXISTS"
-echo "\$ git checkout $sha_sha -- ${TEST_FILES[*]}"
-restore_out="$(git checkout "$sha_sha" -- ${TEST_FILES[@]+"${TEST_FILES[@]}"} 2>&1)"
+echo "\$ git checkout $RESTORE_SRC -- ${TEST_FILES[*]}"
+restore_out="$(git checkout "$RESTORE_SRC" -- ${TEST_FILES[@]+"${TEST_FILES[@]}"} 2>&1)"
 restore_rc=$?
 if [ -n "$restore_out" ]; then printf '%s\n' "$restore_out" | sed 's/^/  /'; fi
 say "exit status: $restore_rc"
 if [ "$restore_rc" -ne 0 ]; then
-  say "UNMEASURED: the test-side files could not be restored from $sha_sha —"
+  say "UNMEASURED: the test-side files could not be restored from $RESTORE_SRC —"
   say "  the new row would not exist, so the base leg could not be RED."
   restore_tree
   exit 2
@@ -680,6 +939,27 @@ if [ -n "$missing" ]; then
   for f in $missing; do say "    $f"; done
   restore_tree
   exit 2
+fi
+# IN THE RANGE FORM THE RESTORED FILE MUST BE THE TIP'S OWN.  A file one
+# commit of the range CREATED and a later commit MODIFIED exists at several
+# revisions; restoring one of the EARLIER ones would run a row the tip never
+# had, so the base leg would be measuring something else.  This is checked
+# only in the range form, because the single-commit form has only ONE
+# revision to restore from and its behaviour is unchanged.
+if [ "$IS_RANGE" = "1" ]; then
+  stale=""
+  for f in ${TEST_FILES[@]+"${TEST_FILES[@]}"}; do
+    if ! git diff --quiet "$range_tip_sha" -- "$f" 2>/dev/null; then
+      stale="$stale $f"
+    fi
+  done
+  if [ -n "$stale" ]; then
+    say "UNMEASURED: these test-side files are not the range's tip's own content:"
+    for f in $stale; do say "    $f"; done
+    say "  The base leg would run a row the tip never had."
+    restore_tree
+    exit 2
+  fi
 fi
 status_restored="$(git status --short 2>&1)"
 say "status after the restore:"
