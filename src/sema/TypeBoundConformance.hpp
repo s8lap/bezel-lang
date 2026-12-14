@@ -245,10 +245,41 @@ StdlibValueBuiltinIfaceConformance stdlibValueBuiltinConformsToBuiltinIface(
 //     admits no nullable argument at a type bound — #10500 — so a nullable
 //     argument defers at every head BUT the two serialization heads, which
 //     answer it: fix #10531), a built-in
-//     generic (`Array<int>` — the compiler's own collection table), or — at
+//     generic at a head its own declared hierarchy does NOT reach
+//     (`Array<int>` — the compiler's own collection table; fix #10696
+//     decides the heads it DOES reach), or — at
 //     the SERIALIZATION heads (`ISerializable` / `IDeserializable`) — an
 //     INTERFACE candidate, a STDLIB VALUE BUILTIN or a DECLARATION-LESS
 //     candidate (fix #10531).
+//
+// A BUILT-IN GENERIC (fix #10696, spec §14.2 *Interface conformance* rule 1,
+// §14.1 *Instantiation and its site*, stdlib §4.1 / §4.4 / §4.12, v0.361).
+// `Array<string>` has NO user declaration, so rule 1 reads the STANDARD
+// LIBRARY's declaration of it (stdlib §4.4: "public class Array<T>:
+// IList<T>, ICollectionLiteralTarget<Array<T>, T>") — and §14.1 makes that
+// reading EXACT: "An instantiation of a generic declaration is the
+// constructed type ... obtained by SUBSTITUTING type arguments for its type
+// parameters". So the interfaces the candidate reaches are the SUBSTITUTED
+// ones — `IList<string>`, `IReadOnlyList<string>`, `ICollection<string>`,
+// `IReadOnlyCollection<string>` and `IEnumerable<string>` (stdlib §4.1,
+// §4.12) — and NOT the unsubstituted head names.
+//
+// THE DECIDED ANSWER IS THE USER PATH'S OWN. The candidate's declared
+// hierarchy is read from the compiler's own model of the standard library's
+// collection-to-interface relation (`builtinInterfaceAncestorsOf`,
+// sema/BuiltinInterfaceAncestors.hpp — the stdlib §4.1 / §4.12 chain at the
+// candidate's OWN instantiation) and compared with the bound by the SAME
+// function the user-declared candidate's arm reads (`builtinIfaceArgsMatch` —
+// the #10532 comparison), so the two paths cannot drift and this is not a
+// second conformance engine.
+//
+// ONLY THE HEADS THE CANDIDATE'S OWN HIERARCHY REACHES ARE DECIDED. A head
+// OUTSIDE it — the disposal family (`IDisposable`, §28.2), `IFormattable`
+// (stdlib §2.18), the serialization vocabulary (stdlib §2.14 / §2.15) — asks
+// a DIFFERENT question (does the candidate conform AT ALL there?), and the
+// base's answer for it is unchanged. A candidate the compiler's own table
+// does not model (the arity-2 `Dictionary<K,V>`) has no hierarchy to read and
+// defers as before.
 //
 // THE SERIALIZATION VOCABULARY (fix #10531, stdlib §2.14 / §2.15, §9.8,
 // v0.361). `ISerializable` and `IDeserializable` are DECIDED here, by

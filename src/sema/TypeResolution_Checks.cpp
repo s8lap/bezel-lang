@@ -14996,6 +14996,52 @@ DeclLessBuiltinIfaceConformance candidateConformsToDeclLessBuiltinIface(
         // No other stdlib value builtin lists any built-in interface.
         return DeclLessBuiltinIfaceConformance::Rejects;
     }
+    // fix #10696 (spec §14.2 *Interface conformance* rule 1, §14.1
+    // *Instantiation and its site*, stdlib §4.1 / §4.4 / §4.12, v0.361): a
+    // CONCRETE BUILT-IN GENERIC — `Array<string>` — has NO user declaration,
+    // so rule 1 reads the STANDARD LIBRARY's declaration of it (stdlib §4.4:
+    // "public class Array<T>: IList<T>, ICollectionLiteralTarget<Array<T>, T>")
+    // — and §14.1 makes that reading EXACT: "An instantiation of a generic
+    // declaration is the constructed type ... obtained by SUBSTITUTING type
+    // arguments for its type parameters". So the interfaces the candidate
+    // reaches are the SUBSTITUTED ones — `IList<string>`,
+    // `IReadOnlyList<string>`, `ICollection<string>`,
+    // `IReadOnlyCollection<string>` and `IEnumerable<string>` (stdlib §4.1,
+    // §4.12) — and NOT the unsubstituted head names.
+    //
+    // THE COMPARISON IS THE USER PATH'S OWN. The candidate's declared
+    // hierarchy is read from the compiler's own model of the standard
+    // library's collection-to-interface relation
+    // (`builtinInterfaceAncestorsOf`, sema/BuiltinInterfaceAncestors.hpp —
+    // the stdlib §4.1 / §4.12 chain, carried at the candidate's OWN
+    // instantiation), and it is compared with the bound by the SAME function
+    // the user-declared candidate's arm reads (`builtinIfaceArgsMatch` — the
+    // #10532 comparison), so the two paths cannot drift and this is not a
+    // second conformance engine.
+    //
+    // THE VERDICT IS THREE-VALUED, AND THIS ARM DECIDES ONLY THE HEADS THE
+    // CANDIDATE'S OWN DECLARED HIERARCHY REACHES. A head OUTSIDE that
+    // hierarchy — the disposal family (`IDisposable`, §28.2), `IFormattable`
+    // (stdlib §2.18), the serialization vocabulary (stdlib §2.14 / §2.15) —
+    // asks a DIFFERENT question (does the candidate conform AT ALL there?),
+    // and the base's answer for it is unchanged by this fix. A candidate the
+    // compiler's own table does not model (the arity-2 `Dictionary<K,V>`) has
+    // no hierarchy to read, so it defers as before.
+    if (isConcreteBuiltinGenericRef(arg) && !arg->genericArgs.empty()) {
+        std::vector<std::unique_ptr<TypeRef>> owned;
+        for (const TypeRef* anc : builtinInterfaceAncestorsOf(arg, owned)) {
+            if (!anc || anc->kind != TypeRef::Kind::Named) continue;
+            if (anc->headName() != head) continue;
+            // The head is REACHED, so the candidate conforms at that head iff
+            // the INSTANTIATION matches — the element type rides the
+            // extension edge (§14.1 / stdlib §4.1 / §4.12).
+            return builtinIfaceArgsMatch(anc->genericArgs, bound->genericArgs,
+                                         arg)
+                       ? DeclLessBuiltinIfaceConformance::Conforms
+                       : DeclLessBuiltinIfaceConformance::Rejects;
+        }
+        return DeclLessBuiltinIfaceConformance::Defer;
+    }
     // A USER-DECLARED candidate — §14.2 rules 1-4 and 7 read its OWN
     // declaration's inheritance clause (or its extension chain).
     const TypeSymbol* decl = arg->declaration;
