@@ -10746,6 +10746,18 @@ llvm::Value* Emitter::makePrimIntrinsicThunk(const ast::MemberAccessExpr& ma,
     // §27.6 (v0.338, #5814): the built-in `Math` selectors reference through
     // tryLowerBuiltinClassCall; one thunk per type argument (identity key).
     const bool isMath = id->name == "Math";
+    // fix #10693 (§27.6 / stdlib §2.5 / §2.6, v0.361): the CLASS-TYPED
+    // `*ParseOrNull` family — `DateTime.ParseOrNull` / `Guid.ParseOrNull` /
+    // `DateOnly.ParseOrNull` / `TimeOnly.ParseOrNull` — as a bare method
+    // reference. Each forms `(string) -> T?` (§27.6: "A reference's formed
+    // type is the callee's own signature read as a function type") and lowers
+    // through tryLowerBuiltinClassCall — the SAME path the built-in class's
+    // own CALL uses, so the reference and the call cannot disagree about
+    // what the member computes.
+    const bool isClassValueParseOrNull =
+        ma.member == "ParseOrNull" &&
+        (id->name == "DateTime" || id->name == "Guid" ||
+         id->name == "DateOnly" || id->name == "TimeOnly");
     // fix #9028 (§8.1 / §8.4 / §11.7 / §22.12 / §27.6, v0.359): the INHERITED
     // static `Object.ReferenceEquals` named through a CLASS type name — `var f
     // := K.ReferenceEquals;`. §11.7: "`Object`'s static `ReferenceEquals`
@@ -10759,7 +10771,8 @@ llvm::Value* Emitter::makePrimIntrinsicThunk(const ast::MemberAccessExpr& ma,
         pt == sema::PrimitiveType::None && !isMath &&
         isClassTypeNameRefEqualsRef(ma);
     if (viaClassTypeName) pt = sema::PrimitiveType::Object;
-    if (pt == sema::PrimitiveType::None && !isMath) return nullptr;
+    if (pt == sema::PrimitiveType::None && !isMath && !isClassValueParseOrNull)
+        return nullptr;
 
     // fix #6295 item 1 (§14.2, §27.6, stdlib §2.2, v0.355): a `Math.Max<T>`
     // reference formed in a GENERIC BODY names the ENCLOSING type parameter,
@@ -10905,6 +10918,12 @@ llvm::Value* Emitter::makePrimIntrinsicThunk(const ast::MemberAccessExpr& ma,
     // pointer — a static reference is FVK_FN_ONLY, so §27.7.1 equality is by fn
     // alone (the #1170 stability reasoning applied to primitive intrinsics).
     std::pair<int, std::string> key{static_cast<int>(pt), std::string(ma.member)};
+    // fix #10693 (§27.6 / stdlib §2.5 / §2.6, v0.361): the four CLASS-TYPED
+    // `*ParseOrNull` heads share ONE `PrimitiveType::None` key slot, so the
+    // head's own name joins the key — otherwise `DateTime.ParseOrNull` and
+    // `Guid.ParseOrNull` would share a thunk and one would parse as the other.
+    if (isClassValueParseOrNull)
+        key.second = std::string(id->name) + "$" + std::string(ma.member);
     if (isMath && !fnTy->funcParams.empty())
         key.second += "|" + typeRefIdentityKey(resolvedParamTy(0));
     // fix #10607: a BRIDGED thunk is not the unbridged one — the target's
@@ -11008,8 +11027,9 @@ llvm::Value* Emitter::makePrimIntrinsicThunk(const ast::MemberAccessExpr& ma,
         synthCall->args.push_back(std::move(arg));
     }
 
-    llvm::Value* result = isMath ? tryLowerBuiltinClassCall(*synthCall)
-                                 : tryLowerPrimitiveStaticCall(*synthCall);
+    llvm::Value* result = (isMath || isClassValueParseOrNull)
+        ? tryLowerBuiltinClassCall(*synthCall)
+        : tryLowerPrimitiveStaticCall(*synthCall);
 
     // Drop the per-arg value overrides now that the body is emitted; keep the
     // tree (and its exprType keys) alive by parking it in the owner vector.
@@ -11062,6 +11082,18 @@ bool Emitter::isPrimIntrinsicMethodRef(const ast::Expr* e) const {
     if (id->name == "Math")
         return ma->member == "Min" || ma->member == "Max" ||
                ma->member == "Clamp" || ma->member == "Abs";
+    // fix #10693 (§27.6 / stdlib §2.5 / §2.6, v0.361): the CLASS-TYPED
+    // `*ParseOrNull` family as a bare method reference —
+    // `DateTime.ParseOrNull` / `Guid.ParseOrNull` / `DateOnly.ParseOrNull` /
+    // `TimeOnly.ParseOrNull`. Sema types each of them as the FUNCTION value
+    // `(string) -> T?` (§27.6: "A reference's formed type is the callee's own
+    // signature read as a function type"; stdlib §2.5 declares
+    // `ParseOrNull(s: string): DateTime?`), so the reference is backed by the
+    // same thunk the primitive intrinsics use — a fresh +1 closure cell over a
+    // function that lowers the built-in's own call.
+    if (id->name == "DateTime" || id->name == "Guid" ||
+        id->name == "DateOnly" || id->name == "TimeOnly")
+        return ma->member == "ParseOrNull";
     if (sema::primitiveFromName(id->name) != sema::PrimitiveType::None)
         return true;
     // fix #9028 (§8.1 / §8.4 / §11.7 / §22.12 / §27.6, v0.359): the INHERITED

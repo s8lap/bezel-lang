@@ -52201,6 +52201,73 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
         }
     }
     if (!targetType || builtinDateTimeRecv) {
+        // fix #10693 (§27.6 / §5.1 / §27.1.1, v0.361): the CLASS-TYPED
+        // `*ParseOrNull` family used as a bare METHOD REFERENCE —
+        // `DateTime.ParseOrNull` / `Guid.ParseOrNull` / `DateOnly.ParseOrNull`
+        // / `TimeOnly.ParseOrNull` (stdlib §2.5 / §2.6).
+        //
+        // §27.6: "A reference's **formed type** is the callee's own signature
+        // read as a function type", and stdlib §2.5 declares
+        // `public static method ParseOrNull(s: string): DateTime?` (§2.6:
+        // `Guid?`; §2.5: `DateOnly?` / `TimeOnly?`) — so the formed type is
+        // `(string) -> DateTime?` and the reference is ADMITTED at that slot
+        // (§27.6's "The reference's signature must be compatible with the
+        // target function type: its parameter and return types unify with
+        // the target's under the standard implicit-conversion rules (§5.1)").
+        //
+        // WHAT THE DEFECT WAS. This block types the built-in VALUE heads'
+        // PROPERTIES and INSTANCE members; a built-in class's STATIC METHOD
+        // was left UNTYPED in VALUE position, so the reference carried NO
+        // source type at all. The §5.1 gate then had nothing to convert and
+        // fired for NO slot: `DateTime.ParseOrNull` was accepted at
+        // `(string) -> DateTime?` (the one slot whose type it matches) AND at
+        // `(int) -> int`, `(string) -> int` and `(string, string) -> DateTime?`
+        // alike. Codegen had no lowering for the class-typed thunk, so
+        // `lowerLocalDecl` degraded the initializer to a ZERO-INITIALISED
+        // value behind #2434's warning, the local held a null function
+        // pointer, and the call through it SEGFAULTED — a program admitted
+        // whose value is not the value the source asks for.
+        //
+        // The scalar twin (`int.ParseOrNull`, §9.1) is typed by the PRIMITIVE
+        // arm below (#10606) and forms `(string) -> int?`; this arm gives the
+        // class-typed family the same treatment, so the two agree.
+        //
+        // The CALLEE position (`DateTime.ParseOrNull(s)`) is NOT this arm's
+        // business: there the reference is a CALL, and the call's own result
+        // type is the call path's business — the same split #10606's
+        // `methodRef` lambda draws (`bareRef = (&ma != calleeOfCallCtx_)`).
+        if (ma.member == "ParseOrNull" && (&ma != calleeOfCallCtx_)) {
+            auto* tid = dynamic_cast<const ast::IdentifierExpr*>(
+                ma.target.get());
+            // The receiver must NAME THE BUILT-IN CLASS (§2.7 rule 1: a
+            // local / field / property of the same name is a VALUE, and the
+            // chain is member access on it — `receiverMayReachBuiltinStaticArm`).
+            if (tid && tid->typeArgs.empty() &&
+                receiverMayReachBuiltinStaticArm(ctx_.exprSymbol(*ma.target))) {
+                const std::string_view head = tid->name;
+                if (head == "DateTime" || head == "Guid" ||
+                    head == "DateOnly" || head == "TimeOnly") {
+                    // The result type is the built-in's own NULLABLE form:
+                    // `DateTime?` / `Guid?` / `DateOnly?` / `TimeOnly?` — the
+                    // tagged `{i8 hasValue; <payload>}` carrier of stdlib §7.2,
+                    // spelled with the built-in's synthetic TypeSymbol (the
+                    // spelling #9811 makes EQUAL to the annotation's — the two
+                    // spell ONE type, so the slot check reads them as one).
+                    auto* ret = ctx_.makeTypeRef();
+                    ret->kind = TypeRef::Kind::Named;
+                    ret->declaration = builtinClassSym(head);
+                    ret->nullable = true;
+                    auto* ft = ctx_.makeTypeRef();
+                    ft->kind = TypeRef::Kind::Function;
+                    TypeRef::FuncParam fp;
+                    fp.type = ctx_.primitiveTypeRef(PrimitiveType::String);
+                    ft->funcParams.push_back(fp);
+                    ft->funcReturn = ret;
+                    ctx_.setExprType(&ma, ft);
+                    return;
+                }
+            }
+        }
         // §31 / #600 phase c: `e.Message` where `e` is typed as a PURE built-in
         // exception (declaration==nullptr, no user TypeSymbol — e.g. a caught
         // `DomainFaultedException e` or `ChannelClosedException e`).  The user-
