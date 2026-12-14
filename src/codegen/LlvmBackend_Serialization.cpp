@@ -18,12 +18,15 @@
 #include "codegen/LlvmBackend_Serialization.hpp"  // fix #10193: the ONE built-in deserializer string-read classifier (lowering + consumer-side classification)
 #include "sema/CollectionShape.hpp"  // serializationSequenceCollectionElement — §9.8 (#8391)
 #include "sema/EnumValues.hpp"  // fix #3140: enumConstantWireNames — §9.8
+#include "sema/SubstArgs.hpp"  // fix #10244: sema::substituteGenericArgs — the base clause's substitution (§14.1)
 #include "sema/Symbol.hpp"
 #include "sema/TypeRef.hpp"
+#include "sema/TypeResolution.hpp"  // fix #10244: sema::primitiveImplicitlyWidens — §5.1's ONE widening table
 
 #include <cctype>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace bezel::codegen {
@@ -5295,53 +5298,11 @@ llvm::Value* Emitter::lowerDeserializerReadMethod(llvm::Value* der,
 // made against it.
 // ---------------------------------------------------------------------------
 
-// stdlib §2.14 — the `ISerializer` write surface.  Every member returns unit
-// and takes at most one parameter.
-constexpr AgentSurfaceMember kSerializerSurface[] = {
-    {"WriteInt",       sema::PrimitiveType::Long,    sema::PrimitiveType::None},
-    {"WriteUInt",      sema::PrimitiveType::ULong,   sema::PrimitiveType::None},
-    {"WriteFloat",     sema::PrimitiveType::Double,  sema::PrimitiveType::None},
-    {"WriteDecimal",   sema::PrimitiveType::Decimal, sema::PrimitiveType::None},
-    {"WriteBool",      sema::PrimitiveType::Bool,    sema::PrimitiveType::None},
-    {"WriteString",    sema::PrimitiveType::String,  sema::PrimitiveType::None},
-    {"WriteChar",      sema::PrimitiveType::Char,    sema::PrimitiveType::None},
-    {"WriteNull",      sema::PrimitiveType::None,    sema::PrimitiveType::None},
-    {"BeginObject",    sema::PrimitiveType::Int,     sema::PrimitiveType::None},
-    {"WriteFieldName", sema::PrimitiveType::String,  sema::PrimitiveType::None},
-    {"EndObject",      sema::PrimitiveType::None,    sema::PrimitiveType::None},
-    {"BeginArray",     sema::PrimitiveType::Int,     sema::PrimitiveType::None},
-    {"EndArray",       sema::PrimitiveType::None,    sema::PrimitiveType::None},
-};
-
-// stdlib §2.14 — the `IDeserializer` read surface, the mirror of the write
-// surface: every member takes NO parameter and returns a value.
-constexpr AgentSurfaceMember kDeserializerSurface[] = {
-    {"ReadInt",         sema::PrimitiveType::None, sema::PrimitiveType::Long},
-    {"ReadUInt",        sema::PrimitiveType::None, sema::PrimitiveType::ULong},
-    {"ReadFloat",       sema::PrimitiveType::None, sema::PrimitiveType::Double},
-    {"ReadDecimal",     sema::PrimitiveType::None, sema::PrimitiveType::Decimal},
-    {"ReadBool",        sema::PrimitiveType::None, sema::PrimitiveType::Bool},
-    {"ReadString",      sema::PrimitiveType::None, sema::PrimitiveType::String},
-    {"ReadChar",        sema::PrimitiveType::None, sema::PrimitiveType::Char},
-    {"TryReadNull",     sema::PrimitiveType::None, sema::PrimitiveType::Bool},
-    {"BeginObject",     sema::PrimitiveType::None, sema::PrimitiveType::Int},
-    {"ReadFieldName",   sema::PrimitiveType::None, sema::PrimitiveType::String},
-    {"SkipValue",       sema::PrimitiveType::None, sema::PrimitiveType::None},
-    {"EndObject",       sema::PrimitiveType::None, sema::PrimitiveType::None},
-    {"BeginArray",      sema::PrimitiveType::None, sema::PrimitiveType::Int},
-    {"HasMoreElements", sema::PrimitiveType::None, sema::PrimitiveType::Bool},
-    {"EndArray",        sema::PrimitiveType::None, sema::PrimitiveType::None},
-};
-
-// fix #10244: the §2.14 surface of one agent, and its size.
-const AgentSurfaceMember* agentSurfaceOf(bool serializer, std::size_t& count) {
-    if (serializer) {
-        count = sizeof(kSerializerSurface) / sizeof(kSerializerSurface[0]);
-        return kSerializerSurface;
-    }
-    count = sizeof(kDeserializerSurface) / sizeof(kDeserializerSurface[0]);
-    return kDeserializerSurface;
-}
+// stdlib §2.14 — the agent surface is stated ONCE, in
+// `sema/AgentSurface.hpp` (the write surface, the read surface, and the two
+// lookups).  Sema's §5.1 check at an agent-interface-typed call site reads
+// the SAME table, so the §11.2 conformance refusal below and the §5.1
+// refusal cannot answer "what does §2.14 declare" differently.
 
 // fix #10244 (§12.5): is the class ABSTRACT?  §12.5: "An abstract class need
 // not override every abstract member of its base" — an abstract class that
@@ -5374,14 +5335,16 @@ bool Emitter::checkAgentSurfaceConformance(const sema::TypeSymbol* ts,
                                             bool serializer) {
     if (!ts || isAbstractAgentClass(ts)) return true;
     std::size_t n = 0;
-    const AgentSurfaceMember* surface = agentSurfaceOf(serializer, n);
+    const sema::AgentSurfaceMember* surface = sema::agentSurfaceOf(serializer, n);
     for (std::size_t i = 0; i < n; ++i) {
         sema::MethodSymbol* member = nullptr;
+        const sema::TypeRef* paramTy = nullptr;
+        const sema::TypeRef* retTy = nullptr;
         bool widened = false;
         bool sawPublic = false;
         bool sawNonPublic = false;
-        if (agentSurfaceMemberMatch(ts, surface[i], member, widened, sawPublic,
-                                    sawNonPublic))
+        if (agentSurfaceMemberMatch(ts, surface[i], member, paramTy, retTy,
+                                    widened, sawPublic, sawNonPublic))
             continue;
         const char* what =
             sawPublic
@@ -5413,30 +5376,58 @@ bool Emitter::checkAgentSurfaceConformance(const sema::TypeSymbol* ts,
 // rule 1's "inherited (a base class declares them)", and the base may be an
 // IMPORTED class.
 //
-// WHAT IS COMPARED, and what is not: the member's NAME, its ARITY, its
-// parameter type and its return type.  §11.2 rule 1 admits the ONE
-// difference — a parameter declared `T?` where the surface says `T` — and
-// rule 2 admits no difference in the return type.  A BY-REFERENCE parameter
-// (`ref` / `out`) is a different parameter KIND (it is passed by pointer),
-// so it is not the surface's by-value parameter and does not match.
+// WHAT IS COMPARED, and what is not: the member's NAME, its VISIBILITY, its
+// ARITY, its own TYPE-PARAMETER COUNT, its parameter modifier, its parameter
+// type and its return type.  §11.2 rule 1 admits the ONE difference in the
+// parameter type — a parameter declared `T?` where the surface says `T` — and
+// rule 2 admits no difference in the return type.
+//
+// THE COMPARISON IS ON SOURCE TYPES, NOT ON LOWERED LLVM TYPES.  Two lowered
+// types cannot tell `long` from `ulong` (both i64), `uint` from `int` (both
+// i32), `char` from `int` (both i32, §7.1) or `string?` from `string` (both
+// a pointer), and §11.2 demands the SOURCE type: "parameter types that are
+// exactly equal under the interface's substitution" and "Return types must
+// match exactly (no covariance in this version)".
+//
+// AN INHERITED MEMBER IS READ AT THE DERIVED CLASS'S BASE CLAUSE.  §12.1:
+// "the base's virtual members, substituted at the derived class's base clause
+// (§14.1)"; §14.1: "A generic type is instantiated by being named, not only
+// by being constructed: … in a base clause or interface list".  So
+// `GBase<long>.WriteInt(value: T)` is `WriteInt(value: long)` — the base
+// clause's type arguments substitute the base's own type parameters.  The
+// substitution is the compiler's own (`agentSubstitutedType` below, over
+// `sema::substituteGenericArgs`), not a second implementation.
+//
+// THE CLASS'S OWN TYPE PARAMETERS STAY ABSTRACT (§11.2: "The match is judged
+// at the implementing type's declaration with its own type parameters
+// abstract"): `class MySer<T>` with `WriteInt(value: T)` does NOT match
+// `WriteInt(value: long)` — `T` is not `long` — while `class MySer<T>` with
+// a NON-generic `WriteInt(value: long)` does (the member declares no type
+// parameter of its own, so there is none to substitute).
 bool Emitter::agentSurfaceMemberMatch(const sema::TypeSymbol* ts,
-                                       const AgentSurfaceMember& m,
+                                       const sema::AgentSurfaceMember& m,
                                        sema::MethodSymbol*& outMember,
+                                       const sema::TypeRef*& outParamTy,
+                                       const sema::TypeRef*& outRetTy,
                                        bool& outWidened,
                                        bool& outSawPublic,
                                        bool& outSawNonPublic) {
     outMember = nullptr;
+    outParamTy = nullptr;
+    outRetTy = nullptr;
     outWidened = false;
     outSawPublic = false;
     outSawNonPublic = false;
     const std::size_t wantArgs =
         (m.param == sema::PrimitiveType::None) ? 0u : 1u;
-    llvm::Type* wantParam =
-        wantArgs ? lowerTypeRef(ctx_.primitiveTypeRef(m.param)) : nullptr;
-    llvm::Type* wantRet = (m.ret == sema::PrimitiveType::None)
-        ? llvm::Type::getVoidTy(llvm_)
-        : lowerTypeRef(ctx_.primitiveTypeRef(m.ret));
-    for (const sema::TypeSymbol* t = ts; t && !outMember; t = baseClassOf(t)) {
+
+    // The chain: one level per class from `ts` up, each carrying the frames
+    // that bind that class's own type parameters to the arguments written in
+    // the base clause below it.  `slotChainLevels` is the compiler's own
+    // chain machinery (the same one the vtable-slot machinery reads).
+    const std::vector<SlotChainLevel> levels = slotChainLevels(ts);
+    for (const SlotChainLevel& lv : levels) {
+        const sema::TypeSymbol* t = lv.type;
         for (sema::Symbol* sym : t->members) {
             auto* ms = dynamic_cast<sema::MethodSymbol*>(sym);
             if (!ms || isStaticMethod(ms) || ms->name != m.name) continue;
@@ -5451,46 +5442,120 @@ bool Emitter::agentSurfaceMemberMatch(const sema::TypeSymbol* ts,
             outSawPublic = true;
             // §11.2: the same name, the same arity.
             if (ms->params.size() != wantArgs) continue;
+            // §11.2 (*Generic members*): "the same number of type parameters
+            // of its own"; "A candidate declaring a different number of type
+            // parameters of its own does not match".  The §2.14 surface
+            // members declare NONE, so a candidate that declares any does not
+            // match — and a candidate that declares none matches whatever the
+            // class's own type parameters are.
+            if (!ms->genericParams.empty()) continue;
             const sema::TypeRef* paramTy = nullptr;
-            llvm::Type* paramLlvm = nullptr;
             std::string_view paramMod;
             const sema::TypeRef* retTy = nullptr;
-            llvm::Type* retLlvm = nullptr;
-            if (!agentMemberTypes(ms, paramTy, paramLlvm, paramMod, retTy,
-                                  retLlvm))
-                continue;
+            if (!agentMemberTypes(ms, paramTy, paramMod, retTy)) continue;
+            // §11.2 rule 2: "Parameter modifiers must match exactly: an
+            // interface declaring `out T` requires the implementation to
+            // declare `out T`, and the same applies to `ref`, `owned`, and
+            // `scoped`."  The §2.14 surface declares a BY-VALUE parameter, so
+            // the implementation must declare one with NO modifier.  (`owned`
+            // and `scoped` cannot reach here at all — §28.1 refuses `owned`
+            // on a primitive or `string` parameter and §22.3 refuses
+            // `scoped` on one — but the rule is stated as §11.2 states it,
+            // rather than as a list of the modifiers that happen to reach
+            // this surface.)
+            if (wantArgs == 1 && !paramMod.empty()) continue;
+            // §12.1 / §14.1: the base clause's type-argument substitution.
+            paramTy = agentSubstitutedType(paramTy, lv.subst);
+            retTy = agentSubstitutedType(retTy, lv.subst);
             bool widened = false;
             if (wantArgs == 1) {
-                if (isByRefMod(paramMod)) continue;
-                if (!paramLlvm || !wantParam) continue;
-                if (paramLlvm != wantParam) {
-                    // §11.2 rule 1 (Nullability widening on parameters): an
-                    // implementation may declare a parameter as `T?` where
-                    // the interface requires `T`.  A `T?` VALUE type lowers
-                    // to the tagged `{i8, T}` struct, which the call site's
-                    // plain `T` argument reaches through an adapter thunk.
-                    const bool byValue = paramMod.empty() ||
-                                         paramMod == "owned" ||
-                                         paramMod == "scoped";
-                    if (!byValue || !paramTy || !paramTy->nullable ||
-                        !isNullableValueTy(paramTy))
-                        continue;
-                    llvm::StructType* nst = nullableValueStructTy(paramTy);
-                    if (!nst || nst != paramLlvm ||
-                        nst->getNumElements() != 2 ||
-                        nst->getElementType(1) != wantParam)
-                        continue;
-                    widened = true;
+                // §11.2 rule 1: "parameter types that are exactly equal
+                // under the interface's substitution", with the ONE admitted
+                // difference: "An implementation may declare a parameter as
+                // `T?` where the interface requires `T`".
+                if (!paramTy ||
+                    paramTy->kind != sema::TypeRef::Kind::Primitive)
+                    continue;
+                if (paramTy->primitive != m.param) continue;
+                if (paramTy->nullable) {
+                    // The nullability widening.  A nullable VALUE type lowers
+                    // to the tagged `{i8, T}` struct, so the ABI differs from
+                    // the surface's plain `T` and the itable slot needs an
+                    // adapter thunk; a nullable REFERENCE type (`string?`)
+                    // lowers to the same pointer and needs none.
+                    llvm::Type* pll = lowerTypeRef(paramTy);
+                    llvm::Type* want = lowerTypeRef(ctx_.primitiveTypeRef(m.param));
+                    if (!pll || !want) continue;
+                    if (pll == want) {
+                        widened = false;
+                    } else {
+                        llvm::StructType* nst = nullableValueStructTy(paramTy);
+                        if (!nst || nst != pll || nst->getNumElements() != 2 ||
+                            nst->getElementType(1) != want)
+                            continue;
+                        widened = true;
+                    }
                 }
             }
-            // §11.2 rule 2: the return type matches exactly.
-            if (!retLlvm || !wantRet || retLlvm != wantRet) continue;
+            // §11.2 rule 2: "Return types must match exactly (no covariance
+            // in this version)."  A nullable return does not match a
+            // non-nullable one (`ReadString(): string?` is not `ReadString():
+            // string`).
+            if (m.ret == sema::PrimitiveType::None) {
+                if (retTy && retTy->kind != sema::TypeRef::Kind::Unit)
+                    continue;
+            } else {
+                if (!retTy ||
+                    retTy->kind != sema::TypeRef::Kind::Primitive)
+                    continue;
+                if (retTy->primitive != m.ret || retTy->nullable) continue;
+            }
             outMember = ms;
+            outParamTy = paramTy;
+            outRetTy = retTy;
             outWidened = widened;
             break;
         }
     }
     return outMember != nullptr;
+}
+
+// fix #10244 (§12.1 / §14.1, v0.361): a member's declared type, under the
+// BASE CLAUSE'S TYPE-ARGUMENT SUBSTITUTION.
+//
+// §12.1: "the base's virtual members, substituted at the derived class's
+// base clause (§14.1)".  §14.1: "A generic type is instantiated by being
+// named, not only by being constructed: … in a base clause or interface
+// list".  So `GBase<long>` IS an instantiation, and `GBase<T>.WriteInt(value:
+// T)` read at `class MySer: GBase<long>` is `WriteInt(value: long)`.
+//
+// THE SUBSTITUTION IS THE COMPILER'S OWN: `sema::substituteGenericArgs`,
+// the single authority for eager generic substitution (§14.1, §27.8,
+// v0.298).  The chain's frames are composed from the OUTERMOST frame
+// inwards: the LAST frame binds the outermost ancestor's parameters to the
+// arguments written in `ts`'s own scope, and each earlier frame's arguments
+// are written in the NEXT frame's scope — so each frame is resolved against
+// the frames already resolved.
+//
+// The frames' names are the declared type-parameter names
+// (`sema::genericParamNames`, through `slotChainLevels`), which is what the
+// substitution walker keys on.
+const sema::TypeRef* Emitter::agentSubstitutedType(const sema::TypeRef* tr,
+                                                    const SlotSubst& subst) const {
+    if (!tr) return nullptr;
+    if (subst.frames.empty()) return tr;
+    std::unordered_map<std::string_view, sema::TypeRef*> flat;
+    for (std::size_t i = subst.frames.size(); i-- > 0;) {
+        const SlotSubst::Frame& f = subst.frames[i];
+        for (std::size_t k = 0; k < f.names.size() && k < f.args.size(); ++k) {
+            sema::TypeRef* bound = sema::substituteGenericArgs(
+                const_cast<sema::TypeRef*>(f.args[k]),
+                sema::SubstArgs{ctx_, flat});
+            flat[f.names[k]] = bound;
+        }
+    }
+    return sema::substituteGenericArgs(const_cast<sema::TypeRef*>(tr),
+                                       sema::SubstArgs{ctx_, flat});
 }
 
 // fix #10244 (§11.2, stdlib §2.14, v0.361): the member's parameter
@@ -5512,39 +5577,35 @@ bool Emitter::agentSurfaceMemberMatch(const sema::TypeSymbol* ts,
 // carrying the surface, the walk read the imported member's `decl`, found it
 // NULL, skipped the member, and refused the class with a diagnostic that
 // asserted a signature mismatch that did not exist.
+//
+// THESE ARE THE SOURCE TYPES, and they are NOT YET SUBSTITUTED: the base
+// clause's type-argument substitution is applied by `agentSubstitutedType`
+// before the §11.2 comparison, and the comparison is on these source types
+// (a lowered pair cannot tell `long` from `ulong`).
 bool Emitter::agentMemberTypes(const sema::MethodSymbol* ms,
                                 const sema::TypeRef*& paramTy,
-                                llvm::Type*& paramLlvm,
                                 std::string_view& paramMod,
-                                const sema::TypeRef*& retTy,
-                                llvm::Type*& retLlvm) {
+                                const sema::TypeRef*& retTy) {
     paramTy = nullptr;
-    paramLlvm = nullptr;
     paramMod = std::string_view();
     retTy = nullptr;
-    retLlvm = nullptr;
     CallableInfo ci;
     if (callableInfo(ms, ci) && ci.params) {
         if (!ci.params->empty()) {
             const ast::Param& p = ci.params->at(0);
             paramTy = p.type ? ctx_.resolvedType(*p.type) : nullptr;
-            paramLlvm = lowerParamType(p.type.get());
             paramMod = p.modifier;
         }
         retTy = ci.returnType ? ctx_.resolvedType(*ci.returnType) : nullptr;
-        retLlvm = ci.returnType ? lowerType(ci.returnType)
-                                : llvm::Type::getVoidTy(llvm_);
         return true;
     }
     if (ms->params.size() > 1) return false;
     if (!ms->params.empty()) {
         auto* ps = dynamic_cast<const sema::ParameterSymbol*>(ms->params[0]);
         paramTy = ps ? ps->resolvedDeclType : nullptr;
-        paramLlvm = paramTy ? lowerParamTypeRef(paramTy) : nullptr;
         paramMod = ps ? ps->modifier : std::string_view();
     }
     retTy = ctx_.importedReturnType(ms);
-    retLlvm = retTy ? lowerTypeRef(retTy) : llvm::Type::getVoidTy(llvm_);
     return true;
 }
 
@@ -5602,7 +5663,7 @@ llvm::GlobalVariable* Emitter::buildAgentSurfaceItab(
         const sema::TypeSymbol* ts, bool serializer) {
     if (!ts) return nullptr;
     std::size_t n = 0;
-    const AgentSurfaceMember* surface = agentSurfaceOf(serializer, n);
+    const sema::AgentSurfaceMember* surface = sema::agentSurfaceOf(serializer, n);
     const char* iname = serializer ? "ISerializer" : "IDeserializer";
     // §12.5: an abstract class need not carry the whole surface — its
     // concrete subclass does, and that is where §11.2's requirement lands.
@@ -5611,13 +5672,15 @@ llvm::GlobalVariable* Emitter::buildAgentSurfaceItab(
     std::vector<llvm::Constant*> elems;
     elems.reserve(n);
     for (std::size_t i = 0; i < n; ++i) {
-        const AgentSurfaceMember& m = surface[i];
+        const sema::AgentSurfaceMember& m = surface[i];
         sema::MethodSymbol* member = nullptr;
+        const sema::TypeRef* paramTy = nullptr;
+        const sema::TypeRef* retTy = nullptr;
         bool widened = false;
         bool sawPublic = false;
         bool sawNonPublic = false;
-        if (!agentSurfaceMemberMatch(ts, m, member, widened, sawPublic,
-                                    sawNonPublic))
+        if (!agentSurfaceMemberMatch(ts, m, member, paramTy, retTy, widened,
+                                     sawPublic, sawNonPublic))
             return nullptr;
         // The BODY: the member's own function, when this module knows it.
         // An IMPORTED member's function is DECLARED (not defined) here, with
@@ -5650,13 +5713,9 @@ llvm::GlobalVariable* Emitter::buildAgentSurfaceItab(
                     thunk = llvm::Function::Create(
                         thunkTy, llvm::GlobalValue::InternalLinkage, tname,
                         module_.get());
-                    const sema::TypeRef* paramTy = nullptr;
-                    llvm::Type* paramLlvm = nullptr;
-                    std::string_view paramMod;
-                    const sema::TypeRef* retTy = nullptr;
-                    llvm::Type* retLlvm = nullptr;
-                    agentMemberTypes(member, paramTy, paramLlvm, paramMod,
-                                     retTy, retLlvm);
+                    // `paramTy` here is the SUBSTITUTED source type the §11.2
+                    // match read (the base clause's type arguments applied),
+                    // which is what the wrapper must build.
                     llvm::Function* savedFn = currentFn_;
                     llvm::BasicBlock* savedBB = builder_.GetInsertBlock();
                     currentFn_ = thunk;
@@ -5688,36 +5747,56 @@ llvm::GlobalVariable* Emitter::buildAgentSurfaceItab(
         "itab$" + mangledTypeName(ts) + "$bz$" + iname);
 }
 
-// fix #10244: can an argument of LLVM type `have` be passed where the §2.14
-// member's parameter type `want` is expected?  The §22.6 widening (an `int`
-// literal for a `long` parameter) is the only shape beyond the exact one.
-static bool agentArgConvertible(llvm::Type* have, llvm::Type* want) {
-    if (!have || !want) return false;
-    if (have == want) return true;
-    if (have->isIntegerTy() && want->isIntegerTy()) return true;
-    if (have->isFloatingPointTy() && want->isDoubleTy()) return true;
-    // A `decimal` argument may arrive as a pointer to its 16-byte value.
-    if (want->isStructTy() && have->isPointerTy()) return true;
-    return false;
+// fix #10244 (§5.1, stdlib §2.14, v0.361): can the argument's STATIC type
+// be passed where the §2.14 member's parameter type is expected?
+//
+// §5.1 IS THE AUTHORITY, AND IT IS SEMA'S.  The agent call site now applies
+// the compiler's own §5.1 check — `ExprTC::checkAssignable`, the same check
+// the direct path (a call on the concrete implementing class) and the
+// ordinary-interface path (a call on a user interface) apply — so a
+// conversion §5.1 forbids is a COMPILE ERROR and never reaches this
+// function.  What is left here is the ABI question.
+//
+// THE QUESTION IS ASKED ON THE SOURCE TYPES.  A pair of LOWERED LLVM types
+// cannot answer it: `long` and `ulong` are both i64, `uint` and `int` are
+// both i32, `char` and `int` are both i32 (§7.1) — so a lowered pair admits
+// `WriteUInt(value: long)` for a `ulong` parameter and REINTERPRETS the
+// value (a `long` of -1 arrives as 18446744073709551615).
+//
+// THE WIDENING RULE IS §5.1's OWN TABLE — `sema::primitiveImplicitlyWidens`,
+// the compiler's single copy (exported by `sema/TypeResolution.hpp`), NOT a
+// second, drifting one.  §5.1's CONSTANT NARROWING needs no arm here: sema
+// re-types a constant that fits the target (`narrowIntConstantToTarget`), so
+// by then the argument's static type IS the target type.
+static bool agentArgConvertible(const sema::TypeRef* have,
+                                 sema::PrimitiveType want) {
+    if (!have) return false;
+    if (have->kind != sema::TypeRef::Kind::Primitive) return false;
+    // §5.1 does not convert a nullable source to a non-nullable target
+    // ("the reverse — interface `T?`, implementation `T` — is rejected").
+    if (have->nullable) return false;
+    if (have->primitive == want) return true;
+    return sema::primitiveImplicitlyWidens(have->primitive, want);
 }
 
-// fix #10244: the §2.14 agent member's argument, converted to the member's
-// §2.14 parameter type (§22.6's integer widening; a `decimal` may arrive as
-// a pointer to its 16-byte value).
+// fix #10244 (§5.1, stdlib §2.14, v0.361): the §2.14 agent member's
+// argument, converted to the member's §2.14 parameter type.
+//
+// THE CONVERSION IS THE COMPILER'S OWN: `coerceNumericToType`, the ONE
+// numeric widening every §5.1 conversion site uses (a collection slot, a
+// dictionary's value slot, an operator operand).  It widens an integer
+// source to a wider integer (ZExt for an unsigned source, SExt for a signed
+// one — §5.1's table and the source's OWN signedness), an integer source to
+// a binary float, and a float to double.  A `decimal` argument may arrive as
+// a pointer to its 16-byte value, which is loaded here.
 llvm::Value* Emitter::agentConvertArg(llvm::Value* v, llvm::Type* want,
-                                       bool wantUnsigned) {
+                                       bool srcUnsigned) {
     if (!v || !want) return v;
     llvm::Type* have = v->getType();
     if (have == want) return v;
-    if (have->isIntegerTy() && want->isIntegerTy()) {
-        return wantUnsigned ? builder_.CreateZExtOrTrunc(v, want, "agent.arg")
-                            : builder_.CreateSExtOrTrunc(v, want, "agent.arg");
-    }
-    if (have->isFloatingPointTy() && want->isDoubleTy())
-        return builder_.CreateFPExt(v, want, "agent.arg");
     if (want->isStructTy() && have->isPointerTy())
         return builder_.CreateLoad(want, v, "agent.arg");
-    return v;
+    return coerceNumericToType(v, want, srcUnsigned);
 }
 
 // fix #10244: the dispatch of a §2.14 member on an `ISerializer` /
@@ -5762,15 +5841,17 @@ llvm::Value* Emitter::lowerAgentSurfaceCall(
     if (argExpr) {
         paramTy = lowerTypeRef(ctx_.primitiveTypeRef(m->param));
         if (!paramTy) return nullptr;
-        // The argument's STATIC type must be passable where the §2.14
-        // parameter type is expected; otherwise this is not this member's
-        // call and the built-in binder keeps it (today's behaviour).  An
-        // argument of UNKNOWN static type is admitted — the value-level
-        // conversion below then decides, and sema has already typed the
-        // argument against the interface's own declaration of the member.
+        // §5.1 IS SEMA'S AUTHORITY: the agent call site applies the
+        // compiler's own §5.1 check, so a conversion §5.1 forbids is a
+        // compile error and never reaches here.  What remains is the ABI
+        // question, asked on the SOURCE types — a `long` argument for a
+        // `ulong` parameter is §5.1-forbidden and is refused by sema, not
+        // reinterpreted here.
+        //
+        // An argument of UNKNOWN static type is admitted — the value-level
+        // conversion below then decides.
         const sema::TypeRef* aty = ctx_.exprType(*argExpr);
-        llvm::Type* have = aty ? lowerTypeRef(aty) : nullptr;
-        if (have && !agentArgConvertible(have, paramTy)) return nullptr;
+        if (aty && !agentArgConvertible(aty, m->param)) return nullptr;
     }
     llvm::Type* retTy = llvm::Type::getVoidTy(llvm_);
     if (m->ret != sema::PrimitiveType::None) {
@@ -5820,7 +5901,9 @@ llvm::Value* Emitter::lowerAgentSurfaceCall(
     if (argExpr) {
         llvm::Value* v = lowerExpr(*argExpr);
         if (!v) v = llvm::PoisonValue::get(paramTy);
-        v = agentConvertArg(v, paramTy, isUnsignedPrim(m->param));
+        // The SOURCE's own signedness picks the widening direction (§5.1's
+        // table: an unsigned source zero-extends, a signed one sign-extends).
+        v = agentConvertArg(v, paramTy, isUnsignedTargetExpr(*argExpr));
         args.push_back(v);
     }
     std::vector<llvm::Type*> fnParamTys;

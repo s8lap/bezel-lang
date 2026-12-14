@@ -191,3 +191,190 @@ BEZEL_TEST(agent_surface_conformance_10244,
         "end Program;\n");
     expectRefusedAtTheClass(r, "MyDeser", "IDeserializer", "ReadInt");
 }
+
+// ---------------------------------------------------------------------------
+// #10244 fix-forward: the §11.2 match compares SOURCE types, and the
+// candidate's own type-parameter COUNT.
+//
+// §11.2 (v0.361): "parameter types that are exactly equal under the
+// interface's substitution"; "Parameter types other than the nullability case
+// must match exactly"; "Return types must match exactly (no covariance in
+// this version)"; and (*Generic members*) "the same number of type parameters
+// of its own … A candidate declaring a different number of type parameters of
+// its own does not match".
+//
+// These are UNDER-refusals in the newly added check (the base tree has no
+// agent-surface conformance check at all), and they are the reason the
+// comparison must be on SOURCE types: `long` and `ulong` are both i64,
+// `uint` and `int` are both i32, `char` and `int` are both i32 (§7.1), and
+// `string?` and `string` are both a pointer.
+//
+// Each row asserts the REFUSAL — the class, the interface, the member and
+// §11.2 — never merely that the program did not compile.
+BEZEL_TEST(agent_surface_conformance_10244,
+           serializer_class_declaring_writeuint_at_long_is_refused) {
+    // stdlib §2.14 declares `WriteUInt(value: ulong)`; `long` is a different
+    // source type (§5.1: "Between signed and unsigned types of the same or
+    // narrower width … is never implicit" — and §11.2 demands the source
+    // type, not the lowered one, where `long` and `ulong` are both i64).
+    const JitResult r = runAot(
+        std::string("module M; import System.Serialization;\n"
+                    "public class MySer: ISerializer\n") +
+        "  public method WriteInt(value: long) Console.WriteLine(\"int\"); end WriteInt;\n"
+        "  public method WriteUInt(value: long) Console.WriteLine(\"uint\"); end WriteUInt;\n"
+        "  public method WriteFloat(value: double) Console.WriteLine(\"float\"); end WriteFloat;\n"
+        "  public method WriteDecimal(value: decimal) Console.WriteLine(\"dec\"); end WriteDecimal;\n"
+        "  public method WriteBool(value: bool) Console.WriteLine(\"bool\"); end WriteBool;\n"
+        "  public method WriteString(value: string) Console.WriteLine(\"str:\" + value); end WriteString;\n"
+        "  public method WriteChar(value: char) Console.WriteLine(\"char\"); end WriteChar;\n"
+        "  public method WriteNull() Console.WriteLine(\"null\"); end WriteNull;\n"
+        "  public method BeginObject(fieldCount: int) Console.WriteLine(\"bo\"); end BeginObject;\n"
+        "  public method WriteFieldName(name: string) Console.WriteLine(\"fn\"); end WriteFieldName;\n"
+        "  public method EndObject() Console.WriteLine(\"eo\"); end EndObject;\n"
+        "  public method BeginArray(elementCount: int) Console.WriteLine(\"ba\"); end BeginArray;\n"
+        "  public method EndArray() Console.WriteLine(\"ea\"); end EndArray;\n"
+        "end MySer;\n"
+        "public class Program\n"
+        "  public static method Main(): int\n"
+        "    var s: ISerializer := new MySer();\n"
+        "    s.WriteString(\"ab\");\n"
+        "    return 0;\n"
+        "  end Main;\n"
+        "end Program;\n");
+    expectRefusedAtTheClass(r, "MySer", "ISerializer", "WriteUInt");
+}
+
+// stdlib §2.14 declares `BeginObject(fieldCount: int)`; `uint` is a different
+// source type (`uint` and `int` are both i32).
+BEZEL_TEST(agent_surface_conformance_10244,
+           serializer_class_declaring_beginobject_at_uint_is_refused) {
+    const JitResult r = runAot(
+        std::string("module M; import System.Serialization;\n"
+                    "public class MySer: ISerializer\n") +
+        "  public method WriteInt(value: long) Console.WriteLine(\"int\"); end WriteInt;\n"
+        "  public method WriteUInt(value: ulong) Console.WriteLine(\"uint\"); end WriteUInt;\n"
+        "  public method WriteFloat(value: double) Console.WriteLine(\"float\"); end WriteFloat;\n"
+        "  public method WriteDecimal(value: decimal) Console.WriteLine(\"dec\"); end WriteDecimal;\n"
+        "  public method WriteBool(value: bool) Console.WriteLine(\"bool\"); end WriteBool;\n"
+        "  public method WriteString(value: string) Console.WriteLine(\"str:\" + value); end WriteString;\n"
+        "  public method WriteChar(value: char) Console.WriteLine(\"char\"); end WriteChar;\n"
+        "  public method WriteNull() Console.WriteLine(\"null\"); end WriteNull;\n"
+        "  public method BeginObject(fieldCount: uint) Console.WriteLine(\"bo\"); end BeginObject;\n"
+        "  public method WriteFieldName(name: string) Console.WriteLine(\"fn\"); end WriteFieldName;\n"
+        "  public method EndObject() Console.WriteLine(\"eo\"); end EndObject;\n"
+        "  public method BeginArray(elementCount: int) Console.WriteLine(\"ba\"); end BeginArray;\n"
+        "  public method EndArray() Console.WriteLine(\"ea\"); end EndArray;\n"
+        "end MySer;\n"
+        "public class Program\n"
+        "  public static method Main(): int\n"
+        "    var s: ISerializer := new MySer();\n"
+        "    s.WriteString(\"ab\");\n"
+        "    return 0;\n"
+        "  end Main;\n"
+        "end Program;\n");
+    expectRefusedAtTheClass(r, "MySer", "ISerializer", "BeginObject");
+}
+
+// §11.2 (*Generic members*): "the same number of type parameters of its own"
+// — the §2.14 surface members declare NONE, so a candidate that declares one
+// does not match.
+BEZEL_TEST(agent_surface_conformance_10244,
+           serializer_class_declaring_a_generic_writeint_is_refused) {
+    const JitResult r = runAot(
+        std::string("module M; import System.Serialization;\n"
+                    "public class MySer: ISerializer\n"
+                    "  public method WriteInt<T>(value: long) Console.WriteLine(\"int\"); end WriteInt;\n") +
+        "  public method WriteUInt(value: ulong) Console.WriteLine(\"uint\"); end WriteUInt;\n"
+        "  public method WriteFloat(value: double) Console.WriteLine(\"float\"); end WriteFloat;\n"
+        "  public method WriteDecimal(value: decimal) Console.WriteLine(\"dec\"); end WriteDecimal;\n"
+        "  public method WriteBool(value: bool) Console.WriteLine(\"bool\"); end WriteBool;\n"
+        "  public method WriteString(value: string) Console.WriteLine(\"str:\" + value); end WriteString;\n"
+        "  public method WriteChar(value: char) Console.WriteLine(\"char\"); end WriteChar;\n"
+        "  public method WriteNull() Console.WriteLine(\"null\"); end WriteNull;\n"
+        "  public method BeginObject(fieldCount: int) Console.WriteLine(\"bo\"); end BeginObject;\n"
+        "  public method WriteFieldName(name: string) Console.WriteLine(\"fn\"); end WriteFieldName;\n"
+        "  public method EndObject() Console.WriteLine(\"eo\"); end EndObject;\n"
+        "  public method BeginArray(elementCount: int) Console.WriteLine(\"ba\"); end BeginArray;\n"
+        "  public method EndArray() Console.WriteLine(\"ea\"); end EndArray;\n"
+        "end MySer;\n"
+        "public class Program\n"
+        "  public static method Main(): int\n"
+        "    var s: ISerializer := new MySer();\n"
+        "    s.WriteString(\"ab\");\n"
+        "    return 0;\n"
+        "  end Main;\n"
+        "end Program;\n");
+    expectRefusedAtTheClass(r, "MySer", "ISerializer", "WriteInt");
+}
+
+// THE OVER-REFUSAL GUARD.  §11.2 (v0.361): "The match is judged at the
+// implementing type's declaration with its own type parameters abstract, never
+// per instantiation: on `class BoxM<T>: IRecM`, `property Rec: T` does not
+// match `Rec: int`".  So `class MySer<T>` whose `WriteInt` takes the CLASS'S
+// OWN `T` does NOT implement `ISerializer` (the §2.14 surface requires
+// `WriteInt(value: long)`), and the refusal is CORRECT.
+//
+// ⇒ This row is the mirror of the generic-BASE row: the base clause's
+// substitution applies to the BASE's type parameters, never to the
+// implementing class's own.
+BEZEL_TEST(agent_surface_conformance_10244,
+           serializer_class_using_its_own_type_parameter_is_refused) {
+    const JitResult r = runAot(
+        "module M; import System.Serialization;\n"
+        "public class MySer<T>: ISerializer\n"
+        "  public method WriteInt(value: T) Console.WriteLine(\"int\"); end WriteInt;\n"
+        "  public method WriteUInt(value: ulong) Console.WriteLine(\"uint\"); end WriteUInt;\n"
+        "  public method WriteFloat(value: double) Console.WriteLine(\"float\"); end WriteFloat;\n"
+        "  public method WriteDecimal(value: decimal) Console.WriteLine(\"dec\"); end WriteDecimal;\n"
+        "  public method WriteBool(value: bool) Console.WriteLine(\"bool\"); end WriteBool;\n"
+        "  public method WriteString(value: string) Console.WriteLine(\"str:\" + value); end WriteString;\n"
+        "  public method WriteChar(value: char) Console.WriteLine(\"char\"); end WriteChar;\n"
+        "  public method WriteNull() Console.WriteLine(\"null\"); end WriteNull;\n"
+        "  public method BeginObject(fieldCount: int) Console.WriteLine(\"bo\"); end BeginObject;\n"
+        "  public method WriteFieldName(name: string) Console.WriteLine(\"fn\"); end WriteFieldName;\n"
+        "  public method EndObject() Console.WriteLine(\"eo\"); end EndObject;\n"
+        "  public method BeginArray(elementCount: int) Console.WriteLine(\"ba\"); end BeginArray;\n"
+        "  public method EndArray() Console.WriteLine(\"ea\"); end EndArray;\n"
+        "end MySer;\n"
+        "public class Program\n"
+        "  public static method Main(): int\n"
+        "    return 0;\n"
+        "  end Main;\n"
+        "end Program;\n");
+    expectRefusedAtTheClass(r, "MySer", "ISerializer", "WriteInt");
+}
+
+// §11.2 rule 2: "Return types must match exactly (no covariance in this
+// version)" — stdlib §2.14 declares `ReadString(): string`, and a nullable
+// `string?` is a different source type (though both lower to a pointer).
+BEZEL_TEST(agent_surface_conformance_10244,
+           deserializer_class_declaring_a_nullable_readstring_is_refused) {
+    const JitResult r = runAot(
+        "module M; import System.Serialization;\n"
+        "public class MyDeser: IDeserializer\n"
+        "  public method ReadInt(): long return 1; end ReadInt;\n"
+        "  public method ReadUInt(): ulong return 2; end ReadUInt;\n"
+        "  public method ReadFloat(): double return 3.0; end ReadFloat;\n"
+        "  public method ReadDecimal(): decimal return 4m; end ReadDecimal;\n"
+        "  public method ReadBool(): bool return true; end ReadBool;\n"
+        "  public method ReadString(): string? return \"mine\"; end ReadString;\n"
+        "  public method ReadChar(): char return 'x'; end ReadChar;\n"
+        "  public method TryReadNull(): bool return false; end TryReadNull;\n"
+        "  public method BeginObject(): int return 7; end BeginObject;\n"
+        "  public method ReadFieldName(): string return \"fn\"; end ReadFieldName;\n"
+        "  public method SkipValue() end SkipValue;\n"
+        "  public method EndObject() end EndObject;\n"
+        "  public method BeginArray(): int return 9; end BeginArray;\n"
+        "  public method HasMoreElements(): bool return false; end HasMoreElements;\n"
+        "  public method EndArray() end EndArray;\n"
+        "end MyDeser;\n"
+        "public class Program\n"
+        "  public static method Main(): int\n"
+        "    var d: IDeserializer := new MyDeser();\n"
+        "    var t := d.ReadString();\n"
+        "    Console.WriteLine(t);\n"
+        "    return 0;\n"
+        "  end Main;\n"
+        "end Program;\n");
+    expectRefusedAtTheClass(r, "MyDeser", "IDeserializer", "ReadString");
+}

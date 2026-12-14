@@ -33,7 +33,9 @@
 #include <string>
 
 using bezel::test::JitResult;
+using bezel::test::ModuleSource;
 using bezel::test::runAot;
+using bezel::test::runAotModules;
 
 namespace {
 
@@ -110,6 +112,53 @@ constexpr const char* kDeserializerClass =
     "  public method EndArray() Console.WriteLine(\"ea\"); end EndArray;\n"
     "end MyDeser;\n";
 
+// The §2.14 `ISerializer` surface, member for member, held by a GENERIC BASE
+// whose `WriteInt` takes the BASE'S OWN type parameter (stdlib §2.14).  The
+// other twelve members do not mention `T`, so they are the same at every
+// instantiation.
+//
+// §12.1 (v0.361): "the base's virtual members, substituted at the derived
+// class's base clause (§14.1)"; §14.1 (v0.361): "A generic type is
+// instantiated by being named, not only by being constructed: … in a base
+// clause or interface list".  So `GBase<long>` is an instantiation and its
+// `WriteInt` is `WriteInt(value: long)` — the §2.14 signature.
+constexpr const char* kGenericBaseSerializerClass =
+    "public class GBase<T>\n"
+    "  public method WriteInt(value: T) Console.WriteLine(\"int\"); end WriteInt;\n"
+    "  public method WriteUInt(value: ulong) Console.WriteLine(\"uint\"); end WriteUInt;\n"
+    "  public method WriteFloat(value: double) Console.WriteLine(\"float\"); end WriteFloat;\n"
+    "  public method WriteDecimal(value: decimal) Console.WriteLine(\"dec\"); end WriteDecimal;\n"
+    "  public method WriteBool(value: bool) Console.WriteLine(\"bool\"); end WriteBool;\n"
+    "  public method WriteString(value: string) Console.WriteLine(\"str:\" + value); end WriteString;\n"
+    "  public method WriteChar(value: char) Console.WriteLine(\"char\"); end WriteChar;\n"
+    "  public method WriteNull() Console.WriteLine(\"null\"); end WriteNull;\n"
+    "  public method BeginObject(fieldCount: int) Console.WriteLine(\"bo\"); end BeginObject;\n"
+    "  public method WriteFieldName(name: string) Console.WriteLine(\"fn\"); end WriteFieldName;\n"
+    "  public method EndObject() Console.WriteLine(\"eo\"); end EndObject;\n"
+    "  public method BeginArray(elementCount: int) Console.WriteLine(\"ba\"); end BeginArray;\n"
+    "  public method EndArray() Console.WriteLine(\"ea\"); end EndArray;\n"
+    "end GBase;\n";
+
+// The §5.1 refusal at an agent-interface-typed CALL SITE: the program must
+// be rejected, and the diagnostic must be the compiler's own §5.1 sentence
+// with the §5.1 sub-rule that fired.
+//
+// §5.1 (v0.361): "between integers and `bool` is never implicit"; "Between
+// signed and unsigned types of the same or narrower width (e.g. `int → uint`,
+// `uint → int`, `short → ushort`) … is never implicit".
+void expectRefusedWithSection51(const JitResult& r, const char* member,
+                                 const char* reason) {
+    BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(r));
+    // `r.ran == false` alone cannot tell a rejection from a crash / signal /
+    // timeout / ASan report (#3892), so the row pins the real source
+    // location of the diagnostic and its text.
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, "§5.1"));
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, member));
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, reason));
+}
+
 }  // namespace
 
 // The issue's literal repro: a user class that FULLY implements the built-in
@@ -153,4 +202,134 @@ BEZEL_TEST(agent_surface_dispatch_10244,
         "  end Main;\n"
         "end Program;\n");
     expectClean(r, repeated("mine", 200));
+}
+
+// ---------------------------------------------------------------------------
+// #10244 fix-forward: the §11.2 conformance walk resolves an INHERITED
+// member's signature AT THE DERIVED CLASS'S BASE CLAUSE.
+//
+// §12.1 (v0.361): "the base's virtual members, substituted at the derived
+// class's base clause (§14.1)".  §14.1 (v0.361): "A generic type is
+// instantiated by being named, not only by being constructed: … in a base
+// clause or interface list".  §11.2 (v0.361): "parameter types that are
+// exactly equal under the interface's substitution".  §14.2 rule 1 (v0.361):
+// "Implementation may be direct (the class declares the matching members),
+// inherited (a base class declares them), or compiler-generated".
+//
+// THE SHAPE.  `class MySer: GBase<long>, ISerializer` over
+// `GBase<T> { method WriteInt(value: T) }`: the base clause names the
+// instantiation `GBase<long>`, so the inherited `WriteInt` IS
+// `WriteInt(value: long)` — the §2.14 signature — and the class implements
+// the interface.
+//
+// THE ORACLE.  The class is ADMITTED and the user's own member RUNS: the
+// program prints `str:ab` then `done`, 200 times.  Before the fix the class
+// was REFUSED with a diagnostic asserting a signature mismatch that did not
+// exist; on the base (which has no §11.2 conformance check at all) the
+// program compiled and SEGFAULTED.  So this row is RED on both arms, and it
+// pins the OUTPUT — never the absence of a crash.
+BEZEL_TEST(agent_surface_dispatch_10244,
+           serializer_over_a_generic_base_at_long_reaches_own_member) {
+    const JitResult r = runAot(
+        std::string("module M; import System.Serialization;\n") +
+        kGenericBaseSerializerClass +
+        "public class MySer: GBase<long>, ISerializer\n"
+        "end MySer;\n"
+        "public class Program\n"
+        "  public static method Main(): int\n"
+        "    for var i in 0..<200 do\n"
+        "      var s: ISerializer := new MySer();\n"
+        "      s.WriteString(\"ab\");\n"
+        "      Console.WriteLine(\"done\");\n"
+        "    end for;\n"
+        "    return 0;\n"
+        "  end Main;\n"
+        "end Program;\n");
+    expectClean(r, repeated("str:ab\ndone", 200));
+}
+
+// The CROSS-MODULE twin of the row above: the generic base is an IMPORTED
+// class, so its `WriteInt(value: T)` is read through the SYMBOL face (an
+// imported member carries no AST declaration) and the base clause's
+// substitution must still be applied to it.
+//
+// MEASURED: before the fix the importer was REFUSED with the same §11.2
+// diagnostic; on the base the program SEGFAULTED.
+BEZEL_TEST(agent_surface_dispatch_10244,
+           serializer_over_an_imported_generic_base_at_long_reaches_own_member) {
+    const std::string lib =
+        std::string("module LibG; import System.Serialization;\n") +
+        kGenericBaseSerializerClass;
+    const std::string app =
+        "module App; import LibG; import System.Serialization;\n"
+        "public class MySer: GBase<long>, ISerializer\n"
+        "end MySer;\n"
+        "public class Program\n"
+        "  public static method Main(): int\n"
+        "    for var i in 0..<200 do\n"
+        "      var s: ISerializer := new MySer();\n"
+        "      s.WriteString(\"ab\");\n"
+        "      Console.WriteLine(\"done\");\n"
+        "    end for;\n"
+        "    return 0;\n"
+        "  end Main;\n"
+        "end Program;\n";
+    const JitResult r = runAotModules({ModuleSource{"LibG", lib},
+                                        ModuleSource{"App", app}},
+                                       "App");
+    expectClean(r, repeated("str:ab\ndone", 200));
+}
+
+// ---------------------------------------------------------------------------
+// #10244 fix-forward: §5.1 AT AN AGENT-INTERFACE-TYPED CALL SITE.
+//
+// §5.1 (v0.361) governs the CONVERSION, not the way the callee was found,
+// and the built-in agent interfaces carry no user declaration — so the call
+// site was never bound to a parameter list and §5.1 was never applied to the
+// argument at all.  The DIRECT path (a call on the concrete implementing
+// class) and the ORDINARY-INTERFACE path (a call through a user interface)
+// both applied it; the agent path admitted what §5.1 forbids and REINTERPRETED
+// the value (`-1` printed as `uint18446744073709551615`).
+//
+// THE ORACLE.  The program must be REJECTED, and the diagnostic must be the
+// compiler's own §5.1 sentence — the one the direct path and the ordinary
+// interface path produce for the same argument.
+BEZEL_TEST(agent_surface_dispatch_10244,
+           agent_call_site_refuses_a_long_where_the_surface_wants_a_ulong) {
+    const JitResult r = runAot(
+        std::string("module M; import System.Serialization;\n") +
+        kSerializerClass +
+        "public class Program\n"
+        "  public static method Main(): int\n"
+        "    var s: ISerializer := new MySer();\n"
+        "    var l: long := -1;\n"
+        "    s.WriteUInt(l);\n"
+        "    Console.WriteLine(\"done\");\n"
+        "    return 0;\n"
+        "  end Main;\n"
+        "end Program;\n");
+    expectRefusedWithSection51(
+        r, "WriteUInt",
+        "between signed and unsigned types of the same or narrower width is "
+        "never implicit");
+}
+
+// The `bool` twin: §5.1 (v0.361) "between integers and `bool` is never
+// implicit".
+BEZEL_TEST(agent_surface_dispatch_10244,
+           agent_call_site_refuses_a_bool_where_the_surface_wants_a_long) {
+    const JitResult r = runAot(
+        std::string("module M; import System.Serialization;\n") +
+        kSerializerClass +
+        "public class Program\n"
+        "  public static method Main(): int\n"
+        "    var s: ISerializer := new MySer();\n"
+        "    var b: bool := true;\n"
+        "    s.WriteInt(b);\n"
+        "    Console.WriteLine(\"done\");\n"
+        "    return 0;\n"
+        "  end Main;\n"
+        "end Program;\n");
+    expectRefusedWithSection51(r, "WriteInt",
+                                "between integers and `bool` is never implicit");
 }

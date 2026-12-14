@@ -34,6 +34,7 @@
 #include "common/IntLiteral.hpp"       // #2936: the one integer-literal parser
 #include "common/OwnershipFacts.hpp"   // fix #3634: common::isCapturedOwnedPrimaryParam
 #include "sema/SemaContext.hpp"
+#include "sema/AgentSurface.hpp"  // fix #10244: the stdlib §2.14 agent surface (ISerializer / IDeserializer) — ONE table
 #include "sema/EntryPoint.hpp"  // fix #10631: the §33.2 entry-point predicate codegen READS
 #include "sema/TypeResolution.hpp"  // typeRefEqual — §2.8.3 rule 4 exact type identity
 #include "sema/GenericParams.hpp"  // fix #3530: sema::genericParamNames (both-sources walk, #3143)
@@ -1413,22 +1414,21 @@ inline SlotResolved resolveSlotParam(const sema::TypeRef* tr,
     return {tr, frame};
 }
 
-// fix #10244 (spec §11.2, stdlib §2.14, v0.361): one member of the
-// §2.14 AGENT surface — the built-in `ISerializer` write surface (§2.14) and
-// the mirror `IDeserializer` read surface (§2.14).
+// fix #10244 (spec §11.2, stdlib §2.14, v0.361): the §2.14 AGENT SURFACE —
+// the built-in `ISerializer` write surface (§2.14) and the mirror
+// `IDeserializer` read surface (§2.14) — is stated ONCE, in
+// `sema/AgentSurface.hpp`, and read by BOTH of the places that must answer a
+// question about it: this backend's §11.2 conformance check and sema's §5.1
+// check at an agent-interface-typed call site.  A second copy would be a
+// second answer to "what does §2.14 declare", and the two could drift.
 //
 // The built-in agent interfaces carry NO user declaration, so sema's §14.2
-// walk over an interface's OWN members never sees them: the surface is
-// stated in the backend, and the §11.2 conformance check and the dispatch
-// are both made against it.
+// walk over an interface's OWN members never sees them — which is why the
+// surface is stated rather than read from a declaration.
 //
-// `param` is the parameter's type (`PrimitiveType::None`: the member takes no
-// parameter) and `ret` the return type (`None`: unit).
-struct AgentSurfaceMember {
-    const char* name;
-    sema::PrimitiveType param;
-    sema::PrimitiveType ret;
-};
+// `sema::AgentSurfaceMember` is the row type; this file refers to it through
+// the `sema::` qualification (there is no `using namespace bezel::sema;`
+// here).
 
 // Per-module emitter. Holds the LLVM context/module/builder and lowers the
 // checked AST. Grows one expression/statement kind per codegen slice.
@@ -8830,24 +8830,40 @@ private:
     bool checkAgentSurfaceConformance(const sema::TypeSymbol* ts,
                                       bool serializer);
     // The class's match for one §2.14 surface member: the member itself (null
-    // when there is none), whether §11.2 rule 1's `T?` widening applies, and
+    // when there is none), its parameter type and return type AS THE §11.2
+    // MATCH READS THEM (under the base clause's type-argument substitution,
+    // §12.1 / §14.1), whether §11.2 rule 1's `T?` widening applies, and
     // whether a member of that name was seen at all (public / non-public) —
-    // the three facts the §11.2 refusal's wording reads.
+    // the facts the §11.2 refusal's wording and the itable's thunk read.
     bool agentSurfaceMemberMatch(const sema::TypeSymbol* ts,
-                                 const AgentSurfaceMember& m,
+                                 const sema::AgentSurfaceMember& m,
                                  sema::MethodSymbol*& outMember,
+                                 const sema::TypeRef*& outParamTy,
+                                 const sema::TypeRef*& outRetTy,
                                  bool& outWidened,
                                  bool& outSawPublic,
                                  bool& outSawNonPublic);
     // The member's parameter type and return type, read from the face the
     // symbol offers: the AST for a local member, the symbol side tables for
-    // an imported one (whose `decl` is null).
+    // an imported one (whose `decl` is null).  These are the SOURCE types;
+    // the §11.2 match compares them, and the base clause's substitution is
+    // applied by `agentSubstitutedType` before the comparison.
     bool agentMemberTypes(const sema::MethodSymbol* ms,
                           const sema::TypeRef*& paramTy,
-                          llvm::Type*& paramLlvm,
                           std::string_view& paramMod,
-                          const sema::TypeRef*& retTy,
-                          llvm::Type*& retLlvm);
+                          const sema::TypeRef*& retTy);
+    // fix #10244 (§12.1 / §14.1, v0.361): a member's declared type, under
+    // the BASE CLAUSE'S TYPE-ARGUMENT SUBSTITUTION — §12.1: "the base's
+    // virtual members, substituted at the derived class's base clause
+    // (§14.1)"; §14.1: "A generic type is instantiated by being named, not
+    // only by being constructed: … in a base clause or interface list".  So
+    // `GBase<long>.WriteInt(value: T)` is `WriteInt(value: long)`.
+    //
+    // The substitution is `sema::substituteGenericArgs` — the compiler's ONE
+    // authority for eager generic substitution (§14.1, §27.8, v0.298) — over
+    // the chain's frames, composed from the OUTERMOST frame inwards.
+    const sema::TypeRef* agentSubstitutedType(const sema::TypeRef* tr,
+                                              const SlotSubst& subst) const;
     // The per-class itable for the §2.14 agent surface: the implementing
     // class's own §2.14 members, in the interface's declaration order.  Null
     // when the class does not carry the WHOLE surface — then the receiver is
@@ -8868,10 +8884,12 @@ private:
                                        const ast::CallExpr& call,
                                        bool& handled);
     // fix #10244: a §2.14 agent member's argument, converted to the member's
-    // §2.14 parameter type (§22.6's integer widening; a `decimal` may arrive
-    // as a pointer to its 16-byte value).
+    // §2.14 parameter type (§5.1's numeric widening; a `decimal` may arrive
+    // as a pointer to its 16-byte value).  `srcUnsigned` is the SOURCE's own
+    // signedness — §5.1's table widens an unsigned source with ZExt and a
+    // signed one with SExt.
     llvm::Value* agentConvertArg(llvm::Value* v, llvm::Type* want,
-                                 bool wantUnsigned);
+                                 bool srcUnsigned);
 
     // fix #1397 / §2.14: the ISerializer write/structure surface, forwarded to
     // the bz_binser_* runtime.  Shared by the concrete BinarySerializer /

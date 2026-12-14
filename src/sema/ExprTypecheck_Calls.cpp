@@ -11,6 +11,7 @@
 #include "common/BuiltinRegistry.hpp"  // isArrayBackedCollectionName/isDictionaryName/isLinkedListName (#2465)
 #include "common/OwnershipFacts.hpp"  // isBorrowBearingRecordOrSpan (§30.1, #1595)
 #include "sema/BuiltinValueTypes.hpp"  // isStdlibGuidType — §2.6's built-in Guid
+#include "sema/AgentSurface.hpp"  // fix #10244: the stdlib §2.14 agent surface — the §5.1 check at an agent call site
                                         // value record (fix #8237; shared with
                                         // codegen's comparator choice)
 #include "sema/EnumValues.hpp"  // enumDeclaresValue — §5.4's checked enum cast (#3044)
@@ -29168,6 +29169,67 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                             ctx_.setExprType(&ce, ctx_.primitiveTypeRef(P::Int));
                         // SkipValue / EndObject / EndArray → unit (§2.14), so
                         // no return type is set — the same as the concrete arm.
+                    }
+
+                    // fix #10244 (§5.1, stdlib §2.14, v0.361): the §5.1 CHECK
+                    // AT AN AGENT-INTERFACE-TYPED CALL SITE.
+                    //
+                    // The built-in agent interfaces carry NO user `TypeDecl`:
+                    // the ordinary member lookup finds nothing, the call is
+                    // never bound to a parameter list, and so §5.1 — the rule
+                    // about IMPLICIT CONVERSIONS — was never applied to the
+                    // argument at all.  §5.1 is a rule about the conversion,
+                    // not about how the callee was found, and the TWO other
+                    // paths to the same §2.14 member both apply it:
+                    //
+                    //   * the DIRECT path — a call on the concrete implementing
+                    //     class (`mySer.WriteInt(b)`) — where the member is an
+                    //     ordinary method and the ordinary argument check
+                    //     runs; and
+                    //   * the ORDINARY-INTERFACE path — a call through a USER
+                    //     interface (`iface.WriteInt(b)`) — where the
+                    //     interface declares the member and the ordinary
+                    //     argument check runs.
+                    //
+                    // ⇒ THE SAME ARGUMENT MUST BE REFUSED ON ALL THREE, WITH
+                    // THE SAME SENTENCE.  MEASURED (the seam this fixes): on
+                    // the base of this lane, `s.WriteUInt(l)` with `l: long`
+                    // was REFUSED on the direct path and ACCEPTED AND RUN
+                    // through the interface — reinterpreting the value (`-1`
+                    // printed as `uint18446744073709551615`).
+                    //
+                    // THE CHECK IS THE COMPILER'S OWN §5.1 CHECK —
+                    // `checkAssignable`, the very call the ordinary interface
+                    // path makes in `checkArgsAgainstParams` — so the
+                    // diagnostic is the same sentence and the same reason
+                    // clause: "the argument `value` to call to `WriteInt` has
+                    // a type that is not implicitly convertible to the target
+                    // type (§5.1): between integers and `bool` is never
+                    // implicit".
+                    //
+                    // THE SURFACE is stdlib §2.14's, read from the shared
+                    // agent-surface table (`sema/AgentSurface.hpp`) — the SAME
+                    // table the backend's §11.2 conformance check reads, so
+                    // the two cannot drift.
+                    if (rcn == "ISerializer" || rcn == "IDeserializer") {
+                        const sema::AgentSurfaceMember* am =
+                            agentSurfaceMemberNamed(rcn == "ISerializer", m);
+                        // A member the §2.14 surface does not declare is not
+                        // this member's call: the closed-surface refusal
+                        // (§26.5 rule 2) owns that answer.
+                        if (am && am->param != PrimitiveType::None &&
+                            ce.args.size() == 1 && ce.args[0].value) {
+                            const ast::Expr* argExpr = ce.args[0].value.get();
+                            TypeRef* argTy = ctx_.exprType(*argExpr);
+                            TypeRef* paramTy =
+                                ctx_.primitiveTypeRef(am->param);
+                            checkAssignable(
+                                argTy, paramTy, argExpr->span.begin,
+                                std::string("argument `") +
+                                    std::string(am->paramName) +
+                                    "` to call to `" + std::string(m) + "`",
+                                argExpr);
+                        }
                     }
 
                     // fix #2513 / spec §35.2 (v0.236): the four stdlib `Result<T,E>`
