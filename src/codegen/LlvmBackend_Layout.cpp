@@ -10754,8 +10754,16 @@ llvm::Value* Emitter::makePrimIntrinsicThunk(const ast::MemberAccessExpr& ma,
     // through tryLowerBuiltinClassCall — the SAME path the built-in class's
     // own CALL uses, so the reference and the call cannot disagree about
     // what the member computes.
-    const bool isClassValueParseOrNull =
-        ma.member == "ParseOrNull" &&
+    //
+    // fix #10712 (§27.6 / stdlib §2.5 / §2.6, v0.361): the OTHER static
+    // members of the same heads — `DateTime.Parse` / `Guid.Parse` /
+    // `DateOnly.Parse` / `TimeOnly.Parse` (`(string) -> T`) and
+    // `Guid.NewGuid` (`() -> Guid`) — form their formed types the same way
+    // and lower through the SAME path. `NewGuid` is `Guid`'s alone (stdlib
+    // §2.6); `Parse` is declared by all four heads (§2.5 / §2.6).
+    const bool isClassValueStaticRef =
+        (ma.member == "ParseOrNull" || ma.member == "Parse" ||
+         (ma.member == "NewGuid" && id->name == "Guid")) &&
         (id->name == "DateTime" || id->name == "Guid" ||
          id->name == "DateOnly" || id->name == "TimeOnly");
     // fix #9028 (§8.1 / §8.4 / §11.7 / §22.12 / §27.6, v0.359): the INHERITED
@@ -10771,7 +10779,7 @@ llvm::Value* Emitter::makePrimIntrinsicThunk(const ast::MemberAccessExpr& ma,
         pt == sema::PrimitiveType::None && !isMath &&
         isClassTypeNameRefEqualsRef(ma);
     if (viaClassTypeName) pt = sema::PrimitiveType::Object;
-    if (pt == sema::PrimitiveType::None && !isMath && !isClassValueParseOrNull)
+    if (pt == sema::PrimitiveType::None && !isMath && !isClassValueStaticRef)
         return nullptr;
 
     // fix #6295 item 1 (§14.2, §27.6, stdlib §2.2, v0.355): a `Math.Max<T>`
@@ -10922,7 +10930,11 @@ llvm::Value* Emitter::makePrimIntrinsicThunk(const ast::MemberAccessExpr& ma,
     // `*ParseOrNull` heads share ONE `PrimitiveType::None` key slot, so the
     // head's own name joins the key — otherwise `DateTime.ParseOrNull` and
     // `Guid.ParseOrNull` would share a thunk and one would parse as the other.
-    if (isClassValueParseOrNull)
+    // fix #10712: the same key discipline covers `Parse` and `NewGuid` — the
+    // head's name AND the member's name join the key, so `DateTime.Parse` and
+    // `Guid.Parse` are two thunks and `Guid.Parse` and `Guid.ParseOrNull` are
+    // two thunks.
+    if (isClassValueStaticRef)
         key.second = std::string(id->name) + "$" + std::string(ma.member);
     if (isMath && !fnTy->funcParams.empty())
         key.second += "|" + typeRefIdentityKey(resolvedParamTy(0));
@@ -11027,7 +11039,7 @@ llvm::Value* Emitter::makePrimIntrinsicThunk(const ast::MemberAccessExpr& ma,
         synthCall->args.push_back(std::move(arg));
     }
 
-    llvm::Value* result = (isMath || isClassValueParseOrNull)
+    llvm::Value* result = (isMath || isClassValueStaticRef)
         ? tryLowerBuiltinClassCall(*synthCall)
         : tryLowerPrimitiveStaticCall(*synthCall);
 
@@ -11091,9 +11103,15 @@ bool Emitter::isPrimIntrinsicMethodRef(const ast::Expr* e) const {
     // `ParseOrNull(s: string): DateTime?`), so the reference is backed by the
     // same thunk the primitive intrinsics use — a fresh +1 closure cell over a
     // function that lowers the built-in's own call.
+    //
+    // fix #10712 (§27.6 / stdlib §2.5 / §2.6, v0.361): the same heads'
+    // `Parse` members (`(string) -> T`) and `Guid.NewGuid` (`() -> Guid`)
+    // form their formed types the same way and are backed by the same thunk.
+    // `NewGuid` is `Guid`'s alone (stdlib §2.6).
     if (id->name == "DateTime" || id->name == "Guid" ||
         id->name == "DateOnly" || id->name == "TimeOnly")
-        return ma->member == "ParseOrNull";
+        return ma->member == "ParseOrNull" || ma->member == "Parse" ||
+               (ma->member == "NewGuid" && id->name == "Guid");
     if (sema::primitiveFromName(id->name) != sema::PrimitiveType::None)
         return true;
     // fix #9028 (§8.1 / §8.4 / §11.7 / §22.12 / §27.6, v0.359): the INHERITED

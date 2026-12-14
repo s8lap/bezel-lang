@@ -52330,6 +52330,81 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                 }
             }
         }
+        // fix #10712 (§27.6 / §5.1 / §27.1.1, stdlib §2.5 / §2.6, v0.361):
+        // the CLASS-TYPED `Parse` / `NewGuid` members used as a bare METHOD
+        // REFERENCE — `DateTime.Parse` / `Guid.Parse` / `DateOnly.Parse` /
+        // `TimeOnly.Parse` / `Guid.NewGuid`.
+        //
+        // WHAT THE DEFECT WAS. The #10693 arm above types the `*ParseOrNull`
+        // family; the OTHER static members of the same heads were left UNTYPED
+        // in VALUE position, so the reference carried NO source type at all.
+        // The §5.1 gate then had nothing to convert and fired for NO slot:
+        // `DateTime.Parse` was accepted at `(int) -> int` AND at its own
+        // result type's slot (`var x: DateTime := DateTime.Parse;` — a
+        // function value stored in a `DateTime` slot), and codegen had no
+        // lowering for the class-typed thunk, so `lowerLocalDecl` degraded
+        // the initializer to a ZERO-INITIALISED value behind #2434's warning:
+        // the `DateTime` slot received a ZERO `DateTime` (not a parse) and
+        // the `Guid` slot the all-zero Guid (not a new Guid), and a call
+        // through the reference SEGFAULTED.
+        //
+        // THE RULE (§27.6). "A reference's formed type is the callee's own
+        // signature read as a function type" — stdlib §2.5 declares
+        // `public static method Parse(s: string): DateTime`, so the formed
+        // type is `(string) -> DateTime`; stdlib §2.5 declares the same
+        // member for `DateOnly` and `TimeOnly`; and stdlib §2.6 declares
+        // `public static method Parse(s: string): Guid` together with
+        // `public static method NewGuid(): Guid`, so that formed type is
+        // `() -> Guid`. The reference is ADMITTED at the slot its formed type
+        // names, and REFUSED at the mismatched ones (§27.6: "The reference's
+        // signature must be compatible with the target function type: its
+        // parameter and return types unify with the target's under the
+        // standard implicit-conversion rules (§5.1)"; §27.1.1's invariant
+        // value/record-typed slots). This is the SAME rule the scalar twin
+        // (`int.Parse`, §9.1, typed by the PRIMITIVE arm below — #10606 /
+        // #10607) already obeys, so the two agree.
+        //
+        // The CALLEE position (`DateTime.Parse(s)`) is NOT this arm's
+        // business: there the reference is a CALL, and the call's own result
+        // type is the call path's business — the same split the #10693 arm
+        // draws (`&ma != calleeOfCallCtx_`). `TryParse` is NOT touched here:
+        // its `out` slot is the OPEN spec question #10688 (§27.6 — can a
+        // member with an `out` slot be formed as a method reference?).
+        if ((&ma != calleeOfCallCtx_) &&
+            (ma.member == "Parse" || ma.member == "NewGuid")) {
+            auto* tid = dynamic_cast<const ast::IdentifierExpr*>(
+                ma.target.get());
+            if (tid && tid->typeArgs.empty() &&
+                receiverMayReachBuiltinStaticArm(ctx_.exprSymbol(*ma.target))) {
+                const std::string_view head = tid->name;
+                // `NewGuid` is `Guid`'s alone (stdlib §2.6); `Parse` is
+                // declared by all four heads (§2.5 / §2.6).
+                const bool isNewGuid =
+                    ma.member == "NewGuid" && head == "Guid";
+                const bool isParse = ma.member == "Parse" &&
+                    (head == "DateTime" || head == "Guid" ||
+                     head == "DateOnly" || head == "TimeOnly");
+                if (isNewGuid || isParse) {
+                    // The result type is the built-in's own NON-NULLABLE form
+                    // (`DateTime` / `Guid` / `DateOnly` / `TimeOnly`) — the
+                    // same synthetic-TypeSymbol spelling the call path uses
+                    // (the spelling #9811 makes EQUAL to the annotation's).
+                    auto* ret = ctx_.makeTypeRef();
+                    ret->kind = TypeRef::Kind::Named;
+                    ret->declaration = builtinClassSym(head);
+                    auto* ft = ctx_.makeTypeRef();
+                    ft->kind = TypeRef::Kind::Function;
+                    if (!isNewGuid) {
+                        TypeRef::FuncParam fp;
+                        fp.type = ctx_.primitiveTypeRef(PrimitiveType::String);
+                        ft->funcParams.push_back(fp);
+                    }
+                    ft->funcReturn = ret;
+                    ctx_.setExprType(&ma, ft);
+                    return;
+                }
+            }
+        }
         // §31 / #600 phase c: `e.Message` where `e` is typed as a PURE built-in
         // exception (declaration==nullptr, no user TypeSymbol — e.g. a caught
         // `DomainFaultedException e` or `ChannelClosedException e`).  The user-
