@@ -50,8 +50,9 @@
 // DECLARED `int?` against the `int` and reported a disagreement.
 //
 // ORACLE. `runAot`. The accept rows assert that the program COMPILES, RUNS,
-// exits 0 and prints the expected value; the mirror row asserts that a
-// genuinely nullable argument still binds a NULLABLE result.
+// exits 0 and prints the expected value; the mirror row asserts the §7
+// REFUSAL of a non-nullable target — the WITNESS that the result type of an
+// un-narrowed nullable argument is NULLABLE.
 //
 // THE ROWS.
 //
@@ -63,12 +64,15 @@
 //     RED under the wrong fix the commit body names (a fix that binds the
 //     declared type at every position, or one that leaves the result type
 //     nullable).
-//   * `an_un_narrowed_nullable_argument_still_binds_a_nullable_result_type` —
+//   * `an_un_narrowed_nullable_argument_is_refused_at_a_non_nullable_target` —
 //     the suite's NAMED BOUNDARY CONTROL 2: the MIRROR. A genuinely nullable
-//     argument keeps its declared `int?` type argument, so the result type is
-//     `int?` and the program still compiles — with a NULLABLE result. This
+//     argument keeps its declared `int?` type argument, so the RESULT type is
+//     `int?` — and the §7 initializer rule REFUSES that result at a
+//     NON-nullable target. The refusal is the WITNESS: a result type that were
+//     `int` would be admitted there, so the row can tell the two apart. This
 //     row is RED under a plausible wrong fix: one that binds EVERY nullable
-//     argument at its non-nullable type.
+//     argument at its non-nullable type turns the result type into `int`, and
+//     the program is then ADMITTED.
 //
 // Cite: spec §14.5 phase 1 and *Agreement*, §22.6 (*The argument's static
 // type*), §22.3, §7.4, v0.361.
@@ -80,6 +84,8 @@
 #include "test_harness.hpp"
 
 using bezel::test::checkedToolchainSkipped;
+using bezel::test::diagnosticMessageContains;
+using bezel::test::failedAtCompileTimeWithRealLocation;
 using bezel::test::JitResult;
 using bezel::test::runAot;
 
@@ -183,18 +189,38 @@ end Program;
     didNotCrash(r, 0, "3\n");
 }
 
-// ── THE MIRROR: A GENUINELY NULLABLE ARGUMENT BINDS A NULLABLE RESULT ──────
+// ── THE MIRROR: AN UN-NARROWED NULLABLE ARGUMENT BINDS A NULLABLE RESULT ───
 //
 // The fix narrows the INFERRED type argument of a NARROWED read only. An
 // argument that §7.4 has NOT narrowed keeps its declared `int?` type
-// argument, so the RESULT type is `int?` — the program still compiles, with a
-// NULLABLE result, and the nullable local holds the `null` it was given.
+// argument, so the RESULT type is `int?`.
+//
+// THE WITNESS IS A §7 REFUSAL, NOT A RUNTIME VALUE. §7 (v0.361) refuses an
+// initializer whose type is nullable when the TARGET type is non-nullable,
+// and the result of the call above is `int?`, so
+//
+//     var n: int? := null;
+//     var s: int := S.Same(n);
+//
+// is REFUSED — "the initializer for `s` is nullable but the target type is
+// non-nullable (§7)". A result type that were `int` would be ADMITTED there.
+//
+// A row that assigned the result to a NULLABLE target (`var s: int? := …`)
+// would NOT witness the result type at all: the program compiles either way,
+// a non-nullable result is not refused at a nullable target, and the row
+// observes a RUNTIME value that carries the null flag under both fixes.
+// (This suite's first BOUNDARY CONTROL 2 was that shape, and the
+// r46-rev-10450 review's finding F-1 measured it: it stayed GREEN under the
+// wrong fix its commit body named, and the body's sentence described a
+// program the row did not have.)
+//
+// MEASURED with the fix: REFUSED with the §7 diagnostic above.
 //
 // This row is RED under a plausible wrong fix: one that binds EVERY nullable
-// argument at its non-nullable type turns this result into `int` and the
-// program is then refused for a non-nullable target.
+// argument at its non-nullable type turns the RESULT type into `int`, and the
+// program is then ADMITTED.
 BEZEL_TEST(sema_narrowed_infer_type_arg_10476,
-           an_un_narrowed_nullable_argument_still_binds_a_nullable_result_type) {
+           an_un_narrowed_nullable_argument_is_refused_at_a_non_nullable_target) {
     auto r = runAot(R"BZ(
 module M;
 public class S
@@ -203,12 +229,14 @@ end S;
 public class Program
   public static method Main()
     var n: int? := null;
-    var s: int? := S.Same(n);
-    if s is null then
-      Console.WriteLine("null");
-    end if;
+    var s: int := S.Same(n);
+    Console.WriteLine(s);
   end Main;
 end Program;
 )BZ");
-    didNotCrash(r, 0, "null\n");
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(
+        r, "the initializer for `s` is nullable but the target type is "
+           "non-nullable (\xC2\xA7" "7)"));
 }
