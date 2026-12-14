@@ -18644,6 +18644,66 @@ bool MethodOwnership::checkBorrowStoreEscape(const ast::AssignmentStmt& as,
             // bare-identifier owned field, so a legal `_ownedField := r` is
             // still admitted.
             dest = Dest::Field;
+        } else if (auto* prs = dynamic_cast<sema::PropertySymbol*>(sym)) {
+            // fix #10700 (§28.3 *Property stores of a borrow-carrying value*,
+            // §23.3, v0.361): a BARE property name — an implicit `this.P`
+            // instance property — is a PROPERTY store, exactly as the
+            // qualified `this.P` / `obj.P` MemberAccessExpr form above is
+            // judged, and exactly as a bare field name is a field store
+            // (#1082, the arm above). §28.3's property bullet names BOTH
+            // spellings: "An assignment to an instance property of a class
+            // or interface (`obj.P := e`, or a bare `P := e` naming the
+            // property) whose setter is not declared `set(owned)`, of a
+            // value whose type can carry a borrow ... is judged at the site
+            // as a store of that value into a non-`owned` field of the
+            // receiver, whatever form the property is declared in — by the
+            // field-store bullet above, §9.7's instance-field bullet and
+            // §28.6's fresh-store rule". The compiler classified only the
+            // qualified one, so the bare form silently escaped the check: a
+            // borrow of a scope-bound owned local was stored into a property
+            // that outlives the local's scope, and a later read of the
+            // property read the freed object (the qualified form was
+            // correctly rejected, the unqualified one was not).
+            //
+            // The bullet's own EXCLUSIONS, which this arm must not swallow:
+            //
+            //  * `set(owned)` — "whose setter is not declared `set(owned)`".
+            //    A `set(owned)` property is an owned-consuming position
+            //    (K3.1, §23.3), not a non-`owned` field store: the store
+            //    CONSUMES a named owned binding on the right-hand side, so
+            //    §28.3's field-store judgment (which reads the right-hand
+            //    side as a borrow that outlives its source) does not reach
+            //    it. The v0.316 ruling on #5387 says the same: "Indexers
+            //    and `set(owned)` are untouched."
+            //
+            //  * an INDEXER — "An indexer assignment of such a value is not
+            //    reached by this bullet: it is a call of the indexer's
+            //    setter, or a §28.11 slot store". (A declared indexer's
+            //    store is an `IndexExpr` target and never reaches this
+            //    identifier arm; the guard below is the belt to that
+            //    braces.)
+            //
+            //  * a STATIC property — §28.3's *Static stores* bullet is a
+            //    SEPARATE rule with its own residual (a borrow there is
+            //    admitted only from static storage), and it is tracked
+            //    separately (#5702). This arm is the INSTANCE-property
+            //    bullet's, so a static property is left alone.
+            //
+            //  * a FUNCTION-typed value — §28.3.8's *Function-typed
+            //    holders* rule is the one that judges a function value
+            //    stored at a property ("a property or indexer slot
+            //    assigned a function value, whatever its declared type"),
+            //    and the two rules must not BOTH report the same site. This
+            //    is the same exclusion the MemberAccessExpr arm above
+            //    applies to the qualified form (#10681).
+            //
+            // per §28.3, §28.3.8, §23.3, v0.361
+            const sema::TypeRef* vty = ctx_.exprType(*as.value);
+            const bool valueIsFunction =
+                vty && vty->kind == sema::TypeRef::Kind::Function;
+            if (!prs->isIndexer && !prs->setterTakesOwned && !valueIsFunction &&
+                !trustStoreTargetIsStatic(*as.target))
+                dest = Dest::Field;
         } else if (auto* ls = dynamic_cast<sema::LocalSymbol*>(sym)) {
             // §28.3 / §28.9 (#861): the target is a plain LOCAL. Assigning a
             // closure that captures an owned scope-bound local to a local in an
