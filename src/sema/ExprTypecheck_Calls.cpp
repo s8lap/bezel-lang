@@ -26418,6 +26418,28 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         t->declaration = builtinClassSym("TimeSpan");
                         return t;
                     };
+                    // fix #10710 (§27.6 / §5.1 / §7.1, stdlib §2.5 / §2.6,
+                    // v0.361): the `*ParseOrNull` family's CALL form —
+                    // `DateTime.ParseOrNull(s)` / `Guid.ParseOrNull(s)` /
+                    // `DateOnly.ParseOrNull(s)` / `TimeOnly.ParseOrNull(s)` —
+                    // was UNTYPED here, so the slot's conversion check had
+                    // nothing to convert: the call was admitted at ANY slot
+                    // (an `int` slot included) and the program ran and printed
+                    // a garbage value. stdlib §2.5 declares
+                    // `public static method ParseOrNull(s: string): DateTime?`
+                    // (§2.6: `Guid?`; §2.5: `DateOnly?` / `TimeOnly?`), so
+                    // the call's result type is the built-in's own NULLABLE
+                    // form — the SAME spelling the #10693 reference arm uses
+                    // (the built-in's synthetic TypeSymbol, which #9811 makes
+                    // EQUAL to the annotation's — the two spell ONE type, so
+                    // the slot check reads them as one).
+                    auto makeNullableClassType = [&](const char* head) -> TypeRef* {
+                        auto* t = ctx_.makeTypeRef();
+                        t->kind = TypeRef::Kind::Named;
+                        t->declaration = builtinClassSym(head);
+                        t->nullable = true;
+                        return t;
+                    };
                     if (colName == "DateTime") {
                         if (m == "Now" || m == "UtcNow" || m == "Today" ||
                             m == "MinValue" || m == "MaxValue" || m == "FromTicks" ||
@@ -26427,6 +26449,9 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         // per §2.5 / #648: TryParse(s, out result) → bool.
                         if (m == "TryParse")
                             ctx_.setExprType(&ce, ctx_.primitiveTypeRef(P::Bool));
+                        // per §2.5 / #10710: ParseOrNull(s) → DateTime?
+                        if (m == "ParseOrNull")
+                            ctx_.setExprType(&ce, makeNullableClassType("DateTime"));
                     }
                     // §2.5: TimeSpan static factories → TimeSpan type.
                     if (colName == "TimeSpan") {
@@ -26447,6 +26472,9 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         if (m == "TryParse") {
                             ctx_.setExprType(&ce, ctx_.primitiveTypeRef(P::Bool));
                         }
+                        // per §2.6 / #10710: ParseOrNull(s) → Guid?
+                        if (m == "ParseOrNull")
+                            ctx_.setExprType(&ce, makeNullableClassType("Guid"));
                     }
                     // per §2.5 / #1357: DateOnly static methods.
                     if (colName == "DateOnly") {
@@ -26457,6 +26485,9 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                             ctx_.setExprType(&ce, doTy);
                         if (m == "TryParse")
                             ctx_.setExprType(&ce, ctx_.primitiveTypeRef(P::Bool));
+                        // per §2.5 / #10710: ParseOrNull(s) → DateOnly?
+                        if (m == "ParseOrNull")
+                            ctx_.setExprType(&ce, makeNullableClassType("DateOnly"));
                     }
                     // per §2.5 / #1357: TimeOnly static methods.
                     if (colName == "TimeOnly") {
@@ -26467,6 +26498,9 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                             ctx_.setExprType(&ce, toTy);
                         if (m == "TryParse")
                             ctx_.setExprType(&ce, ctx_.primitiveTypeRef(P::Bool));
+                        // per §2.5 / #10710: ParseOrNull(s) → TimeOnly?
+                        if (m == "ParseOrNull")
+                            ctx_.setExprType(&ce, makeNullableClassType("TimeOnly"));
                     }
                     // §8.1 / issue #646: Stopwatch static factory.
                     // StartNew() → owned Stopwatch (same TypeRef shape as
@@ -49208,12 +49242,40 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                 // type" — applies to a narrowed read only), and the indexer
                 // gate (ExprTypecheck_Exprs.cpp) publishes the same read for
                 // the same family.
+                // fix #10710 (§7.4 / §22.6 / stdlib §2.5, v0.361): the
+                // built-in VALUE head has TWO spellings — the
+                // DECLARATION-LESS annotation a `DateTime?` annotation
+                // resolves to (its `headName()` IS the name), and the
+                // `builtinClassSym` form a built-in member read carries
+                // (that TypeRef has NO astNode, so `headName()` is EMPTY
+                // and the head lives in the declaration's name). The list
+                // below reads the head, so it must read it through BOTH
+                // spellings: with only the annotation spelling recognised,
+                // the narrowed read of a local whose declared type is the
+                // `builtinClassSym` spelling is NOT published, codegen does
+                // not extract the payload of the `{i8 hasValue; T}` carrier
+                // the local still loads, and the carrier reaches the
+                // member lowering — MALFORMED IR ("Trunc only operates on
+                // integer: %24 = trunc { i8, i64 } %23 to i32"), the
+                // compiler's own verifier aborting on its own output.
+                //
+                // The `builtinClassSym` spelling reaches a program's local
+                // as the DECLARED type from #10710's `*ParseOrNull` CALL
+                // arms (`var d := DateOnly.ParseOrNull("…")` — the local's
+                // type is the call's own result type), so this is that
+                // fix's second half, not a separate defect.
+                auto isScalarValueBuiltinHead = [](const TypeRef* t) -> bool {
+                    if (!t || t->kind != TypeRef::Kind::Named) return false;
+                    std::string_view n = t->headName();
+                    if (n.empty() && t->declaration &&
+                        !isUserDeclaredTypeSym(t->declaration))
+                        n = t->declaration->name;
+                    return n == "DateTime" || n == "TimeSpan" ||
+                           n == "DateOnly" || n == "TimeOnly";
+                };
                 if (isSimpleVar && declaredNullable &&
                     dt->kind == TypeRef::Kind::Named &&
-                    (dt->headName() == "DateTime" ||
-                     dt->headName() == "TimeSpan" ||
-                     dt->headName() == "DateOnly" ||
-                     dt->headName() == "TimeOnly" ||
+                    (isScalarValueBuiltinHead(dt) ||
                      isSpanFamilyTypeRef(dt)))
                     ctx_.markNarrowedValueRead(tid);
                 // per §7.4 (#862): a bare identifier resolving to a FIELD or
