@@ -1404,6 +1404,34 @@ public:
     // holder — was not reached. // per §9.7, §28.3.8, v0.359
     void checkRecordFnComponentStore(const ast::NewExpr& ne);
     void checkRecordWithFnComponentStore(const ast::WithExpr& we);
+    // fix #10681 (§28.3.8 *Function-typed holders* / *Announcement-erasing
+    // positions (the sink rule)*, §28.3, v0.361): the store of a FUNCTION
+    // value into a PROPERTY or INDEXER slot.
+    //
+    // §28.3.8: "A **function-typed holder** is a field (a `scoped` field
+    // excepted), a record component, a choice case's payload field, an
+    // inline-array slot, a location reached through a `ref` or `out`
+    // parameter, or the enclosing method's return or `yield return` slot (a
+    // property or indexer getter's included), whose declared type … is a
+    // function type; **a property or indexer slot assigned a function value,
+    // whatever its declared type (the store keys on the assigned value's
+    // static type, nullability stripped)**; and any collection slot. At every
+    // function-typed holder the closure bullet's sink rule holds: a store of a
+    // function value admits a capture-free value and rejects one whose source
+    // set is non-empty (a capture-bearing closure, a plain function-typed
+    // parameter, a local carrying either), judged at the site, whatever form
+    // the member is declared in. The stores are the assignment or initializer;
+    // **a property or indexer assignment (`obj.P := f`, a bare `P := f` inside
+    // the declaring type, `r[i] := f`)**, read as the assignment and not the
+    // accessor form …".
+    //
+    // The property/indexer arm was missing: the FIELD twin of this store is
+    // rejected (§28.3's borrowed-field-store rule for an owned local, the
+    // §27.5 plain-parameter leg, the ref/out-parameter leg, the §9.4
+    // receiver-capture leg), and the property and the indexer — the same kind
+    // of holder — were not reached.
+    // // per §28.3.8, §28.3, v0.361
+    void checkFnValueHolderStore(const ast::AssignmentStmt& as);
     // fix #8852 fix-forward (§9.1 / §9.3 / §28.3.8, v0.359): did this `new`
     // site select the record's GENERATED PRIMARY constructor? §28.3.8's
     // *Function-typed holders* names the primary constructor's call as the ONE

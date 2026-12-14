@@ -12437,6 +12437,13 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
     // fix #6630 / #6634 (§28.3 sink rule, §9.4, v0.340): the receiver-capture
     // twin — a lambda capturing `this` stored into a function-typed holder.
     checkReceiverCaptureOnStore(as);
+    // fix #10681 (§28.3.8 *Function-typed holders*, §28.3, v0.361): the store
+    // of a FUNCTION value into a PROPERTY or INDEXER slot — a holder the
+    // field twin of this rule already judges. Runs after the legs above, whose
+    // sources (a plain or `ref`/`out` parameter capture, the receiver, a
+    // call-bounded parameter) are not scope-bound and are not this leg's, so
+    // no diagnostic is duplicated. // per §28.3.8, §28.3, v0.361
+    checkFnValueHolderStore(as);
     // §28.3 *Bare-type-parameter returns* (v0.194, #1801 S5): a loop-carried
     // accumulation `prev := Math.Max(prev, cur)` whose contributing source is a
     // scope-bound owned local declared inside the loop body — a source that does

@@ -18593,12 +18593,30 @@ bool MethodOwnership::checkBorrowStoreEscape(const ast::AssignmentStmt& as,
     enum class Dest { None, Field, OutParam, OuterLocal };
     Dest dest = Dest::None;
     sema::LocalSymbol* targetLocal = nullptr;  // for the OuterLocal case (#861)
-    if (dynamic_cast<const ast::MemberAccessExpr*>(as.target.get())) {
+    if (const auto* ma =
+            dynamic_cast<const ast::MemberAccessExpr*>(as.target.get())) {
         // `obj.f := …` / `this.f := …` — a field/property write. The field's
         // object outlives the local; §28.3 forbids storing a borrow in any
         // field ("class-typed fields that hold a borrow are not expressible in
         // this version").
         dest = Dest::Field;
+        // fix #10681 (§28.3.8 *Function-typed holders*, §28.3, v0.361): a store
+        // of a FUNCTION value into a PROPERTY slot is §28.3.8's holder rule,
+        // not §28.3's borrowed-field-store rule. §28.3's *Property stores of a
+        // borrow-carrying value* bullet judges a property store "of a value
+        // whose type can carry a borrow (a class or interface type that is not
+        // runtime-managed, or a borrow-bearing record, choice or inline
+        // array)" — a function type is runtime-managed and holds no borrow
+        // (§28.9), so that bullet's list does not name a closure, and the
+        // holder rule ("a property or indexer slot assigned a function value,
+        // whatever its declared type") is the one that reaches it. The site
+        // stays REJECTED — `checkFnValueHolderStore` reports it under
+        // §28.3.8, naming the property — but the two rules must not BOTH
+        // report it. // per §28.3.8, §28.3, v0.361
+        const sema::TypeRef* vty = ctx_.exprType(*as.value);
+        if (dynamic_cast<sema::PropertySymbol*>(ctx_.exprSymbol(*ma)) &&
+            vty && vty->kind == sema::TypeRef::Kind::Function)
+            dest = Dest::None;
     } else if (const auto* id =
                    dynamic_cast<const ast::IdentifierExpr*>(as.target.get())) {
         // `p := …` where `p` is an out / ref / out-owned parameter — the
@@ -29532,6 +29550,132 @@ void MethodOwnership::checkRecordFnComponentStoreRecursive(const ast::Expr& e) {
         if (ce->elseValue) checkRecordFnComponentStoreRecursive(*ce->elseValue);
         return;
     }
+}
+
+// fix #10681 (§28.3.8 *Function-typed holders* / *Announcement-erasing
+// positions (the sink rule)*, §28.3, v0.361): the store of a FUNCTION value
+// into a PROPERTY or INDEXER slot.
+//
+// §28.3.8: "A **function-typed holder** is a field (a `scoped` field
+// excepted), a record component, a choice case's payload field, an inline-array
+// slot, a location reached through a `ref` or `out` parameter, or the enclosing
+// method's return or `yield return` slot (a property or indexer getter's
+// included), whose declared type … is a function type; **a property or indexer
+// slot assigned a function value, whatever its declared type (the store keys on
+// the assigned value's static type, nullability stripped)**; and any collection
+// slot. At every function-typed holder the closure bullet's sink rule holds: a
+// store of a function value admits a capture-free value and rejects one whose
+// source set is non-empty (a capture-bearing closure, a plain function-typed
+// parameter, a local carrying either), judged at the site, whatever form the
+// member is declared in. The stores are the assignment or initializer; **a
+// property or indexer assignment (`obj.P := f`, a bare `P := f` inside the
+// declaring type, `r[i] := f`)**, read as the assignment and not the accessor
+// form …".
+//
+// MEASURED on r30-c1 @ 130253921 (issue #10681's own repro): the BARE property
+// form compiled clean, and the AOT+ASan run died with "SEGV on unknown address
+// 0x00000000000c … READ … #0 in bz$P.D$Val / #1 in lam$0 / #2 in bz$P.H$Run" —
+// the captured owned local `d` was disposed at the method's scope end and the
+// closure, still held by the property, read it afterwards.
+//
+// WHY §28.3's BORROWED-FIELD-STORE RULE DOES NOT JUDGE THIS SITE: §28.3's
+// *Property stores of a borrow-carrying value* bullet judges a property store
+// "of a value whose type can carry a borrow (a class or interface type that is
+// not runtime-managed, or a borrow-bearing record, choice or inline array)"; a
+// function type is runtime-managed and holds no borrow (§28.9), so that
+// bullet's list does not name a closure, and §28.3.8's holder rule is the one
+// that reaches it. `checkBorrowStoreEscape` therefore no longer treats a
+// function-typed value stored in a PROPERTY as a field store — the site stays
+// REJECTED (this leg reports it, naming the property), and the two rules do not
+// both report it.
+//
+// THE SOURCE SET is read with §28.3's own borrow-source reader
+// (`ownedLocalBorrowSource`), the same authority the field twin uses: the
+// shapes it finds are the ones whose source dies with the enclosing scope (an
+// owned scope-bound local, an `owned` parameter, a local carrying a closure, an
+// alias of one, a method reference's receiver). The shapes §27.5 (a plain or
+// `ref`/`out` parameter capture), §28.14 (a call-bounded function-typed
+// parameter) and §9.4 (the receiver) own are NOT scope-bound sources, so this
+// leg stays silent there and their own diagnostics are not duplicated.
+//
+// per §28.3.8, §28.3, v0.361
+void MethodOwnership::checkFnValueHolderStore(const ast::AssignmentStmt& as) {
+    if (as.op != ":=" || !as.target || !as.value) return;
+
+    // The destination: a PROPERTY slot or a declared INDEXER slot. A FIELD is
+    // §28.3's own store (and a `scoped` field is excepted from the holder list
+    // altogether); a built-in COLLECTION slot is §28.11's.
+    std::string slotName;
+    bool slotIsIndexer = false;
+    if (const auto* id =
+            dynamic_cast<const ast::IdentifierExpr*>(as.target.get())) {
+        // The BARE property form: `P := f` inside the declaring type (§23.1's
+        // auto-property, §23.3's block-form setter — the assignment, not the
+        // accessor form).
+        if (!dynamic_cast<sema::PropertySymbol*>(ctx_.exprSymbol(*id)))
+            return;
+        slotName = std::string(id->name);
+    } else if (const auto* ma =
+                   dynamic_cast<const ast::MemberAccessExpr*>(as.target.get())) {
+        // `obj.P := f` — the qualified property form. A FIELD is not this
+        // rule's site (§28.3's borrowed-field-store rule judges it).
+        if (!dynamic_cast<sema::PropertySymbol*>(ctx_.exprSymbol(*ma)))
+            return;
+        slotName = std::string(ma->member);
+    } else if (const auto* ix =
+                   dynamic_cast<const ast::IndexExpr*>(as.target.get())) {
+        // `obj[i] := f` — a declared INDEXER. A built-in collection's index
+        // resolves to no user PropertySymbol (or to one that is not an
+        // indexer), so it is not this rule's site (§28.11's collection slot
+        // store is).
+        const auto* ps =
+            dynamic_cast<sema::PropertySymbol*>(ctx_.exprSymbol(*ix));
+        if (!ps || !ps->isIndexer) return;
+        slotIsIndexer = true;
+    } else {
+        return;
+    }
+
+    // §28.3.8: "the store keys on the ASSIGNED VALUE's static type,
+    // nullability stripped" — the slot's own declared type is NOT the test
+    // ("whatever its declared type"): a property declared `Object` is a
+    // function-typed holder at a store of a function value, and so is one
+    // declared at a function type.
+    const sema::TypeRef* vt = ctx_.exprType(*as.value);
+    if (!vt || vt->kind != sema::TypeRef::Kind::Function) return;
+
+    // The source set: §28.3's borrow-source reader — the same authority the
+    // field twin uses. It names the source whose lifetime ends with this
+    // scope; the sink rule rejects a store of a value that carries one.
+    sema::Symbol* src =
+        ownedLocalBorrowSource(*as.value, OwnedSourceKinds::LocalOrOwnedParam);
+    if (!src) return;
+
+    std::string why;
+    const ast::IdentifierExpr* cap = fnValueSourceCapture(*as.value, why);
+    if (!cap || ctx_.exprSymbol(*cap) != src) {
+        // The §28.3.8 source-set reader names a different capture (or none):
+        // name the source §28.3's borrow-source reader resolved.
+        why = std::string("it carries the borrow of `") +
+              std::string(src->name) +
+              "`, whose source is disposed at the end of this scope";
+        cap = nullptr;
+    }
+    const std::string slot =
+        slotIsIndexer
+            ? std::string("the indexer")
+            : (std::string("the property `") + slotName + "`");
+    report(
+        Severity::Error, cap ? cap->span.begin : as.span.begin,
+        std::string("a capture-bearing function value may not be stored in ") +
+        slot + " — " + why +
+        ", and a property or indexer slot assigned a function value admits "
+        "only a capture-free function value (§28.3.8: a function value read "
+        "back from a property or an indexer carries the empty source set, so "
+        "the closure would outlive the source it borrowed — use-after-dispose; "
+        "copy the data the closure needs into a value it can capture, or keep "
+        "the closure from escaping) (§28.3.8 *Function-typed holders* / "
+        "§28.3, v0.361)");
 }
 
 // §28.11 (issue #780): an owning inline-array slot `a[i]`. See the header for
