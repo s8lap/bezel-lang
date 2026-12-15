@@ -48,6 +48,7 @@
 
 using bezel::test::JitResult;
 using bezel::test::runAot;
+using bezel::test::runAotCheckedDisposal;
 
 namespace {
 
@@ -152,6 +153,35 @@ BEZEL_TEST(record_chain_fresh_producer_reject_4095,
 // `recordMovesInArgs`/`isImplicitOwned` machinery (which already admits the
 // borrow). This is the #4095 scope pin — the rule is RECORD-specific, not
 // "every constructor with a chain".
+//
+// §28.2 CHECKED DISPOSAL MODE (§28.3.8's field-store bullet, clause 3, and
+// §28.15's *Bound*): the class instance's `Extra` field holds a BORROW of the
+// chain argument, and the chain argument is a FRESH PRODUCER — an unbound
+// owned temporary whose [K8](#sec-kernel-k8) boundary is the `new C4095Ctor()`
+// full expression. §28.3.8's clause 3 admits that at the CALL ("an unbound
+// owned temporary ... passed to a plain parameter that the callee stores ...
+// is admitted at the call") and records it as a [K4.3](#sec-kernel-k4) trust
+// admission whose BACKSTOP is K4.1's disposed flag: "Neither source is
+// lifetime-extended: the temporary is disposed at its [K8] boundary ... and a
+// member access through the stored borrow after that point is the backstop's
+// fault". So the field read `c.Extra.Count` MUST raise
+// `DisposedAccessException` in checked disposal mode — it must NOT read the
+// freed block.
+//
+// THIS ROW THEREFORE RUNS IN CHECKED DISPOSAL MODE (`runAotCheckedDisposal`,
+// exactly `bezelc --checked-disposal`), and PINS that deterministic fault.
+// It previously ran under the plain `runAot` oracle, which is UNCHECKED
+// (release) mode — where §28.2 makes "use of a disposed instance" undefined
+// behaviour — and read the freed block: the whole-suite ASan sweep
+// (`BEZEL_AOT_FORCE_SANITIZE=address`) reported a heap-use-after-free in this
+// PASSING row (read in `main`, free and allocation both in
+// `bz$M.C4095Ctor$ctor.2` — the constructor's own frame-end release of the
+// chain temporary). The compiler's behaviour was CORRECT in both modes
+// (MEASURED: `bezelc --checked-disposal` on this program raises
+// `System.DisposedAccessException`, exit 70; `bezelc --sanitize=address`
+// reports the UAF; `bezelc --sanitize=address --checked-disposal` reports
+// NEITHER) — the row was running an undefined program, and the deterministic
+// mode is the one that says what the language says.
 // =========================================================================
 BEZEL_TEST(record_chain_fresh_producer_reject_4095,
            class_chain_new_into_borrow_field_accepted) {
@@ -168,10 +198,19 @@ BEZEL_TEST(record_chain_fresh_producer_reject_4095,
         "end C4095Ctor; "
         "class Program4095C "
         "  public static method Main(): int "
-        "    var c := new C4095Ctor(); return c.Extra.Count; "
+        "    var c := new C4095Ctor(); "
+        "    try "
+        "      Console.WriteLine(c.Extra.Count); "
+        "      return 0; "
+        "    catch DisposedAccessException => "
+        "      do "
+        "        Console.WriteLine(\"caught\"); "
+        "        return 1; "
+        "      end "
+        "    end; "
         "  end Main; "
         "end Program4095C;";
-    auto r = runAot(src);
+    auto r = runAotCheckedDisposal(src);
     // No §9.7 reject — the class shape is admitted by `recordMovesInArgs`
     // (the chain target's `w: W4095C` parameter takes a borrow, the class
     // instance's `Extra` field is the borrow's destination, and the class
@@ -180,6 +219,15 @@ BEZEL_TEST(record_chain_fresh_producer_reject_4095,
     // shape is a separate question (#1020's class-side rule, etc.); the
     // #4095 check is strictly a no-op for non-record types.
     BEZEL_EXPECT_FALSE(hasError(r, "fresh producer"));
+    // §28.2's checked-mode backstop: the field read through the escaped
+    // borrow raises `DisposedAccessException` deterministically — the K4.1
+    // flag the §28.3.8 clause-3 trust admission names as its safety net.
+    // The catch arm prints "caught", so the stdout oracle says the DISPOSED
+    // ACCESS was the fault that was caught (the house idiom, as in
+    // `checked_disposal_stringbuilder_10390_test.cpp`).
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 1);
+    BEZEL_EXPECT_EQ(r.stdoutText, std::string("caught\n"));
 }
 
 // =========================================================================
