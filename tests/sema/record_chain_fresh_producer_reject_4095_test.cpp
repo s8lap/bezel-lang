@@ -54,9 +54,22 @@ namespace {
 
 // True iff SOME diagnostic contains `sub`. Never assert on the coarse
 // `hasErrors()` alone (LANE_RULES §3) — pin the specific message text.
+//
+// The severity filter is REQUIRED, not decorative: the AOT harness populates
+// `r.diagnostics` ONLY on a compile/link reject, a crash/timeout, a fired
+// sanitizer report or a signal — so on a program that COMPILES, a Warning or
+// Note never reaches `r.diagnostics` at all (see #3138). A predicate that
+// matches ANY severity therefore claims coverage it cannot have, and the
+// house's `check_vacuous_tests --strict` classifies it as VACUOUS. Filtering
+// on `Severity::Error` makes the predicate REJECT-ONLY — which is exactly
+// what these rows assert, since §9.7's reject is an Error-severity
+// diagnostic. This is the house's own pattern (see
+// `tests/support/ownership_support.hpp`'s `hasErrorMessage` and the sibling
+// sema files, e.g. `tests/sema/abstract_indexer_generic_key_6308_test.cpp`).
 bool hasError(const JitResult& r, const char* sub) {
     for (const auto& d : r.diagnostics.diagnostics())
-        if (d.message.find(sub) != std::string::npos) return true;
+        if (d.severity == bezel::Severity::Error &&
+            d.message.find(sub) != std::string::npos) return true;
     return false;
 }
 
