@@ -34953,11 +34953,25 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
         // The method's OWN type arguments are spelled in the caller's
         // scope: under a bound-receiver environment they resolve
         // against the saved caller maps, as lowerCallDispatch does.
+        // fix #10651 (§14.1 / §7.5 / §26.5, v0.361): the VALUE-receiver arm
+        // resolves the call site's own type arguments in the CALLER's scope
+        // too — exactly as the `.` spelling does (lowerCallDispatch's
+        // `applyMethodGenericSubst(call, ms, &savedSubst, &savedSemaTy)`) and
+        // as this function's own bound-receiver arm does. Without it the
+        // method's own type argument, spelled with the CALLER's type
+        // parameter (`e?.Pick<T>(u)` inside `D<T>`), was resolved against the
+        // VALUE TYPE's own parameter map — the map `installNcValueSubst()`
+        // installed — where the caller's parameter is not bound, so it stayed
+        // the erased i32 placeholder: the result was typed at i32 where the
+        // caller's `T` said a pointer, and the enclosing `return` returned the
+        // `{i8, i32}` carrier where the function's `T?` says a pointer
+        // ("Function return type does not match operand type of return inst!",
+        // issue #10651).
         if (ncMdOwnTypeParams)
-            ncBoundRecv ? applyMethodGenericSubst(call, ms,
-                                                  &savedShapeSubst,
-                                                  &savedShapeSema)
-                        : applyMethodGenericSubst(call, ms);
+            (ncBoundRecv || ncValueRcvTy)
+                ? applyMethodGenericSubst(call, ms, &savedShapeSubst,
+                                          &savedShapeSema)
+                : applyMethodGenericSubst(call, ms);
         if (auto* specFnTy = methodFnType(ms))
             retTy = specFnTy->getReturnType();
         genericSubst_ = std::move(savedShapeSubst);
@@ -35766,9 +35780,13 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
     // (`Get(x: T): T` of `R<T>`), so the call runs the value type's
     // instantiation (T := string), exactly as the `.` spelling does (#10253).
     installNcValueSubst();
-    ncBoundRecv ? applyMethodGenericSubst(call, ms, &savedNcSubst,
-                                          &savedNcSemaTy)
-                : applyMethodGenericSubst(call, ms);
+    // fix #10651 (§14.1 / §7.5 / §26.5, v0.361): the VALUE-receiver arm
+    // resolves the call site's own type arguments in the CALLER's scope —
+    // the `.` spelling's own discipline (lowerCallDispatch) and this
+    // function's bound-receiver arm's. See the shape block's own comment.
+    (ncBoundRecv || ncValueRcvTy)
+        ? applyMethodGenericSubst(call, ms, &savedNcSubst, &savedNcSemaTy)
+        : applyMethodGenericSubst(call, ms);
     pendingMethodCallExpr_ = &call;  // fix #6779: see lowerCall
     // fix #7538: the `?.` twin of lowerCallDispatch's call-site zero-store
     // (see `markMoveOnlyChoiceArgsMovedFrom`); this block runs on the
