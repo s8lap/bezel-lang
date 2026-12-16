@@ -335,6 +335,46 @@ explicitCallTypeArgs(const ast::Expr* callee) {
     return nullptr;
 }
 
+// fix #10738 (§12.7/§17.4, v0.361): the identity of a TYPE ARGUMENT of a
+// value builtin — the generic builtins (`Span<T>`, `ArraySpan<T>`) name their
+// element type, and two builtins that differ only there are DIFFERENT types.
+static bool sameTypeArg10738(const TypeRef* a, const TypeRef* b) {
+    if (!a || !b) return a == b;
+    if (a->kind != b->kind) return false;
+    switch (a->kind) {
+    case TypeRef::Kind::Primitive: return a->primitive == b->primitive;
+    case TypeRef::Kind::Named:
+        // A user-declared type is identified by its declaration; a
+        // declaration-less one (a built-in, or an unresolved name) by its
+        // head spelling.
+        if (a->declaration || b->declaration)
+            return a->declaration == b->declaration;
+        return a->headName() == b->headName();
+    default: return true;
+    }
+}
+
+// fix #10738 (§12.7/§17.4, v0.361): are two Named type refs the SAME stdlib
+// value builtin?
+//
+// A value builtin carries NO `ast::TypeDecl`: the DECLARATION-LESS Named ref
+// (#1463 — the shape a `Guid`-annotated local, parameter or field has) and
+// the synthetic class symbol (`SemaContext::builtinClassSym`) name the SAME
+// built-in, so the declaration cannot decide the identity. The NAME does —
+// and the type ARGUMENTS refine it.
+static bool sameValueBuiltin10738(const TypeRef* a, const TypeRef* b) {
+    // One side a built-in, the other a user-declared type: never the same.
+    if (isStdlibValueBuiltinType(a) != isStdlibValueBuiltinType(b))
+        return false;
+    if (exprsNamedTypeSimpleName(a) != exprsNamedTypeSimpleName(b))
+        return false;
+    if (a->genericArgs.size() != b->genericArgs.size()) return false;
+    for (std::size_t i = 0; i < a->genericArgs.size(); ++i)
+        if (!sameTypeArg10738(a->genericArgs[i], b->genericArgs[i]))
+            return false;
+    return true;
+}
+
 // fix #5175 (§12.7/§17.4, v0.310/#5157): is `r` a concrete value type for the
 // "value type other than its own" rule — a primitive (not string/Object), the
 // unit type, an inline array, or a record/enum/choice declaration? The
@@ -350,10 +390,39 @@ static bool concreteValueTyped5175(const TypeRef* r) {
     case TypeRef::Kind::InlineArray:
         return true;
     case TypeRef::Kind::Named:
-        return r->declaration &&
-               (r->declaration->kind == ast::TypeDeclKind::Record ||
-                r->declaration->kind == ast::TypeDeclKind::Enum ||
-                r->declaration->kind == ast::TypeDeclKind::Choice);
+        if (r->declaration &&
+            (r->declaration->kind == ast::TypeDeclKind::Record ||
+             r->declaration->kind == ast::TypeDeclKind::Enum ||
+             r->declaration->kind == ast::TypeDeclKind::Choice))
+            return true;
+        // fix #10738 (§12.7/§17.4, v0.361): a STDLIB VALUE BUILTIN is a
+        // RECORD (stdlib §2.5 — DateTime/TimeSpan/DateOnly/TimeOnly, §2.6 —
+        // Guid, §6.1 — CancellationToken, §9.8 — Range, §10.0 — IntPtr /
+        // UIntPtr), so it is a VALUE type — but the compiler models it as a
+        // DECLARATION-LESS Named ref (#1463), which the record/enum/choice
+        // arm above cannot see. The own-type rule therefore never reached a
+        // value builtin: `g is DateTime` over a `Guid` was ADMITTED and
+        // answered `false` at runtime (issue #10738). `isStdlibValueBuiltin
+        // Type` is the house's own discriminator (SemaContext.hpp) and
+        // excludes a USER type of the same name (#5272).
+        //
+        // fix #10738 (follow-up, MEASURED): a TYPE PARAMETER is never a
+        // concrete value type. §12.7: "A test in which a **type parameter**
+        // stands on either side — a carrier `v: T` or `v: T?`, or a target
+        // `T` — is decided **per instantiation** (§3.6 rule 2), and the
+        // rejection above is not re-applied through a substitution", and the
+        // own-type rule's target is "a value type … that is not a type
+        // parameter". The base predicate excluded a type parameter by SHAPE
+        // (a Named with no declaration); the value-builtin arm above reads
+        // the NAME, so a parameter spelled `Guid` would be read as the
+        // built-in — MEASURED: `class Box<Guid>` + `v is DateTime` was
+        // REFUSED by the value-builtin arm and is ADMITTED on the base. The
+        // resolver's own record decides it: `isResolvedTypeParam()` is the
+        // spelling's binding to a type parameter of the scope it was resolved
+        // in (§14.1; #6530's record, #8213's tri-state), by ORIGIN, not by
+        // name — the same discriminator the substitution walker uses.
+        if (r->isResolvedTypeParam()) return false;
+        return isStdlibValueBuiltinType(r);
     default:
         return false;
     }
@@ -367,7 +436,14 @@ static bool valueTypeMismatch5175(const TypeRef* op, const TypeRef* tt) {
     if (op->kind != tt->kind) return true;
     switch (op->kind) {
     case TypeRef::Kind::Primitive: return op->primitive != tt->primitive;
-    case TypeRef::Kind::Named: return op->declaration != tt->declaration;
+    case TypeRef::Kind::Named:
+        // fix #10738 (§12.7/§17.4, v0.361): a value builtin has no
+        // declaration to compare — the NAME decides (with the type arguments
+        // refining it). A user-declared value type is decided by its
+        // declaration, as before.
+        if (isStdlibValueBuiltinType(op) || isStdlibValueBuiltinType(tt))
+            return !sameValueBuiltin10738(op, tt);
+        return op->declaration != tt->declaration;
     case TypeRef::Kind::Unit: return false;
     case TypeRef::Kind::InlineArray:
         return op->arrayOwned != tt->arrayOwned ||
