@@ -4293,7 +4293,8 @@ void Emitter::emitReclaimBlock(llvm::Value* obj, bool cdMayFree) {
 // unconditionally: over a `string` it would read the DATA POINTER as a
 // vtable and call through it (a wild jump), and over a box it would reclaim
 // a block the box's own refcounted rule owns.
-void Emitter::emitObjectSlotDisposal(llvm::Value* obj, bool cdFreeEligible) {
+void Emitter::emitObjectSlotDisposal(llvm::Value* obj, bool cdFreeEligible,
+                                     llvm::Value* nullOnDispose) {
     if (!obj) return;
     auto* contBB = llvm::BasicBlock::Create(llvm_, "objslot.cont",
                                             currentFn_);
@@ -4370,6 +4371,9 @@ void Emitter::emitObjectSlotDisposal(llvm::Value* obj, bool cdFreeEligible) {
             // A CLASS INSTANCE: its own idempotent Dispose (§28.4) and the
             // reclaim — the shape every class-typed owned slot uses.
             emitDisposeAndReclaim(obj, cdFreeEligible);
+            if (nullOnDispose)   // fix #10265: see the declaration
+                builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()),
+                                     nullOnDispose);
             builder_.CreateBr(contBB);
             builder_.SetInsertPoint(rootBB);
             // The `Object` ROOT class: a trivial-dispose class (§28.9 — no
@@ -4393,6 +4397,9 @@ void Emitter::emitObjectSlotDisposal(llvm::Value* obj, bool cdFreeEligible) {
                 builder_.CreateCondBr(isObj, reclaimBB, skipBB);
                 builder_.SetInsertPoint(reclaimBB);
                 emitReclaimBlock(obj);
+                if (nullOnDispose)   // fix #10265: see the declaration
+                    builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()),
+                                         nullOnDispose);
                 builder_.CreateBr(contBB);
                 builder_.SetInsertPoint(skipBB);
                 // A §8.6 box: runtime-managed — the discharge disposes NOTHING
@@ -4408,6 +4415,9 @@ void Emitter::emitObjectSlotDisposal(llvm::Value* obj, bool cdFreeEligible) {
             }
         } else {
             emitDisposeAndReclaim(obj, cdFreeEligible);
+            if (nullOnDispose)   // fix #10265: see the declaration
+                builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()),
+                                     nullOnDispose);
             builder_.CreateBr(contBB);
         }
     }
@@ -13351,6 +13361,17 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
         // this Disposal entry (safe leak direction). The null state fallback is
         // the pre-#2960 unconditional form, retained defensively.
         if (it->boxRelease) {
+            // fix #10265 (§27.5 / §28.9, v0.361): a CAPTURED local's entry.
+            // `rebindDisposalSlot` re-points every entry of a captured local
+            // at its CELL HOLDER, so `it->slot` here holds the CELL POINTER,
+            // not the box; releasing it as a box is never right ("refcount
+            // over-release (box)" once the capture-cell free is deferred past
+            // this entry, #10161's review). The box in a capture cell is the
+            // §27.5 env destructor's to release (#672 / #10120), so the entry
+            // has nothing to do. It stays registered: its state bit is still
+            // read as the slot's "holds a box" fact
+            // (`objectSlotHeldByRuntimeRelease`).
+            if (cellVars_.count(it->slot)) continue;
             if (!it->boxReleaseState) {
                 llvm::Value* b =
                     builder_.CreateLoad(ptrTy(), it->slot, "box.rel");
@@ -13880,6 +13901,27 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
                         objectSlotHeldByRuntimeRelease(it->slot, &scope))
                     isNull = builder_.CreateOr(isNull, held, "unwind.skip");
             }
+            // fix #10265: the slot is a lambda capture's CELL HOLDER (§27.5).
+            const bool captureCellSlot =
+                it->objectSlotDispose && cellVars_.count(it->slot) != 0;
+            // fix #10265 (§28.3 Adoption / §27.5, v0.361): the cell is shared
+            // with a closure, which may have WRITTEN it. What a closure wrote
+            // is not the scope's (§28.3 adopts the scope's own store), and
+            // the env destructor that ran earlier in this pass may already
+            // have released it (a box, #672), so even reading its header is a
+            // use-after-free (MEASURED under valgrind, `var o: Object? := 3;
+            // var f := lambda() => do o := 4; end; o := new Foo(k); f();`
+            // then a throw: "Invalid read ... free'd by bz_box_release ... by
+            // bz$lam$0$envdtor"). Act only while the cell still holds the
+            // pointer the declaring scope last stored (`adoptShadow`, a
+            // pointer compare). The instance the scope adopted is disposed by
+            // nobody else, so a match is never a reused address.
+            if (captureCellSlot && it->adoptShadow) {
+                llvm::Value* mine = builder_.CreateLoad(
+                    ptrTy(), it->adoptShadow, "adopt.shadow");
+                isNull = builder_.CreateOr(
+                    isNull, builder_.CreateICmpNE(obj, mine), "unwind.notmine");
+            }
             auto* dispBB = llvm::BasicBlock::Create(llvm_, "unwind.dispose",
                                                     currentFn_);
             auto* contBB = llvm::BasicBlock::Create(llvm_, "unwind.cont",
@@ -13939,12 +13981,22 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
                 // runtime-managed value (a §8.6 box, a `string`, a function
                 // value) disposes nothing (§28.1: "the discharge points
                 // disposing nothing for it"). See emitObjectSlotDisposal.
-                emitObjectSlotDisposal(obj);
+                //
+                // fix #10265 (§27.5 / §28.9, v0.361): a CAPTURE CELL is
+                // emptied only when the discharge DISPOSED its content. A box
+                // a closure wrote into the cell (not the scope's: the scope's
+                // own box is skipped above through the `held` bit) belongs to
+                // the §27.5 env destructor, and an env that outlives this
+                // discharge (a closure kept in an enclosing block) still
+                // releases it there — emptying the cell lost that release.
+                emitObjectSlotDisposal(obj, /*cdFreeEligible=*/false,
+                                       captureCellSlot ? addr : nullptr);
             } else {
                 emitDisposeAndReclaim(obj);
             }
-            builder_.CreateStore(
-                llvm::ConstantPointerNull::get(ptrTy()), addr);
+            if (!captureCellSlot)
+                builder_.CreateStore(
+                    llvm::ConstantPointerNull::get(ptrTy()), addr);
             builder_.CreateBr(contBB);
             builder_.SetInsertPoint(contBB);
             continue;

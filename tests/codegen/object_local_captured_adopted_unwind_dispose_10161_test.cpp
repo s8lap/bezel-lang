@@ -60,6 +60,13 @@
 // fix-forward). Rows 1-5 — the closure READS the captured local, so the cell
 // holds the adopted instance, which the env destructor leaves alone — are
 // unchanged.
+//
+// fix #10265 (§27.5 / §28.3 / §28.9, v0.361): that exclusion is GONE. The
+// over-release it avoided was the scope's `boxRelease` entry releasing the
+// capture CELL POINTER (rebound onto the cell holder), which is no longer
+// emitted for a cell holder; the closure-write cell now gets the discharge
+// too (tests/codegen/object_local_closure_written_cell_adopted_unwind_10265_test.cpp).
+// Row 6 stays: it is the shape that must still not over-release.
 
 #include <iostream>
 #include <string>

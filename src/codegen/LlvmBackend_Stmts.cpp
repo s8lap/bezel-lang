@@ -3456,6 +3456,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                         }
                     }
                     llvm::StoreInst* si = builder_.CreateStore(rhs, addr);
+                    recordAdoptShadowStore(*as->target, rhs);   // fix #10265
                     if (protoStaticOld) emitClosureRelease(protoStaticOld);
                     if (protoRecOld) emitClosureRelease(protoRecOld);
                     // fix #6566 (§28.11 *The element slot policy*, v0.357):

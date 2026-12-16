@@ -3544,6 +3544,14 @@ private:
         // coerced to Object/interface is never mistaken for a box. Null for the
         // legacy unconditional form (kept as a defensive fallback).
         llvm::AllocaInst* boxReleaseState = nullptr;
+        // fix #10265 (§28.3 / §27.5, v0.361): for an `unwindOnly`
+        // `objectSlotDispose` entry (registerUnwindOwnedLocal), an entry-block
+        // alloca holding the LAST pointer the declaring scope stored into the
+        // local. When the local is a lambda capture's cell holder, a closure
+        // may have overwritten the cell (and the env destructor may have
+        // released what it wrote); the discharge then skips any content that
+        // is not the scope's own, without dereferencing it.
+        llvm::AllocaInst* adoptShadow = nullptr;
         // fix #2900 / §28.9 / §28.3 (v0.240): the `Object`-slot / string-borrow
         // twin of `boxRelease`. A non-escaping `var` Object/interface local
         // whose initializer was a bare string-typed identifier (one of
@@ -18545,6 +18553,12 @@ private:
     // and CauseChain helpers are called unconditionally).
     void emitReclaimBlock(llvm::Value* obj, bool cdMayFree = false);
 
+    // fix #10265 (§28.3 Adoption / §27.5, v0.361): a plain `:=` of the
+    // declaring body into a local whose `unwindOnly` `objectSlotDispose`
+    // entry carries an `adoptShadow` records the stored pointer there, so the
+    // unwind discharge of a lambda capture's cell holder can tell the scope's
+    // own content from a value a closure wrote into the cell.
+    void recordAdoptShadowStore(const ast::Expr& target, llvm::Value* stored);
     // fix #8118 (§28.1 / §8.1 / §28.5, v0.355): the discharge of an `owned`
     // slot whose DECLARED type is `Object` (or `Object?`) — a method
     // parameter or a field. The slot's value is not statically decidable
@@ -18579,7 +18593,15 @@ private:
     // in checked mode) — the owned-class LOCAL entries of #10068 pass the
     // value the plain class arm passed for the same slot, so routing them here
     // changes nothing for a class instance.
-    void emitObjectSlotDisposal(llvm::Value* obj, bool cdFreeEligible = false);
+    //
+    // fix #10265 (§27.5 / §28.9, v0.361): `nullOnDispose`, when given, is the
+    // slot address the caller wants emptied ONLY on the paths that disposed
+    // (a class instance, an array backing, an `Object` instance) — never on a
+    // runtime-managed value's path, which this discharge leaves to its own
+    // owner. The §28.3 unwind discharge of a CAPTURE CELL passes it: a box a
+    // closure wrote into the cell is the §27.5 env destructor's to release.
+    void emitObjectSlotDisposal(llvm::Value* obj, bool cdFreeEligible = false,
+                                llvm::Value* nullOnDispose = nullptr);
 
     // fix #10035 fix-forward / #10068 (§28.7 / §8.6 / §28.9, v0.361): does a
     // RUNTIME-MANAGED release arm own the value `slot` holds RIGHT NOW? An
@@ -25984,15 +26006,6 @@ private:
     std::unordered_set<const void*> adoptedObjectUnwindOk_;
     std::unordered_set<const void*> adoptedObjectUnwindBad_;
     bool adoptedObjectSafeStoreSource(const ast::Expr* e);
-
-    // fix #10161 fix-forward (§27.5 / §28.3 / §28.9, v0.361): a store source
-    // that is a §8.6 BOX or a `string` — a runtime-managed value (§28.1) whose
-    // release belongs to the §27.5 capture ENV DESTRUCTOR when the slot is a
-    // capture cell. The sibling of `adoptedObjectSafeStoreSource` (which
-    // admits null / box / string); this one answers "may the slot hold a
-    // runtime-managed value?", which is what decides whether the enclosing
-    // scope may ALSO discharge that slot. See collectUnwindIneligible.
-    bool adoptedObjectBoxStoreSource(const ast::Expr* e);
 
     // fix #10099 (§28.7, §28.3 *Adoption*, v0.361): the locals of the
     // function under emission whose slot can hold a LOAN — a store hands them
