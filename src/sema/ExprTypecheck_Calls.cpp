@@ -11768,9 +11768,9 @@ bool ExprTC::checkLinqCallbackFormal(const ast::CallExpr& ce,
     // parameter name and the operator's own name.
     const std::string what = std::string("argument `") + cb->param +
                               "` to call to `" + std::string(lc.member) + "`";
-    // fix #9862 (stdlib §5 / §27.3 / §14.5 phase 2 / §5.1 / §27.1.1,
-    // v0.361): THE §5 CALLBACK'S RETURN SLOT — the slot stdlib §5 FIXES
-    // for a PREDICATE — is judged here, for BOTH spellings of a callback.
+    // fix #9862 / #10579 (stdlib §5 / §27.3 / §14.5 phase 2 / §5.1 /
+    // §27.1.1, v0.361): THE §5 CALLBACK'S RETURN SLOT — the one slot
+    // stdlib §5 FIXES — is judged here, for BOTH spellings of a callback.
     //
     // THE DEFECT. The §5 operators carry NO MethodDecl and NO MethodSymbol
     // (the compiler provides them), so §22.5's `checkArgsAgainstParams`
@@ -11793,6 +11793,12 @@ bool ExprTC::checkLinqCallbackFormal(const ast::CallExpr& ce,
     // (malformed IR emitted)". The METHOD-REFERENCE spelling of the same
     // defect — `names.Where(string.Length)`, the type-qualified getter of
     // #9811 — failed the same way.
+    //
+    // MEASURED (issue #10579, verbatim): `a.SelectMany(lambda(x: int) => 5)`
+    // compiled clean (rc=0) and the program died with SIGSEGV (rc=139) —
+    // the flatten trampoline calls the selector through a `ptr`-returning
+    // prototype and casts the returned `i32` to a `bz_lazy_t*`.
+    //
     // THE RULE. §27.3 *Admission at a target-typed non-call position*: "at
     // a call argument the same check applies to the slot after §14.5's
     // substitution — the body is typed, and its inferred return type must
@@ -11807,19 +11813,28 @@ bool ExprTC::checkLinqCallbackFormal(const ast::CallExpr& ce,
     // reference, is typed at the site: its body's inferred return type
     // converts to the target's return slot under §5.1".
     //
-    // THE SLOT stdlib §5 FIXES for a predicate: `predicate: (T) -> bool` —
-    // the return slot is FIXED to `bool`, and every predicate-taking
-    // operator inherits it (`Where`, `Any`, `All`, `Count`,
-    // `First`/`Last`/`Single` and their `*OrNull` forms, `TakeWhile`,
-    // `SkipWhile`). Nothing converts to `bool` under §5.1 ("Between
-    // integers and `bool`" is never implicit), so the slot admits the
-    // `bool` return type and nothing else.
+    // THE TWO SLOTS stdlib §5 FIXES (and the ones it does not):
+    //
+    //   * `predicate: (T) -> bool` — the return slot is FIXED to `bool`,
+    //     and every predicate-taking operator inherits it (`Where`, `Any`,
+    //     `All`, `Count`, `First`/`Last`/`Single` and their `*OrNull`
+    //     forms, `TakeWhile`, `SkipWhile`). Nothing converts to `bool`
+    //     under §5.1 ("Between integers and `bool`" is never implicit),
+    //     so the slot admits the `bool` return type and nothing else;
+    //   * `SelectMany<U>(selector: (T) -> IEnumerable<U>): IEnumerable<U>` —
+    //     the return slot is `IEnumerable<U>` with U still FREE, so §14.5
+    //     phase 2's UNIFICATION binds U from the selector's own return type:
+    //     the return type must REACH an `IEnumerable` instantiation (stdlib
+    //     §4.12) — the shared recognizer `linqSourceElementType` answers
+    //     exactly that question — and a return type that reaches none (an
+    //     `int`, a `bool`, a record) leaves U unbound, which makes the
+    //     candidate inapplicable.
     //
     // The slots stdlib §5 leaves INFERRED from the callback (`Select<U>`'s
-    // U, `OrderBy<TKey>`'s TKey, `Sum`/`Min`/`Max`'s U, `SelectMany<U>`'s
-    // U, `Zip`'s R, `ToDictionary`'s TKey/TValue, `GroupBy`'s TKey) are
-    // NOT judged: the callback's own return type IS that slot, so there is
-    // nothing to compare (the #10572 arm's own note).
+    // U, `OrderBy<TKey>`'s TKey, `Sum`/`Min`/`Max`'s U, `Zip`'s R,
+    // `ToDictionary`'s TKey/TValue, `GroupBy`'s TKey) are NOT judged: the
+    // callback's own return type IS that slot, so there is nothing to
+    // compare (the #10572 arm's own note).
     //
     // THE VERDICT is computed here and REPORTED below: a FORMED value is
     // reported at once (no house check runs for it — the gate below admits
@@ -11847,6 +11862,29 @@ bool ExprTC::checkLinqCallbackFormal(const ast::CallExpr& ce,
                         "return type against it: it must equal it or "
                         "implicitly convert to it, and no §5.1 conversion takes `" +
                         spellTypeRefForDiag(ret) + "` to `bool` (§5.1, §27.3)";
+            } else if (cb->formal ==
+                       bezel::sema::LinqCallbackFormal::SequenceSelector) {
+                // The slot is `IEnumerable<U>` with U still FREE, so the
+                // question is not a conversion but §14.5 phase 2's
+                // unification: the callback's return type must reach an
+                // `IEnumerable` instantiation, and the shared recognizer
+                // `linqSourceElementType` (the one the lambda-parameter
+                // seeding and the `SelectMany` result-element read use) is
+                // what answers that question — so this site and those two
+                // cannot drift apart.
+                if (!linqSourceElementType(ret))
+                    returnSlotFailure =
+                        std::string("the ") + what + " has a return type `" +
+                        spellTypeRefForDiag(ret) +
+                        "` that does not agree with the target function type's "
+                        "return slot `IEnumerable<U>` — stdlib §5 declares that "
+                        "slot as `IEnumerable<U>` (`" +
+                        std::string(lc.member) + "(" + cb->param +
+                        ": (T) -> IEnumerable<U>)`), and §14.5 phase 2 binds "
+                        "`U` from the callback's own return type: a return type "
+                        "that reaches no `IEnumerable` instantiation leaves "
+                        "`U` unbound, so the call is inapplicable (§14.5, "
+                        "§5.1)";
             }
         }
     }
@@ -11912,6 +11950,21 @@ bool ExprTC::checkLinqCallbackFormal(const ast::CallExpr& ce,
             // `selector: (T) -> U` / `key: (T) -> TKey` — U / TKey is
             // INFERRED from the callback, so the return slot is the
             // callback's own return type and there is nothing to judge there.
+            formal->funcParams.push_back(elemSlot);
+            formal->funcReturn = argTy->funcReturn;
+            break;
+        }
+        case bezel::sema::LinqCallbackFormal::SequenceSelector: {
+            // `SelectMany<U>(selector: (T) -> IEnumerable<U>): IEnumerable<U>`
+            //
+            // The declared return slot is `IEnumerable<U>` with U still FREE
+            // — §14.5 phase 2's unification binds U from the selector's own
+            // return type — so the slot is the selector's return type once
+            // that type reaches an `IEnumerable` instantiation (which the
+            // return-slot judgment above has already required). The house
+            // check below compares the return slot only for an ALREADY-
+            // FORMED value (§27.1.1's return bullet) and skips it for a
+            // fresh lambda, so this slot is what the judgment above reads.
             formal->funcParams.push_back(elemSlot);
             formal->funcReturn = argTy->funcReturn;
             break;

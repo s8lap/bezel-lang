@@ -204,12 +204,26 @@ inline bool stdlibLinqMemberMatches(std::string_view name,
 // not judged here (that is a different question — which of the seven
 // overloads the selector's return selects — and this table does not answer
 // it).
+//
+// fix #9862 / #10579 (stdlib §5 / §27.3 / §14.5 phase 2 / §5.1, v0.361):
+// the RETURN slot is judged for the two shapes stdlib §5 FIXES it on — the
+// PREDICATE's `bool` and `SelectMany`'s `IEnumerable<U>` — and left alone
+// for the shapes stdlib §5 leaves INFERRED from the callback (`Select<U>`'s
+// U, `OrderBy<TKey>`'s TKey, `Sum`/`Min`/`Max`'s U, `Zip`'s R,
+// `ToDictionary`'s TKey/TValue, `GroupBy`'s TKey): there the callback's own
+// return type IS the slot, so there is nothing to compare.
 enum class LinqCallbackFormal {
     Predicate,  // (T) -> bool
     Selector,   // (T) -> U        — U is INFERRED from the callback
     Key,        // (T) -> TKey     — TKey is INFERRED from the callback
     Fold,       // (TAccum, T) -> TAccum
     Combine,    // (T, U) -> R     — R is INFERRED from the callback
+    // fix #9862 / #10579 (stdlib §5, v0.361): `(T) -> IEnumerable<U>` — the
+    // `SelectMany<U>` selector. U is INFERRED from the callback's return type
+    // (§14.5 phase 2's unification), but the return type must REACH an
+    // `IEnumerable` instantiation to bind it at all — so this shape has a
+    // RETURN slot to judge where `Selector`/`Key`/`Combine` do not.
+    SequenceSelector,  // (T) -> IEnumerable<U>
 };
 
 struct StdlibLinqCallback {
@@ -226,7 +240,7 @@ inline constexpr StdlibLinqCallback kStdlibLinqCallbacks[] = {
     // Projection — `Select<U>(selector: (T) -> U): IEnumerable<U>`,
     // `SelectMany<U>(selector: (T) -> IEnumerable<U>): IEnumerable<U>`
     {"Select", 1, 0, "selector", LinqCallbackFormal::Selector},
-    {"SelectMany", 1, 0, "selector", LinqCallbackFormal::Selector},
+    {"SelectMany", 1, 0, "selector", LinqCallbackFormal::SequenceSelector},
     // Quantifiers — `Any(predicate: (T) -> bool): bool`,
     // `All(predicate: (T) -> bool): bool`,
     // `Count(predicate: (T) -> bool): int`
