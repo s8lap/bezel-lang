@@ -11251,6 +11251,10 @@ bool Emitter::lowerPropertySet(const ast::Expr& target, const ast::Expr& value) 
                             continue;
                         }
                     }
+                    // fix #10761 (§5.1 / §15.4 / §15.1, v0.361): the ONE element conversion
+                    // (see lowerLocalDecl's inline-array literal arm, #10620).
+                    ev = coerceArrayElementToElementType(ev, propTy->arrayElement,
+                                                         cl->elements[i].get());
                     if (ev->getType() != elemTy &&
                         ev->getType()->isIntegerTy() &&
                         elemTy->isIntegerTy()) {
@@ -12153,6 +12157,10 @@ bool Emitter::lowerImportedPropertySet(const ast::Expr& target,
                             continue;
                         }
                     }
+                    // fix #10761 (§5.1 / §15.4 / §15.1, v0.361): the ONE element conversion
+                    // (see lowerLocalDecl's inline-array literal arm, #10620).
+                    ev = coerceArrayElementToElementType(ev, propTy->arrayElement,
+                                                         cl->elements[i].get());
                     if (ev->getType() != elemTy &&
                         ev->getType()->isIntegerTy() &&
                         elemTy->isIntegerTy()) {
@@ -22373,6 +22381,10 @@ bool Emitter::fillOmittedParamDefaults(
                                 "#1386");
                             continue;
                         }
+                        // fix #10761 (§5.1 / §15.4 / §15.1, v0.361): the ONE element conversion
+                        // (see lowerLocalDecl's inline-array literal arm, #10620).
+                        ev = coerceArrayElementToElementType(ev, formalTy->arrayElement,
+                                                             cl->elements[k].get());
                         if (ev->getType() != elTy &&
                             ev->getType()->isIntegerTy() &&
                             elTy->isIntegerTy()) {
@@ -23339,6 +23351,10 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
                                 "inline-array element in call argument — #1386");
                             continue;
                         }
+                        // fix #10761 (§5.1 / §15.4 / §15.1, v0.361): the ONE element conversion
+                        // (see lowerLocalDecl's inline-array literal arm, #10620).
+                        ev = coerceArrayElementToElementType(ev, pt->arrayElement,
+                                                             cl->elements[k].get());
                         if (ev->getType() != elTy &&
                             ev->getType()->isIntegerTy() &&
                             elTy->isIntegerTy()) {

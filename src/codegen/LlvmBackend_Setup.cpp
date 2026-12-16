@@ -13914,6 +13914,10 @@ void Emitter::emitStaticConstructorBody(sema::ConstructorSymbol* cs,
                         // fix #4467 (§8.6 / §15.1): see block comment above.
                         ev = boxForTarget(ev, elemSemaTy,
                                           cl->elements[i].get());
+                        // fix #10761 (§5.1 / §15.4 / §15.1, v0.361): the ONE element conversion
+                        // (see lowerLocalDecl's inline-array literal arm, #10620).
+                        ev = coerceArrayElementToElementType(ev, elemSemaTy,
+                                                             cl->elements[i].get());
                         if (ev->getType() != elemTy &&
                             ev->getType()->isIntegerTy() &&
                             elemTy->isIntegerTy()) {
@@ -15773,6 +15777,10 @@ void Emitter::emitOwnFieldInitSeq(const sema::TypeSymbol* t, llvm::Value* obj,
                             continue;
                         }
                     }
+                    // fix #10761 (§5.1 / §15.4 / §15.1, v0.361): the ONE element conversion
+                    // (see lowerLocalDecl's inline-array literal arm, #10620).
+                    ev = coerceArrayElementToElementType(ev, (fieldRt && fieldRt->kind == sema::TypeRef::Kind::InlineArray) ? fieldRt->arrayElement : nullptr,
+                                                         cl->elements[i].get());
                     if (ev->getType() != elemTy &&
                         ev->getType()->isIntegerTy() &&
                         elemTy->isIntegerTy()) {
@@ -78660,6 +78668,10 @@ llvm::Value* Emitter::lowerReturnCollectionLiteral(
                     continue;
                 }
             }
+            // fix #10761 (§5.1 / §15.4 / §15.1, v0.361): the ONE element conversion
+            // (see lowerLocalDecl's inline-array literal arm, #10620).
+            ev = coerceArrayElementToElementType(ev, targetTy->arrayElement,
+                                                 cl->elements[i].get());
             if (ev->getType() != elemTy && ev->getType()->isIntegerTy() &&
                 elemTy->isIntegerTy()) {
                 unsigned eb = ev->getType()->getIntegerBitWidth();
@@ -78780,6 +78792,10 @@ llvm::Value* Emitter::importedCollectionLiteralForFormal(
                 llvm::Value* ev = lowerCollectionElementAtTargetType(
                     *lit->elements[k], formalTy->arrayElement);
                 if (!ev) continue;
+                // fix #10761 (§5.1 / §15.4 / §15.1, v0.361): the ONE element conversion
+                // (see lowerLocalDecl's inline-array literal arm, #10620).
+                ev = coerceArrayElementToElementType(ev, formalTy->arrayElement,
+                                                     lit->elements[k].get());
                 if (ev->getType() != elemTy &&
                     ev->getType()->isIntegerTy() && elemTy->isIntegerTy()) {
                     unsigned eb = ev->getType()->getIntegerBitWidth();

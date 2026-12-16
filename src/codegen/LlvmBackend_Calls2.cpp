@@ -20338,6 +20338,10 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                                 llvm::Value* ev =
                                     lowerExpr(*argLit->elements[k]);
                                 if (!ev) continue;
+                                // fix #10761 (§5.1 / §15.4 / §15.1, v0.361): the ONE element conversion
+                                // (see lowerLocalDecl's inline-array literal arm, #10620).
+                                ev = coerceArrayElementToElementType(ev, formalTy->arrayElement,
+                                                                     argLit->elements[k].get());
                                 if (ev->getType() != elemTy &&
                                     ev->getType()->isIntegerTy() &&
                                     elemTy->isIntegerTy()) {

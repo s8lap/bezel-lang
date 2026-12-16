@@ -9897,6 +9897,10 @@ llvm::Value* Emitter::tryLowerChannelAndDomainCall(const ast::CallExpr& call) {
                                         "argument — #5359");
                                     continue;
                                 }
+                                // fix #10761 (§5.1 / §15.4 / §15.1, v0.361): the ONE element conversion
+                                // (see lowerLocalDecl's inline-array literal arm, #10620).
+                                ev = coerceArrayElementToElementType(ev, elemTy->arrayElement,
+                                                                     cl->elements[k].get());
                                 if (ev->getType() != elTy &&
                                     ev->getType()->isIntegerTy() &&
                                     elTy->isIntegerTy()) {
@@ -9976,6 +9980,10 @@ llvm::Value* Emitter::tryLowerChannelAndDomainCall(const ast::CallExpr& call) {
                                         "argument — #5359");
                                     continue;
                                 }
+                                // fix #10761 (§5.1 / §15.4 / §15.1, v0.361): the ONE element conversion
+                                // (see lowerLocalDecl's inline-array literal arm, #10620).
+                                ev = coerceArrayElementToElementType(ev, elemTy->arrayElement,
+                                                                     cl->elements[k].get());
                                 if (ev->getType() != elTy &&
                                     ev->getType()->isIntegerTy() &&
                                     elTy->isIntegerTy()) {

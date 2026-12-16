@@ -7099,6 +7099,10 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                                         *cl->elements[i], elemTy);
                                     if (!ev) continue;
                                 }
+                                // fix #10761 (§5.1 / §15.4 / §15.1, v0.361): the ONE element conversion
+                                // (see lowerLocalDecl's inline-array literal arm, #10620).
+                                ev = coerceArrayElementToElementType(ev, rt->arrayElement,
+                                                                     cl->elements[i].get());
                                 if (ev->getType() != elemTy &&
                                     ev->getType()->isIntegerTy() &&
                                     elemTy->isIntegerTy()) {
@@ -8957,6 +8961,10 @@ llvm::Value* Emitter::positionalParamDefaultValue(
                             "#1386");
                         continue;
                     }
+                    // fix #10761 (§5.1 / §15.4 / §15.1, v0.361): the ONE element conversion
+                    // (see lowerLocalDecl's inline-array literal arm, #10620).
+                    ev = coerceArrayElementToElementType(ev, litFldTy->arrayElement,
+                                                         cl->elements[k].get());
                     if (ev->getType() != elTy &&
                         ev->getType()->isIntegerTy() &&
                         elTy->isIntegerTy()) {
@@ -17907,6 +17915,10 @@ llvm::Value* Emitter::buildRecordValue(
                             continue;
                         }
                         ev = boxForTarget(ev, elemSemaTy, cl->elements[k].get());
+                        // fix #10761 (§5.1 / §15.4 / §15.1, v0.361): the ONE element conversion
+                        // (see lowerLocalDecl's inline-array literal arm, #10620).
+                        ev = coerceArrayElementToElementType(ev, elemSemaTy,
+                                                             cl->elements[k].get());
                         if (ev->getType() != elemTy &&
                             ev->getType()->isIntegerTy() &&
                             elemTy->isIntegerTy()) {
