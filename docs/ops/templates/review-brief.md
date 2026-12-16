@@ -4,7 +4,8 @@
 at the time (twelve now — the ratchet sweep is check 12) in every brief — the same problem
 `templates/fix-brief.md` fixes for producers. This file is the committed copy of the slots.*
 
-Copy this file, fill every slot, and dispatch it as the review lane's brief. **Do not restate a
+**Generate the brief with `scripts/lane_brief.py review …`** (it emits exactly these slots and points at
+the contracts; `--self-test` checks it carries no retired rule). By hand: copy this file, fill every slot, and dispatch it as the review lane's brief. **Do not restate a
 standing rule here** — `CLAUDE.md` and `docs/ops/review-contract.md` hold them, and the reviewer
 reads both before its first command. If this run overrides a standing rule, say so explicitly under
 *Run overrides*.

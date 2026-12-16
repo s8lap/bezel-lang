@@ -81,6 +81,9 @@ Run every check that applies, and quote what each one printed.
    conformance corpus*).
 9. **Areas.** Run the full `--area` of every area whose `src/` the fix touches, and quote the gtest
    `N passed, 0 failed, N total` line (not the lit discovered-tests count).
+   **The BASE arm comes from the shared staging build** (lane contract item 3b: `shared_build.sh
+   path --tree`, `agent_check.sh --use-shared auto`). Only the TIP arm, and a fail-without that
+   compiles the new rows against base `src/`, are built in your throwaway worktree.
    **Whole-area passes may come from the results cache** (lane contract item 3a). The cache
    serves a PASS only when the binary, `bezelc`, runtime, clean source tree, toolchain and env
    are byte-identical, so it hits only on the SAME build: a `--use-shared` build of the tip,

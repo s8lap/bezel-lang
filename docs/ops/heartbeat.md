@@ -32,8 +32,8 @@ report-and-stop.**
    already in `origin/main` by patch-id), so a marginal lane's work is ISSUE VERIFICATION:
    reproduce an OPEN issue on the shipping tree and return a DISPOSITION (still reproduces /
    already fixed / the repro is wrong / it needs an owner ruling).** **⇒ WHAT DID NOT CHANGE:
-   at most TWO lanes cold-build `--area codegen` at once; every lane brief carries the build
-   gate (`available` ≥ 6, then `-j 4`, never `-j 20`); dispatch in PAIRS WITH A STAGGER, never
+   at most TWO lanes cold-build `--area codegen` at once; lanes build with `--jobs 4` through
+   the jobserver and never poll it for free tokens (retired 2026-12-16); dispatch in PAIRS WITH A STAGGER, never
    the whole pool in one burst.** `CLAUDE.md`'s *Pools* bullet says 7. The `pool` row counts
    the DISTINCT lanes holding a live claim in the claims file. **A lane that dies counts as a
    slot that freed** — refill it in that same turn, do not wait for the next heartbeat.

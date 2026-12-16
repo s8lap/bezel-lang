@@ -462,7 +462,10 @@ removes one a reader holds.
   reviewers and verifiers that will run against it:
   `scripts/shared_build.sh publish` (default ref: `$BEZEL_STAGING_REF`, else
   `r30-c1`; `--ref R` for another, e.g. a review's BASE arm). It builds through
-  `dev_heavy.sh`, waits for 6 free jobserver tokens, and uses `-j 4`.
+  `dev_heavy.sh` with `-j 4`; the jobserver queues its compiles like any other build
+  (`BEZEL_SHARED_BUILD_MIN_TOKENS=N` restores the old wait for N free tokens, which never
+  returns under a saturated pool — measured R47 2026-12-16, 0/20 free with 56 waiting).
+  **Publish BEFORE a producer wave**: every reviewer's base arm waits on this build.
   `scripts/shared_build.sh ensure R` is the same but returns at once when R is
   already published; two lanes ensuring one sha build it once (the second
   waits on an flock). `path R` / `list` only look.
@@ -1390,6 +1393,23 @@ Rules:
 
 ### ⚠ THE BUILD GATE — AND THE COLD-BUILD STORM THAT KILLED FOUR LANES AT ONCE
 
+> **SUPERSEDED 2026-12-16 (R47, owner question: "Can't the jobserver serialise the builds without
+> the lanes checking anything?").** It can, and it already did when this rule was written:
+> `scripts/build_token.sh` has been CMake's compiler AND linker launcher since 2026-09-30
+> (`4b487747f`), so every compile and link takes a machine-wide token whoever runs it. The
+> lane-side poll below never lowered peak concurrency (a lane past the poll still takes tokens
+> one by one from the same pool of 20). Under a large pool it only adds latency: measured R47,
+> `available=0 held=20` with 56 compiles waiting, so every polling lane waited its full timeout
+> and then built anyway, with no queue order. **Kept:** `--jobs 4` per lane (one lane cannot
+> flood the queue), at most two cold `--area codegen` builds dispatched at once, pairs with a
+> stagger. **Retired:** the poll, in briefs and in `shared_build.sh` (default
+> `BEZEL_SHARED_BUILD_MIN_TOKENS=0`). The incident record below is kept as history. With
+> `--jobs N` every job takes a SHARED token (`build_token.sh` header: six concurrent `make -j4`
+> builds against a 20-token pool ran at most 20 compiles), so the box-wide bound is the token
+> count. If lanes die with `Terminated` and no `error:` lines, the lever is that count
+> (`jobserver_ctl.sh start N`, e.g. for memory), never a lane-side poll.
+
+
 **MEASURED 2026-11-04 00:26 (the R38 run).** Four lanes were dispatched at once; **all four
 cold-built at once**; the shared jobserver went to `available=0 held=20 builds=1 jobs=21`
 with 22–44 builder processes observed box-wide; **and all four lanes DIED.** The signature
@@ -1566,7 +1586,7 @@ by `git log -S`) / *the repro is wrong* (close as stale) / *the rule needs an ow
 (a spec-question, with the two readings quoted).
 
 **⇒ ⇒ ⇒ ⇒ ⇒ WHAT DID NOT CHANGE:** at most **two** lanes cold-build `--area codegen` at
-once; every lane brief carries the build gate (`available` ≥ 6, then `-j 4`, never `-j 20`);
+once; lanes build with `--jobs 4` and never poll the jobserver for free tokens (`build_token.sh` queues every compile and link; the poll was retired 2026-12-16);
 the coordinator dispatches in **pairs with a stagger**, never the whole pool in one burst; a
 lane that waits is alive; a lane that dies delivers nothing.
 
@@ -2137,3 +2157,24 @@ resolve. `narrow #N` is the partial-fix convention — but a closing keyword in 
 before assuming work is outstanding. An OPEN issue is not evidence the work is
 undone, and the open count is not a metric.
 
+
+
+## Appendix: CLAUDE.md bullets moved 2026-12-16
+
+*Moved verbatim from `CLAUDE.md` in R47 (owner request to review the committed docs for brief-related
+issues). Over R38–R46 these three bullets had accumulated each run's directive on top of the last:
+pool sizes of 5, 7 and 16 stated as current in one paragraph, run ends dated November, and the
+lane-side build poll, which contradicted CLAUDE.md's own build-toolchain rule. `CLAUDE.md` now states
+the standing rule; the history and its measurements are kept here unchanged.*
+
+### The gate-cadence bullet (as of `caba543b5`)
+
+- **One gate per run, near the end, carrying 100+ issue closures.** The haul is ACCUMULATED, not gated in small pieces (master-plan §6: *"ONE GATE CARRIES 60–100 ISSUE CLOSURES, NOT 5 … DO NOT GATE A SMALL ONE"*; the owner's directive of 2026-11-03 raises the floor to **100** and fixes the **count**: **one** gate, near the run's end). A run that is going to gate once anyway must not spend a ~50-minute cycle on a haul of 20. **⇒ Do not drain the pool to gate.** Keep the pool at its target and gate when the run ends. **⇒ THE RUN'S END IS 2026-11-07 02:00 NZDT (SATURDAY)** (the owner's directive of 2026-11-04 ~17:25: *"We aim to finish this run 2 am Saturday? Let's extend the run to end at that time"*; it supersedes the 2026-11-05 and 2026-11-06 ends. The R38-ext coordinator is a Claude Code session, and its heartbeat is a session CronCreate job, not the old `sch_…` schedule, which was deleted on handover). **⇒ THE EXTENSION IS A DURATION CHANGE ONLY: STILL ONE GATE, STILL 100+, STILL REFILL-TO-7 — A LONGER RUN MEANS MORE HAUL BEFORE THAT ONE GATE, NOT MORE GATES.** **⇒ R44 (2026-12-04, owner directive): THE RUN'S END IS 2026-12-07 16:36 NZDT (MONDAY)** (owner directive 2026-12-04 ~16:35 NZDT: 72 more hours — it supersedes the 2026-11-07 02:00 NZDT end recorded above). **⇒ R44 (2026-12-05, owner directive): THE GATE ALREADY RAN AND PUSHED — it PASSED both oracles and `origin/main` IS NOW `1c2c61064` (pushed 2026-12-05 19:59:12 NZDT) — so THIS RUN's "No gate, keep banking" answer of 2026-12-04 IS SUPERSEDED: THE REMAINING HAUL IS BANKED, NOT GATED, AND NEITHER A GATE NOR A PUSH HAPPENS AGAIN WITHOUT THE OWNER'S SAY-SO — AND THAT IS THIS RUN's OWNER DIRECTIVE, NOT A NEW RULE: a later run follows the standing one-gate-per-run cadence above unless its own owner says otherwise. LANES STILL NEVER GATE AND NEVER PUSH.** The R44 heartbeat is an OpenCode in-session **automation** (id `aut_245b6700e001TnKAlB6SmWuLwD`, `expires 2026-12-07T16:36:00+13:00`), not a CronCreate job and not an `sch_…` schedule.
+
+### The pool bullet (as of `caba543b5`)
+
+- Run a firm pool of **7 agents** (producers + reviewers; **R38-ext, owner directive 2026-11-04: 16 lanes = 10 Claude Code subagents (mostly Sonnet, some Haiku, Opus for harder fixes, Fable after two Opus refutations) + 6 OpenCode MiniMax-M3.1-Flash lanes, all under ONE Claude Code coordinator; the build budget below is unchanged**), refilled in the same turn a slot frees, **zero during a gate**. **The owner's directive of 2026-11-03: the pool is refilled EVERY TIME the agent count goes down — a slot that frees is refilled in that same turn, and a lane that dies counts as a slot that freed.** **⇒ THE POOL TARGET IS 7, RAISED FROM 5 (owner directive 2026-11-04 ~13:55: *"Raise the pool to 7, review-weighted"* — the pool had been 5 since 2026-11-03 ~23:05: *"reduce the pool to 5 agents. record this durably. now that you've been launching them effectively, we ran out temporarily. now it's good"*) ⇒ ⇒ ⇒ **THE 2026-11-03 DIRECTIVE WAS OVER-CORRECTION, NOT A HARD CEILING.** MEASURED 2026-11-04 13:51, the box at a 5-lane pool was at **~19–20 % CPU** (us+sy ≈ 4 of 20 cores), **19 of 20 jobserver tokens FREE**, **6 GB of 31 GB RAM used**, **85 GB of disk free**, **load 25 that was almost entirely D-state** (runnable 0–2, iowait 32–41 %) ⇒ THE LIMIT WAS NEVER CPU/RAM/DISK — IT WAS (a) the lane cap and (b) that **THE REVIEW QUEUE, NOT PRODUCTION, IS THE BOTTLENECK** (eight commits awaiting a verdict against four reviewer lanes, each verdict costing 1.5–3.5 h of whole-area runs). ⇒ ⇒ ⇒ **⇒ AT 7 LANES THE POOL IS WEIGHTED TOWARD REVIEW: READ-ONLY LANES (reviewers and issue-verifiers) ARE PREFERRED OVER PRODUCERS, BECAUSE A PRODUCER ONLY DEEPENS THE QUEUE A REVIEWER HAS TO DRAIN.** ⇒ ⇒ ⇒ **⇒ THE 16–17 LANE BLOWUP WAS A *BUILD-BUDGET* FAILURE, NOT A LANE-COUNT FAILURE, AND THE RULE THAT ACTUALLY MATTERS IS UNCHANGED: AT MOST TWO LANES COLD-BUILD `--area codegen` AT ONCE, EVERY LANE BRIEF CARRIES THE BUILD GATE (`available` ≥ 6, then `-j 4`, never `-j 20`), AND THE COORDINATOR DISPATCHES IN PAIRS WITH A STAGGER — NEVER THE WHOLE POOL IN ONE BURST.** ⇒ ⇒ ⇒ **⇒ ⇒ NO UN-REVIEWED, UN-PICKED WORK EXISTS IN THE TREE ANY MORE** (every R35/R38 lane branch is already in `origin/main` by patch-id), so a marginal reviewer lane has NOTHING to review; a marginal lane's work must therefore be **VERIFICATION** — reproducing an OPEN issue on the shipping tree and returning a DISPOSITION (still reproduces → a fix candidate; already fixed → a hand-close candidate; the repro is wrong → close as stale; the rule needs an owner ruling → a spec-question). **⇒ ⇒ ⇒ ⇒ ⇒ THE 4-LANE POOL IS HELD FOR THE REST OF THIS RUN (2026-12-07 16:36 NZDT): THE HAUL IS BANKED, NOT GATED, AND THE POOL IS NOT DRAINED TO GATE.** Keep lanes file-disjoint: no two on the same hot dispatch function (`typeCall`, `lowerBinary`, the `tryLower*Call` family), at most one disposal/ownership/async/iterator lane at a time (inside a campaign whose anchor has landed and been reviewed, such lanes may run together when their declared hot-file sets are disjoint, checked against `claims.tsv`), 2–3 related issues per lane, one commit per issue. **The pool size is NOT the build budget:** at most **two** lanes may cold-build `--area codegen` at once (runbook, *At most TWO lanes may cold-build*), so a pool of 5 needs a **cold-build queue**, not five simultaneous cold builds. **⇒ THE POOL IS HELD AT 4 UNTIL THE RUN'S END (2026-12-07 16:36 NZDT): THE HAUL IS BANKED, NOT GATED, AND THE POOL IS NOT DRAINED TO GATE.** **⇒ ⇒ ⇒ THE CAP ON *LANES* IS NOT THE WHOLE RULE — THE CAP ON *CONCURRENT COLD BUILDS* IS (MEASURED 2026-11-04 00:26: four lanes dispatched at once all cold-built, `available=0 held=20`, 22–44 builder processes, and ALL FOUR DIED). ⇒ ⇒ ⇒ ⇒ ⇒ EVERY LANE BRIEF CARRIES THE **BUILD GATE**: poll `python3 scripts/build_jobserver.py status`, WAIT until `available` ≥ 6, then build with `-j 4`, NOT `-j 20`. ⇒ ⇒ ⇒ ⇒ ⇒ THE COORDINATOR DISPATCHES IN **PAIRS, WITH A STAGGER** — never the whole pool in one burst. ⇒ ⇒ ⇒ ⇒ ⇒ A LANE THAT WAITS IS ALIVE; A LANE THAT DIES DELIVERS NOTHING.** **⇒ ⇒ ⇒ ⇒ ⇒ ⇒ "DRAIN THE POOL" MEANS **LET IT FINISH** — STOP DISPATCHING NEW WORK, LET THE RUNNING LANES DELIVER THEIR COMMITS, HARVEST THEM, AND ONLY THEN GO QUIET. IT DOES **NOT** MEAN KILLING THEM (owner correction, 2026-11-04 01:06: *"drain the pool means let the pool finish, and not dispatch more work, not kill them"*). ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ **⇒ ⇒ ⇒ ⇒ ⇒ A DRAINED POOL IS STILL A BUSY BOX** — a lane winding down still compiles and still holds jobserver tokens, so the gate's zero-builders precondition is satisfied only when the lanes have actually FINISHED, not when the coordinator decides to stop them. ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ **⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ ⇒ NEVER KILL A LANE TO MAKE THE GATE HAPPEN: a lane killed mid-turn loses its TURN, not its WORK — the uncommitted changes stay on disk in its worktree and `scripts/lane_dispatch.sh --resume <session-id>` picks it up exactly where it stopped.** **⇒ PICK A BRANCH'S COMMITS IN THE ORDER THEY WERE AUTHORED — THE ANCESTOR FIRST** (a later commit's diff is contextualised on the earlier one; picking it first breaks the cherry-pick). **⇒ R44 (2026-12-04, owner directive): THIS RUN'S POOL IS **4 MINIMAX LANES** — PRODUCERS **AND** REVIEWERS, AND **NO CLAUDE MODEL OR AGENT IS DISPATCHED FOR ANYTHING** — AND THIS RUN'S END IS **2026-12-07 16:36 NZDT** (MONDAY), WHICH IS THE R44 HEARTBEAT AUTOMATION'S `expires` BOUND (`2026-12-07T16:36:00+13:00`). The pool was reduced from 6 by owner directive on 2026-12-05 after repeated 2056 token-plan outages. **THAT IS THIS RUN's OWNER DIRECTIVE, NOT A NEW RULE: THE STANDING POOL TARGET STAYS 7, AND THE STANDING RULES ABOVE ARE UNCHANGED** — a later run follows them unless its own owner says otherwise.
+
+### The dispatch bullet (as of `caba543b5`)
+
+- **⚠ DISPATCH A LANE AGENT WITH `scripts/lane_dispatch.sh` — NEVER THE HARNESS `subagent` TOOL.** `scripts/lane_dispatch.sh --title <t> --log <path> --brief-file <path>` creates a CHILD session of this coordinator (`opencode api session.create` with `parentID=$OPENCODE_SESSION_ID`) and launches it DETACHED (`setsid nohup opencode run --session <id> --model minimax/MiniMax-M3.1-Flash --agent general`), returning in **0.57 s** without blocking the turn. The harness's `subagent` tool **holds the turn open** even with `background: true` (measured 2026-11-03: the coordinator's next tool call did not run until the agent finished — the pool read 7 on the ledger while 1 agent was running), and several `subagent` calls in one message run the FIRST in the foreground. The model and the agent must be set EXPLICITLY: a session prompted through the API with a bare body silently uses the server default (`build`/`opencode`/`pulse-alpha-free`). The script prints the session id — **record it in `claims.tsv` (`live:<role>:ses_…`) in the same turn.** The API-created child appears in the UI under this session and is counted by `scripts/pool_lanes.sh`. Runbook, *OpenCode mechanics (this harness)*.

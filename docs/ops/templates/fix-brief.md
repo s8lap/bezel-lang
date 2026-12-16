@@ -5,7 +5,8 @@ in every brief — the same problem the peer and harvest templates already solve
 This file is the committed copy of the slots, so the next run's brief carries only what is
 specific to its assignment.*
 
-Copy this file, fill every slot, and dispatch it as the lane's brief. **Do not restate a standing
+**Generate the brief with `scripts/lane_brief.py fix …`** (it emits exactly these slots and points at
+the contracts; `--self-test` checks it carries no retired rule). By hand: copy this file, fill every slot, and dispatch it as the lane's brief. **Do not restate a standing
 rule here** — `CLAUDE.md` and `docs/ops/lane-contract.md` hold them, and the lane reads both before
 its first command. If this run overrides a standing rule, say so explicitly under *Run overrides*.
 
@@ -67,9 +68,8 @@ assembling an enormous final message. So:
 ### Out of scope
 
 - `<issue or family>` — **filed**, another lane owns it. Do not fix it, do not duplicate it.
-- Any deferral you find: **file an issue** (`gh api -X POST repos/s8lap/bezel-lang/issues` — the
-  tracker refuses `gh issue create` — with labels `bug` and `campaign:<slug>`), and report the
-  number in your handback.
+- Any deferral you find: report it as issue material in your handback (lane contract item 18);
+  the coordinator files it.
 
 ### Areas and oracles
 
@@ -129,8 +129,9 @@ These are in `CLAUDE.md` / `lane-contract.md` and the lane has read them:
 - the reviewer's report path and the rejected commit's SHA, if this is a fix-forward — and a
   **per-finding disposition**: what was done, with `file:line`, for EVERY finding the reviewer
   raised (a note is not a finding to close, and an unaddressed finding is a REJECT);
-- the **issue numbers filed** by this lane (deferrals, newly-discovered bugs, and any split the
-  coordinator decided on);
+- the **issue material** this lane found (deferrals, newly-discovered bugs, and any split the
+  coordinator decided on), each with a title, repro, measurement and suggested label, for the
+  coordinator to file;
 - the **matrix result** (19a) as a table of program → base verdict → tip verdict;
 - the **fail-without / pass-with** counts per row, as the gtest line from the log;
 - the **ratchet sweep**'s summary line (`scripts/ratchet_sweep.sh`, in the lane's own worktree,

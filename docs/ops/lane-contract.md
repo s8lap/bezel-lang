@@ -25,6 +25,19 @@ SPECIFIC to its assignment.*
    `--lit` **once per commit** before committing any change to `src/` or `tests/lit`, quoting its
    `Passed:` line. `agent_check.sh` rebuilds the area's test binary, which is what the tests
    run; a `bezelc`-only rebuild tests the old compiler.
+   **Builds queue on the machine-wide jobserver by themselves** (`scripts/build_token.sh` is
+   CMake's compiler and linker launcher). Build with `--jobs 4`, never wider, and **never poll
+   `build_jobserver.py status` or wait for free tokens yourself**: a saturated pool means your
+   compiles queue, not that you should hold off (runbook, *THE BUILD GATE*, superseded
+   2026-12-16). (`agent_check.sh` already sets `BEZEL_AOT_STORE_FSYNC=0`, the gate's mode; a
+   brief need not.)
+3b. **Measure the BASE from the shared staging build, not your own.** The coordinator publishes
+   the staging tip with `scripts/shared_build.sh`. For a base-arm probe,
+   `D=$(scripts/shared_build.sh path --tree <staging-branch>)` then `$D/bezelc …`. Use
+   `--tree`, never the exact-sha form: a docs-only pick moves the tip but not the tree key. For a
+   base-arm test run from a clean checkout of the base, use `scripts/agent_check.sh --use-shared
+   auto <filters>`. If nothing is published, wait or say which binary you used; never build a
+   second copy of the base.
 3a. **The results cache** (`scripts/results_cache.sh`; runbook, *Test results cache*). By default
    `agent_check.sh` does not re-run a test whose recorded PASS came from byte-identical inputs: the
    same test binary, `bezelc`, runtime and core archives, a CLEAN committed source tree, toolchain
@@ -196,10 +209,10 @@ SPECIFIC to its assignment.*
 10. The **spec is authority**; cite `§X.Y, vN` and verify the citation against the real heading AND
     that the clause still says it — diff the WHOLE quote, not a distinctive prefix.
 11. **Do not invent stdlib APIs.** Every type/method must be verifiable in `Bezel_Standard_Library.md`.
-12. Spec ambiguous or self-contradictory? **File an issue labelled `spec-question` (unclear) or
-    `spec-defect` (wrong or contradictory)** with the readings you considered (`gh issue create
-    --body-file <file>`, never `--body` — bash expands backticks). Do NOT resolve it in code: hold
-    the affected hunk out of your commit and say so in the handback.
+12. Spec ambiguous or self-contradictory? **Report it in your handback as a `spec-question`
+    (unclear) or `spec-defect` (wrong or contradictory)**, with the readings you considered and
+    the sentences quoted. The coordinator files it (item 18). Do NOT resolve it in code: hold the
+    affected hunk out of your commit and say so in the handback.
 13. Any interpretation the spec did not spell out gets **recorded** in the commit message. A silent
     choice is one nobody can revisit.
 
@@ -238,8 +251,13 @@ SPECIFIC to its assignment.*
     commit at the end — a lane that runs out of time should leave landable work, not a dirty tree.
 17. **Do not push.** Hand the branch back to your coordinator, who integrates and gates it. Never
     push `main`, never merge, never cherry-pick onto another lane's branch.
-18. **File a gh issue for every deferral and every newly-discovered bug** (repro + file:line +
-    severity). Finishing part of the scope completely beats half-finishing all of it.
+18. **Report every deferral and every newly-discovered bug in your handback as issue
+    material**: a title, the minimal repro, the measurement, `file:line`, severity, and a
+    suggested `campaign:<slug>` or `parking-lot` label. Re-search with mechanism words first
+    ("no issue covers this" is a claim). **The coordinator files it.** Lanes do not file: the
+    tracker refuses `gh issue create`, and a brief that routes around that is refused by the
+    permission classifier (R46). The coordinator also needs the label decision and the dedup.
+    Finishing part of the scope completely beats half-finishing all of it.
 
 ## Before you report
 19. Adversarial self-pass: is the predicate over- or under-broad? does it distinguish every shape the

@@ -13,8 +13,10 @@ you mid-run and was not reachable from here, add a line.
   `review-contract.md`. A peer: `peer-contract.md`.
 
 ## Before you dispatch
-- **Any lane** → CLAUDE.md *Pools* (pool target, cold-build cap of two, build gate
-  `available ≥ 6` then `-j 4`, stagger in pairs) and the five-source claim check.
+- **Any lane** → CLAUDE.md *Pools* (pool target, cold-build cap of two, stagger in pairs;
+  lanes build with `--jobs 4` and never poll the jobserver) and the five-source claim check.
+- **A brief** → generate it with `scripts/lane_brief.py` from the template for its kind; a brief
+  carries slots and run overrides only, never a restated contract rule.
 - **Choose the model**:
   - OpenCode (MiniMax) lanes are **producers only**; every review, verification, ruling
     and filing is a Claude lane (owner 2026-11-04);
