@@ -24854,6 +24854,51 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                     Severity::Error, re->step->span.begin,
                     "a step may not be applied to an open-ended range (§16.4)");
         }
+        // fix #9440 (§16.1, §16.3, §16.4, §7.4, §22.6, §5.1, §7.3, v0.361):
+        // a range literal's WRITTEN ENDPOINT is a `T` VALUE — §16.1,
+        // verbatim: "The literal is read as a `Range<T>` when every written
+        // endpoint converts to `T` under §5.1 … and each endpoint is then a
+        // `T`" — so an endpoint that is still NULLABLE is inadmissible
+        // there: §5.1 lifts an implicit conversion to the nullable forms
+        // only ("`S?` implicitly converts to `T?` whenever `S` implicitly
+        // converts to `T`"), so `int?` never converts to `int`, and `null`
+        // is a §7.3 error at a non-nullable target.
+        //
+        // A §7.4-NARROWED read IS of its non-nullable type at that position
+        // (§22.6: "The argument's static type is its type at the call: a read
+        // of a binding §7.4 has narrowed non-null is of its non-nullable
+        // type"), so it is admitted — and it is the ONLY spelling of a
+        // nullable endpoint that is.
+        //
+        // TWO defects, ONE root cause (the narrowed carrier was not unwrapped
+        // at the endpoint position). MEASURED on r30-c1 @ a58e4fade:
+        //
+        //   (a) the narrowed endpoint was REFUSED when it was the LOW
+        //       endpoint (`a.Slice(n..2)`): the element type was read from
+        //       the endpoint's DECLARED type (`int?`) instead of its narrowed
+        //       static type (`int`), so the §16.3 element-type gate fired
+        //       with "got `int?`" — a FALSE REJECTION of a legal program
+        //       (§22.6).
+        //   (b) the narrowed endpoint was ADMITTED and then ABORTED the LLVM
+        //       verifier at every lowering that reads an endpoint ("SExt only
+        //       operates on integer" — the `{i8 hasValue; int}` carrier
+        //       sign-extended): the slice lowering (`a.Slice(0..n)`,
+        //       `a[0..n]`), the range-value lowering (`var r := 0..n`), the
+        //       `in` fast path (`1 in 0..n`) and the counted loop
+        //       (`for var i in 0..n`) all read the endpoint's carrier.
+        //
+        // THE FIX is the house's own three steps for a narrowed read at a
+        // non-nullable position: read the endpoint's type AFTER §7.4
+        // narrowing (`operandStaticTypeAt` — the §6/§7 operator-operand
+        // path's own answer), PUBLISH the narrowed read
+        // (`publishNarrowedBuiltinArg` — the #7621 publish that makes
+        // `Emitter::lowerExpr`'s shared #6674 unwrap extract the payload ONCE,
+        // for every consumer), and refuse an endpoint that is still nullable.
+        //
+        // The publish is reached only for an endpoint the gate has already
+        // accepted, so the carrier that reaches a lowering is always a
+        // narrowed read's, whose payload is the value (§22.6).
+        //
         // fix #3247 / §16.3 (v0.277): `Range<T>`'s T is restricted by the
         // compiler to the integer types (byte, sbyte, short, ushort, int, uint,
         // long, ulong) and char — "Other substitutions are rejected. This
@@ -24869,10 +24914,70 @@ void ExprTC::visitChildren(const ast::Expr& e) {
         // range expression and the TypeRef constructed below carries no
         // out-of-policy element type.
         {
+            // The endpoint that SUPPLIES the element type: §16.1 takes `T`
+            // from the low endpoint, or from the high one when the low is
+            // absent (the open-ended form).
+            const ast::Expr* elemSrc = re->lo ? re->lo.get()
+                                               : (re->hi ? re->hi.get() : nullptr);
+            // The §7 gate, over every WRITTEN endpoint (the low, the high and
+            // the step — §16.4's `Step` is a signed 64-bit integer, so it is
+            // a `T`-shaped slot too).
+            struct EndpointSlot {
+                const ast::Expr* expr;
+                const char* what;
+            };
+            const EndpointSlot slots[3] = {
+                {re->lo.get(), "the low endpoint of the range"},
+                {re->hi.get(), "the high endpoint of the range"},
+                {re->step.get(), "the step of the range"},
+            };
+            for (const auto& slot : slots) {
+                const ast::Expr* ep = slot.expr;
+                if (!ep) continue;
+                TypeRef* dt = ctx_.exprType(*ep);
+                if (!dt || !dt->nullable) continue;
+                if (isNarrowedNonNullRead(ep)) {
+                    // §22.6 + §7.4: admitted — and PUBLISHED, so the shared
+                    // #6674 unwrap extracts the payload of the `{i8 hasValue;
+                    // T}` carrier the read still loads.
+                    publishNarrowedBuiltinArg(ep);
+                    continue;
+                }
+                // §16.1 + §5.1 + §7.3: still nullable → a §7 refusal.
+                ctx_.diagnostics().report(
+                    Severity::Error, ep->span.begin,
+                    std::string(slot.what) +
+                        " is nullable, but a range literal's endpoint is a `T` "
+                        "value (\xc2\xa7""16.1) and `T?` does not implicitly "
+                        "convert to `T` (\xc2\xa7""5.1: a conversion lifts only "
+                        "to the nullable forms) \xe2\x80\x94 narrow it first "
+                        "(`x <> null and \xe2\x80\xa6` (\xc2\xa7""7.4), `??` "
+                        "(\xc2\xa7""7.7), or `!` (\xc2\xa7""7.8))");
+            }
             TypeRef* elemTy = nullptr;
-            if (re->lo)  elemTy = ctx_.exprType(*re->lo);
-            if (!elemTy && re->hi) elemTy = ctx_.exprType(*re->hi);
-            if (elemTy && !isValidRangeElementType(elemTy)) {
+            bool elemNullabilityRefused = false;
+            if (elemSrc) {
+                elemTy = ctx_.exprType(*elemSrc);
+                if (elemTy && elemTy->nullable) {
+                    if (isNarrowedNonNullRead(elemSrc)) {
+                        // §22.6: the narrowed read is of its non-nullable
+                        // type, so the range's element type is THAT type.
+                        elemTy = operandStaticTypeAt(elemSrc, elemTy);
+                    } else {
+                        // Refused by the §7 gate above: the element type keeps
+                        // its NON-nullable form so the range's type stays
+                        // well-formed, and the §16.3 gate below stands down
+                        // (ONE diagnostic for this endpoint).
+                        elemNullabilityRefused = true;
+                        TypeRef* nn = ctx_.makeTypeRef();
+                        *nn = *elemTy;
+                        nn->nullable = false;
+                        elemTy = nn;
+                    }
+                }
+            }
+            if (elemTy && !elemNullabilityRefused &&
+                !isValidRangeElementType(elemTy)) {
                 ctx_.diagnostics().report(
                     Severity::Error, e.span.begin,
                     std::string("a `Range<T>` value requires T to be one of "
