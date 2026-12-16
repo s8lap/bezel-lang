@@ -2192,6 +2192,53 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                     builder_.SetInsertPoint(endBB);
                     return false;
                 }
+                // fix #8594 (§17.12 / §6.6 / §7.7, v0.361): the right operand
+                // of a `??=` may DIVERGE — §17.12: "a `throw` expression is
+                // valid in any expression position". Lowering it leaves the
+                // current block TERMINATED (the throw's own branch to the
+                // unwind path), and the store sequence below — the §28.9
+                // retains and the store itself — was emitted INTO that
+                // terminated block, so the whole module was malformed:
+                //
+                //   bezelc: codegen error: IR verification failed
+                //   Terminator found in the middle of a basic block!
+                //   label %coaleq.do
+                //
+                // MEASURED on r30-c1 (a58e4fade) with the issue's own repro
+                // (`s ??= throw new InvalidOperationException("no");`), the
+                // emitted IR was:
+                //
+                //   coaleq.do:
+                //     ...                             ; the exception object
+                //     br label %propagate             ; the throw's TERMINATOR
+                //     call void @bz_string_retain(ptr poison)
+                //     store ptr poison, ptr %0, align 8
+                //     br label %coaleq.end
+                //
+                // §6.6: "`x ??= e` assigns `e` only when `x`'s current value is
+                // null" — and §7.7: "the compound form `??=` evaluates its
+                // right-hand side … only when the assignment occurs". So when
+                // the right operand DIVERGES the assignment NEVER HAPPENS:
+                // control leaves the frame through the throw, and the store
+                // sequence is SKIPPED. `coaleq.end` then keeps only the
+                // not-null path's edge — the same shape the `??` binary
+                // lowering gives a diverging right operand (LlvmBackend_Exprs2
+                // .cpp's `rhsDiverged` arm).
+                //
+                // The `diverged_` test is the SEMANTIC one (CG40: the
+                // expression threw) and the terminator test is the SHAPE one
+                // (the block is already closed); either alone leaves the
+                // other half of the defect reachable, so both are tested.
+                if (diverged_ || terminatorOrNull(builder_.GetInsertBlock())) {
+                    if (!terminatorOrNull(builder_.GetInsertBlock()))
+                        builder_.CreateUnreachable();
+                    // The statement itself does not diverge: the not-null
+                    // path still reaches `coaleq.end` (mirrors the `??`
+                    // binary lowering's `diverged_ = false` at the merge).
+                    diverged_ = false;
+                    builder_.SetInsertPoint(endBB);
+                    return false;
+                }
                 // §5.1: numeric widening to the target slot (mirror the `:=`
                 // path's coerceNumericToType, issue #408 / #421 / #410).
                 // fix #5005 (§5.1 "Nullable conversions" — `S` converts to `T?`
