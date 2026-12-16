@@ -2131,6 +2131,42 @@ struct bz_dict_t {
     int8_t      fn_obj_keys;
     int8_t      fn_keys_lent;
     int32_t     fn_pins;
+    // fix #10127 (spec §28.11 / §28.9, v0.361; stdlib §4.8 / §5): the VALUE
+    // column of a table whose values are runtime-managed `string` references
+    // is a PAIRED slot — the table holds a reference of its OWN on the value
+    // it stores.
+    //
+    // §28.11's *element slot policy* puts a `string` in the *runtime-managed
+    // reference* row, whose borrowing-family column reads "shared
+    // references": the store "stores the reference" — the collection holds a
+    // reference of its OWN on the element — and the slot's own release gives
+    // that reference back when the slot goes away (the house reading of this
+    // row is #9361's, LlvmBackend_Setup.cpp). The `Add` / indexer-set /
+    // literal insert paths have always taken that +1 (the codegen's
+    // `isStrVal` arm: `emitStringRetain(val)`, LlvmBackend_Assign.cpp; the
+    // `dictIsStringValue` predicate that picks the case, #8207,
+    // LlvmBackend_Calls.cpp) and every release site gives it back (the
+    // `stringElementReleaseThunk` the typed frees pass — `Clear`, `Remove`,
+    // the scope-end free).
+    //
+    // The ToDictionary materialization path had NO insert-side take: the
+    // runtime built the table itself, so the table's free released a
+    // reference it never took (the over-release), and the key selector's +1
+    // was never given back at all (the leak). stdlib §5's *What
+    // materialization copies* (#2557) reads "Materialization gives the result
+    // a new **container**, never a new **owner** for the elements" — so the
+    // result's slot holds a reference of its OWN (the shared-reference slot)
+    // and gives it back, while the SOURCE's own reference is untouched and
+    // the source's disposal still reclaims the element.
+    //
+    // This flag marks the tables whose value column IS paired: the
+    // ToDictionary materialization of a `string`-element source sets it, and
+    // `dict_val_giveback` then gives each value back itself, WHATEVER disposer
+    // the caller passed — the paired slot's give-back (§28.11's shared-
+    // reference row), the same rule the function-value column follows
+    // (`dict_objval_paired`, #9543 lane C). Zero (calloc) for every table
+    // whose values are borrows, scalars, boxes or function values.
+    int8_t      str_vals_paired;
 };
 
 // fix #9376: one `Keys` view snapshot (see bz_dict_t::keys_views). `arr` is
@@ -2601,6 +2637,19 @@ static inline void dict_val_giveback(bz_dict_t* d, void (*dispose_val)(void*),
     // none); every other occupant keeps the caller's.
     if (dict_objval_paired(d, v)) {
         dict_objval_giveback(d, v);
+        return;
+    }
+    // fix #10127 (spec §28.11 / §28.9, v0.361; stdlib §4.8 / §5): a table whose
+    // value column is PAIRED (the flag `str_vals_paired`, set by the
+    // ToDictionary materialization of a `string`-element source) holds a
+    // reference of its OWN per stored value, so the give-back is the table's
+    // own — WHATEVER disposer the caller passed. The caller's disposer is
+    // suppressed, so the reference is given back exactly once: a `using var`
+    // free (which passes the `stringElementReleaseThunk`) and a plain-`var`
+    // free (which passes none, because the ToDictionary result's reclaim
+    // carries no per-value disposer) both land here.
+    if (d && d->str_vals_paired) {
+        if (v) bz_string_release(v);
         return;
     }
     if (!dispose_val || !v) return;
@@ -6780,11 +6829,53 @@ extern "C" void* bz_lazy_to_set_arraybacked(void* lazy, int64_t esz, void* eqfn)
 // codegen) and store it in bz_exc so emitPendingCheck() in the generated code
 // branches to the catch handler. The lazy enumerator is disposed and NULL is
 // returned so the generated code's assign-to-dest-dict slot is not written.
+//
+// fix #10127 (spec §28.11 / §28.9, v0.361; stdlib §4.8 / §5): the KEY
+// and the VALUE columns of the result.
+//
+// * The KEY: a `string` key is COPIED INTO THE TABLE BY BYTES
+//   (`bz_dict_set_str` stores `bz_key_dup(k, k_len, k_w)`), so the table holds
+//   no reference to the key object — the key slot keeps the key's BYTES, not
+//   the key. That is the same shape the `Add` / indexer-set path has always
+//   had: the codegen releases the key producer's +1 right after the store
+//   (LlvmBackend_Assign.cpp's `isPlusOneStringProducer(keyExpr)` arm) and on
+//   the not-found throw edge, because the table keeps no reference to it.
+//   The key selector's result is a +1 reference (the closure-call convention:
+//   a lambda body normalizes its string return to +1), so the +1 is given back
+//   here — right after the store, and on the duplicate-key throw path (where
+//   the key is not stored either). This is the SAME rule the sibling
+//   string-keyed materializer follows — `GroupBy`'s
+//   `bz_groupby_to_array_impl` releases the +1 of a key it does not keep
+//   ("a string key equal to an existing group's is not stored, so the +1 the
+//   key selector produced for it is given back here"); ToDictionary copies the
+//   key's bytes instead of keeping the key, so EVERY key's +1 is given back.
+//
+// * The VALUE: §28.11's *element slot policy* puts a `string` value in the
+//   *runtime-managed reference* row, whose borrowing-family column reads
+//   "shared references": the store "stores the reference" — the collection
+//   holds a reference of its OWN on the element — and the slot's own release
+//   gives that reference back when the slot goes away. So a
+//   `Dictionary<string, string>` built by this call takes a +1 of each value
+//   it stores (the insert-side take every other `Dictionary<string, string>`
+//   insert already takes — the codegen's `isStrVal` arm,
+//   `emitStringRetain(val)`, LlvmBackend_Assign.cpp; the `dictIsStringValue`
+//   predicate that picks the case, #8207) and gives it back when the slot
+//   goes away. stdlib §5's *What materialization copies* (#2557) reads
+//   "Materialization gives the result a new **container**, never a new
+//   **owner** for the elements": the result's slot holds a reference of its
+//   OWN and gives it back, while the source's reference is untouched.
+//   `val_str_paired` says so: the codegen sets it for the one-selector
+//   form over a `string`-element source, the value column being the elements
+//   themselves. The take happens HERE, inside the drain, while the element is
+//   alive (a minting `Select` source gives its own reference back when the
+//   lazy is disposed, which is at the end of this call — a take after that
+//   would touch a freed string).
 extern "C" void* bz_lazy_to_dict(void* lazy, int64_t val_esz, int64_t key_esz,
                                  void* keyfn, void* closure,
                                  void* hashfn, void* eqfn, int64_t val_inline,
                                  void* valfn, void* valclosure,
                                  int64_t key_is_string,
+                                 int64_t val_str_paired,
                                  void* arg_exc_vtable) {
     auto* e = (bz_lazy_t*)lazy;
     // The dict is keyed by TKey (key_esz bytes) in generic mode, or by string
@@ -6800,6 +6891,12 @@ extern "C" void* bz_lazy_to_dict(void* lazy, int64_t val_esz, int64_t key_esz,
         : bz_dict_alloc_generic(key_esz,
               (uint64_t(*)(const void*))hashfn,
               (bool(*)(const void*, const void*))eqfn);
+    // fix #10127 (spec §28.11 / §28.9, v0.361): the VALUE column of this table
+    // is PAIRED — the table holds a reference of its OWN per stored value (the
+    // shared-reference row) — so `dict_val_giveback` gives each back itself,
+    // whatever disposer the caller's free passes. Set before the first store.
+    if (val_str_paired && dict)
+        ((bz_dict_t*)dict)->str_vals_paired = 1;
     void** vt = (void**)e->vtable;
     typedef int32_t (*mn_t)(void*);
     typedef void*   (*cur_t)(void*);
@@ -6830,6 +6927,14 @@ extern "C" void* bz_lazy_to_dict(void* lazy, int64_t val_esz, int64_t key_esz,
                     // pending-check branches to catch before the result is stored),
                     // so the dict is unreachable once we return.
                     bz_dict_free(dict, nullptr);
+                    // fix #10127 (spec §28.11 / §28.9, v0.361; stdlib §4.8 /
+                    // §5): the duplicate key is NOT stored either, so the +1
+                    // the key selector produced for it is given back here — the
+                    // same rule GroupBy's string-keyed path follows for a key
+                    // equal to an existing group's. The table's own values are
+                    // given back by `bz_dict_free` above (the paired value
+                    // column).
+                    bz_string_release(s);
                     if (arg_exc_vtable) {
                         void* exc = calloc(1, (size_t)BZ_EXC_OBJ_SIZE);
                         if (exc) {
@@ -6885,6 +6990,17 @@ extern "C" void* bz_lazy_to_dict(void* lazy, int64_t val_esz, int64_t key_esz,
             // Scalar: pack the value bytes directly into the void* slot.
             val = nullptr;
             memcpy(&val, elem, (size_t)(val_esz < 8 ? val_esz : 8));
+            // fix #10127 (spec §28.11 / §28.9, v0.361; stdlib §4.8 / §5): the
+            // PAIRED value column's take — the table holds a reference of its
+            // own on the value it stores (§28.11's shared-reference row), the
+            // same +1 every other `Dictionary<string, string>` insert takes
+            // (the codegen's `isStrVal` arm: `emitStringRetain(val)`,
+            // LlvmBackend_Assign.cpp; the `dictIsStringValue` predicate that
+            // picks the case, #8207). Taken HERE, while the element is alive:
+            // a minting `Select` source gives its own reference back when the
+            // lazy is disposed, which is at the end of this call. Null-safe,
+            // so a `string?` element is covered.
+            if (val_str_paired) bz_string_retain(val);
         } else {
             // Struct (record/decimal): heap copy of the T element bytes.
             val = malloc((size_t)val_esz);
@@ -6896,6 +7012,18 @@ extern "C" void* bz_lazy_to_dict(void* lazy, int64_t val_esz, int64_t key_esz,
             int64_t kl = s ? s->len : 0;
             int8_t  kw = s ? s->width : (int8_t)1;   // fix #4499
             bz_dict_set_str(dict, kd, kl, kw, val);
+            // fix #10127 (spec §28.11 / §28.9, v0.361; stdlib §4.8 / §5): the
+            // table copied the key's BYTES (`bz_dict_set_str` stores
+            // `bz_key_dup(k, k_len, k_w)`), so it holds no reference to the key
+            // object — the same shape the `Add` / indexer-set path has always
+            // had (the codegen releases the key producer's +1 right after the
+            // store, LlvmBackend_Assign.cpp's `isPlusOneStringProducer(keyExpr)`
+            // arm). The +1 the key selector produced is therefore ours to give
+            // back, and it is given back HERE — the same rule GroupBy's
+            // string-keyed path follows for a key it does not keep ("the +1 the
+            // key selector produced for it is given back here").
+            // Null-safe, so a null key is a no-op.
+            bz_string_release(s);
         } else {
             bz_dict_set_gen(dict, key_buf, val);
         }

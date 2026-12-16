@@ -5838,7 +5838,43 @@ llvm::Value* Emitter::tryLowerLazyLinqCall(const ast::CallExpr& call) {
         // the pointer off the ABI return register and storing that garbage as
         // the dict key, so every subsequent lookup raised KeyNotFoundException
         // even for a key that was just inserted.
+        // fix #10127 (§27.5 / §28.9, v0.361): the SELECTOR closures are
+        // STATEMENT-BOUNDED TEMPORARIES, so the captured content's release
+        // belongs to the captured local's OWNER SCOPE, not to the closure's
+        // destructor.
+        //
+        // The selector closure is consumed by this very call: the runtime
+        // drains the source and releases the closures before it returns
+        // (`bz_closure_release(closure)`, fix #5421), and the codegen
+        // releases its own reference at the end of the statement. The
+        // closure's envdtor therefore runs INSIDE the captured local's
+        // scope — and a `string` capture's envdtor releases the captured
+        // content, which for a capture of a local declared in the SAME scope
+        // is that local's DEFERRED SCOPE-END RELEASE (the capture takes it
+        // over). The local would then be reading freed memory after the
+        // statement that took its reference.
+        //
+        // This is the SAME signal fix #3778 introduced for a call-ARGUMENT
+        // lambda literal and fix #8834 widened to the IIFE position: with
+        // `inArgumentLambda_` armed, `lowerLambda`'s capture loop defers the
+        // content release to the owner's scope (#3752's one-shot registration,
+        // #9727's frame-reference arm) and the frame keeps its own reference
+        // to the captured local. Without it the envdtor's ordinary content
+        // release spends the local's reference at the end of the statement.
+        //
+        // MEASURED (r30-c1 + this fix, ASan): a two-selector
+        // `ws.ToDictionary(lambda(s) => cap, lambda(s) => s.Length)` followed
+        // by a read of `cap` — the key selector's +1 is released by the
+        // runtime after the store (fix #10127's key half), and WITHOUT this
+        // signal that release left the captured string with no holder: the
+        // envdtor freed it and the later read was a heap-use-after-free
+        // ("freed by bz$lam$0$envdtor"). With the signal the ledger is
+        // balanced: the frame's reference, the selector's +1 and the
+        // runtime's give-back each discharge exactly once.
+        const bool savedInArgumentLambda = inArgumentLambda_;
+        inArgumentLambda_ = true;
         llvm::Value* keyClosure = lowerExpr(*call.args[0].value);
+        inArgumentLambda_ = savedInArgumentLambda;
         if (!keyClosure) return nullptr;
         llvm::Function* keyTramp = buildLinqTrampoline(2, elemTy2, keyTy);
 
@@ -5851,7 +5887,12 @@ llvm::Value* Emitter::tryLowerLazyLinqCall(const ast::CallExpr& call) {
             llvm::ConstantPointerNull::get(ptrTy());
         llvm::Value* valTramp = llvm::ConstantPointerNull::get(ptrTy());
         if (hasValueSel) {
+            // The value selector is a statement-bounded temporary too (the
+            // fix #10127 note above): its captured content's release belongs
+            // to the captured local's owner scope, for the same reason.
+            inArgumentLambda_ = true;
             valClosure = lowerExpr(*call.args[1].value);
+            inArgumentLambda_ = savedInArgumentLambda;
             if (!valClosure) return nullptr;
             valTramp = buildLinqTrampoline(2, elemTy2, valTy);
         }
@@ -5889,9 +5930,37 @@ llvm::Value* Emitter::tryLowerLazyLinqCall(const ast::CallExpr& call) {
         // in the void* slot; a STRUCT value (record/decimal) is heap-boxed. A
         // value selector always yields a scalar TValue (gated to i32 above).
         bool valInline = hasValueSel || (valTy && !valTy->isStructTy());
+        // fix #10127 (spec §28.11 / §28.9, v0.361; stdlib §4.8 / §5): the
+        // ONE-SELECTOR form's value column holds the receiver's elements
+        // (stdlib §5's *What materialization copies*, #2557 — "Materialization
+        // gives the result a new **container**, never a new **owner** for the
+        // elements"), and §28.11's *element slot policy* puts a `string` value
+        // in the *runtime-managed reference* row, whose borrowing-family column
+        // reads "shared references": the store "stores the reference" — the
+        // collection holds a reference of its OWN on the element — and the
+        // slot's own release gives that reference back when the slot goes
+        // away. So the result table takes that +1 of each value it stores (the
+        // insert-side take every other `Dictionary<string, string>` insert
+        // already takes — the codegen's `isStrVal` arm,
+        // `emitStringRetain(val)`, LlvmBackend_Assign.cpp; the
+        // `dictIsStringValue` predicate that picks the case, #8207) and gives
+        // it back when the slot goes away (the runtime's paired value column).
+        //
+        // The TWO-SELECTOR form's value is the value selector's result, and a
+        // value selector is `int`-only in codegen (the diagnostic above), so
+        // that column is never a string column — the flag stays off.
+        //
+        // The element type is read SUBSTITUTED (fix-forward #9100's rule,
+        // §3.6 rule 2): inside a monomorphized generic body the placeholder
+        // `T` is not the element type, and the slot kind is decided at the
+        // INSTANTIATION. `isStringTypeRef` includes the NULLABLE `string?`
+        // form — the same runtime-managed reference with a null state
+        // (§28.9), whose retain/release are null-safe.
+        const sema::TypeRef* valStrRef = resolveTypeParamRef(elemRef);
+        const bool valStrPaired = !hasValueSel && isStringTypeRef(valStrRef);
         auto* toDict = declareC("bz_lazy_to_dict", ptrTy(),
             {ptrTy(), i64(), i64(), ptrTy(), ptrTy(), ptrTy(), ptrTy(), i64(),
-             ptrTy(), ptrTy(), i64(), ptrTy()});
+             ptrTy(), ptrTy(), i64(), i64(), ptrTy()});
         auto argExcVit = builtinVtable_.find("ArgumentException");
         llvm::Value* argExcVtable = argExcVit != builtinVtable_.end()
             ? (llvm::Value*)argExcVit->second
@@ -5907,7 +5976,8 @@ llvm::Value* Emitter::tryLowerLazyLinqCall(const ast::CallExpr& call) {
             {lazy, builder_.getInt64(valEsz), builder_.getInt64(keyEsz),
              keyTramp, keyClosure, hashTrampV, eqTrampV,
              builder_.getInt64(valInline ? 1 : 0), valTramp, valClosure,
-             builder_.getInt64(keyIsString ? 1 : 0), argExcVtable},
+             builder_.getInt64(keyIsString ? 1 : 0),
+             builder_.getInt64(valStrPaired ? 1 : 0), argExcVtable},
             "linq.todict");
         emitPendingCheck();
         if (protoUniformFn()) {
