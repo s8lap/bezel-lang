@@ -16602,8 +16602,43 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
                                             {ptrTy()});
                     auto* nextFn  = declareC("bz_llist_node_next", ptrTy(),
                                             {ptrTy()});
-                    auto* valFn   = declareC("bz_llist_node_value_ptr", ptrTy(),
-                                            {ptrTy()});
+                    // fix #10732 (§28.9 / §28.11, v0.361): the §17.5 `in`
+                    // walk reads the element through the runtime's NO-LEND
+                    // twin for a FUNCTION-typed element — the same discipline
+                    // #10674's `Contains` / `Remove` arms take (and #10259's
+                    // `Find` arm took before them).
+                    //
+                    // `bz_llist_node_value_ptr` records a LEND on the list — "a
+                    // plain copy of the value may be out" — and the lend is
+                    // STICKY on the list header (`l->fn_lent`). §28.11's
+                    // element-slot policy puts a function type in the
+                    // RUNTIME-MANAGED REFERENCE row: the slot holds a
+                    // reference and gives it back when the slot goes away,
+                    // and §28.9 makes the function value runtime-managed
+                    // "regardless of whether they capture". The give-back is
+                    // `llist_unlink`'s, and it is WITHHELD while the list is
+                    // lent (`dict_fnval_giveback(lent=true, v)` keeps the
+                    // cell's reference the value always had — a leak, never a
+                    // release). So the walk's read withheld the element's
+                    // give-back FOREVER: the list's later `Clear()` found
+                    // nothing to release and the closure leaked.
+                    //
+                    // The walk does not keep the element past the comparison
+                    // (§8.3's default for a function value is reference
+                    // identity, so the compare is a pointer comparison and
+                    // runs no user code), so it reads through the twin that
+                    // records NO lend and takes the element's reference for
+                    // the duration of the comparison — the "reference out"
+                    // discipline of §28.11, the same one `s.First!()`'s chain
+                    // call already takes.
+                    //
+                    // MEASURED on this fix's parent (r30-c1 @ c0a573996): the
+                    // issue's repro (`p50_in_operator.bzl`, 200 iterations)
+                    // leaks 15,200 B in 600 allocations.
+                    const bool llFnElemSlot = isSeqFnValueSlotPaired(rTy);
+                    auto* valFn = declareC(llFnElemSlot ? "bz_llist_node_value_ptr_tracked"
+                                                         : "bz_llist_node_value_ptr",
+                                           ptrTy(), {ptrTy()});
                     auto* nullP = llvm::ConstantPointerNull::get(ptrTy());
                     // Spill `elem` (the search target) to a stable slot so that
                     // emitRemoveElementEquality receives consistent operand types.
@@ -16633,9 +16668,15 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
                     // Load `elem` back from slot to match the type `el` has.
                     llvm::Value* tgt = builder_.CreateLoad(elem->getType(),
                                                            tgtSlot, "ll.in.tgt");
+                    // fix #10732 (§28.9 / §28.11, v0.361): the walk's own
+                    // reference of the element, for the duration of the
+                    // comparison — the twin that records no lend is the one a
+                    // reader that takes a reference of its own reads through.
+                    if (llFnElemSlot) emitClosureRetain(el);
                     llvm::Value* eq = emitRemoveElementEquality(el, tgt,
                                                                 elemRef,
                                                                 elemIsClass);
+                    if (llFnElemSlot) emitClosureRelease(el);
                     if (!eq) return nullptr;
                     builder_.CreateCondBr(eq, foundBB, nextBB);
                     builder_.SetInsertPoint(foundBB);
@@ -16673,13 +16714,28 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
                 builder_.CreateCondBr(builder_.CreateICmpSLT(idx, len),
                                       bodyBB, endBB);
                 builder_.SetInsertPoint(bodyBB);
-                auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(),
-                                       {ptrTy(), i64(), i64()});
+                // fix #10732 (§28.9 / §28.11, v0.361): the ARRAY-backed twin
+                // of the linked-list walk above — a `Queue<Fn>` / `Stack<Fn>`
+                // (stdlib §4.11, `bz_array_t`-backed) read through the
+                // lending entry point `bz_array_ptr_at` (`seq_lend(arr)`),
+                // which lent the array STICKILY (`arr->fn_lent`) and so
+                // withheld the element's give-back forever. The read goes
+                // through the array's no-lend twin and takes the element's
+                // reference for the duration of the comparison — the same
+                // "reference out" discipline, the same gate
+                // (`isSeqFnValueSlotPaired` — the FUNCTION-typed element
+                // slot), the same mechanism as #10674.
+                const bool seqFnElemSlot = isSeqFnValueSlotPaired(rTy);
+                auto* ptrFn = declareC(seqFnElemSlot ? "bz_array_ptr_at_tracked"
+                                                     : "bz_array_ptr_at",
+                                       ptrTy(), {ptrTy(), i64(), i64()});
                 llvm::Value* ep = builder_.CreateCall(
                     ptrFn, {coll, idx, builder_.getInt64(esz)});
                 llvm::Value* el = builder_.CreateLoad(elemTy, ep);
+                if (seqFnElemSlot) emitClosureRetain(el);
                 llvm::Value* eq =
                     emitRemoveElementEquality(el, elem, elemRef, elemIsClass);
+                if (seqFnElemSlot) emitClosureRelease(el);
                 if (!eq) return nullptr;
                 builder_.CreateCondBr(eq, foundBB, nextBB);
                 builder_.SetInsertPoint(foundBB);
