@@ -7698,7 +7698,42 @@ llvm::Value* Emitter::tryLowerLinkedListInstanceCall(const ast::CallExpr& call) 
         builder_.CreateStore(nullP, foundNodeSlot);
         auto* firstFn = declareC("bz_llist_first_node", ptrTy(), {ptrTy()});
         auto* nextFn  = declareC("bz_llist_node_next",  ptrTy(), {ptrTy()});
-        auto* valFn   = declareC("bz_llist_node_value_ptr", ptrTy(), {ptrTy()});
+        // fix #10674 (§28.9 / §28.11, v0.361): the walk reads the element
+        // through the runtime's NO-LEND twin for a FUNCTION-typed element —
+        // the sibling `Find` arm's #10259 fix, applied to this arm.
+        //
+        // `bz_llist_node_value_ptr` records a LEND on the list — "a plain copy
+        // of the value may be out" — and the lend is STICKY on the list header
+        // (`l->fn_lent`). §28.11's element-slot policy puts a function type in
+        // the RUNTIME-MANAGED REFERENCE row: the slot holds a reference and
+        // gives it back when the slot goes away, and §28.9 makes the function
+        // value runtime-managed "regardless of whether they capture". The
+        // give-back is `llist_unlink`'s, and it is WITHHELD while the list is
+        // lent (`dict_fnval_giveback(lent=true, v)` keeps the cell's reference
+        // the value always had — a leak, never a release). So the walk's read
+        // withheld the element's give-back FOREVER: the list's later `Clear()`
+        // found nothing to release and the closure leaked.
+        //
+        // The walk does not keep the element past the comparison (§8.3's
+        // default for a function value is reference identity, so the compare
+        // is a pointer comparison and runs no user code), so it reads through
+        // the twin that records NO lend and takes the element's reference for
+        // the duration of the comparison — the "reference out" discipline of
+        // §28.11, the same one `s.First!()`'s chain call already takes.
+        //
+        // THIS ARM ALSO REMOVES the matched node (`bz_llist_remove_node` →
+        // `llist_unlink`), so the give-back the walk was withholding is
+        // exactly the one this arm's own unlink performs: with the twin, the
+        // removed element's slot reference goes back by the rule.
+        //
+        // MEASURED on this fix's parent (r30-c1 @ caba543b5): the issue's
+        // repro (`p44_remove.bzl`, 200 iterations) leaks 15,200 B in 600
+        // allocations; the walk alone is the whole of it (`AddLast` + `Clear`
+        // with no read, `p25_addlast_only.bzl`, is clean).
+        const bool llFnElemSlot = isSeqFnValueSlotPaired(recvTy);
+        auto* valFn = declareC(llFnElemSlot ? "bz_llist_node_value_ptr_tracked"
+                                             : "bz_llist_node_value_ptr",
+                               ptrTy(), {ptrTy()});
         llvm::Value* firstNode = builder_.CreateCall(firstFn, {recv}, "llr.first");
         builder_.CreateStore(firstNode, nodeSlot);
         auto* condBB  = llvm::BasicBlock::Create(llvm_, "llr.c",  currentFn_);
@@ -7718,7 +7753,13 @@ llvm::Value* Emitter::tryLowerLinkedListInstanceCall(const ast::CallExpr& call) 
         llvm::Value* vp = builder_.CreateCall(valFn, {curNode}, "llr.vp");
         llvm::Value* el = builder_.CreateLoad(elemLLTy, vp, "llr.el");
         llvm::Value* tgt = builder_.CreateLoad(v->getType(), tgtSlot, "llr.tgt");
+        // fix #10674 (§28.9 / §28.11, v0.361): the walk's own reference of the
+        // element, for the duration of the comparison — the twin that records
+        // no lend is the one a reader that takes a reference of its own reads
+        // through (the same discipline `s.First!()`'s chain call takes).
+        if (llFnElemSlot) emitClosureRetain(el);
         llvm::Value* eq = emitRemoveElementEquality(el, tgt, elemRef, llElemIsClass);
+        if (llFnElemSlot) emitClosureRelease(el);
         if (!eq) return nullptr;
         builder_.CreateCondBr(eq, matchBB, nextBB);
         // Match: save the node pointer and exit the loop.
@@ -7804,7 +7845,37 @@ llvm::Value* Emitter::tryLowerLinkedListInstanceCall(const ast::CallExpr& call) 
         llvm::AllocaInst* nodeSlot = entryAlloca(ptrTy());
         auto* firstFn = declareC("bz_llist_first_node", ptrTy(), {ptrTy()});
         auto* nextFn  = declareC("bz_llist_node_next",  ptrTy(), {ptrTy()});
-        auto* valFn   = declareC("bz_llist_node_value_ptr", ptrTy(), {ptrTy()});
+        // fix #10674 (§28.9 / §28.11, v0.361): the walk reads the element
+        // through the runtime's NO-LEND twin for a FUNCTION-typed element —
+        // the sibling `Find` arm's #10259 fix, applied to this arm.
+        //
+        // `bz_llist_node_value_ptr` records a LEND on the list — "a plain copy
+        // of the value may be out" — and the lend is STICKY on the list header
+        // (`l->fn_lent`). §28.11's element-slot policy puts a function type in
+        // the RUNTIME-MANAGED REFERENCE row: the slot holds a reference and
+        // gives it back when the slot goes away, and §28.9 makes the function
+        // value runtime-managed "regardless of whether they capture". The
+        // give-back is `llist_unlink`'s, and it is WITHHELD while the list is
+        // lent (`dict_fnval_giveback(lent=true, v)` keeps the cell's reference
+        // the value always had — a leak, never a release). So the walk's read
+        // withheld the element's give-back FOREVER: the list's later `Clear()`
+        // found nothing to release and the closure leaked.
+        //
+        // The walk does not keep the element past the comparison (§8.3's
+        // default for a function value is reference identity, so the compare
+        // is a pointer comparison and runs no user code), so it reads through
+        // the twin that records NO lend and takes the element's reference for
+        // the duration of the comparison — the "reference out" discipline of
+        // §28.11, the same one `s.First!()`'s chain call already takes.
+        //
+        // MEASURED on this fix's parent (r30-c1 @ caba543b5): the issue's
+        // repro (`p43_contains.bzl`, 200 iterations) leaks 15,200 B in 600
+        // allocations; the walk alone is the whole of it (`AddLast` + `Clear`
+        // with no read, `p25_addlast_only.bzl`, is clean).
+        const bool llFnElemSlot = isSeqFnValueSlotPaired(recvTy);
+        auto* valFn = declareC(llFnElemSlot ? "bz_llist_node_value_ptr_tracked"
+                                             : "bz_llist_node_value_ptr",
+                               ptrTy(), {ptrTy()});
         auto* nullP = llvm::ConstantPointerNull::get(ptrTy());
         llvm::Value* firstNode = builder_.CreateCall(firstFn, {recv}, "llc.first");
         builder_.CreateStore(firstNode, nodeSlot);
@@ -7823,7 +7894,13 @@ llvm::Value* Emitter::tryLowerLinkedListInstanceCall(const ast::CallExpr& call) 
         llvm::Value* vp = builder_.CreateCall(valFn, {curNode}, "llc.vp");
         llvm::Value* el = builder_.CreateLoad(elemLLTy, vp, "llc.el");
         llvm::Value* tgt = builder_.CreateLoad(v->getType(), tgtSlot, "llc.tgt");
+        // fix #10674 (§28.9 / §28.11, v0.361): the walk's own reference of the
+        // element, for the duration of the comparison — the twin that records
+        // no lend is the one a reader that takes a reference of its own reads
+        // through (the same discipline `s.First!()`'s chain call takes).
+        if (llFnElemSlot) emitClosureRetain(el);
         llvm::Value* eq = emitRemoveElementEquality(el, tgt, elemRef, llElemIsClass);
+        if (llFnElemSlot) emitClosureRelease(el);
         if (!eq) return nullptr;
         builder_.CreateCondBr(eq, foundBB, nextBB);
         builder_.SetInsertPoint(foundBB);
