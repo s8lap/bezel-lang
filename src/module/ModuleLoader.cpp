@@ -5204,6 +5204,32 @@ static std::string buildSyntheticPropertySource(const MetaTypeDecl& td,
     return src;
 }
 
+// fix #10665 (§2.8.2 / §14.1 / §23.2, v0.361): whether an IMPORTED property
+// is VIRTUAL. This is the codegen's `Emitter::isVirtualProperty` predicate
+// (LlvmBackend_impl.hpp) spelled out on the IMPORTER side, because the
+// importer must make the SAME call the codegen will: a `virtual` /
+// `override` / `abstract` property — and an INTERFACE's property (§13 / §23,
+// implicitly virtual) — is read through the VTABLE, and for an imported
+// GENERIC class that dispatch is not monomorphized yet (#2884: "a generic
+// type's accessors are not exported per instantiation … it fails at link
+// time with an `undefined reference` to the property's accessor symbol,
+// CRASHES for a virtual property, or silently drops the write").
+//
+// The importer needs the answer for #10665's sibling-property remap: a
+// sibling read bound to a virtual imported property would route the read
+// through that un-monomorphized vtable and crash the program — a shape the
+// importer must leave a clean reject rather than turn into a crash.
+static bool importedPropertyIsVirtual(const sema::PropertySymbol* ps) {
+    if (!ps) return false;
+    for (auto mod : ps->modifiers) {
+        if (mod == "static") return false;
+        if (mod == "virtual" || mod == "override" || mod == "abstract")
+            return true;
+    }
+    // An interface property is implicitly virtual (§13 / §23).
+    return ps->parent && ps->parent->kind == ast::TypeDeclKind::Interface;
+}
+
 // §14.1 / §23 / §2.8.2 / §2.8.3 rule 4 (fix #2893): parse
 // `target.propertyBodyText` for an imported generic class
 // property/indexer, run the three sema passes in a FRESH SemaContext, remap
@@ -5222,7 +5248,9 @@ static bool parseAndAttachPropertyBody(
     const MetaMember& target,
     sema::PropertySymbol* importedPs,
     const sema::TypeSymbol& importedType,
-    sema::SemaContext& mainCtx) {
+    sema::SemaContext& mainCtx,
+    std::vector<std::pair<const ast::Expr*, sema::PropertySymbol*>>*
+        pendingSiblingPropertyReads = nullptr) {
     std::string source = buildSyntheticPropertySource(td, target);
 
     DiagnosticEngine freshDiag;
@@ -5339,6 +5367,49 @@ static bool parseAndAttachPropertyBody(
             auto it = importedMethods.find(freshMethodSigKey(fms));
             if (it != importedMethods.end())
                 mainCtx.setExprSymbol(expr, it->second);
+        } else if (auto* fps = dynamic_cast<sema::PropertySymbol*>(freshSym)) {
+            // fix #10665 (§2.8.2 "No restrictions beyond visibility" / §23.2 /
+            // §14.1, v0.361): a SIBLING property read inside the re-parsed
+            // body — `public property PN: T => this.Id(this.PA);` — resolves,
+            // in the FRESH context, against the synthetic source's
+            // signature-only SIBLING STUB (`buildSyntheticPropertySource`
+            // emits every OTHER property of the type as
+            // `property NAME: TYPE;`), so the fresh symbol is a
+            // PropertySymbol of the FRESH class that mainCtx knows nothing
+            // about. This loop had no PropertySymbol arm, so the binding was
+            // DROPPED: codegen's computed-getter arm
+            // (`computedGetterOf(ctx_.exprSymbol(*ma))`,
+            // LlvmBackend_Exprs.cpp) found no symbol, the read lowered to
+            // null, and the enclosing CALL ARGUMENT was null — the
+            // "internal: lowerExpr returned null for call argument in
+            // buildOrderedArgs — #1386" ICE at the reader, three times per
+            // instantiation. §2.8.2: "Cross-module use of a public generic is
+            // not restricted relative to same-module use" and "An external
+            // instantiation behaves identically to a same-module
+            // instantiation of the same generic at the same arguments" — the
+            // single-module twin of the very same two classes compiles and
+            // runs, so the importer must reproduce it, not ICE.
+            //
+            // The binding is DEFERRED to the caller (which flushes it once
+            // EVERY sibling's body has been attached), because the sibling's
+            // own re-parsed body is what makes the read lowerable: the
+            // imported sibling symbol carries no `decl` until its own
+            // parseAndAttachPropertyBody call attaches one, and the member
+            // order in `td.members` does not put the sibling first. The
+            // caller binds only a sibling whose body IS attached and which is
+            // not virtual, so a sibling whose body could not be reconstructed
+            // (or an auto-property, or a virtual one) leaves the read unbound
+            // and the shape a clean reject — exactly as before this fix —
+            // never a silently wrong value and never a crash.
+            //
+            // Only a property of the TYPE ITSELF is deferred: the fresh
+            // context declares no other type, so a PropertySymbol of a
+            // builtin (a `string`'s `Length`, say) has a different `parent`
+            // and must NOT be remapped onto this type's member of the same
+            // name.
+            if (!fps->isIndexer && fps->parent == freshType &&
+                pendingSiblingPropertyReads)
+                pendingSiblingPropertyReads->emplace_back(expr, fps);
         } else if (dynamic_cast<sema::LocalSymbol*>(freshSym)) {
             // A `var`/`const` local, `for`/`for-in` iteration variable,
             // or `using var` declared INSIDE the accessor body has NO
@@ -7555,6 +7626,15 @@ static void loadMetadataPass2(
         // alone — the exported `bz$<Class>$idxget$<arity>` ABI (the
         // #2946 status quo) carries the layout-identical case, which is
         // the one #2946 pinned.
+        //
+        // fix #10665 (§2.8.2 / §23.2 / §14.1, v0.361): a property body that
+        // reads a SIBLING property (`PN: T => this.Id(this.PA)`) needs the
+        // sibling's own re-parsed body to be attached BEFORE the read can be
+        // bound, and `td.members` does not order the sibling first. The
+        // sibling reads are therefore COLLECTED here and FLUSHED after the
+        // loop, when every property of this type has had its body attached.
+        std::vector<std::pair<const ast::Expr*, sema::PropertySymbol*>>
+            pendingSiblingPropertyReads;
         for (const MetaMember& mm : td.members) {
             if (mm.kind != MetaMemberKind::Property ||
                 mm.propertyBodyText.empty())
@@ -7570,7 +7650,43 @@ static void loadMetadataPass2(
                 break;
             }
             if (importedPs)
-                parseAndAttachPropertyBody(td, mm, importedPs, *t, ctx);
+                parseAndAttachPropertyBody(td, mm, importedPs, *t, ctx,
+                                           &pendingSiblingPropertyReads);
+        }
+        // Flush the deferred sibling-property bindings. A sibling is bound
+        // only when
+        //   (1) its OWN body is attached — an `ast::PropertyDecl` in its
+        //       `decl` slot, put there by its own parseAndAttachPropertyBody
+        //       call. A sibling that is an AUTO-property (storage, no body)
+        //       or whose body could not be reconstructed has no `decl`, and
+        //       stays UNBOUND: the read then still fails loudly (the #1386
+        //       ICE) as it did before this fix — never a silently wrong
+        //       value. (MEASURED: binding an auto-property sibling makes the
+        //       nested read answer the FIELD's value, because the exported
+        //       `$propget` stub GEPs the ERASED template layout — the #5317
+        //       class of wrong value. An auto-property's read needs the
+        //       per-instantiation layout, which the nested read has no
+        //       receiver type for.)
+        //   (2) it is not VIRTUAL — see importedPropertyIsVirtual's note: the
+        //       vtable dispatch for an imported generic class is not
+        //       monomorphized (#2884) and CRASHES.
+        // A sibling that fails either test keeps the pre-fix behaviour: a
+        // clean reject at the read, never a wrong value and never a crash.
+        for (const auto& [readExpr, freshPs] : pendingSiblingPropertyReads) {
+            if (!readExpr || !freshPs) continue;
+            sema::PropertySymbol* sibling = nullptr;
+            for (sema::Symbol* m : t->members) {
+                auto* ps = dynamic_cast<sema::PropertySymbol*>(m);
+                if (!ps) continue;
+                if (ps->isIndexer) continue;
+                if (ps->name != freshPs->name) continue;
+                sibling = ps;
+                break;
+            }
+            if (!sibling) continue;
+            if (!sibling->decl) continue;
+            if (importedPropertyIsVirtual(sibling)) continue;
+            ctx.setExprSymbol(readExpr, sibling);
         }
 
         // §2.8.2 / §22.12 / §22.13 (#2351): static field initializers — find
