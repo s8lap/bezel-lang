@@ -29473,6 +29473,24 @@ const ast::IdentifierExpr* MethodOwnership::methodReferenceCaptureId(
                 base = ix->target.get();
                 continue;
             }
+            // fix #10742 (§7.8, §27.6, §28.3.8 *Provenance* clause 2,
+            // v0.361): the NULL-ASSERTED receiver — `d!.M`. §7.8: "`x!`
+            // asserts non-nullness … the result is the non-nullable form of
+            // the expression" — the `!` narrows the receiver's TYPE and
+            // reads the SAME place, so a bound method reference over `d!`
+            // captures `d` exactly as one over `d` does (§27.6: "the
+            // instance is captured at formation"; §28.3.8 clause 2: "A
+            // method reference contributes its bound receiver's source, as
+            // a capture"). Without this arm the `!` receiver was not a
+            // "plain binding read", so the capture read as the EMPTY set
+            // and the method reference was admitted at every sink its
+            // lambda twin is rejected (issue #10742).
+            if (const auto* pb =
+                    dynamic_cast<const ast::PostfixBangExpr*>(base)) {
+                if (!pb->operand) break;
+                base = pb->operand.get();
+                continue;
+            }
             break;
         }
         return dynamic_cast<const ast::IdentifierExpr*>(base);

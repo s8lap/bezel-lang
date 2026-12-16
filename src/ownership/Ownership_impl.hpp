@@ -1527,7 +1527,10 @@ public:
     //
     // The capture is the receiver: the ROOT identifier of the receiver
     // expression (the binding whose value it reads) for the qualified
-    // spelling `d.M`, the method-group identifier for the BARE spelling `M`
+    // spelling `d.M` — and for the NULL-ASSERTED spelling `d!.M` too
+    // (§7.8: "`x!` asserts non-nullness … the result is the non-nullable
+    // form of the expression", so the `!` narrows the TYPE and reads the
+    // same place) — the method-group identifier for the BARE spelling `M`
     // (whose receiver is the enclosing `this`).
     //
     // Returns null when the expression is not a method reference (a call, a
