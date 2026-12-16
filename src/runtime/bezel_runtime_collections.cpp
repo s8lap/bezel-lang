@@ -740,6 +740,97 @@ extern "C" int64_t bz_objfn_scan_begin(void* fn) {
 extern "C" void bz_objfn_scan_end(void* fn, int64_t seen) {
     if ((uint64_t)seen == bz_objfn_scan_seen) bz_closure_release(fn);
 }
+
+// fix #10670 (§28.9 / §28.11, v0.361): the PENDING scan keep — the
+// reference OF ITS OWN the call site took for an argument a built-in COMPARES
+// against its occupants (`keepFnValueAtObjectScan`: a statement temp's
+// reference is stolen, a local's is retained). That reference is the SLOT's
+// when the member STORES the argument (the store's own take adopts it,
+// `bz_dict_fnval_take`); where NOTHING is stored — a compare-only member
+// (`Contains` / `ContainsKey`), a `TryAdd` on a present element or key, a
+// duplicate `Add` — no store adopts it, and the call site gives it back
+// after the call (`bz_objfn_scan_keep_end`). Before this the reference was
+// never given back: one closure leaked per call.
+//
+// The give-back is conditional on no user `Equals` having seen the value
+// meanwhile (`bz_objfn_scan_seen`, the same counter `bz_objfn_scan_end`
+// reads): such an `Equals` may have kept the value anywhere, and the
+// reference that keeps it alive is this one (the leak the argument was before
+// the relief). A STACK, not a slot: a user `Equals` may itself call a
+// built-in that compares.
+//
+// The give-back NAMES THE VALUE (`bz_objfn_scan_keep_end(fn)`), and the
+// stack hands back the MOST RECENT keep of that value: the give-back of one
+// call must never take back another call's keep (the nested-call shape: a
+// member call inside another member call's argument). MEASURED, fix #10670:
+// the positional give-back released the OUTER call's keep when the inner
+// call had taken none — "refcount over-release (closure)", §28.9's fatal.
+#define BZ_OBJFN_KEEP_DEPTH 16
+static thread_local void* bz_objfn_keep_cell[BZ_OBJFN_KEEP_DEPTH];
+static thread_local uint64_t bz_objfn_keep_seen[BZ_OBJFN_KEEP_DEPTH];
+// The keep is HELD: the give-back must not release it. Two reasons, one
+// consequence:
+//   - a PAIRED slot took a reference of its own (`bz_dict_fnval_take`), so the
+//     scan keep's reference of its own is the SLOT's (§28.11: the slot stores
+//     the reference and gives it back when the slot goes away);
+//   - an UNPAIRED slot took NO reference of its own (the store spelling the
+//     compiler does not know), so the slot holds the CALLER's reference: the
+//     caller's reference must outlive the call (giving it back would leave
+//     the slot dangling — a use-after-free, #10254's family).
+static thread_local uint8_t bz_objfn_keep_held[BZ_OBJFN_KEEP_DEPTH];
+static thread_local int bz_objfn_keep_depth = 0;
+// The scan keep took a reference of its own for `fn` (a cell or its view).
+extern "C" void bz_objfn_scan_keep_take(void* fn) {
+    void* c = bz_closure_base(fn);
+    if (!c) return;
+    if (bz_objfn_keep_depth >= BZ_OBJFN_KEEP_DEPTH) return;
+    bz_objfn_keep_cell[bz_objfn_keep_depth] = c;
+    bz_objfn_keep_seen[bz_objfn_keep_depth] = bz_objfn_scan_seen;
+    bz_objfn_keep_held[bz_objfn_keep_depth] = 0;
+    ++bz_objfn_keep_depth;
+}
+// Is the pending scan keep the reference of `c`? (nothing holds it yet)
+static inline bool objfn_keep_pending(void* c) {
+    if (!c) return false;
+    for (int i = bz_objfn_keep_depth - 1; i >= 0; --i)
+        if (bz_objfn_keep_cell[i] == c && !bz_objfn_keep_held[i])
+            return true;
+    return false;
+}
+// The slot holds the keep's reference (see the note above): the give-back
+// must not release it.
+static inline void objfn_keep_held(void* c) {
+    if (!c) return;
+    for (int i = bz_objfn_keep_depth - 1; i >= 0; --i)
+        if (bz_objfn_keep_cell[i] == c && !bz_objfn_keep_held[i]) {
+            bz_objfn_keep_held[i] = 1;
+            return;
+        }
+}
+// The call is over: give the reference back if nothing took it. The keep
+// given back is the MOST RECENT one of THAT value (see the note above).
+extern "C" void bz_objfn_scan_keep_end(void* fn) {
+    void* c = bz_closure_base(fn);
+    if (!c) return;
+    for (int i = bz_objfn_keep_depth - 1; i >= 0; --i) {
+        if (bz_objfn_keep_cell[i] != c) continue;
+        uint64_t seen = bz_objfn_keep_seen[i];
+        const bool held = bz_objfn_keep_held[i] != 0;
+        // the keep is gone: the entries above it move down
+        for (int j = i; j + 1 < bz_objfn_keep_depth; ++j) {
+            bz_objfn_keep_cell[j] = bz_objfn_keep_cell[j + 1];
+            bz_objfn_keep_seen[j] = bz_objfn_keep_seen[j + 1];
+            bz_objfn_keep_held[j] = bz_objfn_keep_held[j + 1];
+        }
+        --bz_objfn_keep_depth;
+        bz_objfn_keep_cell[bz_objfn_keep_depth] = nullptr;
+        bz_objfn_keep_held[bz_objfn_keep_depth] = 0;
+        if (held) return;                     // a slot holds it
+        if (bz_objfn_scan_seen != seen) return;  // a user `Equals` kept it
+        bz_closure_release(c);
+        return;
+    }
+}
 extern "C" void bz_seq_objfn_scan_guard(void* arrp, void* existing, void* item,
                                         void** vtable_table) {
     auto* a = (bz_array_t*)arrp;
@@ -766,6 +857,13 @@ extern "C" void bz_seq_fnval_pair(void* arrp) {
 static void seq_fnval_adopt(void* v) {
     uint8_t* c = (uint8_t*)bz_closure_base(v);
     if (!c) return;
+    // fix #10670 (§28.9 / §28.11, v0.361): the store took NO reference (the
+    // member stored NOTHING: a `TryAdd` on a present element or key, a
+    // duplicate `Add`), so there is no extra reference of the slot's to give
+    // back here — the pending scan keep is the CALL SITE's to give back
+    // (`bz_objfn_scan_keep_end`). Releasing one here would take back a
+    // reference the value still has.
+    if (objfn_keep_pending(c)) return;
     uint32_t* xp = (uint32_t*)(c + BZ_CLOSURE_SLOT_EXTRA_OFFSET);
     uint32_t x = __atomic_load_n(xp, __ATOMIC_RELAXED);
     while (x > 0 && x < UINT32_MAX) {
@@ -777,7 +875,14 @@ static void seq_fnval_adopt(void* v) {
     }
 }
 extern "C" void bz_seq_fnval_adopt(void* arrp, void* v) {
-    if (!seq_slot_paired((bz_array_t*)arrp, v)) return;
+    if (!seq_slot_paired((bz_array_t*)arrp, v)) {
+        // fix #10670 (§28.9 / §28.11, v0.361): an UNPAIRED container's store
+        // took NO reference of its own, so the slot holds the CALLER's
+        // reference: the call site must not give it back (a released
+        // reference would leave the slot dangling — #10254's family).
+        objfn_keep_held(bz_closure_base(v));
+        return;
+    }
     seq_fnval_adopt(v);
 }
 // The store of a closure LOCAL that releases its own reference at its scope
@@ -2338,6 +2443,10 @@ extern "C" void bz_dict_fnval_take(void* v) {
     uint8_t* c = (uint8_t*)bz_closure_base(v);
     if (!c) return;
     bz_closure_retain(c);
+    // fix #10670 (§28.9 / §28.11, v0.361): a PAIRED store happened, so the
+    // slot holds the pending scan keep's reference of its own (the call site
+    // does not give it back).
+    objfn_keep_held(c);
     uint32_t* xp = (uint32_t*)(c + BZ_CLOSURE_SLOT_EXTRA_OFFSET);
     uint32_t x = __atomic_load_n(xp, __ATOMIC_RELAXED);
     while (x < UINT32_MAX &&
@@ -2440,10 +2549,17 @@ extern "C" void bz_objfn_scan_dict_note(void* dp) {
 }
 extern "C" void bz_dict_objfn_adopt_val(void* dp, void* v) {
     if (dict_objval_paired((bz_dict_t*)dp, v)) seq_fnval_adopt(v);
+    // fix #10670 (§28.9 / §28.11, v0.361): an UNPAIRED table's store took NO
+    // reference of its own: the slot holds the CALLER's reference, so the
+    // call site must not give it back.
+    else objfn_keep_held(bz_closure_base(v));
 }
 extern "C" void bz_dict_objfn_adopt_key(void* dp, void* v) {
     auto* d = (bz_dict_t*)dp;
     if (d && d->fn_obj_keys && v && bz_obj_is_fnval(v)) seq_fnval_adopt(v);
+    // fix #10670 (§28.9 / §28.11, v0.361): as above, an UNPAIRED table's
+    // store took no reference of its own.
+    else objfn_keep_held(bz_closure_base(v));
 }
 // The store of a closure LOCAL that releases its own reference at its scope
 // end (`seq_fnval_relieved`): a stamped side re-counts the store's extra
@@ -4198,7 +4314,13 @@ extern "C" void bz_llist_fnval_relieved(void* listp, void* v) {
 // the cell arithmetic is the function value's alone.
 extern "C" void bz_llist_objfn_adopt(void* listp, void* v) {
     auto* l = (bz_llist_t*)listp;
-    if (!l || l->fn_paired != BZ_LLIST_OBJFN_PAIRED || !v) return;
+    if (!l || l->fn_paired != BZ_LLIST_OBJFN_PAIRED || !v) {
+        // fix #10670 (§28.9 / §28.11, v0.361): an UNPAIRED list's store took
+        // NO reference of its own: the slot holds the CALLER's reference, so
+        // the call site must not give it back.
+        if (v) objfn_keep_held(bz_closure_base(v));
+        return;
+    }
     if (!bz_obj_is_fnval(v)) return;  // not a function value: nothing to pair
     seq_fnval_adopt(v);
 }

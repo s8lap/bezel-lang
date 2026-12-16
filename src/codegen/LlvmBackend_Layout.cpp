@@ -6800,12 +6800,32 @@ const sema::TypeRef* Emitter::fnObjSiteReceiver(const sema::TypeRef* t,
     return head.empty() ? nullptr : t;
 }
 
+// fix #10670 (§28.9 / §28.11, v0.361): the built-in collections whose
+// `Object` element / key slot the RUNTIME pairs (`bz_seq_objfn_pair` /
+// `bz_dict_objfn_pair` / `bz_llist_objfn_pair`): their store takes a
+// reference of its own, so the scan keep's reference of its own is the
+// SLOT's and the call site may give it back where the member stores
+// NOTHING (a compare-only member, a `TryAdd` on a present element or key, a
+// duplicate `Add`).
+//
+// The other compared positions may NOT: a member that DISPATCHES the value
+// (an event source's payload, a task's result) hands the runtime a COPY of
+// the pointer and uses it after the call, and a USER collection's
+// `Object`-typed field store takes no reference of its own (#10254's
+// family) — in both the caller's reference is what keeps the value alive, so
+// giving it back would leave a dangling pointer (a use-after-free).
+bool fnObjSiteGivesBack(std::string_view head) {
+    return head == "Set" || head == "Dictionary" || head == "Array" ||
+           head == "Stack" || head == "Queue" || head == "LinkedList";
+}
+
 void Emitter::noteFnAtObjectArgs(const sema::TypeRef* recv,
                                  std::string_view member,
                                  const std::vector<ast::CallArgument>& args) {
     std::string_view head;
     recv = fnObjSiteReceiver(recv, head);
     if (!recv) return;
+    const bool givesBack = fnObjSiteGivesBack(head);
     for (std::size_t i = 0; i < args.size(); ++i) {
         const ast::Expr* a = args[i].value.get();
         if (!a) continue;
@@ -6815,7 +6835,8 @@ void Emitter::noteFnAtObjectArgs(const sema::TypeRef* recv,
         if (slot >= 0 &&
             static_cast<std::size_t>(slot) < recv->genericArgs.size())
             noteFnAtObject(a, recv->genericArgs[slot], /*namedSlot=*/false,
-                           /*scanned=*/compared);
+                           /*scanned=*/compared,
+                           /*giveBack=*/compared && givesBack);
     }
 }
 

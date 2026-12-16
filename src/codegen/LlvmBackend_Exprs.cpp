@@ -604,7 +604,11 @@ llvm::Value* Emitter::lowerExpr(const ast::Expr& e) {
             if (fnAtObjectKeep_.count(&e))
                 keepFnValueAtObjectSlot(v, it->second, &e);
             else if (fnAtObjectScan_.count(&e))
-                keepFnValueAtObjectScan(v, it->second, &e);
+                // fix #10670 (§28.9 / §28.11, v0.361): only a member that
+                // stores into a PAIRED built-in slot may have its scan keep
+                // given back where it stores nothing (`fnObjSiteGivesBack`).
+                keepFnValueAtObjectScan(v, it->second, &e,
+                                        fnAtObjectScanGiveBack_.count(&e) != 0);
             v = fnValForObjectTarget(v, it->second, &e);
         }
     // #4602 (§28.2, v0.338): checked-disposal escape mark — a class-like

@@ -891,6 +891,42 @@ void Emitter::emitObjFnScanKeepEnd(const ast::CallExpr& call, llvm::Value* fn,
         {fn, seen});
 }
 
+// fix #10670 (§28.9 / §28.11, v0.361): the PENDING scan keep — the
+// reference of its own the scan keep took for an argument a built-in COMPARES
+// against its occupants (`keepFnValueAtObjectScan`). The store's own take
+// adopts it (the slot holds it); where the member stores NOTHING the call
+// site gives it back after the call.
+//
+// The keep is taken only for a CALL's argument: the give-back belongs to the
+// call that took it (`emitObjFnScanKeepGiveBack`), and a position that is
+// not a call's has no give-back to belong to.
+void Emitter::emitObjFnScanKeepTake(llvm::Value* v) {
+    if (!v || !v->getType()->isPointerTy()) return;
+    if (objFnCallDepth_ <= 0) return;  // not a call's argument
+    objFnScanKeepTakes_.push_back(v);
+    builder_.CreateCall(
+        declareC("bz_objfn_scan_keep_take", llvm::Type::getVoidTy(llvm_),
+                 {ptrTy()}),
+        {v});
+}
+
+// The give-back, after the call: every keep the call took (the values it
+// compared) is given back, most recent first. The runtime hands back the
+// MOST RECENT keep of each value, so a give-back never takes back another
+// call's keep (the nested-call shape: a member call inside another member
+// call's argument).
+void Emitter::emitObjFnScanKeepGiveBack(std::size_t mark) {
+    if (!builder_.GetInsertBlock()) return;
+    while (objFnScanKeepTakes_.size() > mark) {
+        llvm::Value* v = objFnScanKeepTakes_.back();
+        objFnScanKeepTakes_.pop_back();
+        builder_.CreateCall(
+            declareC("bz_objfn_scan_keep_end", llvm::Type::getVoidTy(llvm_),
+                     {ptrTy()}),
+            {v});
+    }
+}
+
 void Emitter::noteObjFnScanGuarded(const ast::CallExpr& call,
                                    llvm::Value* dict) {
     if (objFnScanKeepCall_ != &call) return;

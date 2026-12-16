@@ -10572,9 +10572,19 @@ llvm::Value* Emitter::lowerCall(const ast::CallExpr& call) {
         llvm::Value* scanKept = emitObjFnScanKeepBegin(call, scanSeen);
         const ast::CallExpr* const outerKeepCall = objFnScanKeepCall_;
         if (scanKept) objFnScanKeepCall_ = &call;
+        // fix #10670 (§28.9 / §28.11, v0.361): the keeps this call's
+        // arguments took (the COMPARED positions), given back after the call.
+        const std::size_t keepMark = objFnScanKeepTakes_.size();
+        ++objFnCallDepth_;
         v = lowerCallDispatch(call);
+        --objFnCallDepth_;
         objFnScanKeepCall_ = outerKeepCall;
         emitObjFnScanKeepEnd(call, scanKept, scanSeen);
+        // fix #10670 (§28.9 / §28.11, v0.361): the give-back of the scan
+        // keep's reference of its own where the member STORED nothing (a
+        // compare-only member, a `TryAdd` on a present element or key, a
+        // duplicate `Add`).
+        emitObjFnScanKeepGiveBack(keepMark);
     }
     // #9543 lane E (§28.9 / §35.3, v0.361): the GIVE-BACK of a planned
     // callee's take (LlvmBackend_FnSlotSink.hpp, "Lane E").

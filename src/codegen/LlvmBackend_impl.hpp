@@ -7534,10 +7534,18 @@ private:
     // The positions among them a built-in collection COMPARES its occupants
     // against (see `keepFnValueAtObjectScan`).
     std::unordered_set<const ast::Expr*> fnAtObjectScan_;
+    // The positions among them whose member STORES into a paired built-in
+    // slot, so the scan keep's reference of its own is the SLOT's and the
+    // call site may give it back where the member stores nothing (fix
+    // #10670: `fnObjSiteGivesBack`).
+    std::unordered_set<const ast::Expr*> fnAtObjectScanGiveBack_;
     void noteFnAtObject(const ast::Expr* e, const sema::TypeRef* target,
-                        bool namedSlot = false, bool scanned = false) {
+                        bool namedSlot = false, bool scanned = false,
+                        bool giveBack = false) {
         if (e && target && namedSlot) fnAtObjectKeep_.insert(e);
         if (e && target && scanned) fnAtObjectScan_.insert(e);
+        if (e && target && scanned && giveBack)
+            fnAtObjectScanGiveBack_.insert(e);
         if (e && target) fnAtObject_[e] = target;
     }
     bool resolvesToObject(const sema::TypeRef* t) {
@@ -7702,17 +7710,24 @@ private:
     // component) adopts the temp's reference: the temp slot is nulled.
     bool protoRefParamFnStore(const ast::Expr& target, llvm::Value* addr,
                               llvm::Value* rhs);
-    void protoRecordAdopt(llvm::Value* v, const ast::Expr* e) {
-        if (!protoUniformFn() || !v || !e) return;
-        if (protoTempVals_.count(v)) { protoStealTemp(v); return; }
+    // The ADOPT of a reference into a slot: a temp's +1 is stolen, a local's
+    // or a producer's is retained. Returns whether a reference of its OWN was
+    // taken (the store's, the slot's): fix #10670 (§28.9, v0.361) reads the
+    // answer to know whether a pending scan keep is worth taking.
+    bool protoRecordAdopt(llvm::Value* v, const ast::Expr* e) {
+        if (!protoUniformFn() || !v || !e) return false;
+        if (protoTempVals_.count(v)) { protoStealTemp(v); return true; }
         if (!v->getType()->isPointerTy() || !protoFnType(ctx_.exprType(*e)))
-            return;
+            return false;
         // a join of +1 arms (each arm's temp drops its own), or a local that
         // releases its own reference at scope end: the cell is a bare alias
         // that nothing gives back, so it keeps a reference (a leak, never a
         // dangling cell).
-        if (protoRawProducer(e) || isOwnedFnLocalRead(e))
+        if (protoRawProducer(e) || isOwnedFnLocalRead(e)) {
             emitClosureRetain(v);
+            return true;
+        }
+        return false;
     }
     // §28.9 (v0.361): an `Object` slot the program names (a parameter, a
     // local, a field, a return value) is NOT a counted slot yet: a store from
@@ -7722,18 +7737,25 @@ private:
     // one for a local that releases its own at scope end. A bounded leak,
     // never a dangling cell. A borrowed source (a field read, a parameter)
     // is left alone, as its holder keeps it.
-    void keepFnValueAtObjectSlot(llvm::Value* v, const sema::TypeRef* slotTy,
+    // Returns whether a reference of its OWN was taken (the slot's): fix
+    // #10670 (§28.9, v0.361) reads the answer to know whether a pending
+    // scan keep is worth taking.
+    bool keepFnValueAtObjectSlot(llvm::Value* v, const sema::TypeRef* slotTy,
                                  const ast::Expr* e) {
-        if (!protoUniformFn() || !v || !e || !resolvesToObject(slotTy)) return;
+        if (!protoUniformFn() || !v || !e || !resolvesToObject(slotTy))
+            return false;
         e = fnObjectViewSource(e);
-        if (!isFnValuedExpr(*e)) return;
+        if (!isFnValuedExpr(*e)) return false;
         // A join one of whose arms owns its value (`h.F ?? lambda …`,
         // `n ?? f`) is not that arm's slot: it keeps a reference of its own.
         if (!protoTempVals_.count(v) && fnJoinKeepsItsValue(*e)) {
-            if (v->getType()->isPointerTy()) emitClosureRetain(v);
-            return;
+            if (v->getType()->isPointerTy()) {
+                emitClosureRetain(v);
+                return true;
+            }
+            return false;
         }
-        protoRecordAdopt(v, e);
+        return protoRecordAdopt(v, e);
     }
     // The same for an `Object` formal, unless the callee only borrows it.
     void keepFnValueAtObjectFormal(llvm::Value* v, const sema::TypeRef* formalTy,
@@ -7774,15 +7796,33 @@ private:
     // (a slot that stores it adopts that same reference), and a local keeps
     // one unless the pre-#9543 walk released it with this call in place or
     // every `return` hands it to the caller.
+    //
+    // `giveBack` (fix #10670, §28.9 / §28.11, v0.361): the member STORES
+    // into a paired built-in slot, so the reference of its own the scan keep
+    // takes is the SLOT's when the member stores the argument, and the CALL
+    // SITE gives it back when it stores nothing (a compare-only member, a
+    // `TryAdd` on a present element or key, a duplicate `Add`). A member that
+    // dispatches the value or hands it to a USER collection
+    // (`fnObjSiteGivesBack`) does NOT get the give-back: there the caller's
+    // reference is what keeps the value alive.
     void keepFnValueAtObjectScan(llvm::Value* v, const sema::TypeRef* slotTy,
-                                 const ast::Expr* e) {
+                                 const ast::Expr* e, bool giveBack = false) {
         if (!protoUniformFn() || !v || !e || !resolvesToObject(slotTy)) return;
         e = fnObjectViewSource(e);
         if (!isFnValuedExpr(*e)) return;
         if (isOwnedFnLocalRead(e) &&
             (fnLocalReleasedBeforeTheFlip(e) || fnLocalAlwaysReturned(e)))
             return;
-        keepFnValueAtObjectSlot(v, slotTy, e);
+        // fix #10670 (§28.9 / §28.11, v0.361): the reference of its own the
+        // scan keep takes is the SLOT's when the member STORES the argument
+        // (the store's own take adopts it); where nothing is stored — a
+        // compare-only member, a `TryAdd` on a present element or key, a
+        // duplicate `Add` — no store adopts it, and the CALL SITE gives it
+        // back after the call (`emitObjFnScanKeepGiveBack`, the runtime's
+        // `bz_objfn_scan_keep_end`). Before this the reference was never
+        // given back: one closure leaked per call.
+        if (!keepFnValueAtObjectSlot(v, slotTy, e)) return;
+        if (giveBack) emitObjFnScanKeepTake(v);
     }
     // The locals EVERY `return` of their body names: such a local's reference
     // leaves with the return, as it did before #9543. A fact of the AST, so
@@ -19071,6 +19111,22 @@ private:
                                         llvm::Value*& seenOut);
     void emitObjFnScanKeepEnd(const ast::CallExpr& call, llvm::Value* fn,
                               llvm::Value* seen);
+    // fix #10670 (§28.9 / §28.11, v0.361): the PENDING scan keep — the
+    // reference of its own the scan keep took for an argument a built-in
+    // COMPARES against its occupants (`keepFnValueAtObjectScan`). The store's
+    // own take adopts it (the slot holds it); where the member stores NOTHING
+    // the call site gives it back after the call. The runtime holds it
+    // (`bz_objfn_scan_keep_take` / `bz_objfn_scan_keep_end`): the give-back
+    // names the VALUE, and the runtime hands back the most recent keep of
+    // that value — so a give-back never takes back another call's keep.
+    void emitObjFnScanKeepTake(llvm::Value* v);
+    // The give-back of every keep the call took (`mark` is the depth of
+    // `objFnScanKeepTakes_` before the call's arguments were lowered).
+    void emitObjFnScanKeepGiveBack(std::size_t mark);
+    // The values the enclosing calls took a scan keep for, most recent last.
+    std::vector<llvm::Value*> objFnScanKeepTakes_;
+    // How many calls are being lowered (the give-back belongs to a call).
+    int objFnCallDepth_ = 0;
     void noteObjFnScanGuarded(const ast::CallExpr& call, llvm::Value* dict);
     const ast::CallExpr* objFnScanKeepCall_ = nullptr;
     const ast::CallExpr* objFnScanGuardedCall_ = nullptr;
