@@ -41042,6 +41042,45 @@ struct StringEscapeWalker {
     std::vector<const ast::Node*> recordCopyAliases;
     bool fnComponentStoreSeen = false;
     bool patternBindingAlias = false;
+    // fix #10506 (§9 / §9.7 / §28.9, v0.361): the WHOLE-RECORD ASSIGNMENT
+    // COPY (`c := b;`) — the ASSIGNMENT twin of the declaration copy the
+    // lane-G fix already handles (`var c := b;`, `recordCopyAliases` above).
+    // §9 (v0.361): "Records have value semantics: assignment copies the
+    // value"; §9.7 (v0.361): records support only copy semantics. So the
+    // assignment copy takes a reference per function-typed component of its
+    // own (the same `emitRecordClosureFieldRetains` the declaration copy
+    // takes) and releases the components its target's slot held — the
+    // assignment form of the `+1`-slot discipline (§28.9; §28.3.11 K8.1).
+    //
+    // Two verdicts follow from that, and BOTH are relaxations of this
+    // walker's conservatism:
+    //  * the SOURCE side: `c := b` does not make `b` ESCAPE — the copy holds
+    //    a reference of its own, so `b`'s components stay owned by `b` alone
+    //    and `b`'s scope-end release stays balanced (the lane-G copy commit
+    //    3082825c6 made exactly this argument for the DECLARATION copy);
+    //  * the TARGET side: `c := b` does not make `c` ESCAPE — the
+    //    reassignment releases the components the slot held and takes new
+    //    ones, so the slot keeps exactly one reference per component of its
+    //    CURRENT value, the invariant the scope-end release balances (the
+    //    string reassignment's invariant, `lowerStringLocalReassign`).
+    //
+    // `recordCopyEscape` records that the walk SAW such an assignment (the
+    // escape it would otherwise have reported). It does NOT set `escaped`:
+    // the walk continues, so a LATER real escape still taints the local (and
+    // then nothing is admitted). The collector reads the flag to keep the
+    // STRING release declined (the string side has no copy discipline of its
+    // own — only the CLOSURE release is relaxed here).
+    bool recordCopyEscape = false;
+    // The SHAPE question, asked of the Emitter that owns the record
+    // predicates: "is this assignment a whole-record copy the copy
+    // discipline handles?" — 0 = no, 1 = a copy of a record LOCAL (the copy
+    // takes a reference per function-typed component), 2 = a FRESH
+    // construction of the same record type (the record owns the new
+    // components already, so the copy takes no reference). Supplied by
+    // collectRecordCallResultReleaseEligible; null for every other reuse of
+    // this walker (the string / dict / grouping / borrowing-Array / choice
+    // walks), which are then bit-identical to before.
+    const std::function<int(const ast::AssignmentStmt&)>* recordCopyAssignKind;
     void noteRecordCopyAlias(const ast::Node* copyDecl,
                              const StringEscapeWalker& w2) {
         recordCopyAliases.push_back(copyDecl);
@@ -45229,6 +45268,36 @@ struct StringEscapeWalker {
                     expr(as->value.get(), /*safeRead=*/true);
                     return;
                 }
+                // fix #10506 (§9 / §9.7 / §28.9, v0.361): the TARGET side of
+                // the whole-record ASSIGNMENT copy — `c := b;` where `c` IS
+                // the tracked record local. The reassignment is not an
+                // ESCAPE of `c`: the assignment lowering releases the
+                // components `c`'s slot held and takes a reference per
+                // function-typed component of the value it stores, so the
+                // slot keeps exactly one reference per component of its
+                // CURRENT value — the same invariant the string
+                // reassignment keeps (`lowerStringLocalReassign`), and the
+                // one `c`'s scope-end release balances. Without this the
+                // conservative escape below suppressed that release, and the
+                // copy's references had no owner: the copied function value
+                // was a bare alias of the source's cell, and the source
+                // local's own scope-end release freed it under the copy's
+                // feet (issue #10506: a heap-use-after-free in the read of
+                // `c.F(1)`).
+                //
+                // The shape is decided by the Emitter's own predicate (the
+                // same one the lowering asks), so the walk and the lowering
+                // cannot disagree about which assignments this covers. Only
+                // the RECORD walk reads it (the flag is set by
+                // collectRecordCallResultReleaseEligible), so every other
+                // reuse of this walker is bit-identical to before.
+                if (recordFieldReleaseMode && !inLambda && as->op == ":=" &&
+                    recordCopyAssignKind &&
+                    (*recordCopyAssignKind)(*as) != 0) {
+                    recordCopyEscape = true;
+                    expr(as->value.get(), /*safeRead=*/true);
+                    return;
+                }
                 escaped = true;
                 return;
             }
@@ -45887,6 +45956,33 @@ struct StringEscapeWalker {
                 expr(as->target.get(), /*safeRead=*/false);
                 exprCollectionLiteral(cl, ctx.exprType(*as->target),
                                       StringSlotPolicy::Store::Assignment);
+                return;
+            }
+            // fix #10506 (§9 / §9.7 / §28.9, v0.361): the SOURCE side of the
+            // whole-record ASSIGNMENT copy — `c := b;` where `b` IS the
+            // tracked record local. The copy is not an ESCAPE of `b`: the
+            // assignment lowering takes a reference per function-typed
+            // component of the copy (the same `emitRecordClosureFieldRetains`
+            // the DECLARATION copy takes, since the lane-G copy commit
+            // 3082825c6), so the copy holds a reference of its own and `b`'s
+            // components stay owned by `b` alone — `b`'s scope-end release
+            // gives back exactly the reference `b` took, and the copy's own
+            // reference is the copy's to give back. §9 (v0.361): "Records
+            // have value semantics: assignment copies the value"; §9.7
+            // (v0.361): records support only copy semantics.
+            //
+            // WITHOUT this the walk read the copy as an escape (the value
+            // is stored where it outlives `b`), the closure release of `b`
+            // was declined, and `b` was an UNREGISTERED record: its
+            // component store (`b.F := gl`) was the bare alias that takes no
+            // reference, so the inner local's scope-end release freed the
+            // cell the copy's member named (issue #10506: a
+            // heap-use-after-free in the read of `c.F(1)`).
+            if (recordFieldReleaseMode && !inLambda && as->op == ":=" &&
+                recordCopyAssignKind && isTargetIdent(as->value.get()) &&
+                (*recordCopyAssignKind)(*as) != 0) {
+                recordCopyEscape = true;
+                expr(as->value.get(), /*safeRead=*/true);
                 return;
             }
             expr(as->target.get(), /*safeRead=*/false);
@@ -48223,6 +48319,63 @@ const sema::TypeRef* Emitter::retainableRecordClosureCopyType(
         tr->declaration != it->declaration)
         return nullptr;
     return tr;
+}
+
+// fix #10506 (§9 / §9.7 / §28.9, v0.361): the SHAPE of a WHOLE-RECORD
+// ASSIGNMENT copy — the assignment form of the declaration copy the lane-G
+// fix already handles (`var c := b;`, `retainableRecordClosureCopyType`
+// above). ONE definition, asked by the escape walk (which relaxes the
+// conservative escape for this shape) and by the assignment lowering (which
+// gives the copy its own references), so the two cannot disagree: a copy the
+// walk admits is a copy the lowering gives references of its own, and a copy
+// the lowering does not handle is a copy the walk still treats as an escape.
+//
+// THE SHAPE.
+//   * the ASSIGNMENT is a plain `:=`;
+//   * the TARGET is a plain LOCAL (not a field, not a ref parameter) whose
+//     type is the record's own NON-NULLABLE type, and that record has a
+//     function-typed component (a record with none has nothing to take a
+//     reference of);
+//   * the SOURCE is either
+//       1. another LOCAL of the SAME record type — a COPY: §9 (v0.361)
+//          "Records have value semantics: assignment copies the value",
+//          §9.7 (v0.361) records support only copy semantics. The copy's
+//          components are the source's cells, so the copy takes a reference
+//          per function-typed component (`emitRecordClosureFieldRetains`,
+//          the same call the declaration copy makes); or
+//       2. a FRESH construction of the same record type whose components the
+//          record OWNS (`freshClosureRecordOwnsItsComponents`) — the record
+//          already holds those references, so the copy takes none.
+//
+// The result is 0 (not such an assignment), 1 (a copy of a record local) or
+// 2 (a fresh construction).
+int Emitter::recordCopyAssignKind(const ast::AssignmentStmt& as) {
+    if (as.op != ":=" || !as.target || !as.value) return 0;
+    // the TARGET: a plain local of the record's own type.
+    auto* tid = dynamic_cast<const ast::IdentifierExpr*>(as.target.get());
+    if (!tid) return 0;
+    auto* tloc = dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*tid));
+    if (!tloc || !tloc->decl) return 0;
+    const sema::TypeRef* ttr = ctx_.exprType(*as.target);
+    if (!ttr || ttr->nullable || ttr->kind != sema::TypeRef::Kind::Named ||
+        !ttr->declaration ||
+        ttr->declaration->kind != ast::TypeDeclKind::Record)
+        return 0;
+    if (!recordHasClosureFields(ttr)) return 0;
+    // the SOURCE: the SAME record type.
+    const sema::TypeRef* str = ctx_.exprType(*as.value);
+    if (!str || str->nullable || str->kind != sema::TypeRef::Kind::Named ||
+        !str->declaration || str->declaration != ttr->declaration)
+        return 0;
+    // 1 — a copy of a record LOCAL.
+    if (auto* sid = dynamic_cast<const ast::IdentifierExpr*>(as.value.get())) {
+        auto* sloc = dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*sid));
+        return (sloc && sloc->decl) ? 1 : 0;
+    }
+    // 2 — a fresh construction whose components the record owns.
+    if (auto* ne = dynamic_cast<const ast::NewExpr*>(as.value.get()))
+        return freshClosureRecordOwnsItsComponents(ne, ttr) ? 2 : 0;
+    return 0;
 }
 
 // #9543 lane G (§9.7 / §28.9, v0.361): see the declaration. The walk is
@@ -62262,6 +62415,17 @@ void Emitter::collectRecordCallResultReleaseEligible(
         // exactly preserved for every other mode and call site.
         w.paramNonEscaping = &paramNonEscaping;
         w.recordFieldReleaseMode = true;
+        // fix #10506 (§9 / §9.7 / §28.9, v0.361): the whole-record ASSIGNMENT
+        // copy's SHAPE question, asked of the Emitter that owns the record
+        // predicates. The walk and the lowering ask the SAME question (one
+        // predicate, `recordCopyAssignKind`), so the walk cannot admit a copy
+        // the lowering does not give references of its own, and the lowering
+        // cannot give references for a copy the walk did not admit.
+        const std::function<int(const ast::AssignmentStmt&)> recordCopyKind =
+            [this](const ast::AssignmentStmt& as) {
+                return recordCopyAssignKind(as);
+            };
+        w.recordCopyAssignKind = &recordCopyKind;
         // fix #9492 (§27.6 / §28.9, v0.360): the RECEIVER-taint hook (see the
         // walker's MemberAccessExpr arm): a CALL to a value-shaped receiver's
         // method whose callee leaves no unowned alias of the receiver's
@@ -62387,7 +62551,17 @@ void Emitter::collectRecordCallResultReleaseEligible(
             const unsigned kind = candidateKind.count(ld)
                                       ? candidateKind[ld]
                                       : 0u;
-            if (kind & 1u)
+            // fix #10506 (§9 / §9.7 / §28.9, v0.361): the STRING release
+            // stays DECLINED for a local whose only escape was a whole-record
+            // ASSIGNMENT copy. The copy discipline this fix adds covers the
+            // FUNCTION-typed components (the copy takes a reference per
+            // component); the string side has no copy discipline of its own,
+            // so a string component the copy names is still the source's
+            // string — and the source's scope-end release would free it
+            // under the copy's feet. Declining the string release is the
+            // leak direction, never a free. The CLOSURE release below is
+            // NOT declined: the copy's references are its own.
+            if ((kind & 1u) && !w.recordCopyEscape)
                 recordCallResultReleaseEligible_.insert(
                     static_cast<const void*>(ld));
             // fix-forward #8964: the closure release also needs the walk to
@@ -62444,7 +62618,7 @@ void Emitter::collectRecordCallResultReleaseEligible(
         // the Class-with-Record-field locals additionally require the RHS call
         // to have passed the calleeReturnMayAliasStringArgUnretained check,
         // already proven at their admission above).
-        if (!w.escaped &&
+        if (!w.escaped && !w.recordCopyEscape &&
             classCallResultWithRecordFieldEligible_.count(
                 static_cast<const void*>(ld))) {
             // Check if this local's type is a Class with Record/Choice fields.

@@ -3455,8 +3455,96 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                                 protoRecordAdopt(rhs, as->value.get());
                         }
                     }
+                    // fix #10506 (§9 / §9.7 / §28.9, v0.361): the WHOLE-RECORD
+                    // ASSIGNMENT copy (`c := b;`) — the ASSIGNMENT form of the
+                    // declaration copy the lane-G fix already handles
+                    // (`var c := b;`, `emitRecordClosureFieldRetains`).
+                    //
+                    // §9 (v0.361): "Records have value semantics: assignment
+                    // copies the value"; §9.7 (v0.361): records support only
+                    // copy semantics. So the copy holds its OWN copy of the
+                    // function value: it takes a reference per function-typed
+                    // component (§28.9; §28.3.11 K8.1 — a slot that holds a
+                    // function value holds a reference), and it releases the
+                    // components the target's slot held.
+                    //
+                    // WITHOUT this the assignment was a bare bit-copy: the
+                    // copy's member named the source's cell, the source
+                    // local's own scope-end release freed it, and the copy's
+                    // later read was a heap-use-after-free (issue #10506:
+                    // `c := b;` out of a loop body, then `c.F(1)`).
+                    //
+                    // THE GATE is the TARGET's own registration
+                    // (`recordClosureReleaseRegistered_`): its scope-end
+                    // closure release is registered, so its components are +1
+                    // slots — the same gate `isOwnedRecordFnComponentStore`
+                    // uses for the component store, and the same shape the
+                    // declaration copy relies on. A target that is not
+                    // registered keeps the bare alias it had (a leak, never
+                    // a free).
+                    llvm::AllocaInst* recCopyOld = nullptr;
+                    const sema::TypeRef* recCopyTy = nullptr;
+                    int recCopyKind = 0;
+                    if (as->op == ":=") {
+                        recCopyKind = recordCopyAssignKind(*as);
+                        if (recCopyKind) {
+                            auto* tid =
+                                dynamic_cast<const ast::IdentifierExpr*>(
+                                    as->target.get());
+                            auto* tloc =
+                                tid ? dynamic_cast<sema::LocalSymbol*>(
+                                          ctx_.exprSymbol(*tid))
+                                    : nullptr;
+                            if (tloc && tloc->decl &&
+                                recordClosureReleaseRegistered_.count(
+                                    static_cast<const void*>(tloc->decl)) &&
+                                // a "declare, then assign" local's slot holds
+                                // NO record until its assignment runs
+                                // (#4266): there is no displaced value to
+                                // release, and reading the slot before the
+                                // assignment would be a read of garbage.
+                                !recordDeclareThenAssignSite_.count(
+                                    static_cast<const void*>(tloc->decl)) &&
+                                elemTy && elemTy->isStructTy()) {
+                                recCopyTy = ctx_.exprType(*as->target);
+                                // the DISPLACED components: the slot's current
+                                // value, saved before the store overwrites it.
+                                // The alloca is in the ENTRY block (a
+                                // mid-block alloca would cost a stack frame
+                                // per loop iteration); the STORE is here,
+                                // because the value is defined here.
+                                llvm::BasicBlock& entry =
+                                    currentFn_->getEntryBlock();
+                                llvm::IRBuilder<> tmp(&entry, entry.begin());
+                                recCopyOld = tmp.CreateAlloca(
+                                    elemTy, nullptr, "rec.copy.old");
+                                builder_.CreateStore(
+                                    builder_.CreateLoad(elemTy, addr),
+                                    recCopyOld);
+                            }
+                        }
+                    }
                     llvm::StoreInst* si = builder_.CreateStore(rhs, addr);
                     recordAdoptShadowStore(*as->target, rhs);   // fix #10265
+                    // fix #10506 (§9 / §9.7 / §28.9, v0.361): the copy's own
+                    // references. The retain comes FIRST and the release of
+                    // the displaced components SECOND, so the slot never dips
+                    // a reference count to zero on the way (the order
+                    // `lowerStringLocalReassign` uses for the string twin).
+                    //
+                    // The retain is for a COPY of a record local (the copy's
+                    // components name the source's cells — the source's own
+                    // scope-end release gives the source's reference back, and
+                    // the copy's reference is what keeps the cell alive). A
+                    // FRESH construction is different: the record owns the
+                    // constructed components already (the construction-site
+                    // store is a bare store of a +1 producer's cell, §28.9),
+                    // so the copy takes no reference of its own.
+                    if (recCopyOld && recCopyTy) {
+                        if (recCopyKind == 1)
+                            emitRecordClosureFieldRetains(addr, recCopyTy);
+                        emitRecordClosureFieldReleases(recCopyOld, recCopyTy);
+                    }
                     if (protoStaticOld) emitClosureRelease(protoStaticOld);
                     if (protoRecOld) emitClosureRelease(protoRecOld);
                     // fix #6566 (§28.11 *The element slot policy*, v0.357):

@@ -21252,6 +21252,16 @@ private:
     bool isRetainableRecordClosureCopy(const ast::Node* copyDecl) {
         return retainableRecordClosureCopyType(copyDecl) != nullptr;
     }
+    // fix #10506 (§9 / §9.7 / §28.9, v0.361): the SHAPE of a WHOLE-RECORD
+    // ASSIGNMENT copy (`c := b;`) — the assignment form of the declaration
+    // copy above. ONE definition, asked by the escape walk (which relaxes
+    // the conservative escape for this shape) and by the assignment lowering
+    // (which gives the copy its own references), so the two agree.
+    // 0 = not such an assignment; 1 = a copy of a record LOCAL (the copy
+    // takes a reference per function-typed component); 2 = a fresh
+    // construction of the same record type (the record owns the new
+    // components already, so the copy takes none).
+    int recordCopyAssignKind(const ast::AssignmentStmt& as);
     // Take a reference on each function-typed component of the record at
     // `recAddr`: the retaining twin of emitRecordClosureFieldReleases, which
     // gives exactly these back.
