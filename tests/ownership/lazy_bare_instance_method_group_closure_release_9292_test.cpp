@@ -146,14 +146,27 @@ BEZEL_TEST(lazy_bare_instance_method_group_closure_release_9292,
 // arm must not release anything else (a wrong fix that treated every bare
 // instance identifier as the enumerator's would double-free the stored one;
 // ASan reports it). 200 iterations x (Conv via local 2 + Select sum 9) = 2200.
+//
+// fix #10510 (§9.4, §27.6, §28.3.8, v0.361): the RETURNED spelling of the
+// bare INSTANCE group (`return Conv;` — a bound method reference over the
+// receiver) is now REJECTED at compile time: the reference captures the
+// receiver, and §28.3.8's sink rule rejects a capture-bearing function value
+// returned from the enclosing method. The LAMBDA twin
+// (`return lambda() => Conv(0);`) was already rejected on the base with the
+// SAME diagnostic ("closure returned from the method captures the receiver
+// (`Conv` reads `this`)"), so the two spellings now agree. The returned
+// spelling is pinned with the bare STATIC group — the producer that still
+// reaches a return — and the STORED spelling keeps the bare instance group
+// the wrong fix this row catches would double-free.
 BEZEL_TEST(lazy_bare_instance_method_group_closure_release_9292,
            stored_and_returned_bare_instance_group_not_over_released) {
     const std::string src =
         "module M; "
         "public class P "
         "  public method Conv(x: int): int => x + 1; "
+        "  static method SConv(x: int): int => x + 1; "
         "  public method Get(): (int) -> int "
-        "    return Conv; "
+        "    return SConv; "
         "  end Get; "
         "  public method Make(): int "
         "    var f := Conv; "

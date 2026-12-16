@@ -20,6 +20,16 @@
 //!   the eight calls twice, six array calls, `ref` calls 3 and 3, cross-pair
 //!   inequalities 0, bound-vs-static `10010`, calls 5,5,1005,100. Cross-module
 //!   equalities print 0 on the older base.
+//!   fix #10510 (§27.6, §28.3.8, v0.361): the helper that formed a BOUND
+//!   reference in the imported module and returned it (`Inst.Mk(b)`) is gone —
+//!   a bound reference over a class-typed receiver is capture-bearing (§27.6:
+//!   "the instance is captured at formation — by reference for class- or
+//!   interface-typed receivers"), so it may not be returned from the method
+//!   that forms it (§28.3.8's sink rule). The bound pair is now formed in this
+//!   module over the imported module's instance (`x1.M`), which is the same
+//!   equality the rule states — "both denote the same method and, for instance
+//!   references, are bound to the same receiver" — and the cross-module
+//!   equality stays covered by the STATIC reference pair (`st = st2`).
 module M;
 import L;
 class C
@@ -59,7 +69,7 @@ class C
     // bound vs static vs distinct instance methods, same name in different class
     using var x1 := new Inst(5);
     using var x2 := new Inst(5);
-    var m1 := Inst.Mk(x1); var m1b: () -> int := x1.M; var m2: () -> int := x2.M; var n1: () -> int := x1.N;
+    var m1: () -> int := x1.M; var m1b: () -> int := x1.M; var m2: () -> int := x2.M; var n1: () -> int := x1.N;
     var st := Inst.MkS(); var st2: () -> int := Inst.M2;
     Console.WriteLine((if m1 = m1b then "1" else "0") + (if m1 = m2 then "1" else "0") + (if m1 = n1 then "1" else "0") + (if st = st2 then "1" else "0") + (if st = m1 then "1" else "0"));
     Console.WriteLine(m1().ToString() + m2().ToString() + n1().ToString() + st().ToString());

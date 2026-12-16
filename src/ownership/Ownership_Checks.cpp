@@ -8613,11 +8613,25 @@ void MethodOwnership::checkClosureEscapesOnReturn(const ast::Expr& e,
     // returned expression is most commonly the lambda itself
     // (`return () => r.V;`), but it may also wrap it (e.g. a conditional).
     std::vector<const ast::LambdaExpr*> lambdas;
+    // fix #10510 (§27.6, §28.3.8 *Provenance* clause 2, v0.361): the
+    // BOUND METHOD REFERENCES in the returned expression — function
+    // values whose capture is the receiver (§27.6), judged by the same
+    // arms as the lambda spelling below.
+    std::vector<const ast::Expr*> methodRefs;
     std::function<void(const ast::Expr&)> findLambdas =
         [&](const ast::Expr& x) {
             if (auto* lam = dynamic_cast<const ast::LambdaExpr*>(&x)) {
                 lambdas.push_back(lam);
                 return;  // its captures are walked below, not here
+            }
+            // fix #10510 (§27.6, §28.3.8 *Provenance* clause 2, v0.361):
+            // a BOUND METHOD REFERENCE is a function value too, and its
+            // receiver is its capture — the same arms judge it below. A
+            // member access that is not a method reference is not descended
+            // into, exactly as before this arm.
+            if (methodReferenceCaptureId(x)) {
+                methodRefs.push_back(&x);
+                return;
             }
             if (auto* cd = dynamic_cast<const ast::ConditionalExpr*>(&x)) {
                 if (cd->thenValue) findLambdas(*cd->thenValue);
@@ -8755,7 +8769,7 @@ void MethodOwnership::checkClosureEscapesOnReturn(const ast::Expr& e,
             }
         };
     findLambdas(e);
-    if (lambdas.empty()) return;
+    if (lambdas.empty() && methodRefs.empty()) return;
 
     // fix #4175 (§28.2 / §28.3, v0.300): save the method-level `states_`
     // before the lambda loop. `checkOneLambdaBodyEscapes` re-seeds `states_`
@@ -8771,421 +8785,454 @@ void MethodOwnership::checkClosureEscapesOnReturn(const ast::Expr& e,
         std::vector<const ast::IdentifierExpr*> ids;
         collectLambdaIdentifiers(*lam, ids);
         appendDeepMoveOnlyChoiceCaptures(*lam, ids);  // fix #7891, §28.9
-        for (const ast::IdentifierExpr* id : ids) {
-            sema::Symbol* sym = ctx_.exprSymbol(*id);
-            if (!sym) continue;
-            // fix #6296 (§28.3 *Provenance* clause 1, v0.338): a captured
-            // FUNCTION value carries its own set, transitively. The sibling leg
-            // for a returned *bare* holder is in checkIndirectEscapeOnReturn;
-            // this is the one for a returned *lambda literal* (`return lambda()
-            // => h();`), which reached this loop and classified `h` as neither
-            // an owned local nor a borrow-bearing carrier, so nothing fired.
-            if (sema::Symbol* carried = captureSourceOf(sym)) {
-                if (scope == EscapeScope::Method && isEscapeBoundLocal(carried)) {
-                    report(
-                        Severity::Error, id->span.begin,
-                        std::string("returned closure captures `") +
-                        std::string(sym->name) +
-                        "`, which carries a borrow of `" +
-                        std::string(carried->name) +
-                        "` whose source is disposed at scope end — a captured "
-                        "function value carries its own sources transitively "
-                        "(§28.3), so the closure aliases an owned scope-bound "
-                        "local and letting it escape lets the borrow outlive "
-                        "that local (§28.3 / §9.7 borrow-lifetime rule, "
-                        "use-after-dispose); bind the source in a longer-lived "
-                        "scope, or copy the data the closure needs out of it)");
-                    return;
-                }
-            }
-            // fix #8837 (§28.3 *Provenance* clause 1 + the sink rule, K3.13,
-            // v0.359): a captured BORROWED local — `var b := t;` is a borrow
-            // (K3.13) — contributes "that binding's source", so `return
-            // lambda() => b.v;` carries `t` and is rejected exactly as the
-            // direct `return lambda() => t.v;` is (the Owned leg below). `b`
-            // is Borrowed in `states_`, so that leg skipped it and the
-            // returned closure read `t` after its scope-end disposal. A
-            // borrow-bearing record / span / choice carrier is left to the
-            // §9.7 leg below, which already rejects it with its own wording.
-            const sema::TypeRef* aliasTy = nullptr;
-            if (auto* als = dynamic_cast<sema::LocalSymbol*>(sym))
-                aliasTy = als->declType;
-            const bool aliasIsCarrier =
-                aliasTy && (isBorrowBearingRecordOrSpan(aliasTy) ||
-                            isBorrowBearingChoice(aliasTy));
-            if (sema::Symbol* root = aliasIsCarrier
-                                         ? nullptr
-                                         : capturedAliasEscapeBoundSource(sym)) {
+        // fix #10510 (§27.6, §28.3.8 *Provenance* clause 2, v0.361): the
+        // capture arms, extracted, so the METHOD-REFERENCE spelling is
+        // judged by the SAME arms as the lambda spelling.
+        if (checkFnValueCapturesEscape(ids, scope, savedMethodStates)) return;
+    }
+
+    // fix #10510 (§27.6, §28.3.8 *Provenance* clause 2, v0.361): the
+    // METHOD-REFERENCE spelling. §27.6: "the instance is captured at
+    // formation"; §28.3.8 clause 2: "A method reference contributes its
+    // bound receiver's source, as a capture". So a bound method reference
+    // that escapes is judged by the same arms as the lambda over the same
+    // receiver — the receiver is its capture.
+    for (const ast::Expr* mref : methodRefs) {
+        const ast::IdentifierExpr* recv = methodReferenceCaptureId(*mref);
+        if (!recv) continue;
+        std::vector<const ast::IdentifierExpr*> ids{recv};
+        if (checkFnValueCapturesEscape(ids, scope, savedMethodStates)) return;
+    }
+}
+
+// fix #10510 (§27.6, §28.3.8 *Provenance* clause 2, v0.361): the capture arms
+// `checkClosureEscapesOnReturn` judges, extracted so the METHOD-REFERENCE
+// spelling is judged by the SAME arms as the lambda spelling.
+//
+// `ids` are the identifiers the function value captures — a lambda's free
+// variables, or a bound method reference's receiver (§27.6). `savedMethodStates`
+// is the method-level `states_` the #4175 arm reads. Returns true when a
+// capture was reported.
+//
+// per §27.6, §28.3.8, v0.361
+bool MethodOwnership::checkFnValueCapturesEscape(
+    const std::vector<const ast::IdentifierExpr*>& ids, EscapeScope scope,
+    const BlockState& savedMethodStates) {
+    for (const ast::IdentifierExpr* id : ids) {
+        sema::Symbol* sym = ctx_.exprSymbol(*id);
+        if (!sym) continue;
+        // fix #6296 (§28.3 *Provenance* clause 1, v0.338): a captured
+        // FUNCTION value carries its own set, transitively. The sibling leg
+        // for a returned *bare* holder is in checkIndirectEscapeOnReturn;
+        // this is the one for a returned *lambda literal* (`return lambda()
+        // => h();`), which reached this loop and classified `h` as neither
+        // an owned local nor a borrow-bearing carrier, so nothing fired.
+        if (sema::Symbol* carried = captureSourceOf(sym)) {
+            if (scope == EscapeScope::Method && isEscapeBoundLocal(carried)) {
                 report(
                     Severity::Error, id->span.begin,
                     std::string("returned closure captures `") +
-                    std::string(sym->name) + "`, a borrow of `" +
-                    std::string(root->name) +
+                    std::string(sym->name) +
+                    "`, which carries a borrow of `" +
+                    std::string(carried->name) +
                     "` whose source is disposed at scope end — a captured "
-                    "borrowed local contributes its own source to the "
-                    "closure's source set (§28.3 closure bullet, provenance "
-                    "clause 1; `var b := t;` is a borrow, K3.13), so the "
-                    "returned closure would outlive `" +
-                    std::string(root->name) +
-                    "` (use-after-dispose); keep the owned location in a "
-                    "longer-lived scope, or copy the data the closure needs "
-                    "out of it)");
-                return;  // one diagnostic per return is enough
+                    "function value carries its own sources transitively "
+                    "(§28.3), so the closure aliases an owned scope-bound "
+                    "local and letting it escape lets the borrow outlive "
+                    "that local (§28.3 / §9.7 borrow-lifetime rule, "
+                    "use-after-dispose); bind the source in a longer-lived "
+                    "scope, or copy the data the closure needs out of it)");
+                return true;
             }
-            // §31.1 (issue #392): a returned/escaping closure capturing a
-            // catch-bound exception variable. The caught exception is a borrow
-            // whose lifetime is the catch arm body; capturing it does not
-            // transfer ownership, and a closure that escapes the arm outlives
-            // the exception (the runtime disposes it after the arm completes)
-            // — a use-after-free. The catch binding is not in `states_`, so it
-            // is recognized here directly. The binding is always a reference to
-            // a heap exception instance, so no value-typed gate is needed.
-            if (isCatchBorrow(sym)) {
-                report(
-                    Severity::Error, id->span.begin,
-                    std::string("returned closure captures the caught "
-                                "exception `") +
-                    std::string(sym->name) +
-                    "` — a caught exception is a borrow whose lifetime is the "
-                    "catch arm body (the runtime disposes it after the arm "
-                    "completes); a closure that escapes the arm would outlive "
-                    "it (use-after-free). (§31.1; copy the data you need out "
-                    "of it into an owned value the closure can capture "
-                    "instead)");
-                return;  // one diagnostic per return is enough
-            }
-            // fix #3546 (§31.1, v0.283), narrowed by fix #3564 (§28.3,
-            // v0.286): from `EscapeScope::LambdaBody` the §27.5 leg just
-            // below and the §9.7 leg after it still answer about the WRONG
-            // scope — `isRefOutParam` resolves the enclosing METHOD's
-            // parameter and `recordBorrowLocalSource_` is method-scope
-            // provenance, neither of which the lambda-body seeding supplies.
-            // The §28.3 leg at the bottom is no longer in that set: fix #3564
-            // re-seeds `states_` from the lambda body's own owned
-            // obligations, which is exactly that leg's input. See the header
-            // for the per-leg rationale. // per §31.1, §28.3, v0.286
-            // §27.5 / §28.6 (#1217): a `ref` or `out` parameter is a pointer
-            // into the CALLER's stack frame (§22.3). The pointer is valid only
-            // for the duration of this method call. A closure that captures a
-            // ref/out param by pointer and ESCAPES (is returned) will hold a
-            // dangling pointer once the call returns — a use-after-free on the
-            // next invocation. Reject here. A non-escaping ref/out-capturing
-            // closure invoked locally (per #1207) is not in this return path
-            // and remains accepted.
-            if (scope == EscapeScope::Method && isRefOutParam(sym)) {
-                auto* ps = dynamic_cast<sema::ParameterSymbol*>(sym);
-                report(
-                    Severity::Error, id->span.begin,
-                    std::string("returned closure captures `") +
-                    std::string(sym->name) +
-                    "` which is a `" + std::string(ps->modifier) + "` parameter"
-                    " — a ref/out parameter is a pointer into the caller's stack"
-                    " frame; a closure that captures it and escapes the method"
-                    " holds a dangling pointer once the call returns"
-                    " (use-after-free). (§27.5 / §28.6 / #1217; pass the value"
-                    " by copy into the closure instead, e.g."
-                    " `var snap := " +
-                    std::string(sym->name) + "; () => snap`)");
-                return;  // one diagnostic per return is enough
-            }
-            // fix #4709 (§27.5 / §28.3, v0.298/v0.307): a captured PLAIN
-            // (non-`owned`/`ref`/`out`/`scoped`) class/interface-typed
-            // parameter's borrow has exactly one source — this call — with
-            // no route to escape it (§28.14's `scoped` admission is the
-            // only such route, and `isPlainBorrowParam` excludes it). A
-            // closure that captures one and is returned necessarily
-            // outlives the call. MEASURED (s27_5_0007, corpus): `return
-            // lambda() => w.Greet();` over a plain `w: Widget` parameter
-            // compiled with zero diagnostics before this fix — none of the
-            // ref/out leg above (not ref/out), the §9.7 record/span/choice
-            // leg below (a plain class, not a record), or the §28.3 owned-
-            // capture leg further below (never Owned in `states_` — it is
-            // a borrow, not an owned local) recognise it.
-            if (scope == EscapeScope::Method && isPlainBorrowParam(sym)) {
-                report(
-                    Severity::Error, id->span.begin,
-                    std::string("returned closure captures `") +
-                    std::string(sym->name) +
-                    "`, a plain (borrowing) parameter — its source is this "
-                    "call, which the returned closure necessarily outlives; "
-                    "a function type announces no source set, so no caller "
-                    "could bound the escaping borrow (§27.5 closure-capture "
-                    "rule / §28.3, v0.298; copy the data you need into an "
-                    "owned value the closure can capture, or restructure so "
-                    "the closure does not escape)");
-                return;  // one diagnostic per return is enough
-            }
-            // fix #8849 (§28.3 *Provenance* clause 1, v0.359): the ALIAS of
-            // a plain (borrowing) parameter — the SAME rule as the direct leg
-            // above, reached through the alias's own provenance.
-            //
-            // §28.3 counts a captured binding by "that binding's source"
-            // (provenance clause 1: "a captured borrowed local or parameter
-            // that binding's source"), and §28.3's producers make an ALIAS a
-            // BORROW of its initializer's root (§28.3.4: "Local-variable read
-            // `x` where `x` is borrowed | Borrowed (source: same as `x`'s
-            // source)"), so `var b := w;` binds `b` to a borrow of the plain
-            // parameter `w` — whose own source is "this call" ("Parameter `p`
-            // (no modifier) | Borrowed (source: caller)"). A returned closure
-            // necessarily outlives the call, so the alias carries exactly the
-            // hazard the DIRECT capture has.
-            //
-            // MEASURED (issue #8849's repro): `var b := w; return lambda() =>
-            // b.v;` over a plain `w: Widget` parameter compiled with ZERO
-            // diagnostics before this fix, while the DIRECT capture of `w`
-            // was rejected by the leg above — the alias resolves to a LOCAL,
-            // so no leg recognised it and its provenance was dropped on the
-            // way in.
-            //
-            // This arm reads the DECLARATION chain, not the dataflow, so it
-            // does not need `states_` — a `const` local is not tracked there
-            // at all, and the `const` spelling of the same alias
-            // (`const b := w;`) must be rejected too. It sits BEFORE the
-            // §9.7 record/span/choice leg and the §28.3 owned-capture leg
-            // below, which answer about a VALUE-typed carrier and about an
-            // OWNED capture respectively — neither of which a plain borrow
-            // parameter's alias is.
-            //
-            // An OWNED capture is EXCLUDED: that is the §28.3 owned-capture
-            // obligation below, which names it precisely ("whose source is
-            // disposed at scope end") and must keep that wording. A MOVE-ONLY
-            // capture is the §28.9 exception below, likewise.
-            if (scope == EscapeScope::Method) {
-                auto ownedIt = states_.find(sym);
-                const bool ownedCapture =
-                    ownedIt != states_.end() &&
-                    ownedIt->second.state == OwnershipState::Owned;
-                if (!ownedCapture && !isLiveMoveOnlyChoiceLocal(sym)) {
-                    if (sema::Symbol* param =
-                            plainBorrowParamAliasSource(sym)) {
-                        report(
-                            Severity::Error, id->span.begin,
-                            std::string("returned closure captures `") +
-                            std::string(sym->name) +
-                            "`, an alias of the plain (borrowing) "
-                            "parameter `" +
-                            std::string(param->name) +
-                            "` — its source is this call, which the returned "
-                            "closure necessarily outlives; a function type "
-                            "announces no source set, so no caller could "
-                            "bound the escaping borrow (§27.5 closure-capture "
-                            "rule / §28.3 *Provenance* clause 1, v0.359; copy "
-                            "the data you need into an owned value the "
-                            "closure can capture, or restructure so the "
-                            "closure does not escape)");
-                        return;  // one diagnostic per return is enough
-                    }
-                }
-            }
-            // §9.7 (#2144): "A borrow-bearing record may not be captured by a
-            // closure that escapes its source's scope." A captured local of
-            // borrow-bearing record / builtin-span type is a VALUE — never
-            // Owned in `states_`, so the §28.3 owned-capture leg below never
-            // sees it — but it carries its borrow's source set in
-            // recordBorrowLocalSource_ (collectRecordBorrowSource, the
-            // #1726/#1966 provenance machinery). Resolve the carried sources;
-            // reject when one is still a live ESCAPE-BOUND obligation (an
-            // owned scope-bound local disposed at scope end, §28.3/§28.9, or
-            // a catch binding, §31.1) — the returned closure would outlive it
-            // and read the dangling borrow. A record whose sources all
-            // outlive the frame (a PARAM-backed span, a field-backed record)
-            // resolves no escape-bound source and stays accepted, mirroring
-            // the #1966 return-path gating; a NON-escaping capture never
-            // reaches this check (it runs only on the return path), keeping
-            // §9.7's "that escapes" qualifier exact. // per §9.7
-            //
-            // §35.4 / §9.7 (v0.220, #2180): "Borrow-bearing choices are subject
-            // to every rule of this section, with 'record' read as 'record or
-            // choice' throughout" — so a borrow-bearing CHOICE carrier (a choice
-            // local carrying a borrow, or a case-arm payload binding of borrow-
-            // bearing type, §35.5) is equally rejected here. capTy is OR'd with
-            // isBorrowBearingChoice; its carried source is resolved through the
-            // SAME recordBorrowLocalSource_ provenance (the choice local's
-            // construction roots via collectRecordBorrowSource, the arm
-            // binding's scrutinee source via collectCaseArmBorrowSources). The
-            // diagnostic forks on the carrier kind. // per §35.4, §9.7 (v0.220)
-            if (scope == EscapeScope::Method) {
-                const sema::TypeRef* capTy = nullptr;
-                if (auto* ls = dynamic_cast<sema::LocalSymbol*>(sym))
-                    capTy = ls->declType;
-                const bool capIsChoice = capTy && isBorrowBearingChoice(capTy);
-                if (capTy &&
-                    (isBorrowBearingRecordOrSpan(capTy) || capIsChoice)) {
-                    if (sema::Symbol* src = carriedEscapeBoundSourceLiveAt(
-                            sym, id->span.begin.offset)) {
-                        const bool capIsSpan =
-                            !capIsChoice && !isBorrowBearingRecord(capTy);
-                        if (isCatchBorrow(src)) {
-                            report(
-                                Severity::Error, id->span.begin,
-                                std::string("returned closure captures `") +
-                                std::string(sym->name) +
-                                "`, which carries a borrow of the caught "
-                                "exception `" + std::string(src->name) +
-                                "` — a caught exception is a borrow whose "
-                                "lifetime is the catch arm body (the runtime "
-                                "disposes it after the arm completes); a "
-                                "closure that escapes the arm would outlive "
-                                "it (§9.7 / §31.1; copy the data you need out "
-                                "of it into an owned value the closure can "
-                                "capture instead)");
-                        } else if (capIsChoice) {
-                            report(
-                                Severity::Error, id->span.begin,
-                                std::string("returned closure captures `") +
-                                std::string(sym->name) +
-                                "`, a borrow-bearing choice carrying a borrow "
-                                "of `" + std::string(src->name) +
-                                "` whose source is disposed at scope end — a "
-                                "borrow-bearing choice may not be captured by a "
-                                "closure that escapes its source's scope (§9.7 "
-                                "closure-capture rule, with \"record\" read as "
-                                "\"record or choice\", §35.4; copy the data you "
-                                "need into an owned value the closure can "
-                                "capture, or keep the closure from escaping)");
-                        } else if (capIsSpan) {
-                            report(
-                                Severity::Error, id->span.begin,
-                                std::string("returned closure captures `") +
-                                std::string(sym->name) +
-                                "`, a span viewing `" + std::string(src->name) +
-                                "` whose backing storage is disposed at scope "
-                                "end — a span (§4.14/§4.15) is a borrow of its "
-                                "backing Array / OwningBuffer, and a "
-                                "borrow-bearing record may not be captured by "
-                                "a closure that escapes its source's scope "
-                                "(§9.7 closure-capture rule; copy the element "
-                                "data into an owned value the closure can "
-                                "capture, or keep the closure from escaping)");
-                        } else {
-                            report(
-                                Severity::Error, id->span.begin,
-                                std::string("returned closure captures `") +
-                                std::string(sym->name) +
-                                "`, a borrow-bearing record carrying a borrow "
-                                "of `" + std::string(src->name) +
-                                "` whose source is disposed at scope end — a "
-                                "borrow-bearing record may not be captured by "
-                                "a closure that escapes its source's scope "
-                                "(§9.7 closure-capture rule; copy the data "
-                                "you need into an owned value the closure can "
-                                "capture, or keep the closure from escaping)");
-                        }
-                        return;  // one diagnostic per return is enough
-                    }
-                }
-            }
-            // Resolve against the dataflow-tracked locals of the scope this
-            // call is answering about. A captured lambda parameter is not in
-            // `states_`, so it is naturally excluded. In
-            // `EscapeScope::Method` only an enclosing-method local/owned-param
-            // can match; in `EscapeScope::LambdaBody` (fix #3564, §28.3,
-            // v0.286) `states_` holds ONLY the lambda body's own owned
-            // obligations, seeded by `seedLambdaBodyOwnedLocals`, so a local
-            // declared in the lambda body whose closure escapes that body
-            // matches and a method-scope local deliberately does not.
-            auto it = states_.find(sym);
-            const LocalOwnership* st = nullptr;
-            if (it != states_.end()) {
-                st = &it->second;
-                // fix #4175 (§28.2 / §28.3, v0.300): if the captured identifier
-                // is Disposed in the current `states_`, report immediately —
-                // this covers BOTH:
-                //   (a) the `scope == Method` path where the for-loop variable
-                //       seeded Disposed into `states_` during the loop itself
-                //       (so `savedMethodStates` holds the pre-loop Owned state)
-                //   (b) the `scope == LambdaBody` path where a nested lambda
-                //       body is checked after `checkOneLambdaBodyEscapes`
-                //       re-seeded `states_` with only the lambda's own locals
-                //       (so `savedMethodStates` holds the enclosing-method state
-                //        and the symbol IS present there — but we want the
-                //        CURRENT state, not the saved one)
-                // The §28.3 Owned leg below handles the non-disposed case.
-                if (st->state == OwnershipState::Disposed) {
-                    report(
-                        Severity::Error, id->span.begin,
-                        std::string("returned closure captures `") +
-                        std::string(sym->name) +
-                        "`, which was explicitly disposed before this return "
-                        "— a closure captures its source by reference, not by "
-                        "value, so every future invocation of the returned "
-                        "closure reads the ALREADY-disposed `" +
-                        std::string(sym->name) +
-                        "` (use-after-dispose). (§28.2 dominating-Dispose "
-                        "rule, extended to a capture-escaping binding per "
-                        "§28.3; keep `" + std::string(sym->name) +
-                        "` alive for as long as the closure may be called, "
-                        "or copy the data the closure needs out of it before "
-                        "disposing)");
-                    return;  // one diagnostic per return is enough
-                }
-            } else if (scope == EscapeScope::Method || scope == EscapeScope::LambdaBody) {
-                // fix #4175: symbol absent from current `states_` but reachable
-                // from the enclosing method scope. This happens in the
-                // `scope == LambdaBody` path when a NESTED lambda (via the
-                // #3702 CallExpr indirection) captures an identifier declared
-                // in the enclosing method. `checkOneLambdaBodyEscapes`
-                // re-seeded `states_` with only the lambda body's own locals,
-                // so the enclosing-method symbol is absent. Check the saved
-                // method-level map; only the Owned state is relevant here
-                // (Disposed is handled above via current `states_`).
-                auto methodIt = savedMethodStates.find(sym);
-                if (methodIt != savedMethodStates.end() &&
-                    methodIt->second.state == OwnershipState::Owned) {
-                    st = &methodIt->second;
-                }
-            }
-            if (!st) continue;
-            // §28.3: capturing an *owned* local (a `using var` or an
-            // owned-producing local / `owned` parameter) is a borrow whose
-            // source is the local's enclosing scope; the returned closure
-            // outlives that scope. Only the Owned state carries this
-            // scope-bound discharge obligation — a value-typed or
-            // runtime-managed (string/function) local is never Owned, so
-            // capturing one is not constrained and is not diagnosed here.
-            //
-            // fix #7891 (§28.9, v0.357): the MOVE-ONLY capture is the one
-            // value-typed exception — "Capturing a *move-only* local ...
-            // follows the same rule: the closure captures a borrow whose
-            // source is the local's enclosing scope, and may not outlive it".
-            // An owning-choice local is `Borrowed` in the dataflow when a
-            // plain `var` and is no class reference, so both gates below
-            // skipped it and the returned closure read the payload the
-            // scope-end active-case pass had already disposed.
-            const bool moveOnlyCapture =
-                it != states_.end() && isLiveMoveOnlyChoiceLocal(sym);
-            if (st->state != OwnershipState::Owned && !moveOnlyCapture)
-                continue;
-            // Belt-and-braces: confirm the captured local's declared type is
-            // a class/interface reference (the only thing a §28.3 borrow can
-            // alias). An Owned non-reference would be surprising, but the
-            // type gate keeps the check from ever firing on a value-typed
-            // local even if a future producer marked one Owned.
-            const sema::TypeRef* declTy = nullptr;
-            if (auto* ls = dynamic_cast<sema::LocalSymbol*>(sym))
-                declTy = ls->declType;
-            else if (auto* ps = dynamic_cast<sema::ParameterSymbol*>(sym)) {
-                if (ps->declType) declTy = ctx_.resolvedType(*ps->declType);
-                else declTy = ps->resolvedDeclType;
-            }
-            // Null declType → unknown; isBorrowableType is conservative
-            // (true), but we additionally already gated on Owned, so this
-            // only admits genuine owned-reference captures.
-            if (declTy && !isBorrowableType(declTy) && !moveOnlyCapture)
-                continue;
+        }
+        // fix #8837 (§28.3 *Provenance* clause 1 + the sink rule, K3.13,
+        // v0.359): a captured BORROWED local — `var b := t;` is a borrow
+        // (K3.13) — contributes "that binding's source", so `return
+        // lambda() => b.v;` carries `t` and is rejected exactly as the
+        // direct `return lambda() => t.v;` is (the Owned leg below). `b`
+        // is Borrowed in `states_`, so that leg skipped it and the
+        // returned closure read `t` after its scope-end disposal. A
+        // borrow-bearing record / span / choice carrier is left to the
+        // §9.7 leg below, which already rejects it with its own wording.
+        const sema::TypeRef* aliasTy = nullptr;
+        if (auto* als = dynamic_cast<sema::LocalSymbol*>(sym))
+            aliasTy = als->declType;
+        const bool aliasIsCarrier =
+            aliasTy && (isBorrowBearingRecordOrSpan(aliasTy) ||
+                        isBorrowBearingChoice(aliasTy));
+        if (sema::Symbol* root = aliasIsCarrier
+                                     ? nullptr
+                                     : capturedAliasEscapeBoundSource(sym)) {
+            report(
+                Severity::Error, id->span.begin,
+                std::string("returned closure captures `") +
+                std::string(sym->name) + "`, a borrow of `" +
+                std::string(root->name) +
+                "` whose source is disposed at scope end — a captured "
+                "borrowed local contributes its own source to the "
+                "closure's source set (§28.3 closure bullet, provenance "
+                "clause 1; `var b := t;` is a borrow, K3.13), so the "
+                "returned closure would outlive `" +
+                std::string(root->name) +
+                "` (use-after-dispose); keep the owned location in a "
+                "longer-lived scope, or copy the data the closure needs "
+                "out of it)");
+            return true;  // one diagnostic per return is enough
+        }
+        // §31.1 (issue #392): a returned/escaping closure capturing a
+        // catch-bound exception variable. The caught exception is a borrow
+        // whose lifetime is the catch arm body; capturing it does not
+        // transfer ownership, and a closure that escapes the arm outlives
+        // the exception (the runtime disposes it after the arm completes)
+        // — a use-after-free. The catch binding is not in `states_`, so it
+        // is recognized here directly. The binding is always a reference to
+        // a heap exception instance, so no value-typed gate is needed.
+        if (isCatchBorrow(sym)) {
+            report(
+                Severity::Error, id->span.begin,
+                std::string("returned closure captures the caught "
+                            "exception `") +
+                std::string(sym->name) +
+                "` — a caught exception is a borrow whose lifetime is the "
+                "catch arm body (the runtime disposes it after the arm "
+                "completes); a closure that escapes the arm would outlive "
+                "it (use-after-free). (§31.1; copy the data you need out "
+                "of it into an owned value the closure can capture "
+                "instead)");
+            return true;  // one diagnostic per return is enough
+        }
+        // fix #3546 (§31.1, v0.283), narrowed by fix #3564 (§28.3,
+        // v0.286): from `EscapeScope::LambdaBody` the §27.5 leg just
+        // below and the §9.7 leg after it still answer about the WRONG
+        // scope — `isRefOutParam` resolves the enclosing METHOD's
+        // parameter and `recordBorrowLocalSource_` is method-scope
+        // provenance, neither of which the lambda-body seeding supplies.
+        // The §28.3 leg at the bottom is no longer in that set: fix #3564
+        // re-seeds `states_` from the lambda body's own owned
+        // obligations, which is exactly that leg's input. See the header
+        // for the per-leg rationale. // per §31.1, §28.3, v0.286
+        // §27.5 / §28.6 (#1217): a `ref` or `out` parameter is a pointer
+        // into the CALLER's stack frame (§22.3). The pointer is valid only
+        // for the duration of this method call. A closure that captures a
+        // ref/out param by pointer and ESCAPES (is returned) will hold a
+        // dangling pointer once the call returns — a use-after-free on the
+        // next invocation. Reject here. A non-escaping ref/out-capturing
+        // closure invoked locally (per #1207) is not in this return path
+        // and remains accepted.
+        if (scope == EscapeScope::Method && isRefOutParam(sym)) {
+            auto* ps = dynamic_cast<sema::ParameterSymbol*>(sym);
             report(
                 Severity::Error, id->span.begin,
                 std::string("returned closure captures `") +
                 std::string(sym->name) +
-                "` whose source is disposed at scope end — capturing an "
-                "owned local does not transfer ownership; the capture is a "
-                "borrow of the enclosing scope and the returned closure "
-                "would outlive it (use-after-dispose). (§28.3 closure-"
-                "capture escape; keep the owned location in a longer-lived "
-                "scope, or restructure so the closure does not escape)");
-            return;  // one diagnostic per return is enough
+                "` which is a `" + std::string(ps->modifier) + "` parameter"
+                " — a ref/out parameter is a pointer into the caller's stack"
+                " frame; a closure that captures it and escapes the method"
+                " holds a dangling pointer once the call returns"
+                " (use-after-free). (§27.5 / §28.6 / #1217; pass the value"
+                " by copy into the closure instead, e.g."
+                " `var snap := " +
+                std::string(sym->name) + "; () => snap`)");
+            return true;  // one diagnostic per return is enough
         }
+        // fix #4709 (§27.5 / §28.3, v0.298/v0.307): a captured PLAIN
+        // (non-`owned`/`ref`/`out`/`scoped`) class/interface-typed
+        // parameter's borrow has exactly one source — this call — with
+        // no route to escape it (§28.14's `scoped` admission is the
+        // only such route, and `isPlainBorrowParam` excludes it). A
+        // closure that captures one and is returned necessarily
+        // outlives the call. MEASURED (s27_5_0007, corpus): `return
+        // lambda() => w.Greet();` over a plain `w: Widget` parameter
+        // compiled with zero diagnostics before this fix — none of the
+        // ref/out leg above (not ref/out), the §9.7 record/span/choice
+        // leg below (a plain class, not a record), or the §28.3 owned-
+        // capture leg further below (never Owned in `states_` — it is
+        // a borrow, not an owned local) recognise it.
+        if (scope == EscapeScope::Method && isPlainBorrowParam(sym)) {
+            report(
+                Severity::Error, id->span.begin,
+                std::string("returned closure captures `") +
+                std::string(sym->name) +
+                "`, a plain (borrowing) parameter — its source is this "
+                "call, which the returned closure necessarily outlives; "
+                "a function type announces no source set, so no caller "
+                "could bound the escaping borrow (§27.5 closure-capture "
+                "rule / §28.3, v0.298; copy the data you need into an "
+                "owned value the closure can capture, or restructure so "
+                "the closure does not escape)");
+            return true;  // one diagnostic per return is enough
+        }
+        // fix #8849 (§28.3 *Provenance* clause 1, v0.359): the ALIAS of
+        // a plain (borrowing) parameter — the SAME rule as the direct leg
+        // above, reached through the alias's own provenance.
+        //
+        // §28.3 counts a captured binding by "that binding's source"
+        // (provenance clause 1: "a captured borrowed local or parameter
+        // that binding's source"), and §28.3's producers make an ALIAS a
+        // BORROW of its initializer's root (§28.3.4: "Local-variable read
+        // `x` where `x` is borrowed | Borrowed (source: same as `x`'s
+        // source)"), so `var b := w;` binds `b` to a borrow of the plain
+        // parameter `w` — whose own source is "this call" ("Parameter `p`
+        // (no modifier) | Borrowed (source: caller)"). A returned closure
+        // necessarily outlives the call, so the alias carries exactly the
+        // hazard the DIRECT capture has.
+        //
+        // MEASURED (issue #8849's repro): `var b := w; return lambda() =>
+        // b.v;` over a plain `w: Widget` parameter compiled with ZERO
+        // diagnostics before this fix, while the DIRECT capture of `w`
+        // was rejected by the leg above — the alias resolves to a LOCAL,
+        // so no leg recognised it and its provenance was dropped on the
+        // way in.
+        //
+        // This arm reads the DECLARATION chain, not the dataflow, so it
+        // does not need `states_` — a `const` local is not tracked there
+        // at all, and the `const` spelling of the same alias
+        // (`const b := w;`) must be rejected too. It sits BEFORE the
+        // §9.7 record/span/choice leg and the §28.3 owned-capture leg
+        // below, which answer about a VALUE-typed carrier and about an
+        // OWNED capture respectively — neither of which a plain borrow
+        // parameter's alias is.
+        //
+        // An OWNED capture is EXCLUDED: that is the §28.3 owned-capture
+        // obligation below, which names it precisely ("whose source is
+        // disposed at scope end") and must keep that wording. A MOVE-ONLY
+        // capture is the §28.9 exception below, likewise.
+        if (scope == EscapeScope::Method) {
+            auto ownedIt = states_.find(sym);
+            const bool ownedCapture =
+                ownedIt != states_.end() &&
+                ownedIt->second.state == OwnershipState::Owned;
+            if (!ownedCapture && !isLiveMoveOnlyChoiceLocal(sym)) {
+                if (sema::Symbol* param =
+                        plainBorrowParamAliasSource(sym)) {
+                    report(
+                        Severity::Error, id->span.begin,
+                        std::string("returned closure captures `") +
+                        std::string(sym->name) +
+                        "`, an alias of the plain (borrowing) "
+                        "parameter `" +
+                        std::string(param->name) +
+                        "` — its source is this call, which the returned "
+                        "closure necessarily outlives; a function type "
+                        "announces no source set, so no caller could "
+                        "bound the escaping borrow (§27.5 closure-capture "
+                        "rule / §28.3 *Provenance* clause 1, v0.359; copy "
+                        "the data you need into an owned value the "
+                        "closure can capture, or restructure so the "
+                        "closure does not escape)");
+                    return true;  // one diagnostic per return is enough
+                }
+            }
+        }
+        // §9.7 (#2144): "A borrow-bearing record may not be captured by a
+        // closure that escapes its source's scope." A captured local of
+        // borrow-bearing record / builtin-span type is a VALUE — never
+        // Owned in `states_`, so the §28.3 owned-capture leg below never
+        // sees it — but it carries its borrow's source set in
+        // recordBorrowLocalSource_ (collectRecordBorrowSource, the
+        // #1726/#1966 provenance machinery). Resolve the carried sources;
+        // reject when one is still a live ESCAPE-BOUND obligation (an
+        // owned scope-bound local disposed at scope end, §28.3/§28.9, or
+        // a catch binding, §31.1) — the returned closure would outlive it
+        // and read the dangling borrow. A record whose sources all
+        // outlive the frame (a PARAM-backed span, a field-backed record)
+        // resolves no escape-bound source and stays accepted, mirroring
+        // the #1966 return-path gating; a NON-escaping capture never
+        // reaches this check (it runs only on the return path), keeping
+        // §9.7's "that escapes" qualifier exact. // per §9.7
+        //
+        // §35.4 / §9.7 (v0.220, #2180): "Borrow-bearing choices are subject
+        // to every rule of this section, with 'record' read as 'record or
+        // choice' throughout" — so a borrow-bearing CHOICE carrier (a choice
+        // local carrying a borrow, or a case-arm payload binding of borrow-
+        // bearing type, §35.5) is equally rejected here. capTy is OR'd with
+        // isBorrowBearingChoice; its carried source is resolved through the
+        // SAME recordBorrowLocalSource_ provenance (the choice local's
+        // construction roots via collectRecordBorrowSource, the arm
+        // binding's scrutinee source via collectCaseArmBorrowSources). The
+        // diagnostic forks on the carrier kind. // per §35.4, §9.7 (v0.220)
+        if (scope == EscapeScope::Method) {
+            const sema::TypeRef* capTy = nullptr;
+            if (auto* ls = dynamic_cast<sema::LocalSymbol*>(sym))
+                capTy = ls->declType;
+            const bool capIsChoice = capTy && isBorrowBearingChoice(capTy);
+            if (capTy &&
+                (isBorrowBearingRecordOrSpan(capTy) || capIsChoice)) {
+                if (sema::Symbol* src = carriedEscapeBoundSourceLiveAt(
+                        sym, id->span.begin.offset)) {
+                    const bool capIsSpan =
+                        !capIsChoice && !isBorrowBearingRecord(capTy);
+                    if (isCatchBorrow(src)) {
+                        report(
+                            Severity::Error, id->span.begin,
+                            std::string("returned closure captures `") +
+                            std::string(sym->name) +
+                            "`, which carries a borrow of the caught "
+                            "exception `" + std::string(src->name) +
+                            "` — a caught exception is a borrow whose "
+                            "lifetime is the catch arm body (the runtime "
+                            "disposes it after the arm completes); a "
+                            "closure that escapes the arm would outlive "
+                            "it (§9.7 / §31.1; copy the data you need out "
+                            "of it into an owned value the closure can "
+                            "capture instead)");
+                    } else if (capIsChoice) {
+                        report(
+                            Severity::Error, id->span.begin,
+                            std::string("returned closure captures `") +
+                            std::string(sym->name) +
+                            "`, a borrow-bearing choice carrying a borrow "
+                            "of `" + std::string(src->name) +
+                            "` whose source is disposed at scope end — a "
+                            "borrow-bearing choice may not be captured by a "
+                            "closure that escapes its source's scope (§9.7 "
+                            "closure-capture rule, with \"record\" read as "
+                            "\"record or choice\", §35.4; copy the data you "
+                            "need into an owned value the closure can "
+                            "capture, or keep the closure from escaping)");
+                    } else if (capIsSpan) {
+                        report(
+                            Severity::Error, id->span.begin,
+                            std::string("returned closure captures `") +
+                            std::string(sym->name) +
+                            "`, a span viewing `" + std::string(src->name) +
+                            "` whose backing storage is disposed at scope "
+                            "end — a span (§4.14/§4.15) is a borrow of its "
+                            "backing Array / OwningBuffer, and a "
+                            "borrow-bearing record may not be captured by "
+                            "a closure that escapes its source's scope "
+                            "(§9.7 closure-capture rule; copy the element "
+                            "data into an owned value the closure can "
+                            "capture, or keep the closure from escaping)");
+                    } else {
+                        report(
+                            Severity::Error, id->span.begin,
+                            std::string("returned closure captures `") +
+                            std::string(sym->name) +
+                            "`, a borrow-bearing record carrying a borrow "
+                            "of `" + std::string(src->name) +
+                            "` whose source is disposed at scope end — a "
+                            "borrow-bearing record may not be captured by "
+                            "a closure that escapes its source's scope "
+                            "(§9.7 closure-capture rule; copy the data "
+                            "you need into an owned value the closure can "
+                            "capture, or keep the closure from escaping)");
+                    }
+                    return true;  // one diagnostic per return is enough
+                }
+            }
+        }
+        // Resolve against the dataflow-tracked locals of the scope this
+        // call is answering about. A captured lambda parameter is not in
+        // `states_`, so it is naturally excluded. In
+        // `EscapeScope::Method` only an enclosing-method local/owned-param
+        // can match; in `EscapeScope::LambdaBody` (fix #3564, §28.3,
+        // v0.286) `states_` holds ONLY the lambda body's own owned
+        // obligations, seeded by `seedLambdaBodyOwnedLocals`, so a local
+        // declared in the lambda body whose closure escapes that body
+        // matches and a method-scope local deliberately does not.
+        auto it = states_.find(sym);
+        const LocalOwnership* st = nullptr;
+        if (it != states_.end()) {
+            st = &it->second;
+            // fix #4175 (§28.2 / §28.3, v0.300): if the captured identifier
+            // is Disposed in the current `states_`, report immediately —
+            // this covers BOTH:
+            //   (a) the `scope == Method` path where the for-loop variable
+            //       seeded Disposed into `states_` during the loop itself
+            //       (so `savedMethodStates` holds the pre-loop Owned state)
+            //   (b) the `scope == LambdaBody` path where a nested lambda
+            //       body is checked after `checkOneLambdaBodyEscapes`
+            //       re-seeded `states_` with only the lambda's own locals
+            //       (so `savedMethodStates` holds the enclosing-method state
+            //        and the symbol IS present there — but we want the
+            //        CURRENT state, not the saved one)
+            // The §28.3 Owned leg below handles the non-disposed case.
+            if (st->state == OwnershipState::Disposed) {
+                report(
+                    Severity::Error, id->span.begin,
+                    std::string("returned closure captures `") +
+                    std::string(sym->name) +
+                    "`, which was explicitly disposed before this return "
+                    "— a closure captures its source by reference, not by "
+                    "value, so every future invocation of the returned "
+                    "closure reads the ALREADY-disposed `" +
+                    std::string(sym->name) +
+                    "` (use-after-dispose). (§28.2 dominating-Dispose "
+                    "rule, extended to a capture-escaping binding per "
+                    "§28.3; keep `" + std::string(sym->name) +
+                    "` alive for as long as the closure may be called, "
+                    "or copy the data the closure needs out of it before "
+                    "disposing)");
+                return true;  // one diagnostic per return is enough
+            }
+        } else if (scope == EscapeScope::Method || scope == EscapeScope::LambdaBody) {
+            // fix #4175: symbol absent from current `states_` but reachable
+            // from the enclosing method scope. This happens in the
+            // `scope == LambdaBody` path when a NESTED lambda (via the
+            // #3702 CallExpr indirection) captures an identifier declared
+            // in the enclosing method. `checkOneLambdaBodyEscapes`
+            // re-seeded `states_` with only the lambda body's own locals,
+            // so the enclosing-method symbol is absent. Check the saved
+            // method-level map; only the Owned state is relevant here
+            // (Disposed is handled above via current `states_`).
+            auto methodIt = savedMethodStates.find(sym);
+            if (methodIt != savedMethodStates.end() &&
+                methodIt->second.state == OwnershipState::Owned) {
+                st = &methodIt->second;
+            }
+        }
+        if (!st) continue;
+        // §28.3: capturing an *owned* local (a `using var` or an
+        // owned-producing local / `owned` parameter) is a borrow whose
+        // source is the local's enclosing scope; the returned closure
+        // outlives that scope. Only the Owned state carries this
+        // scope-bound discharge obligation — a value-typed or
+        // runtime-managed (string/function) local is never Owned, so
+        // capturing one is not constrained and is not diagnosed here.
+        //
+        // fix #7891 (§28.9, v0.357): the MOVE-ONLY capture is the one
+        // value-typed exception — "Capturing a *move-only* local ...
+        // follows the same rule: the closure captures a borrow whose
+        // source is the local's enclosing scope, and may not outlive it".
+        // An owning-choice local is `Borrowed` in the dataflow when a
+        // plain `var` and is no class reference, so both gates below
+        // skipped it and the returned closure read the payload the
+        // scope-end active-case pass had already disposed.
+        const bool moveOnlyCapture =
+            it != states_.end() && isLiveMoveOnlyChoiceLocal(sym);
+        if (st->state != OwnershipState::Owned && !moveOnlyCapture)
+            continue;
+        // Belt-and-braces: confirm the captured local's declared type is
+        // a class/interface reference (the only thing a §28.3 borrow can
+        // alias). An Owned non-reference would be surprising, but the
+        // type gate keeps the check from ever firing on a value-typed
+        // local even if a future producer marked one Owned.
+        const sema::TypeRef* declTy = nullptr;
+        if (auto* ls = dynamic_cast<sema::LocalSymbol*>(sym))
+            declTy = ls->declType;
+        else if (auto* ps = dynamic_cast<sema::ParameterSymbol*>(sym)) {
+            if (ps->declType) declTy = ctx_.resolvedType(*ps->declType);
+            else declTy = ps->resolvedDeclType;
+        }
+        // Null declType → unknown; isBorrowableType is conservative
+        // (true), but we additionally already gated on Owned, so this
+        // only admits genuine owned-reference captures.
+        if (declTy && !isBorrowableType(declTy) && !moveOnlyCapture)
+            continue;
+        report(
+            Severity::Error, id->span.begin,
+            std::string("returned closure captures `") +
+            std::string(sym->name) +
+            "` whose source is disposed at scope end — capturing an "
+            "owned local does not transfer ownership; the capture is a "
+            "borrow of the enclosing scope and the returned closure "
+            "would outlive it (use-after-dispose). (§28.3 closure-"
+            "capture escape; keep the owned location in a longer-lived "
+            "scope, or restructure so the closure does not escape)");
+        return true;  // one diagnostic per return is enough
     }
+    return false;  // no capture escaped
 }
 
 namespace {
@@ -10815,82 +10862,138 @@ void MethodOwnership::checkRefOutLambdaCaptureOnStore(
             }
         };
     findLambdas(*as.value);
-    if (lambdas.empty()) return;
+    // fix #10510 (§27.6, §28.3.8 *Provenance* clause 2, v0.361): the METHOD-
+    // REFERENCE spelling — a bound method reference CAPTURES its receiver
+    // (§27.6: "the instance is captured at formation"), and §28.3.8 clause 2
+    // reads its source set off that receiver, so the SAME legs below judge it.
+    //
+    // MEASURED on r30-c1 (issue #10510): `cb := p.Val;` over a plain
+    // parameter `p` was ADMITTED while the lambda twin `cb := lambda() =>
+    // p.Val();` was rejected ("closure stored in a field (`cb`) captures
+    // `p`, a plain (borrowing) parameter"). §28.3.8's sink rule reads the
+    // function value's SOURCE SET, and the two spellings have the same one.
+    std::vector<const ast::IdentifierExpr*> methodRefCaptures;
+    std::function<void(const ast::Expr&)> findMethodRefs =
+        [&](const ast::Expr& x) {
+            if (const ast::IdentifierExpr* recv =
+                    methodReferenceCaptureId(x)) {
+                methodRefCaptures.push_back(recv);
+                return;
+            }
+            if (auto* cd = dynamic_cast<const ast::ConditionalExpr*>(&x)) {
+                if (cd->thenValue) findMethodRefs(*cd->thenValue);
+                if (cd->elseValue) findMethodRefs(*cd->elseValue);
+                return;
+            }
+        };
+    findMethodRefs(*as.value);
+    if (lambdas.empty() && methodRefCaptures.empty()) return;
 
     for (const ast::LambdaExpr* lam : lambdas) {
         std::vector<const ast::IdentifierExpr*> ids;
         collectLambdaIdentifiers(*lam, ids);
         for (const ast::IdentifierExpr* id : ids) {
             sema::Symbol* sym = ctx_.exprSymbol(*id);
-            const bool refOut = isRefOutParam(sym);
+            if (!sym) continue;
             // fix #4709 (§27.5 / §28.3, v0.298/v0.307): the plain-borrow-
-            // parameter twin of the ref/out leg above — see
-            // `isPlainBorrowParam`'s declaration for the full rationale.
-            // MEASURED (s27_5_0006, corpus): `_cb := lambda() => w.Greet();`
-            // over a plain `w: Widget` parameter compiled with zero
-            // diagnostics before this fix.
-            const bool plainBorrow = !refOut && isPlainBorrowParam(sym);
-            if (!refOut && !plainBorrow) continue;
-            auto* ps = dynamic_cast<sema::ParameterSymbol*>(sym);
-            if (dest == Dest::Field) {
-                if (plainBorrow) {
-                    report(
-                        Severity::Error, id->span.begin,
-                        std::string("closure stored in a field (`") +
-                        std::string(destName) +
-                        "`) captures `" + std::string(sym->name) +
-                        "`, a plain (borrowing) parameter — its source is "
-                        "this call, which the field necessarily outlives; a "
-                        "function type announces no source set, so no "
-                        "caller could bound the escaping borrow (§27.5 "
-                        "closure-capture rule / §28.3, v0.298; copy the "
-                        "data you need into an owned value the closure can "
-                        "capture, or keep the closure from escaping)");
-                } else {
-                    report(
-                        Severity::Error, id->span.begin,
-                        std::string("closure stored in field `") +
-                        std::string(destName) +
-                        "` captures `" + std::string(sym->name) +
-                        "` which is a `" + std::string(ps->modifier) + "` parameter"
-                        " — a ref/out parameter is a pointer into the caller's stack"
-                        " frame; storing the closure in a field lets it outlive the"
-                        " call and dereference a dangling pointer (use-after-free)."
-                        " (§27.5 / §28.6 / #1217; pass the value by copy into the"
-                        " closure instead, e.g. `var snap := " +
-                        std::string(sym->name) + "; () => snap`)");
-                }
-            } else {
-                if (plainBorrow) {
-                    report(
-                        Severity::Error, id->span.begin,
-                        std::string("closure written through `") +
-                        std::string(destName) +
-                        "` captures `" + std::string(sym->name) +
-                        "`, a plain (borrowing) parameter — its source is "
-                        "this call, which the out/ref recipient necessarily "
-                        "outlives; a function type announces no source set, "
-                        "so no caller could bound the escaping borrow "
-                        "(§27.5 closure-capture rule / §28.3, v0.298; copy "
-                        "the data you need into an owned value the closure "
-                        "can capture, or keep the closure from escaping)");
-                } else {
-                    report(
-                        Severity::Error, id->span.begin,
-                        std::string("closure written through `") +
-                        std::string(destName) +
-                        "` captures `" + std::string(sym->name) +
-                        "` which is a `" + std::string(ps->modifier) + "` parameter"
-                        " — a ref/out parameter is a pointer into the caller's stack"
-                        " frame; writing the closure through an out/ref parameter"
-                        " lets it outlive the call and dereference a dangling pointer"
-                        " (use-after-free)."
-                        " (§27.5 / §28.6 / #1217; pass the value by copy instead)");
-                }
-            }
-            return;  // one diagnostic per assignment is enough
+            // parameter twin of the ref/out leg — see `isPlainBorrowParam`'s
+            // declaration for the full rationale. MEASURED (s27_5_0006,
+            // corpus): `_cb := lambda() => w.Greet();` over a plain
+            // `w: Widget` parameter compiled with zero diagnostics before
+            // this fix. fix #10510: the legs are in the shared reporter, so
+            // the METHOD-REFERENCE spelling is judged by them too.
+            if (reportRefOutCaptureOnStore(*id, sym, dest == Dest::Field,
+                                           destName))
+                return;  // one diagnostic per assignment is enough
         }
     }
+
+    // fix #10510 (§27.6, §28.3.8 *Provenance* clause 2, v0.361): the METHOD-
+    // REFERENCE spelling — a bound method reference CAPTURES its receiver
+    // (§27.6: "the instance is captured at formation"), and §28.3.8 clause 2
+    // reads its source set off that receiver, so the SAME legs judge it.
+    for (const ast::IdentifierExpr* id : methodRefCaptures) {
+        sema::Symbol* sym = ctx_.exprSymbol(*id);
+        if (!sym) continue;
+        if (reportRefOutCaptureOnStore(*id, sym, dest == Dest::Field,
+                                       destName))
+            return;  // one diagnostic per assignment is enough
+    }
+}
+
+// fix #10510 (§27.5 / §28.3, v0.361): the ref/out-parameter and the plain-
+// borrowing-parameter legs of a function value stored in a FIELD or written
+// through an `out`/`ref` parameter — ONE report, shared by the lambda
+// spelling and the METHOD-REFERENCE spelling (§27.6: a bound method
+// reference captures its receiver, so the receiver is judged by the same
+// legs).
+//
+// Returns true when a diagnostic was reported.
+bool MethodOwnership::reportRefOutCaptureOnStore(const ast::IdentifierExpr& id,
+                                                 sema::Symbol* sym,
+                                                 bool destIsField,
+                                                 std::string_view destName) {
+    const bool refOut = isRefOutParam(sym);
+    const bool plainBorrow = !refOut && isPlainBorrowParam(sym);
+    if (!refOut && !plainBorrow) return false;
+    auto* ps = dynamic_cast<sema::ParameterSymbol*>(sym);
+    if (destIsField) {
+        if (plainBorrow) {
+            report(
+                Severity::Error, id.span.begin,
+                std::string("closure stored in a field (`") +
+                std::string(destName) +
+                "`) captures `" + std::string(sym->name) +
+                "`, a plain (borrowing) parameter — its source is "
+                "this call, which the field necessarily outlives; a "
+                "function type announces no source set, so no "
+                "caller could bound the escaping borrow (§27.5 "
+                "closure-capture rule / §28.3, v0.298; copy the "
+                "data you need into an owned value the closure can "
+                "capture, or keep the closure from escaping)");
+        } else {
+            report(
+                Severity::Error, id.span.begin,
+                std::string("closure stored in field `") +
+                std::string(destName) +
+                "` captures `" + std::string(sym->name) +
+                "` which is a `" + std::string(ps->modifier) + "` parameter"
+                " — a ref/out parameter is a pointer into the caller's stack"
+                " frame; storing the closure in a field lets it outlive the"
+                " call and dereference a dangling pointer (use-after-free)."
+                " (§27.5 / §28.6 / #1217; pass the value by copy into the"
+                " closure instead, e.g. `var snap := " +
+                std::string(sym->name) + "; () => snap`)");
+        }
+    } else {
+        if (plainBorrow) {
+            report(
+                Severity::Error, id.span.begin,
+                std::string("closure written through `") +
+                std::string(destName) +
+                "` captures `" + std::string(sym->name) +
+                "`, a plain (borrowing) parameter — its source is "
+                "this call, which the out/ref recipient necessarily "
+                "outlives; a function type announces no source set, "
+                "so no caller could bound the escaping borrow "
+                "(§27.5 closure-capture rule / §28.3, v0.298; copy "
+                "the data you need into an owned value the closure "
+                "can capture, or keep the closure from escaping)");
+        } else {
+            report(
+                Severity::Error, id.span.begin,
+                std::string("closure written through `") +
+                std::string(destName) +
+                "` captures `" + std::string(sym->name) +
+                "` which is a `" + std::string(ps->modifier) + "` parameter"
+                " — a ref/out parameter is a pointer into the caller's stack"
+                " frame; writing the closure through an out/ref parameter"
+                " lets it outlive the call and dereference a dangling pointer"
+                " (use-after-free)."
+                " (§27.5 / §28.6 / #1217; pass the value by copy instead)");
+        }
+    }
+    return true;
 }
 
 // fix #6630 / #6634 (§28.3 *Announcement-erasing positions (the sink rule)*,
@@ -11532,10 +11635,28 @@ const ast::IdentifierExpr* MethodOwnership::findReceiverCapture(
     const ast::Expr& e) const {
     if (!receiverType_) return nullptr;
     std::vector<const ast::LambdaExpr*> lambdas;
+    // fix #10510 (§27.6, §9.4, §28.3.8, v0.361): the BOUND METHOD REFERENCES
+    // over the receiver. §9.4 names them: "a closure formed in the body — a
+    // lambda that names `this`, explicitly or through a bare member read
+    // resolving to the receiver, or a bound method reference over it (§27.6) —
+    // captures the fixed receiver value by copy". So the receiver leg judges
+    // them exactly as it judges the lambda over the same receiver.
+    std::vector<const ast::Expr*> methodRefs;
     std::function<void(const ast::Expr&)> findLambdas =
         [&](const ast::Expr& x) {
             if (auto* lam = dynamic_cast<const ast::LambdaExpr*>(&x)) {
                 lambdas.push_back(lam);
+                return;
+            }
+            // fix #10510 (§27.6, §9.4, §28.3.8, v0.361): a BOUND METHOD
+            // REFERENCE is a function value too, and its receiver is its
+            // capture — the receiver leg judges it below, exactly as it
+            // judges the lambda over the same receiver. EVERY method
+            // reference is collected here; the loop below reads which of
+            // them the receiver leg reaches (the receiver is the enclosing
+            // one, or a member read of it whose value is class-typed).
+            if (methodReferenceCaptureId(x)) {
+                methodRefs.push_back(&x);
                 return;
             }
             if (auto* cd = dynamic_cast<const ast::ConditionalExpr*>(&x)) {
@@ -11567,6 +11688,25 @@ const ast::IdentifierExpr* MethodOwnership::findReceiverCapture(
                 if (mod == "static" || mod == "const") isStatic = true;
             if (isStatic) continue;
             return id;
+        }
+    }
+    // fix #10510 (§27.6, §9.4, §28.3.8, v0.361): the method reference over the
+    // receiver — the same receiver capture, read from the method-reference
+    // spelling.
+    for (const ast::Expr* mr : methodRefs) {
+        if (const ast::IdentifierExpr* id = methodReferenceReceiverId(*mr))
+            return id;
+        // fix #10510 (§27.6, §9.4, v0.361): a member read of the enclosing
+        // receiver whose value is CLASS- or INTERFACE-typed (`this.item.M`).
+        // §27.6 captures such a receiver BY REFERENCE, so its source is the
+        // PLACE it lives — the receiver's own source, the caller's object
+        // (§28.3.4's producers table: "`this` | Borrowed (source: caller)") —
+        // and the receiver leg judges it exactly as it judges the lambda over
+        // the same receiver.
+        if (methodReferenceReceiverBaseIsEnclosing(*mr) &&
+            !methodReferenceReceiverIsValueShaped(*mr)) {
+            if (const ast::IdentifierExpr* id = methodReferenceCaptureId(*mr))
+                return id;
         }
     }
     return nullptr;
@@ -23369,6 +23509,30 @@ void MethodOwnership::collectCaptureSourcesInto(sema::Symbol* holder,
         }
         return;
     }
+    // fix #10510 (§27.6, §28.3.8 *Provenance* clause 2 and 6, v0.361): a BOUND
+    // METHOD REFERENCE contributes its receiver's source, as a capture — so a
+    // holder bound to one inherits that source, exactly as a holder bound to a
+    // lambda literal inherits the lambda's captures.
+    //
+    // MEASURED on r30-c1 (issue #10510): `var f := d.Val;` over a local `d`
+    // gave the holder NO source, so the holder's later store into a record's
+    // function-typed component was admitted while the lambda twin
+    // (`var f := lambda() => d.Val();`) was rejected there.
+    if (const ast::IdentifierExpr* recv = methodReferenceCaptureId(value)) {
+        sema::Symbol* sym = ctx_.exprSymbol(*recv);
+        if (sym) {
+            if (isFunctionTypedLocal(sym)) {
+                auto& e = captureEdgeSets_[holder];
+                if (std::find(e.begin(), e.end(), sym) == e.end())
+                    e.push_back(sym);
+            } else {
+                auto& l = captureLeafSets_[holder];
+                if (std::find(l.begin(), l.end(), sym) == l.end())
+                    l.push_back(sym);
+            }
+        }
+        return;
+    }
     // `var g2 := f;` — an alias of another function value inherits its set
     // wholesale (§28.3's transitive clause applied to a bare rebind).
     if (const auto* id = dynamic_cast<const ast::IdentifierExpr*>(&value)) {
@@ -29074,98 +29238,11 @@ const ast::IdentifierExpr* MethodOwnership::fnValueSourceCapture(
             if (ownParams && std::find(ownParams->begin(), ownParams->end(),
                                        sym) != ownParams->end())
                 continue;  // the lambda's own parameter — not a capture
-            // §31.1: a caught exception is a borrow whose lifetime is the
-            // catch arm's body — a closure that outlives the arm outlives it.
-            if (isCatchBorrow(sym)) {
-                why = std::string("it captures the caught exception `") +
-                      std::string(sym->name) + "`";
-                return id;
-            }
-            // §28.3: a captured OWNED local — the capture is a borrow of the
-            // local's enclosing scope, which the scope end disposes.
-            if (isEscapeBoundLocal(sym)) {
-                why = std::string("it captures `") + std::string(sym->name) +
-                      "`, an owned scope-bound local whose source is disposed "
-                      "at the end of its scope";
-                return id;
-            }
-            // §28.9 (#7891): a captured MOVE-ONLY local — the capture is a
-            // borrow of the local's enclosing scope.
-            if (isLiveMoveOnlyChoiceLocal(sym)) {
-                why = std::string("it captures `") + std::string(sym->name) +
-                      "`, a move-only local whose storage is the enclosing "
-                      "scope's";
-                return id;
-            }
-            // §27.5 / §28.6 (#1217): a `ref`/`out` parameter is a pointer
-            // into the CALLER's stack frame.
-            if (isRefOutParam(sym)) {
-                why = std::string("it captures `") + std::string(sym->name) +
-                      "`, a `ref`/`out` parameter — a pointer into the "
-                      "caller's stack frame";
-                return id;
-            }
-            // §27.5 / §28.3 (#4709): a plain (borrowing) parameter — its
-            // source is this call, which a stored closure outlives.
-            if (isPlainBorrowParam(sym)) {
-                why = std::string("it captures `") + std::string(sym->name) +
-                      "`, a plain (borrowing) parameter — its source is this "
-                      "call";
-                return id;
-            }
-            // fix #9710 (§19.3, §35.5, §28.3.8 provenance clause 1, v0.360):
-            // a borrowed `case` pattern binding declared outside the lambda —
-            // its source is the scrutinee's source.
-            if (isBorrowedPatternBinding(sym)) {
-                const std::uint32_t at =
-                    static_cast<const sema::LocalSymbol*>(sym)
-                        ->decl->span.begin.offset;
-                if (at < lam->span.begin.offset ||
-                    at > lam->span.end.offset) {
-                    why = std::string("it captures `") +
-                          std::string(sym->name) +
-                          "`, a pattern binding that is a borrow whose source "
-                          "is the scrutinee's source (§19.3, §35.5)";
-                    return id;
-                }
-            }
-            // §28.14 v0.177 (#1419) / §28.3.8: a closure CAPTURING a
-            // call-bounded function-typed parameter has a non-empty source
-            // set — the parameter's own set ("its signature announces no set,
-            // so the value is bounded by the call", provenance clause 3).
-            // The FIELD twin of this store already rejects it — §28.14's
-            // callee-obligation verification reports the PARAMETER's
-            // declaration ("parameter `cb` is call-bounded; declare it
-            // `scoped` to store it") when a closure capturing it is stored in
-            // a field; the record COMPONENT was not reached.
-            if (callBoundedParams_.count(sym)) {
-                why = std::string("it captures `") + std::string(sym->name) +
-                      "`, a call-bounded function-typed parameter — its "
-                      "source is this call";
-                return id;
-            }
-            // §28.3 *Provenance* clause 1: a captured FUNCTION value "carries
-            // its own set, transitively" — the fixpoint's answer for it.
-            if (sema::Symbol* carried = captureSourceOf(sym)) {
-                why = std::string("it carries a borrow of `") +
-                      std::string(carried->name) + "`";
-                return id;
-            }
-            // §9.7 (#2144) / §35.4: a captured borrow-bearing record / span /
-            // choice local re-borrows every source the record carries.
-            const sema::TypeRef* capTy = nullptr;
-            if (auto* ls = dynamic_cast<sema::LocalSymbol*>(sym))
-                capTy = ls->declType;
-            if (capTy && (isBorrowBearingRecordOrSpan(capTy) ||
-                          isBorrowBearingChoice(capTy))) {
-                if (sema::Symbol* src = carriedEscapeBoundSourceLiveAt(
-                        sym, id->span.begin.offset)) {
-                    why = std::string("it captures `") + std::string(sym->name) +
-                          "`, which carries a borrow of `" +
-                          std::string(src->name) + "`";
-                    return id;
-                }
-            }
+            // fix #10510 (§28.3.8 provenance clause 1, v0.361): the ONE
+            // per-identifier capture reader, shared with the METHOD-REFERENCE
+            // spelling (provenance clause 2) — so the two spellings of the
+            // same function value cannot drift.
+            if (fnValueBindingCapture(*id, sym, lam, why)) return id;
         }
         // §9.4 (#6630): a closure that captures the RECEIVER — or a value
         // receiver that holds borrows — contributes the receiver's own source,
@@ -29176,6 +29253,21 @@ const ast::IdentifierExpr* MethodOwnership::fnValueSourceCapture(
         }
         return nullptr;
     }
+    // fix #10510 (§27.6, §28.3.8 *Provenance* clause 2, v0.361): a BOUND
+    // METHOD REFERENCE contributes its receiver's source, as a capture — so it
+    // is read by the SAME per-identifier test the lambda spelling is read by,
+    // and at the SAME sinks (§9.7 / §28.3.8's function-typed holders).
+    //
+    // MEASURED on r30-c1 (issue #10510): `new Plain(2, d.Val)` over a local
+    // `d` compiled CLEAN while the lambda twin `new Plain(2, lambda() =>
+    // d.Val())` was rejected ("a capture-bearing function value may not be
+    // stored in the record component `f`"), and the record escaped with the
+    // closure reading the disposed `d` (heap-use-after-free). The spelling
+    // was the only difference: §27.6 captures the instance at formation and
+    // §28.3.8 reads the method reference's set off that receiver, so the two
+    // are the same function value.
+    if (const ast::IdentifierExpr* cap = methodReferenceCapture(value, why))
+        return cap;
     // §28.3 *Provenance* clause 6: a LOCAL contributes, at each read, the
     // union of the sets of the forms the flow analysis traces it to.
     if (const auto* id = dynamic_cast<const ast::IdentifierExpr*>(&value)) {
@@ -29213,6 +29305,427 @@ const ast::IdentifierExpr* MethodOwnership::fnValueSourceCapture(
     // carries the empty set (§28.3 *Provenance* clause 4: "a method's
     // function-typed return is capture-free under the sink rule, so a method
     // call's result carries the empty set").
+    return nullptr;
+}
+
+// fix #10510 (§28.3.8 *Provenance* clause 1 and 2, v0.361): the capture that
+// makes a function value's source set NON-EMPTY, read off ONE identifier the
+// value captures.
+//
+// §28.3.8 *Provenance* clause 1 reads a LAMBDA LITERAL's set off the borrows
+// it captures; clause 2 reads a METHOD REFERENCE's set off its bound
+// receiver: "A method reference contributes its bound receiver's source, as a
+// capture … a receiver of a value type that holds borrows, which formation
+// captures by copy (§27.6), the sources of the borrows it carries, as clause 1
+// counts a captured local of that type". The two clauses read the SAME
+// captures — the receiver of the method reference is a binding, and a
+// captured binding is what clause 1 counts — so ONE reader serves both, and
+// the two spellings of a function value cannot drift.
+//
+// `body` is the lambda the identifier was captured in, or null for a method
+// reference: a method reference has no body, so every identifier it captures
+// is declared OUTSIDE it (the §19.3 pattern-binding leg tells the two apart
+// by the lambda's own span).
+//
+// per §28.3.8, §9.4, v0.361
+bool MethodOwnership::fnValueBindingCapture(
+    const ast::IdentifierExpr& id, sema::Symbol* sym,
+    const ast::LambdaExpr* body, std::string& why) {
+    if (!sym) return false;
+    // §31.1: a caught exception is a borrow whose lifetime is the
+    // catch arm's body — a closure that outlives the arm outlives it.
+    if (isCatchBorrow(sym)) {
+        why = std::string("it captures the caught exception `") +
+              std::string(sym->name) + "`";
+        return true;
+    }
+    // §28.3: a captured OWNED local — the capture is a borrow of the
+    // local's enclosing scope, which the scope end disposes.
+    if (isEscapeBoundLocal(sym)) {
+        why = std::string("it captures `") + std::string(sym->name) +
+              "`, an owned scope-bound local whose source is disposed "
+              "at the end of its scope";
+        return true;
+    }
+    // §28.9 (#7891): a captured MOVE-ONLY local — the capture is a
+    // borrow of the local's enclosing scope.
+    if (isLiveMoveOnlyChoiceLocal(sym)) {
+        why = std::string("it captures `") + std::string(sym->name) +
+              "`, a move-only local whose storage is the enclosing "
+              "scope's";
+        return true;
+    }
+    // §27.5 / §28.6 (#1217): a `ref`/`out` parameter is a pointer
+    // into the CALLER's stack frame.
+    if (isRefOutParam(sym)) {
+        why = std::string("it captures `") + std::string(sym->name) +
+              "`, a `ref`/`out` parameter — a pointer into the "
+              "caller's stack frame";
+        return true;
+    }
+    // §27.5 / §28.3 (#4709): a plain (borrowing) parameter — its
+    // source is this call, which a stored closure outlives.
+    if (isPlainBorrowParam(sym)) {
+        why = std::string("it captures `") + std::string(sym->name) +
+              "`, a plain (borrowing) parameter — its source is this "
+              "call";
+        return true;
+    }
+    // fix #9710 (§19.3, §35.5, §28.3.8 provenance clause 1, v0.360):
+    // a borrowed `case` pattern binding declared outside the lambda —
+    // its source is the scrutinee's source.
+    if (isBorrowedPatternBinding(sym)) {
+        const std::uint32_t at =
+            static_cast<const sema::LocalSymbol*>(sym)->decl->span.begin.offset;
+        if (!body || at < body->span.begin.offset ||
+            at > body->span.end.offset) {
+            why = std::string("it captures `") +
+                  std::string(sym->name) +
+                  "`, a pattern binding that is a borrow whose source "
+                  "is the scrutinee's source (§19.3, §35.5)";
+            return true;
+        }
+    }
+    // §28.14 v0.177 (#1419) / §28.3.8: a closure CAPTURING a
+    // call-bounded function-typed parameter has a non-empty source
+    // set — the parameter's own set ("its signature announces no set,
+    // so the value is bounded by the call", provenance clause 3).
+    // The FIELD twin of this store already rejects it — §28.14's
+    // callee-obligation verification reports the PARAMETER's
+    // declaration ("parameter `cb` is call-bounded; declare it
+    // `scoped` to store it") when a closure capturing it is stored in
+    // a field; the record COMPONENT was not reached.
+    if (callBoundedParams_.count(sym)) {
+        why = std::string("it captures `") + std::string(sym->name) +
+              "`, a call-bounded function-typed parameter — its "
+              "source is this call";
+        return true;
+    }
+    // §28.3 *Provenance* clause 1: a captured FUNCTION value "carries
+    // its own set, transitively" — the fixpoint's answer for it.
+    if (sema::Symbol* carried = captureSourceOf(sym)) {
+        why = std::string("it carries a borrow of `") +
+              std::string(carried->name) + "`";
+        return true;
+    }
+    // §9.7 (#2144) / §35.4: a captured borrow-bearing record / span /
+    // choice local re-borrows every source the record carries.
+    const sema::TypeRef* capTy = nullptr;
+    if (auto* ls = dynamic_cast<sema::LocalSymbol*>(sym))
+        capTy = ls->declType;
+    if (capTy && (isBorrowBearingRecordOrSpan(capTy) ||
+                  isBorrowBearingChoice(capTy))) {
+        if (sema::Symbol* src = carriedEscapeBoundSourceLiveAt(
+                sym, id.span.begin.offset)) {
+            why = std::string("it captures `") + std::string(sym->name) +
+                  "`, which carries a borrow of `" +
+                  std::string(src->name) + "`";
+            return true;
+        }
+    }
+    return false;
+}
+
+// fix #10510 (§27.6, §28.3.8 *Provenance* clause 2, v0.361): the identifier a
+// BOUND METHOD REFERENCE reads its receiver through — the BASE of the
+// receiver expression, peeled through the member and index chains above it
+// (`d.f.M` reads through `d`).
+//
+// §27.6 (v0.361): "the instance is captured at formation — by reference for
+// class- or interface-typed receivers, by copy for value-shaped receivers —
+// a record, an enum, a copyable choice". §28.3.8 *Provenance* clause 2
+// (v0.361): "A method reference contributes its bound receiver's source, as a
+// capture".
+//
+// The shapes this does NOT answer for: a call, a property or field read (the
+// value is not a function value), a receiver that is not a plain binding read
+// (a temporary), and a reference to `Dispose` / `DisposeAsync` — §27.6's own
+// formation rule rejects those ("No method reference to `Dispose` or
+// `DisposeAsync`"), so they never reach a sink.
+//
+// per §27.6, §28.3.8, v0.361
+const ast::IdentifierExpr* MethodOwnership::methodReferenceCaptureId(
+    const ast::Expr& value) const {
+    if (const auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(&value)) {
+        if (!ma->target) return nullptr;
+        if (!dynamic_cast<sema::MethodSymbol*>(ctx_.exprSymbol(*ma)))
+            return nullptr;
+        const sema::TypeRef* ty = ctx_.exprType(*ma);
+        if (!ty || ty->kind != sema::TypeRef::Kind::Function) return nullptr;
+        if (ma->member == "Dispose" || ma->member == "DisposeAsync")
+            return nullptr;
+        // The receiver's BASE — peeled through the member and index chains
+        // above it, but NOT through a call (`MakeD().M` reads through a
+        // temporary, which is no binding).
+        const ast::Expr* base = ma->target.get();
+        for (;;) {
+            if (const auto* m =
+                    dynamic_cast<const ast::MemberAccessExpr*>(base)) {
+                base = m->target.get();
+                continue;
+            }
+            if (const auto* n =
+                    dynamic_cast<const ast::NullCondMemberExpr*>(base)) {
+                base = n->target.get();
+                continue;
+            }
+            if (const auto* ix = dynamic_cast<const ast::IndexExpr*>(base)) {
+                base = ix->target.get();
+                continue;
+            }
+            break;
+        }
+        return dynamic_cast<const ast::IdentifierExpr*>(base);
+    }
+    // The BARE method group (`M` inside the declaring type) — the implicit
+    // `this` receiver (§27.6: "the instance is captured at formation").
+    if (const auto* mid = dynamic_cast<const ast::IdentifierExpr*>(&value)) {
+        if (!dynamic_cast<sema::MethodSymbol*>(ctx_.exprSymbol(*mid)))
+            return nullptr;
+        const sema::TypeRef* ty = ctx_.exprType(*mid);
+        if (!ty || ty->kind != sema::TypeRef::Kind::Function) return nullptr;
+        return mid;
+    }
+    return nullptr;
+}
+
+// fix #10510 (§27.6, §9.4, §28.3.8, v0.361): the RECEIVER a bound method
+// reference captures, when that receiver is the ENCLOSING receiver.
+//
+// §9.4 (v0.361): "a closure formed in the body — a lambda that names `this`,
+// explicitly or through a bare member read resolving to the receiver, or a
+// bound method reference over it (§27.6) — captures the fixed receiver value
+// by copy". §27.6 captures the instance at formation, so a bound method
+// reference over the receiver carries the RECEIVER's source — the same
+// capture the receiver leg of the sink rule judges for a lambda.
+//
+// Returns null when the method reference's receiver is a LOCAL or a PARAMETER
+// (the per-identifier leg judges those), when it is a STATIC member (static
+// storage carries nothing), or when the expression is not a method reference.
+//
+// per §27.6, §9.4, §28.3.8, v0.361
+const ast::IdentifierExpr* MethodOwnership::methodReferenceReceiverId(
+    const ast::Expr& value) const {
+    const ast::IdentifierExpr* id = methodReferenceCaptureId(value);
+    if (!id) return nullptr;
+    const ast::Expr* recv = methodReferenceReceiverExpr(value);
+    if (!recv) {
+        // The BARE method group (`M` inside the declaring type) — the receiver
+        // is the enclosing `this` (§27.6: "the instance is captured at
+        // formation"). A STATIC member names static storage, which is always
+        // live (§22.13), so it captures nothing and is not a receiver capture.
+        if (!methodReferenceReceiverBaseIsEnclosing(value)) return nullptr;
+        return id;
+    }
+    // `this.M` / `base.M` — the receiver is the enclosing receiver.
+    if (const auto* rid = dynamic_cast<const ast::IdentifierExpr*>(recv))
+        if (rid->name == "this" || rid->name == "base") return id;
+    // Any other receiver — a local, a parameter, a member read (`name.Shout`,
+    // `this.name.Shout`) — is NOT the enclosing receiver: its own binding (or
+    // §27.6's by-copy rule) judges it.
+    return nullptr;
+}
+
+// fix #10510 (§27.6, §9.4, §28.3.8, v0.361): whether the binding a bound
+// method reference reads its receiver THROUGH is the ENCLOSING receiver —
+// `this` / `base`, or a bare instance member read (an implicit-`this`
+// access, `name.Shout`).
+//
+// §27.6 (v0.361): the receiver is captured "by reference for class- or
+// interface-typed receivers, by copy for value-shaped receivers". A member
+// read of the enclosing receiver is a PLACE inside the receiver, so its
+// source is the receiver's source — the caller's object — and the copy
+// rule reads the member's own value instead.
+//
+// per §27.6, §9.4, §28.3.8, v0.361
+bool MethodOwnership::methodReferenceReceiverBaseIsEnclosing(
+    const ast::Expr& value) const {
+    const ast::IdentifierExpr* id = methodReferenceCaptureId(value);
+    if (!id) return false;
+    // `this` / `base`: the enclosing receiver.
+    if (id->name == "this" || id->name == "base") return true;
+    // An INSTANCE member read — a bare field, property or method name — is an
+    // implicit-`this` access, so it reads through the enclosing receiver; a
+    // STATIC member reads static storage and carries nothing. The declaring
+    // member's `static` modifier is the same test `exprIsStaticMemberRead`
+    // (Ownership.cpp) and §2.7's `hasMod(ms->modifiers, "static")` read.
+    sema::Symbol* sym = ctx_.exprSymbol(*id);
+    auto* ms = dynamic_cast<sema::MemberSymbol*>(sym);
+    if (!ms) return false;
+    bool isStatic = false;
+    for (std::string_view mod : ms->modifiers)
+        if (mod == "static") isStatic = true;
+    if (isStatic) return false;
+    return dynamic_cast<sema::FieldSymbol*>(ms) ||
+           dynamic_cast<sema::PropertySymbol*>(ms) ||
+           dynamic_cast<sema::MethodSymbol*>(ms) ||
+           dynamic_cast<sema::EventSymbol*>(ms);
+}
+
+// fix #10510 (§27.6, §9.4, §28.3.8, v0.361): the RECEIVER EXPRESSION a bound
+// method reference binds — the immediate target of the member access (`d.M` →
+// `d`; `this.name.Shout` → `this.name`). Null for the BARE method group, whose
+// receiver is the enclosing `this`.
+//
+// per §27.6, v0.361
+const ast::Expr* MethodOwnership::methodReferenceReceiverExpr(
+    const ast::Expr& value) const {
+    if (const auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(&value))
+        return ma->target.get();
+    return nullptr;
+}
+
+// fix #10510 (§27.6, v0.361): whether a TYPE is one of §27.6's VALUE-SHAPED
+// kinds — the kinds a bound method reference captures BY COPY.
+//
+// §27.6 (v0.361): "the instance is captured at formation — by reference for
+// class- or interface-typed receivers, by copy for value-shaped receivers — a
+// record, an enum, a copyable choice, a non-owning inline array, a primitive,
+// the unit value, and the two identity-free reference values, `string` and a
+// function value".
+//
+// per §27.6, v0.361
+static bool methodReferenceTypeIsValueShaped(const sema::TypeRef* ty) {
+    if (!ty) return false;               // unknown → read as class-shaped
+    if (ty->kind == sema::TypeRef::Kind::Error) return false;
+    // A primitive (a `string` among them), the unit value, an inline array and
+    // a function value are value-shaped (§27.6's list).
+    if (ty->kind != sema::TypeRef::Kind::Named) return true;
+    if (!ty->declaration)
+        return false;  // a builtin class or a bare type parameter → class-shaped
+    const ast::TypeDeclKind k = ty->declaration->kind;
+    // A record, an enum or a choice is value-shaped; a class and an interface
+    // are not.
+    return !(k == ast::TypeDeclKind::Class ||
+             k == ast::TypeDeclKind::Interface);
+}
+
+// fix #10510 (§27.6, §28.3.8 *Provenance* clauses 1 and 2, v0.361): whether a
+// bound method reference's receiver is VALUE-SHAPED — the kind §27.6 captures
+// BY COPY.
+//
+// §27.6 (v0.361): "the instance is captured at formation — by reference for
+// class- or interface-typed receivers, by copy for value-shaped receivers — a
+// record, an enum, a copyable choice, a non-owning inline array, a primitive,
+// the unit value, and the two identity-free reference values, `string` and a
+// function value".
+//
+// So the receiver's KIND decides what the reference captures:
+//   * a class- or interface-typed receiver is captured BY REFERENCE — the
+//     capture is that BINDING, and the reference's source set is the binding's
+//     source (§28.3.8 *Provenance* clause 2, "a method reference contributes
+//     its bound receiver's source, as a capture");
+//   * a value-shaped receiver is captured BY COPY — the capture is the VALUE,
+//     and the reference's source set is what a captured local of that type
+//     contributes (§28.3.8 clause 1): "nothing where the type holds no
+//     borrows (§3.6)", so such a reference is capture-free and goes wherever a
+//     capture-free function value goes — returned, stored, passed to a
+//     set-erasing position (§9.4's receiver rule says the same for a closure
+//     over a value-kind receiver).
+//
+// A class- or interface-typed receiver is the ONLY kind captured by reference,
+// so the two spellings of one function value agree only there: the LAMBDA
+// spelling captures the receiver itself (the binding), while the method
+// reference over a value-shaped receiver captures a COPY of the value.
+//
+// per §27.6, §28.3.8, §9.4, v0.361
+bool MethodOwnership::methodReferenceReceiverIsValueShaped(
+    const ast::Expr& value) const {
+    const ast::Expr* recv = methodReferenceReceiverExpr(value);
+    if (!recv) {
+        // The BARE method group — the receiver is the enclosing `this`.
+        if (!receiverType_) return false;
+        const ast::TypeDeclKind k = receiverType_->kind;
+        return !(k == ast::TypeDeclKind::Class ||
+                 k == ast::TypeDeclKind::Interface);
+    }
+    return methodReferenceTypeIsValueShaped(ctx_.exprType(*recv));
+}
+
+// fix #10510 (§27.6, §28.3.8 *Provenance* clause 2, §9.4, v0.361): the
+// capture a bound method reference contributes, and whether it is the enclosing
+// RECEIVER — which §9.4's receiver leg judges — or a BINDING, which the
+// per-identifier capture test judges.
+//
+// §9.4 (v0.361): "a closure formed in the body — a lambda that names `this`,
+// explicitly or through a bare member read resolving to the receiver, or a
+// bound method reference over it (§27.6) — captures the fixed receiver value
+// by copy". So a method reference over the enclosing receiver carries the
+// RECEIVER's source, and a method reference over a local or a parameter
+// carries that BINDING's source — the same two legs the lambda spelling has.
+//
+// per §27.6, §28.3.8, §9.4, v0.361
+const ast::IdentifierExpr* MethodOwnership::methodReferenceCapture(
+    const ast::Expr& value, std::string& why) {
+    const ast::IdentifierExpr* id = methodReferenceCaptureId(value);
+    if (!id) return nullptr;
+
+    // fix #10510 (§27.6, §9.4, §28.3.8, v0.361): §27.6's capture rule — "the
+    // instance is captured at formation — by reference for class- or
+    // interface-typed receivers, by copy for value-shaped receivers".
+    //
+    // (1) The receiver IS the ENCLOSING receiver — the bare method group
+    //     (`M`), `this.M`, `base.M`: §9.4's receiver leg, the SAME leg the
+    //     lambda spelling is judged by. The receiver's own source is the
+    //     capture — for a class- or interface-typed receiver the caller's
+    //     object (§28.3.4's producers table: "`this` | Borrowed (source:
+    //     caller)"), for a value-kind receiver the borrows the receiver's
+    //     value holds (§9.4's value-receiver rule, read by
+    //     `receiverCarriesBorrowForSink`).
+    //
+    // ONE reader (`methodReferenceReceiverId`), so the sink rule's receiver
+    // leg and the escape check's receiver leg cannot drift.
+    if (methodReferenceReceiverId(value)) {
+        if (!receiverCarriesBorrowForSink()) return nullptr;
+        why = "it captures the receiver";
+        return id;
+    }
+
+    // (2) The receiver is a MEMBER READ — `d.f`, `this.f`, `name.Shout`.
+    //
+    // A VALUE-SHAPED receiver is captured BY COPY (§27.6): the capture is the
+    // VALUE — the borrows it carries — not the place it lives (§28.3.8
+    // *Provenance* clause 2: "a receiver of a value type that holds borrows
+    // ... the sources of the borrows it carries"). So a value that holds no
+    // borrow contributes nothing (§3.6) and the reference is CAPTURE-FREE —
+    // the corpus's own case (s27_6_1406: a bound reference over a `string`
+    // field "captures the field's value at formation", and it is admitted).
+    //
+    // A class- or interface-typed receiver is captured BY REFERENCE: the
+    // source is the PLACE it lives — the receiver's own source when the
+    // member is read through the enclosing receiver, the base binding's
+    // source otherwise.
+    if (const ast::Expr* recv = methodReferenceReceiverExpr(value)) {
+        const sema::TypeRef* vty = ctx_.exprType(*recv);
+        if (vty && methodReferenceTypeIsValueShaped(vty)) {
+            if (!isBorrowBearingRecordOrSpan(vty) &&
+                !isBorrowBearingChoice(vty))
+                return nullptr;  // the copy carries no borrow → capture-free
+            if (methodReferenceReceiverBaseIsEnclosing(value)) {
+                why = "it captures the receiver";
+                return id;
+            }
+            // The owner's source — the base binding's own source.
+            sema::Symbol* vsym = ctx_.exprSymbol(*id);
+            if (!vsym) return nullptr;
+            if (fnValueBindingCapture(*id, vsym, /*body=*/nullptr, why))
+                return id;
+            return nullptr;
+        }
+        if (methodReferenceReceiverBaseIsEnclosing(value)) {
+            if (!receiverCarriesBorrowForSink()) return nullptr;
+            why = "it captures the receiver";
+            return id;
+        }
+    }
+
+    // (3) A LOCAL or a PARAMETER: the capture is that binding's own source
+    //     (§28.3.8 *Provenance* clause 1), read by the SAME per-identifier
+    //     reader the LAMBDA spelling is read by (`fnValueBindingCapture`) — so
+    //     the two spellings of one function value cannot drift.
+    sema::Symbol* sym = ctx_.exprSymbol(*id);
+    if (!sym) return nullptr;
+    if (fnValueBindingCapture(*id, sym, /*body=*/nullptr, why)) return id;
     return nullptr;
 }
 

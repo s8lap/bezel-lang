@@ -80,6 +80,16 @@ int runCheckedNoLeaks(const std::string& src) {
     return r.ran ? r.exitCode : -999;
 }
 
+// The rejection helper: the program must be REJECTED at compile time, with a
+// diagnostic naming `needle`.
+bool rejectedWith(const std::string& src, const std::string& needle) {
+    JitResult r = bezel::test::runAot(src);
+    if (r.ran) return false;
+    for (const auto& d : r.diagnostics.diagnostics())
+        if (d.message.find(needle) != std::string::npos) return true;
+    return false;
+}
+
 // The reported repro: a string in an IEquatable<string> slot, referenced as a
 // method group and then invoked.
 constexpr const char* kLocalGroup =
@@ -151,8 +161,24 @@ BEZEL_TEST(method_group_iface_string_2766, method_group_as_function_argument) {
 // declared `(string) -> bool` return type of `Get`. The non-generic `IStringEq`
 // interface lets the formation mint `(string) -> bool` end-to-end; interface
 // dispatch through the method group is preserved.
+//
+// fix #10510 (§27.6, §28.3.8 *Provenance* clause 2, §28.3, v0.361): the
+// RETURNED spelling is now rejected at compile time. A method reference
+// contributes its receiver's source as a capture (§27.6: "the instance is
+// captured at formation"), and a plain parameter's source is the CALLER
+// (§28.3.4's producers table), which the method's frame does not enclose — so
+// §28.3's closure-capture rule rejects the returned reference. The LAMBDA
+// twin (`return lambda(): bool => e.Equals("x");`) has been rejected for that
+// reason since #4709 (v0.298), with the SAME diagnostic the method reference
+// now gets: "returned closure captures `e`, a plain (borrowing) parameter —
+// its source is this call, which the returned closure necessarily outlives".
+//
+// The row keeps the issue's shape; the verdict it pins is the REJECTION the
+// lambda twin has always had. The interface-receiver THUNK — the codegen
+// coverage this file is about — stays pinned by the rows above
+// (`local_method_group_string_equals`, `method_group_as_function_argument`).
 BEZEL_TEST(method_group_iface_string_2766, method_group_returned_from_method) {
-    BEZEL_EXPECT_EQ(runPlain(
+    BEZEL_EXPECT_TRUE(rejectedWith(
         "module M; "
         "interface IStringEq method Equals(other: string): bool; end; "
         "class SC: IStringEq "
@@ -168,7 +194,8 @@ BEZEL_TEST(method_group_iface_string_2766, method_group_returned_from_method) {
         "    if f(\"mg2766-ret\") then return 9; end; "
         "    return 3; "
         "  end Main; "
-        "end C;"), 9);
+        "end C;",
+        "a plain (borrowing) parameter"));
 }
 
 // stdlib §9.4 `IComparable<T>.CompareTo(other: T): int` with T = string. §9.6

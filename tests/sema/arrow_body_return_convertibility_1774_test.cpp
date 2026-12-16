@@ -109,12 +109,22 @@ BEZEL_TEST(arrow_body_return_1774, int_body_long_return_widening_accepted_spec_5
 // §5.1 (#1774): a genuinely function-typed return still accepts a method
 // reference of the matching signature — the check rejects only a Function into
 // a NON-Function target, not Function-into-Function.
+//
+// fix #10510 (§9.4, §27.6, §28.3.8, v0.361): the reference is a STATIC one
+// (`C.Helper`). The INSTANCE spelling (`this.Helper`) is a bound method
+// reference over the receiver: it captures the receiver (§27.6), and §28.3.8's
+// sink rule rejects a capture-bearing function value returned from the
+// enclosing method — the LAMBDA twin (`() => this.Helper()`) was already
+// rejected on the base with the same diagnostic, so the two spellings now
+// agree. The static group carries the empty set (§28.3.8 *Provenance*
+// clause 2), so it is admitted and the §5.1 convertibility question the row
+// asks is still the one under test.
 BEZEL_TEST(arrow_body_return_1774, method_ref_body_function_return_accepted) {
     auto r = check(
         "module M; "
         "class C "
-        "  public method Helper(): int => 1; "
-        "  public method Get(): () -> int => this.Helper; "
+        "  public static method Helper(): int => 1; "
+        "  public method Get(): () -> int => C.Helper; "
         "end C;");
     BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
 }

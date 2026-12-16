@@ -92,6 +92,18 @@ end C;
 
 // #10165: an INSTANCE method reference over an imported class-typed receiver,
 // the SAME receiver object on both sides (the issue's repro, plus the hash).
+//
+// fix #10510 (§27.6, §28.3.8, v0.361): the reference over the receiver is
+// formed INSIDE the declaring module and COMPARED there — the importing
+// module's own reference over the same receiver is passed in as a plain
+// function-typed parameter (§28.14's call-bounded tier) — because a method
+// reference that is RETURNED over a plain parameter is a capture-bearing
+// function value that outlives its source (the call), and §28.3.8's sink rule
+// rejects it, exactly as it rejects the lambda twin
+// `return lambda() => b.Get();` ("returned closure captures `b`, a plain
+// (borrowing) parameter"). The property under test is unchanged: the
+// reference formed in the DECLARING module and the one formed in the
+// IMPORTING module, over the SAME receiver, compare equal and hash alike.
 BEZEL_TEST(xmod_method_reference_identity_9883,
            imported_instance_method_reference_same_receiver_equal_10165) {
     const char* lib = R"BZL(module L;
@@ -101,9 +113,14 @@ public class Box
   public method Get(): int
     return V;
   end Get;
-  public static method GetRef(b: Box): () -> int
-    return b.Get;
-  end GetRef;
+  public static method SameRef(b: Box, other: () -> int): bool
+    var mine: () -> int := b.Get;
+    return mine = other;
+  end SameRef;
+  public static method RefHash(b: Box): int
+    var mine: () -> int := b.Get;
+    return mine.GetHashCode();
+  end RefHash;
 end Box;
 )BZL";
     const char* main = R"BZL(module M;
@@ -113,10 +130,9 @@ class C
     var t := 0;
     using var b := new Box(7);
     for var i in 0 ..< 200 do
-      var e := Box.GetRef(b);
       var f: () -> int := b.Get;
-      if e = f then t += 1; end if;
-      if e.GetHashCode() = f.GetHashCode() then t += 1000; end if;
+      if Box.SameRef(b, f) then t += 1; end if;
+      if Box.RefHash(b) = f.GetHashCode() then t += 1000; end if;
     end;
     Console.WriteLine(t);
     return 0;

@@ -25,8 +25,19 @@ int run(const std::string& prog) {
 }
 }  // namespace
 
-// #881: `return Handle;` (bare) produces a bound delegate; `h(5)` must
-// mutate the correct object's field and not SIGSEGV.
+// #881: the bare method group in VALUE POSITION produces a bound delegate;
+// `h(5)` must mutate the correct object's field and not SIGSEGV.
+//
+// fix #10510 (§27.6, §28.3.8, v0.361): the RETURNED spelling of that group
+// (`return Handle;`) is now rejected at compile time — the reference captures
+// the receiver (§27.6: "the instance is captured at formation"), and §28.3's
+// sink rule rejects a capture-bearing function value returned from the
+// enclosing method. The LAMBDA twin (`return lambda() => Handle(n);`) was
+// already rejected on the base with the SAME diagnostic ("closure returned
+// from the method captures the receiver (`Handle` reads `this`)"), so the two
+// spellings now agree. The row keeps the codegen coverage with the
+// NON-ESCAPING spelling — the group bound to a LOCAL, which no sink reaches —
+// and the receiver it pins is the same one.
 BEZEL_TEST(bare_method_value_880_881, bare_return_binds_this_881) {
     BEZEL_EXPECT_EQ(run(
         "module M; "
@@ -36,13 +47,16 @@ BEZEL_TEST(bare_method_value_880_881, bare_return_binds_this_881) {
         "class C "
         "  private _box: Box; "
         "  public constructor(b: Box) this._box := b; end constructor; "
-        "  public method GetBare(): (int) -> () return Handle; end GetBare; "
+        "  public method UseBare(): int "
+        "    var h := Handle; "
+        "    h(5); "
+        "    return 0; "
+        "  end UseBare; "
         "  public method Handle(n: int) _box.V := _box.V + n; end Handle; "
         "  public static method Main(): int "
         "    using var box := new Box(); "
         "    using var c := new C(box); "
-        "    var h := c.GetBare(); "
-        "    h(5); "
+        "    c.UseBare(); "
         "    return box.V; "  // expected 5; was SIGSEGV
         "  end Main; "
         "end C;"), 5);
@@ -100,8 +114,14 @@ BEZEL_TEST(bare_method_value_880_881, bare_subscribe_arg_fires_handler) {
         "end C;"), 7);
 }
 
-// Regression: qualified `return this.Handle` must still produce the correct
+// Regression: qualified `this.Handle` must still produce the correct
 // bound delegate (was always working; must not regress).
+//
+// fix #10510 (§27.6, §28.3.8, v0.361): the RETURNED spelling
+// (`return this.Handle;`) is now rejected at compile time — the qualified
+// reference captures the receiver exactly as the bare spelling does, and the
+// LAMBDA twin was already rejected on the base with the same diagnostic. The
+// row keeps the codegen coverage with the NON-ESCAPING spelling.
 BEZEL_TEST(bare_method_value_880_881, qualified_this_handle_regression) {
     BEZEL_EXPECT_EQ(run(
         "module M; "
@@ -109,13 +129,16 @@ BEZEL_TEST(bare_method_value_880_881, qualified_this_handle_regression) {
         "class C "
         "  private _box: Box; "
         "  public constructor(b: Box) this._box := b; end constructor; "
-        "  public method GetQualified(): (int) -> () return this.Handle; end GetQualified; "
+        "  public method UseQualified(): int "
+        "    var h := this.Handle; "
+        "    h(5); "
+        "    return 0; "
+        "  end UseQualified; "
         "  public method Handle(n: int) _box.V := _box.V + n; end Handle; "
         "  public static method Main(): int "
         "    using var box := new Box(); "
         "    using var c := new C(box); "
-        "    var h := c.GetQualified(); "
-        "    h(5); "
+        "    c.UseQualified(); "
         "    return box.V; "  // expected 5
         "  end Main; "
         "end C;"), 5);
@@ -143,17 +166,27 @@ BEZEL_TEST(bare_method_value_880_881, other_object_method_ref_regression) {
 
 // Regression: a bare method value called multiple times keeps the receiver
 // alive and valid for the object's lifetime.
+//
+// fix #10510 (§27.6, §28.3.8, v0.361): the RETURNED spelling (`return Add;`)
+// is now rejected at compile time — the reference captures the receiver and
+// §28.3's sink rule rejects a capture-bearing function value returned from
+// the enclosing method (the LAMBDA twin was already rejected on the base with
+// the same diagnostic). The row keeps the codegen coverage with the
+// NON-ESCAPING spelling — the group bound to a local, called three times.
 BEZEL_TEST(bare_method_value_880_881, bare_method_value_multiple_calls) {
     BEZEL_EXPECT_EQ(run(
         "module M; "
         "class Acc "
         "  public V: int := 0; "
         "  public method Add(n: int) V := V + n; end Add; "
-        "  public method GetAdd(): (int) -> () return Add; end GetAdd; "
+        "  public method UseAdd(): int "
+        "    var f := Add; "
+        "    f(3); f(7); f(10); "
+        "    return 0; "
+        "  end UseAdd; "
         "  public static method Main(): int "
         "    using var a := new Acc(); "
-        "    var f := a.GetAdd(); "
-        "    f(3); f(7); f(10); "
+        "    a.UseAdd(); "
         "    return a.V; "  // expected 20
         "  end Main; "
         "end Acc;"), 20);

@@ -1500,6 +1500,103 @@ public:
     // receiver's own contribution. // per §28.3.8, §9.4, v0.359
     const ast::IdentifierExpr* fnValueSourceCapture(const ast::Expr& value,
                                                     std::string& why);
+    // fix #10510 (§28.3.8 *Provenance* clause 1 and 2, v0.361): the capture
+    // that makes a function value's source set NON-EMPTY, read off ONE
+    // identifier the value captures — a lambda literal's free variable
+    // (clause 1) or a bound method reference's receiver (clause 2). ONE
+    // reader, so the two spellings of the same function value cannot drift.
+    //
+    // `body` is the lambda the identifier was captured in, or null for a
+    // method reference — a method reference has no body, so every identifier
+    // it captures is declared OUTSIDE it (the §19.3 pattern-binding leg reads
+    // the lambda's own span to tell the two apart).
+    //
+    // `why` receives the clause naming the capture, for the diagnostic.
+    // // per §28.3.8, v0.361
+    bool fnValueBindingCapture(const ast::IdentifierExpr& id,
+                               sema::Symbol* sym, const ast::LambdaExpr* body,
+                               std::string& why);
+    // fix #10510 (§27.6, §28.3.8 *Provenance* clause 2, v0.361): the
+    // identifier a BOUND METHOD REFERENCE captures — its receiver, read as a
+    // capture of the formed function value.
+    //
+    // §27.6: "the instance is captured at formation — by reference for class-
+    // or interface-typed receivers, by copy for value-shaped receivers".
+    // §28.3.8 *Provenance* clause 2: "A method reference contributes its
+    // bound receiver's source, as a capture".
+    //
+    // The capture is the receiver: the ROOT identifier of the receiver
+    // expression (the binding whose value it reads) for the qualified
+    // spelling `d.M`, the method-group identifier for the BARE spelling `M`
+    // (whose receiver is the enclosing `this`).
+    //
+    // Returns null when the expression is not a method reference (a call, a
+    // property or field read, a reference to `Dispose` / `DisposeAsync` —
+    // §27.6's own formation rule owns those).
+    // // per §27.6, §28.3.8, v0.361
+    const ast::IdentifierExpr* methodReferenceCaptureId(
+        const ast::Expr& value) const;
+    // fix #10510 (§27.6, §9.4, §28.3.8, v0.361): the RECEIVER a bound method
+    // reference captures, when that receiver IS the ENCLOSING receiver — the
+    // leg §9.4's receiver rule judges.
+    //
+    // §9.4 (v0.361): "a closure formed in the body — a lambda that names
+    // `this`, explicitly or through a bare member read resolving to the
+    // receiver, or a bound method reference over it (§27.6) — captures the
+    // fixed receiver value by copy". So a bound method reference over the
+    // receiver is the SAME receiver capture a lambda over it is, and the
+    // receiver leg judges it too.
+    //
+    // The ENCLOSING receiver is the BARE method group (`M`, whose instance is
+    // the implicit `this`) and `this.M` / `base.M`. Returns null when the
+    // receiver is a LOCAL or a PARAMETER (the per-identifier leg judges
+    // those), when it is a MEMBER READ (`d.f`, `this.f`, `name.Shout` — §27.6's
+    // by-copy rule and the place it lives judge those), when the member is a
+    // STATIC one (static storage carries nothing), or when the expression is
+    // not a method reference at all.
+    // // per §27.6, §9.4, §28.3.8, v0.361
+    const ast::IdentifierExpr* methodReferenceReceiverId(
+        const ast::Expr& value) const;
+    // fix #10510 (§27.6, §9.4, §28.3.8, v0.361): whether the binding a bound
+    // method reference reads its receiver THROUGH is the ENCLOSING receiver —
+    // `this` / `base`, or a bare instance member read (an implicit-`this`
+    // access, `name.Shout`).
+    //
+    // A member read of the enclosing receiver is a PLACE inside it, so its
+    // source is the receiver's source — the caller's object — while §27.6's
+    // by-copy rule reads the member's own value.
+    // // per §27.6, §9.4, §28.3.8, v0.361
+    bool methodReferenceReceiverBaseIsEnclosing(const ast::Expr& value) const;
+    // fix #10510 (§27.6, v0.361): the RECEIVER EXPRESSION a bound method
+    // reference binds — the immediate target of the member access (`d.M` → `d`;
+    // `this.name.Shout` → `this.name`). Null for the BARE method group, whose
+    // receiver is the enclosing `this`.
+    // // per §27.6, v0.361
+    const ast::Expr* methodReferenceReceiverExpr(const ast::Expr& value) const;
+    // fix #10510 (§27.6, §28.3.8 *Provenance* clauses 1 and 2, §9.4, v0.361):
+    // whether a bound method reference's receiver is VALUE-SHAPED — the kind
+    // §27.6 captures BY COPY ("by reference for class- or interface-typed
+    // receivers, by copy for value-shaped receivers — a record, an enum, a
+    // copyable choice, a non-owning inline array, a primitive, the unit value,
+    // and the two identity-free reference values, `string` and a function
+    // value"). A value-shaped receiver's capture is the VALUE (the borrows it
+    // carries), not the binding — so its source set is not the binding's.
+    // // per §27.6, §28.3.8, §9.4, v0.361
+    bool methodReferenceReceiverIsValueShaped(const ast::Expr& value) const;
+    // fix #10510 (§27.6, §28.3.8 *Provenance* clause 2, §9.4, v0.361): the
+    // capture a bound method reference contributes, and whether it is the
+    // enclosing RECEIVER (the bare method group, or a reference over `this`)
+    // — which §9.4's receiver leg judges — or a BINDING, which the
+    // per-identifier capture test judges.
+    //
+    // §27.6's capture rule decides the shape: "the instance is captured at
+    // formation — by reference for class- or interface-typed receivers, by
+    // copy for value-shaped receivers".
+    //
+    // `why` receives the clause naming the capture, for the diagnostic.
+    // // per §27.6, §28.3.8, §9.4, v0.361
+    const ast::IdentifierExpr* methodReferenceCapture(const ast::Expr& value,
+                                                     std::string& why);
     // True when `ft` is a borrow-carrying field type (a class/interface
     // reference — including the BUILTIN heap collections Array/Dictionary/… that
     // carry no user TypeDecl — an inline array of references, or a transitively
@@ -3764,6 +3861,30 @@ private:
     // tracks narrowing it to lambdas whose own value escapes.
     void checkClosureEscapesOnReturn(
         const ast::Expr& e, EscapeScope scope = EscapeScope::Method);
+    // fix #10510 (§27.5 / §28.3, v0.361): the ref/out-parameter and the
+    // plain-borrowing-parameter legs of a function value stored in a FIELD or
+    // written through an `out`/`ref` parameter — ONE report, shared by the
+    // lambda spelling and the METHOD-REFERENCE spelling (§27.6: a bound
+    // method reference captures its receiver).
+    //
+    // Returns true when a diagnostic was reported.
+    // // per §27.5, §28.3, v0.361
+    bool reportRefOutCaptureOnStore(const ast::IdentifierExpr& id,
+                                    sema::Symbol* sym, bool destIsField,
+                                    std::string_view destName);
+    // fix #10510 (§27.6, §28.3.8 *Provenance* clause 2, v0.361): the capture
+    // arms `checkClosureEscapesOnReturn` judges, split out so the METHOD-
+    // REFERENCE spelling is judged by the SAME arms as the lambda spelling
+    // (its receiver is its capture).
+    //
+    // `ids` are the identifiers the function value captures — a lambda's free
+    // variables, or a bound method reference's receiver. `savedMethodStates` is
+    // the method-level `states_` the #4175 arm reads. Returns true when a
+    // capture was reported.
+    // // per §27.6, §28.3.8, v0.361
+    bool checkFnValueCapturesEscape(
+        const std::vector<const ast::IdentifierExpr*>& ids, EscapeScope scope,
+        const BlockState& savedMethodStates);
 
     // Per-statement driver for `checkOneLambdaBodyEscapes`:
     // fires `checkClosureEscapesOnReturn` on every `return E;` reachable in one

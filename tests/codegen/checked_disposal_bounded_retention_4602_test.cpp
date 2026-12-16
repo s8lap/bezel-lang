@@ -21,7 +21,10 @@
 //        Each runs plain checked AND under generated-code ASan: a missing mark
 //        frees the block and the ASan leg reports the use-after-free. Row 3
 //        (the lambda capture) is a REJECTION since #6630: a closure over
-//        `this` stored in a collection breaks §28.3's sink rule (v0.340).
+//        `this` stored in a collection breaks §28.3's sink rule (v0.340). Row
+//        4 (the bound method reference) is a REJECTION since #10510, with the
+//        SAME diagnostic as row 3 — §27.6 captures the instance at formation,
+//        so the reference's source set is non-empty too (v0.361).
 //   6.   An unescaped fresh local's block is freed: the ASan/LSan leg finds no
 //        leak (before this fix every one of the 200 blocks was quarantined and
 //        leaked — fail-without).
@@ -119,10 +122,18 @@ const char* kHookMember =
     "    r.Fns().Add(lambda(): string => GetLabel());\n"
     "  end Hook;\n";
 
-const char* kRegistryTail =
+// fix #10510 (§27.6, §28.3.8 *Provenance* clause 2, §9.4, v0.361): the BOUND
+// METHOD REFERENCE stored in a borrowing collection is now rejected at compile
+// time, with the SAME diagnostic the LAMBDA twin (`Hook`) has carried since
+// #6630 — §27.6 captures the instance at formation, so the reference's source
+// set is non-empty and §28.3's sink rule rejects the store. So it is spliced
+// into row 4's program only, exactly as `kHookMember` is spliced into row 3's.
+const char* kHookBoundMember =
     "  public method HookBound(r: Registry)\n"
     "    r.Fns().Add(GetLabel);\n"
-    "  end HookBound;\n"
+    "  end HookBound;\n";
+
+const char* kRegistryTail =
     "  public method Enlist(r: Registry)\n"
     "    r.Items().Add(this);\n"
     "  end Enlist;\n"
@@ -270,10 +281,30 @@ BEZEL_TEST(codegen_checked_disposal_bounded_retention_4602,
 BEZEL_TEST(codegen_checked_disposal_bounded_retention_4602,
            spec_28_2_escaped_bound_method_receiver_read_after_release_faults) {
     // §27.6: `GetLabel` as a value binds the implicit `this` into the env.
-    expectEscapedFaults(escapeProgram(
+    //
+    // fix #10510 (§27.6, §28.3.8 *Provenance* clause 2, §9.4, v0.361): this
+    // retention kind no longer compiles either. A bound method reference
+    // captures its receiver (§27.6: "the instance is captured at formation"),
+    // so the store in `HookBound` is a store of a capture-bearing function
+    // value, and §28.3's sink rule rejects it — with the SAME diagnostic the
+    // LAMBDA twin has carried since #6630, so the two spellings agree. The row
+    // now pins that rejection; the escape mark the row exercised is
+    // unreachable for a bound method reference over `this` (the sink rule
+    // fires before any program runs).
+    const std::string src = escapeProgram(
         "      var w := new Widget();\n"
         "      w.HookBound(reg);\n",
-        "reg.Fns()[0]()"));
+        "reg.Fns()[0]()", kHookBoundMember);
+    auto r = runAotCheckedDisposal(src);
+    BEZEL_EXPECT_FALSE(r.ran);
+    bool sinkRule = false;
+    for (const auto& d : r.diagnostics.diagnostics())
+        if (d.message.find("closure stored in a collection (`.Add(...)`) "
+                           "captures the receiver (`GetLabel` reads `this`)") !=
+                std::string::npos &&
+            d.message.find("(§28.3 sink rule, v0.340") != std::string::npos)
+            sinkRule = true;
+    BEZEL_EXPECT_TRUE(sinkRule);
 }
 
 

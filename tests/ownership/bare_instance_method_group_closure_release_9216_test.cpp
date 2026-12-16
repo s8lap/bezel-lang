@@ -185,11 +185,22 @@ const char* kUnascribedLocal =
 // the enclosing class, so the field owns the cell and the producer's +1 must
 // be TRANSFERRED (not retained) — the discipline `lowerClosureFieldStore`
 // decides with the same predicate.
+//
+// fix #10510 (§9.4, §27.6, §28.3.8, v0.361): the INSTANCE spelling of this
+// store — `this.cb := Get;`, the bare instance group — is now REJECTED at
+// compile time. A bound method reference over the receiver captures the
+// receiver (§27.6), and §28.3.8's sink rule rejects a capture-bearing function
+// value in a holder; the LAMBDA twin (`this.cb := lambda() => Get();`) was
+// already rejected on the base with the SAME diagnostic ("closure stored in a
+// field or property captures the receiver (`Get` reads `this`)"), so the two
+// spellings now agree. The field-store cell-transfer discipline is one code
+// path for every producer, so this row pins it with the STATIC group — the
+// spelling that still reaches the field store.
 const char* kFieldStore =
     "  private cb: () -> int;\n"
-    "  public method Get(): int => 5;\n"
+    "  static method S(): int => 5;\n"
     "  public constructor()\n"
-    "    this.cb := Get;\n"
+    "    this.cb := S;\n"
     "  end constructor;\n"
     "  public method Make(): int => cb();\n";
 
@@ -241,14 +252,18 @@ BEZEL_TEST(bare_instance_method_group_closure_release_9216,
 }
 
 // ===========================================================================
-// ROW 3 — the FIELD-STORE spelling `this.cb := Get;`. The field owns the
-// cell, so the producer's +1 is TRANSFERRED to the field and released once,
-// by the field's own disposal.
+// ROW 3 — the FIELD-STORE spelling `this.cb := S;` (the bare STATIC group).
+// The field owns the cell, so the producer's +1 is TRANSFERRED to the field
+// and released once, by the field's own disposal.
+//
+// The INSTANCE spelling of this store (`this.cb := Get;`) is rejected at
+// compile time since fix #10510 — see `kFieldStore` — so the row pins the
+// transfer discipline with the spelling that still reaches the field store.
 //
 // RED on the base: 72 B per formation. GREEN with the fix.
 // ===========================================================================
 BEZEL_TEST(bare_instance_method_group_closure_release_9216,
-           field_store_bare_instance_group_no_leak_spec_28_9) {
+           field_store_bare_static_group_no_leak_spec_28_9) {
     expectClean(runAotChecked(program("", kFieldStore, loopBody(200))), 0,
                 "1000\n");
 }

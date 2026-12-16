@@ -129,10 +129,29 @@ BEZEL_TEST(escaping_member_ref_borrow_791, in_scope_method_ref_accepted) {
         "end P;"), 7);
 }
 
-// §27.6 control: a method reference whose receiver OUTLIVES the closure (a method
-// parameter, not a scope-bound local) is not an escape — must compile.
-BEZEL_TEST(escaping_member_ref_borrow_791, param_receiver_ref_return_accepted) {
-    BEZEL_EXPECT_EQ(compileAndRun(
+// §27.6 / §28.3: a method reference over a plain PARAMETER receiver, RETURNED
+// from the method, is REJECTED — and that is the LAMBDA twin's verdict, not a
+// new one.
+//
+// fix #10510 (§27.6, §28.3.8 *Provenance* clause 2, §28.3, v0.361): the
+// method reference contributes its receiver's source as a capture, and §28.3's
+// closure-capture rule admits a function value "wherever its source set — the
+// union of its captures' sources — admits a borrow: bound to a local whose
+// scope does not strictly enclose a source's, immediately invoked, or passed
+// as an argument to a function-typed parameter" — a plain parameter's source
+// is the CALLER (§28.3.4's producers table: "Parameter `p` (no modifier) |
+// Borrowed (source: caller)"), and the method's frame does not enclose the
+// caller's object, so the returned reference outlives its source. The LAMBDA
+// twin (`return lambda() => b.GetN();`) has been rejected for that reason
+// since #4709 (v0.298, corpus case s27_5_0007): "returned closure captures `b`,
+// a plain (borrowing) parameter — its source is this call, which the returned
+// closure necessarily outlives". The method reference now takes the SAME
+// path, so the two spellings of one function value are read alike.
+//
+// The row keeps the issue's shape; the verdict it pins is the REJECTION the
+// lambda twin has always had.
+BEZEL_TEST(escaping_member_ref_borrow_791, param_receiver_ref_return_rejected) {
+    BEZEL_EXPECT_TRUE(compileFails(
         "module M; "
         "class Box "
         "  public _v: int; "
@@ -143,8 +162,8 @@ BEZEL_TEST(escaping_member_ref_borrow_791, param_receiver_ref_return_accepted) {
         "  public static method Pick(b: Box): () -> int => b.GetN; "
         "  public static method Main(): int "
         "    using var box := new Box(8); "
-        "    var f := Pick(box); "       // receiver is a param (caller-owned); ok
-        "    return f(); "               // 8
+        "    var f := Pick(box); "       // receiver is a param (caller-owned);
+        "    return f(); "               // still rejected — see the comment
         "  end Main; "
-        "end P;"), 8);
+        "end P;"));
 }

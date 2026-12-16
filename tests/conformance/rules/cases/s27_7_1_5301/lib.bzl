@@ -23,6 +23,5 @@ public class Inst
   public method M(): int return K; end M;
   public static method M2(): int return 100; end M2;
   public method N(): int return K + 1000; end N;
-  public static method Mk(b: Inst): () -> int return b.M; end Mk;
   public static method MkS(): () -> int return Inst.M2; end MkS;
 end Inst;
