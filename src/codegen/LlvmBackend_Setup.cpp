@@ -12598,6 +12598,9 @@ void Emitter::emitFunctionBody(sema::MethodSymbol* ms, llvm::Function* fn) {
     recordClosureReleaseEligible_.clear();
     recordClosureReleaseEligibleFn_ = fn;
     recordClosureFnLocalReads_.clear();
+    recordClosureBorrowedReads_.clear();  // #10028
+    recordTakenFnArgs_.clear();
+    recordTakenFnArgsDone_.clear();
     recordClosureReleaseRegistered_.clear();
     recordClosureCopyRetain_.clear();
     // fix #9628 (§35.3 / §28.9, v0.360): the value-like CHOICE twin of the
@@ -23155,6 +23158,26 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
             if (!fnLocalReadsTaken)
                 recordClosureReleaseEligible_.erase(
                     static_cast<const void*>(declNode));
+        }
+        // #10028 (§28.9 / §9.7, v0.361): the same for the BORROWED reads the
+        // proof admitted: the release is registered only if the
+        // construction's store took a reference for every one
+        // (recordTakenFnArgsDone_). A construction lowered on a path that
+        // does not ask protoRecordAdopt leaves a bare alias: decline.
+        if (auto br = recordClosureBorrowedReads_.find(
+                static_cast<const void*>(declNode));
+            br != recordClosureBorrowedReads_.end()) {
+            if (!v) fnLocalReadsTaken = false;
+            for (const ast::Expr* e : br->second)
+                if (!recordTakenFnArgsDone_.count(e)) fnLocalReadsTaken = false;
+            if (!fnLocalReadsTaken) {
+                recordClosureReleaseEligible_.erase(
+                    static_cast<const void*>(declNode));
+                // and no later lowering of the construction takes a
+                // reference this declined local would never give back.
+                for (const ast::Expr* e : br->second)
+                    recordTakenFnArgs_.erase(e);
+            }
         }
         if (fnLocalReadsTaken && tr && isRecordWithClosureFieldsTypeRef(tr)) {
             Disposal d{slot, tr->declaration};
@@ -61467,6 +61490,11 @@ void Emitter::collectRecordCallResultReleaseEligible(
                     // candidate (see recordClosureFnLocalReads_).
                     std::vector<const ast::Expr*> fnLocalReads;
                     freshClosureFnLocalReads_ = &fnLocalReads;
+                    // #10028 (§28.9 / §9.7, v0.361): the BORROWED reads the
+                    // proof admitted travel with the candidate too (see
+                    // recordClosureBorrowedReads_).
+                    std::vector<const ast::Expr*> borrowedReads;
+                    freshClosureBorrowedReads_ = &borrowedReads;
                     // fix-forward #10528 (§28.9 / §9.7 / §28.14, v0.361): the
                     // CLOSURE release's ownership proof, in ONE place: the
                     // base's positional proof for a record with no declared
@@ -61483,11 +61511,21 @@ void Emitter::collectRecordCallResultReleaseEligible(
                         ne->type &&
                         freshClosureRecordOwnsItsComponents(ne, tr);
                     freshClosureFnLocalReads_ = nullptr;
-                    if (closureFresh) {
+                    freshClosureBorrowedReads_ = nullptr;
+                    // A construction that mixes the two kinds of read is
+                    // declined, as every borrowed read was before #10028: the
+                    // local reads' own re-check may still decline the
+                    // release, and a reference taken for a borrowed read
+                    // would then be given back by nothing.
+                    if (closureFresh &&
+                        (fnLocalReads.empty() || borrowedReads.empty())) {
                         addCandidate(s, 2);
                         if (!fnLocalReads.empty())
                             recordClosureFnLocalReads_[s] =
                                 std::move(fnLocalReads);
+                        if (!borrowedReads.empty())
+                            recordClosureBorrowedReads_[s] =
+                                std::move(borrowedReads);
                     }
                 }
             } else if (!v.init) {
@@ -62273,6 +62311,14 @@ void Emitter::collectRecordCallResultReleaseEligible(
             if (closureOk) {
                 recordClosureReleaseEligible_.insert(
                     static_cast<const void*>(ld));
+                // #10028 (§28.9 / §9.7, v0.361): the admitted local's
+                // borrowed-read arguments are the ones its construction's
+                // store takes a reference for.
+                if (auto br = recordClosureBorrowedReads_.find(
+                        static_cast<const void*>(ld));
+                    br != recordClosureBorrowedReads_.end())
+                    for (const ast::Expr* e : br->second)
+                        recordTakenFnArgs_.insert(e);
                 for (const ast::Node* c : w.recordCopyAliases)
                     if (isRetainableRecordClosureCopy(c))
                         recordClosureCopyRetain_.insert(
@@ -62658,8 +62704,14 @@ bool Emitter::freshClosureRecordOwnsItsComponents(const ast::Expr* ne,
     // constructor's body, so the constructor's own proof decides — plus the
     // body members' initializers (a member the constructor does not assign
     // keeps the value its initializer gave it).
-    return recordCtorOwnsFnComponents(ts, depth) &&
-           freshClosureBodyInitsOwned(ne, tr, depth);
+    // #10028: a declared constructor's own stores are lowered in the
+    // constructor, not at this construction: nothing is collected through it.
+    auto* savedBorrowed = freshClosureBorrowedReads_;
+    freshClosureBorrowedReads_ = nullptr;
+    const bool ctorOwns = recordCtorOwnsFnComponents(ts, depth) &&
+                          freshClosureBodyInitsOwned(ne, tr, depth);
+    freshClosureBorrowedReads_ = savedBorrowed;
+    return ctorOwns;
 }
 
 
@@ -62899,10 +62951,24 @@ bool Emitter::isFreshRecordConstructionOfExactType(
                 auto* loc = id ? dynamic_cast<const sema::LocalSymbol*>(
                                      ctx_.exprSymbol(*id))
                                : nullptr;
-                if (!protoUniformFn() || !freshClosureFnLocalReads_ || !loc ||
-                    !loc->decl)
+                //
+                // #10028 (§28.9 / §9.7, v0.361): and any OTHER borrowed read
+                // (an element or a field read: any shape that is not a
+                // local read) is admitted for the
+                // collector that makes the construction's store take a
+                // reference for it (recordClosureBorrowedReads_ ->
+                // recordTakenFnArgs_ -> protoRecordAdopt): the component then
+                // holds +1 whatever the argument's shape, and the
+                // registration re-checks that the store did take it.
+                if (protoUniformFn() && freshClosureFnLocalReads_ && loc &&
+                    loc->decl) {
+                    freshClosureFnLocalReads_->push_back(fa);
+                } else if (protoUniformFn() && freshClosureBorrowedReads_ &&
+                           !loc) {
+                    freshClosureBorrowedReads_->push_back(fa);
+                } else {
                     return false;
-                freshClosureFnLocalReads_->push_back(fa);
+                }
             }
         }
         if (!fty->nullable && fty->kind == sema::TypeRef::Kind::Primitive &&
