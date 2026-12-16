@@ -5465,6 +5465,44 @@ llvm::Value* Emitter::lowerTypeTest(const ast::TypeTestExpr& te) {
             reportDroppedClassTest(builtinClassName);
         return nullptr;
     }
+    // fix #7645 (spec §12.7 / §7.2, stdlib §2.5–§2.6, v0.361): the IDENTITY of
+    // a VALUE-BUILTIN type ref (DateTime / TimeSpan / DateOnly / TimeOnly /
+    // Guid — §2.5–§2.6), for the static type-test decisions below.
+    //
+    // THE DEFECT. `staticTypeIdentical` (LlvmBackend_impl.hpp) compares two
+    // Named type refs by their `declaration`, and a value-builtin written as an
+    // ANNOTATION resolves to a DECLARATION-LESS Named ref (the head name
+    // "Guid", `declaration == nullptr` — the same shape a bare type PARAMETER
+    // takes). So `staticTypeIdentical(Guid, Guid)` answered FALSE: two
+    // spellings of ONE type compared unequal, and both static type-test
+    // decisions were wrong:
+    //   * the nullable-value arm below (`x is T` over a `T?` carrier) took
+    //     `typesMatch = false` and answered `false` — so `g is Guid` over a
+    //     non-null `Guid?` was FALSE (issue #7645), where §12.7 says "a test
+    //     naming the operand's own type is admitted: statically true … or,
+    //     over the nullable form, the null test";
+    //   * the concrete-value arm below could not even be REACHED for such an
+    //     operand (`concreteValueTypeOperand` requires a `declaration` for a
+    //     Named ref, which an annotated value-builtin does not have), so the
+    //     test was DROPPED and read as `false` — the same answer, one arm
+    //     further down.
+    //
+    // THE FIX. Compare the two by the value-builtin NAME they denote.
+    // `valueBuiltinName` resolves that name across all THREE shapes a
+    // value-builtin takes (the builtinClassSym declaration, the
+    // declaration-less annotation and the imported form) and IGNORING
+    // nullability — §12.7: "a nullable target tests as its underlying type".
+    // Every other shape is still decided by `staticTypeIdentical`, unchanged.
+    auto sameValueType = [&](const sema::TypeRef* a, const sema::TypeRef* b) {
+        if (staticTypeIdentical(a, b)) return true;
+        if (!a || !b) return false;
+        if (a->kind != sema::TypeRef::Kind::Named ||
+            b->kind != sema::TypeRef::Kind::Named)
+            return false;
+        const char* na = valueBuiltinName(a);
+        const char* nb = valueBuiltinName(b);
+        return na && nb && std::string_view(na) == std::string_view(nb);
+    };
     // §12.7 / §7 / issues #447 + #448: a nullable VALUE type operand is a
     // tagged {i8 hasValue; T value} struct, NOT a pointer. emitIsA walks a
     // vtable descriptor chain and requires a pointer operand; calling it on a
@@ -5505,7 +5543,12 @@ llvm::Value* Emitter::lowerTypeTest(const ast::TypeTestExpr& te) {
             // while int? is long returns false.
             sema::TypeRef underlying = *operandTy;
             underlying.nullable = false;
-            const bool typesMatch = staticTypeIdentical(&underlying, rt);
+            // fix #7645 (§12.7): the identity of the carrier's underlying type
+            // with the tested type — `sameValueType` adds the value-BUILTIN
+            // name to `staticTypeIdentical`'s decision (a `Guid` annotation is
+            // a DECLARATION-LESS Named ref, so the two spellings of one type
+            // compared unequal).
+            const bool typesMatch = sameValueType(&underlying, rt);
             llvm::Value* hasVal = nullablePrimHasValue(obj);  // i1
             if (te.op == "is") {
                 return typesMatch ? hasVal : builder_.getInt1(false);
@@ -5543,14 +5586,26 @@ llvm::Value* Emitter::lowerTypeTest(const ast::TypeTestExpr& te) {
         // unspecialized body that is never executed) so a type-parameter
         // operand keeps its pre-#3120 silent-drop and `reportDroppedTest`
         // still gates on the reference-location shape.
-        if (operandTy && concreteValueTypeOperand(operandTy)) {
+        // fix #7645 (§12.7, stdlib §2.5–§2.6): a value-BUILTIN operand is a
+        // CONCRETE value type too — and `concreteValueTypeOperand` cannot
+        // admit it, because it requires a `declaration` for a Named ref and an
+        // ANNOTATED value-builtin has none. The arm is therefore entered for
+        // it here, and the identity it decides is the value-builtin NAME (the
+        // `sameValueType` relation above), so `g is Guid` over a `Guid` is the
+        // §12.7 "statically true" answer instead of a DROPPED test that reads
+        // as `false`.
+        const bool valueBuiltinOperand =
+            operandTy && operandTy->kind == sema::TypeRef::Kind::Named &&
+            !operandTy->nullable && valueBuiltinName(operandTy) != nullptr;
+        if (operandTy && (concreteValueTypeOperand(operandTy) ||
+                          valueBuiltinOperand)) {
             // fix #5222: `as T?` names the operand's own nullable form, so
             // compare against the non-nullable target for `as`.
             sema::TypeRef rtNonNull = *rt;
             rtNonNull.nullable = false;
             const bool sameTy = te.op == "as"
-                ? staticTypeIdentical(operandTy, &rtNonNull)
-                : staticTypeIdentical(operandTy, rt);
+                ? sameValueType(operandTy, &rtNonNull)
+                : sameValueType(operandTy, rt);
             if (te.op == "is") return builder_.getInt1(sameTy);
             if (te.op == "is not") return builder_.getInt1(!sameTy);
             if (te.op == "as") {
