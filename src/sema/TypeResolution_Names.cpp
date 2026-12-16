@@ -4465,11 +4465,29 @@ void Resolver::checkExprTypeRefArity(const ast::IdentifierExpr& id,
         return;
     }
     if (tsym->genericParams.size() == refArity) return;  // the rule holds
-    // §2.2 arity selection — the same two candidates `resolveNamed` consults
+    // §2.2 arity selection — the same candidates `resolveNamed` consults
     // (see the comment above).  A candidate of the reference's arity means
     // the reference denotes THAT type, not the one the bare-name lookup
     // found, so the arity rule is not violated here: this reference belongs
     // to the type position's selection, not to this check.
+    //
+    // fix #7578 (§2.2 / §2.8.3 rule 3, v0.361): the MODULE'S OWN
+    // declarations are §2.7 rule 1's FIRST candidate set ("the current
+    // module's declarations"), and the scope lookup above sees only ONE
+    // symbol per name (`Scope::names`) — so with two same-named module types
+    // of DIFFERENT arities (the prelude's `choice Result<T, E>` (arity 2)
+    // beside a user's `class Result<T>` (arity 1), which #7578's injection
+    // fix makes possible) the lookup found the user's and the prelude's was
+    // invisible. §2.2's arity rule reaches it: the reference's type-argument
+    // list fixes the arity, and §2.8.3 rule 3 makes the arity part of a
+    // type's identity, so `Result<int, string>` denotes the prelude's
+    // `Result<T, E>` and is not an arity error.
+    if (ctx_.module()) {
+        if (TypeSymbol* sel = selectModuleTypeByArity(
+                ctx_.module()->children, id.name, refArity)) {
+            if (sel->genericArity == refArity) return;
+        }
+    }
     {
         auto it = importedByArity_.find(
             std::make_pair(std::string(id.name), refArity));
@@ -5422,6 +5440,37 @@ void Resolver::resolveNamed(const ast::Type& t, Scope* scope, TypeRef& ref) {
                     ref.kind = TypeRef::Kind::Error;
                     return;
                 }
+            }
+        }
+    }
+    // fix #7578 (§2.2 / §2.8.3 rule 3, v0.361): §2.2's arity selection over
+    // the MODULE'S OWN declarations — the local candidates of §2.7 rule 1.
+    // The scope table holds ONE symbol per name (`Scope::names`), so with two
+    // same-named module types of DIFFERENT arities — the prelude's `enum
+    // DayOfWeek` (arity 0) beside a user's `class DayOfWeek<T>` (arity 1),
+    // which #7578's injection fix makes possible — the table cannot say which
+    // of them a reference means, and the table's answer (the LAST declaration
+    // inserted) is the wrong one for a bare name. §2.2's rule says which: "a
+    // reference resolves to the first, in that rule's order, whose arity its
+    // type-argument list fixes" — a bare name fixes arity 0. §2.8.3 rule 3
+    // makes the arity part of a type's identity ("its declaring module name,
+    // its qualified type name ..., and its generic arity"), so the two are two
+    // types and each reference reaches its own.
+    //
+    // Only an EXACT arity match overrides the scope table's symbol: the
+    // imported-types table below (#5172) owns the case where a LOCAL
+    // declaration's arity does not match and an IMPORTED type's does, and a
+    // local type (§21.10) is left to the module-children fallback below,
+    // which owns its scope extent.
+    {
+        std::size_t refArity7578 = t.genericArgs.size();
+        auto* tsym7578 = dynamic_cast<TypeSymbol*>(sym);
+        if (tsym7578 && !tsym7578->isLocalType &&
+            tsym7578->genericArity != refArity7578 && ctx_.module()) {
+            if (TypeSymbol* sel = selectModuleTypeByArity(
+                    ctx_.module()->children, first, refArity7578)) {
+                if (sel != tsym7578 && sel->genericArity == refArity7578)
+                    sym = sel;
             }
         }
     }
@@ -7120,16 +7169,57 @@ void Resolver::resolveNamed(const ast::Type& t, Scope* scope, TypeRef& ref) {
             // declaration; it counts as visible (the conservative direction —
             // it cannot falsely reject a valid program).
             TypeSymbol* outOfScopeLocal = nullptr;
-            for (Symbol* child : ctx_.module()->children) {
-                auto* ts = dynamic_cast<TypeSymbol*>(child);
-                if (!ts || ts->name != first) continue;
-                if (ts->isLocalType && ts->localScopeEndOffset &&
-                    t.span.begin.offset > ts->localScopeEndOffset) {
-                    // Remember the first such and keep looking: an in-extent
-                    // sibling of the same name still resolves this reference.
-                    if (!outOfScopeLocal) outOfScopeLocal = ts;
-                    continue;
+            // fix #7578 (§2.2 / §2.8.3 rule 3, v0.361): §2.2's arity
+            // selection among the module's OWN declarations. The module's
+            // declarations are §2.7 rule 1's candidates, and the rule is "a
+            // reference resolves to the first, in that rule's order, whose
+            // arity its type-argument list fixes; where none has that arity,
+            // it resolves to the first of them and is Appendix C.1's arity
+            // error". §2.8.3 rule 3 makes the arity part of a type's
+            // identity, so a module's non-generic `Box` and its generic
+            // `Box<T>` are TWO types and a reference fixes one of them by
+            // its type-argument list — before this fix the walk took the
+            // FIRST same-named declaration whatever the reference's arity, so
+            // `Box<int>` resolved to the non-generic `Box` and reported
+            // Appendix C.1's arity error against it. The two now coexist —
+            // the prelude's `enum DayOfWeek` (arity 0) beside a user's
+            // `class DayOfWeek<T>` (arity 1), which #7578's injection fix
+            // makes possible.
+            //
+            // The walk runs in §2.7 rule 1's ORDER: the module's own
+            // declarations first, the always-available prelude names second
+            // (§2.3: they "stand in those rules where an imported bare name
+            // does", and an imported bare name ranks below the current
+            // module's declarations). So a bare `DayOfWeek` — which fixes
+            // arity 0 — passes the user's `DayOfWeek<T>` (arity 1) and
+            // reaches the prelude's `enum DayOfWeek` (arity 0), while
+            // `DayOfWeek<int>` reaches the user's.
+            TypeSymbol* firstInScope = nullptr;
+            TypeSymbol* arityMatch = nullptr;
+            const std::size_t refArity7578 = t.genericArgs.size();
+            for (int pass7578 = 0; pass7578 < 2; ++pass7578) {
+                const bool preludePass = (pass7578 == 1);
+                for (Symbol* child : ctx_.module()->children) {
+                    auto* ts = dynamic_cast<TypeSymbol*>(child);
+                    if (!ts || ts->name != first) continue;
+                    if (ts->isSynthesizedPrelude != preludePass) continue;
+                    if (ts->isLocalType && ts->localScopeEndOffset &&
+                        t.span.begin.offset > ts->localScopeEndOffset) {
+                        // Remember the first such and keep looking: an in-extent
+                        // sibling of the same name still resolves this reference.
+                        if (!outOfScopeLocal) outOfScopeLocal = ts;
+                        continue;
+                    }
+                    if (!firstInScope) firstInScope = ts;
+                    if (ts->genericArity == refArity7578) {
+                        arityMatch = ts;
+                        break;
+                    }
                 }
+                if (arityMatch) break;
+            }
+            if (arityMatch || firstInScope) {
+                TypeSymbol* ts = arityMatch ? arityMatch : firstInScope;
                 ref.kind = TypeRef::Kind::Named;
                 ref.declaration = ts;
                 for (const auto& ga : t.genericArgs) {

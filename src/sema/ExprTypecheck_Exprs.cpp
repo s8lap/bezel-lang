@@ -8,6 +8,8 @@
                                    // vocabulary predicate (fix #7333)
 #include "sema/GenericParams.hpp"  // genericParamCount / genericParamNameAt — #3143
 #include "sema/LinqStdlibOverloads.hpp"  // stdlibLinqLookup — stdlib §5's operator
+#include "sema/QualifiedTypeArity.hpp"   // fix #7578: §2.2's arity selection over the
+                                        // module's own declarations
                                          // names (fix #10530)
 #include "sema/SpanFamily.hpp"      // isSpanFamilyTypeRef — §3.3 / §4.14 / §4.15 span views (fix #8211)
 #include "sema/SubstArgs.hpp"        // substituteGenericArgs — fix #8325 (§17.5): the
@@ -6260,6 +6262,40 @@ void ExprTC::visitExpr(const ast::Expr& e) {
                        // free-variable binding on it and report at the name's
                        // own position.
                        &e);
+        // fix #7578 (§2.2 / §2.8.3 rule 3, v0.361): §2.2's arity selection in
+        // the EXPRESSION position, over the module's OWN declarations. The
+        // scope table holds ONE symbol per name (`Scope::names`), so with two
+        // same-named module types of DIFFERENT arities — the prelude's
+        // `enum DayOfWeek` (arity 0) beside a user's `class DayOfWeek<T>`
+        // (arity 1), which #7578's injection fix makes possible — the table
+        // cannot say which of them a reference means. §2.2's rule says which:
+        // "a reference resolves to the first, in that rule's order, whose
+        // arity its type-argument list fixes" — the reference's
+        // type-argument list fixes the arity (0 for a bare name), and §2.8.3
+        // rule 3 makes the arity part of the type's identity, so the two are
+        // two types and the bare `DayOfWeek` names the arity-0 one while
+        // `DayOfWeek<int>` names the arity-1 one.
+        //
+        // Only an EXACT arity match replaces the symbol: a reference that
+        // fixes no candidate's arity is Appendix C.1's arity error, and the
+        // type it is reported against is the FIRST candidate in §2.7 rule 1's
+        // order — which the scope table already holds (the module's own
+        // declaration wins the table's slot, the prelude's being injected
+        // before it). Every other shape (a local, a parameter, a member, an
+        // imported type) keeps the symbol the scope table gave it: the
+        // selection reads the module's declarations only.
+        if (sym) {
+            if (auto* tsym = dynamic_cast<TypeSymbol*>(sym)) {
+                const std::size_t refArity7578 = id->typeArgs.size();
+                if (tsym->genericArity != refArity7578 && ctx_.module()) {
+                    if (TypeSymbol* sel = selectModuleTypeByArity(
+                            ctx_.module()->children, id->name, refArity7578)) {
+                        if (sel != tsym && sel->genericArity == refArity7578)
+                            sym = sel;
+                    }
+                }
+            }
+        }
         if (sym) {
             ctx_.setExprSymbol(&e, sym);
             // fix #4554 (§2.7, v0.306): the chain-head warning row — a

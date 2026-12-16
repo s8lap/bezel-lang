@@ -64,6 +64,59 @@ inline TypeSymbol* selectExportedTypeByArity(
     return first;
 }
 
+// fix #7578 (§2.2 / §2.3 / §2.8.3 rule 3, v0.361): the same selection, over
+// the CURRENT MODULE's own declarations — the LOCAL twin of
+// `selectExportedTypeByArity`.
+//
+// §2.2's arity rule ("Arity selects among the types rule 1 of §2.7 finds for
+// an identifier: a reference resolves to the first, in that rule's order, whose
+// arity its type-argument list fixes; where none has that arity, it resolves
+// to the first of them and is Appendix C.1's arity error") governs the
+// module's OWN declarations too, and §2.8.3 rule 3 makes the arity part of a
+// type's identity — so a module's non-generic `Box` and its generic `Box<T>`
+// are TWO types, and a reference fixes one of them by its type-argument list.
+//
+// `children` is the module's declaration list (`ModuleSymbol::children`) in
+// declaration order; `name` the type name the reference spells; `refArity`
+// the arity the reference fixes — the size of its type-argument list, 0 for
+// a bare name.
+//
+// The ORDER of the candidates is §2.7 rule 1's, which §2.2's arity rule
+// preserves ("the first, in that rule's order, whose arity its type-argument
+// list fixes"): the CURRENT MODULE's own declarations come before the
+// always-available prelude names, which §2.3 says "stand in those rules where
+// an imported bare name does" — and an imported bare name ranks below the
+// current module's declarations. So the scan runs twice: the module's own
+// declarations first, the prelude's second. A user's `class DayOfWeek<T>`
+// (arity 1) therefore precedes the prelude's `enum DayOfWeek` (arity 0) in
+// the order, while the ARITY match in either group is reached by the
+// reference that fixes it.
+//
+// LOCAL types (§21.10) are skipped: they are per-declaration and their scope
+// is a statement-block extent, which the callers decide — the type position
+// tests the extent itself, and the expression position does not see them at
+// all.
+inline TypeSymbol* selectModuleTypeByArity(
+    const std::vector<Symbol*>& children, std::string_view name,
+    std::size_t refArity) {
+    TypeSymbol* first = nullptr;
+    for (int pass = 0; pass < 2; ++pass) {
+        const bool preludePass = (pass == 1);
+        for (Symbol* c : children) {
+            auto* ts = dynamic_cast<TypeSymbol*>(c);
+            if (!ts || ts->name != name) continue;
+            if (ts->isLocalType) continue;
+            if (ts->isSynthesizedPrelude != preludePass) continue;
+            if (!first) first = ts;
+            if (ts->genericArity == refArity) return ts;
+        }
+    }
+    // §2.2's fallback: where none of them has that arity, the reference
+    // resolves to the FIRST of them — and is then Appendix C.1's arity
+    // error, which the caller reports.
+    return first;
+}
+
 // The arity rule a MODULE-QUALIFIED type reference owes — the rule the
 // UNQUALIFIED spelling already applies, so the two spellings cannot disagree:
 //

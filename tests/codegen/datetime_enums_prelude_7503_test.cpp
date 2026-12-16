@@ -182,3 +182,44 @@ BEZEL_TEST(datetime_enums_prelude_7503, control_user_enum_seekorigin_shadows_pre
     BEZEL_EXPECT_EQ(r.exitCode, 0);
     BEZEL_EXPECT_EQ(r.stdoutText, "Beta\n1\n");
 }
+
+// fix #7578 (§2.2 / §2.3 / §2.8.3 rule 3, v0.361): the shadowing of an
+// always-available name is decided BY ARITY, not by name alone.
+//
+// §2.2's collision rule and §2.3's shadowing rule compare names "together
+// with their generic arity, the component §2.8.3 rule 3 adds to a type's
+// identifier": "a non-generic `Counter` and the always-available `Counter<K>`
+// are two names, neither colliding with nor shadowing the other". §2.8.3
+// rule 3 makes the arity part of a type's identity ("its declaring module
+// name, its qualified type name ..., and its generic arity").
+//
+// So a user `class DayOfWeek<T>` (arity 1) and the prelude's `enum DayOfWeek`
+// (arity 0) are TWO names: the user's shadows the prelude's only at arity 1,
+// and the prelude's arity-0 name stays available.
+//
+// PRE-FIX (measured on the base r30-c1): the prelude's declaration was
+// suppressed by the user's DECLARATION OF THE NAME, whatever its arity, so
+// the bare `DayOfWeek` resolved to the user's `DayOfWeek<T>` and the program
+// was rejected with "generic-argument count does not match type's
+// generic-parameter count" — the prelude's enum was unreachable.
+//
+// The row also pins the OTHER half: `DayOfWeek<int>` names the USER's
+// generic class (the arity-1 name), and the user's class is not the prelude
+// enum — the two are distinct types.
+BEZEL_TEST(datetime_enums_prelude_7503,
+           spec_2_3_user_generic_dayofweek_does_not_shadow_the_prelude_enum) {
+    auto r = runAot(prog(
+        "public class DayOfWeek<T> "
+        "  public constructor() end constructor; "
+        "end DayOfWeek; ",
+        "Console.WriteLine(nameof(DayOfWeek.Sunday)); "
+        "Console.WriteLine(int(byte(DayOfWeek.Friday))); "
+        "var d: DayOfWeek<int> := new DayOfWeek<int>(); "
+        "Console.WriteLine(nameof(DayOfWeek.Monday)); "));
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    // The bare name reaches the PRELUDE's enum (Sunday = 0, Friday = 5 per
+    // stdlib §2.5's declaration order); the user's generic class is reached
+    // through its own arity and carries no enum constant of that name.
+    BEZEL_EXPECT_EQ(r.stdoutText, "Sunday\n5\nMonday\n");
+}

@@ -403,6 +403,22 @@ void pinPreludeBuiltinNames(ast::SourceFile& prelude,
     }
 }
 
+// fix #7578 (§2.2 / §2.3 / §2.8.3 rule 3, v0.361): the key a prelude type
+// and a user type are compared by — the type's NAME together with its
+// GENERIC ARITY, which §2.8.3 rule 3 makes part of a type's identity ("its
+// declaring module name, its qualified type name ..., and its generic arity")
+// and §2.2's collision rule and §2.3's shadowing rule compare names by
+// ("names are compared together with their generic arity"). The spelling is
+// the same one `sema::TypeSymbol::arityKeyFor` builds ("Box" for arity 0,
+// "Box.1" for arity 1) — a type name is an identifier, so a trailing
+// ".<digits>" can only be the arity.
+static std::string preludeTypeKey(std::string_view name, std::size_t arity) {
+    std::string key(name);
+    key += '.';
+    key += std::to_string(arity);
+    return key;
+}
+
 // Parse ONE auto-imported stdlib prelude source and PREPEND its top-level
 // declarations to `unit`. The prelude sources are program-lifetime constants,
 // so the AST string_views into them stay valid for the whole compilation;
@@ -433,15 +449,36 @@ void injectOnePrelude(
     // unrelated `is Box<string>` then mis-resolves). The user's type wins; the
     // stdlib `Result` is simply unavailable in that module. Pinned by
     // tests/codegen/result_stdlib_2047_test.cpp (spec_2_20_user_result_type_*).
-    std::unordered_set<std::string_view> userTypeNames;
+    //
+    // fix #7578 (§2.2 / §2.3 / §2.8.3 rule 3, v0.361): the shadowing is
+    // decided BY ARITY, not by name alone. §2.2's collision rule and §2.3's
+    // shadowing rule compare names "together with their generic arity, the
+    // component §2.8.3 rule 3 adds to a type's identifier": "a non-generic
+    // `Counter` and the always-available `Counter<K>` are two names, neither
+    // colliding with nor shadowing the other". §2.8.3 rule 3 makes the arity
+    // part of a type's IDENTITY ("its declaring module name, its qualified
+    // type name ..., and its generic arity"), so a user `class DayOfWeek<T>`
+    // (arity 1) and the prelude's `enum DayOfWeek` (arity 0) are TWO types:
+    // the user's declaration shadows the prelude's only at arity 1, and the
+    // prelude's arity-0 name stays available — before this fix the key was
+    // the bare name, so the user's generic declaration suppressed the
+    // prelude's non-generic type and the bare `DayOfWeek` then failed with
+    // "generic-argument count does not match type's generic-parameter
+    // count". The key is (name, arity) on BOTH sides: the user's declared
+    // arity and the prelude declaration's own.
+    std::unordered_set<std::string> userTypeKeys;
     for (const auto& td : unit.topDecls)
         if (auto* decl = dynamic_cast<const ast::TypeDecl*>(td.get()))
-            userTypeNames.insert(decl->name);
+            userTypeKeys.insert(preludeTypeKey(decl->name,
+                                               decl->genericParams.size()));
     std::vector<std::unique_ptr<ast::TopDecl>> toInject;
     for (auto& td : preludeUnit->topDecls) {
         auto* decl = dynamic_cast<ast::TypeDecl*>(td.get());
         if (!decl) continue;
-        if (userTypeNames.count(decl->name)) continue;  // user shadows the prelude
+        // The user shadows the prelude only at the SAME arity (§2.2 / §2.3).
+        if (userTypeKeys.count(preludeTypeKey(decl->name,
+                                              decl->genericParams.size())))
+            continue;
         // Mark each injected type decl as synthesized so codegen emits its
         // functions with INTERNAL linkage — every module gets a private copy, so
         // external linkage would collide when two modules link.

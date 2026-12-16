@@ -7239,6 +7239,18 @@ void Resolver::checkDuplicateTopLevelTypes() {
         // precisely because they are per-declaration (§21.10 "Semantics"), so
         // this skip also stops the walk conflating two of them.
         if (t->isLocalType) continue;
+        // fix #7578 (§2.3 / §2.8.3 rule 3, v0.361): an auto-imported PRELUDE
+        // type is not one of the module's own declarations — §2.3's
+        // always-available names are available in every file without an
+        // import, and §2.2/§2.3 compare them with the module's declarations
+        // BY ARITY ("names are compared together with their generic arity").
+        // So a user `class DayOfWeek<T>` (arity 1) and the prelude's
+        // `enum DayOfWeek` (arity 0) are two names that neither collide with
+        // nor shadow the other, and this walk — which counts the module's own
+        // DECLARATIONS — must not read the pair as a duplicate. The prelude
+        // type is skipped; a user declaration still clashes with another user
+        // declaration of the same name, exactly as before.
+        if (t->isSynthesizedPrelude) continue;
         auto it = seen.find(t->name);
         if (it == seen.end()) { seen[t->name] = t; continue; }
         SourceLocation loc = t->declLoc;
