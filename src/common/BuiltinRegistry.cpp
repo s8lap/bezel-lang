@@ -3881,6 +3881,31 @@ const std::vector<BuiltinMethodDecl>& builtinMethodDecls() {
         // `Dispose` member at all — §28.2 forbids declaring one).
         {"Random", "Dispose", "8.7", false},
         {"StringBuilder", "Dispose", "8.7", false},
+        // fix #10692 (§8.7, §26.5 rule 2, v0.361): the three FFI-boundary
+        // CLASS heads carry it too — stdlib §10's preamble: "`CString`,
+        // `WString`, `RawBytes`, `IntPtr`, and `UIntPtr` are FFI-boundary
+        // types. The first three are classes with `owned`-returning factory
+        // methods and idempotent `Dispose`", and each declares its
+        // destructor (stdlib §10.1 `CString`: "destructor; // releases the
+        // underlying buffer ...", §10.2 `WString`, §10.3 `RawBytes`).
+        //
+        // §8.7 (v0.361) gives every NON-STATIC class the generated
+        // `Dispose()`, and it is an INSTANCE member — so a TYPE NAME supplies
+        // it to no head (§26.5 rule 2: "an instance method of the name does
+        // not supply it, there being no receiver"). These three rows are
+        // what makes the §3.4 / §26.5 rule-2 refusal fire for
+        // `CString.Dispose()` / `WString.Dispose()` / `RawBytes.Dispose()`:
+        // without them the registry's method table named nothing for these
+        // heads, the §26.5 rule-2 check had nothing to name, and the access
+        // fell through to the unknown-member admission — exit 0 and NO
+        // diagnostic, the statement emitting nothing (issue #10692).
+        //
+        // The `IntPtr` / `UIntPtr` rows stay ABSENT: they are §32.7 pointer-
+        // sized integer VALUE types (records), and §8.7 gives a record no
+        // `Dispose` member at all.
+        {"CString", "Dispose", "8.7", false},
+        {"WString", "Dispose", "8.7", false},
+        {"RawBytes", "Dispose", "8.7", false},
     };
     return kRows;
 }
