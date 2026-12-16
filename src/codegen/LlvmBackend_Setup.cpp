@@ -18396,10 +18396,54 @@ void Emitter::inlineCtorBody(sema::ConstructorSymbol* cs, llvm::Value* obj) {
     // body capturing a LOCAL, which the #969 `declScopeDepth_` rule already
     // handles by the local's own recorded depth.
     bool bodyTerminated = false;
+    // fix #8779 (§21.7 / §22.7, v0.361): the CONSTRUCTOR twin of the
+    // accessor-end block. This body is lowered INTO the CALLER's function, so
+    // it has no function of its own to return from, and §21.7 (v0.359)
+    // ("Constructors and destructors use `return;` to exit early.") says a
+    // `return;` inside it ends the CONSTRUCTOR. Before this, it ended the
+    // ENCLOSING function — the CALLER — so the first construction returned
+    // from the caller and everything it had left to do was skipped
+    // (MEASURED: the issue's generic-class repro printed nothing and exited
+    // 0, where the compiled-constructor twin printed `30100`).
+    //
+    // The end block is created ON DEMAND — by the early `return;` itself
+    // (the `ReturnStmt` arm), so a body that never takes it leaves the IR
+    // exactly as it was (an end block nothing branches to and that no
+    // instruction terminates is not well-formed IR).
+    //
+    // The constructor's OWN scope (the one `lowerScopedBlock` opens) is the
+    // scope the early return disposes; the caller's scopes are left alone
+    // (the caller continues after the construction).
+    llvm::BasicBlock* ctorEndBB = nullptr;
     {
         CapturedParamScopeDepth ctorParamScopeDepth(
             this, disposeStack_.size() + 1);
+        llvm::Function* savedCtorFn = inlinedCtorFn_;
+        llvm::BasicBlock* savedCtorEnd = inlinedCtorEnd_;
+        const std::size_t savedCtorEndDepth = inlinedCtorEndScopeDepth_;
+        inlinedCtorFn_ = currentFn_;
+        inlinedCtorEnd_ = nullptr;
+        inlinedCtorEndScopeDepth_ = disposeStack_.size();
         bodyTerminated = lowerScopedBlock(cd->body, startIdx);
+        // The end block exists only if the body took the early `return;`.
+        ctorEndBB = inlinedCtorEnd_;
+        inlinedCtorFn_ = savedCtorFn;
+        inlinedCtorEnd_ = savedCtorEnd;
+        inlinedCtorEndScopeDepth_ = savedCtorEndDepth;
+        if (ctorEndBB) {
+            // The body took the early `return;`. Its last block either
+            // already branches to the end block (the `return;` was the body's
+            // last statement) or is OPEN (the `return;` was in a branch of
+            // the body and the body ran on) — then it needs the branch.
+            //
+            // (`terminatorOrNull`, not `getTerminator()`: on LLVM 23 the
+            // latter hands back the last instruction of an OPEN block — a
+            // `load` — and `getNumSuccessors()` on it aborts the process.)
+            llvm::BasicBlock* bodyEndBB = builder_.GetInsertBlock();
+            if (!blockEndsWithBrTo(bodyEndBB, ctorEndBB) &&
+                !terminatorOrNull(bodyEndBB))
+                builder_.CreateBr(ctorEndBB);
+        }
     }
     // fix #1239 / §14/§31: if the inlined constructor body diverged — e.g.
     // because it ends with an unconditional `throw` — the current basic block
@@ -18413,7 +18457,15 @@ void Emitter::inlineCtorBody(sema::ConstructorSymbol* cs, llvm::Value* obj) {
     // Fix: when the body terminated the current block, move the builder to a
     // fresh dead block so the caller's continuation code stays IR-valid
     // (unreachable but well-formed — LLVM's DCE will prune it).
-    if (bodyTerminated) {
+    //
+    // fix #8779 (§21.7 / §22.7, v0.361): an early `return;` also terminated
+    // the block, but it branched to the CONSTRUCTOR'S END BLOCK — the
+    // constructor ended, and the caller continues there. So that case is NOT
+    // a divergence: the builder moves to `ctorEndBB` instead of to the dead
+    // block, and the caller's continuation stays reachable.
+    if (ctorEndBB) {
+        builder_.SetInsertPoint(ctorEndBB);
+    } else if (bodyTerminated) {
         auto* deadBB = llvm::BasicBlock::Create(
             llvm_, "ctor.inline.unreachable", currentFn_);
         builder_.SetInsertPoint(deadBB);

@@ -8461,6 +8461,9 @@ Emitter::NestedBodyScope::NestedBodyScope(Emitter& e)
       expectedFunctionType_(e.expectedFunctionType_),
       lastCallGenericSubst_(e.lastCallGenericSubst_),
       inlinedAccessorEnd_(e.inlinedAccessorEnd_),
+      inlinedCtorFn_(e.inlinedCtorFn_),                // fix #8779
+      inlinedCtorEnd_(e.inlinedCtorEnd_),              // fix #8779
+      inlinedCtorEndScopeDepth_(e.inlinedCtorEndScopeDepth_),// fix #8779
       asyncChainedReturn_(e.asyncChainedReturn_),
       asyncBorrowedReturn_(e.asyncBorrowedReturn_),
       inStandalonePropBlockGetter_(e.inStandalonePropBlockGetter_),  // fix #6449
@@ -8482,6 +8485,13 @@ Emitter::NestedBodyScope::NestedBodyScope(Emitter& e)
     e.expectedFunctionType_      = nullptr;
     e.lastCallGenericSubst_.clear();
     e.inlinedAccessorEnd_        = nullptr;
+    // fix #8779 (§21.7 / §22.7, v0.361): the CONSTRUCTOR twin of the
+    // accessor-end block above — a nested body must not inherit it (the
+    // block belongs to the enclosing function; a cross-function `br` is
+    // rejected by the LLVM verifier — the #2886 hazard).
+    e.inlinedCtorFn_              = nullptr;
+    e.inlinedCtorEnd_             = nullptr;
+    e.inlinedCtorEndScopeDepth_   = 0;
     e.asyncChainedReturn_        = false;
     e.asyncBorrowedReturn_       = false;
     e.inStandalonePropBlockGetter_ = false;   // fix #6449: a nested body (a
@@ -8529,6 +8539,10 @@ Emitter::NestedBodyScope::~NestedBodyScope() {
     e_.expectedFunctionType_      = expectedFunctionType_;
     e_.lastCallGenericSubst_      = std::move(lastCallGenericSubst_);
     e_.inlinedAccessorEnd_        = inlinedAccessorEnd_;
+    // fix #8779 (§21.7 / §22.7, v0.361): restore the constructor-end block.
+    e_.inlinedCtorFn_             = inlinedCtorFn_;
+    e_.inlinedCtorEnd_            = inlinedCtorEnd_;
+    e_.inlinedCtorEndScopeDepth_  = inlinedCtorEndScopeDepth_;
     e_.asyncChainedReturn_        = asyncChainedReturn_;
     e_.asyncBorrowedReturn_       = asyncBorrowedReturn_;
     e_.inStandalonePropBlockGetter_ = inStandalonePropBlockGetter_;  // fix #6449

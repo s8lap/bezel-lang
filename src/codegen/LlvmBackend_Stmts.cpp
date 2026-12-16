@@ -4335,6 +4335,80 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
             builder_.CreateBr(inlinedAccessorEnd_);
             return true;
         }
+        // fix #8779 (§21.7 / §22.7, v0.361): the CONSTRUCTOR twin of the
+        // accessor-end branch above. §21.7 (v0.359): "Constructors and
+        // destructors use `return;` to exit early." A constructor body that
+        // is INLINED into the CALLER's function — a record's
+        // (buildRecordValue's explicit-constructor path) or a generic
+        // class's (`inlineCtorBody`) — has no function of its own to return
+        // from, so a `return;` inside it used to end the ENCLOSING function
+        // (the CALLER), skipping everything the caller had left to do. It
+        // ends the CONSTRUCTOR instead: branch to the constructor body's end
+        // block, from which the caller continues.
+        //
+        // The end block is created HERE, on demand: a constructor body that
+        // never takes the early `return;` must leave the IR exactly as it
+        // was, and an end block nothing branches to and that no instruction
+        // terminates is not well-formed IR.
+        //
+        // The constructor body's OWN scopes are disposed here: its
+        // `lowerScopedBlock` skips them on a terminated path, so without this
+        // every local the body declared before the early `return;` leaked
+        // once per construction. The ENCLOSING function's scopes are NOT
+        // disposed — the caller continues after the construction, so its
+        // scopes live on (§28.3).
+        //
+        // The block belongs to the function the constructor body was lowered
+        // into, so a `return;` in a NESTED body (a lambda, an async or
+        // iterator body, a nested getter) — each emitted into its own
+        // function — must not branch to it: a cross-function `br` is rejected
+        // by the LLVM verifier. `inlinedCtorFn_` names the function the
+        // constructor body was lowered into, and the test is that it is the
+        // function being emitted; the same guard as #2886's for the
+        // accessor-end block.
+        //
+        // fix-forward (review rev-m09, FINDING 1): §31.2 (v0.361): "`finally`
+        // runs whether the protected block completed normally, was exited by
+        // an exception (caught or uncaught), or was exited by `return`". So an
+        // early `return;` inside a `try`/`finally` IN THE CONSTRUCTOR BODY
+        // must run that finally before the constructor ends — the branch
+        // below must not bypass it.
+        //
+        // Only a finally INSIDE the constructor body is the constructor's
+        // own: a finally of the CALLER's (the construction happens inside
+        // the caller's `try`) belongs to the caller's protected block, which
+        // this construction does NOT leave — the caller continues after it
+        // — so the caller's finally must not run on this edge. The frames
+        // are ranked by their dispose-stack depth at entry (§28.10): the
+        // constructor body's own scope sits at `inlinedCtorEndScopeDepth_`,
+        // so a finally established AFTER it is the constructor's.
+        //
+        // The finally's own exit mode for this edge is the CONSTRUCTOR's
+        // (mode 6, below): the finally body runs, and then the CONSTRUCTOR
+        // ends — not the enclosing function. The function-return mode (1)
+        // would end the CALLER, which is the #8779 defect itself.
+        if (inlinedCtorFn_ && inlinedCtorFn_ == currentFn_ && !rs->value) {
+            if (!inlinedCtorEnd_)
+                inlinedCtorEnd_ = llvm::BasicBlock::Create(
+                    llvm_, "ctor.inline.end", currentFn_);
+            if (!finallyStack_.empty() &&
+                finallyStack_.back().disposeDepthAtEntry >
+                    inlinedCtorEndScopeDepth_) {
+                auto& fr = finallyStack_.back();
+                // §28.10: the scopes established INSIDE the protected block
+                // are disposed BEFORE the finally runs — the same range the
+                // sync return edge below disposes.
+                emitDisposalsInRange(fr.disposeDepthAtEntry,
+                                      disposeStack_.size());
+                builder_.CreateStore(builder_.getInt32(6), fr.exitModSlot);
+                builder_.CreateBr(fr.finNormalBB);
+                return true;
+            }
+            emitDisposalsInRange(inlinedCtorEndScopeDepth_,
+                                  disposeStack_.size());
+            builder_.CreateBr(inlinedCtorEnd_);
+            return true;
+        }
         // fix #9864 (§28.3.11 *The return slot*, K8, v0.360): the return
         // slot is "established on the cleanup stack at the `return`
         // statement, after the operand's evaluation and before the scope's
@@ -10192,6 +10266,44 @@ bool Emitter::lowerTry(const ast::TryStmt& trys) {
                 emitAsyncPatternAResultDecision(myChainedAsyncRet, myBorrowedAsyncRet);
                 emitAsyncComplete(rv);
                 builder_.CreateRetVoid();
+            }
+        }
+
+        // mode=6 (fix #8779, fix-forward for review rev-m09 FINDING 1;
+        // §21.7 + §31.2, v0.361): the INLINED CONSTRUCTOR's early `return;`
+        // — the finally body has now run, and the CONSTRUCTOR ends (the
+        // caller continues from the constructor's end block). The scopes the
+        // constructor established are disposed; the CALLER's scopes are NOT
+        // — the caller continues after the construction.
+        //
+        // The mode is written only by the constructor's early return (the
+        // `ReturnStmt` arm above), so the case is emitted only while a
+        // constructor body is being inlined — the constructor's end block
+        // exists only then.
+        if (inlinedCtorEnd_) {
+            llvm::BasicBlock* ctorEndBB = inlinedCtorEnd_;
+            const std::size_t ctorScopeDepth = inlinedCtorEndScopeDepth_;
+            auto* ctorDispBB = llvm::BasicBlock::Create(
+                llvm_, "finally.ctorret", currentFn_);
+            sw->addCase(builder_.getInt32(6), ctorDispBB);
+            builder_.SetInsertPoint(ctorDispBB);
+            if (outerFr && outerFr->disposeDepthAtEntry > ctorScopeDepth) {
+                // An OUTER finally INSIDE the constructor body: run it too,
+                // with the same exit mode — the mode-1 twin of the return
+                // edge, with the constructor's mode instead of the
+                // function's.
+                emitDisposalsInRange(outerFr->disposeDepthAtEntry,
+                                     bodyScopeIdx);
+                builder_.CreateStore(builder_.getInt32(6),
+                                      outerFr->exitModSlot);
+                builder_.CreateBr(outerFr->finNormalBB);
+            } else {
+                // No outer finally inside the constructor body (the outer
+                // frame, if any, is the CALLER's): the scopes the
+                // constructor established between its own scope and this
+                // try's body scope are disposed, then the constructor ends.
+                emitDisposalsInRange(ctorScopeDepth, bodyScopeIdx);
+                builder_.CreateBr(ctorEndBB);
             }
         }
 

@@ -75,6 +75,28 @@ inline llvm::Instruction* terminatorOrNull(llvm::BasicBlock* bb) {
 #endif
 }
 
+// fix #8779 (§21.7 / §22.7, v0.361): whether `bb` ends with an UNCONDITIONAL
+// branch to `target` — the "an INLINED constructor body ended with an early
+// `return;`" test (the early `return;` branches to the constructor's end
+// block).
+//
+// The successor is read as the terminator's single OPERAND, not through
+// `Instruction::getSuccessor()` / `getNumSuccessors()`: on LLVM 23
+// `getNumSuccessors()` aborts the process when handed an instruction that is
+// not a terminator (and `getTerminator()` hands back one — see the note above),
+// and the static release still builds against Alpine's LLVM 21, where
+// `UncondBrInst` does not exist yet. An unconditional branch has exactly ONE
+// operand — its target block — and a conditional branch has two (the
+// condition first), so the operand count selects the unconditional case and
+// `dyn_cast` rejects a non-block operand.
+inline bool blockEndsWithBrTo(llvm::BasicBlock* bb, llvm::BasicBlock* target) {
+    if (!bb || !target) return false;
+    llvm::Instruction* term = terminatorOrNull(bb);
+    if (!term || term->getNumOperands() != 1) return false;
+    auto* succ = llvm::dyn_cast<llvm::BasicBlock>(term->getOperand(0));
+    return succ == target;
+}
+
 // fix #7160 / #8730 (§27.6 / stdlib §5, v0.359): the RESULT type of a §5
 // callback argument -- a lambda's or a qualified method reference's Function
 // TypeRef, or the declared result of the method a BARE method-group argument
@@ -4864,6 +4886,29 @@ private:
     // branching here, NOT by emitting a function return (which would exit the
     // enclosing method or, unconditionally, leave a malformed block).
     llvm::BasicBlock* inlinedAccessorEnd_ = nullptr;
+    // fix #8779 (§21.7 / §22.7, v0.361): the CONSTRUCTOR twin of
+    // `inlinedAccessorEnd_`. While a constructor body is being INLINED into
+    // the CALLER's function — a record's (buildRecordValue's
+    // explicit-constructor path) or a generic class's (`inlineCtorBody`) —
+    // `inlinedCtorFn_` names the function the body is lowered into, and a
+    // `return;` inside it ends the CONSTRUCTOR by branching to
+    // `inlinedCtorEnd_`, NOT by returning from the enclosing function.
+    // §21.7 (v0.359): "Constructors and destructors use `return;` to exit
+    // early."
+    //
+    // The end block is created ON DEMAND — by the early `return;` itself.
+    // A constructor body that never takes the early return must leave the
+    // IR exactly as it was: an end block nothing branches to and that no
+    // instruction terminates is not well-formed IR, and the block would
+    // have to be closed by hand on every path that does not reach it.
+    //
+    // The scope depth is the constructor body's OWN scope (the one
+    // `lowerScopedBlock` opens for it): the early return disposes that
+    // scope and the scopes nested inside it, and NOT the enclosing
+    // function's — the caller continues after the construction (§28.3).
+    llvm::Function*   inlinedCtorFn_ = nullptr;
+    llvm::BasicBlock* inlinedCtorEnd_ = nullptr;
+    std::size_t       inlinedCtorEndScopeDepth_ = 0;
     // CG20: the exception value caught by the enclosing catch arm, so a
     // bare `throw;` can re-raise it (the global was cleared on arm entry).
     llvm::Value* currentCaughtExc_ = nullptr;
@@ -24353,6 +24398,16 @@ private:
         const sema::TypeRef* expectedFunctionType_;
         std::unordered_map<std::string_view, llvm::Type*> lastCallGenericSubst_;
         llvm::BasicBlock*    inlinedAccessorEnd_;
+        // fix #8779 (§21.7 / §22.7, v0.361): the CONSTRUCTOR twin of
+        // `inlinedAccessorEnd_` — a `BasicBlock*` in the CALLER's function
+        // that a `return;` inside an INLINED constructor body branches to,
+        // and the function that body is lowered into. A nested body (a
+        // lambda, a nested getter) must not inherit them: the block belongs
+        // to another function, and a cross-function `br` is rejected by the
+        // LLVM verifier (the #2886 hazard, for the constructor's end block).
+        llvm::Function*   inlinedCtorFn_;
+        llvm::BasicBlock* inlinedCtorEnd_;
+        std::size_t       inlinedCtorEndScopeDepth_;
         bool                 asyncChainedReturn_;   // #2731 item 1
         bool                 asyncBorrowedReturn_;   // #3125
         // fix #6449 (§23.3 / §28.9, v0.338): the standalone block-getter

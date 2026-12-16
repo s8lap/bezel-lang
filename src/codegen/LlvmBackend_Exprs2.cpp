@@ -2270,6 +2270,14 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
     // exit. (A bare `return;` inside the lambda body now falls through to
     // the ordinary void-return path the lambda's own function emits.)
     llvm::BasicBlock* savedInlinedAccessorEnd = inlinedAccessorEnd_;
+    // fix #8779 (§21.7 / §22.7, v0.361): the CONSTRUCTOR twin of #2886's
+    // save/clear/restore — a lambda emitted inside an INLINED constructor
+    // body must not inherit `inlinedCtorEnd_` (that block belongs to the
+    // enclosing function, and a bare `return;` inside the lambda body would
+    // branch to it: a cross-function `br` the LLVM verifier rejects).
+    llvm::Function* savedInlinedCtorFn = inlinedCtorFn_;
+    llvm::BasicBlock* savedInlinedCtorEnd = inlinedCtorEnd_;
+    std::size_t savedInlinedCtorEndDepth = inlinedCtorEndScopeDepth_;
     // #2515 / §27.3 / §28.9: save the enclosing method's return-type node and
     // reset it for the lambda body (see the nullptr assignment at body-entry
     // below).  Without this, a block-bodied lambda compiled inside a method
@@ -5946,6 +5954,11 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
     // fix #2886: clear the caller's accessor-end block so a bare `return;`
     // inside the lambda body does not branch to the enclosing function.
     inlinedAccessorEnd_ = nullptr;
+    // fix #8779 (§21.7 / §22.7, v0.361): the constructor-end block, for the
+    // same reason (the #2886 hazard).
+    inlinedCtorFn_ = nullptr;
+    inlinedCtorEnd_ = nullptr;
+    inlinedCtorEndScopeDepth_ = 0;
     unwindScopeDepth_ = 0;
     diverged_ = false;
     builder_.SetInsertPoint(
@@ -7486,6 +7499,10 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
     // fix #2886: restore the enclosing body's accessor-end block (the
     // lambda body emit nulled this above its own emission).
     inlinedAccessorEnd_ = savedInlinedAccessorEnd;
+    // fix #8779 (§21.7 / §22.7, v0.361): restore the constructor-end block.
+    inlinedCtorFn_ = savedInlinedCtorFn;
+    inlinedCtorEnd_ = savedInlinedCtorEnd;
+    inlinedCtorEndScopeDepth_ = savedInlinedCtorEndDepth;
     if (savedBB) builder_.SetInsertPoint(savedBB);
 
     // --- Build the closure struct { fn_ptr, env_ptr, rc, envdtor, kind } ---
@@ -18707,7 +18724,52 @@ llvm::Value* Emitter::buildRecordValue(
         {
             CapturedParamScopeDepth recCtorParamScopeDepth(
                 this, disposeStack_.size() + 1);
+            // fix #8779 (§21.7 / §22.7, v0.361): the record constructor's
+            // body is lowered INTO the CALLER's function, so it has no
+            // function of its own to return from. §21.7 (v0.359):
+            // "Constructors and destructors use `return;` to exit early." A
+            // `return;` in this body used to end the ENCLOSING function — the
+            // CALLER — so the first construction in the caller returned from
+            // it and everything the caller had left to do was skipped
+            // (MEASURED: the issue's repro printed `e` instead of `ee2006`
+            // and exited 0). The early `return;` ends the CONSTRUCTOR
+            // instead: it branches to the constructor body's end block (the
+            // accessor twin's `inlinedAccessorEnd_`, §21.7 / #739), and the
+            // CALLER continues from there.
+            //
+            // The end block is created ON DEMAND — by the early `return;`
+            // itself (the `ReturnStmt` arm), so a body that never takes it
+            // leaves the IR exactly as it was.
+            //
+            // The constructor's OWN scope (the one `lowerScopedBlock` opens)
+            // is the scope the early return disposes — the caller's scopes
+            // are left alone (the caller continues after the construction).
+            llvm::Function* savedCtorFn = inlinedCtorFn_;
+            llvm::BasicBlock* savedCtorEnd = inlinedCtorEnd_;
+            const std::size_t savedCtorEndDepth = inlinedCtorEndScopeDepth_;
+            inlinedCtorFn_ = currentFn_;
+            inlinedCtorEnd_ = nullptr;
+            inlinedCtorEndScopeDepth_ = disposeStack_.size();
             lowerScopedBlock(cd->body, bodyStartIdx);
+            // The end block exists only if the body took the early
+            // `return;`.
+            llvm::BasicBlock* ctorEndBB = inlinedCtorEnd_;
+            inlinedCtorFn_ = savedCtorFn;
+            inlinedCtorEnd_ = savedCtorEnd;
+            inlinedCtorEndScopeDepth_ = savedCtorEndDepth;
+            if (ctorEndBB) {
+                // The body took the early `return;`. Its last block either
+                // already branches to the end block (the `return;` was the
+                // body's last statement) or is OPEN (the `return;` was in a
+                // branch of the body and the body ran on) — then it needs
+                // the branch. Either way the CALLER continues at the end
+                // block.
+                llvm::BasicBlock* bodyEndBB = builder_.GetInsertBlock();
+                if (!blockEndsWithBrTo(bodyEndBB, ctorEndBB) &&
+                    !terminatorOrNull(bodyEndBB))
+                    builder_.CreateBr(ctorEndBB);
+                builder_.SetInsertPoint(ctorEndBB);
+            }
         }
         if (analyzeRecordCtorClosures) {
             closureLocalCapturedCell_ =
