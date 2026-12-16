@@ -1308,6 +1308,70 @@ void Resolver::checkExtensionHeadConstraints(const ast::ExtensionDecl& ext,
     }
 }
 
+// fix #10642 (§14.2, §26.4, Appendix A.3, v0.361): does this EXTENSION
+// BLOCK's `where` clause name only the block's OWN type parameters?
+//
+// THE RULE. Appendix A.3's `GenericConstraints ::= "where" Identifier ":"
+// Constraint ("," Constraint)* ","?` binds the constrained identifier to a
+// type parameter, and §14.2's constraint is a requirement on the
+// declaration's OWN parameters ("The `where` clause restricts the
+// substitutions a type parameter accepts"). A clause naming any other
+// identifier constrains NOTHING: the constraint is keyed by parameter NAME
+// (SymbolCollection's `collectGenericParams` re-keys each clause onto the
+// parameter symbol of the same name), so a clause whose name matches no
+// parameter finds no parameter and is dropped — the declaration then admits
+// exactly the type arguments the author believed the clause excluded.
+//
+// The sibling rule for the OTHER declaration kinds is #10636's
+// `Resolver::checkGenericConstraintTargets` (src/sema/TypeResolution_Checks.cpp),
+// which refuses a clause whose constrained identifier is not one of the
+// declaration's OWN type parameters with the ORDINARY unresolved-name error
+// `unresolved type name `X``. This is that rule's extension-block arm.
+//
+// THE BLOCK'S OWN PARAMETERS. An extension block has NO `genericParams` of
+// its own — `ast::ExtensionDecl` (src/ast/Node.hpp) carries no such field,
+// and `ExtensionSymbol`'s own `genericParams` is empty per A.3
+// (src/sema/Symbol.hpp). The block's parameters are the names its HEAD
+// binds, and §26.4's binding rule for a head is RECURSIVE: the head's type
+// ARGUMENTS bind the names they mention, at any nesting depth through generic
+// arguments — `extension IFoo<Box<T>>` binds `T`.
+//
+// The set is therefore read WHERE IT IS MADE: `Resolver::
+// bindExtensionTargetTypeParams` — the one place §26.4's rule lives —
+// registers each name the head binds in the block's scope as the house's
+// generic-parameter MARKER (a null symbol, the same marker
+// `resolveTypeDecl` uses for a type declaration's own parameters). The scope
+// the binding filled IS the block's parameter set, so there is no second copy
+// of the recognition rule to drift.
+//
+// The diagnostic is the ORDINARY unresolved-name error, on the same ground as
+// the type-declaration arm: §26.4's exclusivity sentence ("This is the only
+// implicit type-parameter binding in the language") and #6585's 2026-10-19
+// ruling make a name that binds nothing in a `where` clause's parameter
+// position an unresolved name, not a fresh parameter.
+//
+// The diagnostic lands on the DECLARATION, not on the clause: the AST carries
+// no location for an individual `where` clause (`ast::GenericConstraint`,
+// src/ast/Node.hpp, has no span of its own), and adding one would change a
+// header every translation unit includes — a machine-wide rebuild for a
+// diagnostic's column. The message names the offending identifier, which is
+// what the reader needs.
+static void checkExtensionConstraintTargets(
+    SemaContext& ctx, const ast::ExtensionDecl& ext,
+    const std::unordered_map<std::string_view, Symbol*>& boundParams) {
+    if (ext.genericConstraints.empty()) return;
+    std::unordered_set<std::string> reported;
+    for (const ast::GenericConstraint& gc : ext.genericConstraints) {
+        if (gc.typeParam.empty()) continue;
+        if (boundParams.count(gc.typeParam) != 0) continue;
+        // one diagnostic per offending identifier
+        if (!reported.insert(std::string(gc.typeParam)).second) continue;
+        ctx.diagnostics().report(
+            Severity::Error, ext.span.begin,
+            "unresolved type name `" + std::string(gc.typeParam) + "`");
+    }
+}
+
 void Resolver::resolveTopDecl(const ast::TopDecl& decl, Scope* parent) {
     if (auto* td = dynamic_cast<const ast::TypeDecl*>(&decl)) {
         resolveTypeDecl(*td, parent);
@@ -1360,6 +1424,11 @@ void Resolver::resolveTopDecl(const ast::TopDecl& decl, Scope* parent) {
             bindExtensionTargetTypeParams(*ext->targetType, extScope, parent,
                                           functionSlotDiagReported);
         }
+        // fix #10642 (§14.2, §26.4, Appendix A.3, v0.361): an EXTENSION
+        // BLOCK's `where` clause names one of the BLOCK'S OWN type
+        // parameters — the names its HEAD binds (§26.4) — and a clause
+        // naming any other identifier constrains NOTHING.
+        checkExtensionConstraintTargets(ctx_, *ext, extScope.names);
         // fix #5998 item 4 (§14.2 "A type parameter as the type argument",
         // case 1 / §26.4, v0.355): the block's `where` clause IS the
         // constraint set of the block's own parameters (§26.4), so it is
