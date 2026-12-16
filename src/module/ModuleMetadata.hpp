@@ -1108,6 +1108,32 @@ struct MetaMember {
     // exhibits).
     std::uint64_t valueParamNonEscapeMask = 0;
 
+    // fix #10730 (§9 "Value receivers are borrows" / §28.3 / §28.9, v0.361):
+    // for a METHOD member of a VALUE-SHAPED type (a record's, a choice's),
+    // the member's own RECEIVER verdict — "the member's body does not let
+    // its receiver's runtime-managed payload outlive the call".
+    //
+    // A member call on a by-value record parameter is a READ of that
+    // parameter only when the member leaves no unowned alias of the
+    // receiver's payload behind (§9: `this` binds a BORROW of the receiver
+    // value). The importer cannot see this module's member bodies, so it
+    // cannot work the verdict out for itself, and without this bit every
+    // imported member read "escapes" — the caller kept the argument alive
+    // for ever, a leak even for a read-only body (issue #10730). The
+    // library COMPUTES the verdict with the very analysis the local path
+    // uses (`Emitter::isCalleeValueReceiverNonEscaping`) while it compiles,
+    // and the importer reads it back onto the narrow side channel
+    // (`sema/RefParamStoreSummary.hpp`). Exported only for a non-generic
+    // method of a non-generic, non-interface type: the same gates the
+    // importer's call site applies.
+    //
+    // A 23rd trailing scalar in MEMBER_BLOCK's REC_SCALARS; NO schema bump (a
+    // pre-fix reader's `sc.size() < 22` gates never look past index 21; a
+    // current reader given an older blob reads the missing 23rd as false —
+    // the member escapes, the conservative direction an old dependency
+    // already exhibits).
+    bool receiverNonEscaping = false;
+
     // fix #5868 (§23.4 / §1.6, v0.334): for an Indexer member, the optional
     // identifier after the `end` keyword. Emitted only when non-empty, so a
     // module whose indexers use no `end` label is byte-identical to before this

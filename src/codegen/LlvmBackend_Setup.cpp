@@ -36849,6 +36849,21 @@ void Emitter::publishLocalRefParamStoreMasks() {
             if (isCalleeValueParamNonEscaping(decl, i))
                 nonEscape |= refstore::Mask(1) << i;
         refstore::publishNonEscape(ms, nonEscape);
+        // fix #10730 (§9 "Value receivers are borrows" / §28.3 / §28.9,
+        // v0.361): the same sweep records each exported member's own
+        // RECEIVER verdict — the analysis the LOCAL path asks
+        // (`isCalleeValueReceiverNonEscaping`), answered here while the body
+        // is visible, so the importer (which cannot see it) can release the
+        // argument it passed for a MEMBER CALL on a by-value record
+        // parameter.
+        //
+        // The gates are the ones above, for the same reasons: a method with
+        // its own type parameters, a member of a generic or interface type,
+        // and an extension method (an extension has no receiver of its own
+        // type) answer "escapes" — the conservative direction the importer
+        // gives when the library recorded nothing.
+        refstore::publishReceiverNonEscape(
+            ms, isCalleeValueReceiverNonEscaping(ms));
     }
 }
 

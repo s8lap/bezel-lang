@@ -1974,6 +1974,14 @@ bool convertMember(const sema::MemberSymbol& m, bool inInterface,
         // module's bodies were visible, and the importer (which cannot see
         // them) reads it back to release the argument it passed.
         out.valueParamNonEscapeMask = refstore::nonEscapeMaskOf(meth);
+        // fix #10730 (§9 "Value receivers are borrows" / §28.3 / §28.9,
+        // v0.361): ship the member's own RECEIVER verdict the same way — the
+        // codegen computed it with the analysis the local path uses
+        // (`Emitter::isCalleeValueReceiverNonEscaping`), while this module's
+        // bodies were visible, and the importer (which cannot see them) reads
+        // it back to release the argument it passed for a member call on a
+        // by-value record parameter.
+        out.receiverNonEscaping = refstore::receiverNonEscapeOf(meth);
         if (auto* md = dynamic_cast<const ast::MethodDecl*>(m.decl)) {
             out.isPure = hasModifier(md->modifiers, "pure");
             out.type = convertAstType(md->returnType.get(), ctx);

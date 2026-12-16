@@ -26869,7 +26869,26 @@ bool Emitter::isValueShapedMRefInvocationDisciplined(
 // per (callee, reading).
 bool Emitter::valueReceiverWalk(const sema::MemberSymbol* ms,
                                 bool mrefInvocation) {
-    if (!ms || ctx_.isImported(ms)) return false;
+    if (!ms) return false;
+    // fix #10730 (§9 "Value receivers are borrows" / §28.3 / §28.9, v0.361):
+    // an IMPORTED member's body is not visible here — the walk has nothing
+    // to read — so the verdict is the LIBRARY's own record of it (the same
+    // seam as the by-value parameter mask, fix #9589). The library computed
+    // it with this very walk while its bodies were visible, and the importer
+    // reads it back (the module loader publishes it; the codegen consults
+    // it). A library that recorded none answers "escapes": the conservative
+    // (leak-over-UAF) direction the importer gave before.
+    //
+    // The INVOKED-REFERENCE reading (the §27.6 method reference over the
+    // receiver, fix #9542) is a DIFFERENT question — whether INVOKING the
+    // reference may leave an unowned alias of the captured payload behind —
+    // and the library records no verdict for it, so it keeps the
+    // conservative answer.
+    if (ctx_.isImported(ms)) {
+        if (mrefInvocation) return false;
+        auto* msym = dynamic_cast<const sema::MethodSymbol*>(ms);
+        return msym && refstore::receiverNonEscapeOf(msym);
+    }
     auto& cache = mrefInvocation ? calleeMRefInvocationEscape_
                                  : calleeValueReceiverEscape_;
     auto it = cache.find(ms);
@@ -26894,9 +26913,10 @@ bool Emitter::valueReceiverWalk(const sema::MemberSymbol* ms,
     const std::vector<std::unique_ptr<ast::Stmt>>* stmts = nullptr;
     const ast::Type* declaredResult = nullptr;
     bool bodyProvable = false;
-    // SEAM-ACCESSOR: local-path cast — `ctx_.isImported(ms)` returns early
-    // above; the member BODY is read, which no symbol carries, so an imported
-    // member has nothing to walk and answers "escapes". #3152
+    // SEAM-ACCESSOR: local-path cast — `ctx_.isImported(ms)` returns above
+    // (with the LIBRARY's own verdict, fix #10730); the member BODY is read,
+    // which no symbol carries, so an imported member has nothing to walk
+    // here. #3152
     if (auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl)) {
         // The receiver's TYPE must be the value-shaped one, and the member
         // must be the by-copy capture's own shape: a STATIC member has no
@@ -26915,8 +26935,8 @@ bool Emitter::valueReceiverWalk(const sema::MemberSymbol* ms,
             }
         }
     // SEAM-ACCESSOR: local-path cast — same early return; a property getter's
-    // BODY is read, which no symbol carries (an imported property answers
-    // "escapes"). #3152
+    // BODY is read, which no symbol carries (an imported property has no
+    // body to walk here; its verdict is the library's, fix #10730). #3152
     } else if (auto* pd = dynamic_cast<const ast::PropertyDecl*>(ms->decl)) {
         // A computed GETTER-ONLY property of a record / choice: the same
         // shape gate as a method (no static / dispatched member), and a

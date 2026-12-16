@@ -383,6 +383,12 @@ void hashMember(std::uint64_t& h, const MetaMember& m) {
     // refParamStoreMask above. Folded only when set, so a module that exports
     // no such verdict hashes exactly as it did before the field existed.
     if (m.valueParamNonEscapeMask != 0) hashU64(h, m.valueParamNonEscapeMask);
+    // fix #10730 (§9/§28.9/§2.8.3 rule 3): the receiver verdict is part of a
+    // member's cross-module contract — it says whether the importer's caller
+    // may release its own argument — so it folds like refParamStoreMask
+    // above. Folded only when set, so a module that exports no such verdict
+    // hashes exactly as it did before the field existed.
+    if (m.receiverNonEscaping) hashBool(h, m.receiverNonEscaping);
     hashU64(h, m.contracts.size());
     for (const MetaContractRecord& c : m.contracts) hashContract(h, c);
     hashType(h, m.type);
@@ -1199,6 +1205,11 @@ void emitMember(llvm::BitstreamWriter& w, const MetaMember& m) {
         // index 20). The by-value parameters whose argument the callee does
         // not let outlive the call (see the field's comment).
         m.valueParamNonEscapeMask,
+        // 23rd: fix #10730 (always emitted; a pre-fix reader never looks past
+        // index 21). The member's own RECEIVER verdict — the member's body
+        // does not let its receiver's payload outlive the call (see the
+        // field's comment).
+        m.receiverNonEscaping ? 1u : 0u,
     };
     w.EmitRecord(REC_SCALARS, sc);
     emitString(w, m.name);
@@ -2213,6 +2224,10 @@ bool readMemberBody(Reader& r, MetaMember& m) {
     // most 21 scalars) reads `0` — every by-value parameter escapes, the
     // conservative direction the importer answered before the field existed.
     m.valueParamNonEscapeMask = sc.size() >= 22 ? sc[21] : std::uint64_t(0);
+    // fix #10730 (§9 / §28.3 / §28.9, v0.361): 23rd scalar; a pre-fix blob
+    // (at most 22 scalars) reads `false` — the member ESCAPES, the
+    // conservative direction the importer answered before the field existed.
+    m.receiverNonEscaping = sc.size() >= 23 && sc[22] != 0;
     if (!expectString(r, m.name)) return false;
     if (!readStringList(r, m.modifiers)) return false;
     if (!readType(r, m.type)) return false;

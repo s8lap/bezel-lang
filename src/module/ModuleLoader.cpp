@@ -1212,6 +1212,15 @@ struct Loader {
                 // own +1. A pre-fix library records nothing (0): every
                 // parameter escapes, the answer the importer gave before.
                 refstore::publishNonEscape(m, mm.valueParamNonEscapeMask);
+                // fix #10730 (§9 "Value receivers are borrows" / §28.3 /
+                // §28.9, v0.361): the library's verdict on its own member's
+                // RECEIVER — true when the member's body does not let the
+                // receiver's payload outlive the call, so the importer's
+                // caller may release its own +1 of a by-value record
+                // parameter the member was called on. A pre-fix library
+                // records nothing (false): the member escapes, the answer
+                // the importer gave before.
+                refstore::publishReceiverNonEscape(m, mm.receiverNonEscaping);
                 // The method's resolved return type rides on a side table keyed
                 // by ast::Type — but an imported method has no ast::Type node.
                 // We stash it on the symbol via a dedicated map so overload

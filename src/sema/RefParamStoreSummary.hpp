@@ -130,6 +130,51 @@ inline Mask nonEscapeMaskOf(const bezel::sema::MethodSymbol* ms) {
     return it == detail::nonEscapeTable().end() ? Mask(0) : it->second;
 }
 
+// ---------------------------------------------------------------------------
+// fix #10730 (§9 "Value receivers are borrows" / §28.3 / §28.9, v0.361) — the
+// THIRD table: the RECEIVER verdict of a VALUE-SHAPED member — "the member's
+// own body does not let its receiver's runtime-managed payload outlive the
+// call".
+//
+// It rides the same two boundaries as the two masks above, for the same
+// reason. A member call on a by-value RECORD parameter is a READ of that
+// parameter only when the member's body leaves no unowned alias of the
+// receiver's payload behind (`Emitter::isCalleeValueReceiverNonEscaping`,
+// the receiver-mode walk). For a LOCAL member the compiler walks the body;
+// for an IMPORTED member the body is invisible, so the walk cannot answer
+// and every imported member read "escapes" — the caller kept the argument
+// alive for ever, a leak even for a read-only body (issue #10730). The
+// LIBRARY records its own verdict (the codegen publishes it while compiling
+// the module; the metadata builder ships it, §2.5 / §2.6) and the IMPORTER
+// reads it back (the module loader publishes it; the codegen consults it).
+//
+// A member with no recorded verdict — a library compiled before this fix —
+// answers "escapes": the conservative (leak-over-UAF) direction, exactly
+// what the importer answered before.
+//
+// The verdict is a BOOL, not a mask: the question is about the member's
+// RECEIVER, not about one of its parameters.
+// ---------------------------------------------------------------------------
+namespace detail {
+inline std::unordered_map<const bezel::sema::MethodSymbol*, bool>&
+receiverNonEscapeTable() {
+    static std::unordered_map<const bezel::sema::MethodSymbol*, bool> t;
+    return t;
+}
+}  // namespace detail
+
+inline void publishReceiverNonEscape(const bezel::sema::MethodSymbol* ms,
+                                      bool nonEscaping) {
+    if (!ms) return;
+    detail::receiverNonEscapeTable()[ms] = nonEscaping;
+}
+
+inline bool receiverNonEscapeOf(const bezel::sema::MethodSymbol* ms) {
+    if (!ms) return false;
+    auto it = detail::receiverNonEscapeTable().find(ms);
+    return it != detail::receiverNonEscapeTable().end() ? it->second : false;
+}
+
 // fix-forward #9457 (second, §2.5 / §2.6): empty the tables. The driver calls
 // it as each compilation creates its `SemaContext`, BEFORE the module loader
 // publishes the imported masks — so a mask published for a symbol of an
@@ -139,6 +184,7 @@ inline Mask nonEscapeMaskOf(const bezel::sema::MethodSymbol* ms) {
 inline void reset() {
     detail::table().clear();
     detail::nonEscapeTable().clear();
+    detail::receiverNonEscapeTable().clear();
 }
 
 }  // namespace bezel::refstore
