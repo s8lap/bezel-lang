@@ -38799,6 +38799,61 @@ void Emitter::retainAssignedClosureParams(
         }
     };
     for (auto& s : body) scan(s.get());
+    // 2b. fix #10425 (§22.3 / §28.3 / §28.9, v0.361): a by-value
+    //     function-typed parameter named as an `out` (or `ref`) ARGUMENT is a
+    //     WRITE of that parameter too — the closure twin of
+    //     retainAssignedStringParams' own step 2b (fix #5253, §22.3 / §28.9,
+    //     v0.313), which counts the same argument for a `string` parameter.
+    //
+    //     THE RULE. §22.3 (v0.361): a `ref`/`out` argument is an ASSIGNABLE
+    //     LOCATION, and a by-value parameter is one — the callee's store
+    //     replaces the location's value. §28.3 (v0.361) *Function-typed
+    //     holders*: "a location reached through a `ref` or `out` parameter" is
+    //     one of the holders of a function value, so the slot's reference is
+    //     the holder's to give back. §28.9 (v0.361): the function value's
+    //     closure object is released once, when its last holder lets go.
+    //
+    //     THE DEFECT. The uniform protocol (#9543) makes a by-value parameter
+    //     a +0 BORROW of the caller's value ("a parameter is +0"), but the
+    //     store through a function-typed `ref`/`out` formal is a +1-SLOT
+    //     store: it loads the aliased slot's old value, takes a reference to
+    //     the new one and RELEASES the old one (protoRefParamFnStore — "a
+    //     function-typed `ref`/`out` formal aliases a +1 slot whatever the
+    //     callee is"). The +1-slot store therefore gave back a reference the
+    //     borrow never owned: the CALLER's own reference. MEASURED on r30-c1
+    //     (the issue's literal program, 200 iterations, `bezelc
+    //     --sanitize=address`): the closure `Mk` allocated is freed by
+    //     bz_closure_release inside the callee's store, and `main` then reads
+    //     the freed cell — a heap-use-after-free.
+    //
+    //     THE FIX. The frame must OWN the value in a slot it hands to a
+    //     `ref`/`out` argument: the +1 the uniform protocol withholds from a
+    //     parameter is minted here, at bind, and given back at scope end (the
+    //     same discipline an ASSIGNED parameter already gets — step 3 below —
+    //     and the same one the `string` twin got in #5253). The callee's
+    //     release-old then gives back exactly the frame's reference, and the
+    //     value the callee leaves in the slot is the frame's to release.
+    //
+    //     The `ref` spelling is counted too, and it needs no callee-body
+    //     analysis (the string twin's #5275 gate): the promotion is BALANCED
+    //     either way — a callee that never writes leaves the slot's value
+    //     untouched, so the scope-end release gives back the +1 minted here,
+    //     and a callee that writes has its release-old consume that +1 and
+    //     leave the slot owning the new value's reference (the scope-end
+    //     release's share).
+    {
+        std::vector<const ast::IdentifierExpr*> byRef;
+        collectByRefArgIdents(body, byRef);
+        for (const ast::IdentifierExpr* id : byRef)
+            if (sema::Symbol* sym = ctx_.exprSymbol(*id))
+                if (candidates.count(sym)) assigned.insert(sym);
+        std::vector<RefArgSite> refSites;
+        collectRefArgSites(body, refSites);
+        for (const RefArgSite& site : refSites)
+            if (site.id)
+                if (sema::Symbol* sym = ctx_.exprSymbol(*site.id))
+                    if (candidates.count(sym)) assigned.insert(sym);
+    }
     if (assigned.empty()) return;
 
     // 3. Mint the frame's own reference. Emitted in the prologue, where the
