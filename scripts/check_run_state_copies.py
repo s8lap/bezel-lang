@@ -7,7 +7,10 @@ It measures AGREEMENT, not TRUTH. Four copies that are wrong TOGETHER pass it.
 
 WHY THIS EXISTS. A campaign run's state -- its pool size, its end, the id of
 its heartbeat automation, and whether the run gates -- is hand-maintained in
-FOUR prose copies (CLAUDE.md's heartbeat/Gates/Pools bullets,
+FOUR prose copies (CLAUDE.md's heartbeat/Gates/Pools bullets -- DROPPED from
+the manifest 2026-12-16 (R47): CLAUDE.md now states only the standing rule, and
+its per-run directives moved verbatim to the runbook's appendix *CLAUDE.md
+bullets moved 2026-12-16*, so it is no longer a copy of any run's state;
 docs/ops/heartbeat.md's R44 section, master-plan.md §6, and the campaign docs'
 coordinator blocks). Nothing kept them in sync, and the result was measured:
 the SAME false present-tense "there is NO GATE in this run" sentence and the
@@ -167,10 +170,6 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RUN_TAG = "R44"
 
 COPIES = (
-    {"label": "CLAUDE.md",
-     "path": "CLAUDE.md",
-     "kind": "lines",
-     "anchors": ("⇒ %s (" % RUN_TAG,)},
     {"label": "docs/ops/heartbeat.md",
      "path": "docs/ops/heartbeat.md",
      "kind": "section",
@@ -453,15 +452,6 @@ def origin_ancestry(claimed, live):
 # ---------------------------------------------------------------------------
 
 SYNTHETIC = {
-    "CLAUDE.md":
-        "**⇒ R44 (2026-12-04, owner directive): THE RUN'S END IS "
-        "2026-12-07 16:36 NZDT.**\n"
-        "**⇒ R44 (2026-12-05, owner directive): THE GATE ALREADY RAN AND PUSHED "
-        "-- `origin/main` IS NOW `1c2c61064`.** The heartbeat is an "
-        "automation (id `aut_245b6700e001TnKAlB6SmWuLwD`, `expires "
-        "2026-12-07T16:36:00+13:00`).\n"
-        "**⇒ R44 (2026-12-04, owner directive): THIS RUN'S POOL IS **4 MINIMAX "
-        "LANES**.**\n",
     "docs/ops/heartbeat.md":
         "## R44 (2026-12-04 → 2026-12-07)\n"
         "2. **THE GATE ALREADY RAN AND PUSHED.** **`origin/main` IS `1c2c61064`**\n"
@@ -637,7 +627,7 @@ def self_test():
     # TRUE HISTORY must not be flagged: the dated 2026-12-04 answer is kept by
     # the copies as a quotation, and the R38-ext end is a dated historical end.
     history = dict(SYNTHETIC)
-    history["CLAUDE.md"] = history["CLAUDE.md"] + (
+    history["docs/ops/heartbeat.md"] = history["docs/ops/heartbeat.md"] + (
         "**⇒ THE RUN'S END IS 2026-11-07 02:00 NZDT (SATURDAY)** (the R38-ext\n"
         "end; the R44 clause above supersedes it).\n")
     problems, _ = evaluate(synthetic_copies(history), LIVE, synthetic_ancestry)

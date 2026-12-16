@@ -9,7 +9,7 @@ return value:
     equality ("the claimed sha must be a prefix of the live one") test has no
     fixed point: it is green in the window between two pushes and RED on the
     tree the push lands.  Measured with a real `git push` to a bare remote:
-    `OK -- 5 copies agree`, exit 0, before the push; `FAIL ... the copies say
+    `OK -- 4 copies agree`, exit 0, before the push; `FAIL ... the copies say
     `origin/main` is '81555cbab', but the live `origin/main` is 8023e44de...`,
     exit 1, on that same tree after it.  Here the same shape is rebuilt from
     scratch: commit A, then commit B on top of it, the copies claiming A and
@@ -44,12 +44,11 @@ SCRIPTS = HERE.parent.parent                       # scripts/
 CHECK = SCRIPTS / "check_run_state_copies.py"
 CYCLE_SH = SCRIPTS / "gate_full_cycle.sh"
 
-# The five copies the check's manifest names, with the anchor each region is
+# The four copies the check's manifest names (CLAUDE.md dropped 2026-12-16), with the anchor each region is
 # found by.  Kept in step with COPIES in the check itself; the check FAILS
 # CLOSED if a region cannot be found, so a drift here shows up as a failure
 # rather than as a silent pass.
 COPY_FILES = (
-    "CLAUDE.md",
     "docs/ops/heartbeat.md",
     "docs/proposals/papers/master-plan.md",
     "docs/proposals/papers/campaigns/builtin-call-admission.md",
@@ -174,7 +173,7 @@ class RunStateCopyCheckTest(unittest.TestCase):
         rc, out, err = self._run_strict()
         self.assertEqual(rc, 0, "the check went RED on the tree a push lands:"
                                 "\nstdout:\n%s\nstderr:\n%s" % (out, err))
-        self.assertIn("OK -- 5 copies agree", out)
+        self.assertIn("OK -- 4 copies agree", out)
 
     def test_green_when_origin_main_is_the_claimed_commit(self):
         """The equality case, kept as a control so the row above is not read
@@ -206,7 +205,7 @@ class RunStateCopyCheckTest(unittest.TestCase):
         self.assertEqual(rc, 0, "the arm rejected the claimed commit when it IS "
                                 "the live one:\nstdout:\n%s\nstderr:\n%s"
                                 % (out, err))
-        self.assertIn("OK -- 5 copies agree", out)
+        self.assertIn("OK -- 4 copies agree", out)
 
     def test_red_on_a_claimed_commit_that_was_never_pushed(self):
         """A sha this repository does not contain must stay a FAIL."""
