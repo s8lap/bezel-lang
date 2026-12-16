@@ -42949,14 +42949,28 @@ struct StringEscapeWalker {
             // The gate is the record walk's own (`recordFieldReleaseMode`),
             // so the string / dict / grouping / borrowing-Array / choice
             // walks that reuse this walker keep their verdicts unchanged.
+            //
+            // fix #10656 (§22.3 / §9.7 / §28.9, v0.361): the `out` spelling
+            // is the same displacement. §22.3: an `out` argument names an
+            // assignable location and "the callee must assign every `out`
+            // parameter on every normal-completion (return) path"; the
+            // callee's store through a function-typed `out` formal is the
+            // `ref` store (load the old value, store the new, release the
+            // old — protoRefParamFnStore). Read as a read-out, the walk
+            // declined the family's release, the copy `var c := b;` took no
+            // reference of its own, and the callee's release of the
+            // displaced value freed the cell the source still named (#10656:
+            // `var c := b; Mut(out c.F);`, a heap-use-after-free).
+            const bool displacingMod = a.modifier == "ref" ||
+                                       a.modifier == "out";
             if (recordFieldReleaseMode && a.name.empty() &&
-                a.modifier == "ref" && !a.isDiscard && ms &&
+                displacingMod && !a.isDiscard && ms &&
                 i < ms->params.size()) {
                 auto* ps =
                     dynamic_cast<sema::ParameterSymbol*>(ms->params[i]);
                 auto* m =
                     dynamic_cast<const ast::MemberAccessExpr*>(a.value.get());
-                if (ps && ps->modifier == "ref" && m) {
+                if (ps && ps->modifier == a.modifier && m) {
                     const sema::TypeRef* mt = ctx.exprType(*m);
                     sema::Symbol* msym = ctx.exprSymbol(*m);
                     const sema::TypeSymbol* owner = nullptr;
