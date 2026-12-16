@@ -3039,6 +3039,49 @@ private:
     // const, a value).
     TypeSymbol* resolveCasePatternTypeSymbol(
         const std::vector<std::string_view>& parts);
+
+    // §2.7 rule 2 (v0.361): the MODULE-QUALIFIER resolution for a dotted
+    // chain's HEAD — the ONE place that decides whether a chain's first
+    // segment names a module. §2.7 rule 2: "Otherwise, match the longest
+    // dotted prefix of the chain against an imported module's full name (or
+    // the current module's). The remainder then resolves against that
+    // module's public declarations, continuing as in rule 1. A prefix
+    // matching *no* import is an error at `A` (naming the unresolved
+    // segment, ...)".
+    //
+    // Two facts decide the head:
+    //   * the head may BE a module name — an imported module's full name, or
+    //     the current module's own name; or
+    //   * the head may be a PROPER PREFIX of a module name (`A` of the module
+    //     `A.B`), and then the chain must CONTINUE that module's path: the
+    //     chain's second segment must be the module's second segment
+    //     (`A.B.…`), because the REMAINDER resolves against that module's
+    //     public declarations. A prefix that continues no module matches no
+    //     import, and §2.7 rule 2 makes it an error at the head.
+    //
+    // `head` is the chain's first segment, `nextSeg` its second (empty for a
+    // one-segment chain). `chainHead` says whether the head IS a chain head:
+    // §2.7 rule 2 matches a CHAIN's dotted prefix, so a bare name in a value
+    // position is not a module-name prefix at all (#10540 made the current
+    // module's own arm positional; #10638 does the same for an imported
+    // module's proper prefix).
+    //
+    // The EXACT imported-module-name case (`MathLib` in `import MathLib;`) is
+    // the CALLER's: it is a module name in its own right, and whether a BARE
+    // use of one is admitted is a separate question (#10638 leaves it open;
+    // #10540 answered the current module's own name — a bare use is an
+    // "unresolved identifier").
+    struct ModuleQualifierMatch {
+        // The head names a module the chain resolves against.
+        bool namesModule = false;
+        // The head is a proper prefix of a module name — §2.7 rule 2's "a
+        // prefix matching no import is an error at `A`" is about such a head.
+        bool properPrefix = false;
+    };
+    ModuleQualifierMatch matchModuleQualifier(const std::string& head,
+                                               const std::string& nextSeg,
+                                               bool chainHead) const;
+
     // The #5188 different-value-type reject for a pattern already known to
     // name `ts` (record/enum/choice), against the scrutinee's DECLARED type.
     // §35.5 (v0.340, #6726): the qualified twin of the bare-payload-case

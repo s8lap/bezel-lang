@@ -5344,6 +5344,87 @@ TypeSymbol* ExprTC::resolveCasePatternTypeSymbol(
     return nullptr;
 }
 
+// §2.7 rule 2 (v0.361): does the chain CONTINUE the module path `mod` at the
+// segment that follows the head? `head` is the chain's first segment and
+// `nextSeg` the chain's second.
+//
+// The module's own second segment (the one between the first dot and the
+// next) must be the chain's second segment: `A.B.Color` continues the module
+// `A.B` (its second segment is `B`), while `A.Color` does not — the head `A`
+// then matches NO module, and §2.7 rule 2 makes the chain "an error at `A`".
+static bool modulePathContinuesAt(const std::string& mod,
+                                  const std::string& head,
+                                  const std::string& nextSeg) {
+    const std::size_t start = head.size() + 1;
+    const std::size_t dot = mod.find('.', start);
+    const std::size_t len =
+        (dot == std::string::npos ? mod.size() : dot) - start;
+    return std::string_view(mod.data() + start, len) ==
+           std::string_view(nextSeg);
+}
+
+// §2.7 rule 2 (v0.361): the MODULE-QUALIFIER resolution for a dotted chain's
+// HEAD. See the declaration (ExprTypecheck_impl.hpp) for the rule and the
+// POSITION it fixes.
+//
+// This is the ONE place that answers "does this chain's head name a module?",
+// and every position that asks it — an EXPRESSION chain (ExprTypecheck_Exprs.cpp's
+// identifier visitor) and a PATTERN chain — reads it, so the positions cannot
+// drift apart.
+ExprTC::ModuleQualifierMatch ExprTC::matchModuleQualifier(
+        const std::string& head, const std::string& nextSeg,
+        bool chainHead) const {
+    ModuleQualifierMatch out;
+    // The CURRENT MODULE's own full name is a module name too — §2.7 rule 2
+    // matches "an imported module's full name (or the current module's)" —
+    // and the POSITION is the chain-head one: §2.7 rule 2 matches a CHAIN's
+    // dotted prefix, so only a member access's TARGET is a module-name
+    // prefix (#10540). A bare `ModX` in a value position is not a chain and
+    // keeps today's "unresolved identifier `ModX`" rather than becoming a
+    // silently-degraded value.
+    if (chainHead) {
+        if (head == selfModuleName_) {
+            out.namesModule = true;
+            return out;
+        }
+        // A DOTTED own name reaches its head the same way an imported dotted
+        // name does: `A` in `module A.B;` + `A.B.Color`.
+        if (!selfModuleName_.empty() &&
+            selfModuleName_.size() > head.size() &&
+            selfModuleName_.compare(0, head.size(), head) == 0 &&
+            selfModuleName_[head.size()] == '.') {
+            out.properPrefix = true;
+            if (modulePathContinuesAt(selfModuleName_, head, nextSeg)) {
+                out.namesModule = true;
+                return out;
+            }
+        }
+    }
+    // An IMPORTED module's PROPER PREFIX (`A` of the module `A.B`) is a
+    // module-name prefix only while the chain CONTINUES that module's path
+    // (#10626): the chain's second segment decides.
+    for (const std::string& mod : sourceImports_) {
+        if (mod.size() > head.size() &&
+            mod.compare(0, head.size(), head) == 0 &&
+            mod[head.size()] == '.') {
+            out.properPrefix = true;
+            if (chainHead && modulePathContinuesAt(mod, head, nextSeg)) {
+                out.namesModule = true;
+                return out;
+            }
+        }
+    }
+    // EXEMPT: §2.3's always-available module rows (`System`, ...) are module
+    // names in EVERY file, so a chain headed by one matches a module and rule
+    // 2 claims it. The qualified built-in spellings under it
+    // (`System.Console.WriteLine`) are the #4691 family — they resolve to
+    // nothing today — and are out of scope here: this arm must not change
+    // them.
+    if (out.properPrefix && common::isAutoImportedModulePath(head))
+        out.namesModule = true;
+    return out;
+}
+
 void ExprTC::rejectOtherValueTypeNamedPattern(const ast::NamedPattern* np,
                                               const TypeSymbol* ts,
                                               const TypeRef* scrutDecl) {
