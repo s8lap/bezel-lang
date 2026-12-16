@@ -34819,7 +34819,25 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
     {
         const sema::TypeRef* rt = ctx_.exprType(*nm.target);
         const sema::TypeRef* concrete = rt;
-        if (rt && rt->nullable && isBareTypeParamRef(rt)) {
+        // fix #10628 (§14.1 / §9.2 / §7.5, v0.361): the receiver's CONCRETE
+        // type is resolved for a NON-NULLABLE bare type parameter too, not
+        // only for a NULLABLE one.
+        //
+        // The resolution read only a NULLABLE spelling (`rt->nullable &&
+        // isBareTypeParamRef(rt)`), so a receiver typed at a NON-nullable type
+        // parameter (`e: E where E: IGet<string>`, E := `R<string>`) kept the
+        // ERASED `E`: the value-kind test below could not classify it, the
+        // §9.2 devirtualisation to the value type's OWN member never ran, and
+        // the member stayed the INTERFACE's own. The receiver is a VALUE (a
+        // record), not a pointer, so the "fail-fast on non-pointer" guard
+        // below DROPPED the whole `?.` call: it lowered to NOTHING, the
+        // enclosing return degraded to a null behind codegen's #2491 note, and
+        // the program printed "-" where §7.5 requires the member's value
+        // (issue #10628's Repro B). §14.1: a generic body is monomorphized
+        // per instantiation and the type parameter STANDS FOR the concrete
+        // type the instantiation binds it to, so the resolution is the same
+        // one the NULLABLE spelling already used (`resolveTypeParamRef`).
+        if (rt && isBareTypeParamRef(rt)) {
             const sema::TypeRef* c = resolveTypeParamRef(rt);
             if (c && c != rt) concrete = c;
         }
@@ -35094,8 +35112,38 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
         !nullableValueRecv && !recv->getType()->isPointerTy() && recvTy &&
         !recvTy->nullable && calleeThisTy && !calleeThisByPointer &&
         calleeThisTy == recv->getType();
+    // fix #10628 (§7.5 / §26.5 rule 2 / §26.1 / §9.4 / CG29, v0.361): a
+    // NON-NULLABLE VALUE-typed receiver whose member takes `this` by POINTER
+    // — a RECORD (or CHOICE) member.
+    //
+    // §9.4: "In every instance member body of a value kind … `this` binds a
+    // borrow of the receiver value", and §26.1: a record member receives `this`
+    // as the ADDRESS of the by-value receiver (CG29), so the callee's body
+    // reads `this.field` through the record field-access machinery. The
+    // `valueRecv` arm above admits a value-shaped receiver only when the
+    // CALLEE's own `this` IS that value — the `extension` case — so a record
+    // receiver (whose `this` is a POINTER) was NOT admitted, and the
+    // "fail-fast on non-pointer" guard below DROPPED the whole `?.` call: it
+    // lowered to NOTHING, the enclosing store degraded to a zero behind
+    // codegen's #2434 note, and the program printed nothing where the `.`
+    // spelling of the SAME member on the SAME receiver performed the access
+    // (issue #10628).
+    //
+    // §7.5: "`x?.M` returns null if `x` is null; otherwise it performs the
+    // access", and §26.5 rule 2: the member is resolved as `x.M` is. The
+    // receiver here is NOT nullable, so it is never null: the access always
+    // performs and the result is the member's value lifted to nullable. The
+    // receiver is SHAPED the way the `.` spelling shapes it (the CG29 block
+    // below), so the two spellings pass it exactly as each other does.
+    const bool valuePtrRecv =
+        !nullableValueRecv && !recv->getType()->isPointerTy() && recvTy &&
+        !recvTy->nullable && ms->parent &&
+        (ms->parent->kind == ast::TypeDeclKind::Record ||
+         ms->parent->kind == ast::TypeDeclKind::Choice) &&
+        recv->getType()->isStructTy();
     // For a plain reference receiver, fail-fast on non-pointer (old guard).
-    if (!nullableValueRecv && !recv->getType()->isPointerTy() && !valueRecv)
+    if (!nullableValueRecv && !recv->getType()->isPointerTy() &&
+        !valueRecv && !valuePtrRecv)
         return nullptr;
 
     auto* entryBB = builder_.GetInsertBlock();
@@ -35108,7 +35156,7 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
         // hasValue and branch; the value slot is only used when hasValue is true.
         llvm::Value* hasVal = nullablePrimHasValue(recv);  // i1
         builder_.CreateCondBr(hasVal, callBB, endBB);
-    } else if (valueRecv) {
+    } else if (valueRecv || valuePtrRecv) {
         // §7.5 (v0.359): "`x?.M` returns null if `x` is null; otherwise it
         // performs the access." A NON-nullable VALUE receiver is never null —
         // its static type admits no null — so the short-circuit's null arm is
@@ -35116,6 +35164,9 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
         // so the result PHI below keeps its two well-formed CFG edges, exactly
         // as the pointer arm's are; the RESULT is still lifted to the
         // always-nullable form (§7.5: "The result type is always nullable").
+        // The same holds for the RECORD (or CHOICE) receiver admitted by the
+        // `valuePtrRecv` arm (fix #10628): its static type admits no null
+        // either, so the null arm is dead there as well.
         builder_.CreateCondBr(builder_.getInt1(false), endBB, callBB);
     } else {
         llvm::Value* isNull = builder_.CreateICmpEQ(
@@ -35161,7 +35212,18 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
         }
         args.push_back(innerVal);
     } else {
-        args.push_back(recv);
+        // fix #10628 (§26.1 / CG29 / §9.4, v0.361): a RECORD (or CHOICE)
+        // member's `this` is the ADDRESS of the by-value receiver, so the
+        // value is spilled to a stack slot and its ADDRESS passed — the `.`
+        // spelling's OWN shaping (lowerCallDispatch's CG29 block), verbatim,
+        // so the two spellings of ONE access pass the receiver identically.
+        llvm::Value* thisArg = recv;
+        if (valuePtrRecv) {
+            llvm::Value* tmp = entryAlloca(recv->getType());
+            builder_.CreateStore(recv, tmp);
+            thisArg = tmp;
+        }
+        args.push_back(thisArg);
     }
     argExprs.push_back(nullptr);  // receiver has no widening signedness
     // fix #2318 / §22.3: route the argument list through `buildOrderedArgs` —
