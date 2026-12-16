@@ -1,0 +1,255 @@
+cell	family	value_kind	producer	position	flow	class	compile_rc	run_rc	stdout	expected	leak_bytes	leak_allocs	asan	diag
+fv__lam_cap__list__straight	fnval	fn	lam_cap	list	straight	rejected	1			reject	0	0		63:19: unresolved type name `List`
+fv__lam_cap__list__loop	fnval	fn	lam_cap	list	loop	rejected	1			reject	0	0		64:21: unresolved type name `List`
+fv__lam_cap__list__try_before	fnval	fn	lam_cap	list	try_before	rejected	1			reject	0	0		67:21: unresolved type name `List`
+fv__lam_cap__list__try_after	fnval	fn	lam_cap	list	try_after	rejected	1			reject	0	0		64:21: unresolved type name `List`
+fv__lam_cap__list__early_return	fnval	fn	lam_cap	list	early_return	rejected	1			reject	0	0		63:19: unresolved type name `List`
+fv__lam_cap__list__finally	fnval	fn	lam_cap	list	finally	rejected	1			reject	0	0		65:23: unresolved type name `List`
+fv__lam_free__list__straight	fnval	fn	lam_free	list	straight	rejected	1			reject	0	0		63:19: unresolved type name `List`
+fv__lam_free__list__loop	fnval	fn	lam_free	list	loop	rejected	1			reject	0	0		64:21: unresolved type name `List`
+fv__lam_free__list__try_before	fnval	fn	lam_free	list	try_before	rejected	1			reject	0	0		67:21: unresolved type name `List`
+fv__lam_free__list__try_after	fnval	fn	lam_free	list	try_after	rejected	1			reject	0	0		64:21: unresolved type name `List`
+fv__lam_free__list__early_return	fnval	fn	lam_free	list	early_return	rejected	1			reject	0	0		63:19: unresolved type name `List`
+fv__lam_free__list__finally	fnval	fn	lam_free	list	finally	rejected	1			reject	0	0		65:23: unresolved type name `List`
+fv__mref_static__list__straight	fnval	fn	mref_static	list	straight	rejected	1			reject	0	0		63:19: unresolved type name `List`
+fv__mref_static__list__loop	fnval	fn	mref_static	list	loop	rejected	1			reject	0	0		64:21: unresolved type name `List`
+fv__mref_static__list__try_before	fnval	fn	mref_static	list	try_before	rejected	1			reject	0	0		67:21: unresolved type name `List`
+fv__mref_static__list__try_after	fnval	fn	mref_static	list	try_after	rejected	1			reject	0	0		64:21: unresolved type name `List`
+fv__mref_static__list__early_return	fnval	fn	mref_static	list	early_return	rejected	1			reject	0	0		63:19: unresolved type name `List`
+fv__mref_static__list__finally	fnval	fn	mref_static	list	finally	rejected	1			reject	0	0		65:23: unresolved type name `List`
+fv__mref_record__list__straight	fnval	fn	mref_record	list	straight	rejected	1			reject	0	0		64:19: unresolved type name `List`
+fv__mref_record__list__loop	fnval	fn	mref_record	list	loop	rejected	1			reject	0	0		65:21: unresolved type name `List`
+fv__mref_record__list__try_before	fnval	fn	mref_record	list	try_before	rejected	1			reject	0	0		68:21: unresolved type name `List`
+fv__mref_record__list__try_after	fnval	fn	mref_record	list	try_after	rejected	1			reject	0	0		65:21: unresolved type name `List`
+fv__mref_record__list__early_return	fnval	fn	mref_record	list	early_return	rejected	1			reject	0	0		64:19: unresolved type name `List`
+fv__mref_record__list__finally	fnval	fn	mref_record	list	finally	rejected	1			reject	0	0		66:23: unresolved type name `List`
+fv__mref_class__class_field__straight	fnval	fn	mref_class	class_field	straight	rejected	1			reject	0	0		65:5: borrow of `c` stored into a field would outlive its source — `c` is an owned scope-bound local disposed at scope end, and a field of the target object outlives it (§28.3's borrowed-field store r
+fv__mref_class__class_field__loop	fnval	fn	mref_class	class_field	loop	rejected	1			reject	0	0		66:7: borrow of `c` stored into a field would outlive its source — `c` is an owned scope-bound local disposed at scope end, and a field of the target object outlives it (§28.3's borrowed-field store r
+fv__mref_class__class_field__try_before	fnval	fn	mref_class	class_field	try_before	rejected	1			reject	0	0		69:7: borrow of `c` stored into a field would outlive its source — `c` is an owned scope-bound local disposed at scope end, and a field of the target object outlives it (§28.3's borrowed-field store r
+fv__mref_class__class_field__try_after	fnval	fn	mref_class	class_field	try_after	rejected	1			reject	0	0		66:7: borrow of `c` stored into a field would outlive its source — `c` is an owned scope-bound local disposed at scope end, and a field of the target object outlives it (§28.3's borrowed-field store r
+fv__mref_class__class_field__early_return	fnval	fn	mref_class	class_field	early_return	rejected	1			reject	0	0		65:5: borrow of `c` stored into a field would outlive its source — `c` is an owned scope-bound local disposed at scope end, and a field of the target object outlives it (§28.3's borrowed-field store r
+fv__mref_class__class_field__finally	fnval	fn	mref_class	class_field	finally	rejected	1			reject	0	0		67:9: borrow of `c` stored into a field would outlive its source — `c` is an owned scope-bound local disposed at scope end, and a field of the target object outlives it (§28.3's borrowed-field store r
+fv__mref_class__long_field__straight	fnval	fn	mref_class	long_field	straight	rejected	1			reject	0	0		64:5: borrow of `c` stored into a field would outlive its source — `c` is an owned scope-bound local disposed at scope end, and a field of the target object outlives it (§28.3's borrowed-field store r
+fv__mref_class__long_field__loop	fnval	fn	mref_class	long_field	loop	rejected	1			reject	0	0		65:7: borrow of `c` stored into a field would outlive its source — `c` is an owned scope-bound local disposed at scope end, and a field of the target object outlives it (§28.3's borrowed-field store r
+fv__mref_class__long_field__try_before	fnval	fn	mref_class	long_field	try_before	rejected	1			reject	0	0		68:7: borrow of `c` stored into a field would outlive its source — `c` is an owned scope-bound local disposed at scope end, and a field of the target object outlives it (§28.3's borrowed-field store r
+fv__mref_class__long_field__try_after	fnval	fn	mref_class	long_field	try_after	rejected	1			reject	0	0		65:7: borrow of `c` stored into a field would outlive its source — `c` is an owned scope-bound local disposed at scope end, and a field of the target object outlives it (§28.3's borrowed-field store r
+fv__mref_class__long_field__early_return	fnval	fn	mref_class	long_field	early_return	rejected	1			reject	0	0		64:5: borrow of `c` stored into a field would outlive its source — `c` is an owned scope-bound local disposed at scope end, and a field of the target object outlives it (§28.3's borrowed-field store r
+fv__mref_class__long_field__finally	fnval	fn	mref_class	long_field	finally	rejected	1			reject	0	0		66:9: borrow of `c` stored into a field would outlive its source — `c` is an owned scope-bound local disposed at scope end, and a field of the target object outlives it (§28.3's borrowed-field store r
+fv__mref_class__record_field__straight	fnval	fn	mref_class	record_field	straight	rejected	1			reject	0	0		64:24: a capture-bearing function value may not be stored in the record component `F` — it captures `c`, an owned scope-bound local whose source is disposed at the end of its scope, and a component wh
+fv__mref_class__record_field__loop	fnval	fn	mref_class	record_field	loop	rejected	1			reject	0	0		65:26: a capture-bearing function value may not be stored in the record component `F` — it captures `c`, an owned scope-bound local whose source is disposed at the end of its scope, and a component wh
+fv__mref_class__record_field__try_before	fnval	fn	mref_class	record_field	try_before	rejected	1			reject	0	0		68:26: a capture-bearing function value may not be stored in the record component `F` — it captures `c`, an owned scope-bound local whose source is disposed at the end of its scope, and a component wh
+fv__mref_class__record_field__try_after	fnval	fn	mref_class	record_field	try_after	rejected	1			reject	0	0		65:26: a capture-bearing function value may not be stored in the record component `F` — it captures `c`, an owned scope-bound local whose source is disposed at the end of its scope, and a component wh
+fv__mref_class__record_field__early_return	fnval	fn	mref_class	record_field	early_return	rejected	1			reject	0	0		64:24: a capture-bearing function value may not be stored in the record component `F` — it captures `c`, an owned scope-bound local whose source is disposed at the end of its scope, and a component wh
+fv__mref_class__record_field__finally	fnval	fn	mref_class	record_field	finally	rejected	1			reject	0	0		66:28: a capture-bearing function value may not be stored in the record component `F` — it captures `c`, an owned scope-bound local whose source is disposed at the end of its scope, and a component wh
+fv__mref_class__record_field__later_arg_raises	fnval	fn	mref_class	record_field	later_arg_raises	rejected	1			reject	0	0		65:27: a capture-bearing function value may not be stored in the record component `F` — it captures `c`, an owned scope-bound local whose source is disposed at the end of its scope, and a component wh
+fv__mref_class__record_with__straight	fnval	fn	mref_class	record_with	straight	rejected	1			reject	0	0		65:27: a capture-bearing function value may not be stored in the record component `F` — it captures `c`, an owned scope-bound local whose source is disposed at the end of its scope, and a component wh
+fv__mref_class__record_with__loop	fnval	fn	mref_class	record_with	loop	rejected	1			reject	0	0		66:29: a capture-bearing function value may not be stored in the record component `F` — it captures `c`, an owned scope-bound local whose source is disposed at the end of its scope, and a component wh
+fv__mref_class__record_with__try_before	fnval	fn	mref_class	record_with	try_before	rejected	1			reject	0	0		69:29: a capture-bearing function value may not be stored in the record component `F` — it captures `c`, an owned scope-bound local whose source is disposed at the end of its scope, and a component wh
+fv__mref_class__record_with__try_after	fnval	fn	mref_class	record_with	try_after	rejected	1			reject	0	0		66:29: a capture-bearing function value may not be stored in the record component `F` — it captures `c`, an owned scope-bound local whose source is disposed at the end of its scope, and a component wh
+fv__mref_class__record_with__early_return	fnval	fn	mref_class	record_with	early_return	rejected	1			reject	0	0		65:27: a capture-bearing function value may not be stored in the record component `F` — it captures `c`, an owned scope-bound local whose source is disposed at the end of its scope, and a component wh
+fv__mref_class__record_with__finally	fnval	fn	mref_class	record_with	finally	rejected	1			reject	0	0		67:31: a capture-bearing function value may not be stored in the record component `F` — it captures `c`, an owned scope-bound local whose source is disposed at the end of its scope, and a component wh
+fv__mref_class__array_add__straight	fnval	fn	mref_class	array_add	straight	accepted	0			reject	0	0		
+fv__mref_class__array_add__loop	fnval	fn	mref_class	array_add	loop	accepted	0			reject	0	0		
+fv__mref_class__array_add__try_before	fnval	fn	mref_class	array_add	try_before	accepted	0			reject	0	0		
+fv__mref_class__array_add__try_after	fnval	fn	mref_class	array_add	try_after	accepted	0			reject	0	0		
+fv__mref_class__array_add__early_return	fnval	fn	mref_class	array_add	early_return	accepted	0			reject	0	0		
+fv__mref_class__array_add__finally	fnval	fn	mref_class	array_add	finally	accepted	0			reject	0	0		
+fv__mref_class__array_set__straight	fnval	fn	mref_class	array_set	straight	accepted	0			reject	0	0		
+fv__mref_class__array_set__loop	fnval	fn	mref_class	array_set	loop	accepted	0			reject	0	0		
+fv__mref_class__array_set__try_before	fnval	fn	mref_class	array_set	try_before	accepted	0			reject	0	0		
+fv__mref_class__array_set__try_after	fnval	fn	mref_class	array_set	try_after	accepted	0			reject	0	0		
+fv__mref_class__array_set__early_return	fnval	fn	mref_class	array_set	early_return	accepted	0			reject	0	0		
+fv__mref_class__array_set__finally	fnval	fn	mref_class	array_set	finally	accepted	0			reject	0	0		
+fv__mref_class__array_lit__straight	fnval	fn	mref_class	array_lit	straight	accepted	0			reject	0	0		
+fv__mref_class__array_lit__loop	fnval	fn	mref_class	array_lit	loop	accepted	0			reject	0	0		
+fv__mref_class__array_lit__try_before	fnval	fn	mref_class	array_lit	try_before	accepted	0			reject	0	0		
+fv__mref_class__array_lit__try_after	fnval	fn	mref_class	array_lit	try_after	accepted	0			reject	0	0		
+fv__mref_class__array_lit__early_return	fnval	fn	mref_class	array_lit	early_return	accepted	0			reject	0	0		
+fv__mref_class__array_lit__finally	fnval	fn	mref_class	array_lit	finally	accepted	0			reject	0	0		
+fv__mref_class__list__straight	fnval	fn	mref_class	list	straight	rejected	1			reject	0	0		64:19: unresolved type name `List`
+fv__mref_class__list__loop	fnval	fn	mref_class	list	loop	rejected	1			reject	0	0		65:21: unresolved type name `List`
+fv__mref_class__list__try_before	fnval	fn	mref_class	list	try_before	rejected	1			reject	0	0		68:21: unresolved type name `List`
+fv__mref_class__list__try_after	fnval	fn	mref_class	list	try_after	rejected	1			reject	0	0		65:21: unresolved type name `List`
+fv__mref_class__list__early_return	fnval	fn	mref_class	list	early_return	rejected	1			reject	0	0		64:19: unresolved type name `List`
+fv__mref_class__list__finally	fnval	fn	mref_class	list	finally	rejected	1			reject	0	0		66:23: unresolved type name `List`
+fv__mref_class__linkedlist__straight	fnval	fn	mref_class	linkedlist	straight	accepted	0			reject	0	0		
+fv__mref_class__linkedlist__loop	fnval	fn	mref_class	linkedlist	loop	accepted	0			reject	0	0		
+fv__mref_class__linkedlist__try_before	fnval	fn	mref_class	linkedlist	try_before	accepted	0			reject	0	0		
+fv__mref_class__linkedlist__try_after	fnval	fn	mref_class	linkedlist	try_after	accepted	0			reject	0	0		
+fv__mref_class__linkedlist__early_return	fnval	fn	mref_class	linkedlist	early_return	accepted	0			reject	0	0		
+fv__mref_class__linkedlist__finally	fnval	fn	mref_class	linkedlist	finally	accepted	0			reject	0	0		
+fv__mref_class__dict_set__straight	fnval	fn	mref_class	dict_set	straight	accepted	0			reject	0	0		
+fv__mref_class__dict_set__loop	fnval	fn	mref_class	dict_set	loop	accepted	0			reject	0	0		
+fv__mref_class__dict_set__try_before	fnval	fn	mref_class	dict_set	try_before	accepted	0			reject	0	0		
+fv__mref_class__dict_set__try_after	fnval	fn	mref_class	dict_set	try_after	accepted	0			reject	0	0		
+fv__mref_class__dict_set__early_return	fnval	fn	mref_class	dict_set	early_return	accepted	0			reject	0	0		
+fv__mref_class__dict_set__finally	fnval	fn	mref_class	dict_set	finally	accepted	0			reject	0	0		
+fv__mref_class__dict_add__straight	fnval	fn	mref_class	dict_add	straight	accepted	0			reject	0	0		
+fv__mref_class__dict_add__loop	fnval	fn	mref_class	dict_add	loop	accepted	0			reject	0	0		
+fv__mref_class__dict_add__try_before	fnval	fn	mref_class	dict_add	try_before	accepted	0			reject	0	0		
+fv__mref_class__dict_add__try_after	fnval	fn	mref_class	dict_add	try_after	accepted	0			reject	0	0		
+fv__mref_class__dict_add__early_return	fnval	fn	mref_class	dict_add	early_return	accepted	0			reject	0	0		
+fv__mref_class__dict_add__finally	fnval	fn	mref_class	dict_add	finally	accepted	0			reject	0	0		
+fv__mref_class__queue__straight	fnval	fn	mref_class	queue	straight	accepted	0			reject	0	0		
+fv__mref_class__queue__loop	fnval	fn	mref_class	queue	loop	accepted	0			reject	0	0		
+fv__mref_class__queue__try_before	fnval	fn	mref_class	queue	try_before	accepted	0			reject	0	0		
+fv__mref_class__queue__try_after	fnval	fn	mref_class	queue	try_after	accepted	0			reject	0	0		
+fv__mref_class__queue__early_return	fnval	fn	mref_class	queue	early_return	accepted	0			reject	0	0		
+fv__mref_class__queue__finally	fnval	fn	mref_class	queue	finally	accepted	0			reject	0	0		
+fv__mref_class__stack__straight	fnval	fn	mref_class	stack	straight	accepted	0			reject	0	0		
+fv__mref_class__stack__loop	fnval	fn	mref_class	stack	loop	accepted	0			reject	0	0		
+fv__mref_class__stack__try_before	fnval	fn	mref_class	stack	try_before	accepted	0			reject	0	0		
+fv__mref_class__stack__try_after	fnval	fn	mref_class	stack	try_after	accepted	0			reject	0	0		
+fv__mref_class__stack__early_return	fnval	fn	mref_class	stack	early_return	accepted	0			reject	0	0		
+fv__mref_class__stack__finally	fnval	fn	mref_class	stack	finally	accepted	0			reject	0	0		
+fv__mref_class__return__straight	fnval	fn	mref_class	return	straight	rejected	1			reject	0	0		61:12: returned closure captures `c` whose source is disposed at scope end — capturing an owned local does not transfer ownership; the capture is a borrow of the enclosing scope and the returned closu
+fv__mref_class__return__loop	fnval	fn	mref_class	return	loop	rejected	1			reject	0	0		61:12: returned closure captures `c` whose source is disposed at scope end — capturing an owned local does not transfer ownership; the capture is a borrow of the enclosing scope and the returned closu
+fv__mref_class__return__try_before	fnval	fn	mref_class	return	try_before	rejected	1			reject	0	0		61:12: returned closure captures `c` whose source is disposed at scope end — capturing an owned local does not transfer ownership; the capture is a borrow of the enclosing scope and the returned closu
+fv__mref_class__return__try_after	fnval	fn	mref_class	return	try_after	rejected	1			reject	0	0		61:12: returned closure captures `c` whose source is disposed at scope end — capturing an owned local does not transfer ownership; the capture is a borrow of the enclosing scope and the returned closu
+fv__mref_class__return__early_return	fnval	fn	mref_class	return	early_return	rejected	1			reject	0	0		61:12: returned closure captures `c` whose source is disposed at scope end — capturing an owned local does not transfer ownership; the capture is a borrow of the enclosing scope and the returned closu
+fv__mref_class__return__finally	fnval	fn	mref_class	return	finally	rejected	1			reject	0	0		61:12: returned closure captures `c` whose source is disposed at scope end — capturing an owned local does not transfer ownership; the capture is a borrow of the enclosing scope and the returned closu
+fv__mref_class__out__straight	fnval	fn	mref_class	out	straight	rejected	1			reject	0	0		61:5: borrow of `c` written through an out/ref parameter would outlive its source — `c` is an owned scope-bound local disposed at scope end, and the parameter's location lives in the caller's frame, w
+fv__mref_class__out__loop	fnval	fn	mref_class	out	loop	rejected	1			reject	0	0		61:5: borrow of `c` written through an out/ref parameter would outlive its source — `c` is an owned scope-bound local disposed at scope end, and the parameter's location lives in the caller's frame, w
+fv__mref_class__out__try_before	fnval	fn	mref_class	out	try_before	rejected	1			reject	0	0		61:5: borrow of `c` written through an out/ref parameter would outlive its source — `c` is an owned scope-bound local disposed at scope end, and the parameter's location lives in the caller's frame, w
+fv__mref_class__out__try_after	fnval	fn	mref_class	out	try_after	rejected	1			reject	0	0		61:5: borrow of `c` written through an out/ref parameter would outlive its source — `c` is an owned scope-bound local disposed at scope end, and the parameter's location lives in the caller's frame, w
+fv__mref_class__out__early_return	fnval	fn	mref_class	out	early_return	rejected	1			reject	0	0		61:5: borrow of `c` written through an out/ref parameter would outlive its source — `c` is an owned scope-bound local disposed at scope end, and the parameter's location lives in the caller's frame, w
+fv__mref_class__out__finally	fnval	fn	mref_class	out	finally	rejected	1			reject	0	0		61:5: borrow of `c` written through an out/ref parameter would outlive its source — `c` is an owned scope-bound local disposed at scope end, and the parameter's location lives in the caller's frame, w
+fv__lam_obj__class_field__straight	fnval	fn	lam_obj	class_field	straight	rejected	1			reject	0	0		65:5: borrow of `c` stored into a field would outlive its source — `c` is an owned scope-bound local disposed at scope end, and a field of the target object outlives it (§28.3's borrowed-field store r
+fv__lam_obj__class_field__loop	fnval	fn	lam_obj	class_field	loop	rejected	1			reject	0	0		66:7: borrow of `c` stored into a field would outlive its source — `c` is an owned scope-bound local disposed at scope end, and a field of the target object outlives it (§28.3's borrowed-field store r
+fv__lam_obj__class_field__try_before	fnval	fn	lam_obj	class_field	try_before	rejected	1			reject	0	0		69:7: borrow of `c` stored into a field would outlive its source — `c` is an owned scope-bound local disposed at scope end, and a field of the target object outlives it (§28.3's borrowed-field store r
+fv__lam_obj__class_field__try_after	fnval	fn	lam_obj	class_field	try_after	rejected	1			reject	0	0		66:7: borrow of `c` stored into a field would outlive its source — `c` is an owned scope-bound local disposed at scope end, and a field of the target object outlives it (§28.3's borrowed-field store r
+fv__lam_obj__class_field__early_return	fnval	fn	lam_obj	class_field	early_return	rejected	1			reject	0	0		65:5: borrow of `c` stored into a field would outlive its source — `c` is an owned scope-bound local disposed at scope end, and a field of the target object outlives it (§28.3's borrowed-field store r
+fv__lam_obj__class_field__finally	fnval	fn	lam_obj	class_field	finally	rejected	1			reject	0	0		67:9: borrow of `c` stored into a field would outlive its source — `c` is an owned scope-bound local disposed at scope end, and a field of the target object outlives it (§28.3's borrowed-field store r
+fv__lam_obj__long_field__straight	fnval	fn	lam_obj	long_field	straight	rejected	1			reject	0	0		64:5: borrow of `c` stored into a field would outlive its source — `c` is an owned scope-bound local disposed at scope end, and a field of the target object outlives it (§28.3's borrowed-field store r
+fv__lam_obj__long_field__loop	fnval	fn	lam_obj	long_field	loop	rejected	1			reject	0	0		65:7: borrow of `c` stored into a field would outlive its source — `c` is an owned scope-bound local disposed at scope end, and a field of the target object outlives it (§28.3's borrowed-field store r
+fv__lam_obj__long_field__try_before	fnval	fn	lam_obj	long_field	try_before	rejected	1			reject	0	0		68:7: borrow of `c` stored into a field would outlive its source — `c` is an owned scope-bound local disposed at scope end, and a field of the target object outlives it (§28.3's borrowed-field store r
+fv__lam_obj__long_field__try_after	fnval	fn	lam_obj	long_field	try_after	rejected	1			reject	0	0		65:7: borrow of `c` stored into a field would outlive its source — `c` is an owned scope-bound local disposed at scope end, and a field of the target object outlives it (§28.3's borrowed-field store r
+fv__lam_obj__long_field__early_return	fnval	fn	lam_obj	long_field	early_return	rejected	1			reject	0	0		64:5: borrow of `c` stored into a field would outlive its source — `c` is an owned scope-bound local disposed at scope end, and a field of the target object outlives it (§28.3's borrowed-field store r
+fv__lam_obj__long_field__finally	fnval	fn	lam_obj	long_field	finally	rejected	1			reject	0	0		66:9: borrow of `c` stored into a field would outlive its source — `c` is an owned scope-bound local disposed at scope end, and a field of the target object outlives it (§28.3's borrowed-field store r
+fv__lam_obj__record_field__straight	fnval	fn	lam_obj	record_field	straight	rejected	1			reject	0	0		64:36: a capture-bearing function value may not be stored in the record component `F` — it captures `c`, an owned scope-bound local whose source is disposed at the end of its scope, and a component wh
+fv__lam_obj__record_field__loop	fnval	fn	lam_obj	record_field	loop	rejected	1			reject	0	0		65:38: a capture-bearing function value may not be stored in the record component `F` — it captures `c`, an owned scope-bound local whose source is disposed at the end of its scope, and a component wh
+fv__lam_obj__record_field__try_before	fnval	fn	lam_obj	record_field	try_before	rejected	1			reject	0	0		68:38: a capture-bearing function value may not be stored in the record component `F` — it captures `c`, an owned scope-bound local whose source is disposed at the end of its scope, and a component wh
+fv__lam_obj__record_field__try_after	fnval	fn	lam_obj	record_field	try_after	rejected	1			reject	0	0		65:38: a capture-bearing function value may not be stored in the record component `F` — it captures `c`, an owned scope-bound local whose source is disposed at the end of its scope, and a component wh
+fv__lam_obj__record_field__early_return	fnval	fn	lam_obj	record_field	early_return	rejected	1			reject	0	0		64:36: a capture-bearing function value may not be stored in the record component `F` — it captures `c`, an owned scope-bound local whose source is disposed at the end of its scope, and a component wh
+fv__lam_obj__record_field__finally	fnval	fn	lam_obj	record_field	finally	rejected	1			reject	0	0		66:40: a capture-bearing function value may not be stored in the record component `F` — it captures `c`, an owned scope-bound local whose source is disposed at the end of its scope, and a component wh
+fv__lam_obj__record_field__later_arg_raises	fnval	fn	lam_obj	record_field	later_arg_raises	rejected	1			reject	0	0		65:39: a capture-bearing function value may not be stored in the record component `F` — it captures `c`, an owned scope-bound local whose source is disposed at the end of its scope, and a component wh
+fv__lam_obj__record_with__straight	fnval	fn	lam_obj	record_with	straight	rejected	1			reject	0	0		65:39: a capture-bearing function value may not be stored in the record component `F` — it captures `c`, an owned scope-bound local whose source is disposed at the end of its scope, and a component wh
+fv__lam_obj__record_with__loop	fnval	fn	lam_obj	record_with	loop	rejected	1			reject	0	0		66:41: a capture-bearing function value may not be stored in the record component `F` — it captures `c`, an owned scope-bound local whose source is disposed at the end of its scope, and a component wh
+fv__lam_obj__record_with__try_before	fnval	fn	lam_obj	record_with	try_before	rejected	1			reject	0	0		69:41: a capture-bearing function value may not be stored in the record component `F` — it captures `c`, an owned scope-bound local whose source is disposed at the end of its scope, and a component wh
+fv__lam_obj__record_with__try_after	fnval	fn	lam_obj	record_with	try_after	rejected	1			reject	0	0		66:41: a capture-bearing function value may not be stored in the record component `F` — it captures `c`, an owned scope-bound local whose source is disposed at the end of its scope, and a component wh
+fv__lam_obj__record_with__early_return	fnval	fn	lam_obj	record_with	early_return	rejected	1			reject	0	0		65:39: a capture-bearing function value may not be stored in the record component `F` — it captures `c`, an owned scope-bound local whose source is disposed at the end of its scope, and a component wh
+fv__lam_obj__record_with__finally	fnval	fn	lam_obj	record_with	finally	rejected	1			reject	0	0		67:43: a capture-bearing function value may not be stored in the record component `F` — it captures `c`, an owned scope-bound local whose source is disposed at the end of its scope, and a component wh
+fv__lam_obj__array_add__straight	fnval	fn	lam_obj	array_add	straight	accepted	0			reject	0	0		
+fv__lam_obj__array_add__loop	fnval	fn	lam_obj	array_add	loop	accepted	0			reject	0	0		
+fv__lam_obj__array_add__try_before	fnval	fn	lam_obj	array_add	try_before	accepted	0			reject	0	0		
+fv__lam_obj__array_add__try_after	fnval	fn	lam_obj	array_add	try_after	accepted	0			reject	0	0		
+fv__lam_obj__array_add__early_return	fnval	fn	lam_obj	array_add	early_return	accepted	0			reject	0	0		
+fv__lam_obj__array_add__finally	fnval	fn	lam_obj	array_add	finally	accepted	0			reject	0	0		
+fv__lam_obj__array_set__straight	fnval	fn	lam_obj	array_set	straight	accepted	0			reject	0	0		
+fv__lam_obj__array_set__loop	fnval	fn	lam_obj	array_set	loop	accepted	0			reject	0	0		
+fv__lam_obj__array_set__try_before	fnval	fn	lam_obj	array_set	try_before	accepted	0			reject	0	0		
+fv__lam_obj__array_set__try_after	fnval	fn	lam_obj	array_set	try_after	accepted	0			reject	0	0		
+fv__lam_obj__array_set__early_return	fnval	fn	lam_obj	array_set	early_return	accepted	0			reject	0	0		
+fv__lam_obj__array_set__finally	fnval	fn	lam_obj	array_set	finally	accepted	0			reject	0	0		
+fv__lam_obj__array_lit__straight	fnval	fn	lam_obj	array_lit	straight	accepted	0			reject	0	0		
+fv__lam_obj__array_lit__loop	fnval	fn	lam_obj	array_lit	loop	accepted	0			reject	0	0		
+fv__lam_obj__array_lit__try_before	fnval	fn	lam_obj	array_lit	try_before	accepted	0			reject	0	0		
+fv__lam_obj__array_lit__try_after	fnval	fn	lam_obj	array_lit	try_after	accepted	0			reject	0	0		
+fv__lam_obj__array_lit__early_return	fnval	fn	lam_obj	array_lit	early_return	accepted	0			reject	0	0		
+fv__lam_obj__array_lit__finally	fnval	fn	lam_obj	array_lit	finally	accepted	0			reject	0	0		
+fv__lam_obj__list__straight	fnval	fn	lam_obj	list	straight	rejected	1			reject	0	0		64:19: unresolved type name `List`
+fv__lam_obj__list__loop	fnval	fn	lam_obj	list	loop	rejected	1			reject	0	0		65:21: unresolved type name `List`
+fv__lam_obj__list__try_before	fnval	fn	lam_obj	list	try_before	rejected	1			reject	0	0		68:21: unresolved type name `List`
+fv__lam_obj__list__try_after	fnval	fn	lam_obj	list	try_after	rejected	1			reject	0	0		65:21: unresolved type name `List`
+fv__lam_obj__list__early_return	fnval	fn	lam_obj	list	early_return	rejected	1			reject	0	0		64:19: unresolved type name `List`
+fv__lam_obj__list__finally	fnval	fn	lam_obj	list	finally	rejected	1			reject	0	0		66:23: unresolved type name `List`
+fv__lam_obj__linkedlist__straight	fnval	fn	lam_obj	linkedlist	straight	accepted	0			reject	0	0		
+fv__lam_obj__linkedlist__loop	fnval	fn	lam_obj	linkedlist	loop	accepted	0			reject	0	0		
+fv__lam_obj__linkedlist__try_before	fnval	fn	lam_obj	linkedlist	try_before	accepted	0			reject	0	0		
+fv__lam_obj__linkedlist__try_after	fnval	fn	lam_obj	linkedlist	try_after	accepted	0			reject	0	0		
+fv__lam_obj__linkedlist__early_return	fnval	fn	lam_obj	linkedlist	early_return	accepted	0			reject	0	0		
+fv__lam_obj__linkedlist__finally	fnval	fn	lam_obj	linkedlist	finally	accepted	0			reject	0	0		
+fv__lam_obj__dict_set__straight	fnval	fn	lam_obj	dict_set	straight	accepted	0			reject	0	0		
+fv__lam_obj__dict_set__loop	fnval	fn	lam_obj	dict_set	loop	accepted	0			reject	0	0		
+fv__lam_obj__dict_set__try_before	fnval	fn	lam_obj	dict_set	try_before	accepted	0			reject	0	0		
+fv__lam_obj__dict_set__try_after	fnval	fn	lam_obj	dict_set	try_after	accepted	0			reject	0	0		
+fv__lam_obj__dict_set__early_return	fnval	fn	lam_obj	dict_set	early_return	accepted	0			reject	0	0		
+fv__lam_obj__dict_set__finally	fnval	fn	lam_obj	dict_set	finally	accepted	0			reject	0	0		
+fv__lam_obj__dict_add__straight	fnval	fn	lam_obj	dict_add	straight	accepted	0			reject	0	0		
+fv__lam_obj__dict_add__loop	fnval	fn	lam_obj	dict_add	loop	accepted	0			reject	0	0		
+fv__lam_obj__dict_add__try_before	fnval	fn	lam_obj	dict_add	try_before	accepted	0			reject	0	0		
+fv__lam_obj__dict_add__try_after	fnval	fn	lam_obj	dict_add	try_after	accepted	0			reject	0	0		
+fv__lam_obj__dict_add__early_return	fnval	fn	lam_obj	dict_add	early_return	accepted	0			reject	0	0		
+fv__lam_obj__dict_add__finally	fnval	fn	lam_obj	dict_add	finally	accepted	0			reject	0	0		
+fv__lam_obj__queue__straight	fnval	fn	lam_obj	queue	straight	accepted	0			reject	0	0		
+fv__lam_obj__queue__loop	fnval	fn	lam_obj	queue	loop	accepted	0			reject	0	0		
+fv__lam_obj__queue__try_before	fnval	fn	lam_obj	queue	try_before	accepted	0			reject	0	0		
+fv__lam_obj__queue__try_after	fnval	fn	lam_obj	queue	try_after	accepted	0			reject	0	0		
+fv__lam_obj__queue__early_return	fnval	fn	lam_obj	queue	early_return	accepted	0			reject	0	0		
+fv__lam_obj__queue__finally	fnval	fn	lam_obj	queue	finally	accepted	0			reject	0	0		
+fv__lam_obj__stack__straight	fnval	fn	lam_obj	stack	straight	accepted	0			reject	0	0		
+fv__lam_obj__stack__loop	fnval	fn	lam_obj	stack	loop	accepted	0			reject	0	0		
+fv__lam_obj__stack__try_before	fnval	fn	lam_obj	stack	try_before	accepted	0			reject	0	0		
+fv__lam_obj__stack__try_after	fnval	fn	lam_obj	stack	try_after	accepted	0			reject	0	0		
+fv__lam_obj__stack__early_return	fnval	fn	lam_obj	stack	early_return	accepted	0			reject	0	0		
+fv__lam_obj__stack__finally	fnval	fn	lam_obj	stack	finally	accepted	0			reject	0	0		
+fv__lam_obj__return__straight	fnval	fn	lam_obj	return	straight	rejected	1			reject	0	0		61:24: returned closure captures `c` whose source is disposed at scope end — capturing an owned local does not transfer ownership; the capture is a borrow of the enclosing scope and the returned closu
+fv__lam_obj__return__loop	fnval	fn	lam_obj	return	loop	rejected	1			reject	0	0		61:24: returned closure captures `c` whose source is disposed at scope end — capturing an owned local does not transfer ownership; the capture is a borrow of the enclosing scope and the returned closu
+fv__lam_obj__return__try_before	fnval	fn	lam_obj	return	try_before	rejected	1			reject	0	0		61:24: returned closure captures `c` whose source is disposed at scope end — capturing an owned local does not transfer ownership; the capture is a borrow of the enclosing scope and the returned closu
+fv__lam_obj__return__try_after	fnval	fn	lam_obj	return	try_after	rejected	1			reject	0	0		61:24: returned closure captures `c` whose source is disposed at scope end — capturing an owned local does not transfer ownership; the capture is a borrow of the enclosing scope and the returned closu
+fv__lam_obj__return__early_return	fnval	fn	lam_obj	return	early_return	rejected	1			reject	0	0		61:24: returned closure captures `c` whose source is disposed at scope end — capturing an owned local does not transfer ownership; the capture is a borrow of the enclosing scope and the returned closu
+fv__lam_obj__return__finally	fnval	fn	lam_obj	return	finally	rejected	1			reject	0	0		61:24: returned closure captures `c` whose source is disposed at scope end — capturing an owned local does not transfer ownership; the capture is a borrow of the enclosing scope and the returned closu
+fv__lam_obj__out__straight	fnval	fn	lam_obj	out	straight	rejected	1			reject	0	0		61:5: borrow of `c` written through an out/ref parameter would outlive its source — `c` is an owned scope-bound local disposed at scope end, and the parameter's location lives in the caller's frame, w
+fv__lam_obj__out__loop	fnval	fn	lam_obj	out	loop	rejected	1			reject	0	0		61:5: borrow of `c` written through an out/ref parameter would outlive its source — `c` is an owned scope-bound local disposed at scope end, and the parameter's location lives in the caller's frame, w
+fv__lam_obj__out__try_before	fnval	fn	lam_obj	out	try_before	rejected	1			reject	0	0		61:5: borrow of `c` written through an out/ref parameter would outlive its source — `c` is an owned scope-bound local disposed at scope end, and the parameter's location lives in the caller's frame, w
+fv__lam_obj__out__try_after	fnval	fn	lam_obj	out	try_after	rejected	1			reject	0	0		61:5: borrow of `c` written through an out/ref parameter would outlive its source — `c` is an owned scope-bound local disposed at scope end, and the parameter's location lives in the caller's frame, w
+fv__lam_obj__out__early_return	fnval	fn	lam_obj	out	early_return	rejected	1			reject	0	0		61:5: borrow of `c` written through an out/ref parameter would outlive its source — `c` is an owned scope-bound local disposed at scope end, and the parameter's location lives in the caller's frame, w
+fv__lam_obj__out__finally	fnval	fn	lam_obj	out	finally	rejected	1			reject	0	0		61:5: borrow of `c` written through an out/ref parameter would outlive its source — `c` is an owned scope-bound local disposed at scope end, and the parameter's location lives in the caller's frame, w
+fv__call_ret__list__straight	fnval	fn	call_ret	list	straight	rejected	1			reject	0	0		63:19: unresolved type name `List`
+fv__call_ret__list__loop	fnval	fn	call_ret	list	loop	rejected	1			reject	0	0		64:21: unresolved type name `List`
+fv__call_ret__list__try_before	fnval	fn	call_ret	list	try_before	rejected	1			reject	0	0		67:21: unresolved type name `List`
+fv__call_ret__list__try_after	fnval	fn	call_ret	list	try_after	rejected	1			reject	0	0		64:21: unresolved type name `List`
+fv__call_ret__list__early_return	fnval	fn	call_ret	list	early_return	rejected	1			reject	0	0		63:19: unresolved type name `List`
+fv__call_ret__list__finally	fnval	fn	call_ret	list	finally	rejected	1			reject	0	0		65:23: unresolved type name `List`
+fv__field_read__list__straight	fnval	fn	field_read	list	straight	rejected	1			reject	0	0		65:19: unresolved type name `List`
+fv__field_read__list__loop	fnval	fn	field_read	list	loop	rejected	1			reject	0	0		66:21: unresolved type name `List`
+fv__field_read__list__try_before	fnval	fn	field_read	list	try_before	rejected	1			reject	0	0		69:21: unresolved type name `List`
+fv__field_read__list__try_after	fnval	fn	field_read	list	try_after	rejected	1			reject	0	0		66:21: unresolved type name `List`
+fv__field_read__list__early_return	fnval	fn	field_read	list	early_return	rejected	1			reject	0	0		65:19: unresolved type name `List`
+fv__field_read__list__finally	fnval	fn	field_read	list	finally	rejected	1			reject	0	0		67:23: unresolved type name `List`
+fv__prop_read__list__straight	fnval	fn	prop_read	list	straight	rejected	1			reject	0	0		65:19: unresolved type name `List`
+fv__prop_read__list__loop	fnval	fn	prop_read	list	loop	rejected	1			reject	0	0		66:21: unresolved type name `List`
+fv__prop_read__list__try_before	fnval	fn	prop_read	list	try_before	rejected	1			reject	0	0		69:21: unresolved type name `List`
+fv__prop_read__list__try_after	fnval	fn	prop_read	list	try_after	rejected	1			reject	0	0		66:21: unresolved type name `List`
+fv__prop_read__list__early_return	fnval	fn	prop_read	list	early_return	rejected	1			reject	0	0		65:19: unresolved type name `List`
+fv__prop_read__list__finally	fnval	fn	prop_read	list	finally	rejected	1			reject	0	0		67:23: unresolved type name `List`
+fv__coll_read__list__straight	fnval	fn	coll_read	list	straight	rejected	1			reject	0	0		65:19: unresolved type name `List`
+fv__coll_read__list__loop	fnval	fn	coll_read	list	loop	rejected	1			reject	0	0		66:21: unresolved type name `List`
+fv__coll_read__list__try_before	fnval	fn	coll_read	list	try_before	rejected	1			reject	0	0		69:21: unresolved type name `List`
+fv__coll_read__list__try_after	fnval	fn	coll_read	list	try_after	rejected	1			reject	0	0		66:21: unresolved type name `List`
+fv__coll_read__list__early_return	fnval	fn	coll_read	list	early_return	rejected	1			reject	0	0		65:19: unresolved type name `List`
+fv__coll_read__list__finally	fnval	fn	coll_read	list	finally	rejected	1			reject	0	0		67:23: unresolved type name `List`
+fv__coalesce__list__straight	fnval	fn	coalesce	list	straight	rejected	1			reject	0	0		68:19: unresolved type name `List`
+fv__coalesce__list__loop	fnval	fn	coalesce	list	loop	rejected	1			reject	0	0		69:21: unresolved type name `List`
+fv__coalesce__list__try_before	fnval	fn	coalesce	list	try_before	rejected	1			reject	0	0		72:21: unresolved type name `List`
+fv__coalesce__list__try_after	fnval	fn	coalesce	list	try_after	rejected	1			reject	0	0		69:21: unresolved type name `List`
+fv__coalesce__list__early_return	fnval	fn	coalesce	list	early_return	rejected	1			reject	0	0		68:19: unresolved type name `List`
+fv__coalesce__list__finally	fnval	fn	coalesce	list	finally	rejected	1			reject	0	0		70:23: unresolved type name `List`
+fv__case_bind__list__straight	fnval	fn	case_bind	list	straight	rejected	1			reject	0	0		64:19: unresolved type name `List`
+fv__case_bind__list__loop	fnval	fn	case_bind	list	loop	rejected	1			reject	0	0		65:21: unresolved type name `List`
+fv__case_bind__list__try_before	fnval	fn	case_bind	list	try_before	rejected	1			reject	0	0		68:21: unresolved type name `List`
+fv__case_bind__list__try_after	fnval	fn	case_bind	list	try_after	rejected	1			reject	0	0		65:21: unresolved type name `List`
+fv__case_bind__list__early_return	fnval	fn	case_bind	list	early_return	rejected	1			reject	0	0		64:19: unresolved type name `List`
+fv__case_bind__list__finally	fnval	fn	case_bind	list	finally	rejected	1			reject	0	0		66:23: unresolved type name `List`
+fv__generic_T__list__straight	fnval	fn	generic_T	list	straight	rejected	1			reject	0	0		63:19: unresolved type name `List`
+fv__generic_T__list__loop	fnval	fn	generic_T	list	loop	rejected	1			reject	0	0		64:21: unresolved type name `List`
+fv__generic_T__list__try_before	fnval	fn	generic_T	list	try_before	rejected	1			reject	0	0		67:21: unresolved type name `List`
+fv__generic_T__list__try_after	fnval	fn	generic_T	list	try_after	rejected	1			reject	0	0		64:21: unresolved type name `List`
+fv__generic_T__list__early_return	fnval	fn	generic_T	list	early_return	rejected	1			reject	0	0		63:19: unresolved type name `List`
+fv__generic_T__list__finally	fnval	fn	generic_T	list	finally	rejected	1			reject	0	0		65:23: unresolved type name `List`
+fv__generic_T_lam__list__straight	fnval	fn	generic_T_lam	list	straight	rejected	1			reject	0	0		63:19: unresolved type name `List`
+fv__generic_T_lam__list__loop	fnval	fn	generic_T_lam	list	loop	rejected	1			reject	0	0		64:21: unresolved type name `List`
+fv__generic_T_lam__list__try_before	fnval	fn	generic_T_lam	list	try_before	rejected	1			reject	0	0		67:21: unresolved type name `List`
+fv__generic_T_lam__list__try_after	fnval	fn	generic_T_lam	list	try_after	rejected	1			reject	0	0		64:21: unresolved type name `List`
+fv__generic_T_lam__list__early_return	fnval	fn	generic_T_lam	list	early_return	rejected	1			reject	0	0		63:19: unresolved type name `List`
+fv__generic_T_lam__list__finally	fnval	fn	generic_T_lam	list	finally	rejected	1			reject	0	0		65:23: unresolved type name `List`
