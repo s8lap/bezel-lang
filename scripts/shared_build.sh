@@ -65,8 +65,9 @@
 #                                 removes a build a reader holds or one being built
 #
 # Env: BEZEL_SHARED_BUILD_ROOT, BEZEL_SHARED_BUILD_KEEP (4), JOBS (4),
-#      BEZEL_SHARED_BUILD_MIN_TOKENS (6: wait for that many free jobserver
-#      tokens before building, when the jobserver runs; 0 disables),
+#      BEZEL_SHARED_BUILD_MIN_TOKENS (0 = off, the default: build_token.sh
+#      already queues every compile and link on the jobserver; N>0 waits for
+#      N free tokens first, which under a saturated pool can wait forever),
 #      BEZEL_SHARED_BUILD_TEST_BUILDER (TEST-ONLY: a command run instead of the
 #      real cmake configure+build, with SB_TREE/SB_BUILD/SB_SHA in its env).
 #
@@ -82,7 +83,7 @@ SHARED_ROOT="${BEZEL_SHARED_BUILD_ROOT:-/mnt/fast/shared-builds}"
 LOCKS="$SHARED_ROOT/.locks"
 KEEP="${BEZEL_SHARED_BUILD_KEEP:-4}"
 JOBS="${JOBS:-4}"
-MIN_TOKENS="${BEZEL_SHARED_BUILD_MIN_TOKENS:-6}"
+MIN_TOKENS="${BEZEL_SHARED_BUILD_MIN_TOKENS:-0}"
 DEFAULT_REF="${BEZEL_STAGING_REF:-r30-c1}"
 KEY_PATHS=(src tests CMakeLists.txt cmake)
 
