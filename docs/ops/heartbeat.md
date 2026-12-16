@@ -403,3 +403,51 @@ Every tick, in this order - NEVER report-and-stop:
 
 The run ends 2026-12-15 16:00 NZDT (4 pm Tuesday; the owner's 2026-12-14 directive extended R46's end from 01:30 to 16:00 the same day). **⇒ STOP DISPATCHING AT 2026-12-15 11:00 NZDT** - that leaves 5h for the gate, the push, and a fix-forward. ONE gate, near the end, carrying 100+ closures, is the standing cadence - but the heartbeat NEVER launches it: the coordinator does, after the pool is drained, with scripts/gate_and_push.sh, and only after scripts/pregate.sh says READY. **⇒ THE POOL TARGET IS 4, NOT 7 (owner directive 2026-12-14).**
 ```
+
+
+## R47 (2026-12-16 → 2026-12-19) — the #9543-primary instance (6 Claude + 14 MiniMax lanes)
+
+**This instance continues staging ref `r30-c1` from `origin/main` `caba543b5` (R46's pushed tip). The
+owner's directive of 2026-12-16 sets five things; everything else is the standing rule.**
+
+1. **The run ends 2026-12-19 14:00 NZDT** (72 hours from 2026-12-16 ~14:10).
+2. **#9543 (`campaign:uniform-plus-one`) is the PRIMARY campaign again**, un-parking it after R46.
+   R46's parked list (`/var/tmp/bezel-scratch/r46-coord/parked-uniform-plus-one.tsv`) is this run's
+   first review work. Other campaigns fill the remaining slots (*"fill the lanes with bugfixes and
+   features from other campaigns too"*). **This is a deviation from the one-campaign rule, and it is
+   recorded, not hidden.**
+3. **The pool is 6 Claude lanes + 14 MiniMax-M3.1-Flash lanes.** The Claude lanes are harness `Agent`
+   subagents (producers, reviewers and harvest lanes together, with at least one producer). The
+   MiniMax lanes are OpenCode, dispatched with `scripts/lane_dispatch.sh` (via the coordinator's
+   `dispatch_lane.sh` wrapper). Never MiniMax-M4.
+4. **An EASY MiniMax fix may be reviewed by a MiniMax lane, and that verdict is a pick verdict** —
+   the owner's exception to "OpenCode lanes are producers only". Ownership, disposal and #9543
+   soundness reviews stay Claude.
+5. **Fable is allowed for hard fixes** (and remains the rule after two refutations). Economy comes from
+   the model and effort chosen per dispatch, never from a smaller pool.
+
+The gate cadence is the standing one: **ONE gate near the end, carrying 100+ closures**; the
+heartbeat never launches it.
+
+### Paths for this instance
+
+- **Staging:** branch `r30-c1` in `/mnt/fast/worktrees/r28-staging`.
+- **Claims:** `/var/tmp/bezel-scratch/r47-coord/claims.tsv`. **Log:** `STATE.md` there.
+- **Heartbeat:** CronCreate `42ea30df`, `7,27,47 * * * *`, session-only. **The run ends 2026-12-19
+  14:00 NZDT.**
+
+### The prompt, verbatim (R47)
+
+The cron's prompt points at this file's copy:
+
+```
+HEARTBEAT for the R47 Bezel run (staging r30-c1; ends 2026-12-19 14:00 NZDT). STATUS CHECK, THEN REKINDLE THE POOL. Never report-and-stop.
+
+1. STATUS: run `bash /var/tmp/bezel-scratch/r47-coord/hb.sh` (run_status table, MiniMax session reconciliation, newest handbacks/reviews). Read every ACTION line. Read the LAST lines of /var/tmp/bezel-scratch/r47-coord/STATE.md.
+2. COUNT: targets are 6 Claude lanes (harness Agent; producers+reviewers+harvest; at least 1 producer) and 14 MiniMax-M3.1-Flash lanes (OpenCode, via /var/tmp/bezel-scratch/r47-coord/dispatch_lane.sh). A `live` claim is a promise; the measurement is the agent list / running opencode sessions. MiniMax handbacks arrive SILENTLY: a DONE row in hb.sh output means read logs/<lane>.handback.md.
+3. REKINDLE in the same tick, pairs, staggered: (a) a producer's REVIEWER first (Claude for ownership/codegen-soundness/#9543 work; an EASY MiniMax fix may be reviewed by a MiniMax lane, role=reviewing, owner 2026-12-16), (b) #9543 (campaign:uniform-plus-one) producers from reports/triage-9543.md, (c) fillers from other campaigns. Five-source check before every dispatch.
+4. PICKS: only on a final `VERDICT:` line of a non-author review, after the reviewing agent has COMPLETED. scripts/handback_check.sh first; verify the REF; pick with scripts/pick_stage.sh --branch r30-c1 --pool r47 ... ancestor first. Queue accepted reviews' probe dirs for a harvest lane (one per 4-6 picks).
+5. MODELS/EFFORT: economise by choice, not pool size. Sonnet medium for mechanical, Sonnet/Opus high for soundness reviews, Opus for hard fixes, Fable high after two refutations or for design-level #9543 work. MiniMax M3.1 only (never M4). Trailers: exactly one line naming the writing model.
+6. NEVER: launch a gate, push, edit the staging worktree, run the full suite. ONE gate near the end with 100+ closures: stop dispatching producers at 2026-12-19 08:00 NZDT, drain (let lanes finish), then pregate + gate_and_push.
+7. Append a one-line tick summary to STATE.md.
+```
