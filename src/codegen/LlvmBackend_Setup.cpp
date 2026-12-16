@@ -40817,7 +40817,7 @@ struct StringEscapeWalker {
     const std::unordered_set<const ast::AssignmentStmt*>*
         recordDeclareThenAssignSet = nullptr;
 
-    // fix #10660 (§15.1, v0.361): OPT-IN out-flag, set when the walk
+    // fix #10660 / #10255 (§15.1, v0.361): OPT-IN out-flag, set when the walk
     // meets an assignment WRITING the tracked local — the whole local or any
     // place rooted in it (`v := e`, `v[i] := e`, `v[i].F := e`, a compound
     // `op=` on any of them). The declare-then-assign site in
@@ -44801,7 +44801,7 @@ struct StringEscapeWalker {
             expr(ts->value.get(), /*safeRead=*/false); return;
         }
         if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(s)) {
-            // fix #10660: record a write rooted in the tracked local
+            // fix #10660 / #10255: record a write rooted in the tracked local
             // (targetWrittenOut, above). Recording only; the arm below decides.
             if (targetWrittenOut && !(recordDeclareThenAssignSet &&
                                       recordDeclareThenAssignSet->count(as))) {
@@ -63491,10 +63491,11 @@ bool Emitter::isFreshInlineArrayLiteralFactoryCall(
 }
 
 
-// fix #10660 (§28.9, §28.11, §15.1, v0.361): does a call to an
+// fix #10660 / #10255 (§28.9, §28.11, §15.1, v0.361): does a call to an
 // inline-array-returning method hand its caller a BIT COPY of a field the
 // callee does not own on the caller's behalf — `Get(): [2]string => return
-// Tags;`?
+// Tags;` (#10660), `Get(): [2]R => return Rs;` with `record R(Tag: string)`
+// (#10255, the records' embedded strings)?
 //
 // For a `string` element "the array stores references inline" (§15.1), and an
 // inline array without the `owned` marker is copyable (§15.1), so a by-value
@@ -63505,9 +63506,9 @@ bool Emitter::isFreshInlineArrayLiteralFactoryCall(
 // Disposal that `collectInlineArrayStringCallResultReleaseEligible` arms for
 // every non-nullable call result) then gives the field's references back a
 // second time: "refcount over-release (string)" on every call (the #10660
-// repro). Under §28.9 a string's lifetime "is managed by the runtime
-// without user involvement", so the abort is a lowering defect: the caller
-// must not release a result whose slots it never owned.
+// and #10255 repros). Under §28.9 a string's lifetime "is managed by the
+// runtime without user involvement", so the abort is a lowering defect: the
+// caller must not release a result whose slots it never owned.
 //
 // ANSWERS TRUE (the caller declines its release) only for a statically bound
 // local CLASS method — not virtual / abstract / override, not a record,
@@ -63668,14 +63669,13 @@ void Emitter::collectInlineArrayStringCallResultReleaseEligible(
     auto nullableStringElement = [](const sema::TypeRef* tr) {
         return tr && tr->arrayElement && tr->arrayElement->nullable;
     };
-    // fix #10660: the field copy-out decline below applies to a `[N]string`
-    // result (a `[N]string?` result is already gated by the literal-factory
-    // proof above).
-    auto plainStringElement = [](const sema::TypeRef* tr) {
+    // fix #10660 / #10255: the field copy-out decline below applies to every
+    // non-nullable element kind — a `[N]string` result (#10660) and an inline
+    // array of records or choices that embed strings (#10255). A `[N]string?`
+    // result is already gated by the literal-factory proof above.
+    auto nonNullableElement = [](const sema::TypeRef* tr) {
         const sema::TypeRef* el = tr ? tr->arrayElement : nullptr;
-        return el && !el->nullable &&
-               el->kind == sema::TypeRef::Kind::Primitive &&
-               el->primitive == sema::PrimitiveType::String;
+        return el && !el->nullable;
     };
 
     // fix #4296 (§9.7 / §28.3, v0.298): mirrors
@@ -63725,10 +63725,10 @@ void Emitter::collectInlineArrayStringCallResultReleaseEligible(
                         inlineArrayLocalCarriesString(tr) &&
                         !(nullableElem && initCall &&
                           !isFreshInlineArrayLiteralFactoryCall(initCall))) {
-                        // fix #10660: a copy-out of a field is
+                        // fix #10660 / #10255: a copy-out of a field is
                         // declined below unless the walk sees a write.
                         const bool copyOut =
-                            initCall && plainStringElement(tr) &&
+                            initCall && nonNullableElement(tr) &&
                             inlineArrayCallCopiesOutAField(ctx_, initCall, 0);
                         bool written = false;
                         // The escape walk for inline arrays uses the same
@@ -63832,9 +63832,9 @@ void Emitter::collectInlineArrayStringCallResultReleaseEligible(
                     inlineArrayLocalCarriesString(tr) &&
                     !(nullableElem && assignCall &&
                       !isFreshInlineArrayLiteralFactoryCall(assignCall))) {
-                    // fix #10660: as on the initializer side.
+                    // fix #10660 / #10255: as on the initializer side.
                     const bool copyOut =
-                        assignCall && plainStringElement(tr) &&
+                        assignCall && nonNullableElement(tr) &&
                         inlineArrayCallCopiesOutAField(ctx_, assignCall, 0);
                     bool written = false;
                     StringEscapeWalker w{ctx_, static_cast<const void*>(kv.first)};
