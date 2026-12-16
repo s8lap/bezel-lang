@@ -48412,7 +48412,9 @@ bool Emitter::lowerImportedRecordFnPropertyStore(const ast::Expr& target,
         }
         auto* tid = dynamic_cast<const ast::IdentifierExpr*>(ma->target.get());
         const bool thisStore = tid && tid->name == "this";
-        if (thisStore || !isOwnedFnLocalRead(&value))
+        // fix #10525: see the same-module store in lowerStmt.
+        if (thisStore || !isOwnedFnLocalRead(&value) ||
+            !recordFnLocalStoreAliasSafe_.count(ma))
             protoRecordAdopt(v, &value);
     }
     return lowerImportedPropertySetValue(target, v, &value);
@@ -59397,6 +59399,7 @@ void Emitter::collectValueLikeChoiceClosureReleaseEligible(
 
 void Emitter::collectStringReleaseEligible(
         const std::vector<std::unique_ptr<ast::Stmt>>& body) {
+    scanRecordFnLocalStoreAliasSafe(body);  // fix #10525
     stringReleaseEligible_.clear();
     stringBorrowRetainEligible_.clear();
     stringBorrowAll_.clear();

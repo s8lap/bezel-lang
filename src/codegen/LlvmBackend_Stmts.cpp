@@ -3450,8 +3450,22 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                                           tma->target.get())
                                     : nullptr;
                             const bool thisStore = tid && tid->name == "this";
+                            // fix #10525 (§22.3 / §9.7 / §28.9, v0.361): the
+                            // bare alias of a function-typed LOCAL is sound
+                            // only while the record's value cannot outlive the
+                            // local (recordFnLocalStoreAliasSafe_). A record
+                            // reached through a `ref` formal, a record that
+                            // escapes, or a local of a NESTED scope stored
+                            // into an outer record: the local's scope-end
+                            // release freed the cell the component still
+                            // named — MEASURED on r30-c1, #10525's repros:
+                            // a heap-use-after-free. Such a store takes a
+                            // reference of its own; nothing gives it back
+                            // (the record has no registered release), a
+                            // bounded leak, never a dangling cell.
                             if (thisStore ||
-                                !isOwnedFnLocalRead(as->value.get()))
+                                !isOwnedFnLocalRead(as->value.get()) ||
+                                !recordFnLocalStoreAliasSafe_.count(tma))
                                 protoRecordAdopt(rhs, as->value.get());
                         }
                     }

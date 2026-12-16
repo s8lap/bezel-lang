@@ -27633,4 +27633,360 @@ void Emitter::nullOwningLiteralConsumedSlots(
 }
 
 
+
+// fix #10525 (§22.3 / §9.7 / §28.9, v0.361): see the declaration. The scan
+// that decides, per `b.F := gl` store, whether the bare alias the store
+// leaves in a record component that is NOT a counted slot is sound: the
+// record's value must never outlive the function-typed local `gl`, whose
+// own scope-end release frees the cell the component names.
+//
+// The proof is a COUNT, so a shape the walk does not understand can only
+// make it fail (and the store then takes a reference: a leak, never a
+// dangling cell). Sema's own record of every identifier use
+// (`allExprSymbols`) gives each local's TOTAL number of uses; the walk counts
+// the uses it can classify as harmless, and the alias is kept only when the
+// two agree:
+//   * every use of the record local `b` is the receiver of a RECORD member
+//     of function or non-`Object` primitive type (`b.F`, `b.F(1)`,
+//     `b.F := v`, `b.N`), in the same lambda body as `b`'s declaration — so
+//     `b`'s value is never copied, passed, returned, captured or taken by
+//     `ref`, and the record lives exactly as long as `b`'s scope;
+//   * every use of `gl` is a non-writing one (a component store's value,
+//     a call's callee, a plain argument, a declaration's initializer, a
+//     returned value) in the same lambda body — so `gl` is never
+//     reassigned or moved, and the cell it holds is released only at its
+//     scope end;
+//   * `gl` is declared in the block that declares `b`, or in a block
+//     enclosing it — so `gl`'s scope ends no earlier than `b`'s.
+namespace {
+struct RecordFnStoreAliasScan {
+    const sema::SemaContext& ctx;
+    struct DeclInfo {
+        std::vector<int> path;
+        int lambda = 0;
+    };
+    std::unordered_map<const ast::Node*, DeclInfo> decls;
+    std::unordered_map<const ast::Node*, std::size_t> goodRec, goodFn;
+    struct Store {
+        const ast::MemberAccessExpr* target;
+        const ast::Node* rec;
+        const ast::Node* fn;
+        int lambda;
+    };
+    std::vector<Store> stores;
+    std::vector<int> path;
+    int nextBlock = 0;
+    int lambda = 0;
+    int nextLambda = 0;
+    // a plain argument `b` the callee provably keeps nothing of
+    // (Emitter::isCalleeValueParamNonEscaping, the by-value record verdict).
+    std::function<bool(const ast::CallExpr&, size_t)> recArgNonEscaping;
+
+    const sema::LocalSymbol* localOf(const ast::Expr* e) const {
+        auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
+        if (!id) return nullptr;
+        auto* l = dynamic_cast<const sema::LocalSymbol*>(ctx.exprSymbol(*id));
+        return (l && l->decl) ? l : nullptr;
+    }
+    bool inDeclLambda(const sema::LocalSymbol* l) const {
+        auto it = decls.find(l->decl);
+        return it != decls.end() && it->second.lambda == lambda;
+    }
+    // a RECORD member of function or non-`Object` primitive type: reading
+    // or writing it hands out no copy of the record.
+    bool harmlessMember(const ast::MemberAccessExpr* m,
+                        bool* isFn = nullptr) const {
+        sema::Symbol* s = ctx.exprSymbol(*m);
+        const sema::TypeSymbol* owner = nullptr;
+        if (auto* fs = dynamic_cast<sema::FieldSymbol*>(s))
+            owner = fs->parent;
+        else if (s && sema::isAutoPropertyStorageSymbol(s, ctx))
+            if (auto* ms = dynamic_cast<sema::MemberSymbol*>(s))
+                owner = ms->parent;
+        if (!owner || owner->kind != ast::TypeDeclKind::Record) return false;
+        const sema::TypeRef* t = ctx.exprType(*m);
+        if (!t) return false;
+        if (isFn) *isFn = t->kind == sema::TypeRef::Kind::Function;
+        if (t->kind == sema::TypeRef::Kind::Function) return true;
+        return t->kind == sema::TypeRef::Kind::Primitive &&
+               t->primitive != sema::PrimitiveType::Object;
+    }
+    // The record LOCAL whose own storage holds the member `m` names: the
+    // receiver of `m`, or of a chain of RECORD-typed members (`o.inner.F`)
+    // whose storage is the root's own. Null for any other receiver.
+    const sema::LocalSymbol* recordRoot(const ast::MemberAccessExpr* m) const {
+        const ast::Expr* t = m->target.get();
+        while (auto* mm = dynamic_cast<const ast::MemberAccessExpr*>(t)) {
+            sema::Symbol* s = ctx.exprSymbol(*mm);
+            const sema::TypeSymbol* owner = nullptr;
+            if (auto* fs = dynamic_cast<sema::FieldSymbol*>(s))
+                owner = fs->parent;
+            else if (s && sema::isAutoPropertyStorageSymbol(s, ctx))
+                if (auto* ms = dynamic_cast<sema::MemberSymbol*>(s))
+                    owner = ms->parent;
+            const sema::TypeRef* mt = ctx.exprType(*mm);
+            if (!owner || owner->kind != ast::TypeDeclKind::Record || !mt ||
+                mt->nullable || mt->kind != sema::TypeRef::Kind::Named ||
+                !mt->declaration ||
+                mt->declaration->kind != ast::TypeDeclKind::Record)
+                return nullptr;
+            t = mm->target.get();
+        }
+        return localOf(t);
+    }
+    // a non-writing use of a function-typed local in a classified position.
+    bool fnUse(const ast::Expr* e) {
+        const sema::LocalSymbol* l = localOf(e);
+        if (!l || !inDeclLambda(l)) return false;
+        ++goodFn[l->decl];
+        return true;
+    }
+    void block(const std::vector<std::unique_ptr<ast::Stmt>>& b) {
+        path.push_back(++nextBlock);
+        for (auto& s : b) stmt(s.get());
+        path.pop_back();
+    }
+    void declare(const ast::Node* d) {
+        if (d) decls[d] = DeclInfo{path, lambda};
+    }
+    void args(const std::vector<ast::CallArgument>& as,
+              const ast::CallExpr* call = nullptr) {
+        for (size_t i = 0; i < as.size(); ++i) {
+            const ast::CallArgument& a = as[i];
+            if (!a.value) continue;
+            if (a.modifier.empty() && a.name.empty() && call &&
+                recArgNonEscaping)
+                if (const sema::LocalSymbol* l = localOf(a.value.get()))
+                    if (inDeclLambda(l) && recArgNonEscaping(*call, i)) {
+                        ++goodRec[l->decl];
+                        continue;
+                    }
+            if (a.modifier.empty() && fnUse(a.value.get())) continue;
+            expr(a.value.get());
+        }
+    }
+    void expr(const ast::Expr* e) {
+        if (!e) return;
+        if (auto* le = dynamic_cast<const ast::LambdaExpr*>(e)) {
+            const int saved = lambda;
+            lambda = ++nextLambda;
+            path.push_back(++nextBlock);
+            for (auto& st : le->stmts) stmt(st.get());
+            expr(le->exprBody.get());
+            path.pop_back();
+            lambda = saved;
+            return;
+        }
+        if (auto* m = dynamic_cast<const ast::MemberAccessExpr*>(e)) {
+            if (harmlessMember(m))
+                if (const sema::LocalSymbol* l = recordRoot(m))
+                    if (inDeclLambda(l)) {
+                        ++goodRec[l->decl];
+                        return;
+                    }
+            expr(m->target.get());
+            return;
+        }
+        if (auto* m = dynamic_cast<const ast::NullCondMemberExpr*>(e)) {
+            expr(m->target.get()); return; }
+        if (auto* c = dynamic_cast<const ast::CallExpr*>(e)) {
+            if (!fnUse(c->callee.get())) expr(c->callee.get());
+            args(c->args, c);
+            return;
+        }
+        if (auto* c = dynamic_cast<const ast::NullCondCallExpr*>(e)) {
+            expr(c->callee.get());
+            args(c->args);
+            return;
+        }
+        if (auto* ix = dynamic_cast<const ast::IndexExpr*>(e)) {
+            expr(ix->target.get());
+            for (auto& a : ix->indices) expr(a.value.get());
+            return; }
+        if (auto* b = dynamic_cast<const ast::BinaryExpr*>(e)) {
+            expr(b->left.get()); expr(b->right.get()); return; }
+        if (auto* u = dynamic_cast<const ast::UnaryExpr*>(e)) {
+            expr(u->operand.get()); expr(u->replacement.get()); return; }
+        if (auto* p = dynamic_cast<const ast::PostfixBangExpr*>(e)) {
+            expr(p->operand.get()); return; }
+        if (auto* t = dynamic_cast<const ast::TypeTestExpr*>(e)) {
+            expr(t->operand.get()); return; }
+        if (auto* c = dynamic_cast<const ast::ConditionalExpr*>(e)) {
+            expr(c->condition.get()); expr(c->thenValue.get());
+            expr(c->elseValue.get()); return; }
+        if (auto* t = dynamic_cast<const ast::ThrowExpr*>(e)) {
+            expr(t->operand.get()); return; }
+        if (auto* r = dynamic_cast<const ast::RangeExpr*>(e)) {
+            expr(r->lo.get()); expr(r->hi.get()); expr(r->step.get());
+            return; }
+        if (auto* n = dynamic_cast<const ast::NewExpr*>(e)) {
+            args(n->args); return; }
+        if (auto* w = dynamic_cast<const ast::WithExpr*>(e)) {
+            expr(w->source.get());
+            for (auto& a : w->assigns) expr(a.value.get());
+            return; }
+        if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(e)) {
+            for (auto& el : cl->elements) expr(el.get());
+            for (auto& k : cl->keys) expr(k.get());
+            return; }
+        if (auto* is = dynamic_cast<const ast::InterpolatedStringExpr*>(e)) {
+            for (auto& part : is->parts) expr(part.expr.get());
+            return; }
+        if (auto* be = dynamic_cast<const ast::BindExpr*>(e)) {
+            path.push_back(++nextBlock);
+            for (auto& c : be->clauses) stmt(c.get());
+            expr(be->body.get());
+            path.pop_back();
+            return; }
+        if (auto* ce = dynamic_cast<const ast::CaseExpr*>(e)) {
+            expr(ce->scrutinee.get());
+            for (auto& arm : ce->arms) {
+                expr(arm.guard.get());
+                expr(arm.exprBody.get());
+                block(arm.stmts);
+            }
+            return; }
+        // Anything else (an identifier among them) is a use this walk does
+        // not classify: it is not counted, so the count disagrees.
+    }
+    void stmt(const ast::Stmt* s) {
+        if (!s) return;
+        if (auto* ld = dynamic_cast<const ast::LocalDecl*>(s)) {
+            if (!fnUse(ld->initializer.get())) expr(ld->initializer.get());
+            declare(ld);
+            return; }
+        if (auto* lc = dynamic_cast<const ast::LocalConstDecl*>(s)) {
+            if (!fnUse(lc->value.get())) expr(lc->value.get());
+            declare(lc);
+            return; }
+        if (auto* r = dynamic_cast<const ast::ReturnStmt*>(s)) {
+            if (!fnUse(r->value.get())) expr(r->value.get());
+            return; }
+        if (auto* es = dynamic_cast<const ast::ExpressionStmt*>(s)) {
+            expr(es->expr.get()); return; }
+        if (auto* ts = dynamic_cast<const ast::ThrowStmt*>(s)) {
+            expr(ts->value.get()); return; }
+        if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(s)) {
+            auto* tm =
+                dynamic_cast<const ast::MemberAccessExpr*>(as->target.get());
+            bool fnMember = false;
+            const sema::LocalSymbol* rec = tm ? recordRoot(tm) : nullptr;
+            if (as->op == ":=" && tm && rec && inDeclLambda(rec) &&
+                harmlessMember(tm, &fnMember) && fnMember) {
+                ++goodRec[rec->decl];
+                if (const sema::LocalSymbol* fl = localOf(as->value.get());
+                    fl && inDeclLambda(fl)) {
+                    ++goodFn[fl->decl];
+                    stores.push_back({tm, rec->decl, fl->decl, lambda});
+                    return;
+                }
+                expr(as->value.get());
+                return;
+            }
+            expr(as->target.get()); expr(as->value.get()); return; }
+        if (auto* inc = dynamic_cast<const ast::IncrementStmt*>(s)) {
+            expr(inc->target.get()); return; }
+        if (auto* ds = dynamic_cast<const ast::DiscardStmt*>(s)) {
+            expr(ds->value.get()); return; }
+        if (auto* ys = dynamic_cast<const ast::YieldStmt*>(s)) {
+            expr(ys->value.get()); return; }
+        if (auto* is = dynamic_cast<const ast::IfStmt*>(s)) {
+            expr(is->ifBranch.condition.get());
+            block(is->ifBranch.body);
+            for (auto& br : is->elifBranches) {
+                expr(br.condition.get());
+                block(br.body);
+            }
+            block(is->elseBody);
+            return; }
+        if (auto* ws = dynamic_cast<const ast::WhileStmt*>(s)) {
+            expr(ws->condition.get());
+            block(ws->body);
+            return; }
+        if (auto* fs = dynamic_cast<const ast::ForStmt*>(s)) {
+            expr(fs->iterable.get()); expr(fs->withExpr.get());
+            block(fs->body);
+            return; }
+        if (auto* d = dynamic_cast<const ast::DoEndBlock*>(s)) {
+            block(d->body);
+            return; }
+        if (auto* ts = dynamic_cast<const ast::TryStmt*>(s)) {
+            block(ts->body);
+            for (auto& c : ts->catches) {
+                expr(c.guard.get());
+                path.push_back(++nextBlock);
+                stmt(c.body.get());
+                path.pop_back();
+            }
+            block(ts->finallyBody);
+            return; }
+        if (auto* cs = dynamic_cast<const ast::CaseStmt*>(s)) {
+            expr(cs->scrutinee.get());
+            for (auto& arm : cs->arms) {
+                expr(arm.guard.get());
+                expr(arm.exprBody.get());
+                block(arm.stmts);
+            }
+            return; }
+        // Any other statement is not walked: the uses in it are not
+        // counted, so a local used there fails the count.
+    }
+};
+}  // namespace
+
+void Emitter::scanRecordFnLocalStoreAliasSafe(
+        const std::vector<std::unique_ptr<ast::Stmt>>& body) {
+    RecordFnStoreAliasScan scan{ctx_, {}, {}, {}, {}, {}, {}};
+    scan.recArgNonEscaping = [this](const ast::CallExpr& c, size_t i) {
+        for (const ast::CallArgument& a : c.args)
+            if (!a.name.empty()) return false;
+        auto* ms = c.callee ? dynamic_cast<const sema::MethodSymbol*>(
+                                  ctx_.exprSymbol(*c.callee))
+                            : nullptr;
+        if (!ms || ctx_.isImported(ms) || ms->extensionDecl) return false;
+        const sema::TypeRef* at =
+            c.args[i].value ? ctx_.exprType(*c.args[i].value) : nullptr;
+        if (!at || at->kind != sema::TypeRef::Kind::Named ||
+            !at->declaration ||
+            at->declaration->kind != ast::TypeDeclKind::Record)
+            return false;
+        // SEAM-ACCESSOR: a local callee's own declaration (imported ones
+        // are refused above), the body isCalleeValueParamNonEscaping walks.
+        auto* decl = dynamic_cast<const ast::Member*>(ms->decl);
+        return decl && isCalleeValueParamNonEscaping(decl, i);
+    };
+    scan.block(body);
+    if (scan.stores.empty()) return;
+    // Sema's count of every use of the locals the stores name.
+    std::unordered_map<const ast::Node*, std::size_t> total;
+    for (const RecordFnStoreAliasScan::Store& st : scan.stores) {
+        total.emplace(st.rec, 0);
+        total.emplace(st.fn, 0);
+    }
+    for (const auto& entry : ctx_.allExprSymbols()) {
+        if (!dynamic_cast<const ast::IdentifierExpr*>(entry.first)) continue;
+        auto* l = dynamic_cast<const sema::LocalSymbol*>(entry.second);
+        if (!l || !l->decl) continue;
+        auto it = total.find(l->decl);
+        if (it != total.end()) ++it->second;
+    }
+    for (const RecordFnStoreAliasScan::Store& st : scan.stores) {
+        auto r = scan.decls.find(st.rec);
+        auto f = scan.decls.find(st.fn);
+        if (r == scan.decls.end() || f == scan.decls.end()) continue;
+        if (r->second.lambda != st.lambda || f->second.lambda != st.lambda)
+            continue;
+        if (scan.goodRec[st.rec] != total[st.rec] ||
+            scan.goodFn[st.fn] != total[st.fn])
+            continue;
+        const std::vector<int>& fp = f->second.path;
+        const std::vector<int>& rp = r->second.path;
+        if (fp.size() > rp.size() ||
+            !std::equal(fp.begin(), fp.end(), rp.begin()))
+            continue;
+        recordFnLocalStoreAliasSafe_.insert(st.target);
+    }
+}
+
+
 }  // namespace bezel::codegen

@@ -21244,6 +21244,18 @@ private:
     // release for it. The copy is balanced by itself, whatever becomes of the
     // source's registration.
     std::unordered_set<const void*> recordClosureCopyRetain_;
+    // fix #10525 (§22.3 / §9.7 / §28.9, v0.361): the `b.F := gl` stores
+    // (keyed by their TARGET member access) whose bare alias is sound when
+    // `b`'s closure release is NOT registered: the store of a function-typed
+    // LOCAL into such a component takes no reference (the local keeps its own
+    // scope-end release), which is sound only while the record's value cannot
+    // outlive the local. scanRecordFnLocalStoreAliasSafe (LlvmBackend_Assign.cpp)
+    // proves that by a use count; every other such store takes a reference
+    // of its own (a bounded leak, never a dangling cell). A fact of the AST,
+    // so the set is insert-only.
+    std::unordered_set<const ast::Expr*> recordFnLocalStoreAliasSafe_;
+    void scanRecordFnLocalStoreAliasSafe(
+        const std::vector<std::unique_ptr<ast::Stmt>>& body);
     // The copy's type when it can hold those references: the record's own
     // non-nullable type. Null for a copy declared at another type (`B?`,
     // `Object`), which stays a bare borrow.
