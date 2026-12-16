@@ -180,7 +180,36 @@ llvm::Value* Emitter::lowerCoalesce(const ast::BinaryExpr& bin) {
         // against it, exactly as the general path below does.
         if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(
                 bin.right.get())) {
-            const sema::TypeRef* coalTargetTy = ctx_.exprType(bin);
+            // fix #10748 (§15.4 / §7.7, v0.361): the literal's TARGET TYPE is
+            // the one the CONTEXT supplies.
+            //
+            // §15.4: "A collection literal has no standalone type. It is
+            // well-typed only in a context that provides the target type: a
+            // type annotation, or the parameter type of a method call." §7.7:
+            // the DEGENERATE join's result type is the RIGHT operand's type —
+            // and the right operand here is a collection literal, which has no
+            // type of its own, so the CONTEXT (the enclosing target-typed
+            // position) supplies it.
+            //
+            // The type is read from the LITERAL's own type — the channel §15.4
+            // already uses for a lambda's collection-literal body (the sema
+            // propagates the lambda's target return type onto the literal's
+            // exprType) — so the shared "materialize this literal against this
+            // target type" helper (`lowerReturnCollectionLiteral`) builds the
+            // SAME collection the direct-literal initializer builds.
+            //
+            // BEFORE this, the join's own type was read first and the LITERAL
+            // was never consulted: the degenerate join has no type of its own
+            // (the sema's "LHS untyped or null literal — fall back to the RHS
+            // type" leaves it unset, because the RHS — the literal — has no
+            // type), so the target fell back to the LEFT operand's type — the
+            // null literal's polymorphic-null type (`Object?`), which no
+            // collection materializer accepts. The literal did not lower, the
+            // join degraded to a null behind codegen's #2434 note, and the
+            // enclosing store kept a ZERO-initialized value: the program read
+            // `Count` 0 for an array of three elements (issue #10748).
+            const sema::TypeRef* coalTargetTy = ctx_.exprType(*bin.right);
+            if (!coalTargetTy) coalTargetTy = ctx_.exprType(bin);
             if (!coalTargetTy) coalTargetTy = ctx_.exprType(*bin.left);
             if (coalTargetTy) r = lowerReturnCollectionLiteral(cl, coalTargetTy);
         }

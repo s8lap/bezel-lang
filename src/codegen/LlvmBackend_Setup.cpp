@@ -20311,6 +20311,95 @@ static bool collectionLiteralElementsAllFresh(const ast::CollectionLiteralExpr* 
     return true;
 }
 
+// fix #10748 (§15.4 / §7.7 / §28.9 / §28.11, v0.361): the COLLECTION LITERAL
+// of a DEGENERATE `??` initializer — `null ?? [1, 2, 3]`.
+//
+// §15.4: a collection literal has no standalone type; §7.7: the DEGENERATE
+// join's result type is the RIGHT operand's type. So the literal inside the
+// degenerate `??` IS the local's initializer's collection literal, and the
+// local solely owns its backing exactly as it does for a DIRECT literal
+// (`var xs: Array<T> := [ ... ]`, #1871) — the scope-end reclaim must fire
+// for BOTH shapes, or the backing (spine + data) leaks.
+//
+// The DEGENERATE join is the shape whose LEFT arm is statically null: the
+// left is never null, so the join has exactly one reachable arm and the
+// result IS the right operand's value (§7.7's typing, #9575's degenerate
+// path). A `??` whose left arm is a VALUE keeps its own target type — the
+// left operand's type `T` (§7.7) — and is NOT this shape.
+//
+// The chain: a degenerate join's right operand may be ANOTHER degenerate join
+// (`null ?? (null ?? [1, 2, 3])`), and §7.7's "the result type is the right
+// operand's type" carries the CONTEXT's target type down the chain to the
+// literal at its end. The walk descends ONLY through degenerate joins: a
+// general join (a typed left arm) has a target type of its own, and the
+// general path materializes its literal against it.
+const ast::CollectionLiteralExpr* degenerateCoalesceCollectionLiteral(
+    const ast::Expr* init) {
+    const ast::Expr* e = init;
+    while (e) {
+        const auto* bin = dynamic_cast<const ast::BinaryExpr*>(e);
+        if (!bin || bin->op != "??") return nullptr;
+        if (!bin->left ||
+            !dynamic_cast<const ast::NullLiteralExpr*>(bin->left.get()))
+            return nullptr;
+        if (auto* lit =
+                dynamic_cast<const ast::CollectionLiteralExpr*>(bin->right.get()))
+            return lit;
+        // descend into the right operand — only if it is itself a `??`
+        e = dynamic_cast<const ast::BinaryExpr*>(bin->right.get())
+                ? bin->right.get()
+                : nullptr;
+    }
+    return nullptr;
+}
+
+// fix #10748 (§15.4 / §7.7, v0.361): the collection literal of a local's
+// initializer — the literal ITSELF, or the literal inside a degenerate `??`
+// (the twin of `degenerateCoalesceCollectionLiteral` above). ONE recognizer
+// for both shapes, so the disposal-eligibility predicates
+// (`isBorrowingArrayLiteralLocal` / `isBorrowingSetLiteralLocal` /
+// `isBorrowingDictLiteralLocal`) and the literal-tree candidates cannot drift
+// on which shapes they admit.
+const ast::CollectionLiteralExpr* localInitCollectionLiteral(
+    const ast::Expr* init) {
+    if (!init) return nullptr;
+    if (auto* lit = dynamic_cast<const ast::CollectionLiteralExpr*>(init))
+        return lit;
+    return degenerateCoalesceCollectionLiteral(init);
+}
+
+// fix #10748 (§15.4 / §7.7, v0.361): supply the CONTEXTUAL target type of a
+// COLLECTION LITERAL that is the RIGHT operand of a DEGENERATE `??` — the
+// `null ?? [1, 2, 3]` shape.
+//
+// §15.4: "A collection literal has no standalone type. It is well-typed only
+// in a context that provides the target type: a type annotation, or the
+// parameter type of a method call." §7.7: the degenerate join's result type
+// is the RIGHT operand's type — and a collection literal has none of its own,
+// so the CONTEXT supplies it.
+//
+// The type is supplied ON THE LITERAL's own type — the channel §15.4 already
+// uses for a lambda's collection-literal body (the sema propagates the
+// lambda's target return type onto the literal's exprType) — so the shared
+// "materialize this literal against this target type" helper
+// (`lowerReturnCollectionLiteral`, reached through `lowerCoalesce`'s
+// degenerate arm) builds the SAME collection the direct-literal initializer
+// builds, against the SAME target type.
+//
+// The DEGENERATE join is the shape whose LEFT arm is statically null: the
+// left is never null, so the join has exactly one reachable arm and the
+// result IS the right operand's value (§7.7's typing, and #9575's degenerate
+// path). A `??` whose left arm is a VALUE keeps its own target type — the
+// left operand's type `T` (§7.7) — and is NOT this shape.
+void supplyCoalesceCollectionLiteralTarget(sema::SemaContext& ctx,
+                                           const ast::Expr* expr,
+                                           sema::TypeRef* targetTy) {
+    if (!targetTy) return;
+    auto* cl = degenerateCoalesceCollectionLiteral(expr);
+    if (!cl) return;
+    ctx.setExprType(cl, targetTy);
+}
+
 void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
                     const ast::Type* declType) {
     // §27.5 / §28.9 (#969): record this local's block-nesting depth so the
@@ -21079,6 +21168,29 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
     // rejects it as an owned production), so no const local reaches here.
     const auto* storedGroupBy = dynamic_cast<const ast::LocalDecl*>(declNode);
     if (storedGroupBy && !isGroupByCall(init)) storedGroupBy = nullptr;
+    // fix #10748 (§15.4 / §7.7, v0.361): a COLLECTION LITERAL as the RIGHT
+    // operand of a DEGENERATE `??` (`null ?? [1, 2, 3]`) takes its target
+    // type from THIS position — the local's declared type.
+    //
+    // §15.4: "A collection literal has no standalone type. It is well-typed
+    // only in a context that provides the target type: a type annotation, or
+    // the parameter type of a method call" — and a local declaration's
+    // annotation is such a context. §7.7: the degenerate join's result type
+    // is the RIGHT operand's type, and the right operand is a literal with no
+    // type of its own, so the CONTEXT supplies it.
+    //
+    // The supply happens HERE, before the initializer is lowered, so the
+    // shared "materialize this literal against this target type" helper
+    // (`lowerReturnCollectionLiteral`, reached through `lowerCoalesce`'s
+    // degenerate arm) builds the SAME collection the direct-literal
+    // initializer builds — against the SAME target type. Without it the
+    // literal did not lower at all: the join degraded to a null behind
+    // codegen's #2434 note and the local kept a ZERO-initialized value, so
+    // `var b: Array<int> := null ?? [1, 2, 3];` read `b.Count` 0 where §7.7
+    // and §15.4 require 3 (issue #10748).
+    if (declType && init)
+        supplyCoalesceCollectionLiteralTarget(ctx_, init,
+                                               ctx_.resolvedType(*declType));
     llvm::Value* v =
         storedGroupBy
             ? lowerGroupByMaterialize(*static_cast<const ast::CallExpr*>(init),
@@ -23035,6 +23147,41 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
             d.collectionElemDisposer = functionElementReleaseThunk();
         }
         disposeStack_.back().push_back(d);
+    }
+    // fix #10748 (§28.9 / §28.11 / §15.4, v0.361): the SET and DICTIONARY
+    // literal families' scope-end reclaim, on the path the DEGENERATE `??`
+    // shape reaches — the general path.
+    //
+    // A borrowing `Set<T>` / `Dictionary<K,V>` literal local's backing is
+    // "reclaimed with the instance" (§28.9 / §28.11), and the reclaim is
+    // registered by the DIRECT-literal arm above (its own early-return path).
+    // The `??` shape (`var s: Set<int> := null ?? [1, 2, 3];`) reaches this
+    // general path instead, so the reclaim was never registered there and the
+    // dict-backed backing (the bz_dict_t + its entries) leaked on every
+    // iteration — the same defect #2142 / #2143 found for the direct form.
+    //
+    // `buildCollectionTempDisposal` derives the correct `bz_dict_free` wiring
+    // (including the `Set<string>` dictStringKeys +1 release) from the
+    // declared type — the SAME helper the direct-literal arm uses, so the two
+    // paths cannot drift.
+    if (v && !disposeStack_.empty() && declType) {
+        LocalDeclInitView declView10748 = localDeclInitView(declNode);
+        const sema::TypeRef* collTy10748 =
+            declView10748.type ? ctx_.resolvedType(*declView10748.type)
+                                : nullptr;
+        if (collTy10748) {
+            if (currentFn_ == setLiteralFreeEligibleFn_ &&
+                setLiteralFreeEligible_.count(
+                    static_cast<const void*>(declNode))) {
+                disposeStack_.back().push_back(
+                    buildCollectionTempDisposal(slot, collTy10748));
+            } else if (currentFn_ == dictLiteralFreeEligibleFn_ &&
+                       dictLiteralFreeEligible_.count(
+                           static_cast<const void*>(declNode))) {
+                disposeStack_.back().push_back(
+                    buildCollectionTempDisposal(slot, collTy10748));
+            }
+        }
     }
     // fix #4308 sibling: a plain `var arr := xs.GroupBy(sel).ToArray()` proven
     // non-escaping holds the SOLE reference to the OWNING bz_array_t
@@ -66273,8 +66420,12 @@ void Emitter::collectBorrowingArrayFreeEligible(
             // and the using form's root disposal comes from
             // registerUsingDisposal rather than the eligibility sets.
             if (v.type) {
-                if (auto* lit = dynamic_cast<const ast::CollectionLiteralExpr*>(
-                        v.init)) {
+                // fix #10748 (§15.4 / §7.7 / §28.9 / §28.11, v0.361): the
+                // literal may be inside a DEGENERATE `??` (`null ?? [ ... ]`)
+                // — the ONE recognizer, `localInitCollectionLiteral`, so the
+                // literal-tree (#2660) and flat-value (#5106) candidacies see
+                // the same shapes the flat recognizers do.
+                if (auto* lit = localInitCollectionLiteral(v.init)) {
                     if (const sema::TypeRef* rt = ctx_.resolvedType(*v.type))
                         if (isLiteralTreeAggregate(lit, rt))
                             aggregateCandidates.push_back(node);
@@ -66869,8 +67020,13 @@ bool Emitter::isBorrowingArrayLiteralLocal(const LocalDeclInitView& view) {
     // linked-list families stay out.
     const std::string_view head = builtinTypeName(rt);
     if (head != "Array" && head != "Stack" && head != "Queue") return false;
-    auto* lit = dynamic_cast<const ast::CollectionLiteralExpr*>(
-        view.init);
+    // fix #10748 (§15.4 / §7.7 / §28.9 / §28.11, v0.361): the literal may be
+    // inside a DEGENERATE `??` (`var xs: Array<T> := null ?? [ ... ]`) — the
+    // join's right operand IS the literal (§7.7), so the local owns its
+    // backing exactly as it does for a DIRECT literal. Without this the
+    // scope-end reclaim never fired for the `??` shape and the backing
+    // (spine + data) leaked on every iteration.
+    auto* lit = localInitCollectionLiteral(view.init);
     if (!lit || lit->isDict) return false;
     // Backing-only element policy gate (same disposer the reclaim block derives):
     // a null per-element disposer AND not a runtime-managed NON-string element
@@ -66924,8 +67080,10 @@ bool Emitter::isBorrowingSetLiteralLocal(const LocalDeclInitView& view) const {
     if (!rt || rt->kind != sema::TypeRef::Kind::Named || rt->declaration)
         return false;
     if (builtinTypeName(rt) != "Set") return false;
-    auto* lit = dynamic_cast<const ast::CollectionLiteralExpr*>(
-        view.init);
+    // fix #10748 (§15.4 / §7.7 / §28.9 / §28.11, v0.361): the literal may be
+    // inside a DEGENERATE `??` — see `isBorrowingArrayLiteralLocal`'s twin
+    // note (the ONE recognizer, `localInitCollectionLiteral`).
+    auto* lit = localInitCollectionLiteral(view.init);
     if (!lit || lit->isDict) return false;
     return true;
 }
@@ -66949,8 +67107,10 @@ bool Emitter::isBorrowingDictLiteralLocal(const LocalDeclInitView& view) const {
     if (!rt || rt->kind != sema::TypeRef::Kind::Named || rt->declaration)
         return false;
     if (builtinTypeName(rt) != "Dictionary") return false;
-    auto* lit = dynamic_cast<const ast::CollectionLiteralExpr*>(
-        view.init);
+    // fix #10748 (§15.4 / §7.7 / §28.9 / §28.11, v0.361): the literal may be
+    // inside a DEGENERATE `??` — see `isBorrowingArrayLiteralLocal`'s twin
+    // note (the ONE recognizer, `localInitCollectionLiteral`).
+    auto* lit = localInitCollectionLiteral(view.init);
     if (!lit) return false;
     bool emptyLiteral = lit->keys.empty() && lit->elements.empty();
     if (!lit->isDict && !emptyLiteral) return false;
