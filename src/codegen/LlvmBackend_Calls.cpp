@@ -18292,8 +18292,42 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             llvm::StructType* dst = decimalStructType();
             const auto& mname = ma->member;
 
+            // fix #10683 (spec §7.2 / §7.4 / §22.6 / §4.4, stdlib §9.3,
+            // v0.361): the PAYLOAD of a NULLABLE `decimal`, taken out of its
+            // §7.2 tagged carrier `{i8 hasValue; %bz.decimal}`.
+            //
+            // THE DEFECT. A `decimal?` is a nullable VALUE type (§7.2): it
+            // lowers to that carrier, and a §7.4-narrowed read of it is still
+            // the carrier (§22.6: "a read of a binding §7.4 has narrowed
+            // non-null is of its non-nullable type" — the TYPE, not the
+            // storage). This arm stored the carrier's BYTES into the
+            // `%bz.decimal`-typed slot the runtime's by-pointer ABI takes: a
+            // 20-byte store into a 16-byte slot (an ASan stack-buffer-overflow,
+            // MEASURED) and, worse, `bz_decimal_cmp` read the carrier's TAG
+            // byte as part of the 96-bit mantissa — so `d.CompareTo(x)` over
+            // `d: decimal?` answered the ordering of "384.1" against `x`
+            // instead of "1.5" against `x` (issue #10683), and `d.Round(0)`
+            // answered a garbage number. The ARGUMENT had the same shape: an
+            // `x: decimal?` argument was compared as its carrier, so the
+            // ordering was the carrier's bytes', not the value's.
+            //
+            // THE FIX. Take the carrier's payload out before the store, exactly
+            // as the `Guid` arm of this same file does (fix #7342, stdlib
+            // §2.6): the runtime wants the VALUE, not the carrier. The
+            // extraction is sound because §7.4's member-access gate
+            // (ExprTC::resolveMemberAccess) refuses an UN-narrowed nullable
+            // receiver for every member, so a `decimal?` receiver that reaches
+            // this arm holds a value.
+            auto decimalPayload = [&](llvm::Value* v, const sema::TypeRef* ty) {
+                if (!v || !ty || !isNullableValueTy(ty)) return v;
+                llvm::StructType* carrier = nullableValueStructTy(ty);
+                if (v->getType() != carrier) return v;
+                return nullablePrimValue(v);
+            };
+
             llvm::Value* recvVal = lowerExpr(*ma->target);
             if (!recvVal) return nullptr;
+            recvVal = decimalPayload(recvVal, recvTy);
             // Store receiver into an alloca for pass-by-ptr calls.
             llvm::AllocaInst* slot = entryAlloca(dst);
             builder_.CreateStore(recvVal, slot);
@@ -18328,6 +18362,10 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             if (mname == "CompareTo" && call.args.size() == 1 && call.args[0].value) {
                 llvm::Value* other = lowerExpr(*call.args[0].value);
                 if (!other) return nullptr;
+                // fix #10683 (§7.2 / §22.6, stdlib §9.3): the ARGUMENT is read
+                // the same way the receiver is — a narrowed `decimal?` argument
+                // is the tagged carrier, and the comparison wants the payload.
+                other = decimalPayload(other, ctx_.exprType(*call.args[0].value));
                 llvm::AllocaInst* oSlot = entryAlloca(dst);
                 builder_.CreateStore(other, oSlot);
                 auto* fn = declareC("bz_decimal_cmp", i32(), {ptrTy(), ptrTy()});
