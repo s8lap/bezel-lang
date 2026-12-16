@@ -1,0 +1,187 @@
+# ownership_machinery.baseline - the ratchet for the ownership
+# machinery of src/codegen (issue #9543, the uniform-ownership
+# campaign; the design note's §1.1/§1.6 inventory).
+#
+# Regenerate with scripts/check_ownership_machinery.py --update.
+# --update REFUSES to raise a count: landing a rise takes a
+# deliberate --force and a reason in the commit body.
+#
+# ⚠ THE BASELINE IS A CEILING, NOT AN EXACT VALUE.  A counter below
+# its baseline is GREEN here (a fall is the desired direction), and
+# the checker prints the --update hint so the fall is banked.  Only
+# a RISE is RED.
+#
+# ⚠ RE-BANK ON THE MERGED TREE.  These counts describe ONE tree.
+# Lanes in flight against the same base may have added machinery, so
+# the INTEGRATOR re-banks this file at gate time on the merged tree.
+# A baseline that names a tree which no longer exists measures the
+# wrong thing.
+#
+# predicates                distinct ownership-DECIDING identifiers
+# walkers                   distinct ownership-ANALYSIS types
+# raw_sites                 raw runtime retain/release mentions in
+#                           src/codegen/*.cpp (string literals kept:
+#                           a declareC("bz_string_release", ...) IS
+#                           the raw site)
+# wrapper_sites             ownership-wrapper CALLS (the wrappers'
+#                           own declarations excluded)
+# disposal_rc_registrations Disposal rc-flag registration sites
+# eligible_sets             distinct *Eligible_ state members
+# legacy_guards             LegacyOwnership guards (the campaign's
+#                           migration guard; may rise ONLY with a
+#                           fall in wrapper_sites)
+
+predicates = 72
+walkers = 11
+raw_sites = 37
+wrapper_sites = 547
+disposal_rc_registrations = 81
+eligible_sets = 26
+legacy_guards = 0
+
+[predicate_names]
+collectBoxReleaseEligible = 4
+collectClosureReleaseEligible = 17
+collectInlineArrayStringCallResultReleaseEligible = 3
+collectObjectStringReleaseEligible = 6
+collectRecordCallResultReleaseEligible = 3
+collectStringReleaseEligible = 18
+collectValueLikeChoiceCallResultReleaseEligible = 3
+collectValueLikeChoiceClosureReleaseEligible = 3
+isAllBorrowConditionalOverFormal = 2
+isAllBorrowedClosureJoin = 2
+isAsyncCallBoundedArgPosition = 3
+isBorrowedClosureArm = 3
+isBorrowedClosureCaseJoin = 2
+isBorrowedClosureOperand = 5
+isBorrowedClosureRead = 9
+isBorrowedFn = 6
+isBorrowingArrayHead = 2
+isBorrowingArrayLiteralLocal = 3
+isBorrowingBuiltinCollection = 2
+isBorrowingColl = 3
+isBorrowingDictLiteralLocal = 3
+isBorrowingListIface = 2
+isBorrowingListInterfaceName = 7
+isBorrowingNodeColl = 3
+isBorrowingSetLiteralLocal = 3
+isBorrowingSetRecv = 4
+isBoxBorrowPinSource = 6
+isBuiltinCollectionElementBorrowCall = 4
+isCallBoundedClosureArgPosition = 5
+isCalleeParamNonEscaping = 14
+isCalleeValueParamNonEscaping = 10
+isCalleeValueReceiverNonEscaping = 7
+isClosureSlotProducer = 6
+isConsoleNonRetainingArg = 5
+isConsoleNonRetainingStringArg = 2
+isDrainedEntryOwnedProducer = 4
+isFreshBorrowingArrayMaterializerLocal = 3
+isFreshChoiceCaseConstruction = 5
+isFreshClosureCellArg = 3
+isFreshDictEntryCtorLocal = 4
+isFreshDictEntryKeyReleaseTerminalLocal = 5
+isFreshDictEntryValueReleaseTerminalLocal = 3
+isFreshGroupByToArrayExpr = 4
+isFreshGroupByToArrayLocal = 3
+isFreshGroupingTerminalLocal = 3
+isFreshInlineArrayLiteralFactoryCall = 4
+isFreshOwnedArrayMaterializerMember = 2
+isFreshOwnedClassArgProducer = 4
+isFreshOwnedClassProducer = 35
+isFreshOwnerlessArrayMaterializerExpr = 10
+isFreshOwnerlessDictMaterializerExpr = 5
+isFreshRecordConstructionOfExactType = 17
+isFreshStringMember = 4
+isFreshTakeCurrentArrayBackedSetLocal = 3
+isFreshTakeCurrentBuiltinArrayLocal = 3
+isFreshTakeCurrentDictBackedLocal = 3
+isFreshTempStringFieldRead = 4
+isFreshValue = 4
+isMixedConditionalBorrowArm = 3
+isNonEscaping = 6
+isNonEscapingCallArg = 3
+isOrderedBorrowCallResult = 3
+isPlusOneBoxProducer = 7
+isPlusOneClosureProducer = 70
+isPlusOneClosureProducerPeelingBang = 3
+isPlusOneStringProducer = 184
+isPlusOneStringProducerUnder = 5
+isProducer = 22
+isProducerClosureOperand = 5
+isProvablyFreshRecordFactoryMethod = 9
+isSequenceEqualSpanNonRetainingArg = 2
+isUnboundOwnedBorrowingArrayCallExpr = 7
+
+[walker_names]
+BoxEscapeWalker = 1
+ClosureEscapeWalker = 1
+ClosureSlotPolicy = 1
+DynFnvalUseWalk = 1
+FormalInvocationOnlyWalk = 1
+ParamEscapeWalker = 1
+RefFormalMayWriteWalk = 1
+StringEscapeWalker = 1
+StringSlotPolicy = 1
+ThisStringEscapeWalker = 1
+ValueParamEscapeWalker = 1
+
+[eligible_set_names]
+borrowingArrayFreeEligible_ = 18
+boxReleaseEligible_ = 11
+cellFreeEligible_ = 43
+classCallResultWithRecordFieldEligible_ = 8
+closureBorrowRetainEligible_ = 13
+closureOutVarReleaseEligible_ = 5
+closureReleaseEligible_ = 44
+dictEntryKeyReassignReleaseEligible_ = 10
+dictEntryKeyReleaseEligible_ = 13
+dictEntryValueReleaseEligible_ = 13
+dictLiteralFreeEligible_ = 14
+dictMaterializerFreeEligible_ = 13
+groupByToArrayFreeEligible_ = 9
+groupingFreeEligible_ = 13
+inlineArrayStringCallResultReleaseEligible_ = 7
+literalTreeAggregateEligible_ = 13
+objectStringReleaseEligible_ = 8
+recordCallResultReleaseEligible_ = 6
+recordClosureReleaseEligible_ = 7
+setLiteralFreeEligible_ = 13
+stringBorrowRetainEligible_ = 23
+stringReleaseEligible_ = 24
+takeCurrentDictFreeEligible_ = 13
+valueLikeChoiceCallResultReleaseEligible_ = 5
+valueLikeChoiceClosureReleaseEligible_ = 4
+valueLikeChoiceStrReleaseEligible_ = 23
+
+[raw_site_files]
+src/codegen/LlvmBackend_Assign.cpp = 4
+src/codegen/LlvmBackend_Async.cpp = 2
+src/codegen/LlvmBackend_Calls.cpp = 3
+src/codegen/LlvmBackend_Calls2.cpp = 2
+src/codegen/LlvmBackend_Calls3.cpp = 3
+src/codegen/LlvmBackend_Disposal.cpp = 4
+src/codegen/LlvmBackend_ElementPolicy.cpp = 1
+src/codegen/LlvmBackend_Exprs.cpp = 2
+src/codegen/LlvmBackend_Exprs2.cpp = 1
+src/codegen/LlvmBackend_Iterators.cpp = 2
+src/codegen/LlvmBackend_Layout.cpp = 1
+src/codegen/LlvmBackend_Serialization.cpp = 10
+src/codegen/LlvmBackend_Setup.cpp = 1
+src/codegen/LlvmBackend_Stmts.cpp = 1
+
+[wrapper_site_files]
+src/codegen/LlvmBackend_Assign.cpp = 54
+src/codegen/LlvmBackend_Async.cpp = 14
+src/codegen/LlvmBackend_Calls.cpp = 91
+src/codegen/LlvmBackend_Calls2.cpp = 55
+src/codegen/LlvmBackend_Calls3.cpp = 16
+src/codegen/LlvmBackend_Disposal.cpp = 49
+src/codegen/LlvmBackend_Exprs.cpp = 47
+src/codegen/LlvmBackend_Exprs2.cpp = 57
+src/codegen/LlvmBackend_Iterators.cpp = 8
+src/codegen/LlvmBackend_Layout.cpp = 7
+src/codegen/LlvmBackend_Setup.cpp = 62
+src/codegen/LlvmBackend_Stmts.cpp = 51
+src/codegen/LlvmBackend_String.cpp = 21
+src/codegen/LlvmBackend_impl.hpp = 15

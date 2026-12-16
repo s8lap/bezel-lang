@@ -1171,6 +1171,47 @@ if ! python3 scripts/check_disposal_family_chain.py --strict \
 fi
 say "disposal-family-chain phase: GREEN ($(tail -1 "$LOGDIR/${TAG}_disposalfamily.log"))"
 
+# ── OWNERSHIP-MACHINERY PHASE (#9543) ───────────────────────────────────────
+# The uniform-ownership campaign (#9543) replaces codegen's ad-hoc ownership
+# machinery with ONE uniform mechanism. The inventory (the design note's
+# §1.1/§1.6) found that the ownership surface of src/codegen is SEVEN
+# countable things, not one: the ownership-DECIDING predicates, the
+# ownership-ANALYSING walkers, the raw runtime retain/release sites, the six
+# ownership wrappers' call sites, the `Disposal` rc-flag registrations, the
+# `*Eligible_` state sets, and the campaign's own `LegacyOwnership` migration
+# guard.
+#
+# Those numbers lived in the design note as PROSE, with the measured values
+# beside them. A number in prose is a number nobody re-measures, so it
+# tracks nothing: deleting a comment moves the "raw sites" number and
+# deleting code may not. This phase makes the rule executable — a RISE in any
+# of the seven counters is RED, and the diagnostic NAMES the predicate, the
+# walker or the FILE that caused it. A FALL is the desired direction and is
+# green, with a hint to bank it with --update.
+#
+# BUILD-FREE SOURCE ratchet: it reads src/codegen as text and compiles
+# nothing.
+say "ownership-machinery phase: detector self-test + machinery ratchet (#9543)"
+if ! python3 scripts/check_ownership_machinery.py --self-test \
+      > "$LOGDIR/${TAG}_ownershipmachinery.log" 2>&1; then
+  say "CYCLE FAILURE: check_ownership_machinery SELF-TEST failed — the"
+  say "  detector is broken, so its verdict means nothing. See $LOGDIR/${TAG}_ownershipmachinery.log"
+  sed -n '1,20p' "$LOGDIR/${TAG}_ownershipmachinery.log" 2>/dev/null | sed 's/^/  | /' \
+    | tee -a "$CYCLE_LOG" >/dev/null
+  exit 1
+fi
+if ! python3 scripts/check_ownership_machinery.py --strict \
+      >> "$LOGDIR/${TAG}_ownershipmachinery.log" 2>&1; then
+  say "CYCLE FAILURE: the ownership machinery of src/codegen GREW — a new"
+  say "  ownership predicate, escape walker, raw retain/release site, wrapper"
+  say "  call, Disposal rc registration or *Eligible_ set appeared (#9543)."
+  say "  See $LOGDIR/${TAG}_ownershipmachinery.log"
+  sed -n '/check_ownership_machinery:/,$p' "$LOGDIR/${TAG}_ownershipmachinery.log" 2>/dev/null \
+    | head -40 | sed 's/^/  | /' | tee -a "$CYCLE_LOG" >/dev/null
+  exit 1
+fi
+say "ownership-machinery phase: GREEN ($(tail -1 "$LOGDIR/${TAG}_ownershipmachinery.log"))"
+
 # ── §9.6 STRING-MEMBER TRANSCRIPTION PHASE (R35, the #7144 reviewer's R and S) ─
 # Two tables in the compiler transcribe stdlib §9.6's `String` member list by
 # hand: `kMintMethods` (src/ownership/Ownership_Checks.cpp) and the arity
