@@ -2358,6 +2358,36 @@ bool ExprTC::implicitlyConvertible(const TypeRef* from, const TypeRef* to) {
         // §22.6 ranks subtype → supertype as a conversion (not exact).
         return isSubtype(from->declaration, to->declaration);
     }
+    // fix #10719 (§5.1 / §27.6, v0.361): a stdlib VALUE BUILTIN is spelled two
+    // ways — the DECLARATION-LESS Named an annotation resolves to (#1463) and
+    // the Named carrying the built-in's synthetic `builtinClassSym` symbol a
+    // built-in member read forms (#10712 — `DateTime.Parse` forms
+    // `(string) -> DateTime`) — and BOTH name ONE type. §5.1's
+    // nullable-conversion row ("for any type `T`, `T` implicitly converts to
+    // `T?`") is a conversion of that one type WITH ITSELF, so it applies
+    // across the two spellings.
+    //
+    // WHY THE PREDICATE NEEDED IT. The §27.6 formation-site check judges a
+    // reference's return slot with THIS predicate, so the built-in member
+    // reference `DateTime.Parse` — whose formed type carries the SYNTHETIC
+    // spelling — was REFUSED at a `(string) -> DateTime?` slot, where the
+    // identical lift of the SCALAR twin (`int.Parse` at `(string) -> int?`)
+    // and of a USER record (`Program.Make` at `(string) -> R?`) is admitted:
+    // the two spellings of ONE type never met (the Named→Named arm above
+    // needs BOTH declarations, and the annotation's is null), so §5.1's row
+    // was never reached for that pair.
+    if (from->kind == TypeRef::Kind::Named &&
+        to->kind == TypeRef::Kind::Named) {
+        const std::string_view fh = stdlibValueBuiltinHeadName(from);
+        if (!fh.empty() && fh == stdlibValueBuiltinHeadName(to)) {
+            // §7: a nullable source never converts to a non-nullable target
+            // (that would drop the null case).
+            if (from->nullable && !to->nullable) return false;
+            // Identity is NOT a §5.1 conversion (it is the "exact" relation);
+            // the lift `T` → `T?` is.
+            return !from->nullable && to->nullable;
+        }
+    }
     // §4.16 / §8.6 (#970): a span value type is implicitly convertible to
     // IReadOnlySpan<T> for call-bounded parameter passing (span is boxed at
     // the call site). Recognised by: from has no declaration (span builtin)

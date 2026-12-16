@@ -8674,6 +8674,32 @@ Emitter::MrSlotAdapt Emitter::classifyMethodRefSlot(const sema::TypeRef* from,
     if (valueNamed(from) && !from->nullable && valueNamed(to) && to->nullable &&
         from->declaration == to->declaration)
         return MrSlotAdapt::Wrap;
+    // fix #10719 (§5.1 / §27.6, v0.361): a stdlib VALUE BUILTIN is spelled two
+    // ways — the DECLARATION-LESS Named an annotation resolves to (#1463) and
+    // the Named carrying the built-in's synthetic `builtinClassSym` symbol a
+    // built-in member read forms (#10712 — `DateTime.Parse` forms
+    // `(string) -> DateTime`) — and BOTH name ONE type, so §5.1's
+    // nullable-conversion row ("for any type `T`, `T` implicitly converts to
+    // `T?`") lifts that one type: the callee's bare value becomes the
+    // target's tagged `{i8 hasValue; T}` carrier — a WRAP.
+    //
+    // The `valueNamed` arm above cannot see that pair: a built-in value head's
+    // synthetic symbol carries kind=Class (not Record/Enum — see
+    // `builtinClassSym`), and the two spellings have no common declaration
+    // pointer to compare. Classified as `None` (no adapter), the thunk would
+    // return the callee's BARE value against the target's carrier type — the
+    // value read back as a wrong representation.
+    //
+    // The gate is the carrier itself (`isNullableValueTy`): the target must
+    // lower to the tagged `{i8 hasValue; T}` struct, and a value builtin whose
+    // nullable form is a plain REFERENCE (no carrier) lowers to the same
+    // pointer as its bare form — so the `fl == tl` early return above already
+    // left it alone, and nothing here bridges it.
+    if (!from->nullable && to->nullable && isNullableValueTy(to)) {
+        const std::string_view fh = sema::stdlibValueBuiltinHeadName(from);
+        if (!fh.empty() && fh == sema::stdlibValueBuiltinHeadName(to))
+            return MrSlotAdapt::Wrap;
+    }
     if (concrete(from) && concrete(to)) return MrSlotAdapt::Unsupported;
     return MrSlotAdapt::None;
 }

@@ -2030,6 +2030,43 @@ inline bool isStdlibValueBuiltinType(const TypeRef* t) {
     return false;
 }
 
+// fix #10719 (§5.1 / §27.6, v0.361): the head NAME of a stdlib VALUE
+// BUILTIN — a built-in value type the standard library declares as a record
+// (stdlib §2.5 `DateTime` / `DateOnly` / `TimeOnly`, §2.6 `Guid`, §6.1
+// `CancellationToken`, §9.8 `Range`, §10.0 `IntPtr` / `UIntPtr`, §4.14–§4.15
+// the span views) — read in EITHER of the two spellings the built-in reaches
+// a program in:
+//
+//   (a) the DECLARATION-LESS Named an annotation resolves to (#1463, above —
+//       the value builtins keep `declaration = nullptr` so `lowerNew()`'s
+//       gate fires);
+//   (b) the Named carrying the built-in's synthetic `builtinClassSym` symbol
+//       a built-in member read forms (#10712 — `DateTime.Parse` forms
+//       `(string) -> DateTime`).
+//
+// BOTH name ONE type, so a §5.1 conversion between the two spellings is a
+// conversion of that one type WITH ITSELF — and §5.1's nullable-conversion
+// row ("for any type `T`, `T` implicitly converts to `T?`") applies to it.
+// Empty for every other type, and for a USER type of the same name, which is
+// never the built-in (`isUserDeclaredTypeSym`, the #5272 discriminator).
+//
+// The DECLARATION-LESS name is read with `headName()` — the ONE reader the
+// codegen's value-builtin machinery uses (`Emitter::valueBuiltinName`, which
+// keys the tagged `{i8 hasValue; T}` carrier layout). The sema rule and the
+// carrier must agree on the SAME set of heads, or a formation sema admits
+// would reach a carrier that does not exist.
+inline std::string_view stdlibValueBuiltinHeadName(const TypeRef* t) {
+    if (!t || t->kind != TypeRef::Kind::Named) return {};
+    if (t->declaration) {
+        if (isUserDeclaredTypeSym(t->declaration)) return {};  // a user type
+        if (!t->declaration->isValueBuiltin) return {};
+        return t->declaration->name;
+    }
+    const std::string_view n = t->headName();
+    if (n.empty() || !isValueBuiltinByName(n)) return {};
+    return n;
+}
+
 // fix #7028 (stdlib §3.2, v0.355): is this TypeRef the stdlib §3.2
 // `Encoding` — the BUILT-IN, and not a user class of that name (§11.3
 // reserves no names)?
