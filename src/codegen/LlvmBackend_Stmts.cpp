@@ -3485,6 +3485,22 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                     llvm::AllocaInst* recCopyOld = nullptr;
                     const sema::TypeRef* recCopyTy = nullptr;
                     int recCopyKind = 0;
+                    // fix-forward #10506 (§9 / §9.7 / §28.9, v0.361): the
+                    // copy of a REGISTERED source into a target that is NOT
+                    // registered (it escapes after the copy: returned, stored
+                    // in a field, added to a collection). The escape walk no
+                    // longer reads `c := b` as an escape of `b`, so `b`'s
+                    // scope-end release is armed and frees the cells `b`'s
+                    // components name; the copy names the same cells, so it
+                    // must hold a reference of its own whether or not its own
+                    // release is registered. With no release for the target
+                    // the reference leaks with the escaping copy (the base's
+                    // behaviour for that copy), never dangles. MEASURED
+                    // (review rev-m173-m178, probes b03 / b18 / b19 / b20):
+                    // without it `c := b; return c;` read a cell `b`'s
+                    // release had freed — a heap-use-after-free where the
+                    // base only leaked.
+                    bool recCopyRetainOnly = false;
                     if (as->op == ":=") {
                         recCopyKind = recordCopyAssignKind(*as);
                         if (recCopyKind) {
@@ -3495,6 +3511,22 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                                 tid ? dynamic_cast<sema::LocalSymbol*>(
                                           ctx_.exprSymbol(*tid))
                                     : nullptr;
+                            auto* sid =
+                                dynamic_cast<const ast::IdentifierExpr*>(
+                                    as->value.get());
+                            auto* sloc =
+                                sid ? dynamic_cast<sema::LocalSymbol*>(
+                                          ctx_.exprSymbol(*sid))
+                                    : nullptr;
+                            const bool tgtRegistered =
+                                tloc && tloc->decl &&
+                                recordClosureReleaseRegistered_.count(
+                                    static_cast<const void*>(tloc->decl));
+                            if (recCopyKind == 1 && !tgtRegistered && sloc &&
+                                sloc->decl &&
+                                recordClosureReleaseRegistered_.count(
+                                    static_cast<const void*>(sloc->decl)))
+                                recCopyRetainOnly = true;
                             if (tloc && tloc->decl &&
                                 recordClosureReleaseRegistered_.count(
                                     static_cast<const void*>(tloc->decl)) &&
@@ -3544,6 +3576,12 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                         if (recCopyKind == 1)
                             emitRecordClosureFieldRetains(addr, recCopyTy);
                         emitRecordClosureFieldReleases(recCopyOld, recCopyTy);
+                    } else if (recCopyRetainOnly) {
+                        // the displaced components were the unregistered
+                        // target's bare aliases: nothing to give back.
+                        if (const sema::TypeRef* tty =
+                                ctx_.exprType(*as->target))
+                            emitRecordClosureFieldRetains(addr, tty);
                     }
                     if (protoStaticOld) emitClosureRelease(protoStaticOld);
                     if (protoRecOld) emitClosureRelease(protoRecOld);

@@ -119,3 +119,93 @@ BEZEL_TEST(record_assignment_copy_10506,
         "end Program;";
     expectClean(runAotChecked(src), 0, "2210\n");
 }
+
+// fix-forward #10506 (§9 / §9.7 / §28.9, v0.361): the copy's TARGET escapes
+// after `c := b;` (returned; added to a collection). The escape walk no
+// longer reads the copy as an escape of the SOURCE `b`, so `b`'s scope-end
+// release is armed; the target is not registered (it escapes), so before the
+// fix-forward the copy took no reference and named the cells `b`'s release
+// freed — a heap-use-after-free where r30-c1 only leaked (review
+// rev-m173-m178, probes b18 / b20). The copy now holds a reference of its
+// own whether or not its own release is registered.
+//
+// ORACLE. `runAotCheckedLenient`: the generated code runs under
+// AddressSanitizer (a use-after-free fails the row, as `ran == false`) with
+// LeakSanitizer off. Both programs LEAK on r30-c1 and with the fix: nothing
+// releases an escaping copy's function-typed components (the assignment-copy
+// half of #10505), so a leak-strict oracle could not pass on any arm and
+// would pin nothing. The plausible wrong fix these rows catch is relaxing the
+// source side of the walk without giving an unregistered target its own
+// reference (the shape of the reviewed commit).
+using bezel::test::runAotCheckedLenient;
+
+// The copy is returned: 200 x `r.F(1)` = 200 x 2 = 400.
+BEZEL_TEST(record_assignment_copy_10506,
+           copy_returned_after_whole_record_assignment_holds_its_own_reference_spec_9_7_28_9) {
+    const std::string src =
+        "module P; "
+        "import System; "
+        "record B1 "
+        "  public F: (int) -> int := lambda(x: int) => x + 1; "
+        "end B1; "
+        "public class Program "
+        "  public static method Build(): B1 "
+        "    var c := new B1(); "
+        "    var b := new B1(); "
+        "    c := b; "
+        "    return c; "
+        "  end Build; "
+        "  public static method Main(): int "
+        "    var acc := 0; "
+        "    for var i in 0..<200 do "
+        "      var r := Build(); "
+        "      acc := acc + r.F(1); "
+        "    end; "
+        "    Console.WriteLine(acc); "
+        "    return 0; "
+        "  end Main; "
+        "end Program;";
+    auto r = runAotCheckedLenient(src);
+    BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(r));
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, "400\n");
+    BEZEL_EXPECT_TRUE(diagnosticText(r).find("heap-use-after-free") ==
+                      std::string::npos);
+}
+
+// The copy is added to an Array after the inner scope that held the source
+// ends: 200 x `r.F(1)` = 400.
+BEZEL_TEST(record_assignment_copy_10506,
+           copy_added_to_a_collection_after_whole_record_assignment_holds_its_own_reference_spec_9_7_28_9) {
+    const std::string src =
+        "module P; "
+        "import System; "
+        "record B1 "
+        "  public F: (int) -> int := lambda(x: int) => x + 1; "
+        "end B1; "
+        "public class Program "
+        "  public static method Main(): int "
+        "    var acc := 0; "
+        "    var xs := new Array<B1>(); "
+        "    for var i in 0..<200 do "
+        "      var c := new B1(); "
+        "      do "
+        "        var b := new B1(); "
+        "        c := b; "
+        "      end; "
+        "      xs.Add(c); "
+        "    end; "
+        "    for var r in xs do acc := acc + r.F(1); end; "
+        "    Console.WriteLine(acc); "
+        "    return 0; "
+        "  end Main; "
+        "end Program;";
+    auto r = runAotCheckedLenient(src);
+    BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(r));
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, "400\n");
+    BEZEL_EXPECT_TRUE(diagnosticText(r).find("heap-use-after-free") ==
+                      std::string::npos);
+}
