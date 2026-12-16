@@ -25751,6 +25751,115 @@ struct ValueParamEscapeWalker {
         expr(e);
     }
 
+    // fix #10729 (stdlib §9.6 / §28.9 / §9 "Value receivers are borrows",
+    // v0.361): the BUILT-IN `string` members whose `string` RESULT is a FRESH
+    // value — the stdlib §9.6 "Modification" group (Trim / TrimStart /
+    // TrimEnd / ToUpper / ToLower / Replace / PadLeft / PadRight / PadCenter /
+    // Insert / Remove) and "Substring". Each of them MINTS a new string
+    // (§28.9: the result is a producer of its own +1), so the receiver's
+    // payload is not carried into the result.
+    //
+    // NOT on the list: `ToString()` — it returns the RECEIVER itself,
+    // unretained, so the result IS the payload; `AsSpan()` — a view of the
+    // receiver; `Split` — a collection. Those carry the payload, so they
+    // stay ESCAPES.
+    //
+    // The list is transcribed from the `this`-taint walk's own copy
+    // (`ThisStringEscapeWalker::isFreshStringMember`,
+    // src/codegen/LlvmBackend_Calls2.cpp), which is a member of that walker's
+    // struct and so cannot be shared from here without widening that file's
+    // hot region. The two must agree: a member on this list is a FRESH
+    // producer on both sides, and one that is not on it carries the payload
+    // on both sides.
+    static bool isFreshStringMember(std::string_view m) {
+        return m == "Trim" || m == "TrimStart" || m == "TrimEnd" ||
+               m == "ToUpper" || m == "ToLower" || m == "Substring" ||
+               m == "Replace" || m == "PadLeft" || m == "PadRight" ||
+               m == "PadCenter" || m == "Insert" || m == "Remove";
+    }
+
+    // fix #10729 (stdlib §9.6 / §28.9 / §9 "Value receivers are borrows",
+    // v0.361): the RECEIVER's own runtime-managed field read as the RECEIVER
+    // of a BUILT-IN `string` member call — `this.T.IndexOf("1")`,
+    // `this.T.Trim()`, `this.T.Substring(0, 1)`.
+    //
+    // THE QUESTION. The receiver-mode walk reads the receiver's own storage
+    // with the parameter mode's discipline (fix #10515): a SCALAR field read
+    // is a read anywhere, a runtime-managed field read is a read only in a
+    // string-read position or under `.Length`, and everything else is an
+    // ESCAPE. A built-in `string` member call was in neither: the walk
+    // reached the field through the CALL's target and read it as a hand-out,
+    // so the walker's verdict was "escapes" — and the CALLER's scope-end
+    // release of a record local passed BY VALUE to that member call was never
+    // armed (issue #10729: 7327 B / 402 allocations over 201 iterations).
+    //
+    // WHY IT IS A READ. The built-in `string` members are the runtime's own
+    // (stdlib §9.6's `String` surface: `Length`, `IndexOf`, `Trim`, …) —
+    // they carry no body to walk, so the call runs no USER code over the
+    // payload: it reads the bytes and produces a value. The RESULT decides
+    // whether the payload is carried into the result: a value primitive
+    // (`Length`, `IndexOf`, `StartsWith`, `CompareTo`, `Equals`, ...) cannot
+    // carry a reference at all; a `string` result carries it only for a
+    // member on the fresh list above; `Object`, a nullable, a collection, a
+    // span and a member sema gave no type all carry it — the ESCAPE.
+    //
+    // A USER member over `string` is NOT a built-in one: stdlib §9.6's
+    // surface is extensible (`extension string public method …`), and such a
+    // member's own body runs over the payload — so it keeps the conservative
+    // ESCAPE.
+    //
+    // The ARGUMENTS are walked as ordinary expressions (the call's own
+    // arguments are the callee's business; only the RECEIVER is the
+    // receiver's payload).
+    bool builtinStringFieldCallIsRead(const ast::CallExpr& c,
+                                      const ast::MemberAccessExpr* m) const {
+        // the receiver must be the receiver's OWN STORAGE — `this.F` or the
+        // bare `F` (§9: a bare member read resolving to the receiver IS
+        // `this.X`) — and a runtime-managed string.
+        const sema::TypeRef* st = storageReadType(m->target.get());
+        if (!st || !isString(st) || st->nullable) return false;
+        // a USER member over `string` (an extension method) is not a builtin:
+        // its own body runs over the payload and may store it.
+        if (auto* ms =
+                dynamic_cast<const sema::MethodSymbol*>(ctx.exprSymbol(*m)))
+            if (ms->extensionDecl) return false;
+        const sema::TypeRef* rt = ctx.exprType(c);
+        if (!rt || rt->nullable || rt->kind != sema::TypeRef::Kind::Primitive)
+            return false;
+        switch (rt->primitive) {
+            case sema::PrimitiveType::String:
+                return isFreshStringMember(m->member);
+            case sema::PrimitiveType::Object:
+            case sema::PrimitiveType::None:
+                return false;
+            default:
+                return true;
+        }
+    }
+
+    // fix #10729 (§4.6 / §29.7 / §28.9 / §9 "Value receivers are borrows",
+    // v0.361): the receiver's own runtime-managed field ITERATED — `for c in
+    // this.T`.
+    //
+    // A `for` over a string reads the string's code points (stdlib §9.6:
+    // `String` implements `IEnumerable<char>`, so a string may be iterated)
+    // and binds nothing to it (the loop variable is a `char` value), and the
+    // loop takes a reference of its own ONLY for a source it owns — a +1
+    // string producer or a §28.3 K8 temporary (`lowerStringFor`'s own rule,
+    // src/codegen/LlvmBackend_Stmts.cpp). A borrow source — the receiver's
+    // own field — is read in place, so the iteration cannot carry the
+    // payload past the call: it is a READ.
+    //
+    // An ASYNC iteration (`await for`) is not: its frame outlives the call
+    // (§29.4: "a member whose activation outlives the call — an async member
+    // or an iterator member — holds the fixed receiver value in its frame"),
+    // so it keeps the conservative ESCAPE.
+    bool receiverStringIterationIsRead(const ast::ForStmt* fs) const {
+        if (!fs || fs->isAwait || !fs->iterable) return false;
+        const sema::TypeRef* t = storageReadType(fs->iterable.get());
+        return t && isString(t) && !t->nullable;
+    }
+
     void args(const std::vector<ast::CallArgument>& as) {
         for (auto& a : as) expr(a.value.get());
     }
@@ -26064,6 +26173,19 @@ struct ValueParamEscapeWalker {
                         ms ? instantiatedMember(m, ms) : nullptr;
                     receiverRead = reached && targetReceiverCallNonEscaping(reached);
                 }
+                // fix #10729 (§9.6 / §28.9 / §9 "Value receivers are borrows",
+                // v0.361): the RECEIVER mode — the receiver's own string field
+                // read as the RECEIVER of a BUILT-IN `string` member call
+                // (`this.T.IndexOf("1")`, `this.T.Trim()`) is a READ of that
+                // field: the member carries no body to walk (§9.6's string
+                // surface is compiler-provided) and its RESULT cannot carry
+                // the payload. Without this the walk read the field as a
+                // hand-out, so the caller's scope-end release of a record
+                // local passed by value to that member call was never armed
+                // (issue #10729).
+                if (!receiverRead && lambdaDepth == 0 && trackReceiver &&
+                    builtinStringFieldCallIsRead(*c, m))
+                    receiverRead = true;
                 if (!receiverRead) expr(m->target.get());
             } else {
                 // A BARE callee is walked like any other bare name: in the
@@ -26336,7 +26458,14 @@ struct ValueParamEscapeWalker {
             return;
         }
         if (auto* fs = dynamic_cast<const ast::ForStmt*>(s)) {
-            expr(fs->iterable.get());
+            // fix #10729 (§29.7 / §28.9 / §9 "Value receivers are borrows",
+            // v0.361): the RECEIVER mode — the receiver's own string field
+            // ITERATED (`for c in this.T`) is a READ: the loop reads the
+            // code points in place and binds nothing to the string, so the
+            // iteration cannot carry the payload past the call.
+            if (!(trackReceiver && lambdaDepth == 0 &&
+                  receiverStringIterationIsRead(fs)))
+                expr(fs->iterable.get());
             expr(fs->withExpr.get());
             for (auto& b : fs->body) stmt(b.get());
             return;
