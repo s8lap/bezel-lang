@@ -7199,17 +7199,43 @@ void ExprTC::visitExpr(const ast::Expr& e) {
         } else if (
             (!sourceImports_.empty() || !selfModuleName_.empty()) && [&]() {
                 const std::string name(id->name);
+                // The head's POSITION, decided once for this whole arm:
+                // §2.7 rule 2 matches a CHAIN's dotted prefix, so only a
+                // member access's TARGET is a module-name qualifier — the
+                // same fact the current module's own arm (#10540) and an
+                // imported module's PROPER-PREFIX arm (#10638) are read
+                // positionally by.
+                const bool chainHead = (&e == maTargetHint_);
                 // Exact match: `MathLib` in `import MathLib;`.
                 //
-                // fix #10638 (§2.7 rule 2, v0.361): this arm stays
-                // POSITION-INDEPENDENT: an imported module's full name is a
-                // module name in its own right, and whether a BARE use of one
-                // in a value position is a defect of its own is left OPEN
-                // (issue #10638 asks for the PROPER-PREFIX case only). The
-                // current module's own name is refused in a bare position
-                // (#10540), so the two arms differ here by that open
-                // question, not by accident.
-                if (sourceImports_.count(name)) return true;
+                // fix #10741 (§2.7 rule 1 / rule 2, v0.361): a module name is
+                // a QUALIFIER, not a value. §2.7 rule 2 matches "the longest
+                // dotted prefix of the CHAIN against an imported module's full
+                // name (or the current module's)", so an imported module's
+                // full name is a qualifier only in a CHAIN-HEAD position (a
+                // member access's target), where the enclosing
+                // MemberAccessExpr's resolveMemberAccess resolves the chain
+                // against that module's public declarations.
+                //
+                // A BARE module name in a VALUE position (`import A;` +
+                // `var c := A;`) is not a chain at all: §2.7 rule 1's bare-name
+                // list holds no module name — local scope, the enclosing
+                // type's accessible members, the current module's
+                // declarations, an unambiguous imported bare name, an import
+                // alias — so the name resolves to nothing and the ordinary
+                // "unresolved identifier `A`" fires at the name's own
+                // position. Before this fix the name was SUPPRESSED, the
+                // initializer degraded to a zero value (the internal #2434
+                // warning) and the statement emitted nothing (the internal
+                // #3079 warning) — exit 0, a silent acceptance of a name that
+                // does not exist (issue #10741).
+                //
+                // This is the answer the CURRENT module's own name already
+                // gets in the same position (#10540: "unresolved identifier
+                // `ModX`") and the answer an imported module's PROPER PREFIX
+                // gets (#10638) — so the three arms now agree: a module name
+                // is a qualifier, and a bare one is unresolved.
+                if (sourceImports_.count(name)) return chainHead;
                 // fix #10626 / #10540 / #10638 (§2.7 rule 2, v0.361): the
                 // MODULE-QUALIFIER resolution for this chain's head — the ONE
                 // place that decides whether the head names a module (an
@@ -7247,7 +7273,6 @@ void ExprTC::visitExpr(const ast::Expr& e) {
                 // identifier `A`", §2.7 rule 1) rather than a
                 // silently-degraded value — the #2434/#3079 warnings, a zero
                 // local and a statement that emits nothing (issue #10638).
-                const bool chainHead = (&e == maTargetHint_);
                 const std::string nextSeg =
                     chainHead ? std::string(maTargetHintMember_) : std::string();
                 return matchModuleQualifier(name, nextSeg, chainHead)

@@ -78,6 +78,14 @@ end C;
 }
 
 // p12: a NAMESPACE used as a value is not a `string`.
+//
+// fix #10741 (§2.7 rule 1, v0.361): the imported module's own name in a
+// VALUE position is not a name in scope, so the name is UNRESOLVED at its own
+// position (`:5:30:`) — and the operand is therefore poisoned by that error,
+// so the `+` cascade stays suppressed (this campaign's invariant) and the
+// refusal is the unresolved-name error. Before this fix the name was
+// suppressed in every position: the operand was untyped with NO error at all,
+// and the `+` error was the program's only rejection (at `:5:23:`).
 BEZEL_TEST(cascade_plus_poisoned_operand_7750,
            string_plus_namespace_is_refused) {
     auto r = runAot(R"(module M;
@@ -89,7 +97,7 @@ class C
   end Main;
 end C;
 )");
-    expectPlusRejectedOnceAt(r, ":5:23: ");
+    expectNoPlusCascade(r, ":5:30: unresolved identifier `System`");
 }
 
 // p19: a builtin call with NO value (`Console.WriteLine`) is not a `string`.
