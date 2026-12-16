@@ -20796,6 +20796,19 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
                             ? arrSemaTy->arrayElement
                             : nullptr;
                     ev = boxForTarget(ev, elemSemaTy, cl->elements[i].get());
+                    // fix #10620 (§5.1 / §15.4 / §15.1, v0.361): the element
+                    // is CONVERTED to the declared element type before it is
+                    // stored — the ONE helper every other collection-literal
+                    // element slot applies (`coerceArrayElementToElementType`,
+                    // fix #10535 / #10570). The integer-only fallback below
+                    // handled int→int and left an int→floating or
+                    // float→double element at its SOURCE bits (`[2]double :=
+                    // [5000000000L, 1L]` read back 2.47e-314). A nullable
+                    // element gets the widened PAYLOAD here; the carrier is
+                    // lifted by `coerceToNullableSlot` below.
+                    if (elemSemaTy)
+                        ev = coerceArrayElementToElementType(
+                            ev, elemSemaTy, cl->elements[i].get());
                 }
                 // Coerce element to the array's element type if needed.
                 if (ev->getType() != elemTy) {
