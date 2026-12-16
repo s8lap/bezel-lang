@@ -9894,6 +9894,31 @@ bool Resolver::methodIsAbstract(MethodSymbol* ms) {
     return false;
 }
 
+// fix #9398 / #9494 / #10717 (§11.2, §14.2, v0.361): is this member declared
+// `public`?
+//
+// §11.2: "A member **matches** an interface member when it is declared
+// `public`, has the same name, the same arity (parameter count), …". The
+// ENUM path has read the clause since #9398 and the class/record path since
+// #9494 (`aa597c632`); fix #10717 puts the SAME clause into the
+// DECLARATION-LESS built-in interface path's own member predicate
+// (`candidateDeclaresMember` below), so the three paths read one rule.
+//
+// `Visibility::None` is the parser's default for a member that spells no
+// visibility keyword — §13.3 requires the keyword on every other member ("On
+// every other member, omitting the visibility keyword is a compile error"),
+// a DECLARATION error this compiler does not enforce (#9495 is filed
+// separately) — and the rest of the compiler reads such a member as
+// accessible (`ExprTC::isMemberAccessible`), so it counts as public here too.
+// That is the reading #9398's enum path and #9494's class/record path already
+// take; it is unchanged by #10717.
+static bool memberIsPublic(const Symbol* m) {
+    const auto* bms = dynamic_cast<const MemberSymbol*>(m);
+    if (!bms) return true;
+    return bms->visibility == ast::Visibility::Public ||
+           bms->visibility == ast::Visibility::None;
+}
+
 void Resolver::checkAbstractImplementations() {
     if (!ctx_.module()) return;
 
@@ -10287,23 +10312,22 @@ void Resolver::checkAbstractImplementations() {
         // when it is declared `public` — "A member matches an interface member
         // when it is declared `public`, has the same name, the same arity …"
         // (§11.2). The enum path reads the member's visibility; the
-        // class/record path does not (the publicity clause is not enforced
-        // there — filed separately), so the enum's witness search below skips
-        // a non-public member. `Visibility::None` is the parser's default for
-        // a member that spells no visibility keyword (§13.3 requires the
-        // keyword, which sema does not enforce — also filed separately), and
-        // the rest of the compiler reads it as accessible
+        // class/record path does too (fix #9494, `aa597c632`), and the
+        // DECLARATION-LESS built-in path's own member predicate does as well
+        // (fix #10717) — all three read the one rule, the file-static
+        // `memberIsPublic` above. `Visibility::None` is the parser's default
+        // for a member that spells no visibility keyword (§13.3 requires the
+        // keyword, which sema does not enforce — #9495 is filed separately),
+        // and the rest of the compiler reads it as accessible
         // (ExprTC::isMemberAccessible), so it counts as public here too.
         // fix #9493: `isEnum` also covers a choice (§14.2 rule 7: "the enum
         // model"), so every enum-model arm below applies to it.
+        // fix #10717 (§11.2, v0.361): the publicity clause now has ONE rule —
+        // the file-static `memberIsPublic` above — read by the enum path, the
+        // class/record path (#9494) and the declaration-less built-in path
+        // (`candidateDeclaresMember` below).
         const bool isEnum = (t->kind == ast::TypeDeclKind::Enum ||
                              t->kind == ast::TypeDeclKind::Choice);
-        auto memberIsPublic = [](const Symbol* m) -> bool {
-            const auto* bms = dynamic_cast<const MemberSymbol*>(m);
-            if (!bms) return true;
-            return bms->visibility == ast::Visibility::Public ||
-                   bms->visibility == ast::Visibility::None;
-        };
         // #2416: `isAbstract` — records cannot be inherited from and are
         // implicitly sealed (§9.6), and the grammar's shared Modifier*
         // production over-admits `abstract` on a RecordDecl the same way it
@@ -14697,13 +14721,24 @@ static bool memberIsAbstractDeclaration(const MemberSymbol* m) {
 // INDEXER by being an indexer of the same parameter count (the symbol's own
 // name for an indexer is the house-wide ".this" — src/sema/SymbolCollection.cpp).
 //
-// The match is by NAME and ARITY only — §14.2's own matching rule
+// The match is by NAME and ARITY — and, since fix #10717, by PUBLICNESS too.
+// §14.2's own matching rule
 // ("the same name, the same arity (parameter count), … parameter types that
 // are exactly equal under the interface's substitution") asks more, and a
 // member that matches by name and arity but not by parameter type is a
 // MISMATCH the compiler reports at the implementing type's declaration
 // (§14.2's "A mismatch in any position is a compile error at the implementing
 // class") — a question this conformance check does not re-open.
+//
+// fix #10717 (spec §11.2, §14.2 rule 1, v0.361): the match is by NAME,
+// ARITY and PUBLICNESS. §11.2's own rule opens with the publicity clause
+// ("A member **matches** an interface member when it is declared `public`,
+// has the same name, the same arity …"), so a non-public member is not the
+// interface's member at all and discharges nothing. Before this fix the
+// predicate read the NAME and the ARITY alone, so a `private` / `internal` /
+// `protected` member discharged the obligation on the DECLARATION-LESS
+// built-in path — the path the user-declared-interface path's own publicity
+// check (#9398's enum path, #9494's class/record path) never reached.
 //
 // The search is DIRECT only: the candidates this check reads are the VALUE
 // KINDS — a record (sealed, §9.6), an enum (§10.5) or a choice (§35.8) — and
@@ -14724,11 +14759,36 @@ static bool candidateDeclaresMember(const TypeSymbol* decl,
         if (const auto* ms = dynamic_cast<const MethodSymbol*>(mem)) {
             if (req.isProperty) continue;
             if (skipAbstract && memberIsAbstractDeclaration(ms)) continue;
+            // fix #10717 (§11.2, §14.2 rule 1, v0.361): a member MATCHES an
+            // interface member only when it is declared `public` — "A member
+            // matches an interface member when it is declared `public`, has
+            // the same name, the same arity (parameter count), …" (§11.2).
+            //
+            // §14.2 rule 1's member half ("Implementation may be direct (the
+            // class declares the matching members), inherited (a base class
+            // declares them), or compiler-generated (the implicit `Dispose`)")
+            // and rule 2's ("declares matching members") both read the
+            // §11.2 matching rule, so a `private` / `internal` / `protected`
+            // member is NOT the interface's member and discharges nothing: a
+            // class that lists `IFormattable` and declares `ToString(format:
+            // string): string` PRIVATE does not conform to `IFormattable`
+            // (stdlib §2.18), and a generic BODY bounded `where T:
+            // IFormattable` may then call `x.ToString("F2")` on a candidate
+            // whose member is not on its surface.
+            //
+            // The predicate is the house's existing one and it serves the
+            // CLASS side (rule 1) and the VALUE-KIND side (rules 2, 4 and 7)
+            // alike, so the record/enum/choice side changes with it — the
+            // same clause, read at the same place.
+            if (!memberIsPublic(ms)) continue;
             if (ms->name == req.member && ms->params.size() == req.arity)
                 return true;
         } else if (const auto* ps = dynamic_cast<const PropertySymbol*>(mem)) {
             if (!req.isProperty) continue;
             if (skipAbstract && memberIsAbstractDeclaration(ps)) continue;
+            // fix #10717 (§11.2, v0.361): the same publicity clause, on the
+            // property arm.
+            if (!memberIsPublic(ps)) continue;
             if (req.member == ".this") {
                 // An INDEXER matches an indexer — and by its parameter
                 // count (§14.2's own matching rule: "the same arity
