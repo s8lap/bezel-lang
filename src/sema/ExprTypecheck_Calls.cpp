@@ -39657,8 +39657,22 @@ void ExprTC::checkBuiltinCollectionCallArgs(const ast::CallExpr& ce) {
     // genericArgs and is filtered by the emptiness guard below — its
     // `SetResult()` takes no argument anyway.
     bool isTaskSource = colName == "TaskCompletionSource";
+    // fix #9439 (stdlib §4.14, §7.3, §7.4, §22.6, v0.361): the
+    // `OwningBuffer<T>` family — the storage primitive stdlib §4.14
+    // declares. It was NOT in the list above, so this helper BAILED OUT
+    // before reaching the gate, and the buffer's integer INDEX parameters
+    // (`AsSpan` / `AsReadOnlySpan`'s `start` / `length`) were ungated: a
+    // §7.4-NARROWED `int?` reached the lowering with its `{i8 hasValue;
+    // int}` carrier intact, and the lowering's `CreateTrunc` on that carrier
+    // aborted the LLVM verifier ("Trunc only operates on integer") — a
+    // compile-time ICE on a LEGAL program (§22.6) — while the UN-narrowed
+    // `int?`, which §5.1 admits nowhere near an `int` parameter, was
+    // accepted at all. The buffer joins the family list so its own index
+    // positions reach `isIndexPosition` (below), where the house's two
+    // steps for a built-in parameter run.
+    bool isOwningBuffer = (colName == "OwningBuffer");
     if (!isElementCollection && !isKeyedCollection && !isSpanBuffer &&
-        !isAtomic && !isTaskSource && !isLinqEnumerable)
+        !isAtomic && !isTaskSource && !isLinqEnumerable && !isOwningBuffer)
         return;
     if (recvTy->genericArgs.empty() || !recvTy->genericArgs[0]) return;
     TypeRef* itemTy = recvTy->genericArgs[0];  // T (element) or K (key)
@@ -39721,6 +39735,19 @@ void ExprTC::checkBuiltinCollectionCallArgs(const ast::CallExpr& ce) {
     // `int` and §7 governs them like any other non-nullable target. They
     // have their own gate — `isIndexPosition`, below (fix #2625).
     auto isItemPosition = [&](std::size_t pos) -> bool {
+        // fix #9439 (stdlib §4.14, §7.11, v0.361): `OwningBuffer<T>`'s
+        // ELEMENT-typed positions are NOT §7 nullable->non-nullable
+        // conversions: the CLASS-typed presentation conforms to
+        // `IEnumerable<T?>` (stdlib §4.12), so the `Contains` it exposes
+        // takes a NULLABLE `T?` — an un-narrowed `T?` is ADMISSIBLE there,
+        // and checking it against the buffer's element type `T`
+        // (non-nullable) would REJECT LEGAL CODE. The buffer's own
+        // §7-governed positions are its integer INDEX parameters
+        // (`AsSpan` / `AsReadOnlySpan`'s `start` / `length`), and they have
+        // their own gate — `isIndexPosition`, below. So this helper STANDS
+        // DOWN for the whole family, exactly as it did before the family
+        // joined the list above.
+        if (isOwningBuffer) return false;
         // Position-0 item/query/key methods (all collection families).
         if (pos == 0 && (
             // Search/query — plain `item: T`/`query: T` borrow param.
@@ -40056,6 +40083,18 @@ void ExprTC::checkBuiltinCollectionCallArgs(const ast::CallExpr& ce) {
         if (colName == "OwningArray")
             return pos == 0 &&
                    (m == "Insert" || m == "RemoveAt" || m == "PopAt");
+        // stdlib §4.14 — `OwningBuffer<T>`'s span-view factories:
+        // `AsSpan(start: int)`, `AsSpan(start: int, length: int)` and the
+        // `AsReadOnlySpan` twins. Both positions declare a NON-nullable
+        // `int`, so §7 governs them like any other non-nullable target:
+        // §5.1 admits an `int?` there ONLY as the §7.4-NARROWED read (§22.6),
+        // and the UN-narrowed form is inadmissible at all. The 1-argument
+        // `AsSpan(r: Range<int>)` overload shares position 0 with
+        // `AsSpan(start: int)`; a `Range<int>` is never nullable, so the
+        // gate has nothing to say about that spelling.
+        if (isOwningBuffer)
+            return (pos == 0 && (m == "AsSpan" || m == "AsReadOnlySpan")) ||
+                   (pos == 1 && (m == "AsSpan" || m == "AsReadOnlySpan"));
         return false;
     };
 
