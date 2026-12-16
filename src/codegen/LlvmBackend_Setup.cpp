@@ -40817,6 +40817,16 @@ struct StringEscapeWalker {
     const std::unordered_set<const ast::AssignmentStmt*>*
         recordDeclareThenAssignSet = nullptr;
 
+    // fix #10660 (§15.1, v0.361): OPT-IN out-flag, set when the walk
+    // meets an assignment WRITING the tracked local — the whole local or any
+    // place rooted in it (`v := e`, `v[i] := e`, `v[i].F := e`, a compound
+    // `op=` on any of them). The declare-then-assign site in
+    // `recordDeclareThenAssignSet` is the local's own binding, not a write.
+    // Read by collectInlineArrayStringCallResultReleaseEligible: a copy-out
+    // of a field the caller then WRITES holds the caller's own references in
+    // the written places, so the caller keeps its scope-end release.
+    bool* targetWrittenOut = nullptr;
+
     // fix #3729 / §9.7 / §28.9: OPT-IN pointer to the WHOLE enclosing
     // function body (the same statement list collectRecordCallResultReleaseEligible
     // walks each candidate against), used ONLY by the record-copy-alias
@@ -44791,6 +44801,22 @@ struct StringEscapeWalker {
             expr(ts->value.get(), /*safeRead=*/false); return;
         }
         if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(s)) {
+            // fix #10660: record a write rooted in the tracked local
+            // (targetWrittenOut, above). Recording only; the arm below decides.
+            if (targetWrittenOut && !(recordDeclareThenAssignSet &&
+                                      recordDeclareThenAssignSet->count(as))) {
+                const ast::Expr* root = as->target.get();
+                for (;;) {
+                    if (auto* ix = dynamic_cast<const ast::IndexExpr*>(root))
+                        root = ix->target.get();
+                    else if (auto* ma =
+                                 dynamic_cast<const ast::MemberAccessExpr*>(root))
+                        root = ma->target.get();
+                    else
+                        break;
+                }
+                if (root && isTargetIdent(root)) *targetWrittenOut = true;
+            }
             // #9543 lane G (§28.9 / §9.7, v0.361): a plain `:=` STORE into a
             // function-typed component of the tracked record (`b.F := g`)
             // is not a read of the component: it hands no cell to anything.
@@ -63465,6 +63491,154 @@ bool Emitter::isFreshInlineArrayLiteralFactoryCall(
 }
 
 
+// fix #10660 (§28.9, §28.11, §15.1, v0.361): does a call to an
+// inline-array-returning method hand its caller a BIT COPY of a field the
+// callee does not own on the caller's behalf — `Get(): [2]string => return
+// Tags;`?
+//
+// For a `string` element "the array stores references inline" (§15.1), and an
+// inline array without the `owned` marker is copyable (§15.1), so a by-value
+// return copies the slots; the lowering takes no reference of its own on the
+// strings they hold, so the returned copy's slots carry the FIELD's
+// references, and the field's owner gives them back when it is disposed. The
+// caller's scope-end release of such a result (the `inlineArrayStringFields`
+// Disposal that `collectInlineArrayStringCallResultReleaseEligible` arms for
+// every non-nullable call result) then gives the field's references back a
+// second time: "refcount over-release (string)" on every call (the #10660
+// repro). Under §28.9 a string's lifetime "is managed by the runtime
+// without user involvement", so the abort is a lowering defect: the caller
+// must not release a result whose slots it never owned.
+//
+// ANSWERS TRUE (the caller declines its release) only for a statically bound
+// local CLASS method — not virtual / abstract / override, not a record,
+// choice or interface member, not imported, whose body is visible — EVERY one
+// of whose `return` values is:
+//   * a FIELD read: an implicit field (`Tags`, a static field, a §22.10
+//     primary-constructor parameter captured as a field), or a member access
+//     naming a field (`this.Tags`, `o.Tags`, `list[0].Tags`) whose root is
+//     `this`, a field, a static, a CLASS-typed parameter or local, or a
+//     CLASS-typed indexed element (an object the caller does not own the
+//     field strings of); or
+//   * a call that is itself such a copy-out (`return c.Get();`, depth-bounded).
+// An if-expression counts when both arms do. A method that ALSO returns a
+// fresh value on another path (`if b then return Tags; end; return [$"…"];`)
+// keeps the base behaviour: the caller cannot tell at run time which path
+// ran, and declining would strand the fresh path's references (a leak where
+// the base is clean whenever that path is the one taken).
+//
+// ANSWERS FALSE (base behaviour kept) for everything else: a collection
+// literal, a +1 producer, a local, a parameter, and a member read rooted at a
+// VALUE-typed parameter or local (`return q.Tags` over a record parameter:
+// the caller's own alias discipline for its argument decides that shape, and
+// declining here would strand the reference it withholds). A declined result
+// is a leak at worst, never a double release.
+//
+// The CALLER also keeps its release when it WRITES the result local anywhere
+// in its body (`v[0] := Fresh(k)`, `v := [...]`; StringEscapeWalker's
+// `targetWrittenOut`): a written place holds a value the caller stored, which
+// only the caller's scope-end release gives back (declining it leaks the
+// stored value where the base frees exactly that value).
+static bool inlineArrayCallCopiesOutAField(const sema::SemaContext& ctx,
+                                           const ast::CallExpr* call,
+                                           int depth);
+
+static bool inlineArrayExprIsFieldCopyOut(const sema::SemaContext& ctx,
+                                          const ast::Expr* e, int depth) {
+    if (!e) return false;
+    if (auto* c = dynamic_cast<const ast::ConditionalExpr*>(e))
+        return inlineArrayExprIsFieldCopyOut(ctx, c->thenValue.get(), depth) &&
+               inlineArrayExprIsFieldCopyOut(ctx, c->elseValue.get(), depth);
+    if (auto* call = dynamic_cast<const ast::CallExpr*>(e))
+        return inlineArrayCallCopiesOutAField(ctx, call, depth + 1);
+    auto isClassTyped = [&](const ast::Expr* x) {
+        const sema::TypeRef* t = ctx.exprType(*x);
+        return t && t->kind == sema::TypeRef::Kind::Named && t->declaration &&
+               (t->declaration->kind == ast::TypeDeclKind::Class ||
+                t->declaration->kind == ast::TypeDeclKind::Interface);
+    };
+    if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(e))
+        return dynamic_cast<const sema::FieldSymbol*>(ctx.exprSymbol(*id)) !=
+               nullptr;
+    auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(e);
+    if (!ma || !ma->target) return false;
+    if (!dynamic_cast<const sema::FieldSymbol*>(ctx.exprSymbol(*ma)))
+        return false;
+    // The ROOT of the access decides whose field it is.
+    const ast::Expr* root = ma->target.get();
+    while (auto* inner = dynamic_cast<const ast::MemberAccessExpr*>(root)) {
+        if (!inner->target) return false;
+        root = inner->target.get();
+    }
+    // A class-typed collection element (`list[0].Tags`): the object, not the
+    // caller, holds the field's references.
+    if (auto* ix = dynamic_cast<const ast::IndexExpr*>(root))
+        return isClassTyped(ix);
+    auto* rid = dynamic_cast<const ast::IdentifierExpr*>(root);
+    if (!rid) return false;
+    if (rid->name == "this") return true;
+    sema::Symbol* rs = ctx.exprSymbol(*rid);
+    if (!rs) return true;  // a type name: a static field
+    if (dynamic_cast<const sema::FieldSymbol*>(rs)) return true;
+    if (dynamic_cast<const sema::ParameterSymbol*>(rs) ||
+        dynamic_cast<const sema::LocalSymbol*>(rs))
+        return isClassTyped(rid);
+    return false;
+}
+
+static bool inlineArrayCallCopiesOutAField(const sema::SemaContext& ctx,
+                                           const ast::CallExpr* call,
+                                           int depth) {
+    if (!call || !call->callee || depth > 4) return false;
+    auto* ms = dynamic_cast<const sema::MethodSymbol*>(
+        ctx.exprSymbol(*call->callee));
+    if (!ms || ctx.isImported(ms)) return false;
+    // A CLASS member only. A record (or choice) method's value receiver is
+    // not the object that owns the strings, and the base lowering already
+    // balances its result (measured: a record `q.Get()` returning `Tags` is
+    // clean with the caller's release and leaks without it).
+    if (!ms->parent || ms->parent->kind != ast::TypeDeclKind::Class)
+        return false;
+    for (std::string_view mod : ms->modifiers)
+        if (mod == "virtual" || mod == "abstract" || mod == "override")
+            return false;
+    const ast::MethodDecl* md = calleeBodyDecl(ms);
+    if (!md) return false;
+    if (md->bodyKind == ast::MethodBodyKind::Expression)
+        return inlineArrayExprIsFieldCopyOut(ctx, md->exprBody.get(), depth);
+    if (md->bodyKind != ast::MethodBodyKind::Block) return false;
+    bool sawReturn = false;
+    bool allCopyOut = true;
+    std::function<void(const ast::Stmt*)> scan = [&](const ast::Stmt* s) {
+        if (!s || !allCopyOut) return;
+        if (auto* rs = dynamic_cast<const ast::ReturnStmt*>(s)) {
+            sawReturn = true;
+            if (!inlineArrayExprIsFieldCopyOut(ctx, rs->value.get(), depth))
+                allCopyOut = false;
+        } else if (auto* is = dynamic_cast<const ast::IfStmt*>(s)) {
+            for (auto& b : is->ifBranch.body) scan(b.get());
+            for (auto& br : is->elifBranches)
+                for (auto& b : br.body) scan(b.get());
+            for (auto& b : is->elseBody) scan(b.get());
+        } else if (auto* ws = dynamic_cast<const ast::WhileStmt*>(s)) {
+            for (auto& b : ws->body) scan(b.get());
+        } else if (auto* fs = dynamic_cast<const ast::ForStmt*>(s)) {
+            for (auto& b : fs->body) scan(b.get());
+        } else if (auto* d = dynamic_cast<const ast::DoEndBlock*>(s)) {
+            for (auto& b : d->body) scan(b.get());
+        } else if (auto* ts = dynamic_cast<const ast::TryStmt*>(s)) {
+            for (auto& b : ts->body) scan(b.get());
+            for (auto& c : ts->catches) scan(c.body.get());
+            for (auto& b : ts->finallyBody) scan(b.get());
+        } else if (auto* cs = dynamic_cast<const ast::CaseStmt*>(s)) {
+            for (auto& arm : cs->arms)
+                for (auto& a : arm.stmts) scan(a.get());
+        }
+    };
+    for (auto& st : md->stmts) scan(st.get());
+    return sawReturn && allCopyOut;
+}
+
+
 void Emitter::collectInlineArrayStringCallResultReleaseEligible(
         const std::vector<std::unique_ptr<ast::Stmt>>& body) {
     inlineArrayStringCallResultReleaseEligible_.clear();
@@ -63493,6 +63667,15 @@ void Emitter::collectInlineArrayStringCallResultReleaseEligible(
         };
     auto nullableStringElement = [](const sema::TypeRef* tr) {
         return tr && tr->arrayElement && tr->arrayElement->nullable;
+    };
+    // fix #10660: the field copy-out decline below applies to a `[N]string`
+    // result (a `[N]string?` result is already gated by the literal-factory
+    // proof above).
+    auto plainStringElement = [](const sema::TypeRef* tr) {
+        const sema::TypeRef* el = tr ? tr->arrayElement : nullptr;
+        return el && !el->nullable &&
+               el->kind == sema::TypeRef::Kind::Primitive &&
+               el->primitive == sema::PrimitiveType::String;
     };
 
     // fix #4296 (§9.7 / §28.3, v0.298): mirrors
@@ -63542,9 +63725,16 @@ void Emitter::collectInlineArrayStringCallResultReleaseEligible(
                         inlineArrayLocalCarriesString(tr) &&
                         !(nullableElem && initCall &&
                           !isFreshInlineArrayLiteralFactoryCall(initCall))) {
+                        // fix #10660: a copy-out of a field is
+                        // declined below unless the walk sees a write.
+                        const bool copyOut =
+                            initCall && plainStringElement(tr) &&
+                            inlineArrayCallCopiesOutAField(ctx_, initCall, 0);
+                        bool written = false;
                         // The escape walk for inline arrays uses the same
                         // StringEscapeWalker infrastructure as records.
                         StringEscapeWalker w{ctx_, static_cast<const void*>(s)};
+                        if (copyOut) w.targetWrittenOut = &written;
                         w.recordFieldReleaseMode = true;
                         if (nullableElem)
                             w.nullableStringSlotStoreFresh =
@@ -63560,7 +63750,7 @@ void Emitter::collectInlineArrayStringCallResultReleaseEligible(
                             w.stmt(bs.get());
                             if (w.escaped) break;
                         }
-                        if (!w.escaped)
+                        if (!w.escaped && !(copyOut && !written))
                             inlineArrayStringCallResultReleaseEligible_.insert(
                                 static_cast<const void*>(s));
                     }
@@ -63642,7 +63832,13 @@ void Emitter::collectInlineArrayStringCallResultReleaseEligible(
                     inlineArrayLocalCarriesString(tr) &&
                     !(nullableElem && assignCall &&
                       !isFreshInlineArrayLiteralFactoryCall(assignCall))) {
+                    // fix #10660: as on the initializer side.
+                    const bool copyOut =
+                        assignCall && plainStringElement(tr) &&
+                        inlineArrayCallCopiesOutAField(ctx_, assignCall, 0);
+                    bool written = false;
                     StringEscapeWalker w{ctx_, static_cast<const void*>(kv.first)};
+                    if (copyOut) w.targetWrittenOut = &written;
                     w.recordFieldReleaseMode = true;
                     if (nullableElem)
                         w.nullableStringSlotStoreFresh =
@@ -63665,7 +63861,7 @@ void Emitter::collectInlineArrayStringCallResultReleaseEligible(
                         w.stmt(bs.get());
                         if (w.escaped) break;
                     }
-                    if (!w.escaped) {
+                    if (!w.escaped && !(copyOut && !written)) {
                         inlineArrayStringCallResultReleaseEligible_.insert(
                             static_cast<const void*>(kv.first));
                         inlineArrayStringDeclareThenAssignSite_[
