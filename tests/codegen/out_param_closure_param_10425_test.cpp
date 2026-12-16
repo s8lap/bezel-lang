@@ -197,3 +197,75 @@ BEZEL_TEST(codegen_out_param_closure_param_10425,
            two_out_arguments_release_only_the_frames_own_reference_spec_22_3_28_3_28_9) {
     BEZEL_EXPECT_EQ(runOut(kOutTwice), "1200\n");
 }
+
+// fix-forward #10425 (§22.3, v0.361): a `ref` argument is a write of the
+// parameter only when the callee MAY write the formal. §22.3: "The callee
+// must assign every `out` parameter on every normal-completion (return)
+// path" — `ref` carries no such guarantee, so a read-only `ref` callee
+// consumes nothing. Where the frame's scope-end release of the parameter is
+// not armed (an iterator body; a member whose `ensures` reads the
+// parameter) the +1 minted at bind for such a callee had no release:
+// MEASURED on the unconditional `ref` count (review rev-m173-m178, probes
+// a13 / a16), 15200 B in 600 allocations leaked over 200 calls, where
+// r30-c1 is clean. Both rows are clean on r30-c1 and RED on the
+// unconditional count; the plausible wrong fix they catch is counting every
+// `ref` argument as a write.
+namespace {
+const char* kIteratorReadOnlyRef = R"BZL(
+module M;
+import System;
+public class Program
+  public static method Mk(n: int): () -> int return lambda() => n; end Mk;
+  public static method Peek(ref g: () -> int): int return g(); end Peek;
+  public static method Gen(f: () -> int, n: int): IEnumerable<int>
+    yield return Peek(ref f);
+    yield return f() + n;
+  end Gen;
+  public static method Main(): int
+    var total := 0;
+    for var i in 0 ..< 200 do
+      var k := Mk(4);
+      for var v in Gen(k, i) do total := total + v; end for;
+      total := total + k();
+    end for;
+    Console.WriteLine(total); return 0;
+  end Main;
+end Program;
+)BZL";
+
+const char* kEnsuresReadOnlyRef = R"BZL(
+module M;
+import System;
+public class Program
+  public static method Mk(n: int): () -> int return lambda() => n; end Mk;
+  public static method Peek(ref g: (() -> int)?): int return g!(); end Peek;
+  public static method UseP(f: (() -> int)?, n: int): int
+    ensures(f <> null)
+    var a := Peek(ref f);
+    return a + n;
+  end UseP;
+  public static method Main(): int
+    var total := 0;
+    for var i in 0 ..< 200 do
+      var k := Mk(4);
+      total := total + UseP(k, i) + k();
+    end for;
+    Console.WriteLine(total); return 0;
+  end Main;
+end Program;
+)BZL";
+}  // namespace
+
+// Row 5. An iterator body passes its parameter to a read-only `ref` callee:
+// 200 x (4 + (4 + i) + 4) = 22300, and nothing leaks.
+BEZEL_TEST(codegen_out_param_closure_param_10425,
+           iterator_read_only_ref_argument_mints_no_unreleased_reference_spec_22_3) {
+    BEZEL_EXPECT_EQ(runOut(kIteratorReadOnlyRef), "22300\n");
+}
+
+// Row 6. A member whose `ensures` reads the parameter passes it to a
+// read-only `ref` callee: 200 x (4 + i + 4) = 21500, and nothing leaks.
+BEZEL_TEST(codegen_out_param_closure_param_10425,
+           ensures_reading_member_read_only_ref_argument_mints_no_unreleased_reference_spec_22_3) {
+    BEZEL_EXPECT_EQ(runOut(kEnsuresReadOnlyRef), "21500\n");
+}

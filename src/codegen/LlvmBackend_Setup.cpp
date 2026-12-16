@@ -38834,13 +38834,22 @@ void Emitter::retainAssignedClosureParams(
     //     release-old then gives back exactly the frame's reference, and the
     //     value the callee leaves in the slot is the frame's to release.
     //
-    //     The `ref` spelling is counted too, and it needs no callee-body
-    //     analysis (the string twin's #5275 gate): the promotion is BALANCED
-    //     either way — a callee that never writes leaves the slot's value
-    //     untouched, so the scope-end release gives back the +1 minted here,
-    //     and a callee that writes has its release-old consume that +1 and
-    //     leave the slot owning the new value's reference (the scope-end
-    //     release's share).
+    //     fix-forward #10425 (§22.3, v0.361): the `ref` spelling is counted
+    //     only when the call MAY WRITE the formal (refFormalMayWrite —
+    //     fail-closed: an imported, dispatched or unreadable callee may
+    //     write). §22.3 gives `out` a guarantee `ref` does not ("The callee
+    //     must assign every `out` parameter on every normal-completion
+    //     path"); for `ref`, "the callee MAY reassign it" is the whole rule.
+    //     The promotion is balanced for a read-only callee only where this
+    //     frame's scope-end release is armed; where it is not (an iterator,
+    //     async or lambda body, an `ensures` epilogue that reads the
+    //     parameter: the `fnRecipientsWithoutOwner_` branch below) the +1
+    //     minted here has no release, and a callee that never writes never
+    //     consumes it. MEASURED (review rev-m173-m178, probes a13 / a16): an
+    //     iterator method and an `ensures`-reading member passing the
+    //     parameter to a read-only `ref` callee leaked 15200 B in 600
+    //     allocations over 200 calls, where the base was clean. The string
+    //     twin's step 2c (#5275) gates its `ref` arm for the same reason.
     {
         std::vector<const ast::IdentifierExpr*> byRef;
         collectByRefArgIdents(body, byRef);
@@ -38852,7 +38861,9 @@ void Emitter::retainAssignedClosureParams(
         for (const RefArgSite& site : refSites)
             if (site.id)
                 if (sema::Symbol* sym = ctx_.exprSymbol(*site.id))
-                    if (candidates.count(sym)) assigned.insert(sym);
+                    if (candidates.count(sym) &&
+                        refFormalMayWrite(ctx_, site, isMainModule_))
+                        assigned.insert(sym);
     }
     if (assigned.empty()) return;
 
