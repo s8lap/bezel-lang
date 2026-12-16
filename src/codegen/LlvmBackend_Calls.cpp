@@ -16645,6 +16645,18 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // string keeps owning one (retain the read, release the displaced).
             llvm::Value* tgStrOld =
                 beginTryOutStringWrite(call.args[1], outAddr, outTy, outArgs);
+            // #10028 (§22.3 / §28.9, stdlib §4.8, v0.361): the same for a
+            // FUNCTION value: a recipient slot that holds +1 takes a
+            // reference of its own for the value read and gives back the one
+            // it displaces. The read is then one whose reader took its own
+            // reference, so it is the `_tracked` read, which records no lend
+            // (confirmFnSlotReadTaken's twin, chosen here because the
+            // reader's retain is this site's own).
+            llvm::Value* tgFnOld = nullptr;
+            const bool tgFnCounted =
+                protoFnType(resolveTypeParamRef(valTy)) &&
+                beginTryOutFnWrite(call.args[1], outAddr, outTy, outArgs,
+                                   tgFnOld);
             // bz_dict_try_get_* writes the stored void* into *tmpSlot.
             // For pointer values: the void* IS the string/object pointer.
             // For integer/float values: the void* encodes the value via
@@ -16659,12 +16671,15 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                                   tmpSlot);
             llvm::Value* found;
             if (keyTy) {
-                auto* fn = declareC("bz_dict_try_get_gen", i1(),
-                                    {ptrTy(), ptrTy(), ptrTy()});
+                auto* fn = declareC(tgFnCounted ? "bz_dict_try_get_gen_tracked"
+                                                : "bz_dict_try_get_gen",
+                                    i1(), {ptrTy(), ptrTy(), ptrTy()});
                 found = builder_.CreateCall(fn, {recv, genKeyPtr(k, call.args[0].value.get()), tmpSlot});
             } else {
                 auto [kd, kl, kw] = strDataLen(k);
-                auto* fn = declareC("bz_dict_try_get_str", i1(),
+                auto* fn = declareC(tgFnCounted ? "bz_dict_try_get_str_tracked"
+                                                : "bz_dict_try_get_str",
+                                    i1(),
                                     {ptrTy(), ptrTy(), i64(), i8(), ptrTy()});
                 found = builder_.CreateCall(fn, {recv, kd, kl, kw, tmpSlot});
                 // fix #3703 / §28.9: sole use of `k`'s buffer; TryGetValue
@@ -16713,6 +16728,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             builder_.CreateBr(tgEndBB);
             builder_.SetInsertPoint(tgEndBB);
             finishTryOutStringWrite(outAddr, tgStrOld, /*borrowed=*/true);
+            if (tgFnCounted) finishTryOutFnWrite(outAddr, tgFnOld);  // #10028
             // fix #2938 / §22.3: flush any bracket on the normal-return edge.
             // The TryGetValue path never throws, so emit is always true.
             emitAccessorRefArgWriteBacks(outArgs, /*emit=*/true);

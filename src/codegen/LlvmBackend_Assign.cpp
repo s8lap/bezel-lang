@@ -21939,6 +21939,95 @@ void Emitter::finishTryOutStringWrite(llvm::Value* outAddr,
     emitStringRelease(oldVal);
 }
 
+// #10028 (§22.3 / §28.9, stdlib §4.8, v0.361): see the declaration in
+// LlvmBackend_impl.hpp.
+//
+// THE DEFECT. `Dictionary<K, F>.TryGetValue(k, out v)` at a function type `F`
+// (and the SortedDictionary twin) wrote the table's stored cell into `v`'s
+// slot with a PLAIN store. The lookup leaves the table holding its value,
+// and an `out` write is a copy-out to the recipient (§22.3); a function-typed
+// recipient slot holds +1 (§28.9)
+// and releases it at its scope end, so that release dropped the TABLE's
+// reference: MEASURED on r30-c1 @ caba543b5 as an over-release with the
+// source alive and nothing mutated (`var v: F? := null; d.TryGetValue(0, out
+// v); v!()` in a loop), and as a heap-use-after-free once the table let the
+// value go.
+//
+// THE PREDICATE mirrors the assignment statement's function-value store
+// dispatch (LlvmBackend_Stmts.cpp: lowerClosureFieldStore, then
+// protoRefParamFnStore, then lowerClosureLocalReassign, then the capture-cell
+// store), so an out write into a recipient is balanced exactly when
+// `v := <read>` into it is. A recipient none of them counts (a by-value
+// parameter nothing retained, a record component, an accessor bracket) keeps
+// the plain store: it is the borrow it was.
+bool Emitter::tryOutTargetOwnsFnRef(const ast::Expr& target,
+                                    bool& keepDisplaced) {
+    keepDisplaced = false;
+    if (!protoUniformFn()) return false;
+    const sema::TypeRef* declTy = ctx_.exprType(target);
+    if (!protoFnType(resolveTypeParamRef(declTy))) return false;
+    // lowerClosureFieldStore: a CLASS function-typed field / auto-property.
+    if (isClosureFieldLvalue(target)) return true;
+    if (!dynamic_cast<const ast::IdentifierExpr*>(&target)) return false;
+    sema::Symbol* sym = ctx_.exprSymbol(target);
+    if (!sym) return false;
+    auto* ps = dynamic_cast<sema::ParameterSymbol*>(sym);
+    // protoRefParamFnStore: an enclosing `ref` / `out` parameter, whose
+    // caller-side slot is counted. A `ref` slot at a bare type parameter
+    // keeps the value it displaces, as that store does.
+    if (ps && (ps->modifier == "ref" || ps->modifier == "out")) {
+        keepDisplaced = ps->modifier == "ref" && !protoFnType(declTy);
+        return true;
+    }
+    llvm::AllocaInst* slot = localSlot(target);
+    if (!slot) return false;
+    // The capture cell owns its content's reference.
+    if (cellVars_.count(slot)) return true;
+    // lowerClosureLocalReassign: a local (or a retained parameter) whose slot
+    // holds +1 and is released at its scope end.
+    if (auto* loc = dynamic_cast<sema::LocalSymbol*>(sym))
+        return loc->decl &&
+               protoOwnedFnDecls_.count(static_cast<const void*>(loc->decl));
+    if (ps) return protoOwnedFnDecls_.count(static_cast<const void*>(ps)) != 0;
+    return false;
+}
+
+bool Emitter::beginTryOutFnWrite(const ast::CallArgument& a,
+                                 llvm::Value* outAddr, llvm::Type* outTy,
+                                 const std::vector<AccessorRefArg>& sink,
+                                 llvm::Value*& oldVal) {
+    oldVal = nullptr;
+    if (a.isDiscard || !a.value) return false;
+    if (a.modifier != "out" && a.modifier != "out var") return false;
+    if (!outAddr || !outTy || !outTy->isPointerTy() || !sink.empty())
+        return false;
+    bool keepDisplaced = false;
+    if (!tryOutTargetOwnsFnRef(*a.value, keepDisplaced)) return false;
+    if (!keepDisplaced)
+        oldVal = builder_.CreateLoad(ptrTy(), outAddr, "tryout.fn.old");
+    return true;
+}
+
+void Emitter::finishTryOutFnWrite(llvm::Value* outAddr, llvm::Value* oldVal) {
+    if (!outAddr) return;
+    // Retain-before-release, as every function-value slot store does, so a
+    // recipient that already held the very value read keeps it alive across
+    // the pair. Both are null-safe: the slot holds null on a miss.
+    emitClosureRetain(builder_.CreateLoad(ptrTy(), outAddr, "tryout.fn.new"));
+    if (oldVal) emitClosureRelease(oldVal);
+}
+
+bool Emitter::isDictTryGetValueFnOutVar(const ast::CallExpr& call,
+                                        std::size_t pos) {
+    if (!protoUniformFn() || pos != 1 || call.args.size() != 2) return false;
+    auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(call.callee.get());
+    if (!ma || !ma->target || ma->member != "TryGetValue") return false;
+    const sema::TypeRef* recvTy = ctx_.exprType(*ma->target);
+    if (!recvTy || !isDictTypeName(recvTy) || recvTy->genericArgs.size() < 2)
+        return false;
+    return protoFnType(resolveTypeParamRef(recvTy->genericArgs[1]));
+}
+
 llvm::Type* Emitter::tryOutNullableSlotTy(const sema::TypeRef* elem) {
     if (!elem) return ptrTy();
     sema::TypeRef nn = *elem;

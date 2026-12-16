@@ -4680,7 +4680,28 @@ void Emitter::ensureOutVarSlots(const ast::CallExpr& call) {
         //    identically before this fix and filed separately. So the entry
         //    placement fixes the SIGSEGV while leaving the loop's release
         //    balance exactly as it was.
-        if (!loc || !loc->declType ||
+        // #10028 (§22.4 / §28.9, stdlib §4.8, v0.361): the recipient of a
+        // built-in `Dictionary` / `SortedDictionary` `TryGetValue` at a
+        // function value type is a function-typed local like any other: its
+        // slot holds +1 (the write takes it: beginTryOutFnWrite), released at
+        // the recipient's scope end below. The slot is nulled once, in the
+        // entry block, and the per-evaluation default (§22.4, §7.9) gives
+        // back what an earlier evaluation left (a `while` condition is
+        // evaluated again inside the recipient's scope) before it nulls.
+        const bool dictFnOutVar =
+            !ms && loc && loc->decl && !smStateStruct_ &&
+            !disposeStack_.empty() && slotTy->isPointerTy() &&
+            protoFnType(resolveTypeParamRef(loc->declType)) &&
+            isDictTryGetValueFnOutVar(call, pos);
+        if (dictFnOutVar) {
+            llvm::IRBuilder<> init(slot->getParent(),
+                                   std::next(slot->getIterator()));
+            init.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), slot);
+            llvm::Value* left =
+                builder_.CreateLoad(ptrTy(), slot, "tryout.fn.left");
+            builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), slot);
+            emitClosureRelease(left);
+        } else if (!loc || !loc->declType ||
             !sema::isNonNullableReferenceType(loc->declType)) {
             builder_.CreateStore(llvm::Constant::getNullValue(slotTy), slot);
         } else {
@@ -4705,7 +4726,13 @@ void Emitter::ensureOutVarSlots(const ast::CallExpr& call) {
         // other: its slot owns the reference the callee's store adopted.
         const bool fnRecipient =
             protoUniformFn() && loc && protoFnType(loc->declType);
-        if (ms && !smStateStruct_ && !disposeStack_.empty() &&
+        if (dictFnOutVar) {
+            Disposal d{slot, nullptr};
+            d.closureRelease = true;
+            d.nullSlotAfterRelease = true;
+            outVarDisposeScope().push_back(d);
+            protoOwnedFnDecls_.insert(static_cast<const void*>(loc->decl));
+        } else if (ms && !smStateStruct_ && !disposeStack_.empty() &&
             (fnRecipient ||
              (currentFn_ == closureReleaseEligibleFn_ &&
               closureOutVarReleaseEligible_.count(
