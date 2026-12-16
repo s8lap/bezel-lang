@@ -13970,13 +13970,56 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             builder_.SetInsertPoint(bodyBB);
             // #9543 lane C (§28.9, v0.361): a compare-only scan of a stamped
             // `Array<Object>` / `Set<Object>` reads without unpairing it.
-            auto* ptrFn = declareC(isSeqObjFnSlotPaired(recvTy) ? "bz_array_ptr_at_tracked" : "bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
+            //
+            // fix #10733 (§28.9 / §28.11, v0.361): the FUNCTION-typed slot's
+            // twin of that read — the same discipline #10674 takes for the
+            // linked list's walk and this lane's #10732 commit takes for the
+            // §17.5 `in` operator's walk. `Queue<T>` / `Stack<T>` are
+            // `bz_array_t`-backed (stdlib §4.11), so their `Contains` reads
+            // the element with `bz_array_ptr_at` — the LENDING entry point
+            // (`seq_lend(arr)`), whose lend is STICKY on the array header
+            // (`arr->fn_lent`). The give-back of a slot's reference is the
+            // container's own (`seq_giveback_all` on `Clear`), and it is
+            // WITHHELD while the container is lent
+            // (`dict_fnval_giveback(lent = true, v)` keeps the cell's
+            // reference the value always had — a leak, never a release). So
+            // the walk's read withheld the element's give-back FOREVER: the
+            // container's later `Clear()` found nothing to release and the
+            // closure leaked.
+            //
+            // The walk reads through the array's NO-LEND twin and takes the
+            // element's reference for the duration of the comparison —
+            // §28.11's "reference out" discipline, the reader taking a
+            // reference of its own so the slot's reference may go back by the
+            // rule. §8.3's default for a function value is reference
+            // identity, so the compare is a pointer comparison and runs no
+            // user code: nothing can keep the element past it.
+            //
+            // The gate is `isSeqFnValueSlotPaired` — the FUNCTION-typed
+            // element slot — so only that slot changes. `Array<Fn>` is not in
+            // the stamped set (`fnSlotSinkForSequenceHead` names only
+            // `Queue`, `Stack` and `LinkedList`), so its slot holds no
+            // reference to give back and its read never leaked.
+            //
+            // MEASURED on this fix's parent (r30-c1 @ c0a573996): the
+            // issue's repro (`p51_queue_contains.bzl` /
+            // `p52_stack_contains.bzl`, 200 iterations) leaks 15,200 B in 600
+            // allocations, for BOTH arms.
+            const bool seqFnElemSlot = isSeqFnValueSlotPaired(recvTy);
+            auto* ptrFn = declareC((isSeqObjFnSlotPaired(recvTy) || seqFnElemSlot)
+                                        ? "bz_array_ptr_at_tracked"
+                                        : "bz_array_ptr_at",
+                                    ptrTy(), {ptrTy(), i64(), i64()});
             llvm::Value* ep = builder_.CreateCall(ptrFn, {recv, idx, builder_.getInt64(esz)});
             llvm::Value* el = builder_.CreateLoad(elemTy, ep);
             if (emitSeqObjFnScanGuard(recv, el, target, recvTy))  // #9543 lane C
                 noteObjFnScanGuarded(call, nullptr);
+            // fix #10733 (§28.9 / §28.11, v0.361): the walk's own reference of
+            // the element, for the duration of the comparison.
+            if (seqFnElemSlot) emitClosureRetain(el);
             llvm::Value* eq =
                 emitRemoveElementEquality(el, target, elemRef, arrElemIsClass);
+            if (seqFnElemSlot) emitClosureRelease(el);
             if (!eq) return nullptr;
             builder_.CreateCondBr(eq, foundBB, nextBB);
             builder_.SetInsertPoint(foundBB);
