@@ -13203,6 +13203,38 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 savedSema = std::move(directSaved.semaTy);
                 substInstalled = true;
             }
+            // fix #10664 (§12 / §14.1, v0.361): a SELF receiver (`this.PD`,
+            // `base.PD`) carries no expression type, so NEITHER branch above
+            // fires and the getter was instantiated at the ERASED `T` (§14.1's
+            // `i32` placeholder) under the READING class's substitution — a
+            // substitution that does not bind the getter's own `T`. The read
+            // then called the erased getter (`bz$prop$PD$get`, returning
+            // `i32`) against a witness that returns a `string` (a `ptr`), and
+            // the module failed IR verification. MEASURED on r30-c1 @ the R47
+            // base: "Call parameter type does not match function signature!
+            // %10 = call i32 @"bz$prop$PD$get.2"(ptr %9)".
+            //
+            // THE FIX. Install the DECLARING class's instantiation — the one
+            // the reading class's inheritance clause names (§12, §14.1) — for
+            // the getter's instantiation, exactly as the EXPRESSION-bodied
+            // twin installs it for its INLINED body (`ComputedGetterInlineScope`
+            // / `SelfReceiverSubst`, fix-forward #10459). The getter is a
+            // STANDALONE function, so the substitution must be live while
+            // `ensurePropertyBlockGetter` instantiates it: it types the
+            // getter's signature (`lowerType(pd->type)`) and its body (the
+            // field GEPs), and it keys the memo
+            // (`propertyThunkSubstKey` reads the OWNER's parameters from the
+            // LIVE substitution).
+            std::optional<ComputedGetterInlineScope::SelfReceiverSubst>
+                selfSubst10664;
+            if (!substInstalled && ps2) {
+                if (const auto* selfKw =
+                        dynamic_cast<const ast::IdentifierExpr*>(
+                            ma->target.get())) {
+                    if (selfKw->name == "this" || selfKw->name == "base")
+                        selfSubst10664.emplace(*this, ps2);
+                }
+            }
             // fix #5315/5339-sibling (§14.1 / §23.3, v0.334): pass `ps2` so the
             // memo is keyed on the OWNER's instantiation
             // (`propertyThunkSubstKey`), not on `pd` alone. Two instantiations
@@ -13941,6 +13973,26 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             // worse user-visible outcome than a wrong value, and the same
             // omission is one field-layout drift away from a silent miscompile
             // whenever the two return types happen to agree.
+            // fix #10664 (§12 / §14.1, v0.361): a bare member name is the
+            // implicit `this` — the receiver carries no expression type, so the
+            // getter was instantiated at the ERASED `T` (§14.1's `i32`
+            // placeholder) under the READING class's substitution, which does
+            // not bind the getter's own `T`: the read called the erased
+            // getter (`bz$prop$PD$get`, returning `i32`) against a witness
+            // that returns a `string` (a `ptr`), and the module failed IR
+            // verification. MEASURED on r30-c1 @ the R47 base.
+            //
+            // THE FIX. Install the DECLARING class's instantiation — the one
+            // the reading class's inheritance clause names (§12, §14.1) — for
+            // the getter's instantiation, the same step the qualified
+            // `this.PD` / `base.PD` site above takes and the same step the
+            // EXPRESSION-bodied twin takes for its INLINED body
+            // (`ComputedGetterInlineScope` / `SelfReceiverSubst`,
+            // fix-forward #10459). A property declared in the reading class
+            // itself is unaffected: the scope then finds the reading body IS
+            // the declaring class and leaves the live substitution alone.
+            ComputedGetterInlineScope::SelfReceiverSubst selfSubst10664(*this,
+                                                                        ps);
             llvm::Function* fn = ensurePropertyBlockGetter(pd, acc, ps, ps,
                                                           /*mintReaderRef=*/true);
             // fix #9224 (§22.12, v0.359): a STATIC property's getter has NO
