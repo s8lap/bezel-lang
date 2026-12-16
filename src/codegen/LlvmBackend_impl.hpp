@@ -7716,7 +7716,24 @@ private:
     // answer to know whether a pending scan keep is worth taking.
     bool protoRecordAdopt(llvm::Value* v, const ast::Expr* e) {
         if (!protoUniformFn() || !v || !e) return false;
-        if (protoTempVals_.count(v)) { protoStealTemp(v); return true; }
+        // #10028 (§28.9 / §9.7, v0.361): `e` is a component argument the
+        // closure-release walk admitted for a record local it releases at
+        // scope end (`recordTakenFnArgs_`), although it is neither a +1
+        // producer nor a function-typed local read: a BORROWED read (an
+        // element, a field). The component takes a reference of
+        // its own here, at the destination, so the source may let its value
+        // go while the record still names it; `recordTakenFnArgsDone_` tells
+        // the registration that the component does hold +1. Only in the body
+        // the walk analysed, and only where a scope is open for the release
+        // that pairs it.
+        const bool admitted =
+            currentFn_ == recordClosureReleaseEligibleFn_ &&
+            !disposeStack_.empty() && recordTakenFnArgs_.count(e) != 0;
+        if (protoTempVals_.count(v)) {
+            protoStealTemp(v);
+            if (admitted) recordTakenFnArgsDone_.insert(e);
+            return true;
+        }
         if (!v->getType()->isPointerTy() || !protoFnType(ctx_.exprType(*e)))
             return false;
         // a join of +1 arms (each arm's temp drops its own), or a local that
@@ -7725,6 +7742,13 @@ private:
         // dangling cell).
         if (protoRawProducer(e) || isOwnedFnLocalRead(e)) {
             emitClosureRetain(v);
+            if (admitted) recordTakenFnArgsDone_.insert(e);
+            return true;
+        }
+        if (admitted) {
+            emitClosureRetain(v);
+            confirmFnSlotReadTaken(v);
+            recordTakenFnArgsDone_.insert(e);
             return true;
         }
         return false;
@@ -21114,6 +21138,22 @@ private:
     std::unordered_map<const void*, std::vector<const ast::Expr*>>
         recordClosureFnLocalReads_;
     mutable std::vector<const ast::Expr*>* freshClosureFnLocalReads_ = nullptr;
+    // #10028 (§28.9 / §9.7, v0.361): the BORROWED function-valued reads a
+    // closure-release candidate's construction passes as component arguments
+    // (`new R(d[0])`, `new R(a.First())`, `new R(h.cb)`): neither a +1 producer
+    // nor a function-typed local read. The proof collects them by shape
+    // (`freshClosureBorrowedReads_`, armed by the candidate collector only);
+    // once the escape walk has admitted the local, they become the arguments
+    // the construction's store takes a reference for (`recordTakenFnArgs_`,
+    // read by `protoRecordAdopt`), and the store records each one it took
+    // (`recordTakenFnArgsDone_`). The registration in lowerLocalDecl
+    // registers the release only if every one was taken: a component the
+    // store left a bare alias must not be released (a leak, never a free).
+    std::unordered_map<const void*, std::vector<const ast::Expr*>>
+        recordClosureBorrowedReads_;
+    mutable std::vector<const ast::Expr*>* freshClosureBorrowedReads_ = nullptr;
+    std::unordered_set<const ast::Expr*> recordTakenFnArgs_;
+    std::unordered_set<const ast::Expr*> recordTakenFnArgsDone_;
     // #9543 lane G (§28.9 / §9.7, v0.361): the record locals whose
     // `recordClosureFields` release lowerLocalDecl actually registered (in
     // `recordClosureReleaseEligibleFn_`). The local's scope-end release
@@ -32789,6 +32829,29 @@ private:
     void finishTryOutStringWrite(llvm::Value* outAddr, llvm::Value* oldVal,
                                  bool borrowed);
     bool tryOutTargetOwnsStringRef(const ast::Expr& target);
+    // #10028 (§22.3 / §28.9, stdlib §4.8, v0.361): the FUNCTION-VALUE twin
+    // of the pair above, for `Dictionary` / `SortedDictionary`
+    // `TryGetValue(k, out v)`. The lookup leaves the table holding its value
+    // (it keeps its own reference) and an `out` write is a copy-out to the
+    // recipient (§22.3), so a recipient slot that holds +1 (§28.9: a function-
+    // typed local, a class field, an enclosing `ref` / `out` parameter's
+    // caller-side slot, a capture cell) takes a reference of its own for the
+    // value written and gives back the one displaced. `beginTryOutFnWrite`
+    // answers whether the recipient is such a slot and loads the displaced
+    // value (null when it is kept: `keepDisplaced`, as protoRefParamFnStore);
+    // `finishTryOutFnWrite` retains the value now in the slot (null on a
+    // miss) and releases the displaced one.
+    bool tryOutTargetOwnsFnRef(const ast::Expr& target, bool& keepDisplaced);
+    bool beginTryOutFnWrite(const ast::CallArgument& a, llvm::Value* outAddr,
+                            llvm::Type* outTy,
+                            const std::vector<AccessorRefArg>& sink,
+                            llvm::Value*& oldVal);
+    void finishTryOutFnWrite(llvm::Value* outAddr, llvm::Value* oldVal);
+    // Is the inline `out var` recipient at argument `pos` of `call` the
+    // function-valued out of a built-in `Dictionary` / `SortedDictionary`
+    // `TryGetValue`? Such a recipient is a function-typed local like any
+    // other (§22.4, §28.9): ensureOutVarSlots registers its scope-end release.
+    bool isDictTryGetValueFnOutVar(const ast::CallExpr& call, std::size_t pos);
     // fix #5289 (§22.6 "out _", §28.3 "Unbound owned temporaries"): against an
     // `out owned T` formal the discarded value is an unbound owned temporary
     // disposed at the end of the full statement. A builtin `Try*` that wrote an
@@ -35803,6 +35866,25 @@ private:
     llvm::Value* lowerCaseExpr(const ast::CaseExpr& ce);
     void bindCaseArmSlot(const ast::BindingPattern* bp, llvm::Value* scrut,
                          const sema::TypeRef* scrutTy, llvm::Value* pm);
+    // #10028 (§19.3 / §28.9, v0.361): a function-typed case BINDING is a
+    // destination: the arm takes a reference of its own for the value the
+    // name is bound to, so the scrutinee's source (a collection element, a
+    // record component read out of one) may let the value go inside the arm
+    // while the name still reads it. The reference lives in a hidden PIN slot
+    // (the binding's own slot stays the borrow it was, so a capture cell, a
+    // reassignment or a `return` of the name keep their present rules).
+    // Called at the arm's body block, after the pattern and its guard
+    // matched. `armScope`: the statement form's arm-body scope seed, whose
+    // pass releases the pin on every arm-exit edge. Null for the expression
+    // form, whose pin is released by the ENCLOSING scope (the arm's value may
+    // be the name itself, and its consumer takes its reference only after
+    // the arm), and re-pinned on the next entry.
+    void pinFnCaseArmBindings(const ast::Pattern* pat,
+                              std::vector<Disposal>* armScope);
+    const sema::TypeRef* patternBindingType(const ast::BindingPattern* bp);
+    std::unordered_map<const ast::Node*, const sema::TypeRef*>
+        patternBindingTypes_;
+    std::size_t patternBindingTypesAt_ = 0;
 
     // §17.15 / K8.5 (v0.216, #2098): the binding atom `(var x := E; body)`.
     // Pushes a dedicated dispose scope (the ATOM boundary), lowers each

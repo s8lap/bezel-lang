@@ -18896,6 +18896,99 @@ void Emitter::bindCaseArmSlot(const ast::BindingPattern* bp, llvm::Value* scrut,
     }
 }
 
+// #10028 (§19.3 / §28.9, v0.361): the bindings an arm's pattern introduces on
+// EVERY path that selects the arm: the pattern itself, and the sub-patterns
+// of a destructuring pattern at any depth. An alternative pattern's bindings
+// are not collected: only the alternative that matched stored its slots.
+static void collectAlwaysBoundCaseBindings(
+        const ast::Pattern* pat,
+        std::vector<const ast::BindingPattern*>& bps) {
+    if (!pat) return;
+    if (auto* bp = dynamic_cast<const ast::BindingPattern*>(pat)) {
+        bps.push_back(bp);
+    } else if (auto* dp = dynamic_cast<const ast::DestructuringPattern*>(pat)) {
+        for (auto& sp : dp->subPatterns) {
+            if (sp.nakedAnchor) bps.push_back(sp.nakedAnchor.get());
+            else collectAlwaysBoundCaseBindings(sp.pattern.get(), bps);
+        }
+    }
+}
+
+// The declared type sema gave a case binding (it anchors the binding's
+// LocalSymbol on the BindingPattern node, as reserveCaseBindingSlots reads).
+const sema::TypeRef* Emitter::patternBindingType(const ast::BindingPattern* bp) {
+    const auto& syms = ctx_.symbols();
+    if (patternBindingTypesAt_ != syms.size()) {
+        patternBindingTypes_.clear();
+        for (const auto& sym : syms)
+            if (auto* loc = dynamic_cast<const sema::LocalSymbol*>(sym.get()))
+                if (loc->decl &&
+                    dynamic_cast<const ast::BindingPattern*>(loc->decl))
+                    patternBindingTypes_[loc->decl] = loc->declType;
+        patternBindingTypesAt_ = syms.size();
+    }
+    auto it = patternBindingTypes_.find(bp);
+    return it == patternBindingTypes_.end() ? nullptr : it->second;
+}
+
+// #10028 (§19.3 / §28.9, v0.361): see the declaration in LlvmBackend_impl.hpp.
+//
+// THE DEFECT. §19.3 makes a case binding "a borrow whose source is the
+// scrutinee's source", and a function value's lifetime "is managed by the
+// runtime without user involvement" (§28.9). The binding's slot held the
+// scrutinee's value with no reference of its own, so an arm that let the
+// source's value go (`case d[0] of var g => do d.Clear(); g(); end`, the
+// same through `FirstOrNull()` and through a record component read out of an
+// element) called a freed closure cell: a heap-use-after-free, MEASURED on
+// r30-c1 @ caba543b5 for `Array`, `Dictionary` and `SortedDictionary`.
+//
+// THE RULE. The arm takes a reference of its own for each function-typed
+// name it binds, where the name is bound (the destination), and gives it
+// back when the name's scope ends. The reference is held in a hidden pin
+// slot, so the binding's slot is still the plain borrow every other rule
+// already treats it as (a capture cell seeds its own reference, a `return`
+// of the name takes the caller's).
+//
+// NOT pinned (each stays the borrow it was): a typed binding (`var g: F`,
+// whose slot may hold a converted view of the scrutinee), a binding of an
+// alternative pattern, a binding a guard's lambda already boxed, and any
+// binding in a state-machine body (the pin is a stack slot).
+void Emitter::pinFnCaseArmBindings(const ast::Pattern* pat,
+                                   std::vector<Disposal>* armScope) {
+    if (!protoUniformFn() || !pat || smStateStruct_ || disposeStack_.empty())
+        return;
+    if (terminatorOrNull(builder_.GetInsertBlock())) return;
+    std::vector<const ast::BindingPattern*> bps;
+    collectAlwaysBoundCaseBindings(pat, bps);
+    for (const ast::BindingPattern* bp : bps) {
+        if (!bp || bp->name == "_" || bp->type) continue;
+        if (!protoFnType(resolveTypeParamRef(patternBindingType(bp)))) continue;
+        auto it = locals_.find(bp);
+        if (it == locals_.end() || !it->second) continue;
+        llvm::AllocaInst* slot = it->second;
+        if (!slot->getAllocatedType()->isPointerTy() || cellVars_.count(slot))
+            continue;
+        llvm::AllocaInst* pin = entryAllocaNullPtr();
+        llvm::Value* v = builder_.CreateLoad(ptrTy(), slot, "case.fn.bound");
+        emitClosureRetain(v);
+        Disposal d{pin, nullptr};
+        d.closureRelease = true;
+        d.nullSlotAfterRelease = true;
+        if (armScope) {
+            builder_.CreateStore(v, pin);
+            armScope->push_back(d);
+        } else {
+            // The expression form: the enclosing scope gives the pin back,
+            // and an arm entered again (a loop) gives back the earlier one.
+            llvm::Value* old =
+                builder_.CreateLoad(ptrTy(), pin, "case.fn.pin.old");
+            builder_.CreateStore(v, pin);
+            emitClosureRelease(old);
+            disposeStack_.back().push_back(d);
+        }
+    }
+}
+
 // fix #9706 (§19.3 / §27.5 / §28.9, v0.360): does this `case` scrutinee LEND
 // its payload — is it storage this frame neither owns nor withholds a release
 // for? A pattern binding extracts the payload RAW (no retain), so it aliases
@@ -19337,6 +19430,9 @@ llvm::Value* Emitter::lowerCaseExpr(const ast::CaseExpr& ce) {
             armBindingDisposals =
                 owningMatchArmBindingDisposals(arm.pattern.get(),
                                                scrutChoiceRef);
+        // #10028 (§19.3 / §28.9, v0.361): a function-typed binding takes a
+        // reference of its own for the arm (pinFnCaseArmBindings).
+        pinFnCaseArmBindings(arm.pattern.get(), nullptr);
         const bool armBindingsOnStack =
             !armBindingDisposals.empty() && !disposeStack_.empty();
         const std::size_t armBindingScopeIdx =

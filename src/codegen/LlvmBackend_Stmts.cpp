@@ -18080,6 +18080,10 @@ bool Emitter::lowerCaseStmt(const ast::CaseStmt& cs) {
             armBindingDisposals =
                 owningMatchArmBindingDisposals(arm.pattern.get(),
                                                scrutChoiceRef);
+        // #10028 (§19.3 / §28.9, v0.361): a function-typed binding takes a
+        // reference of its own for the arm, given back on every arm-exit
+        // edge by the arm body's scope (pinFnCaseArmBindings).
+        pinFnCaseArmBindings(arm.pattern.get(), &armBindingDisposals);
         bool armTerm = lowerScopedBlock(arm.stmts, 0, &armBindingDisposals);
         if (!armTerm) builder_.CreateBr(endBB);
         builder_.SetInsertPoint(nextBB);
