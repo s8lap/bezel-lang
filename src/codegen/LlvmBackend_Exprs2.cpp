@@ -146,6 +146,103 @@ llvm::Value* Emitter::lowerShortCircuit(const ast::BinaryExpr& bin) {
 llvm::Value* Emitter::lowerCoalesce(const ast::BinaryExpr& bin) {
     llvm::Value* l = lowerExpr(*bin.left);
     if (!l) return nullptr;
+    // fix #9575 (§7.7, v0.361): a null-LITERAL left operand makes the join
+    // DEGENERATE — the left is statically null, so the join has exactly ONE
+    // reachable arm and the result IS the right operand's value.
+    //
+    // §7.7's typing agrees: the result type of `null ?? e` is `e`'s type
+    // (sema: "LHS untyped or null literal — fall back to the RHS type"), and
+    // §28.3's producers row says a "`null`-literal … arm absorbs to the
+    // other arm's state (K7.5)". The value this path returns is therefore
+    // exactly the value the NULLABLE-VALUE path below returns for the same
+    // right operand: the bare payload `T` when the right operand is
+    // non-nullable, the `{i8, T}` carrier when it is nullable.
+    //
+    // MEASURED on r30-c1 (a58e4fade) with the issue's own repro
+    // (`var x: int? := null ?? 5;`): the null literal's type is the
+    // polymorphic-null annotation, so `isNullableValueTy` was false and the
+    // POINTER path was taken — the null lowered to a null POINTER while the
+    // value-typed right operand lowered to an `i32`, and the merge PHI mixed
+    // the two:
+    //
+    //   %2 = phi ptr [ null, %call.cont ], [ 5, %coalesce.rhs ]
+    //   bezelc: codegen error: IR verification failed (malformed IR emitted)
+    //
+    // The general path is left untouched: it is right for every left operand
+    // that is a VALUE (a `T?` binding, a field, a call), and the degenerate
+    // case is the only one whose left operand is statically null.
+    if (bin.left && dynamic_cast<const ast::NullLiteralExpr*>(bin.left.get())) {
+        llvm::Value* r = nullptr;
+        // §15.4 / #7879: a COLLECTION LITERAL is not a general expression
+        // value — `lowerExpr` returns null for it, because §15.4 gives the
+        // literal its target type from the CONTEXT. The context here is the
+        // join's own result type (§7.7), so the literal is materialized
+        // against it, exactly as the general path below does.
+        if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(
+                bin.right.get())) {
+            const sema::TypeRef* coalTargetTy = ctx_.exprType(bin);
+            if (!coalTargetTy) coalTargetTy = ctx_.exprType(*bin.left);
+            if (coalTargetTy) r = lowerReturnCollectionLiteral(cl, coalTargetTy);
+        }
+        if (!r) {
+            // §17.2 / #9340: the right operand of a `??` runs only on the
+            // null path, so an owned chain-call result in it takes an
+            // entry-block `ccres.slot` (the CG60 arm of `lowerCallDispatch`;
+            // #9270's mechanism). The general path below raises the same
+            // depth around ITS right operand; the degenerate path must raise
+            // it too, or a chain call in the right operand would take its
+            // slot at the current insertion point — a block the scope-end
+            // disposal does not dominate.
+            ++conditionalOperandDepth_;
+            r = lowerExpr(*bin.right);
+            --conditionalOperandDepth_;
+        }
+        if (!r) {
+            // The right operand did not lower at all: the join's value is
+            // never produced. Repair the SHAPE — the merge block the caller
+            // continues in must be terminated — and degrade, exactly as the
+            // general path's own "!r" arm does below.
+            llvm::BasicBlock* endBB =
+                llvm::BasicBlock::Create(llvm_, "coal.end", currentFn_);
+            if (!terminatorOrNull(builder_.GetInsertBlock()))
+                builder_.CreateBr(endBB);
+            builder_.SetInsertPoint(endBB);
+            diverged_ = false;
+            return nullptr;
+        }
+        // §28.9 / #1948: the RHS arm of a string `??` mints the +1 the
+        // result needs (`bz_string_retain`), so the consumer can discharge
+        // it. The degenerate join has only that arm, so the mint applies to
+        // it alone — the same rule, and the same helper, the general path's
+        // RHS arm uses below.
+        const sema::TypeRef* coalResTy = ctx_.exprType(bin);
+        bool coalStringResult =
+            coalResTy &&
+            coalResTy->kind == sema::TypeRef::Kind::Primitive &&
+            coalResTy->primitive == sema::PrimitiveType::String;
+        if (coalStringResult && !diverged_ && r->getType()->isPointerTy() &&
+            bin.right && !isPlusOneStringProducer(bin.right.get()))
+            emitStringRetain(r);
+        if (diverged_) {
+            // The right operand DIVERGED (§17.12's `throw`): the join is
+            // unreachable, but the SHAPE must stay valid — the caller
+            // continues in a fresh merge block, and the value it gets is the
+            // LEFT arm's, exactly the answer the general path gives a
+            // diverging right operand below (`return l`). MEASURED on this
+            // tree WITHOUT this arm: the caller kept the terminated block as
+            // its insertion point and the module was rejected —
+            // "Basic Block in function 'main' does not have terminator!
+            // label %call.cont" — for the issue's sibling shape
+            // `Console.WriteLine(null ?? throw new InvalidOperationException("x"))`,
+            // which the BASE compiled and ran.
+            llvm::BasicBlock* endBB =
+                llvm::BasicBlock::Create(llvm_, "coal.end", currentFn_);
+            builder_.SetInsertPoint(endBB);
+            diverged_ = false;
+            return l;
+        }
+        return r;
+    }
     // CG-nullable: `int? ?? expr` (and `enum? ?? expr` — issue #364) — the LHS
     // is the tagged struct {i8 hasValue; T value}. If hasValue is true, return
     // the inner value; otherwise evaluate and return the rhs. For an enum the
