@@ -11737,32 +11737,6 @@ bool ExprTC::checkLinqCallbackFormal(const ast::CallExpr& ce,
         lc.member, static_cast<std::ptrdiff_t>(ce.args.size()),
         static_cast<std::ptrdiff_t>(argIndex));
     if (!cb) return false;
-    // ONLY A LAMBDA LITERAL is judged here (§27.1.1 / §27.3).
-    //
-    // THE RULE this check applies is §27.1.1's LAST PARAGRAPH read with
-    // §27.3: "the admission of a **lambda literal** at a target-typed
-    // non-call position … is the one other site-typed bridge — the literal,
-    // like a formed reference, is typed at the site: its body's inferred
-    // return type converts to the target's return slot under §5.1, while **a
-    // written parameter type or return ascription is judged as a value's slot
-    // under this subsection** (§27.3)". It is a rule about a WRITTEN parameter
-    // type, and only a lambda literal HAS one: a FORMED function VALUE — a
-    // method reference (`string.IsNullOrWhiteSpace`), a function-typed
-    // variable — is a VALUE, and §27.1.1's parameter bullet judges a value's
-    // OWN parameter slots (the ones its formation gives it), not a written
-    // annotation.
-    //
-    // MEASURED (review rev-m103, Finding 1): judging the formed VALUE broke
-    // the pinned row
-    // `sema_isnullorempty_removed_3854.accept_isnullorwhitespace_bare_reference_still_works`
-    // — `a.Select(string.IsNullOrWhiteSpace)` over `Array<string?>` was
-    // rejected against §5's `(string?) -> bool` formal, because the builtin's
-    // FORMED type carries a `string` parameter. The §5 operator path judged
-    // NO formed value before this fix either (the §5 operators carry no
-    // MethodDecl, so §22.5's `checkArgsAgainstParams` never ran for them), so
-    // leaving the formed value unjudged here RESTORES the pre-fix verdict
-    // rather than introducing one.
-    if (!dynamic_cast<const ast::LambdaExpr*>(argExpr)) return false;
     // THE CALL MUST HAVE RESOLVED TO THE STDLIB §5 OPERATOR — not to a
     // USER-declared method that merely shares the operator's name (§26.5 rule
     // 1's instance member, or a USER extension block that §26.5.1's ranking
@@ -11777,6 +11751,9 @@ bool ExprTC::checkLinqCallbackFormal(const ast::CallExpr& ce,
     // both rejected with "the argument `predicate` to call to `Where` / `Any`
     // is a lambda whose parameter 1 type annotation does not agree with the
     // target function type's parameter slot".
+    //
+    // The gate is read BEFORE the return-slot judgment below, for the same
+    // reason: a USER's own formal is the one the call reaches.
     if (calleeCarriesUserMethod(ce.callee.get(), ctx_)) return false;
     TypeRef* argTy = ctx_.exprType(*argExpr);
     // An UNRESOLVED argument carries no shape to judge; the error that left
@@ -11786,6 +11763,132 @@ bool ExprTC::checkLinqCallbackFormal(const ast::CallExpr& ce,
     // requires a function-typed argument owns that rejection (and its
     // wording); this check judges the SLOTS of a callback.
     if (argTy->kind != TypeRef::Kind::Function) return false;
+    // The house wording for a call argument that does not convert to its
+    // formal's type (`checkAssignable`'s own `what`), with the stdlib's own
+    // parameter name and the operator's own name.
+    const std::string what = std::string("argument `") + cb->param +
+                              "` to call to `" + std::string(lc.member) + "`";
+    // fix #9862 (stdlib §5 / §27.3 / §14.5 phase 2 / §5.1 / §27.1.1,
+    // v0.361): THE §5 CALLBACK'S RETURN SLOT — the slot stdlib §5 FIXES
+    // for a PREDICATE — is judged here, for BOTH spellings of a callback.
+    //
+    // THE DEFECT. The §5 operators carry NO MethodDecl and NO MethodSymbol
+    // (the compiler provides them), so §22.5's `checkArgsAgainstParams`
+    // never ran for them and their DECLARED formals were never read. The
+    // #10572 arm added the PARAMETER slot to the house check — but the
+    // house check SKIPS the slot comparison for a FRESH LAMBDA
+    // (`skipShapeCheck`: "a fresh lambda's param/return SHAPES stay
+    // target-typed"), because a target-typed lambda takes its shape FROM
+    // the target. A §5 operator's callback is NOT target-typed: no target
+    // function type ever reached the lambda, so its return type was
+    // INFERRED from its body — and the return slot the operator DECLARES
+    // was never compared with it. Nothing else on the §5 path compares it
+    // either: a FORMED value (a method or property reference) is gated out
+    // of this check entirely.
+    //
+    // MEASURED (issue #9862, verbatim): `names.Where(lambda(s: string) =>
+    // s.Length)` compiled clean (rc=0) and codegen emitted `ret i32
+    // %str.len.i32` in the `bool` trampoline — "Function return type does
+    // not match operand type of return inst!" and "IR verification failed
+    // (malformed IR emitted)". The METHOD-REFERENCE spelling of the same
+    // defect — `names.Where(string.Length)`, the type-qualified getter of
+    // #9811 — failed the same way.
+    // THE RULE. §27.3 *Admission at a target-typed non-call position*: "at
+    // a call argument the same check applies to the slot after §14.5's
+    // substitution — the body is typed, and its inferred return type must
+    // equal the target's return slot or implicitly convert to it (§5.1)".
+    // §14.5 phase 2: "the lambda's inferred return type then unifies
+    // against the function type's return position, binding type parameters
+    // still free. When the substituted return position contains no free
+    // type parameter, the lambda's inferred return type must equal it or
+    // implicitly convert to it (§5.1)". §27.1.1's last paragraph: "the
+    // admission of a **lambda literal** at a target-typed non-call position
+    // … is the one other site-typed bridge — the literal, like a formed
+    // reference, is typed at the site: its body's inferred return type
+    // converts to the target's return slot under §5.1".
+    //
+    // THE SLOT stdlib §5 FIXES for a predicate: `predicate: (T) -> bool` —
+    // the return slot is FIXED to `bool`, and every predicate-taking
+    // operator inherits it (`Where`, `Any`, `All`, `Count`,
+    // `First`/`Last`/`Single` and their `*OrNull` forms, `TakeWhile`,
+    // `SkipWhile`). Nothing converts to `bool` under §5.1 ("Between
+    // integers and `bool`" is never implicit), so the slot admits the
+    // `bool` return type and nothing else.
+    //
+    // The slots stdlib §5 leaves INFERRED from the callback (`Select<U>`'s
+    // U, `OrderBy<TKey>`'s TKey, `Sum`/`Min`/`Max`'s U, `SelectMany<U>`'s
+    // U, `Zip`'s R, `ToDictionary`'s TKey/TValue, `GroupBy`'s TKey) are
+    // NOT judged: the callback's own return type IS that slot, so there is
+    // nothing to compare (the #10572 arm's own note).
+    //
+    // THE VERDICT is computed here and REPORTED below: a FORMED value is
+    // reported at once (no house check runs for it — the gate below admits
+    // a lambda literal only), a LAMBDA LITERAL only when the house check
+    // below reported nothing (a callback that is already rejected draws no
+    // SECOND diagnostic).
+    std::string returnSlotFailure;
+    {
+        TypeRef* ret = argTy->funcReturn;
+        // An UNRESOLVED return type carries no shape to judge; the error
+        // that left it unresolved is the one to report.
+        if (ret && ret->kind != TypeRef::Kind::Error) {
+            if (cb->formal == bezel::sema::LinqCallbackFormal::Predicate) {
+                TypeRef* boolTy = ctx_.primitiveTypeRef(PrimitiveType::Bool);
+                if (!typeRefEqual(ret, boolTy) &&
+                    !implicitlyConvertible(ret, boolTy))
+                    returnSlotFailure =
+                        std::string("the ") + what + " has a return type `" +
+                        spellTypeRefForDiag(ret) +
+                        "` that does not agree with the target function type's "
+                        "return slot `bool` — stdlib §5 declares that slot as "
+                        "`bool` (`" +
+                        std::string(lc.member) + "(" + cb->param +
+                        ": (T) -> bool)`), and §27.3 judges the callback's "
+                        "return type against it: it must equal it or "
+                        "implicitly convert to it, and no §5.1 conversion takes `" +
+                        spellTypeRefForDiag(ret) + "` to `bool` (§5.1, §27.3)";
+            }
+        }
+    }
+    // ONLY A LAMBDA LITERAL's PARAMETER slot is judged here (§27.1.1 /
+    // §27.3) — and only a lambda literal reaches the house check below.
+    //
+    // THE RULE this check applies is §27.1.1's LAST PARAGRAPH read with
+    // §27.3: "the admission of a **lambda literal** at a target-typed
+    // non-call position … is the one other site-typed bridge — the
+    // literal, like a formed reference, is typed at the site: its body's
+    // inferred return type converts to the target's return slot under
+    // §5.1, while **a written parameter type or return ascription is judged
+    // as a value's slot under this subsection** (§27.3)". It is a rule about
+    // a WRITTEN parameter
+    // type, and only a lambda literal HAS one: a FORMED function VALUE — a
+    // method reference (`string.IsNullOrWhiteSpace`), a function-typed
+    // variable — is a VALUE, and §27.1.1's parameter bullet judges a value's
+    // OWN parameter slots (the ones its formation gives it), not a written
+    // annotation.
+    //
+    // MEASURED (review rev-m103, Finding 1): judging the formed VALUE's
+    // PARAMETER slot broke the pinned row
+    // `sema_isnullorempty_removed_3854.accept_isnullorwhitespace_bare_reference_still_works`
+    // — `a.Select(string.IsNullOrWhiteSpace)` over `Array<string?>` was
+    // rejected against §5's `(string?) -> bool` formal, because the builtin's
+    // FORMED type carries a `string` parameter. The §5 operator path judged
+    // NO formed value's parameter slot before this fix either (the §5
+    // operators carry no
+    // MethodDecl, so §22.5's `checkArgsAgainstParams` never ran for them), so
+    // leaving the formed value's PARAMETER slot unjudged here RESTORES the
+    // pre-fix verdict rather than introducing one. Its RETURN slot IS judged
+    // — by the judgment above, which is the one slot a formed value and a
+    // lambda literal share (§27.1.1's return bullet for a value, §27.3 for
+    // a literal).
+    if (!dynamic_cast<const ast::LambdaExpr*>(argExpr)) {
+        // A FORMED VALUE: the house check below is gated on a lambda
+        // literal, so the return-slot verdict is reported here.
+        if (!returnSlotFailure.empty())
+            ctx_.diagnostics().report(Severity::Error, argExpr->span.begin,
+                                      returnSlotFailure);
+        return false;
+    }
     // The receiver's source element type T (stdlib §5's
     // `extension IEnumerable<T>`) — read through the ONE recognizer the
     // parameter seeding reads (`linqSourceElementType`), so the seeded
@@ -11992,12 +12095,21 @@ bool ExprTC::checkLinqCallbackFormal(const ast::CallExpr& ce,
             if (reaches) formal->funcParams[i].type = writtenT;
         }
     }
-    // The house wording for a call argument that does not convert to its
-    // formal's type (`checkAssignable`'s own `what`), with the stdlib's own
-    // parameter name and the operator's own name.
-    const std::string what = std::string("argument `") + cb->param +
-                              "` to call to `" + std::string(lc.member) + "`";
+    // The house check (`checkAssignable`) judges the formal's PARAMETER slots
+    // — the lambda's WRITTEN parameter types, and the contravariant
+    // class/interface slot above. Its own `what` names the stdlib's
+    // parameter and the operator's own name.
+    //
+    // fix #9862 / #10579 (stdlib §5 / §27.3 / §5.1, v0.361): the RETURN
+    // slot is judged AFTER the house check, and only when the house check
+    // reported NOTHING — a callback that is already rejected draws no
+    // SECOND diagnostic for the same callback.
+    const std::size_t errsBeforeHouse = ctx_.diagnostics().errorCount();
     checkAssignable(argTy, formal, argExpr->span.begin, what, argExpr);
+    if (ctx_.diagnostics().errorCount() == errsBeforeHouse &&
+        !returnSlotFailure.empty())
+        ctx_.diagnostics().report(Severity::Error, argExpr->span.begin,
+                                  returnSlotFailure);
     return true;
 }
 
