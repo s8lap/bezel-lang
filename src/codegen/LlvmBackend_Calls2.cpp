@@ -35238,6 +35238,36 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
     bool calleeThisByPointer = false;
     if (isExtensionMethod(ms))
         calleeThisTy = extensionThisType(ms, &calleeThisByPointer);
+    // fix #10745 (§10.3 / §26.1 / §26.5 rule 2 / §7.5 / CG30, v0.361): an
+    // ENUM member's `this` IS the receiver VALUE (its underlying integer), so
+    // the ENUM receiver is admitted by the SAME `valueRecv` arm the extension
+    // receiver uses — this is the this-by-VALUE twin of #10628's this-by-
+    // POINTER (record / choice) arm, NOT a parallel path.
+    //
+    // §10.3 (CG30): "an enum instance method takes the enum value (its
+    // underlying integer, default i32) as `this`, not a pointer — enums are
+    // value types", and the emitter declares the callee's `this` parameter
+    // with exactly `enumLlvmType(ms->parent)` (the SAME expression the `.`
+    // spelling's receiver shaping uses — the CG29 block below spills a RECORD
+    // or a CHOICE receiver and leaves an ENUM receiver as the value it
+    // already is). So `calleeThisTy` is read from the callee's OWN `this`
+    // type, exactly as the extension arm reads it from `extensionThisType`:
+    // the value crosses the call as the `.` spelling passes it.
+    //
+    // BEFORE this, `calleeThisTy` was computed ONLY for an extension method,
+    // so an enum member was never admitted: the receiver is a plain struct /
+    // integer value, not a pointer, so the "fail-fast on non-pointer" guard
+    // below DROPPED the whole `?.` call — it lowered to NOTHING, the
+    // enclosing store degraded to a zero behind codegen's #2434 note, and the
+    // program printed nothing where the `.` spelling of the SAME member on
+    // the SAME receiver performed the access (issue #10745).
+    //
+    // §7.5: "`x?.M` returns null if `x` is null; otherwise it performs the
+    // access", and §26.5 rule 2: the member is resolved as `x.M` does. The
+    // receiver here is NOT nullable, so it is never null: the access always
+    // performs and the result is the member's value lifted to nullable.
+    else if (ms->parent && ms->parent->kind == ast::TypeDeclKind::Enum)
+        calleeThisTy = enumLlvmType(ms->parent);
     const bool valueRecv =
         !nullableValueRecv && !recv->getType()->isPointerTy() && recvTy &&
         !recvTy->nullable && calleeThisTy && !calleeThisByPointer &&
