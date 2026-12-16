@@ -50096,6 +50096,68 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                     primitiveFromName(std::string_view(name)) !=
                         PrimitiveType::None ||
                     name == "IntPtr" || name == "UIntPtr";
+                // fix #10720 (§2.7 rule 1 / rule 2, §2.3, v0.361): the
+                // CURRENT MODULE'S OWN NAME is not shadowed by the stdlib type
+                // its name happens to collide with.
+                //
+                // §2.3 (spec line 164): "All other library modules require
+                // explicit `import`." So a stdlib type whose home module is
+                // NOT imported is NOT a §2.7 rule-1 source — rule 1 finds
+                // "local scope, then the enclosing type's accessible members
+                // …, then the current module's declarations, then
+                // unambiguous imported bare names …, then import aliases",
+                // and the stdlib type is in none of them (it is not an
+                // always-available name either: §2.3's table does not list
+                // it). The compiler's resolution of such a head to the
+                // built-in class is an OVER-APPROXIMATION — the import is
+                // not enforced for it — and §2.7 rule 2 then matches the
+                // current module's own name, whose remainder resolves against
+                // that module's public declarations.
+                //
+                // This is the reading the TYPE position already gives (the
+                // corpus case s2_7_9903: inside `module Path;`, `Path.Nope`
+                // names the module's own `Nope`, because `Path` is stdlib
+                // §7.4's `System.IO` type and §2.3 requires an explicit
+                // import for `System.IO`). The EXPRESSION position disagreed
+                // with it, and the disagreement was a SILENT wrong program:
+                // the chain resolved against the stdlib type, whose member
+                // `Nope` it does not have, and the access was admitted with
+                // no diagnostic at all — the statement emitted nothing
+                // (issue #10720).
+                //
+                // The §2.3 ALWAYS-AVAILABLE names keep rule 1 (the corpus
+                // case s2_7_9738: inside `module Math;`, `Math.Nope` is
+                // REFUSED, because `Math` resolves in rule 1 to the
+                // always-available class and the rest of the chain resolves
+                // against that type's members). The §3.4 PRIMITIVE ALIASES
+                // (`String`, `Decimal`, …) keep rule 1 too: they are
+                // reserved names and a type position always names the type.
+                //
+                // The stdlib type's HOME MODULE decides the rest: an
+                // imported one (`import System.IO;`) makes the type a
+                // legitimate rule-1 source again, and an AUTO-IMPORTED one
+                // (§2.3's module rows) makes its names always-available.
+                const bool headIsUnimportedStdlibType = [&]() {
+                    if (!ownModuleHead) return false;
+                    if (primitiveFromName(std::string_view(name)) !=
+                        PrimitiveType::None)
+                        return false;
+                    if (isAlwaysAvailableBareName(std::string_view(name)))
+                        return false;
+                    const auto* tsym = dynamic_cast<const TypeSymbol*>(
+                        ctx_.exprSymbol(*ma.target));
+                    // The head must be the BUILT-IN class (§2.3: an
+                    // always-available name is shadowable, so a USER type of
+                    // the same name is rule 1's own reading and wins).
+                    if (!tsym || !receiverMayReachBuiltinStaticArm(tsym))
+                        return false;
+                    std::string_view home = builtinStaticClassHomeOf(name);
+                    if (home.empty())
+                        home = common::builtinTypeHomeModuleOf(name);
+                    if (home.empty()) return false;
+                    if (common::isAutoImportedModulePath(home)) return false;
+                    return !sourceImports_.count(std::string(home));
+                }();
                 // The LONGEST dotted prefix owns the chain (#7996): a longer
                 // module name — an imported one OR the current module's own —
                 // takes the chain, so this head does not.
@@ -50107,8 +50169,16 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                 // — and then only for a TYPE the module really declares; a
                 // member it does not declare is refused by the arm below
                 // (never a silently-degraded value).
+                //
+                // fix #10720 (§2.7 rule 2, §2.3, v0.361): the head that rule
+                // 1 resolved ONLY by the over-approximation above (a stdlib
+                // type whose module is not imported) leaves the chain to rule
+                // 2 as well — the current module's own name is the qualifier
+                // then, and the module's own public declarations supply the
+                // remainder.
                 if ((sourceImports_.count(name) ||
-                     (ownModuleHead && !headResolvedByRule1_10540)) &&
+                     (ownModuleHead && (!headResolvedByRule1_10540 ||
+                                        headIsUnimportedStdlibType))) &&
                     !extendedIsModule) {
                     const std::vector<TypeSymbol*>* exported = nullptr;
                     if (ownModuleHead)
