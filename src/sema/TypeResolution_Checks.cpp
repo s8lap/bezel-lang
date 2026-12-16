@@ -10271,6 +10271,13 @@ void Resolver::checkAbstractImplementations() {
             underCheck.push_back(nested);
         });
     }
+    // fix #7615 (§22.16 rule 3, v0.361): the implementing members already
+    // reported for a `requires` clause. Keyed by the implementing member, so
+    // a member that witnesses TWO obligations (the same interface at two
+    // instantiations, `class D : K<string>, K<int>`) — or that is reached
+    // through two types in this loop (a derived class inheriting the
+    // implementing member) — is reported ONCE.
+    std::unordered_set<const MethodSymbol*> implRequiresReported;
     for (TypeSymbol* t : underCheck) {
         // #2416 / §11.2 / §9.6: records may implement interfaces exactly like
         // classes ("A record may implement any number of interfaces" — §9.6)
@@ -11360,6 +11367,48 @@ void Resolver::checkAbstractImplementations() {
                         std::to_string(impl->genericParams.size()) +
                         " (§11.2, v0.314)");
                     break;
+                }
+                // fix #7615 (§22.16 rule 3, v0.361): an INTERFACE
+                // IMPLEMENTATION may not declare `requires` clauses — "An
+                // override or implementation may not declare `requires`
+                // clauses" (§22.16 rule 3). The OVERRIDE half of that rule
+                // is enforced at the override-validation site (the
+                // diagnostic that reads the override's own clauses); the
+                // IMPLEMENTATION half had NO site, so a class that
+                // implemented an interface member with a `requires` clause
+                // compiled clean — the clause silently STRENGTHENED the
+                // implementation's precondition while a caller dispatching
+                // through the interface's static type is checked against
+                // the INTERFACE's own (weaker) precondition, which is the
+                // breakage rule 3 names ("Strengthening a precondition
+                // breaks every caller dispatching through the base
+                // contract"). The implementing member's own clauses are
+                // read from its AST (`impl->decl`), which exists for a
+                // LOCAL member only — an IMPORTED witness is checked in the
+                // module that declares it. An OVERRIDE of the implementing
+                // member is left to the override site (one diagnostic per
+                // member, not two).
+                if (!ctx_.isImported(impl) && !hasMod(impl, "override")) {
+                    // SEAM-DEBT: #7615 the implementing member's own `requires`
+                    // clause is read off its own declaration; an IMPORTED
+                    // member never reaches this site (`ctx_.isImported(impl)`
+                    // above), and an imported witness is checked in the module
+                    // that declares it.
+                    if (auto* dMD = dynamic_cast<const ast::MethodDecl*>(impl->decl)) {
+                        for (const auto& c : dMD->contractClauses) {
+                            if (c.kind != ast::ContractClause::Kind::Requires)
+                                continue;
+                            if (!implRequiresReported.insert(impl).second) break;
+                            ctx_.diagnostics().report(
+                                Severity::Error, c.loc,
+                                std::string("implementation of `") +
+                                std::string(name) +
+                                "` may not declare a `requires` clause — "
+                                "requires are inherited from the interface "
+                                "member, never restated (§22.16)");
+                            break;  // one diagnostic per member is enough
+                        }
+                    }
                 }
                 // fix #8184 (spec §14.2, v0.355): record the witness so the
                 // body checker's inherited-`where` lookup
@@ -13169,6 +13218,11 @@ void Resolver::flushDeferredTypeBoundFailures() {
 void Resolver::checkStaticInterfaceConformance() {
     if (!ctx_.module()) return;
 
+    // fix #7615 (§22.16 rule 3, v0.361): the static implementing members
+    // already reported for a `requires` clause — one report per member, even
+    // when the member witnesses two interfaces' static members.
+    std::unordered_set<const MethodSymbol*> staticImplRequiresReported;
+
     // Substitute the interface's own type-parameter names (a declaration-less
     // Named TypeRef with a single-part name) with the conformance arguments,
     // recursing through constructed generic args. Mirrors ExprTC's
@@ -13458,6 +13512,39 @@ void Resolver::checkStaticInterfaceConformance() {
                         if (!typesMatch(subIrt, crt)) continue;
                     }
                     matched = true;
+                    // fix #7615 (§22.16 rule 3, v0.361): a STATIC member
+                    // implementing a static interface member may not declare
+                    // `requires` clauses either — the same rule 3 ("An
+                    // override or implementation may not declare `requires`
+                    // clauses"), read on the static arm. The implementing
+                    // member's clauses are read from its AST (`cms->decl`);
+                    // an operator carries none (A.4's OperatorDecl has no
+                    // contract-clause production), so only a method is read.
+                    if (!im->isOperator) {
+                        // SEAM-DEBT: #7615 the implementing member's own
+                        // `requires` clause is read off its own declaration; an
+                        // IMPORTED member has no declaration, so the read
+                        // answers "no clause" there — an imported witness is
+                        // checked in the module that declares it.
+                        if (auto* dMD = dynamic_cast<const ast::MethodDecl*>(cms->decl)) {
+                            for (const auto& c : dMD->contractClauses) {
+                                if (c.kind !=
+                                    ast::ContractClause::Kind::Requires)
+                                    continue;
+                                if (!staticImplRequiresReported.insert(cms)
+                                         .second)
+                                    break;
+                                ctx_.diagnostics().report(
+                                    Severity::Error, c.loc,
+                                    std::string("implementation of `") +
+                                    std::string(im->name) +
+                                    "` may not declare a `requires` clause — "
+                                    "requires are inherited from the interface "
+                                    "member, never restated (§22.16)");
+                                break;  // one diagnostic per member is enough
+                            }
+                        }
+                    }
                     // fix #8649 (spec §14.2, v0.357): record the STATIC
                     // witness too. §14.2's "a method implementing a generic
                     // interface method" names an interface STATIC generic
