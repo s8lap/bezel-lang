@@ -897,12 +897,18 @@ void Emitter::emitObjFnScanKeepEnd(const ast::CallExpr& call, llvm::Value* fn,
 // adopts it (the slot holds it); where the member stores NOTHING the call
 // site gives it back after the call.
 //
-// The keep is taken only for a CALL's argument: the give-back belongs to the
-// call that took it (`emitObjFnScanKeepGiveBack`), and a position that is
-// not a call's has no give-back to belong to.
+// The keep is taken only for a CALL's argument or for an INDEXER's key: the
+// give-back belongs to the call / the indexer that took it
+// (`emitObjFnScanKeepGiveBack`), and a position that is neither has no
+// give-back to belong to.
+//
+// fix #10679 (§28.9 / §28.11, v0.361): the built-in dictionary's `[]` KEY
+// position is a COMPARED position (#10436's `FnObjSite::compared` table), and
+// an indexer read is not a call — so before this the keep was taken and never
+// given back (one closure leaked per read).
 void Emitter::emitObjFnScanKeepTake(llvm::Value* v) {
     if (!v || !v->getType()->isPointerTy()) return;
-    if (objFnCallDepth_ <= 0) return;  // not a call's argument
+    if (objFnCallDepth_ <= 0 && objFnIndexerDepth_ <= 0) return;
     objFnScanKeepTakes_.push_back(v);
     builder_.CreateCall(
         declareC("bz_objfn_scan_keep_take", llvm::Type::getVoidTy(llvm_),

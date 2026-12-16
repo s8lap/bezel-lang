@@ -19218,6 +19218,14 @@ private:
     std::vector<llvm::Value*> objFnScanKeepTakes_;
     // How many calls are being lowered (the give-back belongs to a call).
     int objFnCallDepth_ = 0;
+    // fix #10679 (§28.9 / §28.11, v0.361): how many INDEXER reads / writes are
+    // being lowered (the give-back belongs to an indexer as well: the built-in
+    // dictionary's `[]` KEY position is a COMPARED position — #10436's
+    // `FnObjSite::compared` table marks it — and an indexer READ stores
+    // NOTHING, so the reference the scan keep took of its own is the READ's to
+    // give back, exactly as a CALL's is: the same give-back #10670 gave the
+    // call, at the indexer's own boundary).
+    int objFnIndexerDepth_ = 0;
     void noteObjFnScanGuarded(const ast::CallExpr& call, llvm::Value* dict);
     const ast::CallExpr* objFnScanKeepCall_ = nullptr;
     const ast::CallExpr* objFnScanGuardedCall_ = nullptr;

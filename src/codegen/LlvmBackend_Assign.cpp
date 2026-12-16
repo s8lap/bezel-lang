@@ -1759,8 +1759,30 @@ llvm::Value* Emitter::lowerCollectionIndexerGet(const ast::IndexExpr& ix) {
     llvm::Type* valLlvm = valTy ? lowerTypeRef(valTy) : ptrTy();
     if (!valLlvm) valLlvm = ptrTy();
 
+    // fix #10679 (§28.9 / §28.11, v0.361): the indexer read's KEY is a
+    // COMPARED position (the table's probe is the occupant's user `Equals`),
+    // so the scan keep took a reference of its own for it
+    // (`keepFnValueAtObjectScan`), and the read stores NOTHING — no store
+    // adopts that reference, so the READ is the boundary that gives it back:
+    // the same give-back #10670 gave the call
+    // (`emitObjFnScanKeepGiveBack` / the runtime's `bz_objfn_scan_keep_end`,
+    // with the same sighting rule — a user `Equals` that kept the value keeps
+    // the reference alive). Before this the reference was never given back:
+    // one closure leaked per indexer read.
+    //
+    // The mark is the keep-stack depth BEFORE the key is lowered: the keeps
+    // this read takes are exactly those taken since.
+    const std::size_t idxKeepMark = objFnScanKeepTakes_.size();
+    // The indexer is a keep BOUNDARY, like a call: the keep is taken for the
+    // indexer's key while the key is lowered (`emitObjFnScanKeepTake`), and
+    // given back below.
+    ++objFnIndexerDepth_;
     llvm::Value* k = lowerExpr(*ix.indices[0].value);
-    if (!k) return nullptr;
+    --objFnIndexerDepth_;
+    if (!k) {
+        emitObjFnScanKeepGiveBack(idxKeepMark);
+        return nullptr;
+    }
     // fix #4640 (§8.6 / stdlib §4.8, v0.307): §8.6-box a bare-value key against
     // an Object/interface-typed Dictionary slot. The runtime reads `key_size`
     // bytes from the key pointer (bz_dict_try_get_gen -> dict_find_gen ->
@@ -1825,6 +1847,17 @@ llvm::Value* Emitter::lowerCollectionIndexerGet(const ast::IndexExpr& ix) {
         if (isPlusOneStringProducer(ix.indices[0].value.get()))
             emitStringRelease(k);
     }
+    // fix #10679 (§28.9 / §28.11, v0.361): the give-back of the indexer
+    // read's COMPARED key position (see the mark above). It is emitted HERE:
+    //   - AFTER the probe, so the comparison (the occupant's user `Equals`)
+    //     has run and the sighting rule can be applied;
+    //   - BEFORE the absent-key throw below, which LEAVES the read (the
+    //     reference would otherwise never be given back);
+    //   - BEFORE the value's own read is noted (`noteFnSlotLentRead` below),
+    //     so the value slot's "reference out" bookkeeping still sees only the
+    //     calls it may (a give-back between the read and the confirmation
+    //     would break the pending-ness, and the VALUE would leak).
+    emitObjFnScanKeepGiveBack(idxKeepMark);
     // §4.8: absent key → KeyNotFoundException.
     emitGuardThrow(builder_.CreateNot(found), "KeyNotFoundException");
     // Decode the stored void* into the value type (mirror TryGetValue). The
@@ -2993,8 +3026,25 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
         return builder_.CreateIntToPtr(asI64, ptrTy());
     };
 
+    // fix #10679 (§28.9 / §28.11, v0.361): the indexer SET's KEY is a
+    // COMPARED position too (the table's probe is the occupant's user
+    // `Equals`), so the scan keep takes a reference of its own for it while
+    // the key is lowered, and the indexer is a keep BOUNDARY like a call
+    // (`emitObjFnScanKeepTake`). The give-back is at the SET's own boundary,
+    // after the store: a store that INSERTS the key takes a reference of its
+    // own (`bz_dict_fnval_take`), so the slot holds the keep's reference and
+    // the give-back leaves it alone; a store that OVERWRITES a present key
+    // stores no key, so nothing adopted the reference and the give-back
+    // releases it. Before this the reference was never given back: one
+    // closure leaked per indexer set.
+    const std::size_t setKeepMark = objFnScanKeepTakes_.size();
+    ++objFnIndexerDepth_;
     llvm::Value* k = lowerExpr(*ix.indices[0].value);
-    if (!k) return false;
+    --objFnIndexerDepth_;
+    if (!k) {
+        emitObjFnScanKeepGiveBack(setKeepMark);
+        return false;
+    }
     // fix #4640 (§8.6 / stdlib §4.8, v0.307): §8.6-box a bare-value key against
     // an Object/interface-typed Dictionary slot. The runtime reads `key_size`
     // bytes from the key pointer (bz_dict_set_gen -> memcpy(kc, key,
@@ -3160,6 +3210,12 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
             emitDictObjFnStoreHandoff(recv, k, recvTy,
                                       ix.indices[0].value.get(), true);
         }
+        // fix #10679 (§28.9 / §28.11, v0.361): the give-back of the indexer
+        // SET's COMPARED key position (see the mark above). It is emitted
+        // AFTER the store and the store's hand-off, so a store that took a
+        // reference of its own has already claimed the keep (the slot holds
+        // it) and a store that took none has not (the give-back releases it).
+        emitObjFnScanKeepGiveBack(setKeepMark);
         return true;
     }
     // fix #6540 (§8.4 / §3.6, v0.338): `d[null] := v` is admitted at
@@ -3210,6 +3266,12 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
         emitStringRelease(k);
     if (!dictIsOwning2)  // #9543 lane C: an `Object` value column
         emitDictObjFnStoreHandoff(recv, val, recvTy, valueExpr, false);
+    // fix #10679 (§28.9 / §28.11, v0.361): the give-back of the indexer
+    // SET's COMPARED key position (see the mark above) — the string-key arm
+    // stores a string key, which is not a COMPARED `Object` position, so the
+    // give-back is a no-op here; it is emitted anyway so both arms of the
+    // indexer set give their keeps back the same way.
+    emitObjFnScanKeepGiveBack(setKeepMark);
     return true;
 }
 
