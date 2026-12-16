@@ -25337,6 +25337,67 @@ struct ValueParamEscapeWalker {
         return isValueShapedMethodSymbol(ms, tt);
     }
 
+    // fix #10515 (§14.1 / §12.1 / §28.9, v0.361): the member a call on the
+    // TRACKED value REACHES at the instantiation this walk is made for.
+    //
+    // THE QUESTION. A member declared on an INTERFACE is DISPATCHED (§12.1):
+    // its body is not the declared one, so the receiver walk
+    // (`valueReceiverWalk`) cannot read it and answers "escapes" — the leak
+    // direction. That answer is right for a call whose receiver is typed by
+    // the INTERFACE, but a walk made for ONE instantiation of a GENERIC callee
+    // knows the type this call binds the callee's type parameter to: §14.1
+    // (v0.361) makes an instantiation "the constructed type or constructed
+    // member obtained by substituting type arguments for its type
+    // parameters", and this implementation MONOMORPHIZES (proposal 0103
+    // records the choice), so the body that runs is the SUBSTITUTED type's own
+    // member — whose body IS visible. §9.6 (v0.361): a record is implicitly
+    // SEALED and admits no dispatch modifier on its members, so the
+    // substituted type's own member is the one the call reaches, not a
+    // vtable slot.
+    //
+    // THE REFUSALS. A member the substituted type does not DECLARE itself (an
+    // inherited one), a member of another arity (an overload the call does
+    // not pick), AMBIGUOUS overloads (two members of that name and arity —
+    // the call's argument types pick between them and this walk cannot),
+    // a member that is itself DISPATCHED (`virtual` / `override` /
+    // `abstract`), and a substituted type that is not a value kind (a class
+    // binding is a BOX, §8.6 — its accounting is #2952's) all keep the
+    // conservative ESCAPE: a leak, never a use-after-free.
+    const sema::MethodSymbol* instantiatedMember(
+            const ast::MemberAccessExpr* m, const sema::MethodSymbol* ms) const {
+        if (!m || !ms || !ms->parent) return ms;
+        if (ms->parent->kind != ast::TypeDeclKind::Interface) return ms;
+        if (!typeParamSubst || typeParamSubst->empty()) return ms;
+        // the receiver's type, read through the active monomorphization (the
+        // same reading `isValueShapedMethodRef` gives — #6149).
+        const sema::TypeRef* rt = ctx.exprType(*m->target.get());
+        if (!rt) return ms;
+        if (rt->isResolvedTypeParam() && !rt->nullable) {
+            auto it = typeParamSubst->find(rt->headName());
+            if (it != typeParamSubst->end() && it->second) rt = it->second;
+        }
+        if (!rt || rt->nullable || rt->kind != sema::TypeRef::Kind::Named ||
+            !rt->declaration)
+            return ms;
+        if (rt->declaration->kind != ast::TypeDeclKind::Record &&
+            rt->declaration->kind != ast::TypeDeclKind::Choice)
+            return ms;
+        const sema::MethodSymbol* found = nullptr;
+        for (sema::Symbol* cand : rt->declaration->members) {
+            auto* c = dynamic_cast<const sema::MethodSymbol*>(cand);
+            if (!c || c->name != m->member) continue;
+            if (c->parent != rt->declaration) continue;  // not its own member
+            if (c->params.size() != ms->params.size()) continue;
+            if (found) return ms;  // ambiguous overloads: the safe direction
+            found = c;
+        }
+        if (!found) return ms;
+        for (const auto& mod : found->modifiers)
+            if (mod == "virtual" || mod == "override" || mod == "abstract")
+                return ms;  // still dispatched: the conservative direction
+        return found;
+    }
+
     // fix-forward 2 #9492 (§27.6 / §28.9 / §9 "Value receivers are borrows",
     // v0.360): is `e` a §27.6 METHOD REFERENCE over the RECEIVER — `this.M`
     // or the bare `M`, `M` a value-shaped method of the receiver's own type
@@ -25503,30 +25564,51 @@ struct ValueParamEscapeWalker {
     const sema::TypeRef* storageReadType(const ast::Expr* e) const {
         if (lambdaDepth != 0) return nullptr;
         // fix #9492 (§27.6 / §28.9, v0.360): the RECEIVER mode reads NO
-        // storage type. A field read of the receiver is an ESCAPE in this
-        // walk — the read may outlive the call (the value's payload is the
-        // callee's to use), so the receiver's own +1 must stay with the
-        // caller — and the interpolation position must not admit it either:
-        // the narrow rule the receiver mode implements admits ONLY the §27.6
-        // method reference over the receiver, whose capture takes its own +1
-        // (§28.9) and is discharged by the cell's env disposer.
+        // storage type by DEFAULT. A field read of the receiver used to be an
+        // ESCAPE in this walk — the read may outlive the call (the value's
+        // payload is the callee's to use), so the receiver's own +1 must stay
+        // with the caller — and the interpolation position must not admit it
+        // either: the narrow rule the receiver mode implements admits ONLY
+        // the §27.6 method reference over the receiver, whose capture takes
+        // its own +1 (§28.9) and is discharged by the cell's env disposer.
         //
         // fix-forward 2 #9492 (§9 "Value receivers are borrows", v0.360): a
         // BARE `F` resolving to the receiver's own storage is the receiver
         // mode's storage read — the same discipline the parameter mode gives
         // `p.F` (a scalar anywhere, a string in a string-read position only).
-        // `this.F` stays an escape (above).
+        //
+        // fix #10515 (§9 "Value receivers are borrows" / §28.9 / §28.3,
+        // v0.361): the EXPLICIT spelling `this.F` is the SAME read as the bare
+        // `F` (§9: a bare member read resolving to the receiver IS `this.F`;
+        // §9.7 form 1: "a bare read of one of the receiver's own fields"), so
+        // the receiver mode reads it with that same discipline. The two
+        // spellings must not differ: the receiver walk answered "escapes" for
+        // `this.T.Length` where it answered "a read" for the bare `T.Length`,
+        // and the over-answer withheld the CALLER's scope-end release of a
+        // record local passed BY VALUE to a member call — the leak of issue
+        // #10515 (one 32 B string header plus its bytes per call).
         if (trackReceiver) {
-            auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
-            if (!id || id->name == "this") return nullptr;
-            sema::Symbol* sym = ctx.exprSymbol(*id);
+            const ast::Expr* storage = nullptr;
+            sema::Symbol* sym = nullptr;
+            if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(e)) {
+                if (id->name == "this") return nullptr;
+                sym = ctx.exprSymbol(*id);
+                storage = id;
+            } else if (auto* m = dynamic_cast<const ast::MemberAccessExpr*>(e)) {
+                // `this.F` only — the target must BE the receiver.
+                if (!isTarget(m->target.get())) return nullptr;
+                sym = ctx.exprSymbol(*m);
+                storage = m;
+            } else {
+                return nullptr;
+            }
             auto* mem = dynamic_cast<sema::MemberSymbol*>(sym);
             if (!mem) return nullptr;
             for (const auto& mod : mem->modifiers)
                 if (mod == "static") return nullptr;
-            bool storage = dynamic_cast<sema::FieldSymbol*>(sym) != nullptr ||
-                           sema::isAutoPropertyStorageSymbol(sym, ctx);
-            return storage ? ctx.exprType(*id) : nullptr;
+            bool isStorage = dynamic_cast<sema::FieldSymbol*>(sym) != nullptr ||
+                             sema::isAutoPropertyStorageSymbol(sym, ctx);
+            return isStorage ? ctx.exprType(*storage) : nullptr;
         }
         auto* m = dynamic_cast<const ast::MemberAccessExpr*>(e);
         if (!m || !isTarget(m->target.get())) return nullptr;
@@ -25873,7 +25955,11 @@ struct ValueParamEscapeWalker {
                     isTarget(m->target.get())) {
                     sema::Symbol* sym = ctx.exprSymbol(*m);
                     auto* ms = dynamic_cast<sema::MethodSymbol*>(sym);
-                    receiverRead = ms && targetReceiverCallNonEscaping(ms);
+                    // fix #10515 (§14.1 / §12.1 / §28.9, v0.361): the member
+                    // the call REACHES at this instantiation.
+                    const sema::MethodSymbol* reached =
+                        ms ? instantiatedMember(m, ms) : nullptr;
+                    receiverRead = reached && targetReceiverCallNonEscaping(reached);
                 }
                 if (!receiverRead) expr(m->target.get());
             } else {
