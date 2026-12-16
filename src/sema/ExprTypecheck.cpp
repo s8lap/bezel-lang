@@ -4964,8 +4964,21 @@ void ExprTC::checkTopLevelNamedPattern(const ast::NamedPattern* np,
     if (np->name->parts.size() != 1) {
         if (TypeSymbol* qts = resolveCasePatternTypeSymbol(np->name->parts))
             rejectOtherValueTypeNamedPattern(np, qts, scrutDecl);
-        else
+        else {
             rejectBareQualifiedPayloadCase(np);
+            // fix #10668 (§19.3 / §2.7 rule 2, v0.361): the head of a
+            // QUALIFIED pattern must name something — a type, a module
+            // qualifier or an import alias. A head that names nothing was
+            // admitted and the arm matched by its LAST segments (codegen's
+            // enumConstantOfPatternExpr reads the final segment against the
+            // scrutinee enum), so `Zzz.Color.Red` matched the enum's `Red`
+            // and the program ran with a silently non-matching arm. The
+            // §2.7-rule-2 twin — `A.Color.Red` against `import A.B;`, the
+            // head a proper prefix of a module name the chain does NOT
+            // continue — is refused at the head, exactly as the identical
+            // EXPRESSION-position chain is (#10626).
+            checkQualifiedPatternHead(np->name->parts, np->span.begin);
+        }
         return;
     }
     std::string_view last = np->name->parts.back();
@@ -5368,9 +5381,9 @@ static bool modulePathContinuesAt(const std::string& mod,
 // POSITION it fixes.
 //
 // This is the ONE place that answers "does this chain's head name a module?",
-// and every position that asks it — an EXPRESSION chain (ExprTypecheck_Exprs.cpp's
-// identifier visitor) and a PATTERN chain — reads it, so the positions cannot
-// drift apart.
+// and both positions that ask it — an EXPRESSION chain (ExprTypecheck_Exprs.cpp's
+// identifier visitor) and a PATTERN chain (checkQualifiedPatternHead) — read
+// it, so the two cannot drift apart.
 ExprTC::ModuleQualifierMatch ExprTC::matchModuleQualifier(
         const std::string& head, const std::string& nextSeg,
         bool chainHead) const {
@@ -5423,6 +5436,106 @@ ExprTC::ModuleQualifierMatch ExprTC::matchModuleQualifier(
     if (out.properPrefix && common::isAutoImportedModulePath(head))
         out.namesModule = true;
     return out;
+}
+
+// §19.3 / §2.7 rule 2 (v0.361): the HEAD of a QUALIFIED `case` pattern must
+// name something. See the declaration (ExprTypecheck_impl.hpp) for the rule.
+//
+// The defect this rejects (issue #10668): a qualified pattern whose head
+// names NOTHING was admitted, and codegen matched the arm by its LAST
+// segments (`enumConstantOfPatternExpr` reads the pattern's final segment
+// against the scrutinee enum), so `Zzz.Color.Red` matched the enum's `Red`
+// and the program compiled and ran with a silently non-matching arm. The
+// §2.7-rule-2 twin — `A.Color.Red` against `import A.B;`, the head a proper
+// prefix of a module name the chain does NOT continue — is refused here at
+// the head, exactly as the identical EXPRESSION-position chain is (#10626).
+void ExprTC::checkQualifiedPatternHead(
+        const std::vector<std::string_view>& parts, SourceLocation loc) {
+    if (parts.size() < 2) return;  // a bare name: the single-part rules
+    const std::string head(parts[0]);
+    const std::string nextSeg(parts[1]);
+    // §2.7 rule 1: a TYPE in scope — the current module's declarations, an
+    // unambiguous imported bare name, a nested type of the enclosing type.
+    // lookupName's default order is the chain-head one (the module scope
+    // before the enclosing type's members, §2.7's table).
+    if (Symbol* sym = lookupName(head)) {
+        if (dynamic_cast<TypeSymbol*>(sym) ||
+            dynamic_cast<NestedTypeSymbol*>(sym) ||
+            dynamic_cast<TypeAliasSymbol*>(sym))
+            return;
+    }
+    // §2.2: an import ALIAS is a qualifier too (`Tx.Ledger`).
+    if (importAliases_.count(head)) return;
+    // §2.7 rule 2: a MODULE qualifier — an imported module's full name, the
+    // current module's own name, or a proper prefix of one that the chain
+    // continues (`A.B.…` against `import A.B;`).
+    if (sourceImports_.count(head)) return;
+    if (matchModuleQualifier(head, nextSeg, /*chainHead=*/true).namesModule)
+        return;
+    // Nothing: the head names no type, no alias and no module. §19.3 makes
+    // it a compile error naming the unresolved name — never a silently
+    // non-matching pattern.
+    ctx_.diagnostics().report(
+        Severity::Error, loc,
+        "unresolved identifier `" + head +
+            "` — the head of a qualified `case` pattern must name a type, a "
+            "module or an import alias (\xc2\xa7""2.7 / \xc2\xa7""19.3): an "
+            "unresolved head is never a silently non-matching pattern");
+}
+
+// §19.3 / §2.7 rule 2 (v0.361): the head of a QUALIFIED pattern CONSTANT —
+// the shape a `|`-joined alternative list takes (the parser folds a
+// NamedPattern into a single-constant ConstantPattern, §A.7) and the shape a
+// parenthesised constant expression takes.
+//
+// Over an ENUM scrutinee these constants are NOT visited ("Enum-constant
+// patterns over an enum scrutinee are excluded … resolved by name against the
+// scrutinee enum in codegen"), so their head is never resolved either — the
+// same defect the NamedPattern shape has, and the same fix.
+void ExprTC::checkQualifiedPatternConstant(const ast::Expr* c) {
+    if (!c) return;
+    // A BARE name is the §19.8 prefix omission (`Red` names the scrutinee
+    // enum's constant) — nothing to resolve.
+    auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(c);
+    if (!ma) return;
+    // The chain's segments, head first: `A.B.Color.Red` is the head `A`, then
+    // `B`, `Color`, `Red`.
+    std::vector<std::string_view> parts;
+    const ast::Expr* cur = c;
+    while (auto* m = dynamic_cast<const ast::MemberAccessExpr*>(cur)) {
+        parts.push_back(m->member);
+        cur = m->target.get();
+    }
+    auto* id = dynamic_cast<const ast::IdentifierExpr*>(cur);
+    if (!id) return;  // a computed target: not a name
+    parts.push_back(id->name);
+    std::reverse(parts.begin(), parts.end());
+    // The head's position is the CONSTANT's own start (a qualified constant
+    // begins with its head). The parser folds a pattern's qualified name into
+    // a constant expression whose INNER nodes carry no span
+    // (Parser::qualifiedNameToExpr), so the head's own span is degenerate
+    // (0:0) — the #1307/#2496 degenerate-span class; the constant's span is
+    // the pattern member's, which is real.
+    SourceLocation loc = c->span.begin;
+    if (loc.line == 0) loc = ma->span.begin;
+    checkQualifiedPatternHead(parts, loc);
+}
+
+// §19.3 / §2.7 rule 2 (v0.361): the heads of a `case` arm's pattern
+// constants — the `|`-joined alternative list's members, and a single
+// constant expression.
+void ExprTC::checkQualifiedPatternConstants(const ast::Pattern* p) {
+    if (!p) return;
+    if (auto* cp = dynamic_cast<const ast::ConstantPattern*>(p)) {
+        for (const auto& c : cp->constants)
+            checkQualifiedPatternConstant(c.get());
+        return;
+    }
+    if (auto* ap = dynamic_cast<const ast::AltPattern*>(p)) {
+        for (const auto& m : ap->members)
+            checkQualifiedPatternConstants(m.get());
+        return;
+    }
 }
 
 void ExprTC::rejectOtherValueTypeNamedPattern(const ast::NamedPattern* np,
@@ -39402,6 +39515,14 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
                         arm.pattern.get()))
                     for (const auto& c : cp->constants)
                         if (c) visitExpr(*c);
+            } else {
+                // fix #10668 (§19.3 / §2.7 rule 2, v0.361): over an ENUM
+                // scrutinee the pattern's constants are resolved by name
+                // against the scrutinee enum in codegen, so they are NOT
+                // visited here — and a QUALIFIED constant's HEAD is
+                // therefore never resolved at all. Check it now, or the arm
+                // is admitted and codegen matches it by its LAST segment.
+                checkQualifiedPatternConstants(arm.pattern.get());
             }
             // §19.3 (#726): a relational pattern (`> limit`) operand must be
             // typed so codegen can lower a variable operand.

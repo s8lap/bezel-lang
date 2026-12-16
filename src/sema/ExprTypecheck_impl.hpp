@@ -3082,6 +3082,35 @@ private:
                                                const std::string& nextSeg,
                                                bool chainHead) const;
 
+    // §19.3 / §2.7 rule 2 (v0.361): the HEAD of a QUALIFIED `case` pattern
+    // must name something. §19.3: "A destructuring head ... that resolves to
+    // nothing, neither to a type (§2.7) nor to a case or constant through the
+    // prefix omission of §19.8 and §35.5, is a compile error naming the
+    // unresolved name ... An unresolved head is never a silently non-matching
+    // pattern."
+    //
+    // A qualified pattern's head is a CHAIN HEAD (§2.7's table: "a qualified
+    // pattern without an argument list, which A.7 reads by what it resolves
+    // to, stays a chain head"), so it resolves by §2.7's rules — rule 1 (a
+    // bare name: a type in scope, an unambiguous imported bare name, a nested
+    // type of the enclosing type) or rule 2 (a module qualifier) — plus
+    // §2.2's import alias.
+    //
+    // `parts` is the pattern's dotted name and `loc` the head's position.
+    void checkQualifiedPatternHead(const std::vector<std::string_view>& parts,
+                                   SourceLocation loc);
+    // §19.3 / §2.7 rule 2 (v0.361): the same check for a QUALIFIED pattern
+    // CONSTANT — the shape a `|`-joined alternative list takes (the parser
+    // folds a NamedPattern into a single-constant ConstantPattern, §A.7) and
+    // the shape a parenthesised constant expression takes. Over an ENUM
+    // scrutinee those constants are not visited (they are resolved by name
+    // against the scrutinee enum in codegen), so their head is never
+    // resolved either.
+    void checkQualifiedPatternConstant(const ast::Expr* c);
+    // The heads of a `case` arm's pattern constants (the alternative list's
+    // members, and a single constant expression).
+    void checkQualifiedPatternConstants(const ast::Pattern* p);
+
     // The #5188 different-value-type reject for a pattern already known to
     // name `ts` (record/enum/choice), against the scrutinee's DECLARED type.
     // §35.5 (v0.340, #6726): the qualified twin of the bare-payload-case

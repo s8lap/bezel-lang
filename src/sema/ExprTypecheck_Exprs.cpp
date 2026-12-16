@@ -7102,9 +7102,10 @@ void ExprTC::visitExpr(const ast::Expr& e) {
                 // MODULE-QUALIFIER resolution for this chain's head — the ONE
                 // place that decides whether the head names a module (an
                 // imported module's full name, the current module's own name,
-                // or a PROPER PREFIX of one that the chain CONTINUES). Every
-                // position that asks the question reads this function, so the
-                // positions cannot drift apart.
+                // or a PROPER PREFIX of one that the chain CONTINUES). The
+                // PATTERN position asks the same question through the same
+                // function (checkQualifiedPatternHead), so the two cannot
+                // drift apart.
                 //
                 // §2.7 rule 2: "match the longest dotted prefix of the chain
                 // against an imported module's full name (or the current
@@ -22951,6 +22952,14 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                         // for RelOpPattern and RangePattern. per §19/§5.1.
                         checkPatternOperand(c.get());  // per §19/§5.1 (#1213)
                     }
+            } else {
+                // fix #10668 (§19.3 / §2.7 rule 2, v0.361): over an ENUM
+                // scrutinee the pattern's constants are resolved by name
+                // against the scrutinee enum in codegen, so they are NOT
+                // visited here — and a QUALIFIED constant's HEAD is
+                // therefore never resolved at all. Check it now, or the arm
+                // is admitted and codegen matches it by its LAST segment.
+                checkQualifiedPatternConstants(arm.pattern.get());
             }
             // §19.3 (#726): a relational pattern (`> limit`) carries an operand
             // expression whose identifiers must be typed so codegen can lower a
