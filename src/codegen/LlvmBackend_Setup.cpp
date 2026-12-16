@@ -13594,15 +13594,29 @@ void Emitter::emitStaticConstructorBody(sema::ConstructorSymbol* cs,
     // "Within a single type, static fields are initialized in textual
     // declaration order" and "the static constructor … runs after all static
     // field initializers complete."
+    // fix #7647 / §22.12 rule 1 / §22.13 (v0.361): the stores belong to the
+    // SYNTHESIZED sfinit function ALONE (`cs == null`).  A type that declares
+    // BOTH a static field initializer and a `static constructor` used to get
+    // them TWICE — once in the sfinit and again as this function's preamble —
+    // and `emitEnsureInitFns` calls the sfinit and THEN the cctor, so the
+    // field initializer ran twice for one type: §22.12 rule 1 ("a type's
+    // static initializer runs exactly once process-wide") admits one run, and
+    // §22.13's "the constructor body runs after all field initializers have
+    // completed" is satisfied by the ensureinit's sfinit-then-cctor order, not
+    // by a second copy of the stores inside the cctor.  MEASURED on the base
+    // (r30-c1): a class with `static readonly A: int := Helper.Next();` (the
+    // initializer prints) and a `static constructor` printed "init" twice;
+    // with the stores in the sfinit alone it prints once.
     //
-    // For a synthesized sfinit function (cs == null) this is the entire
-    // body.  For a user-written cctor (cs != null) this is the preamble
-    // before lowerScopedBlock(cd->body).
+    // The `cs == null` arm is the sfinit — the whole of its body.  The
+    // user-written cctor (`cs != null`) now carries ONLY the user's body
+    // (lowerScopedBlock(cd->body) below); the field initializers it needs
+    // already ran, in the sfinit, ahead of it.
     //
     // Only non-constant initializers are emitted here; constant initializers
     // (int/bool/float/string literals) are already encoded as the global's
     // LLVM initializer by constInitFor, so they need no runtime store.
-    if (type) {
+    if (!cs && type) {
         for (const sema::Symbol* m : type->members) {
             // fix #3749 (§23.1 / §22.13, v0.286): a static auto-property's
             // NON-constant inline initializer (`static readonly property X:
