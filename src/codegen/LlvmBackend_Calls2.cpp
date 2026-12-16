@@ -10261,7 +10261,16 @@ void Emitter::markMoveOnlyChoiceArgsMovedFrom(const ast::CallExpr& call,
         // substitution is live and the declaring type has generic
         // parameters, the predicate mirrored below. That specialized callee
         // (`G$Take$spec`) runs no `ensureinit` at its entry (#7684), so the
-        // call-site zero-store is already safe there, and hoisting the
+        // call-site zero-store is already safe there: since fix #7635 it runs
+        // the PER-INSTANTIATION `ensureinit` inside its ROOT scope, after that
+        // scope enrolled its `owned` parameters (`pendingGenericInstInit_`,
+        // drained by `lowerScopedBlock`), so a raise there unwinds through the
+        // callee's own discharge of the argument. Nothing is hoisted for it
+        // here: a hoist would raise in the CALLER, where an inline owned
+        // temporary (`G<int>.Take(Own.Held(new Cell(i)))`) or a detached
+        // field (`move h.o!`) is held by no caller binding. MEASURED (§28.3.10,
+        // v0.361): that hoist leaked 3200 bytes in 200 allocations on both
+        // shapes, where the base and the root-scope guard are clean. Hoisting the
         // erased template's `ensureinit` (a state separate from the
         // per-instantiation initialization, §2.8.3 rule 4) would run the
         // type's static initializer a second time, against §22.12 rule 1,
@@ -10276,9 +10285,9 @@ void Emitter::markMoveOnlyChoiceArgsMovedFrom(const ast::CallExpr& call,
         // template's entry would call, so it adds no initialization. MEASURED:
         // skipping the hoist there but keeping the zero-store went from clean
         // to 3200 bytes leaked in 200 allocations (`_c := Tr.Boom()`, and a
-        // throwing static constructor). When #7684 gives `$spec` an entry
-        // `ensureinit`, the specialized arm here must hoist that
-        // per-instantiation initialization (or treat the entry as throwing).
+        // throwing static constructor). Should `$spec` ever run an `ensureinit`
+        // AHEAD of its root scope, the specialized arm here must treat its
+        // entry as throwing (the caller then keeps its value).
         const bool specializedTarget =
             !genericSubst_.empty() && sema::genericParamCount(ms->parent) != 0;
         if (isStaticMethod(ms) && ms->parent && !specializedTarget &&
@@ -30325,9 +30334,17 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
     // `out using var` recipient slot pre-created before any dispose scope
     // exists) and is protected the same way for the same reason.
     auto savedPendingChainOutDisposals = std::move(pendingChainOutDisposals_);
+    // fix-forward (rev-m07 finding 1): pendingGenericInstInit_ shares the same
+    // ROOT-SCOPE DRAIN mechanism as the three above (the deferred
+    // per-instantiation guard a generic class's static method runs), and the
+    // same nested-build hazard: a specialised body is lowered mid-call, and a
+    // NESTED specialisation (a generic call inside this body) would otherwise
+    // consume or overwrite the OUTER body's pending guard.
+    auto savedPendingGenericInstInit = std::move(pendingGenericInstInit_);
     pendingOwnedParams_.clear();
     pendingArgsDisposal_.reset();
     pendingChainOutDisposals_.clear();
+    pendingGenericInstInit_.reset();
     // fix #8827 (§27.5 / §28.3, v0.359): the caller's PENDING capture cells
     // (`lastLambdaCapturedCells_`, handed over by the lambda arguments it has
     // already lowered) belong to the caller's call site. This specialised
@@ -30542,6 +30559,59 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
                                     /*armScopeEndRelease=*/!hasEnsuresClause(ms));
     }
 
+    // fix #7635 / §22.13 (v0.361): a STATIC method of a GENERIC class runs on
+    // behalf of an OUTSIDE observer, so the instantiation's static fields must
+    // be initialized BEFORE its body runs — §22.13: "Once initialization begins
+    // for a type, all of its static fields are initialized before any of its
+    // methods can run on behalf of an outside observer", and a type's first use
+    // is "the first time any of its code runs or its static state is read".
+    //
+    // The SPECIALIZED callee (`$spec`) had NO ensureinit at its entry, so the
+    // instantiation's lazy initialization was deferred to the first
+    // static-FIELD access — and to NOTHING AT ALL when the body reads no
+    // static field, so the initializer never ran.  MEASURED on the base
+    // (r30-c1): `G<int>.Run()` printed "boom" and never "init"; with the
+    // field read inside the body it printed "boom" then "init" — the
+    // initializer ran AFTER the method body had started.
+    //
+    // The PER-INSTANTIATION ensureinit is the one to run here, NOT the
+    // per-TYPE one: the two are SEPARATE guards (§2.8.3 rule 4 — "each
+    // distinct instantiation has its own static state"), and the per-TYPE
+    // guard's initializer store would be a SECOND write of a cell the
+    // per-instantiation guard owns (§22.12 rule 1: "a type's static
+    // initializer runs exactly once process-wide").
+    //
+    // The guard is the type's own `ensureinit` presence: a type with no lazy
+    // static state (no runtime field initializer) has nothing to run, and an
+    // IMPORTED generic's initialization runs in its DEFINING module
+    // (§2.5 / §22.13), not here.
+    //
+    // `registerGenericInstSubst` RECORDS this instantiation's substitution
+    // before the guard runs, so the per-instantiation sfinit materializes the
+    // SAME cell the body's own field access will find (see its comment).
+    //
+    // fix-forward (rev-m07 finding 1) / §28.3 (v0.361): the guard is DEFERRED
+    // to the callee's own ROOT scope (the scope that owns the method's `owned`
+    // parameters) instead of being emitted HERE, at the function entry: a
+    // RAISING initializer at the entry escaped BEFORE that scope existed, so
+    // the callee never enrolled (and so never disposed) the `owned` argument
+    // it was handed — §28.3: "Exceptions therefore do not produce leaks."
+    // MEASURED: a generic class whose static initializer raises, reached
+    // through a static method taking an `owned` CLASS argument, leaked 16
+    // bytes per call with the entry-ensureinit (the base is clean — there the
+    // raise happened inside the body, after the scope had opened).  Deferred
+    // into the scope, the raise unwinds through the scope that owns the
+    // parameter and the callee discharges it, exactly as it does for a raise
+    // from its own body.  The ORDER is unchanged: the guard still runs before
+    // the first statement of the body (§22.13).
+    if (isStaticMethod(ms) && ms->parent &&
+        sema::genericParamCount(ms->parent) != 0 &&
+        sfinitFnOf_.count(ms->parent)) {
+        const std::string mangle = registerGenericInstSubst(ms->parent);
+        if (!mangle.empty())
+            pendingGenericInstInit_ = GenericInstKey{ms->parent, mangle};
+    }
+
     // Emit the body. fix #580: handle both EXPRESSION and block bodies, so a
     // virtual generic method whose override is `=> $"..."` (an expression body)
     // produces a callable standalone function for dispatch-by-descriptor.
@@ -30558,6 +30628,15 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
         // temps are discharged just before the return, after the mint.
         disposeStack_.emplace_back();
         const std::size_t specArrowScopeDepth = disposeStack_.size() - 1;
+        // fix-forward (rev-m07 finding 1) / §28.3 (v0.361): the deferred
+        // per-instantiation guard runs INSIDE the arrow body's own scope, so a
+        // raising initializer unwinds through a scope that exists (the block
+        // body's twin drains it in `lowerScopedBlock`, right after that scope
+        // registers the `owned` parameters).
+        if (pendingGenericInstInit_) {
+            emitEnsureGenericInstStaticInit(*pendingGenericInstInit_);
+            pendingGenericInstInit_.reset();
+        }
         llvm::Value* rv = nullptr;
         // fix #6325 (§15.4 *Collection literals*, v0.338): the generic-
         // specialisation arrow-body face's twin of emitMethodBody's new arm.
@@ -30720,6 +30799,13 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
     }
     }  // !emittedStateMachine
 
+    // fix-forward (rev-m07 finding 1): the deferred per-instantiation guard
+    // was consumed by the body's own scope (the block body's `lowerScopedBlock`
+    // or the arrow body's scope).  Clear it here in any case — a body that
+    // opened no scope at all must not leave the guard pending for a LATER,
+    // unrelated root scope to drain.
+    pendingGenericInstInit_.reset();
+
     // Restore outer state.
     builder_.SetInsertPoint(savedInsert);
     currentFn_ = savedFn;
@@ -30736,6 +30822,9 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
     disposeStack_ = std::move(savedDispose);
     finallyStack_ = std::move(savedFinally);          // #2281 / §31.2
     finallyBodyStack_ = std::move(savedFinBodies);    // #2281 / §29.7
+    // fix-forward (rev-m07 finding 1): the OUTER body's pending guard (this
+    // body was built NESTED inside it) goes back to the outer body.
+    pendingGenericInstInit_ = std::move(savedPendingGenericInstInit);
     unwindIneligible_ = std::move(savedUnwindIneligible);  // fix #1483
     adoptedObjectUnwindOk_ = std::move(savedAdoptedObjectUnwindOk);    // #10087
     adoptedObjectUnwindBad_ = std::move(savedAdoptedObjectUnwindBad);  // #10087

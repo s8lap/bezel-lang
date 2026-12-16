@@ -1436,6 +1436,105 @@ llvm::Constant* Emitter::lowerStringLiteralConst(std::string_view text, bool ver
 }
 
 
+// §22.12 / #738 (v0.361): mangle ONE type argument to the name fragment the
+// per-instantiation static storage is keyed on (`bz$Counter$int$n`). A Named
+// generic argument encodes its OWN type arguments recursively — otherwise
+// `Counter<Box<int>>` and `Counter<Box<string>>` would both mangle their arg
+// to "Box" and collide on a single `bz$Counter$Box$n` global, so writes to one
+// instantiation would clobber the other (§22.12: "each distinct instantiation
+// has its own static state").
+//
+// fix #7635: this lives in a member function (not in staticFieldGlobal's own
+// lambda) so the per-instantiation-ensureinit site — buildSpecializedMethodFn,
+// which must run the instantiation's lazy initialization before a static
+// method's body — can compute the SAME fragment. The two MUST agree:
+// an ensureinit keyed under a different fragment would be a SECOND guard over
+// the same cell, and the initializer would run twice (§22.12 rule 1).
+std::string Emitter::mangleTypeArgName(const sema::TypeRef* t) const {
+    if (!t) return "t";
+    if (t->kind == sema::TypeRef::Kind::Named && t->declaration) {
+        std::string s(t->declaration->name);
+        for (const sema::TypeRef* inner : t->genericArgs)
+            s += "_" + mangleTypeArgName(inner);
+        return s;
+    }
+    if (t->kind == sema::TypeRef::Kind::Primitive) {
+        switch (t->primitive) {
+            case sema::PrimitiveType::Bool:    return "bool";
+            case sema::PrimitiveType::Char:    return "char";
+            case sema::PrimitiveType::String:  return "string";
+            case sema::PrimitiveType::Byte:    return "byte";
+            case sema::PrimitiveType::SByte:   return "sbyte";
+            case sema::PrimitiveType::Short:   return "short";
+            case sema::PrimitiveType::UShort:  return "ushort";
+            case sema::PrimitiveType::Int:     return "int";
+            case sema::PrimitiveType::UInt:    return "uint";
+            case sema::PrimitiveType::Long:    return "long";
+            case sema::PrimitiveType::ULong:   return "ulong";
+            case sema::PrimitiveType::Float:   return "float";
+            case sema::PrimitiveType::Double:  return "double";
+            case sema::PrimitiveType::Decimal: return "decimal";
+            default:                           return "prim";
+        }
+    }
+    return "t";
+}
+
+
+// fix #7635 / §22.12 / §22.13 (v0.361): the per-instantiation substitution for
+// `ts` under the ACTIVE substitution — the tuple staticFieldGlobal's Path (A)
+// computes (the llvm type, the identity token and the sema TypeRef of each of
+// `ts`'s own type parameters) plus the recursive type-argument mangle.
+//
+// The tuple is RECORDED in genericInstArgsOf_, which is where
+// genericInstSfinitFn looks up the instantiation's types when it lowers this
+// instantiation's field initializers and materializes this instantiation's
+// per-field globals.  Without the record, the per-instantiation sfinit — which
+// runs BEFORE any field access (fix #7635: it runs in the specialized
+// method's root scope, before the body) — has no other source for the instantiation's types and
+// materializes the globals under an EMPTY substitution, while the body's own
+// access later materializes them under the full one: TWO cells with the same
+// name (LLVM renames the second), the initializer writing one and the body
+// reading the other.  MEASURED: `G<int>.Run()` printing the static field
+// printed 0, not the initializer's 9.
+//
+// Returns the type-argument mangle, or "" when the active substitution does
+// not bind every one of `ts`'s type parameters CONCRETELY (Path (A)'s own
+// allConcrete guard) — in that case the access falls back to the TEMPLATE-level
+// global, which the PER-TYPE initializer owns, and there is no
+// per-instantiation cell to guard.
+std::string Emitter::registerGenericInstSubst(const sema::TypeSymbol* ts) {
+    if (!ts) return {};
+    std::vector<llvm::Type*> substTypes;
+    std::vector<const void*> substIds;
+    std::vector<const sema::TypeRef*> substSemaTys;
+    std::string mangle;
+    for (const sema::Symbol* gp : ts->genericParams) {
+        auto sit = genericSubst_.find(gp->name);
+        if (sit == genericSubst_.end()) continue;
+        auto semaSit = genericSubstSemaTy_.find(gp->name);
+        const sema::TypeRef* semaTy =
+            (semaSit != genericSubstSemaTy_.end()) ? semaSit->second : nullptr;
+        // The llvm type comes from genericSubst_ (NOT lowerTypeRef), matching
+        // Path (A)'s own choice — the per-instantiation key scheme is built on
+        // it, and a different llvm type would key a DIFFERENT cell.
+        substTypes.push_back(sit->second);
+        substIds.push_back(typeRefIdentityToken(semaTy));
+        substSemaTys.push_back(semaTy);
+        if (!mangle.empty()) mangle += "_";
+        mangle += mangleTypeArgName(semaTy);
+    }
+    if (substTypes.empty()) return {};
+    const bool allConcrete =
+        std::all_of(substIds.begin(), substIds.end(),
+                    [](const void* id) { return id != nullptr; });
+    if (!allConcrete) return {};
+    genericInstArgsOf_[GenericInstKey{ts, mangle}] =
+        GenericInstArgs{substTypes, substIds, substSemaTys};
+    return mangle;
+}
+
+
 llvm::GlobalVariable* Emitter::staticFieldGlobal(const ast::Expr& e) {
     // A static field reached either bare (`Count`) or qualified
     // (`Type.Count`, a member access) resolves to the same backing
@@ -1487,35 +1586,16 @@ llvm::GlobalVariable* Emitter::staticFieldGlobal(const ast::Expr& e) {
         // their arg to "Box" and collide on a single `bz$Counter$Box$n` global,
         // so writes to one instantiation clobber the other (§22.12: "each
         // distinct instantiation has its own static state").
+        //
+        // fix #7635: the fragment itself lives in `mangleTypeArgName` now, so
+        // the per-instantiation-ensureinit site (buildSpecializedMethodFn)
+        // can compute the SAME fragment for the same instantiation. The
+        // two MUST agree: a per-instantiation ensureinit keyed under a
+        // different fragment would be a SECOND guard over the same cell, and
+        // the initializer would run twice (§22.12 rule 1).
         std::function<std::string(const sema::TypeRef*)> mangleTy =
             [&](const sema::TypeRef* t) -> std::string {
-            if (!t) return "t";
-            if (t->kind == sema::TypeRef::Kind::Named && t->declaration) {
-                std::string s(t->declaration->name);
-                for (const sema::TypeRef* inner : t->genericArgs)
-                    s += "_" + mangleTy(inner);
-                return s;
-            }
-            if (t->kind == sema::TypeRef::Kind::Primitive) {
-                switch (t->primitive) {
-                    case sema::PrimitiveType::Bool:    return "bool";
-                    case sema::PrimitiveType::Char:    return "char";
-                    case sema::PrimitiveType::String:  return "string";
-                    case sema::PrimitiveType::Byte:    return "byte";
-                    case sema::PrimitiveType::SByte:   return "sbyte";
-                    case sema::PrimitiveType::Short:   return "short";
-                    case sema::PrimitiveType::UShort:  return "ushort";
-                    case sema::PrimitiveType::Int:     return "int";
-                    case sema::PrimitiveType::UInt:    return "uint";
-                    case sema::PrimitiveType::Long:    return "long";
-                    case sema::PrimitiveType::ULong:   return "ulong";
-                    case sema::PrimitiveType::Float:   return "float";
-                    case sema::PrimitiveType::Double:  return "double";
-                    case sema::PrimitiveType::Decimal: return "decimal";
-                    default:                           return "prim";
-                }
-            }
-            return "t";
+            return mangleTypeArgName(t);
         };
 
         // Helper: append one type argument (semaTy) to the four key vectors.
@@ -13594,6 +13674,7 @@ void Emitter::emitStaticConstructorBody(sema::ConstructorSymbol* cs,
     // "Within a single type, static fields are initialized in textual
     // declaration order" and "the static constructor … runs after all static
     // field initializers complete."
+    //
     // fix #7647 / §22.12 rule 1 / §22.13 (v0.361): the stores belong to the
     // SYNTHESIZED sfinit function ALONE (`cs == null`).  A type that declares
     // BOTH a static field initializer and a `static constructor` used to get
@@ -80391,6 +80472,25 @@ bool Emitter::lowerScopedBlock(const std::vector<std::unique_ptr<ast::Stmt>>& bo
         pendingOwnedParams_.clear();
         for (auto& [psym, slot] : pending)
             registerUnwindOwnedParam(psym, slot);
+    }
+    // fix-forward (rev-m07 finding 1) / §22.13 / §28.3 (v0.361): the
+    // PER-INSTANTIATION ensureinit a GENERIC class's static method runs before
+    // its body (the specialized `$spec` callee — see buildSpecializedMethodFn)
+    // is deferred to this scope, and runs HERE — after the scope opened and
+    // after it registered the method's `owned` parameters, and before the
+    // body's first statement (§22.13: the static fields are initialized before
+    // any of the type's methods can run on behalf of an outside observer).
+    //
+    // A RAISING initializer must unwind through a scope that owns the
+    // parameter: with the guard at the function ENTRY (where it was before
+    // this deferral) the raise escaped before this scope existed, so the
+    // callee never enrolled (and so never disposed) the `owned` argument it
+    // was handed — §28.3: "Exceptions therefore do not produce leaks."
+    // MEASURED: 16 bytes leaked per call; the base is clean (there the raise
+    // happened inside the body, after this scope had opened).
+    if (disposeStack_.size() == 1 && pendingGenericInstInit_) {
+        emitEnsureGenericInstStaticInit(*pendingGenericInstInit_);
+        pendingGenericInstInit_.reset();
     }
     // fix #8970 (§28.3.10, v0.359): the same registration for a CLOSURE's own
     // `owned` parameters — the closure body opens its OWN root scope (its

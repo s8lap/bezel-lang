@@ -4439,6 +4439,28 @@ private:
     // ROOT scope (the first scope it pushes) so they are auto-disposed on an
     // exception unwind out of the whole method. Cleared once registered.
     std::vector<std::pair<sema::Symbol*, llvm::AllocaInst*>> pendingOwnedParams_;
+    // fix #7635 + fix-forward (rev-m07 finding 1) / §22.13 / §28.3 (v0.361):
+    // the PER-INSTANTIATION ensureinit a GENERIC class's static method runs
+    // before its body (the specialized `$spec` callee — see
+    // buildSpecializedMethodFn).  It is DEFERRED to the callee's own ROOT
+    // scope — the scope that owns the method's `owned` parameters — instead of
+    // being emitted at the function entry: a RAISING initializer at the entry
+    // escaped BEFORE that scope existed, so the callee never enrolled (and so
+    // never disposed) the `owned` argument it was handed.  §28.3 (v0.361):
+    // "Exceptions therefore do not produce leaks."
+    //
+    // MEASURED (rev-m07 finding 1): a generic class whose static initializer
+    // raises, reached through a static method that takes an `owned` CLASS
+    // argument, leaked 16 bytes per call on the entry-ensureinit tree (the
+    // base is clean — there the raise happened INSIDE the body, after the
+    // scope had opened).  The deferred form runs the guard in the same scope
+    // the base's raise ran in, so the callee discharges the argument exactly
+    // as it does for a raise from its own body.
+    //
+    // Drained by the first `lowerScopedBlock` inside the specialized body
+    // (right after that scope registers the `owned` parameters) and by the
+    // arrow body's own scope, exactly as `pendingOwnedParams_` is.
+    std::optional<GenericInstKey> pendingGenericInstInit_;
     // fix #8970 (§28.3.10, v0.359): a CLOSURE's own `owned` parameters
     // awaiting the same registration. A closure's parameters are bound by
     // `lowerLambda`'s own prologue (not by `bindParameters`), so they never
@@ -24775,6 +24797,27 @@ private:
     // `sema_base_abstract_xmod_3238.imported_concrete_base_property_via_base_
     // still_accepted_12_3` row, green before this fix and red after).
     static bool hasAnyStaticMember(const sema::TypeSymbol* t);
+
+    // fix #7635 / §22.12 / #738 (v0.361): mangle ONE type argument to the name
+    // fragment the per-instantiation static storage is keyed on
+    // (`bz$Counter$int$n`). A member function (not staticFieldGlobal's own
+    // lambda) so the per-instantiation-ensureinit site — the specialized
+    // static method, which must run the instantiation's lazy
+    // initialization before the method's body — can compute the SAME
+    // fragment; the two must agree, or the initializer would run twice under
+    // two guards (§22.12 rule 1).
+    std::string mangleTypeArgName(const sema::TypeRef* t) const;
+
+    // fix #7635 / §22.12 / §22.13 (v0.361): the per-instantiation substitution
+    // for `ts` under the ACTIVE substitution — staticFieldGlobal's Path (A)'s
+    // tuple (llvm type / identity token / sema TypeRef per type parameter) plus
+    // the recursive type-argument mangle. The tuple is RECORDED in
+    // genericInstArgsOf_ so the per-instantiation sfinit materializes the SAME
+    // per-instantiation cell the body's own access finds (two cells under one
+    // name would leave the initializer writing one and the body reading the
+    // other). Returns the mangle, or "" when the substitution does not bind
+    // every type parameter concretely (the template-level path).
+    std::string registerGenericInstSubst(const sema::TypeSymbol* ts);
 
     // #1513 / §2.8.3 rule 4 / §22.12 rule 1: get-or-create the shared,
     // LinkOnceODR, per-instantiation static-field global for `fs` under the
