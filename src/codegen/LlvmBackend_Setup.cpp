@@ -37402,6 +37402,13 @@ bool Emitter::closureRefParamForwardsAgree(const sema::MethodSymbol* m,
 }
 
 
+// fix #10657 (§22.3, v0.361): may a call of `callee` write its `ref` formal
+// at `index`? Fail-closed (an imported, dispatched or unreadable callee may).
+// Defined after RefFormalMayWriteWalk, below.
+static bool refFormalMayWriteMethod(const sema::SemaContext& ctx,
+                                    const sema::MethodSymbol* callee,
+                                    size_t index, bool executableBuild);
+
 // fix-forward #9457 (second, §22.3 / §28.9, v0.360): the backstop at a
 // FORWARD call site, `G(ref x)` with `x` a function-typed `ref` formal of the
 // method being emitted (its OWNER). The forward graph guarantees only one
@@ -37421,6 +37428,73 @@ void Emitter::closureRefFormalForwardBackstop(
     const ast::Expr& arg, llvm::Value* addr, const sema::MethodSymbol* callee,
     std::size_t calleeIdx, std::vector<AccessorRefArg>* recs) {
     if (!addr || diverged_) return;
+    // fix #10657 (§22.3 / §9.7 / §28.9, v0.361): a `ref` / `out` argument
+    // naming a function-typed RECORD COMPONENT whose location is not a
+    // counted +1 slot. The callee's store through a function-typed
+    // `ref`/`out` formal releases the value it displaces (protoRefParamFnStore:
+    // "a function-typed `ref`/`out` formal aliases a +1 slot whatever the
+    // callee is"), so the location must hold a reference the store may give
+    // back. A component is such a slot only when its record is a local whose
+    // closure release is registered (recordClosureReleaseRegistered_, the
+    // lane-G family, which #10524 / #10656 extend to these arguments). Any
+    // other component — of a NESTED record (`c.Inner.F`), of a copy declared
+    // at another type (`var c: B1? := b; … c!.F`), of a record the walk
+    // declined, of a record parameter — is a BARE ALIAS of a cell another
+    // holder owns, and the callee's release took that holder's reference:
+    // MEASURED on r30-c1 (#10657's two repros, 200 iterations, ASan): a
+    // heap-use-after-free in `main`. §28.9 (v0.361): a function value is
+    // released once, when its LAST holder lets go.
+    //
+    // THE FIX: the location takes a reference of its own before the call, so
+    // the callee's release gives back exactly that one. Nothing releases the
+    // value the callee leaves there (the record has no registered release):
+    // a bounded leak, never a dangling cell. A `ref` callee that provably
+    // never writes the formal releases nothing, so no reference is taken for
+    // it (the reference would only leak); `out` is always written (§22.3:
+    // "the callee must assign every `out` parameter on every
+    // normal-completion (return) path").
+    if (protoUniformFn() && isRecordFnComponentLvalue(arg)) {
+        const ast::Expr* e = &arg;
+        bool chainOk = true;
+        while (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(e)) {
+            if (!ma->target) { chainOk = false; break; }
+            e = ma->target.get();
+            while (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(e)) {
+                if (!pb->operand) break;
+                e = pb->operand.get();
+            }
+            // every link is a RECORD value: its storage is the root's own.
+            const sema::TypeRef* lt = ctx_.exprType(*e);
+            if (!lt || lt->kind != sema::TypeRef::Kind::Named ||
+                !lt->declaration ||
+                lt->declaration->kind != ast::TypeDeclKind::Record) {
+                chainOk = false;
+                break;
+            }
+        }
+        auto* rid = chainOk ? dynamic_cast<const ast::IdentifierExpr*>(e)
+                            : nullptr;
+        sema::Symbol* rsym = rid ? ctx_.exprSymbol(*rid) : nullptr;
+        auto* rloc = dynamic_cast<const sema::LocalSymbol*>(rsym);
+        const bool rootIsLocalOrParam =
+            (rloc && rloc->decl) ||
+            dynamic_cast<const sema::ParameterSymbol*>(rsym) != nullptr;
+        const bool counted =
+            rloc && rloc->decl &&
+            currentFn_ == recordClosureReleaseEligibleFn_ &&
+            recordClosureReleaseRegistered_.count(
+                static_cast<const void*>(rloc->decl));
+        if (rootIsLocalOrParam && !counted) {
+            bool mayWrite = true;
+            if (callee &&
+                sema::formalParamModifier(*callee, calleeIdx) == "ref")
+                mayWrite = refFormalMayWriteMethod(ctx_, callee, calleeIdx,
+                                                   isMainModule_);
+            if (mayWrite)
+                emitClosureRetain(builder_.CreateLoad(
+                    ptrTy(), addr, "recfn.refarg.own"));
+        }
+    }
     if (!dynamic_cast<const ast::IdentifierExpr*>(&arg)) return;
     sema::Symbol* sym = ctx_.exprSymbol(arg);
     if (!sym || refParams_.find(sym) == refParams_.end()) return;
@@ -38234,6 +38308,23 @@ static bool refFormalMayWrite(const sema::SemaContext& ctx,
                               const RefArgSite& site, bool executableBuild) {
     RefFormalMayWriteWalk walk{ctx, executableBuild, {}, {}};
     return walk.run(site);
+}
+
+// fix #10657 (§22.3, v0.361): see the forward declaration above. The same
+// reachability walk as refFormalMayWrite, entered at a resolved callee.
+static bool refFormalMayWriteMethod(const sema::SemaContext& ctx,
+                                    const sema::MethodSymbol* callee,
+                                    size_t index, bool executableBuild) {
+    if (!callee || callee->isOperator || callee->extensionDecl) return true;
+    RefFormalMayWriteWalk walk{ctx, executableBuild, {}, {}};
+    if (!walk.addTargets(callee, index)) return true;
+    while (!walk.work.empty()) {
+        auto node = walk.work.back();
+        walk.work.pop_back();
+        if (!walk.visited.insert(node).second) continue;
+        if (walk.nodeWrites(node.first, node.second)) return true;
+    }
+    return false;
 }
 
 // fix #2696 / §28.1 / §28.9 / §4.6 (v0.240): a non-nullable `string` PARAMETER
