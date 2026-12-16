@@ -68287,17 +68287,45 @@ struct BoxEscapeWalker {
             // a read that forwards the old box (call/store/capture) still makes
             // the local escape. Then apply the shared source classifier. An
             // Object/interface-valued RHS has unknown box-vs-class provenance,
-            // so it remains an escape (safe leak); compound/??= stores are not
+            // so it remains an escape (safe leak); compound stores are not
             // implemented by the state-bit path and remain escapes too.
             if (isTargetIdent(as->target.get())) {
                 slotWritten = true;   // fix #3447
-                if (as->op != ":=") { escaped = true; return; }
+                // fix #8595 (§8.6 / §28.9 / §6.6, v0.361): the `??=`
+                // COMPOUND form is an assignment of the same KIND — §6.6:
+                // "`x ??= e` assigns `e` only when `x`'s current value is
+                // null", so the stored value is classified by the right
+                // operand's static type exactly as a plain `:=` is, and it
+                // lands in the same slot. Treating it as an ESCAPE (as this
+                // arm did) made every `??=`-assigned local unmanaged, so the
+                // §8.6 box the compound form stores was never released:
+                // MEASURED on r30-c1 (a58e4fade) with the issue's own
+                // repro shape (`var q: Object? := null; q ??= 5;` in a
+                // 200-iteration loop), "SUMMARY: AddressSanitizer: 4800
+                // byte(s) leaked in 200 allocation(s)" — one 24 B box per
+                // iteration, because the local is absent from
+                // `boxReleaseEligible_` and no scope-end release is
+                // registered for it.
+                //
+                // The compound form is CONDITIONAL (the store happens only
+                // when the target is null), and the state bit is exactly the
+                // mechanism for that: the bit is set inside the null branch,
+                // where the box is stored (the `??=` lowering's own arm), so
+                // the not-null path keeps the bit it had.
+                //
+                // ONLY a BOX source is admitted here. Every other kind keeps
+                // the pre-existing escape: the compound form is not
+                // implemented by the state-bit path for a non-box source, and
+                // an unknown-provenance source (an Object/interface-valued
+                // right operand) stays the safe leak it was.
+                if (as->op != ":=" && as->op != "??=") { escaped = true; return; }
                 expr(as->value.get(), /*safeRead=*/false);
                 if (escaped) return;
                 int kind = assignmentSourceKind
                     ? assignmentSourceKind(as->value.get())
                     : -1;
                 if (kind < 0) { escaped = true; return; }
+                if (as->op == "??=" && kind <= 0) { escaped = true; return; }
                 sawManagedAssignment = true;
                 if (kind > 0) sawBoxAssignment = true;
                 return;

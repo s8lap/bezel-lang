@@ -2239,6 +2239,36 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                     builder_.SetInsertPoint(endBB);
                     return false;
                 }
+                // fix #8595 (§8.6 / §5.1 / §7.7, v0.361): the right operand of
+                // a `??=` may be a VALUE type stored into an Object/interface
+                // slot — `q ??= 5;` with `q: Object?`. §7.7: "for a left
+                // operand of type `T?`, the right operand must be implicitly
+                // convertible (§5.1) to `T` or to `T?`", and §5.1's `int` →
+                // `Object` conversion is §8.6's BOXING ("when a value type is
+                // used where `Object` … is expected, the value is boxed: a
+                // heap-allocated wrapper holds the value").
+                //
+                // The `:=` arm boxes (the shared `boxForTarget` helper) but
+                // this arm returned before it, so the RAW `i32` was stored
+                // into the pointer slot:
+                //
+                //   coaleq.do:
+                //     store i32 5, ptr %0, align 4
+                //
+                // That store is malformed (a value where a pointer belongs)
+                // and the LLVM verifier does NOT reject it — an opaque pointer
+                // carries no element type to check the value against — so
+                // bezelc exited 0 and the BINARY died with SIGSEGV (rc 139):
+                // `q is int` read the box vtable out of the pointer 0x5.
+                // MEASURED on r30-c1 (a58e4fade) with the issue's own repro.
+                //
+                // §8.6's box is the slot's own +1 (§28.9: boxed values are
+                // runtime-managed), so the slot's box-state bit — the bit the
+                // scope-end release consults — is set to "holds a box" HERE,
+                // inside the null branch, exactly where the box is stored.
+                // The not-null path keeps the bit it had.
+                rhs = boxForTarget(rhs, ctx_.exprType(*as->target),
+                                   as->value.get());
                 // §5.1: numeric widening to the target slot (mirror the `:=`
                 // path's coerceNumericToType, issue #408 / #421 / #410).
                 // fix #5005 (§5.1 "Nullable conversions" — `S` converts to `T?`
@@ -2497,6 +2527,32 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                          !isPlusOneStringProducer(as->value.get()))
                     emitStringRetain(rhs);
                 builder_.CreateStore(rhs, addr);
+                // fix #8595 (§8.6 / §28.9): the §8.6 BOX the `??=` just
+                // stored is the SLOT's own +1 (§28.9: "boxed values are
+                // runtime-managed"), and the scope-end release that frees it
+                // is gated on the slot's box-state bit ("does the slot hold a
+                // box?"). The bit is set HERE — inside the null branch, where
+                // the box is stored — so the not-null path keeps the bit it
+                // had. The lookup is the `:=` arm's own (the `boxRelease`
+                // disposal entry registered for this slot), read the same way
+                // so the two arms cannot drift apart.
+                llvm::AllocaInst* boxState = nullptr;
+                if (llvm::AllocaInst* local = localSlot(*as->target)) {
+                    for (auto scopeIt = disposeStack_.rbegin();
+                         scopeIt != disposeStack_.rend() && !boxState;
+                         ++scopeIt) {
+                        for (auto dispIt = scopeIt->rbegin();
+                             dispIt != scopeIt->rend(); ++dispIt) {
+                            if (dispIt->slot == local && dispIt->boxRelease) {
+                                boxState = dispIt->boxReleaseState;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (boxState &&
+                    boxLocalAssignmentSourceKind(as->value.get()) > 0)
+                    builder_.CreateStore(builder_.getInt1(true), boxState);
                 // §22.16's "throw exits check nothing": a store sequence that
                 // left the current block terminated (an unwind edge) must not
                 // have an exit check appended, and appending one to a
