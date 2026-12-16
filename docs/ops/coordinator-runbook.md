@@ -1400,11 +1400,11 @@ Rules:
 > lane-side poll below never lowered peak concurrency (a lane past the poll still takes tokens
 > one by one from the same pool of 20). Under a large pool it only adds latency: measured R47,
 > `available=0 held=20` with 56 compiles waiting, so every polling lane waited its full timeout
-> and then built anyway, with no queue order. **Kept:** `--jobs 4` per lane (one lane cannot
+> and then built anyway, with no queue order. **Kept:** `JOBS=4` per lane (`agent_check.sh`'s build width; its `--jobs` is test shards) (one lane cannot
 > flood the queue), at most two cold `--area codegen` builds dispatched at once, pairs with a
 > stagger. **Retired:** the poll, in briefs and in `shared_build.sh` (default
 > `BEZEL_SHARED_BUILD_MIN_TOKENS=0`). The incident record below is kept as history. With
-> `--jobs N` every job takes a SHARED token (`build_token.sh` header: six concurrent `make -j4`
+> an explicit `-jN` build width every job takes a SHARED token (`build_token.sh` header: six concurrent `make -j4`
 > builds against a 20-token pool ran at most 20 compiles), so the box-wide bound is the token
 > count. If lanes die with `Terminated` and no `error:` lines, the lever is that count
 > (`jobserver_ctl.sh start N`, e.g. for memory), never a lane-side poll.
@@ -1418,6 +1418,9 @@ as "my build failed" and each had already lost its in-flight work.
 
 ⇒ **⇒ ⇒ ⇒ THE CAP ON *LANES* IS NOT THE WHOLE RULE — THE CAP ON *CONCURRENT COLD BUILDS*
 IS. A LANE COUNT OF 5 STILL KILLS THE POOL IF ALL FIVE COLD-BUILD IN THE SAME WINDOW.**
+
+> **RETIRED 2026-12-16 — DO NOT PUT THIS IN A BRIEF. Kept as the R38 record only; see the note at
+> the top of this section.**
 
 ⇒ **⇒ ⇒ ⇒ ⇒ THE BUILD GATE — EVERY LANE BRIEF MUST CARRY IT, VERBATIM:**
 
@@ -1586,7 +1589,7 @@ by `git log -S`) / *the repro is wrong* (close as stale) / *the rule needs an ow
 (a spec-question, with the two readings quoted).
 
 **⇒ ⇒ ⇒ ⇒ ⇒ WHAT DID NOT CHANGE:** at most **two** lanes cold-build `--area codegen` at
-once; lanes build with `--jobs 4` and never poll the jobserver for free tokens (`build_token.sh` queues every compile and link; the poll was retired 2026-12-16);
+once; lanes build with `JOBS=4` and never poll the jobserver for free tokens (`build_token.sh` queues every compile and link; the poll was retired 2026-12-16);
 the coordinator dispatches in **pairs with a stagger**, never the whole pool in one burst; a
 lane that waits is alive; a lane that dies delivers nothing.
 
@@ -2178,3 +2181,7 @@ the standing rule; the history and its measurements are kept here unchanged.*
 ### The dispatch bullet (as of `caba543b5`)
 
 - **⚠ DISPATCH A LANE AGENT WITH `scripts/lane_dispatch.sh` — NEVER THE HARNESS `subagent` TOOL.** `scripts/lane_dispatch.sh --title <t> --log <path> --brief-file <path>` creates a CHILD session of this coordinator (`opencode api session.create` with `parentID=$OPENCODE_SESSION_ID`) and launches it DETACHED (`setsid nohup opencode run --session <id> --model minimax/MiniMax-M3.1-Flash --agent general`), returning in **0.57 s** without blocking the turn. The harness's `subagent` tool **holds the turn open** even with `background: true` (measured 2026-11-03: the coordinator's next tool call did not run until the agent finished — the pool read 7 on the ledger while 1 agent was running), and several `subagent` calls in one message run the FIRST in the foreground. The model and the agent must be set EXPLICITLY: a session prompted through the API with a bare body silently uses the server default (`build`/`opencode`/`pulse-alpha-free`). The script prints the session id — **record it in `claims.tsv` (`live:<role>:ses_…`) in the same turn.** The API-created child appears in the UI under this session and is counted by `scripts/pool_lanes.sh`. Runbook, *OpenCode mechanics (this harness)*.
+
+### The R44 clause of the OpenCode-producers bullet (as of `caba543b5`)
+
+**⇒ R44 (2026-12-04, owner directive): IN THIS RUN, MiniMax lanes ARE PRODUCERS *AND* REVIEWERS — A NON-AUTHOR MiniMax REVIEWER'S VERDICT IS A PICK VERDICT, AND NO CLAUDE MODEL OR AGENT IS DISPATCHED FOR ANYTHING — AND THAT IS THIS RUN's OWNER DIRECTIVE, NOT A NEW RULE: THE STANDING RULE ABOVE IS UNCHANGED, AND A LATER RUN FOLLOWS IT UNLESS ITS OWN OWNER SAYS OTHERWISE.**

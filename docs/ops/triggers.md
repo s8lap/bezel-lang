@@ -14,7 +14,7 @@ you mid-run and was not reachable from here, add a line.
 
 ## Before you dispatch
 - **Any lane** → CLAUDE.md *Pools* (pool target, cold-build cap of two, stagger in pairs;
-  lanes build with `--jobs 4` and never poll the jobserver) and the five-source claim check.
+  lanes build with `JOBS=4` (not `--jobs`, which is test shards) and never poll the jobserver) and the five-source claim check.
 - **A brief** → generate it with `scripts/lane_brief.py` from the template for its kind; a brief
   carries slots and run overrides only, never a restated contract rule.
 - **Choose the model**:

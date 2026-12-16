@@ -76,6 +76,10 @@ def fix_brief(a):
            "## Hot files", "",
            f"- **Yours:** {slot(a.hot)}",
            f"- **Not yours (another lane holds them):** {slot(a.not_hot)}",
+           "", "## Out of scope", "",
+           f"- {slot(a.out_of_scope)}",
+           "- Any deferral or new defect: report it as issue material in your handback (lane"
+           " contract item 18); the coordinator files it.",
            "", "## Areas and oracles", "",
            f"- **Areas:** {slot(a.areas)}",
            f"- **ASan:** {slot(a.asan)}",
@@ -89,7 +93,8 @@ def review_brief(a):
            "## Run", "",
            f"- **Lane:** `{a.lane}` (the pick ledger's `reviewer` field). Read-only: commit nothing"
            " except cherry-picks onto your own pick branch.",
-           f"- **Under review:** branch `{a.under_review}`, commits in authored order: {a.shas}.",
+           f"- **Under review:** branch `{a.under_review}`, commits in authored order: {a.shas};"
+           f" the producer's worktree `{a.lane_worktree or '(not given)'}` is NOT yours: never edit it.",
            f"- **Producer handback:** {slot(a.producer_handback)}",
            f"- **Issues:** {a.issues}.",
            f"- **Base for the base leg:** the commit the stack sits on. Staging tip for staleness:"
@@ -138,12 +143,14 @@ def parser():
             s.add_argument("--hot")
             s.add_argument("--not-hot")
             s.add_argument("--trailer")
+            s.add_argument("--out-of-scope")
         else:
             s.add_argument("--under-review", required=True)
             s.add_argument("--shas", required=True)
             s.add_argument("--focus", required=True)
             s.add_argument("--producer-handback")
             s.add_argument("--prior")
+            s.add_argument("--lane-worktree")
     return p
 
 
@@ -167,6 +174,8 @@ def self_test():
         ("run facts are referenced", "/x/RUN.md" in f),
         ("numbering is contiguous", "\n4. The run facts" in f and "\n5. This brief" in f),
         ("review says the contract's checks all apply", "never replaces" in r),
+        ("fix has an Out of scope slot", "## Out of scope" in f),
+        ("review names the producer's worktree as not its own", "NOT yours" in r),
     ] + [(f"no retired rule: {w!r}", w not in f and w not in r) for w in FORBIDDEN]
     bad = [n for n, ok in checks if not ok]
     for n, ok in checks:

@@ -26,7 +26,8 @@ SPECIFIC to its assignment.*
    `Passed:` line. `agent_check.sh` rebuilds the area's test binary, which is what the tests
    run; a `bezelc`-only rebuild tests the old compiler.
    **Builds queue on the machine-wide jobserver by themselves** (`scripts/build_token.sh` is
-   CMake's compiler and linker launcher). Build with `--jobs 4`, never wider, and **never poll
+   CMake's compiler and linker launcher). Build with `JOBS=4 scripts/agent_check.sh …` (the build width; `--jobs N` is the number of TEST
+   shards, not the build width, and the build default is `JOBS=16`), and **never poll
    `build_jobserver.py status` or wait for free tokens yourself**: a saturated pool means your
    compiles queue, not that you should hold off (runbook, *THE BUILD GATE*, superseded
    2026-12-16). (`agent_check.sh` already sets `BEZEL_AOT_STORE_FSYNC=0`, the gate's mode; a
