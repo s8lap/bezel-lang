@@ -12,6 +12,7 @@
 #include "sema/SubstArgs.hpp"  // fix #9916
 #include "sema/TypeSpelling.hpp"  // fix #9811 follow-up: the getter-table key
 #include "sema/ConstFold.hpp"  // fix #7271: §17.14 constant folding for the radix argument (§5.1)
+#include "common/AwaitScan.hpp"  // narrow #10762: forEachSyncSubExpr — the full expression's ref/out-named locals
 
 #include <limits>
 
@@ -384,6 +385,36 @@ llvm::Value* Emitter::lowerExpr(const ast::Expr& e) {
     llvm::Function* parentFn = fullExprFn_;
     llvm::Function* thisFn = currentFn_;
     fullExprFn_ = thisFn;
+    // narrow #10762 (§7.4 *Stable locals*, §22.3, §22.5, v0.362): at a full
+    // expression's entry, the locals a `ref` or `out` argument names anywhere
+    // in it, nested calls included. §7.4: a stable local "is not named by a
+    // `ref` or `out` argument in the region"; §22.5 evaluates an earlier
+    // argument (or operand) before a later one, so a `ref`/`out` store in a
+    // later nested call displaces, and releases, a value an earlier read of
+    // the same local is still lending (rule P1, applied below at the read).
+    // The scan is the shared exhaustive sub-expression walk, not a new one.
+    const bool fullExprRoot = fullExprDepth_ == 0 || parentFn != thisFn;
+    std::vector<const sema::Symbol*> outerRefOutLocals;
+    if (fullExprRoot) {
+        outerRefOutLocals.swap(fullExprRefOutLocals_);
+        common::forEachSyncSubExpr(&e, [&](const ast::Expr& n) {
+            const std::vector<ast::CallArgument>* args = nullptr;
+            if (auto* c = dynamic_cast<const ast::CallExpr*>(&n))
+                args = &c->args;
+            else if (auto* nc = dynamic_cast<const ast::NullCondCallExpr*>(&n))
+                args = &nc->args;
+            else if (auto* ne = dynamic_cast<const ast::NewExpr*>(&n))
+                args = &ne->args;
+            if (!args) return;
+            for (const auto& a : *args)
+                if (isByRefMod(a.modifier))
+                    if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(
+                            a.value.get()))
+                        if (auto* loc = dynamic_cast<const sema::LocalSymbol*>(
+                                ctx_.exprSymbol(*id)))
+                            fullExprRefOutLocals_.push_back(loc);
+        });
+    }
     ++fullExprDepth_;
     const std::size_t looseFnTempMark = protoLooseTemps_.size();
     // fix #10481 (§28.9 / §15.1, v0.361): see resultIdentityDiscardCall_
@@ -561,6 +592,30 @@ llvm::Value* Emitter::lowerExpr(const ast::Expr& e) {
         v = lowerNullCondChain(e);
     else
         v = lowerExprInner(e);
+    // narrow #10762 (§7.4, §22.3, §22.5, §28.9, v0.362): rule P1 at the READ.
+    // A read of a local the full expression names by `ref`/`out` is Owned: it
+    // takes a reference of its own here, before any later argument or operand
+    // runs, and the reference is a K8 cleanup (released at the boundary, and
+    // by its disposeStack_ entry on the unwind edge). Only the two kinds whose
+    // `ref`/`out` store releases the value it displaces (§28.9): a `string`
+    // (`p1OwnedStrRead`, taken at the #9771 retain below) and a function value
+    // (`p1OwnedFnRead`, the lane G temp below). Not in an async or iterator
+    // frame, a destructor, or where no scope can hold the cleanup.
+    bool p1OwnedStrRead = false;
+    bool p1OwnedFnRead = false;
+    if (v && v->getType()->isPointerTy() && !fullExprRefOutLocals_.empty())
+        if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(&e)) {
+            const sema::Symbol* sym = ctx_.exprSymbol(*id);
+            if (sym &&
+                std::find(fullExprRefOutLocals_.begin(),
+                          fullExprRefOutLocals_.end(),
+                          sym) != fullExprRefOutLocals_.end() &&
+                canDeferDynFnvalCastCalleeRetainToK8()) {
+                const sema::TypeRef* rt = ctx_.exprType(e);
+                p1OwnedStrRead = stringUnderActiveSubst(rt);
+                p1OwnedFnRead = !p1OwnedStrRead && protoFnType(rt);
+            }
+        }
     if (claimedExtStringRecvCall)
         k8ExtStringRecvCalls_.erase(claimedExtStringRecvCall);
     // fix #7906: the receiver's OWN lowering consumed the claim above and
@@ -612,8 +667,11 @@ llvm::Value* Emitter::lowerExpr(const ast::Expr& e) {
     // #9543: a +1 function-value rvalue becomes a statement-scoped
     // temporary; any slot that keeps it retains (the producer predicates now
     // answer false, so every consumer takes its borrow branch).
+    // narrow #10762: a P1-Owned function-value read is the same temp, holding
+    // the reference `takeFnValue` takes for it.
+    if (p1OwnedFnRead) takeFnValue(v);
     if (protoUniformFn() && v && v->getType()->isPointerTy() &&
-        (protoValueIsPlusOne(e) || v == freshFnJoin_))
+        (protoValueIsPlusOne(e) || v == freshFnJoin_ || p1OwnedFnRead))
         protoDeferFnTemp(v);
     if (v && v == freshFnJoin_) freshFnJoin_ = nullptr;
     // fix #5978: `e` sits where an `Object` is expected (see `fnAtObject_`).
@@ -641,6 +699,7 @@ llvm::Value* Emitter::lowerExpr(const ast::Expr& e) {
     if (opensBoundary) resultIdentityDeferFrame_ = outerIdentityDefer;
     --fullExprDepth_;
     fullExprFn_ = parentFn;
+    if (fullExprRoot) fullExprRefOutLocals_.swap(outerRefOutLocals);
     const bool atBoundary = (fullExprDepth_ == 0 || parentFn != thisFn);
     if (atBoundary) protoFlushLooseTemps(looseFnTempMark, v);
     if (!ffiExprTemps_.empty() && atBoundary)
@@ -715,10 +774,15 @@ llvm::Value* Emitter::lowerExpr(const ast::Expr& e) {
     // parameter stored RAW by a construction that outlives the call
     // (collectParamRawStoreRetainArgs): the stored value takes its own
     // reference, so the caller's release after the call frees only its own.
-    if (v && !paramRawStoreRetainArgs_.empty() &&
-        paramRawStoreRetainArgs_.count(&e) &&
-        stringUnderActiveSubst(ctx_.exprType(e)))
+    // narrow #10762: the same retain takes a P1-Owned string read's reference,
+    // which the K8 boundary then releases (deferExtStringReceiverReleaseToK8).
+    const bool rawStoreRetain = v && !paramRawStoreRetainArgs_.empty() &&
+                                paramRawStoreRetainArgs_.count(&e) &&
+                                stringUnderActiveSubst(ctx_.exprType(e));
+    if (rawStoreRetain || p1OwnedStrRead) {
         emitStringRetain(v);
+        if (p1OwnedStrRead) deferExtStringReceiverReleaseToK8(v);
+    }
     return v;
 }
 

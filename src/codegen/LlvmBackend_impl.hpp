@@ -30717,6 +30717,13 @@ private:
     // lambda lowered mid-expression), which is that function's own K8 boundary —
     // without this, such a body never reaches depth 0 and its FFI buffers leak.
     llvm::Function* fullExprFn_ = nullptr;
+    // narrow #10762 (§7.4 *Stable locals*, §22.3, §22.5, v0.362): the locals
+    // a `ref` or `out` argument names ANYWHERE in the current full expression
+    // (nested calls included), filled once per full expression at lowerExpr's
+    // depth-0 entry. A string or function-value read of such a local is not a
+    // read of a stable local, so it is Owned: lowerExpr retains it at the read
+    // and parks the release at the K8 boundary (#9543 design note 2.5 rule P1).
+    std::vector<const sema::Symbol*> fullExprRefOutLocals_;
     // Record an FFI buffer temporary at its production point: registers the
     // null-guarded reclaim on disposeStack_ (covering the exception edge and
     // acting as the conservative backstop if no boundary flush reaches it) and
