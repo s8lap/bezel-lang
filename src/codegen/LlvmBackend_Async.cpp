@@ -2026,8 +2026,37 @@ void Emitter::emitAsyncMethod(sema::MethodSymbol* ms, llvm::Function* fn,
         // body runs; the body lowers in Resume, so trigger the lazy ensureinit
         // here in the entry (the synchronous path does this at method-body entry
         // for every static method — emitFunctionBody, `emitEnsureStaticInit`).
-        if (isStaticMethod(ms) && ms->parent)
-            emitEnsureStaticInit(ms->parent);
+        //
+        // fix #10743 / §22.12 rule 1 / §22.13 (v0.361): for a SPECIALIZED
+        // static method of a GENERIC class the guard to run here is the
+        // PER-INSTANTIATION one — the SAME guard the SYNCHRONOUS path runs
+        // (fix #7635: `pendingGenericInstInit_`, armed by
+        // buildSpecializedMethodFn) — and NOT the per-TYPE one.  The two are
+        // SEPARATE guards (§2.8.3 rule 4: "each distinct instantiation has its
+        // own static state") and each runs the type's static initializer body,
+        // so running BOTH ran the initializer TWICE — against §22.12 rule 1
+        // ("a type's static initializer runs exactly once process-wide").
+        //
+        // MEASURED on the base (r30-c1): `G<int>.Run()` — an async static
+        // method of a generic class whose static field's initializer prints
+        // "init" — printed "init" / "boom" / "init" / "9": the per-TYPE guard
+        // at this entry ran the TEMPLATE's initializer ("init"), and the body's
+        // own static-field access then ran the PER-INSTANTIATION one ("init"
+        // again).  With the per-instantiation guard here, the program prints
+        // "init" / "boom" / "9" — once, before the body.
+        //
+        // The fallback (no pending per-instantiation guard — a NON-generic
+        // class, or an instantiation whose type arguments are not concrete)
+        // keeps the per-TYPE guard: the base's behaviour, unchanged.
+        if (isStaticMethod(ms) && ms->parent) {
+            if (pendingGenericInstInit_ &&
+                pendingGenericInstInit_->first == ms->parent) {
+                emitEnsureGenericInstStaticInit(*pendingGenericInstInit_);
+                pendingGenericInstInit_.reset();
+            } else {
+                emitEnsureStaticInit(ms->parent);
+            }
+        }
 
         // §30.13 (#439): start the runtime thread pool before driving an async
         // Main. The pool's worker threads run the continuations of genuinely-

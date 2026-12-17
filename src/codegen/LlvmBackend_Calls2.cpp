@@ -30751,6 +30751,45 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
     // uses (LlvmBackend_Setup.cpp ~L3717); they create their OWN entry block and
     // bind params, and read the active genericSubst_ to specialize the frame, so
     // the specialized state machine matches the specialized signature.
+    //
+    // fix #10743 / §22.12 rule 1 / §22.13 (v0.361): the PER-INSTANTIATION
+    // guard a SPECIALIZED static method of a GENERIC class runs before its
+    // body — the guard fix #7635 gave the SYNCHRONOUS path — is armed by
+    // `armGenericInstInit` below.
+    //
+    // fix #10743 (v0.361): the arming used to sit INSIDE the
+    // `!emittedStateMachine` arm, so it covered the SYNCHRONOUS body only.  A
+    // STATE-MACHINE body (async / iterator) therefore ran NO per-instantiation
+    // guard at all, and the ASYNC path ran the PER-TYPE guard at its entry
+    // instead (LlvmBackend_Async.cpp's `emitAsyncMethod`) — so the
+    // instantiation's initializer ran TWICE: once through the per-TYPE guard
+    // (which runs the TEMPLATE's initializer body) and once through the
+    // per-instantiation guard the body's own static-field access ran
+    // (§22.12 rule 1).  The guard is a PER-INSTANTIATION one because the
+    // per-TYPE and the per-instantiation guards are SEPARATE once-guards
+    // (§2.8.3 rule 4 — "each distinct instantiation has its own static
+    // state") and each runs the type's static initializer body.
+    //
+    // The ASYNC arms arm it BEFORE their own emitter runs (the async emitter
+    // CONSUMES it — at its entry, where the per-TYPE guard used to run), while
+    // the SYNCHRONOUS arm arms it further down — after the `requires` prologue,
+    // so a `requires` clause's own block-bodied lambda (which opens a
+    // root scope of its own) cannot drain the pending guard early.  The
+    // ITERATOR arms (sync and async) do NOT arm it: they run NO static-init
+    // guard at their entry at all, so arming one would change the ORDER in
+    // which the instantiation's initializer runs — a separate defect, out of
+    // scope for #10743.  The CONDITION lives in this one lambda so the sites
+    // that DO arm it cannot drift.
+    auto armGenericInstInit = [&]() {
+        if (isStaticMethod(ms) && ms->parent &&
+            sema::genericParamCount(ms->parent) != 0 &&
+            sfinitFnOf_.count(ms->parent)) {
+            const std::string mangle = registerGenericInstSubst(ms->parent);
+            if (!mangle.empty())
+                pendingGenericInstInit_ = GenericInstKey{ms->parent, mangle};
+        }
+    };
+
     bool emittedStateMachine = false;
     if (ci.bodyKind == ast::MethodBodyKind::Block && ci.stmts) {
         if (isAsyncMethod(ms) &&
@@ -30761,6 +30800,7 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
             emitIteratorMethod(ms, specFn, ci);
             emittedStateMachine = true;
         } else if (isAsyncMethod(ms)) {
+            armGenericInstInit();
             emitAsyncMethod(ms, specFn, ci);
             emittedStateMachine = true;
         }
@@ -30780,10 +30820,22 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
         aci.bodyKind = ast::MethodBodyKind::Block;
         aci.stmts = &synthBody;
         aci.exprBody = nullptr;
-        if (returnsAsyncIteratorType(ms))
+        if (returnsAsyncIteratorType(ms)) {
+            // fix #10743 (v0.361): an ASYNC-ITERATOR is NOT armed here — it
+            // runs NO static-init guard at its entry (neither the per-TYPE one
+            // nor the per-instantiation one), so arming it would CHANGE the
+            // order in which the instantiation's initializer runs (before the
+            // body, instead of at the body's own static-field access).  That
+            // ordering is a SEPARATE defect (reported to the coordinator as
+            // new-defect material), and this lane fixes only #10743's
+            // DOUBLE run on the ASYNC path.  The block-bodied async-iterator
+            // above takes the same route (no arming), so the two spellings
+            // behave alike.
             emitAsyncIteratorMethod(ms, specFn, aci);
-        else
+        } else {
+            armGenericInstInit();
             emitAsyncMethod(ms, specFn, aci);
+        }
         if (auto* rs = dynamic_cast<ast::ReturnStmt*>(synthBody[0].get()))
             (void)rs->value.release();
         emittedStateMachine = true;
@@ -31000,13 +31052,12 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
     // parameter and the callee discharges it, exactly as it does for a raise
     // from its own body.  The ORDER is unchanged: the guard still runs before
     // the first statement of the body (§22.13).
-    if (isStaticMethod(ms) && ms->parent &&
-        sema::genericParamCount(ms->parent) != 0 &&
-        sfinitFnOf_.count(ms->parent)) {
-        const std::string mangle = registerGenericInstSubst(ms->parent);
-        if (!mangle.empty())
-            pendingGenericInstInit_ = GenericInstKey{ms->parent, mangle};
-    }
+    //
+    // fix #10743 (v0.361): the CONDITION (and the substitution RECORDING
+    // `registerGenericInstSubst` does) lives in `armGenericInstInit` above,
+    // which the STATE-MACHINE arms call too — the async one consumes the
+    // pending guard at its entry, where the per-TYPE guard used to run.
+    armGenericInstInit();
 
     // Emit the body. fix #580: handle both EXPRESSION and block bodies, so a
     // virtual generic method whose override is `=> $"..."` (an expression body)
