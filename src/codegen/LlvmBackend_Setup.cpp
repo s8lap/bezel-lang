@@ -12997,6 +12997,12 @@ void Emitter::emitFunctionBody(sema::MethodSymbol* ms, llvm::Function* fn) {
         collectCellFreeEligible(synthBody);
         // fix #9826: the returned construction of a `T` parameter.
         collectParamRawStoreRetainArgs(synthBody);
+        // fix #10772 (§35.3 / §28.9, v0.362): the RETURN position of the
+        // choice construction scan. The expression-bodied method is the
+        // `return <exprBody>;` its block-bodied twin has, so the same
+        // collector runs over the same synthesized statement — the same
+        // synthesis the #9826 call above uses.
+        collectParamChoiceForeignStoreRetainArgs(synthBody);
         // Release the borrowed exprBody so synthBody's destructor does not free
         // the AST-owned expression node.
         static_cast<ast::ReturnStmt*>(synthBody[0].get())->value.release();
@@ -62078,9 +62084,21 @@ void Emitter::collectParamRawStoreRetainArgs(
 // local's construction (the Calls2 borrow-arg retain) already give the value
 // its own reference, and a second retain there double-counts. That is why
 // #9771 left choices out, and why every such site is excluded here. A
-// construction passed as a call argument, captured, or returned is not touched
-// (#8101 is the return twin). A retain the holder never pairs with a release
-// is a leak, never a free.
+// construction passed as a call argument or captured is not touched (#8101 is
+// the return twin for the RECORD family). A retain the holder never pairs
+// with a release is a leak, never a free.
+//
+// fix #10772 (§35.3 / §28.9, v0.362): the RETURN position, added below. A
+// construction that is RETURNED leaves the callee, so the payload's borrow of
+// the by-value parameter outlives the call, and §28.9 *Held while referenced*
+// ("a runtime-managed value is not reclaimed while any live location refers to
+// it — … whatever that location's declared type") requires the payload to hold
+// a reference of its own. The caller's release after the call then frees only
+// the caller's own reference. Before the fix the payload named the caller's
+// one reference and the caller's release freed the string the payload still
+// named (heap-use-after-free; MEASURED on r30-c1, 200 iterations,
+// `bezelc --sanitize=address`: "heap-use-after-free … READ of size 8 … in
+// bz$P.Program$Use", freed in bz$P.Program$Step).
 //
 // Declined: making such a property an #6170 OWNER (retain on store, release
 // the old value and at disposal). An owner field's reads are paired with that
@@ -62101,21 +62119,62 @@ void Emitter::collectParamChoiceForeignStoreRetainArgs(
         auto* ps = dynamic_cast<sema::ParameterSymbol*>(ctx_.exprSymbol(*id));
         return ps && ps->modifier.empty() && isStringTy(ctx_.exprType(*id));
     };
+    // fix #10772 (§14.1 / §28.9, v0.362): a bare read of a by-value parameter
+    // typed by a bare type parameter `T`. Whether it is a `string` is decided
+    // per instantiation, where it is lowered (`stringUnderActiveSubst` in
+    // lowerExpr), never here: the AST nodes are shared by every
+    // specialization. The #9826 twin for the RECORD family.
+    auto isParamTypeParamRead = [&](const ast::Expr* a) {
+        if (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(a))
+            a = pb->operand.get();
+        auto* id = dynamic_cast<const ast::IdentifierExpr*>(a);
+        if (!id) return false;
+        auto* ps = dynamic_cast<sema::ParameterSymbol*>(ctx_.exprSymbol(*id));
+        return ps && ps->modifier.empty() &&
+               isBareTypeParamRef(ctx_.exprType(*id));
+    };
     // The bare parameter payload arguments of `e`, when it is a positional
     // value-like choice case construction; false when it is not one.
-    auto gather = [&](const ast::Expr* e,
-                      std::vector<const ast::Expr*>& out) -> bool {
+    //
+    // fix #10772 (§35.3 / §28.9, v0.362): the payload arguments are visited
+    // RECURSIVELY, because a choice payload that is itself a choice
+    // construction holds the same borrow one level in
+    // (`Outer.Has(Inner.Has(s))`): the inner payload names the parameter, and
+    // the inner construction is what the inner payload must give a reference.
+    // `rtIn` is the INSTANTIATED type of the construction being visited (the
+    // outer call's own type for the top level, the substituted payload type
+    // for a nested one), so a generic choice is classified at its own
+    // instantiation.
+    std::function<bool(const ast::Expr*, const sema::TypeRef*,
+                       std::vector<const ast::Expr*>&)>
+        gatherChoice = [&](const ast::Expr* e, const sema::TypeRef* rtIn,
+                           std::vector<const ast::Expr*>& out) -> bool {
         auto* call = dynamic_cast<const ast::CallExpr*>(e);
         if (!call || !call->callee) return false;
         auto* cc = dynamic_cast<sema::ChoiceCaseSymbol*>(
             ctx_.exprSymbol(*call->callee));
         if (!cc || !cc->caseDecl) return false;
-        const sema::TypeRef* rt = ctx_.exprType(*call);
+        const sema::TypeRef* rt = rtIn ? rtIn : ctx_.exprType(*call);
         if (!rt || rt->nullable || rt->kind != sema::TypeRef::Kind::Named ||
             rt->declaration != cc->parent)
             return false;
+        // §35.4: the classification is read at the INSTANTIATION. A generic
+        // choice whose payload is declared at a bare type parameter `T` is
+        // decided where it is lowered (`stringUnderActiveSubst`), so the
+        // value-like gate admits that shape too — at T = string the payload
+        // is a runtime-managed reference type, at any other T the retain the
+        // #9771 hook would emit is declined there.
+        bool genericPayload = false;
+        for (const ast::Param& pf : cc->caseDecl->payload) {
+            if (!pf.type) continue;
+            const sema::TypeRef* ft = common::substitutedChoicePayloadType(
+                pf, rt->declaration, rt, ctx_);
+            if (isBareTypeParamRef(ft)) genericPayload = true;
+        }
         auto v = common::classifyChoiceType(rt, ctx_);
-        if (!v || *v != common::ChoiceClassification::ValueLike) return false;
+        if (!genericPayload &&
+            (!v || *v != common::ChoiceClassification::ValueLike))
+            return false;
         for (const auto& a : call->args)
             if (!a.name.empty()) return false;
         for (std::size_t i = 0;
@@ -62125,7 +62184,25 @@ void Emitter::collectParamChoiceForeignStoreRetainArgs(
             if (!a.value || !a.modifier.empty() || !pf.type) continue;
             const sema::TypeRef* ft = common::substitutedChoicePayloadType(
                 pf, rt->declaration, rt, ctx_);
-            if (!isStringTy(ft) || !isParamStringRead(a.value.get())) continue;
+            // A nested VALUE-LIKE CHOICE payload: its own construction holds
+            // the borrow, so visit it with its own instantiated type.
+            if (ft && !ft->nullable && ft->kind == sema::TypeRef::Kind::Named &&
+                ft->declaration &&
+                ft->declaration->kind == ast::TypeDeclKind::Choice) {
+                gatherChoice(a.value.get(), ft, out);
+                continue;
+            }
+            // The payload is a runtime-managed reference type (`string`), or a
+            // bare type parameter the ACTIVE instantiation binds to `string`
+            // (§14.1): the payload stores the parameter's own pointer, so the
+            // payload must take a reference of its own (§28.9).
+            const bool strPayload = isStringTy(ft);
+            const bool genericStrPayload = !strPayload &&
+                                           isBareTypeParamRef(ft);
+            if (!strPayload && !genericStrPayload) continue;
+            if (strPayload ? !isParamStringRead(a.value.get())
+                           : !isParamTypeParamRead(a.value.get()))
+                continue;
             // An armed owner local's construction already retains it.
             if (valueLikeChoiceStrReleaseEligible_.count(
                     static_cast<const void*>(a.value.get())))
@@ -62133,6 +62210,10 @@ void Emitter::collectParamChoiceForeignStoreRetainArgs(
             out.push_back(a.value.get());
         }
         return true;
+    };
+    auto gather = [&](const ast::Expr* e,
+                      std::vector<const ast::Expr*>& out) -> bool {
+        return gatherChoice(e, nullptr, out);
     };
     // A store target the #6170 machinery does not own.
     auto foreignTarget = [&](const ast::Expr* t) {
@@ -62180,6 +62261,33 @@ void Emitter::collectParamChoiceForeignStoreRetainArgs(
                                             out.end());
                 }
             }
+        } else if (auto* rs = dynamic_cast<const ast::ReturnStmt*>(s)) {
+            // fix #10772 (§35.3 / §28.9, v0.362): the RETURN position. The
+            // constructed value leaves the callee, so it outlives the call:
+            // the payload's borrow of the by-value parameter must take a
+            // reference of its own (§28.9 *Held while referenced*), or the
+            // caller's release after the call frees the string the payload
+            // still names (heap-use-after-free). The retain lands where the
+            // parameter is lowered (`paramRawStoreRetainArgs_`, the #9771
+            // hook) — the same hook the foreign-store positions above use,
+            // so the two can never both retain one argument: an armed owner
+            // local's construction is excluded in `gather` above, and its
+            // own retain is the Calls2 one.
+            std::vector<const ast::Expr*> out;
+            if (rs->value && gather(rs->value.get(), out))
+                for (const ast::Expr* a : out)
+                    paramRawStoreRetainArgs_.insert(a);
+            else if (const ast::Node* d = unarmedLocalDecl(rs->value.get()))
+                // The returned value is a LOCAL (`var c := Ch.Has(a); return
+                // c;`): the construction's borrow of the parameter leaves the
+                // callee with the local, so the local's construction needs
+                // the same reference of its own. The local is UNARMED (it
+                // escapes, so the #6170 owner machinery does not retain its
+                // payload), and the local-decl arm above has already bound
+                // the construction's arguments to it — the escape makes those
+                // arguments retain, exactly as a store into a foreign target
+                // does.
+                storedLocals.insert(d);
         } else {
             const LocalDeclInitView v = localDeclInitView(s);
             if (v.init && !valueLikeChoiceStrReleaseEligible_.count(
