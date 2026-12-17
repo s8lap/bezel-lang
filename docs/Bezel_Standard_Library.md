@@ -773,7 +773,10 @@ public interface IDeserializer
                                          //   reached; a tolerant one skips.
   method EndObject();
   method BeginArray(): int;              // element count, or -1 if unknown
-  method HasMoreElements(): bool;        // for count = -1 streaming formats
+  method HasMoreElements(): bool;        // for count = -1 streaming formats:
+                                         //   whether the innermost open object
+                                         //   or array has another field or
+                                         //   element
   method EndArray();
 end IDeserializer;
 
@@ -993,7 +996,7 @@ end BinaryDeserializer;
 | `WriteString` | A quoted, escaped JSON string. |
 | `WriteChar` | A one-character JSON string. |
 | `WriteNull`; `TryReadNull` | `null`. `TryReadNull()` consumes and returns `true` iff the next value is `null`. |
-| `BeginObject`/`WriteFieldName`/`EndObject` | A JSON object. The `fieldCount` argument to `BeginObject` is advisory (JSON objects are not length-prefixed) and is ignored by `JsonSerializer`. On the read side `JsonDeserializer.BeginObject()` returns `-1` (JSON does not prefix counts), so consumers use `ReadFieldName()` driven by the object's textual extent. |
+| `BeginObject`/`WriteFieldName`/`EndObject` | A JSON object. The `fieldCount` argument to `BeginObject` is advisory (JSON objects are not length-prefixed) and is ignored by `JsonSerializer`. On the read side `JsonDeserializer.BeginObject()` returns `-1` (JSON does not prefix counts), so consumers use `HasMoreElements()` with `ReadFieldName()`: `HasMoreElements()` is true while a field name follows and false at the closing `}`, and `ReadFieldName()` there raises `SerializationException` naming the construct. |
 | `BeginArray`/`EndArray` | A JSON array; the `elementCount` argument is likewise advisory. On the read side `JsonDeserializer.BeginArray()` returns `-1`, so consumers use `HasMoreElements()`. |
 | **Identity tokens** — the graph-identity operations of the synthesis (language spec [§9.8](Bezel_Language_Spec.md#sec-serialization-synthesis): first-occurrence tags for `Shared<T>` identity participants, `$ref` back-references for `Weak<T>` and borrowing fields) | An object carrying an identity tag is written with a reserved first field `"$id": n` (a positive JSON number, unique per stream); a back-reference is written as the one-field object `{"$ref": n}` in place of the value. On the read side these forms are recognized positionally: an object whose first field is `"$id"` registers the tag; an object whose only field is `"$ref"` resolves it. |
 
