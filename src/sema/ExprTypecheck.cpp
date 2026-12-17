@@ -15917,6 +15917,303 @@ static bool receiverChainStaysInsideValue(SemaContext& ctx,
     return true;
 }
 
+// fix #10760 (§7.4 / §9.4 / §17.8 / §22.3, v0.361) — the POSTFIX-`!`
+// chain over a nullable VALUE type.
+//
+// §17.8 (v0.361), verbatim: "`x!` … is purely a type-system assertion (with
+// a runtime null check); it does not move, copy, or borrow beyond what
+// reading `x` already does". Reading a LOCAL or PARAMETER of VALUE type
+// yields the VALUE, so `c!` over `c: B1?` is a B1 value and `c!.F` is a
+// COMPONENT OF THAT VALUE — not a storage location.
+//
+// MEASURED on the base r30-c1 (`6eb9781cc`): `Mut(ref c!.F)` compiled, ran,
+// and printed the STALE value `2` — the callee's write landed in the
+// temporary the postfix `!` produced. `c!.F := v`, `c!.N += 5` and
+// `c!.Arr[0] := v` compiled the same way.
+//
+// The one chain this does NOT reject is the one that LEAVES the value:
+// §7.4's own key, borrowed from §9.4 ("a chain that hops through a class- or
+// interface-typed member leaves the receiver") — `c!.Owner.Name` names
+// storage in the BORROWED heap object (§9.7) and is admitted.
+//
+// THIS FILE holds the helpers; the two consumers are
+// `checkRefOutOperandCategory` (the §22.3 `ref`/`out` location check) and
+// `checkPostfixBangValueStore` (the §17.6 store check).
+
+// fix #10760: is `t` the NULLABLE form of a VALUE type — a record, an enum,
+// a choice, an inline array or a primitive — as opposed to a nullable
+// REFERENCE type (a class, an interface, `string`, `Object`)?
+//
+// §3.2's value/reference split, read the way §9.4's hop key reads it: a
+// record, enum or choice member is STORED INLINE in its holder (§9.2 /
+// §9.7), so a store through it lands in the holder's own storage; a class-
+// or interface-typed member is a BORROW, so a store beyond it lands in the
+// heap object.
+static bool isNullableValueTypeRef(const TypeRef* t) {
+    if (!t || !t->nullable) return false;
+    switch (t->kind) {
+        case TypeRef::Kind::Primitive:
+            // `string` and `Object` are runtime-managed reference types
+            // (§28.9); every other primitive is a value type (§3.2).
+            return t->primitive != PrimitiveType::Object &&
+                   t->primitive != PrimitiveType::String;
+        case TypeRef::Kind::Named:
+            // A declaration-less Named TypeRef is a built-in or a type
+            // parameter — both follow the reference-type rule (§7.10).
+            if (!t->declaration) return false;
+            // fix #3462 (v0.315): a built-in VALUE type (Range, Ptr) is
+            // minted with kind=Class and told apart by its empty
+            // moduleName — the same discriminator
+            // memberTypeLeavesReceiverValue uses.
+            if (t->declaration->moduleName.empty()) return true;
+            return t->declaration->kind == ast::TypeDeclKind::Record ||
+                   t->declaration->kind == ast::TypeDeclKind::Enum ||
+                   t->declaration->kind == ast::TypeDeclKind::Choice;
+        case TypeRef::Kind::InlineArray:
+        case TypeRef::Kind::Unit:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// fix #10760: the declared type's own name, for the diagnostic's copy-out
+// spelling (`var p: B1 := c!;`).
+static std::string valueTypeNameForDiag(const TypeRef* t) {
+    if (!t) return {};
+    switch (t->kind) {
+        case TypeRef::Kind::Named:
+            if (t->declaration) return std::string(t->declaration->name);
+            if (t->astNode && !t->astNode->name->parts.empty())
+                return std::string(t->headName());
+            return {};
+        case TypeRef::Kind::InlineArray:
+            return "[N]T";
+        default:
+            return {};
+    }
+}
+
+// fix #10760: the chain's own spelling, for the diagnostic. `baseName` is
+// the name to render the chain's ROOT under (the offending chain renders its
+// own root — `c!.F` — and the copy-out remedy renders the same chain under
+// the copy's name — `p.F`); `withBang` keeps the postfix `!` (the
+// offending chain) or drops it (the remedy's chain, which is the chain over
+// the COPY — the copy-out reads the value with the `!` and writes through
+// the copy without it).
+//
+// A member hop renders as `.Name`; an index hop renders as `[` + the index
+// expression's own simple spelling + `]` (an identifier, an integer literal,
+// or `…` for anything else — the diagnostic names the SHAPE, and the index's
+// own spelling is not what the rule is about).
+static std::string renderPostfixBangChain(const ast::Expr& target,
+                                          std::string_view baseName,
+                                          bool withBang) {
+    std::vector<const ast::Expr*> chain;
+    const ast::Expr* cur = &target;
+    for (;;) {
+        chain.push_back(cur);
+        if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(cur))
+            cur = ma->target.get();
+        else if (auto* ix = dynamic_cast<const ast::IndexExpr*>(cur))
+            cur = ix->target.get();
+        else if (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(cur))
+            cur = pb->operand.get();
+        else
+            break;
+        if (!cur) return {};
+    }
+    std::reverse(chain.begin(), chain.end());
+    std::string s(baseName);
+    bool rootDone = false;
+    for (const ast::Expr* n : chain) {
+        if (!rootDone) {
+            // the chain's root: the identifier the `!` sits over.
+            rootDone = true;
+            if (dynamic_cast<const ast::PostfixBangExpr*>(n)) {
+                if (withBang) s += "!";
+                continue;
+            }
+            continue;
+        }
+        if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(n)) {
+            s += ".";
+            s += ma->member;
+        } else if (auto* ix = dynamic_cast<const ast::IndexExpr*>(n)) {
+            s += "[";
+            const ast::Expr* idx = nullptr;
+            if (!ix->indices.empty() && ix->indices.front().value)
+                idx = ix->indices.front().value.get();
+            if (auto* iid = dynamic_cast<const ast::IdentifierExpr*>(idx)) {
+                s += iid->name;
+            } else if (auto* il =
+                           dynamic_cast<const ast::IntLiteralExpr*>(idx)) {
+                s += il->text;
+            } else {
+                s += "…";
+            }
+            s += "]";
+        } else if (dynamic_cast<const ast::PostfixBangExpr*>(n)) {
+            if (withBang) s += "!";
+        }
+    }
+    return s;
+}
+
+// fix #10760 (§7.4 / §9.4 / §17.8 / §22.3, v0.361): the chain rooted at a
+// postfix `!` over a nullable VALUE local or parameter.
+//
+// The chain is collected root-first, so the root is the identifier the `!`
+// sits over and the hops above the `!` follow.
+//
+// §9.4's key decides whether the chain's store lands INSIDE the value the
+// `!` produced or BEYOND it:
+//
+//   - an INTERMEDIATE member hop through a class- or interface-typed member
+//     LEAVES the value (§9.4: "a chain that hops through a class- or
+//     interface-typed member leaves the receiver") — the store beyond it
+//     lands in the borrowed heap object (§9.7) and is correct;
+//   - an INTERMEDIATE member hop through a PROPERTY leaves it too: the get
+//     yields a value (a discarded copy — §23.5's own rule) or a reference
+//     (the borrowed object), and neither is the `!`'s own storage;
+//   - an INTERMEDIATE index hop leaves it unless the index names an inline
+//     array's SLOT (§15.1.2), which is storage inside the array value;
+//   - the LAST hop is where the store LANDS, so it never leaves: the store
+//     is at that slot of the `!`'s copy.
+ExprTC::PostfixBangValueChain
+ExprTC::postfixBangValueChain(const ast::Expr& target) {
+    PostfixBangValueChain out;
+    std::vector<const ast::Expr*> chain;
+    const ast::Expr* cur = &target;
+    for (;;) {
+        chain.push_back(cur);
+        if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(cur))
+            cur = ma->target.get();
+        else if (auto* ix = dynamic_cast<const ast::IndexExpr*>(cur))
+            cur = ix->target.get();
+        else if (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(cur))
+            cur = pb->operand.get();
+        else
+            break;
+        if (!cur) return out;
+    }
+    std::reverse(chain.begin(), chain.end());
+    // The root must be an identifier naming a LOCAL or PARAMETER of
+    // NULLABLE VALUE type. A FIELD root is out of this rule's scope (§7.4
+    // narrows locals and `readonly` fields only, and the postfix `!` over a
+    // field is a different shape); a CLASS-typed local is a reference, and
+    // `c!.F` is a writable field of the object (§22.3).
+    auto* id = dynamic_cast<const ast::IdentifierExpr*>(chain.front());
+    if (!id || id->name == "this" || id->name == "base") return out;
+    Symbol* sym = ctx_.exprSymbol(*id);
+    if (!sym) return out;
+    if (!dynamic_cast<LocalSymbol*>(sym) &&
+        !dynamic_cast<ParameterSymbol*>(sym))
+        return out;
+    TypeRef* dt = declaredTypeOf(sym);
+    if (!isNullableValueTypeRef(dt)) return out;
+    // The `!` must sit DIRECTLY over that identifier: `c!.F` is this rule's
+    // shape, while `c.F!` (the `!` over a member) and `c!.F!.G` (a second
+    // `!` higher up) are other chains.
+    if (chain.size() < 2) return out;
+    if (!dynamic_cast<const ast::PostfixBangExpr*>(chain[1])) return out;
+    out.isValueChain = true;
+    out.baseName = std::string(id->name);
+    out.typeName = valueTypeNameForDiag(dt);
+    // The hops above the `!`. A postfix `!` is type-neutral and is peeled,
+    // not counted as a hop.
+    std::vector<const ast::Expr*> hops;
+    for (std::size_t i = 2; i < chain.size(); ++i) {
+        const ast::Expr* n = chain[i];
+        if (dynamic_cast<const ast::PostfixBangExpr*>(n)) continue;
+        if (dynamic_cast<const ast::MemberAccessExpr*>(n) ||
+            dynamic_cast<const ast::IndexExpr*>(n))
+            hops.push_back(n);
+    }
+    if (hops.empty()) return out;
+    out.hasHop = true;
+    if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(hops.front()))
+        out.memberName = std::string(ma->member);
+    // §9.4's key: does any INTERMEDIATE hop leave the value?
+    out.staysInside = true;
+    for (std::size_t i = 0; i + 1 < hops.size(); ++i) {
+        const ast::Expr* h = hops[i];
+        if (auto* ix = dynamic_cast<const ast::IndexExpr*>(h)) {
+            // An index hop: an inline array's element is a SLOT inside the
+            // array value (§15.1.2) and stays; any other indexer is a CALL
+            // that returns a copy (§23.5) and leaves.
+            const TypeRef* it =
+                ix->target ? ctx_.exprType(*ix->target) : nullptr;
+            if (!it || it->kind != TypeRef::Kind::InlineArray) {
+                out.staysInside = false;
+                break;
+            }
+            continue;
+        }
+        // A member hop: a PROPERTY get yields a value or a reference, not
+        // the `!`'s own storage (§23.5's property leg), so it leaves; a
+        // FIELD is stored inline in the holder (§9.2) and stays unless its
+        // type is class- or interface-typed (§9.4's key).
+        if (dynamic_cast<PropertySymbol*>(ctx_.exprSymbol(*h))) {
+            out.staysInside = false;
+            break;
+        }
+        if (memberTypeLeavesReceiverValue(ctx_.exprType(*h))) {
+            out.staysInside = false;
+            break;
+        }
+    }
+    return out;
+}
+
+// fix #10760 (§7.4 / §9.4 / §17.6 / §17.8, v0.361): the STORE-side
+// rejection — a plain store, a compound assignment or an increment through a
+// postfix-`!` chain over a nullable VALUE type.
+//
+// §17.6's categories are the assignable-location set ("a local variable, a
+// writable field, an indexer slot, or a property with a setter"), and
+// `c!.F` is none of them: the postfix `!` reads the VALUE of `c` (§17.8),
+// so `c!.F` is a component of a temporary and the write is lost.
+//
+// The remedy is §7.4's own: narrow the value first, where §7.4's *Storage
+// inside a narrowed nullable value* rule makes the chain an assignable
+// location ("`n.X := 5` stores into `n`'s value"). The spelling is the
+// chain WITHOUT the `!` — the narrowing, not the `!`, is what makes the
+// store land in the value.
+void ExprTC::checkPostfixBangValueStore(const ast::Expr& target,
+                                        const SourceLocation& loc,
+                                        std::string_view op) {
+    PostfixBangValueChain c = postfixBangValueChain(target);
+    if (!c.isValueChain || !c.staysInside || !c.hasHop) return;
+    const std::string chain =
+        renderPostfixBangChain(target, c.baseName, /*withBang=*/true);
+    const std::string narrowChain =
+        renderPostfixBangChain(target, c.baseName, /*withBang=*/false);
+    // The remedy's store, per §6.6 / §17.6's desugarings: a plain `:=`
+    // stores the value, a compound `op=` and an increment read the target
+    // first.
+    std::string remedy;
+    if (op == "++" || op == "--") {
+        remedy = "if " + c.baseName + " <> null then " + narrowChain +
+                 " := " + narrowChain + (op == "++" ? " + 1" : " - 1") +
+                 "; end;";
+    } else if (op.size() >= 2 && op != ":=" && op[op.size() - 1] == '=') {
+        const std::string binOp(op.substr(0, op.size() - 1));
+        remedy = "if " + c.baseName + " <> null then " + narrowChain +
+                 " := " + narrowChain + " " + binOp + " v; end;";
+    } else {
+        remedy = "if " + c.baseName + " <> null then " + narrowChain +
+                 " := v; end;";
+    }
+    ctx_.diagnostics().report(
+        Severity::Error, loc,
+        "cannot store to `" + chain + "` — the postfix `!` reads the VALUE "
+        "of `" + c.baseName + "`, not its storage (§17.8), so `" + chain +
+        "` is a component of a temporary and the write is lost; narrow the "
+        "value first and store into the narrowed copy (`" + remedy +
+        "`) (§7.4 / §17.6, v0.361)");
+}
+
 // §9.4 (v0.236, #2309; follow-up §9.4 "Value receivers are borrows", v0.307):
 // in an instance member body of a RECORD (the section's focus), `this` binds a
 // borrow of the receiver value, so a store that would land in the receiver's
@@ -17689,7 +17986,8 @@ void ExprTC::checkPropertyWriteTarget(const ast::Expr& target,
 // against an `out owned` parameter is a clean rejection instead of leaking
 // through to codegen's #1386 fallback (#2320).
 void ExprTC::checkRefOutOperandCategory(const ast::CallArgument& a,
-                                        std::string_view formalParamModifier) {
+                                        std::string_view formalParamModifier,
+                                        std::string_view calleeName) {
     if (!a.value) return;
     // `out var` / `out using var` have their own compatibility checks below;
     // only bare `ref` and `out` reach the structural-shape checks after.
@@ -17796,6 +18094,52 @@ void ExprTC::checkRefOutOperandCategory(const ast::CallArgument& a,
         // The §9.4 diagnostic fired; suppress the structural-shape check so
         // the user sees one message naming the load-bearing rule.
         return;
+    }
+
+    // fix #10760 (§7.4 / §9.4 / §17.8 / §22.3, v0.361): a `ref`/`out`
+    // argument naming a component of a postfix-`!` over a nullable VALUE
+    // local or parameter. §17.8 makes the `!` "purely a type-system
+    // assertion … [that] does not move, copy, or borrow beyond what reading
+    // `x` already does", so `c!` over `c: B1?` is a B1 VALUE and `c!.F` a
+    // component of that value — §22.3's assignable-storage-location
+    // categories ("a mutable local variable, a writable field, an indexer
+    // slot, or a property with an accessible setter") do not include it, and
+    // the callee's write would land in a temporary.
+    //
+    // MEASURED on the base r30-c1 (`6eb9781cc`): `Mut(ref c!.F)` compiled,
+    // ran, and printed the STALE value `2` — the write landed in the
+    // temporary the `!` produced.
+    //
+    // §7.4's own ground for the same shape over a NARROWED value ("Such a
+    // chain at those positions is therefore a compile error (`ref n.X`,
+    // `out n.Y`), and the diagnostic names the copy-out spelling") is the
+    // one this follows, so the diagnostic names that spelling too.
+    //
+    // The chain that LEAVES the value — `c!.Owner.Name`, through a class-
+    // or interface-typed member (§9.4's key, §7.4's own words) — names
+    // storage in the borrowed heap object and is admitted.
+    {
+        PostfixBangValueChain bc = postfixBangValueChain(target);
+        if (bc.isValueChain && bc.staysInside && bc.hasHop) {
+            const std::string chain = renderPostfixBangChain(
+                target, bc.baseName, /*withBang=*/true);
+            const std::string copyChain = renderPostfixBangChain(
+                target, "p", /*withBang=*/false);
+            const std::string call =
+                calleeName.empty() ? std::string("the callee")
+                                    : std::string(calleeName);
+            ctx_.diagnostics().report(
+                Severity::Error, target.span.begin,
+                std::string("a `") + kind + "` argument may not name `" +
+                    chain + "` — the postfix `!` reads the VALUE of `" +
+                    bc.baseName + "`, not its storage (§17.8), so `" + chain +
+                    "` is a component of a temporary and the callee's write "
+                    "would be lost; copy the value out and write it back "
+                    "(`var p: " + bc.typeName + " := " + bc.baseName +
+                    "!; " + call + "(" + kind + " " + copyChain + "); " +
+                    bc.baseName + " := p;`) (§7.4 / §22.3, v0.361)");
+            return;
+        }
     }
 
     // Structural shape (§6.6 / A.6's lvalue shape, reused from
@@ -37469,6 +37813,17 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
                                       /*incOp=*/nullptr);
                 checkPropertyWriteTarget(*as->target, as->span.begin,
                                          /*incOp=*/nullptr);
+                // fix #10760 (§7.4 / §9.4 / §17.6 / §17.8, v0.361): a store
+                // through a postfix-`!` chain over a nullable VALUE local or
+                // parameter. §17.8 makes the `!` "purely a type-system
+                // assertion … [that] does not move, copy, or borrow beyond
+                // what reading `x` already does", so `c!.F` is a component of
+                // a temporary — not one of §17.6's assignable locations — and
+                // the write is lost. MEASURED on the base r30-c1
+                // (`6eb9781cc`): `c!.F := v` compiled and the program
+                // printed the stale value.
+                checkPostfixBangValueStore(*as->target, as->span.begin,
+                                           as->op);
             }
             // Slice S7: readonly field assignment outside a ctor.
             checkReadonlyAssignment(*as);
@@ -39237,6 +39592,16 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
             checkPropertyWriteTarget(
                 *is->target, is->target->span.begin,
                 /*incOp=*/(is->op == "--" ? "--" : "++"));
+            // fix #10760 (§7.4 / §9.4 / §17.6 / §17.8, v0.361): the
+            // IncrementStmt sibling of the AssignmentStmt arm's
+            // postfix-`!` store check — `c!.N++` reads the VALUE of `c`
+            // (§17.8) and increments a component of the temporary, so the
+            // increment is lost. §17.6's operand rule ("The operand must be
+            // an assignable lvalue") is the rule the store arm and this one
+            // share, so the same implementation serves both.
+            checkPostfixBangValueStore(
+                *is->target, is->target->span.begin,
+                (is->op == "--" ? "--" : "++"));
         }
         // fix #4290 (§17.6/§22.8, v0.298): the FIELD sibling of the
         // `checkPropertyWriteTarget` call directly above — that call's

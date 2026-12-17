@@ -4187,6 +4187,48 @@ private:
                                const SourceLocation& loc,
                                const char* incOp);
 
+    // fix #10760 (§7.4 / §9.4 / §17.8 / §22.3, v0.361): the POSTFIX-`!`
+    // chain over a nullable VALUE type — what §17.8's "purely a type-system
+    // assertion" makes a VALUE rather than a storage location.
+    //
+    // §17.8 (v0.361), verbatim: "`x!` … is purely a type-system assertion
+    // (with a runtime null check); it does not move, copy, or borrow beyond
+    // what reading `x` already does". Reading a LOCAL or PARAMETER of VALUE
+    // type yields the VALUE, so `c!` over `c: B1?` is a B1 value and
+    // `c!.F` is a COMPONENT OF THAT VALUE — not a storage location. A store
+    // through it lands in a temporary and is lost (MEASURED on the base
+    // r30-c1 `6eb9781cc`: `Mut(ref c!.F)` compiled, ran, and printed the
+    // STALE value `2`).
+    //
+    // The one chain this does NOT reject is the one that LEAVES the value:
+    // §7.4's own key, borrowed from §9.4 ("a chain that hops through a
+    // class- or interface-typed member leaves the receiver") — `c!.Owner.Name`
+    // names storage in the BORROWED heap object (§9.7) and is admitted.
+    struct PostfixBangValueChain {
+        // The chain is rooted at a postfix `!` over a LOCAL or PARAMETER of
+        // NULLABLE VALUE type.
+        bool isValueChain = false;
+        // The chain's store lands INSIDE that value (no hop leaves it
+        // through a class- or interface-typed member — §9.4's key).
+        bool staysInside = false;
+        // The chain has at least one `.member` / `[index]` hop above the `!`
+        // — the shapes §22.3 / §17.6 speak of.
+        bool hasHop = false;
+        std::string baseName;    // the local / parameter's name
+        std::string typeName;    // the declared type's name (non-nullable)
+        std::string memberName;  // the first member hop above the `!`
+    };
+    PostfixBangValueChain postfixBangValueChain(const ast::Expr& target);
+
+    // fix #10760 (§7.4 / §9.4 / §17.6 / §17.8, v0.361): the STORE-side
+    // rejection — a plain store, a compound assignment or an increment
+    // through a postfix-`!` chain over a nullable VALUE type. `op` is the
+    // store's own operator (":=", "+=", "++", …) and selects the remedy's
+    // spelling (§6.6 / §17.6's desugarings).
+    void checkPostfixBangValueStore(const ast::Expr& target,
+                                    const SourceLocation& loc,
+                                    std::string_view op);
+
     // §22.3 "ref and out argument locations" (v0.184, #1682): validates a
     // bare `ref`/`out` call argument's operand against the section's
     // assignable-storage-location categories — a mutable local variable, a
@@ -4204,9 +4246,12 @@ private:
     // modifier except the two BARE pre-declared forms "ref" and "out" —
     // "out var"/"out using var"/"out owned var" always declare a FRESH
     // local (no pre-existing-location question), and "owned"/"scoped" are
-    // unrelated call-site markers (§22.3 / §28.14).
+    // unrelated call-site markers (§22.3 / §28.14). `calleeName` is the
+    // called member's own name ("" when it has none), used by the #10760
+    // diagnostic to name the copy-out spelling §7.4 asks for.
     void checkRefOutOperandCategory(const ast::CallArgument& a,
-                                    std::string_view formalParamModifier = "");
+                                    std::string_view formalParamModifier = "",
+                                    std::string_view calleeName = "");
     // Shared by the Identifier and MemberAccess cases of
     // checkRefOutOperandCategory: readonly-outside-context (§22.8) and
     // mutable-static-rule-2 (§22.12) for a field operand.

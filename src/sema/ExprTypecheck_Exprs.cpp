@@ -17293,6 +17293,21 @@ TypeRef* ExprTC::recoverChoiceThisScrutTy(const ast::Expr* scrutinee,
     return t;
 }
 
+// fix #10760 (§7.4 / §22.3, v0.361): the called member's own name, for the
+// copy-out spelling the #10760 `ref`/`out` diagnostic names ("`var p: Pt :=
+// n; Inc(ref p.X); n := p;`" — §7.4's own example names the callee). Empty
+// when the callee has no name to render (a call through a function value),
+// and the diagnostic then says "the callee" instead.
+static std::string_view calleeDisplayName(const ast::CallExpr* ce) {
+    if (!ce || !ce->callee) return {};
+    const ast::Expr* callee = ce->callee.get();
+    if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(callee))
+        return id->name;
+    if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(callee))
+        return ma->member;
+    return {};
+}
+
 void ExprTC::visitChildren(const ast::Expr& e) {
     if (auto* be = dynamic_cast<const ast::BinaryExpr*>(&e)) {
         if (be->left) visitExpr(*be->left);
@@ -20719,7 +20734,8 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                     formalMod =
                         sema::formalParamModifier(*calleeMs2, pidx);
                 }
-                checkRefOutOperandCategory(a, formalMod);
+                checkRefOutOperandCategory(a, formalMod,
+                                          calleeDisplayName(ce));
             }
         }
         // fix #10551 (§14.5 phase 1 / phase 2, §27.4, §22.5, v0.361): the
@@ -21474,7 +21490,11 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                         }
                     }
                 }
-                checkRefOutOperandCategory(a, formalMod);
+                // The CONSTRUCTOR call site (`new C(ref x)`): the callee is
+                // the constructed TYPE, not a member, so there is no member
+                // name for the #10760 copy-out spelling to name — the
+                // diagnostic falls back to its generic form.
+                checkRefOutOperandCategory(a, formalMod, "");
             }
             ++posn;
         }
