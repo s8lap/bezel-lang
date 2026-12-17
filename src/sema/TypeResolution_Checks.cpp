@@ -5,6 +5,7 @@
 
 #include "sema/CircularInheritance.hpp"  // §12.10 — the refusal's message prefix (#10593)
 #include "sema/ConstFold.hpp"
+#include "sema/AgentSurface.hpp"  // fix #10746: the §2.14 agent surface's signatures
 #include "sema/BuiltinInterfaceAncestors.hpp"  // namedTypeSimpleName — fix #10541
 #include "sema/CollectionShape.hpp"  // serializationSequenceCollectionElement — §9.8 (#8391)
 #include "sema/EnumValues.hpp"  // enumHasZeroConstant — §17.11 default(E) (#3044)
@@ -9956,6 +9957,300 @@ static bool memberIsPublic(const Symbol* m) {
            bms->visibility == ast::Visibility::None;
 }
 
+// fix #10746 (§11.2, §14.2 rule 2, v0.361): the ONE §11.2 member-type
+// comparison.
+//
+// §11.2 (v0.361) *Interface declaration* puts the parameter and the return
+// type in the MATCHING rule: "parameter types that are exactly equal under
+// the interface's substitution, and a return type that are exactly equal
+// under the interface's substitution" — with exactly ONE narrow widening
+// admitted, on a PARAMETER: "1. Nullability widening on parameters. An
+// implementation may declare a parameter as `T?` where the interface requires
+// `T` (the implementation accepts more inputs than the interface promises to
+// pass). […] The widening is a by-value parameter's (unmodified, `owned` or
+// `scoped`): a `ref`, `out` or `out owned` parameter's type matches the
+// interface's exactly".
+//
+// THE USER-DECLARED interface path has always applied that rule, through the
+// machinery below (the `typesMatch` / `declLessNamedMatch` / `declLessArgMatch`
+// family — #5985, #5995, #5996, #6053, #6062, #6088, #6110).  The
+// DECLARATION-LESS BUILT-IN interface path (§14.2 rule 2 — the standard
+// library's interfaces that carry no synthesized declaration) had NO type
+// comparison at all, and #10746's first attempt at one wrote a SECOND and
+// NARROWER rule: it admitted the `T -> T?` widening only at the interface's
+// own type PARAMETER, so a CONCRETE built-in parameter (`IFormattable`'s
+// `ToString(format: string)`) could not be widened to `string?` — where
+// §11.2's own words admit it, where the house's own user-interface path
+// admits it, and where the house's own pinned row
+// `tests/sema/interface_conformance_subst_signature_2186_test.cpp` says it
+// must STAY ACCEPTED.
+//
+// So the machinery is EXTRACTED here and BOTH paths read it.  The bodies are
+// the user-interface path's own, moved verbatim; what changed is only WHERE
+// they live, and that a second path now calls them.
+struct IfaceMemberTypeCompare {
+    // #6110 / §11.2 (v0.338): a ref substituted IN by the caller's
+    // `substTypeRef` (a class type parameter written as the interface
+    // argument: `K<T>: I<T>`) is an ordinary type of the comparison, never
+    // one of the member's OWN type parameters, even when it is spelled like
+    // one (`P<T>` on the interface, class parameter `T`).  Own-parameter
+    // classification is by spelling, so the substituted refs are recorded
+    // here and `ownParamIndex` skips them.
+    std::unordered_set<const TypeRef*> substOrigin;
+
+    // #6121: a substituted-in composite (`K<T>: I<Box<T>>`: `Box<T>`) carries
+    // class parameters inside it; every ref reachable from it is a
+    // substituted-in ref, not just its root.
+    void markSubstOrigin(const TypeRef* t) {
+        if (!t || !substOrigin.insert(t).second) return;
+        for (const TypeRef* ga : t->genericArgs) markSubstOrigin(ga);
+        markSubstOrigin(t->arrayElement);
+        for (const TypeRef::FuncParam& fp : t->funcParams)
+            markSubstOrigin(fp.type);
+        markSubstOrigin(t->funcReturn);
+    }
+
+    // §27.8 (v0.338): "Identity, equality and method dispatch see through
+    // the alias" -- compare the alias TARGET's head, recorded on the ref at
+    // alias resolution (also for a chained alias), not the use-site name.
+    static std::string_view spellOf(const TypeRef* t) {
+        if (!t) return {};
+        if (!t->aliasResolvedHead.empty()) return t->aliasResolvedHead;
+        if (t->astNode && t->astNode->name &&
+            !t->astNode->name->parts.empty())
+            return t->astNode->name->parts.back();
+        return t->importedName;
+    }
+
+    // §11.2 (v0.338, #5985, #5996, #5995): "A member's own type parameters take
+    // part in the match by number and position, not by name." A
+    // declaration-less Named ref is a member's OWN type parameter only when
+    // its spelling is one of that member's declared generic parameters (read
+    // from the MethodSymbol, never inferred from the spelling's shape: a
+    // built-in class such as `Mutex` is also declaration-less). Name lookup
+    // resolves a method-level parameter before any built-in, so a parameter
+    // that shares a built-in's name still denotes the parameter.
+    //   * own vs own   -> match iff both sit at the SAME position in their
+    //                     member's generic parameter list (and nullability
+    //                     agrees);
+    //   * own vs other -> no match;
+    //   * neither      -> an ordinary type: head spelling, nullability and
+    //                     generic arguments must all be equal, each argument
+    //                     compared by this same rule (`Array<U>` against
+    //                     `Array<T>` at the same position, `Array<int>` never
+    //                     against `Array<string>`, `Mutex` never `Random`).
+    // Function-typed arguments are compared structurally (#6053, declLessArgMatch
+    // below); substGenericArg substitutes through their parameter and return types.
+    int ownParamIndex(const TypeRef* t, const MethodSymbol* m) const {
+        if (!m || t->kind != TypeRef::Kind::Named || t->declaration ||
+            !t->genericArgs.empty() || !t->aliasResolvedHead.empty() ||
+            substOrigin.count(t))
+            return -1;
+        std::string_view sp = spellOf(t);
+        for (std::size_t i = 0; i < m->genericParams.size(); ++i)
+            if (m->genericParams[i] && m->genericParams[i]->name == sp)
+                return static_cast<int>(i);
+        return -1;
+    }
+
+    // #6062: both refs name the same declaration (a user generic) and carry
+    // generic arguments of equal count.
+    static bool sameGenericDeclPair(const TypeRef* a, const TypeRef* b) {
+        return a && b && a->kind == TypeRef::Kind::Named &&
+               b->kind == TypeRef::Kind::Named && a->declaration &&
+               a->declaration == b->declaration && !a->genericArgs.empty() &&
+               a->genericArgs.size() == b->genericArgs.size();
+    }
+
+    // #6088: a function-typed or inline-array parameter pair, compared
+    // structurally by declLessArgMatch (own parameters by position). The
+    // parameter call sites use it only when the interface carries no
+    // substitution: a top-level function-typed parameter of a generic
+    // interface keeps the unsubstituted compare the §28.3 set-erasing rows
+    // (s28_3_0193..0197) depend on.
+    static bool structuralPair(const TypeRef* a, const TypeRef* b) {
+        return a && b && a->kind == b->kind &&
+               (a->kind == TypeRef::Kind::Function ||
+                a->kind == TypeRef::Kind::InlineArray);
+    }
+
+    // The house's own structural equality for a pair of RESOLVED types: two
+    // declaration-less Named refs compare by SPELLING (`typeRefEqual` equates
+    // any two of them — #6315's blind spot: "the declaration compare below
+    // equates any two of them (`Array<U>` with `Array<V>`)"), everything else
+    // by `typeRefEqual`.
+    bool typesMatch(const TypeRef* a, const TypeRef* b) const {
+        if (!a || !b) return false;
+        if (a->kind == TypeRef::Kind::Named && b->kind == TypeRef::Kind::Named &&
+            !a->declaration && !b->declaration) {
+            if (spellOf(a) != spellOf(b)) return false;
+            if (a->nullable != b->nullable) return false;
+            if (a->genericArgs.size() != b->genericArgs.size()) return false;
+            for (std::size_t i = 0; i < a->genericArgs.size(); ++i)
+                if (!typesMatch(a->genericArgs[i], b->genericArgs[i]))
+                    return false;
+            return true;
+        }
+        return typeRefEqual(a, b);
+    }
+
+    // #6062 / §11.2 (v0.338): a user-generic reference (`Box<T>`) names a
+    // declaration; the SAME declaration with the same arity compares its
+    // arguments under the own-parameter-by-position rule, so `Box<T>` against
+    // `Box<B>` is decided by the position of `T` and `B`, not by typeRefEqual
+    // (which sees two declaration-less refs as equal).
+    // #6088: a function-typed or inline-array pair (a parameter itself) is
+    // compared structurally by declLessArgMatch.
+    bool declLessNamedMatch(const TypeRef* a, const TypeRef* b,
+                            const MethodSymbol* aM,
+                            const MethodSymbol* bM) const {
+        if (structuralPair(a, b)) return declLessArgMatch(a, b, aM, bM);
+        if (sameGenericDeclPair(a, b)) {
+            if (a->nullable != b->nullable) return false;
+            for (std::size_t i = 0; i < a->genericArgs.size(); ++i)
+                if (!declLessArgMatch(a->genericArgs[i], b->genericArgs[i], aM, bM))
+                    return false;
+            return true;
+        }
+        int ai = ownParamIndex(a, aM);
+        int bi = ownParamIndex(b, bM);
+        if (ai >= 0 || bi >= 0)
+            return ai == bi && a->nullable == b->nullable;
+        if (a->genericArgs.empty() && b->genericArgs.empty())
+            return typesMatch(a, b);
+        if (a->nullable != b->nullable) return false;
+        if (spellOf(a) != spellOf(b)) return false;
+        if (a->genericArgs.size() != b->genericArgs.size()) return false;
+        for (std::size_t i = 0; i < a->genericArgs.size(); ++i)
+            if (!declLessArgMatch(a->genericArgs[i], b->genericArgs[i], aM, bM))
+                return false;
+        return true;
+    }
+
+    // #6053 / §11.2 (v0.338): "parameter types must match exactly under the
+    // substitution". A function-typed argument (`Array<(T)->T>`) is compared
+    // structurally, as typeRefEqual's Function arm does (modifiers, the owned
+    // return flag, each parameter and the return), with every component routed
+    // back through this same own-parameter rule, so a function type's own `T`
+    // corresponds by position and a concrete `int` never matches it.
+    bool declLessArgMatch(const TypeRef* x, const TypeRef* y,
+                           const MethodSymbol* aM,
+                           const MethodSymbol* bM) const {
+        if (!x || !y) return false;
+        if (x->kind == TypeRef::Kind::Function &&
+            y->kind == TypeRef::Kind::Function) {
+            if (x->nullable != y->nullable) return false;
+            if (x->funcReturnOwned != y->funcReturnOwned) return false;
+            if (x->funcParams.size() != y->funcParams.size()) return false;
+            for (std::size_t i = 0; i < x->funcParams.size(); ++i) {
+                if (x->funcParams[i].modifier != y->funcParams[i].modifier)
+                    return false;
+                if (!declLessArgMatch(x->funcParams[i].type,
+                                      y->funcParams[i].type, aM, bM))
+                    return false;
+            }
+            if (!x->funcReturn || !y->funcReturn)
+                return x->funcReturn == y->funcReturn;
+            return declLessArgMatch(x->funcReturn, y->funcReturn, aM, bM);
+        }
+        // #6088: an inline array (`[3]T`) compares its element by position;
+        // the length and ownership marker must agree. A length that did not
+        // fold keeps the whole-type comparison.
+        if (x->kind == TypeRef::Kind::InlineArray &&
+            y->kind == TypeRef::Kind::InlineArray) {
+            if (x->arraySizeValue < 0 || y->arraySizeValue < 0)
+                return typesMatch(x, y);
+            if (x->nullable != y->nullable || x->arrayOwned != y->arrayOwned ||
+                x->arraySizeValue != y->arraySizeValue)
+                return false;
+            return declLessArgMatch(x->arrayElement, y->arrayElement, aM, bM);
+        }
+        if (x->kind == TypeRef::Kind::Named && y->kind == TypeRef::Kind::Named &&
+            !x->declaration && !y->declaration)
+            return declLessNamedMatch(x, y, aM, bM);
+        if (sameGenericDeclPair(x, y)) return declLessNamedMatch(x, y, aM, bM);
+        return typesMatch(x, y);
+    }
+
+    // #6110: the `T -> T?` widening compares the impl's type with its `?`
+    // dropped; the copy of a substituted-in ref stays a substituted-in ref.
+    bool declLessNamedMatchWidened(const TypeRef* itSub, const TypeRef* ctSub,
+                                    const MethodSymbol* aM,
+                                    const MethodSymbol* bM) {
+        TypeRef stripped = *ctSub;
+        stripped.nullable = false;
+        const bool marked = substOrigin.count(ctSub) != 0;
+        if (marked) substOrigin.insert(&stripped);
+        const bool r = declLessNamedMatch(itSub, &stripped, aM, bM);
+        if (marked) substOrigin.erase(&stripped);
+        return r;
+    }
+
+    // §11.2 (v0.361): the PARAMETER-type comparison — the house's ONE rule.
+    //
+    // `itSub` is the INTERFACE's parameter type under the interface's
+    // substitution; `ctSub` the IMPLEMENTATION's under its own.  The
+    // `T -> T?` widening of §11.2's clause 1 is admitted for EVERY declared
+    // type — the interface's own type parameter AND a CONCRETE one (`T` is a
+    // metavariable for a type) — exactly as the user-interface path has
+    // always admitted it.
+    //
+    // `interfaceSubstEmpty` says whether the INTERFACE carries a
+    // substitution at all (a top-level function-typed parameter of a generic
+    // interface keeps the unsubstituted compare the §28.3 set-erasing rows
+    // depend on).
+    bool parameterTypesMatch(const TypeRef* itSub, const TypeRef* ctSub,
+                              const MethodSymbol* im, const MethodSymbol* impl,
+                              bool interfaceSubstEmpty) {
+        if (!itSub || !ctSub) return false;
+        bool match;
+        if ((!itSub->declaration && !ctSub->declaration &&
+             itSub->kind == TypeRef::Kind::Named &&
+             ctSub->kind == TypeRef::Kind::Named) ||
+            sameGenericDeclPair(itSub, ctSub) ||
+            (interfaceSubstEmpty && structuralPair(itSub, ctSub))) {
+            match = declLessNamedMatch(itSub, ctSub, im, impl);
+            // §11.2 rule 1: the T -> T? parameter widening applies here too.
+            if (!match && !itSub->nullable && ctSub->nullable)
+                match = declLessNamedMatchWidened(itSub, ctSub, im, impl);
+        } else {
+            match = typesMatch(itSub, ctSub);
+            if (!match && !itSub->nullable && ctSub->nullable) {
+                TypeRef stripped = *ctSub;
+                stripped.nullable = false;
+                match = typesMatch(itSub, &stripped);
+            }
+        }
+        return match;
+    }
+
+    // §11.2 (v0.361): the RETURN-type comparison — STRICT: "a return type
+    // that are exactly equal under the interface's substitution", no
+    // covariance and no widening (the house's own user-interface path reads
+    // it that way: "return type must match exactly UNDER SUBSTITUTION (no
+    // covariance, no widening — §11.2 is strict on returns)").
+    bool returnTypesMatch(const TypeRef* irtSub, const TypeRef* crtSub,
+                          const MethodSymbol* im, const MethodSymbol* impl) const {
+        if (!irtSub || !crtSub) return false;
+        // #6092: a function type that is the WHOLE return is substituted
+        // through its parameter and return types (substTypeRef leaves a
+        // non-Named ref alone).
+        if (irtSub->kind == TypeRef::Kind::Function &&
+            crtSub->kind == TypeRef::Kind::Function)
+            return declLessArgMatch(irtSub, crtSub, im, impl);
+        // #6013 / #6062: the return type takes the same positional
+        // correspondence for a member's own type parameters as the parameter
+        // compare; declaration-less Named pairs go through declLessNamedMatch,
+        // everything else keeps typesMatch.
+        if (sameGenericDeclPair(irtSub, crtSub) ||
+            (!irtSub->declaration && !crtSub->declaration &&
+             irtSub->kind == TypeRef::Kind::Named &&
+             crtSub->kind == TypeRef::Kind::Named))
+            return declLessNamedMatch(irtSub, crtSub, im, impl);
+        return typesMatch(irtSub, crtSub);
+    }
+};
+
 void Resolver::checkAbstractImplementations() {
     if (!ctx_.module()) return;
 
@@ -9978,25 +10273,18 @@ void Resolver::checkAbstractImplementations() {
     // rewritten: that shape keeps the unsubstituted comparison the §28.3
     // set-erasing rows depend on.
     using SubstMap = std::unordered_map<std::string_view, const TypeRef*>;
-    // #6110 / §11.2 (v0.338): a ref substituted IN by substTypeRef (a class
-    // type parameter written as the interface argument: `K<T>: I<T>`) is an
-    // ordinary type of the comparison, never one of the member's OWN type
-    // parameters, even when it is spelled like one (`P<T>` on the interface,
-    // class parameter `T`). Own-parameter classification is by spelling, so
-    // the substituted refs are recorded here and ownParamIndex skips them.
-    std::unordered_set<const TypeRef*> substOrigin;
+    // fix #10746 (§11.2, v0.361): the ONE §11.2 member-type comparison — the
+    // house's own user-interface rule, now a named component that the
+    // DECLARATION-LESS built-in interface path reads too (see
+    // `IfaceMemberTypeCompare` above).
+    IfaceMemberTypeCompare cmp;
+    // The substituted-in refs the comparison classifies by: `cmp`'s own set.
+    std::unordered_set<const TypeRef*>& substOrigin = cmp.substOrigin;
     // #6121: a substituted-in composite (`K<T>: I<Box<T>>`: `Box<T>`) carries
     // class parameters inside it; every ref reachable from it is a substituted-in
     // ref, not just its root.
     std::function<void(const TypeRef*)> markSubstOrigin =
-        [&](const TypeRef* t) {
-            if (!t || !substOrigin.insert(t).second) return;
-            for (const TypeRef* ga : t->genericArgs) markSubstOrigin(ga);
-            markSubstOrigin(t->arrayElement);
-            for (const TypeRef::FuncParam& fp : t->funcParams)
-                markSubstOrigin(fp.type);
-            markSubstOrigin(t->funcReturn);
-        };
+        [&](const TypeRef* t) { cmp.markSubstOrigin(t); };
     std::function<TypeRef*(TypeRef*, const SubstMap&)> substGenericArg;
     std::function<TypeRef*(TypeRef*,
                            const std::unordered_map<std::string_view, const TypeRef*>&)>
@@ -10081,187 +10369,6 @@ void Resolver::checkAbstractImplementations() {
         nn->funcParams = std::move(np);
         nn->funcReturn = nr;
         return nn;
-    };
-    std::function<bool(const TypeRef*, const TypeRef*)> typesMatch =
-        [&](const TypeRef* a, const TypeRef* b) -> bool {
-        if (!a || !b) return false;
-        if (a->kind == TypeRef::Kind::Named && b->kind == TypeRef::Kind::Named &&
-            !a->declaration && !b->declaration) {
-            auto spell = [](const TypeRef* t) -> std::string_view {
-                // §27.8: an alias is a pure synonym; the head recorded at
-                // alias resolution is the target's (`type M := Mutex`).
-                if (!t->aliasResolvedHead.empty()) return t->aliasResolvedHead;
-                if (t->astNode && t->astNode->name &&
-                    !t->astNode->name->parts.empty())
-                    return t->astNode->name->parts.back();
-                return t->importedName;
-            };
-            if (spell(a) != spell(b)) return false;
-            if (a->nullable != b->nullable) return false;
-            if (a->genericArgs.size() != b->genericArgs.size()) return false;
-            for (std::size_t i = 0; i < a->genericArgs.size(); ++i)
-                if (!typesMatch(a->genericArgs[i], b->genericArgs[i]))
-                    return false;
-            return true;
-        }
-        return typeRefEqual(a, b);
-    };
-    // §11.2 (v0.338, #5985, #5996, #5995): "A member's own type parameters take
-    // part in the match by number and position, not by name." A
-    // declaration-less Named ref is a member's OWN type parameter only when
-    // its spelling is one of that member's declared generic parameters (read
-    // from the MethodSymbol, never inferred from the spelling's shape: a
-    // built-in class such as `Mutex` is also declaration-less). Name lookup
-    // resolves a method-level parameter before any built-in, so a parameter
-    // that shares a built-in's name still denotes the parameter.
-    //   * own vs own   -> match iff both sit at the SAME position in their
-    //                     member's generic parameter list (and nullability
-    //                     agrees);
-    //   * own vs other -> no match;
-    //   * neither      -> an ordinary type: head spelling, nullability and
-    //                     generic arguments must all be equal, each argument
-    //                     compared by this same rule (`Array<U>` against
-    //                     `Array<T>` at the same position, `Array<int>` never
-    //                     against `Array<string>`, `Mutex` never `Random`).
-    // Function-typed arguments are compared structurally (#6053, declLessArgMatch
-    // below); substGenericArg substitutes through their parameter and return types.
-    auto spellOf = [](const TypeRef* t) -> std::string_view {
-        // §27.8 (v0.338): "Identity, equality and method dispatch see through
-        // the alias" -- compare the alias TARGET's head, recorded on the ref at
-        // alias resolution (also for a chained alias), not the use-site name.
-        if (!t->aliasResolvedHead.empty()) return t->aliasResolvedHead;
-        if (t->astNode && t->astNode->name &&
-            !t->astNode->name->parts.empty())
-            return t->astNode->name->parts.back();
-        return t->importedName;
-    };
-    auto ownParamIndex = [&](const TypeRef* t,
-                             const MethodSymbol* m) -> int {
-        if (!m || t->kind != TypeRef::Kind::Named || t->declaration ||
-            !t->genericArgs.empty() || !t->aliasResolvedHead.empty() ||
-            substOrigin.count(t))
-            return -1;
-        std::string_view sp = spellOf(t);
-        for (std::size_t i = 0; i < m->genericParams.size(); ++i)
-            if (m->genericParams[i] && m->genericParams[i]->name == sp)
-                return static_cast<int>(i);
-        return -1;
-    };
-    // #6053 / §11.2 (v0.338): one generic-argument pair, compared under the same
-    // own-parameter-by-position rule as the arguments of a Named pair. Defined
-    // below, after declLessNamedMatch, since the two recurse into each other.
-    std::function<bool(const TypeRef*, const TypeRef*, const MethodSymbol*,
-                       const MethodSymbol*)>
-        declLessArgMatch;
-    // #6062: both refs name the same declaration (a user generic) and carry
-    // generic arguments of equal count.
-    auto sameGenericDeclPair = [](const TypeRef* a, const TypeRef* b) -> bool {
-        return a && b && a->kind == TypeRef::Kind::Named &&
-               b->kind == TypeRef::Kind::Named && a->declaration &&
-               a->declaration == b->declaration && !a->genericArgs.empty() &&
-               a->genericArgs.size() == b->genericArgs.size();
-    };
-    // #6088: a function-typed or inline-array parameter pair, compared
-    // structurally by declLessArgMatch (own parameters by position). The
-    // parameter call sites use it only when the interface carries no
-    // substitution: a top-level function-typed parameter of a generic
-    // interface keeps the unsubstituted compare the §28.3 set-erasing rows
-    // (s28_3_0193..0197) depend on.
-    auto structuralPair = [](const TypeRef* a, const TypeRef* b) -> bool {
-        return a && b && a->kind == b->kind &&
-               (a->kind == TypeRef::Kind::Function ||
-                a->kind == TypeRef::Kind::InlineArray);
-    };
-    std::function<bool(const TypeRef*, const TypeRef*, const MethodSymbol*,
-                       const MethodSymbol*)>
-        declLessNamedMatch =
-            [&](const TypeRef* a, const TypeRef* b, const MethodSymbol* aM,
-                const MethodSymbol* bM) -> bool {
-        // #6062 / §11.2 (v0.338): a user-generic reference (`Box<T>`) names a
-        // declaration; the SAME declaration with the same arity compares its
-        // arguments under the own-parameter-by-position rule, so `Box<T>`
-        // against `Box<B>` is decided by the position of `T` and `B`, not by
-        // typeRefEqual (which sees two declaration-less refs as equal).
-        // #6088: a function-typed or inline-array pair (a parameter itself)
-        // is compared structurally by declLessArgMatch.
-        if (structuralPair(a, b)) return declLessArgMatch(a, b, aM, bM);
-        if (sameGenericDeclPair(a, b)) {
-            if (a->nullable != b->nullable) return false;
-            for (std::size_t i = 0; i < a->genericArgs.size(); ++i)
-                if (!declLessArgMatch(a->genericArgs[i], b->genericArgs[i], aM, bM))
-                    return false;
-            return true;
-        }
-        int ai = ownParamIndex(a, aM);
-        int bi = ownParamIndex(b, bM);
-        if (ai >= 0 || bi >= 0)
-            return ai == bi && a->nullable == b->nullable;
-        if (a->genericArgs.empty() && b->genericArgs.empty())
-            return typesMatch(a, b);
-        if (a->nullable != b->nullable) return false;
-        if (spellOf(a) != spellOf(b)) return false;
-        if (a->genericArgs.size() != b->genericArgs.size()) return false;
-        for (std::size_t i = 0; i < a->genericArgs.size(); ++i)
-            if (!declLessArgMatch(a->genericArgs[i], b->genericArgs[i], aM, bM))
-                return false;
-        return true;
-    };
-    // #6110: the `T -> T?` widening compares the impl's type with its `?`
-    // dropped; the copy of a substituted-in ref stays a substituted-in ref.
-    auto declLessNamedMatchWidened =
-        [&](const TypeRef* itSub, const TypeRef* ctSub, const MethodSymbol* aM,
-            const MethodSymbol* bM) -> bool {
-        TypeRef stripped = *ctSub;
-        stripped.nullable = false;
-        const bool marked = substOrigin.count(ctSub) != 0;
-        if (marked) substOrigin.insert(&stripped);
-        const bool r = declLessNamedMatch(itSub, &stripped, aM, bM);
-        if (marked) substOrigin.erase(&stripped);
-        return r;
-    };
-    // #6053 / §11.2 (v0.338): "parameter types must match exactly under the
-    // substitution". A function-typed argument (`Array<(T)->T>`) is compared
-    // structurally, as typeRefEqual's Function arm does (modifiers, the owned
-    // return flag, each parameter and the return), with every component routed
-    // back through this same own-parameter rule, so a function type's own `T`
-    // corresponds by position and a concrete `int` never matches it.
-    declLessArgMatch =
-        [&](const TypeRef* x, const TypeRef* y, const MethodSymbol* aM,
-            const MethodSymbol* bM) -> bool {
-        if (!x || !y) return false;
-        if (x->kind == TypeRef::Kind::Function &&
-            y->kind == TypeRef::Kind::Function) {
-            if (x->nullable != y->nullable) return false;
-            if (x->funcReturnOwned != y->funcReturnOwned) return false;
-            if (x->funcParams.size() != y->funcParams.size()) return false;
-            for (std::size_t i = 0; i < x->funcParams.size(); ++i) {
-                if (x->funcParams[i].modifier != y->funcParams[i].modifier)
-                    return false;
-                if (!declLessArgMatch(x->funcParams[i].type,
-                                      y->funcParams[i].type, aM, bM))
-                    return false;
-            }
-            if (!x->funcReturn || !y->funcReturn)
-                return x->funcReturn == y->funcReturn;
-            return declLessArgMatch(x->funcReturn, y->funcReturn, aM, bM);
-        }
-        // #6088: an inline array (`[3]T`) compares its element by position;
-        // the length and ownership marker must agree. A length that did not
-        // fold keeps the whole-type comparison.
-        if (x->kind == TypeRef::Kind::InlineArray &&
-            y->kind == TypeRef::Kind::InlineArray) {
-            if (x->arraySizeValue < 0 || y->arraySizeValue < 0)
-                return typesMatch(x, y);
-            if (x->nullable != y->nullable || x->arrayOwned != y->arrayOwned ||
-                x->arraySizeValue != y->arraySizeValue)
-                return false;
-            return declLessArgMatch(x->arrayElement, y->arrayElement, aM, bM);
-        }
-        if (x->kind == TypeRef::Kind::Named && y->kind == TypeRef::Kind::Named &&
-            !x->declaration && !y->declaration)
-            return declLessNamedMatch(x, y, aM, bM);
-        if (sameGenericDeclPair(x, y)) return declLessNamedMatch(x, y, aM, bM);
-        return typesMatch(x, y);
     };
     auto resolvedOf = [&](const ast::Type* node) -> TypeRef* {
         return node ? ctx_.resolvedType(*node) : nullptr;
@@ -11248,31 +11355,16 @@ void Resolver::checkAbstractImplementations() {
                         // (declaration != nullptr) are NOT positionally corresponding
                         // — `Show(x: T)` on `class C<T>` does not implement
                         // `Show<U>(x: U)` (§11.2, v0.314).
-                        bool match;
-                        if ((!itSub->declaration && !ctSub->declaration &&
-                             itSub->kind == TypeRef::Kind::Named &&
-                             ctSub->kind == TypeRef::Kind::Named) ||
-                            sameGenericDeclPair(itSub, ctSub) ||
-                            (obl.subst.empty() && structuralPair(itSub, ctSub))) {
-                            // Both are method-level type params: accept regardless of
-                            // spelling (the renaming is intentional per §11.2).
-                            // Generic built-ins (`Array<V>`) compare their
-                            // arguments too (§11.2, v0.338, #5985).
-                            match = declLessNamedMatch(itSub, ctSub, im, candidate);
-                            // §11.2 rule 1: the T -> T? parameter widening applies here too.
-                            if (!match && !itSub->nullable && ctSub->nullable) {
-                                match = declLessNamedMatchWidened(itSub, ctSub, im, candidate);
-                            }
-                        } else {
-                            match = typesMatch(itSub, ctSub);
-                            if (!match && itSub && ctSub &&
-                                !itSub->nullable && ctSub->nullable) {
-                                TypeRef stripped = *ctSub;
-                                stripped.nullable = false;
-                                match = typesMatch(itSub, &stripped);
-                            }
-                        }
-                        if (!match) return false;
+                        // fix #10746 (§11.2, v0.361): the ONE parameter-type
+                        // comparison — `IfaceMemberTypeCompare`'s, which the
+                        // DECLARATION-LESS built-in interface path reads too.
+                        // (Both are method-level type params: accept regardless
+                        // of spelling (the renaming is intentional per §11.2).
+                        // Generic built-ins (`Array<V>`) compare their
+                        // arguments too (§11.2, v0.338, #5985).)
+                        if (!cmp.parameterTypesMatch(itSub, ctSub, im, candidate,
+                                                     obl.subst.empty()))
+                            return false;
                     }
                     return true;
                 };
@@ -11972,27 +12064,12 @@ void Resolver::checkAbstractImplementations() {
                     // type param (declaration != nullptr) are NOT positionally
                     // corresponding.  See also the same check in
                     // `paramsMatchObligation` (the candidate-filter loop above).
-                    bool match;
-                    if ((!itSub->declaration && !ctSub->declaration &&
-                         itSub->kind == TypeRef::Kind::Named &&
-                         ctSub->kind == TypeRef::Kind::Named) ||
-                        sameGenericDeclPair(itSub, ctSub) ||
-                        (obl.subst.empty() && structuralPair(itSub, ctSub))) {
-                        match = declLessNamedMatch(itSub, ctSub, im, impl);
-                        // §11.2 rule 1: the T -> T? parameter widening applies here too.
-                        if (!match && !itSub->nullable && ctSub->nullable) {
-                            match = declLessNamedMatchWidened(itSub, ctSub, im, impl);
-                        }
-                    } else {
-                        match = typesMatch(itSub, ctSub);
-                        if (!match && itSub && ctSub &&
-                            !itSub->nullable && ctSub->nullable) {
-                            TypeRef stripped = *ctSub;
-                            stripped.nullable = false;
-                            match = typesMatch(itSub, &stripped);
-                        }
-                    }
-                    if (match) continue;
+                    // fix #10746 (§11.2, v0.361): the ONE parameter-type
+                    // comparison — `IfaceMemberTypeCompare`'s, which the
+                    // DECLARATION-LESS built-in interface path reads too.
+                    if (cmp.parameterTypesMatch(itSub, ctSub, im, impl,
+                                                obl.subst.empty()))
+                        continue;
                     ctx_.diagnostics().report(
                         Severity::Error, implLoc,
                         std::string("method `") + std::string(name) +
@@ -12060,17 +12137,10 @@ void Resolver::checkAbstractImplementations() {
                         // position as well.
                         // #6092: a bare function-typed return compares
                         // structurally, own parameters by position.
-                        const bool retMatch =
-                            (irtSub->kind == TypeRef::Kind::Function &&
-                             crtSub->kind == TypeRef::Kind::Function)
-                                ? declLessArgMatch(irtSub, crtSub, im, impl)
-                            : (sameGenericDeclPair(irtSub, crtSub) ||
-                             (!irtSub->declaration && !crtSub->declaration &&
-                              irtSub->kind == TypeRef::Kind::Named &&
-                              crtSub->kind == TypeRef::Kind::Named))
-                                ? declLessNamedMatch(irtSub, crtSub, im, impl)
-                                : typesMatch(irtSub, crtSub);
-                        if (!retMatch) {
+                        // fix #10746 (§11.2, v0.361): the ONE return-type
+                        // comparison — `IfaceMemberTypeCompare`'s, which the
+                        // DECLARATION-LESS built-in interface path reads too.
+                        if (!cmp.returnTypesMatch(irtSub, crtSub, im, impl)) {
                             ctx_.diagnostics().report(
                                 Severity::Error, implLoc,
                                 std::string("method `") + std::string(name) +
@@ -12489,7 +12559,7 @@ void Resolver::checkAbstractImplementations() {
                 return true;
             if (isub->kind == TypeRef::Kind::Function &&
                 csub->kind == TypeRef::Kind::Function)
-                return declLessArgMatch(isub, csub, nullptr, nullptr);
+                return cmp.declLessArgMatch(isub, csub, nullptr, nullptr);
             // #6315 / §11.2: `isub` and `csub` are both in the implementing
             // class's scope after substitution, so a class type parameter
             // compares by spelling at any depth (`Box<U>` is not `Box<V>`).
@@ -14458,13 +14528,25 @@ struct BuiltinIfaceMember {
     std::string_view member;   // the member's name (".this" for an INDEXER)
     std::size_t arity;         // the member's parameter count
     bool isProperty;           // a PROPERTY (an indexer is a property too)
+    // fix #10746 (spec §11.2, §14.2 rule 2, v0.361): the member's DECLARED
+    // SIGNATURE — the parameter types and the return type, spelled in the
+    // house's mini-notation (see `BuiltinIfaceType` below).
+    //
+    // An EMPTY spelling is NO TYPE OPINION: the comparison is SKIPPED for
+    // that position, so a position with no type opinion costs a rejection
+    // that does not fire, never a false one — the same direction the built-in
+    // PARAMETER table takes (src/common/BuiltinRegistry.cpp's
+    // `kBuiltinParams`: a row with no type opinion costs a rejection that
+    // does not fire, never a false one).
+    std::string_view paramTypes = "";
+    std::string_view returnType = "";
 };
 constexpr std::array<BuiltinIfaceMember, 63> kBuiltinIfaceMembers = {{
     // §2.10 — the disposal family. `Dispose` is the class's IMPLICIT member
     // (§28.2: "every class conforms to `IDisposable` without listing it"), so
     // the reader exempts it for a class.
-    {"IDisposable", "Dispose", 0, false},
-    {"IAsyncDisposable", "DisposeAsync", 0, false},
+    {"IDisposable", "Dispose", 0, false, "", "unit"},
+    {"IAsyncDisposable", "DisposeAsync", 0, false, "", "Task"},
     // §2.14 / §2.15 — the serialization vocabulary. `ISerializable` declares
     // `Serialize(s: ISerializer)`; `IDeserializable` declares NO member (its
     // reconstruction entry point is a static factory, recognized by name —
@@ -14500,44 +14582,44 @@ constexpr std::array<BuiltinIfaceMember, 63> kBuiltinIfaceMembers = {{
     // §2.18 — the formattability face. `ToString(format: string): string` is
     // NOT one of `Object`'s virtual-member spellings (§8.1's `ToString()`), so
     // it is a member the conforming type must DECLARE.
-    {"IFormattable", "ToString", 1, false},
+    {"IFormattable", "ToString", 1, false, "string", "string"},
     // §4.12 — the borrowing enumeration interfaces.
-    {"IEnumerable", "GetEnumerator", 0, false},
-    {"IEnumerator", "Current", 0, true},
-    {"IEnumerator", "MoveNext", 0, false},
-    {"IAsyncEnumerable", "GetAsyncEnumerator", 1, false},
-    {"IAsyncEnumerator", "Current", 0, true},
-    {"IAsyncEnumerator", "MoveNextAsync", 0, false},
+    {"IEnumerable", "GetEnumerator", 0, false, "", "IEnumerator<T0>"},
+    {"IEnumerator", "Current", 0, true, "", "T0"},
+    {"IEnumerator", "MoveNext", 0, false, "", "bool"},
+    {"IAsyncEnumerable", "GetAsyncEnumerator", 1, false, "CancellationToken", "IAsyncEnumerator<T0>"},
+    {"IAsyncEnumerator", "Current", 0, true, "", "T0"},
+    {"IAsyncEnumerator", "MoveNextAsync", 0, false, "", "Task<bool>"},
     // §4.13 — the owning enumeration interfaces.
-    {"IOwningEnumerable", "GetOwningEnumerator", 0, false},
-    {"IOwningEnumerator", "TakeCurrent", 0, false},
-    {"IOwningEnumerator", "MoveNext", 0, false},
-    {"IOwningAsyncEnumerable", "GetOwningAsyncEnumerator", 1, false},
-    {"IOwningAsyncEnumerator", "TakeCurrent", 0, false},
-    {"IOwningAsyncEnumerator", "MoveNextAsync", 0, false},
+    {"IOwningEnumerable", "GetOwningEnumerator", 0, false, "", "IOwningEnumerator<T0>"},
+    {"IOwningEnumerator", "TakeCurrent", 0, false, "", "T0"},
+    {"IOwningEnumerator", "MoveNext", 0, false, "", "bool"},
+    {"IOwningAsyncEnumerable", "GetOwningAsyncEnumerator", 1, false, "CancellationToken", "IOwningAsyncEnumerator<T0>"},
+    {"IOwningAsyncEnumerator", "TakeCurrent", 0, false, "", "T0"},
+    {"IOwningAsyncEnumerator", "MoveNextAsync", 0, false, "", "Task<bool>"},
     // §4.1 / §4.2 — the borrowing and owning collection families.
-    {"IReadOnlyCollection", "Count", 0, true},
-    {"IReadOnlyList", ".this", 1, true},
-    {"ICollection", "IsReadOnly", 0, true},
-    {"ICollection", "Add", 1, false},
-    {"ICollection", "Clear", 0, false},
-    {"ICollection", "Contains", 1, false},
-    {"ICollection", "Remove", 1, false},
-    {"IList", ".this", 1, true},
-    {"IList", "Insert", 2, false},
-    {"IOwningCollection", "IsReadOnly", 0, true},
-    {"IOwningCollection", "Add", 1, false},
-    {"IOwningCollection", "Clear", 0, false},
-    {"IOwningCollection", "Contains", 1, false},
-    {"IOwningCollection", "Remove", 1, false},
-    {"IOwningList", ".this", 1, true},
-    {"IOwningList", "Insert", 2, false},
+    {"IReadOnlyCollection", "Count", 0, true, "", "int"},
+    {"IReadOnlyList", ".this", 1, true, "int", "T0"},
+    {"ICollection", "IsReadOnly", 0, true, "", "bool"},
+    {"ICollection", "Add", 1, false, "T0", "unit"},
+    {"ICollection", "Clear", 0, false, "", "unit"},
+    {"ICollection", "Contains", 1, false, "T0", "bool"},
+    {"ICollection", "Remove", 1, false, "T0", "bool"},
+    {"IList", ".this", 1, true, "int", "T0"},
+    {"IList", "Insert", 2, false, "int,T0", "unit"},
+    {"IOwningCollection", "IsReadOnly", 0, true, "", "bool"},
+    {"IOwningCollection", "Add", 1, false, "T0", "unit"},
+    {"IOwningCollection", "Clear", 0, false, "", "unit"},
+    {"IOwningCollection", "Contains", 1, false, "T0", "bool"},
+    {"IOwningCollection", "Remove", 1, false, "T0", "bool"},
+    {"IOwningList", ".this", 1, true, "int", "T0"},
+    {"IOwningList", "Insert", 2, false, "int,T0", "unit"},
     // §5 — the LINQ grouping and ordering interfaces.
-    {"IGrouping", "Key", 0, true},
+    {"IGrouping", "Key", 0, true, "", "T0"},
     // §6.5 — the event faces.
-    {"IEvent", "Subscribe", 1, false},
-    {"IAsyncEvent", "Subscribe", 1, false},
-    {"ISharedEvent", "Subscribe", 1, false},
+    {"IEvent", "Subscribe", 1, false, "", "Subscription"},
+    {"IAsyncEvent", "Subscribe", 1, false, "", "Subscription"},
+    {"ISharedEvent", "Subscribe", 1, false, "", "Subscription"},
 }};
 
 // fix #10467 (spec §14.2 *Interface conformance* rules 1-4 and 7, stdlib §4.1
@@ -14813,20 +14895,50 @@ static void collectCandidateBuiltinBases(const TypeSymbol* t,
 // §4.1 / §4.12 / §5, v0.361): the members a built-in interface DECLARES — its
 // own members plus those of its built-in ANCESTORS (the same closure the
 // conformance walk reads over the standard library's extension edges).
-static void collectBuiltinIfaceMembers(std::string_view iface,
-                                       std::vector<const BuiltinIfaceMember*>& out) {
+// fix #10746 (spec §11.2, §14.2 rule 2, v0.361): a collected member TOGETHER
+// with the SUBSTITUTION of the interface that declares it — the head's own
+// type arguments, in the order the head declares them.
+//
+// §11.2's matching rule reads the parameter and return types "under the
+// interface's substitution" (§14.1: "An instantiation of a generic declaration
+// is the constructed type ... obtained by SUBSTITUTING type arguments for its
+// type parameters"), so the comparison needs the substitution and the member
+// alone does not carry it.
+struct CollectedBuiltinIfaceMember {
+    const BuiltinIfaceMember* member = nullptr;
+    std::vector<TypeRef*> subst;
+};
+
+static void collectBuiltinIfaceMembers(
+    std::string_view iface, const std::vector<TypeRef*>& args,
+    std::vector<CollectedBuiltinIfaceMember>& out) {
     if (iface.empty()) return;
-    std::vector<std::string_view> frontier{iface};
+    // The walk's own node carries the head's ARGUMENTS: the head's own for the
+    // root, and — over an extension edge — the argument the edge passes up
+    // (`kBuiltinInterfaceExtensionEdges`'s own `argIndex`: every collection
+    // edge passes its FIRST argument up, and `IGrouping<TKey, T>`'s edge
+    // passes its SECOND — stdlib §5).
+    struct Node {
+        std::string_view head;
+        std::vector<TypeRef*> args;
+    };
+    std::vector<Node> frontier;
+    frontier.push_back(Node{iface, args});
     std::unordered_set<std::string_view> seen{iface};
     for (std::size_t i = 0; i < frontier.size(); ++i) {
-        const std::string_view cur = frontier[i];
+        const Node node = frontier[i];  // a copy: `frontier` may reallocate
         for (const auto& m : kBuiltinIfaceMembers)
-            if (m.iface == cur) out.push_back(&m);
-        for (const auto& e : kBuiltinInterfaceExtensionEdges)
-            if (e.head == cur && seen.insert(e.parent).second)
-                frontier.push_back(e.parent);
-        const std::string_view dp = common::builtinDisposalFamilyParent(cur);
-        if (!dp.empty() && seen.insert(dp).second) frontier.push_back(dp);
+            if (m.iface == node.head)
+                out.push_back(CollectedBuiltinIfaceMember{&m, node.args});
+        for (const auto& e : kBuiltinInterfaceExtensionEdges) {
+            if (e.head != node.head) continue;
+            if (!seen.insert(e.parent).second) continue;
+            std::vector<TypeRef*> parentArgs(e.parentArity, nullptr);
+            if (e.argIndex < node.args.size()) parentArgs[0] = node.args[e.argIndex];
+            frontier.push_back(Node{e.parent, parentArgs});
+        }
+        const std::string_view dp = common::builtinDisposalFamilyParent(node.head);
+        if (!dp.empty() && seen.insert(dp).second) frontier.push_back(Node{dp, {}});
     }
 }
 
@@ -14885,14 +14997,396 @@ static bool memberIsAbstractDeclaration(const MemberSymbol* m) {
 // it does not discharge the obligation (the class's own §12.5 completeness
 // check refuses the concrete class that leaves it abstract). The value kinds
 // cannot declare an abstract member at all, so their arm is unchanged.
-static bool candidateDeclaresMember(const TypeSymbol* decl,
-                                     const BuiltinIfaceMember& req,
+// fix #10746 (spec §11.2, §14.2 rule 2, v0.361): the EXPECTED type of one
+// position of a built-in interface member.
+//
+// The spelling is the house's mini-notation:
+//   ""            — NO TYPE OPINION. The comparison is SKIPPED for that
+//                   position: a position with no type opinion costs a
+//                   rejection that does not fire, never a false one.
+//   "unit"        — the unit type `()`.
+//   "int", "long", "ulong", "double", "float", "decimal", "bool", "string",
+//   "char", "uint", "short", "ushort", "sbyte", "byte" — a primitive.
+//   "T0", "T1"    — the interface's FIRST / SECOND type argument, read from
+//                   the substitution the candidate's own listing carries.
+//   "Name"        — a declaration-less named type (`Task`, `Subscription`,
+//                   `IEnumerator`, `CancellationToken`, …).
+//   "Name<Arg>"   — a declaration-less named type with ONE argument.
+struct BuiltinIfaceType {
+    enum class Kind : unsigned char { None, Unit, Primitive, Named, TypeArg };
+    Kind kind = Kind::None;
+    PrimitiveType primitive = PrimitiveType::None;
+    std::string_view name;   // Named: the head's name
+    std::string_view arg;    // Named: the ONE argument's spelling
+    int typeArgIndex = -1;    // TypeArg: the interface's type-argument index
+};
+
+static PrimitiveType builtinIfacePrimitiveType(std::string_view spec) {
+    if (spec == "bool") return PrimitiveType::Bool;
+    if (spec == "char") return PrimitiveType::Char;
+    if (spec == "string") return PrimitiveType::String;
+    if (spec == "byte") return PrimitiveType::Byte;
+    if (spec == "sbyte") return PrimitiveType::SByte;
+    if (spec == "short") return PrimitiveType::Short;
+    if (spec == "ushort") return PrimitiveType::UShort;
+    if (spec == "int") return PrimitiveType::Int;
+    if (spec == "uint") return PrimitiveType::UInt;
+    if (spec == "long") return PrimitiveType::Long;
+    if (spec == "ulong") return PrimitiveType::ULong;
+    if (spec == "float") return PrimitiveType::Float;
+    if (spec == "double") return PrimitiveType::Double;
+    if (spec == "decimal") return PrimitiveType::Decimal;
+    return PrimitiveType::None;
+}
+
+static BuiltinIfaceType parseBuiltinIfaceType(std::string_view spec) {
+    BuiltinIfaceType t;
+    if (spec.empty()) return t;  // NO TYPE OPINION
+    if (spec == "unit") {
+        t.kind = BuiltinIfaceType::Kind::Unit;
+        return t;
+    }
+    if (spec.size() == 2 && spec[0] == 'T' && spec[1] >= '0' && spec[1] <= '9') {
+        t.kind = BuiltinIfaceType::Kind::TypeArg;
+        t.typeArgIndex = spec[1] - '0';
+        return t;
+    }
+    const PrimitiveType p = builtinIfacePrimitiveType(spec);
+    if (p != PrimitiveType::None) {
+        t.kind = BuiltinIfaceType::Kind::Primitive;
+        t.primitive = p;
+        return t;
+    }
+    const std::size_t lt = spec.find('<');
+    if (lt != std::string_view::npos && spec.size() > lt + 2 &&
+        spec.back() == '>') {
+        t.kind = BuiltinIfaceType::Kind::Named;
+        t.name = spec.substr(0, lt);
+        t.arg = spec.substr(lt + 1, spec.size() - lt - 2);
+        return t;
+    }
+    t.kind = BuiltinIfaceType::Kind::Named;
+    t.name = spec;
+    return t;
+}
+
+// fix #10746 (§11.2, v0.361): the EXPECTED type of a built-in interface
+// member's position, as a RESOLVED type — so the house's ONE §11.2
+// comparison (`IfaceMemberTypeCompare`) applies to it verbatim.
+//
+// The built-in interfaces carry NO synthesized declaration, so their members'
+// declared types are stated in the house's mini-notation
+// (`BuiltinIfaceType`) and have to be TURNED INTO a type here:
+//
+//   * a primitive head (`string`, `int`, …) — the primitive type itself;
+//   * the interface's own type argument (`T0`, `T1`) — the SUBSTITUTED type,
+//     which is already a resolved type;
+//   * the unit type (`unit`) — the unit type;
+//   * a named head (`Task`, `CancellationToken`, `IEnumerator<T0>`, …) — the
+//     type that names the built-in.
+//
+// A position with NO type opinion (an empty spelling, or a type argument the
+// substitution does not carry) answers NO OPINION — the comparison is SKIPPED,
+// so a position with no type opinion costs a rejection that does not fire,
+// never a false one (the table's own convention).
+struct BuiltinIfaceExpected {
+    TypeRef* ref = nullptr;  // the resolved EXPECTED type; null = NO OPINION
+    bool mismatch = false;   // the candidate's head is a DIFFERENT type
+};
+
+static BuiltinIfaceExpected builtinIfaceExpectedOf(
+    SemaContext& ctx, const BuiltinIfaceType& expected,
+    const std::vector<TypeRef*>& subst, const TypeRef* actual) {
+    BuiltinIfaceExpected out;
+    switch (expected.kind) {
+        case BuiltinIfaceType::Kind::None:
+            return out;  // NO TYPE OPINION
+        case BuiltinIfaceType::Kind::Unit: {
+            TypeRef* u = ctx.makeTypeRef();
+            u->kind = TypeRef::Kind::Unit;
+            out.ref = u;
+            return out;
+        }
+        case BuiltinIfaceType::Kind::Primitive:
+            out.ref = ctx.primitiveTypeRef(expected.primitive);
+            return out;
+        case BuiltinIfaceType::Kind::TypeArg: {
+            if (expected.typeArgIndex < 0 ||
+                static_cast<std::size_t>(expected.typeArgIndex) >= subst.size())
+                return out;  // NO OPINION: the substitution has no such argument
+            // The SUBSTITUTED type is already a resolved type.
+            const TypeRef* sub = subst[expected.typeArgIndex];
+            if (!sub || sub->kind == TypeRef::Kind::Error) return out;  // NO OPINION
+            out.ref = const_cast<TypeRef*>(sub);
+            return out;
+        }
+        case BuiltinIfaceType::Kind::Named: {
+            // The head's IDENTITY: a DECLARED type is the built-in the
+            // interface declares only when it IS that built-in — the compiler
+            // mints a symbol for some standard-library classes
+            // (`SemaContext::builtinClassSym` — CancellationToken, DateTime,
+            // Guid, …), and a USER type that merely shares the name is a
+            // DIFFERENT type (§11.2 compares the TYPES, not their names).
+            if (!actual || actual->kind != TypeRef::Kind::Named) {
+                out.mismatch = true;
+                return out;
+            }
+            if (IfaceMemberTypeCompare::spellOf(actual) != expected.name ||
+                (actual->declaration &&
+                 actual->declaration->name != expected.name)) {
+                out.mismatch = true;
+                return out;
+            }
+            // The head's ARGUMENT (at most one), compared against the
+            // candidate's own argument at the same position.
+            TypeRef* argRef = nullptr;
+            if (!expected.arg.empty()) {
+                const BuiltinIfaceType argType =
+                    parseBuiltinIfaceType(expected.arg);
+                const TypeRef* argActual =
+                    actual->genericArgs.size() == 1 ? actual->genericArgs[0]
+                                                    : nullptr;
+                const BuiltinIfaceExpected arg =
+                    builtinIfaceExpectedOf(ctx, argType, subst, argActual);
+                if (arg.mismatch) {
+                    out.mismatch = true;
+                    return out;
+                }
+                if (!arg.ref) return out;  // NO OPINION
+                argRef = arg.ref;
+            }
+            TypeRef* ref = ctx.makeTypeRef();
+            ref->kind = TypeRef::Kind::Named;
+            // The candidate's own DECLARATION, when it carries one: §11.2
+            // compares the TYPES, not their names.
+            ref->declaration = actual->declaration;
+            ref->importedName = expected.name;
+            if (argRef) ref->genericArgs.push_back(argRef);
+            out.ref = ref;
+            return out;
+        }
+    }
+    return out;  // NO OPINION
+}
+
+// fix #10746: the EXPECTED parameter types of a built-in interface member,
+// read from the table's own spelling.
+static std::vector<BuiltinIfaceType> builtinIfaceExpectedParams(
+    const BuiltinIfaceMember& req) {
+    std::vector<BuiltinIfaceType> out;
+    const std::string_view specs = req.paramTypes;
+    if (specs.empty()) return out;
+    std::size_t start = 0;
+    while (start <= specs.size()) {
+        const std::size_t comma = specs.find(',', start);
+        const std::string_view one = comma == std::string_view::npos
+                                         ? specs.substr(start)
+                                         : specs.substr(start, comma - start);
+        if (!one.empty()) out.push_back(parseBuiltinIfaceType(one));
+        if (comma == std::string_view::npos) break;
+        start = comma + 1;
+    }
+    return out;
+}
+
+// fix #10746: the EXPECTED RETURN type of a built-in interface member.
+//
+// The §2.14 AGENT SURFACE (`ISerializer` / `IDeserializer`) is read from the
+// house's ONE statement of those signatures (sema/AgentSurface.hpp — the table
+// the BACKEND's §11.2 conformance check and sema's §5.1 call-site check both
+// read). A second copy here would be a second answer to "what does §2.14
+// declare", and the two could drift.
+static BuiltinIfaceType builtinIfaceExpectedReturn(
+    const BuiltinIfaceMember& req) {
+    if (req.iface == "ISerializer" || req.iface == "IDeserializer") {
+        const bool serializer = req.iface == "ISerializer";
+        const AgentSurfaceMember* m =
+            agentSurfaceMemberNamed(serializer, req.member);
+        if (!m) return BuiltinIfaceType{};
+        BuiltinIfaceType t;
+        if (m->ret == PrimitiveType::None) {
+            t.kind = BuiltinIfaceType::Kind::Unit;
+        } else {
+            t.kind = BuiltinIfaceType::Kind::Primitive;
+            t.primitive = m->ret;
+        }
+        return t;
+    }
+    return parseBuiltinIfaceType(req.returnType);
+}
+
+// fix #10746: the EXPECTED parameter types of a built-in interface member —
+// the §2.14 AGENT SURFACE's own spelling for the serialization vocabulary,
+// the table's own spelling for every other head.
+static std::vector<BuiltinIfaceType> builtinIfaceExpectedParamsOf(
+    const BuiltinIfaceMember& req) {
+    if (req.iface == "ISerializer" || req.iface == "IDeserializer") {
+        const bool serializer = req.iface == "ISerializer";
+        const AgentSurfaceMember* m =
+            agentSurfaceMemberNamed(serializer, req.member);
+        std::vector<BuiltinIfaceType> out;
+        if (!m) return out;
+        if (m->param != PrimitiveType::None) {
+            BuiltinIfaceType t;
+            t.kind = BuiltinIfaceType::Kind::Primitive;
+            t.primitive = m->param;
+            out.push_back(t);
+        }
+        return out;
+    }
+    return builtinIfaceExpectedParams(req);
+}
+
+// fix #10746: the resolved DECLARED type of a member's PARAMETER.
+static TypeRef* builtinIfaceParamType(SemaContext& ctx,
+                                       const ParameterSymbol* p) {
+    if (!p) return nullptr;
+    if (p->declType) return ctx.resolvedType(*p->declType);
+    return p->resolvedDeclType;
+}
+
+// fix #10746: the resolved DECLARED type of a PROPERTY (the getter's type).
+// An IMPORTED property carries no ast::PropertyDecl (ModuleLoader
+// reconstructs the symbol but not the source AST), so its resolved type
+// rides the same `importedMemberType` side table the house's own property
+// type compare reads (#6129 / #2542).
+static TypeRef* builtinIfacePropertyType(SemaContext& ctx,
+                                          const PropertySymbol* ps) {
+    if (!ps) return nullptr;
+    // SEAM-ACCESSOR: the both-sources accessor — the AST arm for a LOCAL
+    // property and `ctx.importedMemberType` for an IMPORTED one, exactly as
+    // the house's own §11.2 property-type check reads it (#6129, and the
+    // `propType` lambda it uses).  Consulting both sources is the point: an
+    // imported property has NO ast::PropertyDecl, so the AST-only read would
+    // answer "no type" for every imported property.
+    const auto* pd = dynamic_cast<const ast::PropertyDecl*>(ps->decl);
+    if (pd) return pd->type ? ctx.resolvedType(*pd->type) : nullptr;
+    return ctx.importedMemberType(ps);
+}
+
+// fix #10746 (§11.2, v0.361): does the candidate's METHOD match the built-in
+// interface member's DECLARED signature?
+//
+// §11.2's own rule: "parameter types that are exactly equal under the
+// interface's substitution, and a return type that are exactly equal under
+// the interface's substitution" — with §11.2's clause-1 widening admitted on
+// a by-VALUE PARAMETER (`T -> T?`) for EVERY declared type: the interface's
+// own type parameter AND a CONCRETE one (`T` is a metavariable for a type).
+//
+// THE COMPARISON IS THE HOUSE'S OWN: `IfaceMemberTypeCompare` — the same
+// component the USER-declared interface path reads.  The first attempt at
+// this comparison wrote its own, narrower rule and so refused §11.2's
+// widening at a CONCRETE built-in parameter, where the user-interface path
+// admits it (and where the house's own pinned row
+// `tests/sema/interface_conformance_subst_signature_2186_test.cpp` says it
+// must STAY ACCEPTED) — fix #10746's fix-forward.
+//
+// The `owned` modifier of a parameter and of a RETURN is NOT compared here:
+// §11.2's modifier clause is a separate axis, and the house's own
+// user-interface path compares the RETURN's type without its ownership
+// marker too.
+static bool builtinIfaceMethodMatches(SemaContext& ctx,
+                                       const BuiltinIfaceMember& req,
+                                       const std::vector<TypeRef*>& subst,
+                                       const MethodSymbol* ms) {
+    IfaceMemberTypeCompare cmp;
+    const std::vector<BuiltinIfaceType> expectedParams =
+        builtinIfaceExpectedParamsOf(req);
+    for (std::size_t i = 0; i < expectedParams.size(); ++i) {
+        if (i >= ms->params.size()) return false;
+        const auto* ps = dynamic_cast<const ParameterSymbol*>(ms->params[i]);
+        if (!ps) return false;
+        const TypeRef* pt = builtinIfaceParamType(ctx, ps);
+        if (!pt) continue;  // NO OPINION
+        if (pt->kind == TypeRef::Kind::Error) continue;  // NO OPINION
+        const BuiltinIfaceExpected expected =
+            builtinIfaceExpectedOf(ctx, expectedParams[i], subst, pt);
+        if (expected.mismatch) return false;
+        if (!expected.ref) continue;  // NO OPINION
+        // §11.2's ONE parameter-type comparison — the house's own rule, with
+        // its `T -> T?` widening admitted for EVERY declared type.
+        if (!cmp.parameterTypesMatch(expected.ref, pt,
+                                     /*im=*/nullptr, /*impl=*/nullptr,
+                                     /*interfaceSubstEmpty=*/subst.empty()))
+            return false;
+    }
+    const BuiltinIfaceType expectedReturn = builtinIfaceExpectedReturn(req);
+    if (expectedReturn.kind == BuiltinIfaceType::Kind::None) return true;
+    TypeRef* rt = methodReturnResolvedType(*ms, ctx);
+    if (!rt) {
+        // A LOCAL method with no declared return type returns unit (§22.5's
+        // default); an IMPORTED one whose return type did not cross the
+        // module boundary is NO OPINION.
+        if (ms->decl == nullptr) return true;
+        return expectedReturn.kind == BuiltinIfaceType::Kind::Unit;
+    }
+    if (rt->kind == TypeRef::Kind::Error) return true;  // NO OPINION
+    const BuiltinIfaceExpected expected =
+        builtinIfaceExpectedOf(ctx, expectedReturn, subst, rt);
+    if (expected.mismatch) return false;
+    if (!expected.ref) return true;  // NO OPINION
+    // §11.2 is STRICT on returns: no covariance, no widening.
+    return cmp.returnTypesMatch(expected.ref, rt,
+                                 /*im=*/nullptr, /*impl=*/nullptr);
+}
+
+// fix #10746 (§11.2, v0.361): does the candidate's PROPERTY (or INDEXER)
+// match the built-in interface member's DECLARED signature?
+//
+// The SAME comparison the method arm reads (`IfaceMemberTypeCompare`).
+static bool builtinIfacePropertyMatches(SemaContext& ctx,
+                                         const BuiltinIfaceMember& req,
+                                         const std::vector<TypeRef*>& subst,
+                                         const PropertySymbol* ps) {
+    IfaceMemberTypeCompare cmp;
+    const std::vector<BuiltinIfaceType> expectedParams =
+        builtinIfaceExpectedParamsOf(req);
+    if (ps->isIndexer) {
+        for (std::size_t i = 0; i < expectedParams.size(); ++i) {
+            if (i >= ps->indexerParams.size()) return false;
+            const auto* isp =
+                dynamic_cast<const ParameterSymbol*>(ps->indexerParams[i]);
+            if (!isp) return false;
+            const TypeRef* pt = builtinIfaceParamType(ctx, isp);
+            if (!pt) continue;  // NO OPINION
+            if (pt->kind == TypeRef::Kind::Error) continue;  // NO OPINION
+            const BuiltinIfaceExpected expected =
+                builtinIfaceExpectedOf(ctx, expectedParams[i], subst, pt);
+            if (expected.mismatch) return false;
+            if (!expected.ref) continue;  // NO OPINION
+            if (!cmp.parameterTypesMatch(expected.ref, pt,
+                                         /*im=*/nullptr, /*impl=*/nullptr,
+                                         /*interfaceSubstEmpty=*/subst.empty()))
+                return false;
+        }
+    } else if (!expectedParams.empty()) {
+        return false;  // the interface declares parameters the property has not
+    }
+    const BuiltinIfaceType expectedReturn = builtinIfaceExpectedReturn(req);
+    if (expectedReturn.kind == BuiltinIfaceType::Kind::None) return true;
+    const TypeRef* pt = builtinIfacePropertyType(ctx, ps);
+    if (!pt) return true;  // NO OPINION
+    if (pt->kind == TypeRef::Kind::Error) return true;  // NO OPINION
+    const BuiltinIfaceExpected expected =
+        builtinIfaceExpectedOf(ctx, expectedReturn, subst, pt);
+    if (expected.mismatch) return false;
+    if (!expected.ref) return true;  // NO OPINION
+    // §11.2 is strict on a property's type — no covariance, no widening (the
+    // house's own user-interface path: "property types must match exactly
+    // (no covariance) (§11.2)").
+    return cmp.returnTypesMatch(expected.ref, pt,
+                                 /*im=*/nullptr, /*impl=*/nullptr);
+}
+
+static bool candidateDeclaresMember(SemaContext& ctx, const TypeSymbol* decl,
+                                     const CollectedBuiltinIfaceMember& req,
                                      bool skipAbstract = false) {
     if (!decl) return false;
+    const BuiltinIfaceMember& member = *req.member;
     for (const Symbol* mem : decl->members) {
         if (!mem) continue;
         if (const auto* ms = dynamic_cast<const MethodSymbol*>(mem)) {
-            if (req.isProperty) continue;
+            if (member.isProperty) continue;
             if (skipAbstract && memberIsAbstractDeclaration(ms)) continue;
             // fix #10717 (§11.2, §14.2 rule 1, v0.361): a member MATCHES an
             // interface member only when it is declared `public` — "A member
@@ -14916,23 +15410,37 @@ static bool candidateDeclaresMember(const TypeSymbol* decl,
             // alike, so the record/enum/choice side changes with it — the
             // same clause, read at the same place.
             if (!memberIsPublic(ms)) continue;
-            if (ms->name == req.member && ms->params.size() == req.arity)
-                return true;
+            if (ms->name != member.member || ms->params.size() != member.arity)
+                continue;
+            // fix #10746 (§11.2, §14.2 rule 2, v0.361): the DECLARED TYPES
+            // are part of the MATCH, not a separate check: a member whose
+            // parameter type or return type differs from the interface's
+            // declaration is NOT the interface's member, and the search
+            // CONTINUES — a class that declares an OVERLOAD of the right
+            // shape discharges the obligation through that one.
+            if (!builtinIfaceMethodMatches(ctx, member, req.subst, ms))
+                continue;
+            return true;
         } else if (const auto* ps = dynamic_cast<const PropertySymbol*>(mem)) {
-            if (!req.isProperty) continue;
+            if (!member.isProperty) continue;
             if (skipAbstract && memberIsAbstractDeclaration(ps)) continue;
             // fix #10717 (§11.2, v0.361): the same publicity clause, on the
             // property arm.
             if (!memberIsPublic(ps)) continue;
-            if (req.member == ".this") {
+            if (member.member == ".this") {
                 // An INDEXER matches an indexer — and by its parameter
                 // count (§14.2's own matching rule: "the same arity
                 // (parameter count)").
-                if (ps->isIndexer && ps->indexerParams.size() == req.arity)
-                    return true;
-                continue;
+                if (!ps->isIndexer || ps->indexerParams.size() != member.arity)
+                    continue;
+                if (!builtinIfacePropertyMatches(ctx, member, req.subst, ps))
+                    continue;
+                return true;
             }
-            if (!ps->isIndexer && ps->name == req.member) return true;
+            if (ps->isIndexer || ps->name != member.member) continue;
+            if (!builtinIfacePropertyMatches(ctx, member, req.subst, ps))
+                continue;
+            return true;
         }
     }
     return false;
@@ -14960,11 +15468,16 @@ static bool candidateDeclaresMember(const TypeSymbol* decl,
 // head's own members at a bound naming the other one. This collector keeps
 // the #10687 reading exactly — the bound's own head plus the heads that
 // EXTEND it — and #10659 does not settle the question.
-static void collectBoundScopedBuiltinIfaceMembers(const TypeSymbol* decl,
-                                                  std::string_view boundHead,
-                                                  std::vector<const BuiltinIfaceMember*>& out) {
+static void collectBoundScopedBuiltinIfaceMembers(
+    const TypeSymbol* decl, std::string_view boundHead,
+    const std::vector<TypeRef*>& boundArgs,
+    std::vector<CollectedBuiltinIfaceMember>& out) {
     if (!decl) return;
-    collectBuiltinIfaceMembers(boundHead, out);
+    // The BOUND's own head, at the BOUND's own instantiation: the bound's
+    // arguments ARE the interface's substitution (§14.1), and a candidate that
+    // lists that head lists it at the SAME instantiation (the §14.2 check
+    // `builtinIfaceArgsMatch` reads).
+    collectBuiltinIfaceMembers(boundHead, boundArgs, out);
     std::vector<const TypeRef*> listed;
     collectCandidateBuiltinBases(decl, listed);
     for (const TypeRef* b : listed) {
@@ -14972,7 +15485,9 @@ static void collectBoundScopedBuiltinIfaceMembers(const TypeSymbol* decl,
         const std::string_view leaf = namedLeafName(b);
         if (leaf == boundHead) continue;  // already collected above
         if (!builtinInterfaceExtends(leaf, boundHead)) continue;
-        collectBuiltinIfaceMembers(leaf, out);
+        // The candidate's OWN listing of that head — at ITS instantiation, so
+        // its type arguments are the substitution (§14.1).
+        collectBuiltinIfaceMembers(leaf, b->genericArgs, out);
     }
 }
 
@@ -15047,8 +15562,9 @@ static bool isCompilerGeneratedDisposeMember(const BuiltinIfaceMember& m) {
 //
 // The walk is a WORKLIST over the candidate's BASE-CLASS CLOSURE with a
 // VISITED set — the cycle guard, and the reason the walk terminates.
-static bool candidateOrBaseDeclaresMember(const TypeSymbol* decl,
-                                          const BuiltinIfaceMember& req) {
+static bool candidateOrBaseDeclaresMember(SemaContext& ctx,
+                                          const TypeSymbol* decl,
+                                          const CollectedBuiltinIfaceMember& req) {
     if (!decl) return false;
     // THE TERMINATION ARGUMENT. The walk READS the base-type graph; it never
     // CREATES a symbol, so the graph it traverses is FIXED and FINITE, and the
@@ -15077,7 +15593,8 @@ static bool candidateOrBaseDeclaresMember(const TypeSymbol* decl,
         // The class's OWN members — matched by the house's own member
         // predicate, with the ABSTRACT half skipped (an abstract declaration
         // is a promise, not an implementation).
-        if (candidateDeclaresMember(cur, req, /*skipAbstract=*/true)) return true;
+        if (candidateDeclaresMember(ctx, cur, req, /*skipAbstract=*/true))
+            return true;
         if (cur->kind != ast::TypeDeclKind::Class) continue;  // sealed
         for (const TypeSymbol* b : cur->baseTypes) {
             if (!b || b->kind != ast::TypeDeclKind::Class) continue;
@@ -15153,14 +15670,15 @@ static bool candidateOrBaseDeclaresMember(const TypeSymbol* decl,
 // The members are matched against the candidate's OWN declaration only: the
 // value kinds are sealed (§9.6, §10.5, §35.8), so no base type contributes
 // one.
-static bool candidateDeclaresBuiltinIfaceMembers(const TypeSymbol* decl,
-                                                 std::string_view boundHead) {
+static bool candidateDeclaresBuiltinIfaceMembers(
+    SemaContext& ctx, const TypeSymbol* decl, std::string_view boundHead,
+    const std::vector<TypeRef*>& boundArgs) {
     if (!decl) return true;
-    std::vector<const BuiltinIfaceMember*> required;
-    collectBoundScopedBuiltinIfaceMembers(decl, boundHead, required);
+    std::vector<CollectedBuiltinIfaceMember> required;
+    collectBoundScopedBuiltinIfaceMembers(decl, boundHead, boundArgs, required);
     if (required.empty()) return true;
-    for (const BuiltinIfaceMember* m : required)
-        if (!candidateDeclaresMember(decl, *m)) return false;
+    for (const CollectedBuiltinIfaceMember& m : required)
+        if (!candidateDeclaresMember(ctx, decl, m)) return false;
     return true;
 }
 
@@ -15192,21 +15710,22 @@ static bool candidateDeclaresBuiltinIfaceMembers(const TypeSymbol* decl,
 // `Dispose` MEMBER can still be COLLECTED — through a head that extends a
 // non-disposal bound (stdlib §4.2's `IOwningList<T>` extends `IEnumerable<T>`)
 // — and it is exempted below, because it is the compiler-generated one.
-static bool candidateClassDeclaresBuiltinIfaceMembers(const TypeSymbol* decl,
-                                                      std::string_view boundHead) {
+static bool candidateClassDeclaresBuiltinIfaceMembers(
+    SemaContext& ctx, const TypeSymbol* decl, std::string_view boundHead,
+    const std::vector<TypeRef*>& boundArgs) {
     if (!decl) return true;
     if (typeIsAbstractOrClosed(decl)) return true;
-    std::vector<const BuiltinIfaceMember*> required;
-    collectBoundScopedBuiltinIfaceMembers(decl, boundHead, required);
-    std::vector<const BuiltinIfaceMember*> enforced;
-    for (const BuiltinIfaceMember* m : required) {
-        if (isDeferredCollectionFamilyMember(*m)) continue;
-        if (isCompilerGeneratedDisposeMember(*m)) continue;
+    std::vector<CollectedBuiltinIfaceMember> required;
+    collectBoundScopedBuiltinIfaceMembers(decl, boundHead, boundArgs, required);
+    std::vector<CollectedBuiltinIfaceMember> enforced;
+    for (const CollectedBuiltinIfaceMember& m : required) {
+        if (isDeferredCollectionFamilyMember(*m.member)) continue;
+        if (isCompilerGeneratedDisposeMember(*m.member)) continue;
         enforced.push_back(m);
     }
     if (enforced.empty()) return true;
-    for (const BuiltinIfaceMember* m : enforced)
-        if (!candidateOrBaseDeclaresMember(decl, *m)) return false;
+    for (const CollectedBuiltinIfaceMember& m : enforced)
+        if (!candidateOrBaseDeclaresMember(ctx, decl, m)) return false;
     return true;
 }
 
@@ -15621,7 +16140,8 @@ DeclLessBuiltinIfaceConformance candidateConformsToDeclLessBuiltinIface(
     if ((decl->kind == ast::TypeDeclKind::Record ||
          decl->kind == ast::TypeDeclKind::Enum ||
          decl->kind == ast::TypeDeclKind::Choice) &&
-        !candidateDeclaresBuiltinIfaceMembers(decl, head))
+        !candidateDeclaresBuiltinIfaceMembers(ctx, decl, head,
+                                                bound->genericArgs))
         return DeclLessBuiltinIfaceConformance::Rejects;
     // fix #10659 (spec §14.2 *Interface conformance* rule 1, stdlib §2.18,
     // v0.361): the CLASS side of the member half.
@@ -15641,7 +16161,8 @@ DeclLessBuiltinIfaceConformance candidateConformsToDeclLessBuiltinIface(
     // `where T: IFormattable` could call `x.ToString("F2")` on a candidate
     // that has no such member.
     if (decl->kind == ast::TypeDeclKind::Class &&
-        !candidateClassDeclaresBuiltinIfaceMembers(decl, head))
+        !candidateClassDeclaresBuiltinIfaceMembers(ctx, decl, head,
+                                                     bound->genericArgs))
         return DeclLessBuiltinIfaceConformance::Rejects;
     return DeclLessBuiltinIfaceConformance::Conforms;
 }
