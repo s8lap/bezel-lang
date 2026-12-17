@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | accepted — accepted (2026-11-26, owner: all recommended answers); critiqued (pc-0216, SOUND-WITH-FIXES), revised |
+| **Status** | graduated-v0.362 — graduated v0.362 (2026-12-17); accepted 2026-11-26 (owner: all recommended answers); critiqued (pc-0216, SOUND-WITH-FIXES), revised; §6.1–§6.10 landed as written, §6.11 applied to Guide 01 §3's rewritten (2026-12-08) wording; §6.5's sentence and §6.7(b)'s clause carried over by proposal 0212's stage 3 (0212 §8.15); landed with the v0.362 changelog entry |
 | **Tracking issue** | [#9219](https://github.com/s8lap/bezel-lang/issues/9219) (found while fixing [#9206](https://github.com/s8lap/bezel-lang/issues/9206)) |
 | **Target documents** | **spec** — §28.3.1 K1.6 (one sentence) and K4.1 (one sentence), §28.2 (one clause), §28.3.4 (the runtime-managed producers row, one clause), §28.3.8 field-store bullet clause 3 (one sentence), §28.9 (the boxes bullet, one clause; a new paragraph *Held while referenced*), §28.11 (one paragraph after the operations table; one clause in *Storing a borrow*), §30.14 (two words in an implementation note). **rationale** — §4 (one paragraph). **Guide 01** — §3 (one sentence). **stdlib, code-generation reference, Appendix C** — no edit (§6.9). No grammar change, no new name. |
 | **Written against** | spec, stdlib, rationale and guides **v0.361** (`origin/main` `cdd2022c7`). Every *old* string in §6 was re-verified there (MEASURED, `grep -c -F`: each occurs exactly once). `src/` and test anchors were read at `bd12fe038` and re-checked at `cdd2022c7`. |
