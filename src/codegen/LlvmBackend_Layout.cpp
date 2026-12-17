@@ -5386,7 +5386,58 @@ llvm::Value* Emitter::lowerTypeTest(const ast::TypeTestExpr& te) {
             }
         }
     }
-    if (!targetDesc) {
+    // fix #10759 (§12.7 / §17.4, v0.361): a stdlib VALUE BUILTIN operand —
+    // in EITHER form (the nullable form counts: §12.7's "or, over the nullable
+    // form, the null test") — whose test is decided by the arms below.
+    //
+    // A stdlib VALUE BUILTIN is a value type whatever shape it reaches the
+    // compiler in, and the SPAN VIEWS (§4.14 / §4.15) are the ones that reach
+    // it DECLARATION-LESS (they resolve to a declaration-less Named ref —
+    // `sema/SpanFamily.hpp`: "each resolves to a declaration-less Named
+    // TypeRef") — so `concreteValueTypeOperand` declines them (a Named ref
+    // needs a `declaration`) and `valueBuiltinName` declines them too (it is
+    // the BOX-key set, which deliberately EXCLUDES the span family: a span
+    // boxes into IReadOnlySpan<T> (§4.16) through its own vtable, so a box
+    // key would route its box lookup to a missing `primBoxDesc_` entry and
+    // silently break boxing).
+    //
+    // The admission therefore reads the SEMANTIC discriminator — the one
+    // sema's own-type rule (#5175 / #10738) reads — so codegen and sema agree
+    // on which types are value builtins. A TYPE PARAMETER named after a
+    // built-in (`class Box<ArraySpan>`) is excluded by the resolver's own
+    // record (`isResolvedTypeParam`), exactly as #10738 excludes it in sema.
+    //
+    // Computed HERE (not at the arm) because the `!targetDesc` bail further
+    // down needs it too — see that bail's own comment. `valueBuiltinOperand`
+    // is the ADMISSION of the concrete-value arm (the NON-nullable form); the
+    // bail needs the wider form, because a NULLABLE value-builtin operand is
+    // decided by the nullable-value arm.
+    const bool valueBuiltinOperandAnyForm =
+        opTyResolved && opTyResolved->kind == sema::TypeRef::Kind::Named &&
+        (valueBuiltinName(opTyResolved) != nullptr ||
+         (sema::isStdlibValueBuiltinType(opTyResolved) &&
+          !opTyResolved->isResolvedTypeParam()));
+    const bool valueBuiltinOperand =
+        valueBuiltinOperandAnyForm && !opTyResolved->nullable;
+    // fix #10759 (§12.7 / §17.4, v0.361): the SPAN VIEWS (§4.14 / §4.15) and
+    // the other non-boxable stdlib VALUE BUILTINS have NO runtime descriptor —
+    // they are not boxed into an Object box, and they are not reference types,
+    // so they carry no runtime tag (§8.2: a value's runtime type IS its static
+    // type) — so the `!targetDesc` bail below fired for them. But a test over
+    // a VALUE operand of that type is DECIDABLE STATICALLY (§12.7: "A test
+    // naming the operand's own type is admitted: statically true"), by the
+    // arms further down — so the bail must not fire for that shape. Before
+    // this, the test was dropped SILENTLY (a declaration-less target is not
+    // `concreteTarget`, so not even a diagnostic was emitted) and the whole
+    // statement emitted nothing (#3079).
+    //
+    // The operand must have lowered to a VALUE (a non-pointer): the
+    // descriptor machinery is the REFERENCE-type path, and a pointer operand
+    // over a vtable-less built-in class keeps its own drop (#8000) — this bail
+    // is not that shape's.
+    const bool valueOperandDecidesItself =
+        obj && !obj->getType()->isPointerTy() && valueBuiltinOperandAnyForm;
+    if (!targetDesc && !valueOperandDecidesItself) {
         // #2775: a CONCRETE target with no runtime descriptor means the
         // compiler has no runtime tag for it — an internal limitation, not a
         // program error. Measured live when this guard landed: `var o: Object
@@ -5493,6 +5544,26 @@ llvm::Value* Emitter::lowerTypeTest(const ast::TypeTestExpr& te) {
     // declaration-less annotation and the imported form) and IGNORING
     // nullability — §12.7: "a nullable target tests as its underlying type".
     // Every other shape is still decided by `staticTypeIdentical`, unchanged.
+    //
+    // fix #10759 (§12.7 / §17.4, v0.361): the stdlib VALUE BUILTINS the
+    // BOX-key set EXCLUDES — the SPAN VIEWS (§4.14 / §4.15) — are RECORDS,
+    // so they are value types, and §12.7 admits a test naming the operand's
+    // own type ("statically true"). Their identity is the HEAD NAME plus the
+    // TYPE ARGUMENTS: the DECLARATION cannot decide it (a span view resolves
+    // to a declaration-less Named ref — `sema/SpanFamily.hpp`: "each resolves
+    // to a declaration-less Named TypeRef"), and neither can the BOX key (the
+    // span family is deliberately NOT a box key: a span boxes into
+    // IReadOnlySpan<T> (§4.16) through its own vtable, so a box key would
+    // route its box lookup to a missing `primBoxDesc_` entry).
+    //
+    // The relation is `builtinCollectionArgIdentical`'s — the one the builtin
+    // COLLECTION sibling path above already uses, and the one sema's own-type
+    // rule uses (`sameValueBuiltin10738` of #5175 / #10738) — so codegen and
+    // sema agree on what "its own type" means. §12.7: "a nullable target
+    // tests as its underlying type: `x is T?` has the answer of `x is T`", so
+    // the nullability is stripped from both sides first (the two disjuncts
+    // above are nullability-blind too: `staticTypeIdentical` and
+    // `valueBuiltinName` both ignore it).
     auto sameValueType = [&](const sema::TypeRef* a, const sema::TypeRef* b) {
         if (staticTypeIdentical(a, b)) return true;
         if (!a || !b) return false;
@@ -5501,7 +5572,12 @@ llvm::Value* Emitter::lowerTypeTest(const ast::TypeTestExpr& te) {
             return false;
         const char* na = valueBuiltinName(a);
         const char* nb = valueBuiltinName(b);
-        return na && nb && std::string_view(na) == std::string_view(nb);
+        if (na && nb && std::string_view(na) == std::string_view(nb)) return true;
+        sema::TypeRef an = *a;
+        sema::TypeRef bn = *b;
+        an.nullable = false;
+        bn.nullable = false;
+        return builtinCollectionArgIdentical(&an, &bn);
     };
     // §12.7 / §7 / issues #447 + #448: a nullable VALUE type operand is a
     // tagged {i8 hasValue; T value} struct, NOT a pointer. emitIsA walks a
@@ -5594,9 +5670,13 @@ llvm::Value* Emitter::lowerTypeTest(const ast::TypeTestExpr& te) {
         // `sameValueType` relation above), so `g is Guid` over a `Guid` is the
         // §12.7 "statically true" answer instead of a DROPPED test that reads
         // as `false`.
-        const bool valueBuiltinOperand =
-            operandTy && operandTy->kind == sema::TypeRef::Kind::Named &&
-            !operandTy->nullable && valueBuiltinName(operandTy) != nullptr;
+        // fix #10759 (§12.7 / §17.4, v0.361): the same arm now also admits the
+        // stdlib VALUE BUILTINS the BOX-key set excludes — the SPAN VIEWS
+        // (§4.14 / §4.15) among them — so `s is ArraySpan<int>` over an
+        // `ArraySpan<int>` is the §12.7 "statically true" answer instead of a
+        // DROPPED test that made the whole statement emit nothing (#3079).
+        // `valueBuiltinOperand` is the admission, computed above the
+        // `!targetDesc` bail (which needs it too — see its own comment).
         if (operandTy && (concreteValueTypeOperand(operandTy) ||
                           valueBuiltinOperand)) {
             // fix #5222: `as T?` names the operand's own nullable form, so
