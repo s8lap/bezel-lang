@@ -20942,6 +20942,23 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                 else if (!lamTy->funcReturn->genericArgs.empty() &&
                                          lamTy->funcReturn->genericArgs[0])
                                     outElem = lamTy->funcReturn->genericArgs[0];
+                                else if (TypeRef* innerElem =
+                                            linqSourceElementType(lamTy->funcReturn))
+                                    // stdlib §9.6 / issue #10735: a `string`
+                                    // IS an `IEnumerable<char>` — and a user
+                                    // class implementing `IEnumerable<U>` is a
+                                    // sequence of `U` (stdlib §4.12 / #9491).
+                                    // Neither carries a generic argument of
+                                    // its own, so the read above left U at the
+                                    // SOURCE's element type — the flattened
+                                    // element was `int` where §5's
+                                    // `SelectMany<U>(selector: (T) ->
+                                    // IEnumerable<U>)` binds U to `char`
+                                    // (§14.5 phase 2, the same unification the
+                                    // return-slot judgment reads). The shared
+                                    // recognizer answers it, so this read and
+                                    // that judgment cannot drift apart.
+                                    outElem = innerElem;
                             }
                         ctx_.setExprType(&ce, makeLazyEnumerable(outElem));
                         return true;

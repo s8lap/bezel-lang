@@ -2520,7 +2520,8 @@ llvm::Function* Emitter::buildSelectManyTrampoline(llvm::Type* elemTy,
                                                    bool innerIsLazy,
                                                    bool rangeInner,
                                                    bool rangeInnerIsChar,
-                                                   bool groupingInner) {
+                                                   bool groupingInner,
+                                                   bool stringInner) {
     auto* fty = llvm::FunctionType::get(ptrTy(), {ptrTy(), ptrTy()}, false);
     auto* fn = llvm::Function::Create(fty, llvm::Function::InternalLinkage,
                                       "bz$linq$flatsel", module_.get());
@@ -2574,6 +2575,51 @@ llvm::Function* Emitter::buildSelectManyTrampoline(llvm::Type* elemTy,
         // path below) would mis-read the enumerator struct as an array header
         // and yield only a garbage prefix (the WRONG_VALUE behind the IR_FAIL).
         inner = coll;
+    } else if (stringInner) {
+        // stdlib §9.6 / issue #10735: the selector returns a `string` — which
+        // IS an `IEnumerable<char>` (stdlib §9.6: `public class String:
+        // IEnumerable<char>`) — but NOT an array. A Bezel string's header is
+        // { void* data; int64_t len; int8_t width; } (the code-point count and
+        // the PER-STRING storage width — 1, 2 or 4 bytes per code point),
+        // where an array's is { vtable, type_desc, data, count, capacity, … }.
+        // Wrapping the string AS an array read the width byte as the element
+        // pointer and the (absent) count field as the length, so the drain
+        // copied from a garbage pointer — the SIGSEGV of issue #10735.
+        //
+        // So MATERIALIZE the string's CODE POINTS: `bz_str_to_char_array`
+        // builds a fresh array of one i32 code point per slot (elem_size = 4
+        // — §4.5: a `char` is a 32-bit Unicode scalar value; §4.6's
+        // per-string storage width — 1, 2 or 4 bytes per code point — is the
+        // STRING's own packing and is NOT the element width), and that fresh
+        // array is wrapped as an OWNING lazy source (nothing else owns it, so
+        // the lazy must free it at dispose).
+        //
+        // The string itself is the closure's RETURN: a lambda's string result
+        // carries +1 (§28.9 / §27.5 — the expression-bodied lambda retains a
+        // borrow and transfers a +1 producer; a captured string is re-retained
+        // for the caller, the capture cell keeping its own reference), so the
+        // trampoline owns that reference and gives it back here, once the code
+        // points are copied. `bz_string_release` is a no-op on null and on a
+        // literal (the sentinel rc).
+        //
+        // The release goes through the EMITTER's `bz_string_release`
+        // declaration (`stringReleaseFn()` — the one the `emitStringRelease`
+        // wrapper calls), not a runtime-name literal of this site's own: a
+        // literal in a .cpp is a `raw_sites` site in #9543's ownership-machinery
+        // ratchet, and those counts may only FALL (#10219's box pair
+        // `boxRetainFn_` / `boxReleaseFn_` is the same shape). `declareC`
+        // returns the module's existing declaration, so this is the SAME call
+        // the literal lookup made.
+        auto* toArrFn = declareC("bz_str_to_char_array", ptrTy(), {ptrTy()});
+        llvm::Value* chars = builder_.CreateCall(toArrFn, {coll}, "fs.chars");
+        builder_.CreateCall(stringReleaseFn(), {coll});
+        // The char array's element size is 4 (one i32 code point per slot) —
+        // the same width the caller sized the SelectMany slot at, because the
+        // flattened element of a `string` inner is a `char` (§4.5 / §9.6).
+        auto* ownFn = declareC("bz_lazy_from_owned_array", ptrTy(),
+                               {ptrTy(), i64()});
+        inner = builder_.CreateCall(ownFn,
+            {chars, builder_.getInt64(4)}, "fs.inner.str");
     } else {
         // stdlib §5 (#755, finding [20]): an `IGrouping<TKey, U>` result is a
         // bz_grouping_t*, whose FIRST field is the element bz_array_t* — read it
@@ -6975,9 +7021,28 @@ llvm::Value* Emitter::tryLowerLazyLinqCall(const ast::CallExpr& call) {
             if (auto* t = lowerTypeRef(grpInnerElem)) innerElemTy = t;
             innerEsz = lazyElemSize(innerElemTy, module_->getDataLayout());
         }
+        // stdlib §9.6 / issue #10735: the selector returns a `string` — which
+        // IS an `IEnumerable<char>` (stdlib §9.6: `public class String:
+        // IEnumerable<char>`) but whose header is { data, len, width }, NOT an
+        // array header. The trampoline must materialize the string's CODE
+        // POINTS (one i32 each — §4.5: a `char` is a 32-bit Unicode scalar
+        // value; §4.6's per-string width — 1, 2 or 4 bytes per code point — is
+        // the STRING's own packing and is NOT the element width) instead of
+        // wrapping the string as an array.
+        //
+        // The inner element type is therefore `char` (i32, 4 bytes) — NOT the
+        // `i32` PLACEHOLDER the genericArgs[0] read above leaves behind for a
+        // `string` (which carries no generic argument).
+        bool stringInner = retSemaType &&
+                           retSemaType->kind == sema::TypeRef::Kind::Primitive &&
+                           retSemaType->primitive == sema::PrimitiveType::String;
+        if (stringInner) {
+            innerElemTy = i32();  // `char` lowers to i32 (lowerPrimitive).
+            innerEsz = lazyElemSize(innerElemTy, module_->getDataLayout());
+        }
         llvm::Function* tramp = buildSelectManyTrampoline(
             elemTy, innerEsz, innerIsLazy, rangeInner, rangeInnerIsChar,
-            groupingInner);
+            groupingInner, stringInner);
         auto* smFn = declareC("bz_lazy_selectmany", ptrTy(),
                               {ptrTy(), i64(), ptrTy(), ptrTy()});
         llvm::Value* e = builder_.CreateCall(smFn,

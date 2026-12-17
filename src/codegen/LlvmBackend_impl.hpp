@@ -7176,10 +7176,26 @@ private:
     // string local and on overwrite of a string slot.
     void emitStringRelease(llvm::Value* s) {
         if (!s) return;
-        auto* fn = declareC("bz_string_release",
-                            llvm::Type::getVoidTy(llvm_), {ptrTy()});
-        builder_.CreateCall(fn, {s});
+        builder_.CreateCall(stringReleaseFn(), {s});
     }
+
+    // fix #10735 / #9543's ownership-machinery ratchet (v0.361): the module's
+    // ONE `bz_string_release` declaration, handed out WITHOUT a runtime-name
+    // literal at the call site. A .cpp that spells the name is a `raw_sites`
+    // site, and #9543's counts may only FALL — so a .cpp that must release a
+    // string asks the emitter for the declaration instead. `declareC` returns
+    // the module's existing declaration, so the emitted call is the SAME one
+    // the wrapper emits (no behaviour change). The same shape as the box
+    // pair's `boxRetainFn_` / `boxReleaseFn_` members (#10219).
+    llvm::Function* stringReleaseFn() {
+        if (!stringReleaseFn_) {
+            stringReleaseFn_ = declareC("bz_string_release",
+                                         llvm::Type::getVoidTy(llvm_), {ptrTy()});
+        }
+        return stringReleaseFn_;
+    }
+    // The cached declaration (null until the first release asks for it).
+    llvm::Function* stringReleaseFn_ = nullptr;
 
     // fix #8648 (§17.5, §28.9, v0.357): a membership / search query over a
     // collection — `c.Contains(x)`, `x in c`, `c.IndexOf(x)`,
@@ -35250,12 +35266,18 @@ private:
     // before wrapping. Without it the grouping struct was read AS an array
     // header, whose second field is `key_esz` — every group then yielded
     // key_esz elements regardless of its size (issue #755 finding [20]).
+    // `stringInner` (stdlib §9.6, issue #10735): true when the selector
+    // returns a `string` — which IS an `IEnumerable<char>`, but whose header
+    // is { data, len, width } and NOT an array header — so the trampoline
+    // materializes the string's code points (one i32 each) and wraps that
+    // fresh array as an OWNING lazy source.
     llvm::Function* buildSelectManyTrampoline(llvm::Type* elemTy,
                                               int64_t innerEsz,
                                               bool innerIsLazy = false,
                                               bool rangeInner = false,
                                               bool rangeInnerIsChar = false,
-                                              bool groupingInner = false);
+                                              bool groupingInner = false,
+                                              bool stringInner = false);
 
     // stdlib §5 Zip: a combine trampoline `void(closure, a, b, out)`. Loads the
     // left element (`aTy`) and right element (`bTy`), calls the closure
