@@ -10051,6 +10051,100 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
                 primRecvTy = nullptr;
         }
     }
+    // fix #10644 (§27.6 / §14.2 / §8.6 / §13, v0.361): a §27.6 method
+    // reference whose receiver's CONCRETE type at THIS instantiation is a
+    // stdlib VALUE-BUILTIN — `Guid` / `DateTime` / `TimeSpan` / `DateOnly` /
+    // `TimeOnly` (stdlib §2.5–§2.6 declare them as `public record`s, so
+    // they are VALUE types, not primitives).
+    //
+    // THE DEFECT (MEASURED on r30-c1, the issue's own repro `D<Guid>`): the
+    // thunk was built for the INTERFACE member's DISPATCH shape — it loaded
+    // the captured value out of the env as a POINTER and dispatched through
+    // it as an object, so it read the receiver's own bytes (the Guid's 16)
+    // as a vtable pointer and SEGVed ("SEGV on unknown address
+    // 0x000000000000 … in thunk$1 <- Prog$D$spec <- main"):
+    //
+    //     define internal i32 @"thunk$1"(ptr %0, %bz.guid %1) {
+    //       %2 = load ptr, ptr %0      ; the captured Guid, AS A POINTER
+    //       %3 = load ptr, ptr %2      ; …and read as the vtable word
+    //       … bz_itable_lookup …
+    //
+    // THE RULE. §27.6 (v0.361): the instance is captured at formation "by
+    // reference for class- or interface-typed receivers, by copy for
+    // value-shaped receivers — a record, an enum, a copyable choice, a
+    // non-owning inline array, a primitive, …" — so the capture holds the
+    // value's BYTES (it does: `buildMethodClosureCell` stores the receiver
+    // verbatim), and the reference's own parameter is the instantiated
+    // argument type (the #2766/#2780 substitution, which the specialised
+    // body already gets right: the thunk is `(ptr, %bz.guid) -> i32` at
+    // `D<Guid>`). Only the thunk's `this` load was wrong.
+    //
+    // What §13's itable dispatch needs is an OBJECT — the receiver's vtable
+    // word 0 and its itmap word 1. §8.6 (v0.361): "When a value type is
+    // used where `Object` (or an interface implemented by the value type) is
+    // expected, the value is boxed: a heap-allocated wrapper holds the
+    // value." — and a VALUE-BUILTIN's conformance to `IComparable<T>` /
+    // `IEquatable<T>` IS that box (stdlib §2.5–§2.6: `Guid: IComparable<Guid>,
+    // IEquatable<Guid>`; the compiler realises it as the box vtable
+    // `pvtvb$<nm>`, whose itmap carries the `IComparable` / `IEquatable`
+    // pairs — `bz$vbcmpT$<nm>` / `bz$vbeqT$<nm>`, #8288).
+    //
+    // ⇒ THE FIX: the same shape as the PRIMITIVE arm above (#10477) — the
+    // thunk loads the captured value with ITS OWN type, materialises §8.6's
+    // BOXED view of it (`boxValue` — the ONE box minter), and dispatches
+    // through the box's itmap: the same `bz_itable_lookup` →
+    // `bz$vbcmpT$<nm>` path every other boxed value-builtin interface call
+    // uses. The capture stays a by-COPY capture of the value (§27.6); only
+    // the dispatch shape changes. The box is released when the call returns
+    // (§28.3 / §28.9), so the per-call box does not leak.
+    //
+    // SCOPE. Admitted only where the value-builtin REALLY conforms to the
+    // member's interface — the builtin `IComparable<T>` / `IEquatable<T>`,
+    // checked by IDENTITY against the compiler's own builtin interface
+    // symbols (the test `isSynthesizedIEquatableEquals` uses), which are
+    // exactly the two interfaces the boxed value-builtin's itmap carries
+    // (`valueBuiltinBoxVtableFor` mints `itmap$vb$<nm>` with the
+    // `IComparable` / `IEquatable` pairs), so §13's itable lookup can never
+    // miss. … and only where §8.6 has a BOX for it (`isBoxableValueType` /
+    // `boxVtableFor` — the pair `boxValue` itself asks). A reference over a
+    // USER RECORD / CHOICE / ENUM receiver is untouched: the §27.6
+    // formation devirtualises it to the value type's own witness
+    // (`valueReceiverWitness`), which has a real body.
+    const sema::TypeRef* vbRecvTy = nullptr;
+    if (instMethod && !extRef && !origFn && dynamicDispatch && receiverVal &&
+        !receiverVal->getType()->isPointerTy()) {
+        // The receiver's CONCRETE type at this instantiation: the active
+        // substitution's type argument (§14.1).
+        const sema::TypeRef* concrete = concreteReceiverType(recvStaticTy);
+        if (concrete && valueBuiltinBoxName(concrete)) {
+            const sema::TypeSymbol* cmpIface =
+                ctx_.builtinInterfaceSymIfCached("IComparable");
+            const sema::TypeSymbol* eqIface =
+                ctx_.builtinInterfaceSymIfCached("IEquatable");
+            bool conforms =
+                (cmpIface && ms->parent == cmpIface) ||
+                (eqIface && ms->parent == eqIface);
+            // … and §8.6 must have a BOX for it.
+            if (!conforms || !isBoxableValueType(concrete) ||
+                !boxVtableFor(concrete))
+                concrete = nullptr;
+            // The CAPTURED BYTES and the BOX PAYLOAD must be the same
+            // type: the capture holds the receiver VERBATIM
+            // (`buildMethodClosureCell`), so the load type is the
+            // receiver's own lowered type — and the box's payload is the
+            // value-builtin's own lowered type (`lowerTypeRef` of the
+            // built-in's shape — the type `valueBuiltinBoxVtableFor` builds
+            // the box's itmap thunks over). If the two ever disagreed, the
+            // box would carry the wrong bytes; the arm is then not taken.
+            else if (receiverVal->getType() != lowerTypeRef(concrete))
+                concrete = nullptr;
+            vbRecvTy = concrete;
+        }
+    }
+    // The receiver's BOXED view (§8.6) — the PRIMITIVE arm (#10477) or the
+    // VALUE-BUILTIN arm (#10644). Exactly one of the two holds: a receiver
+    // is a primitive or a value-builtin, never both.
+    const sema::TypeRef* boxedRecvTy = primRecvTy ? primRecvTy : vbRecvTy;
     // #1170 / §24: reuse a cached thunk for this method so a named method
     // reference resolves to a STABLE fn pointer (the cell's fn at offset 0).
     // This lets `event -= OnTick` match the `event += OnTick` handler by value
@@ -10065,9 +10159,19 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
     // (methodThunks_'s key) — `bz$primcmp$int` orders SIGNED and
     // `bz$primcmp$uint` orders UNSIGNED, and the LLVM signature alone does
     // not separate them (`int`, `uint` and `char` are all `i32`).
+    // fix #10644: the receiver's VALUE-BUILTIN is part of it too — the
+    // boxed value-builtin's own conformance is the value's OWN
+    // (`bz$vbcmpT$DateTime` orders by TICK, `bz$vbcmpT$TimeSpan` by its raw
+    // signed span), and the LLVM signature alone does not separate them
+    // (`DateTime` / `TimeSpan` are both `i64`, `DateOnly` / `TimeOnly` are
+    // both `i32`) — nor does it separate a value-builtin from the ERASED
+    // template's placeholder `int` (`DateOnly` is `i32`).
     const sema::PrimitiveType thunkRecvPrim =
         primRecvTy ? primRecvTy->primitive : sema::PrimitiveType::None;
-    if (auto cit = methodThunks_.find({ms, extRef, thunkSig, thunkRecvPrim});
+    const std::string thunkRecvVb =
+        vbRecvTy ? std::string(valueBuiltinName(vbRecvTy)) : std::string();
+    if (auto cit = methodThunks_.find(
+            {ms, extRef, thunkSig, thunkRecvPrim, thunkRecvVb});
         cit != methodThunks_.end())
         return buildMethodClosureCell(cit->second, instMethod, receiverVal, kind);
 
@@ -10188,9 +10292,9 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
 
     // Build call args to the original function.
     std::vector<llvm::Value*> callArgs;
-    // fix #10477 (§27.6 / §8.6, v0.361): the §8.6 BOX the thunk minted for a
-    // PRIMITIVE receiver — released after the call (it never outlives the
-    // thunk: the dispatch reads it and returns).
+    // fix #10477 / #10644 (§27.6 / §8.6, v0.361): the §8.6 BOX the thunk
+    // minted for a PRIMITIVE or VALUE-BUILTIN receiver — released after the
+    // call (it never outlives the thunk: the dispatch reads it and returns).
     llvm::Value* recvBoxToRelease = nullptr;
     auto argIt = thunk->args().begin();
     llvm::Value* envPtrArg = &*argIt++;  // env_ptr (arg 0)
@@ -10235,10 +10339,10 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
         // `valueEnv`: the env holds the receiver's VALUE, so it must be
         // spilled to a fresh alloca whose ADDRESS is the callee's `this`.
         bool valueEnv = false;
-        if (primRecvTy) {
-            // The captured PRIMITIVE: load it with its OWN type (the value
-            // §27.6 captured), and box it — §8.6's view of the value as the
-            // interface member's receiver.
+        if (boxedRecvTy) {
+            // The captured PRIMITIVE (#10477) or VALUE-BUILTIN (#10644): load
+            // it with its OWN type (the value §27.6 captured), and box it —
+            // §8.6's view of the value as the interface member's receiver.
             thisLoadTy = receiverVal->getType();
         } else if (isExtensionMethod(ms)) {
             // The actual `this` type is origFn->getArg(0)->getType().
@@ -10294,26 +10398,29 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
             thisLoadTy = origFn->getArg(0)->getType();
         }
         llvm::Value* loadedThis = builder_.CreateLoad(thisLoadTy, envPtrArg);
-        if (primRecvTy) {
-            // fix #10477 (§27.6 / §8.6, v0.361): the captured PRIMITIVE, and
-            // the §8.6 BOXED view of it that the interface dispatch runs on.
+        if (boxedRecvTy) {
+            // fix #10477 / #10644 (§27.6 / §8.6, v0.361): the captured
+            // PRIMITIVE or VALUE-BUILTIN, and the §8.6 BOXED view of it that
+            // the interface dispatch runs on.
             //
             // `boxValue` is the ONE box minter (§8.6: the box layout is
             // `{ vtable*, i64 rc, payload }`, the payload two words in) and it
             // publishes its mint in `lastBoxMint_` for #2865's reader; this
             // call happens inside a THUNK, so the mint is saved and restored
             // around it (the same discipline the other `boxValue` callers
-            // use). The box carries the primitive's own itable
-            // (`itmap$prim$<T>`, whose slot is `bz$primcmp$<T>`) — the
-            // primitive's §14.2 conformance to `IComparable<T>` /
-            // `IEquatable<T>` (stdlib §2.9) — so the dispatch below reaches
-            // the same implementation the compiler's own boxed-primitive
-            // interface calls reach.
+            // use). The box carries the receiver's OWN itable — the
+            // primitive's `itmap$prim$<T>` (whose slot is `bz$primcmp$<T>`,
+            // #10477) or the value-builtin's `itmap$vb$<nm>` (whose slot is
+            // `bz$vbcmpT$<nm>` / `bz$vbeqT$<nm>`, #10644) — the value's
+            // §14.2 conformance to `IComparable<T>` / `IEquatable<T>`
+            // (stdlib §2.8 / §2.5–§2.6), so the dispatch below reaches the
+            // same implementation the compiler's own boxed-value interface
+            // calls reach.
             llvm::Value* savedBoxMint = lastBoxMint_;
             lastBoxMint_ = nullptr;
-            llvm::Value* box = boxValue(loadedThis, primRecvTy);
+            llvm::Value* box = boxValue(loadedThis, boxedRecvTy);
             lastBoxMint_ = savedBoxMint;
-            // The gate above admitted only a primitive with a box vtable
+            // The gate above admitted only a receiver with a box vtable
             // (`boxVtableFor`), so `boxValue` minted a box here — a pointer,
             // the object the §13 dispatch runs on.
             callArgs.push_back(box);
@@ -10580,11 +10687,11 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
         result = phi;
     }
     for (llvm::Value* b : mrBoxesToRelease) emitBoxRelease(b);  // #5208
-    // fix #10477 (§27.6 / §8.6 / §28.9, v0.361): the §8.6 box the thunk
-    // minted for a PRIMITIVE receiver — an unbound owned temporary, released
-    // when the call returns (the box never outlives the thunk: the dispatch
-    // reads it and returns, and the boxed primitive's own itable slot does
-    // not retain it).
+    // fix #10477 / #10644 (§27.6 / §8.6 / §28.9, v0.361): the §8.6 box the
+    // thunk minted for a PRIMITIVE or VALUE-BUILTIN receiver — an unbound
+    // owned temporary, released when the call returns (the box never outlives
+    // the thunk: the dispatch reads it and returns, and the boxed value's own
+    // itable slot does not retain it).
     if (recvBoxToRelease) emitBoxRelease(recvBoxToRelease);
     if (retTy->isVoidTy()) builder_.CreateRetVoid();
     else {
@@ -10611,7 +10718,7 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
 
     // #1170 / §24: cache the thunk so subsequent references to this method
     // (e.g. the `-=` matching an earlier `+=`) reuse the SAME fn pointer.
-    methodThunks_[{ms, extRef, thunkSig, thunkRecvPrim}] = thunk;
+    methodThunks_[{ms, extRef, thunkSig, thunkRecvPrim, thunkRecvVb}] = thunk;
 
     return buildMethodClosureCell(thunk, instMethod, receiverVal, kind);
 }

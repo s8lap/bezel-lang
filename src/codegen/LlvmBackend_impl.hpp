@@ -3077,8 +3077,22 @@ private:
     // instantiation would have inherited the signed one and answered the
     // unsigned comparison wrongly. `PrimitiveType::None` is the key of every
     // NON-primitive receiver, whose thunks are unchanged.
+    // fix #10644 (§27.6 / §14.2 / §8.6, v0.361): the RECEIVER'S stdlib
+    // VALUE-BUILTIN is part of the key too. A §27.6 reference whose receiver
+    // is a VALUE-BUILTIN (`Guid` / `DateTime` / `TimeSpan` / `DateOnly` /
+    // `TimeOnly`) dispatches through that value's BOXED view (§8.6), and the
+    // box's conformance is the value's OWN: `bz$vbcmpT$DateTime` orders by
+    // TICK (`DateTime`'s Kind bits masked out, stdlib §2.5) while
+    // `bz$vbcmpT$TimeSpan` orders its raw signed span, so the two are not the
+    // same thunk. The LLVM signature alone does not separate them —
+    // `DateTime` and `TimeSpan` are both `i64`, `DateOnly` and `TimeOnly` are
+    // both `i32` — and the ERASED template's thunk (the placeholder `int`,
+    // §11.8) is emitted FIRST, so a `DateOnly` instantiation would have
+    // inherited the placeholder's thunk. The EMPTY string is the key of every
+    // receiver that is NEITHER a primitive nor a value-builtin, whose thunks
+    // are unchanged.
     std::map<std::tuple<sema::MethodSymbol*, bool, llvm::FunctionType*,
-                        sema::PrimitiveType>,
+                        sema::PrimitiveType, std::string>,
              llvm::Function*> methodThunks_;
     // §27.6 (v0.184, #1758): cached thunk per primitive-intrinsic static method
     // reference, keyed by (primitive kind, member name). A primitive intrinsic
