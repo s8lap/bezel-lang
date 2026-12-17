@@ -70559,6 +70559,14 @@ void Emitter::collectBoxCaptureLocals(
     singleCaptureLocals_.clear();  // #694
     multiCaptureLocals_.clear();   // fix #4240
     assignedCaptureVars_.clear();  // fix #2706
+    // fix #10667 (§27.5 / §28.9 / §14.1, v0.361): the narrower half of
+    // `assignedCaptureVars_` above — the locals this body assigns to FROM
+    // INSIDE a capturing lambda's body. Cleared with the set it is computed
+    // beside (the same clear+populate contract the sibling capture sets
+    // follow), and repopulated by the lambda-body pass of `scanAssign`
+    // below. See the member's own comment for why the two halves need
+    // different answers.
+    assignedInLambdaVars_.clear();
     // fix #10160 (§8.6 / §28.9 / §27.5, v0.361): the captured box-producer
     // locals whose store releases the displaced box — recomputed with the
     // other capture facts below (the set is cleared here so a body that has
@@ -70739,7 +70747,8 @@ void Emitter::collectBoxCaptureLocals(
     // fix #10160 (§8.6 / §28.9 / §27.5, v0.361): the LATEST store position
     // of each candidate — see the assignment arm below.
     std::unordered_map<const void*, std::uint32_t> lastBoxWriteOffset;
-    std::function<void(const ast::Stmt*)> scanAssign = [&](const ast::Stmt* s) {
+    std::function<void(const ast::Stmt*, bool)> scanAssign =
+        [&](const ast::Stmt* s, bool insideLambda) {
         if (!s) return;
         if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(s)) {
             // `x := e` and every compound form (`x += e`) are ONE AssignmentStmt
@@ -70748,9 +70757,18 @@ void Emitter::collectBoxCaptureLocals(
                     dynamic_cast<const ast::IdentifierExpr*>(as->target.get())) {
                 if (sema::Symbol* sym = ctx_.exprSymbol(*id)) {
                     if (auto* loc = dynamic_cast<sema::LocalSymbol*>(sym)) {
-                        if (loc->decl)
+                        if (loc->decl) {
                             assignedCaptureVars_.insert(
                                 static_cast<const void*>(loc->decl));
+                            // fix #10667 (§27.5 / §28.9 / §14.1, v0.361): the
+                            // write that reaches the CELL from INSIDE a
+                            // capturing lambda's body — the narrower set the
+                            // #10667 substitution guard reads (see
+                            // `assignedInLambdaVars_`'s own comment).
+                            if (insideLambda)
+                                assignedInLambdaVars_.insert(
+                                    static_cast<const void*>(loc->decl));
+                        }
                         const void* key = static_cast<const void*>(loc->decl);
                         if (loc->decl && candidates.count(key) &&
                             (as->op != ":=" ||
@@ -70782,28 +70800,33 @@ void Emitter::collectBoxCaptureLocals(
             }
         }
         if (auto* is = dynamic_cast<const ast::IfStmt*>(s)) {
-            for (auto& b : is->ifBranch.body) scanAssign(b.get());
+            for (auto& b : is->ifBranch.body) scanAssign(b.get(), insideLambda);
             for (auto& br : is->elifBranches)
-                for (auto& b : br.body) scanAssign(b.get());
-            for (auto& b : is->elseBody) scanAssign(b.get());
+                for (auto& b : br.body) scanAssign(b.get(), insideLambda);
+            for (auto& b : is->elseBody) scanAssign(b.get(), insideLambda);
         } else if (auto* ws = dynamic_cast<const ast::WhileStmt*>(s)) {
-            for (auto& b : ws->body) scanAssign(b.get());
+            for (auto& b : ws->body) scanAssign(b.get(), insideLambda);
         } else if (auto* fs = dynamic_cast<const ast::ForStmt*>(s)) {
-            for (auto& b : fs->body) scanAssign(b.get());
+            for (auto& b : fs->body) scanAssign(b.get(), insideLambda);
         } else if (auto* d = dynamic_cast<const ast::DoEndBlock*>(s)) {
-            for (auto& b : d->body) scanAssign(b.get());
+            for (auto& b : d->body) scanAssign(b.get(), insideLambda);
         } else if (auto* ts = dynamic_cast<const ast::TryStmt*>(s)) {
-            for (auto& b : ts->body) scanAssign(b.get());
-            for (auto& c : ts->catches) scanAssign(c.body.get());
-            for (auto& b : ts->finallyBody) scanAssign(b.get());
+            for (auto& b : ts->body) scanAssign(b.get(), insideLambda);
+            for (auto& c : ts->catches) scanAssign(c.body.get(), insideLambda);
+            for (auto& b : ts->finallyBody) scanAssign(b.get(), insideLambda);
         } else if (auto* cs = dynamic_cast<const ast::CaseStmt*>(s)) {
             for (auto& arm : cs->arms)
-                for (auto& a : arm.stmts) scanAssign(a.get());
+                for (auto& a : arm.stmts) scanAssign(a.get(), insideLambda);
         }
     };
-    for (auto& s : body) scanAssign(s.get());
+    // The body's OWN statements (outside any lambda) and the lambda bodies'
+    // statements are two different facts: the first is a write that reaches
+    // the local's own storage (the frame's accounting for it is type-aware),
+    // the second is a write that reaches the CELL from inside a closure (see
+    // `assignedInLambdaVars_`'s comment). fix #10667 (§27.5 / §28.9, v0.361).
+    for (auto& s : body) scanAssign(s.get(), /*insideLambda=*/false);
     for (const ast::LambdaExpr* lam : lambdas)
-        for (auto& s : lam->stmts) scanAssign(s.get());
+        for (auto& s : lam->stmts) scanAssign(s.get(), /*insideLambda=*/true);
 
     // fix #9736 (§27.5 / §28.9, v0.360): the capturing lambdas whose closure
     // a later write can release while the frame still runs — see

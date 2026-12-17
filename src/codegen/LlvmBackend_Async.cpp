@@ -3073,11 +3073,19 @@ void Emitter::emitAsyncLambda(const ast::LambdaExpr& lam, llvm::Function* fn,
             multiCaptureLocals_;
         const std::unordered_set<const void*> ancestorAssignedCaptureVars8840 =
             assignedCaptureVars_;
+        // fix #10667 (round 2, §27.5 / §28.9 / §14.1, v0.361): the same
+        // snapshot for the narrower set — the locals a CAPTURING LAMBDA
+        // assigns to — and the same merge below, for the same reason
+        // (#8840's own argument: a fact about the enclosing chain must not be
+        // lost by this venue's narrower re-scan).
+        const std::unordered_set<const void*> ancestorAssignedInLambdaVars10667 =
+            assignedInLambdaVars_;
         const std::unordered_set<const void*> ancestorReturnedCaptureVars8840 =
             returnedCaptureVars_;
         boxCaptureLocals_.clear();
         singleCaptureLocals_.clear();
         assignedCaptureVars_.clear();  // fix #2706
+        assignedInLambdaVars_.clear();  // fix #10667 (round 2)
         returnedCaptureVars_.clear();  // fix #4198
         definitelyEscapingLambdas_.clear();
         boxCaptureLocalsFn_ = resumeFn;
@@ -3137,6 +3145,13 @@ void Emitter::emitAsyncLambda(const ast::LambdaExpr& lam, llvm::Function* fn,
         }
         for (const void* k : ancestorAssignedCaptureVars8840)
             assignedCaptureVars_.insert(k);
+        // fix #10667 (round 2, §27.5 / §28.9 / §14.1, v0.361): the same
+        // merge for the narrower set — a union, like #8811's sync twin: the
+        // fact is a membership one, and it can only turn the #10667
+        // substitution into a DECLINE (a bounded leak, never a second
+        // release).
+        for (const void* k : ancestorAssignedInLambdaVars10667)
+            assignedInLambdaVars_.insert(k);
         for (const void* k : ancestorReturnedCaptureVars8840)
             returnedCaptureVars_.insert(k);
         closureReleaseEligibleFn_ = resumeFn;

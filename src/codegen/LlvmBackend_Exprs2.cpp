@@ -4256,6 +4256,84 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             if (auto* loc = dynamic_cast<const sema::LocalSymbol*>(s)) {
                 if (loc->decl == decl) {
                     ce.semaTy = loc->declType;
+                    // fix #10667 (§14.1 / §27.5 / §28.9 / §28.3 *Bare-type-
+                    // parameter returns* clause 1, v0.361): a captured LOCAL
+                    // declared with a BARE TYPE PARAMETER classifies at its
+                    // CONCRETE substitution — the captured PARAMETER's arm has
+                    // read the substituted type since #8946 (the line above),
+                    // and the capture path and the env destructor read THIS ONE
+                    // field, so the two halves cannot disagree about what the
+                    // cell holds.
+                    //
+                    // THE DEFECT. At `U = string` the local's cell was
+                    // classified as an ordinary pointer: the capture took no
+                    // reference of its own and the env destructor gave nothing
+                    // back, so the `string` the callee minted for this caller
+                    // (the §28.3 clause 1 read face) was stranded — measured on
+                    // r30-c1: 7253 B / 398 allocations over 200 calls (issue
+                    // #10667). The non-generic twin (`string` spelled
+                    // throughout) releases the cell's content in the env
+                    // destructor, and the generic body's env destructor
+                    // released nothing.
+                    //
+                    // THE GUARD. The substitution is applied only when the
+                    // FRAME's own analysis says this local is a string local
+                    // that holds a reference of its own (`stringLocalCandidates_`
+                    // — the set `collectStringReleaseEligible`'s producer and
+                    // borrow arms populate), so the reference the env destructor
+                    // gives back is one the frame took. Without that guard a
+                    // `U` local bound from a BORROW (a property read — §28.9's
+                    // "a getter never transfers a reclamation obligation to its
+                    // reader") owns nothing at `U = string` (the borrow arm
+                    // reads the SPELLED type), and a release against it would
+                    // over-release the SOURCE's reference. The guard keeps the
+                    // capture's classification and the frame's accounting on
+                    // the SAME verdict — the same shape the #9878 nullable arm
+                    // below already uses.
+                    //
+                    // fix #10667 (round 2, §27.5 / §28.9 / §14.1, v0.361): the
+                    // substitution is DECLINED for a local that a capturing
+                    // lambda ASSIGNS TO (`assignedInLambdaVars_` — the
+                    // narrower half of `assignedCaptureVars_`, computed by
+                    // `collectBoxCaptureLocals` from the same walk).
+                    //
+                    // WHY. A write that reaches the CELL from inside a
+                    // capturing lambda reads the SPELLED type of the local
+                    // (`U`), not the substituted one (§14.1): the closure's
+                    // store path has no substitution map, so at `U = string`
+                    // it stores a BORROWED value into the cell without taking
+                    // a reference of its own. The env destructor's release of
+                    // the cell's content would then give back a reference
+                    // nobody took — the over-release the review of #10667
+                    // measured: `bezel: fatal: refcount over-release (string)`
+                    // on the reviewer's `c3v1` repro
+                    // (`var f: () -> U := lambda() => do q := x; return q; end;`),
+                    // and a heap-use-after-free on its `c3v3` twin. A LEAK
+                    // became a CRASH — the one inversion this campaign must
+                    // not introduce.
+                    //
+                    // The DECLINE restores the base's behaviour for that shape
+                    // (the cell is classified as an ordinary pointer: the
+                    // capture takes no reference of its own and the env
+                    // destructor gives nothing back — a bounded leak, never a
+                    // second release). The write that reaches the local's own
+                    // storage (the ENCLOSING body's `q := x`) is NOT this
+                    // shape: that path is type-aware, so the substitution
+                    // stays in force there and the reviewer's `c3b` repro
+                    // keeps the base's own leak fixed.
+                    if (ce.semaTy && !genericSubstSemaTy_.empty() &&
+                        isBareTypeParamRef(ce.semaTy) &&
+                        currentFn_ == stringReleaseEligibleFn_ &&
+                        !assignedInLambdaVars_.count(
+                            static_cast<const void*>(decl)) &&
+                        stringLocalCandidates_.count(
+                            static_cast<const void*>(decl))) {
+                        const sema::TypeRef* sub = substituteTypeRefLocal(
+                            ce.semaTy, genericSubstSemaTy_);
+                        if (sub && sub->kind == sema::TypeRef::Kind::Primitive &&
+                            sub->primitive == sema::PrimitiveType::String)
+                            ce.semaTy = sub;
+                    }
                     break;
                 }
             }
@@ -6331,6 +6409,10 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         // carries it for the sync venue).
         auto savedMultiCaptureLocals = multiCaptureLocals_;
         auto savedAssignedCaptureVars = assignedCaptureVars_;  // fix #2706
+        // fix #10667 (§27.5 / §28.9 / §14.1, v0.361): the narrower set
+        // travels with it (it is computed by the same re-scan and read by the
+        // same capture site).
+        auto savedAssignedInLambdaVars = assignedInLambdaVars_;
         auto savedReturnedCaptureVars = returnedCaptureVars_;  // fix #4198
         llvm::Function* savedBoxCaptureLocalsFn = boxCaptureLocalsFn_;
         auto savedDefinitelyEscaping = definitelyEscapingLambdas_;
@@ -6427,6 +6509,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         singleCaptureLocals_ = std::move(savedSingleCaptureLocals);
         multiCaptureLocals_ = std::move(savedMultiCaptureLocals);  // fix #8840
         assignedCaptureVars_ = std::move(savedAssignedCaptureVars);  // fix #2706
+        assignedInLambdaVars_ = std::move(savedAssignedInLambdaVars);  // fix #10667
         returnedCaptureVars_ = std::move(savedReturnedCaptureVars);  // fix #4198
         boxCaptureLocalsFn_ = savedBoxCaptureLocalsFn;
         definitelyEscapingLambdas_ = std::move(savedDefinitelyEscaping);
@@ -6682,6 +6765,18 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
     const std::unordered_set<const void*> ancestorAssignedCaptureVars8811 =
         assignedCaptureVars_;
     assignedCaptureVars_.clear();          // fix #2706
+    // fix #10667 (round 2, §27.5 / §28.9 / §14.1, v0.361): the same
+    // snapshot for the narrower set — the locals a CAPTURING LAMBDA assigns
+    // to. This body's own re-scan clears it (collectBoxCaptureLocals clears
+    // it with `assignedCaptureVars_`), so an ancestor's fact — a write that
+    // reaches the cell from inside a SIBLING lambda of the enclosing body —
+    // would be invisible here; it is merged back below, next to #8811's
+    // merge, for the same reason. A union is sound: the fact is a
+    // membership one, and every key it adds names an ancestor's cell, whose
+    // capture the #10667 substitution guard merely DECLINES (a leak, never a
+    // second release).
+    const std::unordered_set<const void*> ancestorAssignedInLambdaVars10667 =
+        assignedInLambdaVars_;
     // fix #4226 (§27.5 / §28.9, v0.298): snapshot the ANCESTOR scope's
     // already-computed returnedCaptureVars_ before it is cleared for THIS
     // nested lambda's own re-scan — see the merge just below (after the
@@ -7018,6 +7113,15 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
     // leak of the cell's final value (#2718), never into an over-release.
     for (const void* k : ancestorAssignedCaptureVars8811)
         assignedCaptureVars_.insert(k);
+    // fix #10667 (round 2, §27.5 / §28.9 / §14.1, v0.361): the same merge
+    // for the narrower set — the locals a capturing lambda assigns to. A
+    // union, like #8811's: "written from inside a capturing lambda somewhere
+    // in the enclosing chain" is a membership fact, and a key this body binds
+    // itself is one its own re-scan already found. It can only turn the
+    // #10667 substitution into a DECLINE (the cell keeps the base's
+    // classification — a bounded leak, never a second release).
+    for (const void* k : ancestorAssignedInLambdaVars10667)
+        assignedInLambdaVars_.insert(k);
     // fix #4261 (§28.3, v0.298): sync lambda body emission clobbers
     // closureReleaseEligibleFn_ (set to the lambda's fn just below), which
     // breaks lowerLocalDecl's `currentFn_ == closureReleaseEligibleFn_` guard

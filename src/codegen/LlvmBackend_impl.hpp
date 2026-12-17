@@ -23848,6 +23848,7 @@ private:
               singleCaptureLocals_(e.singleCaptureLocals_),
               multiCaptureLocals_(e.multiCaptureLocals_),  // fix #4240
               assignedCaptureVars_(e.assignedCaptureVars_),
+              assignedInLambdaVars_(e.assignedInLambdaVars_),  // fix #10667
               capturedBoxReassignLocals_(e.capturedBoxReassignLocals_),  // fix #10160
               capturedBoxStoresPrecedeCaptures_(
                   e.capturedBoxStoresPrecedeCaptures_),  // fix #10160
@@ -23875,6 +23876,7 @@ private:
             e_.singleCaptureLocals_ = std::move(singleCaptureLocals_);
             e_.multiCaptureLocals_ = std::move(multiCaptureLocals_);  // fix #4240
             e_.assignedCaptureVars_ = std::move(assignedCaptureVars_);
+            e_.assignedInLambdaVars_ = std::move(assignedInLambdaVars_);  // fix #10667
             e_.capturedBoxReassignLocals_ =
                 std::move(capturedBoxReassignLocals_);  // fix #10160
             e_.capturedBoxStoresPrecedeCaptures_ =
@@ -23921,6 +23923,17 @@ private:
         std::unordered_set<const void*> singleCaptureLocals_;
         std::unordered_set<const void*> multiCaptureLocals_;  // fix #4240
         std::unordered_set<const void*> assignedCaptureVars_;
+        // fix #10667 (§27.5 / §28.9 / §14.1, v0.361): the narrower half of
+        // `assignedCaptureVars_` above — the locals a CAPTURING LAMBDA
+        // assigns to. It is computed by the SAME collectBoxCaptureLocals pass
+        // and read by the same capture site, so it travels with the family
+        // (LANE_RULES §8's two-halves-of-one-contract rule): without the
+        // save/restore, a NESTED emission (a lazy specialization built at a
+        // call site — `B$Get$spec` in the #10667 repro) clears the set for
+        // ITS body and leaves it empty for the enclosing body, and the
+        // #10667 substitution guard then sees no in-lambda write and applies
+        // the substitution it must decline.
+        std::unordered_set<const void*> assignedInLambdaVars_;
         // fix #10160 (§8.6 / §28.9 / §27.5, v0.361): the captured box-producer
         // locals whose store releases the displaced box. Travels with the
         // family above (it is computed by the same collectBoxCaptureLocals
@@ -29096,6 +29109,27 @@ private:
     // to suppress BOTH the retain and the envdtor release for such a cell —
     // a bounded leak instead of an over-release.
     std::unordered_set<const void*> assignedCaptureVars_;
+    // fix #10667 (§27.5 / §28.9 / §14.1, v0.361): LOCAL DECL NODES that this
+    // function body ASSIGNS TO **FROM INSIDE A CAPTURING LAMBDA'S BODY** —
+    // the narrower half of `assignedCaptureVars_` above, which holds every
+    // assignment the body makes (the body's own statements AND its lambdas').
+    //
+    // WHY A SEPARATE SET. The two halves need DIFFERENT answers. A write in
+    // the ENCLOSING body reaches the local's own storage, and the frame's
+    // accounting for that write is type-aware (it releases the value the
+    // write displaces, in the type the cell holds). A write from INSIDE a
+    // capturing lambda reaches the CELL through the closure, and that path
+    // reads the SPELLED type of the local (`U`), not the substituted one
+    // (§14.1) — so at `U = string` the cell ends up holding a value whose
+    // reference the frame never took, and a release of the cell's content
+    // would give back a reference nobody took (the over-release the review
+    // of #10667 measured: `bezel: fatal: refcount over-release (string)`).
+    //
+    // Computed by `collectBoxCaptureLocals` from the SAME `scanAssign` walk
+    // that fills `assignedCaptureVars_`, with the lambda-body pass marked;
+    // merged with the ancestor scope's copy the same way (#8811's merge),
+    // and consulted at the capture site by the #10667 substitution guard.
+    std::unordered_set<const void*> assignedInLambdaVars_;
     // fix #10160 (§8.6 / §28.9 / §27.5, v0.361): LOCAL DECL NODES whose
     // `:=` store must RELEASE the §8.6 box the store displaces.
     //
