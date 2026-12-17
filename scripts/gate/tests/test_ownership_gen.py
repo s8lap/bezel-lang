@@ -169,6 +169,7 @@ exp=$(grep -o 'EXPECT [0-9]*' "$src" | cut -d' ' -f2)
 cat > "$out" <<EOS
 #!/bin/bash
 echo $exp
+case "$src" in *canary*) echo 'ERROR: LeakSanitizer: detected memory leaks' >&2; echo 'SUMMARY: AddressSanitizer: 64 byte(s) leaked in 1 allocation(s).' >&2; exit 86;; esac
 case "$src" in *leaky*) echo 'SUMMARY: AddressSanitizer: 64 byte(s) leaked in 1 allocation(s).' >&2; exit 86;; esac
 case "$src" in *freed*) echo 'ERROR: AddressSanitizer: heap-use-after-free on address' >&2; exit 86;; esac
 exit 0
@@ -199,6 +200,93 @@ chmod +x "$out"
             self.assertEqual(order, names)
             self.assertEqual([rows[n]['class'] for n in names], ['clean', 'leak', 'uaf', 'reject'])
             self.assertEqual(rows['b_leaky']['leak_bytes'], '64')
+
+    def test_the_asan_canary_refuses_a_build_whose_sanitizer_is_not_on(self):
+        """A build whose sanitizer is NOT on must not be measured.
+
+        The oracle trusts a cell that comes back `clean`.  A build that
+        silently lost `--sanitize=address` compiles every cell WITHOUT
+        instrumentation, so every leak and every use-after-free reads as
+        `clean`, `diff.py` finds no failing move and exits 0, and the gate
+        passes a build it never measured.  So run.py compiles the tiny
+        KNOWN-LEAKING program `canary/leak.bzl` FIRST and ABORTS (exit 2)
+        when the leak is not reported - and writes no table at all.
+        """
+        fake = r'''#!/bin/bash
+src="$1"; out=""
+while [ $# -gt 0 ]; do [ "$1" = -o ] && out="$2"; shift; done
+cat > "$out" <<EOS
+#!/bin/bash
+exit 0
+EOS
+chmod +x "$out"
+'''
+        with tempfile.TemporaryDirectory() as d:
+            bz = os.path.join(d, 'bezelc')
+            with open(bz, 'w') as f:
+                f.write(fake)
+            os.chmod(bz, 0o755)
+            cells = os.path.join(d, 'g')
+            os.makedirs(os.path.join(cells, 'cells'))
+            with open(os.path.join(cells, 'manifest.tsv'), 'w') as f:
+                f.write('\t'.join(('cell',) + gen.AXES + ('expected', 'program')) + '\n')
+                with open(os.path.join(cells, 'cells', 'a_ok.bzl'), 'w') as p:
+                    p.write('// EXPECT 42\n')
+                f.write('\t'.join(['a_ok', 'fnval', 'fn', 'p', 'q', 'straight', '42',
+                                   'cells/a_ok.bzl']) + '\n')
+            out = os.path.join(d, 'r.tsv')
+            err = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(err):
+                rc = run.main(['--bezelc', bz, '--cells', cells, '--out', out, '--jobs', '2',
+                               '--no-token', '--work', os.path.join(d, 'w')])
+            self.assertEqual(rc, 2, 'the run must ABORT when the canary does not leak')
+            self.assertIn('ASAN CANARY FAILED', err.getvalue())
+            self.assertFalse(os.path.exists(out),
+                             'a refused run must write NO table')
+
+    def test_an_illegal_cell_must_be_rejected_BY_A_DIAGNOSTIC(self):
+        """A non-zero exit is not a rejection: a compiler CRASH is not one.
+
+        `--illegal` mode decides whether the spec's rejection was enforced.
+        A compile that fails with no LOCATED diagnostic - a crash banner, an
+        empty message - has enforced nothing, so the cell is `ice`, not
+        `rejected`; `diff.py` reports `->ice` as a failing move.
+        """
+        fake = r'''#!/bin/bash
+src="$1"; out=""
+while [ $# -gt 0 ]; do [ "$1" = -o ] && out="$2"; shift; done
+case "$src" in
+  *diag_ok*) echo "$src:3:4: borrow of `c` would outlive its source"; exit 1;;
+  *diag_missing*) echo "Segmentation fault (core dumped)"; exit 1;;
+esac
+exit 0
+'''
+        with tempfile.TemporaryDirectory() as d:
+            bz = os.path.join(d, 'bezelc')
+            with open(bz, 'w') as f:
+                f.write(fake)
+            os.chmod(bz, 0o755)
+            cells = os.path.join(d, 'g')
+            os.makedirs(os.path.join(cells, 'cells'))
+            names = ['a_diag_ok', 'b_diag_missing']
+            with open(os.path.join(cells, 'illegal.tsv'), 'w') as f:
+                f.write('\t'.join(('cell',) + gen.AXES + ('expected', 'program')) + '\n')
+                for n in names:
+                    with open(os.path.join(cells, 'cells', n + '.bzl'), 'w') as p:
+                        p.write('// illegal\n')
+                    f.write('\t'.join([n, 'fnval', 'fn', 'p', 'q', 'straight', '',
+                                       'cells/%s.bzl' % n]) + '\n')
+            out = os.path.join(d, 'r.tsv')
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rc = run.main(['--bezelc', bz, '--cells', cells, '--out', out, '--illegal',
+                               '--jobs', '2', '--no-token', '--work', os.path.join(d, 'w')])
+            self.assertEqual(rc, 0)
+            rows, _order = diff.read(out)
+            self.assertEqual(rows['a_diag_ok']['class'], 'rejected',
+                             'a located diagnostic IS a rejection')
+            self.assertEqual(rows['b_diag_missing']['class'], 'ice',
+                             'a failure with no located diagnostic is NOT a rejection')
 
 
 def _row(name, cls, out='5', lb='0', la='0'):

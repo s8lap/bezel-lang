@@ -10,6 +10,7 @@ outputs unchanged.** It starts with function values.
 |---|---|
 | `gen.py` | Deterministic cell generator: one small Bezel program per cell, plus its expected stdout |
 | `run.py` | Compiles every cell with `bezelc --sanitize=address` and runs it with leak detection; writes a TSV |
+| `canary/leak.bzl` | The tiny program that leaks ON PURPOSE: `run.py` compiles it FIRST and refuses to run without a reported leak |
 | `diff.py` | Compares two TSVs (base vs candidate) and exits 1 on any failing move |
 | `baseline-fnval.tsv` | `run.py` on staging `r30-c1` = `8741aaedf` (the published shared build) |
 | `baseline-illegal.tsv` | `run.py --illegal` on the same build |
@@ -88,6 +89,22 @@ python3 scripts/ownership_gen/diff.py scripts/ownership_gen/baseline-illegal.tsv
 - **Run time.** A whole run is about 2 minutes at `--jobs 5` (1816 cells).
 - **Shared build pool.** Every compile goes through `scripts/build_token.sh`, so it takes a
   token from the machine-wide jobserver.
+- **The ASan canary.** `run.py` compiles `canary/leak.bzl` FIRST, with the same
+  `--sanitize=address --link=system` flags the cells use, and runs it with leak detection.
+  If the leak is not reported, the run **aborts** (exit 2) and writes no table. The oracle
+  trusts a cell that comes back `clean`, and a build that silently lost `--sanitize=address`
+  compiles every cell WITHOUT instrumentation: every leak and every use-after-free would
+  read as `clean`, `diff.py` would find no failing move and exit 0, and the gate would pass
+  a build it never measured. The canary's leak is a property of the PROGRAM — 64 bytes
+  from libc's `malloc` through an FFI declaration (§32.1), which nothing in Bezel owns —
+  so it does not ride on a defect this campaign will fix, and it cannot stop leaking when
+  the campaign succeeds. (`--illegal` mode is exempt: it compiles with `-c` and never
+  executes anything, and the canary's check is about a RUN.)
+- **`--illegal` rejects by DIAGNOSTIC.** An illegal cell must be rejected by a located
+  diagnostic (`path:line:col: text`, the compiler's canonical form), not merely by a
+  non-zero exit: a compiler that crashes exits non-zero too, and a crash is not a
+  rejection. A compile that fails with no located diagnostic is classed `ice`, and
+  `diff.py` reports `->ice` as a failing move.
 - **LSan noise.** A leaking cell is re-run twice and keeps its smallest leak. Two
   back-to-back baseline runs gave 0 moves.
 - **`diff.py` fails on:** clean->leak, a leak that grew, any move into
