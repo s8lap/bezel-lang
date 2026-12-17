@@ -28968,6 +28968,136 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
                 args[ai], fnTy->getParamType(ai),
                 (argExprs && ai < argExprs->size()) ? (*argExprs)[ai] : nullptr,
                 argUnsigned(ai));
+        // fix #10568 (§14.1 / §14.2 / §2.8.3 rule 4 / #1943, #428 family,
+        // v0.361): the #1943 argument-width gate, for a DISPATCHED generic
+        // method — the INTERFACE (itable) half of the dispatch.
+        //
+        // THE DEFECT.  A method with its OWN type parameters (`method
+        // Map<U>(x: U): U`, §14.2) dispatched through an interface has a
+        // FIXED-SIGNATURE slot (§13 / §12.1): the itable slot holds the
+        // defining module's placeholder-compiled template (`bz$<Class>$<M>`,
+        // T erased to the `int` (i32) placeholder — §2.8.3 rule 4), because
+        // the exporter cannot name the importer's instantiations.  The
+        // importer has no body to monomorphize (`methodBodyText` is exported
+        // only for generic CLASSES, #783 / #1937), so the slot is the only
+        // callee there is.
+        //
+        // The dispatch arm's own `needsConcrete` rebuild (the #1183 arm below)
+        // then retypes the CALL to the argument's own type, so the mismatch
+        // never reaches a check: the argument crosses at the placeholder's
+        // representation while the callee reads it as the `int` placeholder.
+        // MEASURED on r30-c1 (this lane's base), on a real two-module build:
+        //
+        //   * `id.Map<string>("abc")` on `var id: IMap := new Ident()` printed
+        //     `2472896` — the string's POINTER bits as an int — where `abc` is
+        //     correct.  Silent wrong output, exit code 0.
+        //   * `id.Map<string>(s + "y")` printed a NEGATIVE int (the same
+        //     pointer bits, read as a signed value).
+        //   * `id.Map<string>("x" + s) + lm.Map<string>("y" + s)` aborted the
+        //     compile with the RAW verifier report "GEP base pointer is not a
+        //     vector or a vector of pointers / Load operand must be a
+        //     pointer." and `bezelc: codegen error: IR verification failed`.
+        //   * `id.Map<int>(5)` printed `5` — the `int` placeholder, correct.
+        //
+        // THE GATE.  The same test the DIRECT call path applies (#1943's
+        // width gate, `args[ai]->getType() != callee->getParamType(ai)`) and
+        // the CLASS-VIRTUAL slot path applies (the #5009 arm below): the
+        // argument's own type against the ERASED parameter type.  The
+        // arguments have just been coerced to the erased slot types by the
+        // loop above (`coerceExprValueToSlot`), so a binding that IS the
+        // `int` (i32) placeholder's own width (`int`, `uint`, `char` — a
+        // 32-bit code point, §4.4 — and every other integer that WIDENS
+        // into the slot, §5.1) still matches the placeholder and keeps
+        // compiling, exactly as on the direct path (#1943's T3 / T5
+        // controls).  A binding whose representation the placeholder cannot
+        // hold (`string` and every other reference type, a `long`, a
+        // `double`, a record) does not match, and is refused.
+        //
+        // fix-forward round 2 (rev-m15 F-1/F-2): a `bool` is an `i1` — its
+        // only values are 0 and 1 — and the `int` (i32) placeholder holds
+        // those EXACTLY, so it is admitted here too (the arm below).  The
+        // SIBLING face, #10603's element-type decline, applies the same
+        // "the substituted type's representation against the i32 placeholder"
+        // test to the ELEMENT type — a value that comes back out of a FIELD,
+        // where the substituted layout must BE the placeholder's word: a
+        // `bool`'s layout is one bit, so THAT face refuses it.  The two
+        // faces answer differently because the two crossings differ (a
+        // call argument vs a field read), and each answer matches what the
+        // base does with that shape: MEASURED on r30-c1, `id.Map<bool>(true)`
+        // printed `True` (correct) while `b[1]` on `new GA<bool>(true)`
+        // printed `False` (the placeholder's value).
+        //
+        // §14.1 makes the call an instantiation site at its explicit or
+        // inferred type arguments, and §2.8.2 clause 2 requires that an
+        // external instantiation "behaves identically to a same-module
+        // instantiation of the same generic at the same arguments"; an
+        // implementation unable to carry a body shape in its interface format
+        // must "reject the export, or the import, with a diagnostic naming
+        // the shape" and "must not alter the instantiation's semantics".  A
+        // located reject is the sanctioned fallback, and it is strictly
+        // better than the alternatives this lane measured: a pointer printed
+        // as an int, or a raw verifier abort with no source location.
+        //
+        // SCOPE, deliberately narrow.  The gate fires only for an IMPORTED
+        // method with its OWN type parameters whose ARGUMENT crosses at a
+        // representation the placeholder cannot hold — the shapes that are
+        // broken NOW.  A method with no type parameters of its own (the
+        // interface's own `T`, e.g. `IComparable<T>.CompareTo`) is not in the
+        // gate: its slot holds the CONCRETE specialization (the #1183 arm's
+        // own premise), so it dispatches correctly.  A method whose type
+        // parameter is bound to `int` matches the placeholder and keeps
+        // compiling and running.  A LOCAL interface and a LOCAL
+        // implementation are out of the gate by the `ctx_.isImported(ms)`
+        // test: the local path monomorphizes per instantiation
+        // (`emitVirtualGenericDispatch`, #580) — MEASURED on the base, a
+        // single-module `id.Map<string>("abc")` printed `abc`.
+        if (isIfaceMethod && ctx_.isImported(ms) &&
+            !ms->genericParams.empty() && !emittingGenericTemplateBody_) {
+            for (std::size_t ai = 0;
+                 ai < args.size() && ai < fnTy->getNumParams(); ++ai) {
+                llvm::Type* argTy = args[ai]->getType();
+                llvm::Type* paramTy = fnTy->getParamType(ai);
+                if (argTy == paramTy) continue;
+                // fix-forward round 2 (rev-m15 F-1/F-2, §14.1 / §14.2, v0.361):
+                // a `bool` is an `i1` — its only values are 0 and 1, which
+                // the `int` (i32) placeholder holds EXACTLY: the callee reads
+                // the low 32 bits of the argument register and the caller
+                // reads the result's low bit back, so the value crosses
+                // unchanged.  MEASURED on r30-c1 (this lane's base), on a
+                // real two-module build: `id.Map<bool>(true)` printed `True`
+                // — the call is CORRECT today — so refusing it was an
+                // over-refusal.  (The `#6779` type-argument refinement, which
+                // refuses a `bool` binding on the DIRECT path because the
+                // defining module's template then treats the value as an
+                // `int`, is NOT applied here: this gate is the WIDTH gate,
+                // and the refinement's own gap on the itable path is
+                // reported in the handback as residual defect material.)
+                if (argTy->isIntegerTy(1) && paramTy->isIntegerTy(32))
+                    continue;
+                SourceLocation loc = callLoc;
+                if (argExprs && ai < argExprs->size() && (*argExprs)[ai])
+                    loc = (*argExprs)[ai]->span.begin;
+                ctx_.diagnostics().report(
+                    Severity::Error, loc,
+                    "calling imported generic method `" +
+                    std::string(ms->name) +
+                    "` with a type argument whose representation is not the "
+                    "compiled `int` (i32) placeholder \xE2\x80\x94 e.g. `long`, "
+                    "`double`, a class or a record \xE2\x80\x94 "
+                    "is not yet monomorphized across the module boundary "
+                    "(\xC2\xA7""14.1 / \xC2\xA7""2.8.3 / #1943, #428 "
+                    "family): the method's body was compiled in its defining "
+                    "module against the placeholder layout, and this "
+                    "dispatched call reaches that placeholder through the "
+                    "interface's fixed-signature slot, so the argument would "
+                    "cross the boundary at the wrong width. Call it within "
+                    "the module that defines it, use an `int` instantiation, "
+                    "or have it take a non-generic parameter, until "
+                    "importer-side generic-method monomorphization lands");
+                if (fnTy->getReturnType()->isVoidTy()) return nullptr;
+                return llvm::PoisonValue::get(fnTy->getReturnType());
+            }
+        }
         llvm::Value* recv = args[0];
         // issue #484 / §14.2: guard against emitting an itable/vtable load from
         // a non-pointer receiver. This happens when the compiled (unspecialized)
