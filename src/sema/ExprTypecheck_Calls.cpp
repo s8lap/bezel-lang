@@ -11757,6 +11757,31 @@ static bool calleeCarriesUserMethod(const ast::Expr* callee,
     return dynamic_cast<MethodSymbol*>(ctx.exprSymbol(*callee)) != nullptr;
 }
 
+// fix #10736 (stdlib §5 / §27.3 / §14.5 phase 2 / §5.1, v0.361): the
+// ACCUMULATOR TYPE of stdlib §5's
+// `Aggregate<TAccum>(seed: TAccum, fold: (TAccum, T) -> TAccum): TAccum` —
+// the type the fold's RETURN slot is judged against, and the type the `Fold`
+// arm builds its declared formal from.
+//
+// TAccum is a TYPE PARAMETER of the operator, bound by the seed AND by the
+// accumulator parameter (§14.5 phase 1). The accumulator parameter's type is
+// the WRITTEN one when the callback writes it; when it does not, the
+// parameter seeding (`aggregateFoldLambdaParamTypes`) gives it the SEED's
+// type — so the seed's type is the accumulator type.
+//
+// ONE helper for the return-slot judgment and the `Fold` arm, so the judged
+// slot and the declared formal cannot drift apart.
+static TypeRef* aggregateAccumulatorType(TypeRef* seedTy, TypeRef* argTy,
+                                         const ast::LambdaExpr* lam) {
+    if (!seedTy || seedTy->kind == TypeRef::Kind::Error) return nullptr;
+    if (lam && !lam->params.empty() &&
+        (lam->params[0].type || lam->params[0].destructure) && argTy &&
+        !argTy->funcParams.empty() && argTy->funcParams[0].type &&
+        argTy->funcParams[0].type->kind != TypeRef::Kind::Error)
+        return argTy->funcParams[0].type;
+    return seedTy;
+}
+
 bool ExprTC::checkLinqCallbackFormal(const ast::CallExpr& ce,
                                      std::size_t argIndex,
                                      const ast::Expr* argExpr) {
@@ -11843,7 +11868,7 @@ bool ExprTC::checkLinqCallbackFormal(const ast::CallExpr& ce,
     // reference, is typed at the site: its body's inferred return type
     // converts to the target's return slot under §5.1".
     //
-    // THE TWO SLOTS stdlib §5 FIXES (and the ones it does not):
+    // THE SLOTS stdlib §5 FIXES (and the ones it does not):
     //
     //   * `predicate: (T) -> bool` — the return slot is FIXED to `bool`,
     //     and every predicate-taking operator inherits it (`Where`, `Any`,
@@ -11858,7 +11883,13 @@ bool ExprTC::checkLinqCallbackFormal(const ast::CallExpr& ce,
     //     §4.12) — the shared recognizer `linqSourceElementType` answers
     //     exactly that question — and a return type that reaches none (an
     //     `int`, a `bool`, a record) leaves U unbound, which makes the
-    //     candidate inapplicable.
+    //     candidate inapplicable;
+    //   * `Aggregate<TAccum>(seed: TAccum, fold: (TAccum, T) -> TAccum):
+    //     TAccum` — the fold's return slot is `TAccum`, bound by the seed
+    //     AND by the accumulator parameter, so it is CLOSED: the fold's
+    //     result type must EQUAL the accumulator type or implicitly convert
+    //     to it (§5.1). fix #10736 added this slot; the `Fold` arm's own
+    //     note said the return slot was not judged.
     //
     // The slots stdlib §5 leaves INFERRED from the callback (`Select<U>`'s
     // U, `OrderBy<TKey>`'s TKey, `Sum`/`Min`/`Max`'s U, `Zip`'s R,
@@ -11915,6 +11946,42 @@ bool ExprTC::checkLinqCallbackFormal(const ast::CallExpr& ce,
                         "that reaches no `IEnumerable` instantiation leaves "
                         "`U` unbound, so the call is inapplicable (§14.5, "
                         "§5.1)";
+            } else if (cb->formal == bezel::sema::LinqCallbackFormal::Fold) {
+                // `Aggregate<TAccum>(seed: TAccum, fold: (TAccum, T) ->
+                //  TAccum): TAccum`
+                //
+                // The fold's RETURN slot is `TAccum` — a CLOSED slot (bound
+                // by the seed AND by the accumulator parameter), so §14.5
+                // phase 2's unification has nothing left to bind: the
+                // callback's inferred return type must EQUAL the
+                // accumulator type or implicitly convert to it (§5.1).
+                //
+                // MEASURED (issue #10736, verbatim): `a.Aggregate(0, lambda(acc:
+                // int, i: int) => "s")` compiled with NO diagnostic (rc=0)
+                // and the program printed GARBAGE (`2465952` — the `string`'s
+                // bytes read out of the `int` accumulator slot) and exited 0.
+                TypeRef* seedTy = nullptr;
+                if (!ce.args.empty() && ce.args[0].value)
+                    seedTy = ctx_.exprType(*ce.args[0].value);
+                const auto* lamFold =
+                    dynamic_cast<const ast::LambdaExpr*>(argExpr);
+                TypeRef* accTy =
+                    aggregateAccumulatorType(seedTy, argTy, lamFold);
+                if (accTy && !typeRefEqual(ret, accTy) &&
+                    !implicitlyConvertible(ret, accTy))
+                    returnSlotFailure =
+                        std::string("the ") + what + " has a return type `" +
+                        spellTypeRefForDiag(ret) +
+                        "` that does not agree with the target function type's "
+                        "return slot `" + spellTypeRefForDiag(accTy) +
+                        "` — stdlib §5 declares that slot as `TAccum` (`" +
+                        std::string(lc.member) + "<TAccum>(seed: TAccum, " +
+                        cb->param + ": (TAccum, T) -> TAccum)`), and §27.3 "
+                        "judges the callback's return type against it: it must "
+                        "equal it or implicitly convert to it, and no §5.1 "
+                        "conversion takes `" + spellTypeRefForDiag(ret) +
+                        "` to `" + spellTypeRefForDiag(accTy) + "` (§5.1, "
+                        "§27.3)";
             }
         }
     }
@@ -12042,14 +12109,12 @@ bool ExprTC::checkLinqCallbackFormal(const ast::CallExpr& ce,
             TypeRef* seedTy = ctx_.exprType(*seedExpr);
             if (!seedTy || seedTy->kind == TypeRef::Kind::Error) return false;
             const auto* lam = static_cast<const ast::LambdaExpr*>(argExpr);
-            const bool accWritten =
-                !lam->params.empty() &&
-                (lam->params[0].type || lam->params[0].destructure);
-            TypeRef* accTy = seedTy;
-            if (accWritten && !argTy->funcParams.empty() &&
-                argTy->funcParams[0].type &&
-                argTy->funcParams[0].type->kind != TypeRef::Kind::Error)
-                accTy = argTy->funcParams[0].type;
+            // The accumulator type — the WRITTEN accumulator parameter's type
+            // when the callback writes one, else the SEED's type — read by the
+            // ONE helper the return-slot judgment above reads, so the judged
+            // slot and this declared formal cannot drift apart.
+            TypeRef* accTy = aggregateAccumulatorType(seedTy, argTy, lam);
+            if (!accTy) return false;
             // The `seed: TAccum` slot: a seed that does not convert to the
             // WRITTEN accumulator type is the argument that disagrees with
             // the formal — judged with the same house check and wording as
