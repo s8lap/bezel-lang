@@ -755,7 +755,7 @@ struct BuiltinParamRow {
     std::string_view sig;
 };
 
-constexpr std::array<BuiltinParamRow, 468> kBuiltinParams = {{
+constexpr std::array<BuiltinParamRow, 481> kBuiltinParams = {{
     // fix #7421 (stdlib §9.6, §5.1, §7.3, v0.345): the §9.6 `String` head's
     // DECLARED PARAMETER TYPES, transcribed from the standard library's own
     // listing.
@@ -1466,6 +1466,79 @@ constexpr std::array<BuiltinParamRow, 468> kBuiltinParams = {{
     {"DateOnly", "CompareTo", 1, 1, 0x01, {"", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "CompareTo(other: DateOnly): int"},
     {"DateOnly", "ToDateTime", 1, 1, 0x01, {"", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "ToDateTime(time: TimeOnly): DateTime"},
     {"TimeOnly", "CompareTo", 1, 1, 0x01, {"", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "CompareTo(other: TimeOnly): int"},
+    // fix #10737 (stdlib §2.8, §7.3, §5.1, v0.361): the value built-ins'
+    // `IComparable<Self>.CompareTo(other: Self): int` — the member the §2.8
+    // interface declares and every value built-in that conforms to
+    // `IComparable<Self>` exposes (stdlib §9.1's `Int32: IComparable<int>`,
+    // §9.2's `Double`/`Float`, §9.3's `Decimal`, §9.5's `Char`, §2.6's
+    // `Guid: IComparable<Guid>`).
+    //
+    // THE DEFECT (MEASURED on the base r30-c1, `build/bezelc`). The table
+    // carried a row for `string.CompareTo` (stdlib §9.6) and for the §2.5
+    // temporal records (the rows above, fix #7692), but NONE for the other
+    // value built-ins — so the §7 NULLABILITY gate
+    // (`ExprTC::checkBuiltinNullableArgs` -> `common::builtinParamIsNonNullable`)
+    // had no declared position to claim at them and stood down, and the §5.1
+    // admission gate (`ExprTC::checkBuiltinCallAdmission`) had no declared
+    // FORM to admit against, so the whole §22.6 machinery stood down too.
+    // A nullable argument therefore reached the lowering:
+    //
+    //   var d: decimal := 2.5m;
+    //   var x: decimal? := decimal.ParseOrNull("1.5");
+    //   Console.WriteLine(d.CompareTo(x));     -> ADMITTED (no diagnostic)
+    //
+    // §7.1: "The compiler enforces the distinction at every assignment,
+    // parameter pass, and return" — and §7.3: "`S?` converts to `T?` and
+    // never to `T`", so the `decimal?` argument reaches a `decimal` parameter
+    // by NO conversion at all. The USER-method spelling of the same mistake is
+    // refused ("the argument `x` to call to `Take` is nullable but the target
+    // type is non-nullable (§7)"), so two spellings of one rule disagreed.
+    //
+    // WHAT THESE ROWS CARRY, and what they do NOT.
+    //
+    //  * the NULLABILITY (the `nonNullable` bit at position 0): the §2.8
+    //    member declares `other: Self`, and `Self` is the built-in's OWN
+    //    non-nullable type — the §2.8 interface is INVARIANT (§12.9), so
+    //    there is no `IComparable<decimal?>` view of a `decimal` and the
+    //    parameter can never be nullable. The §7 gate refuses an un-narrowed
+    //    nullable there and PUBLISHES a §7.4-narrowed read for the payload
+    //    extraction (fix #7621) — the same shape fix #7692 gave the §2.5 rows
+    //    above.
+    //
+    //  * the PARAMETER NAME (`other`): stdlib §2.8 declares it, and stdlib
+    //    §1 makes parameter names API surface ("parameter names are API
+    //    surface (named arguments, spec §22.5)"). The `Decimal.Round` row
+    //    above carries its name the same way.
+    //
+    //  * NOT the parameter TYPE (`kinds` stays 0 — `kBPTAny`, the table's
+    //    fail-safe direction: "a position with NO type opinion costs a
+    //    rejection that does not fire, never a false one"). The §5.1 type
+    //    question at these positions is a SEPARATE and much larger change —
+    //    the declared type is the receiver's OWN type, which the table's
+    //    fixed vocabulary cannot spell for every head — and it FLIPS
+    //    existing rows: `ci.CompareTo(9)` (an `int` literal at a `decimal`
+    //    parameter) and `cd.CompareTo(1.5)` (a `double` literal at a
+    //    `decimal` parameter) are both PINNED by
+    //    tests/codegen/box_decimal_2793_test.cpp, so the §5.1 question at
+    //    these positions is a report for the coordinator, not a change this
+    //    fix carries. See the lane's handback (issue material).
+    //
+    // `Boolean` is NOT here: stdlib §9.4 declares `Boolean: IEquatable<bool>`
+    // and NO `IComparable<bool>` ("§9.4 declares `public record Boolean:
+    // IEquatable<bool>` — NO `IComparable`"), so `bool` has no `CompareTo`.
+    {"SByte", "CompareTo", 1, 1, 0x01, {"other", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "CompareTo(other: sbyte): int"},
+    {"Byte", "CompareTo", 1, 1, 0x01, {"other", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "CompareTo(other: byte): int"},
+    {"Int16", "CompareTo", 1, 1, 0x01, {"other", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "CompareTo(other: short): int"},
+    {"UInt16", "CompareTo", 1, 1, 0x01, {"other", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "CompareTo(other: ushort): int"},
+    {"Int32", "CompareTo", 1, 1, 0x01, {"other", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "CompareTo(other: int): int"},
+    {"UInt32", "CompareTo", 1, 1, 0x01, {"other", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "CompareTo(other: uint): int"},
+    {"Int64", "CompareTo", 1, 1, 0x01, {"other", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "CompareTo(other: long): int"},
+    {"UInt64", "CompareTo", 1, 1, 0x01, {"other", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "CompareTo(other: ulong): int"},
+    {"Float", "CompareTo", 1, 1, 0x01, {"other", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "CompareTo(other: float): int"},
+    {"Double", "CompareTo", 1, 1, 0x01, {"other", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "CompareTo(other: double): int"},
+    {"Decimal", "CompareTo", 1, 1, 0x01, {"other", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "CompareTo(other: decimal): int"},
+    {"Char", "CompareTo", 1, 1, 0x01, {"other", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "CompareTo(other: char): int"},
+    {"Guid", "CompareTo", 1, 1, 0x01, {"other", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "CompareTo(other: Guid): int"},
     // fix #7443 (stdlib §2.5, §5.1, v0.345): the §2.5 CLASS-SPELLING static
     // members' DECLARED PARAMETER TYPES.
     //
