@@ -11771,15 +11771,56 @@ static bool calleeCarriesUserMethod(const ast::Expr* callee,
 //
 // ONE helper for the return-slot judgment and the `Fold` arm, so the judged
 // slot and the declared formal cannot drift apart.
+// fix #10635 (stdlib §5 / §14.5 phase 1, v0.362): the WRITTEN accumulator
+// parameter's type — the fold's OWN declaration of TAccum — or nullptr when
+// the callback does not write one (the parameter seeding then gives it the
+// SEED's type).
+//
+// ONE helper for the Agreement judgment in the `Fold` arm and for
+// `aggregateAccumulatorType`, so the judged slot and the declared formal
+// cannot drift apart.
+static TypeRef* aggregateWrittenAccumulatorType(TypeRef* argTy,
+                                                const ast::LambdaExpr* lam) {
+    if (!lam || lam->params.empty()) return nullptr;
+    if (!lam->params[0].type && !lam->params[0].destructure) return nullptr;
+    if (!argTy || argTy->funcParams.empty() || !argTy->funcParams[0].type)
+        return nullptr;
+    if (argTy->funcParams[0].type->kind == TypeRef::Kind::Error)
+        return nullptr;
+    return argTy->funcParams[0].type;
+}
+
 static TypeRef* aggregateAccumulatorType(TypeRef* seedTy, TypeRef* argTy,
                                          const ast::LambdaExpr* lam) {
     if (!seedTy || seedTy->kind == TypeRef::Kind::Error) return nullptr;
-    if (lam && !lam->params.empty() &&
-        (lam->params[0].type || lam->params[0].destructure) && argTy &&
-        !argTy->funcParams.empty() && argTy->funcParams[0].type &&
-        argTy->funcParams[0].type->kind != TypeRef::Kind::Error)
-        return argTy->funcParams[0].type;
+    if (TypeRef* written = aggregateWrittenAccumulatorType(argTy, lam))
+        return written;
     return seedTy;
+}
+
+// fix #10635 (stdlib §5 / §14.5 phase 1, v0.362): do the seed's type and the
+// fold's WRITTEN accumulator type AGREE?
+//
+// §14.5 phase 1 binds TAccum from the seed AND from the fold's annotated
+// accumulator parameter, and §14.5's *Agreement* requires the two bindings to
+// be the same type ("The compiler computes no common supertype and no
+// widened join"). A NULLABILITY difference is not judged here: the written
+// parameter type is judged at the substituted slot under §27.3's rule — "an
+// explicitly written parameter type is judged as a value's parameter slot
+// under §27.1.1: the target's parameter type must be identical to it or reach
+// it as §27.1.1's parameter bullet states at a class, interface or `string`
+// slot" — and §27.1.1's parameter bullet relates a `string` slot by the
+// nullable view ("a `(string?) -> ()` value [is] usable where `(string) -> ()`
+// is [expected]"). A seed that does not CONVERT to the accumulator is
+// rejected by the seed-slot judgment above, whatever its nullability.
+static bool aggregateAccumulatorAgrees(TypeRef* seedTy, TypeRef* accTy) {
+    if (!seedTy || !accTy) return true;
+    if (typeRefEqual(seedTy, accTy)) return true;
+    TypeRef seed = *seedTy;
+    TypeRef acc = *accTy;
+    seed.nullable = false;
+    acc.nullable = false;
+    return typeRefEqual(&seed, &acc);
 }
 
 bool ExprTC::checkLinqCallbackFormal(const ast::CallExpr& ce,
@@ -12070,35 +12111,56 @@ bool ExprTC::checkLinqCallbackFormal(const ast::CallExpr& ce,
             // `Aggregate<TAccum>(seed: TAccum, fold: (TAccum, T) -> TAccum)`
             //
             // TAccum is a TYPE PARAMETER of the operator, not "the seed
-            // expression's type". This arm judges a fold whose accumulator
-            // parameter is WRITTEN against that written type, and judges the
-            // seed at the `seed: TAccum` slot by §5.1 conversion: a seed that
-            // does NOT convert is rejected here. Only an UN-annotated
-            // accumulator takes TAccum from the seed (the parameter seeding
-            // `aggregateFoldLambdaParamTypes` gives it the seed's type, so
-            // the lambda's own slot already reads it).
+            // expression's type". It is bound by the seed AND by the
+            // accumulator parameter — §14.5 phase 1 unifies "a lambda's
+            // **annotated** parameter types" against the parameter type, and
+            // the fold's accumulator parameter is one of them — and §14.5's
+            // *Agreement* then decides the pair: "All bindings a type
+            // parameter receives — across arguments, lambda returns, and the
+            // target — must be the **same type**. Two different bindings are
+            // an inference failure: a compile error naming the type parameter
+            // and both types, remedied with explicit type arguments or an
+            // explicit cast", and "Nullability is therefore part of a binding,
+            // and *Agreement* below polices it: an `X` bound `int` at one
+            // position and `int?` at another is an inference failure, not a
+            // widening".
             //
-            // What this arm does NOT do is enforce §14.5's *Agreement*
-            // (v0.361): phase 1 binds TAccum from the seed AND from the
-            // annotated accumulator parameter, and "All bindings a type
-            // parameter receives … must be the same type … an `X` bound `int`
-            // at one position and `int?` at another is an inference failure,
-            // not a widening". By that rule a `string` seed at a written
-            // `string?` accumulator, and an `int` literal seed at a written
-            // `long` accumulator, are inference FAILURES. They compiled on the
-            // base and they still compile here (the arm admits a seed that
-            // converts): a PRE-EXISTING silent acceptance, not admitted by the
-            // spec, tracked by #10635. The codegen suite
-            // `aggregate_string_accumulator_discharge_6395` pins the MEMORY
-            // behaviour of the first shape, not its admission.
+            // So the seed's type and the fold's WRITTEN accumulator type must
+            // be the SAME type. fix #10635 enforces that here. The arm's
+            // seed-slot judgment stays as it was (a seed that does not
+            // CONVERT to the written accumulator is rejected by §5.1 / §7),
+            // and the Agreement judgment follows it: a seed that CONVERTS but
+            // does not AGREE (`int` at a written `long`, `int` at a written
+            // `double`) is §14.5's inference failure — "The compiler
+            // computes no common supertype and no widened join".
             //
-            // MEASURED (review rev-m103-ff1, Finding 1): building the formal
-            // as `(seedTy, T) -> seedTy` rejected
-            // `a.Aggregate("n" + "ull", lambda(x: string?, y: string):
-            // string? => x)` over `Array<string>` — a fold the codegen suite
-            // `aggregate_string_accumulator_discharge_6395` pins as admitted
-            // (six rows) — and `a.Aggregate(0, lambda(acc: long, x: int) =>
-            // acc + x)`, which compiled and printed 6 on the base.
+            // A NULLABILITY-only difference is NOT this arm's disagreement:
+            // the written parameter type is judged at the substituted slot
+            // under §27.3's rule (see `aggregateAccumulatorAgrees` above),
+            // and §27.1.1's parameter bullet relates a `string` slot by the
+            // nullable view. §14.5's Agreement would reject that shape too
+            // ("an `X` bound `int` at one position and `int?` at another is an
+            // inference failure"); the codegen suite
+            // `aggregate_string_accumulator_discharge_6395` pins five LEAK
+            // rows on it, so rejecting it here is a separate change — tracked
+            // as the follow-up in #10635's handback.
+            //
+            // MEASURED on the base (r30-c1 @ e1a7a4e7d), the issue's repro
+            // verbatim: `a.Aggregate(0, lambda(acc: long, x: int) => acc +
+            // 5000000000L)` compiled with NO diagnostic and printed
+            // `2115098112` — the 64-bit sum truncated into the SEED's 32-bit
+            // accumulator slot (the backend takes the accumulator's LLVM type
+            // from the seed's VALUE, LlvmBackend_Calls.cpp's `.Aggregate` arm).
+            // With the seed and the accumulator at the SAME type, the seed's
+            // width IS TAccum's width and the fold runs at it.
+            //
+            // The USER twin rejects the same programs, and always has — the
+            // house's own §14.5 implementation reports them:
+            // `Fold3<T, A>(f: (A, T) -> A, seed: A, xs: Array<T>)` called
+            // with a written `long` accumulator and an `int` seed reports
+            // "inconsistent type-argument inference: type parameter `A` cannot
+            // be bound to both `long` and a different type — all arguments
+            // for a type parameter must agree (§14.1, #896)".
             //
             // So the formal's accumulator slot (parameter 1 and the return
             // slot) is the lambda's OWN accumulator slot — the written type,
@@ -12120,10 +12182,35 @@ bool ExprTC::checkLinqCallbackFormal(const ast::CallExpr& ce,
             // the formal — judged with the same house check and wording as
             // the callback (a `string` seed at an `int` accumulator compiled
             // clean on the base and the fold read the string as an int).
+            const std::size_t errsBeforeSeedSlot =
+                ctx_.diagnostics().errorCount();
             if (accTy != seedTy)
                 checkAssignable(seedTy, accTy, seedExpr->span.begin,
                                 "argument `seed` to call to `Aggregate`",
                                 seedExpr);
+            // fix #10635 (§14.5 phase 1 + *Agreement*, stdlib §5, v0.362): the
+            // seed's binding and the fold's WRITTEN accumulator binding must be
+            // the SAME type. A seed that CONVERTS to the written accumulator
+            // (`int` → `long`, `string` → `string?`) but does not AGREE with
+            // it is §14.5's inference failure, not a widening — and the
+            // accumulator's slot would hold the fold's result at the SEED's
+            // width, which is the defect (#10635).
+            //
+            // The wording is the house's own conflicting-inference wording (the
+            // one a USER generic method's disagreement reports), with §14.5's
+            // own sentence naming BOTH types.
+            if (!aggregateAccumulatorAgrees(seedTy, accTy) &&
+                ctx_.diagnostics().errorCount() == errsBeforeSeedSlot) {
+                ctx_.diagnostics().report(
+                    Severity::Error, ce.span.begin,
+                    "inconsistent type-argument inference: type parameter "
+                    "`TAccum` cannot be bound to both `" +
+                        spellTypeRefForDiag(seedTy) + "` and `" +
+                        spellTypeRefForDiag(accTy) +
+                        "` — all arguments for a type parameter must agree "
+                        "(§14.5): cast the seed to the accumulator's type");
+                return false;
+            }
             TypeRef::FuncParam accSlot;
             accSlot.type = accTy;
             formal->funcParams.push_back(accSlot);
@@ -21719,7 +21806,12 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                 : ctx_.primitiveTypeRef(P::Double));
                     }
                     // stdlib §5 Aggregation: Aggregate(seed, fold) returns the
-                    // accumulator type TAccum — the static type of the seed arg.
+                    // accumulator type TAccum — the static type of the seed
+                    // arg. fix #10635 (§14.5 phase 1 + *Agreement, v0.362):
+                    // the seed BINDS TAccum, and §14.5's Agreement makes the
+                    // fold's WRITTEN accumulator type the SAME type, so the
+                    // seed's type IS TAccum's type here — the call's type
+                    // and the backend's accumulator slot are one width.
                     else if (m == "Aggregate" && !ce.args.empty() && ce.args[0].value) {
                         if (auto* st = ctx_.exprType(*ce.args[0].value))
                             ctx_.setExprType(&ce, st);
@@ -24121,6 +24213,11 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         }
                         // stdlib §5 Aggregation: Aggregate(seed, fold) returns the
                         // accumulator type TAccum = the static type of the seed.
+                        // fix #10635 (§14.5 phase 1 + *Agreement, v0.362): the
+                        // seed BINDS TAccum and §14.5's Agreement makes the
+                        // fold's WRITTEN accumulator type the SAME type, so the
+                        // seed's type IS TAccum's type — the call's type and
+                        // the backend's accumulator slot are one width.
                         else if (m == "Aggregate" && !ce.args.empty() && ce.args[0].value) {
                             if (auto* st = ctx_.exprType(*ce.args[0].value))
                                 ctx_.setExprType(&ce, st);
