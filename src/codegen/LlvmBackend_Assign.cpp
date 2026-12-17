@@ -25915,6 +25915,48 @@ struct ValueParamEscapeWalker {
         }
     }
 
+    // fix #10678 (§9.4 "Value receivers are borrows" / §9.7 / §28.9 /
+    // §28.3, v0.361): the RECEIVER's own COMPOSITE field read (a CLASS-typed
+    // or NESTED-RECORD field) as the TARGET of a member read whose RESULT
+    // cannot carry a reference — `this.B.N`, `this.I.N`.
+    //
+    // WHY A READ. The member access reads THROUGH the field: it reads a
+    // member of the object (or of the nested record) the field holds, and a
+    // RESULT that cannot carry a reference hands nothing back, so the
+    // receiver's OWN runtime-managed payload — the record's string — is
+    // untouched by the call. §9.7: a record's reference-typed fields are
+    // BORROWS, so the object the field names is not the receiver's payload;
+    // §9.4: a chain that leaves the receiver's value through a class-typed
+    // member names storage in that object — the sound MEDIATING shape.
+    //
+    // WHY THE MEMBER READ MUST BE A STORAGE READ. A user member's own body
+    // runs over what it reaches and may hand it out or store it — the walk's
+    // own discipline (fix #10729's, for the built-in string surface). A
+    // storage read (a field, or an auto-property's storage) runs no user code,
+    // so nothing it can reach is handed out.
+    //
+    // WHAT STAYS THE ESCAPE. The field read ITSELF: handing the field's
+    // reference out (`return this.B;`) is not a read THROUGH it. A member
+    // read whose RESULT can carry a reference (`this.B.S`, `this.I.S`) hands
+    // that reference out. And a STRING field is the built-in string surface's
+    // business (fix #10729), not this rule's.
+    bool receiverCompositeFieldReadThroughIsRead(
+            const ast::MemberAccessExpr* m) const {
+        if (!trackReceiver || lambdaDepth != 0 || !m) return false;
+        // the RESULT cannot carry a reference: a scalar copies.
+        const sema::TypeRef* result = ctx.exprType(*m);
+        if (!result || !isScalar(result)) return false;
+        // the TARGET is the receiver's OWN storage read of a COMPOSITE type:
+        // neither a scalar (the walk's own rule) nor a string (fix #10729).
+        const sema::TypeRef* ft = storageReadType(m->target.get());
+        if (!ft || isScalar(ft) || isString(ft)) return false;
+        // the member read is a STORAGE read of that object: no USER code.
+        sema::Symbol* sym = ctx.exprSymbol(*m);
+        bool storage = dynamic_cast<sema::FieldSymbol*>(sym) != nullptr ||
+                       (sym && sema::isAutoPropertyStorageSymbol(sym, ctx));
+        return storage;
+    }
+
     // fix #10729 (§4.6 / §29.7 / §28.9 / §9 "Value receivers are borrows",
     // v0.361): the receiver's own runtime-managed field ITERATED — `for c in
     // this.T`.
@@ -26142,6 +26184,43 @@ struct ValueParamEscapeWalker {
                     ctx.exprSymbol(*m));
                 if (ps && targetReceiverCallNonEscaping(ps)) return;
             }
+            // fix #10678 (§9.4 "Value receivers are borrows" / §9.7 / §28.9 /
+            // §28.3, v0.361): the RECEIVER mode — the receiver's own
+            // COMPOSITE field read (a CLASS-typed or NESTED-RECORD field) as
+            // the TARGET of a member read whose RESULT cannot carry a
+            // reference — `this.B.N`, `this.I.N`.
+            //
+            // THE QUESTION. The receiver mode reads the receiver's own
+            // storage with the parameter mode's discipline (fix #10515): a
+            // SCALAR field read is a read anywhere, a runtime-managed field
+            // read is a read only in a string-read position or under
+            // `.Length`, and everything else is an ESCAPE. A CLASS-typed or
+            // NESTED-RECORD field read was in neither, so the walk read the
+            // field as a HAND-OUT and the CALLER's scope-end release of a
+            // record local passed BY VALUE to that member call was never
+            // armed (issue #10678: 7327 B / 402 allocations over 201
+            // iterations).
+            //
+            // WHY IT IS A READ. The member access reads THROUGH the field:
+            // it reads a member of the object (or of the nested record) the
+            // field holds, and a RESULT that cannot carry a reference hands
+            // nothing back — so the receiver's OWN runtime-managed payload (the
+            // record's string) is untouched by the call. §9.7: a record's
+            // reference-typed fields are BORROWS, so the object the field
+            // names is not the receiver's payload at all; §9.4: a chain that
+            // leaves the receiver's value through a class-typed member names
+            // storage in that object — the sound MEDIATING shape.
+            //
+            // The member read must be a STORAGE read of that object (a field,
+            // or an auto-property's storage), so that NO USER CODE runs over
+            // it: a user member's own body runs over what it reaches and may
+            // hand it out or store it — the walk's own discipline (fix
+            // #10729's, for the built-in string surface).
+            //
+            // The field read ITSELF stays the conservative ESCAPE below:
+            // handing the field's reference out (`return this.B;`) is not a
+            // read THROUGH it.
+            if (receiverCompositeFieldReadThroughIsRead(m)) return;
             if (const sema::TypeRef* t = storageReadType(m)) {
                 if (isScalar(t)) return;
                 escaped = true;
@@ -26264,6 +26343,31 @@ struct ValueParamEscapeWalker {
                 if (!receiverRead && lambdaDepth == 0 && trackReceiver &&
                     builtinStringFieldCallIsRead(*c, m))
                     receiverRead = true;
+                // fix #10678 (§9.4 "Value receivers are borrows" / §28.9 /
+                // §28.3, v0.361): the RECEIVER mode — a member CALL on the
+                // receiver (`this.M(...)`) is a READ of the receiver when the
+                // member's OWN body leaves no unowned alias of the receiver's
+                // payload behind (`receiverMethodNonEscaping` — the very
+                // verdict the BARE sibling call reads, fix #9682): the call
+                // runs the member with the SAME borrowed `this`, so it leaves
+                // an unowned alias of the payload iff the member does.
+                //
+                // Without this the walk fell through to the receiver itself
+                // (`expr(this)`), and `this` IS an ESCAPE in the receiver
+                // mode: so a computed property whose getter calls a sibling
+                // method (`get => this.Len() * 2;`) read as a hand-out, and
+                // the CALLER's scope-end release of a record local passed BY
+                // VALUE to that member call was never armed (issue #10678:
+                // 7327 B / 402 allocations over 201 iterations).
+                if (!receiverRead && trackReceiver && lambdaDepth == 0 &&
+                    receiverLambdaNest == 0 && receiverMethodNonEscaping &&
+                    isTarget(m->target.get())) {
+                    auto* ms = dynamic_cast<const sema::MethodSymbol*>(
+                        ctx.exprSymbol(*m));
+                    receiverRead =
+                        ms && isValueShapedMethodSymbolOf(ms, receiverOwner) &&
+                        receiverMethodNonEscaping(ms);
+                }
                 if (!receiverRead) expr(m->target.get());
             } else {
                 // A BARE callee is walked like any other bare name: in the
