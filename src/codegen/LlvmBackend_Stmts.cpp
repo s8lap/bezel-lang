@@ -14792,7 +14792,7 @@ bool Emitter::lowerIEnumerableBuiltinFor(const ast::ForStmt& fs) {
         if (elemTy->isIntegerTy(32) || elemTy->isFloatTy()) esz = 4;
         else if (elemTy->isIntegerTy(1) || elemTy->isIntegerTy(8)) esz = 1;
         else if (elemTy->isIntegerTy(16)) esz = 2;
-        else if (elemTy->isStructTy())
+        else if (elemTy->isStructTy() || elemTy->isArrayTy())  // #10776
             esz = (int64_t)module_->getDataLayout().getTypeAllocSize(elemTy);
         // fix #8363 (stdlib §4.10 / §4.18, v0.355): the ERASED slot's backing
         // is NOT necessarily an ARRAY.

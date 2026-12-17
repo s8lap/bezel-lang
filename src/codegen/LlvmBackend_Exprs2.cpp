@@ -11218,7 +11218,10 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                     if (et->isIntegerTy(32) || et->isFloatTy()) elemSize = 4;
                     else if (et->isIntegerTy(1) || et->isIntegerTy(8)) elemSize = 1;
                     else if (et->isIntegerTy(16)) elemSize = 2;
-                    else if (et->isStructTy())
+                    // An inline-array element (`[N]T`, an LLVM `[N x T]`)
+                    // strides by its own allocation size, as collectionElemSize
+                    // does (fix #10776, §15.1.2 / stdlib §4.4, v0.362).
+                    else if (et->isStructTy() || et->isArrayTy())
                         elemSize = (int64_t)module_->getDataLayout().getTypeAllocSize(et);
                     else elemSize = 8;  // ptr, i64, double
                 }

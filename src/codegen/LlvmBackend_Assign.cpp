@@ -14774,7 +14774,7 @@ llvm::Value* Emitter::drainLazyPipelineToOwnedIEnumerable(
     if (et->isIntegerTy(32) || et->isFloatTy()) esz = 4;
     else if (et->isIntegerTy(1) || et->isIntegerTy(8)) esz = 1;
     else if (et->isIntegerTy(16)) esz = 2;
-    else if (et->isStructTy())
+    else if (et->isStructTy() || et->isArrayTy())  // #10776: `[N]T` element
         esz = (int64_t)module_->getDataLayout().getTypeAllocSize(et);
     // F5 #4694 fix-forward (stdlib §5, §29.11, v0.360): the snapshot OUTLIVES
     // the frame it drains (it is the value `return g;` hands the caller, whose
@@ -14995,7 +14995,7 @@ llvm::Value* Emitter::wrapLazyFrameAsSingleUseIEnumerable(
     if (et->isIntegerTy(32) || et->isFloatTy()) esz = 4;
     else if (et->isIntegerTy(1) || et->isIntegerTy(8)) esz = 1;
     else if (et->isIntegerTy(16)) esz = 2;
-    else if (et->isStructTy())
+    else if (et->isStructTy() || et->isArrayTy())  // #10776: `[N]T` element
         esz = (int64_t)module_->getDataLayout().getTypeAllocSize(et);
     // Element-name key shared with the sibling wraps so every call site with the
     // same element T mints ONE set of functions/vtables (#3570 / #3419 grid).
@@ -16046,7 +16046,7 @@ Emitter::ArrEnumMachinery Emitter::ensureArrayEnumMachinery(llvm::Type* elemTy) 
     if (elemTy->isIntegerTy(32) || elemTy->isFloatTy()) esz = 4;
     else if (elemTy->isIntegerTy(1) || elemTy->isIntegerTy(8)) esz = 1;
     else if (elemTy->isIntegerTy(16)) esz = 2;
-    else if (elemTy->isStructTy())
+    else if (elemTy->isStructTy() || elemTy->isArrayTy())  // #10776: `[N]T`
         esz = (int64_t)module_->getDataLayout().getTypeAllocSize(elemTy);
     else esz = 8;
 
@@ -16283,7 +16283,7 @@ Emitter::ArrEnumMachinery Emitter::ensureStackEnumMachinery(llvm::Type* elemTy) 
     if (elemTy->isIntegerTy(32) || elemTy->isFloatTy()) esz = 4;
     else if (elemTy->isIntegerTy(1) || elemTy->isIntegerTy(8)) esz = 1;
     else if (elemTy->isIntegerTy(16)) esz = 2;
-    else if (elemTy->isStructTy())
+    else if (elemTy->isStructTy() || elemTy->isArrayTy())  // #10776: `[N]T`
         esz = (int64_t)module_->getDataLayout().getTypeAllocSize(elemTy);
     else esz = 8;
 

@@ -3213,7 +3213,8 @@ llvm::Value* Emitter::materializeVtableIEnumerableToArray(
     if (elemTy->isIntegerTy(32) || elemTy->isFloatTy()) esz = 4;
     else if (elemTy->isIntegerTy(1) || elemTy->isIntegerTy(8)) esz = 1;
     else if (elemTy->isIntegerTy(16)) esz = 2;
-    else if (elemTy->isStructTy()) esz = (int64_t)dl.getTypeAllocSize(elemTy);
+    else if (elemTy->isStructTy() || elemTy->isArrayTy())  // #10776: `[N]T`
+        esz = (int64_t)dl.getTypeAllocSize(elemTy);
 
     // 1. GetEnumerator (slot 4): a fresh, independent enumerator over the source.
     llvm::Value* srcVt = builder_.CreateLoad(ptrTy(), srcObj);
