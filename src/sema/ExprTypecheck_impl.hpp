@@ -4482,6 +4482,32 @@ private:
     void validateCaseArms(const std::vector<ast::CaseArm>& arms,
                           const TypeRef* scrutTy);
 
+    // fix #10756 (§19.3, §5.1, §7.4, §22.6, v0.361): a COMPARING PATTERN's
+    // OPERAND — a range pattern's bound (`0..n`) or a relational pattern's
+    // operand (`> n`) — is READ AT THE SCRUTINEE'S TYPE (§19.3), so it must
+    // CONVERT to that type under §5.1. §19.3, verbatim: "each written bound
+    // converts to the scrutinee's type under §5.1 (a constant by its value,
+    // and a bound that does not is a compile error at the pattern — a pattern
+    // has no fallback to the bounds' own type, since it converts its scrutinee
+    // to nothing)".
+    //
+    // §5.1 lifts an implicit conversion to the NULLABLE forms only ("`S?`
+    // implicitly converts to `T?` whenever `S` implicitly converts to `T`"), so
+    // `int?` NEVER converts to `int`: an operand that is still NULLABLE is a
+    // compile error AT THE PATTERN. A §7.4-NARROWED read IS of its
+    // non-nullable type at that position (§22.6: "a read of a binding §7.4 has
+    // narrowed non-null is of its non-nullable type"), so a narrowed `int?`
+    // operand CONVERTS and is admitted — and it must be PUBLISHED, so codegen's
+    // shared #6674 unwrap extracts the payload of the `{i8 hasValue; T}`
+    // carrier the read still loads.
+    //
+    // Called from BOTH `case` handlers (the CaseExpr arm in
+    // ExprTypecheck_Exprs.cpp and the CaseStmt arm in ExprTypecheck.cpp) after
+    // the arm's operands have been VISITED (so each operand carries a recorded
+    // type). Two call sites, one implementation, so the two spellings of
+    // `case` cannot drift.
+    void checkComparingPatternOperands(const ast::Pattern* pat);
+
     // ── §19.3 (v0.334, #5870) *Move-only payload bindings across a write
     // point* ──────────────────────────────────────────────────────────────────
     //

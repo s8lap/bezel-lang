@@ -23168,6 +23168,16 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                     }
                 }
             }
+            // fix #10756 (§19.3, §5.1, §7.4, §22.6, v0.361): a comparing
+            // pattern's OPERAND — a range pattern's bound, a relational
+            // pattern's operand — is read at the SCRUTINEE's type, so it must
+            // convert to it under §5.1; a §7.4-narrowed operand is of its
+            // non-nullable type there and is PUBLISHED so codegen extracts the
+            // payload of the carrier the read still loads. Every operand of
+            // this arm has been VISITED above, so each carries a recorded
+            // type. The CaseStmt arm in ExprTypecheck.cpp calls the SAME
+            // helper at the same point.
+            checkComparingPatternOperands(arm.pattern.get());
             // §19.3 (#1847): a top-level bare-identifier pattern must be a type
             // test, a named constant, or an enum constant; reject one that
             // resolves to a runtime value or an unresolved name — otherwise

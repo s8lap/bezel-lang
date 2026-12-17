@@ -24770,6 +24770,96 @@ void ExprTC::validateCaseArms(const std::vector<ast::CaseArm>& arms,
     }
 }
 
+// fix #10756 (§19.3, §5.1, §7.4, §22.6, v0.361): a COMPARING PATTERN's
+// OPERAND — a range pattern's bound (`0..n`) or a relational pattern's
+// operand (`> n`) — is READ AT THE SCRUTINEE'S TYPE (§19.3), so it must
+// CONVERT to that type under §5.1.
+//
+// §19.3, verbatim (Inclusive and exclusive ranges): "A range pattern's bounds
+// are read at the scrutinee's type … over an integer or `char` scrutinee each
+// written bound converts to the scrutinee's type under §5.1 (a constant by
+// its value, and a bound that does not is a compile error at the pattern — a
+// pattern has no fallback to the bounds' own type, since it converts its
+// scrutinee to nothing)"; the relational pattern's operand is read the same
+// way ("Compares the scrutinee against the right-hand operand, under the
+// intrinsic ordering of the scrutinee's type").
+//
+// §5.1 lifts an implicit conversion to the NULLABLE forms only ("`S?`
+// implicitly converts to `T?` whenever `S` implicitly converts to `T`"), so
+// `int?` NEVER converts to `int`: an operand that is still NULLABLE is a
+// compile error AT THE PATTERN. §7.3: `null` is a §7.3 error at a
+// non-nullable target, so the `null` literal reaches the same refusal.
+//
+// A §7.4-NARROWED read IS of its non-nullable type at that position (§22.6:
+// "a read of a binding §7.4 has narrowed non-null is of its non-nullable
+// type"), so a narrowed `int?` operand CONVERTS (identity, over an `int`
+// scrutinee) and is admitted.
+//
+// THE DEFECT (MEASURED on r30-c1 @ 245fe4a20, `build/bezelc` rebuilt from it):
+//
+//   case x of 0..n => …   (n a §7.4-NARROWED `int?`)
+//       Both operands to ICmp instruction are not of the same type!
+//         %10 = icmp sle i32 %7, { i8, i32 } %9
+//       bezelc: codegen error: IR verification failed
+//   case x of 0..n => …   (n an UN-narrowed `int?`)   → the same ICE
+//   case x of > n  => …   (both spellings)           → the same ICE
+//
+// A pattern's operands are visited as ORDINARY EXPRESSIONS (the arm walk
+// visits `rng->lo` / `rng->hi` / `rp->expr` one by one), so the `RangeExpr`
+// arm of `visitChildren` — where #9440's publish and §7 gate live for a range
+// LITERAL's endpoint — never runs for them: the narrowed read was never
+// PUBLISHED (`SemaContext::markNarrowedValueRead`), so codegen's shared #6674
+// unwrap never extracted the payload of the `{i8 hasValue; int}` carrier, and
+// the carrier reached the ICmp.
+//
+// THE FIX is #9440's own three steps, applied at the pattern's operand: read
+// the type AFTER §7.4 narrowing, PUBLISH the narrowed read (so the shared
+// #6674 unwrap extracts the payload for every consumer at once), and refuse an
+// operand that is still nullable (§19.3 + §5.1 + §7.3 + §7.4).
+void ExprTC::checkComparingPatternOperands(const ast::Pattern* pat) {
+    if (!pat) return;
+    auto checkOne = [&](const ast::Expr* operand, const char* what) {
+        if (!operand) return;
+        TypeRef* dt = ctx_.exprType(*operand);
+        if (!dt || !dt->nullable) return;
+        if (isNarrowedNonNullRead(operand)) {
+            // §22.6 + §7.4: admitted — and PUBLISHED, so the shared #6674
+            // unwrap extracts the payload of the `{i8 hasValue; T}` carrier
+            // the read still loads.
+            publishNarrowedBuiltinArg(operand);
+            return;
+        }
+        // §19.3 + §5.1 + §7.3: still nullable → a compile error at the
+        // pattern (never an ICE in codegen).
+        ctx_.diagnostics().report(
+            Severity::Error, operand->span.begin,
+            std::string(what) +
+                " is nullable, but a `case` pattern's operand is read at the "
+                "scrutinee's type (\xc2\xa7""19.3) and `T?` does not implicitly "
+                "convert to `T` (\xc2\xa7""5.1: a conversion lifts only to the "
+                "nullable forms) \xe2\x80\x94 narrow it first (`x <> null and "
+                "\xe2\x80\xa6` (\xc2\xa7""7.4), `??` (\xc2\xa7""7.7), or `!` "
+                "(\xc2\xa7""7.8))");
+    };
+    if (auto* rp = dynamic_cast<const ast::RangePattern*>(pat)) {
+        if (auto* rng =
+                dynamic_cast<const ast::RangeExpr*>(rp->rangeExpr.get())) {
+            checkOne(rng->lo.get(), "the low bound of the range pattern");
+            checkOne(rng->hi.get(), "the high bound of the range pattern");
+        }
+        return;
+    }
+    if (auto* relp = dynamic_cast<const ast::RelOpPattern*>(pat)) {
+        checkOne(relp->expr.get(), "the operand of the relational pattern");
+        return;
+    }
+    // §19.3 (v0.183, #1584): an alternative list's members are comparing
+    // patterns of the same kinds — the same rule applies to each.
+    if (auto* ap = dynamic_cast<const ast::AltPattern*>(pat))
+        for (const auto& m : ap->members)
+            checkComparingPatternOperands(m.get());
+}
+
 // §19.3 (v0.167, #1371): recurse through a pattern and, for every `|`
 // alternatives ConstantPattern (two or more members), reject a member that
 // names a TYPE. Per-slot alternatives are reached through DestructuringPattern
@@ -39569,6 +39659,16 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
                     }
                 }
             }
+            // fix #10756 (§19.3, §5.1, §7.4, §22.6, v0.361): a comparing
+            // pattern's OPERAND — a range pattern's bound, a relational
+            // pattern's operand — is read at the SCRUTINEE's type, so it must
+            // convert to it under §5.1; a §7.4-narrowed operand is of its
+            // non-nullable type there and is PUBLISHED so codegen extracts the
+            // payload of the carrier the read still loads. Every operand of
+            // this arm has been VISITED above, so each carries a recorded
+            // type. The CaseExpr arm in ExprTypecheck_Exprs.cpp calls the SAME
+            // helper at the same point.
+            checkComparingPatternOperands(arm.pattern.get());
             // §19.3 (#1847): a top-level bare-identifier pattern must be a type
             // test, a named constant, or an enum constant; reject one that
             // resolves to a runtime value or an unresolved name (codegen would
