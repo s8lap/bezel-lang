@@ -1,6 +1,6 @@
 # Bezel: Revision Changelog
 
-**Companion to the Bezel Language Specification, v0.361 — November 2026**
+**Companion to the Bezel Language Specification, v0.362 — December 2026**
 
 This document is the single narrative history of the normative Bezel documents — the language specification, the standard library specification, and the design rationale. One entry per revision, oldest first. Entries are normative for migration (each records what a revision made newly rejected, newly defined, newly warned, or doc-only) but are not part of the language definition: the current rule on any point is always the latest text of the specification itself, never an old entry here.
 
@@ -16677,5 +16677,69 @@ Guide pins stay at v0.359: a caveat line is not an idiom change (spec-change pro
 - A cached `TypeInitializationException` touched from two domains would need the "raise ended" state of #8640 to be cross-domain. That question predates this revision and is noted on the #8640 tracker.
 
 **Checks.** `scripts/check_docs.sh` (all phases), `check_proposals.sh`, `build_book.py --check`, `check_src_citations.py`, `gen_editor_grammars.py --check`, `corpus.py lint --strict` (8,239 cases) and `corpus.py check`, the harness unit tests (171), and `check_commit_trailers.py --strict`.
+
+---
+
+### v0.362 changelog (v0.361 → v0.362)
+
+**Proposal 0216 graduates, with four clarifications already ruled on their issues (2026-12-17).** At the owner's direction. Proposal 0216 was accepted on 2026-11-26 with every recommended answer; it lands here as a ruling-class landing of the accepted design (spec-change process §2, §6). The four clarifications were each ruled under the owner's delegation on their issues, and each restates what the text already implies. Nothing else changes.
+
+**#9219, a runtime-managed value is not reclaimed while a live location refers to it** (ruling: graduation of design change [0216](proposals/0216-runtime-managed-values-held-where-stored.md); spec K1.6, K4.1, §28.2, §28.3.4, §28.3.8 clause 3, §28.9 *Held while referenced* (new), §28.11 (one paragraph, one clause), §30.14 (note); rationale §4; Guide 01 §3).
+- *Decided.* A runtime-managed value is not reclaimed while any live location refers to it, whatever the location's declared type. This covers a box, and a `string`, `Type` or function value converted to `Object` or to an interface type it implements. The borrow classification of an `Object` or interface location bounds the class instances it may hold. A read through a location that has itself ended stays that holder's case. The two sentences that named K4.1's flag as the safety net for a trust-admitted store now say so for a class instance; a box needs none. The guarantee is about safety only: cycles among runtime-managed values may leak. Its cost, an occupant test at stores into and releases of `Object` and interface locations in every build, is accepted (0216 Q4).
+- *Declined.* A checked-mode released flag on boxes: it needs a box release point and faults `a.Add(i)` at `Array<Object>`. Narrowing the sentences with a box residual recorded with no backstop: undefined behaviour in the default build. Rejecting the store: which value a location holds is a per-slot run-time fact, as the v0.327 inline-array-slot decline records. The three `DECLINED.md` rows were added at acceptance.
+- *Why.* It is the only option under which every shape the text already admits has a meaning (`a.Add(ih)`, `a.Add(i)` at `Array<Object>`, an `Array<Object>` literal, a box at a `scoped` parameter), it is what §9.7, §26.7 and §28.11's copy-out cell already state at runtime-managed declared types, and proposal 0212's stage 3 relies on it at `Object` and interface positions.
+- *Composition with proposal 0212.* §28.3.8 clause 3's new sentence and §28.11's *Storing a borrow* clause land now. 0212's stage 3 replaces both clauses and carries them over (0212 §8.15).
+- *Guide 01 §3.* 0216 §6.11's anchor sentence no longer exists after the guide's 2026-12-08 readability rewrite. The same content is inserted after the rewritten stored-reference sentence, in the guide's plain style. The guide's pin stays at v0.359: one added sentence is not an idiom change (spec-change process §5 item 5).
+
+**#10006, an `as` result at a function type** (clarification; spec §17.4 *Type tests and ownership*).
+- *Decided.* When the target of `as` is a function type, which is runtime-managed, the result carries no ownership borrow. A function value's source set is §28.3 *Provenance* clause 5's: the empty set when it is narrowed from `Object` or from a bare type parameter. So `q.Enqueue((o as Fn)!)` and the same store through `var g := o as Fn` are both admitted.
+- *Declined.* Reading §17.4's "a borrow with the same source as `x`" as binding a function-typed result. That sentence is about an ownership-bearing result, and clause 5 is the specific rule for a function value's set.
+
+**#9959, `HasMoreElements()` inside a JSON object** (clarification; stdlib §2.14 and §2.15, spec §9.8).
+- *Decided.* `HasMoreElements()` answers for the innermost open container, object or array, in every format. A JSON consumer reads an object with `HasMoreElements()` and `ReadFieldName()`, and `ReadFieldName()` at the closing `}` raises `SerializationException` naming the construct. No member is added.
+- *Declined.* An array-only probe that raises inside an object: it leaves a JSON object of unknown fields unreadable, against §2.14's "for count = -1 streaming formats" and the binary format's stated object answer.
+
+**#10073, phase 2 of type-argument inference visits each lambda once** (clarification; spec §14.5).
+- *Decided.* Phase 2 is one left-to-right pass. A lambda whose parameter positions are open at its turn is not revisited, and the phase's closing failure sentence applies to it. "Argument order" is call-site textual order, named arguments included, as §22.5's evaluation order.
+- *Declined.* A check after the whole pass, which would type an earlier lambda from a later one's binding. That is a fixpoint revisit the text never states, and adding it would be a design change.
+
+**#10760, `x!` over a value type is a value** (clarification; spec §17.8).
+- *Decided.* Over a value type, `x!` is a value, not a location. For a nullable value-typed `c`, `c!.F` is not assignable, and `ref c!.F` or `out c!.F` is a compile error under §22.3's assignable-location rule; §7.4's storage rule is stated for a narrowed `c`, which `!` does not establish. The remedies are the copy-out spelling (`var p: B := c!; Mut(ref p.F); c := p;`) and narrowing first.
+- *Declined.* Reading `c!.F` as naming `c`'s storage: even so, §7.4 rejects such a chain at a `ref` or `out` position.
+
+**Documents touched.**
+- **Spec:** K1.6, K4.1, §28.2, §28.3.4, §28.3.8, §28.9, §28.11, §30.14 (#9219); §9.8 (#9959); §14.5 (#10073); §17.4 (#10006); §17.8 (#10760).
+- **Standard library:** §2.14 and §2.15 (#9959).
+- **Rationale:** §4 (#9219).
+- **Guide 01:** §3 (#9219).
+- **Code-generation reference** (pins to v0.362): no rule edit. 0216 §6.9 gives the reasons.
+- **Proposals:** 0216's status is `graduated-v0.362`, and its index row moves to *Graduated*.
+
+**Migration.**
+
+  *Newly rejected:* none, except that #10760 makes explicit that `ref c!.F` and `out c!.F` over a nullable value-typed local or parameter are rejected (§17.8), as §22.3 and §7.4 already required. `c!.F := v` is not an assignable location either.
+
+  *Newly defined:* a box, or a `string`, `Type` or function value, stored at an `Object` or interface field, slot or local, stays alive while that location is live (§28.9 *Held while referenced*). A program that reads it back after its first holder is gone had no stated meaning and now has the one it reads as having.
+
+  *Doc-only:* the #10006, #9959 and #10073 clarifications, which restate existing semantics.
+
+  *Spec-ahead-of-impl:*
+  - #9219 (0216): the compiler leaks, or frees early, a box at an `Object` or interface location. The borrowing collections take no hold at such element types, and some `Object`/interface fields are excluded by the field pre-pass. 0216 §9 orders the implementation.
+  - #9959: `JsonDeserializer.HasMoreElements()` does not answer for an open object, and `ReadFieldName()` at `}` does not raise the named diagnostic.
+  - #10073: phase 2 does not report a lambda open at its turn (the one remaining shape is #10444).
+  - #10760: `ref c!.F` is admitted, and the write lands in a temporary.
+  - #10006: the direct `q.Enqueue((o as Fn)!)` spelling is rejected.
+
+  *Rule corpus* (11,769 → 11,783 cases; none flipped):
+  - #9219: `s28_9_2161`–`2164` and `s28_11_2161`–`2163`. `s28_9_2161` and `s28_11_2163` flip to `reject` at proposal 0212's stage 3.
+  - #10006: `s17_4_0914`.
+  - #9959: `l2_15_9959` and `l2_15_9960`. The JSON reader takes a `string`, so no standard input is needed.
+  - #10073: `s14_5_9950` (the issue's repro) and `s14_5_9951` (the named reversal). The admitting twins already exist (`s14_5_8901`–`8920`).
+  - #10760: `s17_8_9816` and its copy-out twin `s17_8_9817`.
+  - The new cases are unclassified.
+
+  *Doc-example corpus:* not regenerated (#1380).
+
+**Checks.** `scripts/check_docs.sh` (all phases), `check_proposals.sh`, `build_book.py --check`, `check_src_citations.py`, `gen_editor_grammars.py --check`, `corpus.py lint --strict` (11,783 cases) and `corpus.py check`, and `check_commit_trailers.py --strict`.
 
 ---
