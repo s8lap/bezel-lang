@@ -16717,24 +16717,21 @@ Guide pins stay at v0.359: a caveat line is not an idiom change (spec-change pro
 
 **Migration.**
 
-  *Newly rejected:* none, except that #10760 makes explicit that `ref c!.F` and `out c!.F` over a nullable value-typed local or parameter are rejected (§17.8), as §22.3 and §7.4 already required. `c!.F := v` is not an assignable location either.
+  *Newly rejected:* none. #10760 states explicitly that over a nullable value-typed `c`, `ref c!.F`, `out c!.F` and the store `c!.F := v` are compile errors (§17.8); §22.3 and §7.4 already required it, so no verdict in the text changes (the compiler's admission is under *Spec-ahead-of-impl*).
 
   *Newly defined:* a box, or a `string`, `Type` or function value, stored at an `Object` or interface field, slot or local, stays alive while that location is live (§28.9 *Held while referenced*). A program that reads it back after its first holder is gone had no stated meaning and now has the one it reads as having.
 
-  *Doc-only:* the #10006, #9959 and #10073 clarifications, which restate existing semantics.
+  *Doc-only:* the #10006, #9959, #10073 and #10760 clarifications, which restate existing semantics; #10006, #9959 and #10073 are already implemented (`021d814ad`, `fcd7bd848`, `be4b7d7f`/`867d56b7`, and #10444's `c07ce371`).
 
   *Spec-ahead-of-impl:*
   - #9219 (0216): the compiler leaks, or frees early, a box at an `Object` or interface location. The borrowing collections take no hold at such element types, and some `Object`/interface fields are excluded by the field pre-pass. 0216 §9 orders the implementation.
-  - #9959: `JsonDeserializer.HasMoreElements()` does not answer for an open object, and `ReadFieldName()` at `}` does not raise the named diagnostic.
-  - #10073: phase 2 does not report a lambda open at its turn (the one remaining shape is #10444).
-  - #10760: `ref c!.F` is admitted, and the write lands in a temporary.
-  - #10006: the direct `q.Enqueue((o as Fn)!)` spelling is rejected.
+  - #10760: `ref c!.F`, `out c!.F` and the store `c!.F := v` over a nullable value-typed `c` are admitted, and the write lands in a temporary.
 
   *Rule corpus* (11,769 → 11,783 cases; none flipped):
   - #9219: `s28_9_2161`–`2164` and `s28_11_2161`–`2163`. `s28_9_2161` and `s28_11_2163` flip to `reject` at proposal 0212's stage 3.
   - #10006: `s17_4_0914`.
   - #9959: `l2_15_9959` and `l2_15_9960`. The JSON reader takes a `string`, so no standard input is needed.
-  - #10073: `s14_5_9950` (the issue's repro) and `s14_5_9951` (the named reversal). The admitting twins already exist (`s14_5_8901`–`8920`).
+  - #10073: `s14_5_9950` (the issue's repro) and `s14_5_9951` (the named reversal). The admitting twins already exist as the `run` rows among `s14_5_8901`–`8920`.
   - #10760: `s17_8_9816` and its copy-out twin `s17_8_9817`.
   - The new cases are unclassified.
 

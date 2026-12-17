@@ -3,8 +3,8 @@
 //! section: 17.4
 //! title: a function value narrowed by as from a per-iteration holder's Object field outlives it in a Queue
 //! rule: Where the target is a function type, which is runtime-managed, the result carries no ownership
-//!   borrow: … its source set is the one §28.3's Provenance clause 5 gives it, the empty set when it is
-//!   narrowed from `Object` or from a bare type parameter.
+//!   borrow: … its source set is the one §28.3's Provenance clauses give it — by clause 5, the empty set
+//!   when it is narrowed from `Object` or from a bare type parameter.
 //! cites: 28.3, 28.9
 //! expect: run
 //! stdout: 400
