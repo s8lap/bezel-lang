@@ -29528,18 +29528,111 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         // A member the §2.14 surface does not declare is not
                         // this member's call: the closed-surface refusal
                         // (§26.5 rule 2) owns that answer.
-                        if (am && am->param != PrimitiveType::None &&
-                            ce.args.size() == 1 && ce.args[0].value) {
-                            const ast::Expr* argExpr = ce.args[0].value.get();
-                            TypeRef* argTy = ctx_.exprType(*argExpr);
-                            TypeRef* paramTy =
-                                ctx_.primitiveTypeRef(am->param);
-                            checkAssignable(
-                                argTy, paramTy, argExpr->span.begin,
-                                std::string("argument `") +
-                                    std::string(am->paramName) +
-                                    "` to call to `" + std::string(m) + "`",
-                                argExpr);
+                        if (am) {
+                            // fix #10770 (§22.5, stdlib §2.14, v0.362): the
+                            // §22.5 BINDING of the agent call's arguments to
+                            // the §2.14 surface member's DECLARED parameter
+                            // list — the one thing this call site never did.
+                            //
+                            // THE DEFECT.  The built-in agent interfaces carry
+                            // NO user `TypeDecl` (the very reason the §5.1
+                            // check above exists at all), so this call site
+                            // has no `MethodSymbol`, no `ast::Param` list and
+                            // no `checkCallArity` — and §22.5's BINDING never
+                            // ran here.  The call's ARITY was therefore never
+                            // checked: `s.WriteString(c, c)` bound NO
+                            // parameter, and the backend's own lowering
+                            // (`lowerAgentSurfaceCall`,
+                            // src/codegen/LlvmBackend_Serialization.cpp)
+                            // declines a call whose arity is not the §2.14
+                            // one — so the call was DROPPED, silently, and
+                            // the member NEVER RAN.  MEASURED on the base
+                            // (r30-c1 = 34f759066): `var s: ISerializer :=
+                            // new MySer(); s.WriteString(c, c);` compiles
+                            // clean (rc=0), the program prints "done" and
+                            // NOT the member's own output, and the same
+                            // mistake at the DIRECT path is REFUSED.
+                            //
+                            // THE SIBLING PATHS REFUSE IT, and the refusal is
+                            // the rule this path was missing: the DIRECT path
+                            // (the same call on the concrete implementing
+                            // class) and the ORDINARY-INTERFACE path (a user
+                            // interface) both run the SHARED §22.5 binder and
+                            // say
+                            //
+                            //     call to `WriteString` supplies 2
+                            //     argument(s) but the parameter list has 1
+                            //     (§22.5)
+                            //
+                            // ⇒ THE SAME CALL MUST BE REFUSED ON ALL THREE,
+                            // WITH THE SAME SENTENCE — §22.5's rule is the
+                            // binder's, not a path's.
+                            //
+                            // THE BINDER IS THE SHARED ONE,
+                            // `ExprTC::bindArgsToParams`, over the SAME
+                            // `FormalsView` the built-in path uses
+                            // (`FormalsView::ofNames`), so the diagnostic is
+                            // the shared binder's own wording — the sibling
+                            // paths' sentence, byte for byte.  The parameter
+                            // NAMES come from the shared §2.14 surface table
+                            // (`sema/AgentSurface.hpp`), the SAME table the
+                            // §5.1 check below and the backend's §11.2
+                            // conformance check read, so the arity, the
+                            // names and the §5.1 types cannot drift.
+                            //
+                            // A NAMED argument is NOT bound here: the
+                            // built-in named-argument refusal (#3398's
+                            // `checkBuiltinNamedArgs`) already rejects a
+                            // named argument at a built-in member — the
+                            // compiler carries no parameter names for it —
+                            // and it runs on the same call.  Binding the name
+                            // here would report a SECOND diagnostic at the
+                            // same location for the same mistake, so this
+                            // check claims the POSITIONAL shape, which is the
+                            // shape the defect is about.
+                            bool namedArg = false;
+                            for (const auto& a : ce.args)
+                                if (!a.name.empty()) {
+                                    namedArg = true;
+                                    break;
+                                }
+                            // The §2.14 surface member's DECLARED parameter
+                            // list: ONE parameter for a write member, NONE
+                            // for a read member (stdlib §2.14), and no
+                            // default on either (§22.5: "Every parameter that
+                            // declares no default must be bound").
+                            std::vector<std::string_view> names;
+                            if (am->param != PrimitiveType::None)
+                                names.push_back(am->paramName);
+                            bool bound = true;
+                            if (!namedArg) {
+                                BindResult ab = bindArgsToParams(
+                                    sema::FormalsView::ofNames(names,
+                                                               names.size()),
+                                    ce.args, ce.span.begin,
+                                    std::string("call to `") + std::string(m) +
+                                        "`",
+                                    /*emit=*/true);
+                                bound = ab.ok;
+                            }
+                            // The §5.1 check runs only on a call that BOUND:
+                            // a call the binder refused is already reported,
+                            // and the sibling path
+                            // (`checkArgsAgainstParams`) stops there too — no
+                            // cascade.
+                            if (bound && am->param != PrimitiveType::None &&
+                                ce.args.size() == 1 && ce.args[0].value) {
+                                const ast::Expr* argExpr = ce.args[0].value.get();
+                                TypeRef* argTy = ctx_.exprType(*argExpr);
+                                TypeRef* paramTy =
+                                    ctx_.primitiveTypeRef(am->param);
+                                checkAssignable(
+                                    argTy, paramTy, argExpr->span.begin,
+                                    std::string("argument `") +
+                                        std::string(am->paramName) +
+                                        "` to call to `" + std::string(m) + "`",
+                                    argExpr);
+                            }
                         }
                     }
 
