@@ -15171,9 +15171,22 @@ private:
     // message naming the clause kind, the enclosing type, and the member.
     // Source-text-in-message is deferred (recorded decision; the message
     // carries kind + qualified member name for this slice).
+    //
+    // fix #10747 (§22.16 rule 1, v0.361): `rootMember`, when given, is the
+    // base or interface member the INHERITED `clauses` were declared on; an
+    // identifier bound to one of its parameters is rebound to the
+    // implementation's parameter at the SAME position (names may differ).
     void emitRequiresPrologue(
         const std::vector<const ast::ContractClause*>& clauses,
-        std::string_view typeName, std::string_view memberName);
+        std::string_view typeName, std::string_view memberName,
+        const sema::Symbol* rootMember = nullptr);
+    // fix #10747 (§22.16 rules 1 and 4, v0.361): lower `ms`'s inherited
+    // `requires` clauses (`inheritedRequiresRoots`): one contract root is a
+    // plain prologue; several are the DISJUNCTION over roots of each root's
+    // clause conjunction, a violation when no root is satisfied.
+    void emitInheritedRequiresPrologue(
+        const sema::MethodSymbol* ms, std::string_view typeName,
+        std::string_view memberName);
 
     // §22.16 (v0.203, #2053) Slice 4b: arm the single-exit ensures epilogue
     // for the body about to be emitted. Sets up `ensuresFn_` /

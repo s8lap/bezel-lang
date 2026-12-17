@@ -9070,6 +9070,40 @@ void Resolver::checkObjectSlotOverrideSignature(const MethodSymbol* ms) {
     if (dDecl->returnOwned) err("`owned` return modifier");
 }
 
+// fix #10747 (§22.16 rules 1 and 4, v0.361): record `root`'s `requires`
+// clauses as one CONTRACT ROOT of `impl` -- the implementing or overriding
+// member that "is checked against them wherever the member is reached,
+// directly or by dispatch". `root` is the overridden base member or the
+// implemented interface member; its clauses are read off its LOCAL
+// declaration (an imported root has no AST: its textual records are the
+// cross-module follow-up #6206 names). Idempotent per (impl, root): the
+// interface-obligation walk visits a witness once per conforming type.
+// Rule 4's disjunction is codegen's to lower, so the roots stay separate; the
+// flat `inheritedRequiresClauses` keeps the union its existing readers ask
+// "does this member inherit anything" of.
+static void recordInheritedRequiresRoot(MemberSymbol* impl,
+                                        const MemberSymbol* root) {
+    if (!impl || !root || impl == root) return;
+    for (const auto& r : impl->inheritedRequiresRoots)
+        if (r.rootMember == root) return;
+    // SEAM-DEBT: #3611 contract-clause inheritance -- `MemberSymbol` carries
+    // no clause-shaped field, so the root's clauses are read off its AST.
+    const auto* rootDecl = dynamic_cast<const ast::MethodDecl*>(root->decl);
+    if (!rootDecl) return;
+    MemberSymbol::InheritedRequiresRoot entry;
+    entry.rootMember = root;
+    for (const auto& c : rootDecl->contractClauses)
+        if (c.kind == ast::ContractClause::Kind::Requires)
+            entry.clauses.push_back(&c);
+    if (entry.clauses.empty()) return;
+    for (const auto* c : entry.clauses)
+        if (std::find(impl->inheritedRequiresClauses.begin(),
+                      impl->inheritedRequiresClauses.end(), c) ==
+            impl->inheritedRequiresClauses.end())
+            impl->inheritedRequiresClauses.push_back(c);
+    impl->inheritedRequiresRoots.push_back(std::move(entry));
+}
+
 void Resolver::checkHidingAndOverride() {
     if (!ctx_.module()) return;
     std::vector<TypeSymbol*> classes;
@@ -9594,16 +9628,7 @@ void Resolver::checkHidingAndOverride() {
                     if (dynamic_cast<MethodSymbol*>(ms) &&
                         dynamic_cast<MethodSymbol*>(base))
                         ctx_.recordInterfaceWitness(ms, base, ms);
-                    if (auto* bMD = dynamic_cast<const ast::MethodDecl*>(base->decl)) {
-                        ms->inheritedRequiresClauses.reserve(
-                            ms->inheritedRequiresClauses.size() +
-                            bMD->contractClauses.size());
-                        for (const auto& c : bMD->contractClauses) {
-                            if (c.kind == ast::ContractClause::Kind::Requires) {
-                                ms->inheritedRequiresClauses.push_back(&c);
-                            }
-                        }
-                    }
+                    recordInheritedRequiresRoot(ms, base);
                 }
             } else {
                 ctx_.diagnostics().report(
@@ -11430,6 +11455,17 @@ void Resolver::checkAbstractImplementations() {
                 // is followed by a §11.2 diagnostic, and an unrecorded
                 // obligation leaves the reader on its shape-based answer.
                 if (implMatchesExactly) ctx_.recordInterfaceWitness(t, im, impl);
+                // fix #10747 (§22.16 rules 1 and 4, v0.361): an INTERFACE
+                // member's `requires` clauses bind the implementation the
+                // same way a base member's bind an override (the override
+                // arm of `checkHidingAndOverride`, #3611). Recorded for an
+                // abstract / `closed` conformer too: its member bodies are
+                // compiled like any other. A fallback pick (no full-signature
+                // match) is followed by a §11.2 diagnostic and inherits
+                // nothing.
+                if (implMatchesExactly && obl.iface &&
+                    obl.iface->kind == ast::TypeDeclKind::Interface)
+                    recordInheritedRequiresRoot(impl, im);
                 if (witnessOnly) continue;  // fix #8259: nothing below reports
                 std::unordered_map<std::string_view, const TypeRef*> implSubst;
                 auto csIt = classSubst.find(implClass);

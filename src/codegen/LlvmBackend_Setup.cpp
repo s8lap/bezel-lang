@@ -8034,13 +8034,31 @@ static void rebindInheritedClauseExprs(
     const sema::SemaContext& ctx,
     const ast::Expr* e,
     const std::vector<sema::Symbol*>& overrideParams,
-    std::unordered_map<const ast::IdentifierExpr*, sema::Symbol*>& saved) {
+    std::unordered_map<const ast::IdentifierExpr*, sema::Symbol*>& saved,
+    const std::vector<sema::Symbol*>* rootParams = nullptr) {
     if (!e) return;
     if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(e)) {
         auto it = saved.find(id);
         if (it == saved.end()) {
             sema::Symbol* prev = ctx.exprSymbol(*id);
             saved.emplace(id, prev);
+            // fix #10747 (§22.16 rule 1, v0.361): the clause was declared on
+            // `rootParams`' member, whose parameter names an interface
+            // implementation need not share (§11.2 matches types, not names),
+            // so a root parameter rebinds by POSITION. An identifier that is
+            // not one of the root's parameters (a field, a static, `this`)
+            // keeps its binding.
+            if (rootParams) {
+                for (std::size_t i = 0; i < rootParams->size(); ++i) {
+                    if ((*rootParams)[i] == prev && prev &&
+                        i < overrideParams.size() && overrideParams[i]) {
+                        const_cast<sema::SemaContext&>(ctx).setExprSymbol(
+                            id, overrideParams[i]);
+                        return;
+                    }
+                }
+                return;
+            }
             for (sema::Symbol* p : overrideParams) {
                 if (p && std::string_view(p->name) == id->name) {
                     const_cast<sema::SemaContext&>(ctx).setExprSymbol(id, p);
@@ -8057,40 +8075,40 @@ static void rebindInheritedClauseExprs(
         return;
     }
     if (auto* b = dynamic_cast<const ast::BinaryExpr*>(e)) {
-        rebindInheritedClauseExprs(ctx, b->left.get(), overrideParams, saved);
-        rebindInheritedClauseExprs(ctx, b->right.get(), overrideParams, saved);
+        rebindInheritedClauseExprs(ctx, b->left.get(), overrideParams, saved, rootParams);
+        rebindInheritedClauseExprs(ctx, b->right.get(), overrideParams, saved, rootParams);
         return; }
     if (auto* u = dynamic_cast<const ast::UnaryExpr*>(e)) {
-        rebindInheritedClauseExprs(ctx, u->operand.get(), overrideParams, saved);
+        rebindInheritedClauseExprs(ctx, u->operand.get(), overrideParams, saved, rootParams);
         return; }
     if (auto* c = dynamic_cast<const ast::CallExpr*>(e)) {
-        rebindInheritedClauseExprs(ctx, c->callee.get(), overrideParams, saved);
+        rebindInheritedClauseExprs(ctx, c->callee.get(), overrideParams, saved, rootParams);
         for (auto& a : c->args)
-            rebindInheritedClauseExprs(ctx, a.value.get(), overrideParams, saved);
+            rebindInheritedClauseExprs(ctx, a.value.get(), overrideParams, saved, rootParams);
         return; }
     if (auto* m = dynamic_cast<const ast::MemberAccessExpr*>(e)) {
-        rebindInheritedClauseExprs(ctx, m->target.get(), overrideParams, saved);
+        rebindInheritedClauseExprs(ctx, m->target.get(), overrideParams, saved, rootParams);
         return; }
     if (auto* ix = dynamic_cast<const ast::IndexExpr*>(e)) {
-        rebindInheritedClauseExprs(ctx, ix->target.get(), overrideParams, saved);
+        rebindInheritedClauseExprs(ctx, ix->target.get(), overrideParams, saved, rootParams);
         for (auto& a : ix->indices)
-            rebindInheritedClauseExprs(ctx, a.value.get(), overrideParams, saved);
+            rebindInheritedClauseExprs(ctx, a.value.get(), overrideParams, saved, rootParams);
         return; }
     if (auto* c = dynamic_cast<const ast::ConditionalExpr*>(e)) {
-        rebindInheritedClauseExprs(ctx, c->condition.get(), overrideParams, saved);
-        rebindInheritedClauseExprs(ctx, c->thenValue.get(), overrideParams, saved);
-        rebindInheritedClauseExprs(ctx, c->elseValue.get(), overrideParams, saved);
+        rebindInheritedClauseExprs(ctx, c->condition.get(), overrideParams, saved, rootParams);
+        rebindInheritedClauseExprs(ctx, c->thenValue.get(), overrideParams, saved, rootParams);
+        rebindInheritedClauseExprs(ctx, c->elseValue.get(), overrideParams, saved, rootParams);
         return; }
     if (auto* t = dynamic_cast<const ast::TypeTestExpr*>(e)) {
-        rebindInheritedClauseExprs(ctx, t->operand.get(), overrideParams, saved);
+        rebindInheritedClauseExprs(ctx, t->operand.get(), overrideParams, saved, rootParams);
         return; }
     if (auto* c = dynamic_cast<const ast::NullCondMemberExpr*>(e)) {
-        rebindInheritedClauseExprs(ctx, c->target.get(), overrideParams, saved);
+        rebindInheritedClauseExprs(ctx, c->target.get(), overrideParams, saved, rootParams);
         return; }
     if (auto* c = dynamic_cast<const ast::NullCondCallExpr*>(e)) {
-        rebindInheritedClauseExprs(ctx, c->callee.get(), overrideParams, saved);
+        rebindInheritedClauseExprs(ctx, c->callee.get(), overrideParams, saved, rootParams);
         for (auto& a : c->args)
-            rebindInheritedClauseExprs(ctx, a.value.get(), overrideParams, saved);
+            rebindInheritedClauseExprs(ctx, a.value.get(), overrideParams, saved, rootParams);
         return; }
     // Leaf literal expressions (IntegerLiteralExpr, BoolLiteralExpr, StringLiteralExpr,
     // NullLiteralExpr, CharLiteralExpr, etc.) and unbound forms (LambdaExpr, NewExpr,
@@ -8107,7 +8125,8 @@ static void rebindInheritedClauseExprs(
 
 void Emitter::emitRequiresPrologue(
     const std::vector<const ast::ContractClause*>& clauses,
-    std::string_view typeName, std::string_view memberName) {
+    std::string_view typeName, std::string_view memberName,
+    const sema::Symbol* rootMember) {
     // fix #3611 (§22.16 / §12.1, v0.286): see `rebindInheritedClauseExprs`
     // above for the rationale. Walk every clause's expression (LOCAL or
     // INHERITED — the rebind is a no-op for local clauses whose IdentifierExprs
@@ -8125,10 +8144,13 @@ void Emitter::emitRequiresPrologue(
         for (auto* p : currentMethod_->params) overrideParams.push_back(p);
     }
     std::unordered_map<const ast::IdentifierExpr*, sema::Symbol*> savedRebinds;
+    const std::vector<sema::Symbol*>* rootParams = nullptr;
+    if (auto* rm = dynamic_cast<const sema::MethodSymbol*>(rootMember))
+        rootParams = &rm->params;
     for (const auto* c : clauses) {
         if (c && c->expr) {
             rebindInheritedClauseExprs(ctx_, c->expr.get(), overrideParams,
-                                       savedRebinds);
+                                       savedRebinds, rootParams);
         }
     }
     for (const auto* c : clauses) {
@@ -8165,6 +8187,68 @@ void Emitter::emitRequiresPrologue(
     }
 }
 
+
+// fix #10747 (§22.16 rules 1 and 4, v0.361): the inherited `requires` of a
+// member that overrides a base member or implements an interface member.
+// One contract root is the plain prologue. With several, "effective `requires`
+// = the disjunction over roots of each root's clause conjunction ... if none
+// is satisfied the violation ..." -- a caller reached the member through SOME
+// static type and established THAT root's precondition, so a clause of
+// another root that fails must not reject it. Each root's clauses are lowered
+// in order, a failed clause falling through to the next root, and a satisfied
+// root skipping the rest.
+void Emitter::emitInheritedRequiresPrologue(
+    const sema::MethodSymbol* ms, std::string_view typeName,
+    std::string_view memberName) {
+    if (!ms || ms->inheritedRequiresRoots.empty()) return;
+    const auto& roots = ms->inheritedRequiresRoots;
+    if (roots.size() == 1) {
+        emitRequiresPrologue(roots[0].clauses, typeName, memberName,
+                             roots[0].rootMember);
+        return;
+    }
+    std::vector<sema::Symbol*> overrideParams;
+    if (currentMethod_)
+        for (auto* p : currentMethod_->params) overrideParams.push_back(p);
+    auto* throwBB = llvm::BasicBlock::Create(llvm_, "req.throw", currentFn_);
+    auto* okBB = llvm::BasicBlock::Create(llvm_, "req.cont", currentFn_);
+    for (std::size_t ri = 0; ri < roots.size(); ++ri) {
+        const bool last = ri + 1 == roots.size();
+        llvm::BasicBlock* failBB =
+            last ? throwBB
+                 : llvm::BasicBlock::Create(llvm_, "req.root", currentFn_);
+        const std::vector<sema::Symbol*>* rootParams = nullptr;
+        if (auto* rm =
+                dynamic_cast<const sema::MethodSymbol*>(roots[ri].rootMember))
+            rootParams = &rm->params;
+        std::unordered_map<const ast::IdentifierExpr*, sema::Symbol*> saved;
+        for (const auto* c : roots[ri].clauses)
+            if (c && c->expr)
+                rebindInheritedClauseExprs(ctx_, c->expr.get(), overrideParams,
+                                           saved, rootParams);
+        for (const auto* c : roots[ri].clauses) {
+            if (!c || c->kind != ast::ContractClause::Kind::Requires ||
+                !c->expr)
+                continue;
+            llvm::Value* condV = lowerExpr(*c->expr);
+            if (!condV) continue;  // lowering failure already diagnosed upstream
+            auto* nextBB =
+                llvm::BasicBlock::Create(llvm_, "req.next", currentFn_);
+            builder_.CreateCondBr(condV, nextBB, failBB);
+            builder_.SetInsertPoint(nextBB);
+        }
+        builder_.CreateBr(okBB);  // every clause of this root held
+        for (auto& [id, prev] : saved) ctx_.setExprSymbol(id, prev);
+        builder_.SetInsertPoint(failBB);
+    }
+    // No root was satisfied.
+    std::string msg = std::string("requires precondition of ") +
+                      std::string(typeName) + "." + std::string(memberName) +
+                      " failed";
+    llvm::Value* msgStr = lowerStringLiteral("\"" + msg + "\"", false);
+    emitThrowContractViolation(msgStr);
+    builder_.SetInsertPoint(okBB);
+}
 
 // §22.16 (v0.203, #2053) Slice 4b: arm the ensures single-exit epilogue.
 // Creates the result-temp alloca (for non-void returns) and the epilogue
@@ -12996,8 +13080,8 @@ void Emitter::emitFunctionBody(sema::MethodSymbol* ms, llvm::Function* fn) {
             // when the override inherits nothing (the common case for
             // methods with no base `requires`).
             if (!ms->inheritedRequiresClauses.empty()) {
-                emitRequiresPrologue(
-                    ms->inheritedRequiresClauses,
+                emitInheritedRequiresPrologue(
+                    ms,
                     ms->parent ? ms->parent->name : std::string_view{},
                     md->name);
             }

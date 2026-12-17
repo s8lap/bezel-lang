@@ -965,6 +965,21 @@ struct MemberSymbol : Symbol {
     // is already covered callee-side (the brief's probe 1 — measured:
     // the exporter's compiled prologue fires from the callee).
     std::vector<const ast::ContractClause*> inheritedRequiresClauses;
+    // fix #10747 (§22.16 rules 1 and 4, v0.361): the SAME inherited
+    // `requires` clauses grouped by CONTRACT ROOT — one entry per overridden
+    // base member or implemented interface member that carries `requires`
+    // clauses. `inheritedRequiresClauses` above stays the flat union (its
+    // readers ask only "does this member inherit anything"); codegen lowers
+    // THIS grouping, because rule 4 makes the effective precondition the
+    // DISJUNCTION over roots of each root's clause conjunction, and a root
+    // member's clauses name the ROOT's parameters, which an implementation
+    // may spell differently (§11.2 matches types, not names), so the
+    // identifiers rebind by POSITION in `rootMember`'s parameter list.
+    struct InheritedRequiresRoot {
+        const Symbol* rootMember = nullptr;
+        std::vector<const ast::ContractClause*> clauses;
+    };
+    std::vector<InheritedRequiresRoot> inheritedRequiresRoots;
     // fix #3140 (§9.8, family F2 of umbrella #3152): this storage member's
     // `serialized` clause — `skip`, `optional`, and the `"<name>"` wire rename.
     //
