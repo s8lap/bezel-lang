@@ -1,11 +1,14 @@
 # Uniform ownership of runtime-managed values: design note (issue #9543)
 
 Lane: r47-f-design (read-only design lane, Claude Fable 5.2). Date: 2026-12-17.
-Revision 3. The non-author review `rev-f-design.review.md` REJECTED revision 1
-and gave revision 2 ACCEPT-W-NOTES; revision 3 folds in the round-2 notes and
-changes nothing else. The two revision logs at the end map each finding to its
-change. Earlier revisions are kept beside this file as `design-note.v1.md`
-and `design-note.v2.md`.
+Revision 4. The non-author review `rev-f-design.review.md` REJECTED revision 1
+and gave revision 2 ACCEPT-W-NOTES; revision 3 folded in the round-2 notes.
+Revision 4 folds in the owner's assessment of revision 3 (the comment of
+2026-12-17 on #9543): all 14 recommendations of section 8 are agreed, three
+with a condition, and one gap is closed (proposal 0216 is the ground for
+Phase B). The three revision logs at the end map each finding to its change.
+Earlier revisions are kept beside this file as `design-note.v1.md`,
+`design-note.v2.md` and `design-note.v3.md`.
 Base measured: branch `r30-c1` at `6eb9781cc327`. Probes ran on the published
 shared build of `15b662259289`; `git diff 15b662259 6eb9781cc -- src` is empty,
 so that compiler is source-identical to the tip.
@@ -856,7 +859,7 @@ The rules (DESIGN). The producer of the read applies them; no consumer does.
   that step P0.5 checks by probe. MEASURED today:
   `c1d_dict_add_dup_throws_local_nocatchread` (a string local added under a
   duplicate key, caught) leaks 400 allocations over 200 throws; the function
-  twin `c1c` is clean. Q12 asks the owner to confirm the default.
+  twin `c1c` is clean. The default is agreed (Q12).
 
 P1 and the peephole of P2 are the only places where this design still looks
 at the shape of code. Both are bounded by one full expression, both are
@@ -944,7 +947,7 @@ Rules:
   (v0.361) constrains class and interface substitutions; of the rest it says
   "at value/runtime-managed substitutions no borrow ... any other value
   carries no constraint", and section 28.9 leaves the mechanism to the
-  implementation. Q9 asks the owner to confirm. Today a method declared `: T`
+  implementation. The owner agreed (Q9). Today a method declared `: T`
   mints nothing and a lambda's body does (`isTypeParamReturnCall`,
   `mintedBareTypeParamResult`): two rules for one position. Steps G1 and G2
   replace both with the return rule.
@@ -1151,6 +1154,11 @@ Where rows flip. Three surfaces, all MEASURED on the base:
 | assertions that a leak report is PRESENT (`find("...LeakSanitizer") != npos`) | 14 | each one the step fixes turns red; replace by the clean assertion, named in the commit body |
 | `leaksAtLeast` pins | 8 `EXPECT_TRUE(leaksAtLeast(...))` (plus 2 `EXPECT_FALSE`, 11 helper definitions; the 62 of revision 1 counted every mention) | same |
 
+The owner ruled on these three surfaces on 2026-12-17 (Q7): a flip lands in
+the commit of the fix that earns it, named row by row and shown red without
+that fix; the stale-exemption check is run once and baselined before it
+gates anything.
+
 Also: 6 gtest string needles on `bz_{string,closure,box}_{retain,release}`;
 no lit `CHECK` line on those symbols. QUOTED from the issue (prototype,
 function values only, corpus of 5,021): clean 4,428 to 4,486, leak 397 to
@@ -1268,6 +1276,10 @@ Do it first this time. Four tables, each by probe under ASan:
    (`g3`); interface dispatch (`g2`) and the non-virtual method reference
    (`g3b`) are clean.
 
+Also three cross-domain probes (Q13): an admitted mutable static, the
+interior of `Locked<T>` / `RwLocked<T>`, and a `readonly` static read from
+several domains at once (the owner's addition).
+
 Output: the lists that F3 and S7a (table 2), F5a to F5c and S5a, S5b (tables
 1 and 3), S4a, S4b and B2 (table 1), and G1 (table 4) must pair or fix BEFORE
 they flip. Each of those steps turns an unpaired sink from a leak into a
@@ -1340,7 +1352,9 @@ per-shape alternative to this step and should not be picked.
 **F4 The `Object` view.** `RcKind::ObjectView`: an `Object` or interface slot
 whose referent is a function value is a counted slot; its retain and release
 go through the run-time discriminator. Formal at +0, local / field / element /
-return at +1.
+return at +1. Proposal 0216 names function values at these locations too
+(see Phase B, *Ground and sequencing*); lane G's shipped scheme already
+holds them, so F4 re-expresses existing holds.
 Retires: `objectFormalBorrowsFnValue`, `fnLocalReleasedBeforeTheFlip`,
 `fnJoinKeepsItsValue`, `keepFnValueAtObjectSlot`, `keepFnValueAtObjectFormal`,
 `keepFnValueAtObjectScan`, `keepFnValueAtObjectReturn`, `fnAtObject_`,
@@ -1598,6 +1612,13 @@ STRING referent to `RcKind::ObjectView` (F4 built the kind for function
 referents; the run-time discriminator already tells a string apart). Needs
 F4. Revision 1 retired the `Object`-string deciders here but enabled the
 referent only in B2: an inverted dependency.
+Proposal 0216 bears on this step's `Object`-held-string part (and on no
+other part of it): 0216's decision Q2 covers a `string` converted to `Object`
+or to an interface type it implements (`IEnumerable<char>`,
+`IComparable<string>`, `IEquatable<string>`), so the string referent covers
+interface-typed slots as well, and it falls under the sequencing condition
+of Phase B, *Ground and sequencing*. The inline-array and dictionary-entry
+parts are slots of a runtime-managed declared type and are not affected.
 Retires: `collectInlineArrayStringCallResultReleaseEligible`,
 `inlineArrayStringCallResultReleaseEligible_`,
 `isFreshInlineArrayLiteralFactoryCall`, `isFreshDictEntryCtorLocal`,
@@ -1625,9 +1646,87 @@ Walkers: to 4. Rows: NONE. Risk: low.
 
 ### Phase B: boxes
 
+**Ground and sequencing: proposal 0216.** Phase B is the implementation of
+an accepted proposal, and revision 3 did not cite it (the gap in the owner's
+assessment). Proposal 0216,
+`docs/proposals/0216-runtime-managed-values-held-where-stored.md` ("A box is
+held where it is stored"; tracking issue #9219, found while fixing #9206;
+accepted 2026-11-26 with every recommended answer), rules (QUOTED, its
+option A): "a runtime-managed value is not reclaimed while any **live**
+location refers to it, whatever that location's declared type". Its decision
+Q2 makes that every runtime-managed value at an `Object` or interface
+location (a box, and a `string`, `Type` or function value converted to
+`Object` or to an interface type it implements). 0216's Q4 accepts the run-time
+cost in every build: the occupant test at stores into and releases of such
+locations, which is the run-time discriminator of `RcKind::ObjectView`.
+0216's Q3 makes the guarantee one of safety only, and its Q6 accepts that a
+cycle of
+runtime-managed values through a capture cell leaks; the acceptance oracle
+must not count such a cycle as a defect of a step. How it lines up with this
+note:
+
+- 0216 section 9, steps 1 and 2 (every `Object` or interface field holds,
+  unconditionally; the borrowing collections hold at an `Object` or
+  interface element or key type) are the "slot holds +1" rule of 2.5 for the
+  `ObjectView` kind: B2 for boxes, S7c for strings, F4 for function values.
+- 0216 section 9's acceptance condition, "no release at a boxing local's
+  scope end until every `Object` or interface holder holds", is B2's
+  precondition (P0.5 table 1: pair every sink BEFORE the flip).
+- 0216 section 9, step 4 (retire `BoxEscapeWalker`'s escape-keeps-it-alive
+  path) is B2's retire list.
+
+Sequencing (owner, 2026-12-17): Phase B lands WITH OR AFTER 0216's
+graduation into the spec, so the code never implements an accepted rule
+ahead of its normative text. MEASURED on the staging tree at `4f8b07102`:
+0216's `Status` reads `accepted`, and the spec (v0.361), the changelog and
+the rationale contain no *Held while referenced* paragraph; so 0216 has NOT
+graduated. Under `spec-change-process.md` acceptance lands nothing in the
+spec; graduation flips the proposal's `Status` to `superseded` and names the
+landing revision. The check before B1 is dispatched is
+therefore mechanical: 0216 reads `superseded`, spec section 28.9 carries
+*Held while referenced*, and B's commits cite that section and its landing
+revision, not the proposal. "With" means, at the earliest, the same gate
+haul, with the normative text picked first. The graduation is a docs change:
+it goes to the docs session under the spec-change process and is never part
+of an implementation commit of this campaign.
+
+What the condition covers. B1 and B2, entirely; B3 follows B2. It also
+covers any hold that an earlier step ADDS at an `Object` or interface
+location where today's compiler takes none, because that hold is 0216's rule
+whichever kind the referent has. A step that only re-expresses a hold the
+compiler already takes is not ahead of the text (section 28.9, v0.361,
+leaves the mechanism to the implementation). Applied:
+
+- S7c, the `Object`-held-string part: 0216 bears on it (0216's Q2). The uniform
+  rule makes every `Object` or interface slot hold its string, including the
+  kinds 0216 section 2.1 lists as taking no hold today (a field the
+  per-module pre-pass `collectBoxStorageFields` excludes, an imported
+  class's field, a borrowing collection at an `Object` or interface element
+  type). P0.5 table 1 decides which of those are new holds for strings. If
+  any is, that part of S7c waits for the graduation with B; the inline-array
+  and dictionary-entry parts of S7c do not. Consequence: the
+  `Object`-string deciders S7c retires (`collectObjectStringReleaseEligible`,
+  `objectStringReleaseEligible_`, `mintObjectReturnStringRef`) would then
+  outlive S8's delete, and S8 keeps the `LegacyOwnership(String)` guards of
+  their consumers until that part lands. S7c is late in the order (the 25th
+  of the 29 serial steps), so a graduation scheduled before the campaign
+  reaches it avoids the split.
+- F4, the function referent: 0216 names function values too. By 0216's own
+  account function values at `Object` fields are already held (#9061), and
+  lane G's shipped scheme is what F4's retired names implement, so F4
+  re-expresses existing holds. Not measured by this lane: whether some
+  `Object` or interface slot kind takes NO hold for a function value today
+  (P0.5 table 1 covers strings and boxes). If one does, that slot's new hold
+  falls under the same condition.
+
+If 0216 has not graduated when S8 lands, the campaign pauses before B1: the
+`LegacyOwnership(Box)` guards and the adapter's legacy arm stay, and the
+ratchet floors of B3 are not reached until it does.
+
 **B1 Producers declare; box temporaries.** `boxValue` and `boxForTarget`
 declare Owned; a read of an `Object` slot declares per 2.5. A box passed as an
-argument is a K8 temporary.
+argument is a K8 temporary. Ground: proposal 0216; not dispatched before its
+graduation (*Ground and sequencing* above).
 Retires: `dischargeArgBoxCall`, `pinBoxBorrowArgument`,
 `boxArgToUserCallNonEscaping`, `boxedRecordArgNonEscaping`,
 `objectFormalArgNonEscaping`, `isSequenceEqualSpanNonRetainingArg`.
@@ -1636,8 +1735,11 @@ calls escaping. Risk: medium.
 
 **B2 `Object` slots hold +1 for boxes.** Adds the BOX referent to
 `RcKind::ObjectView`, which completes the kind (function referent in F4,
-string referent in S7c).
-Precondition: P0.5 table 1.
+string referent in S7c). This is proposal 0216, section 9, steps 1, 2 and 4,
+for boxes; it lands with or after 0216's graduation.
+Precondition: P0.5 table 1, which is also 0216 section 9's acceptance
+condition (every `Object` or interface holder holds before a boxing local
+releases at its scope end).
 Retires: `collectBoxReleaseEligible`, `boxReleaseEligible_`, `BoxEscapeWalker`
 (with a small replacement for `opaqueLocalProvablyUnwritten` and
 `localProvablyUnwrittenIn`), `isPlusOneBoxProducer`, `isBoxBorrowPinSource`,
@@ -1648,7 +1750,11 @@ Retires: `collectBoxReleaseEligible`, `boxReleaseEligible_`, `BoxEscapeWalker`
 Raw sites removed: about 24, plus 4 `boxRelease` registrations.
 Rows: L2C for box locals the walk calls escaping; U2C for the #8444 family
 (a box read from a field that is then overwritten), which the pin guards
-today. Risk: high for the same reason as F4.
+today. QUOTED from 0216 section 2.1: the two leak-lenient rows of the 9206
+test file (`spec_28_11_box_a_function_value_stores_in_a_collection_stays_alive`,
+`spec_28_3_8_box_a_function_value_stores_in_a_field_stays_alive`) strengthen
+to the clean assertion with this step, and the four `src/` comments that
+cite #9219 as open are rewritten. Risk: high for the same reason as F4.
 
 **B3 Remove the scaffolding.** Delete the adapter's legacy arm,
 `LegacyOwnership`, and the `proto*` and `laneE*` names that survived; keep the
@@ -1674,6 +1780,14 @@ F6 needs every closure guard gone; S2 needs S1; S4a, S4b need P0.5 table 1;
 G2 needs G1 and S4a; S7a needs F3 and P0.5 table 2; S7c needs F4; S8 needs
 every string guard gone; B2 needs S7c. A delete step (F6, S8, B2's deletes)
 needs a zero census for its kind.
+
+One dependency is outside the code: proposal 0216's graduation into the
+spec. B1, B2 and B3 land with or after it, and so does the
+`Object`-held-string part of S7c wherever it adds a hold that today's
+compiler does not take (Phase B, *Ground and sequencing*). Nothing in the P,
+F and G phases, and nothing else in the S phase, waits on it. The order
+above is unchanged; if the graduation is late, the campaign pauses before
+the first step that needs it and does not reorder around it.
 
 ## 5. Unwind, `finally`, async and iterator frames
 
@@ -1862,8 +1976,10 @@ the step's tip and reports, cell by cell:
    `leaksAtLeast` pin whose test is now clean is removed or replaced, and
    named. Because a clean residue row turns nothing red, the generator lane
    also runs a stale-exemption check: each exempt test is run under the leak
-   oracle and a row whose test reports no leak is listed. Making that check
-   a gate phase is Q7.
+   oracle and a row whose test reports no leak is listed. Per the owner's
+   ruling on Q7, that check is run ONCE first and its results recorded as a
+   baseline before it gates anything: rows already clean today would
+   otherwise fail the first step that enables it.
 
 The matrix should include, as control-flow values, the ones section 5 found
 informative: a later argument throws; the callee throws; `break` out of a
@@ -1885,7 +2001,15 @@ substitution (called directly and through a method reference), `Object` slot, me
 Per-step gtest rows follow the lane contract: only rows red on the parent
 (a step's L2C repro, looped 200 times); controls go to the corpus candidates.
 
-## 8. Open questions for the owner
+## 8. Questions for the owner (all answered 2026-12-17)
+
+Status. The owner answered all fourteen in the assessment of revision 3 (the
+comment of 2026-12-17 on #9543): every recommendation is agreed, three with
+a condition (Q7, Q11, Q13; the assessment's opening line says "four" and its
+list has these three). Each question below keeps its text as asked and
+ends with its ruling. Outside the questions the assessment named one gap,
+proposal 0216; it is closed in section 4, Phase B, *Ground and sequencing*.
+Implementation has started (P0.1).
 
 Q1. Retain on load. Is the default "a read of a field, element, static or
 capture cell, and of a captured or `ref`-named local, is Owned (one pair per
@@ -1895,6 +2019,7 @@ analysis again. Recommendation: Owned by default. The evidence is stronger
 than revision 1 said: `h5` (#9820) and `h9` are use-after-frees on the
 shipping compiler that only this rule closes, and `h2`, `h6`, `h7`, `h10`
 are the same failure for locals (rule P1).
+Ruling: AGREED (owner, 2026-12-17): retain on load.
 
 Q2. Should the same mechanism later carry the OWNED tier (unbound owned
 temporaries of class and collection type, spec 28.3.11): 19 predicates, the
@@ -1902,10 +2027,12 @@ owned-tier K8 queues, `collectBorrowingArrayFreeEligible`? Recommendation:
 yes, as a follow-up campaign after B3, not inside this one. `RcKind` and the
 cleanup stack are designed to admit it. It is separate because destructor
 order is observable there and the admission rules are in sema.
+Ruling: AGREED (owner, 2026-12-17): the owned tier is a later, separate campaign.
 
 Q3. Aggregate copies retain each managed leaf (2.7). This makes `var b := a`
 for a record with three strings cost three retains. Recommendation: accept;
 by-value parameters stay free (+0), which is the hot case.
+Ruling: AGREED (owner, 2026-12-17).
 
 Q4. Module artifacts. `valueParamNonEscapeMask`, `receiverNonEscaping` and
 `refParamStoreMask` encode today's per-shape verdicts, and steps F3, S4b and
@@ -1917,6 +2044,7 @@ each of F3, S4b and S7b bumps `kProducerContentRevision`; no new field; the
 mask fields stay in place, ignored, until B3. Recompile-the-world is already
 the rule, and no prebuilt artifact is tracked in the tree. (Revision 1
 proposed a new convention-version field. Withdrawn.)
+Ruling: AGREED (owner, 2026-12-17): bump `kProducerContentRevision` at F3, S4b and S7b.
 
 Q5. The ratchet. Recommendation: the seven counters of the table in 1.6,
 with its stripping rules: raw sites strips comments ONLY (37 on the base;
@@ -1924,11 +2052,13 @@ with string literals also stripped it is 0, because every code mention is a
 `declareC` literal); every other counter strips comments and string
 literals. The sets counter has a floor of 9 and the predicate counter a
 floor of 37, so a counter that stops at its floor is not stalled work.
+Ruling: AGREED (owner, 2026-12-17): the counters and their floors.
 
 Q6. Is there a performance number that blocks a step, or the campaign?
 Recommendation: none per step (report only, with a named recovery item above
 +35 percent); at B3, if the perf probes are above +10 percent after the
 pairing pass, the owner decides.
+Ruling: AGREED (owner, 2026-12-17): performance is reported per step and the decision is made at B3.
 
 Q7. Leak pins. Three surfaces flip (section 4): 148 `status:residue` rows of
 `sanitizer_leak_exempt.txt`, 14 "leak report present" assertions, and 8
@@ -1938,6 +2068,16 @@ clean assertion is a strengthening, named row by row in the commit body;
 (b) rule that a step which makes a residue row clean removes the row and
 narrows or closes its tracker in the same commit; (c) add a stale-exemption
 check to the sanitizer gate, so a clean exempt row fails instead of rotting.
+Ruling: AGREED (owner, 2026-12-17), with a condition. Replacing a known-leak pin with
+the clean assertion IS a strengthening. Because CLAUDE.md lists "flipping
+`leaksAtLeast`" among the forbidden weakenings, the ruling becomes a
+CLAUDE.md line (the coordinator is adding it; a lane cites that line once it
+is on the staging ref). Each flip (i) lands in the
+commit of the fix that earns it, named row by row in the commit body, and
+(ii) is shown red without that fix. For (c), the residue rows: the
+stale-exemption check is run ONCE and its results recorded as a baseline
+before it gates anything, because rows already clean today would otherwise
+fail the first step that enables it.
 
 Q8. Capture cells. `collectCellFreeEligible` decides where a captured
 variable's cell lives, using `ClosureEscapeWalker` and the two K predicates
@@ -1945,6 +2085,7 @@ variable's cell lives, using `ClosureEscapeWalker` and the two K predicates
 Recommendation: keep it through F6 with a slim walker, then measure whether
 "every cell is counted" is cheap enough to drop the analysis and the two
 predicates with it.
+Ruling: AGREED (owner, 2026-12-17): keep the capture-cell analysis through F6, then measure.
 
 Q9. Bare `T` returning +1 at a runtime-managed substitution (2.6). Spec
 section 28.3 (v0.361) says of these substitutions "no borrow ... any other
@@ -1952,12 +2093,16 @@ value carries no constraint", and 28.9 leaves the mechanism to the
 implementation. Recommendation: confirm, so that #9239, #4980 and the `t01`
 / `t02` class are fixed by the uniform rule (steps G1, G2) and not by a
 ruling per shape.
+Ruling: AGREED (owner, 2026-12-17): a bare `T` returns +1 at a runtime-managed
+substitution. QUOTED from the assessment: consistent with the #7170 and
+#7215 rulings (admit, and the runtime reclaims).
 
 Q10. Which open issues the steps subsume. #10505, #10473 and fnrec classes 1
 to 8: F3. #9239, `t02`: G1. #4980, `t01`: G2. A2 (`e01`): S3. A3 (`i02`,
 `c2`): F2. A5: S7a. `c1d`: S5b. Recommendation: label each with its step and
 dispatch no per-shape lane for these LEAKS. The use-after-frees are Q11.
 (Revision 1 called #9239 and A4 "subsumed" when no step covered them.)
+Ruling: AGREED (owner, 2026-12-17): label each subsumed issue with its step.
 
 Q11. Today's use-after-frees found by the review. The coordinator has
 ALREADY filed them for narrow fixes now: #10762 (`h2`, `h6`, `h7`, `h10`:
@@ -1972,6 +2117,12 @@ replaces it (a retain at the read, under P1's or P2's condition), not as a
 new callee-body walk, so the step that generalises it (F1, S2, S6, G1)
 deletes the special case instead of fighting it. Recommendation: confirm (b)
 as the acceptance condition for the three narrow fixes.
+Ruling: AGREED (owner, 2026-12-17), with a condition that makes (b) checkable. A
+narrow use-after-free fix is accepted only if all three hold: it adds a
+retain at the read site under rule P1's or rule P2's condition; it adds no
+new shape predicate and no new walker; and none of the Q5 counters (the
+seven counters of the table in 1.6) rises against the fix's parent. The
+reviewer of each narrow fix checks the three by diff and by the ratchet.
 
 Q12. The throw contract of a storing runtime helper (rule P5).
 Consume-on-every-exit, or retain-on-store? Recommendation: `RetainsOnStore`
@@ -1979,6 +2130,8 @@ by default (the helper takes +0 and retains when it stores; a throw needs no
 undo), with `ConsumesAlways` only for listed helpers that cannot throw after
 taking the value. It costs one pair for an Owned temporary and removes a
 whole class of throw-path leaks (`c1d`).
+Ruling: AGREED (owner, 2026-12-17): `RetainsOnStore` by default. It is the same
+convention as for user callees, so it adds no new rule.
 
 Q13. Concurrency. Retain on load is a load followed by a retain; a writer
 between the two would free the value. Within a domain there is none: spec
@@ -1991,6 +2144,11 @@ mechanism; confirm that the two places where a slot is visible to more than
 one domain (an admitted mutable static, section 22.12 rule 2, and the
 interior of `Locked<T>` / `RwLocked<T>`) are read only under their guard,
 and have P0.5 probe both.
+Ruling: AGREED (owner, 2026-12-17), with a condition. No extra mechanism: the
+counts are atomic, section 30.13 rules out intra-domain races, and values
+cross domains by move (section 30.14). P0.5 also probes a THIRD slot beside
+the two named above: a `readonly` static read from several domains at once
+(the coordinator has told the P0.5 lane).
 
 Q14. Is a generic body ever meant to run through the erased template at a
 substitution other than the placeholder's (2.6)? Today it does, on the
@@ -2001,6 +2159,8 @@ and `rcKindOf` equal the placeholder's, and an emission-time internal error
 guards it. No legal program is rejected: the internal error is a compiler
 defect, interim wherever it can fire. That makes `rcKindOf(T)` a
 compile-time fact everywhere, which the whole design needs.
+Ruling: AGREED (owner, 2026-12-17): every live generic body is a specialisation,
+with the emission-time internal error as the guard.
 
 ## Appendix A. Defects noticed (not fixed; re-search before filing)
 
@@ -2180,6 +2340,22 @@ re-run by me on build `15b662259` (`probes/out-rev2/`); all four reproduce.
 Not done by this lane: posting `g3` on #10763. This lane edits no issue; the
 note records that it should be added.
 
+## Revision log (revision 3 to revision 4)
+
+The owner assessed revision 3 in a comment on #9543 (2026-12-17): the 14
+recommendations are agreed, three with a condition, and one gap is named.
+Only those are folded in; no rule, step, count or probe changed.
+
+| Item of the assessment | Change |
+|---|---|
+| The gap: proposal 0216 not cited | Section 4, Phase B: new paragraph *Ground and sequencing: proposal 0216* (what it rules, its decisions Q2, Q3, Q4, Q6, how its section 9 lines up with B2 and P0.5 table 1). B1 and B2 name it as their ground. MEASURED: 0216 is `accepted`, not graduated, on the staging tree at `4f8b07102`. |
+| Sequence B with or after 0216's graduation | Phase B paragraph (the mechanical check before B1: `Status` `superseded`, spec 28.9 carries *Held while referenced*, commits cite the spec), and "Order and dependencies" (one dependency outside the code; the campaign pauses and does not reorder). |
+| Does 0216 bear on S7c's `Object`-string referent? | Yes (0216 Q2 covers a `string` at an `Object` or interface location). Said in S7c and in the Phase B paragraph: the part of S7c that adds a hold at such a location falls under the same condition, with its consequence for S8; the inline-array and dictionary-entry parts do not. F4's function referent is noted as existing behaviour, with what was not measured. |
+| Q7, with a condition | Q7's ruling line; section 4 flip-surface note; section 7 item 10 (run the stale-exemption check once, baseline it, then gate). |
+| Q11, with a condition | Q11's ruling line: three checkable conditions (a retain at the read site under P1 or P2; no new shape predicate or walker; no Q5 counter rises). |
+| Q13, with a condition | Q13's ruling line and P0.5: a `readonly` static read from several domains is the third cross-domain probe. |
+| Q1 to Q6, Q8 to Q10, Q12, Q14 agreed as written | Each question in section 8 ends with "Ruling: AGREED (owner, 2026-12-17)"; the section heading and a status paragraph say all are answered; two "asks the owner" sentences in 2.5 and 2.6 updated. |
+
 ## Appendix B. Files of this lane
 
 Under `/var/tmp/bezel-scratch/r47-f-design/`: `design-note.md` (this note);
@@ -2190,5 +2366,5 @@ Under `/var/tmp/bezel-scratch/r47-f-design/`: `design-note.md` (this note);
 revision 1); `probes/out-rev/` (my re-runs of 22 reviewer probes, whose
 sources are in `/var/tmp/bezel-scratch/rev-f-design/probes/`, plus my `h12`
 and `h13`); `probes/out-rev2/` (my re-runs of the four round-2 probes);
-`design-note.v1.md` and `design-note.v2.md` (revisions 1 and 2, as
-reviewed).
+`design-note.v1.md`, `design-note.v2.md` and `design-note.v3.md` (revisions
+1 to 3; revision 3 is the one the owner assessed).
