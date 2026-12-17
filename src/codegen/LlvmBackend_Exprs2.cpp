@@ -8612,6 +8612,14 @@ llvm::Value* Emitter::lowerWith(const ast::WithExpr& we) {
                                 " — #1386");
                             continue;
                         }
+                        // fix #10765 (§5.1 / §15.4 / §15.1, v0.361): the ONE element conversion,
+                        // at the replaced member's declared element type.
+                        {
+                            const sema::TypeRef* withMemTy = recordMemberTypeResolved(m);
+                            if (withMemTy && withMemTy->kind == sema::TypeRef::Kind::InlineArray)
+                                ev = coerceArrayElementToElementType(
+                                    ev, withMemTy->arrayElement, cl->elements[k].get());
+                        }
                         if (ev->getType() != elTy &&
                             ev->getType()->isIntegerTy() &&
                             elTy->isIntegerTy()) {
@@ -18343,6 +18351,14 @@ llvm::Value* Emitter::buildRecordValue(
                                             "for record construction inline-array"
                                             " field element — #1386");
                                         continue;
+                                    }
+                                    // fix #10765 (§5.1 / §15.4 / §15.1, v0.361): the ONE element conversion,
+                                    // at the positional member's declared element type.
+                                    {
+                                        const sema::TypeRef* recMemTy = recordMemberTypeResolved(posFields[i]);
+                                        if (recMemTy && recMemTy->kind == sema::TypeRef::Kind::InlineArray)
+                                            ev = coerceArrayElementToElementType(
+                                                ev, recMemTy->arrayElement, cl->elements[k].get());
                                     }
                                     if (ev->getType() != elemTy &&
                                         ev->getType()->isIntegerTy() &&

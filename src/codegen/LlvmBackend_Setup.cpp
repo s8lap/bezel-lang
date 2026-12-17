@@ -79098,6 +79098,13 @@ llvm::Value* Emitter::materializeUserTypeCollectionLiteral(
                 // §8.6: box a value-typed source against an interface/object
                 // element type.
                 if (elemTy) ev = boxForTarget(ev, elemTy, cl->elements[i].get());
+                // fix #10765 (§5.1 / §15.4 / §15.4.1, v0.361): the ONE element
+                // conversion, at the factory parameter's element type — a
+                // 4-byte int / float element was read as 8 bytes by
+                // `bz_array_add` (stack-buffer-overflow) at a `double` span.
+                if (elemTy)
+                    ev = coerceArrayElementToElementType(
+                        ev, elemTy, cl->elements[i].get());
                 // §5.1: widen/narrow a numeric element to the declared
                 // element type.
                 if (ev->getType() != elemLlvmTy) {

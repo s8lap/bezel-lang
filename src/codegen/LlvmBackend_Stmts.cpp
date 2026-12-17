@@ -1058,6 +1058,11 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                                             continue;
                                         }
                                     }
+                                    // fix #10765 (§5.1 / §15.4 / §15.1, v0.361): the ONE
+                                    // element conversion (see #10620 / #10761).
+                                    ev = coerceArrayElementToElementType(
+                                        ev, idxTy->arrayElement,
+                                        cl->elements[i].get());
                                     if (ev->getType() != elemTy &&
                                         ev->getType()->isIntegerTy() &&
                                         elemTy->isIntegerTy()) {
@@ -1266,6 +1271,15 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                         isFnValuedExpr(*as->target) &&
                         isFnValuedExpr(*as->value))
                         protoRecordAdopt(rhsOnce, as->value.get());
+                    // fix #10765 (§5.1, v0.361): `x[i] := 5000000000L` into a
+                    // `[N]double` slot stored the source bits — widen against
+                    // the slot's payload type (the same `coerceNumericToType`
+                    // the whole-value `:=` arm uses). No-op for a nullable
+                    // slot (handled by `coerceToNullableSlot`) or a non-numeric.
+                    if (elemTy2 && !llvm::isa<llvm::StructType>(elemTy2))
+                        rhsOnce = coerceNumericToType(
+                            rhsOnce, elemTy2,
+                            isUnsignedTargetExpr(*as->value));
                     builder_.CreateStore(
                         coerceToNullableSlot(
                             elemTy2, rhsOnce,
@@ -1499,6 +1513,11 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                                             " — #1386");
                                         continue;
                                     }
+                                    // fix #10765 (§5.1 / §15.4 / §15.1, v0.361): the ONE
+                                    // element conversion (see #10620 / #10761).
+                                    ev = coerceArrayElementToElementType(
+                                        ev, elemSemaTy4317,
+                                        cl->elements[i].get());
                                     if (ev->getType() != et &&
                                         ev->getType()->isIntegerTy() &&
                                         et->isIntegerTy()) {
