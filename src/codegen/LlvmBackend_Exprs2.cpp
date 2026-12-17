@@ -8744,6 +8744,12 @@ llvm::Value* Emitter::lowerWith(const ast::WithExpr& we) {
                             ev = db > eb ? builder_.CreateSExt(ev, elTy)
                                          : builder_.CreateTrunc(ev, elTy);
                         }
+                        // fix #10776 (§15.1 / §28.9, v0.362): an inline `[N]F` component
+                        // adopts the statement temp that minted it (the record's value
+                        // outlives the temp's end-of-statement release).
+                        if (protoUniformFn() && elTy == ptrTy() && cl->elements[k] &&
+                            isFnValuedExpr(*cl->elements[k]))
+                            protoStealTemp(ev);
                         builder_.CreateStore(
                             coerceToNullableSlot(elTy, ev),
                             builder_.CreateGEP(
@@ -18054,6 +18060,12 @@ llvm::Value* Emitter::buildRecordValue(
                             ev = db > eb ? builder_.CreateSExt(ev, elemTy)
                                          : builder_.CreateTrunc(ev, elemTy);
                         }
+                        // fix #10776 (§15.1 / §28.9, v0.362): an inline `[N]F` component
+                        // adopts the statement temp that minted it (the record's value
+                        // outlives the temp's end-of-statement release).
+                        if (protoUniformFn() && elemTy == ptrTy() && cl->elements[k] &&
+                            isFnValuedExpr(*cl->elements[k]))
+                            protoStealTemp(ev);
                         builder_.CreateStore(
                             ev, builder_.CreateGEP(
                                     fty0, fieldGep,
@@ -18490,6 +18502,12 @@ llvm::Value* Emitter::buildRecordValue(
                                                  ? builder_.CreateSExt(ev, elemTy)
                                                  : builder_.CreateTrunc(ev, elemTy);
                                     }
+                                    // fix #10776 (§15.1 / §28.9, v0.362): an inline `[N]F` component
+                                    // adopts the statement temp that minted it (the record's value
+                                    // outlives the temp's end-of-statement release).
+                                    if (protoUniformFn() && elemTy == ptrTy() && cl->elements[k] &&
+                                        isFnValuedExpr(*cl->elements[k]))
+                                        protoStealTemp(ev);
                                     builder_.CreateStore(
                                         ev,
                                         builder_.CreateGEP(

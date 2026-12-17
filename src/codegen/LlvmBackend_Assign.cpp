@@ -11263,6 +11263,13 @@ bool Emitter::lowerPropertySet(const ast::Expr& target, const ast::Expr& value) 
                         ev = db > eb ? builder_.CreateSExt(ev, elemTy)
                                      : builder_.CreateTrunc(ev, elemTy);
                     }
+                    // fix #10776 (§15.1 / §28.9, v0.362): an inline `[N]F` element
+                    // adopts the statement temp that minted it: the property's
+                    // array outlives the temp's end-of-statement release. A
+                    // borrowed read keeps the pre-fix bare alias.
+                    if (protoUniformFn() && elemTy == ptrTy() && cl->elements[i] &&
+                        isFnValuedExpr(*cl->elements[i]))
+                        protoStealTemp(ev);
                     llvm::Value* gep = builder_.CreateGEP(
                         aty, tmp,
                         {builder_.getInt32(0),

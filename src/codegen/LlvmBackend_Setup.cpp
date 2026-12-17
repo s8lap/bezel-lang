@@ -16045,6 +16045,13 @@ void Emitter::emitOwnFieldInitSeq(const sema::TypeSymbol* t, llvm::Value* obj,
                         ev = boxForTarget(ev, elemSemaTy,
                                           cl->elements[i].get());
                     }
+                    // fix #10776 (§15.1 / §28.9, v0.362): an inline `[N]F` field
+                    // element adopts the statement temp that minted it: the
+                    // field outlives the temp's end-of-statement release. A
+                    // borrowed read keeps the pre-fix bare alias.
+                    if (protoUniformFn() && elemTy == ptrTy() &&
+                        cl->elements[i] && isFnValuedExpr(*cl->elements[i]))
+                        protoStealTemp(ev);
                     // fix #10766 (§5.1 / §15.1 / §7.2, v0.361): a `[N]T?` field
                     // element is the carrier `{i8 hasValue, T}` — the static
                     // arm above and the local-decl arm wrap through
@@ -79254,6 +79261,12 @@ llvm::Value* Emitter::lowerReturnCollectionLiteral(
             // derivation is at the IndexExpr arm in lowerStmt.
             ev = boxForTarget(ev, targetTy->arrayElement,
                               cl->elements[i].get());
+            // fix #10776 (§15.1 / §28.9, v0.362): an inline `[N]F` element keeps
+            // the reference it is given, as the local-decl arm does: the
+            // returned array outlives the statement temp that minted it.
+            if (protoUniformFn() && elemTy == ptrTy() && cl->elements[i] &&
+                isFnValuedExpr(*cl->elements[i]))
+                protoRecordAdopt(ev, cl->elements[i].get());
             llvm::Value* gep = builder_.CreateGEP(
                 aty, tmp,
                 {builder_.getInt32(0), builder_.getInt32((int)i)});
