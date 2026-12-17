@@ -25329,9 +25329,12 @@ struct ValueParamEscapeWalker {
     // the caller, `collectCtorRecordBorrowEligible`) instead of the
     // parameter `paramDeclType` names.
     const ast::Node* targetLocalDecl = nullptr;
-    // fix #9771 (§9.7 / §28.9, v0.360): OPT-IN, set only by
+    // fix #9771 (§9.7 / §28.9, v0.360): OPT-IN, set by
     // `recordLocalStrictlyCallBounded(..., stringFieldArgsAreReads=true)` for
-    // the callee-side parameter-retain analysis (collectParamRawStoreRetainArgs).
+    // the callee-side parameter-retain analysis (collectParamRawStoreRetainArgs)
+    // and — fix #10563 (§9.7 / §28.9, v0.361) — for the CALLER-side
+    // record-borrow admission (collectCtorRecordBorrowEligible), where the
+    // tracked value is a RECORD LOCAL rather than a parameter.
     // A STRING storage read `r.s` of the tracked record passed as a plain
     // argument of an ordinary call (not a choice-case construction, not a
     // synthesized value call) is a READ: the callee takes its own reference of
@@ -25339,6 +25342,12 @@ struct ValueParamEscapeWalker {
     // raw record/choice store of a parameter retains since #9771), so the call
     // leaves no unowned alias of the record's string behind. `new T(r.s)` and
     // `with` stay strict: those copy RAW.
+    //
+    // fix #10563: the same relaxation admits the LOCAL-BINDING and FIELD-STORE
+    // positions (the walker's `LocalDecl` and `AssignmentStmt` arms), which
+    // fix #9771 already coded but no caller of the record-local mode asked for:
+    // a `var g := r.A;` binding takes its own reference (a string local retains
+    // at its bind, §28.9), so it is a READ too.
     bool stringFieldArgsAreReads = false;
     // fix #9826 (§9.7 / §28.9, v0.360): OPT-IN, set only by the callee-side
     // parameter-retain analysis for a construction ASSIGNED to a plain local
@@ -25398,6 +25407,25 @@ struct ValueParamEscapeWalker {
     // record-mode walk already asks), not an outright ESCAPE. Unset answers
     // "escapes".
     std::function<bool(const sema::MemberSymbol*)> targetReceiverCallNonEscaping;
+    // fix #10563 (§14.1 / §28.3.5, v0.361): the SAME receiver verdict asked
+    // at the INSTANTIATION this call site binds the receiver's DECLARATION's
+    // type parameters to (§14.1: "an instantiation of a generic declaration
+    // is the constructed type or constructed member obtained by substituting
+    // type arguments for its type parameters"). The receiver verdict is read
+    // from the callee's own DECLARATION, so a member of a GENERIC type is
+    // read at the ERASED declaration — `Get(): T => A` at `R<T>` declares a
+    // result of `T`, which is not a `string` and not a scalar, so the walk
+    // read the receiver's own field read as an ESCAPE (§28.3.5's
+    // *Bare-type-parameter returns*, row 5: at a value or runtime-managed
+    // substitution "no borrow" — the call's result is the CALLER's, so the
+    // receiver's payload is not aliased by it). At the instantiation the
+    // substitution binds `T` to `string`, and the same read is a string
+    // read. Null (or empty) answers "the instantiation-independent verdict"
+    // — the reading every other caller of the receiver verdict uses.
+    std::function<bool(const sema::MemberSymbol*,
+                       const std::unordered_map<std::string_view,
+                                               const sema::TypeRef*>*)>
+        targetReceiverCallNonEscapingAt;
     // fix #9588 (§19.3 *Case patterns* / §25 / §28.9 *Runtime-managed types*,
     // v0.360): the locals the `case` arm being walked binds from the tracked
     // value's PAYLOAD. A case-arm binding extracts the payload field RAW — no
@@ -25431,6 +25459,55 @@ struct ValueParamEscapeWalker {
         // member), so the mode reads the NAME.
         if (trackReceiver) return id->name == "this";
         return isTargetSym(ctx.exprSymbol(*id));
+    }
+    // fix #10563 (§14.1 / §28.3.5, v0.361): the type a walk made for ONE
+    // instantiation reads a TYPE PARAMETER at — the type this instantiation
+    // binds that parameter to (§14.1). `typeParamSubst` already carries that
+    // binding for a generic callee's own parameters (#10447); the same map
+    // carries the RECEIVER's declaration's parameters when the walk is made
+    // for the receiver's instantiation.
+    const sema::TypeRef* substTypeParam(const sema::TypeRef* t) const {
+        if (t && typeParamSubst && !typeParamSubst->empty() &&
+            t->kind == sema::TypeRef::Kind::Named && t->isResolvedTypeParam() &&
+            !t->nullable) {
+            auto it = typeParamSubst->find(t->headName());
+            if (it != typeParamSubst->end() && it->second) return it->second;
+        }
+        return t;
+    }
+    // fix #10563 (§14.1 / §28.3.5, v0.361): the type arguments the RECEIVER
+    // of `m` binds the receiver type's DECLARATION's type parameters to
+    // (§14.1), read from the receiver's own type at this call site. Null when
+    // the receiver's type does not name the member's declaring type, when it
+    // names it UNBOUND (a bare type parameter in a generic body — no
+    // instantiation, so no substitution), or when the arities disagree: every
+    // one of those fails closed, the leak direction.
+    std::unordered_map<std::string_view, const sema::TypeRef*>
+        receiverSubstStorage_;
+    const std::unordered_map<std::string_view, const sema::TypeRef*>*
+    receiverTypeParamSubst(const ast::MemberAccessExpr* m,
+                            const sema::MethodSymbol* ms) {
+        receiverSubstStorage_.clear();
+        if (!m || !ms || !ms->parent) return nullptr;
+        const sema::TypeRef* rt = ctx.exprType(*m->target.get());
+        if (!rt || rt->nullable || rt->kind != sema::TypeRef::Kind::Named ||
+            !rt->declaration || rt->declaration != ms->parent ||
+            rt->genericArgs.empty())
+            return nullptr;
+        const std::vector<std::string_view> gp =
+            sema::genericParamNames(ms->parent);
+        if (gp.size() != rt->genericArgs.size()) return nullptr;
+        for (std::size_t i = 0; i < gp.size(); ++i) {
+            const sema::TypeRef* a = rt->genericArgs[i];
+            // An UNBOUND type argument (a bare type parameter) is no
+            // instantiation — fail closed.
+            if (!a || a->isResolvedTypeParam()) {
+                receiverSubstStorage_.clear();
+                return nullptr;
+            }
+            receiverSubstStorage_[gp[i]] = a;
+        }
+        return receiverSubstStorage_.empty() ? nullptr : &receiverSubstStorage_;
     }
     // fix #9588 (§19.3 / §28.9, v0.360): is this symbol one of the `case`
     // arm's PAYLOAD bindings — a local bound by the arm's pattern from the
@@ -25693,7 +25770,10 @@ struct ValueParamEscapeWalker {
                     bool storage =
                         dynamic_cast<sema::FieldSymbol*>(sym) != nullptr ||
                         (sym && sema::isAutoPropertyStorageSymbol(sym, ctx));
-                    if (storage && isString(ctx.exprType(*m))) return;
+                    // fix #10563 (§14.1 / §28.3.5, v0.361): the read's type
+                    // is read AT THE INSTANTIATION (see `storageReadType`).
+                    if (storage && isString(substTypeParam(ctx.exprType(*m))))
+                        return;
                 }
             }
             stringReadPos(e);
@@ -25796,7 +25876,14 @@ struct ValueParamEscapeWalker {
                 if (mod == "static") return nullptr;
             bool isStorage = dynamic_cast<sema::FieldSymbol*>(sym) != nullptr ||
                              sema::isAutoPropertyStorageSymbol(sym, ctx);
-            return isStorage ? ctx.exprType(*storage) : nullptr;
+            // fix #10563 (§14.1 / §28.3.5, v0.361): the storage read's type
+            // is read AT THE INSTANTIATION: a member of a generic type
+            // declares its field at the type parameter (`A: T`), and at the
+            // instantiation the field is the type argument (`string`). The
+            // erased reading is not a string and not a scalar, so the walk
+            // read the receiver's own field read as an ESCAPE where the
+            // instantiation makes it a string read.
+            return isStorage ? substTypeParam(ctx.exprType(*storage)) : nullptr;
         }
         auto* m = dynamic_cast<const ast::MemberAccessExpr*>(e);
         if (!m || !isTarget(m->target.get())) return nullptr;
@@ -26335,7 +26422,22 @@ struct ValueParamEscapeWalker {
                     // the call REACHES at this instantiation.
                     const sema::MethodSymbol* reached =
                         ms ? instantiatedMember(m, ms) : nullptr;
-                    receiverRead = reached && targetReceiverCallNonEscaping(reached);
+                    // fix #10563 (§14.1 / §28.3.5, v0.361): the receiver
+                    // verdict is asked AT THE INSTANTIATION when the hook
+                    // offers it — the receiver's own declaration's type
+                    // parameters are bound by the type arguments the
+                    // receiver's type names at this call site (§14.1), and a
+                    // member declared at a type parameter (`Get(): T => A`)
+                    // is read at that binding, not at the erased `T`.
+                    if (reached && targetReceiverCallNonEscapingAt) {
+                        const auto* subst =
+                            receiverTypeParamSubst(m, reached);
+                        receiverRead =
+                            targetReceiverCallNonEscapingAt(reached, subst);
+                    } else {
+                        receiverRead =
+                            reached && targetReceiverCallNonEscaping(reached);
+                    }
                 }
                 // fix #10729 (§9.6 / §28.9 / §9 "Value receivers are borrows",
                 // v0.361): the RECEIVER mode — the receiver's own string field
@@ -27021,8 +27123,15 @@ bool Emitter::genericValueParamNonEscaping(const sema::MethodSymbol* ms,
 // walk already models (`ValueParamEscapeWalker`), run in its RECEIVER mode:
 // the same walker, the same rules, the target being the member's implicit
 // receiver instead of a parameter. Cached per callee.
-bool Emitter::isCalleeValueReceiverNonEscaping(const sema::MemberSymbol* ms) {
-    return valueReceiverWalk(ms, /*mrefInvocation=*/false);
+// fix #10563 (§14.1 / §28.3.5, v0.361): `subst` is the INSTANTIATION's
+// binding of the member's declaring type's type parameters (§14.1) — null
+// (or empty) asks the instantiation-INDEPENDENT verdict, the reading every
+// other caller uses.
+bool Emitter::isCalleeValueReceiverNonEscaping(
+        const sema::MemberSymbol* ms,
+        const std::unordered_map<std::string_view, const sema::TypeRef*>*
+            subst) {
+    return valueReceiverWalk(ms, /*mrefInvocation=*/false, subst);
 }
 
 // fix #9542 (§27.6 / §28.9 / §9 "Value receivers are borrows", v0.360): may
@@ -27056,8 +27165,21 @@ bool Emitter::isValueShapedMRefInvocationDisciplined(
 
 // fix #9542: the ONE receiver-mode walk behind both verdicts above, cached
 // per (callee, reading).
-bool Emitter::valueReceiverWalk(const sema::MemberSymbol* ms,
-                                bool mrefInvocation) {
+//
+// fix #10563 (§14.1 / §28.3.5, v0.361): `subst` is the INSTANTIATION's
+// binding of the member's declaring type's type parameters (§14.1). A member
+// of a GENERIC type declares its result and its fields at the type parameter
+// (`Get(): T => A` over `record R<T>(A: T)`), and the walk reads the
+// DECLARATION — so without the substitution the receiver's own field read is
+// read at the erased `T`, which is neither a `string` nor a scalar, and the
+// walk answers "escapes" where the instantiation (row 5 of the announcement
+// table: at a value or runtime-managed substitution "no borrow") makes it a
+// read. The verdict is then INSTANTIATION-DEPENDENT, so it is cached under
+// its own key (the substituted types' identity) and never in the
+// instantiation-independent cache.
+bool Emitter::valueReceiverWalk(
+        const sema::MemberSymbol* ms, bool mrefInvocation,
+        const std::unordered_map<std::string_view, const sema::TypeRef*>* subst) {
     if (!ms) return false;
     // fix #10730 (§9 "Value receivers are borrows" / §28.3 / §28.9, v0.361):
     // an IMPORTED member's body is not visible here — the walk has nothing
@@ -27073,15 +27195,40 @@ bool Emitter::valueReceiverWalk(const sema::MemberSymbol* ms,
     // reference may leave an unowned alias of the captured payload behind —
     // and the library records no verdict for it, so it keeps the
     // conservative answer.
+    //
+    // fix #10563 (§14.1 / §28.3.5, v0.361): the LIBRARY's record is the
+    // instantiation-INDEPENDENT verdict — the library computed it from the
+    // DECLARATION — so an IMPORTED member of a generic type is read at that
+    // reading too. Its body is not visible here, so no instantiation-aware
+    // verdict can be computed; the library's reading is the answer, and for a
+    // bare-type-parameter result it is the conservative one (the leak
+    // direction, never a use-after-free).
     if (ctx_.isImported(ms)) {
         if (mrefInvocation) return false;
         auto* msym = dynamic_cast<const sema::MethodSymbol*>(ms);
         return msym && refstore::receiverNonEscapeOf(msym);
     }
+    const bool instantiated = subst && !subst->empty();
     auto& cache = mrefInvocation ? calleeMRefInvocationEscape_
                                  : calleeValueReceiverEscape_;
-    auto it = cache.find(ms);
-    if (it != cache.end()) return it->second;
+    std::string substKey;
+    if (instantiated) {
+        // the IDENTITY of the substitution — the substituted types' structural
+        // identity (§14.1's "substituting type arguments for its type
+        // parameters"), so two instantiations of one declaration are cached
+        // apart.
+        for (const auto& [pname, ptype] : *subst) {
+            substKey.append(pname);
+            substKey.push_back('=');
+            substKey.append(typeRefIdentityKey(ptype));
+            substKey.push_back(';');
+        }
+        auto it = calleeValueReceiverEscapeInst_.find({ms, substKey});
+        if (it != calleeValueReceiverEscapeInst_.end()) return it->second;
+    } else {
+        auto it = cache.find(ms);
+        if (it != cache.end()) return it->second;
+    }
     // fix-forward 3 #9492: the walk recurses through the NAMED METHOD of a
     // §27.6 reference over the receiver (`receiverMethodNonEscaping` below).
     // A cycle back to a callee still being analysed reads the seed
@@ -27090,7 +27237,7 @@ bool Emitter::valueReceiverWalk(const sema::MemberSymbol* ms,
     constexpr int kMaxReceiverWalkDepth = 8;
     thread_local int receiverWalkDepth = 0;
     if (receiverWalkDepth >= kMaxReceiverWalkDepth) return false;
-    cache[ms];  // seed: the receiver escapes
+    if (!instantiated) cache[ms];  // seed: the receiver escapes
     bool ok = false;
     // fix #9682 (§9 "Value receivers are borrows", v0.360): the member is a
     // METHOD or a COMPUTED PROPERTY. A getter is user code run with `this`
@@ -27198,12 +27345,32 @@ bool Emitter::valueReceiverWalk(const sema::MemberSymbol* ms,
             // plain receiver reading as in the invoked-reference one. A
             // returned CLASS / closure / value-shaped field stays an escape:
             // the declared result is not a string.
+            //
+            // fix #10563 (§14.1 / §28.3.5, v0.361): the declared result is
+            // read AT THE INSTANTIATION — a member of a generic type
+            // declares its result at the type parameter (`Get(): T => A`),
+            // and at the instantiation the result is the type argument.
+            // §28.3.5's *Bare-type-parameter returns*, row 5: "at
+            // value/runtime-managed substitutions no borrow" — the call's
+            // result is the CALLER's, so the receiver's payload is not
+            // aliased by it; at a class/interface substitution the result IS
+            // a borrow of the receiver, and the escape stands.
             const sema::TypeRef* declRet =
                 declaredResult ? ctx_.resolvedType(*declaredResult) : nullptr;
+            if (declRet && instantiated && declRet->isResolvedTypeParam() &&
+                !declRet->nullable) {
+                auto sit = subst->find(declRet->headName());
+                if (sit != subst->end() && sit->second) declRet = sit->second;
+            }
             w.returnsMintedString =
                 declRet && declRet->kind == sema::TypeRef::Kind::Primitive &&
                 declRet->primitive == sema::PrimitiveType::String &&
                 !declRet->nullable;
+            // fix #10563 (§14.1 / §28.3.5, v0.361): the walk reads the
+            // receiver's OWN field reads at the instantiation — the field's
+            // declared type is the type parameter, and at the instantiation
+            // it is the type argument.
+            if (instantiated) w.typeParamSubst = subst;
             // fix #9542: the INVOKED-REFERENCE reading (see the walker's
             // `mrefInvocationMode`). A nested reference's named method keeps
             // the strict verdict above.
@@ -27224,7 +27391,14 @@ bool Emitter::valueReceiverWalk(const sema::MemberSymbol* ms,
             ok = !refused && !w.escaped;
         }
     }
-    cache[ms] = ok;
+    // fix #10563 (§14.1 / §28.3.5, v0.361): an INSTANTIATION-DEPENDENT
+    // verdict is cached under its own key — the shared cache holds the
+    // instantiation-independent reading, which a different instantiation
+    // must not inherit.
+    if (instantiated)
+        calleeValueReceiverEscapeInst_[{ms, substKey}] = ok;
+    else
+        cache[ms] = ok;
     return ok;
 }
 
@@ -27477,6 +27651,21 @@ bool Emitter::recordLocalStrictlyCallBounded(
     w.targetReceiverCallNonEscaping = [this](const sema::MemberSymbol* ms) {
         return isCalleeValueReceiverNonEscaping(ms);
     };
+    // fix #10563 (§14.1 / §28.3.5, v0.361): the SAME verdict asked at the
+    // INSTANTIATION — the receiver's declaration's type parameters are bound
+    // by the type arguments the receiver's type names at the call site
+    // (§14.1), and a member declared at a type parameter (`Get(): T => A`
+    // over `record R<T>(A: T)`) is read at that binding. Without it the walk
+    // reads the receiver's own field read at the erased `T` — neither a
+    // `string` nor a scalar — and answers "escapes" where the
+    // instantiation makes it a read (§28.3.5's row 5: at a value or
+    // runtime-managed substitution "no borrow").
+    w.targetReceiverCallNonEscapingAt =
+        [this](const sema::MemberSymbol* ms,
+               const std::unordered_map<std::string_view,
+                                       const sema::TypeRef*>* subst) {
+            return isCalleeValueReceiverNonEscaping(ms, subst);
+        };
     for (auto& s : body) {
         w.stmt(s.get());
         if (w.escaped) return false;

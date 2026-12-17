@@ -16488,9 +16488,22 @@ private:
     // fix #9682 (§9 "Value receivers are borrows", v0.360): the member may be
     // a COMPUTED PROPERTY too — its getter is user code over the receiver,
     // walked by the SAME receiver-mode walk as a method body.
-    bool isCalleeValueReceiverNonEscaping(const sema::MemberSymbol* ms);
+    //
+    // fix #10563 (§14.1 / §28.3.5, v0.361): `subst` is the INSTANTIATION's
+    // binding of the member's declaring type's type parameters (§14.1) — null
+    // (or empty) asks the instantiation-INDEPENDENT verdict.
+    bool isCalleeValueReceiverNonEscaping(
+        const sema::MemberSymbol* ms,
+        const std::unordered_map<std::string_view, const sema::TypeRef*>*
+            subst = nullptr);
     std::unordered_map<const sema::MemberSymbol*, bool>
         calleeValueReceiverEscape_;
+    // fix #10563 (§14.1 / §28.3.5, v0.361): the INSTANTIATION-DEPENDENT
+    // receiver verdicts, keyed by the callee and the substituted types'
+    // identity — a verdict that depends on the instantiation must not be
+    // served from the instantiation-independent cache above.
+    std::map<std::pair<const sema::MemberSymbol*, std::string>, bool>
+        calleeValueReceiverEscapeInst_;
     // fix #9542 (§27.6 / §28.9, v0.360): may INVOKING a §27.6 reference over
     // a value-shaped receiver (method `ms`, function type `refType`) leave an
     // unowned alias of the captured payload behind — through its result or
@@ -16499,7 +16512,10 @@ private:
     // share `valueReceiverWalk`, cached per reading.
     bool isValueShapedMRefInvocationDisciplined(const sema::MethodSymbol* ms,
                                                 const sema::TypeRef* refType);
-    bool valueReceiverWalk(const sema::MemberSymbol* ms, bool mrefInvocation);
+    bool valueReceiverWalk(
+        const sema::MemberSymbol* ms, bool mrefInvocation,
+        const std::unordered_map<std::string_view, const sema::TypeRef*>*
+            subst = nullptr);
     std::unordered_map<const sema::MemberSymbol*, bool>
         calleeMRefInvocationEscape_;
     // fix #5855 (§9.1 / §9.2, v0.357): a record's SYNTHESIZED `Equals(other)`

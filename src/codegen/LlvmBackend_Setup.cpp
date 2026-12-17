@@ -61669,7 +61669,34 @@ void Emitter::collectCtorRecordBorrowEligible(
         if (!plain || sources.empty()) continue;
         // (b): no copy of the record, and no raw alias of a field string,
         // outlives the record local (ValueParamEscapeWalker's rules).
-        if (!recordLocalStrictlyCallBounded(ld, body)) continue;
+        //
+        // fix #10563 (§9.7 / §28.3 / §28.9, v0.361): the walk is asked with
+        // the #9771 `stringFieldArgsAreReads` relaxation ON. A STRING storage
+        // read of the tracked record — `r.A` — hands back the record's own
+        // reference to the field, and in the positions that relaxation admits
+        // (a local binding `var g := r.A;`, a string field store `K.Str :=
+        // r.A;`, a plain call argument `f(r.A)`) the CONSUMER takes its own
+        // reference of it: a string local retains at its bind, a string field
+        // store retains, and a callee that keeps a by-value `string` argument
+        // retains what it keeps (§28.9's owner model: "every owner holds its
+        // own reference"). So the read is a READ of the record, not an escape
+        // of its payload — and the SOURCE local keeps its own +1, which is
+        // what this map exists to let it release at its scope end.
+        //
+        // WITHOUT it the walk read `r.A` as an escape (a non-scalar storage
+        // read hands the raw pointer out), the map was never built, the
+        // construction argument read as an ESCAPE in the string walk, and the
+        // SOURCE local's scope-end release stayed DISARMED — one string
+        // leaked per read (issue #10563: 7253 B / 398 allocations over 200
+        // iterations of `R<string>(A: T)` with `var g := r.A;`).
+        //
+        // The RETURN position is NOT relaxed: the walk's `ReturnStmt` arm does
+        // not consult the flag, so `return r.A;` still reads as an escape and
+        // the source is still not released — the leak direction, never a
+        // use-after-free.
+        if (!recordLocalStrictlyCallBounded(ld, body,
+                                            /*stringFieldArgsAreReads=*/true))
+            continue;
         // (c): no source is written while the record holds it.
         std::unordered_set<const void*> admitted;
         for (const void* src : sources)
