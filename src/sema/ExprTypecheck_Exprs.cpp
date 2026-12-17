@@ -9686,14 +9686,16 @@ void ExprTC::visitExpr(const ast::Expr& e) {
                             // param of the receiver, the substitution MOVES
                             // the index parameter's ABI iff the substituted
                             // arg's lowered LLVM type is not the i32
-                            // erasure placeholder. The only TypeRef that
-                            // lowers to i32 is the int primitive — every
-                            // other kind (any other primitive, any named
-                            // type, any nested generic) lowers to a
-                            // different type and would abort the verifier on
-                            // the call. This is the same population the
-                            // call-site ABI (`gFnTy`/`sFnTy` in
-                            // `lowerIndexerGet`/`-Set`,
+                            // erasure placeholder. The TypeRefs that lower
+                            // to i32 are the 32-bit primitives — `int`,
+                            // `uint` and `char` (CG25: a `char` is a 32-bit
+                            // code point, §4.4) — every other kind (any
+                            // other primitive, any named type, any nested
+                            // generic) lowers to a different type and either
+                            // aborts the verifier on the call or silently
+                            // yields the placeholder's value. This is the
+                            // same population the call-site ABI (`gFnTy`/
+                            // `sFnTy` in `lowerIndexerGet`/`-Set`,
                             // LlvmBackend_Assign.cpp) needs to match;
                             // checking it here keeps the decline to the
                             // shape that ACTUALLY breaks, instead of
@@ -9701,6 +9703,32 @@ void ExprTC::visitExpr(const ast::Expr& e) {
                             // substitution is the same `i32` erasure and
                             // the call type matches the argument type —
                             // measured to compile clean and run clean).
+                            //
+                            // MEASURED on r30-c1 (this lane's base), on real
+                            // two-module builds — `b[1]` on `new GA<E>(v)`
+                            // where the imported `GA<E>` declares
+                            // `property [i: int]: E`:
+                            //   * `int` (5), `char` ('a') and `uint` (7) —
+                            //     the value comes back CORRECT: those three
+                            //     ARE the placeholder's representation, so
+                            //     the exported accessor's layout and the
+                            //     call site's agree.
+                            //   * `byte` (0), `short` (0), `long` (0),
+                            //     `bool` (False), `string` (0), an ENUM
+                            //     (the enum's own type name comes back), a
+                            //     CLASS (the tag comes back EMPTY) and a
+                            //     RECORD with two `int` components (the
+                            //     SECOND component reads the FIRST one's
+                            //     value) — all WRONG: what comes back is
+                            //     the placeholder's, not the element's.
+                            //   * a RECORD with a single `int` component
+                            //     comes back correct — that record's layout
+                            //     IS one i32 word, a coincidence of ITS
+                            //     shape and not of the rule: the record
+                            //     shape is broken in general (two
+                            //     components: the second is lost; a
+                            //     component that is a reference: the
+                            //     program SEGFAULTs).
                             auto substitutedArgMovesAbi =
                                 [&](const TypeRef* pty) -> bool {
                                 if (!pty || pty->kind != TypeRef::Kind::Named)
@@ -9714,14 +9742,24 @@ void ExprTC::visitExpr(const ast::Expr& e) {
                                 if (gi >= tt->genericArgs.size()) return true;
                                 const TypeRef* arg = tt->genericArgs[gi];
                                 if (!arg) return true;
-                                // The ONLY shape that does NOT move the ABI:
-                                // the int primitive. Every other kind
-                                // (string, bool, byte, char, any Named
-                                // declaration, any nested generic, any
-                                // non-int primitive) lowers to a different
-                                // LLVM type.
+                                // The ONLY shapes that do NOT move the ABI:
+                                // the 32-bit primitives — `int`, `uint` and
+                                // `char` (CG25: a `char` is a 32-bit code
+                                // point).  Every other kind (a `bool` — an
+                                // `i1`; `byte`/`sbyte` — an `i8`; `short`/
+                                // `ushort` — an `i16`; `long`/`ulong` — an
+                                // `i64`; `float`/`double`; a `string`; a
+                                // NULLABLE value — the {i8, T} carrier; any
+                                // Named declaration — a class, an interface,
+                                // a record or an enum; any nested generic)
+                                // lowers to a DIFFERENT LLVM type, and the
+                                // value that crosses the accessor is the
+                                // placeholder's.
                                 if (arg->kind == TypeRef::Kind::Primitive &&
-                                    arg->primitive == PrimitiveType::Int)
+                                    !arg->nullable &&
+                                    (arg->primitive == PrimitiveType::Int ||
+                                     arg->primitive == PrimitiveType::UInt ||
+                                     arg->primitive == PrimitiveType::Char))
                                     return false;
                                 return true;
                             };
@@ -9757,8 +9795,196 @@ void ExprTC::visitExpr(const ast::Expr& e) {
                                     }
                                 }
                             }
-                            if (paramHitsGenericParam) {
+                            // fix #10603 (§23.4 / §14.1 / §2.8.3 rule 4 /
+                            // #2955, #2884, v0.361): the ELEMENT-TYPE twin of
+                            // the index-parameter arm above.  The arm above
+                            // catches an index PARAMETER typed by the
+                            // receiver's own type parameter (`property [i: T]`),
+                            // whose substitution moves the ACCESSOR's parameter
+                            // ABI.  The ELEMENT type moves the ACCESSOR's
+                            // RETURN ABI in exactly the same way, and the
+                            // #2955 decline did not look at it: an indexer
+                            // whose element type is the receiver's own type
+                            // parameter (`property [i: int]: E`) at a
+                            // substitution that is not the `int` placeholder
+                            // has no correct target either — the exported
+                            // accessor is compiled against the `int` (i32)
+                            // placeholder, so the value that comes back is the
+                            // placeholder's.
+                            //
+                            // MEASURED on r30-c1 (this lane's base), on real
+                            // two-module builds (`bezelc -c lib.bzl` then
+                            // `bezelc --import lib.o app.bzl`):
+                            //   * `b[1]` on `new GA<string>("abc")` — the
+                            //     value is the placeholder's, not the
+                            //     string's: `Console.WriteLine(r)` printed `0`
+                            //     where `abc` is correct, and using `r` as the
+                            //     string it is (`r.Length`) aborts the compile
+                            //     with the RAW verifier report "GEP base
+                            //     pointer is not a vector or a vector of
+                            //     pointers / Load operand must be a pointer."
+                            //     and `bezelc: codegen error: IR
+                            //     verification failed` — no source location,
+                            //     no diagnostic.
+                            //   * the same indexer reached through a generic
+                            //     INTERFACE (`var r: GI<string> := g; r[1]`)
+                            //     SEGFAULTs at run time (exit 139).
+                            // The PROPERTY twin of the same declaration
+                            // (`property P: E` on the same imported `GA`) is
+                            // already refused by #2884's decline ("property `P`
+                            // on the imported generic type `GA` is not yet
+                            // monomorphized (§14.1 / §2.8.3 rule 4 / #2884)"),
+                            // so the indexer face was the only member of that
+                            // class that reached codegen with the placeholder
+                            // still in place.
+                            //
+                            // SCOPE, the same scoping #2955's arm uses, for
+                            // the same reason: the receiver must be a generic
+                            // INTERFACE (the itable slot holds a function whose
+                            // ABI is fixed at the erasure) OR an IMPORTED
+                            // generic Class/Record (the cross-module stub
+                            // `bz$<Class>$idxget$<arity>` is the same erasure
+                            // and there is no per-instantiation re-emission).
+                            // The LOCAL generic Class/Record case stays out of
+                            // the gate: codegen inlines the accessor body into
+                            // the caller and runs it in the caller's
+                            // substitution context — PROBED on the base,
+                            // `new GA4<string>("abc")[1]` in ONE module printed
+                            // `abc`, the correct value.
+                            //
+                            // The SUBSTITUTION test is the arm's own
+                            // `substitutedArgMovesAbi`: the only shapes that
+                            // do NOT move the ABI are the 32-bit primitives
+                            // — `int`, `uint` and `char` — so `GA<int>`,
+                            // `GA<char>` and `GA<uint>` (and any other
+                            // 32-bit instantiation) keep compiling and
+                            // running — PROBED on the base, `new GA<int>(5)[1]`
+                            // printed `5`, `new GA<char>('a')[1]` printed `a`
+                            // and `new GA<uint>(7)[1]` printed `7`.  Every
+                            // OTHER substitution lowers to a different LLVM
+                            // type, so the value that comes back is the
+                            // placeholder's — MEASURED on the base:
+                            // `byte`/`short`/`long` printed `0`, `bool`
+                            // printed `False`, `string` printed `0`, an enum
+                            // printed the enum's own type name, a class
+                            // printed an empty tag, and a record with two
+                            // `int` components read the FIRST component's
+                            // value into the SECOND one.
+                            // The SCOPE of the element-type arm — narrowed
+                            // after MEASUREMENT on the base, because the
+                            // first cut refused two shapes that are CORRECT
+                            // today (both pinned by existing rows):
+                            //
+                            //   * a VIRTUAL indexer on an imported generic
+                            //     base — the vtable slot holds the LOCAL
+                            //     override's accessor, emitted against the
+                            //     SUBSTITUTED element, and #6353's
+                            //     `emitImportedVirtualIndexerSubstWrapper`
+                            //     (LlvmBackend_Calls.cpp) re-types the call
+                            //     under the receiver's substitution.
+                            //     MEASURED on the base: the #6353 rows
+                            //     (`xmod_generic_element_virtual_indexer_6353`)
+                            //     print the override's value; a refusal here
+                            //     breaks them.
+                            //   * an INTERFACE-typed receiver — the itable
+                            //     slot's ABI depends on WHERE the witness was
+                            //     COMPILED, and that is not visible at the
+                            //     access site: a witness compiled at the
+                            //     erasure (an imported GENERIC implementing
+                            //     class) mismatches the call, while a
+                            //     witness compiled concretely (a local
+                            //     implementing class, or an imported
+                            //     NON-generic one) matches it.  MEASURED on
+                            //     the base: `IJ<string>` with a local
+                            //     implementing class printed `abc`, the same
+                            //     interface with an imported non-generic
+                            //     implementing class printed `abc`, and the
+                            //     #2528 row (`IFlag<bool>`) is green — a
+                            //     refusal here breaks all three.  The
+                            //     erasure-mismatch face (the imported
+                            //     generic implementing class, which SIGSEGVs)
+                            //     is a DIFFERENT defect — the issue itself
+                            //     files it under "the #10567 / #10512
+                            //     family" — and its fix belongs in the
+                            //     itable-witness path
+                            //     (LlvmBackend_Assign.cpp /
+                            //     LlvmBackend_Setup.cpp), not in a call-site
+                            //     refusal.
+                            //
+                            // What remains in scope is the issue's own shape
+                            // (#10603): an IMPORTED generic CLASS/RECORD whose
+                            // NON-virtual indexer's ELEMENT type is one of the
+                            // receiver's own type parameters.  The outer
+                            // scope above already requires the receiver to be
+                            // an imported generic class/record (the `Interface`
+                            // alternative there is excluded by the
+                            // Class/Record test below).
+                            bool elemHitsGenericParam = false;
+                            {
+                                const bool recvIsClassOrRecord =
+                                    tt->declaration->kind ==
+                                        ast::TypeDeclKind::Class ||
+                                    tt->declaration->kind ==
+                                        ast::TypeDeclKind::Record;
+                                bool indexerIsVirtual = false;
+                                for (auto mod : ps->modifiers) {
+                                    if (mod == "virtual" || mod == "override" ||
+                                        mod == "abstract") {
+                                        indexerIsVirtual = true;
+                                        break;
+                                    }
+                                }
+                                if (recvIsClassOrRecord && !indexerIsVirtual) {
+                                    // The DECLARED element type: the
+                                    // loader's `fieldTypes_` side table
+                                    // (`ctx_.importedMemberType`) — the
+                                    // exporter publishes the member's
+                                    // DECLARED type (`MetaMember::type`), so
+                                    // for an imported indexer this is the bare
+                                    // `E` of the exporting module's scope,
+                                    // and the receiver's own type parameter is
+                                    // recognisable by name.  The side table is
+                                    // read INSTEAD of the re-parsed
+                                    // `ast::PropertyDecl` (#2893's
+                                    // propertyBodyText carriage) on purpose:
+                                    // the AST-gated `ps->decl` read is the
+                                    // imported-symbol classification SEAM
+                                    // (`scripts/check_imported_symbol_reads.py`,
+                                    // class 3) — it answers NULL for every
+                                    // imported symbol — and the side table
+                                    // carries the same declared type without
+                                    // it.  (MEASURED: the decline fires the
+                                    // same way with the side table alone.)
+                                    const TypeRef* ert =
+                                        ctx_.importedMemberType(ps);
+                                    if (ert &&
+                                        paramIsBareReceiverTypeParam(ert) &&
+                                        substitutedArgMovesAbi(ert))
+                                        elemHitsGenericParam = true;
+                                }
+                            }
+                            if (paramHitsGenericParam || elemHitsGenericParam) {
                                 auto loc = e.span.begin;
+                                // The diagnostic is #2955's OWN — the indexer's
+                                // own "not yet monomorphized" refusal, in the
+                                // indexer's own sema site — extended by the
+                                // element-type clause.  #2884 is cited beside
+                                // it because #2884 is the PROPERTY twin's
+                                // refusal ("property `P` on the imported
+                                // generic type `GA` is not yet monomorphized
+                                // (§14.1 / §2.8.3 rule 4 / #2884)"), the
+                                // refusal #10603 asks the indexer face to get
+                                // ("Either the #2884 refusal for the indexer
+                                // face, or a correct importer-side
+                                // instantiation").  The two are the same
+                                // refusal at the two member faces of the same
+                                // imported generic class; reusing #2955's text
+                                // here keeps ONE diagnostic for the indexer
+                                // face (the #2955 suite's pinned needles —
+                                // "indexer `.this`", "generic type `X`",
+                                // "not yet monomorphized", "#2955" — still
+                                // hold) instead of a second spelling of the
+                                // same decline.
                                 ctx_.diagnostics().report(
                                     Severity::Error, loc,
                                     "indexer `" + std::string(ps->name) +
@@ -9766,15 +9992,21 @@ void ExprTC::visitExpr(const ast::Expr& e) {
                                     std::string(tt->declaration->name) +
                                     "` is not yet monomorphized "
                                     "(\xC2\xA7""23.4 / \xC2\xA7""14.1 / "
-                                    "\xC2\xA7""2.8.3 rule 4 / #2955): a "
+                                    "\xC2\xA7""2.8.3 rule 4 / #2955, #2884 "
+                                    "family): a "
                                     "generic type's indexer accessors are "
                                     "not exported per instantiation, so an "
-                                    "index parameter typed by a type "
+                                    "index parameter or an element type typed "
+                                    "by a type "
                                     "parameter of the receiver's "
                                     "declaration has no correct target — "
-                                    "it aborts LLVM IR verification with "
+                                    "the exported accessor is compiled against "
+                                    "the `int` (i32) placeholder, so the access "
+                                    "crosses at the wrong representation: it "
+                                    "aborts LLVM IR verification with "
                                     "an `i32 (ptr, …)` call against a "
-                                    "substituted `ptr` argument. Access a "
+                                    "substituted `ptr` argument, or silently "
+                                    "yields the placeholder's value. Access a "
                                     "field directly, or route through a "
                                     "method, until importer-side indexer "
                                     "monomorphization lands");
