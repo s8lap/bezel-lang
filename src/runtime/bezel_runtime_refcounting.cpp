@@ -740,6 +740,18 @@ extern "C" void* bz_array_inst_desc(void* o) {
 // slot, so omitting them from the table is sound. A built-in that still has
 // NO word-0 vtable falls through to "string" here; that residual is tracked
 // separately.)
+//
+// fix #10261 (§12.7, §8.6, §2.8.3, v0.361): the module's table lists only the
+// vtables THAT MODULE can name. A class a LATER module defines is not among
+// them, so an exporter asked this about an instance of one -- the value a
+// dispatched slot hands back to it -- answered "a string", and
+// `Console.WriteLine(o)` / `o.ToString()` / `o is string` there read the
+// instance as `{data, len, width}`. The program-wide vtable index
+// (bz_program_vtables, below) is asked first: a vtable of ANY module is not a
+// string. The module's table is still consulted after it, so nothing that
+// answered "not a string" before answers "a string" now.
+static const std::vector<uintptr_t>* bz_program_vtables();
+
 extern "C" int32_t bz_obj_is_string(void* obj, void** vtable_table) {
     if (!obj) return 0;
     void* word0;
@@ -751,6 +763,9 @@ extern "C" int32_t bz_obj_is_string(void* obj, void** vtable_table) {
     if (word0 == (void*)bz_fnval_vtable) return 0;
     // fix #6776: likewise the runtime-owned built-in vtables (see above).
     if (bz_word0_is_builtin_vtable(word0)) return 0;
+    if (const std::vector<uintptr_t>* all = bz_program_vtables())
+        if (std::binary_search(all->begin(), all->end(), (uintptr_t)word0))
+            return 0;                    // a vtable of some module (#10261)
     if (vtable_table) {
         for (void** p = vtable_table; *p != nullptr; ++p)
             if (*p == word0) return 0;   // a known vtable → not a string
@@ -1224,14 +1239,11 @@ extern "C" void bz_box_release(void* b) {
 // over every object of the program and defines its bounds, and the question
 // is membership in that index.
 //
-// A CLASS THE CALLING MODULE CANNOT NAME. The two "not run" verdicts for a
-// class are given only for a vtable the calling module's own
-// `bz$vtable$table` lists. A class vtable that only the index knows -- a
-// class a LATER module defines (#10261) -- gets the unguarded operation, as
-// it did before this fix: the module that cannot name the class cannot tell
-// its instance from a string anywhere else either (bz_obj_is_string answers
-// from the same table), and not running the release alone would turn that
-// module's abort into a wrong answer.
+// fix #10261 (§12.1, §8.6, v0.361): the verdict is the same WHICHEVER module
+// defines the class. An `override` in a later module hands the exporting
+// module's reader an instance whose vtable the exporter's own table cannot
+// name; the index can. bz_obj_is_string answers from the same index, so the
+// exporter does not take that instance for a string either.
 //
 // THE REPORT. Every live box, class instance and runtime object starts with a
 // vtable, and the two values that do not -- a string literal and a heap
@@ -1360,9 +1372,7 @@ static BzBoxGuardVerdict bz_box_guard_classify(void* b, void** vtable_table,
         void** vt = (void**)word0;
         const bool is_class =
             vt[2] != shared_noop_dispose || vt[0] == object_root_desc;
-        verdict = (is_class && bz_vtable_table_lists(vtable_table, word0))
-                      ? BZ_GUARD_SKIP
-                      : BZ_GUARD_RUN;
+        verdict = is_class ? BZ_GUARD_SKIP : BZ_GUARD_RUN;
     }
     if (slot && (word0 & 3) == 0)
         __atomic_store_n(slot, word0 | (uintptr_t)verdict, __ATOMIC_RELAXED);
