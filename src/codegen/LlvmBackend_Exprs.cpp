@@ -386,6 +386,25 @@ llvm::Value* Emitter::lowerExpr(const ast::Expr& e) {
     fullExprFn_ = thisFn;
     ++fullExprDepth_;
     const std::size_t looseFnTempMark = protoLooseTemps_.size();
+    // fix #10481 (§28.9 / §15.1, v0.361): see resultIdentityDiscardCall_
+    // and ResultIdentityDeferFrame. A full expression opens its own frame, or
+    // none; an operand inherits the open one.
+    ResultIdentityDeferFrame identityDefer;
+    ResultIdentityDeferFrame* const outerIdentityDefer =
+        resultIdentityDeferFrame_;
+    const bool opensBoundary = (fullExprDepth_ == 1 || parentFn != thisFn);
+    if (opensBoundary) {
+        identityDefer.fn = thisFn;
+        resultIdentityDeferFrame_ =
+            resultIdentityDeferOpens(e) ? &identityDefer : nullptr;
+    }
+    noteResultIdentityDeferAdmits(e);
+    ResultIdentityDeferFrame* const identityAncestry =
+        (resultIdentityDeferFrame_ && resultIdentityDeferFrame_->fn == thisFn)
+            ? resultIdentityDeferFrame_
+            : nullptr;
+    if (identityAncestry) identityAncestry->stack.push_back(&e);
+    ResultIdentityDiscardScope identityDiscard(*this, e);
     noteFnAtObjectChildren(e);   // #5978: see `fnAtObject_`
     // fix #7592 (§8.5, §8.1, §12.7 *Function-typed targets*, stdlib §3.1,
     // v0.353): the `Object`-position
@@ -617,6 +636,9 @@ llvm::Value* Emitter::lowerExpr(const ast::Expr& e) {
     if (checkedDisposal_ && v) {
         if (!cdBenign_.count(&e) && cdExprMarkable(e)) emitCdMarkEscaped(v);
     }
+    identityDiscard.finish(v);   // fix #10481
+    if (identityAncestry) identityAncestry->stack.pop_back();
+    if (opensBoundary) resultIdentityDeferFrame_ = outerIdentityDefer;
     --fullExprDepth_;
     fullExprFn_ = parentFn;
     const bool atBoundary = (fullExprDepth_ == 0 || parentFn != thisFn);

@@ -9124,6 +9124,9 @@ llvm::Value* Emitter::makeGenericMethodThunk(sema::MethodSymbol* ms,
     genericSubstSemaTy_ = std::move(newSema);
     bool emitted = false;
     llvm::Value* result = emitInlineGenericMethod(ms, callArgs, &emitted);
+    // fix #10481 (§28.9 / §15.1, v0.361): a `[N]T` result at `T := string`
+    // keeps the `[N]string` result contract of the function value's type.
+    if (emitted) retainGenericThunkResultIdentity(ms, thunk, result);
     // fix #8121 (§27.6 / §28.9, v0.355): a closure CALL returns +1 for a
     // RUNTIME-MANAGED result (`closureResultMint`: a `string` of either
     // nullability, or a function-typed value) — the contract a lambda body

@@ -4,6 +4,7 @@
 #include "sema/ForElem.hpp"  // fix #10017: sema::forInElementType — the ONE `for` element-type recognizer, shared with the sema loop-variable typing
 #include "sema/GenericParams.hpp"  // fix #3143: the ONE both-sources generic-param walk (§14.1/§12.9/§2.5)
 #include "sema/Sendability.hpp"  // #5305: isAggregateChannelElement — §30.14 aggregate channel element
+#include <llvm/Support/SaveAndRestore.h>  // fix #10481: the discarded-call mark
 
 namespace bezel::codegen {
 
@@ -466,6 +467,11 @@ bool Emitter::drainReceiverSourceDiesAtScopeEnd(const ast::Expr* recv) const {
 
 bool Emitter::lowerStmt(const ast::Stmt& s) {
     ProtoStmtGuard protoStmtGuard(this);  // #9543: K8.1 temps
+    // fix #10481: a statement lowered inside an open full expression binds
+    // its own call results; they are not that expression's temporaries (see
+    // ResultIdentityDeferFrame).
+    llvm::SaveAndRestore<ResultIdentityDeferFrame*> noIdentityDefer(
+        resultIdentityDeferFrame_, nullptr);
     noteFnAtObjectStmt(s);   // #5978: see `fnAtObject_`
     // fix #9851 (§28.3.11 *The full expression boundary*, §21.1, v0.360): a
     // declaration's or an assignment's full expression ends AFTER its store,
@@ -778,6 +784,39 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
     if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(&s)) {
         // fix #9851: the store is inside the assignment's full expression.
         K8BoundaryHold k8Hold(*this, as->value.get());
+        // fix #10481 (§28.9 / §15.1, v0.361): `v := Mk(p);` into a local
+        // nothing releases — the assignment twin of lowerLocalDecl's mark
+        // (resultIdentityLentArgs_). The local's shadow, made at its
+        // declaration in this function, takes the references; without one
+        // nothing is marked and the callee's references stay.
+        const ast::Expr* identityGiveBack = nullptr;
+        llvm::AllocaInst* identityShadow = nullptr;
+        if (as->op == ":=" && as->target && as->value &&
+            resultIdentityDiscardCandidate(as->value.get())) {
+            if (auto* tid = dynamic_cast<const ast::IdentifierExpr*>(
+                    as->target.get())) {
+                auto* loc = dynamic_cast<const sema::LocalSymbol*>(
+                    ctx_.exprSymbol(*tid));
+                auto shadows = resultIdentityGiveBackShadows_.find(currentFn_);
+                if (loc && loc->decl &&
+                    shadows != resultIdentityGiveBackShadows_.end()) {
+                    auto sh = shadows->second.find(
+                        static_cast<const void*>(loc->decl));
+                    if (sh != shadows->second.end() &&
+                        resultIdentityLocalGivesBack(
+                            static_cast<const void*>(loc->decl))) {
+                        identityGiveBack = as->value.get();
+                        identityShadow = sh->second;
+                    }
+                }
+            }
+        }
+        llvm::SaveAndRestore<const ast::Expr*> identityGiveBackMark(
+            resultIdentityGiveBackCall_, identityGiveBack);
+        llvm::SaveAndRestore<llvm::AllocaInst*> identityShadowMark(
+            resultIdentityGiveBackShadow_, identityShadow);
+        llvm::SaveAndRestore<std::vector<llvm::Value*>*> identityHeldMark(
+            resultIdentityGiveBackHeld_, nullptr);
         // fix #10202 (§28.9 / §14.1 / §8.6, v0.361): the TYPE-PARAMETER source
         // twin of the OBJECT-STRING STORAGE FIELD store (the #8214 row,
         // `lowerObjectStringFieldStore`).
@@ -5006,6 +5045,12 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                                               rs->asyncResultIsOwnedObject))
             borrowedReturn = true;
         if (diverged_) return true;  // CG40: the value expression threw
+        // fix #10481 (§28.9 / §15.1, v0.361): a `[N]string` result's slot
+        // that IS one of this callable's string parameters takes a reference
+        // of its own — the callee half of the contract the caller reads off
+        // the declared return type (inlineArrayOfStringResultType). A no-op
+        // in every function whose declared return type is anything else.
+        retainReturnedSlotsIdenticalToStringParams(rs->value.get(), v);
         // #2491 (return-path twin of #2434): a return statement's value
         // expression was present but failed to lower — either lowerExpr
         // returned null for the whole expression, or a collection-literal
@@ -6827,6 +6872,11 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
         return true;
     }
     if (auto* es = dynamic_cast<const ast::ExpressionStmt*>(&s)) {
+        // fix #10481 (§28.9 / §15.1, v0.361): a bare call of a method
+        // declared to return `[N]string` (resultIdentityDiscardCall_).
+        llvm::SaveAndRestore<const ast::Expr*> identityDiscard(
+            resultIdentityDiscardCall_,
+            resultIdentityDiscardCandidate(es->expr.get()));
         // #9543 lane C (§28.9 / §21.9, v0.361): a bare call of a minting
         // method (fnvalMintMethods_) drops the reference its value carries.
         if (es->expr && isDynFnvalMintCall(es->expr.get())) {
@@ -7264,6 +7314,11 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
         }
     }
     if (auto* ds = dynamic_cast<const ast::DiscardStmt*>(&s)) {
+        // fix #10481 (§28.9 / §15.1, v0.361): the `_ :=` spelling of the
+        // ExpressionStmt arm's discarded `[N]string` call.
+        llvm::SaveAndRestore<const ast::Expr*> identityDiscard(
+            resultIdentityDiscardCall_,
+            resultIdentityDiscardCandidate(ds->value.get()));
         // #9543 lane C (§28.9 / §17.13, v0.361): `_ := M(…)` over a minting
         // method drops the reference the value carries.
         if (ds->value && !ds->discardOutOwnedVar &&

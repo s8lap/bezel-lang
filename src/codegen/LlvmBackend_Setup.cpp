@@ -12689,6 +12689,7 @@ void Emitter::emitFunctionBody(sema::MethodSymbol* ms, llvm::Function* fn) {
     valueLikeChoiceClosureReleaseEligibleFn_ = fn;
     inlineArrayStringCallResultReleaseEligible_.clear();
     inlineArrayStringCallResultReleaseEligibleFn_ = fn;
+    inlineArrayStringCallResultIdentityRelease_.clear();  // fix #10481
     inlineArrayStringDeclareThenAssignSite_.clear();
     // fix #2428 / §9.8 / §28.9 / §35.4: which plain `var` VALUE-LIKE CHOICE
     // locals bound from a call to the type's own synthesized `Deserialize`
@@ -12873,6 +12874,12 @@ void Emitter::emitFunctionBody(sema::MethodSymbol* ms, llvm::Function* fn) {
         pendingArgsDisposal_->collectionElemDisposer = stringElementReleaseThunk();
     } else {
         bindParameters(fn, /*hasThis=*/!isStaticMethod(ms), &ms->params);
+        // fix #10481 (§28.9 / §15.1, v0.361): a `[N]string`-returning
+        // callable records its by-value string parameters, so each `return`
+        // can give a slot that IS one of them a reference of its own.
+        armResultIdentityParams(fn, sema::methodReturnResolvedType(*ms, ctx_),
+                                &ms->params, isStaticMethod(ms) ? 0u : 1u,
+                                &ms->genericParams);
     }
     // fix #2696 / §28.1 / §28.9: an ASSIGNED-TO `string` parameter's slot must
     // own an independent +1, or the assignment's drop-on-overwrite release
@@ -13473,6 +13480,10 @@ void Emitter::emitFunctionBody(sema::MethodSymbol* ms, llvm::Function* fn) {
             // returned value reflects pre-disposal state (§28.3). The scopes
             // are discharged innermost-first, exactly as `lowerScopedBlock`
             // discharges its own.
+            // fix #10481 (§28.9 / §15.1, v0.361): the arrow-body face of the
+            // ReturnStmt arm's call (LlvmBackend_Stmts.cpp).
+            if (!diverged_)
+                retainReturnedSlotsIdenticalToStringParams(ci.exprBody, v);
             flushHeldK8RecvTemps();  // fix #9864: the body's K8 boundary
             while (disposeStack_.size() > arrowBodyScopeDepth) {
                 emitDisposals(disposeStack_.back());
@@ -15013,6 +15024,10 @@ void Emitter::emitConstructorBody(sema::ConstructorSymbol* cs, llvm::Function* f
     // which dominates every assignment in the body.
     collectStringReleaseEligible(cd->body);
     stringReleaseEligibleFn_ = fn;
+    // fix #10481 (§28.9 / §15.1, v0.361): the constructor face of
+    // emitMethodBody's call — only the lent-argument record
+    // (resultIdentityLentArgs_); a constructor returns no `[N]string`.
+    armResultIdentityParams(fn, nullptr, &cs->params, 1u);
     retainAssignedStringParams(cd->body, cs->params);
     // fix #4068 / §28.3 / §28.9 / stdlib §5 (v0.295): the constructor body
     // was running ONLY the string-release eligibility walk — every other
@@ -20416,6 +20431,58 @@ void supplyCoalesceCollectionLiteralTarget(sema::SemaContext& ctx,
 
 void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
                     const ast::Type* declType) {
+    // fix #10481 (§28.9 / §15.1, v0.361): a `[N]string?` local in the
+    // identity-release set — capture the by-value string arguments of its
+    // initializer call (see inlineArrayStringCallResultIdentityRelease_).
+    struct ResultIdentityArgCaptureScope {
+        Emitter& em;
+        std::vector<llvm::Value*>* savedCapture;
+        const ast::Expr* savedAnchor;
+        const ast::Expr* savedGiveBack;
+        llvm::AllocaInst* savedShadow;
+        std::vector<llvm::Value*>* savedHeld;
+        std::vector<llvm::Value*> captured;
+        std::vector<llvm::Value*> held;
+        bool givesBack = false;
+        explicit ResultIdentityArgCaptureScope(Emitter& e)
+            : em(e), savedCapture(e.resultIdentityArgCapture_),
+              savedAnchor(e.resultIdentityArgCaptureAnchor_),
+              savedGiveBack(e.resultIdentityGiveBackCall_),
+              savedShadow(e.resultIdentityGiveBackShadow_),
+              savedHeld(e.resultIdentityGiveBackHeld_) {
+            em.resultIdentityArgCapture_ = nullptr;
+            em.resultIdentityArgCaptureAnchor_ = nullptr;
+            em.resultIdentityGiveBackCall_ = nullptr;
+            em.resultIdentityGiveBackShadow_ = nullptr;
+            em.resultIdentityGiveBackHeld_ = nullptr;
+        }
+        ~ResultIdentityArgCaptureScope() {
+            em.resultIdentityArgCapture_ = savedCapture;
+            em.resultIdentityArgCaptureAnchor_ = savedAnchor;
+            em.resultIdentityGiveBackCall_ = savedGiveBack;
+            em.resultIdentityGiveBackShadow_ = savedShadow;
+            em.resultIdentityGiveBackHeld_ = savedHeld;
+        }
+    } identityArgs(*this);
+    // ... and a local nothing releases, bound from such a call: the
+    // reference of a slot that is one of THIS function's lent arguments is
+    // held for the local in a shadow beside it (resultIdentityLentArgs_).
+    if (declNode && init && resultIdentityDiscardCandidate(init) &&
+        resultIdentityLocalGivesBack(static_cast<const void*>(declNode))) {
+        identityArgs.givesBack = true;
+        resultIdentityGiveBackCall_ = init;
+        resultIdentityGiveBackHeld_ = &identityArgs.held;
+    }
+    if (declNode && init &&
+        currentFn_ == inlineArrayStringCallResultReleaseEligibleFn_ &&
+        inlineArrayStringCallResultIdentityRelease_.count(
+            static_cast<const void*>(declNode))) {
+        if (auto* ic = dynamic_cast<const ast::CallExpr*>(init);
+            ic && !ic->args.empty() && ic->args[0].value) {
+            resultIdentityArgCapture_ = &identityArgs.captured;
+            resultIdentityArgCaptureAnchor_ = ic->args[0].value.get();
+        }
+    }
     // §27.5 / §28.9 (#969): record this local's block-nesting depth so the
     // boxedCellFree registration can tell whether a captured local lives in an
     // enclosing scope (and must not have its capture cell freed at an inner
@@ -23612,6 +23679,65 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
     // exactly, and the valueLikeChoiceCallResultReleaseEligible_ /
     // choiceStringFields pair. Gated on currentFn_ matching the analyzed
     // function, mirroring every other eligibility-set consumer.
+    // fix #10481 (§28.9 / §15.1, v0.361): the identity-release twin — the
+    // slots identical to a captured string argument, and only those.
+    if (v && !identityArgs.captured.empty() && !disposeStack_.empty() &&
+        llvm::isa<llvm::AllocaInst>(slot)) {
+        auto* aty = llvm::dyn_cast<llvm::ArrayType>(
+            llvm::cast<llvm::AllocaInst>(slot)->getAllocatedType());
+        if (aty && aty->getElementType() == ptrTy()) {
+            Disposal d{slot, nullptr};
+            for (llvm::Value* a : identityArgs.captured) {
+                llvm::AllocaInst* as = entryAllocaNullPtr();
+                builder_.CreateStore(a, as);
+                d.inlineArrayStringSlotsIdenticalTo.push_back(as);
+            }
+            disposeStack_.back().push_back(d);
+        }
+    }
+    // ... and the LENT twin's shadow (resultIdentityGiveBackShadows_): made
+    // at the declaration of every local the walk admits, whatever binds it
+    // first, so a later `v := Mk(p);` finds it. Nulled here on every pass
+    // (a loop body's next iteration starts with nothing held).
+    if (declNode && !disposeStack_.empty() && currentFn_ && slot &&
+        !smStateStruct_) {
+        auto* aty = llvm::dyn_cast<llvm::ArrayType>(slot->getAllocatedType());
+        bool gives = identityArgs.givesBack;
+        if (!gives && aty && aty->getElementType() == ptrTy()) {
+            const sema::TypeRef* gtr = nullptr;
+            if (declType) gtr = ctx_.resolvedType(*declType);
+            if (!gtr && init) gtr = ctx_.exprType(*init);
+            gives = inlineArrayOfStringResultTypeHere(gtr) &&
+                    resultIdentityLocalGivesBack(
+                        static_cast<const void*>(declNode));
+        }
+        if (gives && aty && aty->getElementType() == ptrTy()) {
+            const unsigned n = static_cast<unsigned>(aty->getNumElements());
+            llvm::AllocaInst* shadow = entryAlloca(aty);
+            {
+                // Null from the entry block on, so a disposal pass reached
+                // before the first bind releases nothing (#2733's reason).
+                llvm::IRBuilder<> eb(shadow->getParent(),
+                                     std::next(shadow->getIterator()));
+                eb.CreateStore(llvm::ConstantAggregateZero::get(aty), shadow);
+            }
+            const bool bound = identityArgs.held.size() == n;
+            for (unsigned i = 0; i < n; ++i) {
+                llvm::Value* gep = builder_.CreateGEP(
+                    aty, shadow, {builder_.getInt32(0), builder_.getInt32(i)});
+                builder_.CreateStore(
+                    bound ? identityArgs.held[i]
+                          : llvm::ConstantPointerNull::get(ptrTy()),
+                    gep);
+            }
+            Disposal d{shadow, nullptr};
+            d.inlineArrayStringSlotsHeld = true;
+            disposeStack_.back().push_back(d);
+            resultIdentityGiveBackShadows_[currentFn_]
+                                          [static_cast<const void*>(declNode)] =
+                shadow;
+        }
+    }
     if ((v || inlineArrayStringDeclareThenAssignSite_.count(
                    static_cast<const void*>(declNode))) &&
         currentFn_ == inlineArrayStringCallResultReleaseEligibleFn_ &&
@@ -38257,7 +38383,8 @@ static bool genericMethodReturnsIteratorFrame(
 static const sema::MethodSymbol* plainBorrowAnalysisCallee(
         const sema::SemaContext& ctx, const ast::Expr* callee,
         bool admitBareTypeParamReturn = false,
-        bool admitIteratorFrameResult = false) {
+        bool admitIteratorFrameResult = false,
+        bool admitInlineArrayOfStringResult = false) {
     if (!callee) return nullptr;
     auto* ms = dynamic_cast<const sema::MethodSymbol*>(
         ctx.exprSymbol(*callee));
@@ -38285,6 +38412,15 @@ static const sema::MethodSymbol* plainBorrowAnalysisCallee(
     // question (the string walk's generic relaxation is #9912's own, and the
     // choice / record / dict-materializer / grouping walks keep their
     // conservative ESCAPE).
+    //
+    // fix #10481 (§28.9 / §15.1 / §14.1, v0.361): a generic method DECLARED
+    // to return `[N]string` / `[N]string?` (inlineArrayOfStringResultType).
+    // Its specialisation gives every result slot identical to a `string`
+    // parameter a reference of its own, exactly as the non-generic twin does,
+    // so the result cannot keep a `string` argument alive past the call or
+    // alias it without a reference: the argument is a CALL-BOUNDED borrow.
+    // Admitted for the string walk only, and (walkCallArgs'
+    // genericFormalAdmitted) for a formal declared a concrete `string` only.
     if (ms && (ms->isOperator || ms->extensionDecl ||
                (!ms->genericParams.empty() &&
                 !(admitBareTypeParamReturn &&
@@ -38292,7 +38428,10 @@ static const sema::MethodSymbol* plainBorrowAnalysisCallee(
                    genericMethodReturnsScalarPrimitive(ctx, ms) ||
                    genericMethodReturnsRuntimeManagedString(ctx, ms))) &&
                 !(admitIteratorFrameResult &&
-                  genericMethodReturnsIteratorFrame(ctx, ms))) ||
+                  genericMethodReturnsIteratorFrame(ctx, ms)) &&
+                !(admitInlineArrayOfStringResult &&
+                  inlineArrayOfStringResultType(
+                      sema::methodReturnResolvedType(*ms, ctx)))) ||
                (ms->decl == nullptr && !ctx.isImported(ms))))
         return nullptr;
     return ms;
@@ -41332,6 +41471,16 @@ struct StringEscapeWalker {
     // of a field the caller then WRITES holds the caller's own references in
     // the written places, so the caller keeps its scope-end release.
     bool* targetWrittenOut = nullptr;
+    // fix #10481 (§28.9 / §15.1, v0.361): OPT-IN for
+    // Emitter::resultIdentityLocalGivesBack, whose question is whether the
+    // local's value is ever handed on — not whether a scope-end release of
+    // its SLOTS is balanced, since that walk registers none (the references
+    // it holds live in a shadow). A plain `:=` of the whole local from a
+    // CALL then displaces a value whose held references the assignment
+    // releases and hands the old one to nobody, so it is not an escape; the
+    // right-hand side is still walked as an ordinary expression, so the
+    // local as an ARGUMENT of that call escapes as it always did.
+    bool wholeReassignFromCallIsNotEscape = false;
 
     // fix #3729 / §9.7 / §28.9: OPT-IN pointer to the WHOLE enclosing
     // function body (the same statement list collectRecordCallResultReleaseEligible
@@ -42100,7 +42249,9 @@ struct StringEscapeWalker {
                                            // arguments as borrows, so the
                                            // argument is call-bounded there.
                                            /*admitIteratorFrameResult=*/
-                                           borrowingArrayMode);
+                                           borrowingArrayMode,
+                                           /*admitInlineArrayOfStringResult=*/
+                                           stringReleaseMode);
             // fix #2222 residue (FFI+concat scope-end release gap): when the
             // callee is NOT a compiled MethodSymbol, fall through to the FFI
             // form (`extern`/`extern "c"`/`extern block`). An FFI callee with
@@ -45499,6 +45650,11 @@ struct StringEscapeWalker {
             }
             // Plain `:=` reassignment.
             if (isTargetIdent(as->target.get())) {
+                if (wholeReassignFromCallIsNotEscape && as->op == ":=" &&
+                    dynamic_cast<const ast::CallExpr*>(as->value.get())) {
+                    expr(as->value.get(), /*safeRead=*/false);
+                    return;
+                }
                 // #1997 / §4.6 / §28.9 / §28.3 (v0.197): for the STRING-release
                 // analysis a plain `:=` reassignment of the tracked local is NOT
                 // an escape — the separate soundness argument the `+=` fix
@@ -64461,6 +64617,7 @@ static bool inlineArrayCallCopiesOutAField(const sema::SemaContext& ctx,
 void Emitter::collectInlineArrayStringCallResultReleaseEligible(
         const std::vector<std::unique_ptr<ast::Stmt>>& body) {
     inlineArrayStringCallResultReleaseEligible_.clear();
+    inlineArrayStringCallResultIdentityRelease_.clear();  // fix #10481
     inlineArrayStringDeclareThenAssignSite_.clear();
 
     // fix #10221 (§28.9 / §15.1, v0.361): the slot-store freshness test the
@@ -64538,11 +64695,30 @@ void Emitter::collectInlineArrayStringCallResultReleaseEligible(
                     const bool nullableElem = nullableStringElement(tr);
                     auto* initCall =
                         dynamic_cast<const ast::CallExpr*>(v.init);
+                    // fix #10481 (§28.9 / §15.1, v0.361): a `[N]string?`
+                    // result #10221 declines is still walked when the callee
+                    // is DECLARED to return it — a slot identical to a string
+                    // argument holds a reference of its own (the callee half
+                    // of inlineArrayOfStringResultType), and exactly those
+                    // slots are released (the identity set, not the
+                    // every-slot one).
+                    bool identityOnly = false;
+                    if (nullableElem && initCall && initCall->callee &&
+                        !initCall->args.empty() &&
+                        !isFreshInlineArrayLiteralFactoryCall(initCall)) {
+                        auto* cms = dynamic_cast<const sema::MethodSymbol*>(
+                            ctx_.exprSymbol(*initCall->callee));
+                        identityOnly =
+                            cms && inlineArrayOfStringResultType(
+                                       sema::methodReturnResolvedType(*cms,
+                                                                      ctx_));
+                    }
                     if (tr && !tr->nullable &&
                         tr->kind == sema::TypeRef::Kind::InlineArray &&
                         inlineArrayLocalCarriesString(tr) &&
-                        !(nullableElem && initCall &&
-                          !isFreshInlineArrayLiteralFactoryCall(initCall))) {
+                        (identityOnly ||
+                         !(nullableElem && initCall &&
+                           !isFreshInlineArrayLiteralFactoryCall(initCall)))) {
                         // fix #10660 / #10255: a copy-out of a field is
                         // declined below unless the walk sees a write.
                         const bool copyOut =
@@ -64552,7 +64728,10 @@ void Emitter::collectInlineArrayStringCallResultReleaseEligible(
                         // The escape walk for inline arrays uses the same
                         // StringEscapeWalker infrastructure as records.
                         StringEscapeWalker w{ctx_, static_cast<const void*>(s)};
-                        if (copyOut) w.targetWrittenOut = &written;
+                        // fix #10481: an identity-released local must not be
+                        // written either — a stored slot is not the call's.
+                        if (copyOut || identityOnly)
+                            w.targetWrittenOut = &written;
                         w.recordFieldReleaseMode = true;
                         if (nullableElem)
                             w.nullableStringSlotStoreFresh =
@@ -64568,7 +64747,11 @@ void Emitter::collectInlineArrayStringCallResultReleaseEligible(
                             w.stmt(bs.get());
                             if (w.escaped) break;
                         }
-                        if (!w.escaped && !(copyOut && !written))
+                        if (identityOnly) {
+                            if (!w.escaped && !written)
+                                inlineArrayStringCallResultIdentityRelease_
+                                    .insert(static_cast<const void*>(s));
+                        } else if (!w.escaped && !(copyOut && !written))
                             inlineArrayStringCallResultReleaseEligible_.insert(
                                 static_cast<const void*>(s));
                     }
@@ -64689,6 +64872,78 @@ void Emitter::collectInlineArrayStringCallResultReleaseEligible(
             }
         }
     }
+}
+
+
+// fix #10481 (§28.9 / §15.1, v0.361): see the declaration
+// (resultIdentityLentArgs_). The walk is the collector's own, over the body
+// the string analysis pinned for the function being lowered; a write to the
+// local is not an escape here (the held references are the shadow's, not
+// the slots', so a stored slot neither loses one nor has one released under
+// it). Fail closed: no pinned body, a declaration the pinned body does not
+// contain, a local the collector owns, a state machine's body (its locals
+// outlive the activation that holds an entry-block shadow).
+bool Emitter::resultIdentityLocalGivesBack(const void* declNode) {
+    if (smStateStruct_) return false;
+    if (!declNode || !currentFn_ || !stringReleaseAnalyzedBody_ ||
+        currentFn_ != stringReleaseEligibleFn_ ||
+        !resultIdentityLentArgs_.count(currentFn_))
+        return false;
+    if (currentFn_ == inlineArrayStringCallResultReleaseEligibleFn_ &&
+        (inlineArrayStringCallResultReleaseEligible_.count(declNode) ||
+         inlineArrayStringCallResultIdentityRelease_.count(declNode)))
+        return false;
+    const auto& body = *stringReleaseAnalyzedBody_;
+    std::function<bool(const ast::Stmt*)> holds = [&](const ast::Stmt* s) {
+        if (!s) return false;
+        if (static_cast<const void*>(s) == declNode) return true;
+        auto any = [&](const std::vector<std::unique_ptr<ast::Stmt>>& v) {
+            for (auto& b : v)
+                if (holds(b.get())) return true;
+            return false;
+        };
+        if (auto* is = dynamic_cast<const ast::IfStmt*>(s)) {
+            if (any(is->ifBranch.body) || any(is->elseBody)) return true;
+            for (auto& br : is->elifBranches)
+                if (any(br.body)) return true;
+            return false;
+        }
+        if (auto* ws = dynamic_cast<const ast::WhileStmt*>(s))
+            return any(ws->body);
+        if (auto* fs = dynamic_cast<const ast::ForStmt*>(s))
+            return any(fs->body);
+        if (auto* d = dynamic_cast<const ast::DoEndBlock*>(s))
+            return any(d->body);
+        if (auto* ts = dynamic_cast<const ast::TryStmt*>(s)) {
+            if (any(ts->body) || any(ts->finallyBody)) return true;
+            for (auto& c : ts->catches)
+                if (holds(c.body.get())) return true;
+            return false;
+        }
+        if (auto* cs = dynamic_cast<const ast::CaseStmt*>(s)) {
+            for (auto& arm : cs->arms)
+                if (any(arm.stmts)) return true;
+            return false;
+        }
+        return false;
+    };
+    bool contained = false;
+    for (auto& bs : body)
+        if (holds(bs.get())) { contained = true; break; }
+    if (!contained) return false;
+    bool written = false;
+    StringEscapeWalker w{ctx_, declNode};
+    w.targetWrittenOut = &written;
+    w.wholeReassignFromCallIsNotEscape = true;
+    w.recordFieldReleaseMode = true;
+    w.inlineArrayReleaseMode = true;
+    w.wholeBody = &body;
+    w.scrutineeBorrowMode = true;
+    for (auto& bs : body) {
+        w.stmt(bs.get());
+        if (w.escaped) break;
+    }
+    return !w.escaped;
 }
 
 

@@ -13527,6 +13527,59 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
         // disposal once every required component is confirmed present
         // (#2398 / #2425 disposal-scope semantics), so this only ever
         // fires on the throw path the scope exists to guard.
+        // fix #10481 (§28.9 / §15.1, v0.361): see the field.
+        if (it->inlineArrayStringSlotsHeld) {
+            auto* arr = llvm::dyn_cast<llvm::AllocaInst>(it->slot);
+            auto* aty = arr ? llvm::dyn_cast<llvm::ArrayType>(
+                                  arr->getAllocatedType())
+                            : nullptr;
+            if (aty && aty->getElementType() == ptrTy()) {
+                for (unsigned i = 0; i < aty->getNumElements(); ++i) {
+                    llvm::Value* gep = builder_.CreateGEP(
+                        aty, arr,
+                        {builder_.getInt32(0), builder_.getInt32(i)});
+                    // bz_string_release is a no-op on null; the null store
+                    // keeps a pass reached again (a loop's next iteration
+                    // unwinding before the bind) from releasing twice.
+                    emitStringRelease(
+                        builder_.CreateLoad(ptrTy(), gep, "res.held"));
+                    builder_.CreateStore(
+                        llvm::ConstantPointerNull::get(ptrTy()), gep);
+                }
+            }
+            continue;
+        }
+        if (!it->inlineArrayStringSlotsIdenticalTo.empty()) {
+            auto* arr = llvm::dyn_cast<llvm::AllocaInst>(it->slot);
+            auto* aty = arr ? llvm::dyn_cast<llvm::ArrayType>(
+                                  arr->getAllocatedType())
+                            : nullptr;
+            if (aty && aty->getElementType() == ptrTy()) {
+                std::vector<llvm::Value*> argVals;
+                for (llvm::AllocaInst* as :
+                     it->inlineArrayStringSlotsIdenticalTo)
+                    argVals.push_back(
+                        builder_.CreateLoad(ptrTy(), as, "res.arg"));
+                for (unsigned i = 0; i < aty->getNumElements(); ++i) {
+                    llvm::Value* gep = builder_.CreateGEP(
+                        aty, arr,
+                        {builder_.getInt32(0), builder_.getInt32(i)});
+                    llvm::Value* sv =
+                        builder_.CreateLoad(ptrTy(), gep, "res.slot");
+                    llvm::Value* hit = nullptr;
+                    for (llvm::Value* av : argVals) {
+                        llvm::Value* eq =
+                            builder_.CreateICmpEQ(sv, av, "res.slot.isarg");
+                        hit = hit ? builder_.CreateOr(hit, eq) : eq;
+                    }
+                    // bz_string_release is a no-op on null.
+                    emitStringRelease(builder_.CreateSelect(
+                        hit, sv, llvm::ConstantPointerNull::get(ptrTy()),
+                        "res.slot.own"));
+                }
+            }
+            continue;
+        }
         if (it->inlineArrayStringFields) {
             // fix #10221: a `[N]string?` local's own release (every other
             // registration is gated on inlineArrayElementCarriesString,
@@ -17169,4 +17222,975 @@ bool Emitter::protoRefParamFnStore(const ast::Expr& target, llvm::Value* addr,
     if (old) emitClosureRelease(old);
     return true;
 }
+// ===========================================================================
+// fix #10481 (§28.9 / §15.1, v0.361): the callee half of the `[N]string`
+// result contract. See the declarations (LlvmBackend_impl.hpp:
+// inlineArrayOfStringResultType, Emitter::resultIdentityParams_).
+// ===========================================================================
+
+bool Emitter::instantiatedAsStringHere(const sema::TypeRef* t) const {
+    if (!t) return false;
+    if (t->kind == sema::TypeRef::Kind::Primitive)
+        return t->primitive == sema::PrimitiveType::String;
+    if (genericSubstSemaTy_.empty() || !isBareTypeParamRef(t) ||
+        lambdaCalleeOwnTParams_.count(t->headName()))
+        return false;
+    auto it = genericSubstSemaTy_.find(t->headName());
+    return it != genericSubstSemaTy_.end() && it->second &&
+           it->second->kind == sema::TypeRef::Kind::Primitive &&
+           it->second->primitive == sema::PrimitiveType::String;
+}
+
+bool Emitter::inlineArrayOfStringResultTypeHere(
+        const sema::TypeRef* t) const {
+    return t && t->kind == sema::TypeRef::Kind::InlineArray &&
+           !t->arrayOwned && instantiatedAsStringHere(t->arrayElement);
+}
+
+void Emitter::armResultIdentityParams(
+        llvm::Function* fn, const sema::TypeRef* declaredRet,
+        const std::vector<sema::Symbol*>* paramSyms, unsigned firstParamArg,
+        const std::vector<sema::Symbol*>* ownTypeParams) {
+    if (!fn) return;
+    resultIdentityParams_.erase(fn);
+    // Every incoming plain by-value string argument, whatever the return
+    // type: the strings this function's caller lends it for the whole call
+    // (resultIdentityLentArgs_).
+    resultIdentityLentArgs_.erase(fn);
+    resultIdentityGiveBackShadows_.erase(fn);
+    if (paramSyms) {
+        std::vector<llvm::Value*> lent;
+        for (std::size_t i = 0; i < paramSyms->size(); ++i) {
+            const std::size_t ai = firstParamArg + i;
+            if (ai >= fn->arg_size()) break;
+            auto* ps =
+                dynamic_cast<const sema::ParameterSymbol*>((*paramSyms)[i]);
+            if (!ps || !ps->modifier.empty() || ps->destructure) continue;
+            const sema::TypeRef* pt = ps->resolvedDeclType;
+            if (!pt && ps->declType) pt = ctx_.resolvedType(*ps->declType);
+            if (!instantiatedAsStringHere(pt)) continue;
+            llvm::Argument* a = fn->getArg(static_cast<unsigned>(ai));
+            if (a->getType() == ptrTy()) lent.push_back(a);
+        }
+        if (!lent.empty()) resultIdentityLentArgs_[fn] = std::move(lent);
+    }
+    if (!paramSyms || !inlineArrayOfStringResultTypeHere(declaredRet)) return;
+    auto declaredAtOwnTypeParam = [&](const sema::TypeRef* t) {
+        if (!t || !ownTypeParams || !isBareTypeParamRef(t)) return false;
+        for (const sema::Symbol* gp : *ownTypeParams)
+            if (gp && gp->name == t->headName()) return true;
+        return false;
+    };
+    if (declaredAtOwnTypeParam(declaredRet->arrayElement)) return;
+    resultIdentityCompareAll_.erase(fn);
+    if (declaredRet->arrayElement->kind != sema::TypeRef::Kind::Primitive)
+        resultIdentityCompareAll_.insert(fn);
+    std::vector<ResultIdentityParam> out;
+    for (std::size_t i = 0; i < paramSyms->size(); ++i) {
+        const std::size_t ai = firstParamArg + i;
+        if (ai >= fn->arg_size()) break;
+        auto* ps = dynamic_cast<const sema::ParameterSymbol*>((*paramSyms)[i]);
+        // A plain by-value `string` / `string?`: `ref` / `out` name the
+        // caller's storage, `owned` transfers, a destructured parameter has
+        // no single value.
+        if (!ps || !ps->modifier.empty() || ps->destructure) continue;
+        const sema::TypeRef* pt = ps->resolvedDeclType;
+        if (!pt && ps->declType) pt = ctx_.resolvedType(*ps->declType);
+        if (declaredAtOwnTypeParam(pt) || !instantiatedAsStringHere(pt))
+            continue;
+        llvm::Argument* a = fn->getArg(static_cast<unsigned>(ai));
+        if (a->getType() != ptrTy()) continue;
+        out.push_back({ps, a});
+    }
+    if (!out.empty()) resultIdentityParams_[fn] = std::move(out);
+}
+
+namespace {
+void resultSlotNeedAll(std::vector<std::vector<bool>>& need) {
+    for (auto& row : need) row.assign(row.size(), true);
+}
+void resultSlotNeedSlot(std::vector<std::vector<bool>>& need, std::size_t i) {
+    if (i < need.size()) need[i].assign(need[i].size(), true);
+}
+const ast::Expr* stripPostfixBang(const ast::Expr* e) {
+    while (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(e))
+        e = pb->operand.get();
+    return e;
+}
+
+// Every place a body MOVES the string local `name` into an inline-array slot:
+// an element of a collection literal that is not a declaration's initializer
+// (a declaration literal's slots retain for themselves), and the value of a
+// slot store `x[i] := name`. A string local holds ONE reference (minted at its
+// declaration) and the string-release walk withholds its scope-end release
+// as soon as any such store exists — per declaration, not per store. So the
+// local's reference covers exactly one slot, and a claim that "this slot
+// already owns its reference because its source is a string local" is sound
+// only for a site no other site can share an execution with.
+//
+// Fail closed: a statement kind the scan does not know, a lambda anywhere
+// (a capture is a use the scan cannot follow), a second declaration of the
+// name — `ok` goes false and every claim is declined, which costs a compare
+// at the return and never a missing reference.
+struct StringLocalSlotSourceScan {
+    struct Step {
+        const void* node;
+        int branch;  // -1: a loop body
+    };
+    struct Site {
+        const ast::Expr* id;      // the IdentifierExpr
+        const void* container;    // the literal, or the slot-store statement
+        const ast::Stmt* directReturn;  // the `return` whose value the literal IS
+        std::vector<Step> path;
+        std::size_t order;
+    };
+    std::string_view name;
+    bool ok = true;
+    int decls = 0;
+    std::vector<Step> declPath;
+    std::vector<Site> sites;
+    std::vector<Step> path;
+
+    bool isName(const ast::Expr* e) const {
+        auto* id = dynamic_cast<const ast::IdentifierExpr*>(stripPostfixBang(e));
+        return id && id->name == name;
+    }
+    void expr(const ast::Expr* e, const ast::Expr* declLiteral = nullptr,
+              const ast::Stmt* ret = nullptr) {
+        if (!e || !ok) return;
+        const ast::Expr* top = stripPostfixBang(e);
+        common::forEachSyncSubExpr(e, [&](const ast::Expr& n) {
+            if (dynamic_cast<const ast::LambdaExpr*>(&n)) { ok = false; return; }
+            auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(&n);
+            if (!cl || cl == declLiteral) return;
+            for (const auto& el : cl->elements)
+                if (isName(el.get()))
+                    sites.push_back({stripPostfixBang(el.get()), cl,
+                                     cl == top ? ret : nullptr, path,
+                                     sites.size()});
+        });
+    }
+    void block(const std::vector<std::unique_ptr<ast::Stmt>>& ss,
+               const void* node, int branch) {
+        path.push_back({node, branch});
+        for (const auto& s : ss) stmt(s.get());
+        path.pop_back();
+    }
+    void stmt(const ast::Stmt* s) {
+        if (!s || !ok) return;
+        if (auto* ld = dynamic_cast<const ast::LocalDecl*>(s)) {
+            if (ld->name == name) {
+                if (++decls > 1) { ok = false; return; }
+                declPath = path;
+            }
+            expr(ld->initializer.get(), stripPostfixBang(ld->initializer.get()));
+            return;
+        }
+        if (auto* lc = dynamic_cast<const ast::LocalConstDecl*>(s)) {
+            if (lc->name == name) {
+                if (++decls > 1) { ok = false; return; }
+                declPath = path;
+            }
+            expr(lc->value.get(), stripPostfixBang(lc->value.get()));
+            return;
+        }
+        if (auto* rs = dynamic_cast<const ast::ReturnStmt*>(s)) {
+            expr(rs->value.get(), nullptr, rs);
+            return;
+        }
+        if (auto* es = dynamic_cast<const ast::ExpressionStmt*>(s)) {
+            expr(es->expr.get());
+            return;
+        }
+        if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(s)) {
+            if (dynamic_cast<const ast::IndexExpr*>(as->target.get()) &&
+                as->op == ":=" && isName(as->value.get()))
+                sites.push_back({stripPostfixBang(as->value.get()), as,
+                                 nullptr, path, sites.size()});
+            expr(as->target.get());
+            expr(as->value.get());
+            return;
+        }
+        if (auto* ts = dynamic_cast<const ast::ThrowStmt*>(s)) {
+            expr(ts->value.get());
+            return;
+        }
+        if (auto* ds = dynamic_cast<const ast::DiscardStmt*>(s)) {
+            expr(ds->value.get());
+            return;
+        }
+        if (auto* is = dynamic_cast<const ast::IncrementStmt*>(s)) {
+            expr(is->target.get());
+            return;
+        }
+        if (dynamic_cast<const ast::BreakStmt*>(s) ||
+            dynamic_cast<const ast::ContinueStmt*>(s))
+            return;
+        if (auto* ifs = dynamic_cast<const ast::IfStmt*>(s)) {
+            expr(ifs->ifBranch.condition.get());
+            block(ifs->ifBranch.body, ifs, 0);
+            int b = 1;
+            for (const auto& eb : ifs->elifBranches) {
+                // An `elif` condition runs only when the earlier ones failed.
+                path.push_back({ifs, b});
+                expr(eb.condition.get());
+                path.pop_back();
+                block(eb.body, ifs, b++);
+            }
+            block(ifs->elseBody, ifs, b);
+            return;
+        }
+        if (auto* ws = dynamic_cast<const ast::WhileStmt*>(s)) {
+            path.push_back({ws, -1});
+            expr(ws->condition.get());
+            path.pop_back();
+            block(ws->body, ws, -1);
+            return;
+        }
+        if (auto* fs = dynamic_cast<const ast::ForStmt*>(s)) {
+            if (fs->varName == name) { ok = false; return; }
+            expr(fs->iterable.get());
+            expr(fs->withExpr.get());
+            block(fs->body, fs, -1);
+            return;
+        }
+        if (auto* de = dynamic_cast<const ast::DoEndBlock*>(s)) {
+            for (const auto& b : de->body) stmt(b.get());
+            return;
+        }
+        if (auto* tr = dynamic_cast<const ast::TryStmt*>(s)) {
+            // A `try` body may stop anywhere, so nothing in it excludes
+            // anything in a handler: one path for all of it.
+            for (const auto& b : tr->body) stmt(b.get());
+            for (const auto& c : tr->catches) {
+                if (c.hasBinding && c.varName == name) { ok = false; return; }
+                expr(c.guard.get());
+                stmt(c.body.get());
+            }
+            for (const auto& b : tr->finallyBody) stmt(b.get());
+            return;
+        }
+        ok = false;  // `case`, `yield`, a local type, anything newer
+    }
+
+    // Can X and Y both run in one execution of the body (after the local's
+    // declaration)? Not when each is the value of a different `return`, and
+    // not when they sit in different arms of one `if` that no loop inside
+    // the declaration's scope re-enters.
+    bool mayShareAnExecution(const Site& x, const Site& y) const {
+        if (x.directReturn && y.directReturn &&
+            x.directReturn != y.directReturn)
+            return false;
+        std::size_t i = 0;
+        while (i < x.path.size() && i < y.path.size() &&
+               x.path[i].node == y.path[i].node &&
+               x.path[i].branch == y.path[i].branch)
+            ++i;
+        const bool diverge = i < x.path.size() && i < y.path.size() &&
+                             x.path[i].node == y.path[i].node &&
+                             x.path[i].branch != y.path[i].branch;
+        if (!diverge) return true;
+        // A loop the declaration is outside of re-enters the `if`.
+        for (std::size_t k = 0; k < i; ++k) {
+            if (x.path[k].branch != -1) continue;
+            const bool declInside = k < declPath.size() &&
+                                    declPath[k].node == x.path[k].node &&
+                                    declPath[k].branch == -1;
+            if (!declInside) return true;
+        }
+        return false;
+    }
+    // Does a loop the declaration is outside of repeat X?
+    bool repeated(const Site& x) const {
+        for (std::size_t k = 0; k < x.path.size(); ++k) {
+            if (x.path[k].branch != -1) continue;
+            const bool declInside = k < declPath.size() &&
+                                    declPath[k].node == x.path[k].node &&
+                                    declPath[k].branch == -1;
+            if (!declInside) return true;
+        }
+        return false;
+    }
+};
+}  // namespace
+
+// A value that arrives in a result slot with a reference the slot keeps:
+// nothing to count (`null`, a literal), a fresh +1 (§28.9: a call, a
+// concatenation, an interpolation), or a string LOCAL whose one reference
+// this store takes over (StringSlotPolicy: a non-declaration store of a
+// string local MOVES it; see StringLocalSlotSourceScan for why that is a
+// claim about ONE slot). `census` names the literals and slot stores whose
+// slots this same return compares anyway: a later site among them may share
+// the local, because it is compared and so takes a reference of its own.
+bool Emitter::resultSlotSourceCarriesOwnReference(
+        const ast::Expr* e, const std::vector<const void*>& census) const {
+    e = stripPostfixBang(e);
+    if (!e) return true;
+    if (dynamic_cast<const ast::StringLiteralExpr*>(e) ||
+        dynamic_cast<const ast::VerbatimStringExpr*>(e) ||
+        dynamic_cast<const ast::NullLiteralExpr*>(e) ||
+        isPlusOneStringProducer(e))
+        return true;
+    // A call returns a reference of its own (§28.9) — except the identity
+    // `ToString()` of a string, which hands back its receiver.
+    if (auto* c = dynamic_cast<const ast::CallExpr*>(e)) {
+        const ast::Expr* recv = nullptr;
+        if (auto* ma =
+                dynamic_cast<const ast::MemberAccessExpr*>(c->callee.get())) {
+            if (ma->member == "ToString") recv = ma->target.get();
+        } else if (auto* nc = dynamic_cast<const ast::NullCondMemberExpr*>(
+                       c->callee.get())) {
+            if (nc->member == "ToString") recv = nc->target.get();
+        }
+        if (!recv) return true;
+        const sema::TypeRef* rt = ctx_.exprType(*recv);
+        return rt && !(rt->kind == sema::TypeRef::Kind::Primitive &&
+                       (rt->primitive == sema::PrimitiveType::String ||
+                        rt->primitive == sema::PrimitiveType::Object));
+    }
+    auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
+    if (!id || !returnedStringLocalOwnsPlusOne(id) ||
+        !stringReleaseAnalyzedBody_)
+        return false;
+    StringLocalSlotSourceScan scan;
+    scan.name = id->name;
+    for (const auto& s : *stringReleaseAnalyzedBody_) scan.stmt(s.get());
+    if (!scan.ok || scan.decls != 1) return false;
+    const StringLocalSlotSourceScan::Site* x = nullptr;
+    for (const auto& st : scan.sites)
+        if (st.id == id) x = &st;
+    if (!x || scan.repeated(*x)) return false;
+    for (const auto& y : scan.sites) {
+        if (&y == x || !scan.mayShareAnExecution(*x, y)) continue;
+        if (y.order < x->order) return false;
+        if (std::find(census.begin(), census.end(), y.container) ==
+            census.end())
+            return false;
+    }
+    return true;
+}
+
+// `return Callee(args)` / `x := Callee(args)`: a callee under the contract
+// (armResultIdentityParams armed it) already gave every result slot identical
+// to one of ITS armed string parameters a reference, so a parameter of ours
+// handed to such a formal directly is settled. Every other parameter of ours
+// may still have reached the result some other way — inside an aggregate
+// argument, through a field the callee reads, through a closure's capture —
+// so it is compared. (That over-counts by one when the other way was itself
+// an owning one: `var b: [2]string := [s, "q"]; return Id(b);` — the
+// declaration's reference travels through `Id` and the compare adds a
+// second. A leak; the identity of a pointer cannot tell the two apart.)
+//
+// `givenBack`: the store is into a local whose call results keep a lent
+// argument's reference beside the local, not in its slot
+// (resultIdentityLocalGivesBack) — then nothing is settled and every
+// parameter is compared.
+void Emitter::resultSlotNeedsOfCall(const ast::CallExpr& call,
+                                    ResultSlotNeeds& need, bool givenBack) {
+    auto it = resultIdentityParams_.find(currentFn_);
+    if (it == resultIdentityParams_.end()) return;
+    const auto& params = it->second;
+    std::vector<bool> settled(params.size(), false);
+    auto settle = [&](const ast::CallArgument& a) {
+        if (givenBack) return;
+        if (!a.value || !a.modifier.empty() || !a.name.empty()) return;
+        auto* id = dynamic_cast<const ast::IdentifierExpr*>(
+            stripPostfixBang(a.value.get()));
+        if (!id) return;
+        const sema::Symbol* sym = ctx_.exprSymbol(*id);
+        for (std::size_t p = 0; p < params.size(); ++p)
+            if (params[p].sym == sym) settled[p] = true;
+    };
+    const sema::MethodSymbol* ms =
+        call.callee ? dynamic_cast<const sema::MethodSymbol*>(
+                          ctx_.exprSymbol(*call.callee))
+                    : nullptr;
+    const sema::TypeRef* crt =
+        ms ? sema::methodReturnResolvedType(*ms, ctx_) : nullptr;
+    // The callee is armed for a formal declared `string` when its return is
+    // declared `[N]string`; a NON-generic method of a generic class is armed
+    // on its instantiated signature, so also for a formal declared `T` when
+    // its return is declared `[N]T` and this call's result is a `[N]string`.
+    const bool declaredP = inlineArrayOfStringResultType(crt);
+    const bool classP =
+        ms && !declaredP && ms->genericParams.empty() && crt &&
+        crt->kind == sema::TypeRef::Kind::InlineArray && !crt->arrayOwned &&
+        crt->arrayElement && isBareTypeParamRef(crt->arrayElement) &&
+        inlineArrayOfStringResultTypeHere(ctx_.exprType(call));
+    if (ms && (declaredP || classP)) {
+        for (std::size_t ai = 0;
+             ai < call.args.size() && ai < ms->params.size(); ++ai) {
+            auto* fp = dynamic_cast<const sema::ParameterSymbol*>(
+                ms->params[ai]);
+            if (!fp || !fp->modifier.empty() || fp->destructure) continue;
+            const sema::TypeRef* ft = fp->resolvedDeclType;
+            if (!ft && fp->declType && !ctx_.isImported(ms))
+                ft = ctx_.resolvedType(*fp->declType);
+            if (!ft) continue;
+            const bool formalIsString =
+                ft->kind == sema::TypeRef::Kind::Primitive &&
+                ft->primitive == sema::PrimitiveType::String;
+            const bool formalIsResultElement =
+                classP && isBareTypeParamRef(ft) &&
+                ft->headName() == crt->arrayElement->headName();
+            if (formalIsString || formalIsResultElement)
+                settle(call.args[ai]);
+        }
+    }
+    // A FUNCTION VALUE of type `(…, string, …) -> [N]string`: whatever it
+    // points at — a lambda, a method reference to a method declared with
+    // that signature — was armed on it.
+    if (!ms && call.callee) {
+        const sema::TypeRef* fnTy = ctx_.exprType(*call.callee);
+        if (fnTy && fnTy->kind == sema::TypeRef::Kind::Function &&
+            !fnTy->nullable &&
+            inlineArrayOfStringResultTypeHere(fnTy->funcReturn)) {
+            for (std::size_t ai = 0;
+                 ai < call.args.size() && ai < fnTy->funcParams.size(); ++ai) {
+                const auto& fp = fnTy->funcParams[ai];
+                if (fp.modifier.empty() && instantiatedAsStringHere(fp.type))
+                    settle(call.args[ai]);
+            }
+        }
+    }
+    for (auto& row : need)
+        for (std::size_t p = 0; p < row.size(); ++p)
+            if (!settled[p]) row[p] = true;
+}
+
+// The whole-array value `e` stored into a returned variable (its declaration
+// initializer or a `:=`), or returned itself.
+void Emitter::resultSlotNeedsOfValue(const ast::Expr* e, bool isDeclInit,
+                                     ResultSlotNeeds& need,
+                                     ResultSlotNeeds& held, int depth,
+                                     std::vector<const void*> census,
+                                     bool givenBack) {
+    e = stripPostfixBang(e);
+    if (!e) return;  // `var a: [N]string;` — nothing stored
+    if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(e)) {
+        // A DECLARATION literal's slots each take a reference of their own
+        // (StringSlotPolicy::Store::Declaration). A returned or assigned
+        // literal stores bare, so a slot owns only what its element brought.
+        if (isDeclInit) {
+            // An element that IS a parameter: the declaration took a
+            // reference to that very string for this slot, and a later bare
+            // store neither releases what it displaces nor retains what it
+            // stores. So whenever the slot ends up holding that parameter
+            // again, the declaration's reference is the slot's.
+            auto it = resultIdentityParams_.find(currentFn_);
+            if (it == resultIdentityParams_.end() || cl->isDict ||
+                cl->elements.size() != held.size())
+                return;
+            for (std::size_t i = 0; i < cl->elements.size(); ++i) {
+                auto* id = dynamic_cast<const ast::IdentifierExpr*>(
+                    stripPostfixBang(cl->elements[i].get()));
+                if (!id) continue;
+                const sema::Symbol* sym = ctx_.exprSymbol(*id);
+                for (std::size_t p = 0; p < it->second.size(); ++p)
+                    if (it->second[p].sym == sym) held[i][p] = true;
+            }
+            return;
+        }
+        if (cl->isDict || cl->elements.size() != need.size()) {
+            resultSlotNeedAll(need);
+            return;
+        }
+        census.push_back(cl);
+        for (std::size_t i = 0; i < cl->elements.size(); ++i)
+            if (!resultSlotSourceCarriesOwnReference(cl->elements[i].get(),
+                                                     census))
+                resultSlotNeedSlot(need, i);
+        return;
+    }
+    if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(e)) {
+        const sema::Symbol* sym = ctx_.exprSymbol(*id);
+        if (dynamic_cast<const sema::LocalSymbol*>(sym)) {
+            // `a := b` copies slot by slot and retains each (the copy owns);
+            // `var a := b` and `return b` hand over b's own slots.
+            if (!isDeclInit && depth > 0) return;
+            resultSlotNeedsOfVariable(sym, need, held, depth + 1);
+            return;
+        }
+        resultSlotNeedAll(need);
+        return;
+    }
+    if (auto* c = dynamic_cast<const ast::CallExpr*>(e)) {
+        resultSlotNeedsOfCall(*c, need, givenBack);
+        return;
+    }
+    resultSlotNeedAll(need);
+}
+
+// A returned LOCAL: every write to it, classified. Anything short of a
+// complete, understood set of writes compares every slot. (A returned
+// by-value PARAMETER arrives with the caller's slots — whatever the caller
+// put there, which may be the very string it also passed — and takes the
+// compare-everything arm of resultSlotNeedsOfValue.)
+void Emitter::resultSlotNeedsOfVariable(const sema::Symbol* sym,
+                                        ResultSlotNeeds& need,
+                                        ResultSlotNeeds& held, int depth) {
+    auto* local = dynamic_cast<const sema::LocalSymbol*>(sym);
+    // A `var` local or a §21.1 `const` one: both hold the array in a slot of
+    // their own, and a `const`'s declaration is its only whole-value write.
+    const ast::Stmt* ownDecl = nullptr;
+    if (local) {
+        if (auto* ld = dynamic_cast<const ast::LocalDecl*>(local->decl))
+            ownDecl = ld;
+        else if (auto* lc =
+                     dynamic_cast<const ast::LocalConstDecl*>(local->decl))
+            ownDecl = lc;
+    }
+    if (depth > 4 || !ownDecl || !stringReleaseAnalyzedBody_ ||
+        currentFn_ != stringReleaseEligibleFn_) {
+        resultSlotNeedAll(need);
+        return;
+    }
+    std::vector<const ast::Stmt*> writes;
+    if (!stmtsUseNameOnlyAsInlineArrayVariable(*stringReleaseAnalyzedBody_,
+                                               sym->name, ownDecl, writes)) {
+        resultSlotNeedAll(need);
+        return;
+    }
+    // The slot stores and assigned literals of THIS variable are all compared
+    // by this return (see resultSlotSourceCarriesOwnReference).
+    // The call-site half of the same question (lowerLocalDecl and the
+    // assignment arm of lowerStmt ask it of the same node).
+    const bool givenBack =
+        resultIdentityLocalGivesBack(static_cast<const void*>(ownDecl));
+    std::vector<const void*> census;
+    for (const ast::Stmt* w : writes) {
+        auto* as = dynamic_cast<const ast::AssignmentStmt*>(w);
+        if (!as) continue;
+        if (dynamic_cast<const ast::IndexExpr*>(as->target.get()))
+            census.push_back(as);
+        else if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(
+                     stripPostfixBang(as->value.get())))
+            census.push_back(cl);
+    }
+    // `held` (a declaration's reference still being the slot's) is argued
+    // from the plain slot store, which releases nothing. A compound store or
+    // a whole-variable assignment is not that store, so it voids the claim.
+    bool heldStands = true;
+    struct VoidHeld {
+        ResultSlotNeeds& held;
+        bool& stands;
+        ~VoidHeld() {
+            if (!stands)
+                for (auto& row : held) row.assign(row.size(), false);
+        }
+    } voidHeld{held, heldStands};
+    for (const ast::Stmt* w : writes) {
+        if (auto* ld = dynamic_cast<const ast::LocalDecl*>(w)) {
+            resultSlotNeedsOfValue(ld->initializer.get(), /*isDeclInit=*/true,
+                                   need, held, depth, census, givenBack);
+            continue;
+        }
+        if (auto* lc = dynamic_cast<const ast::LocalConstDecl*>(w)) {
+            resultSlotNeedsOfValue(lc->value.get(), /*isDeclInit=*/true, need,
+                                   held, depth, census, givenBack);
+            continue;
+        }
+        auto* as = dynamic_cast<const ast::AssignmentStmt*>(w);
+        if (!as) { resultSlotNeedAll(need); return; }
+        if (auto* ix = dynamic_cast<const ast::IndexExpr*>(as->target.get())) {
+            // `a[i] op= v` stores a fresh concatenation.
+            if (as->op != ":=") { heldStands = false; continue; }
+            if (resultSlotSourceCarriesOwnReference(as->value.get(), census))
+                continue;
+            auto* lit = ix->indices.size() == 1
+                            ? dynamic_cast<const ast::IntLiteralExpr*>(
+                                  ix->indices[0].value.get())
+                            : nullptr;
+            if (!lit) { resultSlotNeedAll(need); return; }
+            const std::int64_t at = parseIntLiteral(lit->text);
+            if (at < 0 || static_cast<std::uint64_t>(at) >= need.size()) {
+                resultSlotNeedAll(need);
+                return;
+            }
+            resultSlotNeedSlot(need, static_cast<std::size_t>(at));
+            continue;
+        }
+        heldStands = false;
+        resultSlotNeedsOfValue(as->value.get(), /*isDeclInit=*/false, need,
+                               held, depth, census, givenBack);
+    }
+}
+
+void Emitter::retainReturnedSlotsIdenticalToStringParams(const ast::Expr* src,
+                                                         llvm::Value* v) {
+    if (!src || !v || !currentFn_ || diverged_) return;
+    auto it = resultIdentityParams_.find(currentFn_);
+    if (it == resultIdentityParams_.end()) return;
+    const auto& params = it->second;
+    auto* aty = llvm::dyn_cast<llvm::ArrayType>(v->getType());
+    if (!aty || aty->getElementType() != ptrTy()) return;
+    const unsigned n = static_cast<unsigned>(aty->getNumElements());
+    ResultSlotNeeds need(n, std::vector<bool>(params.size(), false));
+    ResultSlotNeeds held(n, std::vector<bool>(params.size(), false));
+    if (resultIdentityCompareAll_.count(currentFn_))
+        resultSlotNeedAll(need);
+    else
+        resultSlotNeedsOfValue(src, /*isDeclInit=*/false, need, held,
+                               /*depth=*/0, {});
+    for (unsigned i = 0; i < n; ++i) {
+        llvm::Value* slot = nullptr;
+        llvm::Value* hit = nullptr;
+        for (std::size_t p = 0; p < params.size(); ++p) {
+            if (!need[i][p] || held[i][p]) continue;
+            if (!slot) slot = builder_.CreateExtractValue(v, {i}, "ret.slot");
+            llvm::Value* eq =
+                builder_.CreateICmpEQ(slot, params[p].arg, "ret.slot.isarg");
+            hit = hit ? builder_.CreateOr(hit, eq) : eq;
+        }
+        if (!hit) continue;
+        // bz_string_retain is a no-op on null (and on a literal).
+        emitStringRetain(builder_.CreateSelect(
+            hit, slot, llvm::ConstantPointerNull::get(ptrTy()),
+            "ret.slot.own"));
+    }
+}
+
+
+std::vector<llvm::Value*> Emitter::resultSlotsIdenticalTo(
+        llvm::Value* v, const std::vector<llvm::Value*>& args,
+        const std::vector<llvm::Value*>* andAlso) {
+    std::vector<llvm::Value*> out;
+    if (!v || args.empty() || diverged_) return out;
+    if (andAlso && andAlso->empty()) return out;
+    auto* aty = llvm::dyn_cast<llvm::ArrayType>(v->getType());
+    if (!aty || aty->getElementType() != ptrTy()) return out;
+    const unsigned n = static_cast<unsigned>(aty->getNumElements());
+    llvm::Value* none = llvm::ConstantPointerNull::get(ptrTy());
+    for (unsigned i = 0; i < n; ++i) {
+        llvm::Value* slot = builder_.CreateExtractValue(v, {i}, "res.slot");
+        llvm::Value* hit = nullptr;
+        for (llvm::Value* a : args) {
+            if (!a || a->getType() != ptrTy()) continue;
+            llvm::Value* eq = builder_.CreateICmpEQ(slot, a, "res.slot.isarg");
+            hit = hit ? builder_.CreateOr(hit, eq) : eq;
+        }
+        if (hit && andAlso) {
+            llvm::Value* lent = nullptr;
+            for (llvm::Value* a : *andAlso) {
+                if (!a || a->getType() != ptrTy()) continue;
+                llvm::Value* eq =
+                    builder_.CreateICmpEQ(slot, a, "res.slot.islent");
+                lent = lent ? builder_.CreateOr(lent, eq) : eq;
+            }
+            hit = lent ? builder_.CreateAnd(hit, lent) : nullptr;
+        }
+        out.push_back(hit ? builder_.CreateSelect(hit, slot, none,
+                                                  "res.slot.own")
+                          : none);
+    }
+    return out;
+}
+
+void Emitter::releaseResultSlotsIdenticalTo(
+        llvm::Value* v, const std::vector<llvm::Value*>& args,
+        const std::vector<llvm::Value*>* andAlso) {
+    for (llvm::Value* own : resultSlotsIdenticalTo(v, args, andAlso))
+        if (!llvm::isa<llvm::ConstantPointerNull>(own))
+            emitStringRelease(own);
+}
+
+const ast::Expr* Emitter::resultIdentityDiscardCandidate(
+        const ast::Expr* e) const {
+    auto* call = dynamic_cast<const ast::CallExpr*>(e);
+    if (!call || !call->callee || call->args.empty() || !call->args[0].value)
+        return nullptr;
+    auto* ms = dynamic_cast<const sema::MethodSymbol*>(
+        ctx_.exprSymbol(*call->callee));
+    if (!ms) return nullptr;
+    const sema::TypeRef* crt = sema::methodReturnResolvedType(*ms, ctx_);
+    if (inlineArrayOfStringResultType(crt)) return e;
+    // `[N]T` of a non-generic method of a generic class, a `[N]string` here.
+    if (ms->genericParams.empty() && crt &&
+        crt->kind == sema::TypeRef::Kind::InlineArray && !crt->arrayOwned &&
+        crt->arrayElement && isBareTypeParamRef(crt->arrayElement) &&
+        inlineArrayOfStringResultType(ctx_.exprType(*e)))
+        return e;
+    return nullptr;
+}
+
+Emitter::ResultIdentityDiscardScope::ResultIdentityDiscardScope(
+        Emitter& e, const ast::Expr& x)
+    : em(e) {
+    auto* call = dynamic_cast<const ast::CallExpr*>(&x);
+    if (!call || call->args.empty() || !call->args[0].value) return;
+    if (em.resultIdentityDiscardCall_ == &x) {
+        em.resultIdentityDiscardCall_ = nullptr;
+    } else if (em.resultIdentityGiveBackCall_ == &x) {
+        em.resultIdentityGiveBackCall_ = nullptr;
+        shadow = em.resultIdentityGiveBackShadow_;
+        heldOut = em.resultIdentityGiveBackHeld_;
+        em.resultIdentityGiveBackShadow_ = nullptr;
+        em.resultIdentityGiveBackHeld_ = nullptr;
+        if ((!shadow && !heldOut) || !em.resultIdentityDiscardCandidate(&x) ||
+            !em.resultIdentityLentArgs_.count(em.currentFn_))
+            return;
+        givesBack = true;
+    } else if (em.resultIdentityDeferFrame_ &&
+               em.resultIdentityDeferFrame_->fn == em.currentFn_ &&
+               std::find(em.resultIdentityDeferFrame_->admitted.begin(),
+                         em.resultIdentityDeferFrame_->admitted.end(),
+                         &x) !=
+                   em.resultIdentityDeferFrame_->admitted.end() &&
+               em.resultIdentityDiscardCandidate(&x)) {
+        deferred = true;
+    } else {
+        return;
+    }
+    active = true;
+    savedCapture = em.resultIdentityArgCapture_;
+    savedAnchor = em.resultIdentityArgCaptureAnchor_;
+    em.resultIdentityArgCapture_ = &args;
+    em.resultIdentityArgCaptureAnchor_ = call->args[0].value.get();
+}
+
+Emitter::ResultIdentityDiscardScope::~ResultIdentityDiscardScope() {
+    if (!active) return;
+    em.resultIdentityArgCapture_ = savedCapture;
+    em.resultIdentityArgCaptureAnchor_ = savedAnchor;
+}
+
+void Emitter::ResultIdentityDiscardScope::finish(llvm::Value* v) {
+    if (!active) return;
+    em.resultIdentityArgCapture_ = savedCapture;
+    em.resultIdentityArgCaptureAnchor_ = savedAnchor;
+    active = false;
+    if (givesBack) {
+        // The LENT twin: the references go to the local's shadow, which
+        // releases them when the local's scope ends — not here, where the
+        // local would then alias a string only THIS function's caller holds.
+        auto lent = em.resultIdentityLentArgs_.find(em.currentFn_);
+        if (lent == em.resultIdentityLentArgs_.end()) return;
+        std::vector<llvm::Value*> held =
+            em.resultSlotsIdenticalTo(v, args, &lent->second);
+        if (held.empty()) return;
+        if (!shadow) {
+            if (heldOut) *heldOut = std::move(held);
+            return;
+        }
+        // An assignment: the displaced value's held references are released
+        // (after the call, so the call's own reads of the old value are
+        // done), and the new value's take their place.
+        auto* sty = llvm::dyn_cast<llvm::ArrayType>(shadow->getAllocatedType());
+        if (!sty || sty->getElementType() != em.ptrTy() ||
+            sty->getNumElements() != held.size())
+            return;
+        for (unsigned i = 0; i < held.size(); ++i) {
+            llvm::Value* gep = em.builder_.CreateGEP(
+                sty, shadow,
+                {em.builder_.getInt32(0), em.builder_.getInt32(i)});
+            em.emitStringRelease(
+                em.builder_.CreateLoad(em.ptrTy(), gep, "res.held.old"));
+            em.builder_.CreateStore(held[i], gep);
+        }
+        return;
+    }
+    if (!deferred) {
+        em.releaseResultSlotsIdenticalTo(v, args);
+        return;
+    }
+    // Hand each argument-identical slot's reference to the full expression's
+    // boundary (a null entry for every other slot).
+    ResultIdentityDeferFrame* f = em.resultIdentityDeferFrame_;
+    if (!f || f->fn != em.currentFn_ || !v || args.empty() || em.diverged_)
+        return;
+    auto* aty = llvm::dyn_cast<llvm::ArrayType>(v->getType());
+    if (!aty || aty->getElementType() != em.ptrTy()) return;
+    const unsigned n = static_cast<unsigned>(aty->getNumElements());
+    for (unsigned i = 0; i < n; ++i) {
+        llvm::Value* slot = em.builder_.CreateExtractValue(v, {i}, "res.slot");
+        llvm::Value* hit = nullptr;
+        for (llvm::Value* a : args) {
+            if (!a || a->getType() != em.ptrTy()) continue;
+            llvm::Value* eq =
+                em.builder_.CreateICmpEQ(slot, a, "res.slot.isarg");
+            hit = hit ? em.builder_.CreateOr(hit, eq) : eq;
+        }
+        if (!hit) continue;
+        em.deferExtStringReceiverReleaseToK8(em.builder_.CreateSelect(
+            hit, slot, llvm::ConstantPointerNull::get(em.ptrTy()),
+            "res.slot.own"));
+    }
+}
+
+// A full expression whose own value cannot be left pointing into a temporary
+// of it: a non-string primitive, a call for its effect, or a `string` whose
+// face holds the K8 boundary for it (see ResultIdentityDeferFrame).
+bool Emitter::resultIdentityDeferOpens(const ast::Expr& e) const {
+    if (!currentFn_ || diverged_) return false;
+    const sema::TypeRef* t = ctx_.exprType(e);
+    if (!t) return false;
+    if (t->kind == sema::TypeRef::Kind::Unit) return true;
+    if (t->kind != sema::TypeRef::Kind::Primitive ||
+        t->primitive == sema::PrimitiveType::Object ||
+        t->primitive == sema::PrimitiveType::None)
+        return false;
+    return t->primitive != sema::PrimitiveType::String ||
+           &e == k8HeldFullExpr_;
+}
+
+// The two positions in which an unbound call result goes nowhere but into
+// the reads of this full expression.
+void Emitter::noteResultIdentityDeferAdmits(const ast::Expr& e) {
+    ResultIdentityDeferFrame* f = resultIdentityDeferFrame_;
+    if (!f || f->fn != currentFn_) return;
+    if (auto* ix = dynamic_cast<const ast::IndexExpr*>(&e)) {
+        if (dynamic_cast<const ast::CallExpr*>(ix->target.get()) &&
+            resultIdentityIndexReadIsCallBounded(*f, &e))
+            f->admitted.push_back(ix->target.get());
+        return;
+    }
+    auto* call = dynamic_cast<const ast::CallExpr*>(&e);
+    if (!call || !call->callee) return;
+    auto* ms = dynamic_cast<const sema::MethodSymbol*>(
+        ctx_.exprSymbol(*call->callee));
+    if (!ms) return;
+    for (std::size_t i = 0; i < call->args.size() && i < ms->params.size();
+         ++i) {
+        const auto& a = call->args[i];
+        if (!a.name.empty() || !a.modifier.empty()) return;
+        if (dynamic_cast<const ast::CallExpr*>(a.value.get()) &&
+            (objectFormalArgNonEscaping(ms, i) ||
+             inlineArrayFormalOnlyRead(ms, i)))
+            f->admitted.push_back(a.value.get());
+    }
+}
+
+bool Emitter::resultIdentityIndexReadIsCallBounded(
+        const ResultIdentityDeferFrame& f, const ast::Expr* e) {
+    const ast::Expr* child = e;
+    for (auto it = f.stack.rbegin(); it != f.stack.rend(); ++it) {
+        const ast::Expr* anc = *it;
+        if (auto* c = dynamic_cast<const ast::CallExpr*>(anc)) {
+            // The receiver of a member call is a `string` formal (`this`).
+            bool isReceiver = c->callee.get() == child;
+            if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(
+                    c->callee.get()))
+                isReceiver = isReceiver || ma->target.get() == child;
+            else if (auto* nc = dynamic_cast<const ast::NullCondMemberExpr*>(
+                         c->callee.get()))
+                isReceiver = isReceiver || nc->target.get() == child;
+            if (!isReceiver) {
+                std::size_t at = c->args.size();
+                for (std::size_t i = 0; i < c->args.size(); ++i) {
+                    if (!c->args[i].name.empty() ||
+                        !c->args[i].modifier.empty())
+                        return false;
+                    if (c->args[i].value.get() == child) at = i;
+                }
+                auto* ms = c->callee ? dynamic_cast<const sema::MethodSymbol*>(
+                                           ctx_.exprSymbol(*c->callee))
+                                     : nullptr;
+                if (at == c->args.size() || !ms || at >= ms->params.size())
+                    return false;
+                auto* ps = dynamic_cast<const sema::ParameterSymbol*>(
+                    ms->params[at]);
+                if (!ps || !ps->modifier.empty() || ps->destructure)
+                    return false;
+                const sema::TypeRef* pt = ps->resolvedDeclType;
+                if (!pt && ps->declType && !ctx_.isImported(ms))
+                    pt = ctx_.resolvedType(*ps->declType);
+                const bool plainString =
+                    pt && pt->kind == sema::TypeRef::Kind::Primitive &&
+                    pt->primitive == sema::PrimitiveType::String;
+                if (!plainString && !objectFormalArgNonEscaping(ms, at))
+                    return false;
+            }
+        } else {
+            // Every step must be a DIRECT parent link: an ancestor lowered
+            // past lowerExpr is missing from the stack, and a missing one
+            // may be the raw-storing call (fail closed).
+            bool direct = false;
+            if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(anc))
+                direct = ma->target.get() == child;
+            else if (auto* nc =
+                         dynamic_cast<const ast::NullCondMemberExpr*>(anc))
+                direct = nc->target.get() == child;
+            else if (auto* be = dynamic_cast<const ast::BinaryExpr*>(anc))
+                direct = be->left.get() == child || be->right.get() == child;
+            else if (auto* ue = dynamic_cast<const ast::UnaryExpr*>(anc))
+                direct = ue->operand.get() == child;
+            else if (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(anc))
+                direct = pb->operand.get() == child;
+            else if (auto* is =
+                         dynamic_cast<const ast::InterpolatedStringExpr*>(anc))
+                for (auto& part : is->parts)
+                    direct = direct || part.expr.get() == child;
+            if (!direct) return false;
+        }
+        child = anc;
+    }
+    return true;
+}
+
+bool Emitter::inlineArrayFormalOnlyRead(const sema::MethodSymbol* ms,
+                                        std::size_t pos) {
+    if (!ms || ctx_.isImported(ms) || ms->isOperator || ms->extensionDecl ||
+        pos >= ms->params.size())
+        return false;
+    if (ms->parent && ms->parent->kind == ast::TypeDeclKind::Interface)
+        return false;
+    auto* ps = dynamic_cast<const sema::ParameterSymbol*>(ms->params[pos]);
+    if (!ps || !ps->modifier.empty() || ps->destructure) return false;
+    // SEAM-DEBT: #10481 a callee BODY read (does it only read its inline-array formal?): an imported callee is answered false above, so its unbound result keeps the reference; drain onto an exported only-reads fact.
+    auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl);
+    if (!md) return false;
+    // An iterator's frame outlives the call that received the argument.
+    if (md->bodyKind == ast::MethodBodyKind::Block && containsYield(md->stmts))
+        return false;
+    return calleeBodyOnlyReadsInlineArrayFormal(*md, ps->name);
+}
+
+void Emitter::retainGenericThunkResultIdentity(const sema::MethodSymbol* ms,
+                                               llvm::Function* thunk,
+                                               llvm::Value* result) {
+    if (!ms || !thunk || !result || diverged_ || ms->genericParams.empty())
+        return;
+    const sema::TypeRef* crt = sema::methodReturnResolvedType(*ms, ctx_);
+    if (!crt || crt->kind != sema::TypeRef::Kind::InlineArray ||
+        crt->arrayOwned || !crt->arrayElement ||
+        !isBareTypeParamRef(crt->arrayElement) ||
+        !instantiatedAsStringHere(crt->arrayElement))
+        return;
+    bool own = false;
+    for (const sema::Symbol* gp : ms->genericParams)
+        own = own || (gp && gp->name == crt->arrayElement->headName());
+    if (!own) return;
+    auto* aty = llvm::dyn_cast<llvm::ArrayType>(result->getType());
+    if (!aty || aty->getElementType() != ptrTy()) return;
+    // The method's formals are the thunk's trailing parameters (after the
+    // env pointer and, for an unbound extension reference, the receiver).
+    const std::size_t np = ms->params.size();
+    if (thunk->arg_size() < np) return;
+    const std::size_t base = thunk->arg_size() - np;
+    std::vector<llvm::Value*> args;
+    for (std::size_t i = 0; i < np; ++i) {
+        auto* ps = dynamic_cast<const sema::ParameterSymbol*>(ms->params[i]);
+        if (!ps || !ps->modifier.empty() || ps->destructure) continue;
+        const sema::TypeRef* pt = ps->resolvedDeclType;
+        if (!pt && ps->declType) pt = ctx_.resolvedType(*ps->declType);
+        if (!instantiatedAsStringHere(pt)) continue;
+        llvm::Argument* a = thunk->getArg(static_cast<unsigned>(base + i));
+        if (a->getType() == ptrTy()) args.push_back(a);
+    }
+    if (args.empty()) return;
+    const unsigned n = static_cast<unsigned>(aty->getNumElements());
+    for (unsigned i = 0; i < n; ++i) {
+        llvm::Value* slot = builder_.CreateExtractValue(result, {i}, "ret.slot");
+        llvm::Value* hit = nullptr;
+        for (llvm::Value* a : args) {
+            llvm::Value* eq = builder_.CreateICmpEQ(slot, a, "ret.slot.isarg");
+            hit = hit ? builder_.CreateOr(hit, eq) : eq;
+        }
+        emitStringRetain(builder_.CreateSelect(
+            hit, slot, llvm::ConstantPointerNull::get(ptrTy()),
+            "ret.slot.own"));
+    }
+}
+
+
 }  // namespace bezel::codegen

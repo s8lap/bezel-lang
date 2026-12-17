@@ -628,8 +628,34 @@ inline bool genericMethodReturnsScalarPrimitive(const sema::SemaContext& ctx,
            rt->primitive != sema::PrimitiveType::None;
 }
 
+// fix #10481 (§28.9 / §15.1, v0.361): THE one type test both sides of a call
+// read for a `[N]string` / `[N]string?` result. The CALLEE reads it on its
+// own declared return type and, when it holds, gives every returned slot that
+// IS one of its plain by-value `string` parameters a reference of its own
+// (Emitter::retainReturnedSlotsIdenticalToStringParams). The CALLER reads it
+// on the callee's declared return type and, when it holds, releases its
+// string argument like any other argument
+// (calleeReturnMayAliasStringArgUnretained below answers false). Nothing in
+// the decision reads a callee BODY, so a virtual, interface, imported or
+// function-value callee gets the same answer on both sides.
+//
+// The DECLARED type: `Mk<T>(x: T): [2]T` at `T := string` is not this shape
+// on either side (its element is the type parameter).
+inline bool inlineArrayOfStringResultType(const sema::TypeRef* t) {
+    return t && t->kind == sema::TypeRef::Kind::InlineArray &&
+           !t->arrayOwned && t->arrayElement &&
+           t->arrayElement->kind == sema::TypeRef::Kind::Primitive &&
+           t->arrayElement->primitive == sema::PrimitiveType::String;
+}
+
+// `receiverFace`: the question asked about the RECEIVER of a string
+// extension method (`s.Pair()`), which is not a parameter and whose release
+// is decided by the callee-body walk (`thisStringMayEscape`, #7841). The
+// #10481 contract covers by-value string PARAMETERS only, so that face keeps
+// the answer it had.
 inline bool calleeReturnMayAliasStringArgUnretained(
-        const sema::SemaContext& ctx, const sema::MethodSymbol* ms) {
+        const sema::SemaContext& ctx, const sema::MethodSymbol* ms,
+        bool receiverFace = false) {
     if (!ms) return false;
     // fix #4988 (§9.7 / §28.9, v0.307 — sister accessor to
     // `methodReturnsOwned` for umbrella #3152): the resolved declared
@@ -880,6 +906,17 @@ inline bool calleeReturnMayAliasStringArgUnretained(
     }
     if (crt && crt->kind == sema::TypeRef::Kind::InlineArray &&
         elementMayEmbedStringArgUnretained(crt->arrayElement)) {
+        // fix #10481 (§28.9 / §15.1, v0.361): a `[N]string` result never
+        // aliases a by-value string ARGUMENT unretained — the callee gives
+        // every returned slot that is one of its string parameters a
+        // reference of its own (inlineArrayOfStringResultType above, the
+        // test both sides read). So the caller releases its argument: a
+        // named local at its scope end, a temporary after the call. Before
+        // this, the named local's release was withheld here while the
+        // temporary's was not, and the issue's repro
+        // (`Mk("a" + i.ToString())` with `Mk(s) return [s, "q"]`) freed the
+        // string under the result — a measured heap-use-after-free.
+        if (!receiverFace && inlineArrayOfStringResultType(crt)) return false;
         return true;
     }
     return false;
@@ -1062,6 +1099,31 @@ inline bool isLambdaExprBodyVoidBuiltin(const ast::LambdaExpr& lam) {
 // the call's end) and by ClosureEscapeWalker's #5129 named-local arm
 // (release at the local's scope end, LlvmBackend_Setup.cpp).
 bool calleeBodyUsesFormalOnlyByInvocation(const ast::MethodDecl& md,
+                                          std::string_view name);
+// fix #10481 (§28.9 / §15.1, v0.361): the same fail-closed walk asked of an
+// inline-array VARIABLE (a local or a by-value parameter) that a callable
+// returns: true iff every reference to `name` in `stmts` is its own
+// declaration (`ownDecl`, null for a parameter), a whole-variable `:=` store,
+// a slot store `name[i] <op> v`, a slot read `name[i]`, `name.Length`, a
+// by-value argument, a `for` iterable, or `return name`. Each store is
+// appended to `writes` (the LocalDecl / LocalConstDecl / AssignmentStmt nodes;
+// `ownDecl` is the variable's own `var` or §21.1 `const` declaration), so the caller
+// knows it has seen EVERY write when the answer is true. A `ref` / `out`
+// pass, a capture, a `case`, a shadowing binding and any node kind the walk
+// does not know answer false.
+bool stmtsUseNameOnlyAsInlineArrayVariable(
+        const std::vector<std::unique_ptr<ast::Stmt>>& stmts,
+        std::string_view name, const ast::Stmt* ownDecl,
+        std::vector<const ast::Stmt*>& writes);
+// fix #10481: the same walk asked of a by-value inline-array FORMAL of a
+// non-dispatched, non-async method: true iff the body only stores into it,
+// reads `name.Length`, or reads a slot as the receiver of a member
+// (`name[i].Length`) — it never copies the whole value out (no by-value
+// pass, no `var x := name`, no `return name`) and never hands a slot's
+// string on (a bare `name[i]`, `name[i].ToString()`, a `for` over it whose
+// variable is anything but such a receiver).
+// The caller excludes an iterator body (the frame outlives the call).
+bool calleeBodyOnlyReadsInlineArrayFormal(const ast::MethodDecl& md,
                                           std::string_view name);
 // #9543 lane B: the same walk over a `for` body for its iteration variable.
 bool stmtsUseNameOnlyByInvocation(
@@ -3683,6 +3745,20 @@ private:
         // strings must be released at scope end).
         bool inlineArrayStringFields = false;
         const sema::TypeRef* inlineArrayElemType = nullptr;
+        // fix #10481 (§28.9 / §15.1, v0.361): the caller half of the
+        // `[N]string` result contract for a `[N]string?` local bound from a
+        // call whose slots the caller does not otherwise release (#10221
+        // releases only a fresh literal factory's). `slot` is the local's
+        // `[N x ptr]` alloca; each entry here holds a by-value string
+        // argument of that call. A slot IDENTICAL to one of them holds a
+        // reference of its own (the callee's half), which is released here;
+        // every other slot keeps what it had.
+        std::vector<llvm::AllocaInst*> inlineArrayStringSlotsIdenticalTo{};
+        // ... and the HELD twin: `slot` is not a local but a shadow
+        // `[N x ptr]` alloca whose every entry is a reference a call handed
+        // a local nothing else releases (resultIdentityGiveBackShadows_).
+        // Each entry is released and nulled.
+        bool inlineArrayStringSlotsHeld = false;
         // §2.15 / issue #550: a `using var` bound to a BinarySerializer or
         // BinaryDeserializer.  These are opaque heap handles with no user
         // TypeSymbol and no vtable.  At scope end they are freed via
@@ -21946,6 +22022,129 @@ private:
     // (`var outer: [N]string; ... outer := <call>;`) per the #4266 pattern.
     std::unordered_set<const void*> inlineArrayStringCallResultReleaseEligible_;
     llvm::Function* inlineArrayStringCallResultReleaseEligibleFn_ = nullptr;
+    // fix #10481 (§28.9 / §15.1, v0.361): the non-escaping `[N]string?`
+    // locals bound from a call to a callee DECLARED to return `[N]string?`
+    // that #10221's fresh-factory test declined: released slot by slot, a
+    // slot only when it is identical to a string argument of the call
+    // (Disposal::inlineArrayStringSlotsIdenticalTo). Same analyzed function
+    // as the set above. The call's arguments are captured while the
+    // initializer is lowered (prepareCallArgProducerRelease), anchored on
+    // one of the call's own argument expressions so a nested call's
+    // arguments are not taken for it.
+    std::unordered_set<const void*> inlineArrayStringCallResultIdentityRelease_;
+    std::vector<llvm::Value*>* resultIdentityArgCapture_ = nullptr;
+    const ast::Expr* resultIdentityArgCaptureAnchor_ = nullptr;
+    // The DISCARDED twin: `Mk(s);` / `_ := Mk(s);` over a method declared to
+    // return `[N]string`. Nothing binds the result, so nothing would release
+    // the references its argument-identical slots hold; the statement arm
+    // names the call here (resultIdentityDiscardCandidate) and lowerExpr
+    // releases exactly those slots once the call has produced its value
+    // (ResultIdentityDiscardScope). The value is unobservable after a
+    // discard, so no later read can be left dangling.
+    const ast::Expr* resultIdentityDiscardCall_ = nullptr;
+    const ast::Expr* resultIdentityDiscardCandidate(const ast::Expr* e) const;
+    struct ResultIdentityDiscardScope {
+        Emitter& em;
+        bool active = false;
+        std::vector<llvm::Value*>* savedCapture = nullptr;
+        const ast::Expr* savedAnchor = nullptr;
+        std::vector<llvm::Value*> args;
+        bool deferred = false;
+        bool givesBack = false;
+        llvm::AllocaInst* shadow = nullptr;
+        std::vector<llvm::Value*>* heldOut = nullptr;
+        ResultIdentityDiscardScope(Emitter& e, const ast::Expr& x);
+        ~ResultIdentityDiscardScope();
+        void finish(llvm::Value* v);
+    };
+    // The UNBOUND twin: `n := n + Mk($"t")[1].Length`, `Sink(Mk(s));`,
+    // `var x := Mk(s)[0];`. The result is an unbound temporary of its full
+    // expression (§28.3.11 *The full expression boundary*): nothing binds it,
+    // so the references its argument-identical slots hold are discharged at
+    // that boundary, after every use — through the K8 queue's string entries
+    // (deferExtStringReceiverReleaseToK8), which already carry the held
+    // boundary of a declaration / assignment / return and the exception edge.
+    // Admitted only where the temporary provably goes nowhere else:
+    //   - the call is the TARGET of an index read whose string goes only into
+    //     reads and reference-taking stores
+    //     (resultIdentityIndexReadIsCallBounded), or an argument at a formal
+    //     the callee provably does not let outlive the call
+    //     (objectFormalArgNonEscaping, inlineArrayFormalOnlyRead: a field
+    //     store of a by-value array formal keeps its slots BARE, so an
+    //     escaping formal keeps the +1);
+    //   - the full expression's own value is a non-string primitive or unit,
+    //     or a `string` whose face HOLDS the boundary until its consumer has
+    //     taken its own reference (k8HeldFullExpr_). An aggregate-typed full
+    //     expression is not admitted: its value may carry the slots along.
+    // Everything else keeps the callee's reference (a leak, never a
+    // use-after-free).
+    struct ResultIdentityDeferFrame {
+        llvm::Function* fn = nullptr;
+        std::vector<const ast::Expr*> admitted;
+        // The expressions of this full expression being lowered right now,
+        // outermost first: the ancestors of the one lowerExpr is entering.
+        std::vector<const ast::Expr*> stack;
+    };
+    ResultIdentityDeferFrame* resultIdentityDeferFrame_ = nullptr;
+    bool resultIdentityDeferOpens(const ast::Expr& e) const;
+    void noteResultIdentityDeferAdmits(const ast::Expr& e);
+    // An index read `Mk(s)[i]` hands out the slot's string with no reference
+    // of its own. That is call-bounded only while every enclosing expression
+    // either reads it or passes it to a formal whose store takes a reference:
+    // an `Object` / interface / type-parameter formal stores it RAW
+    // (#8307), so the read is then not admitted — exactly where
+    // prepareCallArgProducerRelease withholds a producer's release.
+    bool resultIdentityIndexReadIsCallBounded(const ResultIdentityDeferFrame& f,
+                                              const ast::Expr* e);
+    // Every slot of the `[N x ptr]` value `v`, each replaced by null unless
+    // it is identical to one of `args` — and, when `andAlso` is given, to
+    // one of those too. Empty when `v` is not such a value.
+    std::vector<llvm::Value*> resultSlotsIdenticalTo(
+        llvm::Value* v, const std::vector<llvm::Value*>& args,
+        const std::vector<llvm::Value*>* andAlso = nullptr);
+    // Release those slots (bz_string_release is a no-op on null).
+    void releaseResultSlotsIdenticalTo(
+        llvm::Value* v, const std::vector<llvm::Value*>& args,
+        const std::vector<llvm::Value*>* andAlso = nullptr);
+    // The LENT twin: `var v := Mk(p);` / `v := Mk(p);` where nothing releases
+    // `v`'s slots (the #4296 collector did not admit the local, or did not
+    // run for this body — a lambda block, a constructor) and `v` provably
+    // does not outlive this activation (resultIdentityLocalGivesBack: the
+    // same conservative escape walk, over the body the string analysis
+    // pinned). The reference of a slot identical to the call's argument AND
+    // to one of this function's own incoming by-value string arguments
+    // (resultIdentityLentArgs_) is HELD for the local in a shadow
+    // `[N x ptr]` alloca beside it, and released when the local's scope
+    // ends or the next such call displaces the value
+    // (Disposal::inlineArrayStringSlotsHeld). The shadow, not the slot, is
+    // the owner, so a later store into the local neither loses the
+    // reference nor has one released under it; and the reference is the
+    // local's own for as long as it lives, so the slot does not depend on
+    // the caller of THIS function keeping its argument alive (a closure the
+    // body invokes may overwrite the caller's holder mid-call). Every other
+    // slot keeps the callee's reference — a leak, never a use-after-free.
+    // Recorded for a body that runs inside the call that received the
+    // arguments (a plain method, a specialisation, a constructor, a
+    // non-async lambda); a state machine's body is not.
+    std::unordered_map<const llvm::Function*, std::vector<llvm::Value*>>
+        resultIdentityLentArgs_;
+    // The shadows of the function being lowered, by declaration (dropped
+    // when a function is armed: armResultIdentityParams).
+    std::unordered_map<const llvm::Function*,
+                       std::unordered_map<const void*, llvm::AllocaInst*>>
+        resultIdentityGiveBackShadows_;
+    // The call whose result is being bound to such a local, and where its
+    // held slots go: the local's shadow (an assignment, which first releases
+    // what the displaced value held) or the declaration's out-vector (the
+    // shadow is made once the local's slot exists).
+    const ast::Expr* resultIdentityGiveBackCall_ = nullptr;
+    llvm::AllocaInst* resultIdentityGiveBackShadow_ = nullptr;
+    std::vector<llvm::Value*>* resultIdentityGiveBackHeld_ = nullptr;
+    bool resultIdentityLocalGivesBack(const void* declNode);
+    // An argument position `Callee(Mk(s))` whose formal the callee only
+    // reads slot by slot (calleeBodyOnlyReadsInlineArrayFormal).
+    bool inlineArrayFormalOnlyRead(const sema::MethodSymbol* ms,
+                                   std::size_t pos);
 
     // fix #4296 (§9.7 / §28.9): the "declare, then assign" twin of the set
     // above — a plain `var outer: [N]string;` (NO initializer) whose SOLE
@@ -30153,6 +30352,86 @@ private:
     // note while the caller read Count 0 off the null.
     llvm::Value* lowerReturnCollectionLiteral(
         const ast::CollectionLiteralExpr* cl, const sema::TypeRef* targetTy);
+
+    // fix #10481 (§28.9 / §15.1, v0.361): the CALLEE half of the `[N]string`
+    // result contract (inlineArrayOfStringResultType, LlvmBackend_impl.hpp).
+    //
+    // `resultIdentityParams_[fn]` holds, for a callable whose DECLARED return
+    // type satisfies that test, its plain by-value `string` / `string?`
+    // parameters with the incoming argument each arrived as. Absent for every
+    // other function, which makes the retain below a no-op there.
+    //
+    // `retainReturnedSlotsIdenticalToStringParams(src, v)` runs on the value
+    // `v` a `return src` is about to hand back and retains every slot that
+    // (a) is IDENTICAL to one of those arguments and (b) is not statically
+    // known to hold a reference of its own already. (a) is a pointer compare,
+    // so it is true for every spelling that puts the parameter in the slot
+    // and false for every spelling that does not — a component of a by-value
+    // record / choice / inline-array parameter, a field, a fresh string —
+    // which therefore keep the ownership they had. (b) is decided per slot
+    // from the source expression and, for a returned variable, from every
+    // write to it (resultSlotNeeds*): a declaration literal, a fresh value, a
+    // moved string local, a slot-by-slot copy of another local and a nested
+    // call that was handed the parameter directly already own. Whatever the
+    // walk cannot classify is compared, so an unknown shape costs at most one
+    // extra reference (a leak), never a missing one.
+    struct ResultIdentityParam {
+        const sema::Symbol* sym = nullptr;
+        llvm::Value* arg = nullptr;
+    };
+    std::unordered_map<const llvm::Function*, std::vector<ResultIdentityParam>>
+        resultIdentityParams_;
+    // Functions whose result element is DECLARED at a type parameter (`[N]T`
+    // in a method of `Box<T>`, at `T := string`). Their bodies store a `T`
+    // as written — a declaration literal over `T` takes no reference, unlike
+    // one over `string` — so none of (b)'s string-typed reasoning applies and
+    // every slot is compared against every parameter.
+    std::unordered_set<const llvm::Function*> resultIdentityCompareAll_;
+    // A method REFERENCE to a generic method whose result is declared `[N]T`
+    // at its OWN `T`, taken at `T := string`: the specialisation is not armed
+    // (armResultIdentityParams, `ownTypeParams`), but the function VALUE has
+    // the instantiated type `(…, string, …) -> [N]string`, and a caller of a
+    // function value reads only that. The reference's thunk therefore keeps
+    // the contract itself.
+    void retainGenericThunkResultIdentity(const sema::MethodSymbol* ms,
+                                          llvm::Function* thunk,
+                                          llvm::Value* result);
+    // The INSTANTIATED forms a callee reads for a type parameter it does
+    // not declare itself: in a method of `Box<T>` at `T := string`, `[N]T`
+    // is a `[N]string` result and `x: T` a string parameter. (Its caller
+    // already releases the argument: the element is a type parameter, which
+    // calleeReturnMayAliasStringArgUnretained never held back.)
+    bool instantiatedAsStringHere(const sema::TypeRef* t) const;
+    bool inlineArrayOfStringResultTypeHere(const sema::TypeRef* t) const;
+    //
+    // `ownTypeParams` are the callable's OWN type parameters (a generic
+    // method's `<T>`). A formal or a result element declared at one of them
+    // is NOT armed, whatever this specialisation binds it to: a caller
+    // decides how to treat an argument at such a formal from the DECLARED
+    // signature (StringEscapeWalker keeps an unqualified generic call's
+    // `T` argument an ESCAPE, #10130), so the callee must decide from the
+    // declared signature too. A type parameter of the enclosing CLASS is
+    // different — the method is not generic, every caller reads the
+    // instantiated signature, and so does this.
+    void armResultIdentityParams(
+        llvm::Function* fn, const sema::TypeRef* declaredRet,
+        const std::vector<sema::Symbol*>* paramSyms, unsigned firstParamArg,
+        const std::vector<sema::Symbol*>* ownTypeParams = nullptr);
+    void retainReturnedSlotsIdenticalToStringParams(const ast::Expr* src,
+                                                    llvm::Value* v);
+    // need[slot][param]: compare this slot against this parameter.
+    using ResultSlotNeeds = std::vector<std::vector<bool>>;
+    bool resultSlotSourceCarriesOwnReference(
+        const ast::Expr* e, const std::vector<const void*>& census) const;
+    void resultSlotNeedsOfValue(const ast::Expr* e, bool isDeclInit,
+                                ResultSlotNeeds& need, ResultSlotNeeds& held,
+                                int depth, std::vector<const void*> census,
+                                bool givenBack = false);
+    void resultSlotNeedsOfVariable(const sema::Symbol* sym,
+                                   ResultSlotNeeds& need,
+                                   ResultSlotNeeds& held, int depth);
+    void resultSlotNeedsOfCall(const ast::CallExpr& call,
+                               ResultSlotNeeds& need, bool givenBack = false);
 
     // #465 / §15.4 / stdlib §4.4–§4.5: materialize a sequence collection literal
     // `[e1, e2, …]` into a freshly-allocated heap collection (Array<T> /

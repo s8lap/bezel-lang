@@ -11779,6 +11779,57 @@ std::vector<llvm::Value*> Emitter::prepareCallArgProducerRelease(
     const std::unordered_map<std::string_view, const sema::TypeRef*>*
         callerSemaTy) {
     std::vector<llvm::Value*> temps;
+    // fix #10481 (§28.9 / §15.1, v0.361): hand the by-value string arguments
+    // of THIS call to the `[N]string?` local it initializes (see
+    // inlineArrayStringCallResultIdentityRelease_), or to the statement that
+    // discards its result (resultIdentityDiscardCall_). Exactly the formals
+    // the callee half is armed for (armResultIdentityParams): a formal
+    // DECLARED `string` of a callee DECLARED to return `[N]string` /
+    // `[N]string?`; and, for a NON-generic method of a generic class declared
+    // `[N]T`, a formal declared that `T` whose argument here is a `string`.
+    const sema::TypeRef* identityRet =
+        resultIdentityArgCapture_ && ms
+            ? sema::methodReturnResolvedType(*ms, ctx_)
+            : nullptr;
+    const bool identityDeclaredP = inlineArrayOfStringResultType(identityRet);
+    const bool identityClassP =
+        identityRet && !identityDeclaredP && ms->genericParams.empty() &&
+        identityRet->kind == sema::TypeRef::Kind::InlineArray &&
+        !identityRet->arrayOwned && identityRet->arrayElement &&
+        isBareTypeParamRef(identityRet->arrayElement);
+    if (resultIdentityArgCapture_ && ms &&
+        std::find(argExprs.begin(), argExprs.end(),
+                  resultIdentityArgCaptureAnchor_) != argExprs.end() &&
+        (identityDeclaredP || identityClassP)) {
+        const std::size_t off = isStaticMethod(ms) ? 0 : 1;
+        for (std::size_t ai = 0;
+             ai < ms->params.size() && ai + off < args.size(); ++ai) {
+            auto* fp = dynamic_cast<const sema::ParameterSymbol*>(
+                ms->params[ai]);
+            if (!fp || !fp->modifier.empty() || fp->destructure) continue;
+            const sema::TypeRef* ft = fp->resolvedDeclType;
+            if (!ft && fp->declType && !ctx_.isImported(ms))
+                ft = ctx_.resolvedType(*fp->declType);
+            if (!ft) continue;
+            auto isString = [](const sema::TypeRef* t) {
+                return t && t->kind == sema::TypeRef::Kind::Primitive &&
+                       t->primitive == sema::PrimitiveType::String;
+            };
+            if (!isString(ft)) {
+                if (!identityClassP || !isBareTypeParamRef(ft) ||
+                    ft->headName() != identityRet->arrayElement->headName())
+                    continue;
+                const ast::Expr* ae = ai + off < argExprs.size()
+                                          ? argExprs[ai + off]
+                                          : nullptr;
+                if (!ae || !isString(ctx_.exprType(*ae))) continue;
+            }
+            llvm::Value* a = args[ai + off];
+            if (a && a->getType() == ptrTy())
+                resultIdentityArgCapture_->push_back(a);
+        }
+        resultIdentityArgCapture_ = nullptr;  // one call, once
+    }
     if (diverged_ || args.empty()) return temps;
     // fix-forward #10459 (§14.1, §28.3 *Bare-type-parameter returns* clause
     // 1, §28.9, v0.361): the PRODUCER question is asked in the CALLER's
@@ -11831,11 +11882,19 @@ std::vector<llvm::Value*> Emitter::prepareCallArgProducerRelease(
     // record-returning body stores the argument bare), so the release set
     // computed here is a SUBSET of the `.` spelling's — never a new
     // use-after-free.
+    //
+    // fix #10481 (§28.9 / §15.1, v0.361): a `[N]string` result is the one
+    // inline-array shape that question is now ANSWERED for — whatever the
+    // function value points at was compiled under the callee half of the
+    // contract (inlineArrayOfStringResultType), so every result slot that is
+    // the string argument holds a reference of its own and the argument is
+    // released like any other.
     const bool fnValueMayAliasArg =
         fnType && fnType->funcReturn &&
         ((fnType->funcReturn->kind == sema::TypeRef::Kind::Named &&
           fnType->funcReturn->declaration) ||
-         fnType->funcReturn->kind == sema::TypeRef::Kind::InlineArray);
+         (fnType->funcReturn->kind == sema::TypeRef::Kind::InlineArray &&
+          !inlineArrayOfStringResultTypeHere(fnType->funcReturn)));
     const bool calleeMayAliasArg =
         ms ? calleeReturnMayAliasStringArgUnretained(ctx_, ms)
            : fnValueMayAliasArg;
@@ -22119,8 +22178,11 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                 // keeps the pre-#7841 leak.
                 std::unordered_set<const ast::Node*> inProgress;
                 const bool recvEscapes = thisStringMayEscape(ms, inProgress);
+                // #10481: the RECEIVER face — a string extension's receiver
+                // is not a parameter, so it keeps this answer.
                 const bool recvMayAlias =
-                    calleeReturnMayAliasStringArgUnretained(ctx_, ms);
+                    calleeReturnMayAliasStringArgUnretained(
+                        ctx_, ms, /*receiverFace=*/true);
                 const bool recvClaimedByLocal =
                     recvMayAlias &&
                     (wasRecordCallResultInitOutermost ||
@@ -25082,6 +25144,33 @@ struct FormalInvocationOnlyWalk {
     // fix #8933: the depth of the forwarding chain already walked (a cycle
     // in the call graph must not recurse forever; the limit fails closed).
     int forwardDepth = 0;
+    // fix #10481 (§28.9 / §15.1, v0.361): the inline-array VARIABLE mode
+    // (stmtsUseNameOnlyAsInlineArrayVariable). `name` is a local or a
+    // by-value parameter of inline-array type; the stores and reads that
+    // neither hand its storage to anyone else nor write it behind the walk's
+    // back are admitted, and every store is recorded in `variableWrites`.
+    // Outside a lambda only: a capture is a reference the walk cannot follow.
+    bool inlineArrayVariableMode = false;
+    std::vector<const ast::Stmt*>* variableWrites = nullptr;
+    // ... and whether the three COPY-OUT uses are among them (a by-value
+    // pass, `var x := name`, `return name`). Off for
+    // calleeBodyOnlyReadsInlineArrayFormal, where each then fails closed.
+    bool inlineArrayCopyOutAdmitted = true;
+    // ... and whether a slot's string may be read only as the RECEIVER of a
+    // member (`name[i].Length`, `name[i].Substring(1)`): a slot read in any
+    // other value position hands the string on with no reference of its own
+    // (an `Object` formal stores it raw, #8307), and so does iterating the
+    // array. `ToString()` of a string is its receiver, so it is not such a
+    // member. On for calleeBodyOnlyReadsInlineArrayFormal.
+    bool inlineArraySlotReadsAsReceiverOnly = false;
+    // The loop-variable face of that: `name` is a `for` variable over such
+    // an array, admitted only as the receiver of a member.
+    bool stringNameAsReceiverOnly = false;
+    bool isNameThroughBang(const ast::Expr* e) const {
+        while (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(e))
+            e = pb->operand.get();
+        return isName(e);
+    }
     // fix #8972 (§28.14 / §28.9, v0.359): the callee-locals that are PURE
     // ALIASES of the formal — bound once from the formal and never
     // reassigned, stored, returned or captured. §28.14 (v0.359) admits
@@ -25220,8 +25309,9 @@ struct FormalInvocationOnlyWalk {
     // fix #8953: the ESCAPE SCAN's target — the local that HOLDS the closure
     // under scan. Its own declaration is not a use of itself; every other
     // binding of the name is (a re-binding makes the scan ambiguous) and
-    // fails the scan closed. Null in every other walk.
-    const ast::LocalDecl* escapeDecl = nullptr;
+    // fails the scan closed. Null in every other walk. (#10481: a `var` or a
+    // §21.1 `const` declaration — stmtsUseNameOnlyAsInlineArrayVariable.)
+    const ast::Stmt* escapeDecl = nullptr;
     bool isNullTestOfName(const ast::BinaryExpr& be) const {
         if (be.op != "=" && be.op != "<>") return false;
         auto isNull = [](const ast::Expr* e) {
@@ -25360,6 +25450,10 @@ struct FormalInvocationOnlyWalk {
             // is the closure's own business — the alias rule keeps its
             // depth-0 spelling.
             const bool isFormalArg = isName(a.value.get());
+            // #10481: a by-value pass copies the array out.
+            if (inlineArrayVariableMode && inlineArrayCopyOutAdmitted &&
+                lambdaDepth == 0 && isFormalArg && a.modifier.empty())
+                continue;
             if (allowForwarding && ctx &&
                 (lambdaDepth == 0 || captureRelaxed) &&
                 (isFormalArg ||
@@ -25396,11 +25490,21 @@ struct FormalInvocationOnlyWalk {
                 // closed (a re-binding makes the scan ambiguous).
                 if (escapeDecl) {
                     if (ld != escapeDecl) { ok = false; return; }
+                    // #10481: the variable's own declaration is a write.
+                    if (inlineArrayVariableMode) {
+                        if (lambdaDepth != 0) { ok = false; return; }
+                        if (variableWrites) variableWrites->push_back(ld);
+                    }
                     expr(ld->initializer.get());
                     return;
                 }
                 ok = false; return;  // shadowing
             }
+            // #10481: `var x := name;` copies the array out (a MOVE of its
+            // slots' references; the declared `x` is another variable).
+            if (inlineArrayVariableMode && inlineArrayCopyOutAdmitted &&
+                lambdaDepth == 0 && isNameThroughBang(ld->initializer.get()))
+                return;
             // fix #8972: re-binding a name the walk already admitted as an
             // ALIAS breaks its purity (the local may name another value
             // after the re-binding) — and a nested scope that shadows an
@@ -25571,7 +25675,22 @@ struct FormalInvocationOnlyWalk {
             return;
         }
         if (auto* lc = dynamic_cast<const ast::LocalConstDecl*>(s)) {
-            if (lc->name == name) { ok = false; return; }
+            if (lc->name == name) {
+                // #10481: the `const` spelling of the variable's own
+                // declaration (§21.1) — a write, as in the LocalDecl arm.
+                if (inlineArrayVariableMode && escapeDecl == lc &&
+                    lambdaDepth == 0) {
+                    if (variableWrites) variableWrites->push_back(lc);
+                    expr(lc->value.get());
+                    return;
+                }
+                ok = false; return;
+            }
+            // #10481: `const x := name;` — the `const` spelling of the
+            // LocalDecl arm's copy-out.
+            if (inlineArrayVariableMode && inlineArrayCopyOutAdmitted &&
+                lambdaDepth == 0 && isNameThroughBang(lc->value.get()))
+                return;
             // fix #8983: re-binding a name the walk already admitted as an
             // ALIAS breaks its purity — the LocalDecl arm's twin. Fail
             // closed.
@@ -25594,6 +25713,10 @@ struct FormalInvocationOnlyWalk {
             return;
         }
         if (auto* rs = dynamic_cast<const ast::ReturnStmt*>(s)) {
+            // #10481: `return name;` hands back a copy of the value.
+            if (inlineArrayVariableMode && inlineArrayCopyOutAdmitted &&
+                lambdaDepth == 0 && isNameThroughBang(rs->value.get()))
+                return;
             expr(rs->value.get());
             return;
         }
@@ -25602,6 +25725,29 @@ struct FormalInvocationOnlyWalk {
             return;
         }
         if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(s)) {
+            // #10481: the two stores the variable mode records — the whole
+            // variable (`name := v`) and one slot (`name[i] <op> v`).
+            if (inlineArrayVariableMode && lambdaDepth == 0 && as->target) {
+                if (isName(as->target.get()) && as->op == ":=") {
+                    if (variableWrites) variableWrites->push_back(as);
+                    expr(as->value.get());
+                    return;
+                }
+                // `x := name;` copies the array out into another variable.
+                if (inlineArrayCopyOutAdmitted && as->op == ":=" &&
+                    isNameThroughBang(as->value.get()) &&
+                    dynamic_cast<const ast::IdentifierExpr*>(
+                        as->target.get()))
+                    return;
+                if (auto* ix = dynamic_cast<const ast::IndexExpr*>(
+                        as->target.get());
+                    ix && isName(ix->target.get())) {
+                    if (variableWrites) variableWrites->push_back(as);
+                    args(ix->indices);
+                    expr(as->value.get());
+                    return;
+                }
+            }
             // fix #9061: the one admitted store of the formal -- a plain `:=`
             // of the bare formal into a dynamic function-value storage
             // field, outside any lambda, whose store retains it.
@@ -25679,7 +25825,22 @@ struct FormalInvocationOnlyWalk {
             // fix #8972: a loop variable that shadows an ADMITTED ALIAS
             // breaks its purity — fail closed.
             if (isAliasName(fs->varName)) { ok = false; return; }
-            expr(fs->iterable.get());
+            // #10481: iterating the array reads its slots.
+            if (inlineArrayVariableMode && lambdaDepth == 0 &&
+                isName(fs->iterable.get())) {
+                if (inlineArraySlotReadsAsReceiverOnly) {
+                    // Each slot's string is the loop variable: it too may
+                    // only be a member's receiver.
+                    FormalInvocationOnlyWalk slot;
+                    slot.name = fs->varName;
+                    slot.stringNameAsReceiverOnly = true;
+                    if (fs->isAwait || fs->varName.empty()) slot.ok = false;
+                    else slot.stmts(fs->body);
+                    if (!slot.ok) { ok = false; return; }
+                }
+            } else {
+                expr(fs->iterable.get());
+            }
             expr(fs->withExpr.get());
             stmts(fs->body);
             return;
@@ -25914,6 +26075,22 @@ struct FormalInvocationOnlyWalk {
             return;
         }
         if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(e)) {
+            // #10481: `name.Length` reads nothing out of the array.
+            if (inlineArrayVariableMode && lambdaDepth == 0 &&
+                ma->member == "Length" && isName(ma->target.get()))
+                return;
+            if (stringNameAsReceiverOnly && lambdaDepth == 0 &&
+                ma->member != "ToString" && isName(ma->target.get()))
+                return;
+            if (inlineArrayVariableMode && inlineArraySlotReadsAsReceiverOnly &&
+                lambdaDepth == 0 && ma->member != "ToString") {
+                if (auto* ix = dynamic_cast<const ast::IndexExpr*>(
+                        ma->target.get());
+                    ix && isName(ix->target.get())) {
+                    args(ix->indices);
+                    return;
+                }
+            }
             expr(ma->target.get());  // `x.Member` is a read of `x` → false
             return;
         }
@@ -25922,7 +26099,11 @@ struct FormalInvocationOnlyWalk {
             return;
         }
         if (auto* ix = dynamic_cast<const ast::IndexExpr*>(e)) {
-            expr(ix->target.get());
+            // #10481: `name[i]` in a value position reads one slot.
+            if (!(inlineArrayVariableMode &&
+                  !inlineArraySlotReadsAsReceiverOnly && lambdaDepth == 0 &&
+                  isName(ix->target.get())))
+                expr(ix->target.get());
             args(ix->indices);
             return;
         }
@@ -26070,6 +26251,49 @@ static bool calleeBodyUsesFormalOnly(const ast::MethodDecl& md,
 bool calleeBodyUsesFormalOnlyByInvocation(const ast::MethodDecl& md,
                                           std::string_view name) {
     return calleeBodyUsesFormalOnly(md, name, /*allowInspection=*/false);
+}
+
+// fix #10481 (§28.9 / §15.1, v0.361): see the declaration
+// (LlvmBackend_impl.hpp). `escapeDecl` is the walk's existing "this is the
+// name's own declaration, not a shadowing one" slot.
+bool stmtsUseNameOnlyAsInlineArrayVariable(
+        const std::vector<std::unique_ptr<ast::Stmt>>& stmts,
+        std::string_view name, const ast::Stmt* ownDecl,
+        std::vector<const ast::Stmt*>& writes) {
+    if (name.empty()) return false;
+    FormalInvocationOnlyWalk w{name};
+    w.allowInspection = false;
+    w.inlineArrayVariableMode = true;
+    w.variableWrites = &writes;
+    w.escapeDecl = ownDecl;
+    w.stmts(stmts);
+    return w.ok;
+}
+
+// fix #10481 (§28.9 / §15.1, v0.361): see the declaration.
+bool calleeBodyOnlyReadsInlineArrayFormal(const ast::MethodDecl& md,
+                                          std::string_view name) {
+    if (name.empty()) return false;
+    for (auto mod : md.modifiers)
+        if (mod == "virtual" || mod == "abstract" || mod == "override" ||
+            mod == "async")
+            return false;
+    std::vector<const ast::Stmt*> writes;
+    FormalInvocationOnlyWalk w{name};
+    w.allowInspection = false;
+    w.inlineArrayVariableMode = true;
+    w.inlineArrayCopyOutAdmitted = false;
+    w.inlineArraySlotReadsAsReceiverOnly = true;
+    w.variableWrites = &writes;
+    if (md.bodyKind == ast::MethodBodyKind::Expression) {
+        if (!md.exprBody) return false;
+        w.expr(md.exprBody.get());
+    } else if (md.bodyKind == ast::MethodBodyKind::Block) {
+        w.stmts(md.stmts);
+    } else {
+        return false;
+    }
+    return w.ok;
 }
 
 // #9543 lane B (§28.9, v0.361): the same fail-closed walk over a `for` body,
@@ -30450,6 +30674,14 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
     // bindParameters sets it from arg 0 when hasThis is true.
     currentThis_ = nullptr;
     bindParameters(specFn, /*hasThis=*/!isStaticMethod(ms), &ms->params);
+    // fix #10481 (§28.9 / §15.1, v0.361): the specialisation face of
+    // emitMethodBody's call. A generic method is armed on its DECLARED
+    // signature — `Mk<T>(s: string, x: T): [2]string` for `s`, and
+    // `Mk<T>(x: T): [2]T` not at all — exactly as its caller reads it
+    // (armResultIdentityParams, `ownTypeParams`).
+    armResultIdentityParams(specFn, sema::methodReturnResolvedType(*ms, ctx_),
+                            &ms->params, isStaticMethod(ms) ? 0u : 1u,
+                            &ms->genericParams);
 
     // fix #2807 / #429 / §4.6 / §28.9 / §28.3 (v0.240): populate the `var`
     // STRING-local refcount state for THIS specialized function, mirroring the
@@ -30788,6 +31020,10 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
                     "internal: return-value expression failed to lower to a "
                     "value (degraded to a zero/null return value) — #2491");
             }
+            // fix #10481 (§28.9 / §15.1, v0.361): the arrow-body face of the
+            // ReturnStmt arm's call (LlvmBackend_Stmts.cpp).
+            if (!diverged_)
+                retainReturnedSlotsIdenticalToStringParams(ci.exprBody, rv);
             flushHeldK8RecvTemps();  // fix #9864: the body's K8 boundary
             // The root scope opened above, discharged innermost-first, THEN
             // the return (emitMethodBody's arrow-face order, §28.3).

@@ -6075,6 +6075,13 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                 lambdaOwnedParams.push_back({psym, slot});
         }
     }
+    // fix #10481 (§28.9 / §15.1, v0.361): the lambda face of
+    // emitMethodBody's call. A lambda's caller reaches it through a function
+    // value and releases its string argument; argument 0 is the environment.
+    armResultIdentityParams(fn, retSemaTy, paramSyms, 1u);
+    // An async lambda's body runs in a frame that outlives this call, so its
+    // arguments are not lent to the body (resultIdentityLentArgs_).
+    if (lam.isAsync) resultIdentityLentArgs_.erase(fn);
 
     // fix #2817 / #2807 / #429 / §4.6 / §28.9 / §28.3 / §27.3 (v0.240): run the
     // `var` STRING-local refcount analysis for the LAMBDA's own block body and
@@ -7170,6 +7177,11 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                     ? lowerExpr(*lam.exprBody)
                     : lowerChainCallHandedOff(lam.exprBody.get());
         if (!terminatorOrNull(builder_.GetInsertBlock())) {
+            // fix #10481 (§28.9 / §15.1, v0.361): the expression body is the
+            // lambda's `return <exprBody>;` — the ReturnStmt arm's call.
+            if (!diverged_)
+                retainReturnedSlotsIdenticalToStringParams(lam.exprBody.get(),
+                                                           v);
             if (v && !retTy->isVoidTy()) {
                 // fix #541 / §7.1: when the lambda's expected return type is a
                 // NULLABLE VALUE TYPE (`T?` → `{i8 hasValue; T value}`) but the
