@@ -3178,6 +3178,25 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
     // is lowered as a general expression (initializer of a local, etc.).
     if (auto* re = dynamic_cast<const ast::RangeExpr*>(&e)) {
         auto* sty = rangeStructType();
+        // fix #10744 (§16.1, §5.1, v0.361): an UNSIGNED endpoint that §5.1
+        // WIDENS to the range's element type (`u: uint` at a `Range<long>`
+        // declared location) is zero-extended into the i64 slot — a
+        // value-preserving widening; the sign extension below reads `uint`
+        // 3000000000 as -1294967296. An endpoint of the element type itself
+        // keeps the struct's sign-extended convention (#8637).
+        auto zeroExtendsEndpoint = [&](const ast::Expr& ep) -> bool {
+            const sema::TypeRef* ety = ctx_.exprType(ep);
+            const sema::TypeRef* rty = ctx_.exprType(e);
+            if (!ety || ety->kind != sema::TypeRef::Kind::Primitive ||
+                !isUnsignedPrim(ety->primitive))
+                return false;
+            if (!isRangeType(rty) || rty->genericArgs.empty() ||
+                !rty->genericArgs[0])
+                return false;
+            const sema::TypeRef* elemTy = resolveTypeParamRef(rty->genericArgs[0]);
+            return elemTy && elemTy->kind == sema::TypeRef::Kind::Primitive &&
+                   elemTy->primitive != ety->primitive;
+        };
         // start: lo value widened to i64; 0 if lo is absent (open-ended low).
         llvm::Value* startV = builder_.getInt64(0);
         if (re->lo) {
@@ -3185,7 +3204,9 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             if (!lo) return nullptr;
             startV = lo->getType() == i64()
                          ? lo
-                         : builder_.CreateSExt(lo, i64(), "range.start");
+                         : (zeroExtendsEndpoint(*re->lo)
+                                ? builder_.CreateZExt(lo, i64(), "range.start")
+                                : builder_.CreateSExt(lo, i64(), "range.start"));
         }
         // end: hi value widened to i64; 0 if hi is absent (open-ended high).
         llvm::Value* endV = builder_.getInt64(0);
@@ -3194,7 +3215,9 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             if (!hi) return nullptr;
             endV = hi->getType() == i64()
                        ? hi
-                       : builder_.CreateSExt(hi, i64(), "range.end");
+                       : (zeroExtendsEndpoint(*re->hi)
+                              ? builder_.CreateZExt(hi, i64(), "range.end")
+                              : builder_.CreateSExt(hi, i64(), "range.end"));
         }
         // step: explicit step if present, else 1 (§16.4 default).
         llvm::Value* stepV = builder_.getInt64(1);

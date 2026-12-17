@@ -10187,6 +10187,74 @@ void ExprTC::checkAssignable(
         from = narrowIntConstantToTarget(fromExpr, from, to);
         g_methodRefFormationSuppressed = savedSuppression;
     }
+    // fix #10744 (§16.1 *The element type of a range literal*, §5.1, v0.361):
+    // a range literal takes its `T` from its POSITION where the position
+    // supplies an integer type or `char` — "a declared `Range<T>` location
+    // (`var r: Range<long> := 0..10;`, a `Range<T>` field, parameter or
+    // return, an argument at a `Range<T>` parameter)" — and "is read as a
+    // `Range<T>` when every written endpoint converts to `T` under §5.1 — a
+    // constant by its value, any other endpoint by the conversion table —
+    // and each endpoint is then a `T`". The literal was typed from its
+    // endpoints ALONE (`0..10` is a `Range<int>`), so `var r: Range<long> :=
+    // 0..10;` met the §5.1 table's `Range<int>` -> `Range<long>` entry,
+    // which does not exist, and was refused.
+    //
+    // Re-type the literal to the declared `Range<T>` when EVERY written
+    // endpoint converts to `T`; otherwise leave it as the endpoints typed it,
+    // so the ordinary mismatch below is the verdict ("Otherwise ... the
+    // endpoints give the type"). The fully open `..` has no written endpoint
+    // and is §16.2's. The step is a signed 64-bit `Step` whatever `T` is
+    // (§16.4) and is not part of the test.
+    if (fromExpr && from && to && !to->nullable &&
+        from->kind == TypeRef::Kind::Named &&
+        to->kind == TypeRef::Kind::Named &&
+        from->declaration == ctx_.builtinClassSym("Range") &&
+        to->declaration == ctx_.builtinClassSym("Range") &&
+        from->genericArgs.size() == 1 && to->genericArgs.size() == 1) {
+        auto* rng = dynamic_cast<const ast::RangeExpr*>(fromExpr);
+        const TypeRef* tT = to->genericArgs[0];
+        const TypeRef* fT = from->genericArgs[0];
+        if (rng && (rng->lo || rng->hi) && tT && fT &&
+            tT->kind == TypeRef::Kind::Primitive && !tT->nullable &&
+            isValidRangeElementType(tT) && !typeRefEqual(fT, tT) &&
+            ctx_.exprType(*fromExpr) == from) {
+            const PrimitiveType tp = tT->primitive;
+            bool allConvert = true;
+            for (const ast::Expr* ep : {rng->lo.get(), rng->hi.get()}) {
+                if (!ep) continue;
+                TypeRef* et = ctx_.exprType(*ep);
+                // §22.6 / §7.4: a read §7.4 has narrowed non-null is of its
+                // non-nullable type at the endpoint (#9440).
+                if (et && et->nullable && isNarrowedNonNullRead(ep))
+                    et = operandStaticTypeAt(ep, et);
+                if (!et || et->kind != TypeRef::Kind::Primitive ||
+                    et->nullable) {
+                    allConvert = false;
+                    break;
+                }
+                if (et->primitive == tp ||
+                    primitiveImplicitlyWidens(et->primitive, tp))
+                    continue;
+                // "a constant by its value": §5.1's constant narrowing —
+                // an integer constant converts to any integer type whose
+                // range contains its value. `char` is not an integer type
+                // (§4.2), and a `ulong` constant above `long`'s range folds
+                // to a negative `long long`, so it is read by the table only.
+                if (tp != PrimitiveType::Char &&
+                    et->primitive != PrimitiveType::ULong &&
+                    isIntegerPrimitiveType(et->primitive)) {
+                    auto cv = foldIntConstExprTC(*ep);
+                    if (cv && fitsInIntType(*cv, tp)) continue;
+                }
+                allConvert = false;
+                break;
+            }
+            if (allConvert) {
+                ctx_.setExprType(const_cast<ast::Expr*>(fromExpr), to);
+                from = to;
+            }
+        }
+    }
     // fix #10145 (§26.4 *Type-parameter binding*, §5.1, v0.361): inside a
     // generic extension block, a type parameter NESTED in a type argument (or
     // an inline-array element, or a function type's parameter / return slot)
