@@ -5828,6 +5828,26 @@ private:
     std::unordered_map<const sema::Symbol*, llvm::GlobalVariable*>
         staticGlobals_;
 
+    // fix #10777 (§8.6 / §22.13, v0.362): per static member, whether its
+    // initializer is BAKED into the backing global's LLVM initializer (so no
+    // runtime store is needed) or must be stored at runtime by the synthesized
+    // sfinit.  Computed ONCE in declareStatics — the ONE site that knows each
+    // slot's LLVM type — and read by every site that must agree with it: the
+    // sfinit field/property skip tests, needsRuntimeFieldInit, and the
+    // init-progress slot numbering (isSfinitStoredStaticField /
+    // isSfinitStoredStaticAutoProperty).  A literal is bakeable only when the
+    // folded constant IS the slot's own type: a VALUE-typed literal at an
+    // `Object` / interface slot is §8.6's BOXING, a runtime heap allocation,
+    // so it has no compile-time constant to bake.
+    std::unordered_map<const sema::Symbol*, bool> staticInitBaked_;
+    // The recorded bake decision for `m` (a static field or static
+    // auto-property).  False when the member is absent from the record — an
+    // imported member, whose initializer the DEFINING module runs.
+    bool staticInitBaked(const sema::Symbol* m) const {
+        auto it = staticInitBaked_.find(m);
+        return it != staticInitBaked_.end() && it->second;
+    }
+
     // §22.12 / #536: per-instantiation static-field globals for generic classes.
     // When a static field's parent class has generic params and genericSubst_ is
     // active (during monomorphization of a static method body), the field must

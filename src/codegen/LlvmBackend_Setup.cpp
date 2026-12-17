@@ -1206,9 +1206,34 @@ void Emitter::declareStatics() {
         // partial-state guard fires rather than silently reading a baked value.
         // Only a `readonly` static keeps its literal baked in the global (forward
         // refs among readonly are a compile error per §22.13, so baking is sound).
-        llvm::Constant* fieldInitC = isReadonlyStaticField(fs)
-            ? constInitFor(fd, ty)
-            : llvm::Constant::getNullValue(ty);
+        //
+        // fix #10777 (§8.6 / §22.13, v0.362): a readonly static's literal is
+        // baked ONLY when the folded constant IS the slot's own type.  A
+        // VALUE-typed literal at an `Object` / interface slot is §8.6's BOXING
+        // — a heap allocation made at RUN time — so it has no compile-time
+        // constant to bake: the global starts null and the synthesized sfinit
+        // stores the boxed value in textual order, exactly like any other
+        // non-constant initializer.  The type-agreement test is the one the
+        // generic-instantiation path already applies
+        // (getOrCreateGenericInstStaticGlobal, #2899's "a caller's
+        // `getType() == ty` comparison").
+        llvm::Constant* fieldInitC = nullptr;
+        bool baked = false;
+        if (isReadonlyStaticField(fs) && fd && fd->initializer &&
+            isConstantLiteralStaticInit(fd->initializer.get())) {
+            llvm::Constant* folded = constInitFor(fd, ty);
+            if (folded && folded->getType() == ty) {
+                fieldInitC = folded;
+                baked = true;
+            }
+        }
+        if (!fieldInitC) fieldInitC = llvm::Constant::getNullValue(ty);
+        // §22.13 / #10777: the bake decision is recorded here — declareStatics
+        // is the ONE site that knows each slot's LLVM type — and every site
+        // that must agree with it (the sfinit field/property skip tests,
+        // needsRuntimeFieldInit, the init-progress slot numbering) reads this
+        // answer instead of re-deriving it.
+        staticInitBaked_[fs] = baked;
         auto* gv = new llvm::GlobalVariable(
             *module_, ty, /*isConstant=*/false,
             llvm::GlobalValue::ExternalLinkage,
@@ -1239,9 +1264,27 @@ void Emitter::declareStatics() {
         // field's constInitFor) — without this the global was always
         // getNullValue and the property read 0. A NON-constant initializer is
         // emitted as a runtime store during static init (the loop below).
-        llvm::Constant* initC = (pd && pd->autoInitializer)
-            ? constInitForExpr(pd->autoInitializer.get(), ty)
-            : llvm::Constant::getNullValue(ty);
+        //
+        // fix #10777 (§8.6 / §22.13, v0.362): the same type-agreement rule the
+        // static FIELD arm above applies — a value-typed literal at an
+        // `Object` / interface slot is §8.6's runtime BOXING, not a
+        // compile-time constant, so it is stored at runtime instead.  A static
+        // auto-property bakes any constant-literal initializer regardless of
+        // `readonly` (unlike a field), so the bake test here is the fold's
+        // type agreement alone.
+        llvm::Constant* initC = nullptr;
+        bool baked = false;
+        if (pd && pd->autoInitializer &&
+            isConstantLiteralStaticInit(pd->autoInitializer.get())) {
+            llvm::Constant* folded =
+                constInitForExpr(pd->autoInitializer.get(), ty);
+            if (folded && folded->getType() == ty) {
+                initC = folded;
+                baked = true;
+            }
+        }
+        if (!initC) initC = llvm::Constant::getNullValue(ty);
+        staticInitBaked_[ps] = baked;
         auto* gv = new llvm::GlobalVariable(
             *module_, ty, /*isConstant=*/false,
             llvm::GlobalValue::ExternalLinkage,
@@ -1345,11 +1388,24 @@ llvm::Constant* Emitter::constInitForExpr(const ast::Expr* e, llvm::Type* ty) {
     }
     if (e) {
         if (auto* lit = dynamic_cast<const ast::IntLiteralExpr*>(e)) {
+            // fix #10777 (§8.6 / §22.13, v0.362): the INTEGER arms build their
+            // constant against the REQUESTED type, and `ConstantInt::get` on a
+            // non-integer type is an unchecked `cast<IntegerType>` inside LLVM
+            // — so a literal at a slot that is NOT an integer type produced a
+            // MISTYPED constant and the module failed the verifier ("Global
+            // variable initializer type does not match global variable type!",
+            // the `Object` case of #10777). `constInitShapeFits` is the guard
+            // the generic-instantiation path already uses (#2899): when the
+            // literal does not fit this slot there is NO constant to fold, and
+            // the caller stores the initializer at RUNTIME instead. For an
+            // `Object` / interface slot that runtime store is §8.6's BOXING.
+            if (!constInitShapeFits(e, ty)) return nullptr;
             return llvm::ConstantInt::get(
                 ty, static_cast<std::uint64_t>(parseIntLiteral(lit->text)),
                 /*isSigned=*/true);
         }
         if (auto* b = dynamic_cast<const ast::BoolLiteralExpr*>(e)) {
+            if (!constInitShapeFits(e, ty)) return nullptr;  // #10777, as above
             return llvm::ConstantInt::get(ty, b->value ? 1 : 0);
         }
         // CG24: float/double/decimal literal initializer for static float fields.
@@ -1384,7 +1440,13 @@ llvm::Constant* Emitter::constInitForExpr(const ast::Expr* e, llvm::Type* ty) {
             double v = digits.empty() ? 0.0 : std::strtod(digits.c_str(), nullptr);
             if (ty->isFloatTy())
                 return llvm::ConstantFP::get(llvm::Type::getFloatTy(llvm_), (float)v);
-            return llvm::ConstantFP::get(llvm::Type::getDoubleTy(llvm_), v);
+            if (ty->isDoubleTy())
+                return llvm::ConstantFP::get(llvm::Type::getDoubleTy(llvm_), v);
+            // fix #10777 (§8.6 / §22.13, v0.362): the literal does not fit this
+            // slot — there is NO constant to fold, and the caller stores the
+            // initializer at runtime (a boxed value at an `Object` slot is
+            // §8.6's runtime allocation, not a compile-time constant).
+            return nullptr;
         }
         // CG27a: string literal initializer for static string fields.
         if (auto* sl = dynamic_cast<const ast::StringLiteralExpr*>(e)) {
@@ -2187,7 +2249,11 @@ llvm::Function* Emitter::genericInstSfinitFn(const sema::TypeSymbol* ts,
         auto* fd = dynamic_cast<const ast::FieldDecl*>(fs2->decl);
         if (!fd || !fd->initializer) continue;
         const ast::Expr* initExpr = fd->initializer.get();
-        if (isBakedStaticFieldInit(fs2, initExpr)) continue;
+        // fix #10777 (§8.6 / §22.13, v0.362): the recorded bake decision — a
+        // literal that does not fold into the slot's own type (a boxed value
+        // at an `Object` slot) is NOT baked, so the per-instantiation global
+        // needs this store exactly as the template-level one does.
+        if (staticInitBaked(fs2)) continue;
 
         // #1513: collection-literal / inline-array static initializers are NOT
         // yet supported on the cross-module per-instantiation path (mirrors
@@ -2243,8 +2309,16 @@ llvm::Function* Emitter::genericInstSfinitFn(const sema::TypeSymbol* ts,
         {
             const sema::TypeRef* fRt2 =
                 fd->type ? ctx_.resolvedType(*fd->type) : nullptr;
-            // fix #5978 (§8.1, v0.338): a function value at an `Object` static.
-            val = fnValForObjectTarget(val, fRt2, initExpr);
+            // fix #10777 (§8.6 / §22.13, v0.362): §8.6's BOXING — the §8.6
+            // helper every sibling path uses (the instance-field initializer
+            // path calls boxForTarget with the field's own declared type; the
+            // local-decl, assignment, call-argument and return paths call it
+            // with theirs).  It is a no-op unless the slot is an `Object` /
+            // interface one, so every other shape here is untouched; for such a
+            // slot it converts a value-typed initializer into its box, and a
+            // function value into its object view (fix #5978 — the conversion
+            // fnValForObjectTarget made on its own).
+            val = boxForTarget(val, fRt2, initExpr);
             val = coerceInitializerToSlot(val, instGV->getValueType(),
                                           isUnsignedTargetExpr(*initExpr));
             if (fRt2 && isNullableValueTy(fRt2))
@@ -2767,8 +2841,13 @@ void Emitter::declareFunctions() {
                 // is baked (constInitFor); a mutable static's literal
                 // initializer needs a runtime store in textual order, so it
                 // does NOT skip here.
-                if (fd && fd->initializer &&
-                    !isBakedStaticFieldInit(fs, fd->initializer.get()))
+                //
+                // fix #10777 (§8.6 / §22.13, v0.362): the bake decision is the
+                // one declareStatics recorded (a literal that does not fold
+                // into the slot's own type — a boxed value at an `Object` slot
+                // — is stored at runtime), so this gate reads the SAME answer
+                // the sfinit field loop's skip test reads.
+                if (fd && fd->initializer && !staticInitBaked(fs))
                     return true;  // non-constant field initializer found
             }
             auto* ps = dynamic_cast<const sema::PropertySymbol*>(m);
@@ -2777,8 +2856,7 @@ void Emitter::declareFunctions() {
                 // site is the ctx_.symbols() loop just below) is always
                 // local, exactly like the FieldSymbol arm above. #3152
                 auto* pd = dynamic_cast<const ast::PropertyDecl*>(ps->decl);
-                if (pd && pd->autoInitializer &&
-                    !isConstantLiteralStaticInit(pd->autoInitializer.get()))
+                if (pd && pd->autoInitializer && !staticInitBaked(ps))
                     return true;  // non-constant auto-property initializer found
             }
         }
@@ -13845,7 +13923,12 @@ void Emitter::emitStaticConstructorBody(sema::ConstructorSymbol* cs,
                 // `readonly` — unlike a field, which bakes only a readonly
                 // one (isBakedStaticFieldInit) — so the skip test here is
                 // the bare constant-literal predicate, not the field rule.
-                if (isConstantLiteralStaticInit(pInitExpr)) continue;
+                //
+                // fix #10777 (§8.6 / §22.13, v0.362): the recorded bake
+                // decision replaces the bare predicate: a literal that does not
+                // fold into the slot's own type (a boxed value at an `Object`
+                // slot — §8.6's runtime allocation) is stored at runtime.
+                if (staticInitBaked(ps)) continue;
                 auto pGvIt = staticGlobals_.find(ps);
                 if (pGvIt == staticGlobals_.end()) continue;  // no backing global
                 llvm::Value* pVal = lowerExpr(*pInitExpr);
@@ -13864,6 +13947,10 @@ void Emitter::emitStaticConstructorBody(sema::ConstructorSymbol* cs,
                 // rather than zero-filled bits or an unwrapped payload.
                 const sema::TypeRef* pRt =
                     pd->type ? ctx_.resolvedType(*pd->type) : nullptr;
+                // fix #10777 (§8.6 / §22.13, v0.362): §8.6's BOXING — the
+                // helper every sibling path uses; a no-op unless the slot is
+                // an `Object` / interface one.
+                pVal = boxForTarget(pVal, pRt, pInitExpr);
                 pVal = coerceInitializerToSlot(pVal, pGvIt->second->getValueType(),
                                                isUnsignedTargetExpr(*pInitExpr));
                 if (pRt && isNullableValueTy(pRt))
@@ -13900,7 +13987,12 @@ void Emitter::emitStaticConstructorBody(sema::ConstructorSymbol* cs,
             // order so a forward reference to it from an earlier initializer hits
             // the partial-state guard instead of silently reading a compile-time
             // value.
-            if (isBakedStaticFieldInit(fs, initExpr)) continue;
+            //
+            // fix #10777 (§8.6 / §22.13, v0.362): the recorded bake decision
+            // (declareStatics) — a literal that does not fold into the slot's
+            // own type (a boxed value at an `Object` slot) is NOT baked and is
+            // stored here, boxed per §8.6.
+            if (staticInitBaked(fs)) continue;
             // Non-constant initializer: evaluate it and store into the global.
             auto gvIt = staticGlobals_.find(fs);
             if (gvIt == staticGlobals_.end()) continue;  // no backing global
@@ -14065,9 +14157,17 @@ void Emitter::emitStaticConstructorBody(sema::ConstructorSymbol* cs,
             {
                 const sema::TypeRef* fRt =
                     fd->type ? ctx_.resolvedType(*fd->type) : nullptr;
-                // fix #5978 (§8.1, v0.338): a function value at an `Object`
-                // static.
-                val = fnValForObjectTarget(val, fRt, initExpr);
+                // fix #10777 (§8.6 / §22.13, v0.362): §8.6's BOXING — the
+                // helper every sibling path uses (the instance-field
+                // initializer path calls boxForTarget with the field's own
+                // declared type; the local-decl, assignment, call-argument and
+                // return paths call it with theirs).  It is a no-op unless the
+                // slot is an `Object` / interface one, so every other shape
+                // here is untouched; for such a slot it converts a value-typed
+                // initializer into its box (the shape #10777 names) and a
+                // function value into its object view (fix #5978 — the
+                // conversion fnValForObjectTarget made on its own).
+                val = boxForTarget(val, fRt, initExpr);
                 val = coerceInitializerToSlot(val, gvIt->second->getValueType(),
                                               isUnsignedTargetExpr(*initExpr));
                 if (fRt && isNullableValueTy(fRt))
@@ -14734,16 +14834,24 @@ void Emitter::emitEnsureStaticInit(const sema::TypeSymbol* owner) {
 // init-progress step — and the partial-state read guard then fires on a forward
 // reference to it from an earlier initializer (§22.13: "Partially-initialized
 // statics are never observable"), instead of silently observing a baked value.
+//
+// fix #10777 (§8.6 / §22.13, v0.362): the bake test reads the decision
+// declareStatics RECORDED (`baked`), not a re-derived predicate: a literal that
+// does not fold into the slot's own type (a boxed value at an `Object` slot) is
+// not baked and IS stored at runtime, so it owns an init-progress step like any
+// other runtime-stored slot. The two maps must agree, so they are read
+// together.
 static bool isSfinitStoredStaticField(const sema::FieldSymbol* f,
-    const std::unordered_map<const sema::Symbol*, llvm::GlobalVariable*>& globals) {
+    const std::unordered_map<const sema::Symbol*, llvm::GlobalVariable*>& globals,
+    const std::unordered_map<const sema::Symbol*, bool>& baked) {
     if (!f) return false;
     bool isStatic = false;
     for (auto mod : f->modifiers) if (mod == "static") { isStatic = true; break; }
     if (!isStatic) return false;
     auto* fd = dynamic_cast<const ast::FieldDecl*>(f->decl);
     if (!fd || !fd->initializer) return false;
-    const ast::Expr* e = fd->initializer.get();
-    if (isBakedStaticFieldInit(f, e)) return false;  // readonly literal: baked
+    auto bit = baked.find(f);
+    if (bit != baked.end() && bit->second) return false;  // baked: no store
     return globals.count(f) != 0;
 }
 
@@ -14761,8 +14869,14 @@ int Emitter::staticFieldInitIndex(const sema::FieldSymbol* fs) {
 // predicate, not `isBakedStaticFieldInit`: a static auto-property bakes any
 // constant-literal initializer regardless of `readonly` (declareStatics),
 // unlike a field, and that arm's own skip already says so.
+//
+// fix #10777 (§8.6 / §22.13, v0.362): the bake test reads the decision
+// declareStatics RECORDED, like the field companion above — a literal that
+// does not fold into the slot's own type (a boxed value at an `Object` slot)
+// is stored at runtime and owns an init-progress step.
 static bool isSfinitStoredStaticAutoProperty(const sema::PropertySymbol* ps,
-    const std::unordered_map<const sema::Symbol*, llvm::GlobalVariable*>& globals) {
+    const std::unordered_map<const sema::Symbol*, llvm::GlobalVariable*>& globals,
+    const std::unordered_map<const sema::Symbol*, bool>& baked) {
     if (!ps || ps->isIndexer) return false;
     bool isStatic = false;
     for (auto mod : ps->modifiers) if (mod == "static") { isStatic = true; break; }
@@ -14777,7 +14891,8 @@ static bool isSfinitStoredStaticAutoProperty(const sema::PropertySymbol* ps,
     if (!pd || pd->isIndexer || pd->bodyKind != ast::PropertyBodyKind::Auto)
         return false;
     if (!pd->autoInitializer) return false;
-    if (isConstantLiteralStaticInit(pd->autoInitializer.get())) return false;
+    auto bit = baked.find(ps);
+    if (bit != baked.end() && bit->second) return false;  // baked: no store
     return globals.count(ps) != 0;
 }
 
@@ -14799,9 +14914,10 @@ int Emitter::staticInitSlotIndex(const sema::MemberSymbol* m) {
     // slot and needs no guard.
     auto isSlot = [&](const sema::Symbol* s) {
         if (auto* f = dynamic_cast<const sema::FieldSymbol*>(s))
-            return isSfinitStoredStaticField(f, staticGlobals_);
+            return isSfinitStoredStaticField(f, staticGlobals_, staticInitBaked_);
         if (auto* p = dynamic_cast<const sema::PropertySymbol*>(s))
-            return isSfinitStoredStaticAutoProperty(p, staticGlobals_);
+            return isSfinitStoredStaticAutoProperty(p, staticGlobals_,
+                                                   staticInitBaked_);
         return false;
     };
     if (!isSlot(m)) return -1;
