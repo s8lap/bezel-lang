@@ -15830,8 +15830,14 @@ void Emitter::emitOwnFieldInitSeq(const sema::TypeSymbol* t, llvm::Value* obj,
                         ev = boxForTarget(ev, elemSemaTy,
                                           cl->elements[i].get());
                     }
+                    // fix #10766 (§5.1 / §15.1 / §7.2, v0.361): a `[N]T?` field
+                    // element is the carrier `{i8 hasValue, T}` — the static
+                    // arm above and the local-decl arm wrap through
+                    // `coerceToNullableSlot`; this arm stored the bare payload
+                    // (or a null pointer) over it, so `[5, null, 7]` read 0.
                     builder_.CreateStore(
-                        ev, builder_.CreateGEP(fieldTy, fieldGep,
+                        coerceToNullableSlot(elemTy, ev),
+                        builder_.CreateGEP(fieldTy, fieldGep,
                             {builder_.getInt32(0), builder_.getInt32(i)}));
                 }
             }
