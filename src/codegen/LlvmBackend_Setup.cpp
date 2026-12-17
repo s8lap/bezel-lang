@@ -74334,6 +74334,14 @@ void Emitter::collectBoxReturnMethods() {
         }
         // Abstract or empty block body: not a box return method.
     }
+    // fix #10219 (§28.9, §12.1, §8.6, v0.361): a producer that sits
+    // in a vtable slot. The verdict above is a fact about ONE body, and a call
+    // through the slot may run another (§12.1: an `override` shares its
+    // base's slot) -- one this module cannot see when it is compiled later
+    // (#10261). The module's box operations are then guarded at run time
+    // (installGuardedBoxOps); nothing about the static verdict changes.
+    for (const sema::MethodSymbol* ms : boxReturnMethods_)
+        if (isVirtual(ms)) { dispatchedBoxProducerModule_ = true; break; }
 }
 
 
@@ -84226,6 +84234,34 @@ llvm::Value* Emitter::vtableTablePtr() {
 // specialized/span/box vtables) exist. A no-op when no discriminator was ever
 // needed (vtableTablePtr never called).
 void Emitter::finalizeVtableTable() {
+    // fix #10219: before the table is closed -- the guarded box
+    // operations pass it to the runtime (vtableTablePtr()).
+    installGuardedBoxOps();
+    // fix #10219 (§28.9, §12.1, §2.8.3, v0.361): name every vtable this module
+    // DEFINES in the `bz.vtables` named metadata. emitObjectFile turns the
+    // ones that survive dead-global elimination into the module's entry in
+    // the PROGRAM-WIDE vtable index (see VtableIndexPass in LlvmBackend.cpp),
+    // which is what lets the runtime's guarded box operations
+    // (bz_box_release_guarded) recognise a vtable NO MATTER WHICH MODULE
+    // defines it. The per-module table built below lists only what THIS
+    // module can name, so it cannot recognise the vtable of a class a LATER
+    // module defines -- which is exactly the value a dispatched slot hands
+    // back to its exporter.
+    //
+    // Metadata, not a global: a metadata reference does not keep a vtable
+    // alive, so the unreferenced ones (and the thunks they point at) are
+    // still dropped exactly as before (#10516). A declaration (an imported
+    // class's vtable) is indexed by the module that defines it.
+    {
+        llvm::NamedMDNode* defined = nullptr;
+        for (llvm::GlobalVariable* gv : allVtables_) {
+            if (!gv || gv->isDeclaration()) continue;
+            if (!defined)
+                defined = module_->getOrInsertNamedMetadata("bz.vtables");
+            defined->addOperand(llvm::MDNode::get(
+                llvm_, {llvm::ConstantAsMetadata::get(gv)}));
+        }
+    }
     if (!vtableTableGV_) return;
     std::vector<llvm::Constant*> entries;
     for (llvm::GlobalVariable* gv : allVtables_)
@@ -84241,6 +84277,66 @@ void Emitter::finalizeVtableTable() {
     vtableTableGV_->replaceAllUsesWith(real);
     vtableTableGV_->eraseFromParent();
     vtableTableGV_ = real;
+}
+
+
+// fix #10219 (§28.9, §12.1, §8.6, v0.361): guard this module's box
+// operations when one of its box producers is dispatched.
+//
+// A call whose static callee is in boxReturnMethods_ is read as a +1 box
+// (isUserMethodBoxReturnCall), and every storage the result reaches -- a
+// local, a reassigned local, a field, a pin, a temporary -- releases or
+// retains it with `bz_box_release` / `bz_box_retain`. When the callee is
+// `virtual`, the body that ran may be an override returning a CLASS reference
+// (§12.1), and that operation then decrements the instance's disposed-flag
+// word: "refcount over-release (box)", exit 134 (#10219; #10261 when the
+// override is in a later module).
+//
+// Two attempts tracked "box or class" as state beside each storage and were
+// refuted on a storage they had not enumerated. This keeps no state: the
+// operation itself asks the operand (bz_box_release_guarded in
+// src/runtime/bezel_runtime_refcounting.cpp carries the test, what counts as
+// proof, and what is reported instead of skipped). And it enumerates no site:
+// every use of the two runtime declarations in the module -- direct calls
+// from any lowering, and any use as a function pointer -- is redirected to a
+// module-internal wrapper here, after the last body has been lowered, so a
+// site that is added later is covered without knowing about this.
+//
+// `bz$boxop$seen` is the module's memo of the vtables the guard has already
+// classified (256 words, zero at start; the runtime's BZ_BOX_GUARD_SEEN).
+//
+// A module with no dispatched producer is left exactly as it was.
+void Emitter::installGuardedBoxOps() {
+    if (!dispatchedBoxProducerModule_ || !builtinDisposeFn_) return;
+    auto objDesc = builtinDesc_.find("Object");
+    if (objDesc == builtinDesc_.end() || !objDesc->second) return;
+    auto* voidTy = llvm::Type::getVoidTy(llvm_);
+    llvm::GlobalVariable* seen = nullptr;
+    for (bool retain : {true, false}) {
+        llvm::Function* raw = retain ? boxRetainFn_ : boxReleaseFn_;
+        if (!raw || raw->use_empty()) continue;
+        if (!seen) {
+            auto* seenTy = llvm::ArrayType::get(i64(), 256);
+            seen = new llvm::GlobalVariable(
+                *module_, seenTy, /*isConstant=*/false,
+                llvm::GlobalValue::InternalLinkage,
+                llvm::ConstantAggregateZero::get(seenTy), "bz$boxop$seen");
+        }
+        llvm::Function* guarded = declareC(
+            retain ? "bz_box_retain_guarded" : "bz_box_release_guarded",
+            voidTy, {ptrTy(), ptrTy(), ptrTy(), ptrTy(), ptrTy()});
+        auto* wrapper = llvm::Function::Create(
+            raw->getFunctionType(), llvm::GlobalValue::InternalLinkage,
+            retain ? "bz$boxop$retain" : "bz$boxop$release", module_.get());
+        raw->replaceAllUsesWith(wrapper);
+        llvm::IRBuilder<> b(llvm::BasicBlock::Create(llvm_, "entry", wrapper));
+        b.CreateCall(guarded, {
+            wrapper->getArg(0), vtableTablePtr(),
+            llvm::ConstantExpr::getPointerCast(builtinDisposeFn_, ptrTy()),
+            llvm::ConstantExpr::getPointerCast(objDesc->second, ptrTy()),
+            seen});
+        b.CreateRetVoid();
+    }
 }
 
 

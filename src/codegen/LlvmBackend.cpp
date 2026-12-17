@@ -86,6 +86,58 @@ std::unique_ptr<llvm::Module> emitModule(const ast::SourceFile& src,
     return m;
 }
 
+// fix #10219 (§28.9, §12.1, §8.6, v0.361): the module's entry in
+// the PROGRAM-WIDE vtable index.
+//
+// The Emitter names every vtable it defines in the `bz.vtables` named
+// metadata (finalizeVtableTable). After dead-global elimination this pass
+// collects the ones that are still defined into one internal array of
+// pointers, `bz$vtable$index`, placed in the `bz_vtables` section. The linker
+// concatenates that section over every object of the program and defines
+// `__start_bz_vtables` / `__stop_bz_vtables`, so the runtime can answer "is
+// this word a vtable of ANY module" (bz_box_release_guarded in
+// src/runtime/bezel_runtime_refcounting.cpp) -- the question a module's own
+// `bz$vtable$table` cannot answer for a class or a record a later module
+// defines.
+//
+// It is an INDEX of the vtables, not the vtables: they stay where the target
+// puts read-only relocated data (RELRO), and their IR is unchanged. It runs
+// AFTER GlobalDCE and reads metadata, which does not keep a global alive, so
+// it pins nothing #10516 removes. ELF only (the section bounds are an ELF
+// linker convention); elsewhere, and in the in-process JIT, there is no
+// index and the runtime falls back to the module table.
+namespace {
+struct VtableIndexPass : llvm::PassInfoMixin<VtableIndexPass> {
+    llvm::PreservedAnalyses run(llvm::Module& m,
+                                llvm::ModuleAnalysisManager&) {
+        llvm::NamedMDNode* named = m.getNamedMetadata("bz.vtables");
+        if (!named) return llvm::PreservedAnalyses::all();
+        std::vector<llvm::Constant*> live;
+        for (const llvm::MDNode* n : named->operands()) {
+            if (!n || n->getNumOperands() != 1) continue;
+            // A vtable GlobalDCE dropped leaves a null operand behind.
+            auto* vm = llvm::dyn_cast_or_null<llvm::ValueAsMetadata>(
+                n->getOperand(0).get());
+            if (!vm) continue;
+            auto* gv = llvm::dyn_cast<llvm::GlobalVariable>(vm->getValue());
+            if (gv && !gv->isDeclaration()) live.push_back(gv);
+        }
+        m.eraseNamedMetadata(named);
+        if (live.empty() ||
+            !llvm::Triple(m.getTargetTriple()).isOSBinFormatELF())
+            return llvm::PreservedAnalyses::none();
+        auto* ptrTy = llvm::PointerType::getUnqual(m.getContext());
+        auto* arrTy = llvm::ArrayType::get(ptrTy, live.size());
+        auto* index = new llvm::GlobalVariable(
+            m, arrTy, /*isConstant=*/true, llvm::GlobalValue::InternalLinkage,
+            llvm::ConstantArray::get(arrTy, live), "bz$vtable$index");
+        index->setSection("bz_vtables");
+        index->setAlignment(llvm::Align(8));
+        return llvm::PreservedAnalyses::none();
+    }
+};
+}  // namespace
+
 bool emitObjectFile(llvm::Module& module, const std::string& objectPath,
                     std::string& error, bool sanitizeAddress) {
     // #506: verify the module before any file I/O or codegen pass runs. A
@@ -173,6 +225,8 @@ bool emitObjectFile(llvm::Module& module, const std::string& objectPath,
     pb.crossRegisterProxies(lam, fam, cgam, mam);
     llvm::ModulePassManager mpm;
     mpm.addPass(llvm::GlobalDCEPass());
+    // fix #10219: after the dead vtables are gone, index the live ones.
+    mpm.addPass(VtableIndexPass());
 
     // JIT→AOT test-harness migration §2 (memory net): when requested, run LLVM's
     // AddressSanitizerPass over the generated module so the emitted machine code

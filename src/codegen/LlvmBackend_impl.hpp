@@ -8156,6 +8156,7 @@ private:
         if (!b) return;
         auto* fn = declareC("bz_box_retain",
                             llvm::Type::getVoidTy(llvm_), {ptrTy()});
+        boxRetainFn_ = fn;
         builder_.CreateCall(fn, {b});
     }
 
@@ -8171,6 +8172,7 @@ private:
         if (!b) return;
         auto* fn = declareC("bz_box_release",
                             llvm::Type::getVoidTy(llvm_), {ptrTy()});
+        boxReleaseFn_ = fn;
         builder_.CreateCall(fn, {b});
     }
 
@@ -30104,6 +30106,22 @@ private:
     // are lowered. A call to such a method is recognized as a +1 box producer
     // by isUserMethodBoxReturnCall / isPlusOneBoxProducer.
     std::unordered_set<const sema::MethodSymbol*> boxReturnMethods_;
+    // fix #10219 (§28.9, §12.1, §8.6, v0.361): true iff
+    // boxReturnMethods_ holds a `virtual` / `override` method, i.e. this
+    // module has a reader that believes a DISPATCHED call returns a +1 box.
+    // An override (possibly in a later module) may return a class reference
+    // through the same slot, so such a module's box operations are guarded
+    // (installGuardedBoxOps). Set by collectBoxReturnMethods().
+    bool dispatchedBoxProducerModule_ = false;
+    // Redirect every use of `bz_box_retain` / `bz_box_release` in this module
+    // to a wrapper that calls the runtime's guarded entry. Called once, from
+    // finalizeVtableTable(), after every body is lowered. A no-op unless
+    // dispatchedBoxProducerModule_.
+    void installGuardedBoxOps();
+    // The runtime box operations as declared by emitBoxRetain/emitBoxRelease
+    // (null until one is emitted); installGuardedBoxOps redirects their uses.
+    llvm::Function* boxRetainFn_ = nullptr;
+    llvm::Function* boxReleaseFn_ = nullptr;
 
     // fix #2760 (§8.6 / §28.9 / §23.3, v0.306): the PROPERTY analogue of
     // `boxReturnMethods_`, memoized per PropertySymbol. §28.9's *Accessor

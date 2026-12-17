@@ -165,6 +165,7 @@ extern "C" void bz_string_release(void* s) {
     // empty-string case may carry a null data pointer).
     void* data;
     memcpy(&data, (uint8_t*)s, sizeof(void*));
+    bz_string_mark_dead(s);  // fix #10219: no longer a string (internal.hpp)
     free(data);
     free(s);
 }
@@ -287,7 +288,9 @@ void bz_string_note_dead(void* s) {
 // A heap string header has just been allocated at `s`: whatever died at this
 // address before is no longer what a pointer with this value denotes.
 extern "C" void bz_string_born(void* s) {
-    if (!s || !__atomic_load_n(&bz_string_deaths_tracked, __ATOMIC_RELAXED))
+    if (!s) return;
+    bz_string_mark_live(s);  // fix #10219: the LIVE-STRING MARK (internal.hpp)
+    if (!__atomic_load_n(&bz_string_deaths_tracked, __ATOMIC_RELAXED))
         return;
     std::lock_guard<std::mutex> lk(bz_tomb_mutex());
     if (!bz_tomb_len) return;
@@ -1158,6 +1161,238 @@ extern "C" void bz_box_release(void* b) {
     // never-hashed box is a cheap mutex lock + failed find.
     bz_obj_identity_hash_forget(b);
     free(b);
+}
+
+// fix #10219 (§28.9, §12.1, §8.6, v0.361): the box operations of a
+// module whose box-returning method is DISPATCHED.
+//
+// §12.1 lets an `override` share its base's vtable slot, and the slot's
+// declared type (`Object`, an interface) admits a box and a class reference
+// alike. A reader that resolved the call to the base body believes the result
+// is the +1 box that body mints (§8.6); when the dispatch reaches an override
+// that returns a class reference, the reader's box operation lands on
+// something that has no box count at offset 8 -- a class instance's
+// disposed-flag word. The belief cannot be repaired statically (the override
+// may be compiled in a LATER module, #10261), and a per-storage "is this a
+// box" bit goes stale on the first storage nobody enumerated. So the VALUE is
+// the bit: the reader's box operation asks the operand what it is, here,
+// every time.
+//
+// THE GUARD REMOVES AN OPERATION ONLY ON PROOF that its operand is, right now,
+// something that is not a box. What it cannot prove not to be a box it does
+// not skip: it runs the operation, or reports.
+//
+//   null                              -> nothing;
+//   word 0 is a vtable of the program:
+//     slot 2 != the shared no-op      -> a class instance (its own Dispose, or
+//                                        none; every box vtable installs the
+//                                        shared no-op `bz$exDispose`): not
+//                                        run;
+//     slot 0 == the root descriptor   -> the `Object` root class, the one
+//                                        class whose slot 2 is also the shared
+//                                        no-op (`btd$Object` is one address
+//                                        program-wide; the root VTABLE is one
+//                                        per module): not run;
+//     otherwise                       -> a box: the operation RUNS, unchanged
+//                                        (and reports an over-release from
+//                                        the count it reads, #4547);
+//   bz_fnval_vtable, a tagged built-in -> a runtime object, not a box: not run;
+//   word 0 is no vtable at all:
+//     the operand is in the executable's static image -> a constant (a string
+//                                        literal); a box is always on the
+//                                        heap: not run;
+//     it carries the live-string mark -> a heap string (see the LIVE-STRING
+//                                        MARK in bezel_runtime_internal.hpp):
+//                                        the STRING's operation runs instead
+//                                        (below);
+//     otherwise                       -> REPORTED: §28.9's over-release.
+//
+// A HEAP STRING GETS ITS OWN OPERATION. §28.9 makes a string runtime-managed
+// like a box, and a method that returns one through an `Object`-typed slot
+// hands its caller a reference to it, exactly as the base body hands over a
+// reference to the box it mints. The reader's release of "the box" is that
+// reference's release -- of the wrong kind. Not running it leaks the string
+// (one per call); running it as written decrements the string's LENGTH word.
+// So on a heap string the guard runs bz_string_retain / bz_string_release.
+// (A literal's two operations do nothing, so nothing is run on one.)
+//
+// "A vtable of the program" is the part a module cannot answer alone: its
+// `bz$vtable$table` lists what IT can name, and the class a dispatched slot
+// hands back may be defined by a later module (#10261). So every object
+// carries an INDEX of the vtables it defines in its `bz_vtables` section
+// (emitObjectFile's VtableIndexPass), the linker concatenates that section
+// over every object of the program and defines its bounds, and the question
+// is membership in that index.
+//
+// A CLASS THE CALLING MODULE CANNOT NAME. The two "not run" verdicts for a
+// class are given only for a vtable the calling module's own
+// `bz$vtable$table` lists. A class vtable that only the index knows -- a
+// class a LATER module defines (#10261) -- gets the unguarded operation, as
+// it did before this fix: the module that cannot name the class cannot tell
+// its instance from a string anywhere else either (bz_obj_is_string answers
+// from the same table), and not running the release alone would turn that
+// module's abort into a wrong answer.
+//
+// THE REPORT. Every live box, class instance and runtime object starts with a
+// vtable, and the two values that do not -- a string literal and a heap
+// string -- are recognised above. What is left is not a live object: it is
+// memory that has been freed, whose first word the allocator has since
+// reused. A box operation on it is a release (or a retain) of a reference
+// that is not there, and it is reported by the same
+// bz_refcount_overrelease_fail("box") the unguarded release reaches when the
+// count it reads says so. The unguarded operation would decrement whatever
+// the allocator left at offset 8: under AddressSanitizer that is the dead
+// box's zero count, and it reports; in a plain glibc build it is the
+// allocator's own bookkeeping word, and it reports or silently writes into
+// freed memory depending on that word's sign. The guard reports in both. It
+// must never skip here: a box that was released once too often and freed
+// looks exactly like this, and skipping its next release would hide the
+// over-release instead of reporting it.
+//
+// WITHOUT A LINKED INDEX (the in-process JIT, where the weak bounds are null)
+// the calling module's own table stands in, and it cannot tell "no vtable"
+// from "a later module's box": there an unknown word 0 runs the operation,
+// exactly as the unguarded call would.
+//
+// LIMITS. (1) The index is only as complete as the link: a box whose vtable is
+// defined by an object that carries no `bz_vtables` section (one built by a
+// compiler older than this fix) is not in it, and reaches the report unless
+// the calling module's own table lists the vtable, which is consulted first.
+// (2) A freed CLASS INSTANCE whose first word the allocator has NOT reused
+// still reads as a class instance, and the operation is not run on it; the
+// unguarded operation would have decremented its disposed-flag word. No box
+// is involved either way. (3) The mark is seven bytes, so a freed block whose
+// bytes 17..23 happen to hold it reads as a string.
+// (4) REUSED MEMORY IS WHAT IT NOW IS. A box that was released once too often
+// and freed, and whose block the allocator has since handed to a live class
+// instance, is that instance to every test above, and the operation is not
+// run on it (on a live heap string in that block the string's own operation
+// runs). The unguarded operation would decrement the new object's word at
+// offset 8: it reports when that word reads zero or less and silently
+// corrupts the object otherwise. AddressSanitizer quarantines a freed block
+// instead of reusing it, so under it the operand is still the dead box, and
+// it is reported.
+extern "C" {
+extern void* __start_bz_vtables[] __attribute__((weak));
+extern void* __stop_bz_vtables[] __attribute__((weak));
+// The executable's static image: its ELF header and the end of its `.bss`
+// (defined by every linker this compiler drives). Null when not linked in.
+extern const char __ehdr_start[] __attribute__((weak));
+extern const char _end[] __attribute__((weak));
+}
+
+// The program's vtables, sorted, read once from the linked index. Null when
+// the program has no index. Entries are pointers to vtables; padding the
+// linker inserts between two objects' contributions reads as null and is
+// skipped, and a `linkonce_odr` vtable several objects kept is listed once
+// per object (all the same address).
+static const std::vector<uintptr_t>* bz_program_vtables() {
+    static const std::vector<uintptr_t>* const sorted =
+        []() -> const std::vector<uintptr_t>* {
+            void** lo = __start_bz_vtables;
+            void** hi = __stop_bz_vtables;
+            if ((uintptr_t)lo == 0 || (uintptr_t)hi == 0) return nullptr;
+            auto* v = new std::vector<uintptr_t>();
+            for (void** p = lo; (uintptr_t)p < (uintptr_t)hi; ++p)
+                if (*p) v->push_back((uintptr_t)*p);
+            std::sort(v->begin(), v->end());
+            v->erase(std::unique(v->begin(), v->end()), v->end());
+            return v;
+        }();
+    return sorted;
+}
+
+static bool bz_vtable_table_lists(void** vtable_table, uintptr_t word0) {
+    if (vtable_table)
+        for (void** p = vtable_table; *p != nullptr; ++p)
+            if ((uintptr_t)*p == word0) return true;
+    return false;
+}
+
+static bool bz_in_static_image(const void* p) {
+    const uintptr_t lo = (uintptr_t)__ehdr_start, hi = (uintptr_t)_end;
+    return lo != 0 && hi != 0 && (uintptr_t)p >= lo && (uintptr_t)p < hi;
+}
+
+enum BzBoxGuardVerdict : uintptr_t {
+    BZ_GUARD_REPORT = 0,
+    BZ_GUARD_RUN = 1,     // a box
+    BZ_GUARD_SKIP = 2,    // proven not to be a box, and not counted
+    BZ_GUARD_STRING = 3,  // a heap string: its own count
+};
+
+// What the calling module's guard does with an operand whose first word is
+// `word0`. For a word 0 that IS a vtable the answer is a fact about the
+// vtable, so the module remembers it in `seen` (BZ_BOX_GUARD_SEEN words, zero
+// at start): each entry is one word, the vtable's address with the verdict in
+// its two low bits (a vtable is 8-aligned), read and written whole, so a
+// racing reader sees an entry or no entry. A hit costs one load; a miss costs
+// one binary search of the index.
+static const size_t BZ_BOX_GUARD_SEEN = 256;  // = the emitter's `bz$boxop$seen`
+
+static BzBoxGuardVerdict bz_box_guard_classify(void* b, void** vtable_table,
+                                               void* shared_noop_dispose,
+                                               void* object_root_desc,
+                                               uintptr_t* seen) {
+    uintptr_t word0;
+    memcpy(&word0, b, sizeof(word0));
+    uintptr_t* slot =
+        seen ? &seen[(word0 >> 4) & (BZ_BOX_GUARD_SEEN - 1)] : nullptr;
+    if (slot) {
+        const uintptr_t e = __atomic_load_n(slot, __ATOMIC_RELAXED);
+        if ((e & ~(uintptr_t)3) == word0 && (e & 3) != 0)
+            return (BzBoxGuardVerdict)(e & 3);
+    }
+    BzBoxGuardVerdict verdict;
+    if ((void*)word0 == (void*)bz_fnval_vtable ||
+        bz_word0_is_builtin_vtable((void*)word0)) {
+        verdict = BZ_GUARD_SKIP;
+    } else {
+        const std::vector<uintptr_t>* all = bz_program_vtables();
+        if (!(all && std::binary_search(all->begin(), all->end(), word0))) {
+            // No vtable of the program. Not remembered: this is a fact about
+            // the operand, not about a vtable.
+            if (all && bz_in_static_image(b)) return BZ_GUARD_SKIP;
+            if (all && bz_string_is_marked_live(b)) return BZ_GUARD_STRING;
+            if (!bz_vtable_table_lists(vtable_table, word0))
+                return all ? BZ_GUARD_REPORT : BZ_GUARD_RUN;
+        }
+        void** vt = (void**)word0;
+        const bool is_class =
+            vt[2] != shared_noop_dispose || vt[0] == object_root_desc;
+        verdict = (is_class && bz_vtable_table_lists(vtable_table, word0))
+                      ? BZ_GUARD_SKIP
+                      : BZ_GUARD_RUN;
+    }
+    if (slot && (word0 & 3) == 0)
+        __atomic_store_n(slot, word0 | (uintptr_t)verdict, __ATOMIC_RELAXED);
+    return verdict;
+}
+
+extern "C" void bz_box_retain_guarded(void* b, void** vtable_table,
+                                      void* shared_noop_dispose,
+                                      void* object_root_desc, void* seen) {
+    if (!b) return;
+    switch (bz_box_guard_classify(b, vtable_table, shared_noop_dispose,
+                                  object_root_desc, (uintptr_t*)seen)) {
+    case BZ_GUARD_RUN: bz_box_retain(b); return;
+    case BZ_GUARD_SKIP: return;
+    case BZ_GUARD_STRING: bz_string_retain(b); return;
+    case BZ_GUARD_REPORT: bz_refcount_overrelease_fail("box");
+    }
+}
+
+extern "C" void bz_box_release_guarded(void* b, void** vtable_table,
+                                       void* shared_noop_dispose,
+                                       void* object_root_desc, void* seen) {
+    if (!b) return;
+    switch (bz_box_guard_classify(b, vtable_table, shared_noop_dispose,
+                                  object_root_desc, (uintptr_t*)seen)) {
+    case BZ_GUARD_RUN: bz_box_release(b); return;
+    case BZ_GUARD_SKIP: return;
+    case BZ_GUARD_STRING: bz_string_release(b); return;
+    case BZ_GUARD_REPORT: bz_refcount_overrelease_fail("box");
+    }
 }
 
 // ---------------------------------------------------------------------------

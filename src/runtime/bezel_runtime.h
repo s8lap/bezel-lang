@@ -1885,6 +1885,21 @@ int8_t bz_closure_is_disposed(void* c);
 // class distinction is resolved at the producer site, mirroring strings/closures.
 void bz_box_retain(void* b);
 void bz_box_release(void* b);
+// fix #10219 (§28.9, §12.1, §8.6): the same two operations for a module
+// whose box-returning method is dispatched. They are `bz_box_retain` /
+// `bz_box_release` on a box, do nothing on an operand PROVEN not to be one (a
+// class instance, a runtime object, a string), and report §28.9's
+// over-release on one that is no live object at all. `vtable_table` is the
+// calling module's `bz$vtable$table`, `shared_noop_dispose` is
+// `bz$exDispose`, `object_root_desc` is `btd$Object`, `seen` is the module's
+// zero-initialised `bz$boxop$seen` (256 words; may be null). See the
+// definition for the proofs.
+void bz_box_retain_guarded(void* b, void** vtable_table,
+                           void* shared_noop_dispose, void* object_root_desc,
+                           void* seen);
+void bz_box_release_guarded(void* b, void** vtable_table,
+                            void* shared_noop_dispose, void* object_root_desc,
+                            void* seen);
 
 // ---------------------------------------------------------------------------
 // Split a string by a delimiter: returns bz_array_t* of bz.string* (heap alloc'd).

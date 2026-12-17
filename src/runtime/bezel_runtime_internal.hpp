@@ -416,12 +416,39 @@ extern int bz_string_deaths_tracked;
 void bz_string_note_dead(void* s);
 bool bz_string_retain_unless_dead(void* s);
 
+// fix #10219 (§28.9, §8.6, v0.361): the LIVE-STRING MARK. A string at
+// `Object` is a bare header pointer whose first word is a data pointer, so
+// nothing in its first word says "a string" -- only "not a vtable", which is
+// also what the first word of freed memory says. The guarded box operations
+// (bz_box_release_guarded, bezel_runtime_refcounting.cpp) must tell the two
+// apart: a string is not a box and the operation is not run on it; freed
+// memory is an over-release and is reported. So a heap string carries a mark
+// from its birth to its death in the seven bytes of padding between `width`
+// (offset 16) and the count (offset 24), which nothing else reads or writes:
+// set by every producer (bz_string_init_rc here; bz_string_born for the
+// hand-written twins and for generated code's initStringRc), cleared by the
+// final release before the header is freed. A literal is a constant global
+// and carries none; it is recognised by its address instead.
+static const int64_t BZ_STRING_MARK_OFFSET = 17;
+static const uint8_t BZ_STRING_MARK[7] = {0xB2, 0xE1, 0x5B, 0x0C, 0x57, 0x21, 0x9D};
+static inline void bz_string_mark_live(void* s) {
+    memcpy((uint8_t*)s + BZ_STRING_MARK_OFFSET, BZ_STRING_MARK, sizeof BZ_STRING_MARK);
+}
+static inline void bz_string_mark_dead(void* s) {
+    memset((uint8_t*)s + BZ_STRING_MARK_OFFSET, 0, sizeof BZ_STRING_MARK);
+}
+static inline bool bz_string_is_marked_live(const void* s) {
+    return memcmp((const uint8_t*)s + BZ_STRING_MARK_OFFSET, BZ_STRING_MARK,
+                  sizeof BZ_STRING_MARK) == 0;
+}
+
 // Initialize the rc field of a freshly heap-allocated bz_string header to 1.
 // The header was calloc'd (rc reads 0); the producer holds the first reference.
 static inline void bz_string_init_rc(void* s) {
     if (!s) return;
     int64_t one = 1;
     memcpy((uint8_t*)s + BZ_STRING_RC_OFFSET, &one, sizeof(int64_t));
+    bz_string_mark_live(s);  // fix #10219: see the LIVE-STRING MARK above
     // fix #8592: a string now lives at this address.
     if (__atomic_load_n(&bz_string_deaths_tracked, __ATOMIC_RELAXED))
         bz_string_born(s);
