@@ -53,7 +53,7 @@ THE SEVEN COUNTERS, and what each one is FOR.  Every number is measured over
                            these is a decision to retain or release.
 
   disposal_rc_registrations  The `Disposal` rc-flag registration sites: a
-                           `.stringRelease = true` (and the other fourteen rc
+                           `.stringRelease = true` (and the other sixteen rc
                            flags) that asks a scope-end or unwind release to
                            be emitted.  A second, independent way to request a
                            release, and the one the campaign has to migrate
@@ -104,7 +104,7 @@ drift in what "a comment" means.
   (1) STRING LITERALS ARE STRIPPED for SIX of the seven counters, and KEPT
       for `raw_sites`.  The brief for this ratchet asks for both to be
       stripped.  For six counters the difference is ZERO on today's tree
-      (MEASURED: `predicates` 72 either way, `walkers` 11 either way,
+      (MEASURED: `predicates` 73 either way, `walkers` 11 either way,
       `wrapper_sites` 553 either way) - a predicate cannot be spelled inside a
       string literal in a way that changes a count.  For `raw_sites` the
       difference is EVERYTHING: all 37 real raw sites ARE string literals -
@@ -118,29 +118,41 @@ drift in what "a comment" means.
       them stripped.  This is stated here because a silent choice is one
       nobody can revisit (lane-contract item 13).
 
-  (2) THE PREDICATE COUNT IS 72, NOT 81.  The design note's §1.4 heading
+  (2) THE PREDICATE COUNT IS 73, NOT 81.  The design note's §1.4 heading
       says "The 81 predicate identifiers", and its own table says the second
       column counts mentions "comments included" - and the note itself bins
       nine of them as "X = not a predicate. A grep artefact" (for instance
       `isAsyncCallBoundedArg`, a comment fragment of the next name).  This
       ratchet counts the identifiers that survive comment-stripping, so the
-      artefact mentions are not counted: 72.  The other 9 are counted here as
-      a FALL against the note's 81 would be, but the note's 81 is not a
+      artefact mentions are not counted: 73.  The note's 81 is 72 counted
+      predicates + those 9 artefacts, and it is itself one predicate
+      SHORT: `isProvablyFreshImportedRecordFactoryMethod_` is a real
+      ownership predicate whose name ends in `_`, and a grep that ends the
+      name with `\b` cannot match it (the `\b` after the trailing `_` needs
+      a word character, and the name has none).  So the true count is
+      73 = 81 - 9 + 1, the note's comments-included census reads 82
+      (MEASURED), and this ratchet's first version - which used the same
+      trailing-`\b` - counted 72.  The other 9 are counted here as a FALL
+      against the note's 81 would be, but the note's 81 is not a
       baseline this script can bank - it is a different MEASUREMENT, not a
       tree state.
 
 THE COUNTS ON THIS TREE, and how they were obtained.  Every number below was
 MEASURED, not quoted:
 
-  predicates                72   (81 with comments included - see above)
+  predicates                73   (82 with comments included - see above)
   walkers                   11
   raw_sites                 37   (in `src/codegen/*.cpp`; 43 with the headers)
   wrapper_sites            547   (553 with the six wrapper DECLARATIONS
                                   included; the design note's §1.1 table
                                   totals 547, and its per-wrapper rows
                                   196/120/113/79/34/5 are reproduced exactly)
-  disposal_rc_registrations 81   (design note §1.1: "Total 81", and every
-                                  per-flag row of that table is reproduced)
+  disposal_rc_registrations 86   (design note §1.1: "Total 81", and every
+                                  per-flag row of that table is reproduced -
+                                  plus the two flags a `= true` grep misses:
+                                  `dictEntryKeyReleaseDeferred` (4) and
+                                  `dictEntryForReleaseInFlightKey` (1, assigned
+                                  from an expression).  86 over 17 flags.)
   eligible_sets             26   (design note §1.6 item 1)
   legacy_guards              0
 
@@ -219,10 +231,19 @@ COUNTERS = ('predicates', 'walkers', 'raw_sites', 'wrapper_sites',
 
 # A predicate: an identifier that DECIDES ownership.  Every group is
 # non-capturing so `findall` returns the whole match (the name).
+#
+# THE TRAILING `_?` IS LOAD-BEARING.  A predicate whose name ends in `_` -
+# `isProvablyFreshImportedRecordFactoryMethod_` is one - is a real predicate,
+# and the closing `\b` alone cannot match it: a `\b` after the trailing `_`
+# needs a WORD character on the other side, and the name has none.  The
+# first version of this ratchet used `[A-Za-z]*\b`, so that predicate was
+# invisible to the counter: a RISE in underscore-named predicates would have
+# passed (MEASURED: 72 predicates before, 73 after - the one new name is
+# `isProvablyFreshImportedRecordFactoryMethod_`).
 RE_PREDICATE = re.compile(
     r'\b(?:is[A-Za-z]*(?:Producer|Fresh|Borrow|NonRetaining|CallBounded'
-    r'|Escap|Minting|Forward)[A-Za-z]*'
-    r'|collect[A-Za-z]*ReleaseEligible[A-Za-z]*)\b')
+    r'|Escap|Minting|Forward)[A-Za-z]*_?'
+    r'|collect[A-Za-z]*ReleaseEligible[A-Za-z]*_?)\b')
 
 # A walker: a `struct`/`class` whose NAME says it walks or carries a slot
 # policy.  `enum class` is excluded by the lookbehind: an `enum class` is a
@@ -240,8 +261,19 @@ RE_WRAPPER = re.compile(
     r'\bemit(?:String|Closure|Box)(?:Retain|Release)[A-Za-z]*\s*\(')
 
 # The `Disposal` rc flags - the second way a release is requested.  The
-# fifteen are the rc flags of the `Disposal` struct; the non-rc flags
+# seventeen are the rc flags of the `Disposal` struct; the non-rc flags
 # (subscription, collection, dict, task, ...) are not ownership machinery.
+#
+# The last TWO are the ones a `flag = true` grep misses: the design note's
+# §1.1 table lists fifteen flags and 81 registrations, and its own text says
+# "Two more string-release flags are missed by a `flag = true` grep:
+# `dictEntryKeyReleaseDeferred` (4 registrations) and
+# `dictEntryForReleaseInFlightKey` (1, assigned from an expression).  Real
+# total 86 over 17 flags."  The first of the two is assigned `true` like the
+# rest but was not in the list; the second is assigned from an EXPRESSION
+# (`isStringKey && !forVarCapturedEscaping`), which no `= true` grep can see.
+# Both are string releases, so a RISE in either was invisible to the
+# ratchet.  MEASURED: 86 registrations over 17 flags.
 DISPOSAL_RC_FLAGS = (
     'stringRelease', 'closureRelease', 'objectFnvalRelease',
     'recordStringFields', 'inlineArrayStringFields', 'choiceStringFields',
@@ -249,8 +281,15 @@ DISPOSAL_RC_FLAGS = (
     'valueLikeChoiceStrRelease', 'recordClosureFields', 'objectStringRelease',
     'valueLikeChoiceClosureRelease', 'dictEntryValueRelease',
     'dictEntryKeyRelease',
+    'dictEntryKeyReleaseDeferred', 'dictEntryForReleaseInFlightKey',
 )
-RE_DISPOSAL_FLAG = {f: re.compile(r'\.%s\s*=\s*true' % f)
+# A registration site: an ASSIGNMENT to the flag - `.stringRelease = true`,
+# `.dictEntryForReleaseInFlightKey = isStringKey && !escaping` - whose
+# right-hand side is not the literal `false` (a CLEARING, not a request for a
+# release).  `(?<![=!<>])` and `(?!=)` keep a COMPARISON (`==`, `!=`, `>=`)
+# from being read as an assignment: `d.stringRelease == true` asks nothing
+# of the flag.
+RE_DISPOSAL_FLAG = {f: re.compile(r'\.%s\s*(?<![=!<>])=(?!=)(?!\s*false\b)' % f)
                     for f in DISPOSAL_RC_FLAGS}
 
 # An eligibility set member: the machinery's per-scope STATE.  The trailing

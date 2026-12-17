@@ -31,11 +31,11 @@
 #                           migration guard; may rise ONLY with a
 #                           fall in wrapper_sites)
 
-predicates = 72
+predicates = 73
 walkers = 11
 raw_sites = 37
 wrapper_sites = 549
-disposal_rc_registrations = 81
+disposal_rc_registrations = 86
 eligible_sets = 26
 legacy_guards = 0
 
@@ -109,6 +109,7 @@ isPlusOneStringProducer = 184
 isPlusOneStringProducerUnder = 5
 isProducer = 23
 isProducerClosureOperand = 5
+isProvablyFreshImportedRecordFactoryMethod_ = 3
 isProvablyFreshRecordFactoryMethod = 9
 isSequenceEqualSpanNonRetainingArg = 2
 isUnboundOwnedBorrowingArrayCallExpr = 7

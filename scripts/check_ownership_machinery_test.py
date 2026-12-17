@@ -21,6 +21,10 @@ THE CASES, and what each one is FOR:
   * a COMMENT-ONLY mention of a predicate is NOT counted, and the decision is
     documented in the test's docstring (a prose mention is not a decision);
   * a NEW predicate REDS and NAMES the predicate that caused it;
+  * the two UNDERCOUNTS the #9543 ratchet review measured are closed: a
+    predicate whose name ends in `_` is counted, and a `Disposal` rc flag
+    assigned from an EXPRESSION is counted (and a flag CLEARED to `false` is
+    not);
   * REMOVING a predicate passes (the ratchet may only go down);
   * a NEW wrapper call REDs (the wrapper call sites are what track the
     machinery);
@@ -306,6 +310,98 @@ class TestFallIsGreenAndBankable(unittest.TestCase):
             self.assertTrue(any('--update' in n for n in notes),
                             'the note must carry the --update hint; got %r'
                             % notes)
+
+
+class TestTheTwoBlindSpots(unittest.TestCase):
+    """The two UNDERCOUNTS the #9543 ratchet review measured.
+
+    The review of the first version of this ratchet found two blind spots, and
+    both of them are UNDERCOUNTS - a rise the ratchet could not see:
+
+      * the predicate pattern ended the name with `[A-Za-z]*\\b`, so a
+        predicate whose name ends in `_` never matched.
+        `isProvablyFreshImportedRecordFactoryMethod_` is a real ownership
+        predicate and was NOT counted: 72 predicates, not 73.
+      * the `Disposal` rc-flag list held fifteen flags and the pattern was
+        `= true`, so `dictEntryKeyReleaseDeferred` (4 registrations) and
+        `dictEntryForReleaseInFlightKey` (1, assigned from an EXPRESSION)
+        were invisible: 81 registrations, not 86 over 17 flags.
+
+    Each case below pins the FIXED shape, so a regression to the old pattern
+    fails here rather than in a tree.
+    """
+    def test_a_trailing_underscore_predicate_IS_counted(self):
+        """A predicate whose name ends in `_` is a predicate.
+
+        The old pattern's closing `\\b` cannot match a name that ends in `_`:
+        the boundary after the trailing `_` needs a word character, and the
+        name has none.  So this predicate was invisible and a RISE in
+        underscore-named predicates would have passed.
+        """
+        with tempfile.TemporaryDirectory() as td:
+            root = _fixture(pathlib.Path(td))
+            _mk(root, 'src/codegen/Synthetic.cpp',
+                CPP + '\nbool isFreshOwnedClass_(llvm::Value* v) { return true; }\n')
+            counts, names, _per_file = com.measure(root)
+            self.assertEqual(2, counts['predicates'],
+                             'the underscore-named predicate must be counted; '
+                             'got %r' % sorted(names['predicates']))
+            self.assertIn('isFreshOwnedClass_', names['predicates'],
+                          'the predicate must be counted under its own name')
+
+    def test_a_disposal_flag_assigned_from_an_expression_IS_counted(self):
+        """`d.dictEntryForReleaseInFlightKey = isStringKey && !escaping;`
+
+        The registration is assigned from an EXPRESSION, so a `= true` grep
+        cannot see it.  The design note counts it (86 registrations over 17
+        flags), and a rise in it was invisible.
+        """
+        with tempfile.TemporaryDirectory() as td:
+            root = _fixture(pathlib.Path(td))
+            _mk(root, 'src/codegen/Synthetic.cpp',
+                CPP + '\nvoid reg(Disposal& d, bool k, bool e) {\n'
+                     '    d.dictEntryForReleaseInFlightKey = k && !e;\n}\n')
+            counts, _names, _per_file = com.measure(root)
+            self.assertEqual(2, counts['disposal_rc_registrations'],
+                             'the expression-assigned registration must be '
+                             'counted; got %d'
+                             % counts['disposal_rc_registrations'])
+
+    def test_the_deferred_dict_key_release_flag_IS_counted(self):
+        """`d.dictEntryKeyReleaseDeferred = true;` - a flag the list missed.
+
+        It is assigned `true` like the rest, but the flag was not in the
+        list, so its four registrations in `src/codegen` were invisible.
+        """
+        with tempfile.TemporaryDirectory() as td:
+            root = _fixture(pathlib.Path(td))
+            _mk(root, 'src/codegen/Synthetic.cpp',
+                CPP + '\nvoid reg(Disposal& d) {\n'
+                     '    d.dictEntryKeyReleaseDeferred = true;\n}\n')
+            counts, _names, _per_file = com.measure(root)
+            self.assertEqual(2, counts['disposal_rc_registrations'],
+                             'the deferred dict-key release registration must '
+                             'be counted; got %d'
+                             % counts['disposal_rc_registrations'])
+
+    def test_a_flag_cleared_to_false_is_NOT_a_registration(self):
+        """A CONTROL: clearing a flag requests no release.
+
+        `d.stringRelease = false;` is a CLEARING, not a registration site,
+        so it is not counted.  This row is GREEN on the base as well (the
+        old `= true` pattern also skipped it) - it is here to catch the
+        over-broad fix that counts EVERY assignment, which would inflate the
+        counter with clearings and RED the ratchet for no machinery.
+        """
+        with tempfile.TemporaryDirectory() as td:
+            root = _fixture(pathlib.Path(td))
+            _mk(root, 'src/codegen/Synthetic.cpp',
+                CPP + '\nvoid clear(Disposal& d) {\n'
+                     '    d.stringRelease = false;\n}\n')
+            counts, _names, _per_file = com.measure(root)
+            self.assertEqual(1, counts['disposal_rc_registrations'],
+                             'clearing a flag is not a registration; got %d'
+                             % counts['disposal_rc_registrations'])
 
 
 class TestRawSiteAllowlist(unittest.TestCase):
