@@ -13488,6 +13488,8 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     // borrowed reference). Direct +1 producers (e.g. "a"+"b")
                     // need a pin: the concat result is owned by the producer's
                     // release, not by the lambda's env.
+                    // narrow #5281: the producer-local skip is gone (see the
+                    // retain arm below); a literal is still skipped.
                     const ast::Expr* argE = a.value.get();
                     bool isLit = dynamic_cast<const ast::StringLiteralExpr*>(argE);
                     bool isProdLocal = false;
@@ -13506,9 +13508,28 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                         // RC at 1 (1->2->1), so emit only the post-call release
                         // here (no retain: RC=1->0).
                         closureStringPins.push_back(v);
-                    } else if (!isLit && !isProdLocal) {
+                    } else if (!isLit) {
                         // Retain+release for other cases (captured local, etc.):
                         // the retain extends the arg's lifetime across the call.
+                        //
+                        // narrow #5281 (§4.6 / §28.9, v0.361): a PRODUCER-LOCAL
+                        // argument is pinned too. #5441 skipped it ("the
+                        // scope-end release covers the borrowed reference"),
+                        // but that release is not the only one the local can
+                        // meet during the call: a closure the callee invokes
+                        // may ASSIGN the local, and the assignment releases
+                        // the value the callee's parameter is still reading.
+                        // MEASURED on r30-c1 47611f95b, ASan, 200 iterations:
+                        //   var s := $"t{k}";
+                        //   var kill: () -> int := lambda() => do s := "new"; return 0; end;
+                        //   g(s, kill);      // g's body: f(); then reads p
+                        // heap-use-after-free on the read of `p`, through a
+                        // lambda and through a method reference; the DIRECT
+                        // call `G.Go(s, kill)` is clean, because
+                        // emitBorrowedStringArgPins pins a named local
+                        // whether or not it is a producer local. The pin is a
+                        // retain paired with a release on each edge of the
+                        // call, so it cannot leak or over-release.
                         emitStringRetain(v);
                         closureStringPins.push_back(v);
                     }
@@ -14081,8 +14102,17 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
         // swallowed the throw and ran on. emitPendingCheck branches to the unwind
         // path when the exception slot is set; non-throwing calls just fall through.
         llvm::Value* r = builder_.CreateCall(fnTy, fnPtr, args);
-        unwindTarget_ = savedClArgUnwind;
+        // narrow #5281 (§28.3 *Exception-path discharge* / §28.9, v0.361): the
+        // pin cleanup stays installed ACROSS the pending check. The check is
+        // what branches to `unwindBB()`; with `unwindTarget_` restored first
+        // (the order this code had) the cleanup block built above had no
+        // predecessor, and a callee that threw left every pin unreleased.
+        // MEASURED on r30-c1 47611f95b: `g(q)` with `q` a parameter and `g` a
+        // lambda that throws, in a 200-iteration try/catch loop, leaked
+        // 7290 byte(s) in 400 allocation(s); a direct +1 producer argument
+        // (`g("q" + k.ToString())`) the same per call.
         emitPendingCheck();
+        unwindTarget_ = savedClArgUnwind;
         // fix #4078 (§28.14 / §27.5 / §28.9, v0.294): drop the producer's +1
         // for every call-bounded closure argument on the NORMAL return edge.
         // Gated on `!diverged_` (mirror #429's `!diverged_` discipline at line
