@@ -4996,10 +4996,44 @@ bool Emitter::lowerSerializerWriteMethod(llvm::Value* ser,
                                          const ast::CallExpr& call) {
     auto voidTy = llvm::Type::getVoidTy(llvm_);
 
+    // fix #10768 (§5.1, stdlib §2.14, v0.361): the §2.14 write surface's
+    // INTEGER parameters — `WriteInt(value: long)`, `BeginObject(fieldCount:
+    // int)` and `BeginArray(elementCount: int)` — are reached through §5.1's
+    // widening table, and §5.1 converts the VALUE, not the bit pattern: an
+    // UNSIGNED source ZERO-extends and a SIGNED one sign-extends.
+    //
+    // The source's OWN signedness picks the direction, through the house
+    // predicate `isUnsignedTargetExpr` (#7242) — the SAME predicate the agent
+    // dispatch arm uses at this very §2.14 surface (`agentConvertArg`), and
+    // the same one the ordinary call path uses under
+    // `coerceExprValueToSlot` — and the conversion is the compiler's OWN:
+    // `coerceNumericToType`, the ONE numeric widening every §5.1 conversion
+    // site uses.  So the built-in binder and the agent arm cannot drift.
+    //
+    // `CreateSExtOrTrunc` sign-extended EVERY source, so the `uint` 4294967295
+    // (bit pattern 0xFFFFFFFF) reached the `long` parameter as -1 and the
+    // serializer wrote -1; the `byte` 200 arrived as -56 and the `ushort`
+    // 60000 as -5536.  The `byte`/`ushort` counts of `BeginObject` /
+    // `BeginArray` were wrong the same way (the binary format's count is
+    // observable).
+    //
+    // `coerceNumericToType` returns the value UNCHANGED for every pair §5.1
+    // does not relate (a `bool` or a `float` at an integer parameter — the
+    // CONCRETE receiver does not apply §5.1's admission check, so such a value
+    // can still reach here): the value must reach the parameter either way, so
+    // the pre-existing `CreateSExtOrTrunc` stays as the fallback.
+    auto widenIntArg = [this](llvm::Value* v, const ast::Expr& src,
+                              llvm::Type* want, const char* name) {
+        llvm::Value* w =
+            coerceNumericToType(v, want, isUnsignedTargetExpr(src));
+        if (w->getType() == want) return w;
+        return builder_.CreateSExtOrTrunc(v, want, name);
+    };
+
     if (methodName == "BeginObject" && call.args.size() == 1 && call.args[0].value) {
         llvm::Value* cnt = lowerExpr(*call.args[0].value);
         if (!cnt) return true;
-        cnt = builder_.CreateSExtOrTrunc(cnt, i32(), "begin.cnt");
+        cnt = widenIntArg(cnt, *call.args[0].value, i32(), "begin.cnt");
         auto* fn = declareC("bz_binser_begin_object", voidTy, {ptrTy(), i32()});
         builder_.CreateCall(fn, {ser, cnt});
         return true;
@@ -5019,7 +5053,7 @@ bool Emitter::lowerSerializerWriteMethod(llvm::Value* ser,
     if (methodName == "WriteInt" && call.args.size() == 1 && call.args[0].value) {
         llvm::Value* v = lowerExpr(*call.args[0].value);
         if (!v) return true;
-        v = builder_.CreateSExtOrTrunc(v, i64(), "wrint.v");
+        v = widenIntArg(v, *call.args[0].value, i64(), "wrint.v");
         auto* fn = declareC("bz_binser_write_int", voidTy, {ptrTy(), i64()});
         builder_.CreateCall(fn, {ser, v});
         return true;
@@ -5112,7 +5146,7 @@ bool Emitter::lowerSerializerWriteMethod(llvm::Value* ser,
     if (methodName == "BeginArray" && call.args.size() == 1 && call.args[0].value) {
         llvm::Value* cnt = lowerExpr(*call.args[0].value);
         if (!cnt) return true;
-        cnt = builder_.CreateSExtOrTrunc(cnt, i32(), "bgarr.cnt");
+        cnt = widenIntArg(cnt, *call.args[0].value, i32(), "bgarr.cnt");
         auto* fn = declareC("bz_binser_begin_array", voidTy, {ptrTy(), i32()});
         builder_.CreateCall(fn, {ser, cnt});
         return true;
