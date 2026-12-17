@@ -5600,7 +5600,8 @@ void Emitter::emitAsyncIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn
                             // fix #9864 fix-forward (§29.7 / K8.3, v0.360).
                             emitIterDisposeK8SpillSlot(self, stateStructTy,
                                                        SPILL_PTR_FIELD,
-                                                       ac.spillSlot);
+                                                       ac.spillSlot,
+                                                       ac.disposal);
                         } else if (ac.kind == IterCleanup::Kind::FrameRef) {
                             // fix #9745 (§27.5 / §28.9 / §29.7, v0.360): the
                             // frame's reference in a captured local's

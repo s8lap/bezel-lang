@@ -3573,6 +3573,10 @@ private:
         // body, lives in the frame's SPILL AREA (`asyncHandlerSpillSlots_`),
         // so the yield snapshot records it as an
         // IterCleanup::Kind::K8SpillSlot rather than dropping it.
+        // #10767 (§19.3 / §29.7, v0.361): a `case` binding's PIN in such a
+        // body is the same kind of slot (pinFnCaseArmBindings); its
+        // `stringRelease` / `closureRelease` flag tells the Dispose to
+        // release the reference rather than dispose an object.
         bool k8ConstructExtended = false;
         // #422 / §27.5 / §28.9: a `var` closure (function-typed) local that
         // PROVABLY does not escape its scope (a non-escape walk found every use
@@ -24497,11 +24501,14 @@ private:
     // The Dispose half: in the Dispose being emitted, dispose the temporary in
     // `slot`'s spill field of frame `self` (null-safe on both the spill area
     // and the field) and null the field. A slot that was never promoted is
-    // unreachable from Dispose and emits nothing.
+    // unreachable from Dispose and emits nothing. #10767: `d` is the
+    // snapshot's disposal; a runtime-managed one (a case binding's pin)
+    // releases its reference instead of disposing an object.
     void emitIterDisposeK8SpillSlot(llvm::Value* self,
                                     llvm::StructType* stateStructTy,
                                     unsigned spillPtrField,
-                                    llvm::AllocaInst* slot);
+                                    llvm::AllocaInst* slot,
+                                    const Disposal& d);
     struct RetiredSlotDeleter {
         void operator()(llvm::AllocaInst* a) const { a->deleteValue(); }
     };
@@ -36442,8 +36449,19 @@ private:
     // then the cell holder, not the slot the pin was taken for) is not
     // mistaken for a plain one — the captured path has its own discipline
     // (lowerCapturedClosureLocalReassign).
-    llvm::AllocaInst* caseFnPinSlotFor(const ast::Expr& target);
-    llvm::MapVector<llvm::AllocaInst*, llvm::AllocaInst*> caseFnPinSlots_;
+    //
+    // #10767 (§19.3 / §28.9, v0.361): the STRING kind's pin too
+    // (lowerStringLocalReassign), §19.3 naming both runtime-managed kinds.
+    llvm::AllocaInst* casePinSlotFor(const ast::Expr& target);
+    llvm::MapVector<llvm::AllocaInst*, llvm::AllocaInst*> casePinSlots_;
+    // #10767 (§19.3 / §28.9, v0.361): one spelling of the retain, the release
+    // and the scope-end release (nulling the slot) of a runtime-managed
+    // reference of either kind §19.3 names — `string` (isStr) or a function
+    // value. Null-safe.
+    void emitRcRetain(llvm::Value* v, bool isStr);
+    void emitRcRelease(llvm::Value* v, bool isStr);
+    void armRcSlotRelease(std::vector<Disposal>& scope, llvm::AllocaInst* slot,
+                          bool isStr);
     const sema::TypeRef* patternBindingType(const ast::BindingPattern* bp);
     std::unordered_map<const ast::Node*, const sema::TypeRef*>
         patternBindingTypes_;

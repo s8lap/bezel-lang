@@ -12712,7 +12712,8 @@ void Emitter::dischargeConstructK8RecvTemps(
 void Emitter::emitIterDisposeK8SpillSlot(llvm::Value* self,
                                          llvm::StructType* stateStructTy,
                                          unsigned spillPtrField,
-                                         llvm::AllocaInst* slot) {
+                                         llvm::AllocaInst* slot,
+                                         const Disposal& d) {
     // fix #9864 fix-forward (§29.7 "as if the body had exited at the
     // suspension point", K8.3, v0.360): the abandonment half of the
     // construct-extended `case` scrutinee temporary. The slot lives in the
@@ -12746,7 +12747,12 @@ void Emitter::emitIterDisposeK8SpillSlot(llvm::Value* self,
         builder_.CreateICmpEQ(obj, llvm::ConstantPointerNull::get(ptrTy())),
         contBB, dispBB);
     builder_.SetInsertPoint(dispBB);
-    emitDisposeAndReclaim(obj);
+    // #10767 (§19.3 / §28.9 / §29.7, v0.361): a case binding's pin holds a
+    // runtime-managed reference, not an object (pinFnCaseArmBindings).
+    if (d.stringRelease || d.closureRelease)
+        emitRcRelease(obj, d.stringRelease);
+    else
+        emitDisposeAndReclaim(obj);
     builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), fptr);
     builder_.CreateBr(contBB);
     builder_.SetInsertPoint(contBB);

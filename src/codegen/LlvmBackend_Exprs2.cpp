@@ -19207,48 +19207,120 @@ const sema::TypeRef* Emitter::patternBindingType(const ast::BindingPattern* bp) 
 //
 // NOT pinned (each stays the borrow it was): a typed binding (`var g: F`,
 // whose slot may hold a converted view of the scrutinee), a binding of an
-// alternative pattern, a binding a guard's lambda already boxed, and any
-// binding in a state-machine body (the pin is a stack slot).
+// alternative pattern, and a binding a guard's lambda already boxed.
+//
+// #10767 (§19.3 / §28.9, v0.361): the STRING kind is pinned too, and a pin
+// may live in a state-machine frame.
+//
+//   * §19.3 names BOTH runtime-managed scrutinee kinds — "for
+//     runtime-managed scrutinees (string, function values), the binding is
+//     a shared reference" — so the reference the arm takes for the name is
+//     the same decision for a `string` as for a function value; only the
+//     runtime entry point differs (emitRcRetain / emitRcRelease). Unpinned,
+//     a reassignment of a string binding released the SCRUTINEE's reference
+//     out of the binding's slot (lowerStringLocalReassign), the reference
+//     the source owns: "refcount over-release (string)" (#10767).
+//   * In an `async` or iterator body the pin must survive a suspension:
+//     §30.1 (v0.361) "a frame outlives the synchronous call; stack slots
+//     cannot enter it". The pin is therefore registered in the frame's heap
+//     spill area (asyncHandlerSpillSlots_ -> promoteDemotedSlotsToFrame), the
+//     route the async return pin already takes. Its release is flagged
+//     `k8ConstructExtended` — a disposal whose slot is a spill-area slot
+//     released on every edge of the construct — so the yield snapshot
+//     records it and an iterator abandoned while suspended in the arm gives
+//     the reference back (§29.7: the state machine "Runs the pending cleanup
+//     actions active at the point of suspension";
+//     emitIterDisposeK8SpillSlot).
+//
+// A `string` binding that a lambda CAPTURES and that the body ASSIGNS is
+// NOT pinned (the two existing capture-scan facts, singleCaptureLocals_ /
+// multiCaptureLocals_ and assignedCaptureVars_; outside the analysed body
+// the facts are unknown and the binding is not pinned either). Its capture
+// cell takes no reference of its own for a written string pattern binding
+// (the #2706 suppression; #9720 declines the owner-scope release), so the
+// cell's content is whatever reference the binding's slot names, and a pin
+// would give back, at the arm's end, a reference that cell still reads.
+// Such a binding keeps its pre-#10767 lowering on every path; a cell that
+// owns its content is the uniform +1 migration's (#9543), not a pin's. The
+// FUNCTION kind's cell takes its own reference (FnCell, §28.9 v0.361), so
+// its pin is unaffected.
 void Emitter::pinFnCaseArmBindings(const ast::Pattern* pat,
                                    std::vector<Disposal>* armScope) {
-    if (!protoUniformFn() || !pat || smStateStruct_ || disposeStack_.empty())
-        return;
+    if (!protoUniformFn() || !pat || disposeStack_.empty()) return;
+    if (smStateStruct_ && !smSelf_) return;
     if (terminatorOrNull(builder_.GetInsertBlock())) return;
     std::vector<const ast::BindingPattern*> bps;
     collectAlwaysBoundCaseBindings(pat, bps);
     for (const ast::BindingPattern* bp : bps) {
         if (!bp || bp->name == "_" || bp->type) continue;
-        if (!protoFnType(resolveTypeParamRef(patternBindingType(bp)))) continue;
+        const sema::TypeRef* bt = resolveTypeParamRef(patternBindingType(bp));
+        const bool isStr = isStringTypeRefNonNull(bt);
+        if (!isStr && !protoFnType(bt)) continue;
+        if (isStr) {
+            const void* key = static_cast<const void*>(bp);
+            if (currentFn_ != boxCaptureLocalsFn_ ||
+                (assignedCaptureVars_.count(key) &&
+                 (singleCaptureLocals_.count(key) ||
+                  multiCaptureLocals_.count(key))))
+                continue;
+        }
         auto it = locals_.find(bp);
         if (it == locals_.end() || !it->second) continue;
         llvm::AllocaInst* slot = it->second;
         if (!slot->getAllocatedType()->isPointerTy() || cellVars_.count(slot))
             continue;
         llvm::AllocaInst* pin = entryAllocaNullPtr();
-        llvm::Value* v = builder_.CreateLoad(ptrTy(), slot, "case.fn.bound");
-        emitClosureRetain(v);
+        if (smStateStruct_) asyncHandlerSpillSlots_.push_back(pin);
+        llvm::Value* v = builder_.CreateLoad(ptrTy(), slot, "case.pin.bound");
+        emitRcRetain(v, isStr);
         // #10758 (§19.3 / §28.9, v0.361): the pin IS the binding slot's
         // reference — the +1 the arm took for the value the name is bound to.
         // A reassignment of the binding moves that reference from the
-        // displaced value to the new one (lowerClosureLocalReassign), so the
-        // reassignment can find the pin from the binding's own slot.
-        caseFnPinSlots_[slot] = pin;
-        Disposal d{pin, nullptr};
-        d.closureRelease = true;
-        d.nullSlotAfterRelease = true;
+        // displaced value to the new one (lowerClosureLocalReassign,
+        // lowerStringLocalReassign), so the reassignment can find the pin
+        // from the binding's own slot.
+        casePinSlots_[slot] = pin;
+        std::vector<Disposal>& scope = armScope ? *armScope : disposeStack_.back();
         if (armScope) {
             builder_.CreateStore(v, pin);
-            armScope->push_back(d);
         } else {
             // The expression form: the enclosing scope gives the pin back,
             // and an arm entered again (a loop) gives back the earlier one.
             llvm::Value* old =
-                builder_.CreateLoad(ptrTy(), pin, "case.fn.pin.old");
+                builder_.CreateLoad(ptrTy(), pin, "case.pin.old");
             builder_.CreateStore(v, pin);
-            emitClosureRelease(old);
-            disposeStack_.back().push_back(d);
+            emitRcRelease(old, isStr);
         }
+        armRcSlotRelease(scope, pin, isStr);
+        scope.back().k8ConstructExtended = smStateStruct_ != nullptr;
     }
+}
+
+// #10767 (§19.3 / §28.9, v0.361): the two runtime-managed reference kinds
+// §19.3 names ("string, function values") retained, released, or released at
+// a scope's end through ONE spelling each; only the runtime entry point
+// differs. All three are null-safe (the wrappers are no-ops on null).
+void Emitter::emitRcRetain(llvm::Value* v, bool isStr) {
+    if (isStr)
+        emitStringRetain(v);
+    else
+        emitClosureRetain(v);
+}
+
+void Emitter::emitRcRelease(llvm::Value* v, bool isStr) {
+    if (isStr)
+        emitStringRelease(v);
+    else
+        emitClosureRelease(v);
+}
+
+void Emitter::armRcSlotRelease(std::vector<Disposal>& scope,
+                               llvm::AllocaInst* slot, bool isStr) {
+    Disposal d{slot, nullptr};
+    d.stringRelease = isStr;
+    d.closureRelease = !isStr;
+    d.nullSlotAfterRelease = true;
+    scope.push_back(d);
 }
 
 // fix #9706 (§19.3 / §27.5 / §28.9, v0.360): does this `case` scrutinee LEND

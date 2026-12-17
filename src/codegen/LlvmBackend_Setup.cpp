@@ -36985,10 +36985,23 @@ bool Emitter::lowerStringLocalReassign(const ast::Expr& target,
         !stringLocalSlotOwnsRef(target) &&
         !captureCellOwnsItsContent(target))
         return false;
-    llvm::Value* oldVal = builder_.CreateLoad(ptrTy(), slotAddr, "strl.old");
+    // #10767 (§19.3 / §28.9, v0.361): a pinned STRING case binding — the
+    // string twin of #10758's branch in lowerClosureLocalReassign. The
+    // binding's slot holds a BORROW (§19.3: "the bound name is a borrow whose
+    // source is the scrutinee's source"), so the reference this write may
+    // drop is the one the binding's holder owns: the PIN's
+    // (pinFnCaseArmBindings), never the scrutinee's, which the source owns.
+    // The pin's reference moves to the new value (a +1 producer's reference
+    // is transferred into it, a borrow is retained for it), and the arm's
+    // scope-end release of the pin gives that one reference back. Same order
+    // as below, so `s := s;` never drops the count to 0.
+    llvm::AllocaInst* pin = casePinSlotFor(target);
+    llvm::Value* oldVal = builder_.CreateLoad(ptrTy(), pin ? pin : slotAddr,
+                                              "strl.old");
     if (!isPlusOneStringProducer(valueExpr))
         emitStringRetain(newVal);
     builder_.CreateStore(newVal, slotAddr);
+    if (pin) builder_.CreateStore(newVal, pin);
     // fix #9025 / #9026 / §27.5 / §28.9 (v0.359): for a CAPTURE CELL this
     // release is sound because the cell owns a reference to every value it
     // holds — including its SEED, which for a written, shared captured
@@ -49452,8 +49465,8 @@ bool Emitter::closureLocalSlotOwnsRef(const ast::Expr& target) const {
 }
 
 // #10758 (§19.3 / §28.9, v0.361): the PIN slot that holds the reference the
-// arm took for the function-typed case binding `target` names — or null when
-// `target` is not such a binding.
+// arm took for the function-typed (#10767: or `string`) case binding
+// `target` names — or null when `target` is not such a binding.
 //
 // THE PIN IS THE SLOT'S REFERENCE. §19.3 (v0.361), *Pattern binding and
 // ownership*: a pattern binding "is non-destructive on the scrutinee: the
@@ -49476,12 +49489,12 @@ bool Emitter::closureLocalSlotOwnsRef(const ast::Expr& target) const {
 //   * a binding captured and REASSIGNED from inside a lambda body: that body
 //     is another FUNCTION, and the pin belongs to the arm's function — the
 //     parent check declines it.
-llvm::AllocaInst* Emitter::caseFnPinSlotFor(const ast::Expr& target) {
+llvm::AllocaInst* Emitter::casePinSlotFor(const ast::Expr& target) {
     if (!currentFn_) return nullptr;
     llvm::AllocaInst* slot = localSlot(target);
     if (!slot) return nullptr;
-    auto it = caseFnPinSlots_.find(slot);
-    if (it == caseFnPinSlots_.end()) return nullptr;
+    auto it = casePinSlots_.find(slot);
+    if (it == casePinSlots_.end()) return nullptr;
     llvm::AllocaInst* pin = it->second;
     if (!pin || pin->getFunction() != currentFn_) return nullptr;
     return pin;
@@ -49602,7 +49615,7 @@ bool Emitter::lowerClosureLocalReassign(const ast::Expr& target,
     // The order is the house one (load-old -> retain-or-transfer-new ->
     // store-new -> release-old), so a self-assignment `g := g;` is safe: the
     // count dips +1 then back, never transiently 0.
-    if (llvm::AllocaInst* pin = caseFnPinSlotFor(target)) {
+    if (llvm::AllocaInst* pin = casePinSlotFor(target)) {
         llvm::Value* pinOld =
             builder_.CreateLoad(ptrTy(), pin, "clol.pin.old");
         if (!isProducer)

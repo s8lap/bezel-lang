@@ -11000,8 +11000,7 @@ void Emitter::syncWhileCondOutVarsAtBreak(
             const bool isStr = dcr->capturedCellContentString;
             llvm::Value* v = builder_.CreateLoad(
                 ptrTy(), cellHolderAddress(dcr->slot, slot), "wcbrk.keep");
-            if (isStr) emitStringRetain(v);
-            else emitClosureRetain(v);
+            emitRcRetain(v, isStr);
             restoreAfter->push_back({slot, v});
             auto& owner = disposeStack_[enc->second - 1];
             bool already = false;
@@ -11011,13 +11010,8 @@ void Emitter::syncWhileCondOutVarsAtBreak(
                     already = true;
                     break;
                 }
-            if (!already) {
-                Disposal last{slot, nullptr};
-                if (isStr) last.stringRelease = true;
-                else last.closureRelease = true;
-                last.nullSlotAfterRelease = true;
-                owner.push_back(last);
-            }
+            if (!already)
+                armRcSlotRelease(owner, slot, isStr);
         }
     }
 }
