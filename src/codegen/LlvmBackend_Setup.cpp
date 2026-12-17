@@ -49082,6 +49082,43 @@ bool Emitter::closureLocalSlotOwnsRef(const ast::Expr& target) const {
     return closureLocalCandidates_.count(declNode) != 0;
 }
 
+// #10758 (§19.3 / §28.9, v0.361): the PIN slot that holds the reference the
+// arm took for the function-typed case binding `target` names — or null when
+// `target` is not such a binding.
+//
+// THE PIN IS THE SLOT'S REFERENCE. §19.3 (v0.361), *Pattern binding and
+// ownership*: a pattern binding "is non-destructive on the scrutinee: the
+// scrutinee retains whatever ownership state it had, and the bound name is a
+// borrow whose source is the scrutinee's source ... for runtime-managed
+// scrutinees (string, function values), the binding is a shared reference."
+// So the binding's own slot holds a BORROW of the scrutinee's value — the
+// array's element, the dictionary's value — and the reference that keeps that
+// value alive for the arm is the PIN's (pinFnCaseArmBindings). An overwrite of
+// such a binding must move THAT reference from the displaced value to the new
+// value, and must never release the scrutinee's own reference: the binding
+// never owned it, and the source does.
+//
+// TWO SHAPES ARE DECLINED, both because the pin is not the slot's reference
+// there:
+//   * a binding a capture BOXED into a cell (§27.5): the binding's slot is
+//     then the cell HOLDER, not the slot the pin was taken for, so the lookup
+//     misses — and the captured path has its own discipline
+//     (lowerCapturedClosureLocalReassign);
+//   * a binding captured and REASSIGNED from inside a lambda body: that body
+//     is another FUNCTION, and the pin belongs to the arm's function — the
+//     parent check declines it.
+llvm::AllocaInst* Emitter::caseFnPinSlotFor(const ast::Expr& target) {
+    if (!currentFn_) return nullptr;
+    llvm::AllocaInst* slot = localSlot(target);
+    if (!slot) return nullptr;
+    auto it = caseFnPinSlots_.find(slot);
+    if (it == caseFnPinSlots_.end()) return nullptr;
+    llvm::AllocaInst* pin = it->second;
+    if (!pin || pin->getFunction() != currentFn_) return nullptr;
+    return pin;
+}
+
+
 bool Emitter::lowerClosureLocalReassign(const ast::Expr& target,
                                         llvm::Value* slotAddr, llvm::Type* elemTy,
                                         llvm::Value* newVal,
@@ -49171,6 +49208,47 @@ bool Emitter::lowerClosureLocalReassign(const ast::Expr& target,
                       isUserMethodClosureReturnCall(valueExpr) ||
                       isLambdaClosureReturnCall(valueExpr) ||
                       isAwaitedClosureReturnCall(valueExpr);
+    // #10758 (§19.3 / §28.9, v0.361): a CASE BINDING's slot holds a BORROW
+    // (§19.3 — "the bound name is a borrow whose source is the scrutinee's
+    // source"), not a reference of its own: the +1 that keeps the bound value
+    // alive for the arm is the PIN's (pinFnCaseArmBindings), and the value the
+    // slot names is the SCRUTINEE's — the array's element, the dictionary's
+    // value, the record component's. An overwrite of such a binding must
+    // therefore
+    //
+    //   * release ONLY the reference the slot itself holds — the PIN's, which
+    //     belongs to the DISPLACED value — and never the scrutinee's own
+    //     reference, which the SOURCE owns. Releasing that one is the
+    //     over-release of issue #10758: the binding never owned it, and the
+    //     runtime's §28.9 guard aborts the program ("bezel: fatal: refcount
+    //     over-release (closure) — two releases for one reference"), because
+    //     the arm's own pin release then drives the count below the
+    //     reference the source still holds;
+    //
+    //   * give the NEW value the slot's reference, so the slot holds exactly
+    //     ONE reference, as the +1-slot rule requires: a +1 producer
+    //     TRANSFERS its reference into the pin, a borrow is RETAINED for it.
+    //     The pin's arm-scope release then gives that one reference back.
+    //
+    // The order is the house one (load-old -> retain-or-transfer-new ->
+    // store-new -> release-old), so a self-assignment `g := g;` is safe: the
+    // count dips +1 then back, never transiently 0.
+    if (llvm::AllocaInst* pin = caseFnPinSlotFor(target)) {
+        llvm::Value* pinOld =
+            builder_.CreateLoad(ptrTy(), pin, "clol.pin.old");
+        if (!isProducer)
+            emitClosureRetain(newVal);
+        builder_.CreateStore(newVal, slotAddr);
+        builder_.CreateStore(newVal, pin);
+        emitClosureRelease(pinOld);
+        if (auto* loc = dynamic_cast<sema::LocalSymbol*>(
+                ctx_.exprSymbol(target)))
+            if (loc->decl &&
+                !closureReassignedKeptAtExit_.count(
+                    static_cast<const void*>(loc->decl)))
+                closureLocalReassigned_.insert(static_cast<const void*>(loc->decl));
+        return true;
+    }
     if (!isProducer)
         emitClosureRetain(newVal);
     builder_.CreateStore(newVal, slotAddr);

@@ -36022,6 +36022,19 @@ private:
     // the arm), and re-pinned on the next entry.
     void pinFnCaseArmBindings(const ast::Pattern* pat,
                               std::vector<Disposal>* armScope);
+    // #10758 (§19.3 / §28.9, v0.361): the PIN slot that holds the reference
+    // the arm took for a function-typed case binding (pinFnCaseArmBindings),
+    // keyed by the BINDING'S OWN SLOT — the slot the pin was taken for. The
+    // pin is the SLOT's reference: the binding's own slot holds a BORROW
+    // (§19.3), so a reassignment of the binding moves the reference from the
+    // displaced value to the new one (lowerClosureLocalReassign) and never
+    // releases the scrutinee's. Keyed by the slot and not by the binding's
+    // AST node, so a binding that a capture BOXED into a cell (whose slot is
+    // then the cell holder, not the slot the pin was taken for) is not
+    // mistaken for a plain one — the captured path has its own discipline
+    // (lowerCapturedClosureLocalReassign).
+    llvm::AllocaInst* caseFnPinSlotFor(const ast::Expr& target);
+    llvm::MapVector<llvm::AllocaInst*, llvm::AllocaInst*> caseFnPinSlots_;
     const sema::TypeRef* patternBindingType(const ast::BindingPattern* bp);
     std::unordered_map<const ast::Node*, const sema::TypeRef*>
         patternBindingTypes_;

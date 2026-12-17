@@ -19074,6 +19074,12 @@ void Emitter::pinFnCaseArmBindings(const ast::Pattern* pat,
         llvm::AllocaInst* pin = entryAllocaNullPtr();
         llvm::Value* v = builder_.CreateLoad(ptrTy(), slot, "case.fn.bound");
         emitClosureRetain(v);
+        // #10758 (§19.3 / §28.9, v0.361): the pin IS the binding slot's
+        // reference — the +1 the arm took for the value the name is bound to.
+        // A reassignment of the binding moves that reference from the
+        // displaced value to the new one (lowerClosureLocalReassign), so the
+        // reassignment can find the pin from the binding's own slot.
+        caseFnPinSlots_[slot] = pin;
         Disposal d{pin, nullptr};
         d.closureRelease = true;
         d.nullSlotAfterRelease = true;
