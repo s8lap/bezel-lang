@@ -16,7 +16,7 @@ spec	2.6	Build phases	0	0	0	0	0	0	0	0	n/a
 spec	2.7	Name resolution for dotted names	8	0	84	0	1	18	3	62	covered
 spec	2.8	Module identity, artifact interface, and program assembly	0	0	1	0	0	0	0	1	covered
 spec	2.8.1	Module identity and closure	2	3	7	2	0	4	0	1	covered
-spec	2.8.2	The artifact interface is a semantic requirement	2	3	25	1	0	2	0	22	covered
+spec	2.8.2	The artifact interface is a semantic requirement	2	3	38	1	0	2	0	35	covered
 spec	2.8.3	Transitive dependencies and cross-artifact type identity	0	4	17	0	0	8	0	9	covered
 spec	2.8.4	Program assembly: artifact kind, entry point, one copy per process	2	2	3	0	0	0	0	3	covered
 spec	2.8.5	Non-goals of this section	0	0	0	0	0	0	0	0	n/a
@@ -68,7 +68,7 @@ spec	8.2	GetType	2	1	2	0	0	1	0	1	covered
 spec	8.3	Equals and GetHashCode	5	1	65	1	0	26	0	38	covered
 spec	8.4	= and <>	3	1	15	1	0	1	0	13	covered
 spec	8.5	ToString	2	0	48	0	0	1	0	47	covered
-spec	8.6	Boxing	0	4	38	0	0	8	0	30	covered
+spec	8.6	Boxing	0	4	43	0	0	8	0	35	covered
 spec	8.7	Dispose is not on Object	0	2	13	0	0	7	0	6	covered
 spec	9	Records	0	0	3	0	0	0	0	3	covered
 spec	9.1	Positional records	1	0	9	2	0	3	0	4	covered
@@ -97,13 +97,13 @@ spec	11.6	Nested types	3	1	29	6	0	9	0	14	covered
 spec	11.7	Static classes	11	2	22	2	0	13	0	7	covered
 spec	11.8	Static interface members	5	1	9	1	0	5	0	3	covered
 spec	12	Inheritance and Dispatch	0	0	0	0	0	0	0	0	n/a
-spec	12.1	Members are non-virtual by default	10	1	53	5	0	19	0	29	covered
+spec	12.1	Members are non-virtual by default	10	1	56	5	0	19	0	32	covered
 spec	12.2	Hiding is not allowed	3	3	8	2	0	5	0	1	covered
 spec	12.3	base.Member	0	0	1	0	0	0	0	1	covered
 spec	12.4	Sealing	3	1	9	2	0	4	0	3	covered
 spec	12.5	Abstract classes and members	1	1	20	7	0	9	0	4	covered
 spec	12.6	async and abstract	1	0	1	0	0	1	0	0	covered
-spec	12.7	Type tests: is, is not, as	6	4	41	1	0	8	0	32	covered
+spec	12.7	Type tests: is, is not, as	6	4	43	1	0	8	0	34	covered
 spec	12.8	Constructor chaining	3	2	4	1	0	3	0	0	covered
 spec	12.9	Variance	6	1	32	5	0	21	0	6	covered
 spec	12.10	Inheritance cycles	2	1	10	0	0	9	0	1	covered
@@ -134,7 +134,7 @@ spec	15.4.1	The user-defined sequence-literal protocol	8	0	7	0	0	3	0	4	covered
 spec	15.5	Length and Count	0	0	1	0	0	0	0	1	covered
 spec	15.6	Slicing	1	0	3	0	0	2	0	1	covered
 spec	16	Range Expressions	0	0	0	0	0	0	0	0	n/a
-spec	16.1	Construction	2	1	7	1	0	3	0	3	covered
+spec	16.1	Construction	2	1	16	1	0	5	0	10	covered
 spec	16.2	Open-ended ranges	1	0	2	1	0	0	0	1	covered
 spec	16.3	The Range<T> type	2	2	22	0	0	1	0	21	covered
 spec	16.4	Stride	4	0	6	0	0	3	1	2	covered
@@ -202,7 +202,7 @@ spec	22.12	Static members	11	7	41	8	5	11	6	11	covered
 spec	22.13	Static initialization order	10	2	19	3	0	6	1	9	covered
 spec	22.14	No params, no ref returns	0	0	1	0	0	0	0	1	covered
 spec	22.15	Pure members	0	4	60	3	0	46	0	11	covered
-spec	22.16	Contract clauses	2	4	52	11	0	29	0	12	covered
+spec	22.16	Contract clauses	2	4	55	11	0	29	0	15	covered
 spec	23	Properties and Indexers	0	0	0	0	0	0	0	0	n/a
 spec	23.1	Auto-properties	0	0	12	1	0	9	0	2	covered
 spec	23.2	Expression-bodied read-only properties	1	0	6	1	0	3	0	2	covered
