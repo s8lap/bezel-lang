@@ -13447,8 +13447,61 @@ void ExprTC::checkGenericMethodConstraints(
                 // instantiation is rejected (closes the
                 // soundness hole where an unrelated type was
                 // silently accepted).
+                //
+                // fix #10500 (§14.2 case 2 / §14.1 *Instantiation and
+                // its site*, v0.361): this arm is the TYPE-PARAMETER
+                // bound — the bound names ANOTHER type parameter — so
+                // it applies ONLY to such a bound.
+                //
+                // THE DEFECT. A DECLARATION-LESS BUILT-IN interface
+                // bound (`IDisposable`, `IList<int>`, `IEnumerable<int>`,
+                // …) carries no declaration either, and the arm's
+                // guard ("no declaration of its own") read that as
+                // "the bound is a type parameter" — so the arm was
+                // entered for it, and the arm's own `continue` then
+                // SKIPPED the §14.2 case-2 nullable check below it.
+                // A NULLABLE class or array was therefore ADMITTED at
+                // every declaration-less built-in interface bound,
+                // while the SAME argument at a USER interface bound
+                // was REFUSED — and the type NAMING site
+                // (`Resolver::checkOneConstraint`, src/sema/
+                // TypeResolution_Checks.cpp) refuses a nullable
+                // argument at ANY type bound, so the two §14.2 sites
+                // disagreed (§14.1: "Wherever a rule of this
+                // specification fires at the instantiation site ... it
+                // fires at every such site").
+                //
+                // MEASURED on r30-c1 (0170a3717), `bezelc`: the
+                // issue's repro `H.F<Res?>(r)` at `where T:
+                // IDisposable` COMPILED and printed `1`, `0`; so did
+                // `H.F<Array<int>?>(a)` at `where T: IList<int>` and
+                // at `where T: IEnumerable<int>`, and the INFERRED
+                // spelling `H.F(r)` over an un-narrowed `r: Res?`.
+                //
+                // THE DISCRIMINATOR is the BUILT-IN INTERFACE HEAD —
+                // the same table the SHARED conformance predicate reads
+                // (`common::isBuiltinInterfaceHead`, the predicate
+                // behind `candidateConformsToDeclLessBuiltinIface`,
+                // sema/TypeBoundConformance.hpp), so the built-in
+                // interface family is named by ONE table and the two
+                // sites cannot drift. The type parameter's OWN record
+                // wins: a type parameter NAMED `IDisposable` is a type
+                // parameter (§14.1 *Type-parameter names*), not a
+                // built-in interface bound.
+                //
+                // A DECLARATION-LESS BUILT-IN interface bound is NOT a
+                // type-parameter bound, so it is left to the arms
+                // above and to the §14.2 case-2 nullable check below —
+                // the same path a USER interface bound takes, and the
+                // same diagnostic.
+                const bool boundIsDeclLessBuiltinIface =
+                    bound && bound->kind == TypeRef::Kind::Named &&
+                    !bound->declaration &&
+                    !bound->isResolvedTypeParam() &&
+                    common::isBuiltinInterfaceHead(bound->headName());
                 if ((!bound || !bound->declaration) &&
-                    !item.boundParamName.empty()) {
+                    !item.boundParamName.empty() &&
+                    !boundIsDeclLessBuiltinIface) {
                     auto ui = subst.find(
                         item.boundParamName);
                     TypeRef* uSubst = nullptr;
