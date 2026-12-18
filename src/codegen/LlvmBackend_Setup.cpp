@@ -4805,7 +4805,8 @@ void Emitter::buildVtable(const sema::TypeSymbol* t) {
 // Cached; returns nullptr when no ABI mismatch exists (direct fn ptr suffices).
 llvm::Function* Emitter::ensureNullableWideningThunk(
     const sema::MethodSymbol* ifaceMs,
-    const sema::MethodSymbol* implMs)
+    const sema::MethodSymbol* implMs,
+    const std::vector<const sema::TypeRef*>* instArgs)
 {
     // Fetch the implementation's compiled LLVM function.
     auto fIt = methodFns_.find(const_cast<sema::MethodSymbol*>(implMs));
@@ -4843,59 +4844,52 @@ llvm::Function* Emitter::ensureNullableWideningThunk(
     // emitted. fix #10456 (§11.1 / §11.2, v0.361) extends the resolution to
     // a DERIVED generic interface (`D: IDer<int?>`, `IDer<U>: IGet<U>`),
     // where the argument reaches the base interface through the derived
-    // interface's own substitution. Anything not proven (no clause at all,
-    // an open argument, a mixed mismatch) keeps the widening logic below
-    // unchanged.
+    // interface's own substitution. fix #10613 (§11.1 / §11.2, v0.361)
+    // resolves the arguments per INSTANTIATION: a class that reaches the
+    // same interface at TWO concrete instantiations (`D: IDer<int?>,
+    // IDer<string?>`) has one witness per instantiation, and each witness
+    // must be read through its OWN substitution (the nullable carrier for
+    // `int?`, a pointer for `string?`). Anything not proven (no clause at
+    // all, an open argument, a mixed mismatch) keeps the widening logic
+    // below unchanged.
     if (implMs->parent && ifaceMs->parent &&
         !ifaceMs->parent->genericParams.empty()) {
         const sema::TypeSymbol* implCls = implMs->parent;
-        // The interface's type ARGUMENTS as this class reaches it. The
-        // DIRECT clause names the interface itself (`K: IId<int?>`); a
-        // DERIVED one reaches the interface one hop further down
-        // (`D: IDer<int?>`, where `IDer<U>: IGet<U>`), so the direct
-        // lookup finds nothing and the arguments come from the chain.
-        std::vector<const sema::TypeRef*> ifaceArgs;
-        bool haveIfaceArgs = false;
+        const std::vector<std::string_view> ifaceParams =
+            sema::genericParamNames(ifaceMs->parent);
+        // The interface's type ARGUMENTS at the instantiation THIS witness
+        // belongs to. A witness implements ONE instantiation's obligation,
+        // so the erased `T` resolves through that instantiation's
+        // arguments — never through another one the same class also lists.
+        // The candidates, most specific first:
+        //   * `instArgs` — the caller names the instantiation (the
+        //     per-instantiation table of #5115 knows its own substitution);
+        //   * the DIRECT clause (`K: IId<int?>`);
+        //   * the CHAIN walk (`D: IDer<int?>`, `IDer<U>: IGet<U>`), which
+        //     yields every concrete instantiation the class reaches the
+        //     interface at.
+        // Each candidate is proved ON ITS OWN below: the carrier check
+        // (`nullableValueStructTy(sub) == implTy->getParamType(ci)`) rejects
+        // the candidates that do not belong to this witness, so the
+        // substitution that applies is the witness's own.
+        std::vector<std::vector<const sema::TypeRef*>> candidates;
+        if (instArgs && ifaceParams.size() == instArgs->size())
+            candidates.push_back(*instArgs);
         for (std::size_t bi = 0; bi < implCls->baseTypes.size(); ++bi)
             if (implCls->baseTypes[bi] == ifaceMs->parent) {
                 const sema::TypeRef* iref =
                     bi < implCls->baseTypeRefs.size()
                         ? implCls->baseTypeRefs[bi] : nullptr;
-                if (iref) {
-                    ifaceArgs.assign(iref->genericArgs.begin(),
-                                     iref->genericArgs.end());
-                    haveIfaceArgs = true;
-                }
+                if (iref && ifaceParams.size() == iref->genericArgs.size())
+                    candidates.emplace_back(iref->genericArgs.begin(),
+                                            iref->genericArgs.end());
                 break;
             }
-        // fix #10456 (§11.1 / §11.2, v0.361): a DERIVED generic interface
-        // supplies the base interface's argument through its OWN
-        // substitution (`IDer<U>: IGet<U>` at `U := int?` reaches
-        // `IGet<int?>`), so the direct-clause lookup above finds nothing.
-        // The §11.2 widening check below then mistook the erased `T` for a
-        // widening and emitted a thunk that returned the implementation's
-        // `{i8, i32}` carrier from an `i32` function — malformed IR
-        // ("Function return type does not match operand type of return
-        // inst!"). The chain walk (collectConcreteGenericBaseInsts, the
-        // same one findInterfaceImpl reads) gives the CONCRETE
-        // instantiation, so the erased `T` resolves to the substitution
-        // the derived interface supplies.
-        if (!haveIfaceArgs) {
-            std::size_t nInst = 0;
-            for (const auto& inst : collectConcreteGenericBaseInsts(implCls))
-                if (inst.first == ifaceMs->parent) {
-                    ++nInst;
-                    ifaceArgs = inst.second;
-                }
-            // Two or more concrete instantiations of the SAME interface
-            // get their own per-instantiation tables (#5115), and this
-            // function is not told which one it is filling — leave those
-            // to that path.
-            haveIfaceArgs = (nInst == 1);
-        }
-        const std::vector<std::string_view> ifaceParams =
-            sema::genericParamNames(ifaceMs->parent);
-        if (haveIfaceArgs && ifaceParams.size() == ifaceArgs.size()) {
+        for (const auto& inst : collectConcreteGenericBaseInsts(implCls))
+            if (inst.first == ifaceMs->parent &&
+                ifaceParams.size() == inst.second.size())
+                candidates.push_back(inst.second);
+        for (const std::vector<const sema::TypeRef*>& ifaceArgs : candidates) {
             bool allErasedNullableSubst = true;
             for (unsigned ci = 1;
                  ci < ifaceTy->getNumParams() && allErasedNullableSubst; ++ci) {
@@ -6562,8 +6556,21 @@ void Emitter::declareVtables() {
                             if (!impl) continue;  // keep the shared pick
                             auto mit = methodFns_.find(impl);
                             if (mit == methodFns_.end()) continue;
+                            // fix #10613 (§11.1 / §11.2, v0.361): this slot
+                            // is the witness of THIS instantiation, so the
+                            // erased `T` resolves through THIS
+                            // instantiation's arguments (`bargs`) — the
+                            // nullable carrier for `int?`, a pointer for
+                            // `string?`. Without them the §11.2 widening
+                            // check below mistook the erased `T` for a
+                            // widening and emitted a thunk that returned
+                            // the implementation's `{i8, i32}` carrier
+                            // from an `i32` function — malformed IR
+                            // ("Function return type does not match operand
+                            // type of return inst!").
                             if (llvm::Function* thunk =
-                                    ensureNullableWideningThunk(im, impl))
+                                    ensureNullableWideningThunk(im, impl,
+                                                                  &bargs))
                                 instElems[mi] = llvm::cast<llvm::Constant>(thunk);
                             else
                                 instElems[mi] =

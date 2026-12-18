@@ -14515,8 +14515,15 @@ private:
     // access reaches the real source. `es` is the class's own instance event.
     // fix #1139 / §11.2: generate (or return cached) a thunk that adapts the
     // interface ABI (T for each param) to the impl ABI (T? for widened params).
-    llvm::Function* ensureNullableWideningThunk(const sema::MethodSymbol* ifaceMs,
-                                                const sema::MethodSymbol* implMs);
+    // fix #10613 (§11.1 / §11.2, v0.361): `instArgs`, when given, names the
+    // interface's type ARGUMENTS at the instantiation this witness belongs
+    // to — the per-instantiation table of #5115 knows its own substitution,
+    // and the erased `T` must resolve through THAT instantiation (the
+    // nullable carrier for `int?`, a pointer for `string?`), never through
+    // another one the same class also lists.
+    llvm::Function* ensureNullableWideningThunk(
+        const sema::MethodSymbol* ifaceMs, const sema::MethodSymbol* implMs,
+        const std::vector<const sema::TypeRef*>* instArgs = nullptr);
     llvm::Function* emitEventAccessor(const sema::TypeSymbol* cls,
                                       const sema::EventSymbol* es);
 
