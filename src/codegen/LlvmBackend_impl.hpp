@@ -4175,6 +4175,13 @@ private:
         // envdtor's own two content branches, so the suppressed release and this
         // deferred one agree by construction.
         bool capturedCellContentString = false;
+        // fix #10752 (§27.5 / §8.6 / §28.9, v0.361): the entry above releases a
+        // §8.6 BOX — the envdtor's own third content branch (`emitObjectSlotBoxOp`,
+        // which tells a box from a class instance / string / function value at RUN
+        // TIME, so only a box is released). True when the capture's content is a
+        // box; the two flags above are then both false (a box capture is neither
+        // a `string` nor a function-typed one — §28.9's second entry).
+        bool capturedCellContentBox = false;
         // fix #9696 (§28.9, §27.5, v0.360): the PRE-BOXING alloca of the
         // captured local, the one the capture site's `boxLocalSlot` read the
         // value out of. The cell holder (`slot`) stays null on every path that

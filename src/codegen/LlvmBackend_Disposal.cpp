@@ -13599,6 +13599,20 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
         // Nulling the cell slot afterwards keeps a re-entered guarded cell (a
         // case arm inside a loop) from releasing the same value twice.
         if (it->capturedCellContentRelease) {
+            // fix #10752 (§27.5 / §8.6 / §28.9, v0.361): the three content
+            // kinds this entry can release — a §8.6 BOX (the env destructor's
+            // own third branch: `emitObjectSlotBoxOp` tells a box from a class
+            // instance / string / function value at RUN TIME and releases ONLY
+            // a box, because a write may have left any of them in the cell),
+            // a non-nullable `string`, or a function value.
+            auto releaseContent = [&](llvm::Value* v) {
+                if (it->capturedCellContentBox)
+                    emitObjectSlotBoxOp(v, /*retain=*/false);
+                else if (it->capturedCellContentString)
+                    emitStringRelease(v);
+                else
+                    emitClosureRelease(v);
+            };
             // fix #9696 (§28.9, §27.5, v0.360): registered at the declaration
             // and not yet boxed - no capture site has been lowered, so the
             // local's one reference sits in its own slot.
@@ -13608,8 +13622,7 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
                     builder_.CreateLoad(ptrTy(), it->slot, "cellcnt.pend.val");
                 // fix #9740 / #9747: the closure twin releases its function
                 // value (null-safe) where the string twin releases its string.
-                if (it->capturedCellContentString) emitStringRelease(own);
-                else emitClosureRelease(own);
+                releaseContent(own);
                 builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()),
                                      it->slot);
                 continue;
@@ -13634,8 +13647,7 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             builder_.SetInsertPoint(doBB);
             llvm::Value* content =
                 builder_.CreateLoad(ptrTy(), cell, "cellcnt.val");
-            if (it->capturedCellContentString) emitStringRelease(content);
-            else emitClosureRelease(content);
+            releaseContent(content);
             builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), cell);
             // fix #9717: see `nullPreBoxedSlotAfterContentRelease`.
             if (it->nullPreBoxedSlotAfterContentRelease)
@@ -13646,8 +13658,7 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
                 builder_.SetInsertPoint(noCellBB);
                 llvm::Value* own = builder_.CreateLoad(
                     ptrTy(), it->capturedCellFallbackSlot, "cellcnt.fb.val");
-                if (it->capturedCellContentString) emitStringRelease(own);
-                else emitClosureRelease(own);
+                releaseContent(own);
                 builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()),
                                      it->capturedCellFallbackSlot);
                 builder_.CreateBr(contBB);

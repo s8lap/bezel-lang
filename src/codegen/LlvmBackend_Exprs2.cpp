@@ -4634,6 +4634,15 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         // the env destructor both read, so the release this block defers and
         // the release the env destructor performs cannot disagree.
         const bool contentIsClosure = ce.closureContent;
+        // fix #10752 (§27.5 / §8.6 / §28.9, v0.361): the captured content is a
+        // §8.6 BOX — the env destructor's THIRD content branch
+        // (`ce.releaseBoxInEnvdtor`, armed above for a +1-box-producer local
+        // this env holds). A box capture is neither a `string` nor a
+        // function-typed one (§28.9's second entry), so it needs its own
+        // answer here: the same question the two flags above answer, asked
+        // through the one flag that already says "the env destructor releases
+        // this capture's content".
+        const bool contentIsBox = ce.releaseBoxInEnvdtor;
         // fix #3778 (§27.5 / §28.9, v0.286): widen the #3752 gate's
         // `declaredShallower` conjunct with `inArgumentLambda_` so a
         // CAPTURING CLOSURE PASSED AS AN ARGUMENT also triggers the
@@ -4791,11 +4800,42 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             emitStringRetain(str);
             contentDeferredToOwner = true;
         }
-        if ((contentIsString || (contentIsClosure && !protoUniformFn())) &&
+        // fix #10752 (§27.5 / §8.6 / §28.9, v0.361): a §8.6 BOX capture joins
+        // the two content kinds the deferral above already serves. The env
+        // destructor's box release fires when the ENV dies — and an env may die
+        // while the captured local is still live: the capturer overwritten
+        // (`f := lambda() => do end;`, the #9736 arm) or the capture in a
+        // strictly deeper scope (the #3752 arm). The env destructor then frees
+        // the box the local still holds, and every later read of it is a
+        // use-after-free (MEASURED on the base, the issue's own repro:
+        // "Invalid read of size 8 ... free'd by bz_box_release ... by
+        // bz$lam$0$envdtor", valgrind; the ASan build reads 0 instead of 4).
+        //
+        // The repair is the one the `string` / closure captures already have:
+        // suppress the early env-destructor release and register ONE release
+        // in the OWNER's scope — the scope where the local actually dies. The
+        // accounting is exact: a box capture TRANSFERS the producer's single +1
+        // into the cell (the local's own scope-end release is suppressed by
+        // BoxEscapeWalker), so the owner's scope gives that one reference back
+        // — once, at the scope end, after every env that could read the value
+        // is dead (cellFreeEligible_ proves every env non-escaping).
+        if ((contentIsString || (contentIsClosure && !protoUniformFn()) ||
+             contentIsBox) &&
             !capturedLocalKeptWithoutReference && !borrowedPatternString &&
             !alreadyBoxed && !isForVar && declScopeDepth > 0 &&
             currentFn_ == cellFreeEligibleFn_ &&
             cellFreeEligible_.count(static_cast<const void*>(decl)) &&
+            // fix #10752 (§22.4 / §27.5 / §28.9, v0.361): an inline `out`
+            // recipient is declined for a BOX: the `while`-condition break
+            // machinery that restores such a recipient's content after the
+            // deferred release (LlvmBackend_Stmts.cpp's `restoreAfter`) keeps
+            // the content's kind in a `bool` (a `string` or a function value),
+            // so a box entry there would be retained as a closure — a
+            // refcount written at the wrong offset. The base's behaviour
+            // stands for that shape (the env destructor releases the box, the
+            // early free the issue reports), and no string or closure capture
+            // is affected.
+            !(contentIsBox && inlineOutVarSlots_.count(slot)) &&
             ((declaredShallower || inArgumentLambda_) ||
              // fix #9736 (§27.5 / §28.9, v0.360): a capturer a write can
              // release before the frame ends (overwritableCapturerLambdas_).
@@ -4848,6 +4888,12 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                     Disposal dcr{newSlot, nullptr};
                     dcr.capturedCellContentRelease = true;
                     dcr.capturedCellContentString = contentIsString;
+                    // fix #10752 (§27.5 / §8.6 / §28.9, v0.361): the box
+                    // capture's release — the env destructor's own box branch
+                    // (`emitObjectSlotBoxOp`, which releases only a §8.6 box),
+                    // so the suppressed release and this deferred one agree by
+                    // construction.
+                    dcr.capturedCellContentBox = contentIsBox;
                     // fix #9696 (§28.9, §27.5, v0.360): a path that never ran
                     // this capture site leaves the holder null and the value
                     // in the pre-boxing slot, which nothing else releases.
