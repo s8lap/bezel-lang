@@ -14439,6 +14439,129 @@ void ExprTC::checkGenericMethodConstraints(
     }
 }
 
+namespace {
+
+// fix #10731 (stdlib §7.3 / §7.4, §26.5 rule 2, v0.363): the CLOSED member
+// surface of the System.IO built-in static classes — `File` (stdlib §7.3),
+// `Directory` and `Path` (stdlib §7.4).
+//
+// stdlib §7.3 declares `public static class File` and stdlib §7.4 declares
+// `public static class Directory` and `public static class Path`; each
+// listing is a FIXED list of static methods and nothing else. §26.5 rule 2
+// (v0.363): "Through a type name (§2.7 rule 1) the chain resolves against
+// the type's nested types, enum constants and static members, declared or
+// inherited — and a call or read `T.M` that none of them supplies names no
+// member and is the same compile error". A name outside the listing is
+// therefore no member of the class, and the class's surface is CLOSED.
+//
+// THE TABLE IS ONE, read by BOTH spellings that must answer alike (§7.5
+// rule 2's discipline — "`x?.M` resolves `M` as `x.M` does"):
+//   * the CALL spelling (`Path.Nope()`) — the call layer's static-surface
+//     table in `typeCall` below;
+//   * the READ spelling (`var f := Path.Nope;`, `Path.Nope.A()`) — the gate
+//     in `resolveMemberAccess` below.
+//
+// Before this table only the CALL spelling was refused: the READ spelling
+// reached no refusal at all, so `Path.Nope.A()` was ADMITTED, the statement
+// emitted NOTHING (the #3079 "failed to lower" warning) and the program
+// exited 0 — a silently wrong program (issue #10731). The two spellings of
+// ONE member must not disagree about whether the member EXISTS, so they
+// read ONE table and quote ONE sentence.
+//
+// The member lists are the stdlib declaration blocks transcribed member by
+// member (every `public static method <Name>` under the block's head; the
+// `WriteAllBytes` overload pair is ONE name). The `surface` text is the
+// signature list the refusal quotes — it is what the reader sees of the
+// members that DO exist.
+struct SystemIoStaticSurface {
+    std::string_view head;
+    std::string_view surface;
+    std::string_view stdlibSection;
+    std::initializer_list<std::string_view> members;
+};
+
+const SystemIoStaticSurface kSystemIoStaticSurfaces[] = {
+    // §7.3 File — 12 static methods (4 async, 8 sync).
+    {"File",
+     "ReadAllText(path), ReadAllBytes(path), ReadAllLines(path), "
+     "ReadAllTextAsync(path, token := CancellationToken.None), "
+     "WriteAllText(path, contents), WriteAllBytes(path, "
+     "Array<byte>|ReadOnlySpan<byte>), "
+     "WriteAllLines(path, IEnumerable<string>), "
+     "WriteAllTextAsync(path, contents, token := CancellationToken.None), "
+     "Exists(path), Delete(path), Copy(source, destination, overwrite), "
+     "Move(source, destination)",
+     "7.3",
+     {"ReadAllText", "ReadAllTextAsync", "WriteAllText",
+      "WriteAllTextAsync", "ReadAllBytes", "WriteAllBytes",
+      "ReadAllLines", "WriteAllLines", "Exists", "Delete",
+      "Copy", "Move"}},
+    // §7.4 Directory — 5 method names (Delete is two arities; one entry
+    // covers both).
+    {"Directory",
+     "Exists(path), CreateDirectory(path), Delete(path), "
+     "Delete(path, recursive), GetFiles(path), GetDirectories(path)",
+     "7.4",
+     {"Exists", "CreateDirectory", "Delete", "GetFiles",
+      "GetDirectories"}},
+    // §7.4 Path — 6 methods, all returning string.
+    {"Path",
+     "Combine(a, b), GetFileName(path), GetExtension(path), "
+     "GetFileNameWithoutExtension(path), GetDirectoryName(path), "
+     "GetFullPath(path)",
+     "7.4",
+     {"Combine", "GetFileName", "GetExtension",
+      "GetFileNameWithoutExtension", "GetDirectoryName", "GetFullPath"}},
+};
+
+// The row for the System.IO built-in static class `head`, or nullptr when
+// `head` is not one of the three.
+const SystemIoStaticSurface* systemIoStaticSurfaceOf(std::string_view head) {
+    for (const auto& s : kSystemIoStaticSurfaces)
+        if (s.head == head) return &s;
+    return nullptr;
+}
+
+// Does the class DECLARE the member `mbr`? The ASYNC `File` members are in
+// the table: stdlib §7.3 declares `ReadAllTextAsync` and `WriteAllTextAsync`,
+// so they ARE members of the class and the compiler must not refuse them
+// (they lower on their own path).
+bool systemIoStaticSurfaceDeclares(const SystemIoStaticSurface& s,
+                                   std::string_view mbr) {
+    for (std::string_view n : s.members)
+        if (n == mbr) return true;
+    return false;
+}
+
+// The INHERITED static a static class carries.
+//
+// §11.7 (v0.363), on a static class: "Having no instances, a static class
+// carries none of `Object`'s instance surface, so §12.2's rule for `Object`'s
+// three names does not reach it ... `Object`'s static `ReferenceEquals`
+// (§8.1) is inherited by a static class as by every class."
+//
+// So `ReferenceEquals` IS a member of `File` / `Directory` / `Path`, and the
+// refusal must not claim it is not one. The instance surface (`ToString`,
+// `Equals`, `GetHashCode`, `GetType`) is NOT inherited — §11.7 says a static
+// class "carries none of `Object`'s instance surface" — so those names name
+// no member of a static class either, and the refusal stands for them (the
+// same verdict every other built-in static class already gives: `Math`,
+// `Console`, `Environment`, `Task`, `Guid`).
+bool systemIoStaticSurfaceInherits(std::string_view mbr) {
+    return mbr == "ReferenceEquals";
+}
+
+// The refusal sentence — ONE text for both spellings, so the CALL form and
+// the READ form of one member cannot disagree about whether it exists.
+std::string systemIoStaticNoMemberMessage(const SystemIoStaticSurface& s,
+                                           std::string_view mbr) {
+    return "no member `" + std::string(mbr) + "` on `" + std::string(s.head) +
+           "`; documented surface: " + std::string(s.surface) + " (stdlib §" +
+           std::string(s.stdlibSection) + ")";
+}
+
+}  // namespace
+
 void ExprTC::typeCall(const ast::CallExpr& ce) {
     if (!ce.callee) return;
     // §22.16 (v0.250, #3038): `old(E)` — the callee is the contextual
@@ -28085,41 +28208,14 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         std::string_view stdlibSection;
                     };
                     static const StaticSurface kStaticSurfaces[] = {
-                        // §7.3 File — 12 static methods (4 async, 8 sync).
-                        {"File",
-                         {"ReadAllText", "ReadAllTextAsync", "WriteAllText",
-                          "WriteAllTextAsync", "ReadAllBytes", "WriteAllBytes",
-                          "ReadAllLines", "WriteAllLines", "Exists", "Delete",
-                          "Copy", "Move"},
-                         "ReadAllText(path), ReadAllBytes(path), "
-                         "ReadAllLines(path), "
-                         "ReadAllTextAsync(path, token := CancellationToken.None), "
-                         "WriteAllText(path, contents), WriteAllBytes(path, "
-                         "Array<byte>|ReadOnlySpan<byte>), "
-                         "WriteAllLines(path, IEnumerable<string>), "
-                         "WriteAllTextAsync(path, contents, "
-                         "token := CancellationToken.None), "
-                         "Exists(path), Delete(path), Copy(source, "
-                         "destination, overwrite), Move(source, destination)",
-                         "7.3"},
-                        // §7.4 Directory — 5 method names (Delete is two
-                        // arities; one entry covers both).
-                        {"Directory",
-                         {"Exists", "CreateDirectory", "Delete", "GetFiles",
-                          "GetDirectories"},
-                         "Exists(path), CreateDirectory(path), Delete(path), "
-                         "Delete(path, recursive), GetFiles(path), "
-                         "GetDirectories(path)",
-                         "7.4"},
-                        // §7.4 Path — 6 methods, all returning string.
-                        {"Path",
-                         {"Combine", "GetFileName", "GetExtension",
-                          "GetFileNameWithoutExtension", "GetDirectoryName",
-                          "GetFullPath"},
-                         "Combine(a, b), GetFileName(path), GetExtension(path), "
-                         "GetFileNameWithoutExtension(path), "
-                         "GetDirectoryName(path), GetFullPath(path)",
-                         "7.4"},
+                        // fix #10731 (stdlib §7.3 / §7.4, §26.5 rule 2,
+                        // v0.363): the System.IO rows (`File`, `Directory`,
+                        // `Path`) moved OUT of this table into the shared
+                        // `kSystemIoStaticSurfaces` above, so the CALL
+                        // spelling (here) and the READ spelling (the gate in
+                        // `resolveMemberAccess`) answer ONE member the SAME
+                        // way and quote the SAME sentence. The rows' text is
+                        // unchanged.
                         // §8.2 Debug — 3 static methods (Assert has two
                         // arities), all unit-returning.
                         {"Debug",
@@ -28286,29 +28382,47 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         bool isBuiltinStatic =
                             tgtSym && tgtSym->decl == nullptr;
                         if (isBuiltinStatic) {
-                            for (const auto& s : kStaticSurfaces) {
-                                if (colName != s.colName) continue;
-                                bool known = false;
-                                for (auto km : s.members) {
-                                    if (m == km) { known = true; break; }
-                                }
-                                if (!known) {
+                            // fix #10731 (stdlib §7.3 / §7.4, §26.5 rule 2,
+                            // v0.363): the System.IO static classes' surface
+                            // is the SHARED table (`kSystemIoStaticSurfaces`),
+                            // so the CALL spelling and the READ spelling
+                            // (the gate in `resolveMemberAccess`) cannot
+                            // disagree about one member. The sentence is the
+                            // same one the rows used to carry here, byte for
+                            // byte.
+                            if (const auto* sysIo =
+                                    systemIoStaticSurfaceOf(colName)) {
+                                if (!systemIoStaticSurfaceDeclares(*sysIo, m)) {
                                     ctx_.diagnostics().report(
                                         Severity::Error, ce.span.begin,
-                                        std::string("no member `") +
-                                            std::string(m) +
-                                        "` on `" + std::string(s.colName) +
-                                        "`; documented surface: " +
-                                        std::string(s.surface) +
-                                        " (stdlib §" +
-                                        std::string(s.stdlibSection) + ")");
+                                        systemIoStaticNoMemberMessage(*sysIo,
+                                                                      m));
                                 }
-                                // Only one StaticSurface row matches
-                                // per receiver — stop scanning after
-                                // the match (the loop above already
-                                // skips rows whose colName doesn't
-                                // match).
-                                break;
+                            } else {
+                                for (const auto& s : kStaticSurfaces) {
+                                    if (colName != s.colName) continue;
+                                    bool known = false;
+                                    for (auto km : s.members) {
+                                        if (m == km) { known = true; break; }
+                                    }
+                                    if (!known) {
+                                        ctx_.diagnostics().report(
+                                            Severity::Error, ce.span.begin,
+                                            std::string("no member `") +
+                                                std::string(m) +
+                                            "` on `" + std::string(s.colName) +
+                                            "`; documented surface: " +
+                                            std::string(s.surface) +
+                                            " (stdlib §" +
+                                            std::string(s.stdlibSection) + ")");
+                                    }
+                                    // Only one StaticSurface row matches
+                                    // per receiver — stop scanning after
+                                    // the match (the loop above already
+                                    // skips rows whose colName doesn't
+                                    // match).
+                                    break;
+                                }
                             }
                         }
                     }
@@ -52500,6 +52614,63 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                     "an already-completed task" +
                     taskAliasNote + qualifierNote);
                 return;
+            }
+        }
+    }
+    // fix #10731 (stdlib §7.3 / §7.4, §26.5 rule 2, v0.363): an unknown
+    // member over one of the System.IO built-in STATIC classes — `File`
+    // (stdlib §7.3), `Directory` and `Path` (stdlib §7.4) — names no member
+    // of the class and is the same compile error the CALL spelling already
+    // drew.
+    //
+    // §26.5 rule 2 (v0.363): "Through a type name (§2.7 rule 1) the chain
+    // resolves against the type's nested types, enum constants and static
+    // members, declared or inherited — and a call or read `T.M` that none of
+    // them supplies names no member and is the same compile error". Each of
+    // the three classes declares a FIXED list of static methods — the shared
+    // `kSystemIoStaticSurfaces` table, transcribed from the stdlib
+    // declaration blocks — so a name outside it is no member of the class.
+    //
+    // THE HOLE (issue #10731, MEASURED on the base `r30-c1`). The CALL
+    // spelling (`Path.Nope()`) was refused by the call layer's
+    // static-surface table; the READ spelling (`var f := Path.Nope;`, and
+    // the issue's own `Path.Nope.A()`) reached NO refusal at all — the
+    // access was left untyped, codegen's #3079 degradation dropped the whole
+    // statement ("the argument of this `Console.WriteLine` failed to lower
+    // to a value"), and the program printed NOTHING and exited 0. §26.5
+    // rule 2 makes the two spellings ONE question, and §7.5 rule 2's
+    // discipline ("`x?.M` resolves `M` as `x.M` does") is the same: they
+    // must answer alike.
+    //
+    // THE CALL SPELLING IS LEFT TO THE CALL LAYER (the `Task` gate above
+    // does the same): this gate skips a call callee (`&ma ==
+    // calleeOfCallCtx_`), so the call layer's own — richer — diagnostic
+    // stands alone and no program draws one member's refusal twice.
+    //
+    // THE BUILTIN-ONLY GATE (mirroring #3024's `isBuiltinStatic` gate and
+    // the `Task` gate's POINTER IDENTITY — not `decl == nullptr`, which an
+    // IMPORTED user type also carries): the receiver must carry the
+    // BUILT-IN's own synthetic TypeSymbol. A user class named `Path`
+    // (§11.3 — a user type may share a builtin's name) carries its own
+    // TypeSymbol, local or imported, so it is not the built-in and its own
+    // member lookup answers.
+    if (ma.target && &ma != calleeOfCallCtx_) {
+        if (auto* sid =
+                dynamic_cast<const ast::IdentifierExpr*>(ma.target.get())) {
+            if (const auto* surface = systemIoStaticSurfaceOf(sid->name)) {
+                TypeSymbol* sym =
+                    dynamic_cast<TypeSymbol*>(ctx_.exprSymbol(*sid));
+                if (sym == ctx_.builtinClassSym(surface->head) &&
+                    !systemIoStaticSurfaceDeclares(*surface, ma.member) &&
+                    !systemIoStaticSurfaceInherits(ma.member)) {
+                    auto loc = ma.span.begin;
+                    if (loc.line == 0 && ma.target)
+                        loc = ma.target->span.begin;
+                    ctx_.diagnostics().report(
+                        Severity::Error, loc,
+                        systemIoStaticNoMemberMessage(*surface, ma.member));
+                    return;
+                }
             }
         }
     }
