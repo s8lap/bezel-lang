@@ -2,6 +2,7 @@
 #include "codegen/LlvmBackend_ExtHeadThis.hpp"  // fix #10151: the ONE `this`-in-extension-body receiver type (§26.4 positional head binding)
 #include "codegen/LlvmBackend_Console.hpp"  // fix #10608: the ONE built-in console-stream property-read classifier (the `Object` view)
 #include "sema/GenericParams.hpp"  // fix #3143: the ONE both-sources generic-param walk (§14.1/§12.9/§2.5)
+#include "sema/TypeSpelling.hpp"  // fix #10661: the refusal names the argument's and the formal's type
 
 namespace bezel::codegen {
 
@@ -6351,7 +6352,8 @@ void Emitter::stampErasedDisposalRecord(llvm::Value* h,
 // only a box codegen knows is uniquely held is freed — never a class instance
 // (a class coerced to Object keeps its bare pointer and never reaches boxValue),
 // and an escaping box is conservatively LEFT leaked rather than double-freed.
-llvm::Value* Emitter::boxValue(llvm::Value* value, const sema::TypeRef* srcTy) {
+llvm::Value* Emitter::boxValue(llvm::Value* value, const sema::TypeRef* srcTy,
+                               ImportedCalleeBox* imported) {
     if (!value || !srcTy) return value;
     // A nullable value type: strip the wrapper (§8.6). null → null Object;
     // non-null → box the underlying value. The lowered value is the tagged
@@ -6403,6 +6405,18 @@ llvm::Value* Emitter::boxValue(llvm::Value* value, const sema::TypeRef* srcTy) {
         }
     }
     if (!vt) return value;  // no descriptor (e.g. unsupported value kind)
+    // fix #10661 (§8.6 / §2.8.3 rule 4, v0.362): a box that crosses into an
+    // IMPORTED callee carries the vtable that callee can recognise — and a
+    // source type that has none is not boxed at all (the caller reports it).
+    // Decided HERE, where a box is certain to be minted, so nothing is
+    // refused that was not about to be boxed.
+    if (imported) {
+        vt = importedCalleeBoxVtable(srcTy, vt);
+        if (!vt) {
+            imported->refused = true;
+            return value;
+        }
+    }
 
     llvm::Value* hasValue = nullptr;
     llvm::Value* payload = value;
@@ -6532,7 +6546,8 @@ static bool isUserInterfaceTargetTy(const sema::TypeRef* t) {
 // reference-type Object path (a class pointer coerced to Object stays a bare
 // pointer) is preserved by only boxing boxable VALUE sources.
 llvm::Value* Emitter::boxForTarget(llvm::Value* v, const sema::TypeRef* declTy,
-                                   const ast::Expr* init) {
+                                   const ast::Expr* init,
+                                   ImportedCalleeBox* imported) {
     // ⚠ MERGE NOTE (#2901 + #2915): the opening guard deliberately does NOT
     // test `!v`. #2915 needs a null `v` to reach the unit rescue below (unit
     // lowers to LLVM `void`, so `lowerExpr` returns nullptr for `()`), and that
@@ -6807,7 +6822,125 @@ llvm::Value* Emitter::boxForTarget(llvm::Value* v, const sema::TypeRef* declTy,
     // The lowered value must be a scalar/struct (a value), not already a ptr
     // (which would mean it was lowered as a reference — leave it alone).
     if (v->getType()->isPointerTy() && !isNullableValueTy(srcTy)) return v;
-    return boxValue(v, srcTy);
+    return boxValue(v, srcTy, imported);
+}
+
+
+// fix #10661 (§8.6 *Boxing of values* / §2.8.3 rule 4, v0.362): the vtable a
+// §8.6 box must carry to cross into an IMPORTED callee — see the declaration.
+//
+// The runtime recognises a vtable of ANY module of the program (the
+// program-wide vtable index, #10219 / #10261), so the question left is the
+// box's IDENTITY in the callee's module: its type tests compare the box's
+// descriptor chain against the descriptors THAT module names, and `Equals`
+// on two boxes of one type must see one vtable.
+llvm::GlobalVariable* Emitter::importedCalleeBoxVtable(
+        const sema::TypeRef* srcTy, llvm::GlobalVariable* ownVt) {
+    if (!srcTy || !ownVt) return nullptr;
+    using K = sema::TypeRef::Kind;
+    // §8.6: "The nullable wrapper is stripped during boxing" — the box's
+    // identity is the non-nullable type's.
+    sema::TypeRef bare = *srcTy;
+    bare.nullable = false;
+    // `pvt$<nm>` / `pvtvb$<nm>`: linkonce_odr, one address program-wide.
+    if (valueBuiltinBoxName(&bare)) return ownVt;
+    if (bare.kind == K::Primitive) return ownVt;
+    // `Range<T>` (a Named kind with a builtin declaration), an inline array,
+    // a span and the unit value box with a vtable and a descriptor minted on
+    // demand PER MODULE, and the callee can name every one of those types.
+    if (bare.kind != K::Named || !bare.declaration || rangeBoxable(&bare))
+        return nullptr;
+    const sema::TypeSymbol* ts = bare.declaration;
+    if (ts->kind != ast::TypeDeclKind::Record &&
+        ts->kind != ast::TypeDeclKind::Enum &&
+        ts->kind != ast::TypeDeclKind::Choice)
+        return nullptr;
+    // A type THIS module declares: no module compiled before this one can
+    // name it, so the callee reaches the box only through the box's own
+    // vtable slots and descriptor chain — the same footing a class instance
+    // this module declares already crosses on.
+    if (!ctx_.isImported(ts)) return ownVt;
+    // An IMPORTED type: this module's own box vtable for it is an internal
+    // copy. The exporter's is exported, and declared here (declareVtables),
+    // for a public non-generic record/enum only (#2797's gate).
+    if (ts->kind == ast::TypeDeclKind::Choice ||
+        ts->visibility != ast::Visibility::Public ||
+        !ts->genericParams.empty())
+        return nullptr;
+    llvm::GlobalVariable* exported =
+        module_->getNamedGlobal("bvt$box$" + mangledTypeName(ts));
+    return exported && exported->isDeclaration() ? exported : nullptr;
+}
+
+
+llvm::Value* Emitter::boxValueArgForImportedFormal(
+        llvm::Value* v, const sema::TypeRef* formalTy, const ast::Expr* arg) {
+    if (!v || !formalTy || !arg) return v;
+    // A value that already is a pointer is what this path always passed: a
+    // class instance, a string, a function value, a nullable reference, an
+    // enumerable an earlier conversion wrapped. Untouched.
+    if (v->getType()->isPointerTy()) return v;
+    // The WRITTEN formal decides. A type-parameter formal is not resolved
+    // here: the imported arm lowers its arguments before the callee's own
+    // substitution is installed, so a name could resolve through the
+    // CALLER's binding of a like-named parameter.
+    if (!isObjectOrInterfaceTarget(formalTy)) return v;
+    const sema::TypeRef* argTy = ctx_.exprType(*arg);
+    // §16.3: a `Range<T>` at an `IEnumerable<T>` formal is converted by its
+    // own rule (the owning enumerator, with its disposal — #6998), never by
+    // §8.6's box.
+    if (argTy && isRangeToIEnumerableCoercion(argTy, formalTy)) return v;
+    ImportedCalleeBox imported;
+    // Nothing discharges this box (see the declaration), so the mint must not
+    // be left where a later argument-box consumer would adopt it.
+    llvm::Value* savedBoxMint = lastBoxMint_;
+    lastBoxMint_ = nullptr;
+    llvm::Value* boxed = boxForTarget(v, formalTy, arg, &imported);
+    lastBoxMint_ = savedBoxMint;
+    if (!imported.refused && boxed && boxed->getType()->isPointerTy())
+        return boxed;
+    // Refused above, or a value §8.6's helper has no box for at all: either
+    // way the callee's reference parameter cannot take what is left, and the
+    // call would be malformed IR. Say so at the argument.
+    ctx_.diagnostics().report(
+        Severity::Error, arg->span.begin,
+        "passing " +
+            (argTy ? "a `" + sema::spellTypeRefWithArgs(argTy) + "` value"
+                   : std::string("this value")) +
+            " to the `" + sema::spellTypeRefWithArgs(formalTy) +
+            "` parameter of an imported member is not yet supported: the "
+            "argument has to be boxed there (§8.6), and this module cannot "
+            "mint a box of that type the declaring module would recognise "
+            "(§2.8.3 rule 4)");
+    return llvm::ConstantPointerNull::get(ptrTy());
+}
+
+
+void Emitter::boxValueArgsForImportedCallee(
+        sema::MethodSymbol* ms, std::vector<llvm::Value*>& args,
+        const std::vector<const ast::Expr*>* argExprs) {
+    if (!ms || !argExprs || !ctx_.hasImports() || !ctx_.isImported(ms))
+        return;
+    const std::size_t off = isStaticMethod(ms) ? 0u : 1u;
+    if (args.size() != off + ms->params.size()) return;
+    // Where the callee's own declaration is at hand (a direct call), ITS
+    // parameter type decides: only a pointer parameter handed a non-pointer
+    // value is boxed — the very call the verifier refused. A dispatched call
+    // (no declaration here) goes by the formal alone.
+    llvm::FunctionType* fnTy = nullptr;
+    if (auto it = methodFns_.find(ms);
+        it != methodFns_.end() && it->second)
+        fnTy = it->second->getFunctionType();
+    if (fnTy && fnTy->getNumParams() != args.size()) return;
+    for (std::size_t ai = off; ai < args.size(); ++ai) {
+        if (ai >= argExprs->size() || !(*argExprs)[ai]) continue;
+        if (!args[ai] || args[ai]->getType()->isPointerTy()) continue;
+        if (fnTy && !fnTy->getParamType(ai)->isPointerTy()) continue;
+        auto* ps = dynamic_cast<sema::ParameterSymbol*>(ms->params[ai - off]);
+        if (!ps || isByRefMod(ps->modifier)) continue;
+        args[ai] = boxValueArgForImportedFormal(args[ai], ps->resolvedDeclType,
+                                                (*argExprs)[ai]);
+    }
 }
 
 

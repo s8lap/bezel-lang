@@ -28445,6 +28445,14 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
     // fix #6779: consume the call expression lowerCall recorded (if any).
     const ast::CallExpr* callExpr = pendingMethodCallExpr_;
     pendingMethodCallExpr_ = nullptr;
+    // fix #10661 (§8.6 *Boxing of values* / §2.8.3 rule 4, v0.362): the
+    // IMPORTED callee's §8.6 argument boxing. An imported member's argument
+    // list is hand-built by the caller (#1221: no reconstructed AST, so
+    // buildOrderedArgs — and its `boxForTarget` — never ran), and a VALUE at
+    // an `Object`/interface formal reached the call raw: malformed IR. Every
+    // argument is evaluated and every other conversion applied by now, so the
+    // box is the last thing between the arguments and the call.
+    boxValueArgsForImportedCallee(ms, args, argExprs);
     // fix #4963 (§5.1 `S → T → T?` / §14.1, v0.307): under an active generic
     // substitution a formal declared `T?` (or a bare `T` bound to a nullable
     // value type, #4830 case C) is not a nullable value type until it is

@@ -16563,7 +16563,18 @@ private:
     // nullable value type whose source is null boxes to a null pointer (§8.6
     // Nullable value-type boxing). Returns `value` unchanged when it is not a
     // boxable value (already a reference) or when no descriptor is available.
-    llvm::Value* boxValue(llvm::Value* value, const sema::TypeRef* srcTy);
+    //
+    // fix #10661 (§8.6 / §2.8.3 rule 4, v0.362): `imported`, when non-null,
+    // says the box is an argument of an IMPORTED callee. Its vtable is then
+    // chosen by `importedCalleeBoxVtable`; a source type that has none is NOT
+    // boxed — `value` comes back unchanged with `imported->refused` set, and
+    // the caller reports it. Null (the default, every other site) changes
+    // nothing.
+    struct ImportedCalleeBox {
+        bool refused = false;
+    };
+    llvm::Value* boxValue(llvm::Value* value, const sema::TypeRef* srcTy,
+                          ImportedCalleeBox* imported = nullptr);
 
     // fix #2952 (§8.6 / §28.9 / §28.3, v0.240): a §8.6 box MINTED for an
     // ARGUMENT position (`Take(rb)` where `Take(v: IArea)`) is a §28.3 unbound
@@ -16881,8 +16892,55 @@ private:
     // location of type `declTy`, box `v` if the location is Object/interface
     // and the source expression is a value type. Returns the (possibly boxed)
     // value; a no-op for reference sources and non-Object targets.
+    // `imported` (fix #10661) is handed to `boxValue` unchanged.
     llvm::Value* boxForTarget(llvm::Value* v, const sema::TypeRef* declTy,
-                              const ast::Expr* init);
+                              const ast::Expr* init,
+                              ImportedCalleeBox* imported = nullptr);
+
+    // fix #10661 (§8.6 *Boxing of values* / §2.8.3 rule 4, v0.362): the §8.6
+    // boxing of an IMPORTED callee's arguments. An imported member has no
+    // reconstructed AST (#1221), so its argument list is hand-built and never
+    // went through buildOrderedArgs' `boxForTarget`: a VALUE at an
+    // `Object`/interface formal reached the callee's pointer parameter raw
+    // (malformed IR — the compile aborted in the verifier).
+    //
+    // `importedCalleeBoxVtable` — the vtable such a box must carry, or null
+    // when the source type has none. §8.6's box is identified by its vtable
+    // (word 0) and by the descriptor chain behind it, and §2.8.3 rule 4 makes
+    // the type's identity program-wide, so the box has to answer in the
+    // CALLEE's module exactly what it answers here:
+    //   * a primitive / value builtin — `ownVt` (one address program-wide);
+    //   * a record, enum or choice THIS module declares — `ownVt` (the callee
+    //     cannot name the type, so every answer goes through the box's own
+    //     vtable and descriptors);
+    //   * an IMPORTED public non-generic record/enum — the EXPORTER's exported
+    //     `bvt$box$<module>.<Type>` (#2797), the vtable the exporter's own
+    //     boxes carry; this module's copy for an imported type is internal;
+    //   * anything else (an imported generic record or choice, `Range<T>`, an
+    //     inline array, a span, the unit value) — null: its vtable and
+    //     descriptor are minted per module, so the callee's type test on the
+    //     box would answer for a different identity.
+    llvm::GlobalVariable* importedCalleeBoxVtable(const sema::TypeRef* srcTy,
+                                                  llvm::GlobalVariable* ownVt);
+    // ONE argument: returns `v` boxed for the imported formal `formalTy`, or
+    // `v` itself when no box applies — a value that already is a pointer
+    // (every shape that lowered before this fix), a formal that is not a
+    // written `Object`/interface, and a `Range<T>` at an `IEnumerable<T>`
+    // formal, which §16.3's own conversion owns (#6998). When the source type
+    // has no vtable the callee could recognise it reports the refusal, naming
+    // the argument's type and the formal's, and returns a null reference so
+    // the emitted call stays well-formed. The box is not released after the
+    // call (the callee's body is not visible here, so nothing proves it does
+    // not keep the reference): a leak of the box, never a dangling one.
+    llvm::Value* boxValueArgForImportedFormal(llvm::Value* v,
+                                              const sema::TypeRef* formalTy,
+                                              const ast::Expr* arg);
+    // The whole list of an imported METHOD (`emitMethodCall`); `args` and
+    // `argExprs` are index-aligned, receiver slot included. A no-op for a
+    // callee this module compiles.
+    void boxValueArgsForImportedCallee(
+        sema::MethodSymbol* ms, std::vector<llvm::Value*>& args,
+        const std::vector<const ast::Expr*>* argExprs);
 
     // fix #4619 (§8.6 / §25.2 / §8.4, v0.307): §8.6-box a collection
     // MEMBERSHIP QUERY into the element slot's type. Every caller that feeds

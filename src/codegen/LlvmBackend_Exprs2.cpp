@@ -15587,6 +15587,21 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                             v, expectedArgTy,
                             isUnsignedTargetExpr(*ne.args[ai].value));
                 }
+                // fix #10661 (§8.6 *Boxing of values* / §2.8.3 rule 4,
+                // v0.362): a VALUE left where the imported constructor's
+                // `Object`/interface formal takes a reference is BOXED — the
+                // imported-callee twin of buildOrderedArgs' `boxForTarget`
+                // (see `boxValueArgForImportedFormal`). LAST, after every
+                // conversion above, and only where the constructor's own
+                // parameter is a pointer the value is not: the shape that
+                // reached the verifier as malformed IR.
+                if (ai + 1 < fnTy->getNumParams() &&
+                    fnTy->getParamType(ai + 1)->isPointerTy() &&
+                    !isByRefMod(formalMod) &&
+                    !isByRefMod(ne.args[ai].modifier))
+                    v = boxValueArgForImportedFormal(
+                        v, sema::formalParamResolvedType(*cs, ai),
+                        ne.args[ai].value.get());
                 args.push_back(v);
             }
             // fix #3082 (§22.5 / §2.8.2, v0.244): an imported constructor
@@ -15841,6 +15856,16 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                     // bound to a BORROW formal (named-argument arm).
                     if (a.modifier != "owned" && formalMod != "owned")
                         registerImportedBorrowedFreshClassTempArg(*a.value, v);
+                    // fix #10661 (§8.6 *Boxing of values* / §2.8.3 rule 4,
+                    // v0.362): the named-argument twin of the positional
+                    // arm's box (see `boxValueArgForImportedFormal`) — LAST,
+                    // and only where the constructor's own parameter is a
+                    // pointer the value is not.
+                    if (fi + 1 < fnTy->getNumParams() &&
+                        fnTy->getParamType(fi + 1)->isPointerTy() &&
+                        !isByRefMod(formalMod) && !isByRefMod(a.modifier))
+                        v = boxValueArgForImportedFormal(v, formalTy,
+                                                         a.value.get());
                     ordered[fi] = v;
                 }
                 // Materialize every unfilled formal's §22.5 default.
