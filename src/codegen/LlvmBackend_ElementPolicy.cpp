@@ -692,7 +692,7 @@ bool Emitter::isClosureSlotProducer(const ast::Expr* e) const {
 // collection-element spelling.
 void Emitter::emitFnSlotTake(llvm::Value* v, const ast::Expr* arg) {
     (void)arg;
-    takeFnValue(v);
+    (void)forward(managedFnValue(v));
 }
 
 
@@ -739,7 +739,7 @@ void Emitter::emitSeqFnValueStoreHandoff(llvm::Value* coll, llvm::Value* v,
                                          const sema::TypeRef* collTy,
                                          const ast::Expr* arg) {
     if (!arg || !isSeqFnValueSlotPaired(collTy)) return;
-    if (protoStealTemp(v)) {
+    if (deactivateCleanup(v)) {
         emitSeqFnValueAdopt(coll, v, collTy);
         return;
     }
@@ -962,7 +962,7 @@ void Emitter::emitSeqObjFnStoreHandoff(llvm::Value* coll, llvm::Value* v,
     };
     const sema::TypeRef* srcTy = ctx_.exprType(*arg);
     if (!srcTy || srcTy->kind != sema::TypeRef::Kind::Function) return;
-    if (protoStealTemp(v)) {
+    if (deactivateCleanup(v)) {
         // The runtime adopt is occupant-tested and gives nothing back unless
         // the store counted an extra reference.
         builder_.CreateCall(declareC("bz_seq_fnval_adopt",
@@ -1036,7 +1036,7 @@ void Emitter::emitLlistObjFnStoreHandoff(llvm::Value* coll, llvm::Value* v,
         return;
     const sema::TypeRef* srcTy = ctx_.exprType(*arg);
     if (!srcTy || srcTy->kind != sema::TypeRef::Kind::Function) return;
-    if (protoStealTemp(v)) {
+    if (deactivateCleanup(v)) {
         builder_.CreateCall(
             declareC("bz_llist_objfn_adopt", llvm::Type::getVoidTy(llvm_),
                      {ptrTy(), ptrTy()}),
@@ -1267,7 +1267,7 @@ void Emitter::emitDictObjFnStoreHandoff(llvm::Value* dict, llvm::Value* v,
     const sema::TypeRef* srcTy = ctx_.exprType(*arg);
     if (!srcTy || srcTy->kind != sema::TypeRef::Kind::Function) return;
     const char* fn = nullptr;
-    if (protoStealTemp(v)) {
+    if (deactivateCleanup(v)) {
         fn = isKey ? "bz_dict_objfn_adopt_key" : "bz_dict_objfn_adopt_val";
     } else {
         // A bare closure LOCAL, which releases its own reference at its

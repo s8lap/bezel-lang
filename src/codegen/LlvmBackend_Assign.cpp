@@ -11269,7 +11269,7 @@ bool Emitter::lowerPropertySet(const ast::Expr& target, const ast::Expr& value) 
                     // borrowed read keeps the pre-fix bare alias.
                     if (protoUniformFn() && elemTy == ptrTy() && cl->elements[i] &&
                         isFnValuedExpr(*cl->elements[i]))
-                        protoStealTemp(ev);
+                        deactivateCleanup(ev);
                     llvm::Value* gep = builder_.CreateGEP(
                         aty, tmp,
                         {builder_.getInt32(0),

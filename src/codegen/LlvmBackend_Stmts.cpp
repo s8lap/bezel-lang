@@ -466,7 +466,7 @@ bool Emitter::drainReceiverSourceDiesAtScopeEnd(const ast::Expr* recv) const {
 
 
 bool Emitter::lowerStmt(const ast::Stmt& s) {
-    ProtoStmtGuard protoStmtGuard(this);  // #9543: K8.1 temps
+    FullExprScope fullExpr(*this, s);  // #9543: K8.1 temps
     // fix #10481: a statement lowered inside an open full expression binds
     // its own call results; they are not that expression's temporaries (see
     // ResultIdentityDeferFrame).
@@ -2471,7 +2471,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                             (pslot && cellVars_.count(pslot) != 0);
                     }
                 if (fnSlotTakes)
-                    takeFnValue(rhs);
+                    (void)forward(managedFnValue(rhs));
                 // #429 / §4.6 / §28.9: `field ??= e` stores into a (currently
                 // null) CLASS string field/auto-property only when null, so
                 // there is no old value to release — but the field still takes
@@ -3471,7 +3471,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                         protoFnType(ctx_.exprType(*as->target))) {
                         protoStaticOld = builder_.CreateLoad(ptrTy(), addr,
                                                              "proto.sf.old");
-                        protoSlotAdopt(rhs, as->value.get());
+                        forwardIntoHeapSlot(rhs, as->value.get());
                     }
                     // #9543 lane G (§28.9 / §9.7, v0.361): a store into a
                     // RECORD's function-typed component.
@@ -3498,7 +3498,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                         if (isOwnedRecordFnComponentStore(*as->target)) {
                             protoRecOld = builder_.CreateLoad(
                                 ptrTy(), addr, "proto.rec.old");
-                            protoSlotAdopt(rhs, as->value.get());
+                            forwardIntoHeapSlot(rhs, as->value.get());
                         } else {
                             auto* tma = dynamic_cast<
                                 const ast::MemberAccessExpr*>(
@@ -4836,7 +4836,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
             // #9543: a returned statement temp hands its +1 to the
             // caller (the return slot holds +1); no return arm retains it.
             if (protoUniformFn() && v && protoTempVals_.count(v)) {
-                protoStealTemp(v);
+                deactivateCleanup(v);
                 armedClosureLocalReturnMinted = true;
             }
             // fix-forward #8479 (§28.9 / §27.5, v0.357): `return f;` (or
@@ -10733,6 +10733,10 @@ bool Emitter::lowerIf(const ast::IfStmt& ifs) {
     for (const auto& el : ifs.elifBranches) chain.push_back(&el);
 
     bool allPathsTerminate = true;
+    // #9543 (§28.9, v0.361): the bodies are sibling paths of one region for
+    // the forward-at-most-once state (design note 2.4, invariant 4).
+    std::optional<CleanupBranchScope> bodiesRegion;
+    bodiesRegion.emplace(*this);
     for (const ast::IfStmt::Branch* br : chain) {
         llvm::Value* cond = nullptr;
         if (br->condition) {
@@ -10783,6 +10787,7 @@ bool Emitter::lowerIf(const ast::IfStmt& ifs) {
         else builder_.CreateBr(nextBB);
 
         builder_.SetInsertPoint(bodyBB);
+        bodiesRegion->nextArm();
         if (!lowerScopedBlock(br->body)) {
             allPathsTerminate = false;
             builder_.CreateBr(merge());
@@ -10791,6 +10796,7 @@ bool Emitter::lowerIf(const ast::IfStmt& ifs) {
     }
 
     // The final fall-through block is the else (or an empty pass-through).
+    bodiesRegion->nextArm();
     if (ifs.hasElse) {
         if (!lowerScopedBlock(ifs.elseBody)) {
             allPathsTerminate = false;
@@ -10800,6 +10806,7 @@ bool Emitter::lowerIf(const ast::IfStmt& ifs) {
         allPathsTerminate = false;
         builder_.CreateBr(merge());
     }
+    bodiesRegion.reset();
 
     if (mergeBB) {
         builder_.SetInsertPoint(mergeBB);
@@ -18213,7 +18220,12 @@ bool Emitter::lowerCaseStmt(const ast::CaseStmt& cs) {
     }
     auto* endBB =
         llvm::BasicBlock::Create(llvm_, "casestmt.end", currentFn_);
+    // #9543 (§28.9, v0.361): the arms are sibling paths of one region for
+    // the forward-at-most-once state (design note 2.4, invariant 4).
+    std::optional<CleanupBranchScope> armsRegion;
+    armsRegion.emplace(*this);
     for (std::size_t armIdx = 0; armIdx < cs.arms.size(); ++armIdx) {
+        armsRegion->nextArm();
         const auto& arm = cs.arms[armIdx];
         // §19.3 (:4046, v0.336) — "Each arm's case test reads the source as
         // it stands when that arm is tried (§19.4)". Arm 0 IS the entry read,
@@ -18409,6 +18421,7 @@ bool Emitter::lowerCaseStmt(const ast::CaseStmt& cs) {
         if (!armTerm) builder_.CreateBr(endBB);
         builder_.SetInsertPoint(nextBB);
     }
+    armsRegion.reset();
     // No arm matched.
     if (cs.totalityGranted) {
         // fix #3073 / §21.7 last sentence: the grant's soundness must not

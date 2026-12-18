@@ -7699,7 +7699,7 @@ private:
             declareC("bz_fnval_as_object", ptrTy(), {ptrTy()}), {cell},
             "fnval.obj");
         // The view of a statement temp's value is the same reference: a slot
-        // that takes the view takes the temp's reference (`takeFnValue`).
+        // that takes the view takes the temp's reference (`forward`).
         auto it = protoTempVals_.find(cell);
         if (it != protoTempVals_.end()) protoTempVals_[view] = it->second;
         return view;
@@ -7867,13 +7867,12 @@ private:
         if (protoUniformFn() && c && protoUntracked_.erase(c)) return;  // #9543: adopt
         if (!c) return;
         // A reference taken of a temp no statement scope releases is that
-        // temp's own reference: the taker steals it.
+        // temp's own reference: the taker forwards it.
         if (protoUniformFn())
             if (auto it = protoTempVals_.find(c);
                 it != protoTempVals_.end() &&
                 protoLooseSlots_.count(it->second)) {
-                builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()),
-                                     it->second);
+                deactivateCleanup(cleanupOfSlot(it->second));
                 return;
             }
         auto* fn = declareC("bz_closure_retain",
@@ -8046,8 +8045,7 @@ private:
         const bool admitted =
             currentFn_ == recordClosureReleaseEligibleFn_ &&
             !disposeStack_.empty() && recordTakenFnArgs_.count(e) != 0;
-        if (protoTempVals_.count(v)) {
-            protoStealTemp(v);
+        if (deactivateCleanup(v)) {
             if (admitted) recordTakenFnArgsDone_.insert(e);
             return true;
         }
@@ -8058,12 +8056,12 @@ private:
         // that nothing gives back, so it keeps a reference (a leak, never a
         // dangling cell).
         if (protoRawProducer(e) || isOwnedFnLocalRead(e)) {
-            emitClosureRetain(v);
+            (void)forward(ManagedValue::borrowed(v, RcKind::Closure));
             if (admitted) recordTakenFnArgsDone_.insert(e);
             return true;
         }
         if (admitted) {
-            emitClosureRetain(v);
+            (void)forward(ManagedValue::borrowed(v, RcKind::Closure));
             confirmFnSlotReadTaken(v);
             recordTakenFnArgsDone_.insert(e);
             return true;
@@ -8196,27 +8194,16 @@ private:
         keepFnValueAtObjectSlot(v, retTy, e);
     }
     // a store into a +1 heap slot whose base lowering MOVED the value in: a
-    // temp's +1 is stolen, anything else (a +0 param / a +1 local that keeps
-    // its own scope-end release) is retained.
-    void protoSlotAdopt(llvm::Value* v, const ast::Expr* e) {
+    // temp's +1 is forwarded, anything else that is a
+    // function value (a +0 param / a +1 local that keeps its own scope-end
+    // release) is retained.
+    void forwardIntoHeapSlot(llvm::Value* v, const ast::Expr* e) {
         if (!protoUniformFn() || !v) return;
-        if (protoTempVals_.count(v)) { protoStealTemp(v); return; }
-        if (e && v->getType()->isPointerTy() && protoFnType(ctx_.exprType(*e)))
-            emitClosureRetain(v);
-    }
-    bool protoStealTemp(llvm::Value* v) {
-        if (!protoUniformFn() || !v) return false;
-        auto it = protoTempVals_.find(v);
-        if (it == protoTempVals_.end()) return false;
-        builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), it->second);
-        return true;
-    }
-    // THE take of a +1 slot (§28.9): the slot steals the statement temp that
-    // owns `v`, or takes a reference of its own.
-    void takeFnValue(llvm::Value* v) {
-        if (!v || !v->getType()->isPointerTy()) return;
-        if (protoStealTemp(v)) return;
-        emitClosureRetain(v);
+        ManagedValue mv = managedFnValue(v);
+        if (mv.isOwned() ||
+            (e && v->getType()->isPointerTy() &&
+             protoFnType(ctx_.exprType(*e))))
+            (void)forward(mv);
     }
     // Is `e` a bare function-typed LOCAL of this function, whose slot owns a
     // reference it releases at its scope end (§28.9)? A sink whose give-back
@@ -8273,12 +8260,13 @@ private:
     static bool protoFnType(const sema::TypeRef* t) {
         return t && t->kind == sema::TypeRef::Kind::Function;
     }
-    void protoDeferFnTemp(llvm::Value* v);
     void protoAdoptFnCell(const void* key, llvm::AllocaInst* holder,
                           llvm::Value* cell,
                           std::size_t ownerIdx = static_cast<std::size_t>(-1));
-    void protoFlushFnTemps(std::size_t mark);
-    // Temps parked where no statement scope exists (see protoDeferFnTemp).
+    // The normal-edge end of a full-expression scope: release and null every
+    // cleanup pushed since `mark`.
+    void emitFullExprCleanups(std::size_t mark);
+    // Temps parked where no statement scope exists (see pushCleanup).
     // The `?.` method reference's join of null with the cell it just formed.
     llvm::Value* freshFnJoin_ = nullptr;
     std::vector<ProtoFnTemp> protoLooseTemps_;
@@ -8295,22 +8283,32 @@ private:
                             llvm::Type::getVoidTy(llvm_), {ptrTy()});
         builder_.CreateCall(fn, {cell});
     }
-    struct ProtoStmtGuard {
-        Emitter* e;
+    // RAII: one full expression (§28.3.11 K8.1, v0.361). The cleanups pushed while it is open are registered
+    // at its own `disposeStack_` scope, so an inner arm or block scope that
+    // closes inside the expression does not release them early; its
+    // destructor releases them on the normal edge, and every other edge sees
+    // them as ordinary entries of `disposeStack_`. Opened today per
+    // statement and per binding-atom clause, as lane G placed it. `root` is
+    // the full expression's AST, for the stable-local scan of step F1.
+    struct FullExprScope {
+        Emitter& e;
+        const ast::Node& root;
         std::size_t mark;
         llvm::Function* savedFn;
         std::size_t savedIdx;
-        explicit ProtoStmtGuard(Emitter* x)
-            : e(x), mark(x->protoFnTemps_.size()), savedFn(x->protoStmtFn_),
-              savedIdx(x->protoStmtScopeIdx_) {
-            e->protoStmtFn_ = e->currentFn_;
-            e->protoStmtScopeIdx_ =
-                e->disposeStack_.empty() ? 0 : e->disposeStack_.size() - 1;
+        FullExprScope(Emitter& x, const ast::Node& r)
+            : e(x), root(r), mark(x.protoFnTemps_.size()),
+              savedFn(x.protoStmtFn_), savedIdx(x.protoStmtScopeIdx_) {
+            e.protoStmtFn_ = e.currentFn_;
+            e.protoStmtScopeIdx_ =
+                e.disposeStack_.empty() ? 0 : e.disposeStack_.size() - 1;
         }
-        ~ProtoStmtGuard() {
-            e->protoFlushFnTemps(mark);
-            e->protoStmtFn_ = savedFn;
-            e->protoStmtScopeIdx_ = savedIdx;
+        FullExprScope(const FullExprScope&) = delete;
+        FullExprScope& operator=(const FullExprScope&) = delete;
+        ~FullExprScope() {
+            e.emitFullExprCleanups(mark);
+            e.protoStmtFn_ = savedFn;
+            e.protoStmtScopeIdx_ = savedIdx;
         }
     };
     // ----------------------------------------------------------------------

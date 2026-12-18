@@ -1466,7 +1466,7 @@ void Emitter::emitDictRetainFnValues(llvm::Value* dict, bool strKey) {
 // confirmed.
 void Emitter::emitDictFnValueTake(llvm::Value* v, const ast::Expr* arg) {
     if (!v || !v->getType()->isPointerTy()) return;
-    if (protoStealTemp(v)) return;
+    if (deactivateCleanup(v)) return;
     builder_.CreateCall(
         declareC("bz_dict_fnval_take", llvm::Type::getVoidTy(llvm_), {ptrTy()}),
         {v});
@@ -12326,7 +12326,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                      !isSeqObjFnSlotPaired(recvTy))
                 // A slot of a kind no sink pairs keeps a reference it never
                 // gives back (a leak, never a release).
-                protoSlotAdopt(v, call.args[0].value.get());
+                forwardIntoHeapSlot(v, call.args[0].value.get());
             // Store elem to stack alloca, pass pointer to runtime
             llvm::AllocaInst* slot = entryAlloca(v->getType());
             builder_.CreateStore(v, slot);

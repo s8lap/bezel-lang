@@ -8750,7 +8750,7 @@ llvm::Value* Emitter::lowerWith(const ast::WithExpr& we) {
                         // outlives the temp's end-of-statement release).
                         if (protoUniformFn() && elTy == ptrTy() && cl->elements[k] &&
                             isFnValuedExpr(*cl->elements[k]))
-                            protoStealTemp(ev);
+                            deactivateCleanup(ev);
                         builder_.CreateStore(
                             coerceToNullableSlot(elTy, ev),
                             builder_.CreateGEP(
@@ -8827,10 +8827,10 @@ llvm::Value* Emitter::lowerWith(const ast::WithExpr& we) {
         //
         // So the slot takes the reference here, exactly as the construction
         // site's store does (the `new FnRec(...)` path retains the component
-        // and the local's scope-end release gives it back). `takeFnValue` is
-        // the +1 slot's take (it steals a statement temp's +1 when the value
-        // IS the temp, and otherwise takes a reference of its own), so no
-        // new retain site is introduced.
+        // and the local's scope-end release gives it back). `forward` is
+        // the +1 slot's take (it switches off a statement temp's cleanup when
+        // the value IS the temp, and otherwise takes a reference of its own),
+        // so no new retain site is introduced.
         //
         // THE SCOPE — WHY ONLY THE IDENTITY CALL.  A BORROWED source (a
         // field read, a property read, an element read) keeps its own
@@ -8853,7 +8853,7 @@ llvm::Value* Emitter::lowerWith(const ast::WithExpr& we) {
                 if (const ast::Expr* fwd =
                             closureIdentityCallForwardedArg(ctx_, *c))
                     bareTCallBorrow = protoValueIsPlusOne(*fwd);
-        if (bareTCallBorrow) takeFnValue(v);
+        if (bareTCallBorrow) (void)forward(managedFnValue(v));
         // fix #5978 (§8.1 / §9.5, v0.338): the positional-field conversion of
         // `lowerNew`, at the `with` spelling of the same store.
         v = fnValForObjectTarget(v, recordMemberTypeResolved(m), a.value.get());
@@ -9872,7 +9872,7 @@ void Emitter::storePrimaryCtorPositionalArgs(
                        isTypeParamStringStorageMember(fs)) &&
                       !isPlusOneStringProducer(argExpr))
                       emitStringRetain(v);
-                  protoSlotAdopt(v, argExpr);  // #9543: the field holds +1
+                  forwardIntoHeapSlot(v, argExpr);  // #9543: the field holds +1
                   builder_.CreateStore(
                       v, builder_.CreateStructGEP(
                              st, obj, idxIt->second));
@@ -18335,7 +18335,7 @@ llvm::Value* Emitter::buildRecordValue(
                         // outlives the temp's end-of-statement release).
                         if (protoUniformFn() && elemTy == ptrTy() && cl->elements[k] &&
                             isFnValuedExpr(*cl->elements[k]))
-                            protoStealTemp(ev);
+                            deactivateCleanup(ev);
                         builder_.CreateStore(
                             ev, builder_.CreateGEP(
                                     fty0, fieldGep,
@@ -18777,7 +18777,7 @@ llvm::Value* Emitter::buildRecordValue(
                                     // outlives the temp's end-of-statement release).
                                     if (protoUniformFn() && elemTy == ptrTy() && cl->elements[k] &&
                                         isFnValuedExpr(*cl->elements[k]))
-                                        protoStealTemp(ev);
+                                        deactivateCleanup(ev);
                                     builder_.CreateStore(
                                         ev,
                                         builder_.CreateGEP(
@@ -19874,7 +19874,12 @@ llvm::Value* Emitter::lowerCaseExpr(const ast::CaseExpr& ce) {
     auto* endBB = llvm::BasicBlock::Create(llvm_, "case.end", currentFn_);
     std::vector<std::pair<llvm::Value*, llvm::BasicBlock*>> incomings;
 
+    // #9543 (§28.9, v0.361): the arms are sibling paths of one region for
+    // the forward-at-most-once state (design note 2.4, invariant 4).
+    std::optional<CleanupBranchScope> armsRegion;
+    armsRegion.emplace(*this);
     for (const auto& arm : ce.arms) {
+        armsRegion->nextArm();
         if (arm.bodyKind != ast::CaseArmBodyKind::Expression ||
             !arm.exprBody)
             return nullptr;  // block-body arms deferred
@@ -20356,6 +20361,7 @@ llvm::Value* Emitter::lowerCaseExpr(const ast::CaseExpr& ce) {
         diverged_ = false;
         builder_.SetInsertPoint(nextBB);
     }
+    armsRegion.reset();
     // No arm matched → MatchFailureException (§19.6).
     // (The current insert point is the last arm's nextBB, which is exactly
     // where control falls when no arm matched — correct placement for the
@@ -20649,7 +20655,7 @@ llvm::Value* Emitter::lowerBindExpr(const ast::BindExpr& bx) {
             // §28.3.11 K8.1 (v0.361): a clause is a declaration, so its
             // initializer's statement temps end with it, before the clauses
             // and the body that follow (and before this scope's disposals).
-            ProtoStmtGuard clauseTemps(this);
+            FullExprScope clauseTemps(*this, *cl);
             lowerLocalDecl(cl.get(), cl->initializer.get(), cl->type.get());
         }
         if (diverged_) {
@@ -20696,7 +20702,7 @@ llvm::Value* Emitter::lowerBindExpr(const ast::BindExpr& bx) {
     if (fnLeavesAtom) emitClosureRetain(v);
     emitDisposals(disposeStack_.back(), /*isUnwind=*/false);
     disposeStack_.pop_back();
-    if (fnLeavesAtom) protoDeferFnTemp(v);
+    if (fnLeavesAtom) (void)pushCleanup(v, RcKind::Closure);
     return v;
 }
 
@@ -23463,6 +23469,10 @@ llvm::Value* Emitter::lowerConditional(const ast::ConditionalExpr& c) {
     // fix #9270 (§28.3.11, §20, v0.359): an arm runs on only SOME paths, so an
     // owned chain-call result in it takes an entry-block `ccres.slot` (see the
     // CG60 arm of `lowerCallDispatch`).
+    // #9543 (§28.9, v0.361): the two arms are sibling paths of one region
+    // for the forward-at-most-once state (design note 2.4, invariant 4).
+    std::optional<CleanupBranchScope> armsRegion;
+    armsRegion.emplace(*this);
     ++conditionalOperandDepth_;
     llvm::Value* tv = lowerExpr(*c.thenValue);
     --conditionalOperandDepth_;
@@ -23484,6 +23494,7 @@ llvm::Value* Emitter::lowerConditional(const ast::ConditionalExpr& c) {
     // (terminator CreateBr(endBB) deferred — emitted after widening below)
 
     builder_.SetInsertPoint(elseBB);
+    armsRegion->nextArm();
     ++conditionalOperandDepth_;
     llvm::Value* ev = lowerExpr(*c.elseValue);
     --conditionalOperandDepth_;
@@ -23496,6 +23507,7 @@ llvm::Value* Emitter::lowerConditional(const ast::ConditionalExpr& c) {
         ev = coerceNumericToType(ev, resultTy,
                                  isUnsignedTargetExpr(*c.elseValue));
     llvm::BasicBlock* elseEnd = builder_.GetInsertBlock();
+    armsRegion.reset();
     // (terminator CreateBr(endBB) deferred — emitted after widening below)
 
     // §17 / §7: nullable value-type widening.

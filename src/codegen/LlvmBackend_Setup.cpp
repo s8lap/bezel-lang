@@ -16134,7 +16134,7 @@ void Emitter::emitOwnFieldInitSeq(const sema::TypeSymbol* t, llvm::Value* obj,
                     // borrowed read keeps the pre-fix bare alias.
                     if (protoUniformFn() && elemTy == ptrTy() &&
                         cl->elements[i] && isFnValuedExpr(*cl->elements[i]))
-                        protoStealTemp(ev);
+                        deactivateCleanup(ev);
                     // fix #10766 (§5.1 / §15.1 / §7.2, v0.361): a `[N]T?` field
                     // element is the carrier `{i8 hasValue, T}` — the static
                     // arm above and the local-decl arm wrap through
@@ -49144,7 +49144,7 @@ bool Emitter::lowerImportedRecordFnPropertyStore(const ast::Expr& target,
             // release gives back a value this store already released.
             llvm::Value* old =
                 builder_.CreateLoad(ptrTy(), slot, "proto.rec.imp.old");
-            protoSlotAdopt(v, &value);
+            forwardIntoHeapSlot(v, &value);
             builder_.CreateStore(v, slot);
             emitClosureRelease(old);
             return true;

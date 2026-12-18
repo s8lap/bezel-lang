@@ -3026,7 +3026,7 @@ llvm::Value* Emitter::lowerGroupByMaterialize(const ast::CallExpr& srcCall,
         // shape: it steals a statement temp's reference or takes one of its
         // own, and gives it back at its dispose (`own_closure`). The EAGER
         // path below stores nothing, so it takes nothing.
-        if (closure) takeFnValue(closure);
+        if (closure) (void)forward(managedFnValue(closure));
         auto* lzFn = declareC("bz_lazy_groupby", ptrTy(),
             {ptrTy(), i64(), i64(), ptrTy(), ptrTy(), ptrTy(), i32(), i32()});
         llvm::Value* node = builder_.CreateCall(lzFn,
@@ -6380,7 +6380,7 @@ llvm::Value* Emitter::tryLowerLazyLinqCall(const ast::CallExpr& call) {
         // #9543 lane G (§28.9, v0.361): the node's callback slot holds +1 on
         // EVERY shape. It steals a statement temp's reference or takes one of
         // its own, and gives it back at its dispose (`own_closure`).
-        if (closure) takeFnValue(closure);
+        if (closure) (void)forward(managedFnValue(closure));
         auto* fn = declareC("bz_lazy_own_closure", ptrTy(), {ptrTy()});
         return builder_.CreateCall(fn, {e}, "linq.owncl");
     };
@@ -7159,7 +7159,7 @@ llvm::Value* Emitter::tryLowerLazyLinqCall(const ast::CallExpr& call) {
         // +1 on every shape (stdlib §5 *Callback retention*): it steals a
         // statement temp's reference or takes one of its own.
         if (e) {
-            if (k2.closure) takeFnValue(k2.closure);
+            if (k2.closure) (void)forward(managedFnValue(k2.closure));
             auto* fn = declareC("bz_lazy_own_closure2", ptrTy(), {ptrTy()});
             e = builder_.CreateCall(fn, {e}, "linq.owncl2");
         }

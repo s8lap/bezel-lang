@@ -3662,7 +3662,7 @@ void Emitter::emitAsyncLambda(const ast::LambdaExpr& lam, llvm::Function* fn,
                 // statement temp hands its reference over; any other source
                 // is a borrow the result takes a reference of.
                 if (protoUniformFn() && protoTempVals_.count(v))
-                    protoStealTemp(v);
+                    deactivateCleanup(v);
                 else if (bodySemaTy->kind == sema::TypeRef::Kind::Function &&
                     (protoUniformFn() || !arrivesFromCallee) &&
                     !isPlusOneClosureProducer(be) &&

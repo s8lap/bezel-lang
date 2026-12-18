@@ -17048,17 +17048,25 @@ void Emitter::laneETakeCallResult(const ast::CallExpr& call, llvm::Value* v) {
 
 
 // ---- #9543 (§28.9, v0.361): uniform +1 function values ----
-// Uniform +1 slots for function values (#9543; §28.9 / §28.3.11 K8.1, v0.360).
+// Uniform +1 slots for function values (#9543; §28.9 / §28.3.11 K8.1, v0.360),
+// through the managed-value operations of design note step P0.1.
 
 // A +1 function-value rvalue that no slot adopts: parked in an entry-block
-// slot, released when the enclosing STATEMENT ends (protoFlushFnTemps, via
-// ProtoStmtGuard) or on any earlier exit / unwind edge (the Disposal, which
-// is registered at the statement's own scope so an inner arm/block scope that
-// closes inside the expression does not release it early). A re-executed
+// slot, released when the enclosing full expression ends (emitFullExprCleanups,
+// via FullExprScope) or on any earlier exit / unwind edge (the Disposal, which
+// is registered at the full expression's own scope so an inner arm/block scope
+// that closes inside the expression does not release it early). A re-executed
 // registration (a loop condition) drops the previous iteration's value first.
-void Emitter::protoDeferFnTemp(llvm::Value* v) {
-    if (!v || !v->getType()->isPointerTy() || !currentFn_) return;
-    if (protoTempVals_.count(v)) return;  // already parked (an inlined getter's own result)
+CleanupHandle Emitter::pushCleanup(llvm::Value* v, RcKind k) {
+    if (k != RcKind::Closure) {
+        managedValueDefect("a cleanup of a kind other than a function value "
+                           "is pushed before its migration step");
+        return {};
+    }
+    if (!v || !v->getType()->isPointerTy() || !currentFn_) return {};
+    // already parked (an inlined getter's own result)
+    if (auto it = protoTempVals_.find(v); it != protoTempVals_.end())
+        return cleanupOfSlot(it->second);
     // A join of null with a value that is already a parked temp (`a?.P`) is
     // that temp: one reference, one release.
     if (auto* phi = llvm::dyn_cast<llvm::PHINode>(v)) {
@@ -17073,40 +17081,52 @@ void Emitter::protoDeferFnTemp(llvm::Value* v) {
                 parked = it->second;
         }
         if (parked) {
-            if (sole) protoTempVals_[v] = parked;
-            return;
+            if (!sole) return {};
+            protoTempVals_[v] = parked;
+            return cleanupOfSlot(parked);
         }
     }
     llvm::BasicBlock* bb = builder_.GetInsertBlock();
     if (emittingDisposerBody_ || !bb || terminatorOrNull(bb) ||
         bb->getParent() != currentFn_) {
         protoUntracked_.insert(v);  // nowhere to park: the next slot adopts it
-        return;
+        return {};
     }
     llvm::AllocaInst* slot = entryAllocaNullPtr();
     if (smStateStruct_) asyncHandlerSpillSlots_.push_back(slot);
     emitClosureRelease(builder_.CreateLoad(ptrTy(), slot, "proto.tmp.prev"));
     builder_.CreateStore(v, slot);
     protoTempVals_[v] = slot;
+    CleanupHandle h;
+    h.id = static_cast<std::uint32_t>(cleanupStates_.size());
+    h.slot = slot;
+    cleanupStates_.push_back(CleanupState::Active);
     if (disposeStack_.empty()) {
         // No statement encloses the expression (a constructor chain call, a
         // static initialiser): the K8.1 boundary is the end of the outermost
         // full expression (`lowerExpr`), or of the chain call.
         protoLooseTemps_.push_back({slot, currentFn_});
         protoLooseSlots_.insert(slot);
-        return;
+        cleanupBySlot_[slot] = h;
+        return h;
     }
+    // Invariants 1 and 2 of design note 2.4: release-and-null on every edge,
+    // and no edge-specific flag.
     Disposal d{slot, nullptr};
     d.closureRelease = true;
     d.nullSlotAfterRelease = true;
     std::size_t idx = disposeStack_.size() - 1;
     if (protoStmtFn_ == currentFn_ && protoStmtScopeIdx_ < disposeStack_.size())
         idx = protoStmtScopeIdx_;
+    h.scope = static_cast<std::uint32_t>(idx);
+    h.index = static_cast<std::uint32_t>(disposeStack_[idx].size());
     disposeStack_[idx].push_back(d);
     protoFnTemps_.push_back({slot, currentFn_});
+    cleanupBySlot_[slot] = h;
+    return h;
 }
 
-void Emitter::protoFlushFnTemps(std::size_t mark) {
+void Emitter::emitFullExprCleanups(std::size_t mark) {
     if (protoFnTemps_.size() <= mark) return;
     llvm::BasicBlock* bb = builder_.GetInsertBlock();
     const bool live = bb && currentFn_ && bb->getParent() == currentFn_ &&
@@ -17114,14 +17134,10 @@ void Emitter::protoFlushFnTemps(std::size_t mark) {
     for (std::size_t i = protoFnTemps_.size(); i-- > mark;) {
         const ProtoFnTemp& t = protoFnTemps_[i];
         if (!live || t.fn != currentFn_) continue;
-        emitClosureRelease(builder_.CreateLoad(ptrTy(), t.slot, "proto.tmp"));
-        builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), t.slot);
+        releaseSlot(t.slot, RcKind::Closure, nullptr, "proto.tmp");
     }
     protoFnTemps_.resize(mark);
 }
-
-// ---- #9543 (§28.9, v0.361): the managed-value operations (design note
-// step P0.1; LlvmBackend_ManagedValue.hpp) ----
 
 void Emitter::managedValueDefect(const std::string& what) {
     ctx_.diagnostics().report(
@@ -17249,8 +17265,7 @@ void Emitter::protoFlushLooseTemps(std::size_t mark, llvm::Value* keep) {
         const ProtoFnTemp& t = protoLooseTemps_[i];
         if (t.slot == own) { kept.push_back(t); continue; }
         if (!live || t.fn != currentFn_) continue;
-        emitClosureRelease(builder_.CreateLoad(ptrTy(), t.slot, "fn.tmp"));
-        builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), t.slot);
+        releaseSlot(t.slot, RcKind::Closure, nullptr, "fn.tmp");
     }
     protoLooseTemps_.resize(mark);
     protoLooseTemps_.insert(protoLooseTemps_.end(), kept.rbegin(), kept.rend());
@@ -17331,13 +17346,11 @@ bool Emitter::protoRefParamFnStore(const ast::Expr& target, llvm::Value* addr,
     // field store keeps it, until the bare-`T` return carries +1 (#9239).
     // An `out` slot is not readable before the callee's own store.
     const bool keepDisplaced = ps->modifier == "ref" && !protoFnType(declTy);
-    llvm::Value* old = keepDisplaced
-        ? nullptr
-        : builder_.CreateLoad(ptrTy(), addr, "proto.ref.old");
-    if (protoTempVals_.count(rhs)) protoStealTemp(rhs);
-    else emitClosureRetain(rhs);
-    builder_.CreateStore(rhs, addr);
-    if (old) emitClosureRelease(old);
+    const ManagedValue mv = managedFnValue(rhs);
+    if (keepDisplaced)
+        builder_.CreateStore(forward(mv), addr);
+    else
+        retainForSlot(addr, mv, SlotWrite::Assign, declTy, "proto.ref.old");
     return true;
 }
 // ===========================================================================

@@ -668,11 +668,12 @@ llvm::Value* Emitter::lowerExpr(const ast::Expr& e) {
     // temporary; any slot that keeps it retains (the producer predicates now
     // answer false, so every consumer takes its borrow branch).
     // narrow #10762: a P1-Owned function-value read is the same temp, holding
-    // the reference `takeFnValue` takes for it.
-    if (p1OwnedFnRead) takeFnValue(v);
+    // the reference it takes here (a fresh load, never a parked temp, so a
+    // plain retain), which the cleanup below then owns.
+    if (p1OwnedFnRead) emitRetainValue(v, RcKind::Closure, ctx_.exprType(e));
     if (protoUniformFn() && v && v->getType()->isPointerTy() &&
         (protoValueIsPlusOne(e) || v == freshFnJoin_ || p1OwnedFnRead))
-        protoDeferFnTemp(v);
+        (void)pushCleanup(v, RcKind::Closure);
     if (v && v == freshFnJoin_) freshFnJoin_ = nullptr;
     // fix #5978: `e` sits where an `Object` is expected (see `fnAtObject_`).
     // After the stamp above, which names the cell base.
