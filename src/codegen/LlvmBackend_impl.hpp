@@ -13092,6 +13092,219 @@ private:
         return nullptr;
     }
 
+    // fix #10705 (§12.1 / §11.2, v0.361): does the member `d` — declared
+    // `override` — TARGET the member that `b` is a declaration of, so that
+    // `b` is not a separate member of the derived class?
+    //
+    // §12.1 (v0.361) says three things this helper applies, in this order:
+    //
+    // 1. "An `override` matches exactly one virtual member (an inherited
+    //    override and the member it overrides being one)" — so the chain's
+    //    declarations are FIRST collapsed into MEMBERS: a declaration and the
+    //    more-derived declaration that overrides it are ONE member.  In the
+    //    chain `VBase.M(x: long)` -> `Mid.M(x: long)` -> `Leaf.M(x: long?)`
+    //    the two base declarations are ONE member, not two.
+    // 2. "Where the override's signature matches one such member exactly and
+    //    others only through the `T`-to-`T?` widening above, it overrides the
+    //    exact one alone — `override Q(x: Animal?)` over `virtual Q(x: Animal)`
+    //    beside `virtual Q(x: Animal?)` fills the `Animal?` slot and the
+    //    `Animal` slot keeps the base's body" — so the tie-break is applied
+    //    to the MEMBERS, not to the chain's raw declarations.
+    // 3. "Widening is **monotone down the chain**: an override matches
+    //    against the *nearest* overridden declaration" — so among the members
+    //    the override matches, the NEAREST one is its target (this is also
+    //    the rule sema applies, `TypeResolution_Checks.cpp`'s nearest
+    //    overridden-declaration rule).
+    //
+    // So the base member an override targets is the EXACT member it matches,
+    // and — only when no member matches it exactly — the NEAREST member it
+    // matches through §11.2 rule 1's admitted nullability widening (the
+    // relation `sema::overrideParamTypeMatches` is the §12.1 authority for,
+    // read here on SOURCE types under the chain's substitutions).
+    //
+    // The scan is over the override's OWN base chain, read through the chain
+    // substitutions `slotChainLevels` gives (the same construction
+    // `findInterfaceImpl` reads), so a generic base's member is compared at
+    // the derived class's instantiation of it (§14.1).
+    bool overrideTargetsMember(const std::vector<SlotChainLevel>& levels,
+                                const sema::MethodSymbol* d,
+                                const sema::MethodSymbol* b) const {
+        if (!d || !b || d == b) return false;
+        if (!d->parent) return false;
+        // Only an `override` supersedes a base member: §12.2 forbids a plain
+        // same-name member in a derived class (a hiding error), so a
+        // same-name, same-arity member at a more-derived level is an
+        // override or nothing.
+        auto isOverrideDecl = [](const sema::MethodSymbol* m) {
+            for (auto mod : m->modifiers)
+                if (mod == "override") return true;
+            return false;
+        };
+        if (!isOverrideDecl(d)) return false;
+        if (d->name != b->name) return false;
+        if (d->params.size() != b->params.size()) return false;
+        auto levelOf = [&](const sema::TypeSymbol* t) -> long {
+            for (std::size_t i = 0; i < levels.size(); ++i)
+                if (levels[i].type == t) return static_cast<long>(i);
+            return -1;
+        };
+        const long dLevel = levelOf(d->parent);
+        const long bLevel = levelOf(b->parent);
+        if (dLevel < 0 || bLevel < 0 || dLevel >= bLevel) return false;
+        auto paramTy = [&](const sema::Symbol* p) -> const sema::TypeRef* {
+            auto* ps = dynamic_cast<const sema::ParameterSymbol*>(p);
+            if (!ps) return nullptr;
+            const sema::TypeRef* t = ps->resolvedDeclType;
+            if (!t && ps->declType) t = ctx_.resolvedType(*ps->declType);
+            return t;
+        };
+        auto paramMod = [&](const sema::Symbol* p) -> std::string_view {
+            auto* ps = dynamic_cast<const sema::ParameterSymbol*>(p);
+            return ps ? std::string_view(ps->modifier) : std::string_view();
+        };
+        // `x`'s parameter against `y`'s, each side read through its OWN chain
+        // substitution. `widen` admits §11.2 rule 1's nullability widening
+        // (the DERIVED side is the nullable one, as §12.1's allowance has it).
+        auto paramsMatch = [&](const sema::MethodSymbol* x,
+                               const SlotSubst* xSubst,
+                               const sema::MethodSymbol* y,
+                               const SlotSubst* ySubst, bool widen) {
+            for (std::size_t i = 0; i < x->params.size(); ++i) {
+                const sema::TypeRef* xt = paramTy(x->params[i]);
+                const sema::TypeRef* yt = paramTy(y->params[i]);
+                if (!xt || !yt) return false;
+                // §12.1: "parameter modifiers must match the base member
+                // exactly" — a by-ref parameter and a by-value one are
+                // different overloads (§22.6), so a widened override never
+                // matches a by-ref base member.
+                if (paramMod(x->params[i]) != paramMod(y->params[i]))
+                    return false;
+                if (!witnessParamEqualUnder(xt, xSubst, 0, yt, ySubst, 0, widen))
+                    return false;
+            }
+            return true;
+        };
+        // ONE MEMBER of the chain: §12.1: "an inherited override and the
+        // member it overrides being one".  `rep` is the member's most-derived
+        // declaration — its signature, and the one the next override down the
+        // chain matches; `decls` are the member's declarations, base one
+        // first.
+        struct ChainMember {
+            const sema::MethodSymbol* rep = nullptr;
+            long level = 0;
+            std::vector<const sema::MethodSymbol*> decls;
+        };
+        // THE CHAIN'S MEMBERS.  The scan runs from the FARTHEST level up, so
+        // that each override is compared against the members its ancestors
+        // have already formed.  A declaration that is not an `override` opens
+        // a member of its own; an `override` belongs to the member it
+        // overrides — the EXACT member it matches, else the NEAREST member it
+        // matches through the admitted widening (§12.1's "it overrides the
+        // exact one alone", and its monotone-down-the-chain rule).
+        std::vector<ChainMember> members;
+        for (long i = static_cast<long>(levels.size()) - 1; i > dLevel; --i) {
+            for (sema::Symbol* m : levels[static_cast<std::size_t>(i)].type->members) {
+                auto* c = dynamic_cast<sema::MethodSymbol*>(m);
+                if (!c || c == d || c->name != b->name ||
+                    c->params.size() != b->params.size())
+                    continue;
+                if (!isOverrideDecl(c)) {
+                    members.push_back(ChainMember{c, i, {c}});
+                    continue;
+                }
+                std::size_t exactIdx = members.size();
+                std::size_t wideIdx = members.size();
+                for (std::size_t k = 0; k < members.size(); ++k) {
+                    const ChainMember& mem = members[k];
+                    const SlotSubst* memSubst =
+                        &levels[static_cast<std::size_t>(mem.level)].subst;
+                    if (paramsMatch(c, &levels[static_cast<std::size_t>(i)].subst,
+                                    mem.rep, memSubst, false)) {
+                        if (exactIdx == members.size() ||
+                            mem.level < members[exactIdx].level)
+                            exactIdx = k;
+                    } else if (paramsMatch(c, &levels[static_cast<std::size_t>(i)].subst,
+                                           mem.rep, memSubst, true)) {
+                        if (wideIdx == members.size() ||
+                            mem.level < members[wideIdx].level)
+                            wideIdx = k;
+                    }
+                }
+                const std::size_t idx =
+                    exactIdx != members.size() ? exactIdx : wideIdx;
+                if (idx == members.size()) {
+                    // It overrides nothing in this chain: a member of its own.
+                    members.push_back(ChainMember{c, i, {c}});
+                } else {
+                    members[idx].rep = c;
+                    members[idx].level = i;
+                    members[idx].decls.push_back(c);
+                }
+            }
+        }
+        // THE OVERRIDE'S TARGET: the EXACT member it matches, else the
+        // NEAREST member it matches through the admitted widening (§12.1:
+        // "an override matches against the *nearest* overridden declaration").
+        std::size_t exactIdx = members.size();
+        std::size_t wideIdx = members.size();
+        for (std::size_t k = 0; k < members.size(); ++k) {
+            const ChainMember& mem = members[k];
+            const SlotSubst* memSubst =
+                &levels[static_cast<std::size_t>(mem.level)].subst;
+            if (paramsMatch(d, &levels[static_cast<std::size_t>(dLevel)].subst,
+                            mem.rep, memSubst, false)) {
+                if (exactIdx == members.size() ||
+                    mem.level < members[exactIdx].level)
+                    exactIdx = k;
+            } else if (paramsMatch(d, &levels[static_cast<std::size_t>(dLevel)].subst,
+                                   mem.rep, memSubst, true)) {
+                if (wideIdx == members.size() ||
+                    mem.level < members[wideIdx].level)
+                    wideIdx = k;
+            }
+        }
+        const std::size_t idx = exactIdx != members.size() ? exactIdx : wideIdx;
+        if (idx == members.size()) return false;
+        // `b` belongs to the targeted member iff the override targets the
+        // member `b` is a declaration of.
+        for (const sema::MethodSymbol* decl : members[idx].decls)
+            if (decl == b) return true;
+        return false;
+    }
+
+    // fix #10705 (§12.1 / §11.2, v0.361): is the member `b` SUPERSEDED by a
+    // more-derived member of the chain — i.e. is `b` the base declaration an
+    // `override` in the chain targets?
+    //
+    // §12.1 makes an override and the member it overrides ONE member, so `b`
+    // is not a separate member of the derived class; and §11.2 judges the
+    // interface witness "at the implementing type's declaration", where the
+    // member is the OVERRIDE. So a base declaration that a more-derived
+    // `override` supersedes is not the witness — the override is, even when
+    // the base declaration is the EXACT match for the interface member and
+    // the override matches it only through §11.2 rule 1's nullability
+    // widening (`override WriteInt(value: long?)` over `virtual WriteInt(value:
+    // long)`).
+    bool memberSupersededByOverride(const std::vector<SlotChainLevel>& levels,
+                                    const sema::MethodSymbol* b) const {
+        if (!b || !b->parent) return false;
+        long bLevel = -1;
+        for (std::size_t i = 0; i < levels.size(); ++i)
+            if (levels[i].type == b->parent) { bLevel = static_cast<long>(i); break; }
+        if (bLevel <= 0) return false;   // no more-derived level to hold an override
+        for (long i = 0; i < bLevel; ++i)
+            for (sema::Symbol* m : levels[static_cast<std::size_t>(i)].type->members) {
+                auto* d = dynamic_cast<sema::MethodSymbol*>(m);
+                if (!d || d == b) continue;
+                // Only a same-name, same-arity member can override `b`.
+                if (d->name != b->name ||
+                    d->params.size() != b->params.size())
+                    continue;
+                if (overrideTargetsMember(levels, d, b)) return true;
+            }
+        return false;
+    }
+
     // #742 / §11.2 / §13: the class method that implements a specific interface
     // method `iface` for v/itable binding. findMethodByName matches by name
     // ONLY, so when the class has multiple overloads of the interface method
@@ -13207,6 +13420,16 @@ private:
                         !methodFns_.count(ms) ||
                         ms->params.size() != iface->params.size())
                         continue;
+                    // fix #10705 (§12.1 / §11.2, v0.361): a base declaration
+                    // that a more-derived `override` supersedes is NOT the
+                    // member the class has (§12.1: "an inherited override and
+                    // the member it overrides being one"), so it is not the
+                    // witness — §11.2 judges the witness "at the implementing
+                    // type's declaration", where the member is the OVERRIDE.
+                    // Without this the exact-match pass took the base's
+                    // declaration and the widened pass never ran, so the
+                    // override's body never executed.
+                    if (memberSupersededByOverride(levels, ms)) continue;
                     if (sigMatches(ms, lv.subst, widen != 0)) return ms;
                 }
             }
@@ -13408,7 +13631,26 @@ private:
                         }
                         match = false;
                     }
-                    if (match) return ms;
+                    if (match) {
+                        // fix #10705 (§12.1 / §11.2, v0.361): the
+                        // superseded-candidate skip `findInterfaceImpl`
+                        // applies is DELIBERATELY NOT applied here: this
+                        // matcher reads a GENERIC interface's member at a
+                        // concrete instantiation, and the widened witness it
+                        // would pick needs the itable nullability-widening
+                        // thunk (`ensureNullableWideningThunk`) — whose
+                        // interface-side ABI is the ERASED type parameter, so
+                        // the thunk it emits is malformed for a generic
+                        // interface whose argument is a NON-nullable value
+                        // type (`IG<long>` with `M(x: long?)`: the erased `T`
+                        // lowers to the placeholder, not to `long`). That
+                        // malformed-IR crash is PRE-EXISTING and reachable on
+                        // the base without any override (a class that declares
+                        // the widened member itself), so this path keeps the
+                        // base's declaration as the witness until the thunk's
+                        // generic erasure is fixed.
+                        return ms;
+                    }
                 }
             }
         }

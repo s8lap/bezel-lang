@@ -5554,6 +5554,18 @@ bool Emitter::agentSurfaceMemberMatch(const sema::TypeSymbol* ts,
                 // match — and a candidate that declares none matches whatever the
                 // class's own type parameters are.
                 if (!ms->genericParams.empty()) continue;
+                // fix #10705 (§12.1 / §11.2, v0.361): a base declaration that a
+                // more-derived `override` supersedes is NOT the member the class
+                // has — §12.1: "an inherited override and the member it
+                // overrides being one" — so it is not the witness.  §11.2
+                // judges the witness "at the implementing type's declaration",
+                // where the member is the OVERRIDE (the override that widens a
+                // parameter to `T?` over the base's `T` is admitted by §11.2
+                // rule 1 and by §12.1's allowance, and its body is the one the
+                // dispatch must reach).  Without this the exact-match pass took
+                // the base's declaration and the widened pass never ran, so the
+                // override's body never executed.
+                if (memberSupersededByOverride(levels, ms)) continue;
                 const sema::TypeRef* paramTy = nullptr;
                 std::string_view paramMod;
                 const sema::TypeRef* retTy = nullptr;
