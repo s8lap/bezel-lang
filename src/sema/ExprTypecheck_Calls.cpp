@@ -6208,13 +6208,36 @@ ExprTC::LambdaCellGrade ExprTC::gradeLambdaLiteralCell(
         lt->funcParams.size() != lam.params.size() || !slot->funcReturn)
         return G::Unknown;
     // The same type pairs `resolveOverload`'s `judgeable` admits.
+    //
+    // fix #10654 (§22.6, v0.361): a USER generic INSTANTIATION (`Box<int>`)
+    // is judgeable too. `Resolver::typeRefEqualImpl` compares a Named pair by
+    // its `declaration` POINTER and then by its TYPE ARGUMENTS, so two
+    // `Box<int>` refs are ONE type and `Box<int>` and `Box<string>` are two:
+    // the pair IS decidable, and the gate was the conservative half of the
+    // rule. The gate kept it out, so this function returned `Unknown`,
+    // `resolveOverload` reported the whole grid `Undecidable`,
+    // `checkNewExprArgs` published no constructor, and codegen's `ctorForArgs`
+    // proxy lowered the FIRST-DECLARED candidate — §22.6's "exact beats
+    // converting" rule never ran.
+    //
+    // The USER restriction is the load-bearing half. A BUILT-IN generic
+    // instantiation (`Array<string>`, `Dictionary<string, int>`) reaches a
+    // program in the DECLARATION-LESS shape a type position spells it with
+    // and in the SYNTHETIC `builtinClassSym("Array")` shape a member read
+    // forms, and `typeRefEqual` — which compares a Named pair by declaration
+    // POINTER identity — cannot tell two declaration-less refs with the same
+    // type arguments apart (#10658's measured `Binary.Parse<Person>`
+    // ambiguity). `isUserDeclaredTypeSym` is the house discriminator between
+    // the two (§7.3 / §12.9's shadowing rule): a user declaration carries an
+    // `ast::TypeDecl` or a module name, a synthetic built-in symbol carries
+    // neither.
     auto judgeable = [](const TypeRef* t) {
         if (!t) return false;
         if (t->kind == TypeRef::Kind::Primitive ||
             t->kind == TypeRef::Kind::Unit)
             return true;
-        return t->kind == TypeRef::Kind::Named && t->declaration &&
-               t->genericArgs.empty();
+        if (t->kind != TypeRef::Kind::Named || !t->declaration) return false;
+        return t->genericArgs.empty() || isUserDeclaredTypeSym(t->declaration);
     };
     // Parameter slots. An unannotated parameter took the type of the formal
     // the lambda was typed against (§27.4); where that is THIS candidate's
@@ -6290,6 +6313,15 @@ ExprTC::LambdaCellGrade ExprTC::gradeLambdaLiteralCell(
         return judgeable(sr) ? G::NotApplicable : G::Unknown;
     }
     if (!judgeable(r) || !judgeable(sr)) return G::Unknown;
+    // fix #10654 (§12.9 / §22.6, v0.361): two DIFFERENT instantiations of one
+    // INVARIANT head are related by no §5.1 conversion (§12.9 — a user class
+    // and a user record are invariant in their type arguments). The
+    // comparison below cannot see that: `implicitlyConvertible` — which
+    // `classifyArg` reads — decides a Named pair by its `declaration` ALONE,
+    // so `Box<int>` at a `Box<string>?` slot would grade as the nullable lift
+    // of one type. The ordinary grid applies the same guard before it ranks a
+    // column (`differentInvariantInstantiations`, #6227).
+    if (differentInvariantInstantiations(r, sr)) return G::NotApplicable;
     // A literal-typed return value reads at `int` by §4.2; a recorded type
     // other than `int` for it came from a widening hint, not the body.
     if (intLiteralReturn &&
