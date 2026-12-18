@@ -19285,14 +19285,17 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
         // The two callee shapes are read through ONE pair of variables, so the
         // check's BODY is shared and the two spellings cannot drift.
         //
-        // THE `?.` SHAPE ENTERS THIS CHECK ONLY FOR THE SYNTACTIC CONSOLE
-        // STREAM RECEIVER — `Console.Out` / `Console.Error` — the one cell
-        // #9255 is about. The `?.` spelling of a `TextWriter`-TYPED receiver
-        // (`var w: TextWriter := Console.Out; w?.WriteLine(x)`) keeps the
-        // behaviour it has always had: the block's OTHER arm (the #7713
-        // `TextWriter`-typed receiver's boxing-position checks) is the `.`
-        // spelling's, and the `?.` spelling of that receiver is a different
-        // cell — not this fix's, and not touched here.
+        // THE `?.` SHAPE ENTERS THE CONSOLE ARM FOR THE SYNTACTIC CONSOLE
+        // STREAM RECEIVER — `Console.Out` / `Console.Error` — the cell #9255
+        // is about.
+        //
+        // fix #10509 (spec §7.5, v0.363): the `?.` spelling of a `TextWriter`-TYPED
+        // receiver (`var w: TextWriter := Console.Out; w?.WriteLine(x)`) reaches
+        // the block's OTHER arm too — the #7713 `TextWriter`-typed receiver's own
+        // checks — so the two spellings of ONE member may not disagree about
+        // whether the call is ADMITTED there either. That arm is where the
+        // `TextWriter`-TYPED receiver's arity and boxing-position refusals
+        // live; the `?.` spelling's own copy of them is below.
         const ast::Expr* consoleTarget = nullptr;
         std::string consoleMember;
         bool nullCondShape = false;
@@ -19350,6 +19353,23 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
             bool isWrite     = (mbr == "Write");
             bool isWriteLine = (mbr == "WriteLine");
             if (isWrite || isWriteLine) {
+                // THE ARITY DIAGNOSTIC, ONE BUILDER for every receiver shape and
+                // both spellings. The console's `Write` / `WriteLine` overload set
+                // is stdlib §2.1's, and stdlib §7.4's `TextWriter` rows are the SAME
+                // members — stdlib §2.1: "`Console.Write` and `Console.WriteLine` ARE
+                // `Console.Out.Write` and `Console.Out.WriteLine`: one destination" — so
+                // the syntactic receiver and the `TextWriter`-typed receiver answer
+                // with ONE wording and cannot drift.
+                auto consoleArityDiagnostic = [&](std::size_t nargs) {
+                    return std::string("Console.") + std::string(mbr) +
+                        " has no overload that accepts " +
+                        std::to_string(nargs) +
+                        " argument(s): stdlib §2.1 defines only " +
+                        (isWrite ? "Write(value)"
+                                 : "WriteLine() and WriteLine(value)") +
+                        " — for composite formatting use string interpolation"
+                        " (`$\"{...}\"`) instead";
+                };
                 // Direct Console.Write/WriteLine.
                 bool onConsole = false;
                 if (!nullCondShape) {
@@ -19480,49 +19500,95 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                     if (!arityOk) {
                         ctx_.diagnostics().report(
                             Severity::Error, ce.span.begin,
-                            std::string("Console.") + std::string(mbr) +
-                            " has no overload that accepts " +
-                            std::to_string(nargs) +
-                            " argument(s): stdlib §2.1 defines only " +
-                            (isWrite ? "Write(value)" : "WriteLine() and WriteLine(value)") +
-                            " — for composite formatting use string interpolation"
-                            " (`$\"{...}\"`) instead");
+                            consoleArityDiagnostic(nargs));
                     }
-                } else if (!nullCondShape && ce.args.size() == 1 &&
-                           ce.args[0].value &&
-                           !ce.args[0].isDiscard &&
-                           ce.args[0].modifier.empty()) {
-                    // fix #7713 (stdlib §7.4, §2.1; §8.6, §9.7, v0.350): the
-                    // one-argument `Write` / `WriteLine` of a `TextWriter`-typed
-                    // receiver (`var w: TextWriter := Console.Out;
-                    // w.WriteLine(x)`) declares the same `Object` parameter as
-                    // `Console`'s, so it is the same boxing position: a
-                    // move-only argument cannot be boxed (§35.8, #7694) and a
-                    // borrow-holding one may not reach it (§9.7, #5659). These
-                    // builtins carry no MethodSymbol, so the check is made
-                    // here, beside the Console arm above.
+                } else {
+                    // fix #10509 (spec §7.5, v0.363; stdlib §2.1 / §7.4, v0.363):
+                    // the `TextWriter`-TYPED receiver's `Write` / `WriteLine` — the
+                    // SAME members the console's are (stdlib §2.1: "`Console.Write`
+                    // and `Console.WriteLine` ARE `Console.Out.Write` and
+                    // `Console.Out.WriteLine`: one destination") — must be ADMITTED
+                    // or REFUSED exactly as the `.` spelling is.
+                    //
+                    // §7.5 (v0.363): "`x?.M` returns null if `x` is null; otherwise it
+                    // performs the access." The `?.` spelling PERFORMS the same
+                    // access the `.` spelling performs, so the two spellings of ONE
+                    // member may not disagree about whether the call is ADMITTED.
+                    //
+                    // THE DEFECT (issue #10509). The arm below was the `.` spelling's
+                    // ONLY: the `?.` spelling reached NONE of it, so
+                    // `w?.WriteLine("a", "b")` — an arity stdlib §7.4 declares no
+                    // overload for — was ADMITTED and the call was SILENTLY DROPPED,
+                    // and `w?.WriteLine(span)` (a borrow-bearing argument at the
+                    // `Object` parameter) and `w?.WriteLine(bx.V)` (a move-only one)
+                    // were ADMITTED and BOXED, where the `.` spelling REFUSES all
+                    // three.
+                    //
+                    // MEASURED on the base (r30-c1 @ 211b5cd43): `w?.WriteLine("a",
+                    // "b")` compiled, ran, printed NOTHING and exited 0 (the call
+                    // was dropped); `w?.WriteLine(span)` compiled, ran and printed
+                    // the span's `ToString()` (a borrow-holding value boxed into
+                    // the `Object` parameter, which §9.7 forbids); and
+                    // `w?.WriteLine(bx.V)` compiled, ran and printed an EMPTY line
+                    // (a move-only value boxed, which §35.8 forbids). The `.`
+                    // spelling of the same three calls is REFUSED.
+                    //
+                    // (a) THE ARITY. The `.` spelling's refusal for a wrong-arity
+                    // call at this receiver is codegen's #2457 backstop ("`WriteLine`
+                    // on built-in type `TextWriter` produced no value, and no
+                    // dispatch arm emitted any code for this call") — a
+                    // CODEGEN-stage refusal, and the `?.` spelling's call is dropped
+                    // SILENTLY there. So the `?.` spelling is refused HERE, in sema,
+                    // with the CONSOLE's OWN arity diagnostic (the one the `.`
+                    // spelling's syntactic receiver uses) — no new wording.
+                    //
+                    // (b) THE BOXING POSITIONS (#7713) — the `?.` spelling reaches
+                    // them too, with the `.` spelling's own words.
                     const TypeRef* recvTy7713 = ctx_.exprType(*consoleTarget);
                     if (recvTy7713 && recvTy7713->kind == TypeRef::Kind::Named &&
                         !recvTy7713->declaration && !recvTy7713->nullable &&
                         recvTy7713->headName() == "TextWriter") {
-                        checkBorrowErasingPosition(
-                            ctx_.exprType(*ce.args[0].value),
-                            ctx_.primitiveTypeRef(PrimitiveType::Object),
-                            ce.args[0].value->span.begin);
-                        // narrow #7792 fix-forward: as the `Console` arm.
-                        admitTextWriterSubclassLocalRead(ce.args[0].value.get());
-                        const char* moveOnlyKind7713 = nullptr;
-                        TypeRef* argTy7713 = ctx_.exprType(*ce.args[0].value);
-                        if (argTy7713 &&
-                            common::isMoveOnlyValueType(argTy7713, ctx_,
-                                                        moveOnlyKind7713)) {
-                            checkAssignable(
-                                argTy7713,
+                        if (nullCondShape) {
+                            const std::size_t nargs = ce.args.size();
+                            const bool arityOk =
+                                isWrite ? (nargs == 1) : (nargs == 0 || nargs == 1);
+                            if (!arityOk) {
+                                ctx_.diagnostics().report(
+                                    Severity::Error, ce.span.begin,
+                                    consoleArityDiagnostic(nargs));
+                            }
+                        }
+                        if (ce.args.size() == 1 && ce.args[0].value &&
+                            !ce.args[0].isDiscard &&
+                            ce.args[0].modifier.empty()) {
+                            // fix #7713 (stdlib §7.4, §2.1; §8.6, §9.7, v0.350): the
+                            // one-argument `Write` / `WriteLine` of a `TextWriter`-typed
+                            // receiver (`var w: TextWriter := Console.Out;
+                            // w.WriteLine(x)`) declares the same `Object` parameter as
+                            // `Console`'s, so it is the same boxing position: a
+                            // move-only argument cannot be boxed (§35.8, #7694) and a
+                            // borrow-holding one may not reach it (§9.7, #5659). These
+                            // builtins carry no MethodSymbol, so the check is made
+                            // here, beside the Console arm above.
+                            checkBorrowErasingPosition(
+                                ctx_.exprType(*ce.args[0].value),
                                 ctx_.primitiveTypeRef(PrimitiveType::Object),
-                                ce.args[0].value->span.begin,
-                                std::string("argument to `TextWriter.") +
-                                    std::string(mbr) + "`",
-                                ce.args[0].value.get());
+                                ce.args[0].value->span.begin);
+                            // narrow #7792 fix-forward: as the `Console` arm.
+                            admitTextWriterSubclassLocalRead(ce.args[0].value.get());
+                            const char* moveOnlyKind7713 = nullptr;
+                            TypeRef* argTy7713 = ctx_.exprType(*ce.args[0].value);
+                            if (argTy7713 &&
+                                common::isMoveOnlyValueType(argTy7713, ctx_,
+                                                            moveOnlyKind7713)) {
+                                checkAssignable(
+                                    argTy7713,
+                                    ctx_.primitiveTypeRef(PrimitiveType::Object),
+                                    ce.args[0].value->span.begin,
+                                    std::string("argument to `TextWriter.") +
+                                        std::string(mbr) + "`",
+                                    ce.args[0].value.get());
+                            }
                         }
                     }
                 }
