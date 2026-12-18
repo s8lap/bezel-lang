@@ -6012,12 +6012,14 @@ private:
     // vector (every call site outside method-call resolution — constructors
     // are never generic, §14.5's "Scope" paragraph) disables the branch
     // entirely and changes nothing for those callers.
-    // `gradeCollectionArgs` (fix #10611, §15.4 / §22.6, v0.361) grades a
-    // COLLECTION-LITERAL argument column per candidate: the literal has no
-    // standalone type (§15.4), so without the column the whole grid is
-    // `Undecidable` and no candidate is selected. Only the CONSTRUCTOR
-    // overload paths pass it (like `gradeLambdaArgs`); the method-call path
-    // keeps its own `Undecidable` arm for these calls.
+    // `gradeCollectionArgs` (fix #10611, §15.4 / §22.6, v0.361; fix #10629,
+    // §15.4 / §22.6, v0.362) grades a COLLECTION-LITERAL argument column per
+    // candidate: the literal has no standalone type (§15.4), so without the
+    // column the whole grid is `Undecidable` and no candidate is selected. The
+    // CONSTRUCTOR overload paths pass it (fix #10611) and the METHOD overload
+    // path passes it too (fix #10629) — at a method call the CANDIDATE SET is
+    // the context that provides the literal's target type (§15.4), exactly as
+    // at a `new` site.
     OverloadResult resolveOverload(
         const std::vector<std::vector<const TypeRef*>>& paramTypes,
         const std::vector<const TypeRef*>& argTypes,
@@ -6075,7 +6077,10 @@ private:
     //                     literal's target (a primitive, a `string`, a user
     //                     type with no `FromCollectionLiteral` opt-in, a
     //                     §15.4 target whose ELEMENT type the literal's
-    //                     elements do not convert to).
+    //                     elements do not convert to, an inline array whose
+    //                     EXTENT the literal's element count differs from —
+    //                     §15.4's inline-array bullet, "the literal must
+    //                     have exactly N elements", fix #10629).
     //   `Unknown`       — the rule's inputs do not decide the cell (an
     //                     opaque type parameter, an error sentinel, a
     //                     nested literal whose own target type is not

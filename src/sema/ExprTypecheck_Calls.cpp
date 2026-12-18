@@ -4401,7 +4401,10 @@ ExprTC::OverloadResult ExprTC::resolveOverload(
     // below used to declare the WHOLE grid `Undecidable`: no candidate was
     // selected, sema published no constructor for the `new` site, and
     // codegen's `ctorForArgs` proxy adopted the first exact-arity candidate
-    // (whose parameter cannot admit the literal at all).
+    // (whose parameter cannot admit the literal at all). fix #10629
+    // (§15.4 / §22.6, v0.362) passes the flag on the METHOD overload path
+    // too: there the arity fallback adopted the exact-arity candidate and the
+    // call was rejected by §15.4's own "cannot target" diagnostic.
     std::vector<const ast::CollectionLiteralExpr*> collectionCol(nArg,
                                                                   nullptr);
     if (gradeCollectionArgs)
@@ -6339,9 +6342,28 @@ ExprTC::CollectionCellGrade ExprTC::gradeCollectionLiteralCell(
     // An INLINE array (`[N]T`, §15.1) is a §15.4 target for the SEQUENCE
     // form only, and it needs at least one element (§15.4's last paragraph —
     // the empty-literal carve-out does not reach an inline array).
+    //
+    // fix #10629 (§15.4 / §22.6, v0.362): the EXTENT is part of the target,
+    // too — §15.4's inline-array bullet: "Inline arrays `[N]T`, `[N]T?`,
+    // `[N owned]T`, `[N owned]T?` (the literal must have exactly N elements;
+    // for owning targets, each element expression must produce an owned
+    // value)". A literal whose element count differs from the target's is
+    // NOT well-typed at that target (the same rule the one funnel
+    // `checkCollectionLiteralElementAssignability` reports: "inline-array
+    // initializer has N element(s) but the type requires exactly M (§15.4)"),
+    // so the candidate is inapplicable (§22.6 step 3).
+    //
+    // The extent must be FOLDED (`arraySizeValue >= 0`) to be compared: an
+    // inline array whose size is not a compile-time constant has no known
+    // extent, and §15.4's sentence cannot be decided there — that cell stays
+    // `Unknown`, exactly as the rule's other undecidable inputs do.
     if (slot->kind == TypeRef::Kind::InlineArray) {
         if (cl.isDict || cl.elements.empty()) return G::NotApplicable;
         if (!slot->arrayElement) return G::Unknown;
+        if (slot->arraySizeValue >= 0 &&
+            slot->arraySizeValue !=
+                static_cast<long long>(cl.elements.size()))
+            return G::NotApplicable;
         if (!collectionLiteralElementsConvert(cl, slot->arrayElement, false))
             return G::NotApplicable;
         return G::Exact;
@@ -9539,7 +9561,31 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
             return failed;
         }(),
         /*gradeLambdaArgs=*/false,
-        /*gradeCollectionArgs=*/false, refOutCol);
+        // fix #10629 (§15.4 *Collection literals* / §22.6 *Implicit conversions
+        // and tie-breaking*, v0.362): the METHOD overload path grades the
+        // COLLECTION-LITERAL column per candidate, exactly as the CONSTRUCTOR
+        // path does (fix #10611). §15.4: "A collection literal has no standalone
+        // type. It is well-typed only in a context that provides the target
+        // type" — and at a METHOD call the CANDIDATE SET is that context: each
+        // candidate's formal type is a candidate target type for the literal.
+        // §22.6's applicability step ("Applicability over the (substituted)
+        // signatures") therefore rules OUT the candidate whose formal is not a
+        // §15.4 target, and the candidate whose formal IS one is the call's
+        // method.
+        //
+        // WITHOUT this the whole grid was `Undecidable` (the literal has no
+        // recorded type to grade from), the method path's `Undecidable` arm ran,
+        // and its arity fallback adopted the EXACT-ARY candidate — the one whose
+        // parameter cannot admit the literal at all — so the call was then
+        // rejected by §15.4's own "cannot target" diagnostic.
+        //
+        // The two narrowings of #10611 are kept verbatim (both leave the call
+        // EXACTLY as it was before the column was graded): a candidate whose
+        // cell this rule cannot judge (an opaque type parameter, a nested
+        // literal with no known target type) leaves the whole call
+        // `Undecidable`; and when NO candidate's parameter can be the literal's
+        // target the column decides NOTHING and the call stays `Undecidable`.
+        /*gradeCollectionArgs=*/true, refOutCol);
     // fix #5859 (§22.6 / §5.1 / §31.4, v0.334): §22.6's ranking is
     // `Undecidable` — and so decides NOTHING — whenever an ARGUMENT's type is
     // a BUILT-IN CLASS REFERENCE. Such a type is a `TypeRef::Kind::Named`
