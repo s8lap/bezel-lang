@@ -9417,8 +9417,21 @@ llvm::Value* Emitter::makeGenericMethodThunk(sema::MethodSymbol* ms,
         // the ONE predicate `bareTypeParamResultIsCopiedString` under the
         // substitution this thunk installed above — so a mint here as well
         // would leak the copy.
-        const bool calleeMintedBareT = bareTypeParamResultIsCopiedString(
-            ms, sema::methodReturnResolvedType(*ms, ctx_));
+        //
+        // fix #10775 (§28.3 *Bare-type-parameter returns* row 5 / clause 1 /
+        // §28.9, v0.362): the CLOSURE twin of that guard. The callee now also
+        // takes its clause-1 copy at a FUNCTION-TYPE substitution (the closure
+        // twin of #10494's string copy), so the same question decides
+        // whether the thunk must NOT mint again: the callee minted it, and a
+        // second mint would leak the copy. The predicate is the SAME one the
+        // callee's return sites read (`mintedBareTypeParamResult`), under the
+        // substitution this thunk installed above.
+        const sema::TypeRef* bareTDecl = sema::methodReturnResolvedType(*ms, ctx_);
+        const sema::TypeRef* mintedBareT = mintedBareTypeParamResult(bareTDecl);
+        const bool calleeMintedBareT =
+            bareTypeParamResultIsCopiedString(ms, bareTDecl) ||
+            (mintedBareT && mintedBareT->kind == sema::TypeRef::Kind::Function &&
+             !methodReturnsBareTypeParam(ctx_, ms));
         if (mint == ClosureResultMint::String && !inlineMintedString &&
             !calleeMintedBareT &&
             !(body && (isPlusOneStringProducer(body) ||

@@ -31262,13 +31262,37 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
             // minted +1, and the caller's `isUserMethodClosureReturnCall`
             // release then freed the field's only reference. See
             // emitMethodBody's arm for the full argument; same predicate.
+            // fix #10775 (§28.3 *Bare-type-parameter returns* row 5 / clause 1
+            // / §28.9, v0.362): the MONOMORPHIZED arrow twin of the ReturnStmt
+            // arm's closure mint (LlvmBackend_Stmts.cpp) — the CLOSURE twin of
+            // #10494's string copy. A bare type-parameter result at a
+            // FUNCTION-TYPE substitution is NOT a borrow (row 5: "at
+            // value/runtime-managed substitutions no borrow"; §28.3's
+            // caller-side clause 3), so the caller owns the callee's one
+            // reference and the callee mints the copy AT THIS RETURN SITE.
+            // The SAME predicate the block twin and the lambda twin read
+            // (`mintedBareTypeParamResult`) decides it, so the three faces
+            // cannot drift apart.
             if (rv && currentReturnTypeNode_ && rv->getType()->isPointerTy()) {
                 const sema::TypeRef* declRet =
                     ctx_.resolvedType(*currentReturnTypeNode_);
-                if (declRet && declRet->kind == sema::TypeRef::Kind::Function &&
+                // THE ONE PREDICATE (#8946 / #9007): it answers "does this
+                // bare-type-parameter result take the +1 mint in THIS
+                // instantiation", and the CALLER side reads the SAME answer
+                // (`isUserMethodClosureReturnCall`), so the two sides cannot
+                // drift apart.
+                const sema::TypeRef* mintedBareRet =
+                    mintedBareTypeParamResult(declRet);
+                const bool bareTypeCopy =
+                    mintedBareRet &&
+                    mintedBareRet->kind == sema::TypeRef::Kind::Function &&
+                    !methodReturnsBareTypeParam(ctx_, ms);
+                if (declRet &&
+                    (declRet->kind == sema::TypeRef::Kind::Function ||
+                     bareTypeCopy) &&
                     !isPlusOneClosureProducer(ci.exprBody) &&
                     !isUserMethodClosureReturnCall(ci.exprBody) &&
-                    !isLambdaClosureReturnCall(ci.exprBody) &&
+                    (bareTypeCopy || !isLambdaClosureReturnCall(ci.exprBody)) &&
                     !returnedClosureLocalOwnsPlusOne(ci.exprBody) &&
                     !isCoalescedClosureTransfer(ci.exprBody))
                     emitClosureRetain(rv);
@@ -33289,15 +33313,41 @@ llvm::Value* Emitter::emitInlineGenericMethod(
             // predicate and transfer exclusions as emitMethodBody's arrow arm.
             // §28.9 (v0.361): a body value that is already a statement
             // temp of the calling statement is the call's own +1 result.
-            if (declRet && declRet->kind == sema::TypeRef::Kind::Function &&
-                result->getType()->isPointerTy() &&
-                !(protoUniformFn() && protoTempVals_.count(result)) &&
-                !isPlusOneClosureProducer(ci.exprBody) &&
-                !isUserMethodClosureReturnCall(ci.exprBody) &&
-                !isLambdaClosureReturnCall(ci.exprBody) &&
-                !returnedClosureLocalOwnsPlusOne(ci.exprBody) &&
-                !isCoalescedClosureTransfer(ci.exprBody))
-                emitClosureRetain(result);
+            // fix #10775 (§28.3 *Bare-type-parameter returns* row 5 / clause 1
+            // / §28.9, v0.362): the INLINED arrow twin of the ReturnStmt arm's
+            // closure mint (LlvmBackend_Stmts.cpp) — the CLOSURE twin of
+            // #10494's string copy. A bare type-parameter result at a
+            // FUNCTION-TYPE substitution is NOT a borrow (row 5: "at
+            // value/runtime-managed substitutions no borrow"; §28.3's
+            // caller-side clause 3), so the caller owns the callee's one
+            // reference and the callee mints the copy AT THIS RETURN SITE.
+            // The SAME predicate the block twin and the monomorphized arrow
+            // twin read (`mintedBareTypeParamResult`) decides it, so the three
+            // faces cannot drift apart.
+            {
+                // THE ONE PREDICATE (#8946 / #9007): it answers "does this
+                // bare-type-parameter result take the +1 mint in THIS
+                // instantiation", and the CALLER side reads the SAME answer
+                // (`isUserMethodClosureReturnCall`), so the two sides cannot
+                // drift apart.
+                const sema::TypeRef* mintedBareRet =
+                    mintedBareTypeParamResult(declRet);
+                const bool bareTypeCopy =
+                    mintedBareRet &&
+                    mintedBareRet->kind == sema::TypeRef::Kind::Function &&
+                    !methodReturnsBareTypeParam(ctx_, ms);
+                if (declRet &&
+                    (declRet->kind == sema::TypeRef::Kind::Function ||
+                     bareTypeCopy) &&
+                    result->getType()->isPointerTy() &&
+                    !(protoUniformFn() && protoTempVals_.count(result)) &&
+                    !isPlusOneClosureProducer(ci.exprBody) &&
+                    !isUserMethodClosureReturnCall(ci.exprBody) &&
+                    (bareTypeCopy || !isLambdaClosureReturnCall(ci.exprBody)) &&
+                    !returnedClosureLocalOwnsPlusOne(ci.exprBody) &&
+                    !isCoalescedClosureTransfer(ci.exprBody))
+                    emitClosureRetain(result);
+            }
             // fix #9874 (§22.2 / §28.9 / §28.3.11, v0.360): the STRING twin of
             // the closure mint just above — emitMethodBody's arrow arm's
             // "#694 residue-1" mint, which this inlined face never had. §22.2:

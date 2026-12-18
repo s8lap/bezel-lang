@@ -48265,20 +48265,85 @@ bool Emitter::isUserMethodClosureReturnCall(const ast::Expr* init) const {
     auto* ms = dynamic_cast<sema::MethodSymbol*>(ctx_.exprSymbol(*call->callee));
     if (!ms) return false;
     if (ms->isOperator) return false;
+    // fix #10775 (§28.3 *Bare-type-parameter returns* row 5 / caller-side
+    // clause 3 / §28.9, v0.362): the CLOSURE twin of
+    // `isUserMethodStringReturnCall`'s #10494 arm — a declared BARE TYPE
+    // PARAMETER result at a FUNCTION-TYPE substitution is NOT a borrow.
+    //
+    // §28.3's announcement table row 5 reads a bare-`T` return as a Borrow
+    // "at class/interface substitutions" and as "no borrow" at a
+    // value/runtime-managed one, and a function type is runtime-managed
+    // (§28.9: "Function-typed values — values of any function type
+    // (T1, ..., Tn) -> R"), so at `T = () -> int` the result is a function
+    // value the CALLER owns: "At a value or runtime-managed instantiation the
+    // result is not a borrow" (§28.3's caller-side clause 3). The callee
+    // mints that copy — the closure twin of #10494's string copy, at the
+    // callee's return site — so the caller TRANSFERS the callee's one
+    // reference, exactly as it does for a spelled function-typed return.
+    //
+    // THE QUESTION IS ASKED OF THE SAME TWO TYPES THE STRING ARM ASKS: the
+    // DECLARED return type says "bare type parameter" (pre-substitution —
+    // §28.3's keying rule: "a bare type parameter is never re-keyed by what a
+    // substitution makes it"), and the CALL's result type says what the
+    // substitution makes it. Inside a generic body the result type is still
+    // the bare `T`, so it is resolved through the SAME predicate the mint
+    // site reads (`mintedBareTypeParamResult` — the one predicate of fix
+    // #8946 / #9007), and the two sides cannot drift apart.
+    //
+    // MEASURED on the base (r30-c1): without the callee's mint the
+    // method-reference call's result was released TWICE ("bezel: fatal:
+    // refcount over-release (closure) — two releases for one reference");
+    // with the mint but without this arm the minted reference was never
+    // recognized as the +1 it is (ASan/LSan: 25692 B / 1200 allocations over
+    // 200 iterations).
+    //
+    // THE ONE QUESTION, IN ONE PLACE (the +1 convention of the call result —
+    // `protoValueIsPlusOne` reads THIS predicate in raw mode, so the caller
+    // that owns the minted copy and the callee that minted it read the SAME
+    // answer): does the CALLEE mint the copy at its return site? It does when
+    // its DECLARED result is a bare type parameter (pre-substitution keying,
+    // §28.3's keying rule) that this substitution makes a FUNCTION type —
+    // then the result is not a borrow (row 5 / caller-side clause 3) and the
+    // callee hands back a copy it owns (callee-side clause 1: "returning a
+    // parameter COPIES the value").
+    //
+    // The CALL's own result type says what the substitution makes it; inside
+    // a generic body it is still the bare `T`, so it is resolved through the
+    // SAME predicate the mint site reads (`mintedBareTypeParamResult` — the
+    // one predicate of fix #8946 / #9007), and the two sides cannot drift
+    // apart.
+    const sema::TypeRef* resTy = ctx_.exprType(*init);
+    const sema::TypeRef* mintedRes = mintedBareTypeParamResult(resTy);
+    const sema::TypeRef* concreteRes = mintedRes ? mintedRes : resTy;
+    // SCOPE (#10494's ENCLOSING-type-parameter copy): a member of a generic
+    // type whose declared result is that type's OWN bare type parameter. A
+    // METHOD's own type parameter (`Mk<T>(x: T): T`) is NOT in that scope —
+    // the callee's own return sites read the SAME question
+    // (`methodReturnsBareTypeParam`), so the two sides cannot disagree about
+    // which shapes take the copy.
+    const bool bareTypeCopyResult =
+        concreteRes && !concreteRes->nullable &&
+        concreteRes->kind == sema::TypeRef::Kind::Function &&
+        !methodReturnsBareTypeParam(ctx_, ms);
     if (ctx_.isImported(ms)) {
         // §28.9 / #712: an imported method whose declared return type is a
         // function type already ran ReturnStmt closure-retain minting in the
         // exporter. The caller receives +1 and must release at scope end, not
         // borrow-retain. Treat it as a +1 producer. (Mirror of #694 for strings.)
         const sema::TypeRef* rt = ctx_.importedReturnType(ms);
-        return rt && rt->kind == sema::TypeRef::Kind::Function;
+        if (rt && rt->kind == sema::TypeRef::Kind::Function) return true;
+        // The importer reads the exporter's mint through the same rule
+        // (#10459's read-face): a declared bare `T` at a function-type
+        // substitution is a +1 there too.
+        return bareTypeCopyResult && isBareTypeParamRef(rt);
     }
     // SEAM-ACCESSOR: local-path cast; `if (ctx_.isImported(ms))` above
     // returns early for the imported case via ctx_.importedReturnType. #3152
     auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl);
     if (!md || !md->returnType) return false;
     const sema::TypeRef* rt = ctx_.resolvedType(*md->returnType);
-    return rt && rt->kind == sema::TypeRef::Kind::Function;
+    if (rt && rt->kind == sema::TypeRef::Kind::Function) return true;
+    return bareTypeCopyResult && isBareTypeParamRef(rt);
 }
 
 

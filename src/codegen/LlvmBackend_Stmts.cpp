@@ -6478,10 +6478,80 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
             // The value the caller reads is the FIELD's reference, which the
             // field's own store took (the #9112 take half) and the owner's
             // disposal gives back — one reference, one release.
-            if (declRet && declRet->kind == sema::TypeRef::Kind::Function &&
+            // fix #10775 (§28.3 *Bare-type-parameter returns* row 5 / clause 1
+            // / §28.9, v0.362): the CLOSURE twin of #10494's string copy, and
+            // the #9112 half that row 5's RUNTIME-MANAGED column qualifies.
+            // A member whose DECLARED result is a BARE TYPE PARAMETER returns a
+            // BORROW at a class/interface substitution (row 5) but NOT at a
+            // RUNTIME-MANAGED one — a function type is runtime-managed
+            // (§28.9: "Function-typed values — values of any function type
+            // (T1, ..., Tn) -> R"), so at `T = () -> int` the result is a
+            // function value the CALLER owns: "at value/runtime-managed
+            // substitutions no borrow" (row 5) and §28.3's clause 1
+            // ("returning a parameter COPIES the value").
+            //
+            // THE COPY IS MINTED HERE, AT THE READ SITE of the returned
+            // parameter — exactly as #10494 mints the string copy, and for
+            // the same reason: the callee is the only place that can mint it
+            // uniformly (the caller may reach the member through an
+            // INTERFACE SLOT, which cannot know which implementer runs behind
+            // it).
+            //
+            // MEASURED on the base (r30-c1): without this mint the
+            // method-reference call's result was released TWICE — the callee
+            // handed back a BORROW of the argument's cell, and the
+            // function-value caller (which reads the result as the +1 the
+            // callee minted — `isLambdaClosureReturnCall`) released it as
+            // its own: "bezel: fatal: refcount over-release (closure) — two
+            // releases for one reference; terminating per §28.9".
+            //
+            // THE SAME PREDICATE THE LAMBDA TWIN READS. `mintedBareTypeParam
+            // Result` is the ONE predicate that decides whether a bare
+            // type-parameter result takes the +1 mint in this instantiation
+            // (fix #8946 / #9007): the lambda's body mints its copy through
+            // it, and this method body now mints its copy through the SAME
+            // question, so the two cannot drift apart. A declared `T?` over a
+            // function binding mints nothing (the predicate's own rule), and
+            // a string binding is not a closure — the `Kind::Function` test
+            // keeps the string copy on #10494's own arm.
+            // THE ONE PREDICATE (#8946 / #9007): it answers "does this
+            // bare-type-parameter result take the +1 mint in THIS
+            // instantiation", and the CALLER side reads the SAME answer
+            // (`isUserMethodClosureReturnCall`), so the two sides cannot
+            // drift apart.
+            const sema::TypeRef* mintedBareRet =
+                mintedBareTypeParamResult(declRet);
+            // The BARE-TYPE-PARAMETER copy: at a runtime-managed substitution
+            // the result is NOT a borrow (§28.3's row 5 / clause 1), so the
+            // callee hands the caller a COPY it owns — the closure twin of
+            // #10494's string copy.
+            //
+            // The copy is taken even when the returned expression is a CALL
+            // whose result the callee would otherwise TRANSFER
+            // (`isLambdaClosureReturnCall`): that claim is about the CALL's
+            // own callee, and at a bare-`T` result the returned value may be
+            // a BORROW — a thunk-backed closure cell (a generic property
+            // getter) returns the field's value WITHOUT minting, so
+            // "the call already produced a +1" is false there. The copy is
+            // the callee's to make (clause 1), and the caller owns it.
+            //
+            // SCOPE (#10494's, the ENCLOSING-type-parameter copy): a member
+            // whose declared result is the type's OWN bare type parameter
+            // (`class LG<E>: IGet<E> { method Get(x: E): E }`). A METHOD's
+            // own type parameter (`Mk<T>(x: T): T`) is NOT in that scope —
+            // the caller-side twin of this arm reads the SAME question, and
+            // the two must agree on which shapes take the copy.
+            const bool bareTypeCopy =
+                mintedBareRet &&
+                mintedBareRet->kind == sema::TypeRef::Kind::Function &&
+                !(currentSpecMethodSymbol_ &&
+                  methodReturnsBareTypeParam(ctx_, currentSpecMethodSymbol_));
+            if (declRet &&
+                (declRet->kind == sema::TypeRef::Kind::Function ||
+                 bareTypeCopy) &&
                 !isPlusOneClosureProducer(rs->value.get()) &&
                 !isUserMethodClosureReturnCall(rs->value.get()) &&
-                !isLambdaClosureReturnCall(rs->value.get()) &&
+                (bareTypeCopy || !isLambdaClosureReturnCall(rs->value.get())) &&
                 !armedClosureLocalReturnMinted &&  // fix-forward #8479
                 !returnedClosureLocalOwnsPlusOne(rs->value.get()) &&
                 !isCoalescedClosureTransfer(rs->value.get()))
