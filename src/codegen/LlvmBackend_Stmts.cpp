@@ -10736,11 +10736,13 @@ bool Emitter::lowerIf(const ast::IfStmt& ifs) {
     for (const auto& el : ifs.elifBranches) chain.push_back(&el);
 
     bool allPathsTerminate = true;
-    // #9543 (§28.9, v0.361): the bodies are sibling paths of one region for
-    // the forward-at-most-once state (design note 2.4, invariant 4).
-    std::optional<CleanupBranchScope> bodiesRegion;
-    bodiesRegion.emplace(*this);
+    // #9543 (§28.9, v0.361): for the forward-at-most-once state (design note
+    // 2.4, invariant 4) the bodies are sibling paths, and condition k is a
+    // prefix of body k and of every later condition and body, so the regions
+    // nest (`CleanupTestChain`).
+    CleanupTestChain bodiesRegions(*this);
     for (const ast::IfStmt::Branch* br : chain) {
+        bodiesRegions.afterBody();
         llvm::Value* cond = nullptr;
         if (br->condition) {
             // fix #9530 (§28.3 K8.2 / K8.1 / §28.9, v0.360): each EVALUATION
@@ -10790,7 +10792,7 @@ bool Emitter::lowerIf(const ast::IfStmt& ifs) {
         else builder_.CreateBr(nextBB);
 
         builder_.SetInsertPoint(bodyBB);
-        bodiesRegion->nextArm();
+        bodiesRegions.afterTest();
         if (!lowerScopedBlock(br->body)) {
             allPathsTerminate = false;
             builder_.CreateBr(merge());
@@ -10799,7 +10801,7 @@ bool Emitter::lowerIf(const ast::IfStmt& ifs) {
     }
 
     // The final fall-through block is the else (or an empty pass-through).
-    bodiesRegion->nextArm();
+    bodiesRegions.afterBody();
     if (ifs.hasElse) {
         if (!lowerScopedBlock(ifs.elseBody)) {
             allPathsTerminate = false;
@@ -10809,7 +10811,7 @@ bool Emitter::lowerIf(const ast::IfStmt& ifs) {
         allPathsTerminate = false;
         builder_.CreateBr(merge());
     }
-    bodiesRegion.reset();
+    bodiesRegions.close();
 
     if (mergeBB) {
         builder_.SetInsertPoint(mergeBB);
@@ -18223,12 +18225,14 @@ bool Emitter::lowerCaseStmt(const ast::CaseStmt& cs) {
     }
     auto* endBB =
         llvm::BasicBlock::Create(llvm_, "casestmt.end", currentFn_);
-    // #9543 (§28.9, v0.361): the arms are sibling paths of one region for
-    // the forward-at-most-once state (design note 2.4, invariant 4).
-    std::optional<CleanupBranchScope> armsRegion;
-    armsRegion.emplace(*this);
+    // #9543 (§28.9, v0.361): for the forward-at-most-once state (design note
+    // 2.4, invariant 4) the arm bodies are sibling paths, and arm k's test
+    // (the re-read, the pin, the pattern, the binding, the guard) is a prefix
+    // of its body and of every later arm (§19.4, v0.362: "Arms are evaluated
+    // in textual order"), so the regions nest (`CleanupTestChain`).
+    CleanupTestChain armsRegions(*this);
     for (std::size_t armIdx = 0; armIdx < cs.arms.size(); ++armIdx) {
-        armsRegion->nextArm();
+        armsRegions.afterBody();
         const auto& arm = cs.arms[armIdx];
         // §19.3 (:4046, v0.336) — "Each arm's case test reads the source as
         // it stands when that arm is tried (§19.4)". Arm 0 IS the entry read,
@@ -18344,6 +18348,7 @@ bool Emitter::lowerCaseStmt(const ast::CaseStmt& cs) {
             builder_.CreateCondBr(pm, bodyBB, nextBB);
         }
         builder_.SetInsertPoint(bodyBB);
+        armsRegions.afterTest();
         // fix #4609 / §35.5 *The owning match* (v0.306): the per-arm discharge
         // of the owning-choice scrutinee's construct-completion reclaim.
         // §35.5 disposes at completion only what was "not transferred into
@@ -18424,7 +18429,7 @@ bool Emitter::lowerCaseStmt(const ast::CaseStmt& cs) {
         if (!armTerm) builder_.CreateBr(endBB);
         builder_.SetInsertPoint(nextBB);
     }
-    armsRegion.reset();
+    armsRegions.close();
     // No arm matched.
     if (cs.totalityGranted) {
         // fix #3073 / §21.7 last sentence: the grant's soundness must not

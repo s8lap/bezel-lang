@@ -19874,12 +19874,14 @@ llvm::Value* Emitter::lowerCaseExpr(const ast::CaseExpr& ce) {
     auto* endBB = llvm::BasicBlock::Create(llvm_, "case.end", currentFn_);
     std::vector<std::pair<llvm::Value*, llvm::BasicBlock*>> incomings;
 
-    // #9543 (§28.9, v0.361): the arms are sibling paths of one region for
-    // the forward-at-most-once state (design note 2.4, invariant 4).
-    std::optional<CleanupBranchScope> armsRegion;
-    armsRegion.emplace(*this);
+    // #9543 (§28.9, v0.361): for the forward-at-most-once state (design note
+    // 2.4, invariant 4) the arm bodies are sibling paths, and arm k's test
+    // (the pattern, the binding, the guard) is a prefix of its body and of
+    // every later arm (§19.4, v0.362: "Arms are evaluated in textual
+    // order"), so the regions nest (`CleanupTestChain`).
+    CleanupTestChain armsRegions(*this);
     for (const auto& arm : ce.arms) {
-        armsRegion->nextArm();
+        armsRegions.afterBody();
         if (arm.bodyKind != ast::CaseArmBodyKind::Expression ||
             !arm.exprBody)
             return nullptr;  // block-body arms deferred
@@ -19964,6 +19966,7 @@ llvm::Value* Emitter::lowerCaseExpr(const ast::CaseExpr& ce) {
             builder_.CreateCondBr(pm, bodyBB, nextBB);
         }
         builder_.SetInsertPoint(bodyBB);
+        armsRegions.afterTest();
         // fix #4625 / §35.5 (v0.307): the PER-SLOT discharge of the
         // construct-completion reclaim, the same call `lowerCaseStmt` makes at
         // the top of a selected arm's body (#4609's per-arm gate, narrowed to
@@ -20361,7 +20364,7 @@ llvm::Value* Emitter::lowerCaseExpr(const ast::CaseExpr& ce) {
         diverged_ = false;
         builder_.SetInsertPoint(nextBB);
     }
-    armsRegion.reset();
+    armsRegions.close();
     // No arm matched → MatchFailureException (§19.6).
     // (The current insert point is the last arm's nextBB, which is exactly
     // where control falls when no arm matched — correct placement for the

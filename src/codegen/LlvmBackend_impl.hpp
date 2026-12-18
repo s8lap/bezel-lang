@@ -7922,9 +7922,10 @@ private:
     //      `closureReleaseSkipOnUnwind`) is ever set on it;
     //   3. forward at most once: `deactivateCleanup` requires the cleanup's
     //      emission-time state to be Active and sets it Forwarded, and
-    //      `CleanupBranchScope` merges the state over sibling arms. A
-    //      violation is a compiler defect, reported as an internal error in
-    //      every build type, never a silent double release in the program.
+    //      `CleanupBranchScope` / `CleanupTestChain` merge the state over the
+    //      arms of a conditionally evaluated region. A violation is a
+    //      compiler defect, reported as an internal error in every build
+    //      type, never a silent double release in the program.
     // Until step F1 a lowered value still reaches its cleanup by
     // `llvm::Value*` identity (`protoTempVals_`); `managedFnValue` is that
     // adapter.
@@ -7979,48 +7980,21 @@ private:
     // A violated managed-value invariant: a compiler defect.
     void managedValueDefect(const std::string& what);
     // Emission-time state, keyed by `CleanupHandle::id` (0 is never used).
-    std::vector<CleanupState> cleanupStates_{CleanupState::Active};
+    CleanupLedger cleanupLedger_;
     std::unordered_map<const llvm::AllocaInst*, CleanupHandle> cleanupBySlot_;
-    // The ids forwarded since a `CleanupBranchScope` opened, so it can merge.
-    std::vector<std::uint32_t> forwardLog_;
     // RAII around a conditionally evaluated region with sibling arms (the
-    // arms of a conditional, the arms of a `case`). Call `nextArm()` between
-    // two arms: a cleanup that existed when the region opened and that an
-    // arm forwarded is Active again for the next arm, and Forwarded after
-    // the region (forwarded on any path means forwarded after it; the run
-    // time null store makes the path that did not forward safe). A region
-    // with ONE arm (the right of `and` / `or` / `??`, a `?.` tail, a guard)
-    // needs no scope: forwarded on its one path is the state it leaves.
-    struct CleanupBranchScope {
-        Emitter& e;
-        std::uint32_t entryId;
-        std::size_t mark;
-        std::vector<std::uint32_t> forwarded;
+    // arms of a conditional); `CleanupLedger::Region`. Call `nextArm()`
+    // between two arms.
+    struct CleanupBranchScope : CleanupLedger::Region {
         explicit CleanupBranchScope(Emitter& x)
-            : e(x), entryId(static_cast<std::uint32_t>(x.cleanupStates_.size())),
-              mark(x.forwardLog_.size()) {}
-        CleanupBranchScope(const CleanupBranchScope&) = delete;
-        CleanupBranchScope& operator=(const CleanupBranchScope&) = delete;
-        void nextArm() { collectArm(); }
-        ~CleanupBranchScope() {
-            collectArm();
-            for (std::uint32_t id : forwarded) {
-                e.cleanupStates_[id] = CleanupState::Forwarded;
-                e.forwardLog_.push_back(id);
-            }
-        }
-    private:
-        void collectArm() {
-            for (std::size_t i = mark; i < e.forwardLog_.size(); ++i) {
-                std::uint32_t id = e.forwardLog_[i];
-                if (id < entryId &&
-                    e.cleanupStates_[id] == CleanupState::Forwarded) {
-                    forwarded.push_back(id);
-                    e.cleanupStates_[id] = CleanupState::Active;
-                }
-            }
-            e.forwardLog_.resize(mark);
-        }
+            : CleanupLedger::Region(x.cleanupLedger_) {}
+    };
+    // The regions of a test chain (`if` / `elif`, the arms of a `case`):
+    // `afterTest()` once test k is lowered, `afterBody()` once body k is;
+    // `CleanupLedger::TestChain`.
+    struct CleanupTestChain : CleanupLedger::TestChain {
+        explicit CleanupTestChain(Emitter& x)
+            : CleanupLedger::TestChain(x.cleanupLedger_) {}
     };
     // #9543: a slot the old scheme TRANSFERS a +1 producer into (record
     // component) adopts the temp's reference: the temp slot is nulled.

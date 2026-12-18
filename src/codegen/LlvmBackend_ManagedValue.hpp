@@ -23,7 +23,10 @@
 // `CleanupBranchScope`) live in LlvmBackend_impl.hpp beside the lane-G
 // machinery they re-express.
 
+#include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <vector>
 
 namespace llvm {
 class AllocaInst;
@@ -56,6 +59,108 @@ enum class Ownership : std::uint8_t {
 // cleanup is Active from its push until a consumer forwards it; forwarding
 // a Forwarded cleanup, or borrowing one, is a compiler defect.
 enum class CleanupState : std::uint8_t { Active, Forwarded };
+
+// The emission-time state of every cleanup (design note 2.4: forward at most
+// once, and a region's arms merged by `CleanupBranchScope`). It holds no LLVM
+// state, so its region structure is checked on its own
+// (tests/codegen/managed_value_branch_regions_9543_test.cpp).
+class CleanupLedger {
+public:
+    // A new Active cleanup. Ids start at 1; 0 is never a cleanup.
+    std::uint32_t push() {
+        states_.push_back(CleanupState::Active);
+        return static_cast<std::uint32_t>(states_.size() - 1);
+    }
+    bool active(std::uint32_t id) const {
+        return id != 0 && id < states_.size() &&
+               states_[id] == CleanupState::Active;
+    }
+    // Record a forward of `id`. False, and nothing changes, when `id` is not
+    // Active: a forward of a forwarded cleanup, a compiler defect.
+    bool forward(std::uint32_t id) {
+        if (!active(id)) return false;
+        states_[id] = CleanupState::Forwarded;
+        log_.push_back(id);
+        return true;
+    }
+
+    // RAII around a region whose arms are mutually exclusive paths (the two
+    // arms of a conditional). `nextArm()` between two arms: a cleanup that
+    // existed when the region opened and that an arm forwarded is Active
+    // again for the next arm, and Forwarded after the region (forwarded on
+    // any path means forwarded after it; the run-time null store makes the
+    // path that did not forward safe). A region with ONE arm (the right of
+    // `and` / `or` / `??`, a `?.` tail) needs no scope: forwarded on its
+    // one path is the state it leaves.
+    class Region {
+    public:
+        explicit Region(CleanupLedger& l)
+            : l_(l), entryId_(static_cast<std::uint32_t>(l.states_.size())),
+              mark_(l.log_.size()) {}
+        Region(const Region&) = delete;
+        Region& operator=(const Region&) = delete;
+        void nextArm() { collectArm(); }
+        ~Region() {
+            collectArm();
+            for (std::uint32_t id : forwarded_) {
+                l_.states_[id] = CleanupState::Forwarded;
+                l_.log_.push_back(id);
+            }
+        }
+
+    private:
+        void collectArm() {
+            for (std::size_t i = mark_; i < l_.log_.size(); ++i) {
+                std::uint32_t id = l_.log_[i];
+                if (id < entryId_ &&
+                    l_.states_[id] == CleanupState::Forwarded) {
+                    forwarded_.push_back(id);
+                    l_.states_[id] = CleanupState::Active;
+                }
+            }
+            l_.log_.resize(mark_);
+        }
+        CleanupLedger& l_;
+        std::uint32_t entryId_;
+        std::size_t mark_;
+        std::vector<std::uint32_t> forwarded_;
+    };
+
+    // A TEST CHAIN: `if` / `elif` conditions, `case` arm tests (pattern,
+    // binding, `when` guard). Test k runs on every path into its own body and
+    // into every later arm (§19.4, v0.362: "Arms are evaluated in textual
+    // order", so a declined arm's pattern test and guard have run before the
+    // next arm is tried), so it is a PREFIX of them, not a sibling.
+    // Only the bodies are siblings. So the regions NEST: `afterTest()` opens a
+    // region whose arms are {body k | everything after body k}, and
+    // `afterBody()` moves the innermost region to its second arm. A forward
+    // made by test k therefore stays Forwarded in body k and in every later
+    // test and body, while a forward made by body k does not reach body k+1.
+    // The regions close innermost first (`close()` or the destructor).
+    class TestChain {
+    public:
+        explicit TestChain(CleanupLedger& l) : l_(l) {}
+        TestChain(const TestChain&) = delete;
+        TestChain& operator=(const TestChain&) = delete;
+        ~TestChain() { close(); }
+        void afterTest() { regions_.push_back(std::make_unique<Region>(l_)); }
+        void afterBody() {
+            if (!regions_.empty()) regions_.back()->nextArm();
+        }
+        void close() {
+            while (!regions_.empty()) regions_.pop_back();
+        }
+
+    private:
+        CleanupLedger& l_;
+        std::vector<std::unique_ptr<Region>> regions_;
+    };
+
+private:
+    std::vector<CleanupState> states_{CleanupState::Active};  // [0] unused
+    // The ids forwarded since the innermost open region began, so it can merge.
+    std::vector<std::uint32_t> log_;
+};
 
 // A position on the cleanup stack. `scope` / `index` locate its `Disposal`
 // on `disposeStack_` (both ~0u for a cleanup parked where no scope is open,

@@ -17098,9 +17098,8 @@ CleanupHandle Emitter::pushCleanup(llvm::Value* v, RcKind k) {
     builder_.CreateStore(v, slot);
     protoTempVals_[v] = slot;
     CleanupHandle h;
-    h.id = static_cast<std::uint32_t>(cleanupStates_.size());
+    h.id = cleanupLedger_.push();
     h.slot = slot;
-    cleanupStates_.push_back(CleanupState::Active);
     if (disposeStack_.empty()) {
         // No statement encloses the expression (a constructor chain call, a
         // static initialiser): the K8.1 boundary is the end of the outermost
@@ -17148,21 +17147,17 @@ void Emitter::managedValueDefect(const std::string& what) {
 void Emitter::deactivateCleanup(const CleanupHandle& h) {
     if (!h.valid()) return;
     // Invariant 4 of design note 2.4: forward at most once.
-    if (h.id >= cleanupStates_.size() ||
-        cleanupStates_[h.id] != CleanupState::Active) {
+    if (!cleanupLedger_.forward(h.id)) {
         managedValueDefect("a cleanup is forwarded twice");
         return;
     }
-    cleanupStates_[h.id] = CleanupState::Forwarded;
-    forwardLog_.push_back(h.id);
     builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), h.slot);
 }
 
 llvm::Value* Emitter::borrow(const ManagedValue& mv) {
     if (mv.isOwned()) {
         const CleanupHandle& h = mv.cleanup();
-        if (h.valid() && (h.id >= cleanupStates_.size() ||
-                          cleanupStates_[h.id] != CleanupState::Active))
+        if (h.valid() && !cleanupLedger_.active(h.id))
             managedValueDefect("a forwarded value is borrowed");
     }
     return mv.value();
