@@ -14134,9 +14134,13 @@ private:
     // name alone. Scoped to `emitVirtualGenericDispatch`; the other two
     // `findMethodByName` call sites in LlvmBackend_Calls2.cpp (8319, 11423)
     // are pre-narrowed to single-overload shapes and are not changed.
+    // `viaWidening` (fix #10784): set when the result was matched only
+    // through §12.1's `T`-to-`T?` widening.
     sema::MethodSymbol* findMethodBySignature(const sema::TypeSymbol* cls,
-                                              const sema::MethodSymbol* ms)
+                                              const sema::MethodSymbol* ms,
+                                              bool* viaWidening = nullptr)
                                               const {
+        if (viaWidening) *viaWidening = false;
         if (!cls || !ms) return nullptr;
         // fix #6298 (§12.1, v0.338): a generic-method override of a GENERIC
         // base's virtual (`C: B<int>` overriding `Q<U>(e: U, t: T)` as
@@ -14193,6 +14197,26 @@ private:
                 if (msSubst && candSubst && cand != ms &&
                     methodSigParamsMatchUnder(cand, candSubst, ms, msSubst))
                     return cand;
+                // fix #10784 (§12.1, v0.363): "an override may declare a
+                // parameter as `T?` where the overridden member declares
+                // `T`", and "an inherited override and the member it
+                // overrides being one". A WIDENED override matches `ms`
+                // through neither comparison above (both demand equal
+                // nullability), so the walk went on up the chain and reached
+                // `ms` itself, an exact self-match: the base body ran for a
+                // derived receiver. This was latent until narrow #10763 sent
+                // EVERY virtual call of a generic class through this dispatch
+                // (before, only a class whose instance layout moves came here;
+                // the rest used the vtable slot, which holds the override).
+                // `overrideTargetsMember` is #10705's §12.1 authority: it
+                // collapses the chain into members, applies "it overrides the
+                // exact one alone", and otherwise takes the nearest member the
+                // override matches through the widening, so a widened override
+                // beside an exact base twin still leaves that twin's slot alone.
+                if (cand != ms && overrideTargetsMember(levels, cand, ms)) {
+                    if (viaWidening) *viaWidening = true;
+                    return cand;
+                }
                 if (!nameOnly) nameOnly = cand;
             }
             t = baseClassOf(t);

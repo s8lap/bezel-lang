@@ -31844,6 +31844,14 @@ llvm::Value* Emitter::emitVirtualGenericDispatch(
     // parameters the chain does not pin (`class EGO<X> : GA`), so its
     // instantiations cannot be enumerated from the call site.
     bool unboundGenericCandidate = false;
+    // fix #10784 (§12.1, v0.363): set when an unenumerable generic candidate
+    // runs an override that matches `ms` EXACTLY. A candidate whose override
+    // matches only through §12.1's `T`-to-`T?` widening was, before #10784,
+    // no candidate at all (the matcher missed it, so its receivers ran the
+    // default here); it must not now send the whole call to the vtable slot
+    // (the bail below), whose widening thunk on a generic chain is #10788's
+    // defect and whose erased template is #10763's.
+    bool unboundNeedsGuard = false;
     // fix #5124: the descriptors of the known classes whose instances run
     // `defaultImpl` (see `unknownDescriptorTrap`), and whether one of them is
     // generic below the static type.
@@ -31892,7 +31900,9 @@ llvm::Value* Emitter::emitVirtualGenericDispatch(
             if (c == staticType) continue;
             if (!isSubclassOf(c, staticType)) continue;
             if (!descArray_.count(c)) continue;
-            sema::MethodSymbol* impl = mostDerived(c);
+            bool implWidened = false;
+            sema::MethodSymbol* impl =
+                findMethodBySignature(c, ms, &implWidened);
             if (!impl || impl == defaultImpl) {  // inherits the default
                 // fix #5124: remember it for the unknown-class guard. A
                 // generic link below the static type gives the instances
@@ -31933,6 +31943,8 @@ llvm::Value* Emitter::emitVirtualGenericDispatch(
                     // an instantiation this scan cannot see aborts loudly on
                     // the default path (see `unboundGuard`).
                     unboundGenericCandidate = true;
+                    // fix #10784: see `unboundNeedsGuard`.
+                    if (!implWidened) unboundNeedsGuard = true;
                     if (c->genericParams.empty()) {
                         // fix #5256 (§12.1 / §14.1, v0.313): a NON-generic
                         // class below an unpinned generic link
@@ -32384,9 +32396,17 @@ llvm::Value* Emitter::emitVirtualGenericDispatch(
             unboundGuard = true;
             guardSlot = slotIt->second;
             guardDefaultFn = llvm::cast<llvm::Constant>(defFnIt->second);
-        } else {
+        } else if (unboundNeedsGuard) {
             return nullptr;
         }
+        // fix #10784 (§12.1, v0.363): otherwise every unenumerable candidate
+        // is a WIDENED override. The instantiations the program names have
+        // their own branches above; an instantiation built only inside
+        // generic code reaches the unguarded default and runs the default's
+        // body, as every receiver of such a class did before #10784 —
+        // never the vtable slot. (Residual: that receiver should run the
+        // override; reaching it needs the per-call-site dispatchers #6307
+        // names.)
     }
     if (!isMainModule_ && !unboundGuard) {
         auto extensible = [&](const sema::TypeSymbol* c) {
@@ -32655,8 +32675,20 @@ llvm::Value* Emitter::emitVirtualGenericDispatch(
     // fix #2896: carry the descriptor CONSTANT, not the class — for a generic
     // candidate it is the per-instantiation global, not `descArray_[cls]`.
     std::vector<std::pair<llvm::Constant*, llvm::Function*>> brFns;
+    // fix #10784 (§12.1, v0.363): each branch's OWN argument list.
+    // `specForImpl` adapts the arguments to the formals of the body it
+    // builds (a bare `int` at an `int?` formal is wrapped, #5090), and
+    // §12.1 lets an override declare `T?` where the overridden member
+    // declares `T`, so a widened override's formals are not the default's.
+    // Adapting the shared `args` for one branch handed the wrapped value to
+    // every other call (and to the vtable path after a bail), so a branch is
+    // built on a copy and called with that copy.
+    std::vector<std::vector<llvm::Value*>> brArgs;
     for (auto& b : branches) {
+        std::vector<llvm::Value*> sharedArgs = args;
         llvm::Function* f = specForImpl(b.impl, &b);
+        brArgs.push_back(args);
+        args = std::move(sharedArgs);
         if (!f) return anyConstraintRoute ? constraintRouteFail() : nullptr;
         llvm::Constant* desc = b.desc;
         if (!desc) {
@@ -32671,9 +32703,24 @@ llvm::Value* Emitter::emitVirtualGenericDispatch(
     // the phi below is ill-typed. Checked here — before a single instruction has
     // been emitted into the current block — so a disagreement is a clean bail to
     // the caller's existing path rather than half an emitted dispatch.
+    // fix #10784 (§12.1, v0.363): the phi needs one RESULT type; the
+    // parameters need only agree with the branch's own adapted arguments
+    // (`brArgs`), since a widened override's formal is `T?` where the
+    // default's is `T`.
+    auto callShapeAgrees = [](llvm::Function* f,
+                              const std::vector<llvm::Value*>& fArgs,
+                              llvm::Function* shape) {
+        llvm::FunctionType* ft = f->getFunctionType();
+        if (ft->getReturnType() != shape->getFunctionType()->getReturnType() ||
+            ft->isVarArg() || ft->getNumParams() != fArgs.size())
+            return false;
+        for (std::size_t k = 0; k < fArgs.size(); ++k)
+            if (ft->getParamType(k) != fArgs[k]->getType()) return false;
+        return true;
+    };
     for (std::size_t i = 0; i < brFns.size(); ++i)
-        if (brFns[i].second->getFunctionType() !=
-            (defFn ? defFn : brFns[0].second)->getFunctionType())
+        if (!callShapeAgrees(brFns[i].second, brArgs[i],
+                             defFn ? defFn : brFns[0].second))
             return anyConstraintRoute ? constraintRouteFail() : nullptr;
     if (anyConstraintRoute && degradedSinceMark()) return constraintRouteFail();
     // fix #5124: the unknown-class guard needs every default-running class's
@@ -32726,8 +32773,8 @@ llvm::Value* Emitter::emitVirtualGenericDispatch(
             llvm::BasicBlock::Create(llvm_, "vgen.next", currentFn_);
         builder_.CreateCondBr(eq, thenBB, nextBB);
         builder_.SetInsertPoint(thenBB);
-        if (args.size() != brFns[i].second->arg_size()) return nullptr;
-        llvm::Value* cr = builder_.CreateCall(brFns[i].second, args);
+        if (brArgs[i].size() != brFns[i].second->arg_size()) return nullptr;
+        llvm::Value* cr = builder_.CreateCall(brFns[i].second, brArgs[i]);
         lastBranchCall = cr;
         emitPendingCheck();
         incoming.push_back({hasResult ? cr : nullptr,
@@ -32865,7 +32912,8 @@ llvm::Value* Emitter::emitVirtualGenericDispatch(
                         "vgen.inhov"),
                     caseBB, afterBB);
                 builder_.SetInsertPoint(caseBB);
-                llvm::Value* cr = builder_.CreateCall(brFns[i].second, args);
+                llvm::Value* cr =
+                    builder_.CreateCall(brFns[i].second, brArgs[i]);
                 emitPendingCheck();
                 incoming.push_back({hasResult ? cr : nullptr,
                                     builder_.GetInsertBlock()});
