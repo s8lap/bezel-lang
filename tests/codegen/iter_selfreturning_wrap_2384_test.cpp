@@ -92,6 +92,7 @@
 //     leak-checking `runChecked()` helper to positively prove no leak / no
 //     double-free.
 
+#include "support/aot_result_asserts.hpp"
 #include "support/aot_support.hpp"
 #include "support/codegen_support.hpp"
 #include "test_harness.hpp"
@@ -104,6 +105,14 @@ namespace {
 int run(const std::string& prog) {
     auto r = runAot(prog);
     return r.ran ? r.exitCode : -999;
+}
+// fix #10541 (§11.2, v0.363): true iff some diagnostic contains `sub` — the
+// house's own local helper (the shape
+// tests/codegen/encoding_getbytecount_span_1355_stdlib_3_2_test.cpp uses).
+bool hasErrorContaining(const bezel::test::JitResult& r, const char* sub) {
+    for (const auto& d : r.diagnostics.diagnostics())
+        if (d.message.find(sub) != std::string::npos) return true;
+    return false;
 }
 int runChecked(const std::string& prog) {
     JitResult r = runAotChecked(prog);
@@ -324,15 +333,39 @@ BEZEL_TEST(iter_selfreturning_wrap_2384,
         "  end Main; end C;"), 0);
 }
 
-// §29.3: `GetEnumerator()` declared with the CONCRETE return type
-// (`GetEnumerator(): SelfIter return this;`) instead of the bare interface —
-// confirmed via probe to ALREADY work before this fix (it resolves via the
-// direct `enumTyRef->declaration` branch, never reaching the fallback scan
-// this fix touches at all) — kept here as a permanent regression guard
-// documenting that this spelling was never the affected one.
+// §11.2 / §12.5 (v0.363): the CONCRETE return type spelling
+// (`GetEnumerator(): SelfIter2 return this;`) is NOT the interface's member.
+//
+// §11.2: "A member **matches** an interface member when it is declared
+// `public`, has the same name, the same arity (parameter count), …, and a
+// return type that are exactly equal under the interface's substitution", and
+// "A mismatch in any position is a compile error at the implementing class".
+// stdlib §4.12 declares `method GetEnumerator(): owned IEnumerator<T>;`, so
+// `GetEnumerator(): SelfIter2` does not match it — the same shape the
+// USER-declared-interface path has always refused ("method `M` does not match
+// interface `IFoo`'s return type — return types must match exactly (no
+// covariance) under the interface's substitution (§11.2)").
+//
+// This spelling used to COMPILE, because §12.5's completeness set judged a
+// built-in head's member by NAME and ARITY only. The §14.2 BOUND site already
+// refused it (fix #10746's member predicate): MEASURED on the base, a
+// `where T: IEnumerable<T>` bound over this very class answers "type argument
+// `SelfIter2` does not satisfy the constraint `where T: IEnumerable<T>`
+// (§14.2)" — so the DECLARATION site and the BOUND site now answer ONE
+// question the same way (fix #10718's principle), and a class that lists a
+// built-in head it does not conform to is refused at its own declaration.
+//
+// The IDIOM is not lost: a class that lists only `IEnumerator<int>` (no
+// built-in head it fails to conform to) still returns `this` from
+// `GetEnumerator()`, and the `for`-in over it still works — the row below
+// pins the refusal of the HEAD-LISTING spelling only.
+//
+// MEASURED on the base: this program COMPILES and runs (exit 12). With the
+// declaration-side match it is REFUSED at the declaration, with the
+// §12.5-site wording.
 BEZEL_TEST(iter_selfreturning_wrap_2384,
-           concrete_declared_return_type_variant_unaffected_control) {
-    BEZEL_EXPECT_EQ(run(
+           concrete_declared_return_type_variant_is_refused_at_the_declaration_spec_11_2) {
+    auto r = runAot(
         "module M; "
         "class SelfIter2: IEnumerable<int>, IEnumerator<int> "
         "  private cur: int := 0; private hi: int; "
@@ -350,6 +383,12 @@ BEZEL_TEST(iter_selfreturning_wrap_2384,
         "    using var e2 := s.GetEnumerator(); "
         "    var b := 0; "
         "    if e2.MoveNext() then b := e2.Current; end; "
-        "    return a * 10 + b; "  // 12: same aliasing result as the bare-interface spelling
-        "  end Main; end C;"), 12);
+        "    return a * 10 + b; "
+        "  end Main; end C;");
+    BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(hasErrorContaining(
+        r, "does not implement inherited abstract member `GetEnumerator` of "
+           "interface `IEnumerable`"));
+    BEZEL_EXPECT_FALSE(r.ran);
 }

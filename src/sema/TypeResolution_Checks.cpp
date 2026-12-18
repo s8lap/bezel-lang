@@ -9762,6 +9762,17 @@ struct BuiltinAbstractSurface {
     // indexer. Zero `indexerParams` means the head declares no indexer.
     std::size_t indexerParams = 0;
     bool indexerNeedsSetter = false;
+    // fix #10541 (§11.2 / §12.5, v0.363): the head's member obligations WITH
+    // their SUBSTITUTION — the §11.2 member MATCH at the DECLARATION reads
+    // these, while the names and arities above are the §12.5 completeness
+    // check's own (name-only) view of the SAME set.
+    //
+    // The two views are ONE derivation: the vector is filled from the same
+    // closure the names and arities above are filled from, with the same
+    // exemptions (the disposal family's implicit member and the indexer, whose
+    // obligation §23.4's accessor rule carries on its own). So a head cannot
+    // be OBLIGED by one view and not by the other.
+    std::vector<CollectedBuiltinIfaceMember> ifaceMembers;
 };
 
 static bool builtinAbstractSurface(std::string_view cls,
@@ -9893,14 +9904,20 @@ constexpr std::array<std::string_view, 4>
 }};
 
 static bool builtinInterfaceAbstractSurface(std::string_view iface,
+                                            const std::vector<TypeRef*>& args,
                                             BuiltinAbstractSurface& out) {
     for (std::string_view owned : kBuiltinIfaceConformanceOwnedElsewhere)
         if (iface == owned) return false;
     // The standard library's OWN member list for this head, closed over its own
     // extension edges — the same table and the same closure the §14.2 bound
     // walk reads (fix #10533's `collectBuiltinIfaceMembers`).
+    //
+    // fix #10541 (§11.2 / §12.5, v0.363): the head is read AT ITS OWN
+    // INSTANTIATION (its type arguments as the deriving type spells them), so
+    // the collected members carry the SUBSTITUTION the §11.2 match reads the
+    // declared types under (§14.1).
     std::vector<CollectedBuiltinIfaceMember> members;
-    collectBuiltinIfaceMembers(iface, {}, members);
+    collectBuiltinIfaceMembers(iface, args, members);
     if (members.empty()) return false;
     for (const CollectedBuiltinIfaceMember& collected : members) {
         const BuiltinIfaceMember* m = collected.member;
@@ -9925,6 +9942,11 @@ static bool builtinInterfaceAbstractSurface(std::string_view iface,
             if (m->readWriteIndexer) out.indexerNeedsSetter = true;
             continue;
         }
+        // fix #10541 (§11.2 / §12.5, v0.363): the member obligation itself,
+        // with its substitution — the §11.2 member MATCH at the DECLARATION
+        // reads it (the names and arities below are the §12.5 completeness
+        // check's own view of the same obligation).
+        out.ifaceMembers.push_back(collected);
         if (m->isProperty) {
             out.properties.push_back(m->member);
             continue;
@@ -10274,6 +10296,14 @@ struct IfaceMemberTypeCompare {
     }
 };
 
+// fix #10541 (spec §11.2 / §12.5 / §14.2 rule 1, v0.363): does the class —
+// or a class in its base-class closure — declare the member that MATCHES the
+// built-in head's obligation? Defined below, next to the §14.2 bound walk's
+// own member predicate it shares.
+static bool builtinHeadMemberMatchesAtDeclaration(
+    SemaContext& ctx, const TypeSymbol* decl,
+    const CollectedBuiltinIfaceMember& req);
+
 void Resolver::checkAbstractImplementations() {
     if (!ctx_.module()) return;
 
@@ -10587,6 +10617,21 @@ void Resolver::checkAbstractImplementations() {
             bool isProperty = false;  // a PROPERTY (an indexer is one too)
         };
         std::vector<BuiltinIfaceObligation> builtinIfaceObligations;
+        // fix #10541 (§11.2 / §12.5 / §14.2 rule 1, v0.363): the BUILT-IN
+        // head's member obligations WITH their substitution — the §11.2
+        // member MATCH at the DECLARATION reads them.
+        //
+        // `builtinIfaceObligations` above carries the head's name, the
+        // member's name and the member's arity — the shape the ENUM path's
+        // §10.5 report needs. This one carries the member itself (the
+        // standard library's own declaration of it) and the SUBSTITUTION the
+        // head is listed at, so that §11.2's DECLARED TYPES can be compared
+        // with the class's own.
+        struct BuiltinStrictObligation {
+            std::string_view iface;  // the LISTED head's name
+            CollectedBuiltinIfaceMember member;
+        };
+        std::vector<BuiltinStrictObligation> builtinStrictObligations;
         // #2186: per-class substitution accumulated during the BFS, looked up
         // when verifying a conformance to substitute the impl-side signature
         // the same way. First-path-wins (a class declares one member set; the
@@ -11132,7 +11177,7 @@ void Resolver::checkAbstractImplementations() {
                     // through a QUALIFIED spelling (`parts.back()`, where
                     // `headName()`'s `parts[0]` would answer the module).
                     if (!builtinInterfaceAbstractSurface(
-                            namedTypeSimpleName(br), surf))
+                            namedTypeSimpleName(br), br->genericArgs, surf))
                         continue;
                     // fix #10694 (§10.5 / §14.2 rule 4, v0.362): the head's
                     // obligations are recorded PER HEAD, so the ENUM path can
@@ -11143,6 +11188,41 @@ void Resolver::checkAbstractImplementations() {
                     // member), so nothing is duplicated: the two paths report
                     // DIFFERENT kinds of declaration, never the same one.
                     const std::string_view headName = namedTypeSimpleName(br);
+                    // fix #10541 (§11.2 / §12.5 / §14.2 rule 1, v0.363): the
+                    // §11.2 member MATCH at the DECLARATION.
+                    //
+                    // The name-only completeness set above (and the arity check
+                    // below it) answer "does the class DECLARE a member with
+                    // this NAME and this arity?" — §11.2 asks MORE: "A member
+                    // **matches** an interface member when it is declared
+                    // `public`, has the same name, the same arity (parameter
+                    // count), …, parameter types that are exactly equal under
+                    // the interface's substitution, and a return type that are
+                    // exactly equal under the interface's substitution", and
+                    // "A mismatch in any position is a compile error at the
+                    // implementing class" (§11.2, v0.363).
+                    //
+                    // So a class that declares `GetEnumerator(): int` where the
+                    // head declares `GetEnumerator(): owned IEnumerator<T>`
+                    // (stdlib §4.12) discharged the obligation by its NAME and
+                    // its arity, was CONCRETE, and the call through the head
+                    // dispatched a function with the WRONG return type — the
+                    // issue's own crash, reached through a member instead of
+                    // through an omission. The USER-declared-interface path
+                    // refuses the same shape (§11.2's own diagnostic), and so
+                    // does the §14.2 BOUND walk (fix #10746's and fix #10717's
+                    // member predicate) — this is the DECLARATION-side half.
+                    //
+                    // The obligations are read for the type's OWN listing
+                    // (`cur == t`): an obligation inherited through a BASE
+                    // class is read with that base's own instantiation, which
+                    // the §12.5 completeness set already judges by name.
+                    if (cur == t) {
+                        for (const CollectedBuiltinIfaceMember& m :
+                             surf.ifaceMembers)
+                            builtinStrictObligations.push_back(
+                                BuiltinStrictObligation{headName, m});
+                    }
                     for (const auto& [nm, ar] : surf.methods) {
                         abstractNames.insert(nm);
                         abstractArities[nm].insert(ar);
@@ -11368,6 +11448,73 @@ void Resolver::checkAbstractImplementations() {
                         "abstract/interface member exactly (§11.2 / §12.1)");
                 }
             }
+        }
+        // fix #10541 (§11.2 / §12.5 / §14.2 rule 1, v0.363): the §11.2
+        // member MATCH at the DECLARATION, for a BUILT-IN head's member.
+        //
+        // The loops above answer "does the class DECLARE a member with this
+        // name (and this arity)?"; §11.2 asks for the whole match — public,
+        // the same name, the same arity, and the DECLARED parameter and return
+        // types exactly equal under the interface's substitution — and "A
+        // mismatch in any position is a compile error at the implementing
+        // class" (§11.2, v0.363).
+        //
+        // A class that declares the member with the WRONG SHAPE therefore
+        // satisfied the obligation by its name, was CONCRETE, and the call
+        // through the head dispatched a function of the wrong signature — the
+        // issue's own crash (rc 139) reached through a member instead of
+        // through an omission. The USER-declared-interface path refuses the
+        // same shape (§11.2's own diagnostic) and so does the §14.2 BOUND
+        // walk (fix #10746's and fix #10717's member predicate): this is the
+        // DECLARATION-side half, and it reads the SAME predicate.
+        //
+        // The reports above own the two cases this one does NOT: a member
+        // that is ABSENT (the §12.5 completeness report) and a member whose
+        // ARITY is wrong (the report above). So this pass runs only where the
+        // name and the arity are right and the SHAPE is not.
+        for (const BuiltinStrictObligation& obl : builtinStrictObligations) {
+            if (witnessOnly) break;  // fix #8259: abstract / `closed`: no report
+            // fix #9398 (§10.5 / §14.2 rule 4, v0.360): the ENUM path reports
+            // the absent witness in its own obligation loop below, with §10.5's
+            // own wording; the class/record path keeps this one.
+            if (isEnum) continue;
+            const CollectedBuiltinIfaceMember& req = obl.member;
+            if (!req.member) continue;
+            const std::string_view nm = req.member->member;
+            if (req.member->isProperty) {
+                // A PROPERTY obligation may be discharged by a PROPERTY or by
+                // a METHOD of the same name — the §12.5 completeness check's
+                // own "either spelling" rule, which the built-in enumerator's
+                // `Current` relies on (the corpus pins the METHOD form) — and
+                // the report above owns the case where NEITHER is declared.
+                //
+                // A RECORD's POSITIONAL FIELD satisfies a property contract
+                // too (§9.1), and the report above already accepts it (the
+                // `concretePropertyNames` set carries it); the strict check
+                // does not read a field's type, so the field's case is left
+                // to the name-only rule it always had.
+                if (!concreteProps.count(nm) && !concreteNames.count(nm))
+                    continue;
+            } else {
+                if (!concreteNames.count(nm)) continue;  // absent: reported above
+                auto cit = concreteArities.find(nm);
+                if (cit == concreteArities.end() ||
+                    !cit->second.count(req.member->arity))
+                    continue;  // the arity is wrong: reported above
+            }
+            if (builtinHeadMemberMatchesAtDeclaration(ctx_, t, req)) continue;
+            ctx_.diagnostics().report(
+                Severity::Error, t->declLoc,
+                std::string("concrete ") + kindWord + " `" +
+                std::string(t->name) +
+                "` does not implement inherited abstract member `" +
+                std::string(nm) + "` of interface `" +
+                std::string(obl.iface) +
+                "` — the matching member must be declared `public` and have the "
+                "same arity, with its parameter and return types matching "
+                "exactly under the interface's substitution, with only the "
+                "T -> T? parameter nullability widening admitted "
+                "(§11.2 / §12.5)");
         }
         // #1685 / §11.2 (v0.184), generalized by #1750: "A member matches an
         // interface member when it ... has the same parameter modifiers
@@ -15651,6 +15798,73 @@ static bool candidateOrBaseDeclaresMember(SemaContext& ctx,
         if (candidateDeclaresMember(ctx, cur, req, /*skipAbstract=*/true))
             return true;
         if (cur->kind != ast::TypeDeclKind::Class) continue;  // sealed
+        for (const TypeSymbol* b : cur->baseTypes) {
+            if (!b || b->kind != ast::TypeDeclKind::Class) continue;
+            worklist.push_back(b);
+        }
+    }
+    return false;
+}
+
+// fix #10541 (spec §11.2 / §12.5 / §14.2 rule 1, v0.363): does the class —
+// or a class in its base-class closure — declare the member that MATCHES the
+// built-in head's obligation?
+//
+// This is the DECLARATION-side question, and it reads the house's OWN member
+// predicate — the one the §14.2 BOUND walk reads (fix #10533's
+// `candidateDeclaresMember`, with fix #10717's publicity clause and fix
+// #10746's DECLARED-TYPES comparison): §11.2's match, in one place.
+//
+// §11.2 (v0.363) *Interface declaration*: "A member **matches** an interface
+// member when it is declared `public`, has the same name, the same arity
+// (parameter count), …, parameter types that are exactly equal under the
+// interface's substitution, and a return type that are exactly equal under
+// the interface's substitution", and "A mismatch in any position is a compile
+// error at the implementing class".
+//
+// A PROPERTY obligation may also be discharged by a METHOD of the same name —
+// the §12.5 completeness check's own "either spelling" rule (a property or a
+// method), which the built-in enumerator's `Current` relies on (the corpus
+// pins the METHOD form as legal). So the method form is matched with §11.2's
+// type comparison too: the method must be `public`, carry the property's
+// arity (a property has none) and return the property's declared type.
+//
+// The base-class closure is walked because §14.2 rule 1 admits an INHERITED
+// implementation ("direct (the class declares the matching members), inherited
+// (a base class declares them), or compiler-generated (the implicit
+// `Dispose`)").
+static bool builtinHeadMemberMatchesAtDeclaration(
+    SemaContext& ctx, const TypeSymbol* decl,
+    const CollectedBuiltinIfaceMember& req) {
+    if (!decl || !req.member) return false;
+    const BuiltinIfaceMember& member = *req.member;
+    if (!member.isProperty)
+        return candidateOrBaseDeclaresMember(ctx, decl, req);
+    // The PROPERTY form — the house's own predicate (a `public` property of
+    // the same name, with §11.2's type comparison).
+    if (candidateOrBaseDeclaresMember(ctx, decl, req)) return true;
+    // The METHOD form — a `public` method of the same name and arity whose
+    // return type is the property's declared type (§11.2's comparison, read
+    // through the method arm).
+    std::vector<const TypeSymbol*> worklist{decl};
+    std::unordered_set<const TypeSymbol*> visited;
+    while (!worklist.empty()) {
+        const TypeSymbol* cur = worklist.back();
+        worklist.pop_back();
+        if (!cur) continue;
+        if (!visited.insert(cur).second) continue;
+        for (const Symbol* mem : cur->members) {
+            const auto* ms = dynamic_cast<const MethodSymbol*>(mem);
+            if (!ms || ms->isOperator) continue;
+            if (ms->name != member.member) continue;
+            if (ms->params.size() != member.arity) continue;
+            if (!memberIsPublic(ms)) continue;
+            if (memberIsAbstractDeclaration(ms)) continue;
+            if (!builtinIfaceMethodMatches(ctx, member, req.subst, ms))
+                continue;
+            return true;
+        }
+        if (cur->kind != ast::TypeDeclKind::Class) continue;
         for (const TypeSymbol* b : cur->baseTypes) {
             if (!b || b->kind != ast::TypeDeclKind::Class) continue;
             worklist.push_back(b);

@@ -213,3 +213,92 @@ end Program;
     BEZEL_EXPECT_EQ(r.stdoutText, "1200\n");
     assertNoLeak(r);
 }
+
+// --- THE §11.2 HALF OF THE SAME OBLIGATION, AT THE DECLARATION -------------
+//
+// The rows above are the OMISSION: the class declares NO member for the head.
+// §12.5's completeness set judges a built-in head's member by NAME and ARITY,
+// so a class that declares the member with the WRONG SHAPE discharged the
+// obligation just as well — and §11.2 asks for more than a name and an arity:
+// "A member **matches** an interface member when it is declared `public`, has
+// the same name, the same arity (parameter count), …, parameter types that are
+// exactly equal under the interface's substitution, and a return type that are
+// exactly equal under the interface's substitution", and "A mismatch in any
+// position is a compile error at the implementing class" (§11.2, v0.363).
+//
+// So `GetEnumerator(): int` — where stdlib §4.12 declares
+// `GetEnumerator(): owned IEnumerator<T>` — satisfied the obligation, the
+// class was CONCRETE, and the call through the head dispatched a function of
+// the WRONG return type: the issue's own crash (rc 139), reached through a
+// member instead of through an omission.
+//
+// MEASURED on the base (r30-c1): this program COMPILES (no diagnostic at all)
+// and then SEGFAULTS (rc 139) at the first `for`-in. The USER-declared-
+// interface twin of the same mistake is refused on the base too (§11.2's own
+// diagnostic), and so is the same class at a `where T: IEnumerable<T>` bound
+// (fix #10746's member predicate) — this is the DECLARATION-side half.
+BEZEL_TEST(builtin_iface_abstract_member_10541,
+           wrong_return_type_member_is_refused_at_the_declaration_spec_11_2) {
+    auto r = runAot(R"(
+module P;
+public class Program
+  public class Bad: IEnumerable<int>
+    public method GetEnumerator(): int
+      return 0;
+    end GetEnumerator;
+  end Bad;
+  public static method Main()
+    using var s: Bad := new Bad();
+    var e: IEnumerable<int> := s;
+    for var x in e do
+      Console.WriteLine(x);
+    end for;
+  end Main;
+end Program;
+)");
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(hasErrorContaining(
+        r, "does not implement inherited abstract member `GetEnumerator` of "
+           "interface `IEnumerable`"));
+    BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_FALSE(r.ran);
+}
+
+// The PUBLICNESS clause of the same match: "A member **matches** an interface
+// member when it is declared `public`" (§11.2, v0.363). A `private` member
+// is not the interface's member, so it discharges nothing — the same clause
+// the §14.2 BOUND walk reads (fix #10717's member predicate) and the same
+// clause the USER-declared-interface path enforces at the declaration.
+//
+// MEASURED on the base (r30-c1): this program COMPILES (no diagnostic at all).
+BEZEL_TEST(builtin_iface_abstract_member_10541,
+           non_public_member_is_refused_at_the_declaration_spec_11_2) {
+    auto r = runAot(R"(
+module P;
+public class MyEnum: IEnumerator<int>
+  private _i: int := 0;
+  public constructor() end constructor;
+  public method MoveNext(): bool
+    _i := _i + 1;
+    return _i <= 3;
+  end MoveNext;
+  public property Current: int => _i;
+end MyEnum;
+public class Program
+  public class Bad: IEnumerable<int>
+    private method GetEnumerator(): owned IEnumerator<int>
+      return new MyEnum();
+    end GetEnumerator;
+  end Bad;
+  public static method Main(): int
+    return 0;
+  end Main;
+end Program;
+)");
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(hasErrorContaining(
+        r, "does not implement inherited abstract member `GetEnumerator` of "
+           "interface `IEnumerable`"));
+    BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_FALSE(r.ran);
+}
