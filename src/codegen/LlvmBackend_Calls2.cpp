@@ -28779,9 +28779,52 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
             // argument) and selects by the receiver's runtime descriptor. It
             // returns null rather than guessing whenever it cannot prove a
             // dispatch, and control then falls through to exactly today's path.
+            // fix #10763 (§14.1 / §12 / §12.1 / §28.9, v0.361): the THIRD
+            // reason the fixed vtable slot cannot be used — and the one
+            // #2896's LAYOUT-identity question cannot see.
+            //
+            // #2896's predicate asks whether the class's INSTANCE STORAGE moves
+            // under the substitution. `Picker<T>` with ONE block-bodied
+            // `virtual method Pick(a: T, b: T, c: bool): T` has no T-typed
+            // FIELD, so `%class.Picker` and `%class.Picker$spec0` are both
+            // `{ptr, i8}`: the layouts are IDENTICAL, the predicate is false,
+            // and the call fell through to "exactly today's path" — the vtable
+            // slot, which holds the ERASED template `bz$<Class>$<M>`, whose ABI
+            // is `(ptr, i32, i32, i1) -> i32` (T erased to the i32 placeholder),
+            // while the call site emits the CONCRETE ABI
+            // `(ptr, ptr, ptr, i1) -> ptr` at `T = string`. MEASURED on the base
+            // (r30-c1) with `BEZEL_DUMP_IR=1`:
+            //
+            //   @"vt$P.Picker.1$spec0" = ... [ptr @"bz$P.Picker.1$Pick"]
+            //   define i32 @"bz$P.Picker.1$Pick"(ptr %0, i32 %1, i32 %2, i1 %3)
+            //   %102 = call ptr %101(ptr %76, ptr %77, ptr @.bz.str.74, i1 %98)
+            //
+            // The string handle reaches the template as an i32: the template
+            // returns the TRUNCATED handle and the caller's `r.Length` faults
+            // on it (`SEGV on unknown address 0x000097af400f` under
+            // generated-code ASan); PRINTING it instead aborts with a §28.9
+            // refcount over-release (string).
+            //
+            // The question is the SAME one the NON-VIRTUAL twin asks further
+            // down — "is the declaring class generic?"
+            // (`sema::genericParamCount(ms->parent) != 0`) — NOT "does the
+            // instance layout move?". The twin specializes on THAT and was
+            // clean; this path asked a different question and reached the
+            // template. #4966's own note says it: "The defect is not in the
+            // LAYOUT — it is in the BODY. Layout-equal does not mean
+            // body-equal."
+            //
+            // So ask the twin's question too: a `virtual` member of a generic
+            // class is a TEMPLATE, and a template's body is the erased one — the
+            // call must reach a MONOMORPHIZED body. `emitVirtualGenericDispatch`
+            // builds it through the SAME `buildSpecializedMethodFn` the
+            // non-virtual path uses, so the body AND its §28.9 retain/release
+            // convention match the twin. `T = int` is unaffected: there the
+            // erased template's ABI IS the instantiation's ABI.
             if (!genericMethodBound && ms->parent &&
                 ms->parent->kind == ast::TypeDeclKind::Class &&
-                instanceLayoutDiffersFromErasedTemplate(ms->parent))
+                (instanceLayoutDiffersFromErasedTemplate(ms->parent) ||
+                 sema::genericParamCount(ms->parent) != 0))
                 genericMethodBound = true;
             if (genericMethodBound) {
                 // fix #6307 (§11.2 / §12.1, v0.338): the interface
