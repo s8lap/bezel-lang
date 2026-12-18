@@ -17082,6 +17082,12 @@ CleanupHandle Emitter::pushCleanup(llvm::Value* v, RcKind k) {
         protoUntracked_.insert(v);  // nowhere to park: the next slot adopts it
         return {};
     }
+    // Design note 5 rule 6: a full expression no statement encloses opens a
+    // root cleanup scope (`RootCleanupScope`), so a cleanup always has one.
+    if (disposeStack_.empty()) {
+        managedValueDefect("a cleanup is pushed where no scope is open");
+        return {};
+    }
     llvm::AllocaInst* slot = allocCleanupSlot();
     emitClosureRelease(builder_.CreateLoad(ptrTy(), slot, "proto.tmp.prev"));
     builder_.CreateStore(v, slot);
@@ -17089,15 +17095,6 @@ CleanupHandle Emitter::pushCleanup(llvm::Value* v, RcKind k) {
     CleanupHandle h;
     h.id = cleanupLedger_.push();
     h.slot = slot;
-    if (disposeStack_.empty()) {
-        // No statement encloses the expression (a constructor chain call, a
-        // static initialiser): the K8.1 boundary is the end of the outermost
-        // full expression (`lowerExpr`), or of the chain call.
-        protoLooseTemps_.push_back({slot, currentFn_});
-        protoLooseSlots_.insert(slot);
-        cleanupBySlot_[slot] = h;
-        return h;
-    }
     // Invariants 1 and 2 of design note 2.4: release-and-null on every edge,
     // and no edge-specific flag.
     Disposal d{slot, nullptr};
@@ -17232,27 +17229,37 @@ void Emitter::emitReleaseValue(llvm::Value* v, RcKind k,
                        "emitted before its migration step");
 }
 
-// The K8.1 boundary of an expression no statement encloses: every temp parked
-// since `mark` is released, except the one that owns the expression's own
-// value `keep` (its consumer steals it, or an enclosing boundary releases it).
-void Emitter::protoFlushLooseTemps(std::size_t mark, llvm::Value* keep) {
-    if (protoLooseTemps_.size() <= mark) return;
-    llvm::AllocaInst* own = nullptr;
-    if (keep)
-        if (auto it = protoTempVals_.find(keep); it != protoTempVals_.end())
-            own = it->second;
-    llvm::BasicBlock* bb = builder_.GetInsertBlock();
-    const bool live = bb && currentFn_ && bb->getParent() == currentFn_ &&
-                      !terminatorOrNull(bb);
-    std::vector<ProtoFnTemp> kept;
-    for (std::size_t i = protoLooseTemps_.size(); i-- > mark;) {
-        const ProtoFnTemp& t = protoLooseTemps_[i];
-        if (t.slot == own) { kept.push_back(t); continue; }
-        if (!live || t.fn != currentFn_) continue;
-        releaseSlot(t.slot, RcKind::Closure, nullptr, "fn.tmp");
+// The normal end of a root cleanup scope (design note 5 rule 6): release
+// every cleanup of the scope except the one that owns `keep`, then pop it.
+void Emitter::RootCleanupScope::close(llvm::Value* keep) {
+    if (!open) return;
+    open = false;
+    if (e.disposeStack_.size() != 1) {
+        e.managedValueDefect("a root cleanup scope is not the only scope at "
+                             "its end");
+        return;
     }
-    protoLooseTemps_.resize(mark);
-    protoLooseTemps_.insert(protoLooseTemps_.end(), kept.rbegin(), kept.rend());
+    std::vector<Disposal>& scope = e.disposeStack_.back();
+    if (keep)
+        if (auto it = e.protoTempVals_.find(keep); it != e.protoTempVals_.end()) {
+            llvm::AllocaInst* own = it->second;
+            const CleanupHandle h = e.cleanupOfSlot(own);
+            const auto before = scope.size();
+            if (h.valid() && e.cleanupLedger_.active(h.id))
+                scope.erase(std::remove_if(scope.begin(), scope.end(),
+                                           [&](const Disposal& d) {
+                                               return d.slot == own &&
+                                                      d.closureRelease;
+                                           }),
+                            scope.end());
+            if (scope.size() != before) e.protoUntracked_.insert(keep);
+        }
+    llvm::BasicBlock* bb = e.builder_.GetInsertBlock();
+    if (!scope.empty() && bb && e.currentFn_ && bb->getParent() == e.currentFn_ &&
+        !terminatorOrNull(bb))
+        e.emitDisposals(scope, /*isUnwind=*/false);
+    e.disposeStack_.pop_back();
+    if (e.protoFnTemps_.size() > fnTempMark) e.protoFnTemps_.resize(fnTempMark);
 }
 
 // Does lowering `e` hand back a reference the expression itself OWNS (+1)?

@@ -7886,15 +7886,6 @@ private:
     void emitClosureRetain(llvm::Value* c) {
         if (protoUniformFn() && c && protoUntracked_.erase(c)) return;  // #9543: adopt
         if (!c) return;
-        // A reference taken of a temp no statement scope releases is that
-        // temp's own reference: the taker forwards it.
-        if (protoUniformFn())
-            if (auto it = protoTempVals_.find(c);
-                it != protoTempVals_.end() &&
-                protoLooseSlots_.count(it->second)) {
-                deactivateCleanup(cleanupOfSlot(it->second));
-                return;
-            }
         auto* fn = declareC("bz_closure_retain",
                             llvm::Type::getVoidTy(llvm_), {ptrTy()});
         builder_.CreateCall(fn, {c});
@@ -8289,12 +8280,8 @@ private:
     // The normal-edge end of a full-expression scope: release and null every
     // cleanup pushed since `mark`.
     void emitFullExprCleanups(std::size_t mark);
-    // Temps parked where no statement scope exists (see pushCleanup).
     // The `?.` method reference's join of null with the cell it just formed.
     llvm::Value* freshFnJoin_ = nullptr;
-    std::vector<ProtoFnTemp> protoLooseTemps_;
-    std::unordered_set<const llvm::AllocaInst*> protoLooseSlots_;
-    void protoFlushLooseTemps(std::size_t mark, llvm::Value* keep);
     bool protoValueIsPlusOne(const ast::Expr& e) const;
     bool protoRawProducer(const ast::Expr* e) const {
         ProtoRaw raw(this);
@@ -8337,6 +8324,33 @@ private:
             e.protoStmtScopeIdx_ = savedIdx;
             e.fullExprLoc_ = savedLoc;
         }
+    };
+    // RAII: the root cleanup scope of a full expression that no scope
+    // encloses (design note 2.4 and section 5 rule 6, #9543 step P0.2): a
+    // field or static initialiser, an expression-bodied accessor, a
+    // constructor's chaining clause. Opened only where `disposeStack_` is
+    // empty, so `pushCleanup` always has a scope and every exit edge of the
+    // expression sees its cleanups. `close` is its normal end (the K8.1 end of
+    // the full expression, or the chain call); the destructor closes a scope a
+    // path left open (an early return of `emitChainCall`).
+    struct RootCleanupScope {
+        Emitter& e;
+        bool open;
+        std::size_t fnTempMark;
+        explicit RootCleanupScope(Emitter& x)
+            : e(x), open(x.currentFn_ && x.disposeStack_.empty()),
+              fnTempMark(x.protoFnTemps_.size()) {
+            if (open) e.disposeStack_.emplace_back();
+        }
+        RootCleanupScope(const RootCleanupScope&) = delete;
+        RootCleanupScope& operator=(const RootCleanupScope&) = delete;
+        ~RootCleanupScope() { close(nullptr); }
+        // Release the scope's cleanups on the normal edge and pop it. The
+        // cleanup that owns `keep`, the full expression's own value, is not
+        // released: no scope outlives this one to take it, so the value's
+        // consumer takes the reference over (`protoUntracked_`: the next slot
+        // adopts it).
+        void close(llvm::Value* keep);
     };
     // ----------------------------------------------------------------------
 

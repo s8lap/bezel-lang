@@ -17087,7 +17087,6 @@ void Emitter::emitBuiltinExceptionBaseArgs(
 
 void Emitter::emitChainCall(const ast::CallExpr* call, bool isThis,
                    sema::ConstructorSymbol* cs) {
-    const std::size_t chainLooseFnTempMark = protoLooseTemps_.size();
     const sema::TypeSymbol* targetCls =
         isThis ? cs->parent : baseClassOf(cs->parent);
     if (!targetCls) {
@@ -17400,6 +17399,14 @@ void Emitter::emitChainCall(const ast::CallExpr* call, bool isThis,
     // root-scope queue when the constructor body's root scope does not exist
     // yet (the leading chain call), the enclosing scope otherwise.
     bool chainOwnedArgSlotsOnPending = false;
+    // #9543 step P0.2 (design note 5 rule 6): the leading chain call, which
+    // no scope encloses, opens a root cleanup scope for its arguments; it
+    // ends after the call (the K8.1 boundary named at its `close` below). The constructor
+    // body's root-scope queue (`pendingChainOutDisposals_`) is still the
+    // channel for what outlives the call, so the arguments' channel is chosen
+    // by whether a scope enclosed the chain, not by the root cleanup scope.
+    RootCleanupScope chainRoot(*this);
+    const bool chainOutsideScopes = chainRoot.open;
     for (std::size_t ai = 0; ai < call->args.size(); ++ai) {
         const auto& a = call->args[ai];
         // The bound parameter index for this source argument. A `continue`
@@ -17785,9 +17792,9 @@ void Emitter::emitChainCall(const ast::CallExpr* call, bool isThis,
             if (auto* ps = dynamic_cast<sema::ParameterSymbol*>(
                     target->params[pi]))
                 boundMod = ps->modifier;
-            std::vector<Disposal>& sink = disposeStack_.empty()
+            std::vector<Disposal>& sink = chainOutsideScopes
                 ? pendingChainOutDisposals_ : disposeStack_.back();
-            chainOwnedArgSlotsOnPending = disposeStack_.empty();
+            chainOwnedArgSlotsOnPending = chainOutsideScopes;
             if (llvm::AllocaInst* tslot = registerFreshOwnedClassArgTemp(
                     a.value.get(), v, boundMod, sink)) {
                 if (boundMod == "owned") chainOwnedArgSlots.push_back(tslot);
@@ -18244,7 +18251,7 @@ void Emitter::emitChainCall(const ast::CallExpr* call, bool isThis,
                 if (!protoUniformFn()) emitClosureRelease(cl);
             // §28.3.11 K8.1 (v0.361): the chain call is the boundary of the
             // temps its arguments parked (no statement encloses it).
-            protoFlushLooseTemps(chainLooseFnTempMark, nullptr);
+            chainRoot.close(nullptr);
             // fix #4077 (cell half, §27.5 / §28.9, v0.295): the §28.14
             // CAPTURE-CELL half of the closure release above. The closure's
             // ENV pointed at a freshly-allocated capture cell (the boxed `x`
@@ -38290,7 +38297,13 @@ void Emitter::armStringLocalRefcount(const void* declNode,
                                      llvm::AllocaInst* slot, llvm::Value* v,
                                      const ast::Expr* init) {
     (void)init;
-    if (!v || !v->getType()->isPointerTy() || disposeStack_.empty()) return;
+    if (!v || !v->getType()->isPointerTy()) return;
+    // #9543 step P0.2 (design note 5 rule 6): a local is declared inside a
+    // statement's scope or a full expression's root cleanup scope.
+    if (disposeStack_.empty()) {
+        managedValueDefect("a local's cleanup is armed where no scope is open");
+        return;
+    }
     // Gated on the analyzed function: a body no pin names is not walked, so the
     // eligibility sets are empty for its locals — they just leak (never
     // double-freed). collectStringReleaseEligible classified THIS function's
@@ -38504,7 +38517,12 @@ void Emitter::armClosureLocalPendingRelease(const void* declNode,
 // sibling producer / string paths.
 void Emitter::armClosureLocalRefcount(const void* declNode,
                                      llvm::AllocaInst* slot, llvm::Value* v) {
-    if (!v || !v->getType()->isPointerTy() || disposeStack_.empty()) return;
+    if (!v || !v->getType()->isPointerTy()) return;
+    // #9543 step P0.2: as in armStringLocalRefcount.
+    if (disposeStack_.empty()) {
+        managedValueDefect("a local's cleanup is armed where no scope is open");
+        return;
+    }
     // Gated on the analyzed function: a body no pin names is not walked, so the
     // eligibility sets are empty for its locals — they just leak (never
     // double-freed). `collectClosureReleaseEligible` classified THIS function's

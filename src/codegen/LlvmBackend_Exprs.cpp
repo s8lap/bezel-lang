@@ -416,7 +416,9 @@ llvm::Value* Emitter::lowerExpr(const ast::Expr& e) {
         });
     }
     ++fullExprDepth_;
-    const std::size_t looseFnTempMark = protoLooseTemps_.size();
+    // #9543 step P0.2 (design note 5 rule 6): a full expression no scope
+    // encloses opens its root cleanup scope; see RootCleanupScope.
+    RootCleanupScope rootScope(*this);
     // fix #10481 (§28.9 / §15.1, v0.361): see resultIdentityDiscardCall_
     // and ResultIdentityDeferFrame. A full expression opens its own frame, or
     // none; an operand inherits the open one.
@@ -713,7 +715,6 @@ llvm::Value* Emitter::lowerExpr(const ast::Expr& e) {
     fullExprFn_ = parentFn;
     if (fullExprRoot) fullExprRefOutLocals_.swap(outerRefOutLocals);
     const bool atBoundary = (fullExprDepth_ == 0 || parentFn != thisFn);
-    if (atBoundary) protoFlushLooseTemps(looseFnTempMark, v);
     if (!ffiExprTemps_.empty() && atBoundary)
         flushFfiExprTemps();
     // fix #3070 / §30.5 + §28.3 (v0.249): the same K8 boundary discharges an
@@ -734,6 +735,10 @@ llvm::Value* Emitter::lowerExpr(const ast::Expr& e) {
     // very expression flushes after its store (`k8HeldFullExpr_`).
     if (!k8RecvTemps_.empty() && atBoundary && &e != k8HeldFullExpr_)
         flushK8RecvTemps();
+    // The normal end of a root cleanup scope this expression opened, after
+    // the K8 flushes above: the expression's own value `v` goes to its
+    // consumer.
+    rootScope.close(v);
     // fix #3421 (spec §4.7 *The unit type*, §21.1 *Variable declarations*,
     // v0.283): ONE representation for "this expression produced no lowered
     // value". LLVM `void` is not a value — it has no size and no alignment, so
