@@ -10107,6 +10107,88 @@ static bool isBuiltinMemberReference(const SemaContext& ctx,
     return dynamic_cast<TypeSymbol*>(ctx.exprSymbol(*id)) != nullptr;
 }
 
+// fix #10520 (§5.1 "Reference conversions" / §12.9 / §22.6 stage 3, v0.363):
+// the §5.1 CONVERSION TABLE's own refusal of a BUILT-IN GENERIC target, as a
+// pure predicate. See the declaration's comment (ExprTypecheck_impl.hpp) for
+// the model and for the two callers.
+//
+// The decision is the #6312 block's VERBATIM (below), so the assignment path
+// and the overload path read ONE model: a pair this predicate refuses is a
+// pair `checkAssignable` refuses too, and a pair it admits is a pair
+// `checkAssignable` leaves to the rest of the table.
+//
+// The guards are the block's own: a built-in target (no declaration) that
+// carries type arguments, and a source that is not itself a built-in
+// declaration-less Named (a built-in source is judged by the variance walk
+// `genericHeadReach` owns).
+bool ExprTC::builtinGenericTargetUnreachable(const TypeRef* from,
+                                              const TypeRef* to) {
+    if (!from || !to) return false;
+    if (to->kind != TypeRef::Kind::Named || to->declaration ||
+        to->genericArgs.empty())
+        return false;
+    if (from->kind == TypeRef::Kind::Named && !from->declaration) return false;
+    const std::string_view toH = to->headName();
+    // The head sets are read off the SHARED CLASSIFIER, not spelled here:
+    // they ARE the enumerable-wrap grid's axes, and a site that spells
+    // them locally drifts from the one that mints the wrapper frame
+    // (#3419; scripts/check_enumerable_grid_spellings.py). Measured
+    // set-equal to the literals this arm carried, in BOTH directions:
+    //   * `isArrayBackedCollectionName | isDictionaryName |
+    //     isLinkedListName` is exactly the sixteen built-in collection
+    //     CLASS heads — the three codegen dispatch partitions over
+    //     stdlib §4.4–§4.8, §4.14, §4.17–§4.19, which together cover
+    //     every collection the list named. Note it is deliberately NOT
+    //     `isArrayEnumeratorWrapSourceName`: a primitive must not reach
+    //     `Set<T>`/`SortedSet<T>`/`FrozenArray<T>` either, and those are
+    //     excluded from the WRAP for an unrelated reason (§29.2
+    //     snapshot-vs-wrap, see the header).
+    //   * `isIterableInterfaceHead | isBuiltinForInEnumerableHead` plus
+    //     the two owning collection interfaces is exactly the fourteen
+    //     iterator and collection-interface heads (§4.4–§4.5, §4.12–§4.13).
+    // Neither narrower — a narrower arm fails to reject, re-opening the
+    // IR-verifier hole above — nor wider, which would reject a legal
+    // conversion. // per §5.1, §4.6, §12.9, v0.338
+    //
+    // The four SPAN heads are not a grid axis and no predicate owns them
+    // (a span is no wrap source and no iterator-format head). The fifth
+    // span class, `ReadOnlyStringSpan` (stdlib §3.3), is non-generic and
+    // so cannot reach an arm guarded on a non-empty generic-argument list.
+    const bool spanHead = toH == "Span" || toH == "ReadOnlySpan" ||
+                          toH == "ArraySpan" ||
+                          toH == "ReadOnlyArraySpan";
+    const bool collectionHead = common::isArrayBackedCollectionName(toH) ||
+                                common::isDictionaryName(toH) ||
+                                common::isLinkedListName(toH);
+    const bool iterableHead =
+        common::isIterableInterfaceHead(toH) ||
+        common::isBuiltinForInEnumerableHead(toH) ||
+        toH == "IOwningList" || toH == "IOwningCollection";
+    const bool fromPrim = from->kind == TypeRef::Kind::Primitive &&
+                          from->primitive != PrimitiveType::Object;
+    const bool fromString =
+        fromPrim && from->primitive == PrimitiveType::String;
+    const bool fromUser = from->kind == TypeRef::Kind::Named &&
+                          from->declaration;
+    if (fromPrim && (spanHead || collectionHead)) return true;
+    if (fromPrim && !fromString && iterableHead) return true;
+    if (fromString && iterableHead) {
+        // `string` → `IEnumerable<char>` is its declared conformance;
+        // any other head, or an element type that is concretely not
+        // `char`, is not. An element still naming a type variable is
+        // left to inference / instantiation.
+        const TypeRef* el = to->genericArgs.size() == 1 ? to->genericArgs[0]
+                                                        : nullptr;
+        const bool elConcreteNonChar =
+            el && ((el->kind == TypeRef::Kind::Primitive &&
+                    (el->primitive != PrimitiveType::Char || el->nullable)) ||
+                   (el->kind == TypeRef::Kind::Named && el->declaration));
+        return toH != "IEnumerable" || elConcreteNonChar;
+    }
+    if (fromUser && spanHead) return true;
+    return false;
+}
+
 void ExprTC::checkAssignable(
     TypeRef* from, TypeRef* to, SourceLocation loc, const std::string& what,
     const ast::Expr* fromExpr,
@@ -12321,78 +12403,18 @@ void ExprTC::checkAssignable(
     // §4.15) is no user type's base or interface. A user type reaching a
     // collection interface is judged by its declared bases in the arm above,
     // so only the span heads are added for it here.
-    if (to->kind == TypeRef::Kind::Named && !to->declaration &&
-        !to->genericArgs.empty() &&
-        !(from->kind == TypeRef::Kind::Named && !from->declaration)) {
-        const std::string_view toH = to->headName();
-        // The head sets are read off the SHARED CLASSIFIER, not spelled here:
-        // they ARE the enumerable-wrap grid's axes, and a site that spells
-        // them locally drifts from the one that mints the wrapper frame
-        // (#3419; scripts/check_enumerable_grid_spellings.py). Measured
-        // set-equal to the literals this arm carried, in BOTH directions:
-        //   * `isArrayBackedCollectionName | isDictionaryName |
-        //     isLinkedListName` is exactly the sixteen built-in collection
-        //     CLASS heads — the three codegen dispatch partitions over
-        //     stdlib §4.4–§4.8, §4.14, §4.17–§4.19, which together cover
-        //     every collection the list named. Note it is deliberately NOT
-        //     `isArrayEnumeratorWrapSourceName`: a primitive must not reach
-        //     `Set<T>`/`SortedSet<T>`/`FrozenArray<T>` either, and those are
-        //     excluded from the WRAP for an unrelated reason (§29.2
-        //     snapshot-vs-wrap, see the header).
-        //   * `isIterableInterfaceHead | isBuiltinForInEnumerableHead` plus
-        //     the two owning collection interfaces is exactly the fourteen
-        //     iterator and collection-interface heads (§4.4–§4.5, §4.12–§4.13).
-        // Neither narrower — a narrower arm fails to reject, re-opening the
-        // IR-verifier hole above — nor wider, which would reject a legal
-        // conversion. // per §5.1, §4.6, §12.9, v0.338
-        //
-        // The four SPAN heads are not a grid axis and no predicate owns them
-        // (a span is no wrap source and no iterator-format head). The fifth
-        // span class, `ReadOnlyStringSpan` (stdlib §3.3), is non-generic and
-        // so cannot reach an arm guarded on a non-empty generic-argument list.
-        const bool spanHead = toH == "Span" || toH == "ReadOnlySpan" ||
-                              toH == "ArraySpan" ||
-                              toH == "ReadOnlyArraySpan";
-        const bool collectionHead = common::isArrayBackedCollectionName(toH) ||
-                                    common::isDictionaryName(toH) ||
-                                    common::isLinkedListName(toH);
-        const bool iterableHead =
-            common::isIterableInterfaceHead(toH) ||
-            common::isBuiltinForInEnumerableHead(toH) ||
-            toH == "IOwningList" || toH == "IOwningCollection";
-        const bool fromPrim = from->kind == TypeRef::Kind::Primitive &&
-                              from->primitive != PrimitiveType::Object;
-        const bool fromString =
-            fromPrim && from->primitive == PrimitiveType::String;
-        const bool fromUser = from->kind == TypeRef::Kind::Named &&
-                              from->declaration;
-        bool reject = false;
-        if (fromPrim && (spanHead || collectionHead)) reject = true;
-        else if (fromPrim && !fromString && iterableHead) reject = true;
-        else if (fromString && iterableHead) {
-            // `string` → `IEnumerable<char>` is its declared conformance;
-            // any other head, or an element type that is concretely not
-            // `char`, is not. An element still naming a type variable is
-            // left to inference / instantiation.
-            const TypeRef* el = to->genericArgs.size() == 1
-                                    ? to->genericArgs[0]
-                                    : nullptr;
-            const bool elConcreteNonChar =
-                el && ((el->kind == TypeRef::Kind::Primitive &&
-                        (el->primitive != PrimitiveType::Char ||
-                         el->nullable)) ||
-                       (el->kind == TypeRef::Kind::Named && el->declaration));
-            reject = toH != "IEnumerable" || elConcreteNonChar;
-        } else if (fromUser && spanHead) {
-            reject = true;
-        }
-        if (reject) {
-            reportNotConvertible(
-                std::string("§5.1 has no implicit conversion from this "
-                            "source to the built-in generic type `") +
-                std::string(toH) + "<…>`");
-            return;
-        }
+    //
+    // fix #10520 (§5.1 / §12.9 / §22.6 stage 3, v0.363): the model itself is
+    // now `builtinGenericTargetUnreachable` — the SHARED predicate the
+    // overload path's applicability ladder asks too (the ladder could not ask
+    // it while it lived inline here and reported a diagnostic). The decision
+    // and the wording are unchanged.
+    if (builtinGenericTargetUnreachable(from, to)) {
+        reportNotConvertible(
+            std::string("§5.1 has no implicit conversion from this "
+                        "source to the built-in generic type `") +
+            std::string(to->headName()) + "<…>`");
+        return;
     }
     // §27.6 (#756): a target-typed PROPERTY REFERENCE. `var f: () -> T := b.P`
     // where P is a property whose getter returns T — a property read is a value

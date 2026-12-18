@@ -3442,6 +3442,33 @@ private:
         bool allowMethodRefOverloadSelection = true,
         bool allowDictionaryEntrySource = false);
 
+    // fix #10520 (§5.1 "Reference conversions" / §12.9 / §22.6 stage 3,
+    // v0.363): does §5.1's conversion table REFUSE a conversion from `from`
+    // to `to`, where `to` is a BUILT-IN GENERIC instantiation (a built-in
+    // head carrying type arguments)?
+    //
+    // THE MODEL (fix #6312, v0.338). §5.1 lists no conversion into a
+    // built-in generic COLLECTION, SPAN or ITERABLE-INTERFACE instantiation
+    // from a primitive (`string` included) or from a user-declared type:
+    // none is a base class of a value or a user type; a primitive conforms
+    // only to its compiler-provided interfaces (§11.8), never a collection
+    // interface; `string` implements exactly `IEnumerable<char>` (spec §4.6;
+    // the `String` class's own declaration, stdlib §9.6), and §12.9's
+    // variance is for reference-typed arguments
+    // only, so no other instantiation; and a span (stdlib §4.14, §4.15) is
+    // no user type's base or interface.
+    //
+    // WHY IT IS ASKED FROM TWO PLACES (fix #10520, v0.363). The ASSIGNMENT
+    // path asks the question and REFUSES the pair; the OVERLOAD path's
+    // applicability ladder could not ask it, because the model lived INLINE
+    // in `checkAssignable` and reported a diagnostic. The ladder needs the
+    // QUESTION as a pure predicate: a pair the table refuses is a candidate
+    // CERTAINLY inapplicable (§22.6 stage 3), so the call is §22.6's error
+    // when no candidate survives. ONE model, two callers — the same shape
+    // `checkAssignable` itself now asks.
+    bool builtinGenericTargetUnreachable(const TypeRef* from,
+                                          const TypeRef* to);
+
     // fix #8687 / #10470 (§5.1, §3.6 rule 2, §14.2, §22.5, §22.10, v0.361):
     // the #8687 GATE — a CONCRETE PRIMITIVE source into a BARE type-parameter
     // target — shared by the TWO optional-parameter default sites: a method /

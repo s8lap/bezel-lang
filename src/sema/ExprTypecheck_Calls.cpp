@@ -10222,6 +10222,42 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
                         case GenericHeadReach::OtherArgs: return kFails;
                         case GenericHeadReach::Unknown: break;
                     }
+                    // fix #10520 (§5.1 "Reference conversions" / §12.9 /
+                    // §22.6 stage 3, v0.363): the §5.1 CONVERSION TABLE's own
+                    // refusal of a BUILT-IN GENERIC target — the model
+                    // `checkAssignable` applies at an assignment site (fix
+                    // #6312, v0.338), now a PURE predicate this ladder can
+                    // ask. §5.1 lists no conversion into a built-in generic
+                    // collection, span or iterable-interface instantiation
+                    // from a primitive (`string` included) or from a
+                    // user-declared type, and `string` reaches exactly
+                    // `IEnumerable<char>` (spec §4.6; the `String` class's own
+                    // declaration, stdlib §9.6) — so a pair the
+                    // table refuses is a candidate CERTAINLY inapplicable
+                    // (§22.6 stage 3), and the call is §22.6's error when no
+                    // candidate survives.
+                    //
+                    // MEASURED on the base (`r30-c1`): `Q.F(xs, v)` with
+                    // `xs: Array<Animal>` and `v: string` against
+                    // `F(xs: Array<string>, p: IEnumerable<int>)` and
+                    // `F<T>(xs: Array<T>, p: IEnumerable<int>)` COMPILED and
+                    // printed `2` — while the ASSIGNMENT path
+                    // (`var a: IEnumerable<int> := "s";`) REFUSES the very
+                    // same pair with §5.1's own wording ("§5.1 has no
+                    // implicit conversion from this source to the built-in
+                    // generic type `IEnumerable<…>`"). The two paths
+                    // disagreed; this is the disagreement. Every step of the
+                    // ladder above DECLINES the pair — `judgeableType(pt)` is
+                    // false for a generic instantiation (the grid's own
+                    // predicate admits a primitive, a unit and a resolved
+                    // non-generic named type), so `classifyArg` is not asked;
+                    // `differentInvariantInstantiations` needs both sides to be
+                    // Named instantiations of ONE head; `genericHeadReach`
+                    // needs the SOURCE to be Named, so a primitive source is
+                    // `Unknown` — and a declining pair is never turned into
+                    // a rejection.
+                    if (builtinGenericTargetUnreachable(effAt, pt))
+                        return kFails;
                     // fix-forward #10455 (§12, §5.1, §22.6 stage 3, v0.361):
                     // a USER-declared generic head the argument's type can
                     // NEVER reach, whatever the row's free type parameters
