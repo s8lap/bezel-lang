@@ -8733,6 +8733,17 @@ private:
                                              const sema::TypeRef* valTy,
                                              const ast::Expr* valueExpr) {
         if (!v || !valTy) return v;
+        // fix #8298 (stdlib §6.1, spec §7.2, v0.363): a bare pointer at a
+        // `CancellationToken?` value slot is a token (the None token's null
+        // handle included), so it reaches the slot as the PRESENT carrier;
+        // the `null` literal was already lifted to the absent one.
+        if (valTy->nullable && v->getType()->isPointerTy() &&
+            isNullableValueTy(valTy)) {
+            llvm::StructType* st = nullableValueStructTy(valTy);
+            if (st && st->getNumElements() == 2 &&
+                st->getElementType(1) == v->getType())
+                return liftBarePointerToNullableValue(valTy, v);
+        }
         if (valTy->nullable) return v;
         // §14.1: inside a monomorphized generic body the dictionary's V is
         // still the PLACEHOLDER type parameter (`T`), so it is resolved
@@ -10160,10 +10171,59 @@ private:
         if (!nvTy) return v;
         llvm::StructType* expected = nullableValueStructTy(nvTy);
         if (!expected || v->getType() == expected) return v;
-        // (b) null pointer → the null tagged struct.
-        if (v->getType()->isPointerTy()) return nullableValueNull(nvTy);
+        // (b) a bare pointer: the null literal → the null tagged struct, a
+        // token handle → the present one (fix #8298).
+        if (v->getType()->isPointerTy())
+            return liftBarePointerToNullableValue(nvTy, v);
         // (a) inner scalar/struct value → {hasValue=1, v}.
         return wrapNullableValue(nvTy, v);
+    }
+
+    // fix #8298 (stdlib §6.1, spec §7.2, v0.363): lift a bare POINTER `v` into
+    // the tagged carrier of the nullable VALUE type `nvTy`. For every payload
+    // that is not itself a pointer (int, bool, a record, DateTime, ...) a bare
+    // pointer can only be the lowered `null` literal, so the result is the
+    // absent carrier, as before. The nullable `CancellationToken`'s payload IS
+    // a pointer (the token handle), so there a pointer is a token and the
+    // result is the PRESENT carrier; only the `null` literal, which lowers to
+    // the `ConstantPointerNull` constant, is absent. The None token's null
+    // handle never reaches here as that constant: `lowerExpr` hands it out as
+    // a runtime value (`noneTokenHandle`), so it is a present token here and
+    // at every `isa<ConstantPointerNull>` carrier-wrap site.
+    llvm::Value* liftBarePointerToNullableValue(const sema::TypeRef* nvTy,
+                                                llvm::Value* v) {
+        llvm::StructType* st = nullableValueStructTy(nvTy);
+        if (st && st->getNumElements() == 2 &&
+            st->getElementType(1) == v->getType() &&
+            !llvm::isa<llvm::ConstantPointerNull>(v))
+            return wrapNullableValue(nvTy, v);
+        return nullableValueNull(nvTy);
+    }
+
+    // fix #8298 (stdlib §6.1, spec §7.2, v0.363): `isCancellationTokenValueTy`
+    // is the non-nullable built-in token, a VALUE type whose LLVM value is a
+    // pointer (its handle); `noneTokenHandle` is the None token's handle as a
+    // RUNTIME value. The handle is the null pointer, but it must not be the
+    // `ConstantPointerNull` constant the `null` literal lowers to: every site
+    // that wraps a bare pointer into a nullable VALUE carrier reads that
+    // constant as "absent", and the None token is a present value. A load
+    // from a private constant global holding null is the null handle at run
+    // time (the optimiser folds it) while staying distinct from the literal
+    // at every compile-time carrier decision.
+    bool isCancellationTokenValueTy(const sema::TypeRef* t) {
+        return t && !t->nullable && builtinTypeName(t) == "CancellationToken";
+    }
+
+    llvm::Value* noneTokenHandle() {
+        static constexpr const char* kName = "bz.ctoken.none";
+        auto* gv = module_->getNamedGlobal(kName);
+        if (!gv) {
+            gv = new llvm::GlobalVariable(
+                *module_, ptrTy(), /*isConstant=*/true,
+                llvm::GlobalValue::PrivateLinkage,
+                llvm::ConstantPointerNull::get(ptrTy()), kName);
+        }
+        return builder_.CreateLoad(ptrTy(), gv, "ctoken.none");
     }
 
     // fix #5017 / #5078 (§5.1 "Nullable conversions", v0.307): lift a

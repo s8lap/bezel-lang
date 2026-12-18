@@ -19673,6 +19673,21 @@ void Emitter::noteBorrowedPayloadBindings(
     for (const auto& arm : arms) collect(arm.pattern.get());
 }
 
+// fix #8298 (stdlib §6.1, spec §7.2, v0.363): a `case` / `if` expression
+// every arm of which is the `null` literal is that literal's value on every
+// path, so its join is the literal's own lowering — the `ConstantPointerNull`
+// every nullable VALUE carrier's wrap site reads as the absent value — and
+// not a PHI over it, which those sites cannot tell from a present pointer
+// (the None token's null handle, `noneTokenHandle`). Without it
+// `var t: CancellationToken? := (case x of 1 => null, _ => null);` read as a
+// present token. Returns that constant, or null when any arm differs.
+static llvm::Value* nullLiteralJoin(llvm::PHINode* phi) {
+    if (!phi || phi->getNumIncomingValues() == 0) return nullptr;
+    for (llvm::Value* in : phi->incoming_values())
+        if (!llvm::isa<llvm::ConstantPointerNull>(in)) return nullptr;
+    return phi->getIncomingValue(0);
+}
+
 llvm::Value* Emitter::lowerCaseExpr(const ast::CaseExpr& ce) {
     // fix #9706 (§19.3 / §27.5 / §28.9, v0.360): see
     // `noteBorrowedPayloadBindings`.
@@ -19873,6 +19888,8 @@ llvm::Value* Emitter::lowerCaseExpr(const ast::CaseExpr& ce) {
 
     auto* endBB = llvm::BasicBlock::Create(llvm_, "case.end", currentFn_);
     std::vector<std::pair<llvm::Value*, llvm::BasicBlock*>> incomings;
+    // fix #8298: the arms whose value is a `CancellationToken` (see Path B).
+    std::unordered_set<llvm::Value*> tokenArmValues;
 
     // #9543 (§28.9, v0.361): for the forward-at-most-once state (design note
     // 2.4, invariant 4) the arm bodies are sibling paths, and arm k's test
@@ -20243,7 +20260,21 @@ llvm::Value* Emitter::lowerCaseExpr(const ast::CaseExpr& ce) {
             //     as lowerWith §9.5). Load through the record struct so the PHI is
             //     well-typed. This is the same load that lowerWith applies when
             //     `this with {…}` is used in a record method body.
-            if (v->getType()->isPointerTy()) {
+            //
+            // fix #8298 (stdlib §6.1, spec §7.2, v0.363): Case A does not apply
+            // when the struct result is a nullable VALUE carrier whose payload
+            // is this pointer (`CancellationToken?`, payload = the token
+            // handle): the arm's value IS the payload, the post-loop Path A
+            // widening wraps it, and loading through it would dereference
+            // the None token's null handle.
+            llvm::StructType* carrierSt =
+                (resultSemaTy && isNullableValueTy(resultSemaTy))
+                    ? nullableValueStructTy(resultSemaTy) : nullptr;
+            const bool armIsCarrierPayload =
+                carrierSt && carrierSt->getNumElements() == 2 &&
+                v->getType()->isPointerTy() &&
+                carrierSt->getElementType(1) == v->getType();
+            if (v->getType()->isPointerTy() && !armIsCarrierPayload) {
                 if (resultTy && resultTy->isStructTy()) {
                     // Case A: sema-typed struct result — load through the ptr.
                     v = builder_.CreateLoad(resultTy, v, "rec.this.val");
@@ -20357,6 +20388,8 @@ llvm::Value* Emitter::lowerCaseExpr(const ast::CaseExpr& ce) {
             // The CreateBr(endBB) terminators are emitted in the post-loop
             // widening pass below.
             incomings.push_back({v, builder_.GetInsertBlock()});
+            if (v && isCancellationTokenValueTy(ctx_.exprType(*arm.exprBody)))
+                tokenArmValues.insert(v);
             // Do NOT create br here — deferred to post-loop.
         }
         // Reset for the next arm's pattern-test / body: a prior arm's
@@ -20446,6 +20479,8 @@ llvm::Value* Emitter::lowerCaseExpr(const ast::CaseExpr& ce) {
             // this reason; this brings the case/when path into line with it.
             bool hasNullPtr = false, hasNonPtr = false;
             llvm::Value* nonPtrSample = nullptr;
+            llvm::Value* tokenSample = nullptr;
+            bool refArm = false;
             for (auto& [v, bb] : incomings) {
                 // fix #4469: void-returning arms contribute a null `v` (the
                 // void sentinel); they have no LLVM type and skip the
@@ -20460,6 +20495,17 @@ llvm::Value* Emitter::lowerCaseExpr(const ast::CaseExpr& ce) {
                 }
                 // else: a non-null POINTER arm — same `ptr` type as ptr-null,
                 // no wrapping needed (a nullable reference stays a bare ptr).
+                else if (tokenArmValues.count(v)) { tokenSample = v; }
+                else { refArm = true; }
+            }
+            // fix #8298 (stdlib §6.1, spec §7.2, v0.363): a `CancellationToken`
+            // arm is a VALUE arm although its LLVM value is a pointer (the
+            // token handle, null for the None token), so beside a null arm the
+            // join is the `{i8, ptr}` carrier — the `lowerConditional` Path B
+            // twin. Only when no other pointer arm shares the join.
+            if (hasNullPtr && !hasNonPtr && tokenSample && !refArm) {
+                hasNonPtr = true;
+                nonPtrSample = tokenSample;
             }
             if (hasNullPtr && hasNonPtr && nonPtrSample) {
                 // Derive the nullable struct type from the non-ptr arm.
@@ -20573,6 +20619,8 @@ llvm::Value* Emitter::lowerCaseExpr(const ast::CaseExpr& ce) {
     phi = builder_.CreatePHI(incomings[0].first->getType(),
                              incomings.size());
     for (auto& [v, bb] : incomings) phi->addIncoming(v, bb);
+    // fix #8298 (stdlib §6.1, spec §7.2, v0.363): see `nullLiteralJoin`.
+    llvm::Value* const nullJoin = nullLiteralJoin(phi);
     if (ce.scrutinee && scrutOwnedSlot) {
         // Store the case result so scrutEndBB (endBB's single successor) can
         // re-load it after the dispose clobbers register state.
@@ -20596,8 +20644,9 @@ llvm::Value* Emitter::lowerCaseExpr(const ast::CaseExpr& ce) {
             llvm_, "casescrut.end", currentFn_);
         builder_.CreateBr(scrutEndBB);
         builder_.SetInsertPoint(scrutEndBB);
-        return builder_.CreateLoad(
+        llvm::Value* reloaded = builder_.CreateLoad(
             incomings[0].first->getType(), resultSlot, "case.result");
+        return nullJoin ? nullJoin : reloaded;
     }
     // fix #4625 / §35.5 + §28.3 (v0.307): THE ORDERING CONSTRAINT expression
     // position adds over statement position. The reclaim must run AFTER the
@@ -20618,10 +20667,11 @@ llvm::Value* Emitter::lowerCaseExpr(const ast::CaseExpr& ce) {
     if (ce.scrutinee && scrutChoiceSlot && scrutChoiceRef) {
         builder_.CreateStore(phi, resultSlot);
         emitOwningChoiceScrutReclaim();
-        return builder_.CreateLoad(
+        llvm::Value* reloaded = builder_.CreateLoad(
             incomings[0].first->getType(), resultSlot, "case.result");
+        return nullJoin ? nullJoin : reloaded;
     }
-    return phi;
+    return nullJoin ? nullJoin : phi;
 }
 
 
@@ -23577,9 +23627,21 @@ llvm::Value* Emitter::lowerConditional(const ast::ConditionalExpr& c) {
             builder_.SetInsertPoint(elseEnd);
             ev = widenOne(ev);
 
-        } else if (tv->getType() != ev->getType()) {
+        } else if (tv->getType() != ev->getType() ||
+                   (llvm::isa<llvm::ConstantPointerNull>(tv) &&
+                    isCancellationTokenValueTy(ctx_.exprType(*c.elseValue))) ||
+                   (llvm::isa<llvm::ConstantPointerNull>(ev) &&
+                    isCancellationTokenValueTy(ctx_.exprType(*c.thenValue)))) {
             // Path B: no sema-supplied nullable struct; detect ptr-null vs
             // non-ptr mismatch and reconcile using the non-null branch's type.
+            //
+            // fix #8298 (stdlib §6.1, spec §7.2, v0.363): a `CancellationToken`
+            // branch is a VALUE branch although its LLVM value is a pointer
+            // (the token handle, null for the None token), so beside a null
+            // branch it is widened to the `{i8, ptr}` carrier too. Reached
+            // when sema typed the join `Object?` — a null-only `case` branch
+            // (`nullLiteralJoin`) carries the `null` literal's placeholder
+            // type, which §20's bare-`null` rule does not see.
             auto isNullPtr = [](llvm::Value* v) {
                 return v->getType()->isPointerTy() &&
                        llvm::isa<llvm::ConstantPointerNull>(v);
@@ -23762,6 +23824,11 @@ llvm::Value* Emitter::lowerConditional(const ast::ConditionalExpr& c) {
     llvm::PHINode* phi = builder_.CreatePHI(tv->getType(), 2);
     phi->addIncoming(tv, thenEnd);
     phi->addIncoming(ev, elseEnd);
+    // fix #8298 (stdlib §6.1, spec §7.2, v0.363): see `nullLiteralJoin`.
+    if (llvm::Value* nullJoin = nullLiteralJoin(phi)) {
+        phi->eraseFromParent();
+        return nullJoin;
+    }
     return phi;
 }
 

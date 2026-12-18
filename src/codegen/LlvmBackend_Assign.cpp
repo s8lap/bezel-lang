@@ -2194,6 +2194,15 @@ llvm::Value* Emitter::liftDictValueToNullableStruct(
             llvm::isa<llvm::ConstantPointerNull>(v)) {
             return nullableValueNull(valTy);   // null literal → {i8=0, T=0}
         }
+        // fix #8298 (stdlib §6.1, spec §7.2, v0.363): a pointer at a carrier
+        // whose payload is a pointer (`CancellationToken?`) is a present
+        // token; see `liftBarePointerToNullableValue`.
+        if (v->getType()->isPointerTy()) {
+            llvm::StructType* st = nullableValueStructTy(valTy);
+            if (st && st->getNumElements() == 2 &&
+                st->getElementType(1) == v->getType())
+                return liftBarePointerToNullableValue(valTy, v);
+        }
         if (!v->getType()->isPointerTy()) {
             // fix #5005 (§5.1 `S → T → T?`, v0.307): widen a narrower numeric
             // `v` to the nullable's payload width BEFORE `wrapNullableValue`,
@@ -2473,7 +2482,8 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
                 llvm::StructType* expected = nullableValueStructTy(elemValueTy);
                 if (expected && val->getType() != expected) {
                     if (val->getType()->isPointerTy())
-                        val = nullableValueNull(elemValueTy);  // null → tagged null
+                        val = liftBarePointerToNullableValue(  // fix #8298: a token handle is present
+                            elemValueTy, val);
                     else {
                         // fix #5078 (§5.1 "Nullable conversions", v0.307):
                         // `val` may ALREADY be the tagged `{i8, S}` struct of
@@ -7295,7 +7305,8 @@ bool Emitter::lowerCollectionIndexerCompound(const ast::AssignmentStmt& as) {
             llvm::StructType* expected = nullableValueStructTy(elemValueTy);
             if (expected && newVal->getType() != expected) {
                 if (newVal->getType()->isPointerTy())
-                    newVal = nullableValueNull(elemValueTy);
+                    newVal = liftBarePointerToNullableValue(  // fix #8298: a token handle is present
+                        elemValueTy, newVal);
                 else
                     newVal = wrapNullableValue(elemValueTy, newVal);
             }
@@ -23712,7 +23723,13 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
         bool argWrapperMinted = false;
         if (params[idx].type) {
             sema::TypeRef* formalTy = ctx_.resolvedType(*params[idx].type);
-            if (isNullableValueTy(formalTy)) {
+            // fix #8298 (§22.3, stdlib §6.1, spec §7.2, v0.363): a `ref` /
+            // `out` argument is the caller's LOCATION, an address, never
+            // the value. With a pointer-payload carrier (`CancellationToken?`)
+            // that address has the payload's type and would be wrapped into
+            // the carrier. The imported-call twins skip a by-ref formal too.
+            if (!isByRefMod(params[idx].modifier) &&
+                isNullableValueTy(formalTy)) {
                 auto* expectedSt = nullableValueStructTy(formalTy);
                 if (v->getType() != expectedSt) {
                     if (v->getType()->isPointerTy() &&

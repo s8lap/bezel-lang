@@ -29615,8 +29615,12 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
                     const sema::TypeRef* formal =
                         ps->declType ? ctx_.resolvedType(*ps->declType)
                                      : ps->resolvedDeclType;
-                    args[ai] = wrapArgForNullableValueFormal(
-                        args[ai], formal, argUnsigned(ai));
+                    // fix #8298 (§22.3, v0.363): a `ref`/`out` argument is the caller's
+                    // ADDRESS; with a pointer-payload carrier (`CancellationToken?`) it has
+                    // the payload's type, so the wrap must not see it.
+                    if (!isByRefMod(ps->modifier))
+                        args[ai] = wrapArgForNullableValueFormal(
+                            args[ai], formal, argUnsigned(ai));
                 }
             }
             bool needsConcrete = false;
@@ -30339,8 +30343,12 @@ llvm::Value* Emitter::emitGenericSpecialization(
                 bool argUns = argExprs && i < argExprs->size() &&
                               (*argExprs)[i] &&
                               isUnsignedTargetExpr(*(*argExprs)[i]);
-                args[i] = wrapArgForNullableValueFormal(args[i], formal,
-                                                         argUns);
+                // fix #8298 (§22.3, v0.363): a `ref`/`out` argument is the caller's
+                // ADDRESS; with a pointer-payload carrier (`CancellationToken?`) it has
+                // the payload's type, so the wrap must not see it.
+                if (!isByRefMod(ps->modifier))
+                    args[i] = wrapArgForNullableValueFormal(args[i], formal,
+                                                             argUns);
                 // fix #7263 (§5.1, v0.344): the argument must reach the
                 // specialized parameter AT THE DECLARED PARAMETER TYPE.
                 //
@@ -32564,7 +32572,11 @@ llvm::Value* Emitter::emitVirtualGenericDispatch(
                 const sema::TypeRef* formal =
                     ps->declType ? ctx_.resolvedType(*ps->declType)
                                  : ps->resolvedDeclType;
-                args[ai] = wrapArgForNullableValueFormal(args[ai], formal);
+                // fix #8298 (§22.3, v0.363): a `ref`/`out` argument is the caller's
+                // ADDRESS; with a pointer-payload carrier (`CancellationToken?`) it has
+                // the payload's type, so the wrap must not see it.
+                if (!isByRefMod(ps->modifier))
+                    args[ai] = wrapArgForNullableValueFormal(args[ai], formal);
             }
         }
         paramTys.clear();

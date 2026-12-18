@@ -7037,8 +7037,15 @@ void Emitter::emitAsyncComplete(llvm::Value* value) {
         if (asyncResultSemaType_ && isNullableValueTy(asyncResultSemaType_) &&
             value->getType() != asyncResultTy_) {
             auto* nst = llvm::dyn_cast<llvm::StructType>(asyncResultTy_);
+            // fix #8298 (stdlib §6.1, spec §7.2, v0.363): the `null` literal
+            // is the ABSENT carrier. It is tested first, as at every other
+            // carrier-wrap site: a pointer-payload carrier (`CancellationToken?`)
+            // would otherwise take it for a payload and wrap it as present.
             if (nst && nst->getNumElements() == 2 &&
-                value->getType() == nst->getElementType(1)) {
+                llvm::isa<llvm::ConstantPointerNull>(value)) {
+                value = nullableValueNull(asyncResultSemaType_);
+            } else if (nst && nst->getNumElements() == 2 &&
+                       value->getType() == nst->getElementType(1)) {
                 // Plain value → {hasValue=1, value} (per §7.2).
                 value = wrapNullableValue(asyncResultSemaType_, value);
             }

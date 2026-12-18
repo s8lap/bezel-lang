@@ -78729,8 +78729,9 @@ llvm::Value* Emitter::materializeHeapCollectionLiteralImpl(
             if (er && isNullableValueTy(er)) {
                 llvm::StructType* expected = nullableValueStructTy(er);
                 if (expected && ev->getType() != expected)
-                    ev = ev->getType()->isPointerTy() ? nullableValueNull(er)
-                                                       : wrapNullableValue(er, ev);
+                    ev = ev->getType()->isPointerTy()
+                             ? liftBarePointerToNullableValue(er, ev)  // fix #8298: a token handle is present
+                             : wrapNullableValue(er, ev);
             } else if (ev->getType() != elTy) {
                 ev = coerceNumericToType(ev, elTy, isUnsignedTargetExpr(*elemPtr));
             }
@@ -80459,7 +80460,8 @@ llvm::Value* Emitter::coerceCollectionLiteralElementToTarget(
             // 140393890971649, must be 1).
             ev = coerceNumericToNullablePayload(ev, elemForCarrier, elemExpr);
             ev = ev->getType()->isPointerTy()
-                     ? nullableValueNull(elemForCarrier)
+                     ? liftBarePointerToNullableValue(  // fix #8298: a token handle is present
+                           elemForCarrier, ev)
                      : wrapNullableValue(elemForCarrier, ev);
         }
         return ev;

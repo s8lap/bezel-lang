@@ -1110,8 +1110,22 @@ bool Emitter::isNullableChoiceTy(const sema::TypeRef* rt) {
 // {i64,i64}, whose bare lowering has no null representation → the malformed
 // nullable-wrapper GEP crash). valueBuiltinName resolves the name across all three
 // TypeRef shapes ignoring nullability, so gate on rt->nullable here.
+//
+// fix #8298 (stdlib §6.1, spec §7.2, v0.363): the nullable `CancellationToken`
+// is a member too. stdlib §6.1 declares `public record CancellationToken`, a
+// VALUE type, so `CancellationToken?` is §7.2's optional value type ("it
+// either holds a value or `null`"). Its payload is the token HANDLE, and the
+// handle of `CancellationToken.None` is the null pointer (the never-cancels
+// sentinel: `bz_ctoken_is_cancelled(NULL)` is false), so a bare pointer cannot
+// tell the None token from the absent value; the tagged carrier can. The name
+// is read through `builtinTypeName` so a user type of the same name (#2997) is
+// not a member. It is NOT added to the box-key set `valueBuiltinName` reads:
+// the token is not boxable (§8.6). `CancellationTokenSource` is a class and
+// keeps its nullable-reference lowering.
 bool Emitter::isNullableValueBuiltinTy(const sema::TypeRef* rt) {
-    return rt && rt->nullable && valueBuiltinName(rt) != nullptr;
+    if (!rt || !rt->nullable) return false;
+    if (valueBuiltinName(rt) != nullptr) return true;
+    return builtinTypeName(rt) == "CancellationToken";
 }
 
 

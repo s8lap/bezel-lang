@@ -592,6 +592,17 @@ llvm::Value* Emitter::lowerExpr(const ast::Expr& e) {
         v = lowerNullCondChain(e);
     else
         v = lowerExprInner(e);
+    // fix #8298 (stdlib §6.1, spec §7.2, v0.363): an expression of the
+    // NON-nullable built-in `CancellationToken` type is always a present
+    // token, even when its handle is null (`CancellationToken.None`, in any
+    // spelling the arms of `lowerExprInner` recognise). Hand that null handle
+    // out as a runtime value, so it is never the `ConstantPointerNull` that
+    // every nullable-carrier wrap site reads as the `null` literal (absent).
+    if (v && llvm::isa<llvm::ConstantPointerNull>(v) &&
+        builder_.GetInsertBlock() &&
+        !dynamic_cast<const ast::NullLiteralExpr*>(&e))
+        if (isCancellationTokenValueTy(ctx_.exprType(e)))
+            v = noneTokenHandle();
     // narrow #10762 (§7.4, §22.3, §22.5, §28.9, v0.362): rule P1 at the READ.
     // A read of a local the full expression names by `ref`/`out` is Owned: it
     // takes a reference of its own here, before any later argument or operand
