@@ -3,7 +3,7 @@
 //! section: 28.3.6
 //! title: a plain IEnumerable parameter returned from an instance method under an unmarked return is
 //!   rejected
-//! rule: Returning a **borrow** — a bare field or property read, a plain parameter, a captured binding —
+//! rule: Returning a borrow — a bare field or property read, a plain parameter, a captured binding —
 //!   is a compile error
 //! cites: 28.3.6, 28.3.5
 //! expect: reject

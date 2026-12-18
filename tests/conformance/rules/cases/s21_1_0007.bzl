@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 21.1
 //! title: a const initialized from an owned if-meet over new collections is rejected
-//! rule: The initializer of a runtime `const` must not be an **owned production**
+//! rule: The initializer of a runtime `const` must not be an owned production
 //! cites: 21.1, 28.3, 20
 //! expect: reject
 //! diagnostic: owned production

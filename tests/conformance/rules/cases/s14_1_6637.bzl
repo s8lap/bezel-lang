@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 14.1
 //! title: `this` receiver in a class deriving from `D<Num>`: non-conforming candidate rejected
-//! rule: An **instantiation** of a generic declaration is the constructed type or constructed member obtained by substituting type arguments for its type parameters
+//! rule: An instantiation of a generic declaration is the constructed type or constructed member obtained by substituting type arguments for its type parameters
 //! cites: 14.1, 14.2, 12.9
 //! expect: reject
 //! diagnostic: type argument

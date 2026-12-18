@@ -4,7 +4,7 @@
 //! title: a type-test-narrowed nullable value type formats its payload, not the carrier
 //! rule: When the test succeeds and the tested expression is one of
 //!   [§7.4](#sec-narrowing-applies-to-locals-only)'s narrowing carriers, the
-//!   carrier is **flow-narrowed** to `T` within the controlled block:
+//!   carrier is flow-narrowed to `T` within the controlled block:
 //! cites: 12.7, 7.4, 9.1, 2.18
 //! expect: run
 //! stdout: 00005

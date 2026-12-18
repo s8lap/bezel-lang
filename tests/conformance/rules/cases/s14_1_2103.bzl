@@ -3,7 +3,7 @@
 //! section: 14.1
 //! title: nested Box<Box<TextWriter?>> and Box<G<TextWriter?>> read through
 //!   a local
-//! rule: An **instantiation** of a generic declaration is the constructed
+//! rule: An instantiation of a generic declaration is the constructed
 //!   type or constructed member obtained by substituting type arguments for
 //!   its type parameters
 //! cites: 14.1

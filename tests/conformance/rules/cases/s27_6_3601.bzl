@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 27.6
 //! title: a type-qualified reference to an instance method names no member
-//! rule: over an instance **method** of `T` it names no member, there being no receiver, and is §26.5's
+//! rule: over an instance method of `T` it names no member, there being no receiver, and is §26.5's
 //!   compile error at the name
 //! cites: 27.6, 26.5
 //! expect: reject

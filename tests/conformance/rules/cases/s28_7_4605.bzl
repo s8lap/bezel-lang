@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.7
 //! title: a use of a field borrow after a dominating overwrite of the field is rejected
-//! rule: A use of the local — a read, a member access, an argument, a re-borrow — that such a write **dominates** on every path
+//! rule: A use of the local — a read, a member access, an argument, a re-borrow — that such a write dominates on every path
 //! cites: 28.3, 28.2
 //! expect: reject
 //! diagnostic: write

@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3.11
 //! title: a return in a destructor's for-in over First() of a Select leaves after the first element
-//! rule: Such a temporary is disposed at the **end of the full expression** in which it is produced
+//! rule: Such a temporary is disposed at the end of the full expression in which it is produced
 //! cites: 28.3.11, 21.7, 29.2
 //! expect: run
 //! output: aa

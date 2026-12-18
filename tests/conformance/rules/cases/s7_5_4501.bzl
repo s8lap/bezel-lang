@@ -3,7 +3,7 @@
 //! section: 7.5
 //! title: a null-conditional chain ending in a void collection method calls on a
 //!   present receiver only
-//! rule: **The chain is the whole postfix sequence**
+//! rule: The chain is the whole postfix sequence
 //! cites: 7.4
 //! expect: run
 //! output: add: 4

@@ -3,7 +3,7 @@
 //! section: 14.2
 //! title: a class listing a user interface over IFormattable and declaring the member conforms
 //! rule: **T is a class** that lists I (or any interface extending I) in its inheritance clause,
-//!   that inherits from a class which conforms to I, or that conforms **implicitly** — every class
+//!   that inherits from a class which conforms to I, or that conforms implicitly — every class
 //!   conforms to `IDisposable` without listing it ([§28.2](#sec-the-idisposable-contract)).
 //!   Implementation may be direct (the class declares the matching members), inherited (a base
 //!   class declares them), or compiler-generated (the implicit `Dispose`).

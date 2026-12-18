@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 14.1
 //! title: an inherited T-typed property read through a base-typed reference dispatches to the override
-//! rule: An **instantiation** of a generic declaration is the constructed type or constructed member
+//! rule: An instantiation of a generic declaration is the constructed type or constructed member
 //!   obtained by substituting type arguments for its type parameters
 //! cites: 12.1, 14.1, 28.3
 //! expect: run

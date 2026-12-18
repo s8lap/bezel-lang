@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3.11
 //! title: an evaluated `and`/`or` right operand holding an owned chain-call result is disposed once
-//! rule: Such a temporary is disposed at the **end of the full expression** in which it is produced, after
+//! rule: Such a temporary is disposed at the end of the full expression in which it is produced, after
 //!   every use of it within that expression has completed
 //! cites: 28.3.11, 17.2
 //! expect: run

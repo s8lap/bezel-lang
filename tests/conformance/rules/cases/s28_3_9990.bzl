@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3
 //! title: terminal over a plain parameter borrow leaves the source to the caller local
-//! rule: Every class instance is reclaimed by compiler-inserted code at its **holder's release point** — scope end for a local
+//! rule: Every class instance is reclaimed by compiler-inserted code at its holder's release point — scope end for a local
 //! cites: 28.3, 28.9
 //! expect: run
 //! output: 0

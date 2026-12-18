@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 29.7
 //! title: an owned enumerator already exhausted is not disposed again when the callee throws
-//! rule: Transitions to a **completed** state: the machine's own bookkeeping records exhaustion, so nothing resumes and no suspended body runs again.
+//! rule: Transitions to a completed state: the machine's own bookkeeping records exhaustion, so nothing resumes and no suspended body runs again.
 //! cites: 28.3, 29.8
 //! expect: run
 //! output: fin

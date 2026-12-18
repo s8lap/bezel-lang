@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3.11
 //! title: an unbound owned chain-call result on a skipped `and` arm is never produced nor disposed
-//! rule: Such a temporary is disposed at the **end of the full expression** in which it is produced, after
+//! rule: Such a temporary is disposed at the end of the full expression in which it is produced, after
 //!   every use of it within that expression has completed
 //! cites: 28.3.11, 28.3.10, 30.2
 //! expect: run

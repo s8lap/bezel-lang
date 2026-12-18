@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 2.7
 //! title: an unknown member of an always-available head named like the module is rejected
-//! rule: If `A` resolves to a *type*, the rest of the chain resolves against that type's members
+//! rule: If `A` resolves to a type, the rest of the chain resolves against that type's members
 //! cites: 2.7
 //! expect: reject
 //! diagnostic: Nope

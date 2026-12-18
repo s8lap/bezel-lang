@@ -4,8 +4,8 @@
 //! title: a plain argument written after the lambda still binds R in phase
 //!   1, closing the lambda
 //! rule: Each argument whose type is self-determined — every
-//!   non-function-typed argument, a function-typed *value*, and a lambda's
-//!   **annotated** parameter types — is unified structurally against its
+//!   non-function-typed argument, a function-typed value, and a lambda's
+//!   annotated parameter types — is unified structurally against its
 //!   parameter type
 //! cites: 14.5
 //! expect: run

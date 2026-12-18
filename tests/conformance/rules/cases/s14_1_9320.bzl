@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 14.1
 //! title: a reader with an unrelated type parameter still reads the wrapped base at its instantiation
-//! rule: An **instantiation** of a generic declaration is the constructed type or constructed member obtained by substituting type arguments for its type parameters
+//! rule: An instantiation of a generic declaration is the constructed type or constructed member obtained by substituting type arguments for its type parameters
 //! cites: 14.1, 12.1
 //! expect: run
 //! output: 1106

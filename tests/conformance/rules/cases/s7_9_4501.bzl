@@ -3,7 +3,7 @@
 //! section: 7.9
 //! title: a non-defaultable local assigned on only one path and read in an
 //!   interpolation hole is rejected
-//! rule: a local of **non-defaultable** type ([§17.11](#sec-the-default-operator))
+//! rule: a local of non-defaultable type ([§17.11](#sec-the-default-operator))
 //!   must be assigned before it is read
 //! cites: 21.1, 18.5
 //! expect: reject

@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 9.5
 //! title: a with over a built-in class (StringBuilder) is rejected as class-typed
-//! rule: A `with` expression whose source is class-typed is a **compile error naming this rule**
+//! rule: A `with` expression whose source is class-typed is a compile error naming this rule
 //! cites: 9.5, 22.11
 //! expect: reject
 //! diagnostic: class-typed

@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3.11
 //! title: a named source passed twice to an imported IEnumerable formal is disposed once at scope end
-//! rule: The discharge requirement above governs *named* owned values — locals, fields, and parameters.
+//! rule: The discharge requirement above governs named owned values — locals, fields, and parameters.
 //! cites: 28.3.1, 28.2, 28.10
 //! expect: run
 //! output: 1600

@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3.10
 //! title: a plain var owned local held across an await is disposed on the throwing path too
-//! rule: the same implicit disposal that the *Exception-path discharge* below performs on the unwinding
+//! rule: the same implicit disposal that the Exception-path discharge below performs on the unwinding
 //!   edge, now applied to the normal-exit edge as well
 //! cites: 30.1, 31.2
 //! expect: run

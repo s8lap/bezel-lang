@@ -3,7 +3,7 @@
 //! section: 28.9
 //! title: a conditional-expression function value followed by a throwing argument is released once,
 //!   200x
-//! rule: Runtime management governs the *function value itself*
+//! rule: Runtime management governs the function value itself
 //! cites: 28.9, 28.3, 27.5
 //! expect: run
 //! stdout: 200

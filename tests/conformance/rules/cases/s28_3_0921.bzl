@@ -2,8 +2,8 @@
 //! doc: spec
 //! section: 28.3
 //! title: reassigning a discarded Result-bound local frees the disposed value; the new Result is disposed
-//! rule: An **explicitly-disposed** LHS requires an owned RHS too and displaces a **logically
-//!   disposed** value
+//! rule: An explicitly-disposed LHS requires an owned RHS too and displaces a logically
+//!   disposed value
 //! cites: 30.3, 17.13
 //! expect: run
 //! output: 210

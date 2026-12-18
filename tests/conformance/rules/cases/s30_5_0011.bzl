@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 30.5
 //! title: Task<T> over a move-only value T is a compile error at the declaration
-//! rule: A **move-only value T** ... is admitted by **no row**: declaring
+//! rule: A move-only value T ... is admitted by **no row**: declaring
 //!   `Task<T>` or `OwningTask<T>` over such a T is a **compile error at the
 //!   declaration**.
 //! cites: 30.5, 15.3

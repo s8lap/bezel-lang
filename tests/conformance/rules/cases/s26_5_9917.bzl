@@ -3,7 +3,7 @@
 //! section: 26.5
 //! title: a private own function-typed field Count makes m.Count() an error, with no extension fall
 //!   back
-//! rule: instance resolution is committed and extension blocks are **never consulted** for that name on
+//! rule: instance resolution is committed and extension blocks are never consulted for that name on
 //!   that receiver
 //! cites: 26.5, 13.1
 //! expect: reject

@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 31.4
 //! title: Exception.ToString renders every entry of the CauseChain
-//! rule: every entry of the receiver's **`CauseChain`**, in that chain's order (outermost cause first)
+//! rule: every entry of the receiver's `CauseChain`, in that chain's order (outermost cause first)
 //! cites: 31.4, 31.1
 //! expect: run
 //! output: 1 1 1

@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 14.1
 //! title: a generic class's own member yields the instantiated parameter's type
-//! rule: An **instantiation** of a generic declaration is the constructed type or constructed member
+//! rule: An instantiation of a generic declaration is the constructed type or constructed member
 //!   obtained by substituting type arguments for its type parameters
 //! cites: 14.1, 28.3
 //! expect: run

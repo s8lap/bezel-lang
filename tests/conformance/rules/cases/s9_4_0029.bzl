@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 9.4
 //! title: A record method that stores the bare instance property is rejected
-//! rule: Consequently a store that would land in the **receiver's own storage** is a
+//! rule: Consequently a store that would land in the receiver's own storage is a
 //!   compile error at the member body
 //! cites: 9.4
 //! expect: reject

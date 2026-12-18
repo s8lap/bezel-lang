@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3.8
 //! title: a function-typed ref parameter overwritten capture-free in the callee may then be set-erased
-//! rule: the entry value, which this body cannot trace, contributes an **unannounced** source on every
+//! rule: the entry value, which this body cannot trace, contributes an unannounced source on every
 //!   path no assignment of the body has reached, and each assignment of the body its own set
 //! cites: 28.3.8, 22.3, 28.9
 //! expect: accept

@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3.3
 //! title: the twin of the nested-lambda reject: an inner lambda writing another local leaves b owned
-//! rule: a **borrowed-state** LHS requires a borrow (or `null`) RHS
+//! rule: a borrowed-state LHS requires a borrow (or `null`) RHS
 //! cites: 27.5, 28.3.8
 //! expect: run
 //! stdout: 1600

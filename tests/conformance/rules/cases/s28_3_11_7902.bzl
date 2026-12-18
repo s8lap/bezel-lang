@@ -3,7 +3,7 @@
 //! section: 28.3.11
 //! title: a nullable owning-choice result of a discarded call is disposed when non-null and
 //!   skipped when null
-//! rule: Such a temporary is disposed at the **end of the full expression** in which it is
+//! rule: Such a temporary is disposed at the end of the full expression in which it is
 //!   produced, after every use of it within that expression has completed
 //! cites: 28.3.11, 35.4
 //! expect: run

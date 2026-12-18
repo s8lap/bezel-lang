@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3
 //! title: an if-expression mixing a named owned Task local with a fresh Task is rejected
-//! rule: The **meet** of the arms' ownership states, identically to the `a ?? b` row above
+//! rule: The meet of the arms' ownership states, identically to the `a ?? b` row above
 //! cites: 30.3, 20
 //! expect: reject
 //! diagnostic: meet

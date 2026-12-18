@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.15
 //! title: under the report mode, returning a product taken out of a local builder reports
-//! rule: An owned value **taken out** of an instance — the `owned` result of one of
+//! rule: An owned value taken out of an instance — the `owned` result of one of
 //!   its members (clause 1) ... — carries the source of the binding that holds
 //!   the instance and the instance's set (§28.15 *The source set* clause 3). An
 //!   `owned` return of an instance ... A source that is a scope-bound local, a

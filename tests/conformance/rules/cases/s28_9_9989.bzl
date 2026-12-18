@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.9
 //! title: a function value given back by Queue<Fn>.Dequeue leaves the original holder callable
-//! rule: Runtime management governs the *function value itself* — the heap-allocated closure object that backs it
+//! rule: Runtime management governs the function value itself — the heap-allocated closure object that backs it
 //! cites: 28.9, 9.7, 27.1
 //! expect: run
 //! stdout: 20100

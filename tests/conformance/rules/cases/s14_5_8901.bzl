@@ -4,8 +4,8 @@
 //! title: an annotated lambda parameter binds R in phase 1, so the lambda
 //!   over R written first is closed
 //! rule: Each argument whose type is self-determined — every
-//!   non-function-typed argument, a function-typed *value*, and a lambda's
-//!   **annotated** parameter types — is unified structurally against its
+//!   non-function-typed argument, a function-typed value, and a lambda's
+//!   annotated parameter types — is unified structurally against its
 //!   parameter type
 //! cites: 14.5
 //! expect: run

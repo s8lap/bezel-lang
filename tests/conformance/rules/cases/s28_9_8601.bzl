@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.9
 //! title: a call through a function-typed field survives the closure replacing that field mid-call
-//! rule: Runtime management governs the *function value itself* — the heap-allocated closure object that backs it —
+//! rule: Runtime management governs the function value itself — the heap-allocated closure object that backs it —
 //! cites: 28.9, 27.5
 //! expect: run
 //! stdout: 399

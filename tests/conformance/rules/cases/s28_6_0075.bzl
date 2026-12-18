@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.6
 //! title: disposing a task through a local alias is rejected
-//! rule: `Dispose()` or a direct `DisposeAsync()` call through a **borrow**
+//! rule: `Dispose()` or a direct `DisposeAsync()` call through a borrow
 //!   is a compile error.
 //! cites: 28.6, 28.2
 //! expect: reject

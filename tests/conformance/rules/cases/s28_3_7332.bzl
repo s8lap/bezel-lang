@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3
 //! title: a lambda body assigns between two borrowed-state locals
-//! rule: a **borrowed-state** LHS requires a borrow (or `null`) RHS
+//! rule: a borrowed-state LHS requires a borrow (or `null`) RHS
 //! cites: 28.8.1
 //! expect: run
 //! stdout: 4

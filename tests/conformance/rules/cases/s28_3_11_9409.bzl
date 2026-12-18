@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3.11
 //! title: an owned chain-call result borrowed inside a no-value async Task method is disposed once
-//! rule: Such a temporary is disposed at the **end of the full expression** in which it is produced,
+//! rule: Such a temporary is disposed at the end of the full expression in which it is produced,
 //!   after every use of it within that expression has completed
 //! cites: 28.3.11, 30.1
 //! expect: run

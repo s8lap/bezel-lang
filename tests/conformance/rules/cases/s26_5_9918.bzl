@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 26.5
 //! title: an own int field Count makes m.Count() an error, with no fall back to the Count extension
-//! rule: instance resolution is committed and extension blocks are **never consulted** for that name on
+//! rule: instance resolution is committed and extension blocks are never consulted for that name on
 //!   that receiver
 //! cites: 26.5, 27.7
 //! expect: reject

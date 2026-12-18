@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3.9
 //! title: a body-local alias read before a `break` or `continue` does not freeze the reassignment
-//! rule: A borrow is *live* at a consume site when some path from the site reaches a later use of
+//! rule: A borrow is live at a consume site when some path from the site reaches a later use of
 //!   it
 //! cites: 28.3, 28.11
 //! expect: run

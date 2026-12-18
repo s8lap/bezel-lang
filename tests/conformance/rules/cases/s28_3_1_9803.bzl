@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3.1
 //! title: a `[p.Clone()]` literal element leaves p owned and readable
-//! rule: **moved-from** — a later read is an error until reassigned
+//! rule: moved-from — a later read is an error until reassigned
 //! cites: 28.3.1, 15.4
 //! expect: run
 //! stdout: 8

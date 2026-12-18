@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3
 //! title: a fresh class minted at an owned function slot of a generic method is admitted and caller-owned
-//! rule: `owned T` → **Owned** (row 1)
+//! rule: `owned T` → Owned (row 1)
 //! cites: 28.3
 //! expect: run
 //! stdout: 3

@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 26.5
 //! title: ThenBy on a variable declared IEnumerable is rejected though it holds an ordered sequence
-//! rule: Extensions are resolved on the **compile-time** type of the receiver, not the runtime type.
+//! rule: Extensions are resolved on the compile-time type of the receiver, not the runtime type.
 //! cites: 26.5, 26.5.1
 //! expect: reject
 //! diagnostic: ThenBy

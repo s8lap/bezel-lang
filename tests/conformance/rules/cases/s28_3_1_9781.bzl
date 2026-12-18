@@ -3,7 +3,7 @@
 //! section: 28.3.1
 //! title: a lambda argument reading the binding consumed by an earlier owning literal argument is
 //!   rejected
-//! rule: **moved-from** — a later read is an error until reassigned
+//! rule: moved-from — a later read is an error until reassigned
 //! cites: 28.3.1, 28.3, 22.5, 27.5
 //! expect: reject
 //! diagnostic: already moved out

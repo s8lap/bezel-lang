@@ -5,8 +5,8 @@
 //! rule: The type parameters of a dispatched generic method admit no move-only
 //!   value type (§15.3) and no inline array of any form (§15.1) as a type
 //!   argument. ... a call on a receiver typed at a class for which the method
-//!   is an inherited witness (*Constraints on overrides and interface
-//!   implementations* above), or at a class deriving from it, is such a call
+//!   is an inherited witness (Constraints on overrides and interface
+//!   implementations above), or at a class deriving from it, is such a call
 //! cites: 14.2, 11.2
 //! expect: reject
 //! diagnostic: inline array

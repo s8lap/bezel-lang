@@ -3,7 +3,7 @@
 //! section: 28.3.6
 //! title: a bare field read returned through an unmarked IEnumerable return is rejected (the spec's
 //!   Feed.All)
-//! rule: Returning a **borrow** — a bare field or property read, a plain parameter, a captured binding —
+//! rule: Returning a borrow — a bare field or property read, a plain parameter, a captured binding —
 //!   is a compile error
 //! cites: 28.3.6, 28.3.5
 //! expect: reject

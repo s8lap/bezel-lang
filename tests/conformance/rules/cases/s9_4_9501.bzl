@@ -4,7 +4,7 @@
 //! title: a store beyond a class-typed element of the receiver's own inline
 //!   array is legal
 //! rule: a store beyond such a hop lands in the borrowed heap object, not in
-//!   the receiver, and is **legal**
+//!   the receiver, and is legal
 //! cites: 9.4, 9.7, 15.1
 //! expect: run
 //! stdout: 6

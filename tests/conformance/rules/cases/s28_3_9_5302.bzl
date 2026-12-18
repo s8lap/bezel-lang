@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3.9
 //! title: an outer move of an owned choice local after the capturing closure's last use is accepted
-//! rule: Consuming an owned **binding** — a local or an `owned` parameter — while a live local borrow of
+//! rule: Consuming an owned binding — a local or an `owned` parameter — while a live local borrow of
 //!   its current value exists is a compile error
 //! cites: 28.3.7, 28.3.9, 15.3
 //! expect: run

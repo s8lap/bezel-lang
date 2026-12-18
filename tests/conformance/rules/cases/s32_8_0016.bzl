@@ -3,7 +3,7 @@
 //! section: 32.8
 //! title: a function type with an env position is not a Bezel type outside an extern declaration
 //! rule: **Type identity**: a function type containing an `env` position is a
-//!   *declaration form*, not a Bezel type — it exists only inside extern
+//!   declaration form, not a Bezel type — it exists only inside extern
 //!   declarations
 //! cites: 32.8
 //! expect: reject

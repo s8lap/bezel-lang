@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3.1
 //! title: a later argument reading a binding the nested owning literal did not consume is admitted
-//! rule: **moved-from** — a later read is an error until reassigned
+//! rule: moved-from — a later read is an error until reassigned
 //! cites: 28.3.1, 28.3, 22.5, 15.4
 //! expect: run
 //! stdout: 4

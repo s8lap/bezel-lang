@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.9
 //! title: a closure read out of a generic Box<T> field into a second holder stays callable
-//! rule: Runtime management governs the *function value itself*
+//! rule: Runtime management governs the function value itself
 //! cites: 28.9, 28.11, 14.1
 //! expect: run
 //! stdout: 800

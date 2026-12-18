@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 18.5
 //! title: interpolation holes over a borrowed parameter render in finally, a destructor and a catch arm
-//! rule: A hole *without* a format spec formats via the value's ordinary `ToString()`
+//! rule: A hole without a format spec formats via the value's ordinary `ToString()`
 //! cites: 18.5, 8.5
 //! expect: run
 //! output: fin p

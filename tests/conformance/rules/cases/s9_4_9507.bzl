@@ -3,7 +3,7 @@
 //! section: 9.4
 //! title: a bare element store of a string into the record's own [N]string
 //!   field is rejected
-//! rule: The rule keys on **where the store would land** — never on the
+//! rule: The rule keys on where the store would land — never on the
 //!   chain's root or the statement's form
 //! cites: 9.4, 15.1
 //! expect: reject

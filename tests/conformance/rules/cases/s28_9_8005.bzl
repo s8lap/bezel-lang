@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.9
 //! title: a copied record's component stored after a call through the original sums both
-//! rule: Runtime management governs the *function value itself* — the heap-allocated closure
+//! rule: Runtime management governs the function value itself — the heap-allocated closure
 //!   object that backs it
 //! cites: 28.9, 9.1, 27.5
 //! expect: run

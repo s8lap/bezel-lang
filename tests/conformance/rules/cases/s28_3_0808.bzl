@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3
 //! title: holes that read a local and an owned field are borrows and are not disposed by the statement
-//! rule: Such a temporary is disposed at the **end of the full expression** in which it is produced, after every use of it within that expression has completed
+//! rule: Such a temporary is disposed at the end of the full expression in which it is produced, after every use of it within that expression has completed
 //! cites: 28.3.11, 18.5
 //! expect: run
 //! output: c9c7

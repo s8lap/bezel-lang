@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 8.5
 //! title: ToString on a held Lock returns the class's qualified name
-//! rule: For classes: the type's **qualified name** — the
+//! rule: For classes: the type's qualified name — the
 //!   module-path-qualified rendering stdlib
 //! cites: 8.1, 2.13
 //! expect: run

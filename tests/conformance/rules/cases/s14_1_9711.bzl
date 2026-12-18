@@ -3,7 +3,7 @@
 //! section: 14.1
 //! title: an inherited getter of B<X> read through this in DG<X> at X := Cx yields a
 //!   readable Cx
-//! rule: An **instantiation** of a generic declaration is the constructed type or
+//! rule: An instantiation of a generic declaration is the constructed type or
 //!   constructed member obtained by substituting type arguments for its type
 //!   parameters
 //! cites: 14.1

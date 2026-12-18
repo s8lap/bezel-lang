@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 18.5
 //! title: a ToString that throws in an interpolation hole in a finally block reaches the enclosing catch
-//! rule: A hole *without* a format spec formats via the value's ordinary `ToString()`
+//! rule: A hole without a format spec formats via the value's ordinary `ToString()`
 //! cites: 18.5, 8.5
 //! expect: run
 //! output: fin=30 caught=30

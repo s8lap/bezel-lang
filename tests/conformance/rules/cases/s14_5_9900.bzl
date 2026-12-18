@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 14.5
 //! title: a Dictionary<int, int> argument unifies with an IEnumerable<T> parameter at a generic method call
-//! rule: a constructed parameter type `G<P1, …, Pn>` unifies component-wise and **invariantly** against an argument of the same generic type, or against the unique instantiation of `G` that the argument's type implements or extends (an `Array<int>` argument against `xs: IEnumerable<T>` binds `T` to `int`); an argument whose type reaches no instantiation of `G` makes the candidate inapplicable, and so does one whose type reaches **more than one** (a type implementing both `I<int>` and `I<string>`, against `p: I<X>`) — a non-unique instantiation is never resolved by choice (*Agreement* below); cast the argument to the intended instantiation or supply explicit type arguments;
+//! rule: a constructed parameter type `G<P1, …, Pn>` unifies component-wise and invariantly against an argument of the same generic type, or against the unique instantiation of `G` that the argument's type implements or extends (an `Array<int>` argument against `xs: IEnumerable<T>` binds `T` to `int`); an argument whose type reaches no instantiation of `G` makes the candidate inapplicable, and so does one whose type reaches more than one (a type implementing both `I<int>` and `I<string>`, against `p: I<X>`) — a non-unique instantiation is never resolved by choice (*Agreement* below); cast the argument to the intended instantiation or supply explicit type arguments;
 //! cites: 14.5, 14.2, 14.1, 4.8, 4.1, 4.12
 //! expect: run
 //! stdout: ok

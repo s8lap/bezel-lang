@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.2
 //! title: a lambda variable read after a conditional discard in a loop is rejected
-//! rule: at a join of an explicitly-disposed path with a still-owned path the variable is **maybe-consumed** and a later use is a compile error
+//! rule: at a join of an explicitly-disposed path with a still-owned path the variable is maybe-consumed and a later use is a compile error
 //! cites: 28.2, 28.3.10
 //! expect: reject
 //! diagnostic: maybe

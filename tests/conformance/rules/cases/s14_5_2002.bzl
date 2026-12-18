@@ -4,7 +4,7 @@
 //! title: Math.Max with a string and a Guid argument is an inference
 //!   disagreement
 //! rule: All bindings a type parameter receives — across arguments, lambda
-//!   returns, and the target — must be the **same type**.
+//!   returns, and the target — must be the same type.
 //! cites: 2.2
 //! expect: reject
 //! diagnostic: type parameter

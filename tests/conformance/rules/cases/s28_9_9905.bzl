@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.9
 //! title: an alias read out of a Box<T> field stays callable after the field is overwritten
-//! rule: Runtime management governs the *function value itself*
+//! rule: Runtime management governs the function value itself
 //! cites: 28.9, 28.11, 14.1
 //! expect: run
 //! stdout: 12

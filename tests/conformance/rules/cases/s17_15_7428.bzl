@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 17.15
 //! title: a lambda assigning a binding-atom binding it captures is rejected
-//! rule: a binding is **not an assignable location**: assignment, compound assignment, `++`/`--`, and
+//! rule: a binding is not an assignable location: assignment, compound assignment, `++`/`--`, and
 //!   binding to a `ref` or `out` parameter are compile errors naming this rule
 //! cites: 17.15
 //! expect: reject

@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.9
 //! title: a function-typed local bound to an Object local stays valid for the loop iteration
-//! rule: Runtime management governs the *function value itself*
+//! rule: Runtime management governs the function value itself
 //! cites: 8.1, 28.9
 //! expect: run
 //! stdout: 200

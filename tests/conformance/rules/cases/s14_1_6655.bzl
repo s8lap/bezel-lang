@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 14.1
 //! title: `Cmp<long>` receiver, bound `IComparable<Y>`: non-conforming candidate rejected
-//! rule: An **instantiation** of a generic declaration is the constructed type or constructed member obtained by substituting type arguments for its type parameters
+//! rule: An instantiation of a generic declaration is the constructed type or constructed member obtained by substituting type arguments for its type parameters
 //! cites: 14.1, 14.2
 //! expect: reject
 //! diagnostic: type argument

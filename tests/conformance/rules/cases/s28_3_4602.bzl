@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3
 //! title: reassigning a collection-literal owned local from a borrowed parameter is rejected
-//! rule: an **owned-state** LHS requires an owned RHS
+//! rule: an owned-state LHS requires an owned RHS
 //! cites: 28.3.4, 15.4
 //! expect: reject
 //! diagnostic: owned

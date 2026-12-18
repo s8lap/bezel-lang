@@ -3,7 +3,7 @@
 //! section: 28.8.1
 //! title: an owned lambda parameter moved in every arm of a case statement is accepted
 //! rule: The transfer of an `owned` argument completes when the call is
-//!   **entered**
+//!   entered
 //! cites: 19.2, 28.3.1
 //! expect: run
 //! stdout: 4

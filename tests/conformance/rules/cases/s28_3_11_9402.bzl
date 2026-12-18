@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3.11
 //! title: an owned chain-call result passed as a borrowing argument is disposed once at statement end
-//! rule: Such a temporary is disposed at the **end of the full expression** in which it is produced,
+//! rule: Such a temporary is disposed at the end of the full expression in which it is produced,
 //!   after every use of it within that expression has completed
 //! cites: 28.3.11, 22.3
 //! expect: run

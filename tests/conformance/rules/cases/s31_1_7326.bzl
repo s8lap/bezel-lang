@@ -3,7 +3,7 @@
 //! section: 31.1
 //! title: a lambda throws its own parameter when the parameter is not marked
 //!   `owned`
-//! rule: so a *borrowed* class reference is not a valid operand
+//! rule: so a borrowed class reference is not a valid operand
 //! cites: 22.3
 //! expect: reject
 //! diagnostic: OWNED exception

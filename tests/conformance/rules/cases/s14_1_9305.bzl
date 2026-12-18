@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 14.1
 //! title: control: concrete generic records and choices in a dictionary read back at their instantiations
-//! rule: **Instantiation and its site.** An **instantiation** of a generic declaration is the constructed type or constructed member obtained by substituting type arguments for its type parameters
+//! rule: **Instantiation and its site.** An instantiation of a generic declaration is the constructed type or constructed member obtained by substituting type arguments for its type parameters
 //! cites: 14.1, 4.8
 //! expect: run
 //! output: 3

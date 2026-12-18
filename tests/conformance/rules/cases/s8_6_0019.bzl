@@ -3,7 +3,7 @@
 //! section: 8.6
 //! title: an int inserted through an IList<Object> is boxed
 //! rule: When a value type is used where `Object` (or an interface implemented
-//!   by the value type) is expected, the value is **boxed**: a
+//!   by the value type) is expected, the value is boxed: a
 //!   heap-allocated wrapper holds the value.
 //! cites: 8.6
 //! expect: run

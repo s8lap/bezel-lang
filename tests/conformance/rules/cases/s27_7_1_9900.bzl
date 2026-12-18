@@ -3,9 +3,9 @@
 //! section: 27.7.1
 //! title: method references over one class-typed receiver compare equal, over
 //!   another unequal, 200 times
-//! rule: A **method reference** equals another method reference iff both denote
-//!   the **same method** and, for instance references, are bound to the **same
-//!   receiver**
+//! rule: A method reference equals another method reference iff both denote
+//!   the same method and, for instance references, are bound to the same
+//!   receiver
 //! cites: 27.7.1, 27.6
 //! expect: run
 //! stdout: 600

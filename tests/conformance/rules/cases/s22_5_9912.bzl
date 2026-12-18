@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 22.5
 //! title: named arguments to a Stream receiver's Read are evaluated in call-site textual order
-//! rule: A call's **supplied** argument expressions are evaluated in **call-site textual order** —
+//! rule: A call's supplied argument expressions are evaluated in call-site textual order —
 //!   left to right as written, for positional and named arguments alike; naming an argument changes
 //!   which parameter it binds to, never when it runs
 //! cites: 22.5, 7.1

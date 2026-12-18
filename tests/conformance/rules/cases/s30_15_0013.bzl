@@ -3,7 +3,7 @@
 //! section: 30.15
 //! title: the last sender in an owned IDisposable slot closes the channel and
 //!   it drains
-//! rule: Disposing the last `ChannelSender<T>` *closes* the channel: items
+//! rule: Disposing the last `ChannelSender<T>` closes the channel: items
 //!   already sent remain receivable (the channel drains), and after the
 //!   drain, receives raise `ChannelClosedException`
 //! cites: 30.15, 28.11

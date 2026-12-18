@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 22.3
 //! title: a ref argument naming a generic class's property copies in and writes back once per call
-//! rule: on **normal return** the setter is called once with the slot's final value
+//! rule: on normal return the setter is called once with the slot's final value
 //! cites: 22.3, 28.9
 //! expect: run
 //! stdout: 202

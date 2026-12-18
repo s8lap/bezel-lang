@@ -3,7 +3,7 @@
 //! section: 26.5
 //! title: A user extension IEnumerable<T> Min() does not collide with the stdlib
 //!   block (filter leaves one)
-//! rule: A `where` clause is an *applicability* filter, never a ranking signal.
+//! rule: A `where` clause is an applicability filter, never a ranking signal.
 //! cites: 26.5, 26.5.1
 //! expect: run
 //! output: 4242

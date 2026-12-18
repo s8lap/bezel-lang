@@ -3,7 +3,7 @@
 //! section: 28.9
 //! title: a record component stored through an array index store replaces the placeholder
 //!   closures
-//! rule: Runtime management governs the *function value itself* — the heap-allocated closure
+//! rule: Runtime management governs the function value itself — the heap-allocated closure
 //!   object that backs it
 //! cites: 28.9, 9.1, 27.5
 //! expect: run

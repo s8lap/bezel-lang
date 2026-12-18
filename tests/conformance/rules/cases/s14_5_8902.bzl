@@ -3,7 +3,7 @@
 //! section: 14.5
 //! title: inside a generic class its own type parameter T is not open at a
 //!   lambda, whatever R's state
-//! rule: Inference covers **method-level** type parameters only.
+//! rule: Inference covers method-level type parameters only.
 //! cites: 14.5, 27.4
 //! expect: run
 //! output: k3

@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3.3
 //! title: an Object? local without an initializer adopts the first owned assignment and drops it
-//! rule: for a polymorphic-null LHS, of the first **non-null** such assignment, a `null`
+//! rule: for a polymorphic-null LHS, of the first non-null such assignment, a `null`
 //!   RHS having no value to own and deciding nothing
 //! cites: 7.9, 28.3.10
 //! expect: run

@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3.3
 //! title: a binding consumed on both arms of an if-expression may be reassigned and read
-//! rule: A **moved-from** LHS is an owned-state LHS holding no live value: it requires an owned RHS and
+//! rule: A moved-from LHS is an owned-state LHS holding no live value: it requires an owned RHS and
 //!   displaces nothing
 //! cites: 28.3.3, 28.3.1, 28.3
 //! expect: run

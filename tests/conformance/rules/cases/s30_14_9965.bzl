@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 30.14
 //! title: a record that nests a value record of sendable fields is sendable as a spawn argument
-//! rule: a **record** is sendable iff it is not borrow-bearing and every field's type is sendable
+//! rule: a record is sendable iff it is not borrow-bearing and every field's type is sendable
 //! cites: 30.14, 9.7
 //! expect: accept
 //! issue: 10040

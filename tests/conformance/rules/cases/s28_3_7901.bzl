@@ -3,7 +3,7 @@
 //! section: 28.3
 //! title: a nested lambda may not move the enclosing lambda's owned parameter
 //! rule: a captured owned binding — an owned local or `owned` parameter of the enclosing body
-//!   — is uniformly in **borrow state**
+//!   — is uniformly in borrow state
 //! cites: 28.3
 //! expect: reject
 //! diagnostic: captured owned binding

@@ -3,7 +3,7 @@
 //! section: 26.5
 //! title: the call spelling `q?.FirstNode()` on the property FirstNode has no
 //!   candidate
-//! rule: If `x`'s declared type (or any base type) *declares* any instance
+//! rule: If `x`'s declared type (or any base type) declares any instance
 //!   member named `Foo` — of any arity, applicability, or accessibility —
 //!   instance resolution is committed
 //! cites: 7.5, 27.7

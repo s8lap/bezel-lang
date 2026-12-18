@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.13
 //! title: TryUpgrade keeps the value alive past the original handle and answers null once it is gone
-//! rule: **`TryUpgrade(): owned Shared<T>?`** atomically produces a new strong
+//! rule: `TryUpgrade(): owned Shared<T>?` atomically produces a new strong
 //!   handle if the value is still alive, and `null` otherwise
 //! cites: 2.16
 //! expect: run

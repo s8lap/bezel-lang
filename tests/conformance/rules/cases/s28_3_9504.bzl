@@ -3,7 +3,7 @@
 //! section: 28.3
 //! title: an owned-field source viewed as IEnumerable survives a throwing GetEnumerator
 //! rule: the holder is not responsible for disposal; the reference is valid only for as long as some other
-//!   holder (the *source*) keeps the object alive
+//!   holder (the source) keeps the object alive
 //! cites: 28.3.1, 28.5, 29.11
 //! expect: run
 //! output: 200

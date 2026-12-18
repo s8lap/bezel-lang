@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 9.5
 //! title: a with over an int-typed record field is a compile error
-//! rule: The source expression must be **record-typed**
+//! rule: The source expression must be record-typed
 //! cites: 9.5, 5.1
 //! expect: reject
 //! diagnostic: record

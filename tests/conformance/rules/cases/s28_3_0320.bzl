@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3
 //! title: a ?? whose arm is a named owned local read and the other a fresh value is rejected
-//! rule: borrowed ⊓ borrowed = **borrowed** with the union of sources; mixed = **rejected** —
+//! rule: borrowed ⊓ borrowed = borrowed with the union of sources; mixed = rejected —
 //!   equalize the arms first
 //! cites: 28.3.4, K3.13
 //! expect: reject

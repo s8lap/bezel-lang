@@ -3,7 +3,7 @@
 //! section: 30.11
 //! title: an owning completion source dropped through an IDisposable slot
 //!   disposes its unawaited result
-//! rule: A task **never awaited** by the time the source is disposed is
+//! rule: A task never awaited by the time the source is disposed is
 //!   disposed with the source
 //! cites: 30.11, 28.11
 //! expect: run

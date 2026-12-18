@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 22.15
 //! title: a pure constructor with a defaulted parameter, invoked without it, is admitted at a throw operand
-//! rule: Inside a pure body, `new E(args)` is admitted only as the immediate operand of a `throw` statement or `throw` expression, and only when **(a)** the invoked constructor of `E` is `pure`-declared
+//! rule: Inside a pure body, `new E(args)` is admitted only as the immediate operand of a `throw` statement or `throw` expression, and only when (a) the invoked constructor of `E` is `pure`-declared
 //! cites: 22.15, 31.4
 //! expect: run
 //! stdout: caught neg

@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3
 //! title: a case statement scrutinee read, then the source reassigned inside an arm, is admitted
-//! rule: A borrow is *live* at a consume site when some path from the site reaches a later use of
+//! rule: A borrow is live at a consume site when some path from the site reaches a later use of
 //!   it
 //! cites: 28.3.9, 28.3
 //! expect: run

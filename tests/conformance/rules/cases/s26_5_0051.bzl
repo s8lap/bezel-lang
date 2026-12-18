@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 26.5
 //! title: a declared instance member Result of Task<T> blocks an extension property of the same name
-//! rule: instance resolution is committed and extension blocks are **never consulted** for that name
+//! rule: instance resolution is committed and extension blocks are never consulted for that name
 //!   on that receiver
 //! cites: 30.3, 26.3
 //! expect: run

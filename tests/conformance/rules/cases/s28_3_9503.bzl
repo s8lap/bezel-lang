@@ -3,7 +3,7 @@
 //! section: 28.3
 //! title: a borrowed parameter source viewed as IEnumerable survives a throwing GetEnumerator
 //! rule: the holder is not responsible for disposal; the reference is valid only for as long as some other
-//!   holder (the *source*) keeps the object alive
+//!   holder (the source) keeps the object alive
 //! cites: 28.3.1, 28.3.3, 29.11
 //! expect: run
 //! output: 200

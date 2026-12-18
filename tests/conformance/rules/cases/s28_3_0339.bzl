@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3
 //! title: an owned nested case arm beside an unmarked named owned collection is a rejected mixed meet
-//! rule: 3. owned ⊓ borrowed = **rejected**
+//! rule: 3. owned ⊓ borrowed = rejected
 //! cites: 28.3, 28.10, 19.2
 //! expect: reject
 //! diagnostic: borrow

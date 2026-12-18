@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 27.7.1
 //! title: a getter returning a stored closure yields a value equal to it on either side of =, 200x
-//! rule: A **lambda** (closure) value equals only itself — reference equality on the closure instance.
+//! rule: A lambda (closure) value equals only itself — reference equality on the closure instance.
 //! cites: 27.7.1, 28.9
 //! expect: run
 //! output: 600

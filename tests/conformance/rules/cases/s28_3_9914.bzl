@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3
 //! title: a borrowed parameter adopted by an unclassified Object? local is never disposed by the local
-//! rule: a **borrowed-state** LHS requires a borrow (or `null`) RHS
+//! rule: a borrowed-state LHS requires a borrow (or `null`) RHS
 //! cites: 28.7
 //! expect: run
 //! output: 5

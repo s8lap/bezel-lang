@@ -3,7 +3,7 @@
 //! section: 28.3.11
 //! title: a nested expression-bodied lambda indexing an unbound dictionary
 //!   temporary returns an intact string
-//! rule: is disposed at the **end of the full expression** in which it is
+//! rule: is disposed at the end of the full expression in which it is
 //!   produced, after every use of it within that expression has completed
 //! cites: 28.3, 22.2
 //! expect: run

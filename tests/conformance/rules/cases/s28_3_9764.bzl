@@ -3,7 +3,7 @@
 //! section: 28.3
 //! title: a lambda reading a borrow inside a case is dead after its last call, before the source is
 //!   reassigned
-//! rule: A borrow is *live* at a consume site when some path from the site reaches a later use of
+//! rule: A borrow is live at a consume site when some path from the site reaches a later use of
 //!   it
 //! cites: 28.3.9, 28.3
 //! expect: run

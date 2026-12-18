@@ -3,7 +3,7 @@
 //! section: 28.3
 //! title: a case expression arm that transfers the source while a borrow of it is read later is
 //!   rejected
-//! rule: A borrow is *live* at a consume site when some path from the site reaches a later use of
+//! rule: A borrow is live at a consume site when some path from the site reaches a later use of
 //!   it
 //! cites: 28.3.9, 28.3, 19.2
 //! expect: reject

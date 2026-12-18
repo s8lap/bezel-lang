@@ -5,7 +5,7 @@
 //! rule: A method reference, bound or unbound, or a property reference formed
 //!   over a **conditionally-admitted member** (§14.2 ...) is a use of the
 //!   member: at a receiver instantiation that does not satisfy the member's
-//!   condition, the formation is rejected **at the formation site** with the
+//!   condition, the formation is rejected at the formation site with the
 //!   condition's diagnostic and remedy, exactly as the call would be ...
 //!   So `var s: () -> () := xs.Sort;` at `xs: Array<Widget>`, for a `Widget`
 //!   conforming to no `IComparable<Widget>`, is rejected naming the

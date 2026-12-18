@@ -3,7 +3,7 @@
 //! section: 28.9
 //! title: a function value returned from a try block stays callable after the finally overwrites
 //!   its field
-//! rule: Runtime management governs the *function value itself* — the heap-allocated closure
+//! rule: Runtime management governs the function value itself — the heap-allocated closure
 //!   object that backs it
 //! cites: 28.9, 8.1
 //! expect: run

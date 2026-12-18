@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 32.8
 //! title: a bound instance-method reference at an env-paired parameter updates this during the call
-//! rule: The pair makes the callback parameter **capture-admitting**: any function
+//! rule: The pair makes the callback parameter capture-admitting: any function
 //!   value — including a capturing lambda and a bound instance-method reference
 //!   `this.OnRow` — may be passed there.
 //! cites: 32.8

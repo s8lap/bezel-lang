@@ -4,7 +4,7 @@
 //! title: an unconstrained default(T) is rejected where the method is called at string
 //! rule: For unconstrained `T`, `default(T)` is permitted and has type `T`: the
 //!   rule below rejects at the instantiation site every substitution that is
-//!   not **defaultable** — a non-nullable reference type (a class, an
+//!   not defaultable — a non-nullable reference type (a class, an
 //!   interface, `Object`, `string`, a function type, a task type), ...
 //! cites: 17.11, 3.6
 //! expect: reject

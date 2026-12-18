@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3
 //! title: a lambda that writes `out` and `ref` into captured int locals is admitted
-//! rule: Mutation of captured **plain** (borrowed- or value-state) locals is unaffected
+//! rule: Mutation of captured plain (borrowed- or value-state) locals is unaffected
 //! cites: 28.3, 27.5
 //! expect: run
 //! output: 7

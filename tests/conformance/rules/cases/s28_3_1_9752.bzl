@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3.1
 //! title: a later argument reading the consumed binding is rejected in an assignment right-hand side
-//! rule: **moved-from** — a later read is an error until reassigned
+//! rule: moved-from — a later read is an error until reassigned
 //! cites: 28.3.1, 28.3, 22.5, 15.4
 //! expect: reject
 //! diagnostic: already moved out

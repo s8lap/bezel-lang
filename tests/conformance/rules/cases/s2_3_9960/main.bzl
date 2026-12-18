@@ -3,7 +3,7 @@
 //! section: 2.3
 //! title: an imported user IFailure makes the bare IFailure arm ambiguous
 //! rule: a same-named public exported by an explicitly imported module does not shadow it but makes the
-//!   bare name **ambiguous** in that file
+//!   bare name ambiguous in that file
 //! cites: 2.3, 2.2, 31.4
 //! expect: reject
 //! diagnostic: ambiguous

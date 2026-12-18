@@ -2,8 +2,8 @@
 //! doc: spec
 //! section: 12.7
 //! title: an as-operand of type T is admitted at a reference substitution reached through a call chain
-//! rule: A test in which a **type parameter** stands on either side — a carrier `v: T` or `v: T?`, or a
-//!   target `T` — is decided **per instantiation**
+//! rule: A test in which a type parameter stands on either side — a carrier `v: T` or `v: T?`, or a
+//!   target `T` — is decided per instantiation
 //! cites: 12.7, 3.6
 //! expect: run
 //! output: 1

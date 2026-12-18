@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 22.12
 //! title: a static readonly owning inline array is admitted, read and warned about
-//! rule: An **owning-inline-array-typed** `static readonly` field takes the default
+//! rule: An owning-inline-array-typed `static readonly` field takes the default
 //!   warning
 //! cites: 22.12, 15.1.1, 22.13
 //! expect: run

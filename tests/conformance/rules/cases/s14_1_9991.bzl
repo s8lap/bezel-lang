@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 14.1
 //! title: a nullable reference type argument through a generic ancestor keeps its nullability
-//! rule: An **instantiation** of a generic declaration is the constructed type or constructed member obtained by substituting type arguments for its type parameters
+//! rule: An instantiation of a generic declaration is the constructed type or constructed member obtained by substituting type arguments for its type parameters
 //! cites: 14.1, 7.1
 //! expect: run
 //! stdout: 4

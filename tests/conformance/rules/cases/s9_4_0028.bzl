@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 9.4
 //! title: A record setter that stores this.Raw is rejected
-//! rule: a *setter body* whose store lands in the receiver's own storage is rejected
+//! rule: a setter body whose store lands in the receiver's own storage is rejected
 //!   like any other member body
 //! cites: 9.4
 //! expect: reject

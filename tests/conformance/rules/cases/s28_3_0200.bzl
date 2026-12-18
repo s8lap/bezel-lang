@@ -6,7 +6,7 @@
 //!   places one of its type parameters, bare or nullable, in a **return slot
 //!   reached through return slots only** (`(Box<T>) -> T`, `() -> T`, `() ->
 //!   () -> T`: `lambda(b: Box<T>) => b.V`, ...), which lends at that slot
-//!   (*Calls mint* clause 7), likewise reaches **no set-erasing position** —
+//!   (Calls mint clause 7), likewise reaches no set-erasing position —
 //!   not a conversion to `Object`, implicit or by an `as`
 //! cites: 28.3, 12.7
 //! expect: reject

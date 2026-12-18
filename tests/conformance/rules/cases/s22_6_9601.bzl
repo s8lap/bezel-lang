@@ -4,7 +4,7 @@
 //! title: a generic class's constructors T and long are ambiguous for an int argument at T :=
 //!   double
 //! rule: two candidates that both require an implicit conversion at the same position are
-//!   **equally ranked** there, regardless of which conversion each uses.
+//!   equally ranked there, regardless of which conversion each uses.
 //! cites: 22.6, 5.1, 14.1
 //! expect: reject
 //! diagnostic: ambiguous

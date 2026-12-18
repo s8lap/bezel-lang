@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 14.1
 //! title: a three-level generic ancestor chain carries a nullable type argument through every substitution
-//! rule: An **instantiation** of a generic declaration is the constructed type or constructed member obtained by substituting type arguments for its type parameters
+//! rule: An instantiation of a generic declaration is the constructed type or constructed member obtained by substituting type arguments for its type parameters
 //! cites: 14.1, 7.1, 7.7
 //! expect: run
 //! stdout: 18

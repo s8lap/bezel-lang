@@ -3,7 +3,7 @@
 //! section: 9.4
 //! title: a class member body storing into its own inline-array field is
 //!   legal
-//! rule: In every instance member body of a **value kind**
+//! rule: In every instance member body of a value kind
 //! cites: 9.4
 //! expect: run
 //! stdout: 1

@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.9
 //! title: A call through a getter that reads the field with the null-forgiving operator, 200x
-//! rule: A property or indexer **read** is a lend for every declared type
+//! rule: A property or indexer read is a lend for every declared type
 //! cites: 28.9, 17.8, 28.3
 //! expect: run
 //! output: 399

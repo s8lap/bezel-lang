@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.9
 //! title: a function value that overwrites its own field while it runs completes normally
-//! rule: Runtime management governs the *function value itself* — the heap-allocated closure
+//! rule: Runtime management governs the function value itself — the heap-allocated closure
 //!   object that backs it
 //! cites: 28.9, 8.1
 //! expect: run

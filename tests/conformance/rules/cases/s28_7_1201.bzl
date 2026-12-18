@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.7
 //! title:reassigning an owned Array local in a nested block is admitted when its alias is dead
-//! rule:Reassigning a plain-`var` owned **local** while a live local borrow of its current value
+//! rule: Reassigning a plain-`var` owned local while a live local borrow of its current value
 //!   exists is rejected by the consume-site freeze
 //! cites: 28.3.9
 //! expect: run

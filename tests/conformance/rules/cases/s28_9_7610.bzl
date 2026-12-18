@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.9
 //! title: an Object alias keeps the original closure after the source local is reassigned
-//! rule: Runtime management governs the *function value itself*
+//! rule: Runtime management governs the function value itself
 //! cites: 8.1, 28.9
 //! expect: run
 //! stdout: 400

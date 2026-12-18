@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 31.4
 //! title: Exception.ToString of an IFailure-marked user class still renders its qualified name and Message
-//! rule: A conforming rendering contains: the receiver's **qualified type name**
+//! rule: A conforming rendering contains: the receiver's qualified type name
 //! cites: 31.4, 8.5
 //! expect: run
 //! output: taken

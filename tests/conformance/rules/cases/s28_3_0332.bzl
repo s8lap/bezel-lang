@@ -3,7 +3,7 @@
 //! section: 28.3
 //! title: a Pop of an unbound Stack temporary used within its full expression is admitted
 //! rule: A temporary is an admissible borrow source only within its boundary; a borrow or frame
-//!   that would escape it is **rejected, never lifetime-extended**
+//!   that would escape it is rejected, never lifetime-extended
 //! cites: 28.3, 4.11
 //! expect: run
 //! stdout: 3

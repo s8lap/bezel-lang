@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 26.4
 //! title: a permuted extension head applies positionally one level deeper inside Array<Array<V>>
-//! rule: The binding rule applies at **any nesting depth** of the extended type's argument positions
+//! rule: The binding rule applies at any nesting depth of the extended type's argument positions
 //! cites: 5.1
 //! expect: accept
 //! notes: Harvested from rev-c55 (#10145). Admitting twin of the paired reject.

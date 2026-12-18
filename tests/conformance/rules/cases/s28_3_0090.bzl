@@ -4,7 +4,7 @@
 //! title: under the report mode, a plain constructor parameter stored into a non-owned field reports
 //! rule: In that mode, at every site where the compiler makes an admission
 //!   that rests on a K4.3-recorded trust clause, it **emits a warning** ...
-//!   the **field-held** clause (the borrowed-field store rule above, wherever
+//!   the field-held clause (the borrowed-field store rule above, wherever
 //!   restated) ... **The warning** names the rule and its clause, the borrow
 //!   and its source, the holder ... The site is the admitting site — the
 //!   store, the call, the abandon or the `await` the clause admits

@@ -3,7 +3,7 @@
 //! section: 28.11
 //! title: move of a slot of an owning inline-array local takes it and leaves null
 //! rule: `move coll[i]` is admitted on exactly these receivers, each of whose
-//!   indexer names an **owned slot** (the owned column of the element slot
+//!   indexer names an owned slot (the owned column of the element slot
 //!   policy above): an `OwningArray<T>` or `OwningDictionary<K, V>` slot; an
 //!   `OwningBuffer<T>` slot for class-typed `T` (stdlib
 //!   [§4.14](Bezel_Standard_Library.md#sec-owned-buffers-and-spans)); a

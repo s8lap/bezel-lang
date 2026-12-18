@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 22.7
 //! title: an imported base's static constructor runs before its constructor body at a derived construction
-//! rule: A static constructor runs once before the type's **first use**: ...
+//! rule: A static constructor runs once before the type's first use: ...
 //!   a run of an instance constructor (the base's too, when a derived class's
 //!   construction chains to it, §12.8), or a call of an instance member —
 //!   whatever module declares the type

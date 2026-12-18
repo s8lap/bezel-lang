@@ -3,7 +3,7 @@
 //! section: 27.7.1
 //! title: an awaited fresh closure compares unequal to a local lambda on either side, and <> is true,
 //!   200x
-//! rule: A **lambda** (closure) value equals only itself — reference equality on the closure instance.
+//! rule: A lambda (closure) value equals only itself — reference equality on the closure instance.
 //! cites: 27.7.1, 30.2, 28.9
 //! expect: run
 //! stdout: total=200

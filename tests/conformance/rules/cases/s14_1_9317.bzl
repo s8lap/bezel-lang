@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 14.1
 //! title: fields of a two-level generic chain with swapped parameters are read at each base clause's arguments
-//! rule: An **instantiation** of a generic declaration is the constructed type or constructed member obtained by substituting type arguments for its type parameters
+//! rule: An instantiation of a generic declaration is the constructed type or constructed member obtained by substituting type arguments for its type parameters
 //! cites: 14.1, 12.1
 //! expect: run
 //! output: 30 x 5

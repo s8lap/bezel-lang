@@ -3,7 +3,7 @@
 //! section: 27.6
 //! title: `?.` method reference at an assignment and at a call argument selects by target
 //! rule: When the named method (or property) is overloaded, the reference is resolved using the
-//!   **target function type** at the use site.
+//!   target function type at the use site.
 //! cites: 27.6, 7.5
 //! expect: run
 //! output: 6

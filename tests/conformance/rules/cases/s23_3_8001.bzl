@@ -3,7 +3,7 @@
 //! section: 23.3
 //! title: a block-form get accessor with an expression body in a guarded cycle reads its
 //!   else lambda
-//! rule: a **getter's** expression body under the property's declared type
+//! rule: a getter's expression body under the property's declared type
 //!   ([§23.3](#sec-block-form-properties)) is the same position
 //! cites: 23.2, 23.3, 20
 //! expect: run

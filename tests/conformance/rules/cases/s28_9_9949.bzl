@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.9
 //! title: a closure returned by calling a closure-returning call, in expression and block bodies, 200x
-//! rule: Runtime management governs the *function value itself*
+//! rule: Runtime management governs the function value itself
 //! cites: 28.9, 27.5, 27.6
 //! expect: run
 //! stdout: 1800

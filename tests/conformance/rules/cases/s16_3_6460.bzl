@@ -3,7 +3,7 @@
 //! section: 16.3
 //! title: a uint step variable steps a uint range inside an async method body
 //! rule: `Step` is independent of `T`'s range, so a step beyond that range is
-//!   **accepted at construction**
+//!   accepted at construction
 //! cites: 16.3, 30.1
 //! expect: run
 //! stdout: [0,3000000000,]

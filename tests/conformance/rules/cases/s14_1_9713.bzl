@@ -3,7 +3,7 @@
 //! section: 14.1
 //! title: a getter inherited through a two-level generic chain has the innermost
 //!   argument's type
-//! rule: An **instantiation** of a generic declaration is the constructed type or
+//! rule: An instantiation of a generic declaration is the constructed type or
 //!   constructed member obtained by substituting type arguments for its type
 //!   parameters
 //! cites: 14.1

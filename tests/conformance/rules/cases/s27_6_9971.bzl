@@ -3,7 +3,7 @@
 //! section: 27.6
 //! title: a generic method reference result used as statement, operand, argument and element is released
 //!   once
-//! rule: A method reference over a **generic method** — one declaring type parameters of its own — names
+//! rule: A method reference over a generic method — one declaring type parameters of its own — names
 //!   its type arguments on the member name
 //! cites: 27.6, 14.1, 28.9
 //! expect: run

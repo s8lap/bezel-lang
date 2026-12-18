@@ -3,8 +3,8 @@
 //! section: 30.5
 //! title: scoped await-binds dispose in reverse declaration order, interleaved with a using var
 //! rule: In particular: the slot's position on the cleanup stack is the
-//!   declaration's, so a `using var` declared *after* the bind disposes
-//!   *before* the slot and two scoped binds in one scope are disposed in
+//!   declaration's, so a `using var` declared after the bind disposes
+//!   before the slot and two scoped binds in one scope are disposed in
 //!   reverse order.
 //! cites: 30.5, 28.10
 //! expect: run

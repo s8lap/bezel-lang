@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 15.4
 //! title: a collection literal at Set's T parameter through a derived-class receiver targets Array<int>
-//! rule: A collection literal has no standalone type. It is well-typed only in a context that provides the target type: a **type annotation**, or the parameter type of a method call.
+//! rule: A collection literal has no standalone type. It is well-typed only in a context that provides the target type: a type annotation, or the parameter type of a method call.
 //! cites: 15.4, 14.1
 //! expect: run
 //! stdout: count=3

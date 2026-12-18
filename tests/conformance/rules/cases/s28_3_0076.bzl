@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3
 //! title: returning an owned local under an owned return suppresses the must-use warning
-//! rule: The warning is **suppressed** by exactly these conditions ... it is
+//! rule: The warning is suppressed by exactly these conditions ... it is
 //!   moved or returned (no implicit drop occurs)
 //! cites: 28.3, 28.8
 //! expect: quiet

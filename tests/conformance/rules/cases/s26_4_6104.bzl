@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 26.4
 //! title: a block whose head binds T transitively may constrain T
-//! rule: The binding rule applies at **any nesting depth** of the extended type's argument
+//! rule: The binding rule applies at any nesting depth of the extended type's argument
 //!   positions
 //! cites: 26.4, 14.2
 //! expect: accept

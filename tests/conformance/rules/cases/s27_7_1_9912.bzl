@@ -3,7 +3,7 @@
 //! section: 27.7.1
 //! title: fresh closures returned by calls compare unequal in and/or, while, bool and null-test
 //!   positions
-//! rule: A **lambda** (closure) value equals only itself — reference equality on the closure instance.
+//! rule: A lambda (closure) value equals only itself — reference equality on the closure instance.
 //! cites: 27.7.1
 //! expect: run
 //! stdout: 400

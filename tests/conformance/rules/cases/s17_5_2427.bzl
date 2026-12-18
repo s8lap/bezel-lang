@@ -3,7 +3,7 @@
 //! section: 17.5
 //! title: Both operands of `in` are evaluated exactly once per evaluation of the
 //!   expression
-//! rule: `x in c` *is* the call `c.Contains(x)`
+//! rule: `x in c` is the call `c.Contains(x)`
 //! cites: 17.5
 //! expect: run
 //! output: 100

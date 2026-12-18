@@ -3,7 +3,7 @@
 //! section: 30.9
 //! title: await is unrestricted inside catch and finally bodies
 //! rule: `await` has no syntactic restrictions on its placement inside
-//!   `try`/`catch`/`finally` *bodies*. The state machine handles suspension
+//!   `try`/`catch`/`finally` bodies. The state machine handles suspension
 //!   across exception-handling boundaries correctly.
 //! cites: 30.9
 //! expect: accept

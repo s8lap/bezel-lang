@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 9.4
 //! title: the same slot read through the binding with the holder alive reads the slot
-//! rule: A move-only value disposed in place **with no replacement** — ... or
+//! rule: A move-only value disposed in place with no replacement — ... or
 //!   the holder of either kind destroyed (§28.4 step 2 ...) — is left in a
 //!   **disposed state**
 //! cites: 9.4, 15.1.1, 19.3

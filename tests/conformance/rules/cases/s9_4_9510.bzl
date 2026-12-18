@@ -3,7 +3,7 @@
 //! section: 9.4
 //! title: a static method on a record storing into a parameter's inline-array
 //!   copy is legal
-//! rule: In every instance member body of a **value kind**
+//! rule: In every instance member body of a value kind
 //! cites: 9.4, 15.1
 //! expect: run
 //! stdout: 1

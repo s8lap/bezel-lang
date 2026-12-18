@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 22.15
 //! title: a lambda body inside a pure body is not checked under the pure rules
-//! rule: A lambda *body* defined inside a pure body is not checked under these
+//! rule: A lambda body defined inside a pure body is not checked under these
 //!   rules: it is a separate function that provably cannot run during the
 //!   pure call
 //! cites: 22.15

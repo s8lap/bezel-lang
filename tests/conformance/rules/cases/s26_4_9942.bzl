@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 26.4
 //! title: where P: Q admits a P where a Q is required inside an extension block
-//! rule: a substitution S for `T` satisfies `where T: U` exactly when S is non-nullable and is a *subtype of* the substitution for `U`
+//! rule: a substitution S for `T` satisfies `where T: U` exactly when S is non-nullable and is a subtype of the substitution for `U`
 //! cites: 14.2, 26.4
 //! expect: accept
 //! issue: 10072

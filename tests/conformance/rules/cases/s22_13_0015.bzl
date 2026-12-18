@@ -3,7 +3,7 @@
 //! section: 22.13
 //! title: a mutable static owning-inline-array field is a compile error at the declaration
 //! rule: **owning inline array** `[N owned]T?` / `[N owned]T` **field**
-//!   | error (iii)-closed ... the tables' **error (iii)-closed** cells
+//!   | error (iii)-closed ... the tables' error (iii)-closed cells
 //!   are compile errors under this rule's closing sentence
 //! cites: 22.13, 22.12, 15.1.1
 //! expect: reject

@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 29.11
 //! title: a terminal accessor over a grouping of a concrete-collection root stays silent
-//! rule: **They are pass-through nodes, never roots: the verdict is always the root's** — a materializer or a grouping over a concrete-collection root stays silent
+//! rule: They are pass-through nodes, never roots: the verdict is always the root's — a materializer or a grouping over a concrete-collection root stays silent
 //! cites: 29.11, 28.11
 //! expect: quiet
 //! notes: Harvested from the F2 #3302 review (r43-c85-f2-3302 quiet_groupby_concrete_root). The IGrouping `g` is a pass-through node whose root is the concrete `docs` array, so the verdict is silent. Twin: s29_11_0008 (the same chain over a minting root warns).

@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 15.1
 //! title: FirstOrNull with a predicate after Skip over inline-array elements is a compile error
-//! rule: a standard-library member whose **signature** forms `T?` at a type parameter of its
+//! rule: a standard-library member whose signature forms `T?` at a type parameter of its
 //!   receiver type ... is a conditionally-admitted member where that type argument is an
 //!   inline array ... a compile error at the use
 //! cites: 14.2

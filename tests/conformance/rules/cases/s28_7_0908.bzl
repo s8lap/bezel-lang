@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.7
 //! title: reassigning an owned Array local on one branch while an alias is read afterwards is rejected
-//! rule: Reassigning a plain-`var` owned **local** while a live local borrow of its current value exists
+//! rule: Reassigning a plain-`var` owned local while a live local borrow of its current value exists
 //!   is rejected by the consume-site freeze
 //! cites: 28.7, 28.3.9
 //! expect: reject

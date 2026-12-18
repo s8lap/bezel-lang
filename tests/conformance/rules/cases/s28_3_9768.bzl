@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3
 //! title: a borrow declared and dying inside a case arm does not freeze the source after the case
-//! rule: A borrow is *live* at a consume site when some path from the site reaches a later use of
+//! rule: A borrow is live at a consume site when some path from the site reaches a later use of
 //!   it
 //! cites: 28.3.9, 28.3
 //! expect: run

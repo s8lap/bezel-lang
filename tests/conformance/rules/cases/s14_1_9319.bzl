@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 14.1
 //! title: writes to a field inherited from a closed generic base land at the base's instantiation
-//! rule: An **instantiation** of a generic declaration is the constructed type or constructed member obtained by substituting type arguments for its type parameters
+//! rule: An instantiation of a generic declaration is the constructed type or constructed member obtained by substituting type arguments for its type parameters
 //! cites: 14.1, 12.1
 //! expect: run
 //! output: 2tt

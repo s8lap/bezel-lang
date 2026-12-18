@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 9.8
 //! title: serialized names differing only in case are distinct
-//! rule: Names are compared **ordinally** — the wire's own comparison, not the
+//! rule: Names are compared ordinally — the wire's own comparison, not the
 //!   case-insensitive comparison this section's constructor matching uses.
 //! cites: 9.8
 //! expect: run

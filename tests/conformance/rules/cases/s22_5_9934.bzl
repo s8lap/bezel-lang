@@ -3,7 +3,7 @@
 //! section: 22.5
 //! title: an extension method with a required and a defaulted parameter is found with the default
 //!   omitted
-//! rule: **Every parameter that declares no default must be bound**, positionally or by name
+//! rule: Every parameter that declares no default must be bound, positionally or by name
 //! cites: 22.5, 26.5, 22.6
 //! expect: run
 //! output: 12

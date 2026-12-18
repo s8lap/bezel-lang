@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3
 //! title: terminal over a new temporary disposes the temporary once at the end of the full expression
-//! rule: Such a temporary is disposed at the **end of the full expression** in which it is produced
+//! rule: Such a temporary is disposed at the end of the full expression in which it is produced
 //! cites: 28.3.11, 28.9
 //! expect: run
 //! output: 0

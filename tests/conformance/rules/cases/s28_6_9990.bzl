@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.6
 //! title: a plain (borrowing) parameter cannot be stored into an `owned` field
-//! rule: A **borrow** stored into an owned location — an `owned` field, an owning-collection slot, or an owned-state binding
+//! rule: A borrow stored into an owned location — an `owned` field, an owning-collection slot, or an owned-state binding
 //! cites: 28.3, 28.6, 28.3.11
 //! expect: reject
 //! diagnostic: owned

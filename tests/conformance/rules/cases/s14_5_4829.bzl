@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 14.5
 //! title: an extension method's K is completed from the typed-local target like a static call
-//! rule: A type parameter still unbound is bound from the call's **target type**, where the call
+//! rule: A type parameter still unbound is bound from the call's target type, where the call
 //!   site has one, by unifying the method's declared return type — current bindings applied —
 //!   against the target
 //! cites: 14.5, 5.1

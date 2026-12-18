@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.9
 //! title: A call through a property whose getter returns a fresh capture-free closure, 200x
-//! rule: A property or indexer **read** is a lend for every declared type
+//! rule: A property or indexer read is a lend for every declared type
 //! cites: 28.9, 27.5
 //! expect: run
 //! output: 1400

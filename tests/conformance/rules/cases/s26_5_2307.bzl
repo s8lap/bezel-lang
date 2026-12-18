@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 26.5
 //! title: a user extension Count(int) on SortedSet is never consulted
-//! rule: extension blocks are **never consulted** for that name on that
+//! rule: extension blocks are never consulted for that name on that
 //!   receiver
 //! cites: 26.5, 26.1
 //! expect: reject

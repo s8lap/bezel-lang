@@ -3,7 +3,7 @@
 //! section: 14.2
 //! title: a swap that bounds R by IComparable<S> differs from the inherited where S:
 //!   IComparable<S>
-//! rule: A **differing** clause — added, removed, narrowed, or widened relative to the inherited
+//! rule: A differing clause — added, removed, narrowed, or widened relative to the inherited
 //!   set — is a compile error naming the inherited constraints
 //! cites: 14.2
 //! expect: reject

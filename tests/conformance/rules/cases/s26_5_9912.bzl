@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 26.5
 //! title: own function-typed fields named Where and ToArray win over the lazy-operator extensions
-//! rule: instance resolution is committed and extension blocks are **never consulted** for that name on
+//! rule: instance resolution is committed and extension blocks are never consulted for that name on
 //!   that receiver
 //! cites: 26.5, 27.7
 //! expect: run

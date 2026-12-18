@@ -3,7 +3,7 @@
 //! section: 9.4
 //! title: a record constructor initializing its own inline-array field
 //!   element is legal
-//! rule: **Constructor bodies are not receiver positions**: a record
+//! rule: Constructor bodies are not receiver positions: a record
 //!   constructor initializes the value under construction
 //! cites: 9.4, 22.8
 //! expect: run

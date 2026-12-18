@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3
 //! title: a generic constructor reading an `owned` parameter after a dictionary-slot store is rejected
-//! rule: **moved-from** — a later read is an error until reassigned
+//! rule: moved-from — a later read is an error until reassigned
 //! cites: 28.3.1
 //! expect: reject
 //! diagnostic: moved

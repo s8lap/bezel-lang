@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3.11
 //! title: an unbound owned chain-call result used as a receiver is disposed once by the temporary rule
-//! rule: Such a temporary is disposed at the **end of the full expression** in which it is produced, after every use of it within that expression has completed
+//! rule: Such a temporary is disposed at the end of the full expression in which it is produced, after every use of it within that expression has completed
 //! cites: 28.3.11, 28.3.10, 28.3.5
 //! expect: run
 //! output: 600

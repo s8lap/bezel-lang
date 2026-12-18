@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.6
 //! title: a function-value invocation returning a plain class stored into an `owned` field is rejected
-//! rule: A **borrow** stored into an owned location — an `owned` field, an owning-collection slot, or an owned-state binding
+//! rule: A borrow stored into an owned location — an `owned` field, an owning-collection slot, or an owned-state binding
 //! cites: 28.6, 28.3.5, 27.6
 //! expect: reject
 //! diagnostic: borrow cannot be stored

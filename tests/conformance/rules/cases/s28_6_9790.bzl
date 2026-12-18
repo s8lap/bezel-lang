@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.6
 //! title: a plain-class instance call result stored into an `owned` field is rejected
-//! rule: A **borrow** stored into an owned location — an `owned` field, an owning-collection slot, or an owned-state binding
+//! rule: A borrow stored into an owned location — an `owned` field, an owning-collection slot, or an owned-state binding
 //! cites: 28.6, 28.3.5, 28.5
 //! expect: reject
 //! diagnostic: borrow cannot be stored

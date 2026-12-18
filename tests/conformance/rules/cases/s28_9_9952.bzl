@@ -3,7 +3,7 @@
 //! section: 28.9
 //! title: a closure returning a captured function value, called and discarded 200x, leaves the capture
 //!   usable
-//! rule: Runtime management governs the *function value itself*
+//! rule: Runtime management governs the function value itself
 //! cites: 28.9, 27.5, 27.6
 //! expect: run
 //! stdout: 2210

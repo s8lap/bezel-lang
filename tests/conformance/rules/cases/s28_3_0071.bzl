@@ -4,9 +4,9 @@
 //! title: an undischarged plain-var owned local in a library method draws the must-use warning
 //! rule: At the implicit-drop site of a plain-`var` owned local or an
 //!   undischarged `owned` parameter that is not trivial-dispose under §28.9's
-//!   ceremony exemption ... the compiler emits a **warning** (not an error):
+//!   ceremony exemption ... the compiler emits a warning (not an error):
 //!   a plain `var` that is implicitly dropped is indistinguishable in
-//!   *effect* from a `using var`, so the drop may have been unintended
+//!   effect from a `using var`, so the drop may have been unintended
 //! cites: 28.3, 28.9
 //! expect: warn
 //! diagnostic: must use

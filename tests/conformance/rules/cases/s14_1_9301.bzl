@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 14.1
 //! title: a nullable generic-record field, return and ?? operand carry the payload at each instantiation
-//! rule: **Instantiation and its site.** An **instantiation** of a generic declaration is the constructed type or constructed member obtained by substituting type arguments for its type parameters
+//! rule: **Instantiation and its site.** An instantiation of a generic declaration is the constructed type or constructed member obtained by substituting type arguments for its type parameters
 //! cites: 14.1, 7.2
 //! expect: run
 //! output: -1

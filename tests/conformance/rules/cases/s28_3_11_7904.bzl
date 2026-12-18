@@ -3,7 +3,7 @@
 //! section: 28.3.11
 //! title: discarded choice constructions with one and two owned payloads dispose every
 //!   payload
-//! rule: Such a temporary is disposed at the **end of the full expression** in which it is
+//! rule: Such a temporary is disposed at the end of the full expression in which it is
 //!   produced, after every use of it within that expression has completed
 //! cites: 28.3.11, 35.4
 //! expect: run

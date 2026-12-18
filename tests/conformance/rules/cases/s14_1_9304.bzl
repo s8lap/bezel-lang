@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 14.1
 //! title: a generic method in a generic class reads generic-record dictionary values at both parameter lists
-//! rule: **Instantiation and its site.** An **instantiation** of a generic declaration is the constructed type or constructed member obtained by substituting type arguments for its type parameters
+//! rule: **Instantiation and its site.** An instantiation of a generic declaration is the constructed type or constructed member obtained by substituting type arguments for its type parameters
 //! cites: 14.1, 14.5
 //! expect: run
 //! output: 45

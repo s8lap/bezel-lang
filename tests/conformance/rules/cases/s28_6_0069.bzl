@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.6
 //! title: a method group over an owned field read inside its declaring class is admitted
-//! rule: Explicit disposal ... requires a receiver the disposer **owns** ...: ...
+//! rule: Explicit disposal ... requires a receiver the disposer owns ...: ...
 //!   or an `owned` field ... read by code of the owning object's declaring type
 //!   (§28.6, v0.343). Every receiver-side rule of the call the formation resolves
 //!   as is read at the formation (§27.6, v0.343) — so forming `d.Dispose` over an

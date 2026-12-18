@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 9.8
 //! title: serialized skip on a choice case is rejected
-//! rule: The `serialized` clause on a **case** admits the rename form only (a
+//! rule: The `serialized` clause on a case admits the rename form only (a
 //!   case is not omittable — the enum-constant rule);
 //! cites: 9.8, 35.1
 //! expect: reject

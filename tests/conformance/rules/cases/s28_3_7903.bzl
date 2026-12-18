@@ -3,7 +3,7 @@
 //! section: 28.3
 //! title: a nested lambda may read the enclosing lambda's owned parameter (a borrow)
 //! rule: a captured owned binding — an owned local or `owned` parameter of the enclosing body
-//!   — is uniformly in **borrow state**
+//!   — is uniformly in borrow state
 //! cites: 28.3
 //! expect: run
 //! output: 1

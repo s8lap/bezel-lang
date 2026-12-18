@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3
 //! title: an owned local named twice in one owning literal passed to a constructor is read after its move
-//! rule: **moved-from** — a later read is an error until reassigned
+//! rule: moved-from — a later read is an error until reassigned
 //! cites: 28.3, 15.4
 //! expect: reject
 //! diagnostic: already moved out

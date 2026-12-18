@@ -3,7 +3,7 @@
 //! section: 28.3.9
 //! title: a body-local alias read after the owner is reassigned in the same pass freezes that
 //!   reassignment
-//! rule: A borrow is *live* at a consume site when some path from the site reaches a later use of
+//! rule: A borrow is live at a consume site when some path from the site reaches a later use of
 //!   it
 //! cites: 28.3, 28.11
 //! expect: reject

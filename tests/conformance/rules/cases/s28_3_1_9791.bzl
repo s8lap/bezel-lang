@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3.1
 //! title: a binding consumed by a `[move p]` literal element is readable again once reassigned
-//! rule: **moved-from** — a later read is an error until reassigned
+//! rule: moved-from — a later read is an error until reassigned
 //! cites: 28.3.1, 22.3, 15.4
 //! expect: run
 //! stdout: 9

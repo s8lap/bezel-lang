@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 14.1
 //! title: a record G<TextWriter?> instantiated 200 times keeps its payload
-//! rule: An **instantiation** of a generic declaration is the constructed
+//! rule: An instantiation of a generic declaration is the constructed
 //!   type or constructed member obtained by substituting type arguments for
 //!   its type parameters
 //! cites: 14.1, 9.1

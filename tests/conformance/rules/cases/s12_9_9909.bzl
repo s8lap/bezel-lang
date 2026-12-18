@@ -3,9 +3,9 @@
 //! section: 12.9
 //! title: a RECORD type parameter may not carry a variance marker
 //! rule: Classes, records, and concrete generic types are always invariant — and
-//!   the variance markers are **interface-only syntax**: `in`/`out` on a
+//!   the variance markers are interface-only syntax: `in`/`out` on a
 //!   generic parameter of a class, record, method, or type alias
-//!   ([§27.8](#sec-type-aliases)) is a **compile error**
+//!   ([§27.8](#sec-type-aliases)) is a compile error
 //! cites: 12.9, 14.1
 //! expect: reject
 //! diagnostic: variance

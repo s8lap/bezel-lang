@@ -3,7 +3,7 @@
 //! section: 28.9
 //! title: a capturing closure kept in a field stays valid after the filler returns and the field
 //!   changes
-//! rule: Runtime management governs the *function value itself* — the heap-allocated closure
+//! rule: Runtime management governs the function value itself — the heap-allocated closure
 //!   object that backs it
 //! cites: 28.9, 27.5
 //! expect: run

@@ -3,7 +3,7 @@
 //! section: 26.5
 //! title: a call of a method named Count declared by the receiver's own user
 //!   interface resolves to that method
-//! rule: If `x`'s declared type (or any base type) *declares* any instance
+//! rule: If `x`'s declared type (or any base type) declares any instance
 //!   member named `Foo`
 //! cites: 26.5
 //! expect: run

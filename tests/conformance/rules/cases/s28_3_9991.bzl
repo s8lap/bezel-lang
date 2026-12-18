@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3
 //! title: terminal over a new temporary is disposed once even when MoveNext throws
-//! rule: Such a temporary is disposed at the **end of the full expression** in which it is produced
+//! rule: Such a temporary is disposed at the end of the full expression in which it is produced
 //! cites: 28.3.11, 29.2
 //! expect: run
 //! output: 200

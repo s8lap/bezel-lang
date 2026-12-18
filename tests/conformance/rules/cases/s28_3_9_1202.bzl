@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3.9
 //! title:moving an owned class local into an owned parameter is admitted when its alias is dead
-//! rule:Consuming an owned **binding** — a local or an `owned` parameter — while a live local
+//! rule: Consuming an owned binding — a local or an `owned` parameter — while a live local
 //!   borrow of its current value exists is a compile error
 //! cites: 28.7
 //! expect: run

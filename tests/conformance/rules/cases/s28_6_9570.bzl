@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.6
 //! title: a borrow stored into an owning-dictionary slot is rejected
-//! rule: A **borrow** stored into an owned location — an `owned` field, an owning-collection
+//! rule: A borrow stored into an owned location — an `owned` field, an owning-collection
 //!   slot, or an owned-state binding
 //! cites: 28.3.3
 //! expect: reject

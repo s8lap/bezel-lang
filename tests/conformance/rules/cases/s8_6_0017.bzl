@@ -3,7 +3,7 @@
 //! section: 8.6
 //! title: a uint above int.MaxValue stored by fill, indexer and insert is boxed and keeps its value
 //! rule: When a value type is used where `Object` (or an interface implemented
-//!   by the value type) is expected, the value is **boxed**: a
+//!   by the value type) is expected, the value is boxed: a
 //!   heap-allocated wrapper holds the value.
 //! cites: 8.6
 //! expect: run

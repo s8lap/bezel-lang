@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3.1
 //! title: a lambda-local read after a conditional owned-field store is rejected as maybe-consumed
-//! rule: = **maybe-consumed** — unreadable after the join
+//! rule: = maybe-consumed — unreadable after the join
 //! cites: 28.3.1
 //! expect: reject
 //! diagnostic: maybe-consumed

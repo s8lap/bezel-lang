@@ -3,7 +3,7 @@
 //! section: 26.5.1
 //! title: a user Object extension Where with the stdlib arity loses to the
 //!   more specific IEnumerable Where
-//! rule: An extension on E1 is **more specific** than one on E2 when E1 is
+//! rule: An extension on E1 is more specific than one on E2 when E1 is
 //!   a subtype of E2 and E2 is not a subtype of E1.
 //! cites: 26.5, 5
 //! expect: run

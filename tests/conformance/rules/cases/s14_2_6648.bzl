@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 14.2
 //! title: bound `where S: Y` at a `W<Animal>` receiver: non-conforming candidate rejected
-//! rule: A constraint whose bound is another type parameter — of the same declaration, or of the enclosing type — is grammatical and has subtype semantics: a substitution S for `T` satisfies `where T: U` exactly when S is non-nullable and is a *subtype of* the substitution for `U`
+//! rule: A constraint whose bound is another type parameter — of the same declaration, or of the enclosing type — is grammatical and has subtype semantics: a substitution S for `T` satisfies `where T: U` exactly when S is non-nullable and is a subtype of the substitution for `U`
 //! cites: 14.1, 14.2
 //! expect: reject
 //! diagnostic: type argument

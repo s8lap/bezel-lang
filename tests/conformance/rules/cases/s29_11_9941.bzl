@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 29.11
 //! title: a yield that reaches a frame-owned binding only through an indexer is silent
-//! rule: A yield that reaches a frame-owned binding only **through a field, an indexer, or an iteration variable** — `yield return seen[i];`
+//! rule: A yield that reaches a frame-owned binding only through a field, an indexer, or an iteration variable — `yield return seen[i];`
 //! cites: 29.11, 28.6
 //! expect: quiet
 //! notes: Harvested from the F2 #3302 review (r43-c85-f2-3302 quiet_yield_through_indexer). The silent-roots table's fourth row (a chosen silence): `seen[i]` reaches the frame-owned `seen` only through an indexer, whose slots borrow the parameter's elements.

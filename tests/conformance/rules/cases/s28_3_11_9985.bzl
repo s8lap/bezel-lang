@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3.11
 //! title: nested destructor for-in loops over First() and Last() of Select snapshots visit every pair
-//! rule: Such a temporary is disposed at the **end of the full expression** in which it is produced
+//! rule: Such a temporary is disposed at the end of the full expression in which it is produced
 //! cites: 28.3.11, 29.2, 28.9
 //! expect: run
 //! output: acacacaEDcDcDcDE

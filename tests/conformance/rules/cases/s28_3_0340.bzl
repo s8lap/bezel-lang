@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3
 //! title: an owned Object parameter that the callee never discharges is disposed once at the method's end
-//! rule: When an owned local — or an `owned` parameter — reaches a *normal-exit*
+//! rule: When an owned local — or an `owned` parameter — reaches a normal-exit
 //!   scope end without having reached a discharge point, and is not in moved-from
 //!   state, it is disposed implicitly at that scope end (for an `owned`
 //!   parameter, at the end of the method)

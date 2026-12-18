@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 31.1
 //! title: two throw sites of two distinct enclosing-lambda borrows in a nested lambda are each rejected
-//! rule: so a *borrowed* class reference is not a valid operand
+//! rule: so a borrowed class reference is not a valid operand
 //! cites: 31.1
 //! expect: reject
 //! diagnostic: must be an OWNED exception

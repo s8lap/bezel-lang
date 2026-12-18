@@ -3,7 +3,7 @@
 //! section: 14.1
 //! title: a getter of a generic class read through a typed receiver yields the
 //!   substituted type
-//! rule: An **instantiation** of a generic declaration is the constructed type or
+//! rule: An instantiation of a generic declaration is the constructed type or
 //!   constructed member obtained by substituting type arguments for its type
 //!   parameters
 //! cites: 14.1

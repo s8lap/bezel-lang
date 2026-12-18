@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 29.3
 //! title: an iterator that forms a lambda in a branch and yields the written local
-//! rule: A method that uses `yield return` or `yield break` is an **iterator method**.
+//! rule: A method that uses `yield return` or `yield break` is an iterator method.
 //! cites: 29.3, 27.5, 28.9
 //! expect: run
 //! stdout: 1910

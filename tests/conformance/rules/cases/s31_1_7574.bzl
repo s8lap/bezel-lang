@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 31.1
 //! title: an owned binding declared AFTER a nested lambda does not make its borrowed throw operand valid
-//! rule: so a *borrowed* class reference is not a valid operand
+//! rule: so a borrowed class reference is not a valid operand
 //! cites: 31.1
 //! expect: reject
 //! diagnostic: must be an OWNED exception

@@ -3,7 +3,7 @@
 //! section: 28.3.9
 //! title: a closure over an owner moved inside a try whose finally does not use the closure is
 //!   admitted
-//! rule: A borrow is *live* at a consume site when some path from the site reaches a later use
+//! rule: A borrow is live at a consume site when some path from the site reaches a later use
 //!   of it
 //! cites: 28.3.9, 28.3
 //! expect: run

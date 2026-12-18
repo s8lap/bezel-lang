@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3.1
 //! title: an `owned` parameter consumed by a `[move q]` literal element and not read afterwards is accepted
-//! rule: **moved-from** — a later read is an error until reassigned
+//! rule: moved-from — a later read is an error until reassigned
 //! cites: 28.3.1, 22.3, 15.4
 //! expect: run
 //! stdout: 7

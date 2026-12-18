@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 14.1
 //! title: a two-parameter interface's first member binds to the first type argument
-//! rule: An **instantiation** of a generic declaration is the constructed type or constructed member
+//! rule: An instantiation of a generic declaration is the constructed type or constructed member
 //!   obtained by substituting type arguments for its type parameters
 //! cites: 14.1, 7.5, 14.2
 //! expect: run

@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.10
 //! title: a using var pin over an owning inline-array field freezes only its own source
-//! rule: The `using var` still **pins** the borrow's source for the duration of the scope
+//! rule: The `using var` still pins the borrow's source for the duration of the scope
 //! cites: 28.10, 28.3, 15.1.1
 //! expect: run
 //! output: ok

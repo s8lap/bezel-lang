@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3.3
 //! title: locals inside a lambda body are state-matched like locals of a method
-//! rule: a **borrowed-state** LHS requires a borrow (or `null`) RHS
+//! rule: a borrowed-state LHS requires a borrow (or `null`) RHS
 //! cites: 28.3.1
 //! expect: run
 //! stdout: 10

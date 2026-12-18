@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 31.1
 //! title: a lambda throwing a borrow of a catch binding is rejected
-//! rule: The operand is consumed as an owned value under the ownership rules below, so a *borrowed*
+//! rule: The operand is consumed as an owned value under the ownership rules below, so a borrowed
 //!   class reference is not a valid operand
 //! cites: 31.1, 28.3
 //! expect: reject

@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 26.3
 //! title: an extension property on a StringBuilder receiver is found and its receiver runs once
-//! rule: An extension property is **expression-bodied only** (`property Name: Type => expr;`) ... Inside the block, methods and computed properties are written as if they were instance members. `this` refers to the receiver.
+//! rule: An extension property is expression-bodied only (`property Name: Type => expr;`) ... Inside the block, methods and computed properties are written as if they were instance members. `this` refers to the receiver.
 //! cites: 26.3, 26.1
 //! expect: run
 //! output: eval r

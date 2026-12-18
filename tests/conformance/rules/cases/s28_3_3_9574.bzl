@@ -3,7 +3,7 @@
 //! section: 28.3.3
 //! title: an owned local reassigned from a static factory, an owned if expression and a move is
 //!   admitted
-//! rule: an **owned-state** LHS requires an owned RHS — a fresh producer, or a named owned
+//! rule: an owned-state LHS requires an owned RHS — a fresh producer, or a named owned
 //!   binding under the explicit transfer marker (`x := move y;`)
 //! cites: 28.3.5
 //! expect: run

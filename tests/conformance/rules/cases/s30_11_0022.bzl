@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 30.11
 //! title: a user class named TaskCompletionSource with an int? Task property is not the stdlib source
-//! rule: **Task-object ownership.** The **source owns the task object** its `Task` property
+//! rule: **Task-object ownership.** The source owns the task object its `Task` property
 //!   exposes.
 //! cites: 30.11, 17.8, 28.3
 //! expect: run

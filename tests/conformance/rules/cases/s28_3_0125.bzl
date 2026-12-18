@@ -5,7 +5,7 @@
 //! rule: An **explicitly-disposed** LHS requires an owned RHS too and displaces
 //!   a **logically disposed** value: the store is that value's release point
 //!   — §28.2's compiler-inserted free, the `Dispose()` a no-op on the set flag
-//!   and then the reclamation of the block ... A **maybe-consumed** LHS ...
+//!   and then the reclamation of the block ... A maybe-consumed LHS ...
 //!   disposes the displaced value on the paths that still own it, frees the
 //!   logically disposed value on the explicitly-disposed paths
 //! cites: 28.3, 28.2, 28.7

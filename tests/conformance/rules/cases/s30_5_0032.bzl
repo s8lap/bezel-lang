@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 30.5
 //! title: a scoped await-bind inside a loop body is disposed per iteration
-//! rule: A bind inside a loop body pins to the loop *body*: per-iteration
+//! rule: A bind inside a loop body pins to the loop body: per-iteration
 //!   disposal, no accumulation across iterations.
 //! cites: 30.5
 //! expect: run

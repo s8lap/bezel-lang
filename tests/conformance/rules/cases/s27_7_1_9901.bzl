@@ -3,7 +3,7 @@
 //! section: 27.7.1
 //! title: two evaluations of a method reference over a narrowed nullable record
 //!   compare unequal, 200 times
-//! rule: has no receiver identity: two separate evaluations compare **unequal**
+//! rule: has no receiver identity: two separate evaluations compare unequal
 //!   (each holds a distinct copy)
 //! cites: 27.7.1, 27.6, 7.4
 //! expect: run

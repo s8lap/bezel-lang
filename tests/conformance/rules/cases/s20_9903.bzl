@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 20
 //! title: a case with a function arm and a null arm is returned as a nullable function
-//! rule: A bare `null` branch likewise imposes no constraint of its own: it target-types to the **nullable form**
+//! rule: A bare `null` branch likewise imposes no constraint of its own: it target-types to the nullable form
 //!   of the other branches' common type
 //! cites: 20, 19, 27.2, 7.4
 //! expect: run

@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 9.4
 //! title: a record method storing into a static inline-array field is legal
-//! rule: The rule keys on **where the store would land** — never on the
+//! rule: The rule keys on where the store would land — never on the
 //!   chain's root or the statement's form
 //! cites: 9.4, 15.1
 //! expect: run

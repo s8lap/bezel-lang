@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 7.4
 //! title: a readonly nullable field narrowed by a null test is admitted at Math.Min
-//! rule: A nullable **`readonly`** field — instance or `static` — participates in flow narrowing
+//! rule: A nullable `readonly` field — instance or `static` — participates in flow narrowing
 //! cites: 2.2
 //! expect: run
 //! output: 3

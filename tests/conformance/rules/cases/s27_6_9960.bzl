@@ -3,7 +3,7 @@
 //! section: 27.6
 //! title: `hn?.M` over arity overloads selects the overload the target function type names
 //! rule: When the named method (or property) is overloaded, the reference is resolved using the
-//!   **target function type** at the use site.
+//!   target function type at the use site.
 //! cites: 27.6, 7.5
 //! expect: run
 //! output: 1003

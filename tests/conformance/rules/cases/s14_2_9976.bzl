@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 14.2
 //! title: a type-parameter bound is satisfied by the identical substitution at (), [2]int and a function type
-//! rule: a substitution S for `T` satisfies `where T: U` exactly when S is non-nullable and is a *subtype of* the substitution for `U` — identical to it,
+//! rule: a substitution S for `T` satisfies `where T: U` exactly when S is non-nullable and is a subtype of the substitution for `U` — identical to it,
 //! cites: 14.2
 //! expect: accept
 //! issue: 10139

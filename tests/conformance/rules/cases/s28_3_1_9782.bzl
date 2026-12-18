@@ -3,7 +3,7 @@
 //! section: 28.3.1
 //! title: a lambda argument that does not mention the consumed binding is admitted after an owning
 //!   literal
-//! rule: **moved-from** — a later read is an error until reassigned
+//! rule: moved-from — a later read is an error until reassigned
 //! cites: 28.3.1, 28.3, 22.5, 27.5
 //! expect: run
 //! stdout: 6

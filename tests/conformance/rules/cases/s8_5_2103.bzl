@@ -3,7 +3,7 @@
 //! section: 8.5
 //! title: ToString on the Lock a TryAcquire returns is the qualified name
 //!   after the null test
-//! rule: For classes: the type's **qualified name** — the
+//! rule: For classes: the type's qualified name — the
 //!   module-path-qualified rendering stdlib
 //! cites: 8.5, 6.2
 //! expect: run

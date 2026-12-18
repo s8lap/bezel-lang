@@ -3,7 +3,7 @@
 //! section: 28.3
 //! title: a discard suppresses the must-use warning on an owned local
 //! rule: dispose it explicitly with `.Dispose()` or discard it with `_ := …`
-//!   (§17.13) ... The warning is **suppressed** by exactly these conditions
+//!   (§17.13) ... The warning is suppressed by exactly these conditions
 //!   ... it is explicitly disposed or discarded
 //! cites: 28.3, 17.13
 //! expect: quiet

@@ -5,7 +5,7 @@
 //! rule: a class-type substitution takes this rule's warning unless the
 //!   substituted class is in the warning-suppression set, an `OwningTask<X>`
 //!   substitution excepted, rejected on (j)'s single-award ground ... The
-//!   diagnostic lands **at the instantiation site** and names the offending
+//!   diagnostic lands at the instantiation site and names the offending
 //!   type argument
 //! cites: 22.12, 14.1, 3.6
 //! expect: reject

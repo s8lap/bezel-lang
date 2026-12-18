@@ -3,7 +3,7 @@
 //! section: 31.4
 //! title: with a user IFailure imported, System.IFailure and Lib.IFailure arms select different classes
 //! rule: a same-named public exported by an explicitly imported module does not shadow it but makes the
-//!   bare name **ambiguous** in that file
+//!   bare name ambiguous in that file
 //! cites: 2.3, 31.4, 7.5
 //! expect: run
 //! output: builtin

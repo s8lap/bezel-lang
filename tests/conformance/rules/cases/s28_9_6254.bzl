@@ -3,7 +3,7 @@
 //! section: 28.9
 //! title: a plain var bound by move from a trivial-dispose owned local draws
 //!   no must-use warning
-//! rule: No **must-use / auto-drop diagnostic** attaches to a
+//! rule: No must-use / auto-drop diagnostic attaches to a
 //!   trivial-dispose value.
 //! cites: 28.9, 28.3
 //! expect: quiet

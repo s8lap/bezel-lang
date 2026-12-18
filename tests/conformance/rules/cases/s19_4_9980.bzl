@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 19.4
 //! title: an expression-`case` guard and arm holding owned chain-call results each dispose their own value
-//! rule: The first arm whose pattern matches *and* whose guard is true is selected.
+//! rule: The first arm whose pattern matches and whose guard is true is selected.
 //! cites: 19.4, 19.2, 28.3.11
 //! expect: run
 //! output: 300

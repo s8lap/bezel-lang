@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3
 //! title: a lambda-local owned binding self-assigned under the move marker is admitted and still readable
-//! rule: an **owned-state** LHS requires an owned RHS — a fresh producer, or a named owned binding under
+//! rule: an owned-state LHS requires an owned RHS — a fresh producer, or a named owned binding under
 //!   the explicit transfer marker (`x := move y;`)
 //! cites: 28.3
 //! expect: run

@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3
 //! title: a ?? mixing a borrowed Task parameter with a fresh Task is rejected
-//! rule: mixed = **rejected** — equalize the arms first
+//! rule: mixed = rejected — equalize the arms first
 //! cites: 30.3, 22.3
 //! expect: reject
 //! diagnostic: mixed

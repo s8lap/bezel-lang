@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3.1
 //! title: an owned and a borrowed arm joined into one local is rejected
-//! rule: owned ⊓ borrowed = **rejected**
+//! rule: owned ⊓ borrowed = rejected
 //! cites: 28.3.1
 //! expect: reject
 //! diagnostic: branch ownership conflict

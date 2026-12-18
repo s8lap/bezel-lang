@@ -3,7 +3,7 @@
 //! section: 28.3
 //! title: the return slot's value is disposed at the raise, before a callee handler's arm runs
 //! rule: the slot's value is disposed by the unwind as an owned local
-//!   established at that point would be: **at the raise**, before every
+//!   established at that point would be: at the raise, before every
 //!   cleanup still pending on the edge that was established before the
 //!   `return` statement and before any handler's arm in the callee, whichever
 //!   scope the raising cleanup belongs to ... so a handler that catches the

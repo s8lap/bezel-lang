@@ -3,7 +3,7 @@
 //! section: 2.7
 //! title: a derived class's name followed by the inherited static ReferenceEquals is a method
 //!   reference
-//! rule: If `A` resolves to a *type*, the rest of the chain resolves against that type's
+//! rule: If `A` resolves to a type, the rest of the chain resolves against that type's
 //!   members, declared or inherited
 //! cites: 2.7, 8.1, 27.6
 //! expect: run

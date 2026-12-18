@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.10
 //! title: an unmarked using var over a collection-literal local of a class-typed collection is ambiguous
-//! rule: An unmarked `using var y := x;` is a **compile error** when its right-hand side is a named owned binding whose declared type, nullability stripped, is a class or interface type
+//! rule: An unmarked `using var y := x;` is a compile error when its right-hand side is a named owned binding whose declared type, nullability stripped, is a class or interface type
 //! cites: 28.3.4, 15.4
 //! expect: reject
 //! diagnostic: unmarked `using var b := a;`

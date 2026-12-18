@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3
 //! title: a generic holder disposing an `owned` parameter after storing it into a slot is rejected
-//! rule: **moved-from** — a later read is an error until reassigned
+//! rule: moved-from — a later read is an error until reassigned
 //! cites: 28.3.1
 //! expect: reject
 //! diagnostic: moved

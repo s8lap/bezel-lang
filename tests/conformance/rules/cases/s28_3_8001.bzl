@@ -3,7 +3,7 @@
 //! section: 28.3
 //! title: a nested lambda reading an enclosing lambda's owning choice local by case disposes
 //!   it once
-//! rule: is uniformly in **borrow state**: reads borrow
+//! rule: is uniformly in borrow state: reads borrow
 //! cites: 28.3, 28.9, 19.3
 //! expect: run
 //! stdout: 200 2800

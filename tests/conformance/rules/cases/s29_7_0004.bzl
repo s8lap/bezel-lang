@@ -2,9 +2,9 @@
 //! doc: spec
 //! section: 29.7
 //! title: an iterator body fault disposes the owned parameter before the handler and completes the machine
-//! rule: A **body fault** reaches the same state by the same pass: an
+//! rule: A body fault reaches the same state by the same pass: an
 //!   exception that escapes the body out of `MoveNext()` ... is the frame's
-//!   **completion** — the pending cleanup actions active at the throw run in
+//!   completion — the pending cleanup actions active at the throw run in
 //!   the unwind in reverse order of establishment ..., the frame's
 //!   undischarged `owned` and move-only parameters after them (§29.8), and the
 //!   machine is completed before the exception reaches the consumer; a later

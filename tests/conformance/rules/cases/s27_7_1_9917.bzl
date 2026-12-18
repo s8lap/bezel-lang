@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 27.7.1
 //! title: an awaited fresh closure in a while condition differs from a local lambda each time, 200x
-//! rule: A **lambda** (closure) value equals only itself — reference equality on the closure instance.
+//! rule: A lambda (closure) value equals only itself — reference equality on the closure instance.
 //! cites: 27.7.1, 30.2, 28.9
 //! expect: run
 //! stdout: total=600

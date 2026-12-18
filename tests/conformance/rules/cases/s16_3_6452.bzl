@@ -4,7 +4,7 @@
 //! title: a uint step variable above int range steps a uint range through the
 //!   IEnumerable face
 //! rule: `Step` is independent of `T`'s range, so a step beyond that range is
-//!   **accepted at construction**
+//!   accepted at construction
 //! cites: 16.3
 //! expect: run
 //! stdout: [0,3000000000,]

@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 9.4
 //! title: an element store into a local copy of a record's inline-array field is legal
-//! rule: The rule keys on **where the store would land** — never on the chain's
+//! rule: The rule keys on where the store would land — never on the chain's
 //!   root or the statement's form —
 //! cites: 15.1.2
 //! expect: run

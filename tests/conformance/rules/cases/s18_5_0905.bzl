@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 18.5
 //! title: a ToString that throws in an interpolation hole in an iterator reaches the consuming for loop
-//! rule: A hole *without* a format spec formats via the value's ordinary `ToString()`
+//! rule: A hole without a format spec formats via the value's ordinary `ToString()`
 //! cites: 18.5, 8.5
 //! expect: run
 //! output: got=30 caught=30

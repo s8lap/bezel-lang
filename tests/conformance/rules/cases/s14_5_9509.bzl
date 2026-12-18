@@ -3,8 +3,8 @@
 //! section: 14.5
 //! title: a target-bound parameter checked against an argument-bound sibling:
 //!   conforming
-//! rule: A type parameter still unbound is bound from the call's **target
-//!   type**, where the call site has one
+//! rule: A type parameter still unbound is bound from the call's target
+//!   type, where the call site has one
 //! cites: 14.5, 14.2
 //! expect: run
 //! stdout: True

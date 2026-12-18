@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 30.6
 //! title: the closed target return slot, not the body alone, picks Task<C> over OwningTask<C>
-//! rule: (2) Otherwise a **closed target return slot** names it ... a fresh
+//! rule: (2) Otherwise a closed target return slot names it ... a fresh
 //!   owned class result is admitted under either `Task<C>` (Pattern A, kind 1
 //!   — the task owns the result) or `OwningTask<C>` (Pattern B), so the target
 //!   decides between them. ... a closed head binds nothing, so reading it is

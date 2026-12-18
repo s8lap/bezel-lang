@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 15.4
 //! title: a Task-family call result at Set.TryAdd bound by var is a compile error
-//! rule: a `new` expression, a collection literal, an `owned`-returning call result, a `move` result, or a **`Task`-family call result**
+//! rule: a `new` expression, a collection literal, an `owned`-returning call result, a `move` result, or a `Task`-family call result
 //! cites: 28.11
 //! expect: reject
 //! diagnostic: fresh-store

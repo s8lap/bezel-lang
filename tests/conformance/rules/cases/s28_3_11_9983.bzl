@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3.11
 //! title: a destructor's for-in over Last() of a Select iterates the last element
-//! rule: Such a temporary is disposed at the **end of the full expression** in which it is produced
+//! rule: Such a temporary is disposed at the end of the full expression in which it is produced
 //! cites: 28.3.11, 29.2, 28.9
 //! expect: run
 //! output: cccD

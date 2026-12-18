@@ -3,7 +3,7 @@
 //! section: 22.16
 //! title: with two contract roots the effective requires is the disjunction
 //!   of the roots' clauses
-//! rule: effective `requires` = the **disjunction over roots** of each
+//! rule: effective `requires` = the disjunction over roots of each
 //!   root's clause conjunction ... `requires` evaluation short-circuits at
 //!   the first satisfied root; if none is satisfied the violation names
 //!   every root's failed clause set.

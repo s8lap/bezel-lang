@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 30.12
 //! title: a mutable static of a data-owning lock type is rejected
-//! rule: They are deliberately not in rule 2's form-(i) set: a *mutable* static
+//! rule: They are deliberately not in rule 2's form-(i) set: a mutable static
 //!   of a lock type remains rejected
 //! cites: 30.12, 22.12
 //! expect: reject

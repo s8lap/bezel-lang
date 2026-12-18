@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.6
 //! title: disposing a static owned field from its declaring type is rejected
-//! rule: `Dispose()` or a direct `DisposeAsync()` call through a **borrow** is a
+//! rule: `Dispose()` or a direct `DisposeAsync()` call through a borrow is a
 //!   compile error. The borrow receivers: ... a `static owned` field read (a
 //!   borrow of K2's always-live source, which only §22.13's exit pass disposes
 //!   — K9.4)

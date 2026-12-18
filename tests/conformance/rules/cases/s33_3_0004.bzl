@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 33.3
 //! title: Environment.Exit does not dispose an owned parameter of a live frame
-//! rule: **The calling thread's stack is not unwound:** no `finally` block of any
+//! rule: The calling thread's stack is not unwound: no `finally` block of any
 //!   live frame runs, no `using var`, owned local, `owned` parameter or unbound
 //!   owned temporary of any live frame is disposed
 //! cites: 33.3, 28.3

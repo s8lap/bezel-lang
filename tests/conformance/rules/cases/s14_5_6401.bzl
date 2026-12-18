@@ -3,7 +3,7 @@
 //! section: 14.5
 //! title: a generic method's K left free by a null-bodied lambda is completed from a
 //!   nullable local target
-//! rule: A type parameter still unbound is bound from the call's **target type**,
+//! rule: A type parameter still unbound is bound from the call's target type,
 //!   where the call site has one, by unifying the method's declared return type
 //!   — current bindings applied — against the target;
 //! cites: 14.5

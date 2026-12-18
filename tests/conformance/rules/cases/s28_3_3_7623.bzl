@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3.3
 //! title: a nullable owned local reassigned after a move displaces nothing; both values are disposed
-//! rule: A **moved-from** LHS is an owned-state LHS holding no live value: it requires an owned RHS and displaces nothing
+//! rule: A moved-from LHS is an owned-state LHS holding no live value: it requires an owned RHS and displaces nothing
 //! cites: 28.3.3, 28.3.10
 //! expect: run
 //! output: 600

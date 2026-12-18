@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 14.2
 //! title: a restated bound naming the class's own type parameter is not the inherited set
-//! rule: A **differing** clause — added, removed, narrowed, or widened relative to the inherited set — is a compile error naming the inherited constraints
+//! rule: A differing clause — added, removed, narrowed, or widened relative to the inherited set — is a compile error naming the inherited constraints
 //! cites: 14.2
 //! expect: reject
 //! diagnostic: clause

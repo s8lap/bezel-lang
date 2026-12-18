@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 30.12
 //! title: a LockGuard is not sendable and cannot be a channel element
-//! rule: Guards are domain-bound and **not sendable**, like `Lock` and
+//! rule: Guards are domain-bound and not sendable, like `Lock` and
 //!   `SemaphoreToken`.
 //! cites: 30.12, 30.15, 30.14
 //! expect: reject

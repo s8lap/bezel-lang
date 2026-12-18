@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.11
 //! title: a borrow stored through an alias of a scope-bound builtin local is rejected
-//! rule: a borrow of a **scope-bound binding**
+//! rule: a borrow of a scope-bound binding
 //! cites: 28.11, 28.3
 //! expect: reject
 //! diagnostic: outlive

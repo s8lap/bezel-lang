@@ -3,7 +3,7 @@
 //! section: 28.6
 //! title: a static field read in an owned field initializer is rejected despite another class's owned
 //!   param
-//! rule: A **borrow** stored into an owned location — an `owned` field, an owning-collection slot, or
+//! rule: A borrow stored into an owned location — an `owned` field, an owning-collection slot, or
 //!   an owned-state binding
 //! cites: 28.6, 28.5, 28.3.4
 //! expect: reject

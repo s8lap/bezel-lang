@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 32.8
 //! title: a lambda that declares the env position as a parameter does not fit the env-stripped callback type
-//! rule: The Bezel-visible surface: `sqlite3_exec` above is a **four-argument**
+//! rule: The Bezel-visible surface: `sqlite3_exec` above is a four-argument
 //!   method whose `cb` parameter has type `(int, Ptr<IntPtr>, Ptr<IntPtr>) -> int`;
 //!   `qsort_r` is a four-argument method whose `compar` has type
 //!   `(IntPtr, IntPtr) -> int`.

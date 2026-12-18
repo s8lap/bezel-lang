@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.12
 //! title: a DisposeAsync level whose only destructor is inherited draws the no-destructor warning
-//! rule: A class is **without a synchronous fallback** when any level of its
+//! rule: A class is without a synchronous fallback when any level of its
 //!   chain declares or overrides a non-`abstract` `DisposeAsync` and declares
 //!   no destructor of its own ... The compiler emits a warning at such a
 //!   level's declaration — a class that declares or overrides a

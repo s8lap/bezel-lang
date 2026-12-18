@@ -3,7 +3,7 @@
 //! section: 28.3.1
 //! title: an outer task disposed in a loop body is maybe-consumed at the back
 //!   edge and rejected
-//! rule: owned ⊓ explicitly-disposed = **maybe-consumed** — unreadable after
+//! rule: owned ⊓ explicitly-disposed = maybe-consumed — unreadable after
 //!   the join, no flow around a back edge into a use
 //! cites: 28.3.1, 28.2
 //! expect: reject

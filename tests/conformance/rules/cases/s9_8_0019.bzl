@@ -2,8 +2,8 @@
 //! doc: spec
 //! section: 9.8
 //! title: a missing or duplicate field raises SerializationException even under a lenient deserializer
-//! rule: A **missing** required component (one neither present nor
-//!   `serialized optional`), a **duplicate** field name, a type mismatch, or a
+//! rule: A missing required component (one neither present nor
+//!   `serialized optional`), a duplicate field name, a type mismatch, or a
 //!   name not matching any enum constant raises `SerializationException`
 //!   unconditionally — these are structural faults in the input regardless of
 //!   policy.

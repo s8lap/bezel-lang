@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3.6
 //! title: a nullable IEnumerable parameter returned under an unmarked nullable return is rejected
-//! rule: Returning a **borrow** — a bare field or property read, a plain parameter, a captured binding —
+//! rule: Returning a borrow — a bare field or property read, a plain parameter, a captured binding —
 //!   is a compile error
 //! cites: 28.3.6, 28.3.5
 //! expect: reject

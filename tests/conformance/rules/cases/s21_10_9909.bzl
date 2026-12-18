@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 21.10
 //! title: a method-local body-only record that declares no constructor admits no new T(args)
-//! rule: The local type is an **ordinary nominal record or enum** — every §9
+//! rule: The local type is an ordinary nominal record or enum — every §9
 //!   (records) and §10 (enums) rule applies unchanged; the sole relaxation is
 //!   *where the declaration may appear*.
 //!   ... The rule is stated for the class kind: a record's construction surface is

@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 32.8
 //! title: the env slot is not a Bezel-visible argument, so passing it explicitly is an arity error
-//! rule: The Bezel-visible signature of the extern **omits** the `env` parameter, and
+//! rule: The Bezel-visible signature of the extern omits the `env` parameter, and
 //!   the callback's Bezel-visible function type omits the `env` position — the
 //!   programmer never sees, mints, or stores the environment address.
 //! cites: 32.8

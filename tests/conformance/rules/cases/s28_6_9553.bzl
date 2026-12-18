@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.6
 //! title: an `OwningArray<T>.First()` borrow stored into an `owned` field is rejected
-//! rule: A **borrow** stored into an owned location — an `owned` field, an owning-collection
+//! rule: A borrow stored into an owned location — an `owned` field, an owning-collection
 //!   slot, or an owned-state binding
 //! cites: 28.3.4, 28.3.5, 2.16
 //! expect: reject

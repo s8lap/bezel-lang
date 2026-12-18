@@ -3,7 +3,7 @@
 //! section: 19.2
 //! title: a statement-position `case` admits a direct statement as its arm body
 //! rule: - **A single statement** (e.g. `=> _x := y;`, `=> return;`, `=> throw new
-//!   ArgumentException("nope");`). Valid in *statement-position* `case` only.
+//!   ArgumentException("nope");`). Valid in statement-position `case` only.
 //!   The statement's terminating `;` ends the arm body, and the arm separator
 //!   `,` follows.
 //! cites: 19.2, A.6, A.7

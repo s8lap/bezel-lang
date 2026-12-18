@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 22.5
 //! title: the radix forms of Parse and TryParse evaluate their arguments left to right
-//! rule: A call's **supplied** argument expressions are evaluated in **call-site textual order** — left to right as written
+//! rule: A call's supplied argument expressions are evaluated in call-site textual order — left to right as written
 //! cites: 9.1
 //! expect: run
 //! output: F

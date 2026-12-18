@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.14
 //! title: an expression body returning a closure that captures call-bounded `q` is rejected
-//! rule: A function-typed parameter *without* `scoped` is **call-bounded**: the callee may invoke the
+//! rule: A function-typed parameter without `scoped` is call-bounded: the callee may invoke the
 //!   callback during the call but may not retain it past the call
 //! cites: 28.14
 //! expect: reject

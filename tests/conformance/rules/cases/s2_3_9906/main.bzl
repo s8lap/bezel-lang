@@ -3,7 +3,7 @@
 //! section: 2.3
 //! title: a qualified imported FrozenArray<T> keeps its own writable indexer
 //! rule: a same-named public exported by an explicitly imported module does not shadow it but makes the
-//!   bare name **ambiguous** in that file
+//!   bare name ambiguous in that file
 //! cites: 2.3, 2.2, 2.7
 //! expect: run
 //! stdout: 3

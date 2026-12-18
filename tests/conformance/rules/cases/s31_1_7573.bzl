@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 31.1
 //! title: a throw of a borrow bound in an enclosing if block from a nested lambda is rejected
-//! rule: so a *borrowed* class reference is not a valid operand
+//! rule: so a borrowed class reference is not a valid operand
 //! cites: 31.1
 //! expect: reject
 //! diagnostic: must be an OWNED exception

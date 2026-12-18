@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 8.5
 //! title: ToString on a deserializer called through a captured lambda has a positive length
-//! rule: For classes: the type's **qualified name**
+//! rule: For classes: the type's qualified name
 //! cites: 8.1, 8.5, 27.5, 28.9
 //! expect: run
 //! stdout: True

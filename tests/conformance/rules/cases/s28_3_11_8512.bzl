@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3.11
 //! title: an owning-choice receiver temporary is disposed once, at the end of the full expression
-//! rule: Such a temporary is disposed at the **end of the full expression** in which it is
+//! rule: Such a temporary is disposed at the end of the full expression in which it is
 //!   produced, after every use of it within that expression has completed
 //! cites: 28.3.11, 28.3
 //! expect: run

@@ -3,7 +3,7 @@
 //! section: 28.3.9
 //! title: a closure called in a `yield return` after the move of its owner is rejected, nested
 //!   iterator
-//! rule: A borrow is *live* at a consume site when some path from the site reaches a later use of
+//! rule: A borrow is live at a consume site when some path from the site reaches a later use of
 //!   it
 //! cites: 28.3.9, 28.3
 //! expect: reject

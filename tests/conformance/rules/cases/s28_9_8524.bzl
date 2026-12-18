@@ -3,7 +3,7 @@
 //! section: 28.9
 //! title: a capturing closure kept in two Object fields stays valid in the second after the first
 //!   holder dies
-//! rule: Runtime management governs the *function value itself* — the heap-allocated closure
+//! rule: Runtime management governs the function value itself — the heap-allocated closure
 //!   object that backs it
 //! cites: 28.9, 27.5
 //! expect: run

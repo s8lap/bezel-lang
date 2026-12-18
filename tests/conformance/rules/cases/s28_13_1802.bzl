@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.13
 //! title: a TryUpgrade result moved into an owned parameter is released exactly once by the callee
-//! rule: **`TryUpgrade(): owned Shared<T>?`** atomically produces a new strong
+//! rule: `TryUpgrade(): owned Shared<T>?` atomically produces a new strong
 //!   handle if the value is still alive, and `null` otherwise
 //! cites: 2.16
 //! expect: run

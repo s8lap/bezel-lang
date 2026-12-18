@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 22.6
 //! title: a member applicable without filling a default beats the defaulted one in the same block
-//! rule: a candidate applicable **without filling any default** is preferred over a candidate that fills one or more
+//! rule: a candidate applicable without filling any default is preferred over a candidate that fills one or more
 //! cites: 22.5, 22.6, 26.5.1
 //! expect: run
 //! output: 15

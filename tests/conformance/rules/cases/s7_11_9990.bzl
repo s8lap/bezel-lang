@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 7.11
 //! title: a parameter narrowed by an enclosing null test is a non-nullable if-expression branch
-//! rule: The rule reads the operand's **static** type, so an operand that [§7.4](#sec-member-access-on-nullable-values) has narrowed non-null is a non-nullable operand
+//! rule: The rule reads the operand's static type, so an operand that [§7.4](#sec-member-access-on-nullable-values) has narrowed non-null is a non-nullable operand
 //! cites: 7.11, 7.4, 20
 //! expect: run
 //! stdout: 4

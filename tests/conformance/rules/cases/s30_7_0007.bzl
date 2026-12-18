@@ -2,9 +2,9 @@
 //! doc: spec
 //! section: 30.7
 //! title: an await using var whose class has only an inherited destructor may not cross a yield
-//! rule: For a class **without a synchronous fallback** — some level of its
+//! rule: For a class without a synchronous fallback — some level of its
 //!   chain declares or overrides a non-`abstract` `DisposeAsync` and declares
-//!   **no destructor** of its own, a destructor it only inherits being a base
+//!   no destructor of its own, a destructor it only inherits being a base
 //!   level's cleanup ... An `await using var` whose static type is such a
 //!   class ... therefore **may not be live across a `yield return`** in an
 //!   async iterator: a compile error at the yield.

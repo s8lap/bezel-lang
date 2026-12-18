@@ -3,7 +3,7 @@
 //! section: 26.5
 //! title: reading the Count property on sorted collections still resolves
 //!   to the instance member
-//! rule: If `x`'s declared type (or any base type) *declares* any instance
+//! rule: If `x`'s declared type (or any base type) declares any instance
 //!   member named `Foo`
 //! cites: 5, 26.5
 //! expect: run

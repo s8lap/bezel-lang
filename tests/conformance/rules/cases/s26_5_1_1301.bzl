@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 26.5.1
 //! title: stdlib Sum over INumber<T> is filtered at a notnull-bounded T, so the Object extension answers
-//! rule: A `where` clause is an *applicability* filter, never a ranking signal.
+//! rule: A `where` clause is an applicability filter, never a ranking signal.
 //! cites: 26.5, 14.2
 //! expect: run
 //! output: 4040

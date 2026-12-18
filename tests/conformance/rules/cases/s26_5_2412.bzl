@@ -3,7 +3,7 @@
 //! section: 26.5
 //! title: For an interface element reaching IComparable<T> the stdlib Min()/Max()
 //!   beats extension Object
-//! rule: An extension on E1 is **more specific** than one on E2 when E1 is a
+//! rule: An extension on E1 is more specific than one on E2 when E1 is a
 //!   subtype of E2 and E2 is not a subtype of E1.
 //! cites: 26.5, 14.2
 //! expect: run

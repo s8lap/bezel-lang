@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 26.5.1
 //! title: an Array<int> receiver satisfies an INumber filter, so the Array block outranks IEnumerable
-//! rule: A `where` clause is an *applicability* filter, never a ranking signal.
+//! rule: A `where` clause is an applicability filter, never a ranking signal.
 //! cites: 26.5.1, 26.5, 14.2
 //! expect: run
 //! stdout: array-number

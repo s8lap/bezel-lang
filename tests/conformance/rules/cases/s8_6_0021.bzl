@@ -4,7 +4,7 @@
 //! title: an int passed where an Object formal is expected is boxed and its
 //!   box renders the int
 //! rule: When a value type is used where `Object` (or an interface
-//!   implemented by the value type) is expected, the value is **boxed**: a
+//!   implemented by the value type) is expected, the value is boxed: a
 //!   heap-allocated wrapper holds the value. ... A boxed receiver's
 //!   rendering borrows the box's payload for the call, exactly as an
 //!   unboxed receiver's borrows the value

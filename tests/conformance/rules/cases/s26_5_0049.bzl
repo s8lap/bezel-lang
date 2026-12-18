@@ -3,7 +3,7 @@
 //! section: 26.5
 //! title: the most specific extension head wins over a base-class head for Task<T> and OwningTask<T>
 //!   receivers
-//! rule: An extension on E1 is **more specific** than one on E2 when E1 is a subtype of E2 and E2 is
+//! rule: An extension on E1 is more specific than one on E2 when E1 is a subtype of E2 and E2 is
 //!   not a subtype of E1.
 //! cites: 26.5, 30.3
 //! expect: run

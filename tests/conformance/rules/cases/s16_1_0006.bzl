@@ -3,7 +3,7 @@
 //! section: 16.1
 //! title: a range literal at a declared Range<int> or Range<char> local is
 //!   the range its endpoints give
-//! rule: takes its `T` from its **position** where the position supplies an
+//! rule: takes its `T` from its position where the position supplies an
 //!   integer type or `char`: a declared `Range<T>` location (`var r:
 //!   Range<long> := 0..10;`, a `Range<T>` field, parameter or return, an
 //!   argument at a `Range<T>` parameter) ... The literal is read as a

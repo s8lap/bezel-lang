@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 12.7
 //! title: an `is` test narrows an `Object` carrier to a stdlib class
-//! rule: When the test succeeds and the tested expression is one of [§7.4](#sec-narrowing-applies-to-locals-only)'s narrowing carriers, the carrier is **flow-narrowed** to `T` within the controlled block:
+//! rule: When the test succeeds and the tested expression is one of [§7.4](#sec-narrowing-applies-to-locals-only)'s narrowing carriers, the carrier is flow-narrowed to `T` within the controlled block:
 //! cites: 12.7, 8.1, 5.1
 //! expect: run
 //! output: False

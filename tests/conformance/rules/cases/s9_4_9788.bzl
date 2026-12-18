@@ -3,7 +3,7 @@
 //! section: 9.4
 //! title: a member returning a fresh interpolation of the receiver component yields a string that
 //!   outlives it
-//! rule: `this` binds a **borrow of the receiver value**
+//! rule: `this` binds a borrow of the receiver value
 //! cites: 9.4, 28.9
 //! expect: run
 //! stdout: 213

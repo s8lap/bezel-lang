@@ -2,8 +2,8 @@
 //! doc: spec
 //! section: 28.14
 //! title: a scoped handler forwarded through an owned field of this is admitted
-//! rule: a call whose receiver is a **member chain** rooted at `this` or a local binding in which every
-//!   hop is an **`owned` field**
+//! rule: a call whose receiver is a member chain rooted at `this` or a local binding in which every
+//!   hop is an `owned` field
 //! cites: 28.14, 28.5
 //! expect: run
 //! stdout: 400

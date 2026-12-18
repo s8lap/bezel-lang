@@ -3,7 +3,7 @@
 //! section: 14.1
 //! title: an imported generic record with a nested generic-record component
 //!   is constructed
-//! rule: An **instantiation** of a generic declaration is the constructed
+//! rule: An instantiation of a generic declaration is the constructed
 //!   type or constructed member obtained by substituting type arguments for
 //!   its type parameters
 //! cites: 14.1, 5.1, 9.1, 2.8.3

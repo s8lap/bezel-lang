@@ -2,9 +2,9 @@
 //! doc: spec
 //! section: 26.5
 //! title: a declared CancellationTokenSource member wins over an Object extension of the same name
-//! rule: If `x`'s declared type (or any base type) *declares* any instance member named `Foo` —
+//! rule: If `x`'s declared type (or any base type) declares any instance member named `Foo` —
 //!   of any arity, applicability, or accessibility — instance resolution is committed and
-//!   extension blocks are **never consulted** for that name on that receiver.
+//!   extension blocks are never consulted for that name on that receiver.
 //! cites: 26.5
 //! expect: run
 //! stdout: True

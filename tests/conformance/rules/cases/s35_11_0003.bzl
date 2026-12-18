@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 35.11
 //! title: a generic choice at a borrow-bearing record payload is borrow-bearing and = is rejected
-//! rule: An *unmarked* bare-type-parameter payload is classification-neutral
+//! rule: An unmarked bare-type-parameter payload is classification-neutral
 //!   at a runtime-managed substitution and at a copyable value substitution
 //!   that carries no borrow ... and **borrow-carrying** at a class or
 //!   interface substitution and at a value substitution that holds borrows

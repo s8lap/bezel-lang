@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.6
 //! title: a method group over an owned field read outside its declaring class is rejected
-//! rule: `Dispose()` or a direct `DisposeAsync()` call through a **borrow** is a
+//! rule: `Dispose()` or a direct `DisposeAsync()` call through a borrow is a
 //!   compile error. The borrow receivers: ... an owned-field read outside the
 //!   declaring class (§28.6, v0.343). Every receiver-side rule of the call the
 //!   formation resolves as is read at the formation (§27.6, v0.343) — so forming

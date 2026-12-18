@@ -3,7 +3,7 @@
 //! section: 30.5
 //! title: a Pattern A kind-2 chained slot disposes the source task transitively, exactly once
 //! rule: 2. **`return await` over an owned Pattern A source — the chained
-//!   slot** ... ownership of the **source task** transfers into the outer
+//!   slot** ... ownership of the source task transfers into the outer
 //!   task's state ... and the outer destructor disposes the chained source
 //!   task, never the borrowed result directly. "Disposing the task disposes
 //!   the result" thereby holds *transitively*.

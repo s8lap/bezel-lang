@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 7.4
 //! title: a ReadOnlyStringSpan? mutable field is not narrowed by a null test on the field
-//! rule: Accessing a nullable *mutable* field without first copying it to a local is a compile error when
+//! rule: Accessing a nullable mutable field without first copying it to a local is a compile error when
 //!   the access requires non-null.
 //! cites: 7.4
 //! expect: reject

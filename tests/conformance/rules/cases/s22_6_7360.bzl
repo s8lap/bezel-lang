@@ -4,7 +4,7 @@
 //! title: a lambda whose body converts to both `() -> long` and `() ->
 //!   double` constructor slots is ambiguous
 //! rule: two candidates that both require an implicit conversion at the same
-//!   position are **equally ranked** there
+//!   position are equally ranked there
 //! cites: 5.1, 27.3
 //! expect: reject
 //! diagnostic: ambiguous

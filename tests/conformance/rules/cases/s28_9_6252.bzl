@@ -3,7 +3,7 @@
 //! section: 28.9
 //! title: a trivial-dispose declared type over a destructor-bearing
 //!   null-forgiving production is not exempt
-//! rule: a trivial-dispose *declared* type standing over a
+//! rule: a trivial-dispose declared type standing over a
 //!   destructor-bearing production
 //! cites: 28.9, 28.3
 //! expect: warn

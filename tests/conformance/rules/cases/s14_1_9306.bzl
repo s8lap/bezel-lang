@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 14.1
 //! title: a drained entry moved into a using local reads its string key and owned value at K = string
-//! rule: **Instantiation and its site.** An **instantiation** of a generic declaration is the constructed type or constructed member obtained by substituting type arguments for its type parameters
+//! rule: **Instantiation and its site.** An instantiation of a generic declaration is the constructed type or constructed member obtained by substituting type arguments for its type parameters
 //! cites: 14.1, 4.9, 28.9
 //! expect: run
 //! output: a199:x;

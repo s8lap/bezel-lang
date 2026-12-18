@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3
 //! title: a generic holder storing a borrowed parameter into an owning-dictionary slot is rejected
-//! rule: A **borrow** stored into an owned location — an `owned` field, an owning-collection slot, or an
+//! rule: A borrow stored into an owned location — an `owned` field, an owning-collection slot, or an
 //!   owned-state binding
 //! cites: 28.3.1
 //! expect: reject

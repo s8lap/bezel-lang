@@ -5,7 +5,7 @@
 //! rule: in an iterator returning a **borrowing** enumeration interface the
 //!   unmarked read is a **borrow** (nothing announces a kill) ... An
 //!   unmarked read of a named owned binding in the yield position of a
-//!   *borrowing* iterator ... is a re-borrow: the binding stays owned in
+//!   borrowing iterator ... is a re-borrow: the binding stays owned in
 //!   the frame.
 //! cites: 29.2
 //! expect: run

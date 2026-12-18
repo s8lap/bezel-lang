@@ -3,7 +3,7 @@
 //! section: 14.2
 //! title: the same equality implementation is admitted under where T hashable on the declaring interface
 //! rule: The diagnostic names the requirement and the remedies: a constraint
-//!   of this section on the **declaring** interface or base method, which
+//!   of this section on the declaring interface or base method, which
 //!   every implementation then inherits (`where T: hashable` for an equality
 //!   use ...).
 //! cites: 14.2, 9.2

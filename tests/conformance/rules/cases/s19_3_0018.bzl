@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 19.3
 //! title: the transfer marker on a named slot is rejected (the marked slot is retired)
-//! rule: A named slot **never transfers** ... `move` is not a slot spelling
+//! rule: A named slot never transfers ... `move` is not a slot spelling
 //!   (`Fetched(move response = var r)` is a compile error at the pattern naming
 //!   the positional form — retired v0.338)
 //! cites: 19.3, 35.5

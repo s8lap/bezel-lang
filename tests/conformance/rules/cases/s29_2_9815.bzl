@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 29.2
 //! title: `using var y := move x` over a `Drain()` iteration variable adopts the element
-//! rule: The iteration variable `x` is a **plain owned local**, not a `using var`.
+//! rule: The iteration variable `x` is a plain owned local, not a `using var`.
 //! cites: 29.2, 28.3.7, 28.3
 //! expect: run
 //! stdout: 3

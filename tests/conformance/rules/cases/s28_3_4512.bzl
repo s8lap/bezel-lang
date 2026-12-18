@@ -3,7 +3,7 @@
 //! section: 28.3
 //! title: a bound lazy query whose enumeration right is spent by Count in a hole draws
 //!   no must-use warning
-//! rule: 4. for a **bound lazy query**, the binding's **enumeration right is spent**
+//! rule: 4. for a bound lazy query, the binding's enumeration right is spent
 //!   at one of
 //! cites: 29.11
 //! expect: quiet

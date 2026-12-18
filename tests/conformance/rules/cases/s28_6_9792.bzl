@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.6
 //! title: an extension call with a plain-class return stored into an `owned` field is rejected
-//! rule: A **borrow** stored into an owned location — an `owned` field, an owning-collection slot, or an owned-state binding
+//! rule: A borrow stored into an owned location — an `owned` field, an owning-collection slot, or an owned-state binding
 //! cites: 28.6, 28.3.5
 //! expect: reject
 //! diagnostic: borrow cannot be stored

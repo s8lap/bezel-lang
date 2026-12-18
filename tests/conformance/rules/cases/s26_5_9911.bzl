@@ -3,7 +3,7 @@
 //! section: 26.5
 //! title: an own function-typed field Count and an own function-typed property First win over
 //!   extensions
-//! rule: instance resolution is committed and extension blocks are **never consulted** for that name on
+//! rule: instance resolution is committed and extension blocks are never consulted for that name on
 //!   that receiver
 //! cites: 26.5, 27.7
 //! expect: run

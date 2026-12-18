@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3.1
 //! title: an argument reading a binding after an earlier `[move p]` literal argument consumed it is rejected
-//! rule: **moved-from** — a later read is an error until reassigned
+//! rule: moved-from — a later read is an error until reassigned
 //! cites: 28.3.1, 22.5, 15.4
 //! expect: reject
 //! diagnostic: moved out

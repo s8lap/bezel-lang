@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 8.5
 //! title: a builder, an array and a positional record keep their own ToString renderings
-//! rule: For classes: the type's **qualified name**
+//! rule: For classes: the type's qualified name
 //! cites: 8.1, 8.5
 //! expect: run
 //! stdout: 600

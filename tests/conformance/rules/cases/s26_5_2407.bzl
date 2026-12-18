@@ -3,7 +3,7 @@
 //! section: 26.5
 //! title: A user extension Array<T> answers Min() on Array<Array<int>>; the stdlib
 //!   candidate is filtered
-//! rule: A `where` clause is an *applicability* filter, never a ranking signal.
+//! rule: A `where` clause is an applicability filter, never a ranking signal.
 //! cites: 26.5, 14.2
 //! expect: run
 //! output: 4242

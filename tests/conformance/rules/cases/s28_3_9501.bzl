@@ -3,7 +3,7 @@
 //! section: 28.3
 //! title: a borrowed owned-field source passed twice is still enumerated each time
 //! rule: the holder is not responsible for disposal; the reference is valid only for as long as some other
-//!   holder (the *source*) keeps the object alive
+//!   holder (the source) keeps the object alive
 //! cites: 28.3.1, 28.3.11, 28.5
 //! expect: run
 //! output: 1600

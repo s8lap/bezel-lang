@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 22.5
 //! title: an extension call that leaves the required parameter unbound is rejected
-//! rule: **Every parameter that declares no default must be bound**, positionally or by name
+//! rule: Every parameter that declares no default must be bound, positionally or by name
 //! cites: 22.5, 26.5, 22.6
 //! expect: reject
 //! diagnostic: takes 0 argument

@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 20
 //! title: a bare null branch makes the if expression nullable, so an int store is rejected
-//! rule: it target-types to the **nullable form** of the other branches' common type
+//! rule: it target-types to the nullable form of the other branches' common type
 //! cites: 20, 7.4
 //! expect: reject
 //! diagnostic: nullable

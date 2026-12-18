@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3.3
 //! title: an owned store into a captured local a lambda wrote through out is rejected
-//! rule: a **borrowed-state** LHS requires a borrow (or `null`) RHS
+//! rule: a borrowed-state LHS requires a borrow (or `null`) RHS
 //! cites: 27.5, 28.3.8
 //! expect: reject
 //! diagnostic: is in the BORROWED state

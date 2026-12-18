@@ -3,7 +3,7 @@
 //! section: 9.4
 //! title: a generic callee bound to an imported record calls a member reading the
 //!   receiver's string field
-//! rule: `this` binds a **borrow of the receiver value**.
+//! rule: `this` binds a borrow of the receiver value.
 //! cites: 9.4, 28.3, 2.8, 14.2
 //! expect: run
 //! output: 3

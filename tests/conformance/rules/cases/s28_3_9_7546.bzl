@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3.9
 //! title: moving an owned local after the closure over its alias is dead is admitted
-//! rule: A borrow is *live* at a consume site when some path from the site reaches a later use of it
+//! rule: A borrow is live at a consume site when some path from the site reaches a later use of it
 //! cites: 28.3.9, 28.3
 //! expect: run
 //! stdout: 9

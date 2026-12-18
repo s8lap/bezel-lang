@@ -3,7 +3,7 @@
 //! section: 28.8.1
 //! title: a catch guard may read the unmoved sibling parameter while another is moved in the try
 //! rule: The transfer of an `owned` argument completes when the call is
-//!   **entered**
+//!   entered
 //! cites: 31.2.1, 28.3.1
 //! expect: run
 //! stdout: 10

@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 11.6
 //! title: a nested type's where clause may name the nested type's own type parameter
-//! rule: The enclosing type's type parameters are therefore **not in scope** in a nested type's
+//! rule: The enclosing type's type parameters are therefore not in scope in a nested type's
 //!   declaration
 //! cites: 11.6, 14.2, A.3, 14.1
 //! expect: run

@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3.1
 //! title: named arguments written literal-first run in that order, so the read follows the consuming literal
-//! rule: **moved-from** — a later read is an error until reassigned
+//! rule: moved-from — a later read is an error until reassigned
 //! cites: 28.3.1, 22.5, 15.4
 //! expect: reject
 //! diagnostic: already moved out

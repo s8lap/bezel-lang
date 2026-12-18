@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 14.1
 //! title: partially bound, nested and two-parameter generic values stored in a dictionary read back
-//! rule: **Instantiation and its site.** An **instantiation** of a generic declaration is the constructed type or constructed member obtained by substituting type arguments for its type parameters
+//! rule: **Instantiation and its site.** An instantiation of a generic declaration is the constructed type or constructed member obtained by substituting type arguments for its type parameters
 //! cites: 14.1, 35.4
 //! expect: run
 //! output: 1008

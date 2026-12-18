@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 2.7
 //! title: a local named like a built-in head reads its instance property as member access
-//! rule: If it resolves to a *value* (a local, field, or property), the chain is member access.
+//! rule: If it resolves to a value (a local, field, or property), the chain is member access.
 //! cites: 2.7, 2.3, stdlib 3.1
 //! expect: run
 //! stdout: 4

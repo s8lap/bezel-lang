@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 26.7
 //! title: an extension may store a receiver-sourced child borrow into another object's field
-//! rule: borrows sourced from a parameter that is **not `owned`** — a plain or `scoped` parameter —
+//! rule: borrows sourced from a parameter that is not `owned` — a plain or `scoped` parameter —
 //!   or from the receiver are admissible; scope-bound locals and temporaries are rejected
 //! cites: 26.7, 28.3
 //! expect: run

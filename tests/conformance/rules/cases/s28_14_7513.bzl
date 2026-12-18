@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.14
 //! title: a scoped callback forwarded through two scoped parameters of this is stored once and still invoked
-//! rule: but only in `scoped` fields **of the bounding object itself** (below)
+//! rule: but only in `scoped` fields of the bounding object itself (below)
 //! cites: 28.14
 //! expect: run
 //! stdout: 21

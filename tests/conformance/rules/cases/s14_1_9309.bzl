@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 14.1
 //! title: a generic dictionary iterated by entry reads its string key and value; Remove finds copied keys
-//! rule: **Instantiation and its site.** An **instantiation** of a generic declaration is the constructed type or constructed member obtained by substituting type arguments for its type parameters
+//! rule: **Instantiation and its site.** An instantiation of a generic declaration is the constructed type or constructed member obtained by substituting type arguments for its type parameters
 //! cites: 14.1, 4.8
 //! expect: run
 //! output: a199=x;

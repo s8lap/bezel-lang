@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3.11
 //! title: an async body disposes an unbound owned chain-call result once across a throwing await
-//! rule: Such a temporary is disposed at the **end of the full expression** in which it is produced, after
+//! rule: Such a temporary is disposed at the end of the full expression in which it is produced, after
 //!   every use of it within that expression has completed
 //! cites: 28.3.11, 28.3.10, 30.2
 //! expect: run

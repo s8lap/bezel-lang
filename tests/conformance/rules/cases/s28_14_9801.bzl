@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.14
 //! title: A user Remove(scoped handler) that stores into a scoped field may invoke it later, 200x
-//! rule: but only in `scoped` fields **of the bounding object itself** (below)
+//! rule: but only in `scoped` fields of the bounding object itself (below)
 //! cites: 28.14, 28.9
 //! expect: run
 //! output: 200

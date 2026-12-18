@@ -4,7 +4,7 @@
 //! title: owned on a field of a value-classified choice is rejected
 //! rule: Only fields whose type is a **class type or an interface type** take
 //!   the `owned` field modifier as a marking of their own. On a field of
-//!   **owning-choice** type ... the modifier is **admitted-but-redundant**
+//!   **owning-choice** type ... the modifier is admitted-but-redundant
 //! cites: 28.5, 28.1, 35.4
 //! expect: reject
 //! diagnostic: owned

@@ -4,7 +4,7 @@
 //! title: two literal stores of owned locals into one owned field via a borrowed receiver are admitted
 //! rule: store into an `owned` field or owning-collection slot, including through a `set(owned)`
 //!   accessor ([§23.3](#sec-block-form-properties)) | none — the declared slot announces
-//!   (marker-free) | **moved-from** — a later read is an error until reassigned
+//!   (marker-free) | moved-from — a later read is an error until reassigned
 //! cites: 15.4, 28.3.1, 28.5
 //! expect: run
 //! stdout: 200

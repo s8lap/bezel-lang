@@ -3,7 +3,7 @@
 //! section: 28.3.9
 //! title: moving an owned Array local into an owned parameter while an alias is read afterwards is
 //!   rejected
-//! rule: Consuming an owned **binding** — a local or an `owned` parameter — while a live local borrow of
+//! rule: Consuming an owned binding — a local or an `owned` parameter — while a live local borrow of
 //!   its current value exists is a compile error
 //! cites: 28.3.9
 //! expect: reject

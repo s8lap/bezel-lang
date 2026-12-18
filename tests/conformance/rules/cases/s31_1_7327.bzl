@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 31.1
 //! title: `throw this` inside a lambda in an Exception subclass is rejected
-//! rule: so a *borrowed* class reference is not a valid operand
+//! rule: so a borrowed class reference is not a valid operand
 //! cites: 28.3
 //! expect: reject
 //! diagnostic: OWNED exception

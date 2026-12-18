@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 2.7
 //! title: a local named Console inside a generic method receives WriteLine at every instantiation
-//! rule: If it resolves to a *value* (a local, field, or property), the chain is member access.
+//! rule: If it resolves to a value (a local, field, or property), the chain is member access.
 //! cites: 2.7, 2.3
 //! expect: run
 //! output: USER:g

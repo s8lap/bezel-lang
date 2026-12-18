@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 22.5
 //! title: Path.Combine named arguments written in reverse order are still evaluated left to right
-//! rule: A call's **supplied** argument expressions are evaluated in **call-site textual order**
+//! rule: A call's supplied argument expressions are evaluated in call-site textual order
 //! cites: 22.5, 7.4
 //! expect: run
 //! output: eval y

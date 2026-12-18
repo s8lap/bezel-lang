@@ -3,7 +3,7 @@
 //! section: 28.3
 //! title: a lambda-local interface-typed owned binding is reassigned with
 //!   `move`
-//! rule: an **owned-state** LHS requires an owned RHS — a fresh producer, or
+//! rule: an owned-state LHS requires an owned RHS — a fresh producer, or
 //!   a named owned binding under the explicit transfer marker (`x := move
 //!   y;`)
 //! cites: 28.8.1

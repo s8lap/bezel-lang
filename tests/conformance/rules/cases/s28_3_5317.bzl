@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3
 //! title: an if-expression of an owned choice field and a fresh owning choice is rejected
-//! rule: owned ⊓ borrowed = **rejected** — no single state is correct, and demoting owned would silently
+//! rule: owned ⊓ borrowed = rejected — no single state is correct, and demoting owned would silently
 //!   drop an obligation
 //! cites: 20, 28.3.1, 28.3.4
 //! expect: reject

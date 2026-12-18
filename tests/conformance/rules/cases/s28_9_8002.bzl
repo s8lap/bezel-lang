@@ -3,7 +3,7 @@
 //! section: 28.9
 //! title: a record component stored through a dictionary index set 200 times sums the
 //!   closure results
-//! rule: Runtime management governs the *function value itself* — the heap-allocated closure
+//! rule: Runtime management governs the function value itself — the heap-allocated closure
 //!   object that backs it
 //! cites: 28.9, 9.1, 27.5
 //! expect: run

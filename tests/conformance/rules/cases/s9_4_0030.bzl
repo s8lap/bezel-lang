@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 9.4
 //! title: A lambda in a record constructor that stores the instance property is rejected
-//! rule: **Constructor bodies are not receiver positions**
+//! rule: Constructor bodies are not receiver positions
 //! cites: 9.4, 22.8
 //! expect: reject
 //! diagnostic: receiver's own storage

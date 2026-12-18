@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 30.11
 //! title: returning (tcs.Task)! out of the scope of a using var source is rejected
-//! rule: returning `tcs.Task` *itself* out of the scope is the return of a borrow sourced at a
+//! rule: returning `tcs.Task` itself out of the scope is the return of a borrow sourced at a
 //!   local with no source that outlives the call
 //! cites: 30.11, 17.8, 28.3
 //! expect: reject

@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3
 //! title: a capture-bearing lambda stored into a bare-T field at a function-type instantiation is rejected
-//! rule: A **set-erasing position** is ... a field (instance or static; not a
+//! rule: A set-erasing position is ... a field (instance or static; not a
 //!   `scoped` field ...), parameter, return slot, ... whose declared,
 //!   pre-substitution type ... is a bare type parameter, at an instantiation
 //!   substituting a function type or `Object`, nullable or not, for it — ...

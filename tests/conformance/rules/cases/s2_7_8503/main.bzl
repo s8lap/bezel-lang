@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 2.7
 //! title: an import alias qualifies a public declaration of the aliased module
-//! rule: The alias is an additional *qualifier*, not a rename
+//! rule: The alias is an additional qualifier, not a rename
 //! cites: 2.2, 2.7
 //! expect: run
 //! stdout: 7

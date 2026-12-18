@@ -3,9 +3,9 @@
 //! section: 9.8
 //! title: a camelCase constructor parameter binds its PascalCase component on Deserialize
 //! rule: Where a synthesized `Deserialize` constructs by constructor call, it
-//!   uses the *unique* constructor whose parameter list binds exactly the
+//!   uses the unique constructor whose parameter list binds exactly the
 //!   components to be bound, matched by name — order-insensitive and compared
-//!   **case-insensitively**, so the conventional camelCase constructor
+//!   case-insensitively, so the conventional camelCase constructor
 //!   parameter matches its PascalCase component
 //! cites: 9.8
 //! expect: run

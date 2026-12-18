@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3
 //! title: a ?? of a borrowed parameter and a fresh value under an owned return is rejected
-//! rule: borrowed ⊓ borrowed = **borrowed** with the union of sources; mixed = **rejected** —
+//! rule: borrowed ⊓ borrowed = borrowed with the union of sources; mixed = rejected —
 //!   equalize the arms first
 //! cites: 28.3.4, 28.3.5
 //! expect: reject

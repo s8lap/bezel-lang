@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3
 //! title: a fresh owned StringBuilder in a short-circuited or conditional operand is produced only when run
-//! rule: Such a temporary is disposed at the **end of the full expression** in which it is produced, after every use of it within that expression has completed ... `and` and `or` short-circuit: the right operand is not evaluated if the result is determined by the left.
+//! rule: Such a temporary is disposed at the end of the full expression in which it is produced, after every use of it within that expression has completed ... `and` and `or` short-circuit: the right operand is not evaluated if the result is determined by the left.
 //! cites: 28.3, 17.2
 //! expect: run
 //! output: 603

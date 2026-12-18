@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 15.1
 //! title:ElementAtOrNull on a lazy Skip over inline-array elements is rejected
-//! rule:a standard-library member whose **signature** forms `T?` at a type parameter of its
+//! rule: a standard-library member whose signature forms `T?` at a type parameter of its
 //!   receiver type
 //! cites: 14.2
 //! expect: reject

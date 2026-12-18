@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.9
 //! title: a plain var local of a trivial-dispose class held across an await draws no diagnostic
-//! rule: No **must-use / auto-drop diagnostic** attaches to a trivial-dispose value.
+//! rule: No must-use / auto-drop diagnostic attaches to a trivial-dispose value.
 //! cites: 28.3.10, 30.1
 //! expect: quiet
 module Conf;

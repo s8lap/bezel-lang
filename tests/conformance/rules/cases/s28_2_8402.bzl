@@ -4,7 +4,7 @@
 //! title: a read of a lambda-body local is admitted when the discarding branch returns before
 //!   the join
 //! rule: at a join of an explicitly-disposed path with a still-owned path the variable is
-//!   **maybe-consumed** and a later use is a compile error
+//!   maybe-consumed and a later use is a compile error
 //! cites: 28.2, 17.13
 //! expect: run
 //! output: 0

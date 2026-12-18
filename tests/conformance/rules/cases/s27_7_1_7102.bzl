@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 27.7.1
 //! title: `Object.ReferenceEquals` over two separately-built lambdas with identical text is false
-//! rule: Two separately-constructed lambdas with identical source text are *not* equal
+//! rule: Two separately-constructed lambdas with identical source text are not equal
 //! cites: 8.1, 22.12
 //! expect: run
 //! stdout: False

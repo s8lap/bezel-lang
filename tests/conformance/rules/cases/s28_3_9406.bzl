@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3
 //! title: a lambda that writes `out` into a captured record local is admitted
-//! rule: Mutation of captured **plain** (borrowed- or value-state) locals is unaffected
+//! rule: Mutation of captured plain (borrowed- or value-state) locals is unaffected
 //! cites: 28.3, 27.5
 //! expect: run
 //! output: 4

@@ -3,7 +3,7 @@
 //! section: 8.5
 //! title: a choice's $"{this}" in an async lambda of its own method renders the case form, head unqualified
 //! rule: `"TypeName.CaseName(field1: value1, …)"`, and `"TypeName.CaseName"` for a payload-free
-//!   case — with the head **unqualified**
+//!   case — with the head unqualified
 //! cites: 35.7, 27.5
 //! expect: run
 //! output: o O.Some(v: 3)

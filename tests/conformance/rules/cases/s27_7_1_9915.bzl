@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 27.7.1
 //! title: two awaited operands: one stored closure awaited on both sides is equal, fresh ones are not
-//! rule: A **lambda** (closure) value equals only itself — reference equality on the closure instance.
+//! rule: A lambda (closure) value equals only itself — reference equality on the closure instance.
 //! cites: 27.7.1, 30.2, 28.9
 //! expect: run
 //! stdout: total=400

@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.9
 //! title: a closure produced three call levels deep and used directly or through a local, 200x
-//! rule: Runtime management governs the *function value itself*
+//! rule: Runtime management governs the function value itself
 //! cites: 28.9, 27.5, 27.6
 //! expect: run
 //! stdout: 1800

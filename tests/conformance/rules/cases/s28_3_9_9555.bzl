@@ -3,7 +3,7 @@
 //! section: 28.3.9
 //! title: the per-pass alias shape of the #8988 / #9678 repro is admitted when the alias is last
 //!   read first
-//! rule: A borrow is *live* at a consume site when some path from the site reaches a later use of
+//! rule: A borrow is live at a consume site when some path from the site reaches a later use of
 //!   it
 //! cites: 28.3, 28.11
 //! expect: run

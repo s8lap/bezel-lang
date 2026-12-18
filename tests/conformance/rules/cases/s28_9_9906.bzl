@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.9
 //! title: a generic swap helper returns the displaced closure and it stays callable
-//! rule: Runtime management governs the *function value itself*
+//! rule: Runtime management governs the function value itself
 //! cites: 28.9, 28.11, 14.1
 //! expect: run
 //! stdout: 2200

@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 15.1
 //! title: TryPop on a Stack of an inline array is rejected at the call
-//! rule: a standard-library member whose **signature** forms `T?` at a type
+//! rule: a standard-library member whose signature forms `T?` at a type
 //!   parameter of its receiver type ... the `*OrNull` tier (`FirstOrNull`)
 //!   and the `Try*(out item: T?)` family (`TryPop`, `TryReceive`) among them,
 //!   is a conditionally-admitted member where that type argument is an

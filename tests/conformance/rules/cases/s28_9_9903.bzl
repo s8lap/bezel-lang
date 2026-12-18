@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.9
 //! title: a field closure passed to a generic Box<T> constructor stays callable after the box is disposed
-//! rule: Runtime management governs the *function value itself*
+//! rule: Runtime management governs the function value itself
 //! cites: 28.9, 28.11, 14.1
 //! expect: run
 //! stdout: 603

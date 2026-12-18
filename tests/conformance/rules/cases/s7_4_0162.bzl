@@ -3,7 +3,7 @@
 //! section: 7.4
 //! title: a nullable function-typed mutable field tested against null is not invocable in the guarded
 //!   block
-//! rule: Accessing a nullable *mutable* field without first copying it to a local is a compile error when
+//! rule: Accessing a nullable mutable field without first copying it to a local is a compile error when
 //!   the access requires non-null.
 //! cites: 7.4
 //! expect: reject

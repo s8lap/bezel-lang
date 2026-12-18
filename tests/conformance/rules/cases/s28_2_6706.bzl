@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.2
 //! title: a kill in an early-return arm does not dominate the later use
-//! rule: on the same variable that dominates the use site on every path is a **compile error**
+//! rule: on the same variable that dominates the use site on every path is a compile error
 //! cites: 28.3
 //! expect: run
 //! stdout: 1

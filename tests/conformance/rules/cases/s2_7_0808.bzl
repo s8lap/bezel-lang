@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 2.7
 //! title: a user class named Encoding in the current module takes the bare name before the built-in Encoding
-//! rule: If `A` resolves to a *type*, the rest of the chain resolves against that type's members
+//! rule: If `A` resolves to a type, the rest of the chain resolves against that type's members
 //! cites: 2.7, 2.3
 //! expect: run
 //! stdout: UCLSENC

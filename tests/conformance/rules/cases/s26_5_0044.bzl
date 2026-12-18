@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 26.5
 //! title: a null-conditional call reaches an extension for an undeclared name, a member for a declared one
-//! rule: instance resolution is committed and extension blocks are **never consulted** for that name on that receiver ... `x?.M` returns null if `x` is null; otherwise it performs the access. The result type is always nullable
+//! rule: instance resolution is committed and extension blocks are never consulted for that name on that receiver ... `x?.M` returns null if `x` is null; otherwise it performs the access. The result type is always nullable
 //! cites: 26.5, 7.5
 //! expect: run
 //! output: True

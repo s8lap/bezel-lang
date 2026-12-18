@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 22.3
 //! title: a lambda that passes `out` to a captured local that is owned on one path is rejected
-//! rule: no location of **owned state** — an owned local or `owned` parameter, an `owned` field, an
+//! rule: no location of owned state — an owned local or `owned` parameter, an `owned` field, an
 //!   owning-collection or owning-inline-array slot
 //! cites: 28.3, 27.5
 //! expect: reject

@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 22.3
 //! title: a ref argument over a getter-only indexer of a type parameter's bound is rejected
-//! rule: A `ref` or `out` argument must be an **assignable storage location**
+//! rule: A `ref` or `out` argument must be an assignable storage location
 //! cites: 22.3, 14.2, 23.4
 //! expect: reject
 //! diagnostic: setter

@@ -3,7 +3,7 @@
 //! section: 31.1
 //! title: an inner lambda throws a borrowed parameter of the enclosing
 //!   method, two lambdas deep
-//! rule: so a *borrowed* class reference is not a valid operand
+//! rule: so a borrowed class reference is not a valid operand
 //! cites: 28.3
 //! expect: reject
 //! diagnostic: OWNED exception

@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 2.7
 //! title: a using variable named like the module reads as member access
-//! rule: If it resolves to a *value* (a local, field, or property), the chain is member access.
+//! rule: If it resolves to a value (a local, field, or property), the chain is member access.
 //! cites: 2.7
 //! expect: run
 //! output: q

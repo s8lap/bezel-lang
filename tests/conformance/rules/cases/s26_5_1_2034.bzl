@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 26.5.1
 //! title: two blocks with identical substituted heads and defaulted formals stay ambiguous
-//! rule: candidates with **identical substituted heads** never auto-rank
+//! rule: candidates with identical substituted heads never auto-rank
 //! cites: 26.5, 26.5.1, 22.6
 //! expect: reject
 //! diagnostic: ambiguous

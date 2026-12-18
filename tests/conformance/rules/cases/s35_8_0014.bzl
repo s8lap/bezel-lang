@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 35.8
 //! title: an owning choice that declares ToString is still not boxable: StringBuilder.Append(bx.W) is rejected
-//! rule: Owning** choices **cannot be boxed**
+//! rule: Owning** choices cannot be boxed
 //! cites: 35.8, 8.6
 //! expect: reject
 //! diagnostic: box

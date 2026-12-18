@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 31.4
 //! title: Exception.ToString renders every entry of the SupersededChain
-//! rule: and every entry of its **`SupersededChain`**, in that chain's order (earliest-superseded first), beside the causes rather than merged with them
+//! rule: and every entry of its `SupersededChain`, in that chain's order (earliest-superseded first), beside the causes rather than merged with them
 //! cites: 31.4, 31.1
 //! expect: run
 //! output: 1 1

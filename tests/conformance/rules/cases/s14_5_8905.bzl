@@ -3,7 +3,7 @@
 //! section: 14.5
 //! title: a constructor's lambdas are typed against the class's explicit
 //!   type arguments, in written order
-//! rule: Inference covers **method-level** type parameters only.
+//! rule: Inference covers method-level type parameters only.
 //! cites: 14.5, 22.7
 //! expect: run
 //! output: 31

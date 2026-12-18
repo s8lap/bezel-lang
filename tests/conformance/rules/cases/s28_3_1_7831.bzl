@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3.1
 //! title: a second ?? move of the same owned local after a conditional move is rejected
-//! rule: owned ⊓ moved-from and owned ⊓ explicitly-disposed = **maybe-consumed**
+//! rule: owned ⊓ moved-from and owned ⊓ explicitly-disposed = maybe-consumed
 //!   — unreadable after the join, no flow around a back edge into a use;
 //!   scope-end disposal per-path
 //! cites: 7.7, 28.3.1

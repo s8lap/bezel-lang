@@ -3,7 +3,7 @@
 //! section: 28.3.11
 //! title: a string read from an unbound owned object temporary in a lambda
 //!   survives its disposal
-//! rule: is disposed at the **end of the full expression** in which it is
+//! rule: is disposed at the end of the full expression in which it is
 //!   produced, after every use of it within that expression has completed
 //! cites: 28.3, 28.9, 22.2
 //! expect: run

@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 9.8
 //! title: a serialized rename on a choice case is admitted and names the discriminator
-//! rule: The `serialized` clause on a **case** admits the rename form only (a
+//! rule: The `serialized` clause on a case admits the rename form only (a
 //!   case is not omittable — the enum-constant rule);
 //! cites: 9.8, 35.1
 //! expect: run

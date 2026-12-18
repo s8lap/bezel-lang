@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 22.15
 //! title: reading the components of stdlib positional records is admitted in a pure body
-//! rule: an **auto-property getter** is pure (a backing-field read)
+//! rule: an auto-property getter is pure (a backing-field read)
 //! cites: 22.15, 9.1
 //! expect: run
 //! issue: 7453

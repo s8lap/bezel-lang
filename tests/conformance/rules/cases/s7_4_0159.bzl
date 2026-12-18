@@ -3,7 +3,7 @@
 //! section: 7.4
 //! title: check-then-use of a mutably captured nullable function local with no call between is accepted
 //! rule: Straight-line check-then-use of a captured local (`if x <> null then x.M(); end;` — no call
-//!   *between* the test and the use) remains accepted.
+//!   between the test and the use) remains accepted.
 //! cites: 27.5
 //! expect: run
 //! output: 2

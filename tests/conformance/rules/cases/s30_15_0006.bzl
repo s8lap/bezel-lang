@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 30.15
 //! title: a Send after Close() disposes the offered item before ChannelClosedException surfaces
-//! rule: **`Close()`** puts the channel in the same closed state — buffered
+//! rule: `Close()` puts the channel in the same closed state — buffered
 //!   items remain receivable, subsequent sends fault with
 //!   `ChannelClosedException` (disposing the offered item, the rule)
 //! cites: 30.15

@@ -3,7 +3,7 @@
 //! section: 14.2
 //! title: restating where R: IBox<R> for the interface set where S: IBox<U> at U := S is a
 //!   differing clause
-//! rule: A **differing** clause — added, removed, narrowed, or widened relative to the inherited
+//! rule: A differing clause — added, removed, narrowed, or widened relative to the inherited
 //!   set — is a compile error naming the inherited constraints
 //! cites: 14.2
 //! expect: reject

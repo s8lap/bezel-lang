@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 35.5
 //! title: an expression-position owning match with declining guards drops only the selected arm's bindings
-//! rule: ownership transfers into the selected arm's bindings **when an arm is selected**
+//! rule: ownership transfers into the selected arm's bindings when an arm is selected
 //! cites: 35.5, 28.3, 29.2
 //! expect: run
 //! output: N=201 Made=201 S=1203 C=0

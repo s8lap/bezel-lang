@@ -3,7 +3,7 @@
 //! section: 28.3.7
 //! title: an owned choice local declared inside a closure may be moved inside it
 //! rule: Inside a closure, a captured owned binding — an owned local or `owned` parameter of the
-//!   enclosing body — is uniformly in **borrow state**: reads borrow (the producers rows above)
+//!   enclosing body — is uniformly in borrow state: reads borrow (the producers rows above)
 //! cites: 28.3.7, 28.9, 15.3
 //! expect: run
 //! output: 200 200 1400

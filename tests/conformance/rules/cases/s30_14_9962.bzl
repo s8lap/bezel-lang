@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 30.14
 //! title: a record that nests a borrow-bearing record is itself borrow-bearing and not sendable
-//! rule: a **record** is sendable iff it is not borrow-bearing and every field's type is sendable
+//! rule: a record is sendable iff it is not borrow-bearing and every field's type is sendable
 //! cites: 30.14, 9.7
 //! expect: reject
 //! diagnostic: sendable

@@ -3,7 +3,7 @@
 //! section: 29.2
 //! title: an owned iteration variable moved inside a nested loop over a borrowing source is
 //!   accepted
-//! rule: The iteration variable `x` is a **plain owned local**, not a `using var`.
+//! rule: The iteration variable `x` is a plain owned local, not a `using var`.
 //! cites: 29.2, 28.3.7, 28.3
 //! expect: run
 //! stdout: 9

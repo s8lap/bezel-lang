@@ -3,7 +3,7 @@
 //! section: 28.9
 //! title: a function value read out of an Object field stays callable after the field is
 //!   overwritten
-//! rule: Runtime management governs the *function value itself* — the heap-allocated closure
+//! rule: Runtime management governs the function value itself — the heap-allocated closure
 //!   object that backs it
 //! cites: 28.9, 8.1
 //! expect: run

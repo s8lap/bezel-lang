@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3
 //! title: a lambda at a bare type parameter slot instantiated at a value type is admitted
-//! rule: Enforced **per instantiation category**
+//! rule: Enforced per instantiation category
 //! cites: 28.3, 3.6
 //! expect: run
 //! stdout: 42

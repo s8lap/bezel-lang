@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3
 //! title: an if-expression over two named owned Task locals is accepted as a borrowed meet
-//! rule: The **meet** of the arms' ownership states, identically to the `a ?? b` row above
+//! rule: The meet of the arms' ownership states, identically to the `a ?? b` row above
 //! cites: 30.3, 20
 //! expect: accept
 module Conf;

@@ -2,8 +2,8 @@
 //! doc: spec
 //! section: 26.5
 //! title: an extension ToArray over FrozenArray<int> is never consulted beside the declared instance ToArray
-//! rule: instance resolution is committed and extension blocks are **never
-//!   consulted** for that name on that receiver
+//! rule: instance resolution is committed and extension blocks are never
+//!   consulted for that name on that receiver
 //! cites: 4.19
 //! expect: run
 //! output: 3

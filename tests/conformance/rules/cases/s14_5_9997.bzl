@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 14.5
 //! title: a lambda return that disagrees with a type parameter already bound by an argument is rejected
-//! rule: All bindings a type parameter receives — across arguments, lambda returns, and the target — must be the **same type**.
+//! rule: All bindings a type parameter receives — across arguments, lambda returns, and the target — must be the same type.
 //! cites: 14.5
 //! expect: reject
 //! diagnostic: same type

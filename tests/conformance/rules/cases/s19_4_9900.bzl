@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 19.4
 //! title: a guarded case arm over function-typed elements, captured by a lambda
-//! rule: The first arm whose pattern matches *and* whose guard is true is selected.
+//! rule: The first arm whose pattern matches and whose guard is true is selected.
 //! cites: 19.4, 19.2, 27.5
 //! expect: run
 //! stdout: 703

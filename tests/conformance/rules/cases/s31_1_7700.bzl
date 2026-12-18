@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 31.1
 //! title: a conditional throw operand with a borrowed arm is rejected inside a closure
-//! rule: so a *borrowed* class reference is not a valid operand
+//! rule: so a borrowed class reference is not a valid operand
 //! cites: 28.3
 //! expect: reject
 //! diagnostic: owned exception

@@ -3,7 +3,7 @@
 //! section: 22.7
 //! title: a static constructor storing a closure over its local string
 //!   leaves it callable
-//! rule: A static constructor runs once before the type's **first use**
+//! rule: A static constructor runs once before the type's first use
 //! cites: 22.7, 27.5
 //! expect: run
 //! stdout: 1600

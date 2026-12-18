@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.11
 //! title: an Array<string?> holding a freshly built string element returns it intact
-//! rule: runtime-managed reference (`string`, function types, `Type`; [§28.9](#sec-runtime-managed-types) — no *declared* element type is a boxed value type, [§9.7](#sec-records-and-disposal), so an `Object` or interface element type is classified by the row below) | shared references | *(rejected at instantiation)*
+//! rule: runtime-managed reference (`string`, function types, `Type`; [§28.9](#sec-runtime-managed-types) — no declared element type is a boxed value type, [§9.7](#sec-records-and-disposal), so an `Object` or interface element type is classified by the row below) | shared references | (rejected at instantiation)
 //! cites: 28.11, 28.9, 3.6
 //! expect: run
 //! stdout: 890

@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 22.3
 //! title: a function-typed out formal left unassigned on one return path is rejected
-//! rule: The callee must assign every `out` parameter on every **normal-completion (return) path**
+//! rule: The callee must assign every `out` parameter on every normal-completion (return) path
 //! cites: 22.3, 7.9
 //! expect: reject
 //! diagnostic: not definitely assigned

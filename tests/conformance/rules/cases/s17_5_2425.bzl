@@ -4,7 +4,7 @@
 //! title: A null left operand over IList<string> is rejected (non-nullable Contains
 //!   parameter)
 //! rule: Where the selected `Contains` declares a non-nullable parameter, a
-//!   nullable left operand is a **compile error**
+//!   nullable left operand is a compile error
 //! cites: 17.5, 7.1
 //! expect: reject
 //! diagnostic: nullable

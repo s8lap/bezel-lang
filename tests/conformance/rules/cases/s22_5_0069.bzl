@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 22.5
 //! title: all constructor arguments are evaluated in written order before an out-of-range component raises
-//! rule: A call's **supplied** argument expressions are evaluated in **call-site textual order**
+//! rule: A call's supplied argument expressions are evaluated in call-site textual order
 //! cites: 22.5, 2.5
 //! expect: run
 //! output: y

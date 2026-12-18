@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 26.4
 //! title: a permuted extension head rejects the depth-2 result returned at the block's V
-//! rule: The binding rule applies at **any nesting depth** of the extended type's argument positions
+//! rule: The binding rule applies at any nesting depth of the extended type's argument positions
 //! cites: 5.1
 //! expect: reject
 //! diagnostic: convert

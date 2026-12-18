@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 8.5
 //! title: a class's $"{this}" in an async lambda of its method renders its qualified name, from a record
-//! rule: For classes: the type's **qualified name**
+//! rule: For classes: the type's qualified name
 //! cites: 18.5, 27.5
 //! expect: run
 //! output: b Conf.B

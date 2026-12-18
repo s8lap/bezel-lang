@@ -4,7 +4,7 @@
 //! title: a record declared in an imported module is boxed at a local
 //!   Object formal and renders its fields
 //! rule: When a value type is used where `Object` (or an interface
-//!   implemented by the value type) is expected, the value is **boxed**: a
+//!   implemented by the value type) is expected, the value is boxed: a
 //!   heap-allocated wrapper holds the value. ... The defaults above are
 //!   generated for every type of the applicable kind, wherever declared
 //! cites: 8.6, 8.5, 2.8.2

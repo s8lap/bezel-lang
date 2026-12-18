@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 30.5
 //! title: awarding an owned-field OwningTask through a borrow spends it, and a second award raises
-//! rule: When the operand is **borrowed** — ... an `owned` field read without
+//! rule: When the operand is borrowed — ... an `owned` field read without
 //!   `move`, ... — the await **spends** the task (§30.4: the first award,
 //!   whatever its outcome) and disposes **nothing** ... a field by the object's
 //!   cascade

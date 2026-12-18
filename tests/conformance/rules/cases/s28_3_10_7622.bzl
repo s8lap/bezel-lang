@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3.10
 //! title: a plain owned local of a getter body is disposed at the getter's scope end
-//! rule: When an owned local — or an `owned` parameter — reaches a *normal-exit* scope end without having reached a discharge point, and is not in moved-from state, it is disposed implicitly at that scope end
+//! rule: When an owned local — or an `owned` parameter — reaches a normal-exit scope end without having reached a discharge point, and is not in moved-from state, it is disposed implicitly at that scope end
 //! cites: 28.3.10
 //! expect: run
 //! output: 600

@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 29.11
 //! title: a terminal accessor over an iterator adopting an owned using var local draws the provenance warning
-//! rule: **adopting** — an unmarked read of a **name** denoting a binding the iterator's own frame **owns**: an owned local, a `using var` holding an owned value
+//! rule: adopting — an unmarked read of a name denoting a binding the iterator's own frame owns: an owned local, a `using var` holding an owned value
 //! cites: 29.11, 29.2
 //! expect: warn
 //! diagnostic: provenance

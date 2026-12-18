@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 26.4
 //! title: a permuted extension head reads a class member typed at the class's V as the block's K
-//! rule: The binding rule applies at **any nesting depth** of the extended type's argument positions
+//! rule: The binding rule applies at any nesting depth of the extended type's argument positions
 //! cites: 5.1
 //! expect: accept
 //! notes: Harvested from rev-c55 (#10145). Admitting twin of the paired reject.

@@ -3,7 +3,7 @@
 //! section: 31.1
 //! title: a lambda throws a borrowed exception parameter captured from the
 //!   enclosing method
-//! rule: so a *borrowed* class reference is not a valid operand
+//! rule: so a borrowed class reference is not a valid operand
 //! cites: 28.3
 //! expect: reject
 //! diagnostic: OWNED exception

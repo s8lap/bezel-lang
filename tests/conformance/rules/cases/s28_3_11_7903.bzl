@@ -3,7 +3,7 @@
 //! section: 28.3.11
 //! title: an owning-choice temporary passed to a callee that sometimes throws is disposed
 //!   exactly once
-//! rule: Such a temporary is disposed at the **end of the full expression** in which it is
+//! rule: Such a temporary is disposed at the end of the full expression in which it is
 //!   produced, after every use of it within that expression has completed
 //! cites: 28.3.11, 28.3.10
 //! expect: run

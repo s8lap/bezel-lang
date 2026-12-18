@@ -3,7 +3,7 @@
 //! section: 27.7.1
 //! title: an awaited closure next to a throwing awaited operand, on either side of =, is caught
 //!   cleanly, 200x
-//! rule: A **lambda** (closure) value equals only itself — reference equality on the closure instance.
+//! rule: A lambda (closure) value equals only itself — reference equality on the closure instance.
 //! cites: 27.7.1, 30.2, 28.9
 //! expect: run
 //! stdout: total=400

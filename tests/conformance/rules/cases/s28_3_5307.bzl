@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3
 //! title: an async owning-choice local in a loop body is disposed once per iteration whichever path moved it
-//! rule: owned ⊓ moved-from and owned ⊓ explicitly-disposed = **maybe-consumed** — unreadable after the
+//! rule: owned ⊓ moved-from and owned ⊓ explicitly-disposed = maybe-consumed — unreadable after the
 //!   join, no flow around a back edge into a use; scope-end disposal per-path;
 //! cites: 28.3.1, 30.1
 //! expect: run

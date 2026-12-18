@@ -3,7 +3,7 @@
 //! section: 22.3
 //! title: a ref argument over a type parameter's indexer reads once and writes back once
 //! rule: for `ref`, the getter is called once to produce the callee's slot value (for `out` no
-//!   getter call occurs); on **normal return** the setter is called once with the slot's
+//!   getter call occurs); on normal return the setter is called once with the slot's
 //!   final value.
 //! cites: 22.3, 14.2, 17.6
 //! expect: run

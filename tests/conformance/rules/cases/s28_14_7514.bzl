@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.14
 //! title: a scoped field is overwritten and then cleared, and the cleared field invokes nothing
-//! rule: **overwritten**, or **cleared**, but never read out as an escaping value
+//! rule: overwritten, or cleared, but never read out as an escaping value
 //! cites: 28.14
 //! expect: run
 //! stdout: -2

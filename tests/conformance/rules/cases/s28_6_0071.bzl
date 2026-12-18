@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.6
 //! title: a non-owned field read stored into an owned field is rejected
-//! rule: A **borrow** stored into an owned location — an `owned` field, an owning-collection slot,
+//! rule: A borrow stored into an owned location — an `owned` field, an owning-collection slot,
 //!   or an owned-state binding
 //! cites: 28.6, 28.5
 //! expect: reject

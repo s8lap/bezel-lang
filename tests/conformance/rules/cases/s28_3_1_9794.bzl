@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3.1
 //! title: moving the same binding twice inside one collection literal argument is rejected
-//! rule: **moved-from** — a later read is an error until reassigned
+//! rule: moved-from — a later read is an error until reassigned
 //! cites: 28.3.1, 22.3, 15.4
 //! expect: reject
 //! diagnostic: moved out

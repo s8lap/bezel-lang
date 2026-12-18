@@ -3,7 +3,7 @@
 //! section: 14.1
 //! title: a generic getter returning another getter of its class at the same type
 //!   argument yields it
-//! rule: An **instantiation** of a generic declaration is the constructed type or
+//! rule: An instantiation of a generic declaration is the constructed type or
 //!   constructed member obtained by substituting type arguments for its type
 //!   parameters
 //! cites: 14.1

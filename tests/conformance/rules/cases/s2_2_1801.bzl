@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 2.2
 //! title: a user class named FrozenArray shadows the standard-library one and its own ToArray is called
-//! rule: A declaration in the *current module* shadows any same-named import for
+//! rule: A declaration in the current module shadows any same-named import for
 //!   bare-name purposes
 //! cites: 26.5, 2.3
 //! expect: run

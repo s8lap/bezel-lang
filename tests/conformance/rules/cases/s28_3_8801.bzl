@@ -4,7 +4,7 @@
 //! title: a function-typed property read stored into a function-typed field
 //!   is admitted
 //! rule: A function value read from a field, a collection, a property or an
-//!   indexer, or **narrowed from `Object`**
+//!   indexer, or narrowed from `Object`
 //! cites: 28.3, 2.8.2
 //! expect: run
 //! stdout: 101

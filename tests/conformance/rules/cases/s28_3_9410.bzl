@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3
 //! title: a lambda with its own `ref` int parameter, called with a local, increments it
-//! rule: Mutation of captured **plain** (borrowed- or value-state) locals is unaffected
+//! rule: Mutation of captured plain (borrowed- or value-state) locals is unaffected
 //! cites: 28.3, 22.3
 //! expect: run
 //! output: 2

@@ -2,8 +2,8 @@
 //! doc: spec
 //! section: 28.15
 //! title: under the report mode, the same instance returned at its own carrier class reports nothing
-//! rule: An owned value whose source set is not empty may not reach an **owning
-//!   position whose declared type is not a carrier type**. ... an `owned` return
+//! rule: An owned value whose source set is not empty may not reach an owning
+//!   position whose declared type is not a carrier type. ... an `owned` return
 //!   slot ... — §28.15 *Owned erasure*; an interface is borrow-bearing if it
 //!   declares or inherits a store member (*The property*). An `owned` return of
 //!   an instance is admitted where every source is one the callers re-establish:

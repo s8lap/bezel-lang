@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 12.7
 //! title: an is test narrows an interface-typed local to the class so the call is admitted
-//! rule: the carrier is **flow-narrowed** to `T` within the controlled block
+//! rule: the carrier is flow-narrowed to `T` within the controlled block
 //! cites: 5.1, 7.4
 //! expect: run
 //! stdout: not an exception

@@ -3,7 +3,7 @@
 //! section: 8.5
 //! title: A user class named Lock keeps its own ToString override and a
 //!   sibling keeps the default
-//! rule: For classes: the type's **qualified name** — the
+//! rule: For classes: the type's qualified name — the
 //!   module-path-qualified rendering stdlib
 //! cites: 8.5, 8.3
 //! expect: run

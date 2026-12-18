@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.9
 //! title: a function-value argument nested inside an inner call that throws is caught cleanly, 200x
-//! rule: Runtime management governs the *function value itself*
+//! rule: Runtime management governs the function value itself
 //! cites: 28.9, 28.3, 27.5
 //! expect: run
 //! output: 200

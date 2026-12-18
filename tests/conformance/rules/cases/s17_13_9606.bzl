@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 17.13
 //! title: a returned string local whose result the caller discards does not disturb the next call
-//! rule: It is a *discard* — a sink that consumes or ignores a value without binding it.
+//! rule: It is a discard — a sink that consumes or ignores a value without binding it.
 //! cites: 17.13, 21.7, 28.9
 //! expect: run
 //! stdout: 700

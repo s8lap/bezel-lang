@@ -3,7 +3,7 @@
 //! section: 17.5
 //! title: A null left operand is admitted over IList<string?> (nullable Contains
 //!   parameter)
-//! rule: a nullable left operand is **admitted**
+//! rule: a nullable left operand is admitted
 //! cites: 17.5, 8.4
 //! expect: run
 //! output: True

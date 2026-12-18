@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.2
 //! title: a kill in a catch arm that rethrows does not dominate the use after the try
-//! rule: on the same variable that dominates the use site on every path is a **compile error**
+//! rule: on the same variable that dominates the use site on every path is a compile error
 //! cites: 28.3
 //! expect: run
 //! stdout: 1

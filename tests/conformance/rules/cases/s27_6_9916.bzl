@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 27.6
 //! title: a method reference passed directly as a call argument computes through it
-//! rule: A reference's **formed type** ([§12.7](#sec-type-tests-is-is-not-as) *Function-typed
+//! rule: A reference's formed type ([§12.7](#sec-type-tests-is-is-not-as) *Function-typed
 //!   targets*) is the callee's own signature read as a function type
 //! cites: 27.6, 2.5, 22.6
 //! expect: run

@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 27.7.1
 //! title: a Set of Object holds two evaluations of one static method reference as one element
-//! rule: A function value's `GetHashCode` **agrees with this equality** ...
+//! rule: A function value's `GetHashCode` agrees with this equality ...
 //!   The hash ... holds at `Object`, where a capture-free function value is
 //!   admitted ... and is an ordinary key: a `Set<Object>` holds two
 //!   evaluations of one static method's reference as one element

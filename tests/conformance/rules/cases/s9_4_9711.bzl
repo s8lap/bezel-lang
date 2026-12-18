@@ -3,7 +3,7 @@
 //! section: 9.4
 //! title: a member call on a by-value record parameter returns a fresh Substring of
 //!   the receiver's field
-//! rule: `this` binds a **borrow of the receiver value**.
+//! rule: `this` binds a borrow of the receiver value.
 //! cites: 9.4, 28.3
 //! expect: run
 //! output: [01]

@@ -3,7 +3,7 @@
 //! section: 14.5
 //! title: a class-level T fixed by the receiver's explicit type argument
 //!   closes a lambda position
-//! rule: Inference covers **method-level** type parameters only.
+//! rule: Inference covers method-level type parameters only.
 //! cites: 14.5, 14.1
 //! expect: run
 //! output: 7

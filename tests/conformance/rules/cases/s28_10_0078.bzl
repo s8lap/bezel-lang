@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.10
 //! title: a using var bound to a case of nested owned if/case arms disposes the selected collection
-//! rule: An expression whose arm-meet is **owned** — a `??`, an `if` expression, or an expression-position `case` over owned producers
+//! rule: An expression whose arm-meet is owned — a `??`, an `if` expression, or an expression-position `case` over owned producers
 //! cites: 28.10, 28.3, 19.2, 20
 //! expect: run
 //! issue: 8060

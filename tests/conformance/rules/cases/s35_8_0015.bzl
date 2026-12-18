@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 35.8
 //! title: an owning choice passed to StringBuilder.Append by named argument value is rejected
-//! rule: Owning** choices **cannot be boxed**
+//! rule: Owning** choices cannot be boxed
 //! cites: 35.8, 8.6
 //! expect: reject
 //! diagnostic: box

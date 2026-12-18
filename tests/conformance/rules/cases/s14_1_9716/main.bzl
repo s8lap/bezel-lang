@@ -3,7 +3,7 @@
 //! section: 14.1
 //! title: a getter inherited from an imported B<X> read through this in DG<X> at X
 //!   := string yields a string
-//! rule: An **instantiation** of a generic declaration is the constructed type or
+//! rule: An instantiation of a generic declaration is the constructed type or
 //!   constructed member obtained by substituting type arguments for its type
 //!   parameters
 //! cites: 14.1, 2.8

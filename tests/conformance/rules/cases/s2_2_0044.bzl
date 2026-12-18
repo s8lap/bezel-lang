@@ -3,7 +3,7 @@
 //! section: 2.2
 //! title: an alias-qualified name in type position that is no public type of the aliased module is an error
 //! rule: thereafter `Tx.Ledger` names that module's public `Ledger`. The alias is an additional
-//!   *qualifier*, not a rename
+//!   qualifier, not a rename
 //! cites: 2.2, 2.7
 //! expect: reject
 //! diagnostic: has no public type

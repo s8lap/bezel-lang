@@ -4,7 +4,7 @@
 //! title: a byte argument against bounds IA<long> and IA<int> is ambiguous because both need a
 //!   conversion
 //! rule: two candidates that both require an implicit conversion at the same position are
-//!   **equally ranked** there, regardless of which conversion each uses.
+//!   equally ranked there, regardless of which conversion each uses.
 //! cites: 22.6, 14.2, 5.1
 //! expect: reject
 //! diagnostic: ambiguous

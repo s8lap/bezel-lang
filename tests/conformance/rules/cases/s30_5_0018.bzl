@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 30.5
 //! title: a kind-2 chain over an owned parameter formed after outer disposal is disposed by the continuation
-//! rule: the `Dispose()` call attaches a **continuation** that runs at the
+//! rule: the `Dispose()` call attaches a continuation that runs at the
 //!   terminal state and disposes there whatever the frame delivers into the
 //!   task — ... the source task a kind-2 slot chains ... Every disposal the
 //!   task's teardown would have performed at or after settlement is performed

@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 2.7
 //! title: a local named DateTime holding a DateTime reads its instance property as member access
-//! rule: If it resolves to a *value* (a local, field, or property), the chain is member access.
+//! rule: If it resolves to a value (a local, field, or property), the chain is member access.
 //! cites: 2.7, 2.3, stdlib 2.5
 //! expect: run
 //! stdout: 2024

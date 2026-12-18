@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 18.5
 //! title: a ToString that throws inside nested interpolation holes propagates from both nesting depths
-//! rule: A hole *without* a format spec formats via the value's ordinary `ToString()`
+//! rule: A hole without a format spec formats via the value's ordinary `ToString()`
 //! cites: 18.5, 8.5
 //! expect: run
 //! output: caught=330

@@ -3,7 +3,7 @@
 //! section: 4.6
 //! title: a block-bodied generic lambda result at a nullable string substitution is read like any
 //!   string
-//! rule: An **instantiation** of a generic declaration is the constructed type or constructed member obtained by substituting type arguments for its type parameters
+//! rule: An instantiation of a generic declaration is the constructed type or constructed member obtained by substituting type arguments for its type parameters
 //! cites: 4.6, 28.9, 27.3
 //! expect: run
 //! stdout: 1090

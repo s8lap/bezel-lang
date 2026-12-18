@@ -3,7 +3,7 @@
 //! section: 9.4
 //! title: member calls that only read the receiver, directly and through a parameter, read the live
 //!   string
-//! rule: `this` binds a **borrow of the receiver value**
+//! rule: `this` binds a borrow of the receiver value
 //! cites: 9.4, 28.9
 //! expect: run
 //! stdout: 4580

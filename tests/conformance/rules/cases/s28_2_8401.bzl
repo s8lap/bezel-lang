@@ -3,7 +3,7 @@
 //! section: 28.2
 //! title: a read of a lambda-body local after a conditional discard of it is rejected
 //! rule: at a join of an explicitly-disposed path with a still-owned path the variable is
-//!   **maybe-consumed** and a later use is a compile error
+//!   maybe-consumed and a later use is a compile error
 //! cites: 28.2, 17.13
 //! expect: reject
 //! diagnostic: may have already been disposed

@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 26.5
 //! title: an extension block whose where clause INumber<long> applies to Array<long>
-//! rule: A `where` clause is an *applicability* filter, never a ranking signal.
+//! rule: A `where` clause is an applicability filter, never a ranking signal.
 //! cites: 26.5.1, 26.4, 14.2
 //! expect: run
 //! stdout: 1

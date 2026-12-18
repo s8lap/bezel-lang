@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 32.8
 //! title: a static method callback at a plain parameter is invoked and its result reaches native code
-//! rule: At a **plain** (un-`env`-paired) function-typed parameter, the callback must
+//! rule: At a plain (un-`env`-paired) function-typed parameter, the callback must
 //!   be a static method reference or a non-capturing lambda: both lower to a bare C
 //!   function pointer with no environment.
 //! cites: 32.8

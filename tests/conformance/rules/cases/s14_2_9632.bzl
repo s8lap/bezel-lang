@@ -3,7 +3,7 @@
 //! section: 14.2
 //! title: a clause restated differently from the set read through J<Num> inheriting I<V> is a
 //!   differing clause
-//! rule: A **differing** clause — added, removed, narrowed, or widened relative to the inherited
+//! rule: A differing clause — added, removed, narrowed, or widened relative to the inherited
 //!   set — is a compile error naming the inherited constraints
 //! cites: 14.2, 11.2
 //! expect: reject

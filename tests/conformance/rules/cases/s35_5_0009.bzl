@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 35.5
 //! title: a marked named slot in a borrowing match is rejected
-//! rule: A named slot **never transfers** ... `move` is not a slot spelling
+//! rule: A named slot never transfers ... `move` is not a slot spelling
 //!   (`Fetched(move response = var r)` is a compile error at the pattern
 //!   naming the positional form — retired v0.338)
 //! expect: reject

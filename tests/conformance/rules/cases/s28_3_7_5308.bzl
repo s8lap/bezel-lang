@@ -3,7 +3,7 @@
 //! section: 28.3.7
 //! title: a closure over a using var owned choice local may be invoked repeatedly
 //! rule: Inside a closure, a captured owned binding — an owned local or `owned` parameter of the
-//!   enclosing body — is uniformly in **borrow state**: reads borrow (the producers rows above)
+//!   enclosing body — is uniformly in borrow state: reads borrow (the producers rows above)
 //! cites: 28.3.7, 28.9, 28.10, 35.5
 //! expect: run
 //! output: 200 200 2800

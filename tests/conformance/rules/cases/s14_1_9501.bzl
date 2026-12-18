@@ -3,7 +3,7 @@
 //! section: 14.1
 //! title: simultaneous substitution into a generic record's components
 //!   constructs at swapped parameter names
-//! rule: An **instantiation** of a generic declaration is the constructed
+//! rule: An instantiation of a generic declaration is the constructed
 //!   type or constructed member obtained by substituting type arguments for
 //!   its type parameters
 //! cites: 14.1, 5.1, 9.1

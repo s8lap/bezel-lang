@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 7.4
 //! title: passing a narrowed ReadOnlyStringSpan? local as a ref argument invalidates its narrowing
-//! rule: the variable is passed as a `ref` **or `out`** argument
+//! rule: the variable is passed as a `ref` or `out` argument
 //! cites: 7.4
 //! expect: reject
 //! diagnostic: nullable

@@ -4,7 +4,7 @@
 //! title: an enum value passed at an Object formal is boxed and renders the
 //!   enum's qualified name
 //! rule: When a value type is used where `Object` (or an interface
-//!   implemented by the value type) is expected, the value is **boxed**: a
+//!   implemented by the value type) is expected, the value is boxed: a
 //!   heap-allocated wrapper holds the value. ... For body records that do
 //!   not satisfy auto-equality conditions, and for enums: the type's
 //!   qualified name

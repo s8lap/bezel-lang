@@ -3,7 +3,7 @@
 //! section: 30.9
 //! title: await in a catch arm and in a finally, then a bare re-raise, faults the task (the §30.9 shape)
 //! rule: `await` has no syntactic restrictions on its placement inside
-//!   `try`/`catch`/`finally` *bodies*. The state machine handles suspension
+//!   `try`/`catch`/`finally` bodies. The state machine handles suspension
 //!   across exception-handling boundaries correctly. ... a bare `throw;`
 //!   faults the body's task, and awaiting that task re-raises the exception.
 //! cites: 30.9, 21.8

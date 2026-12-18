@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.6
 //! title: a method group over `this.Dispose` is rejected at the formation
-//! rule: `Dispose()` or a direct `DisposeAsync()` call through a **borrow** is a
+//! rule: `Dispose()` or a direct `DisposeAsync()` call through a borrow is a
 //!   compile error. The borrow receivers: a borrowed local or parameter — including
 //!   `this`: an object may not dispose itself out from under its owner, ...
 //!   (§28.6, v0.343). Every receiver-side rule of the call the formation resolves

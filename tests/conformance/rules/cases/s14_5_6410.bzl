@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 14.5
 //! title: Math.Min over an int constant beside a record operand is an inference disagreement
-//! rule: All bindings a type parameter receives — across arguments, lambda returns, and the target — must be the **same type**.
+//! rule: All bindings a type parameter receives — across arguments, lambda returns, and the target — must be the same type.
 //! cites: 14.5, 14.2
 //! expect: reject
 //! diagnostic: must agree

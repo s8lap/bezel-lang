@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 14.2
 //! title: a nullable stdlib record does not satisfy where T: value at a call site
-//! rule: A nullable value type (e.g. `int?`) does **not** satisfy `value`.
+//! rule: A nullable value type (e.g. `int?`) does not satisfy `value`.
 //! cites: 14.2
 //! expect: reject
 //! diagnostic: value

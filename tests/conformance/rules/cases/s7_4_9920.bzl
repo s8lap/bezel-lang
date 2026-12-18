@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 7.4
 //! title: a narrowed readonly int? field is an int at Array.RemoveAt's index parameter
-//! rule: A nullable **`readonly`** field — instance or `static` — participates in flow
+//! rule: A nullable `readonly` field — instance or `static` — participates in flow
 //!   narrowing
 //! cites: 7.4, 22.6
 //! expect: run

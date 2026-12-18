@@ -3,7 +3,7 @@
 //! section: 7.4
 //! title: a const nullable function local tested against null is invocable in a lambda formed under the
 //!   guard
-//! rule: a fact no form can invalidate after the lambda's **formation** enters the body as it stands
+//! rule: a fact no form can invalidate after the lambda's formation enters the body as it stands
 //!   there — a `const` local's
 //! cites: 27.5, 21.1
 //! expect: run

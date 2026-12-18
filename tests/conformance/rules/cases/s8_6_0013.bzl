@@ -3,7 +3,7 @@
 //! section: 8.6
 //! title: an int stored by indexer into an Array<Object> is boxed and renders as its own text
 //! rule: When a value type is used where `Object` (or an interface implemented
-//!   by the value type) is expected, the value is **boxed**: a
+//!   by the value type) is expected, the value is boxed: a
 //!   heap-allocated wrapper holds the value.
 //! cites: 8.6
 //! expect: run

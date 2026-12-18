@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.9
 //! title: Peek()() and Dequeue()() on a Queue of closures both reach the stored function value
-//! rule: Runtime management governs the *function value itself*
+//! rule: Runtime management governs the function value itself
 //! cites: 28.9, 28.11, 4.11
 //! expect: run
 //! stdout: 803

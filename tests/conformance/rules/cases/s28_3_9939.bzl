@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3
 //! title: a ?? join with a producer left operand, captured and reassigned twice, read after both writes
-//! rule: borrowed ⊓ borrowed = **borrowed** with the union of sources
+//! rule: borrowed ⊓ borrowed = borrowed with the union of sources
 //! cites: 28.3.4, 28.9, 27.5
 //! expect: run
 //! stdout: 62400

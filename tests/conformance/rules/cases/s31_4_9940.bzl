@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 31.4
 //! title: Exception.ToString renders the qualified type name and a non-empty Message
-//! rule: A conforming rendering contains: the receiver's **qualified type name**
+//! rule: A conforming rendering contains: the receiver's qualified type name
 //! cites: 31.4, 8.5
 //! expect: run
 //! output: 1 1 1 1

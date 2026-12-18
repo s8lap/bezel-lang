@@ -3,7 +3,7 @@
 //! section: 29.2
 //! title: the iteration variable of an owning iterator method's loop is owned and can be moved
 //!   into a call
-//! rule: The iteration variable `x` is a **plain owned local**, not a `using var`.
+//! rule: The iteration variable `x` is a plain owned local, not a `using var`.
 //! cites: 29.2, 28.3.7, 28.3
 //! expect: run
 //! stdout: 3

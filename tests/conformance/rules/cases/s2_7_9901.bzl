@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 2.7
 //! title: a write to a positional record component through the type name is rejected
-//! rule: If `A` resolves to a *type*, the rest of the chain resolves against that type's members
+//! rule: If `A` resolves to a type, the rest of the chain resolves against that type's members
 //! cites: 2.7, 26.5, 27.6
 //! expect: reject
 //! diagnostic: R.X

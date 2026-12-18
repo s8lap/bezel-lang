@@ -4,7 +4,7 @@
 //! title: a task disposed on one branch is maybe-consumed and a later await
 //!   is rejected
 //! rule: at a join of an explicitly-disposed path with a still-owned path the
-//!   variable is **maybe-consumed** and a later use is a compile error
+//!   variable is maybe-consumed and a later use is a compile error
 //! cites: 28.2, 28.3.1
 //! expect: reject
 //! diagnostic: may have already been disposed

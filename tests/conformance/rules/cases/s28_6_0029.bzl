@@ -3,7 +3,7 @@
 //! section: 28.6
 //! title: a freshly-produced owning value through a non-owned return escapes
 //! rule: A `move`d owned field returned through a non-`owned` return is an
-//!   **error** ... and a freshly-produced owning value (`return new
+//!   error ... and a freshly-produced owning value (`return new
 //!   OwningArray<T>(...)`) returned through a non-`owned` return is likewise
 //!   an error
 //! cites: 28.6, 28.3

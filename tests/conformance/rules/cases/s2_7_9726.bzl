@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 2.7
 //! title: a nested type named like the module is found before the module qualifier
-//! rule: If `A` resolves to a *type*, the rest of the chain resolves against that type's members
+//! rule: If `A` resolves to a type, the rest of the chain resolves against that type's members
 //! cites: 2.7
 //! expect: run
 //! output: 4

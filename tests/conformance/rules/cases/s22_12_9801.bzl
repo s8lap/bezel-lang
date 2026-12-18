@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 22.12
 //! title: A block-bodied static function-typed property of a generic class is read per instantiation, 200x
-//! rule: A static member of a *generic* class is accessed by supplying the type arguments on the type
+//! rule: A static member of a generic class is accessed by supplying the type arguments on the type
 //!   name in receiver position
 //! cites: 22.12, 23.3
 //! expect: run

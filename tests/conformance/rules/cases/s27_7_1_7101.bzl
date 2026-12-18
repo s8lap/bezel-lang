@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 27.7.1
 //! title: `Object.ReferenceEquals` over one lambda value twice is true, over two different lambdas is false
-//! rule: A **lambda** (closure) value equals only itself — reference equality on the closure instance.
+//! rule: A lambda (closure) value equals only itself — reference equality on the closure instance.
 //! cites: 8.1, 22.12
 //! expect: run
 //! output: True

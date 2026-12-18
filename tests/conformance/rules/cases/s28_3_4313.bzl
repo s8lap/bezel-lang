@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3
 //! title: an owned Task parameter read after it was stored into an owned Task field is a compile error
-//! rule: **moved-from** — a later read is an error until reassigned
+//! rule: moved-from — a later read is an error until reassigned
 //! cites: 28.3.1, 28.1
 //! expect: reject
 //! diagnostic: already moved

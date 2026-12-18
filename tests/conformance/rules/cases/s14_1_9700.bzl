@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 14.1
 //! title: an interface-typed receiver's property read yields the instantiated member's type
-//! rule: An **instantiation** of a generic declaration is the constructed type or constructed member
+//! rule: An instantiation of a generic declaration is the constructed type or constructed member
 //!   obtained by substituting type arguments for its type parameters
 //! cites: 14.1, 7.5, 11.2
 //! expect: run

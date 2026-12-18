@@ -3,7 +3,7 @@
 //! section: 18.5
 //! title: a record implementing IFormattable dispatches ToString(format)
 //!   and a format hole to its member
-//! rule: a **user** type opts in by implementing the auto-imported
+//! rule: a user type opts in by implementing the auto-imported
 //!   interface `IFormattable`
 //! cites: 2.18, 8.5
 //! expect: run

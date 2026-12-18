@@ -3,7 +3,7 @@
 //! section: 28.9
 //! title: a closure from a loop-local object passed to a generic Box<T> is callable and the source
 //!   survives
-//! rule: Runtime management governs the *function value itself*
+//! rule: Runtime management governs the function value itself
 //! cites: 28.9, 28.11, 14.1
 //! expect: run
 //! stdout: 603

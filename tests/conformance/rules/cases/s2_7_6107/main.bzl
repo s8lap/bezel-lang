@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 2.7
 //! title: a bare module-prefix segment that names no declaration is an error at that segment
-//! rule: A prefix matching *no* import is an error at `A`
+//! rule: A prefix matching no import is an error at `A`
 //! cites: 2.7
 //! expect: reject
 //! diagnostic: unresolved identifier

@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 33.3
 //! title: Environment.Exit unwinds nothing - no finally runs and no using var is disposed
-//! rule: **The calling thread's stack is not unwound:** no `finally` block of
+//! rule: The calling thread's stack is not unwound: no `finally` block of
 //!   any live frame runs, no `using var`, owned local, `owned` parameter or
 //!   unbound owned temporary of any live frame is disposed, and no suspended
 //!   frame of any domain resumes — their owned state is reclaimed by the

@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 31.1
 //! title: a throw of a borrowed local in an if branch of a lambda is rejected
-//! rule: The operand is consumed as an owned value under the ownership rules below, so a *borrowed*
+//! rule: The operand is consumed as an owned value under the ownership rules below, so a borrowed
 //!   class reference is not a valid operand
 //! cites: 31.1, 28.3
 //! expect: reject

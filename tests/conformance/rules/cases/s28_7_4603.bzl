@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.7
 //! title: a write to a different field does not invalidate a borrow of an owned field
-//! rule: A **disposing write** of the same path
+//! rule: A disposing write of the same path
 //! cites: 28.3
 //! expect: run
 //! stdout: 0

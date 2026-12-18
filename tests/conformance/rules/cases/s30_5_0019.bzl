@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 30.5
 //! title: awarding a using var OwningTask spends it without disposing it, and the scope end disposes it
-//! rule: When the operand is **borrowed** — a `using var` binding, ... — the
+//! rule: When the operand is borrowed — a `using var` binding, ... — the
 //!   await **spends** the task (§30.4: the first award, whatever its outcome)
 //!   and disposes **nothing**: the award is not a kill, no discharge is owed
 //!   for the operand, and the task stays owned by its holder, which disposes it

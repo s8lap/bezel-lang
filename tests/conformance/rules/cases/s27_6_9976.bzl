@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 27.6
 //! title: a reference to a member of a generic extension block bound by its qualifier returns the element
-//! rule: A reference over a member of a **generic extension block** binds the block's parameters by its
+//! rule: A reference over a member of a generic extension block binds the block's parameters by its
 //!   qualifier
 //! cites: 27.6, 14.1, 28.9
 //! expect: run

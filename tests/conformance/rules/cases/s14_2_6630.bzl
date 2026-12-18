@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 14.2
 //! title: the example restated with a different bound is a differing clause
-//! rule: A **differing** clause — added, removed, narrowed, or widened relative to the inherited set — is a compile error naming the inherited constraints
+//! rule: A differing clause — added, removed, narrowed, or widened relative to the inherited set — is a compile error naming the inherited constraints
 //! cites: 14.2
 //! expect: reject
 //! diagnostic: clause

@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.9
 //! title: A call through an expression-bodied function-typed property whose getter reads a field, 200x
-//! rule: A property or indexer **read** is a lend for every declared type
+//! rule: A property or indexer read is a lend for every declared type
 //! cites: 28.9, 27.5, 28.3
 //! expect: run
 //! output: 399

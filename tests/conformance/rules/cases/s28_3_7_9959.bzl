@@ -3,7 +3,7 @@
 //! section: 28.3.7
 //! title: a captured owned local read as an element of a borrowing Array literal is admitted
 //! rule: Inside a closure, a captured owned binding — an owned local or `owned` parameter of the
-//!   enclosing body — is uniformly in **borrow state**: reads borrow
+//!   enclosing body — is uniformly in borrow state: reads borrow
 //! cites: 28.3.7, 15.4
 //! expect: run
 //! stdout: 1

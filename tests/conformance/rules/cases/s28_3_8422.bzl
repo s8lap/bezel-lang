@@ -3,7 +3,7 @@
 //! section: 28.3
 //! title: a lambda's own function-typed parameter at an Object parameter in a setter is
 //!   rejected
-//! rule: A **plain function-typed parameter** of the enclosing body contributes itself
+//! rule: A plain function-typed parameter of the enclosing body contributes itself
 //! cites: 28.3, 23.3
 //! expect: reject
 //! diagnostic: capture-free

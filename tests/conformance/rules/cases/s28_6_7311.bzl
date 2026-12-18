@@ -3,7 +3,7 @@
 //! section: 28.6
 //! title: a nested lambda storing its borrowed parameter into `this`'s owned
 //!   field is rejected
-//! rule: A **borrow** stored into an owned location — an `owned` field, an
+//! rule: A borrow stored into an owned location — an `owned` field, an
 //!   owning-collection slot, or an owned-state binding
 //! cites: 28.5, 28.3
 //! expect: reject

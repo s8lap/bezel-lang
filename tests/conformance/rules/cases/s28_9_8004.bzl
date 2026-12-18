@@ -3,7 +3,7 @@
 //! section: 28.9
 //! title: a record component read into a local and added together with a direct read keeps
 //!   both entries
-//! rule: Runtime management governs the *function value itself* — the heap-allocated closure
+//! rule: Runtime management governs the function value itself — the heap-allocated closure
 //!   object that backs it
 //! cites: 28.9, 9.1, 27.5
 //! expect: run

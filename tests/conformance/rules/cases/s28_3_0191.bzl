@@ -3,10 +3,10 @@
 //! section: 28.3
 //! title: a member returning () -> T is rejected where its type is named at Task
 //! rule: A member whose declared type or signature carries a function type
-//!   whose **return slot** (nullability stripped) is a bare type parameter
+//!   whose return slot (nullability stripped) is a bare type parameter
 //!   anywhere other than as a plain, `owned` or `scoped` parameter's own
 //!   declared function type ... — a return type (`Make(): () -> T`), ... or a
-//!   **type argument** of any declared type, a parameter's included ... — is
+//!   type argument of any declared type, a parameter's included ... — is
 //!   **inadmissible at an instantiation substituting a mint-announcing type**
 //!   (`Task`-family or iterable-family) for that parameter, rejected at the
 //!   instantiation

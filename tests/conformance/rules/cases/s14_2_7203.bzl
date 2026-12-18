@@ -4,7 +4,7 @@
 //! title: a type-parameter bound at the IDisposable substitution rejects a
 //!   primitive
 //! rule: a substitution S for `T` satisfies `where T: U` exactly when S is
-//!   non-nullable and is a *subtype of* the substitution for `U`
+//!   non-nullable and is a subtype of the substitution for `U`
 //! cites: 14.2, 9.7, 28.2
 //! expect: reject
 //! diagnostic: does not satisfy the constraint

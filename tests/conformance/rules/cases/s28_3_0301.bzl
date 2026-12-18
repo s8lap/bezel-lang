@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3
 //! title: owned StringBuilder temporaries from interface and generic calls live to the end of their expression
-//! rule: Such a temporary is disposed at the **end of the full expression** in which it is produced, after every use of it within that expression has completed ... every `this`-returning call on it is a borrow of that temporary
+//! rule: Such a temporary is disposed at the end of the full expression in which it is produced, after every use of it within that expression has completed ... every `this`-returning call on it is a borrow of that temporary
 //! cites: 28.3, 28.6
 //! expect: run
 //! stdout: 1650

@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 26.5.1
 //! title: an Array<int?> receiver fails an INumber filter because a type bound admits only non-nullable types
-//! rule: A `where` clause is an *applicability* filter, never a ranking signal.
+//! rule: A `where` clause is an applicability filter, never a ranking signal.
 //! cites: 26.5.1, 14.2
 //! expect: run
 //! stdout: enumerable

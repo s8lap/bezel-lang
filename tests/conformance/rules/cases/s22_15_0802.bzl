@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 22.15
 //! title: a pure-declared constructor at a throw expression (?? throw new E(...)) in a pure method is fine
-//! rule: Inside a pure body, `new E(args)` is admitted only as the immediate operand of a `throw` statement or `throw` expression, and only when **(a)** the invoked constructor of `E` is `pure`-declared
+//! rule: Inside a pure body, `new E(args)` is admitted only as the immediate operand of a `throw` statement or `throw` expression, and only when (a) the invoked constructor of `E` is `pure`-declared
 //! cites: 22.15, 31.4
 //! expect: run
 //! stdout: a

@@ -3,7 +3,7 @@
 //! section: 14.5
 //! title: an overload set completes K from a nullable local target and drops the
 //!   inapplicable candidate
-//! rule: A type parameter still unbound is bound from the call's **target type**,
+//! rule: A type parameter still unbound is bound from the call's target type,
 //!   where the call site has one, by unifying the method's declared return type
 //!   — current bindings applied — against the target;
 //! cites: 14.5, 22.6

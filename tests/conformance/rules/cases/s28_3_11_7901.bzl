@@ -3,7 +3,7 @@
 //! section: 28.3.11
 //! title: an owning-choice result of a discarded call whose argument was moved from a local
 //!   is disposed
-//! rule: Such a temporary is disposed at the **end of the full expression** in which it is
+//! rule: Such a temporary is disposed at the end of the full expression in which it is
 //!   produced, after every use of it within that expression has completed
 //! cites: 28.3.11, 35.4
 //! expect: run

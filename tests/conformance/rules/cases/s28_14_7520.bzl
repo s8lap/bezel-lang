@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.14
 //! title: a constructor parameter passed as a scoped source into an owned field of this is rejected
-//! rule: and is admitted under the bounding-object forms above with *the argument's borrow source* in
+//! rule: and is admitted under the bounding-object forms above with the argument's borrow source in
 //!   place of a closure's capture set
 //! cites: 28.14
 //! expect: reject

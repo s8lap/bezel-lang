@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 8.5
 //! title: ToString on a JsonDeserializer bound to a local renders a non-empty qualified name
-//! rule: For classes: the type's **qualified name**
+//! rule: For classes: the type's qualified name
 //! cites: 8.1, 8.5, 28.9
 //! expect: run
 //! stdout: 200

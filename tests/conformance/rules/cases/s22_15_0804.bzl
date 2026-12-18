@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 22.15
 //! title: a throw operand whose only constructor is not pure-declared (it prints) is rejected
-//! rule: Inside a pure body, `new E(args)` is admitted only as the immediate operand of a `throw` statement or `throw` expression, and only when **(a)** the invoked constructor of `E` is `pure`-declared
+//! rule: Inside a pure body, `new E(args)` is admitted only as the immediate operand of a `throw` statement or `throw` expression, and only when (a) the invoked constructor of `E` is `pure`-declared
 //! cites: 22.15
 //! expect: reject
 //! diagnostic: pure

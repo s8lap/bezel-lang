@@ -2,8 +2,8 @@
 //! doc: spec
 //! section: 12.7
 //! title: the swapped substitution reaches the as-operand as a reference and is admitted
-//! rule: A test in which a **type parameter** stands on either side — a carrier `v: T` or `v: T?`, or a
-//!   target `T` — is decided **per instantiation**
+//! rule: A test in which a type parameter stands on either side — a carrier `v: T` or `v: T?`, or a
+//!   target `T` — is decided per instantiation
 //! cites: 12.7, 3.6
 //! expect: run
 //! output: 1

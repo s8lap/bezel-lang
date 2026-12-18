@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3
 //! title: two distinct owned locals in one owning literal, by assignment and by constructor (accepting twin)
-//! rule: **moved-from** — a later read is an error until reassigned
+//! rule: moved-from — a later read is an error until reassigned
 //! cites: 28.3, 15.4
 //! expect: run
 //! stdout: 4

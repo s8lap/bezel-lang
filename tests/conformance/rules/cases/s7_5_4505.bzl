@@ -3,7 +3,7 @@
 //! section: 7.5
 //! title: property and method suffixes after a null-conditional member read the live
 //!   object when present
-//! rule: **The chain is the whole postfix sequence**
+//! rule: The chain is the whole postfix sequence
 //! cites: 7.4
 //! expect: run
 //! output: after add: 1

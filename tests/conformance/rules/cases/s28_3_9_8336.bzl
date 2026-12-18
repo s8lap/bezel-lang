@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3.9
 //! title: an alias of a closure used after the move of its owner is rejected
-//! rule: A borrow is *live* at a consume site when some path from the site reaches a later use
+//! rule: A borrow is live at a consume site when some path from the site reaches a later use
 //!   of it
 //! cites: 28.3.9, 28.3
 //! expect: reject

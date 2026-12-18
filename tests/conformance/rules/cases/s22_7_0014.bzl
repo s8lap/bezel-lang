@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 22.7
 //! title: a derived construction is a first use of the base, whose static constructor runs first
-//! rule: A static constructor runs once before the type's **first use**: the
+//! rule: A static constructor runs once before the type's first use: the
 //!   first time any code of the type runs or any of its static state is read
 //!   — ... a run of an instance constructor (the base's too, when a derived
 //!   class's construction chains to it, §12.8)

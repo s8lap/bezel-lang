@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 26.7
 //! title: an extension may store a child reached through a self-returning call
-//! rule: borrows sourced from a parameter that is **not `owned`** — a plain or `scoped` parameter —
+//! rule: borrows sourced from a parameter that is not `owned` — a plain or `scoped` parameter —
 //!   or from the receiver are admissible; scope-bound locals and temporaries are rejected
 //! cites: 26.7, 28.3
 //! expect: run

@@ -3,8 +3,8 @@
 //! section: 7.10
 //! title: a generic body's copy out of an as result is rejected at a move-only instantiation
 //! rule: At a move-only substitution ... an operation the body writes as a copy
-//!   of a `T`-typed value ... is **rejected at the instantiation** where its
-//!   operand is held in the **borrowed** state: ... the result of `x as T` ...
+//!   of a `T`-typed value ... is rejected at the instantiation where its
+//!   operand is held in the borrowed state: ... the result of `x as T` ...
 //!   So over `class Hold<T>` with a field `_f: T?` and `method Take(v: T)`
 //!   whose body binds `var r := v as T;` and stores `_f := r;`, `Hold<Slot>`
 //!   is rejected at that store wherever it is named
