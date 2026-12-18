@@ -7,10 +7,10 @@
 //! expect: reject
 //! diagnostic: must provide matching public members
 //! issue: 10694
-//! notes: Harvested from the #10641/#10645 review (r46-rev-typeparam-member, probe enum_iface). The compiler admits this
-//!   program today — the declaration-site interface-member gap (#10694) — so the row records the spec's verdict and the
-//!   divergence. The class and the record forms of the same gap were measured (both admitted today) and are left out: the
-//!   class form's ground is the #10244 stack's, still under review.
+//! notes: Harvested from the #10641/#10645 review (r46-rev-typeparam-member, probe enum_iface). The compiler ADMITTED this
+//!   program until #10694's fix closed the declaration-site interface-member gap; the compiler now refuses it at the enum's
+//!   declaration, and the row records the spec's verdict. The class and the record forms of the same gap were measured (both
+//!   admitted then) and are left out: the class form's ground is the #10244 stack's, still under review.
 module Conf;
 // trace: An enum may implement one or more interfaces, the interface names appear after the underlying type following a
 // colon, and the enum must provide matching public members for every interface member (10.5; Appendix C's invariant

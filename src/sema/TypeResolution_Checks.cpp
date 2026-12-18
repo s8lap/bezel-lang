@@ -9854,10 +9854,22 @@ static bool builtinAbstractSurface(std::string_view cls,
 //
 // NOT IN THE TABLE, and why: `IDisposable` (every class conforms implicitly —
 // the compiler generates the `Dispose`, §28.2); `IAsyncDisposable` (its own
-// dedicated check, §28.12); `IFormattable` (§18.5's own admission check); the
-// serializer family (§9.8's own check); and the synthesized family
-// (`IComparable`, `IEquatable`, `IEqualityComparer`, `INumber`, ...) — those DO
-// carry a user TypeSymbol, so the BFS already collects their obligations.
+// dedicated check, §28.12); the serializer family (§9.8's own check); and the
+// synthesized family (`IComparable`, `IEquatable`, `IEqualityComparer`,
+// `INumber`, ...) — those DO carry a user TypeSymbol, so the BFS already
+// collects their obligations.
+//
+// fix #10694 (§10.5 / §14.2 rules 1-2 and 4 / §11.2, stdlib §2.18, v0.362):
+// `IFormattable` WAS listed here as "§18.5's own admission check", and that
+// was a mistake of SCOPE: §18.5's check is a USE-site check (a format spec on
+// a non-conforming operand is a compile error), while the DECLARATION of a
+// type that lists the head is where §14.2's member obligation lives — and a
+// declaration that lists a built-in head owes the head's members just as a
+// declaration that lists a USER interface owes that interface's members. The
+// table is the ONE place a declaration-less head's member set is stated for
+// this check, and it omitted the head, so `enum E: IFormattable`,
+// `class C: IFormattable` and `record R: IFormattable` each carried NO
+// obligation at all (MEASURED: all three compiled clean, no diagnostic).
 static bool builtinInterfaceAbstractSurface(std::string_view iface,
                                             BuiltinAbstractSurface& out) {
     // stdlib §4.12: `public interface IEnumerable<out T>
@@ -9923,6 +9935,29 @@ static bool builtinInterfaceAbstractSurface(std::string_view iface,
     // end IOrderedEnumerable;` — the enumeration obligation it inherits.
     if (iface == "IOrderedEnumerable") {
         out.methods = {{"GetEnumerator", 0}};
+        return true;
+    }
+    // fix #10694 (§10.5 / §14.2 rules 1-2 and 4 / §11.2 / §8.1, stdlib §2.18,
+    // v0.362): stdlib §2.18: `public interface IFormattable
+    //   method ToString(format: string): string; end IFormattable;`
+    //
+    // ONE member, of arity ONE. It is NOT one of `Object`'s three
+    // virtual-member spellings (§8.1's `ToString()`, `GetHashCode()`,
+    // `Equals(other: Object?)`) — the formattability face takes a FORMAT
+    // argument, which `Object`'s slot does not — so the member that fills the
+    // `Object` slot does NOT discharge it: the conforming type must DECLARE
+    // `ToString(format: string): string` (stdlib §2.18's own declaration; §11.2
+    // reads the match on the arity, and the house's own canonical table of
+    // the built-in heads' members says so — `kBuiltinIfaceMembers`'s
+    // `{"IFormattable", "ToString", 1, false, "string", "string"}`).
+    //
+    // §14.2's rules 1 (class), 2 (record) and 4 (enum) make the head's member
+    // set an obligation of the DECLARATION that lists it, and §10.5 states it
+    // for the enum in the normative text ("The enum must provide matching
+    // public members for every interface member"), which Appendix C lists
+    // among the compiler-enforced invariants.
+    if (iface == "IFormattable") {
+        out.methods = {{"ToString", 1}};
         return true;
     }
     // stdlib §4.1 / §4.2: the COLLECTION family — the heads' OWN declared
@@ -10657,6 +10692,24 @@ void Resolver::checkAbstractImplementations() {
         };
         std::unordered_map<std::string_view, std::vector<IfaceObligation>>
             ifaceObligationsByName;
+        // fix #10694 (§10.5 / §14.2 rule 4 / §11.2, stdlib §2.18, v0.362): the
+        // BUILT-IN (DECLARATION-LESS) interface head's obligations, kept apart
+        // from `ifaceObligationsByName` because a built-in head carries no
+        // user `TypeSymbol` and no interface `MethodSymbol` — it has no
+        // signature to compare, only a member NAME and a parameter COUNT (the
+        // shape `builtinInterfaceAbstractSurface` states).
+        //
+        // They are kept PER HEAD (and not merged into `abstractNames` alone)
+        // because the ENUM path's own report NAMES the interface it is about
+        // (§10.5's wording: "does not implement interface `I`'s member `M`"),
+        // and the head's name is what that wording needs.
+        struct BuiltinIfaceObligation {
+            std::string_view iface;   // the built-in head's name
+            std::string_view member;  // the member's name
+            std::size_t arity;        // the member's parameter count
+            bool isProperty = false;  // a PROPERTY (an indexer is one too)
+        };
+        std::vector<BuiltinIfaceObligation> builtinIfaceObligations;
         // #2186: per-class substitution accumulated during the BFS, looked up
         // when verifying a conformance to substitute the impl-side signature
         // the same way. First-path-wins (a class declares one member set; the
@@ -11204,12 +11257,48 @@ void Resolver::checkAbstractImplementations() {
                     if (!builtinInterfaceAbstractSurface(
                             namedTypeSimpleName(br), surf))
                         continue;
+                    // fix #10694 (§10.5 / §14.2 rule 4, v0.362): the head's
+                    // obligations are recorded PER HEAD, so the ENUM path can
+                    // report a missing one with §10.5's own wording — which
+                    // names the interface. The class/record path reads the
+                    // same obligations through `abstractNames` /
+                    // `abstractArities` (the §12.5 wording, which names the
+                    // member), so nothing is duplicated: the two paths report
+                    // DIFFERENT kinds of declaration, never the same one.
+                    const std::string_view headName = namedTypeSimpleName(br);
                     for (const auto& [nm, ar] : surf.methods) {
                         abstractNames.insert(nm);
                         abstractArities[nm].insert(ar);
+                        bool already = false;
+                        for (const BuiltinIfaceObligation& seen :
+                             builtinIfaceObligations) {
+                            if (seen.iface == headName &&
+                                seen.member == nm) {
+                                already = true;
+                                break;
+                            }
+                        }
+                        if (!already)
+                            builtinIfaceObligations.push_back(
+                                BuiltinIfaceObligation{headName, nm, ar});
                     }
-                    for (std::string_view pn : surf.properties)
+                    for (std::string_view pn : surf.properties) {
                         builtinAbstractPropertyNames.insert(pn);
+                        bool already = false;
+                        for (const BuiltinIfaceObligation& seen :
+                             builtinIfaceObligations) {
+                            if (seen.iface == headName &&
+                                seen.member == pn) {
+                                already = true;
+                                break;
+                            }
+                        }
+                        if (!already) {
+                            BuiltinIfaceObligation obl{headName, pn, 0};
+                            obl.isProperty = true;
+                            builtinIfaceObligations.push_back(obl);
+                        }
+                    }
                     // fix #10639 (§12.5 / §14.2 rule 1 / §23.4 / stdlib §4.1
                     // / §4.2, v0.362): the head's INDEXER obligation. An
                     // indexer is anonymous (§23.4), so it has no name for the
@@ -11443,6 +11532,43 @@ void Resolver::checkAbstractImplementations() {
             return pt && pt->kind == TypeRef::Kind::Primitive &&
                    pt->primitive == PrimitiveType::Object;
         };
+        // fix #10694 (§10.5 / §14.2 rule 4 / §11.2, v0.362): the ENUM's
+        // missing-witness report, factored out so the USER-INTERFACE path
+        // below and the BUILT-IN-head path that follows it share ONE wording.
+        // The wording is §10.5's own ("The enum must provide matching public
+        // members for every interface member") and it NAMES the interface the
+        // member is missing from — which the built-in head's name supplies as
+        // well as a user interface's.
+        auto reportEnumMissingIfaceMember = [&](std::string_view ifaceName,
+                                                std::string_view memberName) {
+            ctx_.diagnostics().report(
+                Severity::Error, t->declLoc,
+                std::string(kindWord) + " `" + std::string(t->name) +
+                "` does not implement interface `" +
+                std::string(ifaceName) + "`'s member `" +
+                std::string(memberName) + "` — an " + kindWord +
+                " must provide a "
+                "matching public member for every interface member "
+                "it lists (§10.5 / §14.2 rule 4): the member must "
+                "be declared `public` and have the same arity, with "
+                "its parameter and return types matching exactly "
+                "under the interface's substitution, with only the "
+                "T -> T? parameter nullability widening admitted "
+                "(§11.2)");
+        };
+        // fix #10694 (§11.2 / §23, v0.362): the PROPERTY twin of the report
+        // above, factored out for the same reason — the user-interface
+        // property path below and the built-in-head path share ONE wording.
+        auto reportMissingIfaceProperty = [&](std::string_view propertyName) {
+            ctx_.diagnostics().report(
+                Severity::Error, t->declLoc,
+                std::string(kindWord) + " `" + std::string(t->name) +
+                "` does not implement interface property `" +
+                std::string(propertyName) +
+                "` — a field does not satisfy a property contract;"
+                " declare `public property " + std::string(propertyName) +
+                ": T` (§11.2 / §23)");
+        };
         for (auto& [name, obligations] : ifaceObligationsByName) {
             for (auto& obl : obligations) {
                 MethodSymbol* im = obl.method;
@@ -11620,20 +11746,7 @@ void Resolver::checkAbstractImplementations() {
                     // through the `abstractNames` / `abstractArities` loops
                     // above, which the enum path skips.
                     if (isEnum && !witnessOnly) {
-                        ctx_.diagnostics().report(
-                            Severity::Error, t->declLoc,
-                            std::string(kindWord) + " `" + std::string(t->name) +
-                            "` does not implement interface `" +
-                            std::string(obl.iface->name) + "`'s member `" +
-                            std::string(name) + "` — an " + kindWord +
-                            " must provide a "
-                            "matching public member for every interface member "
-                            "it lists (§10.5 / §14.2 rule 4): the member must "
-                            "be declared `public` and have the same arity, with "
-                            "its parameter and return types matching exactly "
-                            "under the interface's substitution, with only the "
-                            "T -> T? parameter nullability widening admitted "
-                            "(§11.2)");
+                        reportEnumMissingIfaceMember(obl.iface->name, name);
                     }
                     // fix #9494 (§11.2, v0.360): a class/record whose only
                     // same-name, same-arity member is non-public is not
@@ -12338,6 +12451,59 @@ void Resolver::checkAbstractImplementations() {
                 }
             }
         }
+        // fix #10694 (§10.5 / §14.2 rule 4 / §11.2, stdlib §2.18, v0.362): the
+        // ENUM's obligation for a DECLARATION-LESS BUILT-IN interface head.
+        //
+        // The enum's USER-interface obligation is reported in the loop above
+        // (`ifaceObligationsByName`), and that map is fed by the interfaces
+        // that carry a user `TypeSymbol`. A BUILT-IN head carries none — it has
+        // no `TypeSymbol` and no interface `MethodSymbol`, so it never reaches
+        // that map — and the enum path skips the `abstractNames` /
+        // `abstractArities` loops the class/record path reads (§12.5's
+        // wording). So an ENUM that listed a built-in head carried NO
+        // obligation at all (MEASURED: `enum E: IEnumerable<int>` and
+        // `enum E: IFormattable` each compiled clean, no diagnostic).
+        //
+        // §10.5 states the rule in the normative text ("The enum must provide
+        // matching public members for every interface member"), Appendix C
+        // lists it among the compiler-enforced invariants, and §14.2 rule 4 is
+        // the enum's conformance rule ("T is an enum that lists I (or any
+        // interface extending I) in its inheritance clause and declares the
+        // matching public members").
+        //
+        // The witness is read the way the enum's user-interface path reads it:
+        // a PUBLIC member of the same name and the same arity —
+        // `concreteNames` / `concreteArities` hold exactly that for an enum (a
+        // non-public member is not recorded there, §11.2's publicity clause).
+        // A member of a DIFFERENT arity does not discharge the obligation
+        // either: `IFormattable`'s member is `ToString(format: string)`, which
+        // is not `Object`'s slot member `ToString()` (§8.1), so an enum
+        // declaring only the slot's `ToString` still owes the format-taking
+        // one (stdlib §2.18).
+        if (isEnum && !witnessOnly) {
+            for (const BuiltinIfaceObligation& obl : builtinIfaceObligations) {
+                if (obl.isProperty) {
+                    // The class/record path reads the built-in head's PROPERTY
+                    // obligation by NAME and accepts EITHER spelling (a
+                    // property or a method) — see the
+                    // `builtinAbstractPropertyNames` loop's own comment. The
+                    // enum reads the same two sets.
+                    if (concretePropertyNames.count(obl.member) ||
+                        concreteNames.count(obl.member))
+                        continue;
+                    reportMissingIfaceProperty(obl.member);
+                    continue;
+                }
+                auto cn = concreteNames.find(obl.member);
+                if (cn != concreteNames.end()) {
+                    auto ca = concreteArities.find(obl.member);
+                    if (ca != concreteArities.end() &&
+                        ca->second.count(obl.arity))
+                        continue;  // declared, public, and of the right arity
+                }
+                reportEnumMissingIfaceMember(obl.iface, obl.member);
+            }
+        }
         // fix #8259: an abstract / `closed` type was visited for its method
         // witnesses only; the property / indexer checks below all report.
         if (witnessOnly) continue;
@@ -12361,14 +12527,7 @@ void Resolver::checkAbstractImplementations() {
                 continue;
             }
             if (!concretePropertyNames.count(name)) {
-                ctx_.diagnostics().report(
-                    Severity::Error, t->declLoc,
-                    std::string(kindWord) + " `" + std::string(t->name) +
-                    "` does not implement interface property `" +
-                    std::string(name) +
-                    "` — a field does not satisfy a property contract;"
-                    " declare `public property " + std::string(name) +
-                    ": T` (§11.2 / §23)");
+                reportMissingIfaceProperty(name);
             }
         }
         // §11.2 / §23.3 (v0.235, #2413): the ACCESSOR-SET sibling of #489's
