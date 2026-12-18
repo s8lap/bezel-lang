@@ -897,12 +897,26 @@ class TestMissingImports(unittest.TestCase):
 class TestNamesIndexGaps(unittest.TestCase):
     """Two false findings that were tool gaps, not case defects — both in
     `reject` cases, where a false finding is worst: the thing the checker calls
-    an invented API is the rule under test."""
+    an invented API is the rule under test.
+
+    The class resolves names against the PRODUCTION set — the always-available
+    set `names.main` resolves every corpus case against (spec §2.3, v0.361) —
+    so its rows exercise the language the gate runs. A class that resolved
+    against the wider default set — every documented type, the ones needing an
+    import included — exercises a language the gate never runs, and can be
+    green while the gate is red (#10703, and this class's share of it:
+    #10714)."""
 
     def setUp(self):
         base = os.path.dirname(os.path.abspath(__file__))
         repo = os.path.dirname(os.path.dirname(os.path.dirname(base)))
-        self.index = names.build_index(os.path.join(repo, "docs"))
+        docs = os.path.join(repo, "docs")
+        self.index = names.build_index(docs)
+        # The documented types that need an explicit import (spec §2.3,
+        # v0.361). They are the difference between the gate's always-
+        # available set and the whole index, so the module map is what makes
+        # the two sets differ.
+        self.module_of_type = names.build_module_index(docs)
 
     def test_a_payload_bearing_choice_case_is_a_member(self):
         # `Ok(owned value: T),` — the comma split saw `Ok(owned value: T)`,
@@ -1082,11 +1096,16 @@ class TestNamesIndexGaps(unittest.TestCase):
         self.assertEqual(self.types(body), (["Widget"], []))
 
     def types(self, body):
-        import names
-        return names.check_source(body, names.build_index(
-            os.path.join(os.path.dirname(os.path.dirname(
-                os.path.dirname(os.path.dirname(
-                    os.path.abspath(__file__))))), "docs")))
+        # The PRODUCTION path: the always-available set `names.main`
+        # resolves every corpus case against (spec §2.3, v0.361). A
+        # self-test that resolved against the wider default set — every
+        # documented type, the ones needing an import included — exercises a
+        # language the gate never runs, and can be green while the gate is
+        # red (#10703, and its follow-up #10714: this class was the one
+        # `types()` #10703 left on the default set).
+        return names.check_source(body, self.index, self.module_of_type,
+                                  names.always_available_names(self.index,
+                                                               self.module_of_type))
 
     def test_the_committed_corpus_reports_nothing(self):
         base = os.path.dirname(os.path.abspath(__file__))
@@ -1097,6 +1116,66 @@ class TestNamesIndexGaps(unittest.TestCase):
         with unittest.mock.patch("sys.stdout", report):
             rc = names.main(["--strict"], base_dir=base)
         self.assertEqual(rc, 0, report.getvalue())
+
+    def module_named(self, name):
+        return ("module %s;\n"
+                "public class Program\n"
+                "  public static method Main(): int\n"
+                "    %s.Nope();\n"
+                "    return 0;\n"
+                "  end Main;\n"
+                "end Program;\n" % (name, name))
+
+    def test_a_module_named_after_an_import_requiring_type_is_not_reported(self):
+        # The issue's own shape (#10714). `Path` lives in `System.IO`, so it
+        # is NOT an always-available name (spec §2.3, v0.361): rule 1
+        # resolves no bare `Path`, and rule 2 matches the current module, so
+        # `Path.Nope` is the module's own qualifier and the case is SILENT.
+        # The wider default set — every documented type, the ones needing an
+        # import included — reads `Path` as an always-available type and
+        # reports an invented member `Path.Nope`. The PAIR is what makes the
+        # divergence visible rather than incidental.
+        body = self.module_named("Path")
+        self.assertEqual(self.types(body), ([], []))
+        self.assertEqual(names.check_source(body, self.index),
+                         ([], ["Path.Nope"]))
+
+    def test_the_whole_import_requiring_band_is_silent_under_the_production_set(self):
+        # The band, not one name: every documented type that needs an
+        # explicit import, counted. Under the production set each of them is
+        # silent; under the wider default set each one that carries
+        # documented members is reported. The two SETS differ by exactly the
+        # band, which is the regression this row pins: a self-test that
+        # resolves against the wider set exercises a language the gate never
+        # runs, and can be green while the gate is red (#10703, #10714).
+        #
+        # The module map is built HERE, not read from the class's fixture, so
+        # the row states a property of the CHECKER and stands on its own: it
+        # is the checker that must be silent over the band, not the fixture
+        # that hands it the set.
+        base = os.path.dirname(os.path.abspath(__file__))
+        repo = os.path.dirname(os.path.dirname(os.path.dirname(base)))
+        module_of_type = names.build_module_index(os.path.join(repo, "docs"))
+        band = sorted(module_of_type)
+        self.assertTrue(band)
+        production = [self.types(self.module_named(n)) for n in band]
+        default = [names.check_source(self.module_named(n), self.index)
+                   for n in band]
+        # The COUNT over the band: no band member is reported under the
+        # production set.
+        self.assertEqual(production, [([], [])] * len(band))
+        # And the default path reports exactly the band members that carry
+        # documented members — the other half of the pair.
+        self.assertEqual([n for n, r in zip(band, default) if r != ([], [])],
+                         [n for n in band if self.index.get(n)])
+        # The sets themselves differ by exactly the band.
+        production_set = names.always_available_names(self.index,
+                                                       module_of_type)
+        default_set = names.always_available_names(self.index, {})
+        self.assertNotEqual(production_set, default_set)
+        self.assertTrue(production_set < default_set)
+        self.assertEqual(default_set - production_set,
+                         set(module_of_type))
 
 
 class TestOwnModuleQualifier(unittest.TestCase):
