@@ -1,6 +1,6 @@
 # Bezel: Revision Changelog
 
-**Companion to the Bezel Language Specification, v0.362 — December 2026**
+**Companion to the Bezel Language Specification, v0.363 — December 2026**
 
 This document is the single narrative history of the normative Bezel documents — the language specification, the standard library specification, and the design rationale. One entry per revision, oldest first. Entries are normative for migration (each records what a revision made newly rejected, newly defined, newly warned, or doc-only) but are not part of the language definition: the current rule on any point is always the latest text of the specification itself, never an old entry here.
 
@@ -16740,3 +16740,14 @@ Guide pins stay at v0.359: a caveat line is not an idiom change (spec-change pro
 **Checks.** `scripts/check_docs.sh` (all phases), `check_proposals.sh`, `build_book.py --check`, `check_src_citations.py`, `gen_editor_grammars.py --check`, `corpus.py lint --strict` (11,783 cases) and `corpus.py check`, and `check_commit_trailers.py --strict`.
 
 ---
+
+### v0.363 changelog (v0.362 → v0.363)
+
+**An editorial pass over the specification's emphasis and introduction (2026-12-18).** At the owner's direction. Editorial class (spec-change process §2): no rule, no word of a rule, and no verdict changes.
+
+- *Decided.* The introduction's third paragraph is removed. It pointed first-time readers to the rationale and the guides a second time, after the paragraph before it had already named the companion documents, and it steered readers away from the specification itself.
+- *Decided.* Bold and italics used for emphasis inside running text are removed throughout the specification: about 2,660 bold spans become about 1,130, and about 1,380 italic spans about 490. What stays is structural: a bold run-in title at the start of a paragraph or list item, the italic name of such a title where another passage cites it, a term's single defining occurrence, table and list labels, and the phrases `scripts/check_docs.sh` and `scripts/gen_editor_grammars.py` match verbatim (the four statics-fact words, Appendix B's list labels). Only emphasis markers changed: the specification with every `*` removed is identical before and after, line for line.
+- *Why.* Emphasis on most rule words had stopped marking anything, and a rule reads the same without it.
+
+**Migration.** Doc-only. Newly rejected, newly defined, newly warned: none. Rule-corpus cases whose `rule:` field quotes a sentence with emphasis markers (about 1,480) now differ from the specification in markers only; their verdicts are unchanged, and the quotes are refreshed at the next corpus pass. The companion documents are unchanged apart from their version headers. The code-generation reference's three pins move to v0.363 with no other edit: no section number and no stdlib signature changed.
+
