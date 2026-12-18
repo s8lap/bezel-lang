@@ -33460,6 +33460,59 @@ llvm::Value* Emitter::emitInlineGenericMethod(
         // then a no-op); in a method-reference thunk, where the body is the
         // thunk's whole expression, they are discharged here, after the mint.
         flushHeldK8RecvTemps();
+        // fix #10617 (§14.1 / §22.2 / §14.5, v0.363): the arrow body did NOT
+        // lower to a value and emitted NOTHING — the INLINE route above has
+        // no result to hand back. The call site would then fall through to the
+        // ERASED TEMPLATE, and the template's value IS the program's result:
+        // a generic body's UNSPECIALIZED template is written against the
+        // ABSTRACT type parameter, so `x[0]` on a bare `T` has no indexer to
+        // lower to and the template's value ALWAYS degrades to the zero/null
+        // fallback — with no diagnostic at all, because #10591's ARROW-BODY
+        // gate silences the template's `internal:` #2491 note (the flag
+        // cannot see that the template is the CALL TARGET).
+        //
+        // WHY THE TEMPLATE MUST NOT BE THE CALL TARGET. §14.1 *Instantiation
+        // and its site* (v0.363): "a call to a generic member at explicit or
+        // inferred type arguments … is an instantiation site" — and the
+        // INSTANTIATION is what the call binds (§3.6 rule 2 evaluates every
+        // generic requirement PER INSTANTIATION, at the instantiation site).
+        // §14.5 (v0.363) is the section that decides the type argument in the
+        // first place: the call's INFERRED type argument and its EXPLICIT one
+        // name the same instantiation, so the two spellings must bind the same
+        // body. Measured on r30-c1 before this fix: `c.Get(1)` (inferred) and
+        // `c.Get<int>(1)` (explicit) both called `bz$M.C$Get$T` — the erased
+        // template — and both returned the degraded `0` with NO diagnostic;
+        // with a `string` argument the same call passed a `ptr` to the
+        // template's `i32` parameter and the IR verifier rejected it
+        // ("Call parameter type does not match function signature!").
+        //
+        // §22.2 (v0.363): "`=> expression` replaces the block" — so the arrow
+        // body's twin is the BLOCK form, and the BLOCK form's route is the
+        // MONOMORPHISATION route the `else if` arm below takes
+        // (`emitGenericSpecialization` -> `buildSpecializedMethodFn`), which
+        // mints a real per-instantiation clone whose own degrade keeps its
+        // #2491 note. That is exactly what the block twin of this program
+        // does today (it builds `C$Get$spec` and reports ONE #2491 for the
+        // live clone), so this arm makes the two spellings agree — which is
+        // what §22.2 says they are.
+        //
+        // #10095 already routed the COLLECTION-LITERAL arrow body here for
+        // exactly this reason ("the call site fell through to the erased
+        // template"); this is the generalisation of that rule to EVERY arrow
+        // body `lowerExpr` cannot lower.
+        //
+        // SCOPE. The arm fires only when the inline route produced NO value
+        // AND emitted NOTHING (`bodyEmitted` false ⇒ nothing was lowered) and
+        // the body did not diverge — so every arrow body that DOES lower
+        // keeps today's inlined route, byte for byte. A body whose declared
+        // return type produces no value (the unit case, §4.7) is NOT a
+        // degrade: `arrowBodyLoweredAsUnit` (the ONE shared predicate,
+        // #2924) says so, and that arm is excluded here.
+        if (!bodyEmitted && !bodyDiverged &&
+            !arrowBodyLoweredAsUnit(ci.exprBody, ci.returnType)) {
+            result = emitGenericSpecialization(ms, args, ci, argExprs);
+            bodyEmitted = result != nullptr;
+        }
     } else if (ci.bodyKind == ast::MethodBodyKind::Block || asyncExprBody ||
                arrowBodyIsCollectionLiteral) {
         // Block body: compile a specialized function and call it.
