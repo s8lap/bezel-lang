@@ -3747,6 +3747,12 @@ bool ExprTC::isBuiltinExceptionRef(const TypeRef* ref) {
            common::isBuiltinExceptionName(namedRefSimpleName(ref));
 }
 
+// fix #10658 (§22.6, v0.361): the METHOD path's identity test, used by the
+// constructor path's grid as well — see `classifyArg` below. Defined further
+// down (with `headsAgreeDeep`, which it calls); declared here because
+// `classifyArg` reads it.
+static bool sameTypeBySpelling(const TypeRef* a, const TypeRef* b);
+
 // §22.6 classify how `argTy` matches `paramTy` at one argument position.
 // Exact when the types are equal (Resolver::typeRefEqual); Convert when a
 // §5.1 implicit conversion applies; NotApplicable otherwise (the candidate
@@ -3776,7 +3782,59 @@ ExprTC::ArgMatch ExprTC::classifyArg(const TypeRef* argTy,
                    ? ArgMatch::Convert
                    : ArgMatch::NotApplicable;
     }
-    if (typeRefEqual(argTy, paramTy)) return ArgMatch::Exact;
+    // fix #10658 (§22.6 *The argument's static type* / §5.1, v0.361): the
+    // EXACT test is the METHOD path's identity test — `sameTypeBySpelling`
+    // (`typeRefEqual` + `headsAgreeDeep`) — and not the bare `typeRefEqual`.
+    //
+    // WHY. `typeRefEqual` is DECLARATION-pointer identity, so two
+    // DECLARATION-LESS refs compare EQUAL whatever their heads — a
+    // `TimeSpan` and a `DateTime` are "the same type" to it. The grid only
+    // ever saw such a pair because the `judgeable` guard kept every
+    // declaration-less type out of it (a built-in EXCEPTION class excepted,
+    // and graded BY NAME above). `headsAgreeDeep` — the second half of the
+    // method path's identity test — compares the HEAD NAMES of two
+    // declaration-less refs, so it tells those two apart, and it is what
+    // `certainCell` (#6702) and `builtinRefPrefers` already rank with.
+    // Grading the constructor column with the method path's own identity
+    // test is what makes the two paths agree.
+    if (sameTypeBySpelling(argTy, paramTy)) return ArgMatch::Exact;
+    // fix #10658 (§22.6 *The argument's static type* / §5.1, v0.361): a stdlib
+    // VALUE BUILTIN reaches a program in TWO spellings — the DECLARATION-LESS
+    // Named an annotation resolves to (#1463) and the Named carrying the
+    // built-in's synthetic `builtinClassSym` symbol a built-in member read
+    // forms (#10712 — `TimeSpan.FromSeconds` forms `(double) -> TimeSpan`) —
+    // and BOTH name ONE type (#10719's `stdlibValueBuiltinHeadName`, the
+    // authority that already reads the built-in's head in either spelling).
+    //
+    // The two spellings are UNEQUAL to `typeRefEqual` (the argument's
+    // synthetic symbol and the formal's declaration-less ref are different
+    // pointers) and to `headsAgreeDeep` (one side carries no head name at
+    // all), so the identity test above cannot see them. §22.6 grades the cell
+    // at the TYPES, and the two spellings ARE the same type — so the cell is
+    // EXACT, not "no §5.1 conversion applies". MEASURED on the base
+    // (r30-c1 @ 32d2a9e58): `new TB(s)` with `s: TimeSpan` against
+    // `constructor(x: string)` / `constructor(x: TimeSpan)` was REFUSED —
+    // "no overload of `new TB` is applicable to these arguments; every
+    // candidate would require a conversion that §5.1 does not admit as
+    // implicit (§22.6)" — although `constructor(x: TimeSpan)` is EXACT for it.
+    //
+    // The grade is decided by NULLABILITY alone, which is what the ONE type
+    // admits (§7's rows): equal nullability is the identity (Exact), a
+    // non-nullable source lifts to a nullable target (§5.1's "Nullable
+    // conversions"), and a nullable source never converts to a non-nullable
+    // target (§7). `implicitlyConvertible` below already owns the lift and
+    // the refusal for the pair (its #10719 arm), so this arm adds only the
+    // IDENTITY the two spellings were missing. The head is read through
+    // #10719's authority, so a USER type of the same name is not one.
+    {
+        const std::string_view vbh = stdlibValueBuiltinHeadName(argTy);
+        if (!vbh.empty() && vbh == stdlibValueBuiltinHeadName(paramTy)) {
+            if (argTy->nullable && !paramTy->nullable)
+                return ArgMatch::NotApplicable;
+            return argTy->nullable == paramTy->nullable ? ArgMatch::Exact
+                                                         : ArgMatch::Convert;
+        }
+    }
     if (implicitlyConvertible(argTy, paramTy)) return ArgMatch::Convert;
     return ArgMatch::NotApplicable;
 }
@@ -4362,6 +4420,43 @@ ExprTC::OverloadResult ExprTC::resolveOverload(
     // fix #5862 (§22.6 / §31.4, v0.338): a built-in exception class reference
     // (declaration-less, see `isBuiltinExceptionRef`) is judgeable too, graded
     // by name in `classifyArg`.
+    // fix #10658 (§22.6 *The argument's static type*, v0.361): a stdlib VALUE
+    // BUILTIN is judgeable too — the DECLARATION-LESS spelling an annotation
+    // resolves to (#1463), the same shape the built-in exception class
+    // reference reaches the grid in, and the shape `classifyArg` now grades
+    // against the synthetic spelling a built-in member read forms (#10712 /
+    // #10719).
+    //
+    // MEASURED on the base (r30-c1 @ 32d2a9e58): a `TimeSpan?` argument was
+    // NOT judgeable, so the WHOLE grid was `Undecidable`, no candidate was
+    // selected, sema published NO constructor for the `new` site, and
+    // codegen's `ctorForArgs` proxy adopted the FIRST-DECLARED constructor —
+    // so `new TB(t)` at a §7.4-narrowed `t: TimeSpan?` bound the
+    // `(x: TimeSpan?)` candidate when it was declared first and the
+    // `(x: TimeSpan)` one when it was declared second: the choice depended on
+    // DECLARATION ORDER, and §22.6 requires the non-nullable one (the read
+    // is at its non-nullable type — "a read of a binding §7.4 has narrowed
+    // non-null is of its non-nullable type").
+    //
+    // The grid is the METHOD path's grid too (`resolveOverload` serves both
+    // the call and the `new` sites), and the method path reached the same
+    // verdict through its own `certainCell` ladder (#6702) — so admitting the
+    // value builtin here makes the `new` site grade the column the way the
+    // method path already graded it, rather than introducing a ranking of
+    // its own.
+    //
+    // The GENERIC population stays out, exactly as the declaration branch
+    // keeps it out (`t->genericArgs.empty()`): a generic instantiation is
+    // not one of the type pairs §22.6's ranking is reliable for, and the
+    // guard is where that exclusion lives. MEASURED on the tip of the first
+    // attempt (which admitted the generic instantiation): a
+    // `Binary.Parse<Person>` call over a `ReadOnlySpan<byte>` argument became
+    // AMBIGUOUS — the two stdlib §2.15 candidates `Parse` at a
+    // `ReadOnlySpan<byte>` and at a `ReadOnlyArraySpan<byte>` compared EQUAL,
+    // because
+    // `typeRefEqual` cannot tell two declaration-less refs with the same
+    // type arguments apart — and 57 codegen rows went red. The
+    // `genericArgs.empty()` guard below keeps that population out.
     auto judgeable = [](const TypeRef* t) {
         if (!t) return false;
         switch (t->kind) {
@@ -4371,7 +4466,9 @@ ExprTC::OverloadResult ExprTC::resolveOverload(
             case TypeRef::Kind::Named:
                 // Non-generic, resolved named types only.
                 return (t->declaration != nullptr && t->genericArgs.empty()) ||
-                       isBuiltinExceptionRef(t);
+                       isBuiltinExceptionRef(t) ||
+                       (t->genericArgs.empty() &&
+                        !stdlibValueBuiltinHeadName(t).empty());
             default:
                 return false;  // Error, InlineArray, Function
         }
