@@ -5130,9 +5130,46 @@ bool Emitter::lowerSerializerWriteMethod(llvm::Value* ser,
         // struct by pointer (4×u32 LE wire format).
         llvm::Value* v = lowerExpr(*call.args[0].value);
         if (!v) return true;
+        // fix #10769 (§5.1, stdlib §2.14, v0.362): §5.1's widening table
+        // admits an INTEGER source at a `decimal` parameter (`sbyte`, `byte`,
+        // `short`, `ushort`, `int`, `uint`, `long`, `ulong` and `char` all
+        // widen to `decimal`), and stdlib §2.14 declares this member as
+        // `method WriteDecimal(value: decimal);`.  The argument must
+        // therefore be CONVERTED to the decimal struct before it is written.
+        //
+        // THE CONVERSION IS THE COMPILER'S OWN: `agentConvertArg`, the helper
+        // the agent surface's own-member arm calls for the very same §2.14
+        // parameter (`agentConvertArg(v, paramTy, isUnsignedTargetExpr(…))`),
+        // which is §5.1's ONE numeric widening (`coerceNumericToType`) with
+        // the integer-to-decimal step `emitIntToDecimal`.  The source's OWN
+        // signedness is asked through the house predicate `isUnsignedTargetExpr`
+        // (#7242), so an UNSIGNED source (`uint`/`ulong`/`byte`/`ushort`/
+        // `char`) keeps its VALUE — the `uint` 4294967295 is the positive
+        // number 4294967295, not the bit pattern read as -1.
+        //
+        // THE DEFECT THIS REPLACES: the arm stored the argument ONLY when it
+        // already was a decimal struct, so an INTEGER source left the 16-byte
+        // slot UNINITIALISED and the uninitialised bytes were written out — a
+        // silent wrong value AND a read of uninitialised memory (#10769).
+        // The sibling arms (`WriteInt`, `WriteFloat`, `WriteChar`) have always
+        // converted their argument to the §2.14 parameter's type; this one did
+        // not, so the write surface was the one member §5.1's table reached
+        // without a conversion.
+        llvm::Value* dec = agentConvertArg(v, decimalStructType(),
+                                            isUnsignedTargetExpr(*call.args[0].value));
         llvm::AllocaInst* decSlot = entryAlloca(decimalStructType());
-        if (v->getType() == decimalStructType())
-            builder_.CreateStore(v, decSlot);
+        // The slot is written only when the value IS a decimal struct — the
+        // shape check the arm always had, now applied to the CONVERTED value.
+        // A source §5.1 does not admit (the CONCRETE receiver's call site is
+        // not §5.1-checked, so a `double`/`bool`/`string` argument reaches
+        // this arm) leaves the slot unwritten, exactly as the base left it:
+        // the arm has no value to write for it, and writing the
+        // non-decimal into the decimal slot would emit MALFORMED IR (a
+        // `store double` into a `%bz.decimal` alloca — the module verifier
+        // rejects that shape).  That hole is a SEPARATE defect (the missing
+        // §5.1 check on the concrete receiver), reported as issue material.
+        if (dec->getType() == decimalStructType())
+            builder_.CreateStore(dec, decSlot);
         auto* fn = declareC("bz_binser_write_decimal", voidTy,
                             {ptrTy(), ptrTy()});
         builder_.CreateCall(fn, {ser, decSlot});
