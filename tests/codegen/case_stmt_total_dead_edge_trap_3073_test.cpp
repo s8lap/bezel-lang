@@ -127,30 +127,55 @@ std::string compileAndCaptureIR(const std::string& source) {
 // where mangledTypeName is `module + "." + name`); a `bezelc -c` build
 // drives `compileObject` which forces `isMainModule=false`, so even a
 // `Main` method is mangled the same way (not promoted to `main`).
+// fix #10630 (§22.6, v0.361): a method WITH PARAMETERS carries a SIGNATURE
+// KEY after the name — `bz$<module>.<class>$<method>$<key>` — so the
+// marker below is a prefix of the mangled name, not the whole name.
 //
-// The marker anchors on the MANGLED name's closing quote. After it we
-// find the FIRST `{` (the body opener); between that `{` and the first
-// `\n}` (the body closer) is the function body. This is robust across
-// both zero-arg `() {` and N-arg `(<args>) {` definitions, and the minimal
-// test programs below never call their own case-bearing methods (each
-// method is the single reachable entry in its source file), so a literal
-// name match is unambiguous in this corpus. (The static_init_atomic_1391
-// test uses `() {` to disambiguate call-site vs definition for its
-// per-instantiation `bz$T$ensureinit` function; we don't need that here
-// because the test methods are never called by anyone.)
+// The marker anchors on the MANGLED name. After it we find the FIRST `{`
+// (the body opener); between that `{` and the first `\n}` (the body closer)
+// is the function body. This is robust across both zero-arg `() {` and
+// N-arg `(<args>) {` definitions, and the minimal test programs below never
+// call their own case-bearing methods (each method is the single reachable
+// entry in its source file), so a literal name match is unambiguous in this
+// corpus. (The static_init_atomic_1391 test uses `() {` to disambiguate
+// call-site vs definition for its per-instantiation `bz$T$ensureinit`
+// function; we don't need that here because the test methods are never
+// called by anyone.)
+//
+// fix #10630 (§22.6, v0.361): the mangled name of a method WITH PARAMETERS
+// now carries a SIGNATURE KEY — the member's parameter list, encoded
+// injectively (`bz$M.C$Rank$Priority`, `bz$M.C$Negate$bool`,
+// `bz$M.C$Tag$Priority_3f_`) — so the symbol says WHICH overload it is
+// instead of relying on a uniquifier suffix assigned in DEFINITION ORDER
+// (which an importer could not reproduce). The marker is therefore a
+// PREFIX of the name, and the name ends at its closing quote; the
+// character right after the prefix must be the quote (a parameterless
+// member) or the key separator `$` (a keyed member), so the match stays
+// EXACT — `Rank` never matches `Rank2`, and `Rank` never matches the
+// CALLER's `bz$M.Program$Rank` (a different class) because the prefix
+// carries the class.
 std::string sliceFunctionBody(const std::string& ir,
                               const std::string& moduleName,
                               const std::string& className,
                               const std::string& methodName) {
-    std::string marker = "bz$" + moduleName + "." + className + "$" +
-                         methodName + "\"";
-    std::size_t start = ir.find(marker);
-    if (start == std::string::npos) return "";
-    std::size_t bodyStart = ir.find('{', start);
-    if (bodyStart == std::string::npos) return "";
-    std::size_t bodyEnd = ir.find("\n}", bodyStart);
-    if (bodyEnd == std::string::npos) return "";
-    return ir.substr(bodyStart, bodyEnd - bodyStart);
+    const std::string prefix =
+        "bz$" + moduleName + "." + className + "$" + methodName;
+    std::size_t start = ir.find(prefix);
+    while (start != std::string::npos) {
+        const std::size_t afterPrefix = start + prefix.size();
+        if (afterPrefix < ir.size() &&
+            (ir[afterPrefix] == '"' || ir[afterPrefix] == '$')) {
+            const std::size_t nameEnd = ir.find('"', afterPrefix);
+            if (nameEnd == std::string::npos) return "";
+            const std::size_t bodyStart = ir.find('{', nameEnd);
+            if (bodyStart == std::string::npos) return "";
+            const std::size_t bodyEnd = ir.find("\n}", bodyStart);
+            if (bodyEnd == std::string::npos) return "";
+            return ir.substr(bodyStart, bodyEnd - bodyStart);
+        }
+        start = ir.find(prefix, start + 1);
+    }
+    return "";
 }
 
 // The runtime marker for the MatchFailureException vtable the

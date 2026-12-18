@@ -5,6 +5,7 @@
 #include "codegen/LlvmBackend_EnumMembers.hpp"  // fix #3862 (§10.4, v0.357): the ONE enum-member gate (lowering + ownership walk)
 #include "codegen/LlvmBackend_IndexerParams.hpp"  // fix #9102: the ONE indexer index-parameter shape (lowering + escape walk)
 #include "codegen/LlvmBackend_Serialization.hpp"  // fix #10193: the ONE built-in deserializer string-read classifier (lowering + consumer-side classification)
+#include "codegen/LlvmBackend_SignatureKey.hpp"  // fix #10630: the ONE member SIGNATURE KEY (§22.6 overload identity) that keys a linkage symbol
 #include "codegen/LlvmBackend_TextReader.hpp"  // fix #9199: the ONE built-in `TextReader.ReadToEnd()` classifier (lowering + consumer-side classification)
 #include "codegen/LlvmBackend_ValueShapedMRef.hpp"  // fix #9442: the ONE §27.6 value-shaped method-reference predicate (capture ownership + escape walk)
 #include "codegen/LlvmBackend_NullCondMRef.hpp"  // fix #10431: the ONE `?.` §27.6 method-reference receiver gate (formation + producer admission)
@@ -103,12 +104,64 @@ static bool constInitShapeFits(const ast::Expr* e, llvm::Type* ty) {
     return true;
 }
 
+// fix #10630 (§22.6 / §2.8.3 rule 4, v0.361): the SIGNATURE KEY INPUT of a
+// member — its parameters, each with its modifier (§22.3) and its resolved
+// type.
+//
+// The resolved type is read the way the module metadata builder reads it
+// (`ModuleMetadataBuilder::convertParam`): the symbol's `resolvedDeclType`
+// when it is there, else the resolution of the DECLARATION's own type node.
+// The two are the same type — the builder resolves the very same node
+// (`convertAstType` → `ctx.resolvedType`) — so the key this builds is the key
+// the wire carries, and the importer's reconstruction of it (a field-for-field
+// copy of that MetaType) renders the same text.
+static std::vector<SignatureParam> signatureParamsOf(
+    const std::vector<sema::Symbol*>& params, const sema::SemaContext& ctx) {
+    std::vector<SignatureParam> out;
+    out.reserve(params.size());
+    for (sema::Symbol* p : params) {
+        const auto* ps = dynamic_cast<const sema::ParameterSymbol*>(p);
+        SignatureParam sp;
+        if (!ps) {
+            out.push_back(sp);
+            continue;
+        }
+        sp.modifier = ps->modifier;
+        sp.type = ps->resolvedDeclType;
+        if (!sp.type && ps->declType)
+            sp.type = ctx.resolvedType(*ps->declType);
+        out.push_back(sp);
+    }
+    return out;
+}
+
+// fix #10630 (§22.6 / §2.8.3 rule 4, v0.361): the LINKAGE NAME of a
+// constructor. A constructor is an OVERLOADABLE member (§22.6: the candidate
+// set is decided by arity and parameter types), and the plain
+// `bz$<Class>$ctor` name cannot say WHICH overload it is — the exporter used
+// to let LLVM's uniquifier separate the same-named constructors by a suffix
+// assigned in DEFINITION ORDER, which the importer (which sees only the
+// EXPORTED surface) could not reproduce, so an imported `new T(args)` could
+// reach a DIFFERENT constructor's body. The signature key says which overload
+// the symbol IS.
+static std::string ctorLinkageName(const std::string& cls,
+                                    const std::vector<sema::Symbol*>& params,
+                                    const sema::SemaContext& ctx) {
+    return "bz$" + cls + "$ctor" +
+           memberSignatureKeySuffix(signatureParamsOf(params, ctx));
+}
+
 std::string Emitter::functionName(sema::MethodSymbol* ms) {
     if (isMain(ms)) return "main";
     // §26 (#433): an extension method has no parent type — name it after its
     // extended (target) type so distinct `extension`s don't collide and a
     // class method `bz$<Class>$M` never aliases an extension `M`.
     if (isExtensionMethod(ms)) {
+        // fix #10630 (§22.6 / §2.8.3 rule 4, v0.361): the signature key
+        // suffix — the same suffix the importer's declaration of this member
+        // carries, so an imported OVERLOAD reaches its OWN body.
+        const std::string keySuffix =
+            memberSignatureKeySuffix(signatureParamsOf(ms->params, ctx_));
         // fix #6946 (§26.4 / §26.6 / §2.8.3 rule 3, v0.340): one symbol per
         // extension BLOCK. Mangling by the head name alone gave
         // `extension Box<int>` and `extension Box<long>` (or a module A's
@@ -192,7 +245,7 @@ std::string Emitter::functionName(sema::MethodSymbol* ms) {
                 if (!extMod.empty() && extMod != rt->declaration->moduleName)
                     pre = extMod + "@";
                 return "bz$ext$" + pre + mangledTypeName(rt->declaration) +
-                       args + "$" + std::string(ms->name);
+                       args + "$" + std::string(ms->name) + keySuffix;
             }
             if (tt->name && !tt->name->parts.empty())
                 tgt = std::string(tt->name->parts.back());
@@ -204,14 +257,29 @@ std::string Emitter::functionName(sema::MethodSymbol* ms) {
         // fix #2335: for primitive/builtin targets, qualify with the extension's
         // declaring module (not the target's, which has no module of its own).
         if (!extMod.empty()) tgt = extMod + "." + tgt;
-        return "bz$ext$" + tgt + args + "$" + std::string(ms->name);
+        return "bz$ext$" + tgt + args + "$" + std::string(ms->name) + keySuffix;
     }
     std::string cls = ms->parent ? mangledTypeName(ms->parent) : "";
+    // fix #10630 (§22.6 / §2.8.3 rule 4, v0.361): the SIGNATURE KEY suffix.
+    //
+    // The name alone cannot identify an OVERLOAD: two methods of one class may
+    // share it, and the exporter used to let LLVM's uniquifier separate them
+    // with a suffix assigned in DEFINITION ORDER. The importer sees only the
+    // EXPORTED surface, so it cannot reproduce that order — a non-exported
+    // sibling declared earlier shifted the exporter's suffixes and the
+    // consumer's call reached the WRONG overload's body (a silent wrong
+    // value). The suffix is therefore keyed by the member's FULL SIGNATURE
+    // (§22.6's overload identity: arity + parameter types), which the
+    // exporter and the importer compute identically from the same
+    // declaration — never by name, never by declaration order.
+    const std::string keySuffix =
+        memberSignatureKeySuffix(signatureParamsOf(ms->params, ctx_));
     // §25: an operator's name is empty; build a unique, collision-free
     // name from its token (a type may declare several operators).
     if (ms->isOperator)
-        return "bz$" + cls + "$op$" + std::string(ms->operatorToken);
-    return "bz$" + cls + "$" + std::string(ms->name);
+        return "bz$" + cls + "$op$" + std::string(ms->operatorToken) +
+               keySuffix;
+    return "bz$" + cls + "$" + std::string(ms->name) + keySuffix;
 }
 
 
@@ -2784,7 +2852,7 @@ void Emitter::declareFunctions() {
             llvm::Type::getVoidTy(llvm_), paramTys, /*isVarArg=*/false);
         std::string cls = cs->parent ? mangledTypeName(cs->parent) : "";
         auto* fn = llvm::Function::Create(
-            fnType, llvm::Function::ExternalLinkage, "bz$" + cls + "$ctor",
+            fnType, llvm::Function::ExternalLinkage, ctorLinkageName(cls, cs->params, ctx_),
             module_.get());
         ctorFns_[cs] = fn;
     }
@@ -3275,7 +3343,7 @@ void Emitter::declareImportedFunctions() {
         std::string cls = cs->parent ? mangledTypeName(cs->parent) : "";
         auto* fn = llvm::Function::Create(
             fnType, llvm::Function::ExternalLinkage,
-            "bz$" + cls + "$ctor", module_.get());
+            ctorLinkageName(cls, cs->params, ctx_), module_.get());
         ctorFns_[cs] = fn;
     }
 }
@@ -4666,7 +4734,8 @@ llvm::Function* Emitter::declareImportedCtor(const sema::ConstructorSymbol* cs) 
                                            paramTys, /*isVarArg=*/false);
     std::string cls = cs->parent ? mangledTypeName(cs->parent) : "";
     auto* fn = llvm::Function::Create(fnType, llvm::Function::ExternalLinkage,
-                                      "bz$" + cls + "$ctor", module_.get());
+                                      ctorLinkageName(cls, cs->params, ctx_),
+                                      module_.get());
     ctorFns_[const_cast<sema::ConstructorSymbol*>(cs)] = fn;
     return fn;
 }
@@ -18306,7 +18375,18 @@ llvm::Function* Emitter::instCtorFnFor(sema::ConstructorSymbol* cs,
     // entry points (`bz$<Type>$ctor`, `bz$<Type>$init`, …); the instantiation
     // signature disambiguates a generic class's instantiations. LLVM
     // uniquifies the name if two entries collide.
-    std::string name = "bz$" + mangledTypeName(cs->parent) + "$ctor";
+    //
+    // fix #10630 (§22.6 / §2.8.3 rule 4, v0.361): the `I` marker keeps this
+    // per-INSTANTIATION entry apart from the class's own cross-module
+    // constructor symbol `bz$<Type>$ctor$<signature key>` — a generic class
+    // whose constructor takes a CONCRETE parameter (`constructor(x: int)` in
+    // `class Box<T>`) renders that key as "int", and the instantiation
+    // signature of `Box<int>` is "int" too, so the two names would be equal
+    // and LLVM's uniquifier would rename one of them (the cross-module one,
+    // whose name the importer must reproduce). The marker sits where the
+    // cross-module name has a SEPARATOR, so the two names differ in SHAPE,
+    // not only in their tails.
+    std::string name = "bz$" + mangledTypeName(cs->parent) + "$ctorI";
     if (!sig.empty()) name += "$" + sig;
     auto* fn = llvm::Function::Create(fnType, llvm::GlobalValue::InternalLinkage,
                                       name, module_.get());
