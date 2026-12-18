@@ -9465,11 +9465,212 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
                             "§14.5, §22.6)");
         }
     }
+    // fix #10648 (§14.5 phase 1 + *Agreement*, §12.9, v0.362): the §14.5
+    // phase-1 binding of ONE candidate's formals against the call's
+    // arguments, read through the BOTH-SOURCES accessors, and the *Agreement*
+    // verdict it yields: does one of the candidate's type parameters receive
+    // TWO DIFFERENT bindings?
+    //
+    // THE BINDINGS are §14.5 phase 1's, and only the CERTAIN ones:
+    //   * a BARE type parameter binds the argument's static type (§22.6 — a
+    //     §7.4-narrowed read binds its non-nullable type), and an `X?`
+    //     formal binds a nullable argument's non-nullable type;
+    //   * a CONSTRUCTED formal `G<P1, …, Pn>` unifies component-wise
+    //     against an argument of the SAME generic head, OR against the
+    //     UNIQUE instantiation of `G` the argument's type implements or
+    //     extends — "an `Array<int>` argument against `xs: IEnumerable<T>`
+    //     binds `T` to `int`" (§14.5 phase 1; the §12.9 ancestor walk
+    //     `unifyArgSubst` runs in #4183);
+    //   * every other shape — a function-typed formal or argument (a
+    //     lambda's return is phase 2's), a bare `null` (phase 1:
+    //     "contributes no binding"), an inline `out var` (§22.4: no type of
+    //     its own) — binds NOTHING here, so it can only HIDE a
+    //     disagreement, never invent one.
+    //
+    // The ancestor reach is the piece the imported channel was missing:
+    // without it `IEnumerable<T>` against `Array<string>` bound NOTHING, so
+    // a second, disagreeing binding was invisible and the call was
+    // accepted where the one-module twin refused it (#10648). The walk is
+    // `unifyArgSubst`'s own (#4183), so the local channel and this one
+    // cannot disagree about which instantiations an argument reaches.
+    //
+    // RETURNS true when the candidate's arguments bind one type parameter
+    // to two different types; `outParam` names that parameter and
+    // `outFirst` is its FIRST binding (the one the report names).
+    const auto candidateAgreementConflict =
+        [&](std::size_t c, std::string_view& outParam,
+            const TypeRef*& outFirst) -> bool {
+        if (c >= binds.size()) return false;
+        // The candidate's own free type-parameter names: a row that still
+        // names one is not fully substituted (§14.5).
+        std::unordered_set<std::string_view> freeNames;
+        for (Symbol* g : cands[c]->genericParams)
+            if (g && !g->name.empty()) freeNames.insert(g->name);
+        if (freeNames.empty()) return false;
+        std::unordered_map<std::string_view, const TypeRef*> bound;
+        // The ancestor walk's synthesised TypeRefs must outlive the recursion
+        // that reads them (`collectBuiltinAncestorInstantiationsOf`'s
+        // contract), so they are owned here, for this candidate.
+        std::vector<std::unique_ptr<TypeRef>> ancestorOwned;
+        std::string_view conflictParam;
+        const TypeRef* conflictFirst = nullptr;
+        const auto bindRow = [&](const auto& self, const TypeRef* ft,
+                                 const TypeRef* at,
+                                 const ast::Expr* peelExpr) -> void {
+            if (!ft || !at || !conflictParam.empty()) return;
+            if (at->kind == TypeRef::Kind::Error ||
+                at->kind == TypeRef::Kind::Function)
+                return;
+            if (bareTypeParamRef(ft) && freeNames.count(ft->headName())) {
+                const std::string_view nm = ft->headName();
+                const TypeRef* b = at;
+                if (at->nullable &&
+                    (ft->nullable ||
+                     (peelExpr &&
+                      (isNarrowedNonNullRead(peelExpr) ||
+                       ctx_.isNarrowedValueRead(*peelExpr))))) {
+                    TypeRef* nn = ctx_.makeTypeRef(*at);
+                    nn->nullable = false;
+                    b = nn;
+                }
+                auto it = bound.find(nm);
+                if (it == bound.end()) {
+                    bound.emplace(nm, b);
+                } else if (!typeRefEqual(it->second, b)) {
+                    conflictParam = nm;
+                    conflictFirst = it->second;
+                }
+                return;
+            }
+            if (ft->kind != TypeRef::Kind::Named ||
+                at->kind != TypeRef::Kind::Named ||
+                ft->genericArgs.empty())
+                return;
+            const bool sameHead =
+                ft->declaration
+                    ? ft->declaration == at->declaration
+                    : (!at->declaration &&
+                       ft->headName() == at->headName());
+            if (sameHead) {
+                if (ft->genericArgs.size() != at->genericArgs.size())
+                    return;
+                for (std::size_t g = 0; g < ft->genericArgs.size(); ++g)
+                    self(self, ft->genericArgs[g], at->genericArgs[g], nullptr);
+                return;
+            }
+            // §14.5 phase 1's constructed-parameter bullet: "or against the
+            // UNIQUE instantiation of `G` that the argument's type implements
+            // or extends". The walk is `unifyArgSubst`'s own (#4183): the
+            // user-ancestor BFS for a USER head, the §26.5 builtin table for
+            // a BUILTIN head, and the user-base walk for a user class that
+            // DECLARES a builtin interface (#8534).
+            std::vector<TypeRef*> insts;
+            if (TypeSymbol* g = ft->declaration) {
+                if (!at->declaration) return;
+                collectAncestorInstantiationsOf(at, g, insts);
+            } else {
+                const std::string_view gName = ft->headName();
+                if (gName.empty()) return;
+                collectBuiltinAncestorInstantiationsOf(at, gName, insts,
+                                                       ancestorOwned);
+                if (at->declaration &&
+                    isUserDeclaredTypeSym(at->declaration))
+                    collectUserBuiltinInstantiationsOf(at, gName, insts,
+                                                       ancestorOwned);
+            }
+            // "an argument whose type reaches no instantiation of `G` makes
+            // the candidate inapplicable, and so does one whose type reaches
+            // more than one … a non-unique instantiation is never resolved by
+            // choice" (§14.5 phase 1) — neither shape is a disagreement, so
+            // neither binds anything here.
+            if (insts.size() != 1) return;
+            const TypeRef* inst = insts[0];
+            if (inst->genericArgs.size() != ft->genericArgs.size()) return;
+            for (std::size_t g = 0; g < ft->genericArgs.size(); ++g)
+                self(self, ft->genericArgs[g], inst->genericArgs[g], nullptr);
+        };
+        const std::size_t np = sema::formalParamCount(*cands[c]);
+        for (std::size_t j = 0;
+             j < np && j < binds[c].paramToArg.size() &&
+             conflictParam.empty();
+             ++j) {
+            const int ai = binds[c].paramToArg[j];
+            if (ai < 0 || static_cast<std::size_t>(ai) >= ce.args.size())
+                continue;
+            const ast::CallArgument& a = ce.args[static_cast<std::size_t>(ai)];
+            if (!a.value) continue;
+            if (a.modifier == "out var" ||
+                a.modifier == "out using var" ||
+                a.modifier == "out owned var")
+                continue;
+            const ast::Type* declTy = sema::formalParamDeclType(*cands[c], j);
+            const TypeRef* ft =
+                declTy ? ctx_.resolvedType(*declTy)
+                       : sema::formalParamResolvedType(*cands[c], j);
+            if (!ft || ft->kind == TypeRef::Kind::Function) continue;
+            const TypeRef* at = ctx_.exprType(*a.value);
+            if (!at) continue;
+            // §14.5 phase 1: a bare `null` (the nullable-`Object`
+            // sentinel) contributes no binding.
+            if (at->kind == TypeRef::Kind::Primitive &&
+                at->primitive == PrimitiveType::Object && at->nullable)
+                continue;
+            // A `ref`/`out` argument names the binding's declared location,
+            // so §7.4's narrowing does not apply there (the peel
+            // `typeCall`'s own binding loop skips too).
+            bindRow(bindRow, ft, at,
+                    isRefOutArgModifier(a.modifier) ? nullptr : a.value.get());
+        }
+        if (conflictParam.empty()) return false;
+        outParam = conflictParam;
+        outFirst = conflictFirst;
+        return true;
+    };
     // fix #6254: the lone generic candidate whose type parameter no
     // argument binds is inapplicable (§14.5) — check it here, next
     // to the #6334 lone-candidate check above.
     checkLoneGenericUnboundTypeParam();
-    if (cands.size() == 1) return soleSurvivor(0);
+    if (cands.size() == 1) {
+        // fix #10648 (§14.5 *Agreement*, §12.9, v0.362): a LONE candidate is
+        // selected without the overload grid, so the agreement check in the
+        // grid's undecidable arm (below) never ran for it — and an IMPORTED
+        // generic's disagreeing bindings were therefore INVISIBLE: the
+        // imported channel binds through `unifyReturnAgainstTarget`, which
+        // abandons a disagreeing substitution SILENTLY, so the call compiled
+        // and RAN where the one-module twin is refused (§14.5 *Agreement*).
+        //
+        // The check runs HERE, on the same both-sources reading, and an
+        // IMPORTED candidate's disagreement is reported in the SAME words the
+        // local channel reports it in (`typeCall`'s shared
+        // `reportInconsistentTypeArgInference`): a LOCAL candidate is
+        // reported by `typeCall`, which runs the local channel's own
+        // unification.
+        //
+        // §14.5: "When a full explicit list is supplied, no inference runs"
+        // — an explicit type-argument list binds the declared type
+        // parameters itself, so no INFERENCE (and no agreement over inferred
+        // bindings) runs (the same skip the undecidable arm below applies).
+        std::string_view conflictParam;
+        const TypeRef* conflictFirst = nullptr;
+        if (!callTypeArgs || callTypeArgs->empty()) {
+            if (candidateAgreementConflict(0, conflictParam, conflictFirst)) {
+                bool hasAstFormal = false;
+                const std::size_t np = sema::formalParamCount(*cands[0]);
+                for (std::size_t j = 0; j < np && !hasAstFormal; ++j)
+                    hasAstFormal = sema::formalParamDeclType(*cands[0], j);
+                if (!hasAstFormal)
+                    ctx_.diagnostics().report(
+                        Severity::Error, ce.span.begin,
+                        "inconsistent type-argument inference: type "
+                        "parameter `" + std::string(conflictParam) +
+                            "` cannot be bound to both `" +
+                            spellTypeRefForDiag(conflictFirst) +
+                            "` and a different type — all arguments for "
+                            "a type parameter must agree (§14.1, #896)");
+            }
+        }
+        return soleSurvivor(0);
+    }
 
     // A discard argument (`out _`) is outside the value-conversion ranking of
     // §22.6's worked examples; fall back to arity/first-bind.
@@ -10095,91 +10296,17 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
                     if (failsBySignature[c] || freeNames[c].empty() ||
                         c >= binds.size())
                         continue;
-                    std::unordered_map<std::string_view, const TypeRef*> bound;
+                    // fix #10648 (§14.5 phase 1 + *Agreement*, §12.9, v0.362):
+                    // the binding and the verdict are the shared
+                    // `candidateAgreementConflict` above — the SAME reading
+                    // the lone-candidate site uses, so the two paths cannot
+                    // drift (and so the ancestor reach §14.5 phase 1 states
+                    // is reached from both).
                     std::string_view conflictParam;
                     const TypeRef* conflictFirst = nullptr;
-                    const auto bindRow = [&](const auto& self, const TypeRef* ft,
-                                             const TypeRef* at,
-                                             const ast::Expr* peelExpr) -> void {
-                        if (!ft || !at || !conflictParam.empty()) return;
-                        if (at->kind == TypeRef::Kind::Error ||
-                            at->kind == TypeRef::Kind::Function)
-                            return;
-                        if (bareTypeParamRef(ft) &&
-                            freeNames[c].count(ft->headName())) {
-                            const std::string_view nm = ft->headName();
-                            const TypeRef* b = at;
-                            if (at->nullable &&
-                                (ft->nullable ||
-                                 (peelExpr &&
-                                  (isNarrowedNonNullRead(peelExpr) ||
-                                   ctx_.isNarrowedValueRead(*peelExpr))))) {
-                                TypeRef* nn = ctx_.makeTypeRef(*at);
-                                nn->nullable = false;
-                                b = nn;
-                            }
-                            auto it = bound.find(nm);
-                            if (it == bound.end()) {
-                                bound.emplace(nm, b);
-                            } else if (!typeRefEqual(it->second, b)) {
-                                conflictParam = nm;
-                                conflictFirst = it->second;
-                            }
-                            return;
-                        }
-                        if (ft->kind != TypeRef::Kind::Named ||
-                            at->kind != TypeRef::Kind::Named ||
-                            ft->genericArgs.empty() ||
-                            ft->genericArgs.size() != at->genericArgs.size())
-                            return;
-                        const bool sameHead =
-                            ft->declaration
-                                ? ft->declaration == at->declaration
-                                : (!at->declaration &&
-                                   ft->headName() == at->headName());
-                        if (!sameHead) return;
-                        for (std::size_t g = 0; g < ft->genericArgs.size(); ++g)
-                            self(self, ft->genericArgs[g], at->genericArgs[g],
-                                 nullptr);
-                    };
-                    const std::size_t np = sema::formalParamCount(*cands[c]);
-                    for (std::size_t j = 0;
-                         j < np && j < binds[c].paramToArg.size() &&
-                         conflictParam.empty();
-                         ++j) {
-                        const int ai = binds[c].paramToArg[j];
-                        if (ai < 0 ||
-                            static_cast<std::size_t>(ai) >= ce.args.size())
-                            continue;
-                        const ast::CallArgument& a =
-                            ce.args[static_cast<std::size_t>(ai)];
-                        if (!a.value) continue;
-                        if (a.modifier == "out var" ||
-                            a.modifier == "out using var" ||
-                            a.modifier == "out owned var")
-                            continue;
-                        const ast::Type* declTy =
-                            sema::formalParamDeclType(*cands[c], j);
-                        const TypeRef* ft =
-                            declTy ? ctx_.resolvedType(*declTy)
-                                   : sema::formalParamResolvedType(*cands[c], j);
-                        if (!ft || ft->kind == TypeRef::Kind::Function) continue;
-                        const TypeRef* at = ctx_.exprType(*a.value);
-                        if (!at) continue;
-                        // §14.5 phase 1: a bare `null` (the nullable-`Object`
-                        // sentinel) contributes no binding.
-                        if (at->kind == TypeRef::Kind::Primitive &&
-                            at->primitive == PrimitiveType::Object &&
-                            at->nullable)
-                            continue;
-                        // A `ref`/`out` argument names the binding's declared
-                        // location, so §7.4's narrowing does not apply there
-                        // (the peel `typeCall`'s own binding loop skips too).
-                        bindRow(bindRow, ft, at,
-                                isRefOutArgModifier(a.modifier) ? nullptr
-                                                                : a.value.get());
-                    }
-                    if (conflictParam.empty()) continue;
+                    if (!candidateAgreementConflict(c, conflictParam,
+                                                    conflictFirst))
+                        continue;
                     failsBySignature[c] = true;
                     failsByAgreement[c] = true;
                     agreementParam[c] = conflictParam;
