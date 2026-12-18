@@ -296,12 +296,21 @@ StdlibValueBuiltinIfaceConformance stdlibValueBuiltinConformsToBuiltinIface(
 // same candidate got opposite verdicts at the two sites.
 //
 // §14.2 rule 3 — an INTERFACE candidate conforms when the bound's head is in
-// the candidate's own extension chain — is NOT decided at the two
-// serialization heads, and is DEFERRED there: the CALL site's own arm never
-// refused an interface candidate, and routing the two sites through ONE
-// predicate must not change the CALL site's verdicts. A candidate that is an
-// interface is therefore admitted at `where T: ISerializable` whether or not
-// it extends the head — a §14.2 rule-3 gap, filed separately.
+// the candidate's own extension chain — is DECIDED at the two serialization
+// heads (fix #10590, v0.363): an interface candidate is admitted exactly when
+// it LISTS the head (or extends an interface that does), the same answer
+// every other declaration-less built-in head gives it. The base DEFERRED the
+// question there, so an interface that extended NOTHING was admitted at
+// `where T: ISerializable` while the SAME candidate was refused at every
+// other head.
+//
+// A STDLIB VALUE BUILTIN is DECIDED at the two serialization heads too (fix
+// #10590, v0.363): §14.2 rule 2, read at the standard library's own
+// declaration — the stdlib value builtins are RECORDS (§9.7) and none of them
+// lists a serialization head (stdlib §2.5 / §2.6 / §6.1 / §9.8 / §10.0), so
+// none of them conforms. The base deferred the question there, so a stdlib
+// value builtin was admitted at the two heads while the SAME candidate was
+// refused at every other head.
 //
 // A NULLABLE BOUND (`where T: ISerializable?`) is a §14.2 DECLARATION error
 // this compiler does not enforce, and the conformance question does not
@@ -326,10 +335,18 @@ StdlibValueBuiltinIfaceConformance stdlibValueBuiltinConformsToBuiltinIface(
 // every type bound (fix #10107), so this answer — the ONE predicate both
 // sites read — is now the naming site's answer, and §14.1's "it fires at
 // every such site" holds at the two serialization heads. The answer is read
-// BEFORE the shapes the arm defers (a PRIMITIVE, an INTERFACE candidate, a
-// STDLIB VALUE BUILTIN, a declaration-less candidate), because the rule is
-// decided on the argument ALONE; their NON-NULLABLE verdicts are unchanged
-// (#10590, #1867's primitive table).
+// BEFORE the shapes the arm defers (a PRIMITIVE, a declaration-less
+// candidate), because the rule is decided on the argument ALONE; their
+// NON-NULLABLE verdicts are unchanged (#1867's primitive table).
+//
+// fix #10590 (spec §14.2 *Interface conformance* rules 2 and 3, stdlib
+// §2.5 / §2.6 / §6.1 / §9.8 / §10.0, v0.363): the two gaps the arm carried
+// are closed — an INTERFACE candidate and a STDLIB VALUE BUILTIN are now
+// DECIDED at the two heads, the way every other declaration-less built-in
+// head decides them (an interface candidate by §14.2 rule 3, a stdlib value
+// builtin by §14.2 rule 2 read at the standard library's own declaration).
+// Their NULLABLE verdicts are unchanged (fix #10615 refuses every nullable
+// argument at the two heads, whatever its kind).
 //
 // Every OTHER head keeps its deferral for a nullable argument — that head's
 // own nullable question is a separate defect (#10500), and a refusal needs a

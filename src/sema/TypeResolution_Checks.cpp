@@ -16419,48 +16419,86 @@ DeclLessBuiltinIfaceConformance candidateConformsToDeclLessBuiltinIface(
     //
     //   * a PRIMITIVE — §14.2 rule 5's answer (#1867 / #8796 / #10486);
     //   * a TYPE PARAMETER — §14.2 rule 6's answer;
-    //   * an INTERFACE candidate — §14.2 rule 3 asks about an interface's own
-    //     extension chain, and the CALL site never refused an interface
-    //     candidate here; routing the two sites through ONE predicate must
-    //     not change the CALL site's verdicts, so the rule-3 question at
-    //     these two heads stays open (filed separately);
-    //   * a STDLIB VALUE BUILTIN — no stdlib value builtin lists the
-    //     serialization heads (stdlib §2.5 / §2.6 / §6.1 / §9.8 / §10.0), and
-    //     the compiler's own declaration-less shape carries no inheritance
-    //     clause to read;
     //   * a DECLARATION-LESS candidate — a built-in generic (`Array<int>`),
     //     which lists no user interface at all (§14.2 rule 1 reads the
     //     candidate's own declaration, and it has none).
+    //
+    // fix #10590 (spec §14.2 *Interface conformance* rules 2 and 3, stdlib
+    // §2.5 / §2.6 / §6.1 / §9.8 / §10.0, v0.363): the two gaps this arm
+    // carried are CLOSED — an INTERFACE candidate (§14.2 rule 3) and a STDLIB
+    // VALUE BUILTIN (§14.2 rule 2, read at the standard library's own
+    // declaration) are now DECIDED here, the way every OTHER declaration-less
+    // built-in head decides them. The two reasons the deferral gave — "the
+    // CALL site never refused an interface candidate here" and "the
+    // compiler's own declaration-less shape carries no inheritance clause to
+    // read" — are BOTH spent: #10531 routed the CALL site through this very
+    // predicate, so the two sites already read ONE answer, and the rule-2
+    // question is read at the STANDARD LIBRARY's declaration (the stdlib
+    // value builtins are records, §9.7, and none of them lists a
+    // serialization head), not at the compiler's own shape.
     if (head == "ISerializable" || head == "IDeserializable") {
         // A NULLABLE argument never reaches this arm: the rule above refuses
         // it, at the two heads, whatever its kind (fix #10615).
         const TypeSymbol* decl = arg->declaration;
-        if (!decl || isStdlibValueBuiltinType(arg)) {
-            // fix #10723 (spec §14.2 *Interface conformance* rule 1, §5.1,
-            // stdlib §2.15 / §9.8, v0.362): a DECLARATION-LESS BUILT-IN CLASS
-            // candidate — `StringBuilder`, `Random`, `Array<int>`, … — has no
-            // declaration to read, so the arm used to DEFER. No built-in class
-            // lists `ISerializable` / `IDeserializable` (stdlib §2.15 declares
-            // them as "the capability interfaces a serializable type DECLARES",
-            // and §9.8 reads a type's conformance from its OWN declaration), so
-            // for a class whose conformance set the compiler's table captures
-            // COMPLETELY the answer is REJECTS — a DECIDED answer, and the
-            // refusal the §5.1 conversion site needs.
-            //
-            // MEASURED on the base (r30-c1): `var s: ISerializable := new
-            // StringBuilder();` compiled with NO diagnostic and the program
-            // then SEGFAULTED (exit 139) on the first member call through the
-            // interface (issue #10723).
-            if (builtinClassConformanceFullyModelled(arg))
-                return DeclLessBuiltinIfaceConformance::Rejects;
-            return DeclLessBuiltinIfaceConformance::Defer;
-        }
-        if (decl->kind == ast::TypeDeclKind::Interface) {
-            return DeclLessBuiltinIfaceConformance::Defer;
-        }
-        return candidateListsBuiltinIfaceExtending(decl, bound, arg)
-                   ? DeclLessBuiltinIfaceConformance::Conforms
-                   : DeclLessBuiltinIfaceConformance::Rejects;
+        // fix #10590 (spec §14.2 *Interface conformance* rules 1, 2, 3, 4 and 7,
+        // stdlib §2.5 / §2.6 / §6.1 / §9.8 / §10.0, v0.363): the two
+        // SERIALIZATION heads now decide what EVERY OTHER declaration-less
+        // built-in head decides.
+        //
+        // A STDLIB VALUE BUILTIN — rule 2's question, read at the standard
+        // library's OWN declaration: the stdlib value builtins are RECORDS
+        // (§9.7) and NONE of them lists a serialization head (stdlib §2.5 /
+        // §2.6 / §6.1 / §9.8 / §10.0 — `public record TimeSpan:
+        // IComparable<TimeSpan>, IEquatable<TimeSpan>` and no
+        // `ISerializable`), so NONE of them conforms. The base deferred the
+        // question here, so a stdlib value builtin was ADMITTED at the two
+        // heads while the SAME candidate was REFUSED at every other one
+        // (#10466's shape, at the disposal family).
+        //
+        // A DECLARED candidate — a class, a record, an enum, a choice or an
+        // INTERFACE — conforms exactly when it LISTS the head: rules 1, 2, 4
+        // and 7 read the candidate's own inheritance clause, and rule 3 reads
+        // an INTERFACE's own extension chain ("T is an interface that has I in
+        // its extension chain — either I is named directly in T's inheritance
+        // clause, or T extends an interface that itself conforms to I"). The
+        // ONE walk below reads both — it closes over the candidate's user
+        // base closure — so the two heads answer an interface candidate the
+        // way every other head does: admitted when the head is in the
+        // candidate's extension chain, refused when it is not. The base
+        // deferred rule 3's question here, so an interface that extends
+        // NOTHING was ADMITTED at the two heads while the SAME candidate was
+        // REFUSED at every other one.
+        //
+        // A DECLARATION-LESS candidate — a built-in generic (`Array<int>`) —
+        // keeps its deferral: §14.2 rule 1 reads the candidate's own
+        // declaration, and it has none. (The built-in-generic arm below —
+        // #10696's — reads the COLLECTION hierarchy, which reaches no
+        // serialization head either; the answer at the two heads is the
+        // base's deferral, unchanged.)
+        if (isStdlibValueBuiltinType(arg))
+            return DeclLessBuiltinIfaceConformance::Rejects;
+        if (decl)
+            return candidateListsBuiltinIfaceExtending(decl, bound, arg)
+                       ? DeclLessBuiltinIfaceConformance::Conforms
+                       : DeclLessBuiltinIfaceConformance::Rejects;
+        // fix #10723 (spec §14.2 *Interface conformance* rule 1, §5.1,
+        // stdlib §2.15 / §9.8, v0.362): a DECLARATION-LESS BUILT-IN CLASS
+        // candidate — `StringBuilder`, `Random`, `Array<int>`, … — has no
+        // declaration to read, so the arm used to DEFER. No built-in class
+        // lists `ISerializable` / `IDeserializable` (stdlib §2.15 declares
+        // them as "the capability interfaces a serializable type DECLARES",
+        // and §9.8 reads a type's conformance from its OWN declaration), so
+        // for a class whose conformance set the compiler's table captures
+        // COMPLETELY the answer is REJECTS — a DECIDED answer, and the
+        // refusal the §5.1 conversion site needs.
+        //
+        // MEASURED on the base (r30-c1): `var s: ISerializable := new
+        // StringBuilder();` compiled with NO diagnostic and the program
+        // then SEGFAULTED (exit 139) on the first member call through the
+        // interface (issue #10723).
+        if (builtinClassConformanceFullyModelled(arg))
+            return DeclLessBuiltinIfaceConformance::Rejects;
+        return DeclLessBuiltinIfaceConformance::Defer;
     }
     // A STDLIB VALUE BUILTIN — a compiler-intrinsic value type the standard
     // library declares as a `public record` (§14.2 rule 2, read at the
