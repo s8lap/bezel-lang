@@ -79685,11 +79685,92 @@ llvm::Value* Emitter::materializeUserTypeCollectionLiteral(
     //                          header disposer be the source of truth).
     //   * anything else      → unrecognised signature, decline.
     auto* param = dynamic_cast<sema::ParameterSymbol*>(fclMs->params.front());
-    if (!param || !param->declType) return nullptr;
-    const sema::TypeRef* paramTy = ctx_.resolvedType(*param->declType);
-    if (!paramTy || paramTy->kind != sema::TypeRef::Kind::Named || !paramTy->astNode ||
-        paramTy->astNode->name->parts.empty()) return nullptr;
-    std::string_view paramName = paramTy->astNode->name->parts[0];
+    if (!param) return nullptr;
+    // fix #10780 (§14.1 / §2.8.3 rule 4 / §15.4.1, v0.361): an IMPORTED
+    // GENERIC target's factory is compiled in the DEPENDENCY, at that module's
+    // own `int` placeholder (§2.8.3 rule 4's cross-module instantiation), so
+    // the exporter's copy reads the carrier's elements at the placeholder's
+    // width and builds a placeholder-shaped collection. There is no importer-
+    // side instantiation of it to call: `buildSpecializedMethodFn` below can
+    // only monomorphize a body it has an AST for, and an imported method has
+    // none — the specialization it mints is an EMPTY stub.
+    //
+    // MEASURED (rev-m46's FINDING 1, on this lane's first attempt): with the
+    // imported factory recognized, the literal at an imported generic target
+    // COMPILED, printed the placeholder's `0` where §15.4.1's answer is
+    // `5e+09`, and then SEGFAULTED — a silent wrong answer plus a crash, on a
+    // shape the base REFUSED. So the shape is declined here, which restores
+    // the base's refusal; sema refuses it too, with a located diagnostic
+    // (src/sema/ExprTypecheck_Calls.cpp: `isImportedGenericUserLiteralTarget`),
+    // so the malformed IR is never emitted on the positions sema gates. This
+    // decline is the backstop for the positions sema does NOT gate — the
+    // imported-FORMAL position, whose own gate (#5328's) asks only whether
+    // the target is an interface.
+    //
+    // §2.8.2 clause 2: an implementation unable to carry a body shape in its
+    // interface format must "reject the export, or the import, with a
+    // diagnostic naming the shape; it must not alter the instantiation's
+    // semantics". The house's pattern for this family is the same refusal
+    // (#2884's PROPERTY, #2955 / #10603's INDEXER, #10568's dispatched
+    // method).
+    const bool importedFactory = (param->declType == nullptr);
+    if (importedFactory && !sema::genericParamNames(targetType).empty())
+        return nullptr;
+    // fix #10780 (§2.5 / §15.4.1, v0.361): an IMPORTED factory's parameter
+    // carries no syntactic ast::Type (a dependency's source has no AST in this
+    // compilation), so its type is the RECONSTRUCTED one the loader carries
+    // (`resolvedDeclType` — ModuleLoader.cpp:723). Reading only `declType`
+    // left every IMPORTED user collection-literal target unrecognized, and
+    // the literal then fell through to the inline-array GEP path (malformed IR:
+    // "Invalid indices for GEP pointer type!").
+    const sema::TypeRef* paramTy = param->declType
+                                       ? ctx_.resolvedType(*param->declType)
+                                       : param->resolvedDeclType;
+    if (!paramTy || paramTy->kind != sema::TypeRef::Kind::Named) return nullptr;
+    // §2.5: an IMPORTED type's head name is `importedName` (no AST
+    // exists for it); `headName()` reads both shapes (and sees through a type
+    // alias), so the recognized-signature test is the same on both sides of a
+    // module boundary.
+    std::string_view paramName = paramTy->headName();
+    if (paramName.empty()) return nullptr;
+    // fix #10780 (§15.4.1 / §5.1 / §14.1, v0.361): the TARGET'S OWN type
+    // parameters, resolved at the TARGET'S INSTANTIATION (`Bag<double>` →
+    // `T` = double) — the same substitution the instance-call path installs
+    // for `bag.At(0)` (§14.1's monomorphization). TWO readers:
+    //
+    //   * the factory's PARAMETER type (`ReadOnlyArraySpan<T>`): the span's
+    //     element type and its byte size, and
+    //   * the factory BODY (below): the callee's `T` must be the
+    //     INSTANTIATED one.
+    //
+    // At a literal site OUTSIDE the generic body the active monomorphization
+    // substitution (`genericSubstSemaTy_`) is EMPTY, so `T` was still the
+    // PLACEHOLDER: the elements reached the span at their SOURCE width and
+    // the callee read them at the PLACEHOLDER's width — a `long` element in
+    // a 4-byte slot while the callee's `Array<double>` read 8 bytes
+    // (MEASURED on r30-c1: 5000000000 read back as 8.836315602e-314, 4 as 0).
+    //
+    // The instantiation argument is resolved in the CALLER's scope (§14.1's
+    // composition rule — `Bag<U>` inside a `Pair<string>` body resolves `U` →
+    // string), so an argument still OPEN (a bare type parameter) binds
+    // nothing and the erased template is used, exactly as before.
+    std::unordered_map<std::string_view, llvm::Type*> targetSubstLl;
+    std::unordered_map<std::string_view, const sema::TypeRef*> targetSubstSema;
+    {
+        const std::vector<std::string_view> gpNames =
+            sema::genericParamNames(targetType);
+        if (!gpNames.empty() && gpNames.size() == collTy->genericArgs.size()) {
+            for (std::size_t i = 0; i < gpNames.size(); ++i) {
+                const sema::TypeRef* a = substituteTypeRefLocal(
+                    collTy->genericArgs[i], genericSubstSemaTy_);
+                if (!a || isBareTypeParamRef(a)) continue;
+                targetSubstLl[gpNames[i]] = lowerTypeRef(a);
+                targetSubstSema[gpNames[i]] = a;
+            }
+        }
+    }
+    if (!targetSubstSema.empty())
+        paramTy = substituteTypeRefLocal(paramTy, targetSubstSema);
     const sema::TypeRef* elemTy = (!paramTy->genericArgs.empty())
                                       ? paramTy->genericArgs[0]
                                       : nullptr;
@@ -79854,6 +79935,36 @@ llvm::Value* Emitter::materializeUserTypeCollectionLiteral(
     }
 
     if (!argVal) return nullptr;
+    // fix #10780 (§15.4.1 / §14.1, v0.361): §15.4.1's lowering says the
+    // literal "emits `C<U>.FromCollectionLiteral(thatSpan)`" — the factory is
+    // called at the TARGET'S INSTANTIATION, so the callee's `T` is `U`.
+    // Called at the ERASED TEMPLATE instead, the callee's `T` was the i32
+    // PLACEHOLDER: it read the span at a 4-byte stride while the caller wrote
+    // it at the instantiated width, and it built an i32-shaped `Array<T>`
+    // (MEASURED on r30-c1: the elements came back as 8.836315602e-314 / 0 —
+    // the raw bits of the source literals).
+    //
+    // §14.1's monomorphization: build the factory's body under the target's
+    // instantiation through `buildSpecializedMethodFn` — the ONE
+    // generic-method instantiation path (the same one the instance-call path
+    // uses for `bag.At(0)`, and the same save/restore discipline).
+    llvm::Function* callee = fclFn;
+    if (!targetSubstLl.empty()) {
+        CallableInfo ci;
+        if (callableInfo(fclMs, ci)) {
+            auto savedLl = genericSubst_;
+            auto savedSm = genericSubstSemaTy_;
+            genericSubst_ = targetSubstLl;
+            genericSubstSemaTy_ = targetSubstSema;
+            llvm::Function* specFn =
+                buildSpecializedMethodFn(fclMs, ci, {argVal->getType()});
+            genericSubst_ = std::move(savedLl);
+            genericSubstSemaTy_ = std::move(savedSm);
+            if (specFn && specFn->arg_size() == 1 &&
+                specFn->getArg(0)->getType() == argVal->getType())
+                callee = specFn;
+        }
+    }
     // Emit the static call. fclFn's signature: (paramType) -> owned C<U>
     // (a `ptr`). No receiver argument (it's static); no `this` to bind.
     // The result is an owned `ptr` — exactly the shape lowerLocalDecl /
@@ -79865,7 +79976,7 @@ llvm::Value* Emitter::materializeUserTypeCollectionLiteral(
     // Disposal entry pushed above — scope-end (normal AND unwind) release
     // per §15.4.1 "Lowering" Borrowing form. No immediate-after-call free
     // is needed; the registration handles both exits.
-    return builder_.CreateCall(fclFn, {argVal}, "fcl.result");
+    return builder_.CreateCall(callee, {argVal}, "fcl.result");
 }
 
 

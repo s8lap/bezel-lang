@@ -2761,6 +2761,66 @@ static std::string collectionLiteralTargetSpelling(const TypeRef* t) {
     return s;
 }
 
+// fix #10780 (§14.1 / §2.8.3 rule 4 / §15.4.1, v0.361): an IMPORTED GENERIC
+// user type that opts into the sequence-literal protocol is NOT an
+// admissible literal target on the importer's side.
+//
+// The protocol's factory is compiled in the DEPENDENCY, at that module's own
+// placeholder — the `int` (i32) placeholder §2.8.3 rule 4's cross-module
+// instantiation carries — so the exporter's copy of `FromCollectionLiteral`
+// reads the carrier's elements at the placeholder's width and builds a
+// placeholder-shaped collection. §2.8.2 clause 2 requires an external
+// instantiation to "behave identically to a same-module instantiation of the
+// same generic at the same arguments", and an implementation that cannot carry
+// a body shape in its interface format must "reject the export, or the
+// import, with a diagnostic naming the shape; it must not alter the
+// instantiation's semantics".
+//
+// MEASURED (rev-m46's FINDING 1, on this lane's first attempt): the literal
+// at an imported generic target COMPILED, printed the placeholder's `0` where
+// the spec's answer is `5e+09`, and then SEGFAULTED — the imported factory's
+// body is not re-parsed at the importer's instantiation, so the call landed on
+// an empty stub. The house's pattern for this family is a located REFUSAL:
+// #2884 (an imported generic's PROPERTY), #2955 / #10603 (its INDEXER) and
+// #10568 (an imported DISPATCHED generic method) are all refused with a
+// diagnostic naming the shape. This is that refusal for the collection-literal
+// factory.
+//
+// The predicate reads the target's IMPORTED-ness from the DECLARATION's own
+// shape — an imported user type has no AST in this compilation (its
+// declaration lives in the dependency), so the imported `TypeSymbol` carries
+// no `decl` (the local collector sets it: `SymbolCollection::collectTypeDecl`
+// does `sym->decl = &td`, and the loader never does for an imported type) —
+// and its GENERIC-ness from the imported declaration's own type parameters
+// (the loader publishes them: the importer's pass 1 and pass 2 both fill
+// `TypeSymbol::genericParams`, and pass 1 also fills `genericArity`). A LOCAL
+// type of the same shape has its declaration's AST, so the two never collide.
+//
+// (The TypeRef's OWN `astNode` cannot answer this: it is a back-pointer to
+// the USE-SITE type node, so an imported type spelled `BagLib.Box<double>` has
+// one.)
+static bool isImportedGenericUserLiteralTarget(const TypeRef* t) {
+    if (!t || t->kind != TypeRef::Kind::Named) return false;
+    if (!t->declaration) return false;              // a builtin collection
+    if (t->declaration->decl) return false;         // LOCAL: has an AST decl
+    if (t->declaration->genericArity == 0 &&
+        t->declaration->genericParams.empty())
+        return false;                               // not generic
+    // …and it must actually opt into the protocol: a static
+    // `FromCollectionLiteral` (the same member walk the admissible-target
+    // predicate below does).
+    for (const Symbol* m : t->declaration->members) {
+        const auto* ms = dynamic_cast<const MethodSymbol*>(m);
+        if (!ms || ms->name != "FromCollectionLiteral" || ms->params.empty())
+            continue;
+        bool isStatic = false;
+        for (auto mod : ms->modifiers)
+            if (mod == "static") { isStatic = true; break; }
+        if (isStatic) return true;
+    }
+    return false;
+}
+
 // per §15.4 (#2914): the general rejection, for a target that is outside
 // §15.4's CLOSED target list but is not one of the interfaces #1174 named.
 // §15.4: "A collection literal has no standalone type. It is well-typed only in
@@ -2778,6 +2838,28 @@ void reportCollectionLiteralBadTarget(DiagnosticEngine& diags,
                                       SourceLocation loc,
                                       const TypeRef* target) {
     std::string spelled = collectionLiteralTargetSpelling(target);
+    // fix #10780 (§14.1 / §2.8.3 rule 4 / §15.4.1, v0.361): the IMPORTED
+    // GENERIC user target's own rejection — see
+    // `isImportedGenericUserLiteralTarget` above. The generic message below
+    // would be self-contradictory here (it says "or a type declaring the
+    // `FromCollectionLiteral` static factory", which is exactly what this
+    // target is), so the shape is named instead.
+    if (isImportedGenericUserLiteralTarget(target)) {
+        diags.report(
+            Severity::Error, loc,
+            "a collection literal `[...]` cannot target the imported generic "
+            "type `" + spelled + "` — its `FromCollectionLiteral` factory is "
+            "compiled in the dependency at the `int` placeholder and is not "
+            "yet monomorphized at the importer's type arguments "
+            "(\xC2\xA7""14.1 / \xC2\xA7""2.8.3 rule 4 / \xC2\xA7""2.8.2 "
+            "clause 2 / #10780): an imported generic class's collection-literal "
+            "factory is not exported per instantiation, so the literal's "
+            "elements would be read and stored at the placeholder's width "
+            "instead of the instantiated one; build the collection explicitly "
+            "(`new " + spelled + "(n)` then `.Add(e)` per element) until "
+            "importer-side factory monomorphization lands");
+        return;
+    }
     // fix #3831 (§15.4, v0.294): `SortedDictionary<K, V>` reaches this
     // generic fallback for EVERY literal form (dict, sequence, and empty) —
     // it is now excluded from both `isCollectionLiteralAdmissibleTarget`'s
@@ -3526,6 +3608,13 @@ bool isCollectionLiteralAdmissibleTarget(const TypeRef* t, bool isDict) {
     // user type is rejected here, not deferred to codegen.
     if (t->declaration) {
         if (isDict) return false;
+        // fix #10780 (§14.1 / §2.8.3 rule 4 / §15.4.1, v0.361): an IMPORTED
+        // GENERIC user target is not admissible on the importer's side — its
+        // factory is compiled in the dependency at the `int` placeholder, so
+        // the literal's elements would be read and stored at the
+        // placeholder's width. Refused with a diagnostic naming the shape
+        // (see `isImportedGenericUserLiteralTarget`).
+        if (isImportedGenericUserLiteralTarget(t)) return false;
         for (const Symbol* m : t->declaration->members) {
             const auto* ms = dynamic_cast<const MethodSymbol*>(m);
             if (!ms || ms->name != "FromCollectionLiteral" || ms->params.empty())
@@ -3612,6 +3701,12 @@ bool isCollectionLiteralEmptyAdmissibleTarget(const TypeRef* t) {
     // to the builtin-name check, which returns false because its head
     // name is not one of the §15.4 builtins.
     if (t->declaration) {
+        // fix #10780 (§14.1 / §2.8.3 rule 4 / §15.4.1, v0.361): the EMPTY
+        // literal at an IMPORTED GENERIC user target is refused with the same
+        // diagnostic as the non-empty one — the factory is compiled in the
+        // dependency at the `int` placeholder, so the empty carrier would be
+        // built at the placeholder's width too.
+        if (isImportedGenericUserLiteralTarget(t)) return false;
         for (const Symbol* m : t->declaration->members) {
             const auto* ms = dynamic_cast<const MethodSymbol*>(m);
             if (!ms || ms->name != "FromCollectionLiteral" ||
