@@ -17177,6 +17177,18 @@ private:
     llvm::Value* boxValueArgForImportedFormal(llvm::Value* v,
                                               const sema::TypeRef* formalTy,
                                               const ast::Expr* arg);
+    // fix #10783 (§8.1 / §12.7 *Function-typed targets*, §27.7.1, v0.363): a
+    // FUNCTION VALUE at an IMPORTED member's `Object` formal crosses as the
+    // cell's OBJECT VIEW (the runtime's `bz_fnval_vtable` at word 0), not as
+    // the cell base (whose word 0 is the closure's code pointer). §8.1: a
+    // function type reaches `Object` "via [its] reference-type heap
+    // representation". Returns `v` unchanged when no conversion applies — a
+    // non-pointer value, a formal that is not `Object`, or an argument that
+    // is not a function value. The definition and the warrant live beside
+    // `boxValueArgForImportedFormal` in LlvmBackend_Layout.cpp.
+    llvm::Value* fnValViewForImportedFormal(llvm::Value* v,
+                                             const sema::TypeRef* formalTy,
+                                             const ast::Expr* arg);
     // The whole list of an imported METHOD (`emitMethodCall`); `args` and
     // `argExprs` are index-aligned, receiver slot included. A no-op for a
     // callee this module compiles.

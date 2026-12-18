@@ -11947,6 +11947,47 @@ const sema::TypeRef* Emitter::substituteTypeRefLocal(
 }
 
 
+// fix #10783 round 1 (the review's F1, §2.8.3 rule 3 / rule 4, v0.363): the
+// global NAME of a type descriptor.
+//
+// A USER type's descriptor carries the type's §2.8.3 rule-3 IDENTITY — its
+// declaring module — so two modules that each declare a same-named type keep
+// TWO runtime identities (issue #10783: `btd$ML.Named` vs `btd$App.Named`).
+//
+// A PRELUDE type is ONE type program-wide, and its declaration is INJECTED into
+// EVERY module (the stdlib prelude sources — `Driver.cpp`'s
+// `injectStdlibPrelude`: `__bezel_prelude_time__` / `__bezel_prelude_io__` /
+// `__bezel_prelude_result__`), so `TypeSymbol::moduleName` for such a type is
+// the module that happens to carry the copy (`ML`, `App`, …) and NEVER the
+// prelude's own declaring module: `SymbolCollection::collectTypeDecl` sets it
+// UNCONDITIONALLY to the current module. A module-qualified name would
+// therefore give the prelude's copies DIFFERENT symbols, the linker would not
+// merge them, and the prelude type would lose its ONE runtime type identity.
+//
+// MEASURED (the review's F1, on the first #10783 commit): a cross-module
+// `x is DateTimeKind` — and `DayOfWeek`, `FileAccess`, `FileMode`,
+// `SeekOrigin`, and the prelude generic choice `Result<T, E>` — answered
+// `False` where §2.8.3 rule 4 requires `True`; the `as` cast answered `null`
+// and the §19 `case` took the wrong arm. The program still exited 0: a SILENT
+// regression.
+//
+// So a prelude descriptor keeps the MODULE-INDEPENDENT name the base used —
+// `btd$<simple name>` for the shared descriptor, `td$<readable>` for the
+// per-instantiation one — which every module's copy mints identically, so the
+// linker ODR-merges them into ONE address. A user type's name always carries
+// its module (`mangledTypeName` prefixes the module unless it is empty), so the
+// two spellings never collide: `btd$DayOfWeek` (the prelude's) and
+// `btd$App.DayOfWeek` (a user's) are different symbols.
+static std::string descriptorGlobalName(const sema::TypeSymbol* ts,
+                                       std::string_view prefix,
+                                       const std::string& identityName,
+                                       const std::string& sharedName) {
+    if (ts && ts->isSynthesizedPrelude)
+        return std::string(prefix) + sharedName;
+    return std::string(prefix) + identityName;
+}
+
+
 // The per-monomorphization descriptor factory. Returns a global whose ADDRESS is
 // the runtime identity of `ts<args>` and whose CONTENTS are the flat array of
 // ancestor descriptors `emitIsA` walks — each ancestor reified under the
@@ -12060,6 +12101,30 @@ llvm::GlobalVariable* Emitter::instanceDescriptorFor(
     auto* arrTy = llvm::ArrayType::get(ptrTy(), size);
     // Readable (cosmetic) global name from ts + args.
     std::string readable;
+    // fix #10783 (§2.8.3 rule 3 / rule 4, §12.7, v0.363): the global's NAME
+    // must carry the instantiation's §2.8.3 rule-3 IDENTITY — the head
+    // declaration's declaring module, qualified type name and generic arity,
+    // plus the identities of the type ARGUMENTS — or two modules that each
+    // declare a same-named GENERIC type mint the SAME global and the linker
+    // ODR-merges their two descriptors into one canonical address, which
+    // makes two unrelated types one runtime identity (the `is`/`as`/`catch`/
+    // §19 tests then cross-match).
+    //
+    // `mangleTypeRefForSymbol` is the EXISTING deterministic mangling of a
+    // resolved TypeRef for a linker symbol (the one the disposal thunks and
+    // the imported-member wrappers use): it renders a Named type through
+    // `mangledTypeName` — the module-qualified rule-3 identity — and recurses
+    // through the arguments. It is computed from the same `TypeSymbol` facts
+    // on BOTH sides (`TypeSymbol::moduleName` is populated for local types by
+    // the collector and for imported ones by the ModuleLoader), so the
+    // exporter's `td$ML.Box.1_int` and every importer's `td$ML.Box.1_int` are
+    // the same symbol with the same contents and still merge — while
+    // `td$App.Box.1_int` stays distinct.
+    //
+    // The `readable` rendering below stays for the two INTERNAL-linkage
+    // globals that quote it (`btd$box$` / `bvt$box$`), whose names are
+    // per-module cosmetics.
+    std::string identityMangle;
     {
         auto tmp = std::make_unique<sema::TypeRef>();
         tmp->kind = sema::TypeRef::Kind::Named;
@@ -12067,6 +12132,7 @@ llvm::GlobalVariable* Emitter::instanceDescriptorFor(
         for (const sema::TypeRef* a : args)
             tmp->genericArgs.push_back(const_cast<sema::TypeRef*>(a));
         readable = descReadableMangle(tmp.get());
+        identityMangle = mangleTypeRefForSymbol(tmp.get());
         descArena_.push_back(std::move(tmp));
     }
     // fix #3359 (§2.8.3 rule 4, §14.1, §2.8.2 clause 2, v0.278): the
@@ -12076,17 +12142,24 @@ llvm::GlobalVariable* Emitter::instanceDescriptorFor(
     // vtable (the EXPORTER's) and compares it to the test target resolved by
     // `perInstDescriptorForTarget` (the IMPORTER's), so the two addresses
     // MUST collapse. Promote to LinkOnceODR — same name (the structural
-    // `descReadableMangle` is deterministic across modules), same contents
+    // `identityMangle` is deterministic across modules), same contents
     // (the BFS over `ts->baseTypes` and the `directBuiltinExceptionBase`
     // walk produce identical chains for the same `(ts, args)` from each
     // side; §2.5/§2.8.2 mirrors the type-shape across the boundary), and
     // §2.8.3 rule 3 requires same-named distinct-declarations NOT to
-    // collapse (no module qualifier on the name, exactly the `btd$<R>`
-    // precedent #2797 set). Mirrors `btd$<R>` from #2797.
+    // collapse — which is what the module-qualified name guarantees (the
+    // `btd$<R>` precedent #2797 set, fixed by #10783).
     auto* gv = new llvm::GlobalVariable(
         *module_, arrTy, /*isConstant=*/true,
         llvm::GlobalValue::LinkOnceODRLinkage, /*init=*/nullptr,
-        "td$" + readable);
+        // fix #10783 round 1 (the review's F1, §2.8.3 rule 4, v0.363): a
+        // PRELUDE head keeps the module-INDEPENDENT name (the base's
+        // `td$<readable>` spelling), so every module's copy of the prelude
+        // type mints the SAME symbol and the linker merges them into one
+        // address — one runtime type identity for one type. A USER head keeps
+        // the module-qualified rule-3 identity, so two modules' same-named
+        // generic types stay apart.
+        descriptorGlobalName(ts, "td$", identityMangle, readable));
     instanceDesc_[key] = gv;  // cache BEFORE phase 2 (self / diamond / cycle)
 
     // Phase 2: fill the elements. Element for ts itself is the global (self);
@@ -81802,12 +81875,12 @@ void Emitter::setupBoxDescriptors() {
         // LinkOnceODR is the right shape: every compilation unit's `btd$<R>`
         // is a deterministic content — `[self, transitive-bases, …, null]`
         // where `self` is `btd$<R>` itself — so the linker can ODR-merge the
-        // copies into one canonical address without a per-module module
-        // qualifier (mirrors #2301's `ptd$<nm>` LinkOnceODR precedent;
-        // #1488's module-qualified mangling would be wrong here because
-        // two modules declaring same-named records must NOT share an
-        // identity — §2.8.3 rule 3 — so a name that does not carry a
-        // module qualifier is what makes the merge sound).
+        // copies of ONE type into one canonical address (mirrors #2301's
+        // `ptd$<nm>` LinkOnceODR precedent). The name carries the type's
+        // §2.8.3 rule-3 identity (fix #10783, below), so the merge joins the
+        // copies of the SAME declaration and never two unrelated
+        // same-named declarations — §2.8.3 rule 3 — while still giving the
+        // same type ONE address across artifacts (§2.8.3 rule 4).
         //
         // Applied to BOTH local AND imported records/enums: a record/enum
         // declared in one module and IMPORTED by another must share one
@@ -81831,10 +81904,55 @@ void Emitter::setupBoxDescriptors() {
             ts->genericParams.empty()) {
             descLinkage = llvm::GlobalValue::LinkOnceODRLinkage;
         }
+        // fix #10783 (§2.8.3 rule 3 / rule 4, §12.7, v0.363): the descriptor
+        // global's NAME carries the type's §2.8.3 rule-3 IDENTITY — its
+        // declaring module name, its qualified type name and its generic
+        // arity — through the EXISTING `mangledTypeName` machinery, exactly
+        // as the CLASS/INTERFACE descriptor above already does (`td$` +
+        // `mangledTypeName(ts)`, #1488 / #3529 / #10445).
+        //
+        // WHY THE OLD NAME WAS WRONG. The name was the type's UNQUALIFIED
+        // simple name (`btd$Named`), so two modules that each declare a
+        // record named `Named` minted the SAME global name — and with
+        // LinkOnceODR (public, non-generic) the linker ODR-MERGED their two
+        // descriptors into ONE canonical address. `emitIsA` matches a type
+        // test by descriptor-POINTER equality, so the merge made the two
+        // unrelated types one runtime identity: MEASURED (issue #10783) an
+        // `Object`-typed local holding the APP's `Named` answered `True` to
+        // the LIBRARY's `x is Named`, and in the reverse direction the two
+        // answers were `True|False` where §2.8.3 rule 3 requires
+        // `False|True` ("Two modules each declaring a public type of the
+        // same name declare two unrelated types").
+        //
+        // The paragraph above this one argued that "a name that does not
+        // carry a module qualifier is what makes the merge sound". That is
+        // exactly backwards for two DISTINCT declarations: the merge is sound
+        // only when the two copies are the SAME type, and the module
+        // qualifier is what tells them apart. The soundness the paragraph
+        // meant — one address per type across artifacts — is preserved here
+        // because `mangledTypeName` is computed from the SAME `TypeSymbol`
+        // facts on BOTH sides: `TypeSymbol::moduleName` is populated at
+        // symbol-creation time for local types (SymbolCollection::
+        // collectTypeDecl) and for imported ones (ModuleLoader, from the
+        // dependency's ModuleMetadata), so the exporter's `btd$ML.Named` and
+        // every importer's `btd$ML.Named` are the same symbol with the same
+        // contents and still merge — while `btd$App.Named` stays distinct.
         descArray_[ts] = new llvm::GlobalVariable(
             *module_, arrTy, /*isConstant=*/true,
             descLinkage, nullptr,
-            "btd$" + std::string(ts->name));
+            // fix #10783 round 1 (the review's F1, §2.8.3 rule 4, v0.363): a
+            // PRELUDE type keeps the module-INDEPENDENT name (the base's
+            // `btd$<simple name>` spelling), because a prelude declaration is
+            // INJECTED into every module and `TypeSymbol::moduleName` for it
+            // is the module that happens to carry the copy — so a
+            // module-qualified name would give the prelude's copies different
+            // symbols and the prelude type would lose its ONE runtime type
+            // identity (MEASURED: a cross-module `x is DateTimeKind` answered
+            // `False` where §2.8.3 rule 4 requires `True`). A USER type keeps
+            // the module-qualified rule-3 identity, so two modules' same-named
+            // records/enums stay apart.
+            descriptorGlobalName(ts, "btd$", mangledTypeName(ts),
+                                 std::string(ts->name)));
     }
     // Pass B: fill each descriptor with [self + transitive bases, null]. A base
     // that is itself a record/enum is in descArray_ from Pass A; an interface

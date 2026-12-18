@@ -6930,6 +6930,54 @@ llvm::Value* Emitter::boxValueArgForImportedFormal(
 }
 
 
+// fix #10783 (§8.1 / §12.7 *Function-typed targets*, §27.7.1, v0.363): a
+// FUNCTION VALUE at an IMPORTED member's `Object` formal must reach the
+// callee as the cell's OBJECT VIEW, not as the cell base.
+//
+// WHY. §8.1: "function types reaching `Object` ... via their reference-type
+// heap representation". The representation a function value presents at
+// `Object` is the cell's object-view HEADER (the runtime's `bz_fnval_vtable`
+// at word 0, the formed type's descriptor at word 1 — #5978). The CELL BASE
+// is not that representation: its word 0 is the closure's CODE pointer.
+//
+// The LOCAL callee path already converts (`boxForTarget` → `fnValToObjectView`),
+// but the IMPORTED callee's argument list is hand-built (#1221: no
+// reconstructed AST, so `buildOrderedArgs` — and its `boxForTarget` — never
+// ran), and the twin helper here SKIPPED every pointer-typed argument
+// ("a class instance, a string, a function value, a nullable reference ... Untouched").
+// So the cell BASE crossed the module boundary.
+//
+// MEASURED (issue #10783): the callee's `x is string` answered `True` — the
+// runtime's `bz_obj_is_string` reads word 0 and finds a code pointer, which is
+// no vtable, which is exactly how it recognises a string — and `x as string`
+// then handed the cell back as a `bz_string*`, so the program SEGFAULTED. The
+// local twin of the same program answered `False`, because the local path
+// converts.
+//
+// The conversion is `bz_fnval_as_object`, the runtime's own idempotent
+// "give me the object view of this cell" (a cell already presenting the view
+// is returned unchanged), so it is safe on a value that was converted before.
+//
+// §12.7 *Function-typed targets* is the other half of the story: a test
+// against a FUNCTION type is decided by the identity of the formed type, read
+// from word 1 of the view — so the view is what carries it across.
+llvm::Value* Emitter::fnValViewForImportedFormal(
+        llvm::Value* v, const sema::TypeRef* formalTy, const ast::Expr* arg) {
+    if (!v || !formalTy || !arg) return v;
+    // Only a reference-typed value can be a function value's cell.
+    if (!v->getType()->isPointerTy()) return v;
+    // Only an `Object` formal takes a function value: §8.1 gives the function
+    // type its `Object` membership "via [its] reference-type heap
+    // representation", and no interface is implemented by a function type.
+    if (!resolvesToObject(formalTy)) return v;
+    // The SOURCE decides: the argument's own static type is the function
+    // type. `isFnValuedExpr` reads the same type (and rules out the `??`
+    // shape whose right operand is not a function value).
+    if (!isFnValuedExpr(*arg)) return v;
+    return fnValToObjectView(v);
+}
+
+
 void Emitter::boxValueArgsForImportedCallee(
         sema::MethodSymbol* ms, std::vector<llvm::Value*>& args,
         const std::vector<const ast::Expr*>* argExprs) {
@@ -6948,10 +6996,20 @@ void Emitter::boxValueArgsForImportedCallee(
     if (fnTy && fnTy->getNumParams() != args.size()) return;
     for (std::size_t ai = off; ai < args.size(); ++ai) {
         if (ai >= argExprs->size() || !(*argExprs)[ai]) continue;
-        if (!args[ai] || args[ai]->getType()->isPointerTy()) continue;
-        if (fnTy && !fnTy->getParamType(ai)->isPointerTy()) continue;
+        if (!args[ai]) continue;
         auto* ps = dynamic_cast<sema::ParameterSymbol*>(ms->params[ai - off]);
         if (!ps || isByRefMod(ps->modifier)) continue;
+        // fix #10783 (§8.1 / §12.7 *Function-typed targets*, v0.363): a
+        // FUNCTION VALUE at this formal crosses as the cell's object view.
+        // It is a pointer, so it never reaches the §8.6 value box below —
+        // and before this it crossed as the cell BASE, which the callee read
+        // as a string.
+        if (args[ai]->getType()->isPointerTy()) {
+            args[ai] = fnValViewForImportedFormal(
+                args[ai], ps->resolvedDeclType, (*argExprs)[ai]);
+            continue;
+        }
+        if (fnTy && !fnTy->getParamType(ai)->isPointerTy()) continue;
         args[ai] = boxValueArgForImportedFormal(args[ai], ps->resolvedDeclType,
                                                 (*argExprs)[ai]);
     }
