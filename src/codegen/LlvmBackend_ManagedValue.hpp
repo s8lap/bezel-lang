@@ -21,7 +21,9 @@
 // `deactivateCleanup`, `forward`, `borrow`, `retainForSlot`, `releaseSlot`,
 // `emitRetainValue`, `emitReleaseValue`, `FullExprScope`,
 // `CleanupBranchScope`) live in LlvmBackend_impl.hpp beside the lane-G
-// machinery they re-express.
+// machinery they re-express. Step P0.3 adds the type-directed ones: `rcKindOf`
+// (what a value of a type carries), `componentPlanOf` (`ComponentPlan`, the
+// managed leaves of an aggregate) and `emitPlanLeaves` (`LeafOp`).
 
 #include <cstddef>
 #include <cstdint>
@@ -35,6 +37,8 @@ class Value;
 
 namespace bezel::sema {
 struct Symbol;
+struct TypeRef;
+struct TypeSymbol;
 }  // namespace bezel::sema
 
 namespace bezel::codegen {
@@ -221,5 +225,68 @@ public:
 // `retainForSlot`'s two writes: an Init stores into a slot that holds
 // nothing; an Assign releases what the slot held, after the store.
 enum class SlotWrite : std::uint8_t { Init, Assign };
+
+// The two operations on the managed leaves of an aggregate (design note 2.7,
+// step P0.3): the COPY retains every leaf; the RELEASE releases every leaf and
+// stores null into its slot.
+enum class LeafOp : std::uint8_t { Retain, Release };
+
+// What a component plan describes: a type with no components, a record (its
+// storage members), a choice (each case's payload, selected by the active
+// case) or an inline array (each slot).
+enum class PlanShape : std::uint8_t { Scalar, Record, Choice, InlineArray };
+
+// The managed components of a type (design note 2.7, step P0.3), built by
+// `Emitter::componentPlanOf` under the substitution active where it is asked.
+// It is a tree: a non-nullable record, choice or inline-array component
+// carries its own plan, built under the enclosing record's substitution.
+//
+// A leaf is classified as written (`RcKind` of the type itself, no further
+// substitution): that is the reading every component helper made before the
+// plan existed, and the plan does not change what any of them emits.
+//
+// The REACH flags record which leaves the existing positions visit, because
+// they differ by leaf kind, and the plan makes the difference visible instead
+// of hiding it in each helper:
+//   * `stringReach`: a `string` leaf reachable through non-nullable records,
+//     choices that are not generic declarations, and inline arrays (an inline
+//     array's own leaf must be non-nullable). A choice's payload that is an
+//     inline array is not followed.
+//   * `closureReach`: a function-typed leaf reachable through non-nullable
+//     records only.
+//   * `anyLeaf`: a `string` or function-typed leaf through every
+//     non-nullable aggregate component, generic choices included; what
+//     `rcKindOf` reads.
+struct ComponentPlan {
+    struct Component {
+        // Resolved under the enclosing plan's substitution.
+        const sema::TypeRef* type = nullptr;
+        // Record: the storage member. Its struct index is read when the code
+        // is emitted, after the record's layout exists.
+        const sema::Symbol* member = nullptr;
+        // Choice: the payload slot.
+        unsigned slot = 0;
+        // The component's own kind: String, Closure, ObjectView or None.
+        RcKind leaf = RcKind::None;
+        // The plan of a non-nullable record, choice or inline-array component.
+        std::shared_ptr<const ComponentPlan> nested;
+    };
+    struct Case {
+        bool declared = false;    // the case has a declaration (tag = index)
+        bool ownsString = false;  // `stringReach` of this case's payload
+        std::vector<Component> payload;
+    };
+    PlanShape shape = PlanShape::Scalar;
+    const sema::TypeRef* type = nullptr;
+    const sema::TypeSymbol* decl = nullptr;  // Record / Choice
+    std::vector<Component> fields;           // Record, in storage order
+    std::vector<Case> cases;                 // Choice, in tag order
+    Component element;                       // InlineArray: every slot
+    int count = -1;                          // InlineArray: N; negative if unknown
+    bool generic = false;                    // Choice: a generic declaration
+    bool stringReach = false;
+    bool closureReach = false;
+    bool anyLeaf = false;
+};
 
 }  // namespace bezel::codegen

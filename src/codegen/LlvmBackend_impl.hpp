@@ -7997,6 +7997,51 @@ private:
     void emitReleaseValue(llvm::Value* v, RcKind k, const sema::TypeRef* ty);
     // A violated managed-value invariant: a compiler defect.
     void managedValueDefect(const std::string& what);
+
+    // ---- #9543 step P0.3 (§28.9, v0.363): kind and component plan ----
+    // The ONE classifier of what a value of type `ty` carries (design note
+    // 2.6), read under the substitution ACTIVE where it is asked: a bare type
+    // parameter resolves through it. A parameter it does not bind (the dead
+    // template body, `emittingGenericTemplateBody_`) is None. A record, choice
+    // or inline array is Aggregate when its plan has a `string` or function
+    // leaf (`ComponentPlan::anyLeaf`). `Box` is never a type's kind: a value
+    // is boxed by a position (a boxing conversion), and its static type is
+    // `Object` or an interface (ObjectView).
+    RcKind rcKindOf(const sema::TypeRef* ty);
+    // The plan of `ty` (design note 2.7). Built on every call, not cached: a
+    // component whose type names a bare parameter is read under the active
+    // substitution, so a cache keyed on the TypeRef would also need the
+    // substitution in its key.
+    ComponentPlan componentPlanOf(const sema::TypeRef* ty);
+    // A choice's plan from its declaration, substituted by `ref` when `ref`
+    // instantiates it (null: the declaration's own payload types).
+    ComponentPlan componentPlanOfChoice(const sema::TypeSymbol* decl,
+                                        const sema::TypeRef* ref);
+    // `path` holds the records and choices being expanded on the way down
+    // (fix #4232's path guard: a type met again on its own path has no
+    // components there).
+    ComponentPlan buildComponentPlan(
+        const sema::TypeRef* ty, const sema::TypeSymbol* choiceDecl,
+        std::unordered_set<const sema::TypeRef*>& path);
+    // The copy (Retain) or the release (Release) of the `k` leaves of the
+    // aggregate at ADDRESS `addr`, as the plan's reach for `k` says
+    // (`stringReach` for String, `closureReach` for Closure). A choice is
+    // walked on its active case. `admitNullableString` (fix #10221): an inline
+    // array of `string?` is released too; asked only by a local's own
+    // scope-end release.
+    //
+    // Today the COPY is called at these positions (design note 1.6 item 10):
+    // a record element of an `Array` (`arrayEmbeddedStringThunk`, and the
+    // co-owning leaf walk of #8592), a value boxed into a box, a record or
+    // choice receiver captured by a closure or a method reference, a record
+    // holding function values copied into a declared or assigned local
+    // (`emitRecordClosureFieldRetains`), and an armed copy of a value-like
+    // choice local (`emitValueLikeChoiceActiveCaseStrRelease` with `retain`).
+    // Every other copy (a plain local copy of a record with `string`
+    // components, a by-value argument, a return) is a bit copy that does not
+    // call it; design note 2.7 gives all of them one rule in a later step.
+    void emitPlanLeaves(llvm::Value* addr, const ComponentPlan& plan, RcKind k,
+                        LeafOp op, bool admitNullableString = false);
     // Emission-time state, keyed by `CleanupHandle::id` (0 is never used).
     CleanupLedger cleanupLedger_;
     std::unordered_map<const llvm::AllocaInst*, CleanupHandle> cleanupBySlot_;
@@ -8445,75 +8490,13 @@ private:
     // issue #3945's own repro).
     void emitRecordStringFieldReleases_impl(llvm::Value* recAddr,
                                             const sema::TypeRef* tr) {
+        // #9543 step P0.3: the release of the record's component plan.
         if (!recAddr || !tr || tr->kind != sema::TypeRef::Kind::Named ||
             !tr->declaration ||
             tr->declaration->kind != ast::TypeDeclKind::Record)
             return;
-        const sema::TypeSymbol* ts = tr->declaration;
-        RecordSubstGuard guard(this, tr);  // fix #3945: see comment above.
-        llvm::StructType* st = recordStruct(ts);
-        if (!st) return;
-        std::vector<const sema::Symbol*> storage;
-        collectRecordStorage(ts, storage);
-        for (const sema::Symbol* m : storage) {
-            auto idxIt = fieldIndex_.find(m);
-            if (idxIt == fieldIndex_.end()) continue;
-            if (isStringStorageMemberResolved(m)) {
-                llvm::Value* addr =
-                    builder_.CreateStructGEP(st, recAddr, idxIt->second,
-                                              "recstrf.addr");
-                llvm::Value* val =
-                    builder_.CreateLoad(ptrTy(), addr, "recstrf.val");
-                emitStringRelease(val);
-                builder_.CreateStore(
-                    llvm::ConstantPointerNull::get(ptrTy()), addr);
-                continue;
-            }
-            const sema::TypeRef* mty = recordMemberTypeResolved(m);
-            if (mty && !mty->nullable &&
-                mty->kind == sema::TypeRef::Kind::Named && mty->declaration &&
-                mty->declaration->kind == ast::TypeDeclKind::Record &&
-                recordHasStringFields(mty)) {
-                llvm::Value* nestedAddr = builder_.CreateStructGEP(
-                    st, recAddr, idxIt->second, "recstrf.nested.addr");
-                emitRecordStringFieldReleases_impl(nestedAddr, mty);
-                continue;
-            }
-            // fix #2425: a nested value-like CHOICE component (see the
-            // function comment above).
-            if (mty && !mty->nullable &&
-                mty->kind == sema::TypeRef::Kind::Named && mty->declaration &&
-                mty->declaration->kind == ast::TypeDeclKind::Choice &&
-                choiceHasStringFields(mty->declaration)) {
-                llvm::Value* nestedAddr = builder_.CreateStructGEP(
-                    st, recAddr, idxIt->second, "recstrf.nested.ch.addr");
-                emitChoiceStringFieldReleases_impl(nestedAddr, mty->declaration);
-                continue;
-            }
-            // fix #2326 / §9.8 v0.228: a non-nullable INLINE-ARRAY field
-            // (e.g. `[N]string`, `[N]RecWithAStringField`, `[M][N]string`) whose
-            // element type carries a string. The array is a value type
-            // embedded INLINE in the record (§15.1), so its first slot sits
-            // at a GEP off the SAME outer struct address `recAddr` — exactly
-            // like reaching a direct string field or a nested record's
-            // storage. The per-element walker (emitInlineArrayStringReleases_impl)
-            // dispatches on each element's static type: `string` → release;
-            // non-nullable record → recurse; non-nullable choice → choice
-            // walker; non-nullable inline array → recurse. The call-result
-            // / deserialize-disposal-scope registrations gate on
-            // inlineArrayElementCarriesString, so this is reached only when
-            // a release is owed. The element-type recursion is finite for
-            // the same reason as the named record/choice arms: sema rejects
-            // a self-containing value-type graph at the declaration site.
-            if (mty && !mty->nullable &&
-                mty->kind == sema::TypeRef::Kind::InlineArray &&
-                mty->arrayElement &&
-                inlineArrayElementCarriesString(mty->arrayElement)) {
-                llvm::Value* arrAddr = builder_.CreateStructGEP(
-                    st, recAddr, idxIt->second, "recstrf.arr.addr");
-                emitInlineArrayStringReleases_impl(arrAddr, mty);
-            }
-        }
+        emitPlanLeaves(recAddr, componentPlanOf(tr), RcKind::String,
+                       LeafOp::Release);
     }
 
     // fix #3974 (§9.7 / §28.9 / stdlib §4.8, v0.294): the box-MINT-SIDE
@@ -8546,56 +8529,13 @@ private:
     // case is excluded by `isStringStorageMemberResolved`'s own gate.
     void emitRecordStringFieldRetains_impl(llvm::Value* recAddr,
                                             const sema::TypeRef* tr) {
+        // #9543 step P0.3: the copy of the record's component plan.
         if (!recAddr || !tr || tr->kind != sema::TypeRef::Kind::Named ||
             !tr->declaration ||
             tr->declaration->kind != ast::TypeDeclKind::Record)
             return;
-        const sema::TypeSymbol* ts = tr->declaration;
-        RecordSubstGuard guard(this, tr);
-        llvm::StructType* st = recordStruct(ts);
-        if (!st) return;
-        std::vector<const sema::Symbol*> storage;
-        collectRecordStorage(ts, storage);
-        for (const sema::Symbol* m : storage) {
-            auto idxIt = fieldIndex_.find(m);
-            if (idxIt == fieldIndex_.end()) continue;
-            if (isStringStorageMemberResolved(m)) {
-                llvm::Value* addr =
-                    builder_.CreateStructGEP(st, recAddr, idxIt->second,
-                                              "recstrf.ret.addr");
-                llvm::Value* val =
-                    builder_.CreateLoad(ptrTy(), addr, "recstrf.ret.val");
-                emitStringRetain(val);
-                continue;
-            }
-            const sema::TypeRef* mty = recordMemberTypeResolved(m);
-            if (mty && !mty->nullable &&
-                mty->kind == sema::TypeRef::Kind::Named && mty->declaration &&
-                mty->declaration->kind == ast::TypeDeclKind::Record &&
-                recordHasStringFields(mty)) {
-                llvm::Value* nestedAddr = builder_.CreateStructGEP(
-                    st, recAddr, idxIt->second, "recstrf.ret.nested.addr");
-                emitRecordStringFieldRetains_impl(nestedAddr, mty);
-                continue;
-            }
-            if (mty && !mty->nullable &&
-                mty->kind == sema::TypeRef::Kind::Named && mty->declaration &&
-                mty->declaration->kind == ast::TypeDeclKind::Choice &&
-                choiceHasStringFields(mty->declaration)) {
-                llvm::Value* nestedAddr = builder_.CreateStructGEP(
-                    st, recAddr, idxIt->second, "recstrf.ret.nested.ch.addr");
-                emitChoiceStringFieldRetains_impl(nestedAddr, mty->declaration);
-                continue;
-            }
-            if (mty && !mty->nullable &&
-                mty->kind == sema::TypeRef::Kind::InlineArray &&
-                mty->arrayElement &&
-                inlineArrayElementCarriesString(mty->arrayElement)) {
-                llvm::Value* arrAddr = builder_.CreateStructGEP(
-                    st, recAddr, idxIt->second, "recstrf.ret.arr.addr");
-                emitInlineArrayStringRetains_impl(arrAddr, mty);
-            }
-        }
+        emitPlanLeaves(recAddr, componentPlanOf(tr), RcKind::String,
+                       LeafOp::Retain);
     }
 
     // Load the data pointer (field 0) from a bz_string pointer.
@@ -21577,62 +21517,12 @@ private:
     bool recordHasStringFieldsOnPath(
             const sema::TypeRef* tr,
             std::unordered_set<const sema::TypeRef*>& seen) {
-        if (!tr || tr->kind != sema::TypeRef::Kind::Named || !tr->declaration)
+        // #9543 step P0.3: the string reach of the record's component plan;
+        // `seen` is the plan's path guard.
+        if (!tr || tr->kind != sema::TypeRef::Kind::Named || !tr->declaration ||
+            tr->declaration->kind != ast::TypeDeclKind::Record)
             return false;
-        const sema::TypeSymbol* ts = tr->declaration;
-        if (ts->kind != ast::TypeDeclKind::Record) return false;
-        // fix #4232: PATH guard — see the header comment above for why this
-        // is keyed on `tr` (the instantiation) rather than `ts` (the shared
-        // declaration), and why it un-marks on exit rather than memoizing.
-        if (!seen.insert(tr).second) return false;
-        RecordSubstGuard guard(this, tr);  // fix #3945: see comment above.
-        std::vector<const sema::Symbol*> storage;
-        collectRecordStorage(ts, storage);
-        bool found = false;
-        for (const sema::Symbol* m : storage) {
-            if (isStringStorageMemberResolved(m)) { found = true; break; }
-            const sema::TypeRef* mty = recordMemberTypeResolved(m);
-            if (mty && !mty->nullable &&
-                mty->kind == sema::TypeRef::Kind::Named && mty->declaration &&
-                mty->declaration->kind == ast::TypeDeclKind::Record &&
-                recordHasStringFieldsOnPath(mty, seen)) {
-                found = true;
-                break;
-            }
-            if (mty && !mty->nullable &&
-                mty->kind == sema::TypeRef::Kind::Named && mty->declaration &&
-                mty->declaration->kind == ast::TypeDeclKind::Choice &&
-                choiceHasStringFields(mty->declaration)) {
-                found = true;
-                break;
-            }
-            // fix #2326 / §9.8 v0.228: a non-nullable INLINE-ARRAY field whose
-            // element type (recursively, through nested record/choice/inline-
-            // array) carries a string needs the release walker to recurse into
-            // it. Without this arm a `[N]string` (or `[N]RecWithAStringField`)
-            // component is invisible to recordHasStringFields, and the call-
-            // result / deserialize-disposal-scope registrations BOTH key off
-            // this predicate to decide whether to recurse — so the +1
-            // allocated by the deserializer's `bz_binder_read_string` per
-            // element would never be released (verified: 2 allocations / 2
-            // leaks per round-trip under ASan/LSan). The element-type
-            // recursion is finite for the same reason as the named record /
-            // choice arms above: sema rejects a self-containing value graph,
-            // so the reachable type graph is a finite DAG.
-            if (mty && !mty->nullable &&
-                mty->kind == sema::TypeRef::Kind::InlineArray &&
-                mty->arrayElement &&
-                inlineArrayElementCarriesString(mty->arrayElement)) {
-                found = true;
-                break;
-            }
-        }
-        // PATH semantics, not visited-set memoization — mirrors
-        // isBorrowBearingRecordCommon's identical un-mark-on-exit (#2145):
-        // un-mark on exit so a sibling field reached through a different
-        // branch can still re-classify this same TypeRef.
-        seen.erase(tr);
-        return found;
+        return buildComponentPlan(tr, nullptr, seen).stringReach;
     }
 
     // fix #8964 (§9.7 / §28.9, v0.359): the CLOSURE twin of
@@ -21659,28 +21549,11 @@ private:
     bool recordHasClosureFieldsOnPath(
             const sema::TypeRef* tr,
             std::unordered_set<const sema::TypeRef*>& seen) {
-        if (!tr || tr->kind != sema::TypeRef::Kind::Named || !tr->declaration)
+        // #9543 step P0.3: the closure reach of the record's component plan.
+        if (!tr || tr->kind != sema::TypeRef::Kind::Named || !tr->declaration ||
+            tr->declaration->kind != ast::TypeDeclKind::Record)
             return false;
-        const sema::TypeSymbol* ts = tr->declaration;
-        if (ts->kind != ast::TypeDeclKind::Record) return false;
-        if (!seen.insert(tr).second) return false;
-        RecordSubstGuard guard(this, tr);
-        std::vector<const sema::Symbol*> storage;
-        collectRecordStorage(ts, storage);
-        bool found = false;
-        for (const sema::Symbol* m : storage) {
-            if (isClosureStorageMemberResolved(m)) { found = true; break; }
-            const sema::TypeRef* mty = recordMemberTypeResolved(m);
-            if (mty && !mty->nullable &&
-                mty->kind == sema::TypeRef::Kind::Named && mty->declaration &&
-                mty->declaration->kind == ast::TypeDeclKind::Record &&
-                recordHasClosureFieldsOnPath(mty, seen)) {
-                found = true;
-                break;
-            }
-        }
-        seen.erase(tr);
-        return found;
+        return buildComponentPlan(tr, nullptr, seen).closureReach;
     }
 
     // fix #2326 / §9.8 v0.228: does the element type of a non-nullable inline

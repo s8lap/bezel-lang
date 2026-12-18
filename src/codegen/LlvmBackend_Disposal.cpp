@@ -5631,66 +5631,24 @@ void Emitter::emitOwningChoiceActiveCaseDisposal(
 void Emitter::emitValueLikeChoiceActiveCaseStrRelease(
         llvm::Value* slot, const sema::TypeSymbol* choiceTy,
         const sema::TypeRef* choiceRef, bool retain) {
-    // fix #2115 / §28.9 / §35.4: release the ACTIVE case's runtime-managed
-    // (`string`) payload(s) of a VALUE-LIKE choice struct at scope end. The
-    // choice struct is { i32 tag, case0_payload, case1_payload, … } (see
-    // choiceStruct); a string payload field is a `ptr` slot holding a +1
-    // `bz_string*` stored by the §35.3 construction path with no retain/release
-    // tracking. This emit reads the runtime TAG (field 0), switches on it, and
-    // for the active case releases each string-typed payload field via
-    // emitStringRelease — the value-like analog of
-    // emitOwningChoiceActiveCaseDisposal (which disposes `owned` heap payloads
-    // via the vtable). bz_string_release is null-safe (a never-bound string?
-    // slot) and a no-op on a sentinel/literal, so an arm whose string payload
-    // was a literal releases nothing. Payload-free / non-string-payload cases
-    // release nothing, so their switch arm collapses to the join.
-    //
-    // SOUNDNESS: the registration (armValueLikeChoiceStrRelease) guarantees the
-    // local is non-escaping (StringEscapeWalker) AND the initializer is a choice
-    // construction every string payload arg of which is a +1 producer or a
-    // literal — so the slot provably owns exactly +1 on the active case's
-    // strings, and no copy/alias/release-site exists to double-free. Fires on a
-    // SINGLE exit edge (the slot goes out of scope), so like the owning-choice
-    // active-case disposal the release is exactly-once per exit. A reassigned
-    // local is excluded at registration (no release-old-on-reassign machinery —
-    // reassignment is a conservative escape), so the active case here is always
-    // the constructed case and its string slots are the +1 the walk balances.
-    // // per §28.9 (string refcount discipline), §35.4 v0.226.
     if (!slot || !choiceTy) return;
-    // §14.1 / §28.1 (#2047): a generic value-like choice (`Result<int, string>`)
-    // is released from a non-generic body, so install the instantiation's
-    // substitution → the specialized payload struct (a tag/payload type mismatch
-    // would otherwise fail an ICmp assertion). Same guard the owning-choice emit
-    // and choiceStruct consult.
+    // #9543 step P0.3: the active case's direct `string` payloads, read from
+    // the choice's component plan under `choiceRef`'s substitution.
+    const ComponentPlan plan = componentPlanOfChoice(choiceTy, choiceRef);
     RecordSubstGuard choiceSubst(this, choiceRef);
-    // fix #3144 (family F9 of #3152): the SYMBOL, not
-    // `dynamic_cast<const ast::TypeDecl*>(choiceTy->decl)` — which is null for
-    // every imported choice, so the §28.1 per-instantiation payload
-    // substitution below silently did not run across a module boundary.
-    const sema::TypeSymbol* choiceDecl = choiceTy;
-    auto cases = choiceCasesOf(choiceTy);
-    if (cases.empty()) return;
+    if (plan.cases.empty()) return;
     llvm::StructType* st = choiceStruct(choiceTy);
     if (!st) return;
-    // Only emit the switch if at least one case has a string payload field;
-    // otherwise every arm collapses to the join and there is nothing to release.
-    auto caseHasStringPayload = [&](const sema::ChoiceCaseSymbol* cc) -> bool {
-        if (!cc || !cc->caseDecl) return false;
-        for (std::size_t j = 0; j < cc->caseDecl->payload.size(); ++j) {
-            const ast::Param& pf = cc->caseDecl->payload[j];
-            if (!pf.type) continue;
-            const sema::TypeRef* ftInst = common::substitutedChoicePayloadType(
-                pf, choiceDecl, choiceRef, ctx_);
-            if (ftInst &&
-                ftInst->kind == sema::TypeRef::Kind::Primitive &&
-                ftInst->primitive == sema::PrimitiveType::String)
-                return true;
-        }
-        return false;
+    auto strSlots = [](const ComponentPlan::Case& cs) {
+        std::vector<const ComponentPlan::Component*> out;
+        if (!cs.declared) return out;
+        for (const ComponentPlan::Component& c : cs.payload)
+            if (c.leaf == RcKind::String) out.push_back(&c);
+        return out;
     };
     bool any = false;
-    for (auto* cc : cases)
-        if (caseHasStringPayload(cc)) { any = true; break; }
+    for (const ComponentPlan::Case& cs : plan.cases)
+        if (!strSlots(cs).empty()) { any = true; break; }
     if (!any) return;
     llvm::Value* choiceVal = builder_.CreateLoad(st, slot, "vlchoice.val");
     llvm::Value* tag = builder_.CreateExtractValue(choiceVal, {0}, "vlchoice.tag");
@@ -5701,50 +5659,25 @@ void Emitter::emitValueLikeChoiceActiveCaseStrRelease(
     builder_.CreateBr(switchBB);
     builder_.SetInsertPoint(switchBB);
     auto* sw = builder_.CreateSwitch(
-        tag, joinBB, static_cast<unsigned>(cases.size()));
-    // Walk every case in declaration order; one switch arm per case that has at
-    // least one string payload field. The string payload slot is released in
-    // payload declaration order (§35.4 "in payload declaration order" — the same
-    // ordering the owning-choice active-case disposal uses).
-    for (std::size_t i = 0; i < cases.size(); ++i) {
-        const sema::ChoiceCaseSymbol* cc = cases[i];
-        if (!cc || !cc->caseDecl) continue;
-        // Collect indices of this case's STRING payload fields (instantiated
-        // type). Non-string fields are ignored — only runtime-managed string
-        // slots carry the +1 the construction mints.
-        std::vector<unsigned> strFieldIdxs;
-        for (std::size_t j = 0; j < cc->caseDecl->payload.size(); ++j) {
-            const ast::Param& pf = cc->caseDecl->payload[j];
-            if (!pf.type) continue;
-            const sema::TypeRef* ftInst = common::substitutedChoicePayloadType(
-                pf, choiceDecl, choiceRef, ctx_);
-            if (ftInst &&
-                ftInst->kind == sema::TypeRef::Kind::Primitive &&
-                ftInst->primitive == sema::PrimitiveType::String) {
-                strFieldIdxs.push_back(static_cast<unsigned>(j));
-            }
-        }
-        if (strFieldIdxs.empty()) continue;  // nothing to release — arm
-                                             // collapses to join.
+        tag, joinBB, static_cast<unsigned>(plan.cases.size()));
+    for (std::size_t i = 0; i < plan.cases.size(); ++i) {
+        std::vector<const ComponentPlan::Component*> slots =
+            strSlots(plan.cases[i]);
+        if (slots.empty()) continue;  // nothing to release — arm omitted
         auto* armBB =
             llvm::BasicBlock::Create(llvm_, "vlcsr.arm", currentFn_);
         sw->addCase(llvm::ConstantInt::get(llvm::Type::getInt32Ty(llvm_), i),
                     armBB);
         builder_.SetInsertPoint(armBB);
-        // GEP into the case's payload slot (field 1+i) and extract each string
-        // field. The payload slot is field 1+i of the choice struct; field j of
-        // that payload is the string pointer.
         llvm::Value* casePayload = builder_.CreateExtractValue(
             choiceVal, {1 + (unsigned)i}, "vlcsr.case.payload");
-        for (unsigned j : strFieldIdxs) {
+        for (const ComponentPlan::Component* c : slots) {
             llvm::Value* strPtr = builder_.CreateExtractValue(
-                casePayload, {j}, "vlcsr.str.field");
-            // bz_string_release is null-safe (a never-bound string? slot) and a
-            // no-op on a sentinel/literal payload — release unconditionally.
+                casePayload, {c->slot}, "vlcsr.str.field");
             if (retain)
-                emitStringRetain(strPtr);  // fix #6170 step 2
+                emitRetainValue(strPtr, RcKind::String, c->type);  // fix #6170 step 2
             else
-                emitStringRelease(strPtr);
+                emitReleaseValue(strPtr, RcKind::String, c->type);
         }
         builder_.CreateBr(joinBB);
     }
@@ -5781,30 +5714,24 @@ void Emitter::emitValueLikeChoiceActiveCaseClosureRelease(
     if (!slot || !choiceRef || !choiceRef->declaration) return;
     const sema::TypeSymbol* choiceDecl = choiceRef->declaration;
     if (choiceDecl->kind != ast::TypeDeclKind::Choice) return;
-    // §14.1 / §28.1 (#2047): install the instantiation's substitution, as the
-    // string twin does.
+    // #9543 step P0.3: the active case's direct non-nullable function
+    // payloads, read from the choice's component plan.
+    const ComponentPlan plan = componentPlanOf(choiceRef);
     RecordSubstGuard choiceSubst(this, choiceRef);
-    auto cases = choiceCasesOf(choiceDecl);
-    if (cases.empty()) return;
+    if (plan.cases.empty()) return;
     llvm::StructType* st = choiceStruct(choiceDecl);
     if (!st) return;
-    auto fnFieldIdxs = [&](const sema::ChoiceCaseSymbol* cc) {
-        std::vector<unsigned> idxs;
-        if (!cc || !cc->caseDecl) return idxs;
-        for (std::size_t j = 0; j < cc->caseDecl->payload.size(); ++j) {
-            const ast::Param& pf = cc->caseDecl->payload[j];
-            if (!pf.type) continue;
-            const sema::TypeRef* ftInst = common::substitutedChoicePayloadType(
-                pf, choiceDecl, choiceRef, ctx_);
-            if (ftInst && ftInst->kind == sema::TypeRef::Kind::Function &&
-                !ftInst->nullable)
-                idxs.push_back(static_cast<unsigned>(j));
-        }
-        return idxs;
+    auto fnSlots = [](const ComponentPlan::Case& cs) {
+        std::vector<const ComponentPlan::Component*> out;
+        if (!cs.declared) return out;
+        for (const ComponentPlan::Component& c : cs.payload)
+            if (c.leaf == RcKind::Closure && !c.type->nullable)
+                out.push_back(&c);
+        return out;
     };
     bool any = false;
-    for (auto* cc : cases)
-        if (!fnFieldIdxs(cc).empty()) { any = true; break; }
+    for (const ComponentPlan::Case& cs : plan.cases)
+        if (!fnSlots(cs).empty()) { any = true; break; }
     if (!any) return;
     llvm::Value* tagAddr =
         builder_.CreateStructGEP(st, slot, 0, "vlccr.tag.addr");
@@ -5815,10 +5742,11 @@ void Emitter::emitValueLikeChoiceActiveCaseClosureRelease(
     builder_.CreateBr(switchBB);
     builder_.SetInsertPoint(switchBB);
     auto* sw = builder_.CreateSwitch(
-        tag, joinBB, static_cast<unsigned>(cases.size()));
-    for (std::size_t i = 0; i < cases.size(); ++i) {
-        std::vector<unsigned> idxs = fnFieldIdxs(cases[i]);
-        if (idxs.empty()) continue;
+        tag, joinBB, static_cast<unsigned>(plan.cases.size()));
+    for (std::size_t i = 0; i < plan.cases.size(); ++i) {
+        std::vector<const ComponentPlan::Component*> slots =
+            fnSlots(plan.cases[i]);
+        if (slots.empty()) continue;
         auto* payloadSt =
             llvm::dyn_cast<llvm::StructType>(st->getElementType(1 + i));
         if (!payloadSt) continue;  // unknown layout: leak, never mis-release
@@ -5828,17 +5756,15 @@ void Emitter::emitValueLikeChoiceActiveCaseClosureRelease(
         builder_.SetInsertPoint(armBB);
         llvm::Value* payloadAddr = builder_.CreateStructGEP(
             st, slot, 1 + static_cast<unsigned>(i), "vlccr.payload.addr");
-        for (unsigned j : idxs) {
+        for (const ComponentPlan::Component* c : slots) {
+            const unsigned j = c->slot;
             if (j >= payloadSt->getNumElements() ||
                 !payloadSt->getElementType(j)->isPointerTy())
                 continue;
             llvm::Value* fieldAddr = builder_.CreateStructGEP(
                 payloadSt, payloadAddr, j, "vlccr.fn.addr");
-            llvm::Value* cell =
-                builder_.CreateLoad(ptrTy(), fieldAddr, "vlccr.fn");
-            emitClosureRelease(cell);  // null-safe
-            builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()),
-                                 fieldAddr);
+            // null-safe; the slot is nulled after the release
+            releaseSlot(fieldAddr, RcKind::Closure, c->type, "vlccr.fn");
         }
         builder_.CreateBr(joinBB);
     }
@@ -5864,33 +5790,8 @@ void Emitter::emitValueLikeChoiceActiveCaseClosureRelease(
 bool Emitter::choiceHasStringFields(const sema::TypeSymbol* ts) {
     if (!ts || ts->kind != ast::TypeDeclKind::Choice) return false;
     if (!ts->genericParams.empty()) return false;
-    for (const sema::ChoiceCaseSymbol* cc : choiceCasesOf(ts)) {
-        if (!cc || !cc->caseDecl) continue;
-        for (const ast::Param& pf : cc->caseDecl->payload) {
-            if (!pf.type) continue;
-            const sema::TypeRef* ft = ctx_.resolvedType(*pf.type);
-            if (!ft) continue;
-            if (ft->kind == sema::TypeRef::Kind::Primitive &&
-                ft->primitive == sema::PrimitiveType::String)
-                return true;
-            if (ft->nullable || ft->kind != sema::TypeRef::Kind::Named ||
-                !ft->declaration)
-                continue;
-            // fix #3945 (§9.7 / §28.9 / §14.1, v0.294): pass `ft` itself
-            // (not `ft->declaration`) — a choice payload field may be a
-            // CONCRETE generic-record instantiation (`Val(B: Box<string>)`)
-            // even when the enclosing choice is not generic; recordHasStringFields
-            // now needs the full TypeRef to install the substitution for
-            // such a field's own bare-type-parameter members.
-            if (ft->declaration->kind == ast::TypeDeclKind::Record &&
-                recordHasStringFields(ft))
-                return true;
-            if (ft->declaration->kind == ast::TypeDeclKind::Choice &&
-                choiceHasStringFields(ft->declaration))
-                return true;
-        }
-    }
-    return false;
+    // #9543 step P0.3: the string reach of the choice's component plan.
+    return componentPlanOfChoice(ts, nullptr).stringReach;
 }
 
 
@@ -5941,36 +5842,11 @@ void Emitter::emitRecordClosureFieldReleases(llvm::Value* recAddr,
         !tr->declaration ||
         tr->declaration->kind != ast::TypeDeclKind::Record)
         return;
-    const sema::TypeSymbol* ts = tr->declaration;
-    RecordSubstGuard guard(this, tr);  // fix #3945's twin: the substitution.
-    llvm::StructType* st = recordStruct(ts);
-    if (!st) return;
-    std::vector<const sema::Symbol*> storage;
-    collectRecordStorage(ts, storage);
-    for (const sema::Symbol* m : storage) {
-        auto idxIt = fieldIndex_.find(m);
-        if (idxIt == fieldIndex_.end()) continue;
-        if (isClosureStorageMemberResolved(m)) {
-            llvm::Value* addr =
-                builder_.CreateStructGEP(st, recAddr, idxIt->second,
-                                         "recclf.addr");
-            llvm::Value* val =
-                builder_.CreateLoad(ptrTy(), addr, "recclf.val");
-            emitClosureRelease(val);
-            builder_.CreateStore(
-                llvm::ConstantPointerNull::get(ptrTy()), addr);
-            continue;
-        }
-        const sema::TypeRef* mty = recordMemberTypeResolved(m);
-        if (mty && !mty->nullable &&
-            mty->kind == sema::TypeRef::Kind::Named && mty->declaration &&
-            mty->declaration->kind == ast::TypeDeclKind::Record &&
-            recordHasClosureFields(mty)) {
-            llvm::Value* nestedAddr = builder_.CreateStructGEP(
-                st, recAddr, idxIt->second, "recclf.nested.addr");
-            emitRecordClosureFieldReleases(nestedAddr, mty);
-        }
-    }
+    // #9543 step P0.3: the closure release of the record's component plan
+    // (the plan reads the members under fix #3945's twin, the record's own
+    // substitution).
+    emitPlanLeaves(recAddr, componentPlanOf(tr), RcKind::Closure,
+                   LeafOp::Release);
 }
 
 
@@ -6002,104 +5878,11 @@ void Emitter::emitChoiceStringFieldReleases_impl(
         llvm::Value* choiceAddr, const sema::TypeSymbol* choiceTy) {
     if (!choiceAddr || !choiceTy || choiceTy->kind != ast::TypeDeclKind::Choice)
         return;
-    if (!choiceHasStringFields(choiceTy)) return;  // also excludes generics
-    auto cases = choiceCasesOf(choiceTy);
-    if (cases.empty()) return;
-    llvm::StructType* st = choiceStruct(choiceTy);
-    if (!st) return;
-    llvm::Value* tagAddr =
-        builder_.CreateStructGEP(st, choiceAddr, 0, "chsfr.tag.addr");
-    llvm::Value* tag = builder_.CreateLoad(i32(), tagAddr, "chsfr.tag");
-    auto* joinBB = llvm::BasicBlock::Create(llvm_, "chsfr.join", currentFn_);
-    auto* switchBB = llvm::BasicBlock::Create(llvm_, "chsfr.switch", currentFn_);
-    builder_.CreateBr(switchBB);
-    builder_.SetInsertPoint(switchBB);
-    auto* sw = builder_.CreateSwitch(
-        tag, joinBB, static_cast<unsigned>(cases.size()));
-    for (std::size_t i = 0; i < cases.size(); ++i) {
-        const sema::ChoiceCaseSymbol* cc = cases[i];
-        if (!cc || !cc->caseDecl) continue;
-        // Does THIS case own a string, directly or transitively? Skip the
-        // arm entirely (collapses to the join) if not — mirrors #2115's own
-        // per-case caseHasStringPayload guard.
-        bool caseOwnsString = false;
-        for (const ast::Param& pf : cc->caseDecl->payload) {
-            if (!pf.type) continue;
-            const sema::TypeRef* ft = ctx_.resolvedType(*pf.type);
-            if (!ft) continue;
-            if (ft->kind == sema::TypeRef::Kind::Primitive &&
-                ft->primitive == sema::PrimitiveType::String) {
-                caseOwnsString = true;
-                break;
-            }
-            if (ft->nullable || ft->kind != sema::TypeRef::Kind::Named ||
-                !ft->declaration)
-                continue;
-            // fix #3945 (§9.7 / §28.9 / §14.1, v0.294): `ft`, not
-            // `ft->declaration` — see the identical reasoning above.
-            if ((ft->declaration->kind == ast::TypeDeclKind::Record &&
-                 recordHasStringFields(ft)) ||
-                (ft->declaration->kind == ast::TypeDeclKind::Choice &&
-                 choiceHasStringFields(ft->declaration))) {
-                caseOwnsString = true;
-                break;
-            }
-        }
-        if (!caseOwnsString) continue;
-        auto* armBB = llvm::BasicBlock::Create(llvm_, "chsfr.arm", currentFn_);
-        sw->addCase(llvm::ConstantInt::get(llvm::Type::getInt32Ty(llvm_), i),
-                    armBB);
-        builder_.SetInsertPoint(armBB);
-        // GEP into the case's payload slot (field 1+i) — embedded inline in
-        // the SAME outer struct, exactly like a record's nested-record
-        // member (§35.1: a choice's case payloads are value-typed storage).
-        llvm::Value* payloadAddr = builder_.CreateStructGEP(
-            st, choiceAddr, 1 + (unsigned)i, "chsfr.case.addr");
-        llvm::Type* payloadTy = st->getElementType(1 + (unsigned)i);
-        auto* payloadStruct = llvm::dyn_cast<llvm::StructType>(payloadTy);
-        for (std::size_t j = 0; j < cc->caseDecl->payload.size(); ++j) {
-            const ast::Param& pf = cc->caseDecl->payload[j];
-            if (!pf.type) continue;
-            const sema::TypeRef* ft = ctx_.resolvedType(*pf.type);
-            if (!ft || !payloadStruct || j >= payloadStruct->getNumElements())
-                continue;
-            if (ft->kind == sema::TypeRef::Kind::Primitive &&
-                ft->primitive == sema::PrimitiveType::String) {
-                llvm::Value* fAddr = builder_.CreateStructGEP(
-                    payloadStruct, payloadAddr, (unsigned)j, "chsfr.str.addr");
-                llvm::Value* fVal =
-                    builder_.CreateLoad(ptrTy(), fAddr, "chsfr.str.val");
-                emitStringRelease(fVal);
-                builder_.CreateStore(
-                    llvm::ConstantPointerNull::get(ptrTy()), fAddr);
-                continue;
-            }
-            if (ft->nullable || ft->kind != sema::TypeRef::Kind::Named ||
-                !ft->declaration)
-                continue;
-            // fix #3945 (§9.7 / §28.9 / §14.1, v0.294): `ft`, not
-            // `ft->declaration` — see the choiceHasStringFields comment
-            // above (a choice payload field may be a concrete generic-
-            // record instantiation even when the choice itself is not).
-            if (ft->declaration->kind == ast::TypeDeclKind::Record &&
-                recordHasStringFields(ft)) {
-                llvm::Value* nestedAddr = builder_.CreateStructGEP(
-                    payloadStruct, payloadAddr, (unsigned)j,
-                    "chsfr.nested.rec.addr");
-                emitRecordStringFieldReleases_impl(nestedAddr, ft);
-                continue;
-            }
-            if (ft->declaration->kind == ast::TypeDeclKind::Choice &&
-                choiceHasStringFields(ft->declaration)) {
-                llvm::Value* nestedAddr = builder_.CreateStructGEP(
-                    payloadStruct, payloadAddr, (unsigned)j,
-                    "chsfr.nested.ch.addr");
-                emitChoiceStringFieldReleases_impl(nestedAddr, ft->declaration);
-            }
-        }
-        builder_.CreateBr(joinBB);
-    }
-    builder_.SetInsertPoint(joinBB);
+    if (!choiceTy->genericParams.empty()) return;  // no generic choice is walked
+    // #9543 step P0.3: the release of the choice's component plan, on the
+    // active case.
+    emitPlanLeaves(choiceAddr, componentPlanOfChoice(choiceTy, nullptr),
+                   RcKind::String, LeafOp::Release);
 }
 
 
@@ -6117,93 +5900,11 @@ void Emitter::emitChoiceStringFieldRetains_impl(
         llvm::Value* choiceAddr, const sema::TypeSymbol* choiceTy) {
     if (!choiceAddr || !choiceTy || choiceTy->kind != ast::TypeDeclKind::Choice)
         return;
-    if (!choiceHasStringFields(choiceTy)) return;  // also excludes generics
-    auto cases = choiceCasesOf(choiceTy);
-    if (cases.empty()) return;
-    llvm::StructType* st = choiceStruct(choiceTy);
-    if (!st) return;
-    llvm::Value* tagAddr =
-        builder_.CreateStructGEP(st, choiceAddr, 0, "chsft.tag.addr");
-    llvm::Value* tag = builder_.CreateLoad(i32(), tagAddr, "chsft.tag");
-    auto* joinBB = llvm::BasicBlock::Create(llvm_, "chsft.join", currentFn_);
-    auto* switchBB = llvm::BasicBlock::Create(llvm_, "chsft.switch", currentFn_);
-    builder_.CreateBr(switchBB);
-    builder_.SetInsertPoint(switchBB);
-    auto* sw = builder_.CreateSwitch(
-        tag, joinBB, static_cast<unsigned>(cases.size()));
-    for (std::size_t i = 0; i < cases.size(); ++i) {
-        const sema::ChoiceCaseSymbol* cc = cases[i];
-        if (!cc || !cc->caseDecl) continue;
-        // Does THIS case own a string, directly or transitively? Skip the
-        // arm entirely (collapses to the join) if not — mirrors the
-        // release walker's identical guard.
-        bool caseOwnsString = false;
-        for (const ast::Param& pf : cc->caseDecl->payload) {
-            if (!pf.type) continue;
-            const sema::TypeRef* ft = ctx_.resolvedType(*pf.type);
-            if (!ft) continue;
-            if (ft->kind == sema::TypeRef::Kind::Primitive &&
-                ft->primitive == sema::PrimitiveType::String) {
-                caseOwnsString = true;
-                break;
-            }
-            if (ft->nullable || ft->kind != sema::TypeRef::Kind::Named ||
-                !ft->declaration)
-                continue;
-            if ((ft->declaration->kind == ast::TypeDeclKind::Record &&
-                 recordHasStringFields(ft)) ||
-                (ft->declaration->kind == ast::TypeDeclKind::Choice &&
-                 choiceHasStringFields(ft->declaration))) {
-                caseOwnsString = true;
-                break;
-            }
-        }
-        if (!caseOwnsString) continue;
-        auto* armBB = llvm::BasicBlock::Create(llvm_, "chsft.arm", currentFn_);
-        sw->addCase(llvm::ConstantInt::get(llvm::Type::getInt32Ty(llvm_), i),
-                    armBB);
-        builder_.SetInsertPoint(armBB);
-        llvm::Value* payloadAddr = builder_.CreateStructGEP(
-            st, choiceAddr, 1 + (unsigned)i, "chsft.case.addr");
-        llvm::Type* payloadTy = st->getElementType(1 + (unsigned)i);
-        auto* payloadStruct = llvm::dyn_cast<llvm::StructType>(payloadTy);
-        for (std::size_t j = 0; j < cc->caseDecl->payload.size(); ++j) {
-            const ast::Param& pf = cc->caseDecl->payload[j];
-            if (!pf.type) continue;
-            const sema::TypeRef* ft = ctx_.resolvedType(*pf.type);
-            if (!ft || !payloadStruct || j >= payloadStruct->getNumElements())
-                continue;
-            if (ft->kind == sema::TypeRef::Kind::Primitive &&
-                ft->primitive == sema::PrimitiveType::String) {
-                llvm::Value* fAddr = builder_.CreateStructGEP(
-                    payloadStruct, payloadAddr, (unsigned)j, "chsft.str.addr");
-                llvm::Value* fVal =
-                    builder_.CreateLoad(ptrTy(), fAddr, "chsft.str.val");
-                emitStringRetain(fVal);
-                continue;
-            }
-            if (ft->nullable || ft->kind != sema::TypeRef::Kind::Named ||
-                !ft->declaration)
-                continue;
-            if (ft->declaration->kind == ast::TypeDeclKind::Record &&
-                recordHasStringFields(ft)) {
-                llvm::Value* nestedAddr = builder_.CreateStructGEP(
-                    payloadStruct, payloadAddr, (unsigned)j,
-                    "chsft.nested.rec.addr");
-                emitRecordStringFieldRetains_impl(nestedAddr, ft);
-                continue;
-            }
-            if (ft->declaration->kind == ast::TypeDeclKind::Choice &&
-                choiceHasStringFields(ft->declaration)) {
-                llvm::Value* nestedAddr = builder_.CreateStructGEP(
-                    payloadStruct, payloadAddr, (unsigned)j,
-                    "chsft.nested.ch.addr");
-                emitChoiceStringFieldRetains_impl(nestedAddr, ft->declaration);
-            }
-        }
-        builder_.CreateBr(joinBB);
-    }
-    builder_.SetInsertPoint(joinBB);
+    if (!choiceTy->genericParams.empty()) return;  // no generic choice is walked
+    // #9543 step P0.3: the copy of the choice's component plan, on the
+    // active case.
+    emitPlanLeaves(choiceAddr, componentPlanOfChoice(choiceTy, nullptr),
+                   RcKind::String, LeafOp::Retain);
 }
 
 
@@ -6237,26 +5938,17 @@ void Emitter::emitChoiceStringFieldRetains_impl(
 // this fix introduces; the live repros of this issue are all concrete.
 bool Emitter::inlineArrayElementCarriesString(const sema::TypeRef* tr) {
     if (!tr || tr->nullable) return false;
-    using K = sema::TypeRef::Kind;
-    if (tr->kind == K::Primitive)
+    if (tr->kind == sema::TypeRef::Kind::Primitive)
         return tr->primitive == sema::PrimitiveType::String;
-    if (tr->kind == K::InlineArray)
-        return tr->arrayElement &&
-               inlineArrayElementCarriesString(tr->arrayElement);
-    if (tr->kind == K::Named && tr->declaration) {
-        // fix #3945 (§9.7 / §28.9 / §14.1, v0.294): `tr`, not
-        // `tr->declaration` — a CONCRETE generic-record instantiation as an
-        // inline-array element (`[N]Box<string>`) needs the substitution;
-        // a genuinely BARE type-parameter element (`[N]T`) still falls to
-        // the `!tr->declaration` early return above, unchanged (the
-        // documented residual gap the comment above this function notes).
-        if (tr->declaration->kind == ast::TypeDeclKind::Record)
-            return recordHasStringFields(tr);
-        if (tr->declaration->kind == ast::TypeDeclKind::Choice)
-            return choiceHasStringFields(tr->declaration);
-        return false;  // enum: integer representation, no string to release
-    }
-    return false;
+    // #9543 step P0.3: the string reach of the element's component plan; an
+    // enum, a class or any other named type has no plan (integer or reference
+    // representation, no string to release).
+    const bool aggregate =
+        tr->kind == sema::TypeRef::Kind::InlineArray ||
+        (tr->kind == sema::TypeRef::Kind::Named && tr->declaration &&
+         (tr->declaration->kind == ast::TypeDeclKind::Record ||
+          tr->declaration->kind == ast::TypeDeclKind::Choice));
+    return aggregate && componentPlanOf(tr).stringReach;
 }
 
 
@@ -6344,70 +6036,12 @@ bool Emitter::inlineArrayElementIsPlainValue(const sema::TypeRef* tr) {
 void Emitter::emitInlineArrayStringReleases_impl(
         llvm::Value* arrAddr, const sema::TypeRef* arrayTy,
         bool admitNullableString) {
-    if (!arrAddr || !arrayTy) return;
-    // The element type is the array's `arrayElement`; N is `arraySizeValue`
-    // (§15.1.2, folded by sema). §15.1 forbids an inline array of inline
-    // arrays in practice, so a NESTED `[M][N]T` is never live here — the
-    // recursion below handles only the defensive "what if §15.1 changes"
-    // case, and `arrayElement` will be a string-bearing non-Array type in
-    // every actual live shape.
-    const sema::TypeRef* elemTy = arrayTy->arrayElement;
-    int n_signed = arrayTy->arraySizeValue;
-    if (!elemTy || n_signed < 0) return;
-    // fix #10221: a nullable element passes only when it is `string?` and
-    // the caller is the `[N]string?` local's own release (see above).
-    const bool nullableString =
-        admitNullableString && elemTy->nullable &&
-        elemTy->kind == sema::TypeRef::Kind::Primitive &&
-        elemTy->primitive == sema::PrimitiveType::String;
-    if (elemTy->nullable && !nullableString) return;
-    // Guard with the same predicate: if the element type carries no
-    // string, there is nothing to release (the caller only ever invokes
-    // this when the gate was true, but defense-in-depth matches the
-    // emitChoiceStringFieldReleases_impl pattern).
-    if (!nullableString && !inlineArrayElementCarriesString(elemTy)) return;
-    unsigned n = static_cast<unsigned>(n_signed);
-
-    llvm::Type* elemLlvmTy = lowerTypeRef(elemTy);
-    if (!elemLlvmTy) return;
-    auto* arrLlvmTy = llvm::ArrayType::get(elemLlvmTy, n);
-    for (unsigned i = 0; i < n; ++i) {
-        llvm::Value* slotAddr = builder_.CreateConstGEP2_64(
-            arrLlvmTy, arrAddr, 0, i, "inlarr.elem.addr");
-        if (elemTy->kind == sema::TypeRef::Kind::Primitive &&
-            elemTy->primitive == sema::PrimitiveType::String) {
-            llvm::Value* v =
-                builder_.CreateLoad(ptrTy(), slotAddr, "inlarr.str.val");
-            emitStringRelease(v);
-            builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()),
-                                 slotAddr);
-            continue;
-        }
-        if (elemTy->kind == sema::TypeRef::Kind::InlineArray) {
-            // Nested inline array: recurse into the sub-element type
-            // against the sub-array's address. §15.1 forbids this in
-            // practice (an inline array may not be the element of
-            // another inline array) — left in place defensively in case
-            // §15.1 ever changes; the recursion is finite.
-            emitInlineArrayStringReleases_impl(slotAddr, elemTy);
-            continue;
-        }
-        if (elemTy->nullable || elemTy->kind != sema::TypeRef::Kind::Named ||
-            !elemTy->declaration)
-            continue;
-        // fix #3945 (§9.7 / §28.9 / §14.1, v0.294): `elemTy`, not
-        // `elemTy->declaration` — a concrete generic-record inline-array
-        // element (`[N]Box<string>`) needs the substitution installed.
-        if (elemTy->declaration->kind == ast::TypeDeclKind::Record &&
-            recordHasStringFields(elemTy)) {
-            emitRecordStringFieldReleases_impl(slotAddr, elemTy);
-            continue;
-        }
-        if (elemTy->declaration->kind == ast::TypeDeclKind::Choice &&
-            choiceHasStringFields(elemTy->declaration)) {
-            emitChoiceStringFieldReleases_impl(slotAddr, elemTy->declaration);
-        }
-    }
+    if (!arrAddr || !arrayTy ||
+        arrayTy->kind != sema::TypeRef::Kind::InlineArray)
+        return;
+    // #9543 step P0.3: the release of the array's component plan, every slot.
+    emitPlanLeaves(arrAddr, componentPlanOf(arrayTy), RcKind::String,
+                   LeafOp::Release, admitNullableString);
 }
 
 
@@ -6425,44 +6059,315 @@ void Emitter::emitInlineArrayStringReleases_impl(
 // boxValueNeedsStringRetain dispatch.
 void Emitter::emitInlineArrayStringRetains_impl(
         llvm::Value* arrAddr, const sema::TypeRef* arrayTy) {
-    if (!arrAddr || !arrayTy) return;
-    const sema::TypeRef* elemTy = arrayTy->arrayElement;
-    int n_signed = arrayTy->arraySizeValue;
-    if (!elemTy || n_signed < 0) return;
-    if (elemTy->nullable) return;
-    if (!inlineArrayElementCarriesString(elemTy)) return;
-    unsigned n = static_cast<unsigned>(n_signed);
-    llvm::Type* elemLlvmTy = lowerTypeRef(elemTy);
-    if (!elemLlvmTy) return;
-    auto* arrLlvmTy = llvm::ArrayType::get(elemLlvmTy, n);
-    for (unsigned i = 0; i < n; ++i) {
-        llvm::Value* slotAddr = builder_.CreateConstGEP2_64(
-            arrLlvmTy, arrAddr, 0, i, "inlarr.ret.elem.addr");
-        if (elemTy->kind == sema::TypeRef::Kind::Primitive &&
-            elemTy->primitive == sema::PrimitiveType::String) {
-            llvm::Value* v =
-                builder_.CreateLoad(ptrTy(), slotAddr, "inlarr.ret.str.val");
-            emitStringRetain(v);
-            continue;
+    if (!arrAddr || !arrayTy ||
+        arrayTy->kind != sema::TypeRef::Kind::InlineArray)
+        return;
+    // #9543 step P0.3: the copy of the array's component plan, every slot.
+    emitPlanLeaves(arrAddr, componentPlanOf(arrayTy), RcKind::String,
+                   LeafOp::Retain);
+}
+
+// ---- #9543 step P0.3 (§28.9, v0.363): kind and component plan ----
+// Design note 2.6 / 2.7. The fifteen component helpers above (and the record
+// and choice reach predicates) are thin callers of these.
+
+// The kind a value of `t` carries by itself, read as written: no substitution
+// is applied. The leaves of a component plan are classified this way, which
+// is how every component helper classified them before the plan.
+static RcKind scalarRcKind(const sema::TypeRef* t) {
+    if (!t) return RcKind::None;
+    switch (t->kind) {
+    case sema::TypeRef::Kind::Primitive:
+        if (t->primitive == sema::PrimitiveType::String) return RcKind::String;
+        if (t->primitive == sema::PrimitiveType::Object)
+            return RcKind::ObjectView;
+        return RcKind::None;
+    case sema::TypeRef::Kind::Function:
+        return RcKind::Closure;
+    case sema::TypeRef::Kind::Named:
+        return t->declaration &&
+                       t->declaration->kind == ast::TypeDeclKind::Interface
+                   ? RcKind::ObjectView
+                   : RcKind::None;
+    default:
+        return RcKind::None;
+    }
+}
+
+static PlanShape planShapeOf(const sema::TypeRef* t) {
+    if (!t) return PlanShape::Scalar;
+    if (t->kind == sema::TypeRef::Kind::InlineArray)
+        return PlanShape::InlineArray;
+    if (t->kind == sema::TypeRef::Kind::Named && t->declaration) {
+        if (t->declaration->kind == ast::TypeDeclKind::Record)
+            return PlanShape::Record;
+        if (t->declaration->kind == ast::TypeDeclKind::Choice)
+            return PlanShape::Choice;
+    }
+    return PlanShape::Scalar;
+}
+
+RcKind Emitter::rcKindOf(const sema::TypeRef* ty) {
+    const sema::TypeRef* t = resolveTypeParamRef(ty);
+    if (!t) return RcKind::None;
+    // An unbound bare parameter is a Named type with no declaration: None.
+    if (planShapeOf(t) == PlanShape::Scalar) return scalarRcKind(t);
+    return componentPlanOf(t).anyLeaf ? RcKind::Aggregate : RcKind::None;
+}
+
+ComponentPlan Emitter::componentPlanOf(const sema::TypeRef* ty) {
+    std::unordered_set<const sema::TypeRef*> path;
+    return buildComponentPlan(ty, nullptr, path);
+}
+
+ComponentPlan Emitter::componentPlanOfChoice(const sema::TypeSymbol* decl,
+                                             const sema::TypeRef* ref) {
+    std::unordered_set<const sema::TypeRef*> path;
+    return buildComponentPlan(ref, decl, path);
+}
+
+ComponentPlan Emitter::buildComponentPlan(
+        const sema::TypeRef* ty, const sema::TypeSymbol* choiceDecl,
+        std::unordered_set<const sema::TypeRef*>& path) {
+    ComponentPlan p;
+    p.type = ty;
+    if (choiceDecl)
+        p.shape = choiceDecl->kind == ast::TypeDeclKind::Choice
+                      ? PlanShape::Choice
+                      : PlanShape::Scalar;
+    else
+        p.shape = planShapeOf(ty);
+    // A non-nullable aggregate component carries its own plan, built here:
+    // under the enclosing record's substitution when there is one.
+    auto expand = [&](ComponentPlan::Component& c) {
+        if (c.type && !c.type->nullable &&
+            planShapeOf(c.type) != PlanShape::Scalar)
+            c.nested = std::make_shared<const ComponentPlan>(
+                buildComponentPlan(c.type, nullptr, path));
+        if (c.leaf == RcKind::String || c.leaf == RcKind::Closure ||
+            (c.nested && c.nested->anyLeaf))
+            p.anyLeaf = true;
+    };
+    switch (p.shape) {
+    case PlanShape::Scalar:
+        return p;
+    case PlanShape::Record: {
+        p.decl = ty->declaration;
+        if (!path.insert(ty).second) return p;
+        {
+            RecordSubstGuard guard(this, ty);  // fix #3945: the record's own
+                                               // substitution
+            std::vector<const sema::Symbol*> storage;
+            collectRecordStorage(p.decl, storage);
+            for (const sema::Symbol* m : storage) {
+                ComponentPlan::Component c;
+                c.member = m;
+                c.type = recordMemberTypeResolved(m);
+                c.leaf = scalarRcKind(c.type);
+                expand(c);
+                const ComponentPlan* n = c.nested.get();
+                if (c.leaf == RcKind::String || (n && n->stringReach))
+                    p.stringReach = true;
+                if (c.leaf == RcKind::Closure ||
+                    (n && n->shape == PlanShape::Record && n->closureReach))
+                    p.closureReach = true;
+                p.fields.push_back(std::move(c));
+            }
         }
-        if (elemTy->kind == sema::TypeRef::Kind::InlineArray) {
-            // Same defensive recursion as the release twin (§15.1 forbids
-            // this in practice; left in place in case §15.1 ever changes).
-            emitInlineArrayStringRetains_impl(slotAddr, elemTy);
-            continue;
+        path.erase(ty);
+        return p;
+    }
+    case PlanShape::Choice: {
+        p.decl = choiceDecl ? choiceDecl : ty->declaration;
+        p.generic = !p.decl->genericParams.empty();
+        if (ty && !path.insert(ty).second) return p;
+        bool anyCase = false;
+        for (const sema::ChoiceCaseSymbol* cc : choiceCasesOf(p.decl)) {
+            ComponentPlan::Case cs;
+            cs.declared = cc && cc->caseDecl;
+            if (cs.declared) {
+                for (std::size_t j = 0; j < cc->caseDecl->payload.size(); ++j) {
+                    const ast::Param& pf = cc->caseDecl->payload[j];
+                    if (!pf.type) continue;
+                    // §35.4: the payload type under the instantiation; a
+                    // choice that is not generic reads its declared type.
+                    const sema::TypeRef* t =
+                        common::substitutedChoicePayloadType(pf, p.decl, ty,
+                                                             ctx_);
+                    if (!t) continue;
+                    ComponentPlan::Component c;
+                    c.type = t;
+                    c.slot = static_cast<unsigned>(j);
+                    c.leaf = scalarRcKind(t);
+                    expand(c);
+                    const ComponentPlan* n = c.nested.get();
+                    if (c.leaf == RcKind::String ||
+                        (n && n->shape != PlanShape::InlineArray &&
+                         n->stringReach))
+                        cs.ownsString = true;
+                    cs.payload.push_back(std::move(c));
+                }
+            }
+            anyCase = anyCase || cs.ownsString;
+            p.cases.push_back(std::move(cs));
         }
-        if (elemTy->nullable || elemTy->kind != sema::TypeRef::Kind::Named ||
-            !elemTy->declaration)
-            continue;
-        if (elemTy->declaration->kind == ast::TypeDeclKind::Record &&
-            recordHasStringFields(elemTy)) {
-            emitRecordStringFieldRetains_impl(slotAddr, elemTy);
-            continue;
+        p.stringReach = !p.generic && anyCase;
+        if (ty) path.erase(ty);
+        return p;
+    }
+    case PlanShape::InlineArray: {
+        p.count = ty->arraySizeValue;
+        const sema::TypeRef* el = ty->arrayElement;
+        p.element.type = el;
+        p.element.leaf = scalarRcKind(el);
+        expand(p.element);
+        p.stringReach = el && !el->nullable &&
+                        (p.element.leaf == RcKind::String ||
+                         (p.element.nested && p.element.nested->stringReach));
+        return p;
+    }
+    }
+    return p;
+}
+
+void Emitter::emitPlanLeaves(llvm::Value* addr, const ComponentPlan& p,
+                             RcKind k, LeafOp op, bool admitNullableString) {
+    if (!addr || (k != RcKind::String && k != RcKind::Closure)) return;
+    const bool retain = op == LeafOp::Retain;
+    // One leaf at `leafAddr`: the copy loads and retains it; the release
+    // loads, releases and nulls it.
+    auto leaf = [&](llvm::Value* leafAddr, const sema::TypeRef* t,
+                    const std::string& valName) {
+        if (retain)
+            emitRetainValue(builder_.CreateLoad(ptrTy(), leafAddr, valName), k,
+                            t);
+        else
+            releaseSlot(leafAddr, k, t, valName.c_str());
+    };
+    switch (p.shape) {
+    case PlanShape::Scalar:
+        return;
+    case PlanShape::Record: {
+        const std::string pre =
+            k == RcKind::String ? (retain ? "recstrf.ret" : "recstrf")
+                                : (retain ? "recclf.cp" : "recclf");
+        RecordSubstGuard guard(this, p.type);
+        llvm::StructType* st = recordStruct(p.decl);
+        if (!st) return;
+        for (const ComponentPlan::Component& c : p.fields) {
+            auto idxIt = fieldIndex_.find(c.member);
+            if (idxIt == fieldIndex_.end()) continue;
+            if (c.leaf == k) {
+                llvm::Value* a = builder_.CreateStructGEP(st, addr, idxIt->second,
+                                                          pre + ".addr");
+                leaf(a, c.type, pre + ".val");
+                continue;
+            }
+            const ComponentPlan* n = c.nested.get();
+            if (!n) continue;
+            const char* sub = nullptr;
+            if (n->shape == PlanShape::Record &&
+                (k == RcKind::String ? n->stringReach : n->closureReach))
+                sub = ".nested.addr";
+            else if (k == RcKind::String && n->stringReach)
+                sub = n->shape == PlanShape::Choice ? ".nested.ch.addr"
+                                                    : ".arr.addr";
+            if (!sub) continue;
+            emitPlanLeaves(builder_.CreateStructGEP(st, addr, idxIt->second,
+                                                    pre + sub),
+                           *n, k, op);
         }
-        if (elemTy->declaration->kind == ast::TypeDeclKind::Choice &&
-            choiceHasStringFields(elemTy->declaration)) {
-            emitChoiceStringFieldRetains_impl(slotAddr, elemTy->declaration);
+        return;
+    }
+    case PlanShape::Choice: {
+        if (k != RcKind::String || !p.stringReach || p.cases.empty()) return;
+        const std::string pre = retain ? "chsft" : "chsfr";
+        llvm::StructType* st = choiceStruct(p.decl);
+        if (!st) return;
+        llvm::Value* tagAddr =
+            builder_.CreateStructGEP(st, addr, 0, pre + ".tag.addr");
+        llvm::Value* tag = builder_.CreateLoad(i32(), tagAddr, pre + ".tag");
+        auto* joinBB =
+            llvm::BasicBlock::Create(llvm_, pre + ".join", currentFn_);
+        auto* switchBB =
+            llvm::BasicBlock::Create(llvm_, pre + ".switch", currentFn_);
+        builder_.CreateBr(switchBB);
+        builder_.SetInsertPoint(switchBB);
+        auto* sw = builder_.CreateSwitch(
+            tag, joinBB, static_cast<unsigned>(p.cases.size()));
+        for (std::size_t i = 0; i < p.cases.size(); ++i) {
+            const ComponentPlan::Case& cs = p.cases[i];
+            if (!cs.declared || !cs.ownsString) continue;
+            auto* armBB =
+                llvm::BasicBlock::Create(llvm_, pre + ".arm", currentFn_);
+            sw->addCase(
+                llvm::ConstantInt::get(llvm::Type::getInt32Ty(llvm_), i), armBB);
+            builder_.SetInsertPoint(armBB);
+            llvm::Value* payloadAddr = builder_.CreateStructGEP(
+                st, addr, 1 + (unsigned)i, pre + ".case.addr");
+            auto* payloadStruct = llvm::dyn_cast<llvm::StructType>(
+                st->getElementType(1 + (unsigned)i));
+            for (const ComponentPlan::Component& c : cs.payload) {
+                if (!payloadStruct || c.slot >= payloadStruct->getNumElements())
+                    continue;
+                if (c.leaf == RcKind::String) {
+                    llvm::Value* fAddr = builder_.CreateStructGEP(
+                        payloadStruct, payloadAddr, c.slot, pre + ".str.addr");
+                    leaf(fAddr, c.type, pre + ".str.val");
+                    continue;
+                }
+                // A payload that is an inline array is not followed.
+                const ComponentPlan* n = c.nested.get();
+                if (!n || !n->stringReach ||
+                    n->shape == PlanShape::InlineArray)
+                    continue;
+                emitPlanLeaves(
+                    builder_.CreateStructGEP(
+                        payloadStruct, payloadAddr, c.slot,
+                        pre + (n->shape == PlanShape::Record
+                                   ? ".nested.rec.addr"
+                                   : ".nested.ch.addr")),
+                    *n, k, op);
+            }
+            builder_.CreateBr(joinBB);
         }
+        builder_.SetInsertPoint(joinBB);
+        return;
+    }
+    case PlanShape::InlineArray: {
+        if (k != RcKind::String) return;
+        const sema::TypeRef* elemTy = p.element.type;
+        if (!elemTy || p.count < 0) return;
+        const bool nullableString =
+            !retain && admitNullableString && elemTy->nullable &&
+            elemTy->kind == sema::TypeRef::Kind::Primitive &&
+            elemTy->primitive == sema::PrimitiveType::String;
+        if (elemTy->nullable && !nullableString) return;
+        if (!nullableString && !p.stringReach) return;
+        const unsigned n = static_cast<unsigned>(p.count);
+        llvm::Type* elemLlvmTy = lowerTypeRef(elemTy);
+        if (!elemLlvmTy) return;
+        auto* arrLlvmTy = llvm::ArrayType::get(elemLlvmTy, n);
+        const std::string pre = retain ? "inlarr.ret" : "inlarr";
+        const ComponentPlan* nested = p.element.nested.get();
+        for (unsigned i = 0; i < n; ++i) {
+            llvm::Value* slotAddr = builder_.CreateConstGEP2_64(
+                arrLlvmTy, addr, 0, i, pre + ".elem.addr");
+            if (elemTy->kind == sema::TypeRef::Kind::Primitive &&
+                elemTy->primitive == sema::PrimitiveType::String) {
+                leaf(slotAddr, elemTy, pre + ".str.val");
+                continue;
+            }
+            // an inner inline array decides for itself; a record or choice
+            // element is walked only when it carries a `string`
+            if (!nested ||
+                (nested->shape != PlanShape::InlineArray &&
+                 !nested->stringReach))
+                continue;
+            emitPlanLeaves(slotAddr, *nested, k, op);
+        }
+        return;
+    }
     }
 }
 

@@ -49391,48 +49391,21 @@ int Emitter::recordCopyAssignKind(const ast::AssignmentStmt& as) {
     return 0;
 }
 
-// #9543 lane G (§9.7 / §28.9, v0.361): see the declaration. The walk is
-// emitRecordClosureFieldReleases' own (LlvmBackend_Disposal.cpp), member for
-// member: the same storage list, the same function-typed test under the same
-// substitution, the same recursion into a non-nullable nested record. Keep
-// the two in lockstep: a component one visits and the other does not is an
-// over-release or a leak.
+// #9543 lane G (§9.7 / §28.9, v0.361): see the declaration. Since step P0.3
+// the walk is emitRecordClosureFieldReleases' own by construction: both are
+// `emitPlanLeaves` over the same component plan (closure reach), so a
+// component one visits and the other does not cannot arise.
 void Emitter::emitRecordClosureFieldRetains(llvm::Value* recAddr,
                                              const sema::TypeRef* tr) {
     if (!recAddr || !tr || tr->kind != sema::TypeRef::Kind::Named ||
         !tr->declaration ||
         tr->declaration->kind != ast::TypeDeclKind::Record)
         return;
-    const sema::TypeSymbol* ts = tr->declaration;
-    RecordSubstGuard guard(this, tr);
-    llvm::StructType* st = recordStruct(ts);
-    if (!st) return;
-    std::vector<const sema::Symbol*> storage;
-    collectRecordStorage(ts, storage);
-    for (const sema::Symbol* m : storage) {
-        auto idxIt = fieldIndex_.find(m);
-        if (idxIt == fieldIndex_.end()) continue;
-        if (isClosureStorageMemberResolved(m)) {
-            llvm::Value* addr =
-                builder_.CreateStructGEP(st, recAddr, idxIt->second,
-                                         "recclf.cp.addr");
-            // a fresh load: no statement temp owns it, so this is a plain
-            // bz_closure_retain (null-safe: a never-assigned slot is null).
-            llvm::Value* val =
-                builder_.CreateLoad(ptrTy(), addr, "recclf.cp.val");
-            emitClosureRetain(val);
-            continue;
-        }
-        const sema::TypeRef* mty = recordMemberTypeResolved(m);
-        if (mty && !mty->nullable &&
-            mty->kind == sema::TypeRef::Kind::Named && mty->declaration &&
-            mty->declaration->kind == ast::TypeDeclKind::Record &&
-            recordHasClosureFields(mty)) {
-            llvm::Value* nestedAddr = builder_.CreateStructGEP(
-                st, recAddr, idxIt->second, "recclf.cp.nested.addr");
-            emitRecordClosureFieldRetains(nestedAddr, mty);
-        }
-    }
+    // #9543 step P0.3: the closure copy of the record's component plan; a
+    // fresh load of each component, so a plain retain (null-safe: a
+    // never-assigned slot is null).
+    emitPlanLeaves(recAddr, componentPlanOf(tr), RcKind::Closure,
+                   LeafOp::Retain);
 }
 
 
