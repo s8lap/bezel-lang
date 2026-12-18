@@ -6549,7 +6549,15 @@ private:
     // free that motivates #2733 stays idempotent. Skip the entry-block init
     // when the slot will be frame-spilled; the (sync) entry-block init stays
     // for every other use.
-    llvm::AllocaInst* entryAllocaNullPtr() {
+    //
+    // #9543 step P0.2 (design note 2.4 and section 5 rule 4): THE one
+    // allocator of cleanup slots. In a state-machine body (an async or
+    // iterator frame) it also registers the slot for promotion into the frame
+    // (`keepSlotInFrame`), so no site does that by hand and none can forget
+    // it: a slot that skips the entry-block init above and is NOT promoted
+    // reads uninitialised stack on a path that never ran its store, and on the
+    // resumed invocation after a suspension.
+    llvm::AllocaInst* allocCleanupSlot() {
         llvm::BasicBlock& entry = currentFn_->getEntryBlock();
         llvm::IRBuilder<> tmp(&entry, entry.begin());
         auto* a = tmp.CreateAlloca(ptrTy());
@@ -6559,7 +6567,19 @@ private:
         if (!smStateStruct_ || !smSelf_) {
             tmp.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), a);
         }
+        if (smStateStruct_) keepSlotInFrame(a);
         return a;
+    }
+    // Register an entry-block alloca of a state-machine body for promotion
+    // into the frame (`asyncHandlerSpillSlots_`), once. Every promotion goes
+    // through here; `allocCleanupSlot` is the caller for cleanup slots, and the
+    // handler-context and loop slots of `lowerTry` and the loops call it for
+    // the slots they keep across a suspension.
+    void keepSlotInFrame(llvm::AllocaInst* a) {
+        if (std::find(asyncHandlerSpillSlots_.begin(),
+                      asyncHandlerSpillSlots_.end(),
+                      a) == asyncHandlerSpillSlots_.end())
+            asyncHandlerSpillSlots_.push_back(a);
     }
 
     // fix #9009 (§28.3.11, v0.359): ZERO-INITIALISE an EXISTING entry-block
@@ -6568,7 +6588,7 @@ private:
     // branch of an `if`, a short-circuited `and`/`or` operand, an unwind out
     // of an operand evaluated before the store).
     //
-    // This is #2733's discipline (`entryAllocaNullPtr`'s commentary: "a slot
+    // This is #2733's discipline (`allocCleanupSlot`'s commentary: "a slot
     // whose disposal is registered on disposeStack_ must be null on such a
     // path or the pass frees an undef pointer"), for a slot that holds a
     // VALUE (a choice struct) rather than a pointer. The zeroed value is the

@@ -1642,9 +1642,9 @@ llvm::Value* Emitter::lowerCollectionIndexerGet(const ast::IndexExpr& ix) {
     } else if (isFreshOwnerlessDictMaterializerExpr(ix.target.get()) ||
                isFreshOwnerlessArrayMaterializerExpr(ix.target.get()) ||
                isUnboundOwnedBorrowingArrayCallExpr(ix.target.get())) {
-        // `entryAllocaNullPtr` (#2733): a disposal pass can be reached on a
+        // `allocCleanupSlot` (#2733): a disposal pass can be reached on a
         // path that never ran this store, and the slot must read null there.
-        llvm::AllocaInst* tempSlot = entryAllocaNullPtr();
+        llvm::AllocaInst* tempSlot = allocCleanupSlot();
         builder_.CreateStore(recv, tempSlot);
         Disposal d = buildCollectionTempDisposal(tempSlot, recvTy);
         // Fires on BOTH exits: the reference dies on the normal edge (the
@@ -20818,7 +20818,7 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
     if (ownsSrc && !disposeStack_.empty() && !emittingDisposerBody_ &&
         src->getType()->isPointerTy() &&
         !llvm::isa<llvm::ConstantPointerNull>(src)) {
-        geUnwindSlot = entryAllocaNullPtr();
+        geUnwindSlot = allocCleanupSlot();
         builder_.CreateStore(src, geUnwindSlot);
         Disposal d{geUnwindSlot, nullptr};
         d.unwindOnly = true;
@@ -21210,11 +21210,10 @@ llvm::Value* Emitter::emitAccessorRefArgCopyIn(
         calleeStoreOwnsSlot && slotTy->isPointerTy() &&
         isStringTypeRef(ctx_.exprType(target)) && !disposeStack_.empty() &&
         !emittingDisposerBody_ && currentFn_;
-    llvm::AllocaInst* slot = strOwnedSlot ? entryAllocaNullPtr()
+    llvm::AllocaInst* slot = strOwnedSlot ? allocCleanupSlot()
                                           : entryAlloca(slotTy);
-    // A state-machine body may flush after a suspension: keep the slot in the
-    // frame, as the K8 string receiver temporary does.
-    if (strOwnedSlot && smStateStruct_) asyncHandlerSpillSlots_.push_back(slot);
+    // A state-machine body may flush after a suspension: allocCleanupSlot keeps
+    // the slot in the frame, as it does the K8 string receiver temporary.
     builder_.CreateStore(llvm::Constant::getNullValue(slotTy), slot);
 
     // fix #10545 (§22.3 / §14.2, v0.361): the ERASED-TEMPLATE shape — an
@@ -22444,9 +22443,8 @@ bool Emitter::fillOmittedParamDefaults(
                 if (params[j].modifier != "owned" &&
                     formalTy->kind != sema::TypeRef::Kind::InlineArray &&
                     !disposeStack_.empty()) {
-                    llvm::AllocaInst* slot = entryAllocaNullPtr();
+                    llvm::AllocaInst* slot = allocCleanupSlot();
                     builder_.CreateStore(ordered[j], slot);
-                    if (smStateStruct_) asyncHandlerSpillSlots_.push_back(slot);
                     disposeStack_.back().push_back(
                         buildCollectionTempDisposal(slot, formalTy));
                 }
@@ -22614,7 +22612,7 @@ llvm::AllocaInst* Emitter::registerFreshOwnedClassArgTemp(
     // the receiver-null edge of a `?.` call, where this store never ran
     // (§7.5: the skipped suffix's arguments are not evaluated), so a bare
     // alloca was an undef pointer there.
-    llvm::AllocaInst* tslot = entryAllocaNullPtr();
+    llvm::AllocaInst* tslot = allocCleanupSlot();
     builder_.CreateStore(v, tslot);
     // fix #5286 / §28.3 *Unbound owned temporaries* + *Deferred-activation
     // callees*, §30.1 (v0.313): in a state-machine body the temporary's
@@ -22625,7 +22623,6 @@ llvm::AllocaInst* Emitter::registerFreshOwnedClassArgTemp(
     // frame: an entry alloca of the suspended invocation is uninitialised
     // stack after resume (a garbage Dispose). Same promotion as
     // registerFfiExprTemp (#2754) and the awaited-task temp.
-    if (smStateStruct_) asyncHandlerSpillSlots_.push_back(tslot);
     Disposal d{tslot, nullptr};
     if (formalModifier == "owned") {
         // #993: an `owned` parameter takes ownership on the normal path, so
@@ -23093,7 +23090,7 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
                         // scratch must live in the state-machine frame; an
                         // entry alloca is uninitialised stack after resume.
                         if (smStateStruct_)
-                            asyncHandlerSpillSlots_.push_back(scratch);
+                            keepSlotInFrame(scratch);
                         discardOwnedOutSlots_.push_back(scratch);
                         // #1833 (a) / §22.4 / §28.3 / §17.13: the normal-path
                         // disposal above (`discardOwnedOutSlots_` loop in
@@ -23144,7 +23141,7 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
                 pt->kind == sema::TypeRef::Kind::Function) {
                 builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()),
                                      scratch);
-                if (smStateStruct_) asyncHandlerSpillSlots_.push_back(scratch);
+                if (smStateStruct_) keepSlotInFrame(scratch);
                 if (accessorRefArgs && calleeClosureStoreFires(idx)) {
                     AccessorRefArg rec;
                     rec.slot = scratch;
@@ -23424,14 +23421,13 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
                 // through the alloca, mirroring a `using var` local's slot).
                 // fix #9880 (§7.5, §28.3.11, v0.360): null-initialised entry slot
                 // (#2733), as the argument temporary slots below.
-                llvm::AllocaInst* slot = entryAllocaNullPtr();
+                llvm::AllocaInst* slot = allocCleanupSlot();
                 builder_.CreateStore(coll, slot);
                 // fix #5292 / §28.3 *Unbound owned temporaries* rule 1, §30.1
                 // (v0.313): the borrow-parameter literal temporary is disposed
                 // at scope end, possibly after a LATER argument's suspension,
-                // so its disposal slot must live in the async frame.
-                if (smStateStruct_ && params[idx].modifier != "owned")
-                    asyncHandlerSpillSlots_.push_back(slot);
+                // so its disposal slot must live in the async frame
+                // (allocCleanupSlot keeps it there).
                 v = coll;
                 bool ownedParam = (params[idx].modifier == "owned");
                 if (!ownedParam && !disposeStack_.empty())
@@ -23710,7 +23706,7 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
                 // the reclaim is reachable from the unwind edge of an argument
                 // evaluated BEFORE this one and from a sibling branch that never
                 // ran this store, neither of which this store dominates (#2733).
-                auto* tmpSlot = entryAllocaNullPtr();
+                auto* tmpSlot = allocCleanupSlot();
                 builder_.CreateStore(v, tmpSlot);
                 registerFfiExprTemp(tmpSlot, argIsRawBytes);
             }
@@ -23990,7 +23986,7 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
                 // slot (#2733), so the disposal entry this registers is a no-op
                 // on a path that never reached the store below, such as the
                 // skipped suffix of a null-receiver `?.` call.
-                llvm::AllocaInst* eslot = entryAllocaNullPtr();
+                llvm::AllocaInst* eslot = allocCleanupSlot();
                 builder_.CreateStore(v, eslot);
                 // fix #5292 / §28.3 *Unbound owned temporaries* rule 1, §30.1
                 // (v0.313): the wrapper is disposed at the end of the full
@@ -24000,7 +23996,6 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
                 // alloca is uninitialised stack. Promote the slot into the
                 // frame, as #5286 did for the #1019 arm below / #2754 for the
                 // FFI temp.
-                if (smStateStruct_) asyncHandlerSpillSlots_.push_back(eslot);
                 Disposal d{eslot, nullptr};
                 d.iterEnumDispose = true;  // slot-1 Dispose: free wrapper frame
                                             // (owning cases also free drained
@@ -24240,14 +24235,13 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
                 // excluded upstream (`argWrapperMinted` clears
                 // `isOwnedTempArg`), so the wrapper's own slot-1 Dispose stays
                 // the single reclaim.
-                llvm::AllocaInst* cslot = entryAllocaNullPtr();
+                llvm::AllocaInst* cslot = allocCleanupSlot();
                 builder_.CreateStore(v, cslot);
                 // fix #5286 (§28.3 *Unbound owned temporaries* + §30.1,
                 // v0.313): in a state-machine body the discharge can run
                 // AFTER a suspension, on the RESUMED invocation, where an
                 // entry alloca is uninitialised stack. Same promotion as the
                 // class-instance arm above.
-                if (smStateStruct_) asyncHandlerSpillSlots_.push_back(cslot);
                 disposeStack_.back().push_back(
                     buildCollectionTempDisposal(cslot, at));
             }
@@ -24298,8 +24292,7 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
             if (isBuiltinArray(at) && isBuiltinArray(ft) &&
                 (isFreshOwnerlessArrayMaterializerExpr(av) ||
                  isUnboundOwnedBorrowingArrayCallExpr(av))) {
-                llvm::AllocaInst* slot = entryAllocaNullPtr();
-                if (smStateStruct_) asyncHandlerSpillSlots_.push_back(slot);
+                llvm::AllocaInst* slot = allocCleanupSlot();
                 builder_.CreateStore(v, slot);
                 Disposal coll = buildCollectionTempDisposal(slot, at);
                 coll.unwindOnly = false;

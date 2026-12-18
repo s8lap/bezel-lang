@@ -3840,7 +3840,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             std::find(asyncHandlerSpillSlots_.begin(),
                       asyncHandlerSpillSlots_.end(),
                       slot) != asyncHandlerSpillSlots_.end())
-            asyncHandlerSpillSlots_.push_back(newSlot);
+            keepSlotInFrame(newSlot);
         // §30 / #1377: when the enclosing function is an ASYNC STATE MACHINE and
         // this captured local is a suspend-local (tracked in smAllocaToField_ for
         // spill/restore across await yield points), update smAllocaToField_ to
@@ -5130,7 +5130,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                 if (frameRefHoisted) {
                     frameRef = hoisted->second;
                 } else if (!smStateStruct_) {
-                    frameRef = entryAllocaNullPtr();
+                    frameRef = allocCleanupSlot();
                     llvm::Value* held = builder_.CreateLoad(
                         ptrTy(), frameRef, "cap.frame.held");
                     llvm::Value* isFirst = builder_.CreateICmpEQ(
@@ -9014,7 +9014,7 @@ llvm::Value* Emitter::lowerPositionalSlotLiteral(const ast::Expr& e,
         !disposeStack_.empty()) {
         llvm::AllocaInst* litSlot = entryAlloca(v->getType());
         builder_.CreateStore(v, litSlot);
-        if (smStateStruct_) asyncHandlerSpillSlots_.push_back(litSlot);
+        if (smStateStruct_) keepSlotInFrame(litSlot);
         disposeStack_.back().push_back(buildCollectionTempDisposal(litSlot, fldTy));
     }
     return v;
@@ -9761,7 +9761,7 @@ void Emitter::storePrimaryCtorPositionalArgs(
                                   entryAlloca(v->getType());
                               builder_.CreateStore(v, litSlot);
                               if (smStateStruct_)
-                                  asyncHandlerSpillSlots_.push_back(litSlot);
+                                  keepSlotInFrame(litSlot);
                               disposeStack_.back().push_back(
                                   buildCollectionTempDisposal(litSlot, fldTy));
                           }
@@ -15523,7 +15523,7 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                     bool argIsRawBytes = false;
                     if (isFfiBufferFactoryCall(*ne.args[ai].value,
                                                argIsRawBytes)) {
-                        auto* tmpSlot = entryAllocaNullPtr();
+                        auto* tmpSlot = allocCleanupSlot();
                         builder_.CreateStore(v, tmpSlot);
                         registerFfiExprTemp(tmpSlot, argIsRawBytes);
                     }
@@ -18898,7 +18898,7 @@ llvm::Value* Emitter::buildRecordValue(
                 if (retainedStr && recordLocalStringHolderSink_ &&
                     recordLocalStringHolderArgs_ == &args &&
                     !disposeStack_.empty()) {
-                    llvm::AllocaInst* hslot = entryAllocaNullPtr();
+                    llvm::AllocaInst* hslot = allocCleanupSlot();
                     builder_.CreateStore(retainedStr, hslot);
                     Disposal hd{hslot, nullptr};
                     hd.stringRelease = true;
@@ -19539,8 +19539,7 @@ void Emitter::pinFnCaseArmBindings(const ast::Pattern* pat,
         llvm::AllocaInst* slot = it->second;
         if (!slot->getAllocatedType()->isPointerTy() || cellVars_.count(slot))
             continue;
-        llvm::AllocaInst* pin = entryAllocaNullPtr();
-        if (smStateStruct_) asyncHandlerSpillSlots_.push_back(pin);
+        llvm::AllocaInst* pin = allocCleanupSlot();
         llvm::Value* v = builder_.CreateLoad(ptrTy(), slot, "case.pin.bound");
         emitRcRetain(v, isStr);
         // #10758 (§19.3 / §28.9, v0.361): the pin IS the binding slot's
@@ -19756,7 +19755,7 @@ llvm::Value* Emitter::lowerCaseExpr(const ast::CaseExpr& ce) {
         if (ce.disposeOwnedScrutinee && scrutTy &&
             scrutTy->kind == sema::TypeRef::Kind::Named &&
             scrut->getType()->isPointerTy()) {
-            scrutOwnedSlot = entryAllocaNullPtr();
+            scrutOwnedSlot = allocCleanupSlot();
             builder_.CreateStore(scrut, scrutOwnedSlot);
             scrutOwnIsOwningCollection = common::isOwningCollectionHead(
                 scrutTy->headName());
@@ -23449,7 +23448,7 @@ llvm::Value* Emitter::coerceJoinArmToCommonType(llvm::Value* v,
     // minted eagerly, and -- for an unbound producer source -- the source
     // itself.
     if (!disposeStack_.empty()) {
-        llvm::AllocaInst* slot = entryAllocaNullPtr();
+        llvm::AllocaInst* slot = allocCleanupSlot();
         builder_.CreateStore(w, slot);
         Disposal d{slot, nullptr};
         d.iterEnumDispose = true;  // slot-1 Dispose: the §29.2 wrapper.

@@ -5719,10 +5719,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                                                          "fnvalres.haspin"),
                                 builder_.CreateICmpEQ(v, pinned,
                                                       "fnvalres.ispinned"));
-                            asyncFnResultPinnedSlot = entryAllocaNullPtr();
-                            if (smStateStruct_)
-                                asyncHandlerSpillSlots_.push_back(
-                                    asyncFnResultPinnedSlot);
+                            asyncFnResultPinnedSlot = allocCleanupSlot();
                             builder_.CreateStore(
                                 builder_.CreateSelect(
                                     same, v,
@@ -9603,11 +9600,10 @@ void Emitter::emitAsyncPatternAResultDecision(bool chainedReturn,
 llvm::AllocaInst* Emitter::asyncReturnSlotHere() {
     // fix #6052 (§28.3 *The return slot*, v0.338). Frame-backed like every
     // slot read after a suspension (a finally body may await), which also
-    // zero-initialises it (entryAllocaNullPtr).
+    // zero-initialises it (allocCleanupSlot).
     llvm::AllocaInst*& slot = asyncReturnSlots_[currentFn_];
     if (!slot) {
-        slot = entryAllocaNullPtr();
-        if (smStateStruct_) asyncHandlerSpillSlots_.push_back(slot);
+        slot = allocCleanupSlot();
     }
     return slot;
 }
@@ -9753,9 +9749,9 @@ bool Emitter::lowerTry(const ast::TryStmt& trys) {
         // finally (in the normal-exit path) and are read AFTER the suspend (the
         // finally.resume dispatch), so frame-back them across the cross-thread hop.
         if (finallyAwaits) {
-            asyncHandlerSpillSlots_.push_back(exitModSlot);
-            if (retValSlot) asyncHandlerSpillSlots_.push_back(retValSlot);
-            if (asyncRetSlot) asyncHandlerSpillSlots_.push_back(asyncRetSlot);
+            keepSlotInFrame(exitModSlot);
+            if (retValSlot) keepSlotInFrame(retValSlot);
+            if (asyncRetSlot) keepSlotInFrame(asyncRetSlot);
         }
     }
 
@@ -9881,7 +9877,7 @@ bool Emitter::lowerTry(const ast::TryStmt& trys) {
                 // await (§31.1: the borrow's lifetime is the whole arm body, which
                 // spans the suspend) — frame-back it so the caught object pointer
                 // survives the cross-thread resume.
-                if (armAwaits) asyncHandlerSpillSlots_.push_back(slot);
+                if (armAwaits) keepSlotInFrame(slot);
             }
             if (arm.guard) {
                 // §31 (#720 B2): the `when` guard runs DURING catch dispatch,
@@ -9960,7 +9956,7 @@ bool Emitter::lowerTry(const ast::TryStmt& trys) {
                 builder_.CreateStore(exc, guardExcSlot);
                 // §30.9 / §31.2 (#438): a guard that awaits reaches its leave
                 // block after a resume — frame-back the slot.
-                if (armAwaits) asyncHandlerSpillSlots_.push_back(guardExcSlot);
+                if (armAwaits) keepSlotInFrame(guardExcSlot);
                 auto* guardLeaveBB = llvm::BasicBlock::Create(
                     llvm_, "catch.guard.leave", currentFn_);
                 llvm::BasicBlock* guardLeaveDest = unwindBB();
@@ -10056,14 +10052,14 @@ bool Emitter::lowerTry(const ast::TryStmt& trys) {
             // arm's NORMAL fall-through — which, with an in-arm await, is AFTER the
             // resume. emitDisposeAndReclaim reads the object pointer from excSlot,
             // so the slot must survive the cross-thread hop: frame-back it.
-            if (armAwaits) asyncHandlerSpillSlots_.push_back(excSlot);
+            if (armAwaits) keepSlotInFrame(excSlot);
             // fix #7940 (§31.2, v0.357): in an async state machine the slot
             // is frame-backed even when the arm has no `await` expression.
             // The arm's leave block (emitExcLeaveBlock) reads it after the
             // arm's inner scopes have unwound, and an `await using` binding
             // among them awaits its DisposeAsync on that edge (§28.12) — a
             // suspension stmtContainsAwait does not report.
-            else if (asyncSM) asyncHandlerSpillSlots_.push_back(excSlot);
+            else if (asyncSM) keepSlotInFrame(excSlot);
         }
         // fix #7940 (§31.2 / §31.1, v0.357): the arm body is a HANDLED REGION.
         // An exception that leaves it — a fresh `throw`, a propagating call, a
@@ -10558,7 +10554,7 @@ bool Emitter::lowerTry(const ast::TryStmt& trys) {
             llvm::AllocaInst* pendingExcSlot = entryAlloca(ptrTy());
             llvm::Value* inflight = builder_.CreateLoad(ptrTy(), emitExcSlot());
             builder_.CreateStore(inflight, pendingExcSlot);
-            asyncHandlerSpillSlots_.push_back(pendingExcSlot);
+            keepSlotInFrame(pendingExcSlot);
             builder_.CreateStore(
                 llvm::ConstantPointerNull::get(ptrTy()), emitExcSlot());
             // #1149 / fix #7940 (§31.2, v0.357): an exception that leaves the
@@ -10634,7 +10630,7 @@ bool Emitter::lowerTry(const ast::TryStmt& trys) {
             // awaits its DisposeAsync at its scope end and on its unwind
             // (§28.12). The leave block below reads the slot after that
             // suspension: frame-back it.
-            if (asyncSM) asyncHandlerSpillSlots_.push_back(pendingExcSlot);
+            if (asyncSM) keepSlotInFrame(pendingExcSlot);
             builder_.CreateStore(
                 llvm::ConstantPointerNull::get(ptrTy()), emitExcSlot());
             // #1149 / fix #7940 (§31.2, v0.357): the finally body is a handled
@@ -11328,7 +11324,7 @@ bool Emitter::lowerForBody(const ast::ForStmt& fs) {
                     std::find(asyncHandlerSpillSlots_.begin(),
                               asyncHandlerSpillSlots_.end(),
                               slot) != asyncHandlerSpillSlots_.end())
-                    asyncHandlerSpillSlots_.push_back(nb);
+                    keepSlotInFrame(nb);
                 if (smStateStruct_ && nb != slot) {
                     auto smit = smAllocaToField_.find(slot);
                     if (smit != smAllocaToField_.end()) {
@@ -12096,7 +12092,7 @@ bool Emitter::lowerLinkedListFor(const ast::ForStmt& fs) {
     // reader currently holds (the reader's own reference goes back when the
     // loop variable is re-bound, and at the loop's end).
     llvm::AllocaInst* curElemSlot = nullptr;
-    if (objSlotIterationRead) curElemSlot = entryAllocaNullPtr();
+    if (objSlotIterationRead) curElemSlot = allocCleanupSlot();
     // #747 R42 + §29.12/#1232: spill node, loop-var, and epoch into the async
     // frame so they survive a yield/await suspend in the body.
     registerForLoopSpillSlots(fs, {nodeSlot, varSlot, llEpochSlot, curElemSlot});
@@ -12177,7 +12173,7 @@ void Emitter::registerForLoopSpillSlots(
         return;
     if (!containsYield(fs.body) && !containsAwait(fs.body)) return;
     for (llvm::AllocaInst* s : slots)
-        if (s) asyncHandlerSpillSlots_.push_back(s);
+        if (s) keepSlotInFrame(s);
 }
 
 bool Emitter::lowerArrayFor(const ast::ForStmt& fs) {
@@ -13131,7 +13127,7 @@ bool Emitter::lowerDictValuesFor(const ast::ForStmt& fs) {
     // reader currently holds (the reader's own reference goes back when the
     // loop variable is re-bound, and at the loop's end).
     llvm::AllocaInst* curElemSlot = nullptr;
-    if (objSlotIterationRead) curElemSlot = entryAllocaNullPtr();
+    if (objSlotIterationRead) curElemSlot = allocCleanupSlot();
     registerForLoopSpillSlots(fs, {dvEpochSlot, valsOutSlot, cntSlot,
                                    idxSlot, varSlot, curElemSlot});
 
@@ -13807,7 +13803,7 @@ void Emitter::backOwnedStringTempSlot(const ast::Node* key,
     }
     // No field (a construct the statement walk does not reach): the side
     // spill area keeps the value across the suspend.
-    asyncHandlerSpillSlots_.push_back(slot);
+    keepSlotInFrame(slot);
 }
 
 void Emitter::unbackOwnedStringTempSlot(const ast::Node* key,
@@ -13884,7 +13880,7 @@ bool Emitter::lowerStringFor(const ast::ForStmt& fs) {
     if (forBorrowsK8Temp ||
         (!emittingDisposerBody_ &&
          isPlusOneStringProducer(fs.iterable.get()))) {
-        ownedIterSlot = entryAllocaNullPtr();
+        ownedIterSlot = allocCleanupSlot();
         builder_.CreateStore(strPtr, ownedIterSlot);
         disposeStack_.push_back({});
         Disposal d{ownedIterSlot, nullptr};
@@ -15435,7 +15431,7 @@ bool Emitter::lowerIEnumerableBuiltinFor(const ast::ForStmt& fs) {
             const ast::Expr* srcExpr = peelForInSourceBang(fs.iterable.get());
             const auto* srcCall = dynamic_cast<const ast::CallExpr*>(srcExpr);
             if (srcCall && common::calleeReturnsOwned(*srcCall, ctx_)) {
-                llvm::AllocaInst* srcSlot = entryAllocaNullPtr();
+                llvm::AllocaInst* srcSlot = allocCleanupSlot();
                 builder_.CreateStore(enumObj, srcSlot);
                 Disposal ds{srcSlot, nullptr};
                 ds.collection = true;
@@ -17489,7 +17485,7 @@ bool Emitter::lowerAwaitFor(const ast::ForStmt& fs) {
     }
     auto* enumSlot = entryAlloca(ptrTy());
     builder_.CreateStore(enumPtr, enumSlot);
-    asyncHandlerSpillSlots_.push_back(enumSlot);  // survive the condBB await suspend
+    keepSlotInFrame(enumSlot);  // survive the condBB await suspend
     // §29.11 / §29.2 (#1268): who disposes what.
     //   * The per-loop ENUMERATOR is loop-owned and disposed on every exit edge
     //     — EXCEPT when the source handed back ITSELF (`en == src`) and the
@@ -17542,7 +17538,7 @@ bool Emitter::lowerAwaitFor(const ast::ForStmt& fs) {
                   "afor.enown")
             : enumPtr,
         enumOwnSlot);
-    asyncHandlerSpillSlots_.push_back(enumOwnSlot);
+    keepSlotInFrame(enumOwnSlot);
     llvm::AllocaInst* srcOwnSlot = nullptr;
     if (!sourceIsNamedLocal) {
         srcOwnSlot = entryAlloca(ptrTy());
@@ -17551,7 +17547,7 @@ bool Emitter::lowerAwaitFor(const ast::ForStmt& fs) {
                                   llvm::ConstantPointerNull::get(ptrTy()),
                                   srcPtr, "afor.srcown"),
             srcOwnSlot);
-        asyncHandlerSpillSlots_.push_back(srcOwnSlot);
+        keepSlotInFrame(srcOwnSlot);
     }
     // §30.8 (#765/#790): `tokenVal` (evaluated earlier, above) is a pointer to
     // the source's cancellation-state cell (null for CancellationToken.None). It
@@ -18026,7 +18022,7 @@ bool Emitter::lowerCaseStmt(const ast::CaseStmt& cs) {
         if (cs.disposeOwnedScrutinee && scrutTy &&
             scrutTy->kind == sema::TypeRef::Kind::Named &&
             scrut->getType()->isPointerTy()) {
-            scrutOwnedSlot = entryAllocaNullPtr();
+            scrutOwnedSlot = allocCleanupSlot();
             builder_.CreateStore(scrut, scrutOwnedSlot);
             scrutOwnIsOwningCollection = common::isOwningCollectionHead(
                 scrutTy->headName());

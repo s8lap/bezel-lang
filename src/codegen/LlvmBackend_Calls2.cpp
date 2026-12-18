@@ -1946,7 +1946,7 @@ llvm::Value* Emitter::tryLowerPrimitiveStaticCall(const ast::CallExpr& call) {
             // emitted for exactly one malloc.
             bool argIsRawBytes = false;
             if (isFfiBufferFactoryCall(*call.args[0].value, argIsRawBytes)) {
-                auto* tmpSlot = entryAllocaNullPtr();
+                auto* tmpSlot = allocCleanupSlot();
                 builder_.CreateStore(buf, tmpSlot);
                 registerFfiExprTemp(tmpSlot, argIsRawBytes);
             }
@@ -11625,10 +11625,9 @@ llvm::Value* Emitter::wrapFunctionValueEnumerableArg(
     // The slot is NULL-initialised in the entry block (#2733): the `?.`
     // spelling evaluates its arguments on the non-null edge only, so the
     // scope-end disposal must read null on the edge that skipped the call.
-    llvm::AllocaInst* eslot = entryAllocaNullPtr();
+    llvm::AllocaInst* eslot = allocCleanupSlot();
     builder_.CreateStore(v, eslot);
     // #5292: a later argument may suspend; the slot then lives in the frame.
-    if (smStateStruct_) asyncHandlerSpillSlots_.push_back(eslot);
     Disposal d{eslot, nullptr};
     d.iterEnumDispose = true;  // slot-1 Dispose: the wrapper (and what it owns)
     // #9850: an `owned` formal takes the wrapper — the caller's entry only
@@ -13055,7 +13054,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     // evaluated BEFORE this one, and from a sibling branch that
                     // never ran this store at all — neither is dominated by it,
                     // and both would otherwise free an undef pointer.
-                    auto* tmpSlot = entryAllocaNullPtr();
+                    auto* tmpSlot = allocCleanupSlot();
                     builder_.CreateStore(v, tmpSlot);
                     registerFfiExprTemp(tmpSlot, argIsRawBytes);
                 }
@@ -13087,7 +13086,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     // fix #2733: entry-block null init (the local pre-store below
                     // stays — it re-arms the slot per evaluation so the width-1
                     // ASCII fast path, which stores nothing, reclaims nothing).
-                    auto* bufSlot = entryAllocaNullPtr();
+                    auto* bufSlot = allocCleanupSlot();
                     builder_.CreateStore(
                         llvm::ConstantPointerNull::get(ptrTy()), bufSlot);
                     // fix #2733: establish #2222's reclaim on the cleanup stack
@@ -13446,7 +13445,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     const std::string_view formalMod =
                         rt->funcParams[pi].modifier;
                     if (smStateStruct_ && formalMod != "owned")
-                        asyncHandlerSpillSlots_.push_back(litSlot);
+                        keepSlotInFrame(litSlot);
                     if (formalMod != "owned" && !disposeStack_.empty())
                         disposeStack_.back().push_back(
                             buildCollectionTempDisposal(litSlot, formalTy));
@@ -13685,7 +13684,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     formalTy->declaration &&
                     formalTy->declaration->kind ==
                         ast::TypeDeclKind::Class) {
-                    llvm::AllocaInst* slot = entryAllocaNullPtr();
+                    llvm::AllocaInst* slot = allocCleanupSlot();
                     builder_.CreateStore(v, slot);
                     if (!deferUnboundOwnedTempToK8(slot)) {
                         // No K8 boundary to queue on (a disposer body): fall
@@ -15116,7 +15115,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     if (inAsyncResumeBody) {
                         ccResSlot = entryAlloca(ccRes->getType());
                         ccResSlot->setName("ccres.slot");
-                        asyncHandlerSpillSlots_.push_back(ccResSlot);
+                        keepSlotInFrame(ccResSlot);
                     } else if (conditionalOperandDepth_ > 0 && !smStateStruct_ &&
                                ccRes->getType()->isPointerTy()) {
                         // fix #9270 (§28.3.11 *Unbound owned temporaries*,
@@ -15138,7 +15137,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                         //   bezelc: codegen error: IR verification failed
                         //
                         // THE FIX. An ENTRY-block alloca, NULL-initialised in the
-                        // entry block (`entryAllocaNullPtr`, #2733's
+                        // entry block (`allocCleanupSlot`, #2733's
                         // discipline), dominates every path. A path that never
                         // evaluated this operand reaches the scope-end disposal
                         // with the slot NULL and the null-guarded disposal skips
@@ -15151,7 +15150,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                         // an `async` body takes the frame-spilled slot above, and
                         // a sync iterator's resume function is issue #9179's
                         // shape, which this slot does not claim.
-                        ccResSlot = entryAllocaNullPtr();
+                        ccResSlot = allocCleanupSlot();
                         ccResSlot->setName("ccres.slot");
                     } else {
                         ccResSlot = builder_.CreateAlloca(
@@ -19138,7 +19137,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                 llvm::Value* snap =
                     materializeRangeSnapshotArray(recv, recvSemaTy);
                 if (snap) {
-                    auto* snapSlot = entryAllocaNullPtr();
+                    auto* snapSlot = allocCleanupSlot();
                     builder_.CreateStore(snap, snapSlot);
                     recv = builder_.CreateLoad(ptrTy(), snapSlot);
                     if (!disposeStack_.empty()) {
@@ -20290,7 +20289,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                             builder_.CreateStore(
                                 llvm::ConstantPointerNull::get(ptrTy()), scratch);
                             if (smStateStruct_)
-                                asyncHandlerSpillSlots_.push_back(scratch);
+                                keepSlotInFrame(scratch);
                             discardOwnedOutSlots_.push_back(scratch);
                             // #1833 (a) / §22.4 / §28.3: unwind-only disposal
                             // if the callee writes the scratch then throws.
@@ -20312,7 +20311,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                         builder_.CreateStore(
                             llvm::ConstantPointerNull::get(ptrTy()), scratch);
                         if (smStateStruct_)
-                            asyncHandlerSpillSlots_.push_back(scratch);
+                            keepSlotInFrame(scratch);
                         if (importedClosureRefParamStoreFires(ms, pi)) {
                             AccessorRefArg rec;
                             rec.slot = scratch;
@@ -20469,7 +20468,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                         llvm::AllocaInst* litSlot = entryAlloca(v->getType());
                         builder_.CreateStore(v, litSlot);
                         if (smStateStruct_ && formalMod != "owned")
-                            asyncHandlerSpillSlots_.push_back(litSlot);
+                            keepSlotInFrame(litSlot);
                         if (formalMod != "owned" && !disposeStack_.empty())
                             disposeStack_.back().push_back(
                                 buildCollectionTempDisposal(litSlot, formalTy));
@@ -20672,7 +20671,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                         llvm::AllocaInst* eslot = entryAlloca(v->getType());
                         builder_.CreateStore(v, eslot);
                         if (smStateStruct_)
-                            asyncHandlerSpillSlots_.push_back(eslot);
+                            keepSlotInFrame(eslot);
                         Disposal d{eslot, nullptr};
                         d.iterEnumDispose = true;
                         // fix #9850 (§28.3 *Unbound owned temporaries*,
@@ -20700,7 +20699,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                 if (!byRef && a.modifier != "owned" && formalMod != "owned") {
                     bool argIsRawBytes = false;
                     if (isFfiBufferFactoryCall(*a.value, argIsRawBytes)) {
-                        auto* tmpSlot = entryAllocaNullPtr();
+                        auto* tmpSlot = allocCleanupSlot();
                         builder_.CreateStore(v, tmpSlot);
                         registerFfiExprTemp(tmpSlot, argIsRawBytes);
                     }
@@ -20776,7 +20775,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                             // §30.1 (v0.313): as in the local arm, the slot
                             // must live in the async frame for resumption.
                             if (smStateStruct_)
-                                asyncHandlerSpillSlots_.push_back(tslot);
+                                keepSlotInFrame(tslot);
                             Disposal d{tslot, nullptr};
                             d.unwindOnly = true;  // fires only on throw
                             d.dynamicDispose = false;
@@ -36214,7 +36213,7 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
                         llvm::IRBuilder<> tmp(&entry, entry.begin());
                         eslot = tmp.CreateAlloca(v->getType());
                         // `calloc` in `allocBB` zeroes the frame-spill struct
-                        // (#2754): the same split `entryAllocaNullPtr`
+                        // (#2754): the same split `allocCleanupSlot`
                         // documents.
                         if (!smStateStruct_)
                             tmp.CreateStore(
@@ -36224,7 +36223,7 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
                                 eslot);
                     }
                     builder_.CreateStore(v, eslot);
-                    if (smStateStruct_) asyncHandlerSpillSlots_.push_back(eslot);
+                    if (smStateStruct_) keepSlotInFrame(eslot);
                     Disposal d{eslot, nullptr};
                     d.iterEnumDispose = true;
                     disposeStack_.back().push_back(d);
@@ -36333,7 +36332,7 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
                             // `calloc` in `allocBB` zeroes the frame-spill
                             // struct and a promoted GEP does not dominate an
                             // entry-block store (#2754) — the split
-                            // `entryAllocaNullPtr` documents.
+                            // `allocCleanupSlot` documents.
                             if (!smStateStruct_)
                                 tmp.CreateStore(
                                     llvm::ConstantPointerNull::get(
@@ -36343,7 +36342,7 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
                         }
                         builder_.CreateStore(v, tslot);
                         if (smStateStruct_)
-                            asyncHandlerSpillSlots_.push_back(tslot);
+                            keepSlotInFrame(tslot);
                         Disposal d{tslot, nullptr};
                         // fires ONLY on throw: the callee owns the value on the
                         // normal path and is the sole disposer there.
@@ -37535,7 +37534,7 @@ void Emitter::registerImportedBorrowedFreshClassTempArg(
     // receiver into `AddressSanitizer: SEGV ... READ memory access` /
     // `caused by a dereference of a high value address`, where the pre-fix
     // compiler returned 42. This is precisely #2733's recorded reason for
-    // `entryAllocaNullPtr` ("a disposal pass can be reached on a path that never
+    // `allocCleanupSlot` ("a disposal pass can be reached on a path that never
     // executed the production store ... a bare alloca would hand it an undef
     // pointer to free"), reached here through a new path.
     //
@@ -37553,7 +37552,7 @@ void Emitter::registerImportedBorrowedFreshClassTempArg(
         tslot = tmp.CreateAlloca(v->getType());
         // `calloc` in `allocBB` already zeroes the frame-spill struct, and a
         // promoted GEP does not dominate an entry-block store (#2754) — the
-        // same split `entryAllocaNullPtr` documents.
+        // same split `allocCleanupSlot` documents.
         if (!smStateStruct_)
             tmp.CreateStore(
                 llvm::ConstantPointerNull::get(
@@ -37567,7 +37566,7 @@ void Emitter::registerImportedBorrowedFreshClassTempArg(
     // the local arm, a suspension between this store and the disposal (`s :=
     // s + await b.TakeA(new A.Item())`, or a later awaited argument) reads the
     // slot on the RESUMED invocation, so it must live in the frame.
-    if (smStateStruct_) asyncHandlerSpillSlots_.push_back(tslot);
+    if (smStateStruct_) keepSlotInFrame(tslot);
     Disposal d{tslot, nullptr};
     d.dynamicDispose = true;
     disposeStack_.back().push_back(d);

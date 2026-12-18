@@ -3049,7 +3049,7 @@ llvm::Value* Emitter::lowerGroupByMaterialize(const ast::CallExpr& srcCall,
                 builder_.CreateCall(ownFn, {node}, "linq.groupby.owner");
             llvm::AllocaInst* oslot = entryAlloca(ptrTy());
             builder_.CreateStore(owner, oslot);
-            if (smStateStruct_) asyncHandlerSpillSlots_.push_back(oslot);
+            if (smStateStruct_) keepSlotInFrame(oslot);
             Disposal d{oslot, nullptr};
             d.iterEnumDispose = true;
             disposeStack_.back().push_back(d);

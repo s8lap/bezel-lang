@@ -1147,7 +1147,7 @@ bool Emitter::armObjSlotReadPin(const ast::LocalDecl* ld,
     // rule now that the reader holds one of its own.
     confirmFnSlotReadTaken(v);
     // The pin: the scope-end release (on the normal and the unwind path).
-    llvm::AllocaInst* pin = entryAllocaNullPtr();
+    llvm::AllocaInst* pin = allocCleanupSlot();
     builder_.CreateStore(v, pin);
     Disposal d{pin, nullptr};
     d.objectFnvalRelease = true;

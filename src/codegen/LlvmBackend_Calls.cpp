@@ -1056,7 +1056,7 @@ bool Emitter::tryLowerConsoleCall(const ast::CallExpr& call) {
     // keeps its own owner's discharge (no double disposal).
     if (arg && arg->getType()->isPointerTy() && call.args[0].value &&
         isFreshOwnedClassProducer(call.args[0].value.get())) {
-        llvm::AllocaInst* argTmpSlot = entryAllocaNullPtr();
+        llvm::AllocaInst* argTmpSlot = allocCleanupSlot();
         builder_.CreateStore(arg, argTmpSlot);
         if (!deferUnboundOwnedTempToK8(argTmpSlot)) {
             // No K8 boundary to queue on (a disposer body): fall back to an
@@ -4835,8 +4835,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             if (callTy && callTy->kind == sema::TypeRef::Kind::Primitive &&
                 callTy->primitive == sema::PrimitiveType::String &&
                 !disposeStack_.empty() && currentFn_) {
-                llvm::AllocaInst* slot = entryAllocaNullPtr();
-                if (smStateStruct_) asyncHandlerSpillSlots_.push_back(slot);
+                llvm::AllocaInst* slot = allocCleanupSlot();
                 // The `Array<string>` slot pair: a reference per element,
                 // given back by the collection free's string-element
                 // disposer (buildCollectionTempDisposal).
@@ -18255,7 +18254,7 @@ void Emitter::registerFfiExprTemp(llvm::AllocaInst* slot, bool isRawBytes) {
     // `fixupSuspendDominance` heap-spills the slot through
     // `asyncSpillPtrField_` so the post-resume load reads the persisted
     // value the store-before-suspend wrote. // per §28.3, §30.13
-    if (smStateStruct_) asyncHandlerSpillSlots_.push_back(slot);
+    if (smStateStruct_) keepSlotInFrame(slot);
     ffiExprTemps_.push_back({slot, isRawBytes, currentFn_});
 }
 
@@ -24209,9 +24208,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                          call.args[0].value.get()) ||
                      (argCall && common::isBuiltinOwnedMaterializerCall(
                                      *argCall, ctx_)))) {
-                    llvm::AllocaInst* arrSlot = entryAllocaNullPtr();
-                    if (smStateStruct_)
-                        asyncHandlerSpillSlots_.push_back(arrSlot);
+                    llvm::AllocaInst* arrSlot = allocCleanupSlot();
                     builder_.CreateStore(arr, arrSlot);
                     Disposal coll = buildCollectionTempDisposal(arrSlot, at);
                     coll.unwindOnly = false;

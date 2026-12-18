@@ -935,8 +935,7 @@ void Emitter::armAsyncObjectReturnPin(const ast::Node* declNode,
         break;
     }
     if (!isCountedFnFieldRead(x)) return;
-    llvm::AllocaInst* pin = entryAllocaNullPtr();
-    if (smStateStruct_) asyncHandlerSpillSlots_.push_back(pin);
+    llvm::AllocaInst* pin = allocCleanupSlot();
     builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), pin);
     // The local holds the cell's object view; anything else (null) pins
     // nothing, and the `return` then takes nothing.
@@ -1023,8 +1022,7 @@ Emitter::AsyncResultRef Emitter::emitAsyncObjectResultTake(
     if (it == asyncObjectReturnPins_.end() || !it->second ||
         it->second->getFunction() != currentFn_)
         return R::None;
-    llvm::AllocaInst* taken = entryAllocaNullPtr();
-    if (smStateStruct_) asyncHandlerSpillSlots_.push_back(taken);
+    llvm::AllocaInst* taken = allocCleanupSlot();
     builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), taken);
     llvm::Value* pinned =
         builder_.CreateLoad(ptrTy(), it->second, "fnvalres.pinned");
@@ -1147,8 +1145,7 @@ llvm::AllocaInst* Emitter::sharedObjectAwaitReadSlot(const ast::UnaryExpr& un) {
     if (!isFnSlotSinkPaired(FnSlotSink::TaskResult)) return nullptr;
     if (!sharedObjectAwaitReads_.count(&un)) return nullptr;
     if (!currentFn_ || emittingDisposerBody_) return nullptr;
-    llvm::AllocaInst* slot = entryAllocaNullPtr();
-    if (smStateStruct_) asyncHandlerSpillSlots_.push_back(slot);
+    llvm::AllocaInst* slot = allocCleanupSlot();
     sharedObjectAwaitSlots_[&un] = slot;
     return slot;
 }
@@ -6472,7 +6469,7 @@ llvm::Value* Emitter::emitAwaitSuspend(llvm::Value* task, llvm::Type* resultTy,
             llvm::AllocaInst* taskSlot = entryAlloca(ptrTy());
             builder_.CreateStore(awaitedTask, taskSlot);
             registerAwaitedTaskTemp(taskSlot, deferToScopeOnly);
-            if (smStateStruct_) asyncHandlerSpillSlots_.push_back(taskSlot);
+            if (smStateStruct_) keepSlotInFrame(taskSlot);
         } else {
             auto* freeTaskFn = declareC("bz_task_free",
                                         llvm::Type::getVoidTy(llvm_), {ptrTy()});

@@ -6664,7 +6664,7 @@ bool Emitter::freshNewReceiverTempEligible(const ast::Expr* recvExpr,
 // site), but the argument for the runtime null is not: it is edge-order-
 // independent, so it stays correct no matter which block a given pass lands on.
 //
-// The slot is `entryAllocaNullPtr` (#2733), NOT a bare `entryAlloca`: a disposal
+// The slot is `allocCleanupSlot` (#2733), NOT a bare `entryAlloca`: a disposal
 // pass can be reached on a path that never executed the production store (a
 // sibling branch of an `if`, an unwind out of an operand evaluated before it),
 // and a bare alloca would hand it an undef pointer to free.
@@ -6690,7 +6690,7 @@ llvm::AllocaInst* Emitter::registerFreshNewReceiverTempUnwind(
     // disposable heap instance.
     if (!recvPtr->getType()->isPointerTy()) return nullptr;
     if (llvm::isa<llvm::ConstantPointerNull>(recvPtr)) return nullptr;
-    llvm::AllocaInst* slot = entryAllocaNullPtr();
+    llvm::AllocaInst* slot = allocCleanupSlot();
     builder_.CreateStore(recvPtr, slot);
     Disposal d{slot, nullptr};
     d.unwindOnly = true;
@@ -6822,7 +6822,7 @@ void Emitter::disposeFreshNewReceiverTempDeferred(
     // call here (not after), but the same null-init discipline applies — the
     // unwind path through an operand evaluated before the production store
     // would otherwise hand the disposal pass an undef pointer to free.
-    llvm::AllocaInst* slot = entryAllocaNullPtr();
+    llvm::AllocaInst* slot = allocCleanupSlot();
     builder_.CreateStore(recvPtr, slot);
     Disposal d{slot, nullptr};
     // Fires on both normal exit and unwind: the receiver's lifetime must
@@ -11629,19 +11629,18 @@ void Emitter::queueFreshReceiverTempK8(llvm::Value* recvPtr) {
     if (disposeStack_.empty()) return;
     if (emittingDisposerBody_) return;
     if (!currentFn_) return;
-    // `entryAllocaNullPtr` (not a bare `entryAlloca`) for the #2733 reason the
+    // `allocCleanupSlot` (not a bare `entryAlloca`) for the #2733 reason the
     // unwind registration documents: a disposal pass can be reached on a path
     // that never executed the production store.
-    llvm::AllocaInst* slot = entryAllocaNullPtr();
+    llvm::AllocaInst* slot = allocCleanupSlot();
     // fix #7799 / §28.3 K8.1, §30.13 (v0.350): in a state-machine body (async
     // or iterator) the flush can run after a suspension in the same full
     // expression (`t + await Af(Mk(i).Name())`), i.e. in a later `$Resume`
     // activation whose stack does not hold this alloca's value; and
-    // entryAllocaNullPtr skips the entry-block null store there, leaving the
-    // slot undefined on a path that never ran the store. Keep the slot in the
+    // allocCleanupSlot skips the entry-block null store there, leaving the
+    // slot undefined on a path that never ran the store. allocCleanupSlot keeps the slot in the
     // frame, which calloc zeroes, as registerFreshBuiltinNewReceiverTempK8 and
     // deferUnboundOwnedTempToK8 (#5286) do.
-    if (smStateStruct_) asyncHandlerSpillSlots_.push_back(slot);
     builder_.CreateStore(recvPtr, slot);
     Disposal d{slot, nullptr};
     d.unwindOnly = true;      // the normal edge is the K8 flush below
@@ -11742,10 +11741,9 @@ void Emitter::registerFreshBuiltinNewReceiverTempK8(const ast::Expr* recvExpr,
     if (!recvPtr->getType()->isPointerTy()) return;
     if (llvm::isa<llvm::ConstantPointerNull>(recvPtr)) return;
     if (disposeStack_.empty() || emittingDisposerBody_ || !currentFn_) return;
-    llvm::AllocaInst* slot = entryAllocaNullPtr();
-    // A state-machine body may flush after a suspension: keep the slot in the
+    llvm::AllocaInst* slot = allocCleanupSlot();
+    // A state-machine body may flush after a suspension: allocCleanupSlot keeps the slot in the
     // frame, as deferUnboundOwnedTempToK8 does (#5286).
-    if (smStateStruct_) asyncHandlerSpillSlots_.push_back(slot);
     builder_.CreateStore(recvPtr, slot);
     Disposal d{slot, nullptr};
     d.unwindOnly = true;      // the normal edge is the K8 flush
@@ -12029,11 +12027,10 @@ void Emitter::registerFreshOwnedVtablelessBuiltinReceiverTempK8(
     if (!recvPtr->getType()->isPointerTy()) return;
     if (llvm::isa<llvm::ConstantPointerNull>(recvPtr)) return;
     if (disposeStack_.empty() || emittingDisposerBody_ || !currentFn_) return;
-    llvm::AllocaInst* slot = entryAllocaNullPtr();
-    // A state-machine body may flush after a suspension: keep the slot in the
+    llvm::AllocaInst* slot = allocCleanupSlot();
+    // A state-machine body may flush after a suspension: allocCleanupSlot keeps the slot in the
     // frame, as deferUnboundOwnedTempToK8 does (#5286) and
     // registerFreshBuiltinNewReceiverTempK8 does.
-    if (smStateStruct_) asyncHandlerSpillSlots_.push_back(slot);
     builder_.CreateStore(recvPtr, slot);
     Disposal d{slot, nullptr};
     d.unwindOnly = true;      // the normal edge is the K8 flush
@@ -12152,8 +12149,7 @@ void Emitter::registerDictViewSnapshotTempK8(const ast::Expr* recvExpr,
             resultTy->primitive == sema::PrimitiveType::String;
         if (resultIsString) return;
     }
-    llvm::AllocaInst* slot = entryAllocaNullPtr();
-    if (smStateStruct_) asyncHandlerSpillSlots_.push_back(slot);
+    llvm::AllocaInst* slot = allocCleanupSlot();
     builder_.CreateStore(recvPtr, slot);
     Disposal d{slot, nullptr};
     // `collection` (not `dict`/`linkedList`): the snapshot is a `bz_array_t*`,
@@ -12184,8 +12180,7 @@ bool Emitter::registerStringSnapshotTempK8(llvm::Value* arr) {
     if (llvm::isa<llvm::ConstantPointerNull>(arr)) return false;
     if (disposeStack_.empty() || emittingDisposerBody_ || !currentFn_)
         return false;
-    llvm::AllocaInst* slot = entryAllocaNullPtr();
-    if (smStateStruct_) asyncHandlerSpillSlots_.push_back(slot);
+    llvm::AllocaInst* slot = allocCleanupSlot();
     builder_.CreateStore(arr, slot);
     Disposal d{slot, nullptr};
     d.collection = true;
@@ -12237,10 +12232,9 @@ bool Emitter::deferExtStringReceiverReleaseToK8(llvm::Value* recvStr) {
     if (!recvStr || !recvStr->getType()->isPointerTy()) return false;
     if (disposeStack_.empty() || emittingDisposerBody_ || !currentFn_)
         return false;
-    llvm::AllocaInst* slot = entryAllocaNullPtr();
-    // A state-machine body may flush after a suspension: keep the slot in the
+    llvm::AllocaInst* slot = allocCleanupSlot();
+    // A state-machine body may flush after a suspension: allocCleanupSlot keeps the slot in the
     // frame, as registerFreshOwnedVtablelessBuiltinReceiverTempK8 does.
-    if (smStateStruct_) asyncHandlerSpillSlots_.push_back(slot);
     builder_.CreateStore(recvStr, slot);
     // The exception edge (a LATER operand of the same full expression throws):
     // the scope's walk releases the slot. On the normal edge the K8 flush
@@ -12286,7 +12280,7 @@ void Emitter::deferDynFnvalCastCalleeRetainToK8(llvm::Value* obj,
                                                 bool retain) {
     if (!obj || !obj->getType()->isPointerTy()) return;
     if (!canDeferDynFnvalCastCalleeRetainToK8()) return;
-    llvm::AllocaInst* slot = entryAllocaNullPtr();
+    llvm::AllocaInst* slot = allocCleanupSlot();
     // #9543 lane C: `retain == false` ADOPTS a reference the value already
     // carries (a boxed-return minter's call result).
     if (retain) emitObjectSlotFnvalOp(obj, /*retain=*/true);
@@ -12306,13 +12300,10 @@ bool Emitter::deferUnboundOwnedTempToK8(llvm::AllocaInst* slot) {
     if (slot->getFunction() != currentFn_) return false;
     // Entry-block null init, placed right after the alloca so it dominates every
     // path (#2733). A frame-spilled slot is zeroed by the frame calloc instead
-    // (the entryAllocaNullPtr rationale: the promoted GEP would not dominate an
+    // (the allocCleanupSlot rationale: the promoted GEP would not dominate an
     // entry store).
     if (smStateStruct_) {
-        if (std::find(asyncHandlerSpillSlots_.begin(),
-                      asyncHandlerSpillSlots_.end(),
-                      slot) == asyncHandlerSpillSlots_.end())
-            asyncHandlerSpillSlots_.push_back(slot);
+        keepSlotInFrame(slot);
     } else {
         llvm::IRBuilder<> tmp(slot->getParent(), std::next(slot->getIterator()));
         tmp.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), slot);
@@ -12518,10 +12509,9 @@ bool Emitter::registerHoleOwnedTemp(const ast::Expr* srcExpr,
     }
     const sema::TypeRef* rt = ctx_.exprType(*srcExpr);
     if (!rt || rt->kind != sema::TypeRef::Kind::Named) return false;
-    llvm::AllocaInst* slot = entryAllocaNullPtr();
-    // A state-machine body may flush after a suspension: keep the slot in the
+    llvm::AllocaInst* slot = allocCleanupSlot();
+    // A state-machine body may flush after a suspension: allocCleanupSlot keeps the slot in the
     // frame, as `deferUnboundOwnedTempToK8` does (#5286).
-    if (smStateStruct_) asyncHandlerSpillSlots_.push_back(slot);
     builder_.CreateStore(srcEv, slot);
     switch (kind) {
     case HoleOwnedTempKind::Class:
@@ -12590,7 +12580,7 @@ void Emitter::emitHoleOwnedTempFallback() {
     if (!srcEv->getType()->isPointerTy()) return;
     if (llvm::isa<llvm::UndefValue>(srcEv)) return;
     if (!currentFn_) return;
-    llvm::AllocaInst* slot = entryAllocaNullPtr();
+    llvm::AllocaInst* slot = allocCleanupSlot();
     builder_.CreateStore(srcEv, slot);
     llvm::Value* obj = builder_.CreateLoad(ptrTy(), slot, "interp.hole");
     llvm::Value* isNull = builder_.CreateICmpEQ(
@@ -12817,7 +12807,7 @@ void Emitter::flushK8RecvTemps() {
         // `Disposal` already carries the disposer (`collectionElemDisposer` /
         // `dictValueDisposer`), so the slot is the one key that identifies it:
         // the slot is a FRESH entry-block alloca per registration
-        // (`entryAllocaNullPtr`), so no two registrations share one.
+        // (`allocCleanupSlot`), so no two registrations share one.
         //
         // IF THE ENTRY IS NOT FOUND the release falls back to the NAME-keyed
         // path below, and `emitVtablelessBuiltinRelease` has NO arm for a
@@ -15400,9 +15390,9 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
                     sh.excSlot = entryAlloca(ptrTy());
                     // All three are stored before the suspend and read after
                     // it, so they live in the frame (a cross-thread resume).
-                    asyncHandlerSpillSlots_.push_back(sh.objSlot);
-                    asyncHandlerSpillSlots_.push_back(sh.siteSlot);
-                    asyncHandlerSpillSlots_.push_back(sh.excSlot);
+                    keepSlotInFrame(sh.objSlot);
+                    keepSlotInFrame(sh.siteSlot);
+                    keepSlotInFrame(sh.excSlot);
                     llvm::IRBuilderBase::InsertPointGuard ipGuard(builder_);
                     sh.entry = llvm::BasicBlock::Create(
                         llvm_, "awaitusing.unwind", currentFn_);
@@ -17033,7 +17023,7 @@ void Emitter::laneETakeCallResult(const ast::CallExpr& call, llvm::Value* v) {
             emitClosureRelease(c);  // the take given straight back: base
             return;
         }
-        llvm::AllocaInst* slot = entryAllocaNullPtr();
+        llvm::AllocaInst* slot = allocCleanupSlot();
         // A slot re-entered (a loop with no scope of its own) gives back the
         // previous take first.
         emitClosureRelease(builder_.CreateLoad(ptrTy(), slot, "lanee.old"));
@@ -17092,8 +17082,7 @@ CleanupHandle Emitter::pushCleanup(llvm::Value* v, RcKind k) {
         protoUntracked_.insert(v);  // nowhere to park: the next slot adopts it
         return {};
     }
-    llvm::AllocaInst* slot = entryAllocaNullPtr();
-    if (smStateStruct_) asyncHandlerSpillSlots_.push_back(slot);
+    llvm::AllocaInst* slot = allocCleanupSlot();
     emitClosureRelease(builder_.CreateLoad(ptrTy(), slot, "proto.tmp.prev"));
     builder_.CreateStore(v, slot);
     protoTempVals_[v] = slot;

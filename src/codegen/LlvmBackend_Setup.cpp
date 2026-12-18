@@ -23989,7 +23989,7 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
         if (aty && aty->getElementType() == ptrTy()) {
             Disposal d{slot, nullptr};
             for (llvm::Value* a : identityArgs.captured) {
-                llvm::AllocaInst* as = entryAllocaNullPtr();
+                llvm::AllocaInst* as = allocCleanupSlot();
                 builder_.CreateStore(a, as);
                 d.inlineArrayStringSlotsIdenticalTo.push_back(as);
             }
@@ -26351,7 +26351,7 @@ void Emitter::registerUsingDisposal(const ast::LocalDecl* ld) {
                                     // and a plain stack alloca would not
                                     // survive a cross-suspend resume.
                                     if (smStateStruct_ && smSelf_)
-                                        asyncHandlerSpillSlots_.push_back(
+                                        keepSlotInFrame(
                                             guarded);
                                     ownSlot = guarded;
                                 }
@@ -29531,7 +29531,7 @@ void Emitter::registerUnwindOwnedLocal(const ast::LocalDecl* ld) {
     // assignment arm, recordAdoptShadowStore). The unwind discharge reads it
     // only for a lambda capture's cell holder.
     if (d.objectSlotDispose) {
-        d.adoptShadow = entryAllocaNullPtr();
+        d.adoptShadow = allocCleanupSlot();
         builder_.CreateStore(
             builder_.CreateLoad(ptrTy(), it->second, "adopt.shadow.init"),
             d.adoptShadow);
@@ -38342,7 +38342,7 @@ void Emitter::armStringLocalRefcount(const void* declNode,
     // slot of its own, which the capture never rebinds or redirects, released
     // on every exit of this scope - see capturedStringReturnedEscaping.
     if (capturedStringReturnedEscaping(declNode)) {
-        llvm::AllocaInst* frameRef = entryAllocaNullPtr();
+        llvm::AllocaInst* frameRef = allocCleanupSlot();
         builder_.CreateStore(v, frameRef);
         Disposal d{frameRef, nullptr};
         d.stringRelease = true;
@@ -38381,7 +38381,7 @@ void Emitter::armStringLocalRefcount(const void* declNode,
         !assignedCaptureVars_.count(declNode) &&
         !closureEscapingScopeEndRelease_.count(declNode) && init &&
         isStringTypeRefNonNull(ctx_.exprType(*init))) {
-        llvm::AllocaInst* frameRef = entryAllocaNullPtr();
+        llvm::AllocaInst* frameRef = allocCleanupSlot();
         builder_.CreateStore(v, frameRef);
         capturedFrameRefEntry_[declNode] = frameRef;
         return;
@@ -68636,7 +68636,7 @@ void Emitter::armBoxBorrowPin(const ast::Node* declNode,
     auto* ld = dynamic_cast<const ast::LocalDecl*>(declNode);
     const bool boundLater = ld && boxBorrowPinAssigned_.count(ld) != 0;
     if (!bindNow && !boundLater) return;
-    llvm::AllocaInst* pin = entryAllocaNullPtr();
+    llvm::AllocaInst* pin = allocCleanupSlot();
     builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), pin);
     if (bindNow) emitObjectSlotBoxOp(v, /*retain=*/true, pin);
     boxBorrowPins_[declNode] = BoxBorrowPin{pin, currentFn_};
@@ -68675,7 +68675,7 @@ llvm::AllocaInst* Emitter::pinBoxBorrowArgument(llvm::Value* v) {
     // No sidecar slot in a state machine (see armBoxBorrowPin); no pin
     // without a scope to own its unwind-path release.
     if (smStateStruct_ || disposeStack_.empty()) return nullptr;
-    llvm::AllocaInst* pin = entryAllocaNullPtr();
+    llvm::AllocaInst* pin = allocCleanupSlot();
     // The call site can run more than once per activation of its scope (a
     // loop condition), and its post-call release is skipped by an unwind:
     // whatever the slot still holds is released here, AFTER the new retain
@@ -77052,7 +77052,7 @@ bool Emitter::armObjectFnvalLocalPin(const ast::LocalDecl* ld,
     if (dynamic_cast<const ast::LambdaExpr*>(init)) return false;
     if (!dynFnvalMintPinSafe(ld)) return false;
     emitObjectSlotFnvalOp(v, /*retain=*/true);
-    llvm::AllocaInst* pin = entryAllocaNullPtr();
+    llvm::AllocaInst* pin = allocCleanupSlot();
     builder_.CreateStore(v, pin);
     Disposal d{pin, nullptr};
     d.objectFnvalRelease = true;
@@ -77142,7 +77142,7 @@ void Emitter::armDynFnvalMintPin(const ast::LocalDecl* ld,
     llvm::BasicBlock* bb = builder_.GetInsertBlock();
     if (!bb || terminatorOrNull(bb)) return;
     if (!dynFnvalMintPinSafe(ld)) return;
-    llvm::AllocaInst* pin = entryAllocaNullPtr();
+    llvm::AllocaInst* pin = allocCleanupSlot();
     builder_.CreateStore(v, pin);
     Disposal d{pin, nullptr};
     d.objectFnvalRelease = true;
@@ -77245,7 +77245,7 @@ bool Emitter::armObjectFieldReadPin(const ast::LocalDecl* ld,
     if (!currentFn_ || disposeStack_.empty() || smStateStruct_ ||
         emittingDisposerBody_)
         return true;
-    llvm::AllocaInst* pin = entryAllocaNullPtr();
+    llvm::AllocaInst* pin = allocCleanupSlot();
     builder_.CreateStore(v, pin);
     Disposal d{pin, nullptr};
     d.objectFnvalRelease = true;
@@ -77321,7 +77321,7 @@ bool Emitter::armObjectCollReadPin(const ast::LocalDecl* ld,
     // now that the reader holds one of its own.
     if (!confirmSeqFnTakeOut(v)) confirmFnSlotReadTaken(v);
     // The pin: the scope-end release (on the normal and the unwind path).
-    llvm::AllocaInst* pin = entryAllocaNullPtr();
+    llvm::AllocaInst* pin = allocCleanupSlot();
     builder_.CreateStore(v, pin);
     Disposal d{pin, nullptr};
     d.objectFnvalRelease = true;
@@ -79451,9 +79451,8 @@ llvm::Value* Emitter::importedCollectionLiteralForFormal(
     if (formalMod != "owned" &&
         formalTy->kind != sema::TypeRef::Kind::InlineArray &&
         !disposeStack_.empty()) {
-        llvm::AllocaInst* slot = entryAllocaNullPtr();
+        llvm::AllocaInst* slot = allocCleanupSlot();
         builder_.CreateStore(v, slot);
-        if (smStateStruct_) asyncHandlerSpillSlots_.push_back(slot);
         disposeStack_.back().push_back(
             buildCollectionTempDisposal(slot, formalTy));
     }

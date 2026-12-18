@@ -2265,7 +2265,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 // that and skip `appendPart` on the normal path too.
                 bool savedDiverged = diverged_;
                 disposeStack_.push_back({});
-                partAccSlot = entryAllocaNullPtr();
+                partAccSlot = allocCleanupSlot();
                 partScopeOpen = true;
                 llvm::AllocaInst* accSlot = partAccSlot;
                 builder_.CreateStore(acc, accSlot);
@@ -5864,11 +5864,11 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             if (!isPlusOneStringProducer(ix->target.get())) return;
             // Belt-and-braces: only a heap pointer is a disposable string.
             if (!recv->getType()->isPointerTy()) return;
-            // `entryAllocaNullPtr` (#2733), NOT a bare `entryAlloca`: a
+            // `allocCleanupSlot` (#2733), NOT a bare `entryAlloca`: a
             // disposal pass can be reached on a path that never ran this
             // store (an unwind out of the index operand evaluated after the
             // production, a sibling branch), and the slot must read null there.
-            llvm::AllocaInst* slot = entryAllocaNullPtr();
+            llvm::AllocaInst* slot = allocCleanupSlot();
             builder_.CreateStore(recv, slot);
             Disposal d{slot, nullptr};
             // Fires on BOTH exits: the reference dies on the normal edge (the
@@ -10509,7 +10509,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 {
                     bool recvIsRawBytes = false;
                     if (isFfiBufferFactoryCall(*ma->target, recvIsRawBytes)) {
-                        auto* tmpSlot = entryAllocaNullPtr();
+                        auto* tmpSlot = allocCleanupSlot();
                         builder_.CreateStore(buf, tmpSlot);
                         registerFfiExprTemp(tmpSlot, recvIsRawBytes);
                     }
@@ -10583,7 +10583,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 {
                     bool recvIsRawBytes = false;
                     if (isFfiBufferFactoryCall(*ma->target, recvIsRawBytes)) {
-                        auto* tmpSlot = entryAllocaNullPtr();
+                        auto* tmpSlot = allocCleanupSlot();
                         builder_.CreateStore(buf, tmpSlot);
                         registerFfiExprTemp(tmpSlot, recvIsRawBytes);
                     }
@@ -10995,7 +10995,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                             // deliberately: the calloc is what zeroes the slot,
                             // and it does so ONCE PER FRAME rather than once per
                             // resume — which is the whole point, since
-                            // entryAllocaNullPtr's entry-block `store null`
+                            // allocCleanupSlot's entry-block `store null`
                             // re-executes on EVERY resume and wipes the saved
                             // pointer (measured, then reverted, at a69b9d9). A
                             // slot that is NOT frame-promoted therefore MUST be
@@ -11015,7 +11015,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                             // block on every call, and a resume landing in a
                             // later state block jumps past the store while the
                             // registered scope-end disposal is still reachable —
-                            // entryAllocaNullPtr is required there too, for that
+                            // allocCleanupSlot is required there too, for that
                             // second reason. Keying on the emitter's own
                             // frame-promotion decision is correct in both frames
                             // and stays correct wherever the lexical check has
@@ -11027,11 +11027,11 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                                 currentFn_ == asyncResumeFn_;
                             llvm::AllocaInst* taskSlot =
                                 inAsyncResume ? entryAlloca(ptrTy())
-                                              : entryAllocaNullPtr();
+                                              : allocCleanupSlot();
                             builder_.CreateStore(task, taskSlot);
                             registerAwaitedTaskTemp(taskSlot);
                             if (inAsyncResume)
-                                asyncHandlerSpillSlots_.push_back(taskSlot);
+                                keepSlotInFrame(taskSlot);
                         } else {
                             auto* freeTaskFn =
                                 declareC("bz_task_free",
