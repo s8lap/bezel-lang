@@ -247,10 +247,23 @@ BEZEL_TEST(sema_ctor_overload_exact_match_ranking_4853,
 // beside an explicit `(v: int?)`. A bare `5` is exact for the primary and
 // converting for `(v: int?)` (`int` → `int?` is a §5.1 nullable conversion),
 // so §22.6 stage 5 selects the PRIMARY: `x = 5`. Pre-fix the type-class proxy
-// treated `int`/`int?` as one class and ran the explicit ctor: `x = 50`. This
-// is the shape tests/codegen/combined_record_secondary_ctor_arity_4039_test.cpp
-// row T2 used to pin at 50 (that row now passes an `int?` local, for which the
-// explicit ctor is the exact candidate and still yields 50).
+// treated `int`/`int?` as one class and ran the explicit ctor: `x = 50`.
+//
+// fix #10682 (§7.4 / §22.6 *The argument's static type*, v0.362): the SECOND
+// line's `n` is `var n: int? := 5;` — a declaration whose initializer is
+// non-nullable, so §7.4 narrows it non-null and §22.6 reads it at its
+// non-nullable type (`int`). It is therefore an `int` argument at the call
+// too, and the PRIMARY is exact at it as well: `x = 5`, not 50. The row's
+// expectation was 50, which the pre-#10672 compiler produced because
+// codegen's proxy re-derived the choice from the argument's DECLARED type
+// (`int?`) instead of its §22.6 static type. The class twin of this shape
+// already read 5 (tests/sema/ctor_overload_primary_narrowed_arg_22_6_test.cpp
+// row `initializer_narrowed_nullable_arg_selects_primary_ctor_spec_22_6_7_4`)
+// — this row is the RECORD half of it, and #10682 makes the two agree.
+//
+// The "an `int?` argument selects the DECLARED constructor" control is the
+// conformance case tests/conformance/rules/cases/s22_6_9702.bzl (its second
+// line, a null `int?`).
 BEZEL_TEST(sema_ctor_overload_exact_match_ranking_4853,
            combined_record_primary_exact_beats_nullable_explicit_spec_22_6_exact_tier) {
     auto r = runAot(
@@ -266,7 +279,7 @@ BEZEL_TEST(sema_ctor_overload_exact_match_ranking_4853,
         "end Program;");
     BEZEL_EXPECT_TRUE(r.ran);
     BEZEL_EXPECT_EQ(r.exitCode, 0);
-    BEZEL_EXPECT_EQ(r.stdoutText, "5\n50\n");
+    BEZEL_EXPECT_EQ(r.stdoutText, "5\n5\n");
 }
 
 // Primary-constructor class (§22.10): `C(d: double)` beside a body

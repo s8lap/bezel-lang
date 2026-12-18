@@ -1,12 +1,5 @@
 # Observed verdicts, banked by runner.py. A `fail` row is a recorded divergence between the spec and the implementation, not a case to edit. See README.md.
 case-id	verdict	note
-l4_8_9903	pass	#10721
-s14_2_9914	pass	#10721
-s14_2_9915	pass	#10721
-s14_2_9977	pass	#10722
-s14_2_9978	pass	#10722
-s14_2_9979	pass	#10722
-s14_5_9900	pass	#10721
 s1_2_0001	pass	
 s1_2_0002	pass	
 s1_2_0003	pass	
@@ -60,7 +53,6 @@ s1_6_0006	pass
 s1_6_0007	pass	
 s1_6_0008	pass	
 s1_6_9900	pass	
-s26_5_9905	pass	#10721
 s2_1_0001	pass	
 s2_2_0001	pass	
 s2_2_0002	fail	divergence
@@ -1823,6 +1815,8 @@ s14_2_9907	pass
 s14_2_9908	pass	
 s14_2_9909	pass	
 s14_2_9910	pass	
+s14_2_9914	pass	#10721
+s14_2_9915	pass	#10721
 s14_2_9920	pass	
 s14_2_9925	pass	
 s14_2_9926	pass	
@@ -1873,6 +1867,9 @@ s14_2_9973	pass
 s14_2_9974	pass	
 s14_2_9975	pass	
 s14_2_9976	pass	
+s14_2_9977	pass	#10722
+s14_2_9978	pass	#10722
+s14_2_9979	pass	#10722
 s14_2_9980	pass	
 s14_2_9981	pass	
 s14_2_9982	pass	
@@ -1953,6 +1950,7 @@ s14_5_9508	pass
 s14_5_9509	pass	
 s14_5_9510	pass	
 s14_5_9511	pass	
+s14_5_9900	pass	#10721
 s14_5_9940	pass	
 s14_5_9941	pass	
 s14_5_9942	pass	
@@ -2849,7 +2847,7 @@ s22_6_9603	pass
 s22_6_9700	pass	
 s22_6_9701	pass	
 s22_6_9702	pass	
-s22_6_9703	fail	#10682
+s22_6_9703	pass	
 s22_6_9920	pass	
 s22_6_9921	pass	
 s22_6_9922	pass	
@@ -3265,6 +3263,7 @@ s26_5_9863	pass
 s26_5_9864	pass	
 s26_5_9865	pass	
 s26_5_9866	pass	
+s26_5_9905	pass	#10721
 s26_5_9906	pass	
 s26_5_9910	pass	
 s26_5_9970	pass	
@@ -5726,6 +5725,7 @@ l4_8_9104	pass
 l4_8_9105	pass	
 l4_8_9106	pass	
 l4_8_9107	pass	
+l4_8_9903	pass	#10721
 l4_8_9960	pass	
 l4_8_9961	pass	
 l4_8_9970	pass	

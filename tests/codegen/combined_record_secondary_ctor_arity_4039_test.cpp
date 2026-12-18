@@ -220,6 +220,22 @@ BEZEL_TEST(codegen_combined_record_secondary_ctor_arity_4039,
 // tests/sema/ctor_overload_exact_match_ranking_4853_test.cpp). The old
 // expectation (50) came from `ctorForArgs`'s type-class proxy treating `int`
 // and `int?` as one class (fix #3760), not from the spec.
+//
+// fix #10682 (§7.4 / §22.6 *The argument's static type*, v0.362): the
+// argument moved from a LOCAL `var n: int? := 5;` to a PARAMETER
+// `n: int?`. A local declared `int?` with a non-null initializer is
+// NARROWED non-null by §7.4 ("from a declaration whose initializer is such
+// an `expr` — `var x: T? := expr;`"), so §22.6 reads it at its non-nullable
+// type — `int` — and the PRIMARY is exact at it: the explicit constructor is
+// then NOT the §22.6 winner and the row stopped testing what its name says.
+// A parameter is not narrowed (no null test, no assignment, no declaration
+// initializer narrows it), so `n` keeps its declared `int?` type at the
+// call: the explicit `(v: int?)` is the exact candidate, the primary
+// `(x: int)` is inapplicable, and the EXPLICIT constructor runs — which is
+// the control this row is. The expectation (50) is unchanged; the shape is
+// the same one the conformance case
+// tests/conformance/rules/cases/s22_6_9702.bzl uses for its second line (a
+// null `int?`).
 // ===========================================================================
 BEZEL_TEST(codegen_combined_record_secondary_ctor_arity_4039,
            explicit_ctor_matching_ctorforargs_still_used_control_spec_9_3) {
@@ -227,8 +243,12 @@ BEZEL_TEST(codegen_combined_record_secondary_ctor_arity_4039,
         run("module M; record Combo4039T2(x: int) "
             "  public constructor(v: int?) this.x := (v ?? 0) * 10; end constructor; "
             "end Combo4039T2; "
-            "class C public static method Main(): int "
-            "  var n: int? := 5; var c := new Combo4039T2(n); return c.x; "
+            "class C "
+            "  public static method Run(n: int?): int "
+            "    var c := new Combo4039T2(n); return c.x; "
+            "  end Run; "
+            "  public static method Main(): int "
+            "    return Run(5); "
             "end Main; end C;"),
         50);
 }

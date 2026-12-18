@@ -25485,15 +25485,66 @@ private:
             // this proxy must report "no explicit constructor matches" —
             // which is exactly what a null return means to every caller
             // (`directPrimaryNew`, `lowerNew`'s ctor-call section,
-            // `emitChainCall`'s primary arm).
+            // `emitChainCall`'s primary arm, and — for a RECORD — the §9.1
+            // positional fast path in `buildRecordValue`).
             //
-            // Restricted to a CLASS: a RECORD's combined form reaches its
-            // own lowering path (`buildRecordValue`), and §9.3's ruling for
-            // a record's body constructor is not this one. Only a LOCAL class
-            // reaches here with a published selection (an imported class's
-            // `new` is lowered by `checkImportedNewExprArgs`, which does not
-            // run that ranking).
-            if (cls->kind == ast::TypeDeclKind::Class &&
+            // fix #10682 (§9.1 / §9.3 / §22.6, v0.362): the RECORD half of
+            // the consult above. A RECORD's generated PRIMARY is a
+            // constructor of the record, and §9.3 puts it in the SAME
+            // candidate set as the body's DECLARED constructors:
+            //
+            //   §9.1: "For each positional record, the compiler generates: A
+            //   primary constructor whose parameters are the positional
+            //   fields, in declaration order."
+            //   §9.3: "The auto-generated members are present and the body
+            //   adds further members", and the body's constructor conflict
+            //   rule is §22.6's OVERLOAD IDENTITY — "the body may not
+            //   declare a constructor with the same parameter list as the
+            //   auto-generated primary constructor, in §11.3's clash sense
+            //   (§22.6's overload identity)". A rule that judges the two
+            //   against ONE overload identity judges them by §22.6's
+            //   ranking, and §22.6 ranks "constructors" (§22.7: "Multiple
+            //   constructors are permitted"), not classes only.
+            //
+            // So the record's §22.6 winner is the invoked constructor, and
+            // §22.6 *The argument's static type* decides it: "a read of a
+            // binding §7.4 has narrowed non-null is of its non-nullable
+            // type ... so ... `F(x: T)` beside `F(x: T?)` on a narrowed `T?`
+            // argument selects `F(T)`" — the record's generated `(X: int)`
+            // is EXACT at a §7.4-narrowed `int?` argument and the declared
+            // `(x: int?)` only converts.
+            //
+            // The record's OWN lowering path reads a null `ctorForArgs`
+            // answer as "the PRIMARY is the invoked constructor" too, and
+            // for the same reason the class path does: `buildRecordValue`'s
+            // §9.1 positional fast path IS the generated primary — the
+            // primary's parameters ARE the positional fields, and the fast
+            // path stores each argument into its positional field
+            // (`Emitter::buildRecordValue`, LlvmBackend_Exprs2.cpp). The
+            // fast path is reached exactly when no EXPLICIT constructor
+            // claims the call (`explicitCs == nullptr`), the call's arity
+            // is the positional-field count, and the record's body storage
+            // admits it (#4039's widening, #4058's refinement).
+            //
+            // The VALUE half needs no separate work here: sema already
+            // publishes the §22.6-static-typed read for a primary winner
+            // (`ExprTC::resolvePrimaryBodyCtorOverload` publishes
+            // `SemaContext::markNarrowedValueRead` for every argument bound
+            // to a non-nullable primary parameter whose own type is
+            // nullable), and `Emitter::lowerExpr`'s #6674 arm extracts the
+            // payload for a published read — so the fast path's
+            // `lowerExpr` of the narrowed argument stores the VALUE, not
+            // the `{i8 hasValue; T}` carrier.
+            //
+            // Only a LOCAL target reaches here with a published selection: an
+            // imported class's or record's `new` is lowered by
+            // `checkImportedNewExprArgs`, which does not run this ranking
+            // (`resolvePrimaryBodyCtorOverload` needs the local
+            // `ast::TypeDecl`, which an imported type does not have), so
+            // the table holds no entry for it and the proxy keeps its
+            // answer.
+            if ((cls->kind == ast::TypeDeclKind::Class ||
+                 cls->kind == ast::TypeDeclKind::Record) &&
                 ctx_.newCtorSelection(&args) ==
                     sema::SemaContext::NewCtorSelection::Primary)
                 return nullptr;
