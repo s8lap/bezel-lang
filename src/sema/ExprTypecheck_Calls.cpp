@@ -12146,8 +12146,16 @@ static bool calleeCarriesUserMethod(const ast::Expr* callee,
 // cannot drift apart.
 static TypeRef* aggregateWrittenAccumulatorType(TypeRef* argTy,
                                                 const ast::LambdaExpr* lam) {
-    if (!lam || lam->params.empty()) return nullptr;
-    if (!lam->params[0].type && !lam->params[0].destructure) return nullptr;
+    // fix #10634 (stdlib §5 / §27.6, v0.363): a FORMED VALUE's first
+    // slot IS its own accumulator parameter type — §27.6: "A reference's
+    // FORMED TYPE is the callee's own signature read as a function type" —
+    // so the accumulator type is that slot. A LAMBDA LITERAL writes its
+    // accumulator parameter (or does not, and the parameter seeding gives it
+    // the SEED's type), so the written one is the accumulator type there.
+    if (lam) {
+        if (lam->params.empty()) return nullptr;
+        if (!lam->params[0].type && !lam->params[0].destructure) return nullptr;
+    }
     if (!argTy || argTy->funcParams.empty() || !argTy->funcParams[0].type)
         return nullptr;
     if (argTy->funcParams[0].type->kind == TypeRef::Kind::Error)
@@ -12391,45 +12399,76 @@ bool ExprTC::checkLinqCallbackFormal(const ast::CallExpr& ce,
             }
         }
     }
-    // ONLY A LAMBDA LITERAL's PARAMETER slot is judged here (§27.1.1 /
-    // §27.3) — and only a lambda literal reaches the house check below.
+    // fix #10634 (stdlib §5 / §27.1.1 / §5.1 / §27.6, v0.363): the
+    // §5 operator's callback is judged for EVERY spelling — the LAMBDA
+    // LITERAL and the FORMED VALUE alike — and the formed value's slots are
+    // judged by the SAME house check the USER-call path judges them with.
     //
-    // THE RULE this check applies is §27.1.1's LAST PARAGRAPH read with
-    // §27.3: "the admission of a **lambda literal** at a target-typed
-    // non-call position … is the one other site-typed bridge — the
-    // literal, like a formed reference, is typed at the site: its body's
-    // inferred return type converts to the target's return slot under
-    // §5.1, while **a written parameter type or return ascription is judged
-    // as a value's slot under this subsection** (§27.3)". It is a rule about
-    // a WRITTEN parameter
-    // type, and only a lambda literal HAS one: a FORMED function VALUE — a
-    // method reference (`string.IsNullOrWhiteSpace`), a function-typed
-    // variable — is a VALUE, and §27.1.1's parameter bullet judges a value's
-    // OWN parameter slots (the ones its formation gives it), not a written
-    // annotation.
+    // THE DEFECT (issue #10634). The house check below is the ONE that
+    // judges a function-typed argument's slots, and it was reached only for
+    // a LAMBDA LITERAL: a FORMED VALUE — a FUNCTION-TYPED VARIABLE, a method
+    // or property reference — reached the §5 operator's trampoline with its
+    // own slots unchecked.
     //
-    // MEASURED (review rev-m103, Finding 1): judging the formed VALUE's
-    // PARAMETER slot broke the pinned row
+    // MEASURED (issue #10634's repro, verbatim):
+    //
+    //   var a: Array<int> := [3, 1, 2];
+    //   var f: (string) -> bool := lambda(x: string) => x.Length > 0;
+    //   var b := a.Any(f);
+    //
+    // compiled with NO diagnostic (rc=0) and the program SEGFAULTED (rc=139)
+    // — the closure read the `int` element as a `string`. The USER-call
+    // twin REJECTS the same value — `Take(f: (int) -> bool)` called with `f`
+    // draws "the argument `f` to call to `Take` has a type that is not
+    // implicitly convertible to the target type (§5.1)" — because §22.5's
+    // `checkArgsAgainstParams` judges a USER call's function-typed argument
+    // with the house check. The §5 operators carry NO MethodDecl and NO
+    // MethodSymbol (the compiler provides them), so that path never ran for
+    // them: the two paths disagreed about the same value.
+    //
+    // THE RULE. §27.1.1: "A function-typed value may be used where a
+    // different function type is expected under one narrow variance rule;
+    // everything else requires an exact match — and every rule below is
+    // slot-wise over equal parameter counts". The §5 operator's DECLARED
+    // formal is the target — stdlib §5 declares `Any(predicate: (T) -> bool):
+    // bool` (and every other operator's callback the same way), and T is the
+    // receiver's element type — so a `(string) -> bool` value does not
+    // convert to a `(int) -> bool` target: §27.1.1's parameter bullet admits
+    // identity or a reference conversion at a class, interface or `string`
+    // slot, and a primitive slot is invariant ("Value-typed, record-typed,
+    // and primitive slots are invariant"). The METHOD-REFERENCE spelling is
+    // judged by §27.6's FORMATION rule instead — the house check's own
+    // fresh-formation path: "forming a reference from a named method against
+    // a target type may bridge any §5.1 implicit conversion at a by-value
+    // slot" — so the reference is formed AT the §5 formal, and a callee
+    // whose own signature does not fit it is not formed at all.
+    //
+    // So the formed value is judged with the SAME house check
+    // (`checkAssignable`) the USER-call path judges it with, and with the
+    // SAME wording — "the argument `predicate` to call to `Any` has a type
+    // that is not implicitly convertible to the target type (§5.1)".
+    //
+    // The RETURN slot keeps its OWN verdict (the judgment above): it is the
+    // one slot the §5 path words in the stdlib's own terms, and the #9862 /
+    // #10579 / #10736 rows pin that wording. So the formal the house check
+    // reads carries the VALUE's own return slot for a formed value — the
+    // house check's return comparison is then an identity, and the PARAMETER
+    // slots are the ones it judges.
+    //
+    // MEASURED (review rev-m103, Finding 1): judging a formed value's
+    // PARAMETER slot against the §5 formal broke the pinned row
     // `sema_isnullorempty_removed_3854.accept_isnullorwhitespace_bare_reference_still_works`
     // — `a.Select(string.IsNullOrWhiteSpace)` over `Array<string?>` was
     // rejected against §5's `(string?) -> bool` formal, because the builtin's
-    // FORMED type carries a `string` parameter. The §5 operator path judged
-    // NO formed value's parameter slot before this fix either (the §5
-    // operators carry no
-    // MethodDecl, so §22.5's `checkArgsAgainstParams` never ran for them), so
-    // leaving the formed value's PARAMETER slot unjudged here RESTORES the
-    // pre-fix verdict rather than introducing one. Its RETURN slot IS judged
-    // — by the judgment above, which is the one slot a formed value and a
-    // lambda literal share (§27.1.1's return bullet for a value, §27.3 for
-    // a literal).
-    if (!dynamic_cast<const ast::LambdaExpr*>(argExpr)) {
-        // A FORMED VALUE: the house check below is gated on a lambda
-        // literal, so the return-slot verdict is reported here.
-        if (!returnSlotFailure.empty())
-            ctx_.diagnostics().report(Severity::Error, argExpr->span.begin,
-                                      returnSlotFailure);
-        return false;
-    }
+    // FORMED type carried a `string` parameter. fix #10594 (v0.361) has since
+    // made a built-in method reference form the CALLEE'S OWN SIGNATURE
+    // (§27.6) — the builtin's parameter is `string?` — so the formed type
+    // is `(string?) -> bool` and the row is admitted again. MEASURED with
+    // this fix: the pinned row
+    // `sema_isnullorempty_removed_3854.accept_isnullorwhitespace_bare_reference_still_works`
+    // (`a.Select(string.IsNullOrWhiteSpace)` over `Array<string?>`) PASSES.
+    const bool isLambdaLiteral =
+        dynamic_cast<const ast::LambdaExpr*>(argExpr) != nullptr;
     // The receiver's source element type T (stdlib §5's
     // `extension IEnumerable<T>`) — read through the ONE recognizer the
     // parameter seeding reads (`linqSourceElementType`), so the seeded
@@ -12535,7 +12574,11 @@ bool ExprTC::checkLinqCallbackFormal(const ast::CallExpr& ce,
             const ast::Expr* seedExpr = ce.args[0].value.get();
             TypeRef* seedTy = ctx_.exprType(*seedExpr);
             if (!seedTy || seedTy->kind == TypeRef::Kind::Error) return false;
-            const auto* lam = static_cast<const ast::LambdaExpr*>(argExpr);
+            // fix #10634 (stdlib §5 / §27.6, v0.363): a FORMED VALUE
+            // reaches this arm too — it is not a lambda literal, and the
+            // `static_cast` this arm carried would have read a non-lambda
+            // node as one.
+            const auto* lam = dynamic_cast<const ast::LambdaExpr*>(argExpr);
             // The accumulator type — the WRITTEN accumulator parameter's type
             // when the callback writes one, else the SEED's type — read by the
             // ONE helper the return-slot judgment above reads, so the judged
@@ -12654,7 +12697,17 @@ bool ExprTC::checkLinqCallbackFormal(const ast::CallExpr& ce,
     // the house check below sees identity on that slot and judges the rest of
     // the callback (its other slots, its arity, its return ascription) as
     // before.
-    if (const auto* lamW = dynamic_cast<const ast::LambdaExpr*>(argExpr)) {
+    {
+        // fix #10634 (§27.1.1, v0.363): the relation is read for the FORMED
+        // VALUE as well — a function-typed variable's own parameter slot is
+        // the value's slot (§27.6: "A reference's FORMED TYPE is the
+        // callee's own signature read as a function type"), and §27.1.1's
+        // parameter bullet judges a value's OWN slots. A LAMBDA LITERAL is
+        // the one spelling with a WRITTEN parameter type, and §27.3 judges
+        // that written type as a value's slot under §27.1.1 — so the
+        // gate below (the literal must WRITE the parameter type) is the
+        // lambda's own, and the formed value has no such gate.
+        const auto* lamW = dynamic_cast<const ast::LambdaExpr*>(argExpr);
         auto isClassOrInterfaceSlot = [&](const TypeRef* t) -> bool {
             if (!t || t->kind != TypeRef::Kind::Named) return false;
             if (isStdlibValueBuiltinType(t)) return false;
@@ -12671,11 +12724,15 @@ bool ExprTC::checkLinqCallbackFormal(const ast::CallExpr& ce,
                    t->primitive == PrimitiveType::Object;
         };
         const std::size_t n =
-            std::min({lamW->params.size(), argTy->funcParams.size(),
-                      formal->funcParams.size()});
+            lamW ? std::min({lamW->params.size(), argTy->funcParams.size(),
+                             formal->funcParams.size()})
+                 : std::min({argTy->funcParams.size(),
+                             formal->funcParams.size()});
         for (std::size_t i = 0; i < n; ++i) {
-            const auto& lp = lamW->params[i];
-            if (!lp.type || lp.destructure) continue;
+            if (lamW) {
+                const auto& lp = lamW->params[i];
+                if (!lp.type || lp.destructure) continue;
+            }
             if (!argTy->funcParams[i].modifier.empty()) continue;
             TypeRef* slotT = formal->funcParams[i].type;
             TypeRef* writtenT = argTy->funcParams[i].type;
@@ -12695,10 +12752,19 @@ bool ExprTC::checkLinqCallbackFormal(const ast::CallExpr& ce,
             if (reaches) formal->funcParams[i].type = writtenT;
         }
     }
+    // fix #10634 (stdlib §5 / §27.1.1 / §5.1, v0.363): a FORMED
+    // VALUE's formal carries the VALUE's own RETURN slot — the return slot
+    // keeps the verdict the judgment above gives it (the #9862 / #10579 /
+    // #10736 rows pin that wording), and the house check's return comparison
+    // is then an identity, so the PARAMETER slots are the ones it judges.
+    if (!isLambdaLiteral) {
+        formal->funcReturn = argTy->funcReturn;
+        formal->funcReturnOwned = argTy->funcReturnOwned;
+    }
     // The house check (`checkAssignable`) judges the formal's PARAMETER slots
-    // — the lambda's WRITTEN parameter types, and the contravariant
-    // class/interface slot above. Its own `what` names the stdlib's
-    // parameter and the operator's own name.
+    // — the lambda's WRITTEN parameter types, the formed value's own
+    // parameter slots, and the contravariant class/interface slot above. Its
+    // own `what` names the stdlib's parameter and the operator's own name.
     //
     // fix #9862 / #10579 (stdlib §5 / §27.3 / §5.1, v0.361): the RETURN
     // slot is judged AFTER the house check, and only when the house check

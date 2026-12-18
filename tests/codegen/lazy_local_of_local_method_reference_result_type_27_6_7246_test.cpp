@@ -223,6 +223,19 @@ BEZEL_TEST(lazy_local_of_local_method_reference_result_type_27_6_7246,
 // here are built at RUN time (`Join`), so they live on the heap — a
 // static-literal element would sit below 4 GiB and survive the truncation
 // by luck, which is why the row builds its elements at run time.
+//
+// fix #10634 (stdlib §5 / §27.1.1, v0.363): the COMBINER's spelling is
+// corrected here — stdlib §5 declares the `Zip` combiner as
+// `combine: (T, U) -> R` (TWO slots), and §27.1.1 judges a value's slot
+// COUNT: "every rule below is slot-wise over equal parameter counts: a value
+// is never usable at a function type with a different number of parameter
+// slots, whatever the slots' types". The one-parameter spelling this row
+// used was admitted only by the §5 formed-VALUE gap #10634 closes (a
+// callback VALUE at a §5 slot was never judged), and it reached the
+// trampoline with ONE slot where the operator calls TWO. The row's SUBJECT —
+// a BORROWING combiner whose result type must not be truncated — is
+// unchanged, and so is its expected value: the two-parameter combiner
+// returns its first argument ("ab"), whose length is 2.
 BEZEL_TEST(lazy_local_of_local_method_reference_result_type_27_6_7246,
            zip_local_of_local_borrowing_combiner_heap_elements) {
     std::string src =
@@ -230,7 +243,7 @@ BEZEL_TEST(lazy_local_of_local_method_reference_result_type_27_6_7246,
         "import System.Collections.Linq; "
         "class C "
         "  private static method Join(a: string, b: string): string => a + b; "
-        "  private static method Take(x: string): string => x; "
+        "  private static method Take(a: string, b: string): string => a; "
         "  public static method Main(): int "
         "    using var xs: Array<string> := [Join(\"a\", \"b\")]; "
         "    using var ys: Array<string> := [Join(\"c\", \"d\")]; "
