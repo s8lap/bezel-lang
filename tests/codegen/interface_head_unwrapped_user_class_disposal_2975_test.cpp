@@ -76,12 +76,56 @@ int runChecked(const std::string& src) {
     return r.ran ? r.exitCode : -999;
 }
 
+// The §12.5 member set a class that lists the built-in `IList<int>` head must
+// declare: the head's OWN members — the indexer and `Insert` — and the ones it
+// INHERITS — `Count` and the read-only indexer (`IReadOnlyList<T>`),
+// `IsReadOnly`, `Add`, `Clear`, `Contains` and `Remove` (`ICollection<T>`) —
+// plus the `GetEnumerator` of `IEnumerable<T>` (stdlib §4.1). fix #10639
+// (§12.5 / §14.2 rule 1, v0.363) makes that set an OBLIGATION of the
+// conforming class, so a class that lists the head declares every one of them;
+// each delegates to the backing `Array<int>`, which declares the same set
+// (stdlib §4.4). No member is invented: every name here is one the head or one
+// of its ancestors declares.
+std::string ilistMembers() {
+    return
+        "  public property Count: int => _a.Count; "
+        "  public property IsReadOnly: bool => false; "
+        "  public property [i: int]: int "
+        "    get => _a[i]; "
+        "    set => _a[i] := value; "
+        "  end; "
+        "  public method Add(item: int) "
+        "    _a.Add(item); "
+        "  end Add; "
+        "  public method Clear() "
+        "    _a.Clear(); "
+        "  end Clear; "
+        "  public method Contains(item: int): bool "
+        "    return _a.Contains(item); "
+        "  end Contains; "
+        "  public method Remove(item: int): bool "
+        "    return _a.Remove(item); "
+        "  end Remove; "
+        "  public method Insert(index: int, item: int) "
+        "    _a.Insert(index, item); "
+        "  end Insert; ";
+}
+
 // A user class implementing IEnumerable<T> whose GetEnumerator returns a
 // BUILT-IN enumerator — so no user enumerator class exists for the §29.2
 // coercion to find, and the wrap declines. Carries the live-object counter.
 // `IFACE` is the interface head it declares (the axis #2975 manifestation 1 vs
 // manifestation 2 differ on).
+//
+// The head's member set is part of the class: a class that lists a built-in
+// collection head CONFORMS to it (§14.2 rule 1) and the head's member set is
+// an OBLIGATION of it (§12.5, fix #10639, v0.363). The `IEnumerable<int>`
+// head declares only the enumeration protocol — the `GetEnumerator` below —
+// while the `IList<int>` head declares the whole collection family
+// (stdlib §4.1), so `ilistMembers` is emitted for that head alone.
 std::string seqClass(const char* iface) {
+    const std::string members =
+        (std::string(iface) == "IList<int>") ? ilistMembers() : std::string();
     return std::string(
         "class MyE: ") + iface + " "
         "  public static Live: int := 0; "
@@ -92,7 +136,8 @@ std::string seqClass(const char* iface) {
         "  end constructor; "
         "  destructor "
         "    MyE.Live := MyE.Live - 1; MyE.Dtors := MyE.Dtors + 1; "
-        "  end destructor; "
+        "  end destructor; " +
+        members +
         "  public method GetEnumerator(): IEnumerator<int> "
         "    return _a.GetEnumerator(); "
         "  end GetEnumerator; "
@@ -143,9 +188,13 @@ BEZEL_TEST(codegen_iface_head_raw_user_class_2975,
 // ---------------------------------------------------------------------------
 // Manifestation 2 (§28.3): the SAME class at the `IList<T>` head. No arm
 // matched on 618c0c8, so the instance leaked (LSan: 16 bytes in 1 object).
-// A user class MAY declare `IList<int>` with only GetEnumerator defined — the
-// issue measured that it compiles, runs, and disposes through the explicit
-// path.
+// A user class MAY declare `IList<int>` — the issue measured that it compiles,
+// runs, and disposes through the explicit path. Since fix #10639 (§12.5 /
+// §14.2 rule 1, v0.363) the class must ALSO declare the member set the head
+// declares (stdlib §4.1), so `seqClass` emits it: the class CONFORMS to the
+// head, and the row still tests what it was written for — the DISPOSAL of the
+// raw user class at the `IList<T>` head, not the completeness of a class that
+// the compiler now refuses.
 // ---------------------------------------------------------------------------
 BEZEL_TEST(codegen_iface_head_raw_user_class_2975,
            using_var_ilist_head_disposed_exactly_once_28_2) {
@@ -160,6 +209,21 @@ BEZEL_TEST(codegen_iface_head_raw_user_class_2975,
     BEZEL_EXPECT_EQ(
         runChecked(prog(amplified("using var e: IList<int> := new MyE();"),
                         seqClass("IList<int>"))),
+        0);
+}
+
+// The PLAIN-`var` spelling at the SAME `IList<T>` head: the plain binding
+// registers the source through `registerIterableSourceDisposal`, not
+// `registerUsingDisposal`. The `IEnumerable<T>` head has that twin below; the
+// `IList<T>` head had none, so the two rows above pinned only the `using
+// var` spelling. The class CONFORMS to the head (§12.5, stdlib §4.1, fix
+// #10639, v0.363) — the row's subject is the DISPOSAL of the instance, and the
+// member set is what a conforming class provides.
+BEZEL_TEST(codegen_iface_head_raw_user_class_2975,
+           plain_var_ilist_head_disposed_exactly_once_28_2) {
+    BEZEL_EXPECT_EQ(
+        run(prog(amplified("var e: IList<int> := new MyE();"),
+                 seqClass("IList<int>"))),
         0);
 }
 
