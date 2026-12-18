@@ -41067,6 +41067,33 @@ static bool isBareTypeParamRef(const TypeRef* t) {
            !t->astNode->aliasQualifiedBuiltin && t->genericArgs.empty();
 }
 
+// fix #10647 (§14.5 "An argument that bound nothing is still checked",
+// §22.6, v0.362): does this argument CONTRIBUTE NO BINDING to the callee's
+// type-argument inference? §14.5 names the three: "a bare `null`, a
+// collection literal, and the default value of an omitted optional
+// parameter". Such an argument "neither blocks inference nor escapes the
+// check: it is checked at the §22.6 applicability check against the
+// substituted signature, like any other argument" (§14.5).
+//
+// A bare `null` is the plainest case: §14.5 phase 1 reads it as "not
+// self-determined" and it binds no type parameter (the phase-1 unification
+// skips it — §14.1 / #885 / #886). A collection literal is §15.4's "no
+// standalone type": it is typed against its TARGET, so it binds nothing of
+// its own (the §14.5 phase-3 rule is what lets a literal whose elements
+// share one determined type BIND a type parameter, and that binding is the
+// literal's own — not the one this predicate is about).
+//
+// The THIRD form — the default value of an OMITTED optional parameter — has
+// no argument expression at all; it is handled where the parameter list is
+// walked, not here.
+static bool argumentBoundNothing(const ast::CallArgument* a) {
+    if (!a || !a->value) return false;
+    if (dynamic_cast<const ast::NullLiteralExpr*>(a->value.get())) return true;
+    if (dynamic_cast<const ast::CollectionLiteralExpr*>(a->value.get()))
+        return true;
+    return false;
+}
+
 // fix-forward #10512 (§8.1 / §8.3 / §9.2 / §14.2, v0.361): does this call
 // reach the OBJECT SLOT's `Equals` — the member that FILLS the `Object` slot
 // of a record that lists `IEquatable<Self>`?
@@ -41455,6 +41482,48 @@ void ExprTC::checkArgsAgainstParams(
         // (the compiler warns; substitution follows the warning).
         if (paramTy && explicitSubst && !explicitSubst->empty())
             paramTy = substituteReturnType(paramTy, *explicitSubst);
+        // fix #10647 (§14.5 "An argument that bound nothing is still checked",
+        // §22.6, §5.1, v0.362): an argument that contributed NO BINDING — a
+        // bare `null`, a collection literal, and the default value of an
+        // omitted optional parameter — "neither blocks inference nor escapes
+        // the check: it is checked at the §22.6 applicability check against
+        // the substituted signature, like any other argument, once the phases
+        // above have bound the type parameters its position names" (§14.5).
+        //
+        // The bare-type-parameter carve-out below (fix #9956) leaves a BARE
+        // `X` formal unsubstituted, because at a position that BINDS `X` the
+        // argument IS the target (§14.5 phase 1: "a parameter type that is a
+        // bare type parameter X binds X to the argument's static type") and
+        // `checkAssignable`'s free-type-parameter arm already defers it
+        // (fix #5178). An argument that bound NOTHING does not bind `X`: the
+        // inference bound `X` from ANOTHER argument, so the SUBSTITUTED
+        // signature's parameter is that other binding, and this argument must
+        // be checked against it — "like any other argument".
+        //
+        // MEASURED (the issue's repro): `Q.F(xs, null)` against
+        // `F<T>(xs: Array<T>, p: T)` with `xs: Array<Animal>` COMPILED, and
+        // the non-nullable `Animal` the call returned held `null` — a SEGV at
+        // the first member read (`AddressSanitizer: SEGV on unknown address
+        // 0x000000000010`). The same call with a second, non-generic overload
+        // is REJECTED by the #10511 series, which substitutes the inferred
+        // binding into the candidate's parameter type before it judges the
+        // argument (`resolveMethodOverload`'s `phase1Subst` substitution) —
+        // this is the same post-substitution check, run on the lone-generic
+        // path.
+        //
+        // The collection-literal form is the same rule seen from §15.4: the
+        // literal "is typed against its SUBSTITUTED parameter type (§15.4 —
+        // `[]` at `extra: Array<K>` is an empty `Array<string>`)". So the
+        // substitution goes into `paramTy` itself, and the §15.4 target check
+        // below reads the SUBSTITUTED type — `[]` at a bare `p: T` whose `T`
+        // is bound to `Array<Animal>` is an empty `Array<Animal>`, and the
+        // literal is admitted, where the unsubstituted `T` named no
+        // collection target at all and the literal was refused.
+        if (paramTy && isBareTypeParamRef(paramTy) &&
+            calleeMethodGenericParamNames.count(paramTy->headName()) &&
+            argumentBoundNothing(&a) && inferredSubst &&
+            !inferredSubst->empty())
+            paramTy = substituteReturnType(paramTy, *inferredSubst);
         // per §15.4 (#1174): a collection literal passed directly to a
         // parameter of interface type (IEnumerable<T>/IList<T>/ICollection<T>/
         // IReadOnly*) is not admissible — the literal has no concrete backing
@@ -41594,6 +41663,79 @@ void ExprTC::checkArgsAgainstParams(
                         "` to " + calleeDesc,
                         a.value.get(),  // per §7.4 / §27.6 (#1191)
                         &calleeFreeParamNames);  // fix #4199, narrow #4915
+    }
+    // fix #10647 (§14.5 "An argument that bound nothing is still checked",
+    // §22.6, §5.1, v0.362): the DEFAULT VALUE of an OMITTED optional
+    // parameter is the THIRD of §14.5's three arguments that bound nothing:
+    // "An argument that contributed no binding — a bare `null`, a collection
+    // literal, and the default value of an omitted optional parameter —
+    // neither blocks inference nor escapes the check: it is checked at the
+    // §22.6 applicability check against the substituted signature, like any
+    // other argument" (§14.5).
+    //
+    // The DECLARATION-side check (§22.5) DEFERS a default whose parameter
+    // type names a type parameter the declaration leaves unsubstituted
+    // (§14.1's deferral, the same one #8687 and #10453 keep: the default is
+    // assignable to the type parameter only under the substitution the
+    // declaration cannot know), so the CALL is where the substituted
+    // signature decides it.
+    //
+    // MEASURED (the issue's repro, the omitted-default form): `Q.F(xs)`
+    // against `F<T>(xs: Array<T>, p: T := null)` with `xs: Array<Animal>`
+    // COMPILED, and the non-nullable `Animal` the call returned held `null`
+    // — a SEGV at the first member read (`AddressSanitizer: SEGV on unknown
+    // address 0x000000000010`), the same shape as the bare-`null` argument
+    // above.
+    for (std::size_t j = 0; j < params.size(); ++j) {
+        // An argument supplies this parameter — the loop above checked it.
+        if (b.paramToArg[j] >= 0) continue;
+        const ast::Param& p = params[j];
+        if (!p.type || !p.defaultValue) continue;
+        TypeRef* declaredTy = ctx_.resolvedType(*p.type);
+        if (!declaredTy || !isBareTypeParamRef(declaredTy)) continue;
+        // The type parameter this position names must be one the CALL
+        // determines: the callee method's own (an explicit type argument, or
+        // this call's inference) or the receiver class's (the receiver's own
+        // instantiation). A parameter naming anything else was decided at
+        // its declaration.
+        const std::string_view nm = declaredTy->headName();
+        bool determined = false;
+        if (calleeMethodGenericParamNames.count(nm)) {
+            if (explicitSubst && explicitSubst->count(nm)) determined = true;
+            if (inferredSubst && inferredSubst->count(nm)) determined = true;
+        } else if (classParent) {
+            for (auto* cgp : classParent->genericParams)
+                if (cgp && cgp->name == nm) determined = true;
+        }
+        if (!determined) continue;
+        // The substituted signature's parameter: the receiver class's own
+        // substitution, the callee's explicit type arguments and this call's
+        // inferred ones — the same chain the supplied arguments get above.
+        TypeRef* paramTy = declaredTy;
+        if (paramTy && classTarget && classParent)
+            paramTy = substituteMemberType(paramTy, classTarget, classParent,
+                                           &calleeMethodGenericParamNames);
+        if (paramTy && explicitSubst && !explicitSubst->empty())
+            paramTy = substituteReturnType(paramTy, *explicitSubst);
+        if (paramTy && inferredSubst && !inferredSubst->empty())
+            paramTy = substituteReturnType(paramTy, *inferredSubst);
+        // The binding is not determined after all (the receiver's own
+        // instantiation did not carry a type argument, or the inference bound
+        // nothing): the declaration's §14.1 deferral still stands and the
+        // default is not this call's to judge.
+        if (!paramTy || isBareTypeParamRef(paramTy)) continue;
+        // The default value's OWN type, read at the SUBSTITUTION: a default
+        // that reads another parameter of the same type parameter (`p: T := x`
+        // over `x: T`) is typed at the free `T` in the declaration, and the
+        // substituted binding is what it holds here.
+        TypeRef* defaultTy = ctx_.exprType(*p.defaultValue);
+        if (defaultTy && inferredSubst && !inferredSubst->empty())
+            defaultTy = substituteReturnType(defaultTy, *inferredSubst);
+        checkAssignable(defaultTy, paramTy,
+                        p.defaultValue->span.begin,
+                        std::string("default value of parameter `") +
+                            std::string(p.name) + "` to " + calleeDesc,
+                        p.defaultValue.get(), &calleeFreeParamNames);
     }
 }
 
