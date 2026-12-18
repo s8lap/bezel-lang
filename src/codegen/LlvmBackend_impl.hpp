@@ -30,6 +30,7 @@
 #include "ast/Node.hpp"
 #include "codegen/LlvmBackend.hpp"
 #include "codegen/LlvmBackend_FnSlotSink.hpp"  // #9543: the function-value slot SINK KINDS and their one pairing predicate
+#include "codegen/LlvmBackend_ManagedValue.hpp"  // #9543: the managed-value vocabulary (design note step P0.1)
 #include "common/BuiltinRegistry.hpp"  // #1414 stage 3: builtin name registry
 #include "common/IntLiteral.hpp"       // #2936: the one integer-literal parser
 #include "common/OwnershipFacts.hpp"   // fix #3634: common::isCapturedOwnedPrimaryParam
@@ -7911,6 +7912,117 @@ private:
     bool protoKill() const { return protoUniformFn() && protoRawPreds_ == 0; }
     std::unordered_map<const llvm::Value*, llvm::AllocaInst*> protoTempVals_;
     std::unordered_set<const llvm::Value*> protoUntracked_;
+
+    // ---- #9543 (§28.9, v0.361): the managed-value operations ----
+    // Design note step P0.1 (LlvmBackend_ManagedValue.hpp). Every cleanup
+    // pushed through `pushCleanup` holds three invariants (note 2.4):
+    //   1. release-and-null: its emitted code loads the slot, releases the
+    //      value and stores null, on every edge (`Disposal::
+    //      nullSlotAfterRelease` is always set on it);
+    //   2. no edge-specific flag (`unwindOnly`, `releaseOnUnwindOnly`,
+    //      `closureReleaseSkipOnUnwind`) is ever set on it;
+    //   3. forward at most once: `deactivateCleanup` requires the cleanup's
+    //      emission-time state to be Active and sets it Forwarded, and
+    //      `CleanupBranchScope` merges the state over sibling arms. A
+    //      violation is a compiler defect, reported as an internal error in
+    //      every build type, never a silent double release in the program.
+    // Until step F1 a lowered value still reaches its cleanup by
+    // `llvm::Value*` identity (`protoTempVals_`); `managedFnValue` is that
+    // adapter.
+
+    // Push a cleanup for the +1 `v` in the innermost full-expression scope.
+    // Only `RcKind::Closure` before the string and box steps. Invalid handle when nothing was parked (no insertion block:
+    // the next slot adopts the reference, `protoUntracked_`).
+    CleanupHandle pushCleanup(llvm::Value* v, RcKind k);
+    // Forward on consume: switch the cleanup off at run time (store null into
+    // its slot) and record the forward.
+    void deactivateCleanup(const CleanupHandle& h);
+    // The identity adapter of the above: forward the cleanup that owns `v`,
+    // if one does. Returns whether `v` was owned by a cleanup.
+    bool deactivateCleanup(llvm::Value* v) {
+        if (!protoUniformFn() || !v) return false;
+        auto it = protoTempVals_.find(v);
+        if (it == protoTempVals_.end()) return false;
+        deactivateCleanup(cleanupOfSlot(it->second));
+        return true;
+    }
+    CleanupHandle cleanupOfSlot(const llvm::AllocaInst* slot) const {
+        auto it = cleanupBySlot_.find(slot);
+        return it == cleanupBySlot_.end() ? CleanupHandle{} : it->second;
+    }
+    // A function value as a ManagedValue: Owned when a cleanup owns it,
+    // Borrowed otherwise; Trivial for a value that is not a reference.
+    ManagedValue managedFnValue(llvm::Value* v) const {
+        if (!v || !v->getType()->isPointerTy()) return ManagedValue::trivial(v);
+        if (auto it = protoTempVals_.find(v); it != protoTempVals_.end())
+            return ManagedValue::owned(v, RcKind::Closure,
+                                       cleanupOfSlot(it->second));
+        return ManagedValue::borrowed(v, RcKind::Closure);
+    }
+    // Use at +0, valid until the enclosing full expression ends.
+    llvm::Value* borrow(const ManagedValue& mv);
+    // Take a +1: an Owned value's cleanup is switched off (checked: at most
+    // once), a Borrowed value is retained.
+    llvm::Value* forward(const ManagedValue& mv);
+    // Initialise or assign a slot this frame can address; the slot holds +1
+    // after. Assign: old = load(slot); store(forward(mv)); release(old) --
+    // forward before release, so `s := s` is safe. `oldName` names the load.
+    void retainForSlot(llvm::Value* slotAddr, const ManagedValue& mv,
+                       SlotWrite w, const sema::TypeRef* slotTy,
+                       const char* oldName = "slot.old");
+    // Give up what a slot holds and null it.
+    void releaseSlot(llvm::Value* slotAddr, RcKind k,
+                     const sema::TypeRef* slotTy,
+                     const char* name = "slot.rel");
+    // Low level; the callers are the operations above and the cleanups.
+    void emitRetainValue(llvm::Value* v, RcKind k, const sema::TypeRef* ty);
+    void emitReleaseValue(llvm::Value* v, RcKind k, const sema::TypeRef* ty);
+    // A violated managed-value invariant: a compiler defect.
+    void managedValueDefect(const std::string& what);
+    // Emission-time state, keyed by `CleanupHandle::id` (0 is never used).
+    std::vector<CleanupState> cleanupStates_{CleanupState::Active};
+    std::unordered_map<const llvm::AllocaInst*, CleanupHandle> cleanupBySlot_;
+    // The ids forwarded since a `CleanupBranchScope` opened, so it can merge.
+    std::vector<std::uint32_t> forwardLog_;
+    // RAII around a conditionally evaluated region with sibling arms (the
+    // arms of a conditional, the arms of a `case`). Call `nextArm()` between
+    // two arms: a cleanup that existed when the region opened and that an
+    // arm forwarded is Active again for the next arm, and Forwarded after
+    // the region (forwarded on any path means forwarded after it; the run
+    // time null store makes the path that did not forward safe). A region
+    // with ONE arm (the right of `and` / `or` / `??`, a `?.` tail, a guard)
+    // needs no scope: forwarded on its one path is the state it leaves.
+    struct CleanupBranchScope {
+        Emitter& e;
+        std::uint32_t entryId;
+        std::size_t mark;
+        std::vector<std::uint32_t> forwarded;
+        explicit CleanupBranchScope(Emitter& x)
+            : e(x), entryId(static_cast<std::uint32_t>(x.cleanupStates_.size())),
+              mark(x.forwardLog_.size()) {}
+        CleanupBranchScope(const CleanupBranchScope&) = delete;
+        CleanupBranchScope& operator=(const CleanupBranchScope&) = delete;
+        void nextArm() { collectArm(); }
+        ~CleanupBranchScope() {
+            collectArm();
+            for (std::uint32_t id : forwarded) {
+                e.cleanupStates_[id] = CleanupState::Forwarded;
+                e.forwardLog_.push_back(id);
+            }
+        }
+    private:
+        void collectArm() {
+            for (std::size_t i = mark; i < e.forwardLog_.size(); ++i) {
+                std::uint32_t id = e.forwardLog_[i];
+                if (id < entryId &&
+                    e.cleanupStates_[id] == CleanupState::Forwarded) {
+                    forwarded.push_back(id);
+                    e.cleanupStates_[id] = CleanupState::Active;
+                }
+            }
+            e.forwardLog_.resize(mark);
+        }
+    };
     // #9543: a slot the old scheme TRANSFERS a +1 producer into (record
     // component) adopts the temp's reference: the temp slot is nulled.
     bool protoRefParamFnStore(const ast::Expr& target, llvm::Value* addr,

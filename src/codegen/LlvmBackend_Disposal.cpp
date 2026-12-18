@@ -17120,6 +17120,118 @@ void Emitter::protoFlushFnTemps(std::size_t mark) {
     protoFnTemps_.resize(mark);
 }
 
+// ---- #9543 (§28.9, v0.361): the managed-value operations (design note
+// step P0.1; LlvmBackend_ManagedValue.hpp) ----
+
+void Emitter::managedValueDefect(const std::string& what) {
+    ctx_.diagnostics().report(
+        Severity::Error, SourceLocation{},
+        "internal: managed-value invariant violated: " + what + " (#9543)");
+}
+
+void Emitter::deactivateCleanup(const CleanupHandle& h) {
+    if (!h.valid()) return;
+    // Invariant 4 of design note 2.4: forward at most once.
+    if (h.id >= cleanupStates_.size() ||
+        cleanupStates_[h.id] != CleanupState::Active) {
+        managedValueDefect("a cleanup is forwarded twice");
+        return;
+    }
+    cleanupStates_[h.id] = CleanupState::Forwarded;
+    forwardLog_.push_back(h.id);
+    builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), h.slot);
+}
+
+llvm::Value* Emitter::borrow(const ManagedValue& mv) {
+    if (mv.isOwned()) {
+        const CleanupHandle& h = mv.cleanup();
+        if (h.valid() && (h.id >= cleanupStates_.size() ||
+                          cleanupStates_[h.id] != CleanupState::Active))
+            managedValueDefect("a forwarded value is borrowed");
+    }
+    return mv.value();
+}
+
+llvm::Value* Emitter::forward(const ManagedValue& mv) {
+    switch (mv.ownership()) {
+    case Ownership::Trivial:
+        break;
+    case Ownership::Owned:
+        deactivateCleanup(mv.cleanup());
+        break;
+    case Ownership::Borrowed:
+        emitRetainValue(mv.value(), mv.kind(), nullptr);
+        break;
+    }
+    return mv.value();
+}
+
+// Before step P0.3 gives the slot a kind of its own (`rcKindOf`), the slot's
+// kind is the stored value's.
+void Emitter::retainForSlot(llvm::Value* slotAddr, const ManagedValue& mv,
+                            SlotWrite w, const sema::TypeRef* slotTy,
+                            const char* oldName) {
+    if (!slotAddr) return;
+    llvm::Value* old = w == SlotWrite::Assign
+        ? builder_.CreateLoad(ptrTy(), slotAddr, oldName)
+        : nullptr;
+    builder_.CreateStore(forward(mv), slotAddr);
+    if (old) emitReleaseValue(old, mv.kind(), slotTy);
+}
+
+void Emitter::releaseSlot(llvm::Value* slotAddr, RcKind k,
+                          const sema::TypeRef* slotTy, const char* name) {
+    if (!slotAddr || k == RcKind::None) return;
+    emitReleaseValue(builder_.CreateLoad(ptrTy(), slotAddr, name), k, slotTy);
+    builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), slotAddr);
+}
+
+void Emitter::emitRetainValue(llvm::Value* v, RcKind k,
+                              const sema::TypeRef* ty) {
+    (void)ty;
+    switch (k) {
+    case RcKind::None:
+        return;
+    case RcKind::String:
+        emitStringRetain(v);
+        return;
+    case RcKind::Closure:
+        emitClosureRetain(v);
+        return;
+    case RcKind::Box:
+        emitBoxRetain(v);
+        return;
+    case RcKind::ObjectView:
+    case RcKind::Aggregate:
+        break;
+    }
+    managedValueDefect("a retain of an Object view or an aggregate is "
+                       "emitted before its migration step");
+}
+
+void Emitter::emitReleaseValue(llvm::Value* v, RcKind k,
+                               const sema::TypeRef* ty) {
+    (void)ty;
+    switch (k) {
+    case RcKind::None:
+        return;
+    case RcKind::String:
+        emitStringRelease(v);
+        return;
+    case RcKind::Closure:
+        emitClosureRelease(v);
+        return;
+    case RcKind::Box:
+        emitBoxRelease(v);
+        return;
+    case RcKind::ObjectView:
+    case RcKind::Aggregate:
+        break;
+    }
+    managedValueDefect("a release of an Object view or an aggregate is "
+                       "emitted before its migration step");
+}
+
 // The K8.1 boundary of an expression no statement encloses: every temp parked
 // since `mark` is released, except the one that owns the expression's own
 // value `keep` (its consumer steals it, or an enclosing boundary releases it).
