@@ -1,5 +1,6 @@
 #include "codegen/LlvmBackend_impl.hpp"
 #include "codegen/LlvmBackend_EnumMembers.hpp"  // fix #3862 (§10.4, v0.357): the ONE enum-member gate (lowering + ownership walk)
+#include "codegen/LlvmBackend_IdentityCall.hpp"  // fix #10764: the ONE identity-call rule (the escape walk + the `with` store)
 #include "sema/GenericParams.hpp"  // fix #3143: the ONE both-sources generic-param walk (§14.1/§12.9/§2.5)
 
 #include "common/OwnershipFacts.hpp"  // #2098: bindClauseNeedsAtomDisposal (§17.15/K8.5)
@@ -8802,7 +8803,57 @@ llvm::Value* Emitter::lowerWith(const ast::WithExpr& we) {
             }
         }
         llvm::Value* v = lowerExpr(*a.value);
-        protoRecordAdopt(v, a.value.get());
+        // fix #10764 (§28.9 / §9.5, v0.362): the NEW record's field owns a
+        // reference of its OWN (§9.5's `with` rules; §28.9's *Held while
+        // referenced*: a runtime-managed value is not reclaimed while any live
+        // location refers to it, and the copy's component is such a
+        // location).
+        //
+        // `protoRecordAdopt` takes that reference for the shapes that CARRY
+        // one: a statement temp (the slot steals the temp's +1), a +1
+        // producer, a function-typed local that releases its own at scope
+        // end, and an "admitted" borrowed read. The BARE-`T` GENERIC CALL is
+        // NONE of them: a generic method whose whole body is its formal
+        // (`Id<T>(a: T): T => a`) mints NO reference of its own (§28.3's
+        // *Bare-type-parameter returns* — a `T` the callee cannot see the type
+        // of gets no callee-minted reference; the same shape issue #9239
+        // tracks), so the value the `with` store puts in the copy is a LEND
+        // of the forwarded argument — the argument's statement temp owns the
+        // only reference, and that temp gives it back at the statement's end
+        // (K8.1, §28.3.11). With the store taking no reference of its own,
+        // the copy's component was a bare alias of a cell the statement temp
+        // then FREED — the heap-use-after-free of
+        // `r0 with(F := K.Id<() -> int>(K.Seven)); r.F()` (#10764).
+        //
+        // So the slot takes the reference here, exactly as the construction
+        // site's store does (the `new FnRec(...)` path retains the component
+        // and the local's scope-end release gives it back). `takeFnValue` is
+        // the +1 slot's take (it steals a statement temp's +1 when the value
+        // IS the temp, and otherwise takes a reference of its own), so no
+        // new retain site is introduced.
+        //
+        // THE SCOPE — WHY ONLY THE IDENTITY CALL.  A BORROWED source (a
+        // field read, a property read, an element read) keeps its own
+        // reference in its holder, and the copy's component is that holder's
+        // alias: the base takes no reference there, and taking one would
+        // GROW the leak of every `with` position whose source is a read (the
+        // ownership oracle measures those cells' leaks exactly). Only the
+        // IDENTITY CALL's forwarded argument is a reference the STATEMENT
+        // gives back — so only there does the holder have to take one of its
+        // own. The forwarded argument must itself be a +1 rvalue (the
+        // producer shapes: a lambda, a method reference, a function-typed
+        // call), for that is the reference the statement's end discharges;
+        // a forwarded BORROW keeps its reference in its own holder.
+        const bool fnValued = protoFnType(ctx_.exprType(*a.value));
+        const bool adopted = protoRecordAdopt(v, a.value.get());
+        bool bareTCallBorrow = false;
+        if (!adopted && fnValued && protoFnType(recordMemberTypeResolved(m)))
+            if (const ast::CallExpr* c =
+                        dynamic_cast<const ast::CallExpr*>(a.value.get()))
+                if (const ast::Expr* fwd =
+                            closureIdentityCallForwardedArg(ctx_, *c))
+                    bareTCallBorrow = protoValueIsPlusOne(*fwd);
+        if (bareTCallBorrow) takeFnValue(v);
         // fix #5978 (§8.1 / §9.5, v0.338): the positional-field conversion of
         // `lowerNew`, at the `with` spelling of the same store.
         v = fnValForObjectTarget(v, recordMemberTypeResolved(m), a.value.get());
