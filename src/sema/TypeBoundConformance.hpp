@@ -245,7 +245,7 @@ StdlibValueBuiltinIfaceConformance stdlibValueBuiltinConformsToBuiltinIface(
 //     INLINE ARRAY / UNIT type (#10104 / #10139), a NULLABLE argument (§14.2
 //     admits no nullable argument at a type bound — #10500 — so a nullable
 //     argument defers at every head BUT the two serialization heads, which
-//     answer it: fix #10531), a built-in
+//     answer it: fix #10531, and the answer is a REFUSAL — fix #10615), a built-in
 //     generic at a head its own declared hierarchy does NOT reach
 //     (`Array<int>` — the compiler's own collection table; fix #10696
 //     decides the heads it DOES reach), or — at
@@ -314,11 +314,26 @@ StdlibValueBuiltinIfaceConformance stdlibValueBuiltinConformsToBuiltinIface(
 // admits only non-nullable substitutions"): the deferral for a nullable
 // argument sat BEFORE the serialization arm, so the CALL site — which asks
 // this shared predicate — fell through to ADMISSION, and `Helper.Make<PlainRec?>()`
-// at `where T: ISerializable` compiled where the base REFUSED it. The answer
-// is the base's own: a nullable argument whose declaration lists neither head
-// does not conform (REFUSED), and one whose declaration lists the head is
-// admitted — a pre-existing gap of the #10500 kind, left unchanged here
-// (fix #10531).
+// at `where T: ISerializable` compiled where the base REFUSED it.
+//
+// fix #10615 (spec §14.2 *Type bounds*, §14.1 *Instantiation and its site*,
+// v0.362): the answer is a REFUSAL — a nullable type argument satisfies NO
+// type bound, so the two serialization heads refuse EVERY nullable argument,
+// the one whose declaration lists the head included, and WHATEVER ITS KIND —
+// a record, a class, an enum, a choice, an interface, a primitive, a built-in
+// generic, a stdlib value builtin. The NAMING site
+// (`Resolver::checkOneConstraint`) already refused every nullable argument at
+// every type bound (fix #10107), so this answer — the ONE predicate both
+// sites read — is now the naming site's answer, and §14.1's "it fires at
+// every such site" holds at the two serialization heads. The answer is read
+// BEFORE the shapes the arm defers (a PRIMITIVE, an INTERFACE candidate, a
+// STDLIB VALUE BUILTIN, a declaration-less candidate), because the rule is
+// decided on the argument ALONE; their NON-NULLABLE verdicts are unchanged
+// (#10590, #1867's primitive table).
+//
+// Every OTHER head keeps its deferral for a nullable argument — that head's
+// own nullable question is a separate defect (#10500), and a refusal needs a
+// DECIDED answer, never a guess.
 //
 // fix #10596 (spec §14.2 *Interface conformance* rule 1, §8.1, §28.2, stdlib
 // §2.10, v0.361): the ROOT CLASS `Object` is a candidate this predicate

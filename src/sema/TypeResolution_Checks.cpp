@@ -16169,11 +16169,10 @@ DeclLessBuiltinIfaceConformance candidateConformsToDeclLessBuiltinIface(
     // interface bound admits only non-nullable substitutions". So a NULLABLE
     // argument satisfies NO type bound — but at the two SERIALIZATION heads it
     // is ANSWERED here rather than deferred, because §14.2's answer for it is
-    // already decided: a nullable argument that lists neither head does not
-    // conform, and one that does is admitted (a pre-existing gap of the #10500
-    // kind, unchanged here). Every OTHER head keeps its deferral — the
-    // nullable shape's own conformance question there is a separate defect
-    // (#10500), and a refusal needs a DECIDED answer, never a guess.
+    // already decided: a nullable argument does not satisfy the bound (fix
+    // #10615). Every OTHER head keeps its deferral — the nullable shape's own
+    // conformance question there is a separate defect (#10500), and a refusal
+    // needs a DECIDED answer, never a guess.
     //
     // WHY THE SERIALIZATION HEADS ARE THE EXCEPTION. The deferral for a
     // nullable argument sat BEFORE the serialization arm below, so the CALL
@@ -16183,6 +16182,43 @@ DeclLessBuiltinIfaceConformance candidateConformsToDeclLessBuiltinIface(
     // `x: PlainRec?` ran and printed an empty line. §14.1 (*Instantiation and
     // its site*) requires the two sites to agree, and the base's own answer at
     // the call site was a REFUSAL for such a candidate.
+    //
+    // fix #10615 (spec §14.2 *Type bounds*, §14.1 *Instantiation and its site*,
+    // v0.362): the NULLABLE argument is REFUSED at the two serialization heads,
+    // whatever its KIND — a record, a class, an enum, a choice, an interface, a
+    // primitive, a built-in generic, a stdlib value builtin.
+    //
+    // §14.2: "A type-bound constraint — naming a class or interface — implies
+    // non-null T. A nullable type `MyClass?` or `IFoo?` is distinct from its
+    // non-nullable form (§7.1) and a `null` value satisfies no interface
+    // contract, so a class or interface bound admits only non-nullable
+    // substitutions, as `where T: class` does" — and §14.2's bounds table
+    // reads the `where T: IFoo` row the same way ("Non-nullable types
+    // conforming to `IFoo`"). The rule is decided on the argument ALONE: it
+    // needs no conformance knowledge, so it is read BEFORE the shapes this
+    // predicate defers (a PRIMITIVE, an INTERFACE candidate, a STDLIB VALUE
+    // BUILTIN, a declaration-less candidate) — their NON-NULLABLE verdicts are
+    // unchanged (#10590's rule-3 gap, #1867's primitive table).
+    //
+    // §14.1 (*Instantiation and its site*) requires that check to fire at
+    // EVERY instantiation site: "Wherever a rule of this specification fires at
+    // the instantiation site ... it fires at every such site". The type NAMING
+    // site refuses EVERY nullable argument at a type bound
+    // (`Resolver::checkOneConstraint`'s own arm, fix #10107 —
+    // `src/sema/TypeResolution_Checks.cpp`), so this answer — the ONE
+    // predicate both sites read — has to be the naming site's answer, or the
+    // two sites disagree.
+    //
+    // THE DEFECT THIS ANSWERS. Before this, the answer here was read by
+    // CONFORMANCE alone, so a nullable candidate was ADMITTED at the call site
+    // while the SAME candidate was REFUSED at the naming site. MEASURED on
+    // r30-c1: `Helper.Make<SerRec?>()` at `where T: ISerializable` compiled,
+    // and so did `Json.ToText(x)` over `x: SerRec?` — while `Repo<SerRec?>`
+    // at the same bound reported "type argument `SerRec?` does not satisfy the
+    // constraint `where T: ISerializable` (§14.2)".
+    if (arg->nullable && (head == "ISerializable" ||
+                          head == "IDeserializable"))
+        return DeclLessBuiltinIfaceConformance::Rejects;
     if (arg->kind != TypeRef::Kind::Named ||
         (arg->nullable && head != "ISerializable" &&
          head != "IDeserializable"))
@@ -16237,6 +16273,8 @@ DeclLessBuiltinIfaceConformance candidateConformsToDeclLessBuiltinIface(
     //     which lists no user interface at all (§14.2 rule 1 reads the
     //     candidate's own declaration, and it has none).
     if (head == "ISerializable" || head == "IDeserializable") {
+        // A NULLABLE argument never reaches this arm: the rule above refuses
+        // it, at the two heads, whatever its kind (fix #10615).
         const TypeSymbol* decl = arg->declaration;
         if (!decl || isStdlibValueBuiltinType(arg)) {
             return DeclLessBuiltinIfaceConformance::Defer;
