@@ -32799,7 +32799,27 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                     const bool clean =
                         ctx_.diagnostics().errorCount() == errsBefore;
                     ctx_.diagnostics().rollbackTo(mark);
-                    if (clean && twinTy && twinTy->kind != TypeRef::Kind::Function)
+                    // fix #10643 (§7.5, §7.6, §27.2, v0.362): a FUNCTION-typed
+                    // twin result is a RESULT, not a hole. The guard that used
+                    // to discard it (`twinTy->kind != TypeRef::Kind::Function`)
+                    // left the `?.` node UNTYPED over a function-typed
+                    // element -- `a?.First()` over an `Array<Fn>?` -- and an
+                    // UNTYPED node is a SILENT ACCEPT (it converts to ANY
+                    // type) whose CALL is DROPPED (the #2491 / #2961
+                    // backstop), so the program answered the previous value
+                    // (0) where the element's value was expected.
+                    //
+                    // §7.5: "The result type is always nullable", and §7.6 /
+                    // §27.2: a NULLABLE FUNCTION TYPE EXISTS ("A function
+                    // value of nullable function type may be invoked with
+                    // `?(...)`"; `var callback: ((int) -> bool)?;`). So the
+                    // twin's result is published like any other and the
+                    // §7.5 lift below makes it `Fn?` -- exactly as the
+                    // CHAIN's twin has done since #6070 (v0.357), which
+                    // lifted a function-typed chain result for the same
+                    // reason (leaving it non-nullable admitted a direct call
+                    // of the null result, a SIGSEGV).
+                    if (clean && twinTy)
                         ctx_.setExprType(&ce, twinTy);
                     nullCondBuiltinSynth_.push_back(std::move(synth));
                 }
