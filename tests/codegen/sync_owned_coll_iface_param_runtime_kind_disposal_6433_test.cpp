@@ -181,10 +181,23 @@ void expectRunsLeakBlind(const std::string& src, int expected) {
 // leaks. `MyColl` is private, so its vtable has internal linkage — the #1843
 // registration case `finalizeVtableTable` exists for, and the reason the
 // `bz_obj_is_string` split has to consult the emitted vtable table at all.
+//
+// fix #10639 (§12.5 / §14.2 rule 1 / stdlib §4.1, v0.362): `MyColl` lists the
+// built-in `ICollection<int>` head, so it CONFORMS to it (§14.2 rule 1) and
+// the head's member set — `Count`, `IsReadOnly`, `Add`, `Clear`, `Contains`,
+// `Remove`, and the `GetEnumerator` it inherits from `IEnumerable<T>` — is an
+// OBLIGATION of it (§12.5). The class now DECLARES them: the program
+// changed, the row's ASSERTION did not.
 constexpr const char* kMyColl =
     "class MyColl: ICollection<int> "
     "  private owned _a: Array<int>; "
     "  public constructor() _a := new Array<int>(1); end constructor; "
+    "  public property Count: int => _a.Count; "
+    "  public property IsReadOnly: bool => false; "
+    "  public method Add(item: int) end Add; "
+    "  public method Clear() end Clear; "
+    "  public method Contains(item: int): bool return false; end Contains; "
+    "  public method Remove(item: int): bool return false; end Remove; "
     "  public method GetEnumerator(): IEnumerator<int> "
     "    return _a.GetEnumerator(); "
     "  end GetEnumerator; "

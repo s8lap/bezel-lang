@@ -403,7 +403,15 @@ BEZEL_TEST(constraint_collection_member_7086,
            user_class_substitution_is_rejected_spec_4_1) {
     expectRejected(
         "module M7086; public class MyL : IList<int> "
+        "private _n: int; "
+        "public property Count: int => 0; "
+        "public property IsReadOnly: bool => false; "
+        "public property [i: int]: int get => _n; set => _n := value; end; "
         "public method Add(v: int) Console.WriteLine(\"added\"); end Add; "
+        "public method Clear() end Clear; "
+        "public method Contains(v: int): bool return false; end Contains; "
+        "public method Remove(v: int): bool return false; end Remove; "
+        "public method Insert(i: int, v: int) end Insert; "
         "public method GetEnumerator(): IEnumerator<int> "
         "return new Array<int>(0).GetEnumerator(); end GetEnumerator; "
         "end MyL; "

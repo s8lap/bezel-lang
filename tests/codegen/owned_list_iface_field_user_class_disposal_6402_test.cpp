@@ -131,10 +131,30 @@ void expectClean(const std::string& src, int expected) {
 // release has to reach through the destructor and free THAT too. `MyL` is
 // private, so its vtable has internal linkage — the #1843 registration case
 // that `finalizeVtableTable` exists for.
+//
+// fix #10639 (§12.5 / §14.2 rule 1 / stdlib §4.1, v0.362): `MyL` lists the
+// built-in `IList<int>` head, so it CONFORMS to it (§14.2 rule 1) and the
+// head's whole member set is an OBLIGATION of it (§12.5): `Count`,
+// `IsReadOnly`, the indexer, `Add`, `Clear`, `Contains`, `Remove`, `Insert`
+// and the `GetEnumerator` it inherits from `IEnumerable<T>`. The class now
+// DECLARES them — the program changed, the row's ASSERTION did not (the row's
+// subject is the disposal of the class in an `IList<int>`-typed field, and the
+// members the head declares are what a conforming class provides).
 constexpr const char* kIListImpl =
     "class MyL: IList<int> "
     "  private owned _a: Array<int>; "
     "  public constructor() _a := new Array<int>(1); end constructor; "
+    "  public property Count: int => _a.Count; "
+    "  public property IsReadOnly: bool => false; "
+    "  public property [i: int]: int "
+    "    get => _a[i]; "
+    "    set => _a[i] := value; "
+    "  end; "
+    "  public method Add(item: int) end Add; "
+    "  public method Clear() end Clear; "
+    "  public method Contains(item: int): bool return false; end Contains; "
+    "  public method Remove(item: int): bool return false; end Remove; "
+    "  public method Insert(index: int, item: int) end Insert; "
     "  public method GetEnumerator(): IEnumerator<int> "
     "    return _a.GetEnumerator(); "
     "  end GetEnumerator; "
@@ -182,6 +202,10 @@ BEZEL_TEST(codegen_owned_list_iface_field_user_class_disposal_6402,
         "class MyL: IReadOnlyList<int> "
         "  private owned _a: Array<int>; "
         "  public constructor() _a := new Array<int>(1); end constructor; "
+        "  public property Count: int => _a.Count; "
+        "  public property [i: int]: int "
+        "    get => _a[i]; "
+        "  end; "
         "  public method GetEnumerator(): IEnumerator<int> "
         "    return _a.GetEnumerator(); "
         "  end GetEnumerator; "
@@ -238,6 +262,20 @@ BEZEL_TEST(codegen_owned_list_iface_field_user_class_disposal_6402,
         "class MyL: IOwningList<Cell> "
         "  private owned _a: Array<Cell>; "
         "  public constructor() _a := new Array<Cell>(); end constructor; "
+        "  public property Count: int => _a.Count; "
+        "  public property IsReadOnly: bool => false; "
+        "  public property [i: int]: Cell "
+        "    get => _a[i]; "
+        "    set(owned) => do "
+        "    end; "
+        "  end; "
+        "  public method Add(owned item: Cell) "
+        "  end Add; "
+        "  public method Clear() end Clear; "
+        "  public method Contains(item: Cell): bool return false; end Contains; "
+        "  public method Remove(item: Cell): bool return false; end Remove; "
+        "  public method Insert(index: int, owned item: Cell) "
+        "  end Insert; "
         "  public method GetEnumerator(): IEnumerator<Cell> "
         "    return _a.GetEnumerator(); "
         "  end GetEnumerator; "
@@ -278,6 +316,17 @@ BEZEL_TEST(codegen_owned_list_iface_field_user_class_disposal_6402,
         "    _a := new Array<string>(); "
         "    _a.Add(\"hello\"); "
         "  end constructor; "
+        "  public property Count: int => _a.Count; "
+        "  public property IsReadOnly: bool => false; "
+        "  public property [i: int]: string "
+        "    get => _a[i]; "
+        "    set => _a[i] := value; "
+        "  end; "
+        "  public method Add(item: string) end Add; "
+        "  public method Clear() end Clear; "
+        "  public method Contains(item: string): bool return false; end Contains; "
+        "  public method Remove(item: string): bool return false; end Remove; "
+        "  public method Insert(index: int, item: string) end Insert; "
         "  public method GetEnumerator(): IEnumerator<string> "
         "    return _a.GetEnumerator(); "
         "  end GetEnumerator; "

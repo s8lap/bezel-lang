@@ -9748,6 +9748,19 @@ static std::string spellReturnTypeForDiag(const TypeRef* t) {
 struct BuiltinAbstractSurface {
     std::vector<std::pair<std::string_view, std::size_t>> methods;
     std::vector<std::string_view> properties;
+    // fix #10639 (§12.5 / §23.4 / stdlib §4.1 / §4.2, v0.362): the INDEXER
+    // obligation a BUILT-IN COLLECTION head carries. An indexer is ANONYMOUS
+    // (§23.4: "An indexer is a property whose name is replaced by
+    // `[parameters]`"), so it has no name to key the name-only sets above on
+    // — it is carried by its INDEX PARAMETER LIST instead: `indexerParams` is
+    // the number of index parameters (every collection head's indexer
+    // declares exactly one, of type `int`), and `indexerNeedsSetter` says
+    // whether the head's indexer is READ-WRITE (`IList<T>` / `IOwningList<T>`)
+    // or READ-ONLY (`IReadOnlyList<T>`) — §23.4's accessor rule, which the
+    // indexer obligation loop below already reads for a USER interface's
+    // indexer. Zero `indexerParams` means the head declares no indexer.
+    std::size_t indexerParams = 0;
+    bool indexerNeedsSetter = false;
 };
 
 static bool builtinAbstractSurface(std::string_view cls,
@@ -9814,16 +9827,30 @@ static bool builtinAbstractSurface(std::string_view cls,
 //
 // THE ENFORCED SET is the ENUMERATION protocol — the interfaces the for /
 // await-for desugarings name (stdlib §4.12, §4.13) and the two §5 LINQ
-// interfaces that extend them — plus, for a §4 COLLECTION head, the
-// enumeration obligation it INHERITS: the borrowing collection chain
-// (stdlib §4.1's `IReadOnlyCollection<T>`) and so on up the chain to the
-// §4.12 enumeration head. The collection family's OWN members (`Count`, the
-// indexer, `Add`, `Clear`, ...) are NOT
-// enforced here: those are the itable family's business (#7063 — a CONFORMING
-// user class behind a built-in collection interface reads the WRONG values
-// for every member, because the head has no itable), and refusing such a
-// class would reject programs the runtime does not honour anyway. That half
-// is deferred to a follow-up issue.
+// interfaces that extend them — plus the §4 COLLECTION family (stdlib §4.1 /
+// §4.2), whose heads carry the enumeration obligation they INHERIT (the
+// borrowing collection chain of §4.1's `IReadOnlyCollection<T>` and so on up
+// the chain to the §4.12 enumeration head) AND their OWN declared members.
+//
+// fix #10639 (§12.5 / §14.2 rule 1 / §23.4 / stdlib §4.1 / §4.2, v0.362): the
+// collection family's OWN members are enforced too. They were deferred by
+// #10541 ("the collection family's own members (`Count`, the indexer, `Add`,
+// `Clear`, ...) are NOT enforced here") because the RUNTIME does not dispatch
+// them — #7063 (the itable family) is the open defect there: a conforming user
+// class behind a built-in collection interface reads the WRONG values for
+// every member, because the head has no itable. The two are SEPARATE
+// questions: §12.5 is about the CONFORMANCE obligation (the member set the
+// conforming class must provide — §14.2 rule 1 makes the base list a
+// conformance claim), and the itable is about the DISPATCH of the members a
+// conforming class provides. A class that lists a built-in head and provides
+// none of its members is a CONFORMANCE defect whatever the runtime does with
+// the members it does provide — and the same omission against a USER
+// interface is refused. So the obligation now covers every §4 collection head.
+//
+// The CORPUS was updated with the fix (the programs, not the assertions):
+// every test program whose class lists a §4 collection head now declares the
+// members the head declares, exactly as #10541's fix gave the enumeration
+// family's sites their `GetEnumerator`.
 //
 // NOT IN THE TABLE, and why: `IDisposable` (every class conforms implicitly —
 // the compiler generates the `Dispose`, §28.2); `IAsyncDisposable` (its own
@@ -9898,14 +9925,98 @@ static bool builtinInterfaceAbstractSurface(std::string_view iface,
         out.methods = {{"GetEnumerator", 0}};
         return true;
     }
-    // stdlib §4.1 / §4.2: the COLLECTION heads. The enforced obligation is
-    // the ENUMERATION one they inherit — the borrowing collection chain of
-    // stdlib §4.1 (`IReadOnlyCollection<T>`) and so on up the chain — NOT the
-    // collection members they declare: see the comment above.
-    if (iface == "IReadOnlyCollection" || iface == "IReadOnlyList" ||
-        iface == "ICollection" || iface == "IList" ||
-        iface == "IOwningCollection" || iface == "IOwningList") {
+    // stdlib §4.1 / §4.2: the COLLECTION family — the heads' OWN declared
+    // members, plus the enumeration obligation they inherit.
+    //
+    // stdlib §4.1 declares the borrowing family:
+    //
+    //   public interface IReadOnlyCollection<out T>: IEnumerable<T>
+    //     pure readonly property Count: int;
+    //   public interface IReadOnlyList<out T>: IReadOnlyCollection<T>
+    //     readonly property [i: int]: T;
+    //   public interface ICollection<T>: IReadOnlyCollection<T>
+    //     readonly property IsReadOnly: bool;
+    //     method Add(item: T);
+    //     method Clear();
+    //     method Contains(item: T): bool;
+    //     method Remove(item: T): bool;
+    //   public interface IList<T>: IReadOnlyList<T>, ICollection<T>
+    //     property [i: int]: T;
+    //     method Insert(index: int, item: T);
+    //
+    // and stdlib §4.2 the owning pair:
+    //
+    //   public interface IOwningCollection<T>: IReadOnlyCollection<T>, IDisposable
+    //     readonly property IsReadOnly: bool;
+    //     method Add(owned item: T);
+    //     method Clear();
+    //     method Contains(item: T): bool;
+    //     method Remove(item: T): bool;
+    //   public interface IOwningList<T>: IReadOnlyList<T>, IOwningCollection<T>
+    //     property [i: int]: T get; set(owned); end;
+    //     method Insert(index: int, owned item: T);
+    //
+    // A head's INHERITED members are obligations of the conforming class too
+    // (§14.2 rule 1 — a class that lists I conforms to I, and I's member set
+    // is the set it inherits), so each head's entry below carries the WHOLE
+    // set the conforming class must satisfy: the members it inherits from the
+    // head above it in the family, and the enumeration obligation
+    // `IEnumerable<T>` contributes (stdlib §4.12's `GetEnumerator`).
+    //
+    // The `owned` on the owning family's `Add` / `Insert` PARAMETER is not an
+    // arity difference (§11.2 counts parameters), so the arities are the
+    // borrowing family's: `Add` is one parameter, `Insert` is two.
+    if (iface == "IReadOnlyCollection") {
+        // §4.1: `Count`, and the enumeration obligation from `IEnumerable<T>`.
         out.methods = {{"GetEnumerator", 0}};
+        out.properties = {"Count"};
+        return true;
+    }
+    if (iface == "IReadOnlyList") {
+        // §4.1: `Count` (from `IReadOnlyCollection<T>`), the READ-ONLY indexer
+        // `[i: int]: T`, and the enumeration obligation.
+        out.methods = {{"GetEnumerator", 0}};
+        out.properties = {"Count"};
+        out.indexerParams = 1;
+        out.indexerNeedsSetter = false;
+        return true;
+    }
+    if (iface == "ICollection") {
+        // §4.1: `Count` (from `IReadOnlyCollection<T>`), `IsReadOnly`, and the
+        // four mutating / querying methods.
+        out.methods = {{"GetEnumerator", 0}, {"Add", 1}, {"Clear", 0},
+                       {"Contains", 1}, {"Remove", 1}};
+        out.properties = {"Count", "IsReadOnly"};
+        return true;
+    }
+    if (iface == "IList") {
+        // §4.1: everything `ICollection<T>` and `IReadOnlyList<T>` bring —
+        // `Count`, `IsReadOnly`, `Add`, `Clear`, `Contains`, `Remove` — plus
+        // the READ-WRITE indexer and `Insert`.
+        out.methods = {{"GetEnumerator", 0}, {"Add", 1}, {"Clear", 0},
+                       {"Contains", 1}, {"Remove", 1}, {"Insert", 2}};
+        out.properties = {"Count", "IsReadOnly"};
+        out.indexerParams = 1;
+        out.indexerNeedsSetter = true;
+        return true;
+    }
+    if (iface == "IOwningCollection") {
+        // §4.2: `Count` (from `IReadOnlyCollection<T>`), `IsReadOnly`, and the
+        // four mutating / querying methods.
+        out.methods = {{"GetEnumerator", 0}, {"Add", 1}, {"Clear", 0},
+                       {"Contains", 1}, {"Remove", 1}};
+        out.properties = {"Count", "IsReadOnly"};
+        return true;
+    }
+    if (iface == "IOwningList") {
+        // §4.2: everything `IOwningCollection<T>` and `IReadOnlyList<T>` bring
+        // — `Count`, `IsReadOnly`, `Add`, `Clear`, `Contains`, `Remove` — plus
+        // the READ-WRITE indexer and `Insert`.
+        out.methods = {{"GetEnumerator", 0}, {"Add", 1}, {"Clear", 0},
+                       {"Contains", 1}, {"Remove", 1}, {"Insert", 2}};
+        out.properties = {"Count", "IsReadOnly"};
+        out.indexerParams = 1;
+        out.indexerNeedsSetter = true;
         return true;
     }
     return false;
@@ -10599,6 +10710,32 @@ void Resolver::checkAbstractImplementations() {
         // which is the shape the issue's defect needs and the shape the
         // runtime dispatches.
         std::unordered_set<std::string_view> builtinAbstractPropertyNames;
+        // fix #10639 (§12.5 / §14.2 rule 1 / §23.4 / stdlib §4.1 / §4.2,
+        // v0.362): the INDEXER obligation a BUILT-IN COLLECTION head carries.
+        //
+        // A built-in head declares NO user declaration, so it has no
+        // `PropertySymbol` for the indexer obligation loop below to read — the
+        // loop's own `ifaceIndexerObligations` entries carry one. This pair
+        // carries the SAME obligation in the shape the built-in path can
+        // supply: the index PARAMETER LIST (every collection head's indexer
+        // declares exactly one parameter, of type `int`) and whether the
+        // head's indexer is READ-WRITE (`IList<T>` / `IOwningList<T>`) or
+        // READ-ONLY (`IReadOnlyList<T>`).
+        //
+        // ONE obligation per class, not one per listed head: a class that
+        // lists `IReadOnlyList<T>` and `IList<T>` inherits the READ-ONLY
+        // indexer from the first and declares the READ-WRITE one in the
+        // second, and a read-write indexer satisfies both (§11.2: "A
+        // read-write member satisfies a read-only interface member of the same
+        // name and type"). Collecting one obligation per head would report
+        // the same missing indexer twice; collecting the STRONGEST one (the
+        // read-write shape, when any listed head declares it) reports it once.
+        std::size_t builtinIndexerParams = 0;
+        bool builtinIndexerNeedsSetter = false;
+        // The head that declared the indexer (its simple name — §2.3's shadow
+        // rule makes the simple name the identity of a built-in head), so the
+        // report can name it.
+        std::string_view builtinIndexerHead;
         // R39 / §11.2: also remember the PropertySymbol (and, for interface
         // members, the declaring interface) so the implementing property's TYPE
         // can be checked against the interface's — return/property types must
@@ -10635,6 +10772,19 @@ void Resolver::checkAbstractImplementations() {
             // #6129: the substitution this visit's instantiation induces
             // (`: I<int>` -> {T -> int}), applied to the ELEMENT type compare.
             SubstMap subst;
+            // fix #10639 (§12.5 / §23.4 / stdlib §4.1 / §4.2, v0.362): the
+            // BUILT-IN COLLECTION head's indexer obligation. A built-in head
+            // has NO user declaration, so there is no `ips` and no `iface`
+            // for it: `builtinHead` names the head, and the index parameter
+            // list is the one the stdlib declares (ONE parameter, of type
+            // `int`) rather than one read off a `PropertySymbol`.
+            std::string_view builtinHead;
+            // The head's index parameter COUNT (1 for every collection head)
+            // and whether that head's indexer is READ-WRITE — the two facts
+            // the obligation loop reads off the `PropertySymbol` in the
+            // user-declared shape.
+            std::size_t builtinIndexParams = 0;
+            bool builtinNeedsSetter = false;
         };
         // #6130 / §11.2: one property obligation per (generic interface,
         // instantiation) visit. `ifaceProps` is keyed by name and records no
@@ -11060,6 +11210,20 @@ void Resolver::checkAbstractImplementations() {
                     }
                     for (std::string_view pn : surf.properties)
                         builtinAbstractPropertyNames.insert(pn);
+                    // fix #10639 (§12.5 / §14.2 rule 1 / §23.4 / stdlib §4.1
+                    // / §4.2, v0.362): the head's INDEXER obligation. An
+                    // indexer is anonymous (§23.4), so it has no name for the
+                    // name-only sets above — it is carried by its index
+                    // parameter list, and the obligation loop below matches a
+                    // candidate indexer against it. The STRONGEST shape wins
+                    // when several listed heads declare one (see
+                    // `builtinIndexerParams`' declaration comment).
+                    if (surf.indexerParams) {
+                        builtinIndexerParams = surf.indexerParams;
+                        builtinIndexerHead = namedTypeSimpleName(br);
+                        if (surf.indexerNeedsSetter)
+                            builtinIndexerNeedsSetter = true;
+                    }
                     continue;
                 }
                 for (const auto& [nm, ar] : surf.methods) {
@@ -11130,6 +11294,26 @@ void Resolver::checkAbstractImplementations() {
                 if (!seen.insert(key).second) continue;
                 frontier.push_back(FrontierNode{b, std::move(bSubst)});
             }
+        }
+        // fix #10639 (§12.5 / §14.2 rule 1 / §23.4 / stdlib §4.1 / §4.2,
+        // v0.362): the BUILT-IN COLLECTION head's INDEXER obligation enters
+        // the indexer obligation loop below, which matches a candidate indexer
+        // on `t` (or its base-class chain) against the obligation's index
+        // parameter list. The obligation is pushed HERE — after the BFS, so
+        // ONE entry covers every listed head — and with the head's NAME, so
+        // the report can name it.
+        //
+        // The obligation is a §12.5 one, so it is EXCUSED for an abstract /
+        // `closed` class (`witnessOnly`, the same bar the method and property
+        // obligation loops above read): an abstract class need not implement
+        // every obligation (§12.5, §11.7), and the concrete subclass is
+        // checked on its own.
+        if (builtinIndexerParams && !witnessOnly && !isEnum) {
+            ifaceIndexerObligations.push_back(
+                IfaceIndexerObligation{/*ips=*/nullptr, /*iface=*/nullptr,
+                                       /*subst=*/{}, builtinIndexerHead,
+                                       builtinIndexerParams,
+                                       builtinIndexerNeedsSetter});
         }
         // fix #5048 / #5095 (§9.1 / §14.2 clause 2 / §12.5, v0.307): inject
         // the synthesized `Equals(T)` for the one obligation it witnesses —
@@ -12597,21 +12781,39 @@ void Resolver::checkAbstractImplementations() {
 
         for (auto& obl : ifaceIndexerObligations) {
             PropertySymbol* ips = obl.ips;
+            // fix #10639 (§12.5 / §23.4 / stdlib §4.1 / §4.2, v0.362): the
+            // BUILT-IN COLLECTION head's indexer obligation. A built-in head
+            // has no user declaration, so there is no `ips` (and no `iface`)
+            // to read the obligation's index parameter list off — the
+            // obligation carries it (`builtinIndexParams` /
+            // `builtinNeedsSetter`), and the head's name (`builtinHead`) names
+            // it in the report.
+            const bool builtinObligation = !obl.builtinHead.empty();
             // SEAM-ACCESSOR: fix #2414/#2529 (family of #3152): `ifaceParamCount`/`ifaceParamTy`
             // (the comment above names them) already fall back to
             // `ips->indexerParams` (reconstructed ParameterSymbols) when `ipd` is
             // null.
-            auto* ipd = dynamic_cast<const ast::PropertyDecl*>(ips->decl);
+            auto* ipd = ips ? dynamic_cast<const ast::PropertyDecl*>(ips->decl)
+                             : nullptr;
+
+            // The index parameter type the built-in collection heads declare:
+            // stdlib §4.1 / §4.2 spell every one of them `property [i: int]:
+            // T;` — ONE parameter, of type `int`.
+            TypeRef builtinIntTy;
+            builtinIntTy.kind = TypeRef::Kind::Primitive;
+            builtinIntTy.primitive = PrimitiveType::Int;
 
             // #2529: count/type of the interface indexer's parameter list,
             // local or imported — mirrors the candidate-side `candParamCount`
             // /`candParamTy` fallbacks already present in this loop (#2449).
             auto ifaceParamCount = [&]() -> std::size_t {
+                if (builtinObligation) return obl.builtinIndexParams;
                 if (ipd) return ipd->indexerParams.size();
                 return ips->indexerParams.size();
             };
             const std::size_t nparams = ifaceParamCount();
             auto ifaceParamTy = [&](std::size_t k) -> TypeRef* {
+                if (builtinObligation) return k == 0 ? &builtinIntTy : nullptr;
                 if (ipd) {
                     return (k < ipd->indexerParams.size() &&
                             ipd->indexerParams[k].type)
@@ -12631,6 +12833,7 @@ void Resolver::checkAbstractImplementations() {
             // (#2400), the same one codegen's `declareImportedIndexerSetters`
             // gate uses to reserve a setter itable slot.
             auto ifaceHasSetter = [&]() -> bool {
+                if (builtinObligation) return obl.builtinNeedsSetter;
                 if (ipd) return propertyDeclHasSetter(ipd);
                 return ctx_.importedPropertyHasSetter(ips);
             };
@@ -12726,6 +12929,14 @@ void Resolver::checkAbstractImplementations() {
             // members then its base-class chain, gated on wireability — see
             // the block comment above.
             PropertySymbol* candidate = nullptr;
+            // fix #10639 (§12.5 / §11.2 / §23.4, v0.362): a BUILT-IN head's
+            // indexer obligation is an INTERFACE-shaped one (the head IS an
+            // interface), so the candidate indexer must be `public` (§11.2) —
+            // but the built-in shape has no `iface` TypeSymbol to read the
+            // kind off, so the flag is set from the shape itself.
+            const bool obligationIsInterface =
+                builtinObligation ||
+                (obl.iface && obl.iface->kind == ast::TypeDeclKind::Interface);
             for (TypeSymbol* cur = t; cur && !candidate;) {
                 for (Symbol* m : cur->members) {
                     auto* cps = dynamic_cast<PropertySymbol*>(m);
@@ -12733,8 +12944,7 @@ void Resolver::checkAbstractImplementations() {
                     // fix #9794 (§11.2, §14.2, v0.360): a non-public indexer
                     // is not an interface witness (a class-ancestor abstract
                     // obligation, §12.5, is unaffected).
-                    if (obl.iface->kind == ast::TypeDeclKind::Interface &&
-                        !memberIsPublic(cps)) {
+                    if (obligationIsInterface && !memberIsPublic(cps)) {
                         continue;
                     }
                     bool isStaticIdx = false;
@@ -12786,11 +12996,26 @@ void Resolver::checkAbstractImplementations() {
             // "does not implement inherited abstract member", the same
             // family the method/property loop above uses), so branch on
             // which kind of type declared the obligation.
-            const bool obligationIsInterface =
-                (obl.iface->kind == ast::TypeDeclKind::Interface);
+            //
+            // fix #10639 (§12.5 / stdlib §4.1 / §4.2, v0.362): the BUILT-IN
+            // COLLECTION head's obligation is the THIRD shape, and it reports
+            // through the §12.5 family — the head declares an abstract-member
+            // obligation (§12.5) the conforming class must discharge, and the
+            // diagnostic is the one the method/property obligation loops above
+            // use, with "indexer" standing in for the member name (an indexer
+            // has no name — §23.4).
 
             if (!candidate) {
-                if (obligationIsInterface) {
+                if (builtinObligation) {
+                    // §12.5's own wording for an indexer obligation — the same
+                    // diagnostic the class-ancestor abstract indexer gets.
+                    ctx_.diagnostics().report(
+                        Severity::Error, t->declLoc,
+                        std::string("concrete ") + kindWord + " `" +
+                        std::string(t->name) +
+                        "` does not implement inherited abstract member "
+                        "`indexer` (§12.5)");
+                } else if (obligationIsInterface) {
                     // #2438: no indexer, own or inherited, matches the
                     // obligation's full parameter list — mirrors #489's
                     // "does not implement interface property" message a few
@@ -12849,6 +13074,45 @@ void Resolver::checkAbstractImplementations() {
             // mechanism at all (structural conformance, not inheritance),
             // so nothing else checks it.
             if (!obligationIsInterface) continue;
+
+            // fix #10639 (§12.5 / §11.2 / stdlib §4.1 / §4.2, v0.362): the
+            // BUILT-IN head's obligation stops at the CANDIDATE: §12.5 is a
+            // COMPLETENESS rule ("every concrete subclass must override it"),
+            // so it asks whether the member is there, not whether its ELEMENT
+            // type matches the head's type argument exactly — that is §11.2's
+            // exact-matching question, and the head's own declaration is not
+            // available to compare against (a built-in head has no user
+            // declaration). The element-type compare below therefore needs a
+            // `PropertySymbol` to read the obligation's element type off and
+            // does not run for this shape.
+            if (builtinObligation) {
+                // The ACCESSOR half of the obligation still runs below: a
+                // READ-WRITE head (`IList<T>` / `IOwningList<T>`) requires a
+                // setter (§23.4's accessor rule, the same bar the user-
+                // declared interface arm enforces).
+                if (!ifaceHasSetter()) continue;
+                auto* cpd =
+                    // SEAM-ACCESSOR: fix #10639 (family of #3152): the
+                    // `candidateHasSetter` fallback below already reads
+                    // ctx_.importedPropertyHasSetter(candidate) when `cpd` is
+                    // null, so the AST cast is not the only source of the bit.
+                    dynamic_cast<const ast::PropertyDecl*>(candidate->decl);
+                bool candidateHasSetter =
+                    cpd ? propertyDeclHasSetter(cpd)
+                        : ctx_.importedPropertyHasSetter(candidate);
+                if (!candidateHasSetter) {
+                    ctx_.diagnostics().report(
+                        Severity::Error, t->declLoc,
+                        std::string(kindWord) + " `" + std::string(t->name) +
+                        "` implements interface `" +
+                        std::string(obl.builtinHead) +
+                        "`'s indexer with a getter-only implementation, but "
+                        "the interface's indexer is declared read-write — an "
+                        "implementation of a read-write interface indexer must "
+                        "provide a setter (§11.2 / §23.4)");
+                }
+                continue;
+            }
 
             // #6129 / §11.2 (v0.338): "A read-write member satisfies a read-only
             // interface member of the same name and type" and "Return types must

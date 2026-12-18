@@ -144,20 +144,38 @@ BEZEL_TEST(variant_generic_user_builtin_reject_1935, user_iface_to_transitive_ie
 // interface which extends the builtin `IList<T>`. Both `IList<Dog>` and its
 // builtin super `IEnumerable<Dog>` must be reachable and accepted.
 //
-// `MyList<T>` IMPLEMENTS the built-in head's member it inherits through the
-// user interface: §14.2 rule 1 makes a class that "lists I (or any interface
-// extending I) in its inheritance clause" conform to I, so the §12.5
+// `MyList<T>` IMPLEMENTS the built-in head's member set it inherits through
+// the user interface: §14.2 rule 1 makes a class that "lists I (or any
+// interface extending I) in its inheritance clause" conform to I, so the §12.5
 // obligation the built-in head carries reaches the class through the user
 // interface — exactly as it reaches a class through a user interface that
 // extends a USER interface (the same obligation, the same walk). The row's
-// subject is the ASSIGNABILITY expansion, so the class carries the member and
-// the assignments stay admitted.
+// subject is the ASSIGNABILITY expansion, so the class carries the members
+// and the assignments stay admitted.
+//
+// fix #10639 (§12.5 / §14.2 rule 1 / stdlib §4.1, v0.362): the class now
+// carries the head's WHOLE member set, not just the `GetEnumerator` it
+// inherits from `IEnumerable<T>` (the enumeration half, #10541). The
+// collection family's OWN members are the same §12.5 obligation, reached
+// through the same user-interface hop — the program changed, the row's
+// MEANING did not.
 BEZEL_TEST(variant_generic_user_builtin_reject_1935, user_class_multihop_to_ilist_and_ienumerable_accepted) {
     auto r = parseSemaAll(
         "module M;\n"
         "class Dog end Dog;\n"
         "interface IMyList<T>: IList<T> end IMyList;\n"
         "class MyList<T>: IMyList<T>\n"
+        "  public property Count: int => 0;\n"
+        "  public property IsReadOnly: bool => false;\n"
+        "  public property [i: int]: T\n"
+        "    get => default(T);\n"
+        "    set => do end;\n"
+        "  end;\n"
+        "  public method Add(item: T) end Add;\n"
+        "  public method Clear() end Clear;\n"
+        "  public method Contains(item: T): bool return false; end Contains;\n"
+        "  public method Remove(item: T): bool return false; end Remove;\n"
+        "  public method Insert(index: int, item: T) end Insert;\n"
         "  public method GetEnumerator(): owned IEnumerator<T>\n"
         "    return new Array<T>(0).GetEnumerator();\n"
         "  end GetEnumerator;\n"
