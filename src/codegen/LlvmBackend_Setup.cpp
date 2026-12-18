@@ -75490,10 +75490,37 @@ void Emitter::mintObjectReturnStringRef(llvm::Value* v, const ast::Expr* value,
                 objectStringBorrowAll_.count(declNode) &&
                 !objectStringReleaseEligible_.count(declNode))
                 return;
+            // fix #10773 (§28.9 / §8.6, v0.361): the +1-PRODUCER-initialized
+            // local the escape walk left UNRELEASED. The exclusion reads that
+            // set as "the return TRANSFERS its +1, so no mint is needed" — but
+            // the walk's verdict is not the last word on whether the local's
+            // reference is dropped at scope end. The three RETURNED-BY-NAME
+            // arms (fix #9727 `capturedStringReturnedOwned`, #9754
+            // `capturedStringReturnedEscaping`, #9772
+            // `capturedStringReturnedCellOwned`) arm a scope-end release for
+            // such a local ANYWAY — the #9754 entry slot, the #9727 deferred
+            // content release, the #9772 slot release — and every one of them
+            // makes `returnedStringLocalOwnsPlusOne` answer FALSE (the
+            // reference is released, not transferred), so the `string`-typed
+            // return of the same local MINTS (mint + release = balanced).
+            //
+            // Without this the `Object`-typed return of that local minted
+            // NOTHING while the callee's scope-end release still fired: the
+            // callee freed the very string it handed back, and the caller's
+            // `Object` dangled — the heap-use-after-free of #10773
+            // (`static method Mk(i: int): Object  var s := i.ToString() + "x";
+            // return s;`), which the `string`-typed twin of the same body
+            // does not have.
+            //
+            // The three exclusions are the arms that DO arm a release; a local
+            // none of them covers keeps the transfer the block above reads.
             if (currentFn_ == stringReleaseEligibleFn_ &&
                 stringLocalCandidates_.count(declNode) &&
                 !stringBorrowAll_.count(declNode) &&
-                !stringReleaseEligible_.count(declNode)) {
+                !stringReleaseEligible_.count(declNode) &&
+                !capturedStringReturnedOwned(declNode) &&
+                !capturedStringReturnedEscaping(declNode) &&
+                !capturedStringReturnedCellOwned(declNode)) {
                 LocalDeclInitView view = localDeclInitView(loc->decl);
                 if (view.init && !view.isUsing &&
                     isPlusOneStringProducer(view.init))
