@@ -34467,7 +34467,7 @@ void ExprTC::checkConstructorChainCycles(TypeSymbol* t) {
         if (!cd) continue;
         ctors.push_back({cd});
     }
-    if (ctors.size() < 2) return;
+    if (ctors.empty()) return;
 
     // The constructor `fromCd`'s `this(...)` call binds to under §22.6 —
     // the SAME candidate set codegen's `ctorForArgs` + primary arm select
@@ -34488,10 +34488,23 @@ void ExprTC::checkConstructorChainCycles(TypeSymbol* t) {
         t->hasPositionalFields ? recordPositionalFieldSymbols(t)
                                : std::vector<const Symbol*>();
     auto resolveTarget = [&](const ast::ConstructorDecl* fromCd,
-                             const ast::CallExpr& call)
+                             const ast::CallExpr& call,
+                             int* otherApplicable)
             -> const ast::ConstructorDecl* {
+        // fix #10786 (§12.8, v0.363): `otherApplicable` counts the
+        // candidates OTHER than the containing constructor that the call is
+        // APPLICABLE to — 0 = none, > 0 = at least one, -1 = undecidable
+        // (a shape this ranking does not model, below). The DIRECT
+        // self-chain check below reads it: a `this(...)` chain that reaches
+        // no other constructor of the type reaches the one that contains
+        // it (§12.8), and that is the shape the resolver's arity heuristic
+        // cannot see in a type with a primary constructor.
+        if (otherApplicable) *otherApplicable = 0;
         for (const ast::CallArgument& a : call.args)
-            if (!a.modifier.empty() || a.isDiscard || !a.value) return nullptr;
+            if (!a.modifier.empty() || a.isDiscard || !a.value) {
+                if (otherApplicable) *otherApplicable = -1;
+                return nullptr;
+            }
         const std::size_t nArg = call.args.size();
         struct Cand {
             const ast::ConstructorDecl* decl;  // null = the primary
@@ -34523,14 +34536,20 @@ void ExprTC::checkConstructorChainCycles(TypeSymbol* t) {
             Cand c{od, std::vector<ArgMatch>(nArg, ArgMatch::Exact), false};
             bool ok = true;
             for (std::size_t j = 0; ok && j < od->params.size(); ++j) {
-                if (!od->params[j].modifier.empty()) return nullptr;
+                if (!od->params[j].modifier.empty()) {
+                    if (otherApplicable) *otherApplicable = -1;
+                    return nullptr;
+                }
                 const int ai = j < b.paramToArg.size() ? b.paramToArg[j] : -1;
                 if (ai < 0) { c.fillsDefault = true; continue; }
                 const TypeRef* pt = od->params[j].type
                     ? ctx_.resolvedType(*od->params[j].type) : nullptr;
                 ok = classify(c, ai, pt);
             }
-            if (undecidable) return nullptr;
+            if (undecidable) {
+                if (otherApplicable) *otherApplicable = -1;
+                return nullptr;
+            }
             if (ok) cands.push_back(std::move(c));
         }
         if (!primaryFields.empty() &&
@@ -34552,9 +34571,14 @@ void ExprTC::checkConstructorChainCycles(TypeSymbol* t) {
                                                                ctx_)
                                   : nullptr);
             }
-            if (undecidable) return nullptr;
+            if (undecidable) {
+                if (otherApplicable) *otherApplicable = -1;
+                return nullptr;
+            }
             if (ok) cands.push_back(std::move(c));
         }
+        if (otherApplicable)
+            *otherApplicable = static_cast<int>(cands.size());
         // §22.6: the unique candidate unambiguously better than every other.
         auto better = [&](const Cand& x, const Cand& y) {
             bool strict = false;
@@ -34577,6 +34601,134 @@ void ExprTC::checkConstructorChainCycles(TypeSymbol* t) {
         return nullptr;
     };
 
+    // fix #10786 (§12.8 / §22.10, v0.363): is the chain call APPLICABLE to
+    // the constructor that CONTAINS it? §22.5 must bind it and §5.1/§22.6
+    // must accept every bound argument (after §5.1's constant narrowing).
+    // A shape this predicate does not model — an unresolved argument or
+    // parameter type, a modifier on a formal, a `ref`/`out` argument — is
+    // NOT applicable: an unprovable edge can only hide a chain, never
+    // invent one.
+    auto selfApplicable = [&](const ast::ConstructorDecl* cd,
+                               const ast::CallExpr& call) -> bool {
+        for (const ast::CallArgument& a : call.args)
+            if (!a.modifier.empty() || a.isDiscard || !a.value) return false;
+        const BindResult b = bindArgsToParams(cd->params, call.args,
+                                              call.span.begin,
+                                              std::string(), false);
+        if (!b.ok) return false;
+        for (std::size_t j = 0; j < cd->params.size(); ++j) {
+            if (!cd->params[j].modifier.empty()) return false;
+            const int ai = j < b.paramToArg.size() ? b.paramToArg[j] : -1;
+            if (ai < 0) continue;  // a defaulted slot: nothing to check
+            const ast::Expr* av = call.args[static_cast<std::size_t>(ai)].value.get();
+            if (!av) return false;
+            const TypeRef* at = ctx_.exprType(*av);
+            const TypeRef* pt = cd->params[j].type
+                ? ctx_.resolvedType(*cd->params[j].type) : nullptr;
+            if (!at || !pt) return false;  // unresolved → not provable
+            const TypeRef* nat = narrowIntConstantToTarget(av,
+                                        const_cast<TypeRef*>(at),
+                                        const_cast<TypeRef*>(pt));
+            if (classifyArg(nat, pt) == ArgMatch::NotApplicable) return false;
+        }
+        return true;
+    };
+
+    // fix #10786 (§12.8 / §22.10, v0.363): the DIRECT self-chain in a type
+    // that HAS a primary constructor.
+    //
+    // §12.8 (v0.363): "`this(...)` chains to another constructor in the
+    // same type, and the chain must end: following each constructor's
+    // `this(...)` to the constructor it resolves to (§22.6) — resolved at
+    // the declaration, not per instantiation — must reach a constructor
+    // that does not chain with `this(...)`. A constructor that reaches
+    // itself — directly or through other constructors of the type — is a
+    // compile error at its declaration."
+    //
+    // WHAT WAS MISSING. The resolver's #3793 arity heuristic
+    // (`Resolver::checkTypeConstructorChains`, TypeResolution_Checks.cpp)
+    // reports the DIRECT self-chain for a type WITHOUT a primary
+    // constructor. It cannot report it for a type WITH one: the primary
+    // carries no ConstructorSymbol, so an arity match would read a LEGAL
+    // chain to the primary as a self-chain whenever the arities coincide
+    // (#4999) — and the heuristic therefore EXEMPTS every primary-having
+    // type, class or record, outright.
+    //
+    // So a direct self-chain in a primary-having type reached NO check:
+    // the #3793 heuristic is exempt, the #4791 deferral's domain is the
+    // NAMED chains (`deferredNamedThisChain` returns null for a
+    // primary-having type), and the walk below resolves a chain over
+    // "another constructor" (§12.8), so it can only find a cycle THROUGH
+    // other constructors — never the direct one.
+    //
+    // MEASURED (issue #10786): `record R<T>(X: T)` with the declared body
+    // constructor `constructor(x: int?) this((x ?? 0) + 1000);` compiled
+    // clean, while the SAME chain in `class K<T>` was refused. At the
+    // declaration `int` does not convert to the open `T` (§3.6 rule 2), so
+    // the primary `(X: T)` is not applicable and the chain resolves to the
+    // constructor that contains it.
+    //
+    // The decision is made HERE, where the chain's ARGUMENT types are in
+    // hand: a chain that reaches no other constructor of the type — no
+    // sibling, and not the primary — but does reach the constructor that
+    // contains it is a self-chain, and §12.8 refuses it at its
+    // declaration. The diagnostic is the resolver's own #3793 text (the
+    // same words the class twin gets), so a record and a class read the
+    // same.
+    //
+    // THE DOMAIN is the #3793 arity domain: the chain's argument count
+    // matches the containing constructor's parameter count and NO OTHER
+    // non-static constructor of the type has that count. The resolver's
+    // heuristic owns the same domain for a type WITHOUT a primary, and
+    // `checkChainCallBinding` SKIPS it, so exactly one check reports.
+    if (!primaryFields.empty()) {
+        for (const Node& n : ctors) {
+            const ast::ConstructorDecl* cd = n.decl;
+            if (cd->body.empty() || !cd->body[0]) continue;
+            bool isThis = false;
+            const ast::CallExpr* chain =
+                ast::chainCallOfStmt(*cd->body[0], isThis);
+            if (!chain || !isThis) continue;
+            // A misplaced/duplicated chain call already carries §12.8's own
+            // diagnostic (`Resolver::checkTypeConstructorChains`); do not
+            // pile a second one onto the same constructor.
+            bool wellFormed = true;
+            for (std::size_t i = 1; i < cd->body.size() && wellFormed; ++i) {
+                bool ignored = false;
+                if (cd->body[i] && ast::chainCallOfStmt(*cd->body[i], ignored))
+                    wellFormed = false;
+            }
+            if (!wellFormed) continue;
+            const std::size_t nArgs = chain->args.size();
+            if (nArgs != cd->params.size()) continue;
+            bool siblingSameArity = false;
+            for (const Node& o : ctors) {
+                if (o.decl == cd) continue;
+                if (o.decl->params.size() == nArgs) {
+                    siblingSameArity = true;
+                    break;
+                }
+            }
+            if (siblingSameArity) continue;
+            // No OTHER constructor of the type takes the chain: neither a
+            // sibling nor the primary (§9.1 / §22.10). The chain therefore
+            // reaches the constructor that contains it.
+            int otherApplicable = 0;
+            resolveTarget(cd, *chain, &otherApplicable);
+            if (otherApplicable != 0) continue;  // -1 = undecidable
+            if (!selfApplicable(cd, *chain)) continue;
+            ctx_.diagnostics().report(
+                Severity::Error, chain->span.begin,
+                std::string("`this(...)` constructor chain call in `") +
+                std::string(t->name) +
+                "` chains to the constructor itself; a constructor cannot "
+                "chain to its own constructor (§22.10)");
+        }
+    }
+
+    // The walk needs two constructors to find a cycle THROUGH other
+    // constructors.
+    if (ctors.size() < 2) return;
     for (const Node& n : ctors) {
         const ast::ConstructorDecl* cd = n.decl;
         if (cd->body.empty() || !cd->body[0]) continue;
@@ -34601,7 +34753,7 @@ void ExprTC::checkConstructorChainCycles(TypeSymbol* t) {
         std::vector<const ast::ConstructorDecl*> path{cd};
         bool cyclic = false;
         while (true) {
-            const ast::ConstructorDecl* next = resolveTarget(cur, *curChain);
+            const ast::ConstructorDecl* next = resolveTarget(cur, *curChain, nullptr);
             if (!next) break;
             if (next == cd) { cyclic = true; break; }
             if (std::find(path.begin(), path.end(), next) != path.end())

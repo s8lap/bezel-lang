@@ -153,17 +153,26 @@ BEZEL_TEST(codegen_record_primary_narrowed_arg_10682,
 }
 
 // The same rule over a GENERIC record (§14.1): the record is instantiated at
-// `int`, so its generated primary's parameter is `(X: int)` after
-// substitution, and the declared constructor's `(x: int?)` merely converts.
-// The narrowed argument selects the primary; the null one selects the
-// declared.
+// `int`, so its generated primary's parameter is `(X: int)`, and the declared
+// constructor's `(x: int?)` merely converts. The narrowed argument selects the
+// primary; the null one selects the declared.
+//
+// The primary's formal was `T` here until #10786: a generic record's body
+// constructor cannot chain `this((x ?? 0) + 1000)` to a primary whose formal
+// is the open `T` — at the DECLARATION an `int` does not convert to `T`
+// (§3.6 rule 2), so the chain reaches no constructor of the type but the one
+// that contains it, and §12.8 refuses that self-chain at its declaration.
+// The row keeps its §22.6 subject on the legal twin, whose primary's formal
+// is `int` (so the chain's `int` argument reaches it); a generic record's
+// primary over a substituted `T` is covered by #10786's own legal
+// generic-record chain-to-the-primary row.
 //
 // Pre-fix output: "1007\n1000\n".
 BEZEL_TEST(codegen_record_primary_narrowed_arg_10682,
            narrowed_nullable_arg_on_generic_record_selects_primary_spec_22_6_14_1) {
     auto r = runAot(
         "module App; import System; "
-        "public record R<T>(X: T) "
+        "public record R<T>(X: int) "
         "  public constructor(x: int?) this((x ?? 0) + 1000); end constructor; "
         "end R; "
         "public class Program "
