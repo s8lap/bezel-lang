@@ -10580,6 +10580,11 @@ llvm::Value* Emitter::lowerCall(const ast::CallExpr& call) {
             : slot(s), saved(s) { slot = v; }
         ~CallSiteLocScope() { slot = saved; }
     } callSiteLocScope(callSiteLoc_, call.span.begin);
+    // fix #10612 (§14.2 / §11.1 / §11.2, v0.361): this call's own member is
+    // read at the §14.2 BOUND sema recorded for it, and that bound names the
+    // INSTANTIATION a value receiver's witness is read at (`boundInterface
+    // Witness`). Live for this call's lowering only.
+    IfaceBoundCallScope ifaceBoundCallScope(*this, &call);
     // #9543 lane C (§28.9, v0.361): the `as`-to-a-function-type CALLEE of
     // this call (`(o as F)!(a)`), for the confirmed cast-callee read
     // (LlvmBackend_Layout.cpp); restored for every nested call.
@@ -31684,6 +31689,55 @@ const sema::TypeRef* Emitter::ifaceBoundForDispatch10112(
     return descArgsConcrete(bargs) ? bound : nullptr;
 }
 
+// fix #10612 (§11.1 / §11.2 / §14.2, v0.361): the witness of an interface
+// member over a VALUE receiver, at the INSTANTIATION the member is read at.
+//
+// §14.2 (v0.361): a member of a type parameter's surface is read at the BOUND
+// that establishes it — `where E: IA<string>` reads `IA<string>.Get` — and
+// §11.1 / §11.2 (v0.361): "A generic interface may be listed at two or more
+// instantiations … §11.2's matching rule is applied once per obligation, each
+// under its own instantiation's substitution", so the record's witness for
+// `IA<string>` is the overload that matches `IA<string>.Get` — NOT the one
+// that matches `IA<Item>.Get`.
+//
+// `findInterfaceImpl` reads the interface's parameters through the
+// implementor's FIRST instantiation (the shared `td$I` pick), so a record
+// reaching the interface at TWO instantiations ran the FIRST instantiation's
+// witness for a call read at the SECOND (issue #10612's bound shapes:
+// `where E: IA<string>` over `record R: IA<Item>, IA<string>` printed 3 — the
+// `Item` witness reading the string as an `Item` — where §11.2 requires 403).
+//
+// The INSTANTIATION comes from the BOUND: the call site's own (sema's
+// per-call-site bound table — the source the class path's #5115 / #10112 /
+// #10457 dispatch reads), or, where the call site names none, the receiver's
+// own type parameter's constraint (#10457's reader).
+sema::MethodSymbol* Emitter::boundInterfaceWitness(
+        sema::MethodSymbol* ms, const sema::TypeRef* recvTy,
+        const sema::TypeSymbol* recvDecl) {
+    if (!ms || !ms->parent || !recvDecl || !ifaceBoundCall_) return nullptr;
+    // The bound decides THIS call's own member only: a member REFERENCE
+    // (§27.6) formed inside a call's arguments resolves its own member, and
+    // the enclosing call's bound says nothing about that one.
+    const sema::MethodSymbol* callMs = dynamic_cast<const sema::MethodSymbol*>(
+        ctx_.exprSymbol(*ifaceBoundCall_->callee.get()));
+    if (callMs != ms) return nullptr;
+    std::vector<const sema::TypeRef*> args;
+    // The call site's bound — the instantiation the member was read at.
+    if (const sema::TypeRef* bound =
+                ifaceBoundForDispatch10112(*ifaceBoundCall_, ms)) {
+        args.assign(bound->genericArgs.begin(), bound->genericArgs.end());
+    } else {
+        // No call-site bound: the receiver's own type parameter's constraint
+        // names the instantiation (#10457's reader).
+        args = boundIfaceInstArgs10457(recvTy, ms->parent);
+    }
+    if (args.empty()) return nullptr;
+    // The witness of THAT instantiation (§11.2's matching rule under that
+    // instantiation's substitution). Null when the receiver declares no
+    // witness for it — the caller then keeps `findInterfaceImpl`'s pick.
+    return findInterfaceImplAt(recvDecl, ms, args);
+}
+
 // fix #10457 (§14.2 / §11.1, v0.361): the interface instantiation the
 // receiver's type parameter's BOUND names.
 //
@@ -34247,6 +34301,13 @@ llvm::Value* Emitter::lowerNullCondBuiltinCall(
 
 llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
                                const ast::NullCondMemberExpr& nm) {
+    // fix #10612 (§14.2 / §11.1 / §11.2, v0.361): this call's own member is
+    // read at the §14.2 BOUND sema recorded for it, and that bound names the
+    // INSTANTIATION a value receiver's witness is read at — the `?.` spelling's
+    // own devirtualization (`boundInterfaceWitness`), which §7.5 requires to
+    // resolve the member exactly as the `.` spelling does. Live for this
+    // call's lowering only.
+    IfaceBoundCallScope ifaceBoundCallScope(*this, &call);
     // fix #10256 (§9.7 / §28.3 / §28.9, v0.361): the #4342 flag, captured at
     // THIS call site's entry — exactly as `lowerCallDispatch` captures it
     // (`wasRecordCallResultInitOutermost` there) — so the `?.` spelling's

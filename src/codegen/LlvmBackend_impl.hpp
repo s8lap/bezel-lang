@@ -6237,6 +6237,25 @@ private:
     // pendingIfaceRecvTy_: set immediately before the call, consumed (cleared)
     // at emitMethodCall's entry.
     const ast::CallExpr* pendingMethodCallExpr_ = nullptr;
+    // fix #10612 (§14.2 / §11.1 / §11.2, v0.361): the CALL whose member is
+    // being resolved, so the §14.2 BOUND the member was read at (sema's
+    // per-call-site bound table) can name the INSTANTIATION a value
+    // receiver's witness is read at. Set for the duration of one call's
+    // lowering (`lowerCall`, `lowerNullCondCall`) and restored afterwards; a
+    // member REFERENCE (§27.6) resolves its own member, so the bound is read
+    // only for the call's OWN member (`boundInterfaceWitness`).
+    const ast::CallExpr* ifaceBoundCall_ = nullptr;
+    // The scope that installs it for one call's lowering (the `.` and the
+    // `?.` spellings both use it, so the two cannot drift).
+    struct IfaceBoundCallScope {
+        Emitter& e;
+        const ast::CallExpr* saved;
+        IfaceBoundCallScope(Emitter& em, const ast::CallExpr* call)
+            : e(em), saved(em.ifaceBoundCall_) { e.ifaceBoundCall_ = call; }
+        ~IfaceBoundCallScope() { e.ifaceBoundCall_ = saved; }
+        IfaceBoundCallScope(const IfaceBoundCallScope&) = delete;
+        IfaceBoundCallScope& operator=(const IfaceBoundCallScope&) = delete;
+    };
     // fix #6779: see the definition in LlvmBackend_Calls2.cpp.
     bool rejectNonIntPlaceholderTypeArg6779(
         const sema::MethodSymbol* ms, const std::vector<llvm::Value*>& args,
@@ -13654,6 +13673,10 @@ private:
     // Returns null when the member is not an interface member, when the
     // receiver's concrete type is not a value kind, or when the type declares
     // no witness.
+    //
+    // fix #10612 (§11.1 / §11.2 / §14.2, v0.361): the witness is read at the
+    // INSTANTIATION the member is read at — `boundInterfaceWitness` — and the
+    // shared pick (`findInterfaceImpl`) is kept for every other shape.
     sema::MethodSymbol* valueReceiverWitness(sema::MethodSymbol* ms,
                                              const sema::TypeRef* recvTy) {
         if (!ms || !ms->parent ||
@@ -13668,8 +13691,26 @@ private:
             k != ast::TypeDeclKind::Choice &&
             k != ast::TypeDeclKind::Enum)
             return nullptr;
+        // fix #10612 (§11.1 / §11.2 / §14.2, v0.361): §14.2 reads a type
+        // parameter's member at the BOUND that establishes it, and §11.1 /
+        // §11.2 give each instantiation of a generic interface its own
+        // obligation and its own witness — so a record reaching the interface
+        // at TWO instantiations must run the SECOND instantiation's witness
+        // for a call read at the second one (the shared pick reads the
+        // interface's parameters through the FIRST instantiation).
+        if (sema::MethodSymbol* at =
+                boundInterfaceWitness(ms, recvTy, concrete->declaration))
+            return at;
         return findInterfaceImpl(concrete->declaration, ms);
     }
+
+    // fix #10612 (§11.1 / §11.2 / §14.2, v0.361): the witness of an interface
+    // member over a VALUE receiver, at the INSTANTIATION the member is read
+    // at. Defined in LlvmBackend_Calls2.cpp (it reads sema's per-call-site
+    // bound table).
+    sema::MethodSymbol* boundInterfaceWitness(sema::MethodSymbol* ms,
+                                               const sema::TypeRef* recvTy,
+                                               const sema::TypeSymbol* recvDecl);
 
     // fix #5115 (§11.1 / §11.2, v0.313): the class method witnessing interface
     // method `iface` at ONE instantiation of its generic interface — `args`

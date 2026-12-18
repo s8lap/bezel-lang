@@ -82189,6 +82189,17 @@ void Emitter::setupBoxDescriptors() {
 
         // Build itab$box$C$I for each interface I that this record implements.
         std::vector<llvm::Constant*> itmapElems;
+        // fix #10612 (§11.1 / §11.2, v0.361): the CONCRETE instantiations of
+        // the generic interfaces this record implements — `record R: IA<Item>,
+        // IA<string>` reaches IA at TWO arguments, each with its own witness
+        // (§11.1) — the per-instantiation itabs below. The ITAB-level
+        // predicate (`itabRelaxed`) is the one the class path uses
+        // (fix #10561, §12.7): a function-typed argument is concrete for the
+        // itab even though the runtime descriptor collapses it (§12.7).
+        std::vector<std::pair<const sema::TypeSymbol*,
+                              std::vector<const sema::TypeRef*>>>
+            boxInsts = collectConcreteGenericBaseInsts(
+                ts, nullptr, /*itabRelaxed=*/true);
         for (const sema::TypeSymbol* iface : supers) {
             if (iface->kind != ast::TypeDeclKind::Interface) continue;
 
@@ -82266,10 +82277,22 @@ void Emitter::setupBoxDescriptors() {
                 return thunk;
             };
 
-            std::vector<llvm::Constant*> itabElems;
-            for (sema::MethodSymbol* im : ifaceMethods) {
+            // fix #10612 (§11.1 / §11.2, v0.361): the METHOD slot of the box
+            // itable for interface method `im` — the box thunk over the
+            // record's OWN witness `impl` (§8.6's box receiver: the thunk
+            // adapts the box pointer to the record pointer). `suffix` tells
+            // the PER-INSTANTIATION itab's thunk from the shared one: the
+            // same witness may serve several instantiations, and two
+            // instantiations of one interface may need two different
+            // witnesses (§11.1: "A generic interface may be listed at two or
+            // more instantiations … §11.2's matching rule is applied once
+            // per obligation, each under its own instantiation's
+            // substitution").
+            auto boxMethodSlot = [&](sema::MethodSymbol* im,
+                                     sema::MethodSymbol* impl,
+                                     const std::string& suffix)
+                -> llvm::Constant* {
                 llvm::Constant* fp = llvm::ConstantPointerNull::get(ptrTy());
-                sema::MethodSymbol* impl = findInterfaceImpl(ts, im);
                 // fix #6015 (§9.2 / §14.2, v0.338): an interface member
                 // spelled as one of `Object`'s virtual members is witnessed
                 // by the member filling that `Object` slot. For `Equals` that
@@ -82303,8 +82326,8 @@ void Emitter::setupBoxDescriptors() {
                         }
                     }
                     if (!impl) {
-                        itabElems.push_back(objectSlotForwarder(slot));
-                        continue;
+                        return llvm::cast<llvm::Constant>(
+                            objectSlotForwarder(slot));
                     }
                 }
                 if (impl) {
@@ -82349,7 +82372,7 @@ void Emitter::setupBoxDescriptors() {
                         auto* thunk = llvm::Function::Create(
                             thunkFnTy, llvm::Function::InternalLinkage,
                             "bz$boxthunk$" + std::string(ts->name) + "$" +
-                                std::string(im->name),
+                                std::string(im->name) + suffix,
                             module_.get());
                         auto* bb = llvm::BasicBlock::Create(llvm_, "entry",
                                                             thunk);
@@ -82395,7 +82418,17 @@ void Emitter::setupBoxDescriptors() {
                     fp = boxRecordIEquatableEqualsThunk(
                         ts, "bz$boxieq$" + std::string(ts->name));
                 }
-                itabElems.push_back(fp);
+                return fp;
+            };
+            std::vector<llvm::Constant*> itabElems;
+            // The witness the SHARED itable holds per interface method — the
+            // pick the per-instantiation itable below starts from (and the one
+            // it keeps where an instantiation has no witness of its own).
+            std::vector<sema::MethodSymbol*> sharedImpls;
+            for (sema::MethodSymbol* im : ifaceMethods) {
+                sema::MethodSymbol* impl = findInterfaceImpl(ts, im);
+                sharedImpls.push_back(impl);
+                itabElems.push_back(boxMethodSlot(im, impl, ""));
             }
             // §24 (#477 B7): append null slots for interface events. Records
             // cannot declare or back interface events; the slots must be present
@@ -82534,6 +82567,81 @@ void Emitter::setupBoxDescriptors() {
                 llvm::ConstantArray::get(itabArrTy, itabElems),
                 "itab$box$" + std::string(ts->name) + "$" +
                     std::string(iface->name));
+
+            // fix #10612 (§11.1 / §11.2, v0.361): a RECORD implementing a
+            // generic interface at TWO OR MORE instantiations (`record R:
+            // IA<Item>, IA<string>`) has a DIFFERENT witness per
+            // instantiation — §11.1: "A generic interface may be listed at two
+            // or more instantiations … §11.2's matching rule is applied once
+            // per obligation, each under its own instantiation's
+            // substitution" — but the single itab above holds ONE witness per
+            // method, so a call through the SECOND instantiation ran the
+            // FIRST one's witness (issue #10612: `b.Get("abcd")` through
+            // `IA<string>` answered 3 — the `Item` witness reading the string
+            // as an `Item` — where §11.2 requires 403).
+            //
+            // The CLASS path already answers this (fix #5115 / #10561,
+            // §11.1 / §11.2, v0.313 / v0.361): one itab per instantiation,
+            // keyed in the itmap by that instantiation's ITAB KEY
+            // (ifaceInstItabKey, LinkOnceODR so the importer and the exporter
+            // agree on one address), placed BEFORE the shared td$I entry. The
+            // dispatch site asks for the instantiation's key first and falls
+            // back to the shared entry (bz_itable_lookup_inst), so a
+            // single-instantiation implementor is unaffected. The box itmap
+            // now carries the same per-instantiation entries, so a call
+            // through `IA<string>` reaches the `IA<string>` witness.
+            if (!iface->genericParams.empty() && !ifaceMethods.empty()) {
+                std::vector<std::pair<llvm::GlobalVariable*,
+                                      std::vector<const sema::TypeRef*>>>
+                    insts;
+                std::unordered_set<llvm::GlobalVariable*> seenInst;
+                for (auto& [bsym, bargs] : boxInsts) {
+                    if (bsym != iface) continue;
+                    llvm::GlobalVariable* instKey =
+                        ifaceInstItabKey(iface, bargs);
+                    if (!instKey) continue;
+                    if (seenInst.insert(instKey).second)
+                        insts.emplace_back(instKey, bargs);
+                }
+                // One instantiation alone keeps the shared itab: the shared
+                // pick IS that instantiation's witness then (§11.2's matching
+                // rule has one obligation to satisfy). Two or more need one
+                // table each.
+                if (insts.size() >= 2) {
+                    unsigned instIdx = 0;
+                    for (auto& [instKey, bargs] : insts) {
+                        // The event / property / owner-kind slots are the
+                        // shared ones (they do not depend on the
+                        // instantiation); only the METHOD slots differ.
+                        std::vector<llvm::Constant*> instElems = itabElems;
+                        for (std::size_t mi = 0; mi < ifaceMethods.size();
+                             ++mi) {
+                            sema::MethodSymbol* im = ifaceMethods[mi];
+                            // §9.2's `Object` slots are the kind's own, not
+                            // the instantiation's — the shared slot stands.
+                            if (objectSlotSpelling(im)) continue;
+                            sema::MethodSymbol* impl =
+                                findInterfaceImplAt(ts, im, bargs);
+                            if (!impl) continue;   // keep the shared pick
+                            if (impl == sharedImpls[mi]) continue;  // same one
+                            instElems[mi] = boxMethodSlot(
+                                im, impl, "$inst" + std::to_string(instIdx));
+                        }
+                        auto* instGV = new llvm::GlobalVariable(
+                            *module_, itabArrTy, /*isConstant=*/true,
+                            llvm::GlobalValue::InternalLinkage,
+                            llvm::ConstantArray::get(itabArrTy, instElems),
+                            "itab$box$" + std::string(ts->name) + "$" +
+                                std::string(iface->name) + "$inst" +
+                                std::to_string(instIdx));
+                        itmapElems.push_back(instKey);
+                        itmapElems.push_back(
+                            llvm::ConstantExpr::getPointerCast(instGV,
+                                                               ptrTy()));
+                        ++instIdx;
+                    }
+                }
+            }
 
             auto dit2 = descArray_.find(iface);
             if (dit2 != descArray_.end()) {
