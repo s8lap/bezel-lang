@@ -9548,9 +9548,199 @@ void Emitter::storePrimaryCtorPositionalArgs(
                           genericSubstSemaTy_ = posSemaTy;
                           const sema::TypeRef* fldTy =
                               recordMemberTypeResolved(fs);
+                          // fix #10739 (§22.10 / §15.4 / §15.1, v0.361): an
+                          // INLINE-ARRAY positional parameter (`class C(a:
+                          // [2]int)`) receiving a COLLECTION LITERAL. §15.4:
+                          // "A collection literal has no standalone type. It is
+                          // well-typed only in a context that provides the
+                          // target type" — the primary-constructor
+                          // parameter's declared type IS that target (§22.10
+                          // / §15.4), and §15.1 makes `[N]T` a VALUE type: the
+                          // aggregate is built IN PLACE (a stack alloca,
+                          // element by element, loaded BY VALUE), which is a
+                          // DIFFERENT conversion from the heap-collection one
+                          // the shared materializer performs.
+                          //
+                          // WITHOUT this arm the materializer DECLINED the
+                          // inline-array target (it makes a `ptr` to a heap
+                          // collection), the value came back NULL, the store
+                          // was skipped, and the captured field kept its
+                          // calloc ZERO: a `[2]int` parameter read back 0
+                          // (`n=0` where `n=19900` is correct) and a `[2]string`
+                          // one read back a NULL string — a SEGV on
+                          // `a[0].Length` (measured on r30-c1 @ 2f3a2429b;
+                          // issue #10739).
+                          //
+                          // The construction is the EXPLICIT-argument arm's
+                          // own (`buildOrderedArgs`, #1382) and the
+                          // field-initializer arm's own (`emitOwnFieldInit`):
+                          // the `[N x T]` aggregate is zeroed FIRST, then one
+                          // store per element, the loop bounded by the DECLARED
+                          // extent, and the aggregate is loaded BY VALUE. The
+                          // element conversion is that pair's own
+                          // (`coerceArrayElementToElementType`, §5.1, and
+                          // `coerceToNullableSlot`, §7.2 / §15.1), and an
+                          // element of INTERFACE type is boxed (§8.6) the way
+                          // the field-initializer arm boxes it (#4317 / #4427).
+                          //
+                          // The aggregate's LLVM type is the FIELD SLOT's own
+                          // (`st`'s element type), not `lowerTypeRef`'s
+                          // reading of the declared type: the store below
+                          // writes into that slot, so the two must agree
+                          // exactly — a generic instantiation's slot is laid
+                          // out under the NEW type's substitution, which is
+                          // the substitution installed above (`posSubst`).
+                          const bool inlineArrayTarget =
+                              fldTy &&
+                              fldTy->kind ==
+                                  sema::TypeRef::Kind::InlineArray &&
+                              !argLit->isDict;
+                          if (inlineArrayTarget) {
+                              llvm::Type* slotTy =
+                                  st->getElementType(idxIt->second);
+                              if (auto* aty =
+                                      llvm::dyn_cast<llvm::ArrayType>(
+                                          slotTy)) {
+                                  llvm::AllocaInst* aslot = entryAlloca(aty);
+                                  // fix #10739 follow-up (review rev-m48;
+                                  // §14.1 / §22.4 / §22.10, v0.361): the
+                                  // literal's ELEMENTS are the CALLER'S
+                                  // expressions — an enclosing-scope
+                                  // expression, the #597 rule the argument
+                                  // arm above follows ("a positional
+                                  // primary-ctor argument is an
+                                  // enclosing-scope expression — lower it
+                                  // under the outer substitution") and the
+                                  // rule the EXPLICIT-constructor arm's own
+                                  // lowering follows. They must therefore be
+                                  // lowered under the OUTER substitution, NOT
+                                  // under the NEW type's (`posSubst`,
+                                  // installed above to resolve the FIELD's
+                                  // own type): under `posSubst` a generic call
+                                  // inside the literal — `new C<U>([Id<U>(x),
+                                  // Id(y)])` in a GENERIC caller — lowered
+                                  // against the wrong instantiation and
+                                  // bezelc died with "IR verification failed"
+                                  // (a compile-time ICE the base did not
+                                  // have: the base dropped the literal whole,
+                                  // so the element expressions were never
+                                  // lowered at all). The new type's
+                                  // substitution is restored right after the
+                                  // element loop, so the field-type coercion
+                                  // and the store into the field slot below
+                                  // still run under it.
+                                  auto savedPosSubst = genericSubst_;
+                                  auto savedPosSemaTy = genericSubstSemaTy_;
+                                  genericSubst_ = outerSubstNow;
+                                  genericSubstSemaTy_ = outerSemaNow;
+                                  // §15.4 requires the literal to carry
+                                  // EXACTLY N elements, but sema checks that
+                                  // only at the local-declaration position, so
+                                  // a SHORTER literal can still reach here —
+                                  // its tail then holds the zero default,
+                                  // exactly as the sibling arms' zeroed slot
+                                  // holds it (#1382).
+                                  builder_.CreateStore(
+                                      llvm::ConstantAggregateZero::get(aty),
+                                      aslot);
+                                  llvm::Type* elTy = aty->getElementType();
+                                  // The loop is bounded by the declared
+                                  // extent, so an OVER-long literal cannot
+                                  // write past the aggregate (the
+                                  // explicit-argument arm's own bound,
+                                  // #1382).
+                                  for (std::size_t k = 0;
+                                       k < argLit->elements.size() &&
+                                       k < aty->getNumElements(); ++k) {
+                                      if (!argLit->elements[k]) continue;
+                                      llvm::Value* ev =
+                                          lowerCollectionElementAtTargetType(
+                                              *argLit->elements[k],
+                                              fldTy->arrayElement);
+                                      if (!ev) {
+                                          // §3.2 / §15.1 / §17.11: a
+                                          // UNIT-typed element is not a
+                                          // lowering failure — `lowerExpr`
+                                          // returns null for it (#3421's
+                                          // convention). The shared
+                                          // unit-typed-element decision
+                                          // (#3712) answers it.
+                                          ev =
+                                              lowerCollectionLiteralElementOrUnitNull(
+                                                  *argLit->elements[k], elTy);
+                                      }
+                                      if (!ev) {
+                                          // #1386: ICE — lowerExpr returned
+                                          // null for an inline-array element
+                                          // of a primary-constructor
+                                          // argument; the expression kind is
+                                          // not yet handled by codegen.
+                                          ctx_.diagnostics().report(
+                                              Severity::Error,
+                                              argLit->elements[k]->span.begin,
+                                              "internal: lowerExpr returned "
+                                              "null for inline-array element "
+                                              "in a primary-constructor "
+                                              "argument — #1386");
+                                          continue;
+                                      }
+                                      // fix #10761 (§5.1 / §15.4 / §15.1,
+                                      // v0.361): the ONE element conversion
+                                      // (see lowerLocalDecl's inline-array
+                                      // literal arm, #10620).
+                                      ev = coerceArrayElementToElementType(
+                                          ev, fldTy->arrayElement,
+                                          argLit->elements[k].get());
+                                      if (ev->getType() != elTy &&
+                                          ev->getType()->isIntegerTy() &&
+                                          elTy->isIntegerTy()) {
+                                          unsigned eb =
+                                              ev->getType()->getIntegerBitWidth();
+                                          unsigned db =
+                                              elTy->getIntegerBitWidth();
+                                          ev = db > eb
+                                                   ? builder_.CreateSExt(ev, elTy)
+                                                   : builder_.CreateTrunc(ev, elTy);
+                                      }
+                                      // §8.6: a VALUE-typed element stored
+                                      // where an INTERFACE is expected is
+                                      // boxed — the field-initializer arm's
+                                      // own conversion (#4317 / #4427). A
+                                      // no-op for a CLASS element (already a
+                                      // bare pointer) and for any
+                                      // non-Object/interface element type.
+                                      ev = boxForTarget(
+                                          ev, fldTy->arrayElement,
+                                          argLit->elements[k].get());
+                                      // §15.1: an element of NULLABLE-VALUE
+                                      // type (`[3]int?`) occupies the tagged
+                                      // `{hasValue, T}` slot, so the element
+                                      // is wrapped into it — the sibling
+                                      // arms' own conversion (#1382).
+                                      builder_.CreateStore(
+                                          coerceToNullableSlot(elTy, ev),
+                                          builder_.CreateGEP(
+                                              aty, aslot,
+                                              {builder_.getInt32(0),
+                                               builder_.getInt32(
+                                                   static_cast<unsigned>(k))}));
+                                  }
+                                  // The new type's substitution is back in
+                                  // place for the load and for the
+                                  // field-type coercion + store that follow.
+                                  genericSubst_ = savedPosSubst;
+                                  genericSubstSemaTy_ = savedPosSemaTy;
+                                  v = builder_.CreateLoad(aty, aslot);
+                              }
+                              // An extent that is neither an AST literal nor
+                              // a folded `arraySizeValue >= 0` lowers to the
+                              // bare `i32` placeholder, not an array — the
+                              // slot then keeps its zero default, the same
+                              // posture #4514's own decline takes.
+                          }
                           genericSubst_ = std::move(outerSubstNow);
                           genericSubstSemaTy_ = std::move(outerSemaNow);
-                          if (fldTy)
+                          if (!inlineArrayTarget && fldTy)
                               v = materializeCollectionLiteralForArg(argLit,
                                                                      fldTy);
                           // An `owned` parameter's field takes the collection
@@ -9559,7 +9749,11 @@ void Emitter::storePrimaryCtorPositionalArgs(
                           // literal is an unbound owned temporary, disposed
                           // once at scope exit (§28.3), mirroring the
                           // borrow-parameter literal arm of buildOrderedArgs.
-                          if (v && fldTy &&
+                          // An INLINE-ARRAY target is a §15.1 VALUE type with
+                          // no allocation to release, so it has no temp to
+                          // dispose either (the #10214 rule, stated for the
+                          // omitted-default arm).
+                          if (v && fldTy && !inlineArrayTarget &&
                               !(fs->posParam &&
                                 fs->posParam->modifier == "owned") &&
                               !disposeStack_.empty()) {
