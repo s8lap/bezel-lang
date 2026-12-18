@@ -1,0 +1,298 @@
+#pragma once
+
+// The DECLARATION-LESS built-in interfaces' DECLARED MEMBERS — the standard
+// library's own declarations, transcribed ONCE, and read by BOTH walks that
+// ask the question "what members must a type that lists this head declare?".
+//
+// fix #10718 (spec §12.5 / §14.2 rule 1 / §11.2, stdlib §2.10 / §2.14 /
+// §2.15 / §2.18 / §4.1 / §4.2 / §4.12 / §4.13 / §5 / §6.5, v0.363): the
+// tables used to live in sema/TypeResolution_Checks.cpp, where only the §14.2
+// BOUND walk could read them — so §12.5's completeness set, which asks the
+// same question at the DECLARATION, had no member list to read, and collected
+// NO obligation for a built-in head outside the enumeration and collection
+// families (whose members the §12.5 site spelled out AGAIN, by hand, in
+// `builtinInterfaceAbstractSurface`). Two tables for one standard library is
+// the shape the house's own rules forbid ("a hand-maintained SECOND mirror of
+// the standard library is not acceptable" — the ruling behind
+// `scripts/check_builtin_declared_params.py`), so the ONE table moves HERE,
+// and §12.5 reads it.
+//
+// The house's precedent for a shared built-in table is
+// sema/BuiltinInterfaceAncestors.hpp (the built-in collection-to-interface
+// relation), which the same reasoning produced.
+//
+// WHAT THE TABLES HOLD. `kBuiltinInterfaceExtensionEdges` is the standard
+// library's own declaration of what each built-in interface EXTENDS (stdlib
+// §4.1 / §4.2 / §4.12 / §4.13 / §5), and `kBuiltinIfaceMembers` is the
+// standard library's own declaration of the MEMBERS each built-in interface
+// declares. Every row is transcribed from the standard library document's own
+// listing; nothing here is inferred, and the §-citation on each row is the
+// section that declares it.
+
+#include <array>
+#include <string_view>
+#include <unordered_set>
+#include <vector>
+
+#include "common/BuiltinRegistry.hpp"  // builtinDisposalFamilyParent — the §2.10 disposal edges
+#include "sema/TypeRef.hpp"
+
+namespace bezel::sema {
+
+// fix #10467 / #10466 (spec §14.2 *Interface conformance* rules 1-4 and 7,
+// stdlib §4.1 / §4.2 / §4.12 / §5 / §2.10, v0.361): the BUILT-IN INTERFACE
+// EXTENSION EDGES — the STANDARD LIBRARY's own declarations of what each
+// built-in interface extends.
+//
+// §14.2 rule 1 admits a class that "lists I (or any interface extending I) in
+// its inheritance clause"; rule 2 says the same of a record and rule 3 of an
+// interface. So a candidate that lists `IList<int>` conforms to
+// `IEnumerable<int>` — `IList<T>` extends `IReadOnlyList<T>` and
+// `ICollection<T>`, which extend `IReadOnlyCollection<T>`, which extends
+// `IEnumerable<T>` (stdlib §4.1 and §4.12) — and a candidate that lists
+// `IAsyncDisposable` conforms to `IDisposable` (stdlib §2.10).
+//
+// THE `IDisposable` HALF IS NOT SPELLED HERE. `common::kBuiltinDisposalFamilyHeads`
+// (src/common/BuiltinRegistry.cpp) already tabulates it — the family of the
+// built-in interfaces that extend `IDisposable` directly or transitively
+// (stdlib §2.10) — and `common::builtinDisposalFamilyParent` is read by the
+// closure below, so the disposal edges are stated ONCE. This table holds the
+// edges that table does not.
+//
+// THE EDGES, AS THE STANDARD LIBRARY DECLARES THEM (v0.361):
+//
+//   interface                     extends                      stdlib
+//   ----------------------------- ---------------------------- --------
+//   IReadOnlyCollection<out T>    IEnumerable<T>               §4.1
+//   IReadOnlyList<out T>          IReadOnlyCollection<T>       §4.1
+//   ICollection<T>                IReadOnlyCollection<T>       §4.1
+//   IList<T>                      IReadOnlyList<T>             §4.1
+//   IList<T>                      ICollection<T>               §4.1
+//   IOwningCollection<T>          IReadOnlyCollection<T>       §4.2
+//   IOwningList<T>                IReadOnlyList<T>             §4.2
+//   IOwningList<T>                IOwningCollection<T>         §4.2
+//   IGrouping<TKey, T>            IEnumerable<T>               §5
+//   IOrderedEnumerable<T>          IEnumerable<T>               §5
+//
+// (`IEnumerable<out T>` is the root of the iteration family — stdlib §4.12 —
+// and `IEnumerator<out T>` extends `IDisposable` (stdlib §4.12), which is the
+// disposal table's edge.)
+//
+// fix #10532 (spec §14.2 *Interface conformance* rules 1-4 and 7, §14.1
+// *Instantiation and its site*, stdlib §4.1 / §4.2 / §4.12 / §5, v0.361): the
+// edge also carries the TYPE ARGUMENT it passes up — the ANCESTOR's
+// instantiation is the one the extension edge carries, and it is not always
+// the descendant's FIRST argument.
+//
+// §14.1 (*Instantiation and its site*): "An instantiation of a generic
+// declaration is the constructed type ... obtained by SUBSTITUTING type
+// arguments for its type parameters", so `IList<int>` extends
+// `IEnumerable<int>` — the element type rides the edge — and NOT
+// `IEnumerable<char>`. Every collection edge passes its FIRST argument up;
+// `IGrouping<TKey, T>` extends `IEnumerable<T>` (stdlib §5), so THAT edge
+// passes its SECOND argument up, and the two are told apart here.
+struct BuiltinInterfaceEdge {
+    std::string_view head;    // the built-in interface that extends
+    std::string_view parent;  // the built-in interface it extends
+    std::size_t parentArity;  // the parent's type-argument count
+    std::size_t argIndex;     // which of the head's arguments fills it
+};
+constexpr std::array<BuiltinInterfaceEdge, 10> kBuiltinInterfaceExtensionEdges = {{
+    // §4.1 — the borrowing collection family.
+    {"IReadOnlyCollection", "IEnumerable", 1, 0},
+    {"IReadOnlyList", "IReadOnlyCollection", 1, 0},
+    {"ICollection", "IReadOnlyCollection", 1, 0},
+    {"IList", "IReadOnlyList", 1, 0},
+    {"IList", "ICollection", 1, 0},
+    // §4.2 — the owning collection family. The `IDisposable` edge of
+    // `IOwningCollection` is the disposal table's, not a second copy here.
+    {"IOwningCollection", "IReadOnlyCollection", 1, 0},
+    {"IOwningList", "IReadOnlyList", 1, 0},
+    {"IOwningList", "IOwningCollection", 1, 0},
+    // §5 — the LINQ grouping and ordering interfaces. `IGrouping<TKey, T>`
+    // extends `IEnumerable<T>` — the SECOND argument rides the edge.
+    {"IGrouping", "IEnumerable", 1, 1},
+    {"IOrderedEnumerable", "IEnumerable", 1, 0},
+}};
+
+// fix #10533 (spec §14.2 *Interface conformance* rule 2, stdlib §2.10 / §2.14
+// / §2.15 / §2.18 / §4.1 / §4.2 / §4.12 / §4.13 / §5 / §6.5, v0.361): the
+// members each DECLARATION-LESS built-in interface DECLARES — the half of
+// §14.2 rule 2 that says "and DECLARES MATCHING MEMBERS".
+//
+// The built-in interfaces carry NO synthesized declaration, so the §14.2 walk
+// has no interface list to read and no member list either; this table IS that
+// list, read from the standard library's own declarations (the §-citation is
+// the section that declares the member).
+//
+// The member is matched by NAME and by PARAMETER COUNT, and an INDEXER is
+// matched by being an indexer (the symbol's own name for an indexer is the
+// house-wide ".this" — src/sema/SymbolCollection.cpp).
+//
+// THE TWO CAPABILITY HEADS ARE NOT HERE. `ISerializable` and `IDeserializable`
+// are answered by their OWN arm of the shared predicate (fix #10531), where the
+// standard library SYNTHESIZES the member for a type that DECLARES the
+// conformance (spec §9.8: "synthesis for a type that declares conformance") —
+// so no member is required of the conforming type there.
+struct BuiltinIfaceMember {
+    std::string_view iface;    // the built-in interface that DECLARES the member
+    std::string_view member;   // the member's name (".this" for an INDEXER)
+    std::size_t arity;         // the member's parameter count
+    bool isProperty;           // a PROPERTY (an indexer is a property too)
+    // fix #10746 (spec §11.2, §14.2 rule 2, v0.361): the member's DECLARED
+    // SIGNATURE — the parameter types and the return type, spelled in the
+    // house's mini-notation (see `BuiltinIfaceType` below).
+    //
+    // An EMPTY spelling is NO TYPE OPINION: the comparison is SKIPPED for
+    // that position, so a position with no type opinion costs a rejection
+    // that does not fire, never a false one — the same direction the built-in
+    // PARAMETER table takes (src/common/BuiltinRegistry.cpp's
+    // `kBuiltinParams`: a row with no type opinion costs a rejection that
+    // does not fire, never a false one).
+    std::string_view paramTypes = "";
+    std::string_view returnType = "";
+    // fix #10718 (spec §23.4 / stdlib §4.1 / §4.2, v0.363): an INDEXER's
+    // ACCESSOR SHAPE — READ-WRITE (`property [i: int]: T;`) or READ-ONLY
+    // (`readonly property [i: int]: T;`).
+    //
+    // The standard library declares the two shapes differently, and the
+    // difference is a DIFFERENCE OF OBLIGATION: §23.4's accessor rule makes a
+    // read-write indexer require a SETTER, so a class that lists `IList<T>`
+    // owes a setter and a class that lists `IReadOnlyList<T>` does not. The
+    // flag is false for every non-indexer member, and true only for the two
+    // read-write rows (`IList<T>` and `IOwningList<T>` — stdlib §4.1 / §4.2).
+    bool readWriteIndexer = false;
+};
+constexpr std::array<BuiltinIfaceMember, 63> kBuiltinIfaceMembers = {{
+    // §2.10 — the disposal family. `Dispose` is the class's IMPLICIT member
+    // (§28.2: "every class conforms to `IDisposable` without listing it"), so
+    // the reader exempts it for a class.
+    {"IDisposable", "Dispose", 0, false, "", "unit"},
+    {"IAsyncDisposable", "DisposeAsync", 0, false, "", "Task"},
+    // §2.14 / §2.15 — the serialization vocabulary. `ISerializable` declares
+    // `Serialize(s: ISerializer)`; `IDeserializable` declares NO member (its
+    // reconstruction entry point is a static factory, recognized by name —
+    // stdlib §2.15).
+    {"ISerializer", "WriteInt", 1, false},
+    {"ISerializer", "WriteUInt", 1, false},
+    {"ISerializer", "WriteFloat", 1, false},
+    {"ISerializer", "WriteDecimal", 1, false},
+    {"ISerializer", "WriteBool", 1, false},
+    {"ISerializer", "WriteString", 1, false},
+    {"ISerializer", "WriteChar", 1, false},
+    {"ISerializer", "WriteNull", 0, false},
+    {"ISerializer", "BeginObject", 1, false},
+    {"ISerializer", "WriteFieldName", 1, false},
+    {"ISerializer", "EndObject", 0, false},
+    {"ISerializer", "BeginArray", 1, false},
+    {"ISerializer", "EndArray", 0, false},
+    {"IDeserializer", "ReadInt", 0, false},
+    {"IDeserializer", "ReadUInt", 0, false},
+    {"IDeserializer", "ReadFloat", 0, false},
+    {"IDeserializer", "ReadDecimal", 0, false},
+    {"IDeserializer", "ReadBool", 0, false},
+    {"IDeserializer", "ReadString", 0, false},
+    {"IDeserializer", "ReadChar", 0, false},
+    {"IDeserializer", "TryReadNull", 0, false},
+    {"IDeserializer", "BeginObject", 0, false},
+    {"IDeserializer", "ReadFieldName", 0, false},
+    {"IDeserializer", "SkipValue", 0, false},
+    {"IDeserializer", "EndObject", 0, false},
+    {"IDeserializer", "BeginArray", 0, false},
+    {"IDeserializer", "HasMoreElements", 0, false},
+    {"IDeserializer", "EndArray", 0, false},
+    // §2.18 — the formattability face. `ToString(format: string): string` is
+    // NOT one of `Object`'s virtual-member spellings (§8.1's `ToString()`), so
+    // it is a member the conforming type must DECLARE.
+    {"IFormattable", "ToString", 1, false, "string", "string"},
+    // §4.12 — the borrowing enumeration interfaces.
+    {"IEnumerable", "GetEnumerator", 0, false, "", "IEnumerator<T0>"},
+    {"IEnumerator", "Current", 0, true, "", "T0"},
+    {"IEnumerator", "MoveNext", 0, false, "", "bool"},
+    {"IAsyncEnumerable", "GetAsyncEnumerator", 1, false, "CancellationToken", "IAsyncEnumerator<T0>"},
+    {"IAsyncEnumerator", "Current", 0, true, "", "T0"},
+    {"IAsyncEnumerator", "MoveNextAsync", 0, false, "", "Task<bool>"},
+    // §4.13 — the owning enumeration interfaces.
+    {"IOwningEnumerable", "GetOwningEnumerator", 0, false, "", "IOwningEnumerator<T0>"},
+    {"IOwningEnumerator", "TakeCurrent", 0, false, "", "T0"},
+    {"IOwningEnumerator", "MoveNext", 0, false, "", "bool"},
+    {"IOwningAsyncEnumerable", "GetOwningAsyncEnumerator", 1, false, "CancellationToken", "IOwningAsyncEnumerator<T0>"},
+    {"IOwningAsyncEnumerator", "TakeCurrent", 0, false, "", "T0"},
+    {"IOwningAsyncEnumerator", "MoveNextAsync", 0, false, "", "Task<bool>"},
+    // §4.1 / §4.2 — the borrowing and owning collection families.
+    {"IReadOnlyCollection", "Count", 0, true, "", "int"},
+    {"IReadOnlyList", ".this", 1, true, "int", "T0"},
+    {"ICollection", "IsReadOnly", 0, true, "", "bool"},
+    {"ICollection", "Add", 1, false, "T0", "unit"},
+    {"ICollection", "Clear", 0, false, "", "unit"},
+    {"ICollection", "Contains", 1, false, "T0", "bool"},
+    {"ICollection", "Remove", 1, false, "T0", "bool"},
+    {"IList", ".this", 1, true, "int", "T0", true},
+    {"IList", "Insert", 2, false, "int,T0", "unit"},
+    {"IOwningCollection", "IsReadOnly", 0, true, "", "bool"},
+    {"IOwningCollection", "Add", 1, false, "T0", "unit"},
+    {"IOwningCollection", "Clear", 0, false, "", "unit"},
+    {"IOwningCollection", "Contains", 1, false, "T0", "bool"},
+    {"IOwningCollection", "Remove", 1, false, "T0", "bool"},
+    {"IOwningList", ".this", 1, true, "int", "T0", true},
+    {"IOwningList", "Insert", 2, false, "int,T0", "unit"},
+    // §5 — the LINQ grouping and ordering interfaces.
+    {"IGrouping", "Key", 0, true, "", "T0"},
+    // §6.5 — the event faces.
+    {"IEvent", "Subscribe", 1, false, "", "Subscription"},
+    {"IAsyncEvent", "Subscribe", 1, false, "", "Subscription"},
+    {"ISharedEvent", "Subscribe", 1, false, "", "Subscription"},
+}};
+
+// fix #10533 (spec §14.2 *Interface conformance* rule 2, stdlib §2.10 /
+// §4.1 / §4.12 / §5, v0.361): the members a built-in interface DECLARES — its
+// own members plus those of its built-in ANCESTORS (the same closure the
+// conformance walk reads over the standard library's extension edges).
+// fix #10746 (spec §11.2, §14.2 rule 2, v0.361): a collected member TOGETHER
+// with the SUBSTITUTION of the interface that declares it — the head's own
+// type arguments, in the order the head declares them.
+//
+// §11.2's matching rule reads the parameter and return types "under the
+// interface's substitution" (§14.1: "An instantiation of a generic declaration
+// is the constructed type ... obtained by SUBSTITUTING type arguments for its
+// type parameters"), so the comparison needs the substitution and the member
+// alone does not carry it.
+struct CollectedBuiltinIfaceMember {
+    const BuiltinIfaceMember* member = nullptr;
+    std::vector<TypeRef*> subst;
+};
+
+inline void collectBuiltinIfaceMembers(
+    std::string_view iface, const std::vector<TypeRef*>& args,
+    std::vector<CollectedBuiltinIfaceMember>& out) {
+    if (iface.empty()) return;
+    // The walk's own node carries the head's ARGUMENTS: the head's own for the
+    // root, and — over an extension edge — the argument the edge passes up
+    // (`kBuiltinInterfaceExtensionEdges`'s own `argIndex`: every collection
+    // edge passes its FIRST argument up, and `IGrouping<TKey, T>`'s edge
+    // passes its SECOND — stdlib §5).
+    struct Node {
+        std::string_view head;
+        std::vector<TypeRef*> args;
+    };
+    std::vector<Node> frontier;
+    frontier.push_back(Node{iface, args});
+    std::unordered_set<std::string_view> seen{iface};
+    for (std::size_t i = 0; i < frontier.size(); ++i) {
+        const Node node = frontier[i];  // a copy: `frontier` may reallocate
+        for (const auto& m : kBuiltinIfaceMembers)
+            if (m.iface == node.head)
+                out.push_back(CollectedBuiltinIfaceMember{&m, node.args});
+        for (const auto& e : kBuiltinInterfaceExtensionEdges) {
+            if (e.head != node.head) continue;
+            if (!seen.insert(e.parent).second) continue;
+            std::vector<TypeRef*> parentArgs(e.parentArity, nullptr);
+            if (e.argIndex < node.args.size()) parentArgs[0] = node.args[e.argIndex];
+            frontier.push_back(Node{e.parent, parentArgs});
+        }
+        const std::string_view dp = common::builtinDisposalFamilyParent(node.head);
+        if (!dp.empty() && seen.insert(dp).second) frontier.push_back(Node{dp, {}});
+    }
+}
+
+}  // namespace bezel::sema
