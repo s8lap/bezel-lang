@@ -20042,6 +20042,41 @@ private:
         emitFnSlotTake(v, arg);
     }
 
+    // fix #10774 (§28.11 / §28.9 / §4.15, v0.361): the RUNTIME-MANAGED-
+    // REFERENCE element-slot STORE — §28.11's element-slot policy's store
+    // half for a `string`- or function-typed element, in ONE spelling shared
+    // by the two store sites that write an `Array<T>`'s slots:
+    //
+    //   * the direct indexer-set `a[i] := v` (`lowerCollectionIndexerSet`'s
+    //     `isStrElemArr` / `isFnElemArr` arms), and
+    //   * the `ArraySpan<T>` indexer-set `sp[i] := v` (the span is a VIEW
+    //     over an `Array<T>`'s slots — §4.15 — so a store through it IS a
+    //     store into the ARRAY's slot).
+    //
+    // The store is a PAIR: the slot takes a reference of the COLLECTION's
+    // OWN on the value it stores (a +1 producer's single reference is
+    // TRANSFERRED, anything else is RETAINED — the source keeps its own),
+    // and the DISPLACED slot's co-owned reference is given back (the
+    // DISPOSING setter with the element's release thunk).
+    //
+    // Before this the span's store applied NEITHER half: it wrote the value
+    // RAW, so the array's free-time walk released a reference the slot never
+    // took — MEASURED on the base, r30-c1: `sp[0] := v; sp.Fill(v)` on an
+    // `Array<string>` aborts with §28.9's "refcount over-release (string)"
+    // fatal, and a function value there is a heap-use-after-free.
+    //
+    // `transferRef` — the ONE reference the source holds may serve this slot
+    // (a single-slot store: a +1 producer's reference is TRANSFERRED into the
+    // slot, anything else is RETAINED so the source keeps its own). It is
+    // FALSE for the `Fill`, which writes N slots: one reference cannot serve
+    // them all, so every slot takes a reference of its own (N retains, no
+    // transfer) and the source keeps its own.
+    void storeRuntimeManagedElementSlot(llvm::Value* arr, llvm::Value* idx,
+                                         llvm::Value* val,
+                                         const ast::Expr* valueExpr,
+                                         bool isStringSlot, bool transferRef,
+                                         int64_t esz);
+
     // #9543 (§28.9 / §28.11, v0.361): the TAKE half of a sink kind
     // (LlvmBackend_FnSlotSink.hpp), for a slot that holds a function-typed
     // value: a +1 producer's reference (`isClosureSlotProducer`) is

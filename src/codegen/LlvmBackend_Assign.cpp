@@ -2251,6 +2251,66 @@ llvm::Value* Emitter::liftDictValueToNullableStruct(
 // borrowing Array<string> overwrite. `valIsFreshPlusOneString` (fix #2596): set
 // by the dict COMPOUND path whose `val` is an emitStringConcat result (always
 // +1 per #422) — skips the #429 retain so the +1 transfers into the slot.
+// fix #10774 (§28.11 / §28.9 / §4.15, v0.361): the RUNTIME-MANAGED-
+// REFERENCE element-slot STORE — §28.11's element-slot policy's store half
+// for a `string`- or function-typed element, in ONE spelling shared by the
+// two store sites that write an `Array<T>`'s slots: the direct indexer-set
+// `a[i] := v` and the `ArraySpan<T>` indexer-set `sp[i] := v` (the span is
+// a VIEW over an `Array<T>`'s slots — §4.15 — so a store through it IS a
+// store into the ARRAY's slot).
+//
+// The store is a PAIR:
+//   * the TAKE — the slot takes a reference of the COLLECTION's OWN on the
+//     value it stores. A +1 PRODUCER's single reference is TRANSFERRED (the
+//     `string` row's `isPlusOneStringProducer` gate; the function row's
+//     `emitFunctionElementSlotRetain`, which is the same rule), anything
+//     else is RETAINED, so the SOURCE keeps its own +1 and releases it at
+//     its scope end;
+//   * the GIVE-BACK — the DISPLACED slot's co-owned reference is given back
+//     by the DISPOSING setter, whose disposer is the element's release thunk
+//     (`stringElementReleaseThunk` / `functionElementReleaseThunk`).
+//
+// Before this the span's store applied NEITHER half: it wrote the value RAW
+// through `bz_array_set`, so the array's free-time walk released a reference
+// the slot never took — MEASURED on the base, r30-c1: `sp[0] := v;
+// sp.Fill(v)` on an `Array<string>` aborts with §28.9's "refcount
+// over-release (string)" fatal, and a function value there is a
+// heap-use-after-free (the closure the slot names is released by its own
+// producer while the array still names it).
+void Emitter::storeRuntimeManagedElementSlot(llvm::Value* arr, llvm::Value* idx,
+                                              llvm::Value* val,
+                                              const ast::Expr* valueExpr,
+                                              bool isStringSlot, bool transferRef,
+                                              int64_t esz) {
+    if (transferRef) {
+        // ONE slot: the source's single reference may serve the slot — a +1
+        // PRODUCER's reference is TRANSFERRED (the `string` row's
+        // `isPlusOneStringProducer` gate; the function row's
+        // `emitFunctionElementSlotRetain`, the same rule), anything else is
+        // RETAINED, so the SOURCE keeps its own +1 and releases it at its
+        // scope end.
+        if (isStringSlot) {
+            if (!valueExpr || !isPlusOneStringProducer(valueExpr))
+                emitStringRetain(val);
+        } else {
+            emitFunctionElementSlotRetain(val, valueExpr);
+        }
+    } else {
+        // N slots: the source's ONE reference cannot serve them all, so every
+        // slot takes a reference of its OWN (N retains, no transfer) and the
+        // source keeps its own reference.
+        emitRetainValue(val, isStringSlot ? RcKind::String : RcKind::Closure,
+                        nullptr);
+    }
+    llvm::AllocaInst* slot = entryAlloca(val->getType());
+    builder_.CreateStore(val, slot);
+    llvm::Function* disp = isStringSlot ? stringElementReleaseThunk()
+                                        : functionElementReleaseThunk();
+    auto* fn = declareC("bz_array_set_disposing", llvm::Type::getVoidTy(llvm_),
+                        {ptrTy(), i64(), ptrTy(), i64(), ptrTy()});
+    builder_.CreateCall(fn, {arr, idx, slot, builder_.getInt64(esz), disp});
+}
+
 bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
                                         llvm::Value* val,
                                         const ast::Expr* valueExpr,
@@ -2315,8 +2375,6 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
                 (!recvTy->genericArgs.empty()) ? recvTy->genericArgs[0] : nullptr;
             val = coerceArrayElementToElementType(val, spElemTy, valueExpr);
         }
-        llvm::AllocaInst* valSlot = entryAlloca(val->getType());
-        builder_.CreateStore(val, valSlot);
         // §4.14 (#779): for an owning Span<classT> the displaced owner must be
         // disposed exactly once before the new owner is stored (the slot owns the
         // element). For a borrowing ArraySpan (or a value-typed Span) the slot is
@@ -2326,13 +2384,59 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
         llvm::Function* elemDisp = isOwningSpanTypeName(recvTy)
             ? elementPolicyFor(spEl, /*owningFamily=*/true).disposerThunk
             : nullptr;
+        // fix #10774 (§28.11 / §28.9 / §4.15, v0.361): a BORROWING
+        // `ArraySpan<T>` (§4.15) is a VIEW over an `Array<T>`'s slots, so a
+        // store through it IS a store into the ARRAY's slot — and §28.11's
+        // element-slot policy for the RUNTIME-MANAGED-REFERENCE row (a
+        // `string` or a function type) is a PAIR: the store "stores the
+        // reference", so the collection takes a reference of its OWN on the
+        // element it stores, and the collection's free gives that reference
+        // back. The direct `a[i] := v` path applies BOTH halves
+        // (`lowerCollectionIndexerSet`'s `isStrElemArr` / `isFnElemArr`
+        // arms — the take is `bz_string_retain` / the function slot take,
+        // the give-back is the DISPOSING setter with the element's release
+        // thunk). The span path applied NEITHER: it stored the value RAW
+        // through `bz_array_set`, so the array's free-time walk released a
+        // reference the slot never took — MEASURED on the base, r30-c1:
+        // `sp[0] := v; sp.Fill(v)` on an `Array<string>` aborts with §28.9's
+        // "refcount over-release (string)" fatal, and a function value there
+        // is a heap-use-after-free (the closure the slot names is released
+        // by its own producer while the array still names it).
+        //
+        // The take is a RETAIN AT THE READ SITE — the value the store reads
+        // is retained for the slot, exactly as the array's own indexer-set
+        // does — and the class-typed and value-typed elements keep the
+        // borrow / copy rows of §28.11 (no disposer, no retain).
+        //
+        // The store itself is the SHARED helper (`storeRuntimeManagedElement
+        // Slot`) the direct indexer-set uses, so the two spell the same take
+        // / give-back pair and cannot drift apart again.
+        {
+            const sema::TypeRef* spElR = resolveTypeParamRef(spEl);
+            const bool spanStrSlot =
+                !elemDisp && !isOwningSpanTypeName(recvTy) &&
+                isStringElementTypeRefResolved(spElR);
+            const bool spanFnSlot =
+                !elemDisp && !isOwningSpanTypeName(recvTy) &&
+                !spanStrSlot && isFunctionElementTypeRef(spElR);
+            if (spanStrSlot || spanFnSlot) {
+                storeRuntimeManagedElementSlot(src, absIdx, val, valueExpr,
+                                               /*isStringSlot=*/spanStrSlot,
+                                               /*transferRef=*/true, esz);
+                return true;
+            }
+        }
         if (elemDisp) {
+            llvm::AllocaInst* valSlot = entryAlloca(val->getType());
+            builder_.CreateStore(val, valSlot);
             auto* setFn = declareC("bz_array_set_disposing",
                                    llvm::Type::getVoidTy(llvm_),
                                    {ptrTy(), i64(), ptrTy(), i64(), ptrTy()});
             builder_.CreateCall(setFn,
                 {src, absIdx, valSlot, builder_.getInt64(esz), elemDisp});
         } else {
+            llvm::AllocaInst* valSlot = entryAlloca(val->getType());
+            builder_.CreateStore(val, valSlot);
             auto* setFn = declareC("bz_array_set", llvm::Type::getVoidTy(llvm_),
                                    {ptrTy(), i64(), ptrTy(), i64()});
             builder_.CreateCall(setFn,
@@ -2628,16 +2732,14 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
                     return n=="Array"||n=="Stack"||n=="Queue"||n=="IList";
                 }(recvTy->headName());
             if (isStrElemArr) {
-                if (!valueExpr || !isPlusOneStringProducer(valueExpr))
-                    emitStringRetain(val);
-                llvm::AllocaInst* slot = entryAlloca(val->getType());
-                builder_.CreateStore(val, slot);
-                llvm::Function* strDisp = stringElementReleaseThunk();
-                auto* fn = declareC("bz_array_set_disposing",
-                    llvm::Type::getVoidTy(llvm_),
-                    {ptrTy(), i64(), ptrTy(), i64(), ptrTy()});
-                builder_.CreateCall(fn, {recv, idx, slot, builder_.getInt64(esz),
-                                         strDisp});
+                // fix #10774 (§28.11 / §28.9, v0.361): the store's two halves
+                // are ONE shared helper now (`storeRuntimeManagedElementSlot`),
+                // so the direct indexer-set and the `ArraySpan` indexer-set
+                // (the span is a view over the same array's slots — §4.15)
+                // cannot drift apart on the take / give-back pair.
+                storeRuntimeManagedElementSlot(recv, idx, val, valueExpr,
+                                               /*isStringSlot=*/true,
+                                               /*transferRef=*/true, esz);
                 return true;
             }
             // fix #9104 / #9112 / §28.11 / §28.9 (v0.359): the FUNCTION-typed
@@ -2679,15 +2781,12 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
                 // RETAINING on top of it stranded the producer's reference —
                 // the closure's env leaked (MEASURED: LSan 15 200 B / 600
                 // allocations over 200 iterations).
-                emitFunctionElementSlotRetain(val, valueExpr);
-                llvm::AllocaInst* slot = entryAlloca(val->getType());
-                builder_.CreateStore(val, slot);
-                llvm::Function* fnDisp = functionElementReleaseThunk();
-                auto* fn = declareC("bz_array_set_disposing",
-                    llvm::Type::getVoidTy(llvm_),
-                    {ptrTy(), i64(), ptrTy(), i64(), ptrTy()});
-                builder_.CreateCall(fn, {recv, idx, slot, builder_.getInt64(esz),
-                                         fnDisp});
+                // fix #10774 (§28.11 / §28.9, v0.361): the same shared helper
+                // as the `string` row above (`storeRuntimeManagedElementSlot`)
+                // — the function row's take / give-back pair, spelled once.
+                storeRuntimeManagedElementSlot(recv, idx, val, valueExpr,
+                                               /*isStringSlot=*/false,
+                                               /*transferRef=*/true, esz);
                 return true;
             }
             // fix #10220 (§28.9 / §28.11 / §9.7, v0.361): the T-ERASED twin

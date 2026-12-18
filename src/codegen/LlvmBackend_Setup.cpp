@@ -42974,6 +42974,56 @@ struct StringEscapeWalker {
                 }
             }
         }
+        // fix #10774 (§28.11 / §28.9 / §4.15, v0.361): the SPAN `Fill`'s
+        // ARGUMENT — `sp.Fill(v)` — is a BORROW of the source's reference, not
+        // a transfer of it.
+        //
+        // THE MODEL is #10188's (the array element-set) and #8278's (the
+        // dictionary value slot), unchanged: §28.11's element-slot policy
+        // classifies a runtime-managed-reference (`string`) element as a
+        // SHARED-reference slot in a borrowing collection — the store "stores
+        // the reference", so the COLLECTION co-owns a reference of its own and
+        // the SOURCE holder keeps its own +1. A span's `Fill` writes the
+        // backing array's slots (§4.15: the span is a view over an
+        // `Array<T>`), and its take half now takes a reference of its own for
+        // EVERY slot it writes (`storeRuntimeManagedElementSlot` with
+        // `transferRef = false` — N slots, N references), so the source's own
+        // +1 must still be released at its scope end.
+        //
+        // WITHOUT THIS the argument was a conservative ESCAPE (the walk's
+        // default for a callee with no parameter list — a built-in method has
+        // none), so the source's scope-end release never armed and the
+        // source's +1 was stranded beside the slots' — a leak of one string
+        // per fill (MEASURED on the base, r30-c1: 7290 B / 400 allocations
+        // over 200 iterations).
+        //
+        // Gated on the string-release walk only (`stringReleaseMode` — the
+        // other walks that reuse this walker release nothing here, so for them
+        // the argument genuinely aliases one reference and must keep tainting
+        // the source) and not inside a lambda body (`!inLambda` — a store
+        // there outlives the producing scope; the env holds the captured
+        // value), the same two gates #10188's own arm uses.
+        bool spanFillBorrowsArg = false;
+        if (stringReleaseMode && !inLambda) {
+            if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(callee)) {
+                if (ma->member == "Fill" && ma->target) {
+                    if (const sema::TypeRef* rt = ctx.exprType(*ma->target)) {
+                        if (rt->kind == sema::TypeRef::Kind::Named &&
+                            !rt->declaration &&
+                            (rt->headName() == "ArraySpan" ||
+                             rt->headName() == "Span")) {
+                            const sema::TypeRef* et =
+                                rt->genericArgs.size() > 0
+                                    ? rt->genericArgs[0] : nullptr;
+                            spanFillBorrowsArg =
+                                et &&
+                                et->kind == sema::TypeRef::Kind::Primitive &&
+                                et->primitive == sema::PrimitiveType::String;
+                        }
+                    }
+                }
+            }
+        }
         // fix #10177 (§28.9 / §28.11, v0.361): the DICTIONARY VALUE-SLOT
         // store of a RECORD value — the TAKE half of that store (the
         // `encodeValue` box-mint, `boxValueNeedsStringRetain`) RETAINS the
@@ -43911,6 +43961,23 @@ struct StringEscapeWalker {
                     }
                 }
             }
+            // fix #10774 (§28.11 / §28.9 / §4.15, v0.361): the SPAN `Fill`'s
+            // ARGUMENT is a BORROW (see `spanFillBorrowsArg` above): the
+            // fill's take half gives EVERY slot it writes a reference of the
+            // collection's own, so the SOURCE keeps its own +1 and must
+            // release it at its scope end. Read as the walk's default for a
+            // built-in callee — which has no parameter list to map, so the
+            // argument is a conservative ESCAPE — the source's scope-end
+            // release never armed and the source's +1 was stranded beside the
+            // slots' (a leak of one string per fill).
+            //
+            // This arm ONLY ARMS: it turns the conservative ESCAPE (the
+            // leak) into the call-bounded borrow, exactly as #10188's own arm
+            // does for the array element-set.
+            if (!safeArg && spanFillBorrowsArg && i == 0 &&
+                a.modifier.empty() && a.name.empty() && !a.isDiscard &&
+                isTargetIdent(a.value.get()))
+                safeArg = true;
             expr(a.value.get(), safeArg);
         }
     }
@@ -46609,7 +46676,25 @@ struct StringEscapeWalker {
                                     (rt->headName() == "Array" ||
                                      rt->headName() == "Stack" ||
                                      rt->headName() == "Queue" ||
-                                     rt->headName() == "IList") &&
+                                     rt->headName() == "IList" ||
+                                     // fix #10774 (§28.11 / §28.9 / §4.15,
+                                     // v0.361): the SPAN twin — an
+                                     // `ArraySpan<string>` is a VIEW over an
+                                     // `Array<string>`'s slots (§4.15), so a
+                                     // store through it is the SAME store the
+                                     // array's own indexer-set performs, and
+                                     // the take half now applies there too
+                                     // (`storeRuntimeManagedElementSlot`): the
+                                     // slot takes a reference of its OWN and
+                                     // the SOURCE keeps its own. Read as a
+                                     // plain ESCAPE (what this arm did before
+                                     // the fix), the source lost its
+                                     // scope-end release and its +1 was
+                                     // stranded beside the slot's — a leak of
+                                     // one string per store (MEASURED on the
+                                     // base, r30-c1: 7290 B / 400 allocations
+                                     // over 200 iterations).
+                                     rt->headName() == "ArraySpan") &&
                                     et &&
                                     et->kind ==
                                         sema::TypeRef::Kind::Primitive &&

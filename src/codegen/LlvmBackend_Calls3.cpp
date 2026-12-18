@@ -8790,13 +8790,76 @@ llvm::Value* Emitter::tryLowerArraySpanCall(const ast::CallExpr& call) {
             builder_.CreateSExt(idx32, i64()));
         llvm::Value* ep = builder_.CreateCall(ptrAtFn,
             {src, absIdx, builder_.getInt64(esz)});
-        // opaque ptr; store writes ety bytes (fix #6557: through bz_array_set
-        // when the backing array may co-own the slot's Key)
-        storeSpanSlot(src, absIdx, ep, fillValSlot, v->getType(), esz);
+        // fix #10774 (§28.11 / §28.9 / §4.15, v0.361): a `Fill` writes the
+        // ARRAY's slots (§4.15's span is a view over an `Array<T>`), so every
+        // slot it replaces is an ARRAY element slot — and §28.11's
+        // element-slot policy for the RUNTIME-MANAGED-REFERENCE row (a
+        // `string` or a function type) is a PAIR: the store takes a
+        // reference of the COLLECTION's own on the element it stores, and the
+        // collection's free gives that reference back. The direct `a[i] := v`
+        // path applies both halves; the raw store here applied NEITHER, so
+        // the array's free-time walk released a reference the slot never took
+        // — MEASURED on the base, r30-c1: `sp[0] := v; sp.Fill(v)` on an
+        // `Array<string>` aborts with §28.9's "refcount over-release
+        // (string)" fatal, and a function value there is a heap-use-after-free.
+        //
+        // The store is the SHARED helper the two indexer-set sites use
+        // (`storeRuntimeManagedElementSlot`) — the same take / give-back pair,
+        // spelled once.
+        //
+        // The take is PER SLOT (the fill writes N slots, and each of them
+        // co-owns a reference of its own — the same discipline as N direct
+        // `a[0] := v; a[1] := v;` stores), and the DISPLACED slot's
+        // co-owned reference is given back by the DISPOSING setter, exactly
+        // as the direct indexer-set does.
+        //
+        // A +1 PRODUCER's single reference is NOT transferred into a slot: it
+        // can fill only ONE slot, so the fill RETAINS for every slot
+        // (`transferRef = false`) and the producer's own reference is given
+        // back after the loop (below) — the call CONSUMED it (§28.3.11's
+        // unbound temporary is disposed by its CONSUMER), so the fill owns it.
+        {
+            const sema::TypeRef* fillElemR = resolveTypeParamRef(spanElemRef);
+            const bool fillIsStr = isStringElementTypeRefResolved(fillElemR);
+            const bool fillIsFn = !fillIsStr && isFunctionElementTypeRef(fillElemR);
+            if (fillIsStr || fillIsFn) {
+                llvm::Value* fillVal = builder_.CreateLoad(v->getType(),
+                                                           fillValSlot, "fill.v");
+                storeRuntimeManagedElementSlot(src, absIdx, fillVal,
+                                               /*valueExpr=*/nullptr,
+                                               /*isStringSlot=*/fillIsStr,
+                                               /*transferRef=*/false, esz);
+            } else {
+                // opaque ptr; store writes ety bytes (fix #6557: through
+                // bz_array_set when the backing array may co-own the slot's
+                // Key)
+                storeSpanSlot(src, absIdx, ep, fillValSlot, v->getType(), esz);
+            }
+        }
         builder_.CreateStore(
             builder_.CreateAdd(idx32, builder_.getInt32(1)), idxSlot);
         builder_.CreateBr(condBB);
         builder_.SetInsertPoint(endBB);
+        // fix #10774 (§28.3.4 / §28.9, v0.361): the CALL CONSUMED a +1
+        // PRODUCER's single reference — §28.3.4's producers table makes a
+        // runtime-managed `string` producer carry EXACTLY +1 (one reference
+        // the consumer discharges once, §28.9), and the fill is the consumer
+        // here, so the producer's own release is NOT emitted for it. Every
+        // slot the fill wrote holds a reference of its own (the takes above),
+        // so the producer's single reference is the fill's to give back —
+        // otherwise it is orphaned (a leak of one string per fill).
+        //
+        // A FUNCTION-typed producer is NOT released here: its reference is
+        // disposed by the closure machinery's own cleanup (the managed-value
+        // row's producer keeps its own disposal), so the fill's per-slot
+        // retains are the slots' references and nothing else owns the
+        // producer's.
+        if (isStringElementTypeRefResolved(resolveTypeParamRef(spanElemRef)) &&
+            isPlusOneStringProducer(call.args[0].value.get())) {
+            llvm::Value* fillVal = builder_.CreateLoad(v->getType(), fillValSlot,
+                                                       "fill.v");
+            emitReleaseValue(fillVal, RcKind::String, nullptr);
+        }
         return llvm::ConstantInt::get(i32(), 0);  // unit
     }
 
