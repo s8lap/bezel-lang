@@ -5879,20 +5879,51 @@ llvm::Value* Emitter::lowerTypeTest(const ast::TypeTestExpr& te) {
                 valueBuiltinName(rt) != nullptr ||
                 (rt->kind == sema::TypeRef::Kind::Named && rt->declaration &&
                  (rt->declaration->kind == ast::TypeDeclKind::Record ||
-                  rt->declaration->kind == ast::TypeDeclKind::Enum))) {
+                  rt->declaration->kind == ast::TypeDeclKind::Enum ||
+                  // fix #10793 (§7.2 / §35.9 / §17.4 / §8.6, v0.363): a CHOICE
+                  // target joins the tagged-carrier family. §17.4: "The result
+                  // type of `as` is always nullable" — and §7.2 / §35.9 give
+                  // the nullable form of a choice the `{i8 hasValue, choiceStruct}`
+                  // carrier (#2447's `isNullableChoiceTy`), the very shape
+                  // `lowerTypeRef(Shape?)` produces. Before this, a choice
+                  // target fell through to the "other boxable value kinds" arm
+                  // BELOW, which returned the BARE choice struct
+                  // (`{i32 tag, case0, case1}` — the layout §35.13 leaves
+                  // implementation-defined) — a value of a type the
+                  // expression does not have. MEASURED on r30-c1
+                  // (534231a4a): `var s := o as Shape;` then `s <> null`
+                  // emitted malformed IR (`icmp ne i32 %has.val8, i8 0` — the
+                  // nullable test read the choice struct's i32 TAG as the i8
+                  // hasValue flag), `(o as Shape)!` SIGSEGVed the compiler
+                  // (exit 139 — the `!` unwrap read the struct's field 1, the
+                  // first case's payload slot, as the choice value), and
+                  // `case s of Circle(r) => …` SIGSEGVed it too (exit 139 —
+                  // `nullablePrimValue` unwrapped that same field and the
+                  // `extractvalue` index was out of range). The carrier is the
+                  // fix for all three: the payload is the bare choice struct
+                  // (`choiceStruct`), exactly as for a record.
+                  //
+                  // Only a NON-GENERIC choice reaches this arm: `isBoxableValueType`
+                  // declines a generic choice (no per-instantiation choice box
+                  // vtable exists, #3900), so `targetIsBoxableValue` is false for
+                  // it and the reference-target arm below still answers.
+                  rt->declaration->kind == ast::TypeDeclKind::Choice))) {
                 // §8.6 / §17.4 (issue #416, enum #1072, value-builtin #1953): a
-                // value primitive, record, ENUM, or VALUE-BUILTIN (DateTime/…/Guid)
-                // unboxes to a non-null T? on a compatible cast, a null T?
-                // otherwise. The result is the tagged {hasValue, payload} struct:
-                // hasValue=1 + the loaded payload on success, the zero struct on
-                // failure. For a record/Guid the payload is the bare struct; for a
-                // primitive/enum/DateTime it is the scalar (the enum's underlying
-                // integer, §10.3). `rt` is the (non-nullable) target type, so build
-                // the nullable form's tagged struct — without this an `enum?` from
-                // `as` was a bare value, and the downstream `int(enum?)` / `<> null`
-                // / `!` GEP'd its tag on a non-struct (#1072 LLVM checkGEPType
-                // assertion). For a value-builtin, a FAILED cast now yields null
-                // rather than the zero value / MinValue (#1953).
+                // value primitive, record, ENUM, CHOICE, or VALUE-BUILTIN
+                // (DateTime/…/Guid) unboxes to a non-null T? on a compatible cast,
+                // a null T? otherwise. The result is the tagged {hasValue, payload}
+                // struct: hasValue=1 + the loaded payload on success, the zero
+                // struct on failure. For a record/Guid the payload is the bare
+                // struct; for a choice it is the bare choice struct (the
+                // `{i32 tag, case0, case1}` layout §35.13 leaves
+                // implementation-defined); for a primitive/enum/DateTime it is
+                // the scalar (the enum's underlying integer, §10.3). `rt` is the
+                // (non-nullable) target type, so build the nullable form's tagged
+                // struct — without this an `enum?` from `as` was a bare value,
+                // and the downstream `int(enum?)` / `<> null` / `!` GEP'd its tag
+                // on a non-struct (#1072 LLVM checkGEPType assertion). For a
+                // value-builtin, a FAILED cast now yields null rather than the
+                // zero value / MinValue (#1953).
                 sema::TypeRef tmp = *rt;
                 tmp.nullable = true;
                 auto* nst = nullableValueStructTy(&tmp);
@@ -5909,9 +5940,19 @@ llvm::Value* Emitter::lowerTypeTest(const ast::TypeTestExpr& te) {
                     llvm::UndefValue::get(nst), hvPhi, {0u});
                 return builder_.CreateInsertValue(res, valPhi, {1u});
             }
-            // Other boxable value kinds (enum) — unboxed bare value on success;
-            // zeroed on a failed cast (the nullable-enum tag form via `as` is a
-            // separate item).
+            // Other boxable value kinds — unboxed bare value on success; zeroed
+            // on a failed cast (the nullable-tag form via `as` is a separate
+            // item). fix #10793 moved the CHOICE out of this arm (it is a
+            // tagged-carrier kind); what is left here is the `Range<T>` body
+            // record (#3127's boxable builtin class sym) and the boxable inline
+            // arrays. The `Range<T>` residual is a SEPARATE defect of the same
+            // shape — `x as Range<int>` yields the bare range struct where
+            // `Range<int>?` is `{i8 hasValue, rangeStruct}`, so `r <> null`
+            // emits malformed IR ("icmp ne i64 %has.val8, i8 0") and the
+            // module fails the verifier. It is left as found: the Range's own
+            // `is` test is ALSO dropped (`x is Range<int>` answers false — the
+            // box descriptor is unreachable), so the Range needs its own fix
+            // and its own issue, not a drive-by here.
             auto* recPhi = builder_.CreatePHI(valTy, 2);
             recPhi->addIncoming(loaded, loadBB);
             recPhi->addIncoming(llvm::Constant::getNullValue(valTy), preBB);
