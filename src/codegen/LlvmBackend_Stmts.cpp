@@ -4836,7 +4836,10 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
             // #9543: a returned statement temp hands its +1 to the
             // caller (the return slot holds +1); no return arm retains it.
             if (protoUniformFn() && v && protoTempVals_.count(v)) {
-                deactivateCleanup(v);
+                const ManagedValue mv = managedFnValue(v);
+                (void)forward(mv);
+                if (mv.cleanup().valid())
+                    fnRefsHandedToCaller_.insert(mv.cleanup().id);
                 armedClosureLocalReturnMinted = true;
             }
             // fix-forward #8479 (§28.9 / §27.5, v0.357): `return f;` (or

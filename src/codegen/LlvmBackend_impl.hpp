@@ -8115,6 +8115,9 @@ private:
         (void)forward(mv);
         return true;
     }
+    // The cleanups a `return` handed to the caller: lowerStmt's return arm
+    // forwards a returned statement temp, so the return slot holds its +1.
+    std::unordered_set<std::uint32_t> fnRefsHandedToCaller_;
     // The same for an `Object` formal, unless the callee only borrows it.
     void keepFnValueAtObjectFormal(llvm::Value* v, const sema::TypeRef* formalTy,
                                    const ast::Expr* e, const ast::Member* callee,
@@ -8201,6 +8204,13 @@ private:
     void keepFnValueAtObjectReturn(llvm::Value* v, const sema::TypeRef* retTy,
                                    const ast::Expr* e) {
         if (!protoUniformFn() || !v || !e || !retTy) return;
+        // The `Object` return slot is the slot the `return` already handed
+        // the producer's reference to (fnRefsHandedToCaller_): it holds it.
+        {
+            const ManagedValue mv = managedFnValue(v);
+            if (mv.isOwned() && fnRefsHandedToCaller_.count(mv.cleanup().id))
+                return;
+        }
         if (!protoTempVals_.count(v) && v->getType()->isPointerTy() &&
             dynamic_cast<const ast::IdentifierExpr*>(e)) {
             const sema::TypeRef* t = resolveTypeParamRef(retTy);

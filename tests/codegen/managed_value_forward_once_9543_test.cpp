@@ -131,3 +131,41 @@ end Program;
 )BZL";
     BEZEL_EXPECT_EQ(outOf(runAot(prog)), "19900\n");
 }
+
+// The second double forward the P0.1 check found: a block-bodied method whose
+// declared return type is `Object` returns a fresh function value. The
+// `return` forwards the producer's statement temp to the caller (the return
+// slot holds +1), and the `Object`-return keep (mintDynFnvalReturnRef ->
+// keepFnValueAtObjectReturn) forwards the same temp again: two consumers of
+// one +1 (at run time a second null store into the temp's slot). The keep
+// now sees that the return slot already holds the reference. The caller's
+// `?? "r"` at `Object` is what makes `Pick` a non-minting method, so its
+// return goes through the keep (the shape of
+// function_value_at_object_spec_12_7_5978's `Co`). RED on the P0.1 commits
+// without this fix: "internal: managed-value invariant violated: a cleanup is
+// forwarded twice". The program leaks the closure on `r30-c1` (15200 B in 600
+// allocations over 200 calls, the #9543 class this step does not change), so
+// this is a `runAot` row that pins the compile and the output: Co(i) applied
+// to 1 is 1 + i, and the sum over i = 0..199 is 200 + 19900 = 20100.
+BEZEL_TEST(codegen_managed_value_forward_once_9543, ObjectReturnOfFreshLambdaIsForwardedOnce) {
+    const char* prog = R"BZL(
+module M;
+import System;
+type Fn := (int) -> int;
+public class Program
+  static method Pick(k: int): Object
+    return lambda(x: int) => x + k;
+  end Pick;
+  static method Co(k: int): Object => Program.Pick(k) ?? "r";
+  public static method Main(): int
+    var t := 0;
+    for var i in 0 ..< 200 do
+      t := t + (Program.Co(i) as Fn)!(1);
+    end for;
+    Console.WriteLine(t);
+    return 0;
+  end Main;
+end Program;
+)BZL";
+    BEZEL_EXPECT_EQ(outOf(runAot(prog)), "20100\n");
+}
