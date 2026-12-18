@@ -11133,7 +11133,39 @@ void ExprTC::checkAssignable(
                  (to->declaration || toIsBuiltinException)) ||
                 (to->kind == TypeRef::Kind::Primitive &&
                  to->primitive == PrimitiveType::String);
-            if (!toIsRejectable) return;
+            // fix #10723 (spec §5.1, §14.2 *Interface conformance* rule 1,
+            // §8.1, v0.362): a DECLARATION-LESS BUILT-IN INTERFACE target is
+            // NOT decided by this arm's `Object`-specific wording. The
+            // question is the §14.2 one — "does this source conform to that
+            // interface?" — and the SHARED predicate answers it (the #10723
+            // arm below), so the `Object` source and the built-in CLASS
+            // source are refused by ONE rule with ONE wording.
+            //
+            // WHY THE EARLY RETURN WAS THE DEFECT. `toIsRejectable` above
+            // recognises a target with a DECLARATION (a user class or
+            // interface, and the synthesized built-in interfaces), a built-in
+            // EXCEPTION and `string` — and a declaration-less built-in
+            // INTERFACE target is none of those, so this arm returned before
+            // any conformance question was asked. The arm's own comment
+            // enumerates the two declaration-less target shapes it leaves
+            // permissive on purpose ("a bare type parameter … and a built-in
+            // class that is not an exception"), and a declaration-less
+            // built-in INTERFACE target is an UNENUMERATED third shape — the
+            // one that crashes: `Object` conforms to nothing but
+            // `IDisposable` (§8.1 / §14.2 rule 1), so `var x: IEnumerable<int>
+            // := new Object();` is a §5.1 error, and the program SEGFAULTED
+            // (exit 139) instead (issue #10723).
+            //
+            // The §12.7 narrowing is still honoured: the `pendingTypeFactAdmits`
+            // / `isReadonlyFieldRead` / case-leaf legs below run FIRST, so
+            // `if o is IEnumerable<int> then var x: IEnumerable<int> := o;`
+            // keeps compiling (the narrowed read is typed `IEnumerable<int>`
+            // and never reaches this arm at all).
+            const bool toIsDeclLessBuiltinIface =
+                to->kind == TypeRef::Kind::Named && !to->declaration &&
+                !to->isResolvedTypeParam() &&
+                common::isBuiltinInterfaceHead(to->headName());
+            if (!toIsRejectable && !toIsDeclLessBuiltinIface) return;
             // A built-in interface the compiler synthesizes
             // (`IEquatable<T>`, `IComparable<T>`, …) stays on the permissive
             // path too, for the second reason above: the conformance of a
@@ -11189,15 +11221,22 @@ void ExprTC::checkAssignable(
             const std::string src = from->nullable ? "Object?" : "Object";
             const std::string tgt = spellDowncastDiagType(to, true);
             const std::string test = spellDowncastDiagType(to, false);
-            ctx_.diagnostics().report(
-                Severity::Error, loc,
-                std::string("the ") + what + " has a type that is not "
-                "implicitly convertible to the target type (§5.1): `Object` "
-                "converts implicitly to no other type — `" + src + "` to `" +
-                tgt + "` is a downcast, which is never implicit; test the "
-                "runtime type with `is " + test + "` (§12.7) or convert with "
-                "`as " + test + "` (§17.4), which yields `" + test + "?`");
-            return;
+            // fix #10723: a declaration-less built-in INTERFACE target is
+            // decided by the §14.2 conformance arm BELOW, not by this arm's
+            // `Object`-specific wording — so fall through to it (the
+            // `Object` source and a built-in CLASS source then get ONE §5.1
+            // refusal with ONE wording).
+            if (!toIsDeclLessBuiltinIface) {
+                ctx_.diagnostics().report(
+                    Severity::Error, loc,
+                    std::string("the ") + what + " has a type that is not "
+                    "implicitly convertible to the target type (§5.1): `Object` "
+                    "converts implicitly to no other type — `" + src + "` to `" +
+                    tgt + "` is a downcast, which is never implicit; test the "
+                    "runtime type with `is " + test + "` (§12.7) or convert with "
+                    "`as " + test + "` (§17.4), which yields `" + test + "?`");
+                return;
+            }
         }
         // Function-typed target, OR Object? → non-nullable reference:
         // fall through to the downstream blocks.
@@ -14437,6 +14476,119 @@ void ExprTC::checkAssignable(
             if (from->nullable && !to->nullable) {
                 reportNullable();
                 return;
+            }
+        }
+    }
+    // fix #10723 (spec §5.1 "Reference conversions", §14.2 *Interface
+    // conformance* rule 1, §14.1 *Instantiation and its site*, §8.1, §28.2,
+    // stdlib §2.10 / §4.1 / §4.12 / §6.5, v0.362): a DECLARATION-LESS BUILT-IN
+    // CLASS source (and the `Object` root) at a DECLARATION-LESS BUILT-IN
+    // INTERFACE target.
+    //
+    // THE RULE. §5.1's implicit reference conversions are a CLOSED list, and
+    // the row that reaches an interface is "a type to an interface it
+    // implements or conforms to" — §14.2 rule 1 decides the conformance: "T
+    // is a class that lists I (or any interface extending I) in its inheritance
+    // clause, that inherits from a class which conforms to I, or that conforms
+    // implicitly — every class conforms to `IDisposable` without listing it
+    // (§28.2)". A source that conforms to NOTHING at the target interface has
+    // no conversion, so the program is a compile error AT THE CONVERSION SITE.
+    //
+    // THE DEFECT. A built-in class has NO user declaration, so the
+    // declaration-keyed Named↔Named block never sees the pair, and the
+    // house's own §14.2 predicate for a declaration-less built-in interface
+    // (`candidateConformsToDeclLessBuiltinIface`, sema/
+    // TypeBoundConformance.hpp) had no answer for a built-in CLASS source —
+    // it DEFERS, and a deferral refuses nothing. So `var x: IEnumerable<int>
+    // := new Object();` and `var x: IEnumerable<int> := new StringBuilder();`
+    // compiled with NO diagnostic, and the program then SEGFAULTED (exit 139,
+    // core dumped) on the first member call through the interface — a NULL
+    // dispatch on a receiver whose interface table is empty.
+    //
+    // THE ANSWER. The SHARED predicate, read at the same site the §2.14 /
+    // §2.15 heads already read (the #10722 arm above), so the two paths
+    // cannot drift — one conformance engine, one answer, one wording.
+    {
+        const bool toIsDeclLessBuiltinIface =
+            to->kind == TypeRef::Kind::Named && !to->declaration &&
+            !to->isResolvedTypeParam() &&
+            common::isBuiltinInterfaceHead(to->headName());
+        if (toIsDeclLessBuiltinIface) {
+            // The SOURCE: the `Object` root, or a declaration-less built-in
+            // CLASS the standard library declares (`StringBuilder`,
+            // `Random`, `Counter<K>`, `EventSource<T>`, …).
+            const bool fromIsObject =
+                from->kind == TypeRef::Kind::Primitive &&
+                from->primitive == PrimitiveType::Object;
+            const bool fromIsBuiltinClass =
+                builtinClassConformanceFullyModelled(from);
+            if (fromIsObject || fromIsBuiltinClass) {
+                // The CONFORMANCE question does not depend on the source's
+                // NULLABILITY: §14.2's "a class or interface bound admits
+                // only non-nullable substitutions" is a BOUND rule, and the
+                // nullability of a §5.1 CONVERSION is §7's own question,
+                // asked below (the #10722 arm reads it the same way).
+                TypeRef stripped;
+                const TypeRef* src = from;
+                if (from->nullable) {
+                    stripped = *from;
+                    stripped.nullable = false;
+                    src = &stripped;
+                }
+                // THE HEAD-LEVEL QUESTION — and WHY THE BOUND IS THE ARITY-0
+                // FORM OF THE TARGET.
+                //
+                // §5.1's row is "a type to an interface it IMPLEMENTS OR
+                // CONFORMS TO" — the HEAD, not the instantiation. The
+                // INSTANTIATION is §12.9's own question ("Reference-typed T
+                // admits the full covariant chain … `IEnumerable<Dog>` is
+                // assignable to `IEnumerable<Animal>`"), and the variance
+                // check above (`variantGenericAssignable`) already asks it,
+                // over the SAME §26.5 table this predicate reads — so the two
+                // cannot drift.
+                //
+                // Asking the predicate at the target's OWN instantiation would
+                // ask the BOUND site's question instead (§14.2 *Type bounds*:
+                // the substitution must CONFORM to that exact instantiation),
+                // and that question has a DIFFERENT answer: the predicate's
+                // instantiation comparison is `builtinIfaceArgsMatch` — the
+                // #10532 IDENTITY comparison — so `Array<Dog>` at
+                // `IEnumerable<Animal>` reads "does not conform" there,
+                // while §12.9 admits the conversion. Measured on this tree
+                // with the wrong (instantiation-level) question: five
+                // sema rows regressed — `Array<Dog>` at `IEnumerable<Animal>`
+                // (binary_operator_stdlib_operand_6217.a8,
+                // explicit_type_arg_list_overload_6312.sole_survivor_implicit_
+                // conversions_run), `Array<ArgumentException>` at
+                // `IEnumerable<Exception>`
+                // (variance_builtin_exception_element_6699.issue_repro), and
+                // two more.
+                //
+                // The ARITY-0 form of the target asks the HEAD-level question
+                // exactly: `builtinIfaceArgsMatch` — the comparison the
+                // predicate reads — answers "yes" for an EMPTY bound-argument
+                // list ("if (boundArgs.empty()) return true;  // a non-generic
+                // bound"), so a class that lists the head at ANY instantiation
+                // conforms at the HEAD, and a class that lists NO interface
+                // reaching the head does not.
+                TypeRef* headOnly = ctx_.makeTypeRef();
+                headOnly->kind = TypeRef::Kind::Named;
+                headOnly->declaration = nullptr;
+                headOnly->importedName = to->headName();
+                const DeclLessBuiltinIfaceConformance verdict =
+                    candidateConformsToDeclLessBuiltinIface(ctx_, src, headOnly);
+                if (verdict == DeclLessBuiltinIfaceConformance::Rejects) {
+                    // The §5.1 refusal the ORDINARY (user-interface) path
+                    // reports for the same class — the same wording, so the
+                    // two paths cannot drift.
+                    reportNotConvertible();
+                    return;
+                }
+                // §7: a nullable source at a non-nullable target.
+                if (from->nullable && !to->nullable) {
+                    reportNullable();
+                    return;
+                }
             }
         }
     }

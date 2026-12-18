@@ -16277,6 +16277,23 @@ DeclLessBuiltinIfaceConformance candidateConformsToDeclLessBuiltinIface(
         // it, at the two heads, whatever its kind (fix #10615).
         const TypeSymbol* decl = arg->declaration;
         if (!decl || isStdlibValueBuiltinType(arg)) {
+            // fix #10723 (spec §14.2 *Interface conformance* rule 1, §5.1,
+            // stdlib §2.15 / §9.8, v0.362): a DECLARATION-LESS BUILT-IN CLASS
+            // candidate — `StringBuilder`, `Random`, `Array<int>`, … — has no
+            // declaration to read, so the arm used to DEFER. No built-in class
+            // lists `ISerializable` / `IDeserializable` (stdlib §2.15 declares
+            // them as "the capability interfaces a serializable type DECLARES",
+            // and §9.8 reads a type's conformance from its OWN declaration), so
+            // for a class whose conformance set the compiler's table captures
+            // COMPLETELY the answer is REJECTS — a DECIDED answer, and the
+            // refusal the §5.1 conversion site needs.
+            //
+            // MEASURED on the base (r30-c1): `var s: ISerializable := new
+            // StringBuilder();` compiled with NO diagnostic and the program
+            // then SEGFAULTED (exit 139) on the first member call through the
+            // interface (issue #10723).
+            if (builtinClassConformanceFullyModelled(arg))
+                return DeclLessBuiltinIfaceConformance::Rejects;
             return DeclLessBuiltinIfaceConformance::Defer;
         }
         if (decl->kind == ast::TypeDeclKind::Interface) {
@@ -16355,6 +16372,27 @@ DeclLessBuiltinIfaceConformance candidateConformsToDeclLessBuiltinIface(
     // compiler's own table does not model (the arity-2 `Dictionary<K,V>`) has
     // no hierarchy to read, so it defers as before.
     if (isConcreteBuiltinGenericRef(arg) && !arg->genericArgs.empty()) {
+        // fix #10723 (spec §14.2 *Interface conformance* rule 1, §28.2, stdlib
+        // §2.10 / §4.4 / §4.8 / §4.20, v0.362): the §28.2 IMPLICIT GRANT
+        // comes FIRST, and it is a grant to every CLASS — "every class
+        // conforms to `IDisposable` without listing it" (§28.2), which stdlib
+        // §2.10 states as one: "Every class implicitly implements
+        // `IDisposable`".
+        //
+        // A BUILT-IN GENERIC is a CLASS — stdlib §4.4 declares
+        // `public class Array<T>: IList<T>, …`, §4.8 `public class
+        // Dictionary<K, V>: ICollection<DictionaryEntry<K, V>>`, §4.20 `public
+        // class Counter<K>: IEnumerable<DictionaryEntry<K, int>>` — so it
+        // carries the same implicit conformance a user class carries, and the
+        // grant does NOT depend on the class listing the head.
+        //
+        // MEASURED on the base (r30-c1): `var d: IDisposable := new
+        // Array<int>();` compiled with NO diagnostic — the base's answer for a
+        // built-in generic at the disposal family was a DEFERRAL (the head is
+        // outside the candidate's own declared hierarchy), and a deferral
+        // refuses nothing. The grant is what keeps that program legal.
+        if (head == "IDisposable" && builtinClassConformanceFullyModelled(arg))
+            return DeclLessBuiltinIfaceConformance::Conforms;
         std::vector<std::unique_ptr<TypeRef>> owned;
         for (const TypeRef* anc : builtinInterfaceAncestorsOf(ctx, arg, owned)) {
             if (!anc || anc->kind != TypeRef::Kind::Named) continue;
@@ -16367,7 +16405,91 @@ DeclLessBuiltinIfaceConformance candidateConformsToDeclLessBuiltinIface(
                        ? DeclLessBuiltinIfaceConformance::Conforms
                        : DeclLessBuiltinIfaceConformance::Rejects;
         }
+        // fix #10723 (spec §14.2 *Interface conformance* rule 1, §5.1, v0.362):
+        // the head is NOT among the candidate's own DECLARED interfaces — so
+        // the candidate does not conform there. For a candidate whose §14.2
+        // rule-1 conformance set the compiler's table captures COMPLETELY
+        // (`builtinClassConformanceFullyModelled`, sema/
+        // BuiltinInterfaceAncestors.hpp) that is a DECIDED answer, not an
+        // unmodelled gap — so the answer is REJECTS, and the conversion is
+        // refused at the site.
+        //
+        // MEASURED on the base (r30-c1): `var s: ISerializer := new
+        // Array<int>();` compiled with NO diagnostic (the §2.14 head's own
+        // conformance question was never asked of a built-in CLASS source),
+        // and the program then SEGFAULTED (exit 139) on the first member call
+        // through the interface (issue #10723).
+        if (builtinClassConformanceFullyModelled(arg))
+            return DeclLessBuiltinIfaceConformance::Rejects;
         return DeclLessBuiltinIfaceConformance::Defer;
+    }
+    // fix #10723 (spec §14.2 *Interface conformance* rule 1, §14.1
+    // *Instantiation and its site*, §5.1, §28.2, stdlib §2.10 / §2.14 / §2.15
+    // / §4.4 / §4.20 / §6.5, v0.362): a DECLARATION-LESS BUILT-IN CLASS
+    // source — `StringBuilder`, `Random`, `Counter<K>`, `EventSource<T>`, …
+    //
+    // THE DEFECT THIS ANSWERS. A built-in class has NO user declaration, so
+    // §14.2 rule 1 reads the STANDARD LIBRARY's declaration of it — and the
+    // compiler's own model of that declaration is the §26.5 table
+    // (`builtinInterfaceAncestorsOf`, sema/BuiltinInterfaceAncestors.hpp).
+    // Before this arm the built-in CLASS source reached NO arm of this
+    // predicate: the stdlib-value-builtin arm answers the stdlib's VALUE
+    // builtins (records), the concrete-builtin-generic arm answers the
+    // generic built-ins it models and DEFERS the rest, and the user-declared
+    // arm needs a declaration. So the question was never ASKED for a built-in
+    // class, and a class that conforms to NOTHING was ADMITTED at a
+    // declaration-less built-in interface target — the program then
+    // SEGFAULTED (exit 139) on the first member call through the interface
+    // (issue #10723).
+    //
+    // THE ANSWER. The class conforms at the bound exactly when the standard
+    // library's declaration of it lists that head (or an interface extending
+    // it) at a MATCHING instantiation — the same comparison the generic arm
+    // above reads (`builtinIfaceArgsMatch`, the #10532 comparison), so the two
+    // paths cannot drift. A class whose declaration lists NO interface
+    // reaching the head conforms to NOTHING there, so the answer is REJECTS.
+    //
+    // §28.2's IMPLICIT GRANT is the one exception: "every class conforms to
+    // `IDisposable` without listing it", so `IDisposable` is answered
+    // CONFORMS for every built-in class — the stdlib §2.10 reading ("Every
+    // class implicitly implements `IDisposable`").
+    //
+    // THE DISPOSAL FAMILY IS NOT GRANTED. §14.2's worked example reads the
+    // family closure as an INTERFACE fact (rule 3): "an interface conforms
+    // exactly when it extends `IDisposable` (rule 3): `IAsyncDisposable`,
+    // `IEnumerator<T>`, `IAsyncEnumerator<T>`", and stdlib §2.10 says the same
+    // ("The constraint `where T: IDisposable` admits every class …, no records
+    // …, and the interfaces that extend `IDisposable`"). A CLASS conforms to
+    // those heads only by LISTING them (rule 1) — which is the reading
+    // #10595 already gave for `Object`, the root class.
+    //
+    // A CLASS THE TABLE DOES NOT MODEL DEFERS: a refusal needs a DECIDED
+    // answer, never a guess (the house rule).
+    //
+    // AND THE ARITY-0 BOUND. The comparison above is the BOUND site's
+    // question ("does the candidate CONFORM to that exact instantiation?").
+    // The §5.1 CONVERSION site asks the HEAD-level question instead (§12.9's
+    // variance is the instantiation's own question), and it reaches this arm
+    // by asking at the ARITY-0 form of the target — `builtinIfaceArgsMatch`
+    // answers "yes" for an EMPTY bound-argument list, so a class that lists
+    // the head at ANY instantiation conforms at the HEAD. Both sites read this
+    // ONE arm, so the two cannot drift.
+    if (arg->kind == TypeRef::Kind::Named && !arg->declaration &&
+        !arg->isResolvedTypeParam() && arg->genericArgs.empty() &&
+        builtinClassConformanceFullyModelled(arg)) {
+        if (head == "IDisposable")
+            return DeclLessBuiltinIfaceConformance::Conforms;
+        std::vector<std::unique_ptr<TypeRef>> owned;
+        for (const TypeRef* anc : builtinInterfaceAncestorsOf(ctx, arg, owned)) {
+            if (!anc || anc->kind != TypeRef::Kind::Named) continue;
+            if (anc->headName() != head) continue;
+            return builtinIfaceArgsMatch(anc->genericArgs,
+                                         bound->genericArgs, arg)
+                       ? DeclLessBuiltinIfaceConformance::Conforms
+                       : DeclLessBuiltinIfaceConformance::Rejects;
+        }
+        // The class's declaration lists NO interface reaching the head.
+        return DeclLessBuiltinIfaceConformance::Rejects;
     }
     // A USER-DECLARED candidate — §14.2 rules 1-4 and 7 read its OWN
     // declaration's inheritance clause (or its extension chain).
