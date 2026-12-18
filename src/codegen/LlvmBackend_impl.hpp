@@ -8325,9 +8325,12 @@ private:
         std::size_t mark;
         llvm::Function* savedFn;
         std::size_t savedIdx;
+        SourceLocation savedLoc;
         FullExprScope(Emitter& x, const ast::Node& r)
             : e(x), root(r), mark(x.protoFnTemps_.size()),
-              savedFn(x.protoStmtFn_), savedIdx(x.protoStmtScopeIdx_) {
+              savedFn(x.protoStmtFn_), savedIdx(x.protoStmtScopeIdx_),
+              savedLoc(x.fullExprLoc_) {
+            e.fullExprLoc_ = r.span.begin;
             e.protoStmtFn_ = e.currentFn_;
             e.protoStmtScopeIdx_ =
                 e.disposeStack_.empty() ? 0 : e.disposeStack_.size() - 1;
@@ -8338,6 +8341,7 @@ private:
             e.emitFullExprCleanups(mark);
             e.protoStmtFn_ = savedFn;
             e.protoStmtScopeIdx_ = savedIdx;
+            e.fullExprLoc_ = savedLoc;
         }
     };
     // ----------------------------------------------------------------------
@@ -25844,6 +25848,11 @@ private:
     // backstop in emitInlineGenericMethod, whose shipped body's own nodes carry
     // fresh-AST coordinates that do not locate anything in the importer.
     SourceLocation callSiteLoc_{};
+    // #9543 (design note step P0.1): the start of the full expression
+    // currently open (scoped by FullExprScope), or `{}` outside one. Only
+    // consumer: managedValueDefect, so an invariant violation names the
+    // statement whose lowering broke it.
+    SourceLocation fullExprLoc_{};
 
     // CG16: if `s` is a leading constructor chain call (`base(...)` or
     // `this(...)` as an ExpressionStmt-of-CallExpr), return the call and

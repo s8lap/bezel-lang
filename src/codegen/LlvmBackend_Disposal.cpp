@@ -17141,7 +17141,7 @@ void Emitter::emitFullExprCleanups(std::size_t mark) {
 
 void Emitter::managedValueDefect(const std::string& what) {
     ctx_.diagnostics().report(
-        Severity::Error, SourceLocation{},
+        Severity::Error, fullExprLoc_,
         "internal: managed-value invariant violated: " + what + " (#9543)");
 }
 
