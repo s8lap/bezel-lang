@@ -962,7 +962,7 @@ void Emitter::emitSeqObjFnStoreHandoff(llvm::Value* coll, llvm::Value* v,
     };
     const sema::TypeRef* srcTy = ctx_.exprType(*arg);
     if (!srcTy || srcTy->kind != sema::TypeRef::Kind::Function) return;
-    if (deactivateCleanup(v)) {
+    if (takeProducerReference(v)) {
         // The runtime adopt is occupant-tested and gives nothing back unless
         // the store counted an extra reference.
         builder_.CreateCall(declareC("bz_seq_fnval_adopt",
@@ -1036,7 +1036,7 @@ void Emitter::emitLlistObjFnStoreHandoff(llvm::Value* coll, llvm::Value* v,
         return;
     const sema::TypeRef* srcTy = ctx_.exprType(*arg);
     if (!srcTy || srcTy->kind != sema::TypeRef::Kind::Function) return;
-    if (deactivateCleanup(v)) {
+    if (takeProducerReference(v)) {
         builder_.CreateCall(
             declareC("bz_llist_objfn_adopt", llvm::Type::getVoidTy(llvm_),
                      {ptrTy(), ptrTy()}),
@@ -1267,7 +1267,7 @@ void Emitter::emitDictObjFnStoreHandoff(llvm::Value* dict, llvm::Value* v,
     const sema::TypeRef* srcTy = ctx_.exprType(*arg);
     if (!srcTy || srcTy->kind != sema::TypeRef::Kind::Function) return;
     const char* fn = nullptr;
-    if (deactivateCleanup(v)) {
+    if (takeProducerReference(v)) {
         fn = isKey ? "bz_dict_objfn_adopt_key" : "bz_dict_objfn_adopt_val";
     } else {
         // A bare closure LOCAL, which releases its own reference at its

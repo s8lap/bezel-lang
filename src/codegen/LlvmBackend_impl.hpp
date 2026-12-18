@@ -8094,7 +8094,26 @@ private:
             }
             return false;
         }
-        return protoRecordAdopt(v, e);
+        // The keep forwards a producer's cleanup: the reference is the
+        // keep's now, and the `Object` slot the value is then stored in
+        // takes it over from the keep (takeProducerReference).
+        const ManagedValue mv = managedFnValue(v);
+        const bool took = protoRecordAdopt(v, e);
+        if (took && mv.isOwned()) fnRefsHeldByObjectKeep_.insert(mv.cleanup().id);
+        return took;
+    }
+    // The cleanups an `Object`-position keep forwarded (keepFnValueAtObjectSlot).
+    std::unordered_set<std::uint32_t> fnRefsHeldByObjectKeep_;
+    // The take of a producer's reference by an `Object`-slot store handoff:
+    // the reference an `Object`-position keep already took for the same
+    // value is handed over to the slot; otherwise the slot forwards the
+    // producer's cleanup. Returns whether `v` is a producer's value.
+    bool takeProducerReference(llvm::Value* v) {
+        const ManagedValue mv = managedFnValue(v);
+        if (!mv.isOwned()) return false;
+        if (fnRefsHeldByObjectKeep_.erase(mv.cleanup().id)) return true;
+        (void)forward(mv);
+        return true;
     }
     // The same for an `Object` formal, unless the callee only borrows it.
     void keepFnValueAtObjectFormal(llvm::Value* v, const sema::TypeRef* formalTy,
