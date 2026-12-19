@@ -1689,6 +1689,21 @@ void Emitter::emitAsyncMethod(sema::MethodSymbol* ms, llvm::Function* fn,
     // §30.1 / §7.2 (#493): keep the sema TypeRef for T so emitAsyncComplete
     // can detect a nullable value type and wrap the returned plain value.
     asyncResultSemaType_ = resultSemaTy;
+    // fix #10810 (§30.3, §28.9, §14.1, v0.363): a GENERIC async method is
+    // emitted once per instantiation, and its `Task<T>` result is a
+    // `Task<string>` when the active substitution binds a bare `T` to
+    // `string`. Every consumer of this field (the return edge's
+    // `bz_task_str_result_prepare` arming, the #9726 / #9756 mints) keys on
+    // a literal `string`, so record the SUBSTITUTED type: the generic body
+    // then takes the slot's reference of its own exactly as the non-generic
+    // `Task<string>` body does. Without it the slot held the returned
+    // by-value parameter's borrow bare (MEASURED: `G<T>(x: T): Task<T>`
+    // returning `x` at T=string, a heap-use-after-free on the first
+    // `.Result` read). Only the `string` binding is substituted here.
+    if (resultSemaTy && !resultSemaTy->nullable &&
+        isBareTypeParamRef(resultSemaTy) &&
+        stringUnderActiveSubst(resultSemaTy))
+        asyncResultSemaType_ = resolveTypeParamRef(resultSemaTy);
     // §30.5 / #1503: Pattern A (Task<T:class>) always owns its produced
     // result directly; compute the per-T disposer once here from the
     // declared return type. lowerStmt(ReturnStmt) attaches it to the outer
@@ -1940,7 +1955,15 @@ void Emitter::emitAsyncMethod(sema::MethodSymbol* ms, llvm::Function* fn,
                     ? ps->resolvedDeclType
                     : (ps->declType ? ctx_.resolvedType(*ps->declType)
                                     : nullptr);
-            if (!isStringPinFormalType(pty)) continue;
+            // fix #10810 (§30.1, §28.9, §14.1, v0.363): read the formal at the
+            // ACTIVE substitution (the iterator frame's twin,
+            // isIteratorFrameStringPinCapture, already does), so a generic
+            // async method's `x: T` at T=string is held by the frame too.
+            // Unresolved, the frame held the caller's argument raw and the
+            // body resumed after the caller had released it (MEASURED:
+            // `G<T>(x: T): Task<T>` with `await Task.Delay(0); return x;`
+            // at T=string, a heap-use-after-free).
+            if (!isStringPinFormalType(resolveTypeParamRef(pty))) continue;
             auto it = paramSlots_.find(sym);
             if (it == paramSlots_.end() || !it->second) continue;
             llvm::Value* v =
@@ -2786,6 +2809,14 @@ void Emitter::emitAsyncLambda(const ast::LambdaExpr& lam, llvm::Function* fn,
         resultElemSemaTy ? lowerTypeRef(resultElemSemaTy) : nullptr;
     asyncResultTy_ = resultTy;
     asyncResultSemaType_ = resultElemSemaTy;
+    // fix #10810 (§30.3, §28.9, §14.1, v0.363): the async-lambda twin of
+    // emitAsyncMethod's substitution: an async lambda inside a generic body
+    // whose `Task<T>` binds a bare `T` to `string` records `string`, so
+    // its block-body return edge arms the result slot's own reference.
+    if (resultElemSemaTy && !resultElemSemaTy->nullable &&
+        isBareTypeParamRef(resultElemSemaTy) &&
+        stringUnderActiveSubst(resultElemSemaTy))
+        asyncResultSemaType_ = resolveTypeParamRef(resultElemSemaTy);
     // §30.5 / #1503: Pattern A (Task<T:class>) result disposer, mirroring
     // emitAsyncMethod. `declaredTaskTy` is null when the caller had no
     // call-site annotation to derive it from (e.g. an IIFE-invoked async
@@ -3718,10 +3749,20 @@ void Emitter::emitAsyncLambda(const ast::LambdaExpr& lam, llvm::Function* fn,
             // value lends is released below — the mint must precede that) and
             // before the completion (bz_task_complete may let a racing thread
             // free the task, so the disposer must be in place before it).
-            if (v && resultTy && bodySemaTy && v->getType()->isPointerTy() &&
-                bodySemaTy->kind == sema::TypeRef::Kind::Primitive &&
-                bodySemaTy->primitive == sema::PrimitiveType::String &&
-                !bodySemaTy->nullable && !chainedReturn && !borrowedReturn &&
+            //
+            // fix #10810 (§14.1, v0.363): a body typed by a bare `T` the
+            // active substitution binds to (non-nullable) `string` is the
+            // same `Task<string>` result (`resolveTypeParamRef`).
+            const sema::TypeRef* bodyResTy =
+                bodySemaTy && !bodySemaTy->nullable &&
+                        isBareTypeParamRef(bodySemaTy) &&
+                        stringUnderActiveSubst(bodySemaTy)
+                    ? resolveTypeParamRef(bodySemaTy)
+                    : bodySemaTy;
+            if (v && resultTy && bodyResTy && v->getType()->isPointerTy() &&
+                bodyResTy->kind == sema::TypeRef::Kind::Primitive &&
+                bodyResTy->primitive == sema::PrimitiveType::String &&
+                !bodyResTy->nullable && !chainedReturn && !borrowedReturn &&
                 smStateStruct_ && smSelf_ &&
                 !terminatorOrNull(builder_.GetInsertBlock())) {
                 const bool slotOwnsRef =

@@ -11651,10 +11651,24 @@ llvm::Value* Emitter::tryLowerTcsCall(const ast::CallExpr& call) {
         // hazard).
         const sema::TypeRef* tcsElem =
             recvTy->genericArgs.empty() ? nullptr : recvTy->genericArgs[0];
+        //
+        // fix #10810 (§30.11, §28.9, §14.1, v0.363): inside a GENERIC body the
+        // receiver is `TaskCompletionSource<T>`, and the slot is a
+        // `string` one when the active substitution binds the bare `T` to
+        // (non-nullable) `string` — read the element through the
+        // substitution (`resolveTypeParamRef`), as Task.FromResult's arm
+        // does. Without it `SetG<T>(tcs, x: T)`'s `tcs.SetResult(x)` at
+        // T=string copied the by-value parameter's borrow into the slot BARE
+        // (MEASURED: a heap-use-after-free on the first `.Result` read).
+        const sema::TypeRef* tcsElemRes =
+            tcsElem && !tcsElem->nullable && isBareTypeParamRef(tcsElem)
+                ? resolveTypeParamRef(tcsElem)
+                : tcsElem;
         const bool tcsStringResult =
-            tcsElem && tcsElem->kind == sema::TypeRef::Kind::Primitive &&
-            tcsElem->primitive == sema::PrimitiveType::String &&
-            !tcsElem->nullable;
+            tcsElemRes &&
+            tcsElemRes->kind == sema::TypeRef::Kind::Primitive &&
+            tcsElemRes->primitive == sema::PrimitiveType::String &&
+            !tcsElemRes->nullable;
         llvm::AllocaInst* slot = builder_.CreateAlloca(valTy, nullptr,
                                                         "tcs.setres.slot");
         builder_.CreateStore(val, slot);
