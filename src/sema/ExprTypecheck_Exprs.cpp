@@ -17919,7 +17919,37 @@ void ExprTC::visitChildren(const ast::Expr& e) {
         // `MethodDecl` is read once, at the one existing site (a survivor
         // with no local decl leaves `calleeMd2` null, and phase 2 then keeps
         // its old path exactly as for any imported callee).
+        //
+        // fix #10797 (§22.6 *Lambda-literal arguments* / §14.5
+        // phase 2 / §27.3 / §7.3, v0.363): the swap below was ARMED for a
+        // GENERIC survivor only — #8394 needed it for phase 2's generic
+        // typing — so a call whose arity filtering leaves ONE NON-GENERIC
+        // candidate kept the PRE-RESOLUTION member of the overload set (the
+        // generic one, in the common shape), and everything downstream read
+        // THAT member's formals. Two consequences, both measured:
+        //   * the §27.3 target check — armed for a SOLE NAMED candidate
+        //     (#6161's `isSoleNamedCandidate`) — never reached the survivor's
+        //     function-typed formal, so a bare-`null` lambda body at a
+        //     NON-NULLABLE return slot was never judged (§14.5 phase 2:
+        //     "the lambda's inferred return type must equal it or implicitly
+        //     convert to it (§5.1); otherwise the candidate is inapplicable";
+        //     §7.3: "Assigning `null` to a non-nullable target is a compile
+        //     error"), and the null reached the slot;
+        //   * the generic member's formal (`(T) -> K`) sent the threading
+        //     through #8394's own bail (a bare own-generic parameter slot),
+        //     so the survivor's `(Box) -> string` was never read at all.
+        // The swap is the RESOLUTION's pick whenever exactly ONE candidate
+        // binds, whether it is generic or not: the resolution can only pick
+        // that one (§22.6 stage 1's arity filtering), so its formals ARE the
+        // call's formals.
         bool calleeArityUnique2 = false;
+        // Whether the RESOLUTION is unique — exactly one candidate survived
+        // the §22.5 binding (and the §14.5 inference-failure drop). The
+        // §27.3 target check's ambiguity guard asks this, not "is the NAME
+        // overloaded": a formal of a genuinely ambiguous callee is one
+        // candidate's, not the resolution's pick (#6161), but a formal of a
+        // callee the resolution has already picked IS the pick.
+        bool calleeResolutionUnique2 = false;
         if (auto* cms2 = dynamic_cast<sema::MethodSymbol*>(calleeSym2);
             cms2 && !cms2->extensionDecl && cms2->parent &&
             !isSoleNamedCandidate(cms2)) {
@@ -17977,11 +18007,23 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                 if (kept2.size() == 1) {
                     calleeSym2 = kept2.front().first;
                     calleeArityUnique2 = true;
+                    calleeResolutionUnique2 = true;
                 }
-            } else if (survivors2 == 1 && survivor2 &&
-                       !survivor2->genericParams.empty()) {
+            } else if (survivors2 == 1 && survivor2) {
+                // fix #10797 (§22.6 stage 1 / §27.3, v0.363): the
+                // swap is the RESOLUTION's pick, generic or not — see the
+                // comment above. #8394 armed it for a GENERIC survivor only
+                // (phase 2's generic typing is what it needed it for); a
+                // NON-GENERIC survivor is just as much the pick, and reading
+                // the OTHER member's formals instead is what left the
+                // survivor's function-typed formal unread (§27.3's target
+                // check never reached it).
                 calleeSym2 = survivor2;
-                calleeArityUnique2 = true;
+                calleeResolutionUnique2 = true;
+                // #8394's own signal keeps its GENERIC meaning: it gates
+                // phase 2, which is the generic callee's inference path.
+                if (!survivor2->genericParams.empty())
+                    calleeArityUnique2 = true;
             }
         }
         if (auto* ms2 = dynamic_cast<sema::MethodSymbol*>(calleeSym2)) {
@@ -20412,8 +20454,24 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                                     // fix #6161 (§22.6): a formal of an
                                     // OVERLOADED callee is one candidate's,
                                     // not the resolution's pick.
+                                    //
+                                    // fix #10797 (§22.6 / §27.3 /
+                                    // §14.5 phase 2, v0.363): the guard asks
+                                    // whether the NAME is overloaded, but the
+                                    // question §22.6 asks is whether the
+                                    // RESOLUTION is ambiguous. When the
+                                    // §22.5 binding leaves exactly ONE
+                                    // candidate (`calleeResolutionUnique2`),
+                                    // that candidate IS the resolution's
+                                    // pick, so its formal is the target the
+                                    // lambda is judged against: §27.3's
+                                    // target check applies, and a bare-`null`
+                                    // body at a NON-NULLABLE return slot is
+                                    // refused (§14.5 phase 2, §7.3) exactly
+                                    // as it is at a sole NAMED candidate.
                                     pendingLambdaTargetAmbiguous_ =
-                                        !isSoleNamedCandidate(calleeMs2);
+                                        !isSoleNamedCandidate(calleeMs2) &&
+                                        !calleeResolutionUnique2;
                                     // fix #1820 (§28.3 / §28.8): the call-arg's
                                     // `funcReturnOwned` marker travels alongside
                                     // the inner slot, exactly like the typed-local
