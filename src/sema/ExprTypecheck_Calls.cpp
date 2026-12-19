@@ -51335,8 +51335,10 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
     // (`r.Start(5)`) is rule 1's "instance lookup commits, then fails" case:
     // a compile error citing the instance member, never a same-named
     // extension and never a degraded value. It sits FIRST because the
-    // `Start` / `End` typing arm below returns early. The arity-0 call
-    // spelling is refused upstream (#9497, `resolveMemberAccessWithRule1`).
+    // `Start` / `End` typing arm below returns early (fix #10827 moved that
+    // arm BELOW §7.4's member-access gate, so it is further below). The
+    // arity-0 call spelling is refused upstream (#9497,
+    // `resolveMemberAccessWithRule1`).
     if (ma.target && &ma == calleeOfCallCtx_ && currentCallArity_ > 0) {
         if (const TypeRef* recvTy = ctx_.exprType(*ma.target)) {
             if (builtinRangeDeclaresProperty(recvTy, ma.member)) {
@@ -51353,36 +51355,6 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                     "but this call supplies " +
                     std::to_string(currentCallArity_) + ". " +
                     extensionNameBlockedNote(recvTy, ma.member));
-                return;
-            }
-        }
-    }
-    // §16.3 / stdlib §9.8 (#6798): `Range<T>.Start` and `.End` are `T?`
-    // ("a `null` endpoint indicates the range is open-ended on that side").
-    // Range has no user member table, so the ordinary lookup never typed
-    // them and every consumer was accepted unchecked. Type the read as
-    // the nullable form of the element type; codegen yields the tagged
-    // `{i8, T}` with a real null for an open side (#6799).
-    if (ma.target && (ma.member == "Start" || ma.member == "End")) {
-        if (auto* tt = ctx_.exprType(*ma.target)) {
-            if (tt->kind == TypeRef::Kind::Named && tt->declaration &&
-                tt->declaration == ctx_.builtinClassSym("Range") &&
-                tt->genericArgs.size() == 1 && tt->genericArgs[0] &&
-                tt->genericArgs[0]->kind == TypeRef::Kind::Primitive) {
-                // fix #10794 (§7.4 / §22.6, v0.363): this arm TYPED the read
-                // and returned EARLY — before §7.4's member-access gate and
-                // before the narrowed-read publishing that gate does — so a
-                // narrowed `Range<int>?`'s receiver was never published, and
-                // codegen read the {i8 hasValue; {i64,i64,i64,i8}} CARRIER's
-                // fields as the Range's four (the carrier's field 2 is out of
-                // range, and `llvm::ExtractValueInst::Create` SIGSEGVs — exit
-                // 139). Publish the read here too, for the same reason and
-                // with the same mechanism as the gate below.
-                publishNarrowedRangeRead(ma.target.get());
-                auto* et = ctx_.makeTypeRef();
-                *et = *tt->genericArgs[0];
-                et->nullable = true;
-                ctx_.setExprType(&ma, et);
                 return;
             }
         }
@@ -51943,6 +51915,57 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                     "the null-conditional `?." + std::string(ma.member) +
                     "`, or copy the result to a local variable and guard "
                     "with `<> null`");
+                return;
+            }
+        }
+    }
+    // §16.3 / stdlib §9.8 (#6798): `Range<T>.Start` and `.End` are `T?`
+    // ("a `null` endpoint indicates the range is open-ended on that side").
+    // Range has no user member table, so the ordinary lookup never typed
+    // them and every consumer was accepted unchecked. Type the read as
+    // the nullable form of the element type; codegen yields the tagged
+    // `{i8, T}` with a real null for an open side (#6799).
+    //
+    // fix #10827 (§7.4, v0.363): PLACEMENT — this arm sits BELOW §7.4's
+    // member-access gate, so the GATE decides the receiver first. The arm
+    // used to sit ABOVE the gate and returned early, so a `Start` / `End`
+    // read over a NULLABLE receiver never met the gate at all: the read
+    // reached codegen with the `{i8 hasValue; {i64,i64,i64,i8}}` CARRIER as
+    // its receiver (a nullable `Range<T>?` is a nullable VALUE type, §17.4),
+    // and the Range member lowering read the CARRIER's fields as the Range's
+    // four — the carrier's field 2 is out of range for the payload's four
+    // fields, and `llvm::ExtractValueInst::Create` SIGSEGVs the compiler
+    // (exit 139). MEASURED on the base r30-c1 (issue #10827): the local,
+    // field and index-result spellings all SIGSEGVed, while `r.Step` — the
+    // SAME receiver, over the SAME Range — was REFUSED with §7.4's own
+    // diagnostic.
+    //
+    // Below the gate, an UN-narrowed nullable receiver is refused with that
+    // gate's own message — the one every other member of a nullable receiver
+    // gets, so `r.Start` and `r.Step` now answer alike — and only a
+    // §7.4-NARROWED read (or the `!` / `?.` spellings, which are not this
+    // arm's) reaches the typing below.
+    if (ma.target && (ma.member == "Start" || ma.member == "End")) {
+        if (auto* tt = ctx_.exprType(*ma.target)) {
+            if (tt->kind == TypeRef::Kind::Named && tt->declaration &&
+                tt->declaration == ctx_.builtinClassSym("Range") &&
+                tt->genericArgs.size() == 1 && tt->genericArgs[0] &&
+                tt->genericArgs[0]->kind == TypeRef::Kind::Primitive) {
+                // fix #10794 (§7.4 / §22.6, v0.363) — the UNION with the
+                // moved arm: publish the narrowed read here too, for the
+                // same reason and with the same mechanism as the gate above.
+                // The arm TYPED the read and returned EARLY — before §7.4's
+                // member-access gate and before the narrowed-read publishing
+                // that gate does — so a narrowed `Range<int>?`'s receiver was
+                // never published, and codegen read the
+                // {i8 hasValue; {i64,i64,i64,i8}} CARRIER's fields as the
+                // Range's four (the carrier's field 2 is out of range, and
+                // `llvm::ExtractValueInst::Create` SIGSEGVs — exit 139).
+                publishNarrowedRangeRead(ma.target.get());
+                auto* et = ctx_.makeTypeRef();
+                *et = *tt->genericArgs[0];
+                et->nullable = true;
+                ctx_.setExprType(&ma, et);
                 return;
             }
         }
