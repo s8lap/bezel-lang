@@ -10261,6 +10261,110 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
                     if (argExpr &&
                         dynamic_cast<const ast::NullLiteralExpr*>(argExpr))
                         return pt->nullable ? kReaches : kFails;
+                    // fix #10646 (§22.6 *Lambda-literal arguments* / stage 3
+                    // "Applicability over the (substituted) signatures",
+                    // §14.5 phase 2, §7.3, v0.363): a LAMBDA-LITERAL argument
+                    // has no static type of its own — "applicability and
+                    // ranking at that argument position are decided by its
+                    // inferred return type ... the candidate is applicable at
+                    // the position when the lambda's inferred return type
+                    // equals the candidate's return slot, implicitly converts
+                    // to it (§5.1), or binds it (§14.5 phase 2 — a return slot
+                    // containing a free type parameter)". A BARE-`null` body
+                    // contributes NO return binding (§14.5 phase 2) and its
+                    // inferred return type is the null sentinel, which §7.3
+                    // admits at a NULLABLE slot only ("Assigning `null` to a
+                    // non-nullable target is a compile error"). So a candidate
+                    // whose SUBSTITUTED return slot is not nullable is
+                    // INAPPLICABLE at that position.
+                    //
+                    // MEASURED on the base (r30-c1 @ 8f64bfe5a): the issue's
+                    // repro — `Q.F(xs, lambda(v) => null, "x")` over
+                    // `F<T, K>(xs: Array<T>, key: (T) -> K, d: K)` and
+                    // `F(xs: Array<Box>, key: (Box) -> string, d: string)` —
+                    // COMPILED, and the generic candidate was selected with
+                    // `K := string`: `key(xs[0])` returned `null` into the
+                    // non-nullable `string` slot and `r.Length` dereferenced
+                    // it ("AddressSanitizer: SEGV on unknown address
+                    // 0x000000000008 ... in main"). Neither the grid nor this
+                    // ladder judged the function-typed argument's lambda
+                    // return against the candidate's substituted return slot,
+                    // so every candidate was APPLICABLE and §22.6 stage 3
+                    // ("when none of the candidates applies, the call is an
+                    // error") never ran.
+                    //
+                    // The slot read here is `paramTypes[c][i]` — the
+                    // candidate's SUBSTITUTED signature, carrying the phase-1
+                    // substitution and the receiver's instantiation already
+                    // (§22.6 stage 3 reads the substituted signatures).
+                    //
+                    // A slot that still names a FREE type parameter is not
+                    // judged: the target may still supply it (§14.5 phase 3),
+                    // so the verdict would not be certain — the candidate's
+                    // INFERENCE failure owns that shape (the #8682 drop).
+                    // An ASCRIBED lambda's return type is its ascription
+                    // (§27.1.1) and an `async` lambda's is its task-family
+                    // wrapper (§30.6): neither is the null sentinel, so
+                    // neither is judged here.
+                    //
+                    // fix-forward round 1 (§22.6 *Lambda-literal arguments*,
+                    // v0.363): a PROCEDURE slot (`-> ()`) is NOT decided by
+                    // the inferred-return-type rule this block applies.
+                    // §22.6: "for a procedure slot (`-> ()`), §27.3's
+                    // value/procedure classification decides instead — an
+                    // expression-bodied lambda whose body is not of type `()`
+                    // is applicable at a procedure slot (`-> ()`) as §27.3's
+                    // result-discarding procedure lambda and ranks converting
+                    // there, while a unit-typed body or a `: ()` ascription
+                    // is exact and a block-bodied lambda that returns a value
+                    // is inapplicable". §27.3 repeats it: "at an overloaded
+                    // call such a lambda is applicable at a procedure slot
+                    // (`-> ()`) and ranks converting there".
+                    //
+                    // MEASURED on the rejected commit `5c375b080`: the
+                    // exclusion was missing, so a procedure slot's return
+                    // (`TypeRef::Kind::Unit`, which is not nullable) was
+                    // refused like a VALUE slot, and the SPEC'S OWN EXAMPLE
+                    // PAIR (§22.6: "`M(f: () -> ())` beside `M(f: () -> int)`
+                    // on `M(lambda() => 42)` resolves to the second, exact
+                    // where the first converts") was REFUSED with "no
+                    // overload of `Take` is applicable to these arguments;
+                    // every candidate would require a conversion that §5.1
+                    // does not admit as implicit (§22.6)" — a diagnostic that
+                    // names the §5.1 conversion table as the deciding rule
+                    // where §22.6 says the conversion table is not what
+                    // governs. The base admitted and ran it, and the
+                    // compiler's OWN single-candidate path still admits it
+                    // (`M.Take(f: () -> ())` alone) — so the tip made the
+                    // OVERLOADED spelling stricter than the single one, the
+                    // very inconsistency #10646 was filed about.
+                    //
+                    // A procedure slot is therefore not judged HERE at all:
+                    // §27.3's own value/procedure classification owns it, and
+                    // this block stays out of that rule's way.
+                    if (argExpr && pt->kind == TypeRef::Kind::Function &&
+                        pt->funcReturn &&
+                        pt->funcReturn->kind != TypeRef::Kind::Unit) {
+                        const auto* lam =
+                            dynamic_cast<const ast::LambdaExpr*>(argExpr);
+                        if (lam && !lam->retType && !lam->isAsync &&
+                            lambdaBodyIsBareNull(argExpr, at)) {
+                            bool slotOpen = false;
+                            for (Symbol* g : cands[c]->genericParams)
+                                if (g &&
+                                    refOutParamTypeMentionsTypeParam(
+                                        pt->funcReturn, {g->name}))
+                                    slotOpen = true;
+                            if (TypeSymbol* par = cands[c]->parent)
+                                for (Symbol* g : par->genericParams)
+                                    if (g &&
+                                        refOutParamTypeMentionsTypeParam(
+                                            pt->funcReturn, {g->name}))
+                                        slotOpen = true;
+                            if (!slotOpen && !pt->funcReturn->nullable)
+                                return kFails;
+                        }
+                    }
                     // §5.1 identity — certain for every pair.
                     if (sameTypeBySpelling(effAt, pt)) return kReaches;
                     // §7: a nullable source does not reach a non-nullable
