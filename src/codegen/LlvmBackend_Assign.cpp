@@ -1285,6 +1285,7 @@ void Emitter::retainCoOwnedArrayCopyOutForReturn(const ast::Expr* src,
 }
 
 llvm::Value* Emitter::lowerCollectionIndexerGet(const ast::IndexExpr& ix) {
+    LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     if (!ix.target || ix.indices.empty() || !ix.indices[0].value)
         return nullptr;
     const sema::TypeRef* recvTy = ctx_.exprType(*ix.target);
@@ -1904,6 +1905,7 @@ llvm::Value* Emitter::lowerCollectionIndexerGet(const ast::IndexExpr& ix) {
 // through to the ordinary borrowing-read lowering (a borrow does not null the
 // slot — §28.11). The index/key expression is evaluated exactly once.
 llvm::Value* Emitter::lowerMoveFromCollectionSlot(const ast::IndexExpr& ix) {
+    LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     if (!ix.target || ix.indices.empty() || !ix.indices[0].value)
         return nullptr;
     const sema::TypeRef* recvTy = ctx_.exprType(*ix.target);
@@ -2282,6 +2284,7 @@ void Emitter::storeRuntimeManagedElementSlot(llvm::Value* arr, llvm::Value* idx,
                                               const ast::Expr* valueExpr,
                                               bool isStringSlot, bool transferRef,
                                               int64_t esz) {
+                                                  LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     if (transferRef) {
         // ONE slot: the source's single reference may serve the slot — a +1
         // PRODUCER's reference is TRANSFERRED (the `string` row's
@@ -2315,6 +2318,7 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
                                         llvm::Value* val,
                                         const ast::Expr* valueExpr,
                                         bool valIsFreshPlusOneString) {
+                                            LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     if (!ix.target || ix.indices.empty() || !ix.indices[0].value || !val)
         return false;
     const sema::TypeRef* recvTy = ctx_.exprType(*ix.target);
@@ -4762,6 +4766,7 @@ void Emitter::releaseIndexArgStringProducers(
         const sema::TypeSymbol* recvDecl,
         const std::vector<llvm::Value*>& argVals,
         bool accessorResultEscapes) {
+            LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     if (!ps || !recvDecl) return;
     if (recvDecl->kind != ast::TypeDeclKind::Class) return;
     // Mirrors #429's own `!diverged_` guard (LlvmBackend_Calls2.cpp ~7834): on a
@@ -4907,6 +4912,7 @@ void Emitter::releaseIndexArgClosureProducers(
 
 bool Emitter::lowerIndexerSet(const ast::IndexExpr& ix, llvm::Value* val,
                               const ast::Expr* valueExpr) {
+                                  LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     if (!ix.target || ix.indices.empty() || !ix.indices[0].value)
         return false;
     const sema::TypeSymbol* recvDecl = indexAccessReceiverDecl(ix);
@@ -5736,6 +5742,7 @@ bool Emitter::lowerIndexerCompoundCore(const ast::Expr& targetExpr,
                                        const std::string& binOp,
                                        const ast::Expr* valueExpr,
                                        const sema::Symbol* recorded) {
+                                           LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     auto* ix = dynamic_cast<const ast::IndexExpr*>(&targetExpr);
     if (!ix || !ix->target || ix->indices.empty() || !ix->indices[0].value)
         return false;
@@ -7093,6 +7100,7 @@ bool Emitter::lowerIndexerCompoundCore(const ast::Expr& targetExpr,
 // (non-string) keys and the full inttoptr / box decode.  lowerCollectionIndexerSet
 // handles the matching encode + bz_dict_set_str / bz_dict_set_gen write-back.
 bool Emitter::lowerCollectionIndexerCompound(const ast::AssignmentStmt& as) {
+    LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     if (!as.target || !as.value) return false;
     auto* ix = dynamic_cast<const ast::IndexExpr*>(as.target.get());
     if (!ix || !ix->target || ix->indices.empty() || !ix->indices[0].value)
@@ -10767,6 +10775,7 @@ bool Emitter::accessorAncestorGenericSubst(
 // PropertySymbol.
 llvm::Function* Emitter::ensureIndexerGetterFn(const sema::TypeSymbol* cls,
                                                const sema::PropertySymbol* ps) {
+                                                   LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     // fix #2928: the memo key carries the accessor specialization tag; tag 0 is
     // the shared/erased template every ordinary caller wants.
     auto idxKey = std::make_pair(ps, accessorSpecTagNow());
@@ -11514,6 +11523,7 @@ const sema::TypeSymbol* Emitter::instrumentedSetterClass(
 
 bool Emitter::lowerPropertySetValue(const ast::Expr& target, llvm::Value* v,
                                     const ast::Expr* valueExpr) {
+                                        LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     const ast::PropertyAccessor* setter = computedSetterOf(target);
     if (!setter || !v) return false;
     auto* ps = dynamic_cast<sema::PropertySymbol*>(ctx_.exprSymbol(target));
@@ -12004,6 +12014,7 @@ bool Emitter::lowerPropertySetValue(const ast::Expr& target, llvm::Value* v,
 bool Emitter::lowerImportedPropertySetValue(const ast::Expr& target,
                                             llvm::Value* v,
                                             const ast::Expr* valueExpr) {
+                                                LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     if (!v) return false;
     auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(&target);
     if (!ma || !ma->target) return false;
@@ -12337,6 +12348,7 @@ bool Emitter::lowerImportedPropertyCompoundCore(const ast::Expr& targetExpr,
                                                 const std::string& binOp,
                                                 const ast::Expr* valueExpr,
                                                 const sema::Symbol* recorded) {
+                                                    LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(&targetExpr);
     if (!ma || !ma->target) return false;
     auto* ps = dynamic_cast<sema::PropertySymbol*>(ctx_.exprSymbol(*ma));
@@ -12624,6 +12636,7 @@ bool Emitter::lowerImportedPropertyCompoundCore(const ast::Expr& targetExpr,
 
 
 bool Emitter::lowerPropertyCompound(const ast::AssignmentStmt& as) {
+    LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     if (!computedSetterOf(*as.target)) return false;
     llvm::Value* cur = lowerExpr(*as.target);   // getter read (CG33c)
     llvm::Value* rhs = lowerExpr(*as.value);
@@ -12724,6 +12737,7 @@ bool Emitter::lowerPropertyCompound(const ast::AssignmentStmt& as) {
 // fix #2905 / §7.7 / §6.6 / §23.3 / §23.4: see the declaration comment in
 // LlvmBackend_impl.hpp for the defect, the measurement and the contract.
 bool Emitter::lowerAccessorNullCoalescingAssign(const ast::AssignmentStmt& as) {
+    LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     if (as.op != "??=" || !as.target || !as.value) return false;
     auto* ps = dynamic_cast<sema::PropertySymbol*>(ctx_.exprSymbol(*as.target));
     auto* ix = dynamic_cast<const ast::IndexExpr*>(as.target.get());
@@ -19389,6 +19403,7 @@ llvm::Function* Emitter::enumeratorCurrentFn(const sema::TypeSymbol* cls) {
 // for the method form, the #6449 return mint for a block getter,
 // `isPlusOneStringProducer` for an expression-bodied one).
 bool Emitter::enumeratorCurrentMintsPlusOne(const sema::TypeSymbol* cls) {
+    LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     if (!cls) return false;
     // An IMPORTED enumerator class's `Current` is the exporter's compiled
     // accessor / method, called through its exported symbol: the caller-side
@@ -19508,6 +19523,7 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
                                                   const sema::TypeRef* iEnumTy,
                                                   bool ownsSrc,
                                                   const sema::TypeRef* srcTy) {
+                                                      LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     // 1. Find GetEnumerator on the source class.
     // fix #9868: an `abstract` GetEnumerator counts (it is reached through
     // its vtable slot below).
@@ -21169,6 +21185,7 @@ bool isErasedTypeParamIndexerSlot(const sema::TypeRef* recvTy,
 llvm::Value* Emitter::emitAccessorRefArgCopyIn(
     const ast::Expr& target, llvm::Type* paramTy, bool isOut,
     std::vector<AccessorRefArg>& sink, bool calleeStoreOwnsSlot) {
+        LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     AccessorRefArg rec;
     rec.target = &target;
 
@@ -21819,6 +21836,7 @@ void Emitter::finishClosureFieldRefArgs(std::vector<AccessorRefArg>& recs) {
 
 void Emitter::emitAccessorRefArgWriteBacks(std::vector<AccessorRefArg>& recs,
                                            bool emit) {
+                                               LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     for (auto& r : recs) {
         // fix #9249: a class-field alias has no bracket to write back; its
         // reference transfer was made by `finishClosureFieldRefArgs`.

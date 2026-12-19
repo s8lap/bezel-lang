@@ -1320,6 +1320,7 @@ bool sharedParseOperandAdmissible(
 
 
 llvm::Value* Emitter::tryLowerPrimitiveStaticCall(const ast::CallExpr& call) {
+    LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     if (!call.callee) return nullptr;
     auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(call.callee.get());
     if (!ma || !ma->target) return nullptr;
@@ -11782,6 +11783,7 @@ std::vector<llvm::Value*> Emitter::prepareCallArgProducerRelease(
     const std::unordered_map<std::string_view, llvm::Type*>* callerSubst,
     const std::unordered_map<std::string_view, const sema::TypeRef*>*
         callerSemaTy) {
+            LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     std::vector<llvm::Value*> temps;
     // fix #10481 (§28.9 / §15.1, v0.361): hand the by-value string arguments
     // of THIS call to the `[N]string?` local it initializes (see
@@ -12029,6 +12031,7 @@ std::vector<llvm::Value*> Emitter::prepareCallArgProducerRelease(
 }
 
 llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
+    LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     if (!call.callee) return nullptr;
     // fix #7600 (§22.5, v0.350): the written-order pre-pass runs BEFORE every
     // arm. Several built-in arms (static `string.Repeat`, `StringBuilder`
@@ -30509,6 +30512,7 @@ llvm::Value* Emitter::emitGenericSpecialization(
 llvm::Function* Emitter::buildSpecializedMethodFn(
         sema::MethodSymbol* ms, const CallableInfo& ci,
         const std::vector<llvm::Type*>& paramTys) {
+            LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     // Build the substitution key for caching. per §2.8.3 rule 4 (monomorphization):
     // the key must distinguish instantiations whose specialized bodies differ.
     // The erased LLVM type vector alone is not enough — every class/interface type
@@ -33137,6 +33141,7 @@ llvm::Value* Emitter::emitVirtualGenericDispatch(
 llvm::Value* Emitter::emitInlineGenericMethod(
         sema::MethodSymbol* ms, std::vector<llvm::Value*>& args,
         bool* emitted, const std::vector<const ast::Expr*>* argExprs) {
+            LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     // fix #3497: "did I lower the call here?" starts out NO and is answered at
     // each emission arm below; see the declaration for why the answer cannot be
     // read off the returned value. Assigned before every `return` so a caller
@@ -33819,6 +33824,7 @@ llvm::Value* Emitter::emitInlineGenericMethod(
 // reference result, the tagged {i8 hasValue; T} struct for a value result).
 llvm::Value* Emitter::lowerNullCondBuiltinCall(
     const ast::CallExpr& call, const ast::NullCondMemberExpr& nm) {
+        LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     const sema::TypeRef* callTy = ctx_.exprType(call);
     const sema::TypeRef* rcvTy = ctx_.exprType(*nm.target);
     if (!rcvTy) return nullptr;

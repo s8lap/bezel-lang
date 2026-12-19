@@ -2765,6 +2765,7 @@ void Emitter::emitAsyncLambda(const ast::LambdaExpr& lam, llvm::Function* fn,
                               const std::vector<sema::Symbol*>* paramSyms,
                               const sema::TypeRef* resultElemSemaTy,
                               const sema::TypeRef* declaredTaskTy) {
+                                  LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     // `fn` is the closure entry; the builder is already positioned at its entry
     // block (lowerLambda's prologue), and currentFn_ == fn. We drive the entry
     // through builder_ / currentFn_, so `fn` itself is referenced only for the

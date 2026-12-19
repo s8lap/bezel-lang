@@ -7183,6 +7183,7 @@ llvm::Value* Emitter::tryLowerLazyLinqCall(const ast::CallExpr& call) {
 // loads the inline bytes; `.Next`/`.Previous` follow the pointer chain.
 // ---------------------------------------------------------------------------
 llvm::Value* Emitter::tryLowerLinkedListInstanceCall(const ast::CallExpr& call) {
+    LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     if (!call.callee) return nullptr;
     auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(call.callee.get());
     if (!ma || !ma->target) return nullptr;
@@ -8156,6 +8157,7 @@ llvm::Value* Emitter::tryLowerLinkedListInstanceCall(const ast::CallExpr& call) 
 // lowerCollectionIndexerGet / lowerCollectionIndexerSet in LlvmBackend_Assign.cpp.
 // The for-in loop (`for var x in span`) is handled in LlvmBackend_Stmts.cpp.
 llvm::Value* Emitter::tryLowerArraySpanCall(const ast::CallExpr& call) {
+    LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     if (!call.callee) return nullptr;
     auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(call.callee.get());
     if (!ma || !ma->target) return nullptr;
@@ -11554,6 +11556,7 @@ llvm::Value* Emitter::tryLowerAtomicCall(const ast::CallExpr& call) {
 // Detection: receiver builtin type name "TaskCompletionSource" or
 // "OwningTaskCompletionSource" (both map to a bz_tcs_t* opaque pointer).
 llvm::Value* Emitter::tryLowerTcsCall(const ast::CallExpr& call) {
+    LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     if (!call.callee) return nullptr;
     auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(call.callee.get());
     if (!ma || !ma->target) return nullptr;

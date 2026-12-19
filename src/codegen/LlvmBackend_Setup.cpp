@@ -12661,6 +12661,7 @@ void Emitter::emitMainStaticInitPrologue() {
 
 
 void Emitter::emitFunctionBody(sema::MethodSymbol* ms, llvm::Function* fn) {
+    LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     // fix #3611 (§22.16, v0.286): publish the currently-compiled method so
     // `emitRequiresPrologue` can rebind inherited `requires` clauses'
     // IdentifierExprs against this method's parameter symbols. The RAII guard
@@ -15927,6 +15928,7 @@ void Emitter::emitOwnFieldInit(const sema::TypeSymbol* t, llvm::Value* obj,
 // would emit a call to the very function being built).
 void Emitter::emitOwnFieldInitSeq(const sema::TypeSymbol* t, llvm::Value* obj,
                                   llvm::StructType* st) {
+                                      LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     // fix-forward #8127 (§8.5 / §18.5, v0.355): a field initializer is lowered
     // with `currentThis_` = the new object, in whatever function the
     // construction site is in (`lowerNew`, `emitChainCall`,
@@ -17113,6 +17115,7 @@ bool Emitter::fillOmittedCtorSlots(const sema::ConstructorSymbol& target,
 // returned early and dropped its arguments (empty `e.Message`).
 void Emitter::emitBuiltinExceptionBaseArgs(
     const std::vector<ast::CallArgument>& args, llvm::Value* obj) {
+        LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
         auto* i8Ty = llvm::Type::getInt8Ty(llvm_);
         llvm::Value* msgVal = lowerExpr(*args[0].value);
         if (msgVal) {
@@ -19173,6 +19176,7 @@ bool ctorChainsViaThisExported(const sema::ConstructorSymbol* cs);
 
 void Emitter::emitImplicitBase(const sema::TypeSymbol* cls, llvm::Value* obj,
                                const sema::TypeSymbol* root) {
+                                   LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     const sema::TypeSymbol* b = baseClassOf(cls);
     if (!b) {
         // fix #6704 (§22.10 / §22.8 step 1, v0.339): a built-in exception base
@@ -20878,6 +20882,8 @@ void supplyCoalesceCollectionLiteralTarget(sema::SemaContext& ctx,
 
 void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
                     const ast::Type* declType) {
+                        LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
+                        LegacyOwnership legacyBox(*this, RcKind::Box);  // #9543 P0.4
     // fix #10481 (§28.9 / §15.1, v0.361): a `[N]string?` local in the
     // identity-release set — capture the by-value string arguments of its
     // initializer call (see inlineArrayStringCallResultIdentityRelease_).
@@ -29369,6 +29375,7 @@ const sema::TypeRef* Emitter::valueLikeChoiceLocalMintsStringPayload(
         const ast::Node* ldNode,
         std::vector<const ast::Expr*>* retainedArgs,
         bool allowUsingVar) const {
+            LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     // fix #2115 / §28.9 / §35.4: classify a `var` choice local for scope-end
     // managed-payload release. The value-like choice struct is a value-typed
     // stack slot; a +1 producer string stored into a case payload
@@ -36431,6 +36438,7 @@ bool Emitter::classifiedUnderReceiverSubst(
 bool Emitter::directPropertyReadIsPlusOneString(
         const sema::PropertySymbol* ps, const ast::Expr* target,
         bool mayReadThroughImportedStub) const {
+            LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     if (!ps || ps->isIndexer) return false;
     const ast::Expr* getter = propertyGetterBodyForRead(ps);
     if (!getter) {
@@ -36457,6 +36465,7 @@ bool Emitter::directPropertyReadIsPlusOneString(
 // fix #10459: see the declaration in LlvmBackend_impl.hpp.
 bool Emitter::slotGetterBodyYieldsPlusOneString(
         const sema::PropertySymbol* impl) const {
+            LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     auto* mutableImpl = const_cast<sema::PropertySymbol*>(impl);
     auto* self = const_cast<Emitter*>(this);
     const ast::Expr* getter = self->computedGetterOf(mutableImpl);
@@ -36476,6 +36485,7 @@ bool Emitter::slotGetterBodyYieldsPlusOneString(
 // fix #10459: see the declaration in LlvmBackend_impl.hpp. Mirrors
 // `lowerIndexerGet`'s path selection, branch for branch.
 bool Emitter::userIndexerReadIsPlusOneString(const ast::IndexExpr& ix) const {
+    LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     if (!ix.target || ix.indices.empty() || !ix.indices[0].value) return false;
     auto* self = const_cast<Emitter*>(this);
     // The receiver recovery `indexAccessReceiverDecl` performs, minus its
@@ -36887,6 +36897,7 @@ bool Emitter::capturedStringReturnedCellOwned(const void* declNode) const {
 // locals were not walked returns false here → its returns fall back to the
 // retain path, which is safe — at worst a leak, never a UAF/double-free).
 bool Emitter::returnedStringLocalOwnsPlusOne(const ast::Expr* e) const {
+    LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     if (currentFn_ != stringReleaseEligibleFn_) return false;
     auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
     if (!id) return false;
@@ -37089,6 +37100,7 @@ bool Emitter::lowerStringFieldStore(const ast::Expr& target,
                                     llvm::Value* fieldAddr,
                                     llvm::Value* newVal,
                                     const ast::Expr* valueExpr) {
+                                        LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     // fix #4965 (§4.6 / §28.9 / §14.1, v0.307): a bare-`T` class field stored
     // from inside the generic body at `T = string` (B<T>'s constructor
     // `Q := v`, a method's `_v := x`). RETAIN the new value unconditionally
@@ -37211,6 +37223,7 @@ bool Emitter::lowerStringLocalReassign(const ast::Expr& target,
                                        llvm::Value* slotAddr, llvm::Type* elemTy,
                                        llvm::Value* newVal,
                                        const ast::Expr* valueExpr) {
+                                           LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     if (!slotAddr || !newVal) return false;
     if (!newVal->getType()->isPointerTy()) return false;
     // Must be an actual LOCAL/parameter slot, string-typed, a bare `ptr` slot.
@@ -37416,6 +37429,7 @@ bool Emitter::lowerStringRefParamStore(const ast::Expr& target,
                                       llvm::Value* slotAddr, llvm::Type* elemTy,
                                       llvm::Value* newVal,
                                       const ast::Expr* valueExpr) {
+                                          LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     if (!slotAddr || !newVal) return false;
     if (!newVal->getType()->isPointerTy()) return false;
     if (!elemTy || !elemTy->isPointerTy()) return false;  // not a `ptr` slot
@@ -40056,6 +40070,7 @@ void Emitter::armValueLikeChoiceStrRelease(const void* declNode,
 // classification of the same arguments.
 bool Emitter::retainValueLikeChoiceConstructionBorrows(
         const ast::Expr* e, llvm::Value* nv, const sema::TypeRef* rt) {
+            LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     auto* call = dynamic_cast<const ast::CallExpr*>(e);
     if (!call || !call->callee || !nv || !rt || !rt->declaration) return false;
     auto* cc = dynamic_cast<sema::ChoiceCaseSymbol*>(
@@ -60234,6 +60249,7 @@ std::unordered_set<const void*> Emitter::valueLikeChoiceOwnerFixpoint(
 // candidate there, so it is skipped first here too).
 std::unordered_set<const void*> Emitter::valueLikeChoiceOwnersOfBody(
         const std::vector<std::unique_ptr<ast::Stmt>>& body) {
+            LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     std::vector<const ast::Node*> cands;
     std::function<void(const ast::Stmt*)> scan = [&](const ast::Stmt* s) {
         if (!s) return;
@@ -60425,6 +60441,7 @@ void Emitter::collectValueLikeChoiceClosureReleaseEligible(
 
 void Emitter::collectStringReleaseEligible(
         const std::vector<std::unique_ptr<ast::Stmt>>& body) {
+            LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     scanRecordFnLocalStoreAliasSafe(body);  // fix #10525
     stringReleaseEligible_.clear();
     stringBorrowRetainEligible_.clear();
@@ -62625,6 +62642,7 @@ void Emitter::collectParamChoiceForeignStoreRetainArgs(
 
 void Emitter::collectRecordCallResultReleaseEligible(
         const std::vector<std::unique_ptr<ast::Stmt>>& body) {
+            LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     ProtoRaw protoRaw(this);  // #9543: analyses keep raw answers
     recordCallResultReleaseEligible_.clear();
     recordDeclareThenAssignSite_.clear();
@@ -64280,6 +64298,7 @@ bool Emitter::isFreshRecordConstructionOfExactType(
         const sema::MethodSymbol* enclosingFactory,
         bool admitThisPassthrough,
         bool requireClosureProducers) const {
+            LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     if (!expr || !recTs || recTs->kind != ast::TypeDeclKind::Record)
         return false;
     auto* ne = dynamic_cast<const ast::NewExpr*>(expr);
@@ -65049,6 +65068,7 @@ void Emitter::collectValueLikeChoiceCallResultReleaseEligible(
 // leaves the `[N]string?` result unreleased (a leak, never a double free).
 bool Emitter::isFreshInlineArrayLiteralFactoryCall(
         const ast::CallExpr* call) const {
+            LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     if (!call || !call->callee) return false;
     auto* ms = dynamic_cast<const sema::MethodSymbol*>(
         ctx_.exprSymbol(*call->callee));
@@ -65268,6 +65288,7 @@ static bool inlineArrayCallCopiesOutAField(const sema::SemaContext& ctx,
 
 void Emitter::collectInlineArrayStringCallResultReleaseEligible(
         const std::vector<std::unique_ptr<ast::Stmt>>& body) {
+            LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     inlineArrayStringCallResultReleaseEligible_.clear();
     inlineArrayStringCallResultIdentityRelease_.clear();  // fix #10481
     inlineArrayStringDeclareThenAssignSite_.clear();
@@ -69151,6 +69172,7 @@ llvm::AllocaInst* Emitter::pinBoxBorrowArgument(llvm::Value* v) {
 //     raw pointer and the source's own release freed the string under the
 //     slot (measured heap-use-after-free, #8696).
 int Emitter::isObjectStringSource(const ast::Expr* valueExpr) {
+    LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     if (!valueExpr) return -1;
     // fix #8598: a +1 producer is not a borrow — its `+1` is in the
     // producer's own slot, and the Object-aliased retain/release pair would
@@ -70337,6 +70359,7 @@ struct BoxEscapeWalker {
 
 void Emitter::collectBoxReleaseEligible(
         const std::vector<std::unique_ptr<ast::Stmt>>& body) {
+            LegacyOwnership legacyBox(*this, RcKind::Box);  // #9543 P0.4
     boxReleaseEligible_.clear();
     boxReassignedLocals_.clear();  // fix #2960
     reassignedOpaqueLocals_.clear();  // fix #2968
@@ -70776,6 +70799,7 @@ bool Emitter::localProvablyUnwrittenIn(
 // same way.
 void Emitter::collectObjectStringReleaseEligible(
         const std::vector<std::unique_ptr<ast::Stmt>>& body) {
+            LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     objectStringBorrowAll_.clear();
     objectStringReleaseEligible_.clear();
     objectStringReassignedLocals_.clear();
@@ -71123,6 +71147,7 @@ void Emitter::collectObjectStringReleaseEligible(
 // any multi-env case yields count >= 2 and is conservatively excluded.
 void Emitter::collectBoxCaptureLocals(
         const std::vector<std::unique_ptr<ast::Stmt>>& body) {
+            LegacyOwnership legacyBox(*this, RcKind::Box);  // #9543 P0.4
     boxCaptureLocals_.clear();
     singleCaptureLocals_.clear();  // #694
     multiCaptureLocals_.clear();   // fix #4240
@@ -74965,6 +74990,7 @@ void Emitter::collectBoxReturnMethods() {
 // walks the body and ANDs "every return is a producer" while ORing
 // "any return exists" (a body with no returns cannot be classified).
 void Emitter::collectObjectStringReturnMethods() {
+    LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     struct Scanner {
         const sema::SemaContext& ctx;
         Emitter& em;
@@ -75774,6 +75800,7 @@ bool Emitter::objectStringSourceIsString(const ast::Expr* valueExpr) {
 // for the `Object` field store.
 void Emitter::mintObjectReturnStringRef(llvm::Value* v, const ast::Expr* value,
                                         const sema::TypeRef* declRet) {
+                                            LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     if (!v || !value || !v->getType()->isPointerTy()) return;
     if (!isObjectOrInterfaceTarget(declRet)) return;
     auto isStr = [](const sema::TypeRef* t) {
@@ -75988,6 +76015,7 @@ bool Emitter::lowerObjectStringFieldStore(const ast::Expr& target,
                                            llvm::Value* fieldAddr,
                                            llvm::Value* newVal,
                                            const ast::Expr* valueExpr) {
+                                               LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     if (!isObjectStringFieldLvalue(target, valueExpr)) return false;
     if (!fieldAddr || !newVal) return false;
     if (!newVal->getType()->isPointerTy()) return false;
@@ -79027,6 +79055,7 @@ llvm::Value* Emitter::materializeHeapCollectionLiteral(
 
 llvm::Value* Emitter::materializeHeapCollectionLiteralImpl(
         const ast::CollectionLiteralExpr* cl, const sema::TypeRef* collTy) {
+            LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     if (!cl || cl->isDict || !collTy) return nullptr;
     noteFnAtObjectLiteral(*cl, collTy);   // #5978: see `fnAtObject_`
 
@@ -80939,6 +80968,7 @@ llvm::Value* Emitter::coerceCollectionLiteralElementToTarget(
 // which is a sema error).
 llvm::Value* Emitter::materializeHeapSetLiteral(
         const ast::CollectionLiteralExpr* cl, const sema::TypeRef* setTy) {
+            LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     if (!cl || cl->isDict || !setTy) return nullptr;
     noteFnAtObjectLiteral(*cl, setTy);   // #5978: see `fnAtObject_`
     // Require a known element type; genericBackingType returns non-null for every
@@ -81072,6 +81102,7 @@ llvm::Value* Emitter::materializeHeapDictLiteral(
 
 llvm::Value* Emitter::materializeHeapDictLiteralImpl(
         const ast::CollectionLiteralExpr* cl, const sema::TypeRef* dictTy) {
+            LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     if (!cl || !dictTy) return nullptr;
     noteFnAtObjectLiteral(*cl, dictTy);   // #5978: see `fnAtObject_`
     if (!isDictTypeName(dictTy)) return nullptr;

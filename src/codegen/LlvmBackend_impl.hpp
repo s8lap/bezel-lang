@@ -15,6 +15,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <memory>
 #include <optional>
@@ -7330,6 +7331,7 @@ private:
     // consulted — the question is whose reference the QUERY is, and a
     // `string` asked of an `Array<Object>` is as much the query's own.
     void releaseBorrowedStringQuery(const ast::Expr* query, llvm::Value* q) {
+        LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
         if (!query || !q || !q->getType()->isPointerTy()) return;
         if (emittingDisposerBody_) return;
         if (isPlusOneStringProducer(query)) emitStringRelease(q);
@@ -7418,6 +7420,7 @@ private:
         const std::vector<llvm::Value*>& args,
         const std::vector<const ast::Expr*>* argExprs,
         const std::vector<sema::Symbol*>& formals, std::size_t argOffset) {
+            LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
         std::vector<llvm::Value*> pinned;
         if (!argExprs) return pinned;
         for (std::size_t fi = 0; fi < formals.size(); ++fi) {
@@ -8051,6 +8054,89 @@ private:
     void emitReleaseValue(llvm::Value* v, RcKind k, const sema::TypeRef* ty);
     // A violated managed-value invariant: a compiler defect.
     void managedValueDefect(const std::string& what);
+
+    // ---- #9543 step P0.4 (§28.9, v0.363): result register, consumer mode,
+    // census (design note 3.1 - 3.4) ----
+    // THE RESULT REGISTER. A producer arm DECLARES its result's ownership by
+    // returning through `ownedResult` (a +1 this value's consumer is owed)
+    // or `borrowedResult` (a +0 something else keeps alive to the K8
+    // boundary). `lowerExpr` clears the register before the arm runs and
+    // reads it once after: a declaration that names the returned value is
+    // that value's ownership; any other value is UNDECLARED, and the legacy
+    // producer predicates still decide it. No arm declares before step F1.
+    struct DeclaredResult {
+        llvm::Value* v = nullptr;
+        RcKind kind = RcKind::None;
+        Ownership own = Ownership::Trivial;
+        const sema::Symbol* slotRoot = nullptr;
+    };
+    std::optional<DeclaredResult> declared_;
+    llvm::Value* ownedResult(llvm::Value* v, RcKind k) {
+        declared_ = DeclaredResult{v, k, Ownership::Owned, nullptr};
+        return v;
+    }
+    llvm::Value* borrowedResult(llvm::Value* v, RcKind k,
+                                const sema::Symbol* slotRoot = nullptr) {
+        declared_ = DeclaredResult{v, k,
+                                   k == RcKind::None ? Ownership::Trivial
+                                                     : Ownership::Borrowed,
+                                   slotRoot};
+        return v;
+    }
+    // The uniform-mode reading of the value `lowerExpr` just returned, kept
+    // for `lowerManaged`: set only for a DECLARED result outside a legacy
+    // consumer (an Owned one already parked on a cleanup).
+    std::optional<ManagedValue> lastManaged_;
+    // Lower `e` and take its ownership from the register. A result its arm
+    // did not declare is a function value read through `managedFnValue`
+    // (lane G), or else a defect: a uniform consumer is written only against
+    // producers that declare.
+    ManagedValue lowerManaged(const ast::Expr& e);
+    // CONSUMER MODE. A function that asks a legacy producer predicate
+    // (`isPlusOneStringProducer` / `Under`, `isPlusOneBoxProducer`) opens
+    // a `LegacyOwnership` guard for that kind on entry. The `lowerExpr`
+    // calls it makes are then in LEGACY mode for the kind: the result register
+    // is not parked on a cleanup, the raw pointer is handed over, and the
+    // consumer keeps deciding by its predicate. With `corrective` false (every
+    // guard of this step) the adapter only COUNTS (the census below); it never
+    // changes the emitted IR. A guard frame applies to the `lowerExpr` calls
+    // one level below the expression depth it was opened at, so a nested
+    // expression's own consumer is attributed to its own guard.
+    struct LegacyGuardFrame {
+        const char* consumer;
+        RcKind kind;
+        bool corrective;
+        unsigned depth;
+    };
+    mutable std::vector<LegacyGuardFrame> legacyGuards_;
+    class LegacyOwnership {
+    public:
+        LegacyOwnership(const Emitter& x, RcKind k, bool corrective = false,
+                        const char* consumer = __builtin_FUNCTION())
+            : x_(x) {
+            x_.legacyGuards_.push_back(
+                {consumer, k, corrective, x_.fullExprDepth_});
+        }
+        ~LegacyOwnership() { x_.legacyGuards_.pop_back(); }
+        LegacyOwnership(const LegacyOwnership&) = delete;
+        LegacyOwnership& operator=(const LegacyOwnership&) = delete;
+
+    private:
+        const Emitter& x_;
+    };
+    // THE CENSUS. With `BEZEL_OWNERSHIP_CENSUS=<file>` set, every value a
+    // guarded consumer lowers directly, of the guard's kind, appends one
+    // tab-separated line to <file>: kind, declared (`owned` / `borrowed` /
+    // `UNDECLARED`), believed (the kind's producer predicate: `+1` / `+0`;
+    // `-` for Box, whose predicate is asked of a declaration, not a value),
+    // the producer arm (the expression's node class), the consumer function
+    // and the source position. Unset, nothing is asked and nothing is
+    // written. Read once, when the first line would be written.
+    const char* censusPath_ = std::getenv("BEZEL_OWNERSHIP_CENSUS");
+    std::unique_ptr<std::FILE, int (*)(std::FILE*)> censusFile_{nullptr,
+                                                                &std::fclose};
+    void noteOwnershipCensus(const ast::Expr& e, llvm::Value* v,
+                             const std::optional<DeclaredResult>& decl);
 
     // ---- #9543 step P0.3 (§28.9, v0.363): kind and component plan ----
     // The ONE classifier of what a value of type `ty` carries (design note

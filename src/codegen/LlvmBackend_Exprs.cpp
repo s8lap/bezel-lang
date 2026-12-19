@@ -12,6 +12,7 @@
 #include "sema/SubstArgs.hpp"  // fix #9916
 #include "sema/TypeSpelling.hpp"  // fix #9811 follow-up: the getter-table key
 #include "sema/ConstFold.hpp"  // fix #7271: §17.14 constant folding for the radix argument (§5.1)
+#include "llvm/Demangle/Demangle.h"  // #9543 P0.4: the census names an arm by its node class
 #include "common/AwaitScan.hpp"  // narrow #10762: forEachSyncSubExpr — the full expression's ref/out-named locals
 
 #include <limits>
@@ -590,10 +591,38 @@ llvm::Value* Emitter::lowerExpr(const ast::Expr& e) {
     // it runs — the preceding segment's own declared type, never the nullable
     // type the `?.` gives the chain's result").
     llvm::Value* v = nullptr;
+    // #9543 step P0.4 (design note 3.1): the result register is cleared
+    // before the arm runs and read once after it; see `declared_`.
+    declared_.reset();
     if (isNullCondChain(e))
         v = lowerNullCondChain(e);
     else
         v = lowerExprInner(e);
+    {
+        std::optional<DeclaredResult> decl = std::exchange(declared_, std::nullopt);
+        if (decl && decl->v != v) decl.reset();
+        // Design note 3.2: inside a legacy consumer of the kind the raw
+        // pointer is handed over; elsewhere a declared Owned result is parked
+        // on a cleanup, and `lowerManaged` reads the result from here.
+        bool legacy = false;
+        if (decl)
+            for (const LegacyGuardFrame& g : legacyGuards_)
+                if (g.depth + 1 == fullExprDepth_ && g.kind == decl->kind)
+                    legacy = true;
+        lastManaged_.reset();
+        if (decl && !legacy) {
+            if (decl->own == Ownership::Owned)
+                lastManaged_ = ManagedValue::owned(v, decl->kind,
+                                                   pushCleanup(v, decl->kind));
+            else if (decl->own == Ownership::Borrowed)
+                lastManaged_ =
+                    ManagedValue::borrowed(v, decl->kind, decl->slotRoot);
+            else
+                lastManaged_ = ManagedValue::trivial(v);
+        }
+        if (censusPath_ && !legacyGuards_.empty())
+            noteOwnershipCensus(e, v, decl);
+    }
     // fix #8298 (stdlib §6.1, spec §7.2, v0.363): an expression of the
     // NON-nullable built-in `CancellationToken` type is always a present
     // token, even when its handle is null (`CancellationToken.None`, in any
@@ -801,6 +830,70 @@ llvm::Value* Emitter::lowerExpr(const ast::Expr& e) {
         if (p1OwnedStrRead) deferExtStringReceiverReleaseToK8(v);
     }
     return v;
+}
+
+// #9543 step P0.4 (§28.9, v0.363; design note 3.1): see `lowerManaged`.
+ManagedValue Emitter::lowerManaged(const ast::Expr& e) {
+    llvm::Value* v = lowerExpr(e);
+    if (lastManaged_ && lastManaged_->value() == v)
+        return *std::exchange(lastManaged_, std::nullopt);
+    const RcKind k = rcKindOf(ctx_.exprType(e));
+    if (k == RcKind::Closure) return managedFnValue(v);
+    if (k == RcKind::None || !v) return ManagedValue::trivial(v);
+    managedValueDefect("lowerManaged reached a producer that declares no "
+                       "ownership");
+    return ManagedValue::borrowed(v, k);
+}
+
+// #9543 step P0.4 (§28.9, v0.363; design note 3.3): one census line per value
+// of a guard's kind that the guarded consumer lowers directly. Asks the
+// legacy predicate only here, so a compile without the variable is untouched.
+void Emitter::noteOwnershipCensus(const ast::Expr& e, llvm::Value* v,
+                                  const std::optional<DeclaredResult>& decl) {
+    if (!v || !builder_.GetInsertBlock()) return;
+    RcKind valueKind = RcKind::None;
+    bool kindKnown = false;
+    for (const LegacyGuardFrame& g : legacyGuards_) {
+        if (g.depth + 1 != fullExprDepth_) continue;
+        if (!kindKnown) {
+            valueKind = rcKindOf(ctx_.exprType(e));
+            kindKnown = true;
+        }
+        const char* kindName = nullptr;
+        const char* believed = "-";
+        if (g.kind == RcKind::String && valueKind == RcKind::String) {
+            kindName = "String";
+            believed = isPlusOneStringProducer(&e) ? "+1" : "+0";
+        } else if (g.kind == RcKind::Box && valueKind == RcKind::ObjectView) {
+            kindName = "Box";
+        }
+        if (!kindName) continue;
+        const char* declared =
+            !decl ? "UNDECLARED"
+                  : decl->own == Ownership::Owned
+                        ? "owned"
+                        : decl->own == Ownership::Borrowed ? "borrowed"
+                                                           : "trivial";
+        if (!censusFile_) {
+            censusFile_.reset(std::fopen(censusPath_, "a"));
+            if (!censusFile_) {
+                censusPath_ = nullptr;
+                return;
+            }
+            // One write per line, so concurrent compiles appending to one
+            // file interleave whole lines.
+            std::setvbuf(censusFile_.get(), nullptr, _IOLBF, 4096);
+        }
+        // `typeid(...).name()` is a mangled TYPE; as a `_ZTS` symbol it
+        // demangles to "typeinfo name for bezel::ast::<Class>".
+        std::string arm = llvm::demangle(std::string("_ZTS") + typeid(e).name());
+        if (auto p = arm.rfind("::"); p != std::string::npos)
+            arm = arm.substr(p + 2);
+        std::fprintf(censusFile_.get(), "%s\t%s\t%s\t%s\t%s\t%s:%u:%u\n",
+                     kindName, declared, believed, arm.c_str(), g.consumer,
+                     module_->getSourceFileName().c_str(),
+                     unsigned(e.span.begin.line), unsigned(e.span.begin.column));
+    }
 }
 
 // fix #7098 (§5.1, v0.343): does `from` derive from `to`? The class /
@@ -1809,6 +1902,7 @@ llvm::Value* Emitter::lowerCollectionElementAtTargetType(
 }
 
 llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
+    LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     diverged_ = false;  // CG40: cleared per expression; a `throw` sets it
     // §27.6 (v0.184, #1758): inside a primitive-intrinsic thunk body, a synthetic
     // argument node lowers to the thunk's incoming parameter (see
@@ -15591,6 +15685,7 @@ llvm::Value* Emitter::lowerVirtualPropertyGet(const ast::Expr& e) {
 bool Emitter::lowerVirtualPropertySet(const ast::Expr& target, llvm::Value* v,
                                       const ast::Expr* valueExpr,
                                       bool valueIsPlusOne) {
+                                          LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     if (!v) return false;
     // fix #2849 (§12.1/§6.6/§23.3, v0.240): ACCEPT THE RECEIVER-LESS TARGET.
     //
@@ -16113,6 +16208,7 @@ static llvm::Value* promoteOperandToFP(llvm::IRBuilder<>& b, llvm::Value* v,
 }
 
 llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
+    LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     if (!bin.left || !bin.right) return nullptr;
     // CG: short-circuit `and`/`or` (§17) — the right operand is
     // evaluated only when needed, so a side-effecting or throwing RHS

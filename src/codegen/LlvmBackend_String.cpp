@@ -1680,6 +1680,7 @@ void Emitter::noteFnAtObjectStringBuilderArgs(const ast::Expr& e) {
 llvm::Value* Emitter::tryLowerStringMethod(const ast::CallExpr& call,
                                    const ast::MemberAccessExpr& ma,
                                    llvm::Value* self) {
+                                       LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     const auto& method = ma.member;
     if (!ma.target) return nullptr;
     // §28.9: the caller (LlvmBackend_Exprs.cpp) pre-lowers a +1 producer

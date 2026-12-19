@@ -145,6 +145,7 @@ llvm::Value* Emitter::lowerShortCircuit(const ast::BinaryExpr& bin) {
 
 
 llvm::Value* Emitter::lowerCoalesce(const ast::BinaryExpr& bin) {
+    LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     llvm::Value* l = lowerExpr(*bin.left);
     if (!l) return nullptr;
     // fix #9575 (§7.7, v0.361): a null-LITERAL left operand makes the join
@@ -1477,6 +1478,7 @@ void Emitter::resetInlinedParamHolderAtBind(
 }
 
 llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
+    LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     // fix #8950 (§28.14 *Call-bounded × deferred activation*, shape (1) "Frame
     // residence" / §27.5 / §28.9, v0.359): the ASYNC call-bounded signal
     // names THIS lambda — the literal at a plain async callee's call-bounded
@@ -9243,6 +9245,7 @@ void Emitter::storePrimaryCtorPositionalArgs(
         const std::unordered_map<std::string_view, const sema::TypeRef*>&
             outerSemaTy,
         llvm::Value* thisForArgs) {
+            LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     // fix #3141 (family F3 of umbrella #3152, §22.8 step 0): the primary-
     // constructor parameter list is the indexed symbol-side view
     // (`recordPositionalFieldSymbols`), which is the same list `td->
@@ -10043,6 +10046,7 @@ void Emitter::prePopulateBasePositionalFields(
         const std::vector<llvm::Value*>& ctorArgVals,
         const sema::ConstructorSymbol* cs,
         bool ctorArgsByRefAbi) {
+            LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     if (!t || !obj) return;
 
     // Find the first base class that has positional (primary-ctor) param fields.
@@ -10977,6 +10981,7 @@ void Emitter::emitTypeParamClosureCtorArgReleases(
 }
 
 llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
+    LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     // §17.7 `new(args)` shorthand: there is no explicit `ne.type` — the target
     // type is inferred from context (the LHS annotation / assignment target) and
     // recorded by sema as the NewExpr's own exprType. Derive the construction
@@ -17725,6 +17730,7 @@ bool Emitter::enumDeclaredIdentifierTable(
 // trimmed" is the equality's own semantics and needs no extra guard.
 llvm::Value* Emitter::tryLowerEnumFromNameOrNull(
         const ast::CallExpr& call) {
+            LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(call.callee.get());
     if (!ma || ma->member != "FromNameOrNull" || !ma->target) return nullptr;
     const sema::TypeSymbol* named = codegenEnumTypeNamedBy(ctx_, *ma->target);
@@ -19734,6 +19740,7 @@ static llvm::Value* nullLiteralJoin(llvm::PHINode* phi) {
 }
 
 llvm::Value* Emitter::lowerCaseExpr(const ast::CaseExpr& ce) {
+    LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     // fix #9706 (§19.3 / §27.5 / §28.9, v0.360): see
     // `noteBorrowedPayloadBindings`.
     noteBorrowedPayloadBindings(ce.scrutinee.get(), ce.arms);
@@ -23505,6 +23512,7 @@ llvm::Value* Emitter::coerceJoinArmToCommonType(llvm::Value* v,
 
 
 llvm::Value* Emitter::lowerConditional(const ast::ConditionalExpr& c) {
+    LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     if (!c.condition || !c.thenValue || !c.elseValue) return nullptr;
     llvm::Value* cond = lowerExpr(*c.condition);
     if (!cond) return nullptr;

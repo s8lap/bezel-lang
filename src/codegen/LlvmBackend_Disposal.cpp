@@ -7081,6 +7081,7 @@ bool Emitter::isFreshTempStringFieldRead(const ast::Expr* e) const {
 void Emitter::disposeFreshNewStringReceiverTemp(
         const ast::Expr* recvExpr, llvm::Value* recvPtr,
         const sema::TypeRef* resultTy, llvm::AllocaInst* /*unwindSlot*/) {
+            LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     // (unwindSlot is documented above; always null today — the class-only
     // registerFreshNewReceiverTempUnwind never admits strings.)
     if (!recvExpr || !recvPtr || !resultTy) return;
@@ -8529,6 +8530,7 @@ llvm::Function* Emitter::dictValueBoxFreer(const sema::TypeRef* dictTy) {
 // separately.
 bool Emitter::boxValueNeedsStringRetain(const ast::Expr* valueExpr,
                                           const sema::TypeRef* valTy) {
+                                              LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     if (!valTy) return false;  // nothing to retain
     // fix #9197 (§28.9 / §28.11 / §14.1, v0.359): the NULLABLE gate reads the
     // DECLARED value type — a declared `T?` is the `{i8, T}` wrapper shape,
@@ -11146,6 +11148,7 @@ Emitter::classifyFreshValueShapedTemp(const ast::Expr* e,
 bool Emitter::isFreshChoiceCaseConstruction(const ast::Expr* e,
                                             const sema::TypeRef* rt,
                                             const sema::TypeSymbol* choiceTs) const {
+                                                LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     if (!e || !rt || !choiceTs) return false;
     auto* call = dynamic_cast<const ast::CallExpr*>(e);
     if (!call || !call->callee) return false;
@@ -17573,6 +17576,7 @@ struct StringLocalSlotSourceScan {
 // the local, because it is compared and so takes a reference of its own.
 bool Emitter::resultSlotSourceCarriesOwnReference(
         const ast::Expr* e, const std::vector<const void*>& census) const {
+            LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     e = stripPostfixBang(e);
     if (!e) return true;
     if (dynamic_cast<const ast::StringLiteralExpr*>(e) ||

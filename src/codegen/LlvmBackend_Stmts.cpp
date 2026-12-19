@@ -466,6 +466,7 @@ bool Emitter::drainReceiverSourceDiesAtScopeEnd(const ast::Expr* recv) const {
 
 
 bool Emitter::lowerStmt(const ast::Stmt& s) {
+    LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     FullExprScope fullExpr(*this, s);  // #9543: K8.1 temps
     // fix #10481: a statement lowered inside an open full expression binds
     // its own call results; they are not that expression's temporaries (see
@@ -13964,6 +13965,7 @@ void Emitter::unbackOwnedStringTempSlot(const ast::Node* key,
 }
 
 bool Emitter::lowerStringFor(const ast::ForStmt& fs) {
+    LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     if (!fs.iterable) return false;
     auto* tt = ctx_.exprType(*fs.iterable);
     if (!tt || tt->kind != sema::TypeRef::Kind::Primitive ||

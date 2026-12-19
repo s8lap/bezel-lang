@@ -9218,6 +9218,7 @@ static ClosureResultMint closureResultMint(const sema::TypeRef* t) {
 llvm::Value* Emitter::makeGenericMethodThunk(sema::MethodSymbol* ms,
                                              llvm::Value* receiverVal,
                                              const ast::Expr* refExpr) {
+                                                 LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     // per §27.6 (v0.338; #5814). Sema admitted this reference only with its
     // full type-argument list on the member name (applyMethodRefTypeArgs).
     const std::vector<std::unique_ptr<ast::Type>>* typeArgs = nullptr;

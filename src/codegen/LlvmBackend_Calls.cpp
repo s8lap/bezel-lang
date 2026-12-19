@@ -217,6 +217,7 @@ int Emitter::textWriterLocalStdFd(const ast::IdentifierExpr& id) {
 }
 
 bool Emitter::tryLowerConsoleCall(const ast::CallExpr& call) {
+    LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     if (!call.callee) return false;
     auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(call.callee.get());
     if (!ma || !ma->target) return false;
@@ -3817,6 +3818,7 @@ llvm::Value* Emitter::makeClassDisposeThunk(const ast::MemberAccessExpr& ma) {
 
 
 llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) {
+    LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     if (!call.callee) return nullptr;
     auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(call.callee.get());
     if (!ma || !ma->target) return nullptr;
@@ -18301,6 +18303,7 @@ void Emitter::flushFfiExprTemps() {
 // (src/codegen/LlvmBackend_impl.hpp), because the value built-ins' arms that
 // lower by binding live in more than one translation unit (fix #7602).
 llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
+    LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     if (!call.callee) return nullptr;
     auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(call.callee.get());
     if (!ma || !ma->target) return nullptr;
