@@ -818,6 +818,42 @@ surface behaves in a way that is not visible from the tool description, and a
 coordinator that does not know it will spend whole turns waiting for agents that
 are already running. Everything here was MEASURED on this box, not inferred.*
 
+### Standalone lanes: the default for every new MiniMax lane (R47, 2026-12-18)
+
+**⇒ THE RULE: launch every NEW MiniMax lane (producer or reviewer) with
+`scripts/lane_dispatch.sh --standalone --title <lane> --log <path> --brief-file <path>`.**
+It runs `opencode run --standalone` (a private server inside the client) with its own data dir,
+`XDG_DATA_HOME=/mnt/fast/opencode-lanes/<lane>`, detached with `setsid nohup`, and prints
+`<client-pid> <log>`. Record `live:<role>:sa-<pid>` in `claims.tsv`. The shared server
+(the subsection below) is kept only to resume sessions that already live there.
+
+**⇒ WHY — MEASURED R47.**
+- On the shared server, every lane is a client of ONE `opencode serve` process and ONE SQLite
+  DB. A server stall or crash froze or killed every lane at once (R47 saw a mass client kill
+  and repeated stalls; see the memory note on CLI recovery killing a stalled server).
+- The R47 harness test ran standalone and shared-server lanes on the same issue kinds: **3/3
+  accepted each, token use within noise**. On a tie the isolation wins (owner, 2026-12-18:
+  *tie -> standalone*).
+
+**⇒ MECHANICS.**
+- No parent session: `OPENCODE_SESSION_ID` is not needed (a Claude Code coordinator has none),
+  and `scripts/pool_lanes.sh` does NOT see standalone lanes. Count them from the process
+  table: `ps -eo pid=,args= | grep '[o]pencode run --'` (the `--title` names the lane).
+- The model is set on the command line (`minimax/MiniMax-M3.1-Flash`, the measured id) with
+  `--agent general`.
+- The API key comes from `$MINIMAX_API_KEY`, else read-only from the shared server's credential
+  table (`$BEZEL_OPENCODE_DB`).
+- **Resume** a dead or stopped lane with `--resume <session-id>` and the SAME `--title`: the
+  session lives in that lane's data dir, so it keeps its history. The id is in the data dir.
+  Write a short continuation message (what it was doing, what is left) as the brief.
+- **Stop** a lane by its client PID only (never by name or pattern). A finished reviewer's
+  client is stopped after its pick.
+- **A client that is alive is not a working lane:** check its log's mtime and the processes in
+  its worktree. A client silent for more than an hour with none is stuck: stop it and resume.
+- **Reap:** when a lane's worktree is reaped, delete its data dir
+  (`/mnt/fast/opencode-lanes/<lane>`) and its log. Transcripts of finished lanes are not
+  kept (owner, R47).
+
 ### ⚠ Dispatch a lane agent with `scripts/lane_dispatch.sh` — the harness `subagent` tool BLOCKS the turn
 
 **⇒ THE RULE: EVERY lane dispatch goes through `scripts/lane_dispatch.sh`. NEVER
@@ -1228,6 +1264,11 @@ not free, whatever its claim row says.
      before signalling it;
    - the coordinator's own waiters (`ListAgents` plus the background-task list);
    - a running gate (`$BEZEL_GATE_PIDFILE`).
+
+   **Standalone MiniMax lanes:** reaping a lane's worktree also deletes its private data dir
+   (`/mnt/fast/opencode-lanes/<lane>`) and its logs, once its client PID has exited and its
+   commit (if any) is picked or rejected. Each data dir holds a whole opencode DB, so leaving
+   them is a slow disk leak on `/mnt/fast`.
 2. **Which worktree is free.** For each `/mnt/fast/worktrees/*`, check:
    - **procs**: the processes whose `/proc/PID/cwd` lies under it, which must be 0;
    - **claim**: the last `claims.tsv` row naming the path, which must not be `live`;

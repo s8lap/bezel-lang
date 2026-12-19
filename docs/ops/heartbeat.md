@@ -410,16 +410,19 @@ The run ends 2026-12-15 16:00 NZDT (4 pm Tuesday; the owner's 2026-12-14 directi
 **This instance continues staging ref `r30-c1` from `origin/main` `caba543b5` (R46's pushed tip). The
 owner's directive of 2026-12-16 sets five things; everything else is the standing rule.**
 
-1. **The run ends 2026-12-19 14:00 NZDT** (72 hours from 2026-12-16 ~14:10).
+1. **The run ends 2026-12-20 14:00 NZDT** (72 hours from 2026-12-16 ~14:10, extended 24 h by the owner on
+   2026-12-18; producers stop 2026-12-20 08:00, then drain, then the one gate).
 2. **#9543 (`campaign:uniform-plus-one`) is the PRIMARY campaign again**, un-parking it after R46.
    R46's parked list (`/var/tmp/bezel-scratch/r46-coord/parked-uniform-plus-one.tsv`) is this run's
    first review work. Other campaigns fill the remaining slots (*"fill the lanes with bugfixes and
    features from other campaigns too"*). **This is a deviation from the one-campaign rule, and it is
    recorded, not hidden.**
-3. **The pool is 6 Claude lanes + 14 MiniMax-M3.1-Flash lanes.** The Claude lanes are harness `Agent`
+3. **The pool is 4 Claude lanes + 16 MiniMax-M3.1-Flash lanes** (owner, 2026-12-17 after the reboot; it was
+   6 + 14 at the start). The Claude lanes are harness `Agent`
    subagents (producers, reviewers and harvest lanes together, with at least one producer). The
-   MiniMax lanes are OpenCode, dispatched with `scripts/lane_dispatch.sh` (via the coordinator's
-   `dispatch_lane.sh` wrapper). Never MiniMax-M4.
+   MiniMax lanes are OpenCode, and **every new one runs STANDALONE**:
+   `scripts/lane_dispatch.sh --standalone` (owner 2026-12-18, after the R47 harness test tied; runbook,
+   *Standalone lanes*). The shared server only resumes sessions that already live there. Never MiniMax-M4.
 4. **An EASY MiniMax fix may be reviewed by a MiniMax lane, and that verdict is a pick verdict** —
    the owner's exception to "OpenCode lanes are producers only". Ownership, disposal and #9543
    soundness reviews stay Claude.

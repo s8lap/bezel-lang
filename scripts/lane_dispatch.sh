@@ -41,6 +41,26 @@
 # record it in claims.tsv as `live:<role>:ses_...`.
 #
 # EXIT: 0 dispatched · 64 usage/refusal · 70 the server was unreachable.
+#
+# --standalone  (THE DEFAULT FOR NEW MiniMax LANES since R47, 2026-12-18)
+#   Runs the lane in its OWN private opencode server (`opencode run
+#   --standalone`) with its OWN data dir, XDG_DATA_HOME=$BEZEL_LANE_DATA_ROOT/<title>
+#   (default /mnt/fast/opencode-lanes/<title>), detached. No shared server, no
+#   shared DB, no parent session, so OPENCODE_SESSION_ID is NOT required (a
+#   Claude Code coordinator has none).  --resume <session-id> continues a
+#   standalone session in the SAME data dir (same --title).
+#   WHY (measured R47): a shared-server stall or crash killed or froze every
+#   lane at once (all clients share one server process and one SQLite DB); the
+#   R47 harness test ran standalone and shared-server lanes side by side on the
+#   same issue kinds: 3/3 accepted each, token use within noise, so the
+#   isolation won the tie (owner 2026-12-18: tie -> standalone).
+#   The API key: $MINIMAX_API_KEY if set, else read from the shared server's
+#   credential table ($BEZEL_OPENCODE_DB, default
+#   /mnt/fast/opencode-data/opencode.db, opened read-only).
+#   PRINTS "<client-pid> <log>"; record live:<role>:sa-<pid> in claims.tsv.
+#   The lane's session id is in its data dir.  Stop a lane by its PID only.
+#   When the lane is reaped, delete its data dir (runbook, *Reaping*).
+#   --dry-run prints the command instead of running it.
 set -u
 
 TITLE=""; LOG=""; BRIEF_FILE=""; MODEL="minimax/MiniMax-M3.1-Flash#low"; AGENT="general"
@@ -51,6 +71,7 @@ TITLE=""; LOG=""; BRIEF_FILE=""; MODEL="minimax/MiniMax-M3.1-Flash#low"; AGENT="
 # self-test phase was RED on it.  The same rule scripts/ratchet_sweep.sh
 # follows ("REPO-relative, never an absolute checkout path").
 _SELF_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+STANDALONE=0; DRY=0
 BRIEF=""; PROJECT="${OPENCODE_PROJECT:-$(cd -- "$_SELF_DIR/.." && pwd)}"; RESUME=""
 
 die() { echo "lane_dispatch: $*" >&2; exit 64; }
@@ -64,6 +85,8 @@ while [ $# -gt 0 ]; do
     --agent)      AGENT="${2:-}"; shift 2 ;;
     --project)    PROJECT="${2:-}"; shift 2 ;;
     --resume)     RESUME="${2:-}"; shift 2 ;;
+    --standalone) STANDALONE=1; shift ;;
+    --dry-run)    DRY=1; shift ;;
     --)           shift; BRIEF="$*"; break ;;
     *)            die "unknown argument '$1'" ;;
   esac
@@ -72,6 +95,48 @@ done
 [ -n "$TITLE" ] || die "--title is required"
 [ -n "$LOG" ]   || die "--log is required (the agent's transcript goes there)"
 [ -n "$BRIEF" ] || [ -n "$BRIEF_FILE" ] || die "a brief is required (after -- or --brief-file)"
+
+if [ "$STANDALONE" = 1 ]; then
+  # The standalone path (see the header).  The model that was MEASURED in the
+  # R47 harness test is the plain model id, with no variant suffix.
+  [ "$MODEL" = "minimax/MiniMax-M3.1-Flash#low" ] && MODEL="minimax/MiniMax-M3.1-Flash"
+  case "$TITLE" in *[!A-Za-z0-9._-]*) die "--standalone needs a --title of [A-Za-z0-9._-] (it names the data dir)" ;; esac
+  if [ -n "$BRIEF_FILE" ]; then
+    [ -r "$BRIEF_FILE" ] || die "cannot read the brief file '$BRIEF_FILE'"
+    BRIEF="$(cat "$BRIEF_FILE")"
+  fi
+  DATA="${BEZEL_LANE_DATA_ROOT:-/mnt/fast/opencode-lanes}/$TITLE"
+  if [ -z "${MINIMAX_API_KEY:-}" ]; then
+    MINIMAX_API_KEY="$(python3 - "${BEZEL_OPENCODE_DB:-/mnt/fast/opencode-data/opencode.db}" <<'PY'
+import json, sqlite3, sys
+try:
+    c = sqlite3.connect('file:%s?mode=ro' % sys.argv[1], uri=True, timeout=30)
+    for integ, val in c.execute("select integration_id, value from credential where active=1"):
+        if 'minimax' in (integ or '').lower():
+            try:
+                v = json.loads(val)
+                k = v.get('key') or v.get('apiKey') or v.get('access') or v.get('token')
+            except Exception:
+                k = val
+            if k:
+                sys.stdout.write(k); break
+except Exception:
+    pass
+PY
+)"
+    export MINIMAX_API_KEY
+  fi
+  [ -n "${MINIMAX_API_KEY:-}" ] || die "no MINIMAX_API_KEY (env unset and none in the credential DB)"
+  SARG=(); [ -n "$RESUME" ] && SARG=(--session "$RESUME")
+  if [ "$DRY" = 1 ]; then
+    echo "XDG_DATA_HOME=$DATA setsid nohup opencode run --standalone ${SARG[*]} --model $MODEL --agent $AGENT --title $TITLE <brief> >$LOG"
+    exit 0
+  fi
+  mkdir -p "$DATA" "$(dirname "$LOG")" || die "cannot create $DATA or the log's directory"
+  ( cd "$PROJECT" && XDG_DATA_HOME="$DATA" setsid nohup opencode run --standalone "${SARG[@]}" \
+      --model "$MODEL" --agent "$AGENT" --title "$TITLE" "$BRIEF" >"$LOG" 2>&1 </dev/null & echo "$! $LOG" )
+  exit 0
+fi
 
 COORD="${OPENCODE_SESSION_ID:-}"
 [ -n "$COORD" ] || die "OPENCODE_SESSION_ID is unset — this script must run inside an opencode session"
