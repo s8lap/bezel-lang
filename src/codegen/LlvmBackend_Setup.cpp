@@ -71337,6 +71337,11 @@ void Emitter::collectBoxCaptureLocals(
     // box-producer candidates whose writes the envdtor's box release cannot
     // account for (`boxWriteUnmanaged`, applied to boxCaptureLocals_ below).
     std::unordered_set<const void*> boxWriteUnmanaged;
+    // fix #10751 (§27.5 / §28.9 / §8.6, v0.361): the candidates whose CELL a
+    // capturing lambda WRITES with a DEFINITELY-NON-BOX value — the shape that
+    // makes the enclosing scope's static box-state bit stale (see the pruning
+    // step at the end of this function).
+    std::unordered_set<const void*> lambdaNonBoxWrites;
     // fix #10160 (§8.6 / §28.9 / §27.5, v0.361): the LATEST store position
     // of each candidate — see the assignment arm below.
     std::unordered_map<const void*, std::uint32_t> lastBoxWriteOffset;
@@ -71367,6 +71372,16 @@ void Emitter::collectBoxCaptureLocals(
                             (as->op != ":=" ||
                              boxLocalAssignmentSourceKind(as->value.get()) < 0))
                             boxWriteUnmanaged.insert(key);
+                        // fix #10751 (§27.5 / §28.9 / §8.6, v0.361): the write
+                        // that reaches the CELL from inside a capturing lambda's
+                        // body with a DEFINITELY-NON-BOX source (a `string`, a
+                        // class instance, `null` — `boxLocalAssignmentSourceKind`
+                        // answers 0 for those). The enclosing frame cannot see
+                        // that write, so its static box-state bit goes stale; see
+                        // the pruning step at the end of this function.
+                        if (insideLambda && loc->decl && as->op == ":=" &&
+                            boxLocalAssignmentSourceKind(as->value.get()) == 0)
+                            lambdaNonBoxWrites.insert(key);
                         // fix #10160 (§8.6 / §28.9 / §27.5, v0.361): the
                         // SOURCE POSITION of the LATEST store of this
                         // candidate — the other half of the order the
@@ -71569,6 +71584,45 @@ void Emitter::collectBoxCaptureLocals(
                 static_cast<const ast::Node*>(d)))
             continue;
         capturedBoxReassignLocals_.insert(d);
+    }
+    // fix #10751 (§27.5 / §28.9 / §8.6, v0.361): a CAPTURED local whose CELL
+    // a capturing lambda WRITES with a DEFINITELY-NON-BOX value cannot keep
+    // the enclosing scope's static box-state bit.
+    //
+    // THE DEFECT. The bit says "this slot holds a §8.6 box" and is the
+    // authority the enclosing scope's next store reads before it releases the
+    // value that store displaces. For a CAPTURED local the slot is the shared
+    // CELL (§27.5), and the closure's write REPLACES the cell's content — a
+    // value the enclosing frame never sees, so the bit cannot be updated and
+    // goes STALE. The enclosing scope's next store then hands the closure's
+    // value to bz_box_release: a string literal is a global constant (the
+    // release WRITES to it), a class instance is not a box at all (the release
+    // is an over-release). MEASURED on the issue's repro (r30-c1 @ 22cec0f53f,
+    // `bezelc --sanitize=address`): "SEGV on unknown address ... WRITE ...
+    // in bz_box_release" in bz$PX.Program$Work$int, and, with a class instance
+    // in the cell instead of a string, "refcount over-release (box)".
+    //
+    // WHY THE BIT IS DROPPED RATHER THAN UPDATED. The closure writes the cell
+    // through the §27.5 env; the bit lives in the enclosing frame. The
+    // enclosing frame cannot be told "the cell's content is no longer a box"
+    // from inside the closure, so the bit is dropped and the enclosing scope's
+    // store has NO static release to make. The displaced value's release is
+    // then the RUN-TIME-DISCRIMINATED one (`lowerCapturedBoxLocalReassign` ->
+    // `emitObjectSlotBoxOp`), which tells a box from a string, a class
+    // instance and a function value AT RUN TIME — the same discipline the
+    // closure's own write already uses, and the one §28.9's
+    // uniform-across-type-kinds rule asks for. A store that displaces a box
+    // still releases that box; a store that displaces the closure's string or
+    // class instance releases nothing (a leak, never a wrong release).
+    //
+    // SCOPE. Only the locals whose CELL a closure writes with a non-box lose
+    // the bit: a closure that writes a FRESH box keeps it (the bit stays true
+    // and stays correct), and a local the closure never writes keeps it too.
+    // The two sets the pruning reads must describe the SAME function, or the
+    // erase would take the bit away from a different function's local.
+    if (boxCaptureLocalsFn_ == boxReleaseEligibleFn_) {
+        for (const void* d : lambdaNonBoxWrites)
+            boxReassignedLocals_.erase(d);
     }
     std::function<void(const ast::Stmt*)> scanOverwritable =
         [&](const ast::Stmt* s) {
