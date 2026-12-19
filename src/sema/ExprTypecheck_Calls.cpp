@@ -2430,8 +2430,9 @@ bool ExprTC::implicitlyConvertible(const TypeRef* from, const TypeRef* to) {
     // fix #10799 (§5.1 "Reference conversions" / §4.6 / §14.2 *Interface
     // conformance* rule 5, stdlib §9.6, v0.363): a BUILT-IN type's DECLARED
     // interface conformance. spec §4.6: "`string` implements
-    // `IEnumerable<char>`"; stdlib §9.6 declares the `string` keyword's class
-    // as `public class String: IEnumerable<char>, IComparable<string>,
+    // `IEnumerable<char>`"; the `string` keyword's class is declared
+    // (stdlib §9.6) as
+    // `public class String: IEnumerable<char>, IComparable<string>,
     // IEquatable<string>`; and §14.2 *Interface conformance* rule 5 reads a
     // primitive's conformance off exactly that declaration. So §5.1's "a type
     // to an interface it implements or conforms to" row admits a `string` at

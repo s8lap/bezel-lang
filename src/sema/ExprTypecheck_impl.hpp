@@ -3475,8 +3475,8 @@ private:
     // source CONFORM to a BUILT-IN GENERIC target, by the standard
     // library's own declaration?
     //
-    // spec §4.6: "`string` implements `IEnumerable<char>`"; stdlib §9.6
-    // declares the `string` keyword's class as `public class String:
+    // spec §4.6: "`string` implements `IEnumerable<char>`"; the `string`
+    // keyword's class is declared (stdlib §9.6) as `public class String:
     // IEnumerable<char>, IComparable<string>, IEquatable<string>`; and spec
     // §14.2 *Interface conformance* rule 5 reads a primitive's conformance
     // off exactly that declaration. The comparison family of the same
