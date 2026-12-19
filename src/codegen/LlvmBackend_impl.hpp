@@ -18849,6 +18849,9 @@ private:
     // `asyncDisposableItabKey` use), and its NAME spells the
     // instantiation's arguments STRUCTURALLY, so two function-typed
     // arguments are two keys.
+    // fix #10833 (§11.1 / §11.2, §2.8.3 rule 3): the injective spelling of one
+    // type argument inside a linkonce_odr symbol name (box vtable, itab key).
+    static std::string typeIdentitySpelling(const sema::TypeRef* t);
     std::string ifaceInstItabKeyName(
         const sema::TypeSymbol* iface,
         const std::vector<const sema::TypeRef*>& args);

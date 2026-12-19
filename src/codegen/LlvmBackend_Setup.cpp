@@ -12056,13 +12056,123 @@ bool Emitter::ifaceInstArgsConcrete(
 }
 
 
+// fix #10833 (§11.1 / §11.2, §2.8.3 rule 3 and 4, v0.363): the ONE injective
+// spelling of a type argument inside a program-wide linkonce_odr symbol name
+// — the box vtable of a generic record (#10782) and the ITAB KEY of a generic
+// interface instantiation (#10561) both name their arguments with it, so two
+// distinct instantiations never merge onto one global and every module spells
+// the one type the one way.
+//
+    // The argument identity must be INJECTIVE over the type grammar — two
+    // different types must never spell the same name, or the linker merges
+    // their box vtables (the round-1/round-2 SIGSEGV). `mangleTypeRefForSymbol`
+    // is NOT injective: it marks a nullable type by appending `n` and joins
+    // arguments with `_`, so `Q?` and a record named `Qn` both spell
+    // `MA.Qn`, and `Q2<int>?` and `Q2<int?>` both spell `MA.Q2.1_intn`
+    // (MEASURED, three real modules: SIGSEGV, or `True` for two unrelated
+    // types). So the box vtable spells its arguments with its OWN encoding, a
+    // serialization of the TypeRef tree in which every delimiter is a
+    // character no identifier, module name or arity can contain:
+    //
+    //   T      := Node ['?']                    '?' = nullable, postfix
+    //   Node   := Decl ['<' T {',' T} '>']      a declared Named type
+    //           | '%' Ident ['<' T {',' T} '>'] a declaration-less builtin head
+    //           | '%p.' Ident ['.' Arity] ['<' … '>']   a synthesized PRELUDE type
+    //           | '%' PrimKeyword | '%unit' | '%err' | '%v'
+    //           | '[' Size ['o'] ']' T          an inline array (o = owned)
+    //           | '(' [Param {',' Param}] ')=' ['owned:'] '{' T '}'   a function type
+    //   Param  := [Modifier ':'] T
+    //
+    // `Decl` is `mangledTypeName` — the declaring module, the enclosing-type
+    // path and the arity, the rule-3 key the descriptors and class vtables
+    // already use — and consists only of identifier characters, `.`, `+`
+    // and digits. None of `% [ ] ( ) < > , ? = :` can occur in it, and the
+    // first character of every Node decides its production, so for the
+    // argument shapes that reach the box vtable (declared and builtin Named
+    // types with their arguments, primitives, unit, inline arrays, at any
+    // depth) the string parses back to exactly one tree (an LL(1) grammar):
+    // two distinct TypeRefs have two distinct spellings. A FUNCTION type
+    // brackets its return type (`(A)={B?}` is a function returning `B?`,
+    // `(A)={B}?` a nullable function returning `B`) so the trailing `?`
+    // cannot read both ways; the function spelling reaches the itab key
+    // (#10833: `IA<(A)=B?>` beside `IA<((A)=B)?>`). A synthesized PRELUDE type
+    // (`DayOfWeek`, …) is injected into EVERY module with that module's
+    // `moduleName`, so it is spelled module-independently (`%p.DayOfWeek`,
+    // `descriptorGlobalName`'s convention, #10783 round 1) — ONE name for
+    // the one type, distinct from every user type (`%` never starts a Decl).
+std::string Emitter::typeIdentitySpelling(const sema::TypeRef* t) {
+    using TK = sema::TypeRef::Kind;
+    if (!t) return "%v";
+    auto argList = [&](const sema::TypeRef* n) {
+        std::string l;
+        if (n->genericArgs.empty()) return l;
+        l += "<";
+        for (std::size_t i = 0; i < n->genericArgs.size(); ++i) {
+            if (i) l += ",";
+            l += typeIdentitySpelling(n->genericArgs[i]);
+        }
+        l += ">";
+        return l;
+    };
+    std::string s;
+    switch (t->kind) {
+        case TK::Named:
+            if (t->declaration && t->declaration->isSynthesizedPrelude) {
+                const sema::TypeSymbol* d = t->declaration;
+                s = "%p." + std::string(d->name);
+                if (!d->genericParams.empty())
+                    s += "." + std::to_string(d->genericParams.size());
+            } else if (t->declaration) {
+                s = mangledTypeName(t->declaration);
+            } else {
+                s = "%" + std::string(t->headName());
+            }
+            s += argList(t);
+            break;
+        case TK::Primitive: {
+            sema::TypeRef bare = *t;
+            bare.nullable = false;
+            s = "%" + mangleTypeRefForSymbol(&bare);
+            break;
+        }
+        case TK::Unit:
+            s = "%unit";
+            break;
+        case TK::InlineArray:
+            s = "[" + std::to_string(t->arraySizeValue) +
+                (t->arrayOwned ? "o" : "") + "]" +
+                typeIdentitySpelling(t->arrayElement);
+            break;
+        case TK::Function:
+            s = "(";
+            for (std::size_t i = 0; i < t->funcParams.size(); ++i) {
+                if (i) s += ",";
+                if (!t->funcParams[i].modifier.empty())
+                    s += std::string(t->funcParams[i].modifier) + ":";
+                s += typeIdentitySpelling(t->funcParams[i].type);
+            }
+            s += ")=";
+            if (t->funcReturnOwned) s += "owned:";
+            s += "{" + typeIdentitySpelling(t->funcReturn) + "}";
+            break;
+        case TK::Error:
+        default:
+            s = "%err";
+            break;
+    }
+    if (t->nullable) s += "?";
+    return s;
+}
+
 // fix #10561 (§11.1 / §11.2, v0.361): the NAME of an instantiation's itab
 // key — the deterministic, linker-safe spelling of (interface, arguments).
 //
 // The interface is named by `mangledTypeName` (module-qualified, §2.8.2
-// clause 3) and each argument by `mangleTypeRefForSymbol` — the same
-// structural mangle the §12.7 function-type identity key uses, which spells
-// a function type's PARAMETERS and RETURN TYPE. So `IA<(string) -> int>` and
+// clause 3) and each argument by `typeIdentitySpelling` — an INJECTIVE
+// structural spelling (fix #10833: `mangleTypeRefForSymbol` is not — it
+// writes a nullable `Q?` and a record `Qn` the same, so `IGet<Q?>` and
+// `IGet<Qn>` shared ONE key and the second itab overwrote the first), which
+// spells a function type's PARAMETERS and RETURN TYPE. So `IA<(string) -> int>` and
 // `IA<(int) -> int>` are two names, and `IA<int>` and `IA<string>` are two
 // names.
 std::string Emitter::ifaceInstItabKeyName(
@@ -12072,7 +12182,7 @@ std::string Emitter::ifaceInstItabKeyName(
     name += mangledTypeName(iface);
     for (const sema::TypeRef* a : args) {
         name += "$";
-        name += mangleTypeRefForSymbol(a);
+        name += typeIdentitySpelling(a);
     }
     return name;
 }
@@ -87519,115 +87629,16 @@ llvm::GlobalVariable* Emitter::specializedBoxVtableFor(const sema::TypeRef* rt) 
     // past a 24-byte block, SIGSEGV; with equal layouts, `True` where rule 3
     // requires `False`). The name is now the instantiation's FULL rule-3
     // identity — the head by `mangledTypeName` (module + enclosing path +
-    // arity) and each argument by its own identity (`identityOf` below, an
+    // arity) and each argument by its own identity (`typeIdentitySpelling`, an
     // encoding injective over the shapes that reach it — round 3), so every module still computes the same
     // name for the same type and the legitimate merge survives.
     //
-    // The argument identity must be INJECTIVE over the type grammar — two
-    // different types must never spell the same name, or the linker merges
-    // their box vtables (the round-1/round-2 SIGSEGV). `mangleTypeRefForSymbol`
-    // is NOT injective: it marks a nullable type by appending `n` and joins
-    // arguments with `_`, so `Q?` and a record named `Qn` both spell
-    // `MA.Qn`, and `Q2<int>?` and `Q2<int?>` both spell `MA.Q2.1_intn`
-    // (MEASURED, three real modules: SIGSEGV, or `True` for two unrelated
-    // types). So the box vtable spells its arguments with its OWN encoding, a
-    // serialization of the TypeRef tree in which every delimiter is a
-    // character no identifier, module name or arity can contain:
-    //
-    //   T      := Node ['?']                    '?' = nullable, postfix
-    //   Node   := Decl ['<' T {',' T} '>']      a declared Named type
-    //           | '%' Ident ['<' T {',' T} '>'] a declaration-less builtin head
-    //           | '%p.' Ident ['.' Arity] ['<' … '>']   a synthesized PRELUDE type
-    //           | '%' PrimKeyword | '%unit' | '%err' | '%v'
-    //           | '[' Size ['o'] ']' T          an inline array (o = owned)
-    //           | '(' [Param {',' Param}] ')=' ['owned:'] T   a function type
-    //   Param  := [Modifier ':'] T
-    //
-    // `Decl` is `mangledTypeName` — the declaring module, the enclosing-type
-    // path and the arity, the rule-3 key the descriptors and class vtables
-    // already use — and consists only of identifier characters, `.`, `+`
-    // and digits. None of `% [ ] ( ) < > , ? = :` can occur in it, and the
-    // first character of every Node decides its production, so for the
-    // argument shapes that reach the box vtable (declared and builtin Named
-    // types with their arguments, primitives, unit, inline arrays, at any
-    // depth) the string parses back to exactly one tree (an LL(1) grammar):
-    // two distinct TypeRefs have two distinct spellings. The FUNCTION-type
-    // spelling is NOT injective — `(A)=B?` reads both as a nullable function
-    // returning `B` and as a function returning `B?` — and is unreachable
-    // here today (no function-typed argument reaches this factory, measured
-    // by the #10782 review); bracket the return type before one does. A synthesized PRELUDE type
-    // (`DayOfWeek`, …) is injected into EVERY module with that module's
-    // `moduleName`, so it is spelled module-independently (`%p.DayOfWeek`,
-    // `descriptorGlobalName`'s convention, #10783 round 1) — ONE name for
-    // the one type, distinct from every user type (`%` never starts a Decl).
-    using TK = sema::TypeRef::Kind;
-    std::function<std::string(const sema::TypeRef*)> identityOf =
-        [&](const sema::TypeRef* t) -> std::string {
-        if (!t) return "%v";
-        auto argList = [&](const sema::TypeRef* n) {
-            std::string l;
-            if (n->genericArgs.empty()) return l;
-            l += "<";
-            for (std::size_t i = 0; i < n->genericArgs.size(); ++i) {
-                if (i) l += ",";
-                l += identityOf(n->genericArgs[i]);
-            }
-            l += ">";
-            return l;
-        };
-        std::string s;
-        switch (t->kind) {
-            case TK::Named:
-                if (t->declaration && t->declaration->isSynthesizedPrelude) {
-                    const sema::TypeSymbol* d = t->declaration;
-                    s = "%p." + std::string(d->name);
-                    if (!d->genericParams.empty())
-                        s += "." + std::to_string(d->genericParams.size());
-                } else if (t->declaration) {
-                    s = mangledTypeName(t->declaration);
-                } else {
-                    s = "%" + std::string(t->headName());
-                }
-                s += argList(t);
-                break;
-            case TK::Primitive: {
-                sema::TypeRef bare = *t;
-                bare.nullable = false;
-                s = "%" + mangleTypeRefForSymbol(&bare);
-                break;
-            }
-            case TK::Unit:
-                s = "%unit";
-                break;
-            case TK::InlineArray:
-                s = "[" + std::to_string(t->arraySizeValue) +
-                    (t->arrayOwned ? "o" : "") + "]" +
-                    identityOf(t->arrayElement);
-                break;
-            case TK::Function:
-                s = "(";
-                for (std::size_t i = 0; i < t->funcParams.size(); ++i) {
-                    if (i) s += ",";
-                    if (!t->funcParams[i].modifier.empty())
-                        s += std::string(t->funcParams[i].modifier) + ":";
-                    s += identityOf(t->funcParams[i].type);
-                }
-                s += ")=";
-                if (t->funcReturnOwned) s += "owned:";
-                s += identityOf(t->funcReturn);
-                break;
-            case TK::Error:
-            default:
-                s = "%err";
-                break;
-        }
-        if (t->nullable) s += "?";
-        return s;
-    };
+    // fix #10833: each argument is spelled by `typeIdentitySpelling` — the
+    // injective encoding documented there (shared with the itab key).
     std::string vtName = "bvt$box$" + mangledTypeName(ts);
     for (const sema::TypeRef* a : args) {
         vtName += "$";
-        vtName += identityOf(a);
+        vtName += typeIdentitySpelling(a);
     }
     auto* vtGV = new llvm::GlobalVariable(
         *module_, vtTy, /*isConstant=*/true,
