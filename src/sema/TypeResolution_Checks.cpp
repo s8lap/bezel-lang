@@ -9131,6 +9131,28 @@ void Resolver::checkHidingAndOverride() {
         // incidental name==token coincidence. This is what keeps §25.2's
         // inherited-operator candidate set duplicate-free within one chain.
         std::unordered_map<std::string_view, MethodSymbol*> baseOperators;
+        // fix #10817 (§12.1 / §12.2, v0.363): the base members that do NOT
+        // block the derived class's name (§12.2's blocked-name set: a
+        // `private` base member never blocks), kept SEPARATELY because
+        // §12.1's override-matching rule is a DIFFERENT rule and must reach
+        // the base member whatever its access: "an `override` that matches no
+        // virtual member is a compile error". The `private` spelling used to
+        // skip the match check entirely — the `baseMembers` lookup below
+        // missed, and the "no user ancestor declares this name" path has no
+        // `override` check for a general name — so a `private override` whose
+        // parameter list matched no base member was ACCEPTED and never bound
+        // to the base slot (calls through the base ran the base body). The
+        // public spelling reached the check because a `public` base member
+        // DOES block; these candidates are matched by the SAME check and the
+        // SAME diagnostic as the public spelling.
+        //
+        // SAME-MODULE ONLY: an imported base's members are not collected
+        // here. The cross-module case is the #10785 machinery (a non-exported
+        // virtual of an imported class keeps its vtable slot, filled with the
+        // exporter's body), whose consumer-side rows this change must not
+        // disturb.
+        std::unordered_map<std::string_view, std::vector<MemberSymbol*>>
+            invisibleBaseMembers;
         // fix #2984 (§12.2 / §31.4 / §12.1, v0.240): the frontier below is
         // seeded from `t->baseTypes`, and a BUILT-IN exception base is never in
         // that collection — it has no `TypeSymbol` at all. So the inherited-
@@ -9194,7 +9216,26 @@ void Resolver::checkHidingAndOverride() {
                     // nesting) is not collected at all, so it neither
                     // diagnoses a hiding conflict nor stands in as an
                     // override target.
-                    if (!memberBlocksHiding(ctx_, t, cur, ms)) continue;
+                    //
+                    // fix #10817 (§12.1 / §12.2, v0.363): the LAST clause of
+                    // that sentence was the DEFECT — §12.1's override-matching
+                    // rule is a different rule, and it reaches the base member
+                    // whatever its access. An invisible base member is kept as
+                    // an override CANDIDATE here (invisibleBaseMembers), so
+                    // that a derived `override` reaches the same check and
+                    // the same diagnostic as the public spelling. It still
+                    // does not BLOCK the name: §12.2's blocked-name set is
+                    // unchanged, so a derived declaration that is NOT an
+                    // `override` remains admitted beside an invisible base
+                    // member of the same name.
+                    if (!memberBlocksHiding(ctx_, t, cur, ms)) {
+                        // Same-module only: an imported base's members are
+                        // not override targets here (#10785's cross-module
+                        // virtual-slot machinery owns that case).
+                        if (!ctx_.isImported(ms))
+                            invisibleBaseMembers[ms->name].push_back(ms);
+                        continue;
+                    }
                     // Collect every same-name base member (most-derived first);
                     // an overloaded method contributes one entry per overload.
                     baseMembers[ms->name].push_back(ms);
@@ -9318,7 +9359,21 @@ void Resolver::checkHidingAndOverride() {
                 }
             }
             auto it = baseMembers.find(ms->name);
-            if (it == baseMembers.end()) {
+            // fix #10817 (§12.1 / §12.2, v0.363): the base members that do
+            // NOT block the name (a `private` base member, §12.2) are
+            // override CANDIDATES all the same — §12.1's matching rule
+            // reaches the base member whatever its access, and an `override`
+            // that matches no virtual member is a compile error. When no
+            // blocking base member carries this name, the invisible ones are
+            // the only candidates, and the SAME check and the SAME
+            // diagnostic below apply to them as to the public spelling.
+            std::vector<MemberSymbol*> invisibleBases;
+            if (it == baseMembers.end() && hasMod(ms, "override")) {
+                auto inv = invisibleBaseMembers.find(ms->name);
+                if (inv != invisibleBaseMembers.end())
+                    invisibleBases = inv->second;
+            }
+            if (it == baseMembers.end() && invisibleBases.empty()) {
                 // fix #2984 (§12.2 / §31.4, v0.240): no USER ancestor declares
                 // this name — but a BUILT-IN exception ancestor may, and it
                 // contributed nothing to `baseMembers` above. §31.4 declares
@@ -9500,7 +9555,13 @@ void Resolver::checkHidingAndOverride() {
                 }
                 continue;
             }
-            const std::vector<MemberSymbol*>& bases = it->second;
+            // fix #10817 (§12.1, v0.363): the candidates are the blocking
+            // base members of this name, or — when there are none and the
+            // declaration is an `override` — the invisible (private) base
+            // members of this name, which §12.1's matching rule reaches
+            // whatever their access.
+            const std::vector<MemberSymbol*>& bases =
+                it == baseMembers.end() ? invisibleBases : it->second;
             // Pick the base overload this member matches. For an overloaded
             // method, match by SIGNATURE so a derived override of one overload
             // is validated against the right base overload (not whichever was
