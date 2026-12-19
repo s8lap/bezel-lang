@@ -319,15 +319,16 @@ BEZEL_TEST(builtin_registry_snapshot, iterator_format_dispatch_head_set) {
 //     excludes the ASYNC heads (they take `await for`) and every ENUMERATOR
 //     head (an enumerator is not an enumerable).
 BEZEL_TEST(builtin_registry_snapshot, builtin_for_in_enumerable_head_set) {
-    static constexpr std::array<std::string_view, 6> kSnapshot = {
+    static constexpr std::array<std::string_view, 8> kSnapshot = {
         "IEnumerable", "IOwningEnumerable",
         "IReadOnlyCollection", "IReadOnlyList", "ICollection", "IList",
+        "IOwningCollection", "IOwningList",  // #10805 (b77b8cfdb): a for over
+                                             // an owning-collection view
     };
     for (auto n : kSnapshot) BEZEL_EXPECT_TRUE(isBuiltinForInEnumerableHead(n));
     for (std::string_view n : {"IAsyncEnumerable", "IOwningAsyncEnumerable",
                                "IEnumerator", "IOwningEnumerator",
                                "IAsyncEnumerator", "IOwningAsyncEnumerator",
-                               "IOwningCollection", "IOwningList",
                                "IGrouping", "Array", "OwningArray",
                                "LinkedList", "Set", ""})
         BEZEL_EXPECT_FALSE(isBuiltinForInEnumerableHead(n));
@@ -339,7 +340,8 @@ BEZEL_TEST(builtin_registry_snapshot, builtin_for_in_enumerable_head_set) {
         BEZEL_EXPECT_TRUE(isBuiltinForInEnumerableHead(n));
     }
     for (std::string_view n : {"IReadOnlyCollection", "IReadOnlyList",
-                               "ICollection", "IList"}) {
+                               "ICollection", "IList",
+                               "IOwningCollection", "IOwningList"}) {
         BEZEL_EXPECT_TRUE(isBuiltinForInEnumerableHead(n));
         BEZEL_EXPECT_FALSE(isSyncIterFormatEnumerableHead(n));
     }
