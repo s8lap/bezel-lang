@@ -18910,10 +18910,64 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                 if (isOutDeclModifier2(ea.modifier)) continue;
                 if (!ea.value) continue;
                 // Phase 2 is in argument order: a lambda literal after this
-                // one has produced no binding yet.
-                if (i > pos &&
-                    dynamic_cast<const ast::LambdaExpr*>(ea.value.get()))
+                // one has produced no PHASE-2 binding yet — its inferred
+                // RETURN type does not reach back (#10073).
+                //
+                // fix #10632 (round 2: §14.5 phase 1 / phase 2, v0.363): its
+                // PHASE-1 binding DOES reach back.  §14.5's phase order
+                // ("phase 1 (Argument-driven unification) completes over ALL
+                // the arguments BEFORE phase 2 (Function-typed arguments,
+                // left to right) starts") and §14.5 phase 1 ("a lambda's
+                // ANNOTATED parameter types" are self-determined) put a
+                // LATER lambda's annotated parameter type into the call's
+                // inference state BEFORE this lambda's turn — so it CLOSES
+                // this lambda's parameter position.
+                //
+                // The skip this replaces dropped that binding too, so the
+                // report below decided "the parameter is unbound" from a
+                // PARTIAL view of the call's own inference state: a legal
+                // programme was REFUSED, with a diagnostic that says the
+                // parameter "is still free at this argument's turn" — a
+                // falsehood.  The later lambda's PHASE-1 part is collected
+                // here; its RETURN slot stays unbound (that is phase 2's own
+                // left-to-right rule, #10073).
+                const ast::LambdaExpr* laterLam2 =
+                    i > pos
+                        ? dynamic_cast<const ast::LambdaExpr*>(ea.value.get())
+                        : nullptr;
+                if (laterLam2) {
+                    // The later lambda's PHASE-1 self-determined part: its
+                    // ANNOTATED parameter types (§14.5 phase 1).
+                    TypeRef* lamFn2 = ctx_.makeTypeRef();
+                    lamFn2->kind = TypeRef::Kind::Function;
+                    lamFn2->funcParams.resize(laterLam2->params.size());
+                    for (std::size_t j = 0; j < laterLam2->params.size();
+                         ++j) {
+                        const ast::Type* ann2 =
+                            laterLam2->params[j].type.get();
+                        if (!ann2) continue;  // not self-determined
+                        TypeRef* annTy2 = ctx_.resolvedType(*ann2);
+                        if (!annTy2) continue;
+                        // A slot whose ANNOTATION names the callee's own type
+                        // parameter would bind it to ITSELF — a circular
+                        // binding that binds nothing (§14.5 phase 3: the
+                        // parameter is still unbound).
+                        if (mentionsOwnGeneric(annTy2)) continue;
+                        lamFn2->funcParams[j].type = annTy2;
+                    }
+                    if (calleeMd2) {
+                        unifyArgSubst(calleeMd2->params[fi].type.get(), lamFn2,
+                                      calleeOwnGenericNames, inferred, nullptr,
+                                      /*bindFunctionReturnSlot=*/false, nullptr);
+                    } else {
+                        const TypeRef* formal2 = formalOutParamType2(fi);
+                        if (formal2)
+                            unifyReturnAgainstTarget(formal2, lamFn2,
+                                                    calleeOwnGenericNames,
+                                                    inferred);
+                    }
                     continue;
+                }
                 TypeRef* at = ctx_.exprType(*ea.value);
                 if (!at || at->kind == TypeRef::Kind::Error) continue;
                 // A bare `null` argument is not self-determined (§14.5 phase 1).
@@ -19029,6 +19083,21 @@ void ExprTC::visitChildren(const ast::Expr& e) {
             // each is looked up in the call's own binding map (`inferred`,
             // §14.5 phase 1/phase 2): a callee type parameter with NO
             // binding there is still free at this argument's turn.
+            //
+            // fix #10483 (§14.5 phase 2 / §2.8.2 clause 1, v0.361): the
+            // callee's DECLARED RETURN TYPE, both sources — the local
+            // `ast::MethodDecl`'s `returnType` and the IMPORTED method's
+            // wire return (`methodReturnResolvedType`, the accessor #4988
+            // consolidated for exactly this both-sources read).
+            //
+            // fix #10632 (§14.5 phase 2 / phase 3, v0.363): read HERE (before
+            // the phase-2 report below) because the report's own guard reads
+            // it: a callee whose DECLARED return type mentions the open
+            // parameter is the shape §14.5 phase 3's TARGET completion owns,
+            // and `typeCall`'s phase-3 check reports it.
+            const TypeRef* declRet2 =
+                calleeMs2 ? sema::methodReturnResolvedType(*calleeMs2, ctx_)
+                           : nullptr;
             if (deferredLam2[pos]) {
                 TypeRef* substPt = substituteReturnType(pt, inferred);
                 if (substPt && substPt->kind == TypeRef::Kind::Function) {
@@ -19068,16 +19137,99 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                         if (!lam || i >= lam->params.size() ||
                             lam->params[i].type)
                             continue;
-                        if (!laterLambdaBindsName(pos, openName)) continue;
+                        // fix #10632 (§14.5 phase 2 / phase 3, v0.363): the
+                        // phase's closing sentence — "If a lambda's parameter
+                        // positions are still open after this phase,
+                        // inference fails: annotate the lambda's parameters
+                        // or supply explicit type arguments" — is the report
+                        // this pass owes whenever the call's own inference
+                        // does not REJECT the call.
+                        //
+                        // The guard this replaces rested on a premise that
+                        // is FALSE for the shape the issue names: "a call
+                        // whose open parameter is bound by NOTHING is already
+                        // rejected by the call's own inference ('cannot infer
+                        // the type argument'), and that verdict is unchanged
+                        // here".  A parameter a lambda argument's formal
+                        // mentions in its PARAMETER slot is bound by
+                        // NOTHING on either path — §14.5 phase 1 unifies "a
+                        // function-typed parameter … each parameter slot
+                        // against the argument's slot in order", and an
+                        // unannotated lambda argument has no self-determined
+                        // function type there, so a function-typed formal's
+                        // PARAMETER slot binds nothing; and phase 2 binds
+                        // "the lambda's inferred return type … against the
+                        // function type's RETURN position", which names no
+                        // such parameter.  So the parameter stays unbound,
+                        // no target context supplies it, and the call was
+                        // ACCEPTED with the lambda left UNTYPED.
+                        //
+                        // fix #10632 (round 2: §14.5 phase 1, v0.363): the
+                        // decision "the parameter is unbound" is taken
+                        // against the call's own COMPLETE phase-1 binding
+                        // set.  The map this pass reads (`inferred`) is built
+                        // over EVERY argument, and a LATER lambda-literal
+                        // argument contributes its PHASE-1 part — its
+                        // ANNOTATED parameter types, which §14.5 phase 1
+                        // makes self-determined ("a lambda's ANNOTATED
+                        // parameter types"), and which §14.5's phase order
+                        // establishes over ALL the arguments BEFORE phase 2
+                        // starts.  Without that, a later lambda's annotation
+                        // was invisible here and a LEGAL programme was
+                        // refused with a diagnostic that says the parameter
+                        // "is still free at this argument's turn" — a
+                        // falsehood.
+                        //
+                        // The shapes another check owns, and that this pass
+                        // therefore leaves alone:
+                        //   * a LATER lambda-literal argument binds the name
+                        //     (#10073's shape): the call's own inference
+                        //     succeeds and the phase's ORDER is the report's
+                        //     subject there;
+                        //   * the callee's DECLARED return type mentions the
+                        //     name: §14.5 phase 3 completes an unbound
+                        //     parameter from the call's TARGET ("a type
+                        //     parameter still unbound is bound from the
+                        //     call's target type"), and `typeCall`'s phase-3
+                        //     check owns that shape;
+                        //   * the formal's own RETURN slot mentions the name:
+                        //     the lambda's inferred return type binds it
+                        //     (§14.5 phase 2), so the parameter is not the
+                        //     one the phase's closing sentence is about.
+                        const bool laterBinds =
+                            laterLambdaBindsName(pos, openName);
+                        {
+                            const std::unordered_set<std::string_view> single{
+                                std::string_view(openName)};
+                            const bool targetMaySupply =
+                                declRet2 &&
+                                refOutParamTypeMentionsTypeParam(declRet2,
+                                                                 single);
+                            const bool returnSlotBinds =
+                                pt->funcReturn &&
+                                refOutParamTypeMentionsTypeParam(pt->funcReturn,
+                                                                 single);
+                            if (!laterBinds &&
+                                (targetMaySupply || returnSlotBinds))
+                                continue;
+                        }
                         // The named spelling's advice: §22.5 binds a named
                         // argument to its parameter, and the phase's order is
                         // the call-site TEXTUAL order ("Argument order" means
                         // call-site textual order, named arguments included),
                         // so writing the binding argument first fixes the
                         // call.
+                        //
+                        // fix #10632 (§14.5 phase 2, v0.363): the advice
+                        // names an argument that BINDS the parameter, so it is
+                        // given only when a later argument really does bind
+                        // it (#10073's shape).  In the shape this fix adds —
+                        // no argument binds the parameter at all — the advice
+                        // would name an argument that does not exist.
                         bool namedCall = false;
                         for (const auto& ea : ce->args)
                             if (!ea.name.empty()) namedCall = true;
+                        namedCall = namedCall && laterBinds;
                         const std::string pname(lam->params[i].name);
                         const SourceLocation at =
                             lam->params[i].loc.line ? lam->params[i].loc
@@ -19155,14 +19307,6 @@ void ExprTC::visitChildren(const ast::Expr& e) {
             // an implemented interface (`xs: IEnumerable<T>`) or a
             // function-typed formal's parameter slot is bound by sema and by
             // codegen from nothing; such a call stays on the old path.
-            // fix #10483 (§14.5 phase 2 / §2.8.2 clause 1, v0.361): the
-            // callee's DECLARED RETURN TYPE, both sources — the local
-            // `ast::MethodDecl`'s `returnType` and the IMPORTED method's
-            // wire return (`methodReturnResolvedType`, the accessor #4988
-            // consolidated for exactly this both-sources read).
-            const TypeRef* declRet2 =
-                calleeMs2 ? sema::methodReturnResolvedType(*calleeMs2, ctx_)
-                           : nullptr;
             // fix #8617 (§14.5 phase 2, v0.357; owner ruling on #8617): "the
             // lambda's inferred return type then unifies against the function
             // type's return position, binding type parameters still free".
