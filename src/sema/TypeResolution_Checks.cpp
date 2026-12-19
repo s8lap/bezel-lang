@@ -15068,31 +15068,109 @@ static bool builtinIfaceArgsMatch(const std::vector<TypeRef*>& listedArgs,
 // (`baseLeafName`, `disposalInterfaceAncestor`): the qualified spelling
 // `System.Collections.Generic.IList<int>` names "System" first, and
 // `TypeRef::headName` reads the FIRST part.
-static bool candidateListsBuiltinIfaceExtending(const TypeSymbol* t,
+//
+// fix #10707 (spec §14.2 *Interface conformance* rule 1, §14.1 *Instantiation
+// and its site*, stdlib §4.1 / §4.12, v0.361): the DECLARED base refs are
+// read AT THE INSTANTIATION.
+//
+// §14.1: "An instantiation of a generic declaration is the constructed type
+// or constructed member obtained by SUBSTITUTING type arguments for its type
+// parameters." So the candidate `MyList<int>` — a user generic class that
+// declares `IList<T>` — LISTS `IList<int>`, and `IList<int>` extends
+// `IEnumerable<int>` (stdlib §4.1, §4.12). The pre-fix walk read the
+// DECLARATION's own base refs (`IList<T>`), so the element type `T` was
+// compared with the bound's `int` and the candidate was REFUSED.
+//
+// THE SUBSTITUTION IS THE COMPILER'S OWN: `sema::substituteGenericArgs`
+// (sema/SubstArgs.hpp — the single authority, shared with §14.1 / §27.8),
+// applied over the level's declared parameter names bound to that level's
+// type arguments — exactly the walk `selfComparableIface` (#8186) reads for
+// the §14.2 rule-3 self-recurrence, so the two cannot drift.
+//
+// EACH LEVEL OF THE CLOSURE IS READ AT ITS OWN INSTANTIATION. The user-base
+// closure (§14.2 rules 1-4 and 7 read the candidate's own inheritance clause
+// AND the chain of USER interfaces it extends) carries the level's arguments
+// down: `MyList<T>: IMyList<T>` read at `MyList<int>` reaches
+// `IMyList<int>`, whose own declared base `IList<T>` is read at
+// `IMyList`'s arguments — `IList<int>`.
+//
+// The substitution is applied through the compiler's OWN walker
+// (`sema::substituteGenericArgs`, sema/SubstArgs.hpp — the single authority,
+// shared with §14.1 / §27.8) over the map `genericSubstAt` builds, so the
+// §14.2 walk and the substitution walk cannot drift.
+using GenericSubstMap = std::unordered_map<std::string_view, TypeRef*>;
+
+// The substitution of `sym`'s DECLARED type parameters at `args` (§14.1).
+//
+// Empty when `sym` declares no parameter, when the argument count does not
+// match the declared arity, or when a parameter has no name — a shape the
+// substitution cannot express, so the caller reads the DECLARATION as it is.
+static GenericSubstMap genericSubstAt(const TypeSymbol* sym,
+                                       const std::vector<TypeRef*>& args) {
+    GenericSubstMap m;
+    if (!sym) return m;
+    const std::size_t n = genericParamCount(sym);
+    if (n == 0 || args.size() != n) return m;
+    for (std::size_t i = 0; i < n; ++i) {
+        const std::string_view name = genericParamNameAt(sym, i);
+        if (!name.empty() && args[i]) m[name] = args[i];
+    }
+    return m;
+}
+
+// A DECLARED type ref, re-expressed in `subst`'s arguments (§14.1). The
+// input is never mutated — the compiler's own walker allocates a fresh ref
+// when a substitution applies and returns the input unchanged otherwise.
+static const TypeRef* refSubstitutedAt(SemaContext& ctx, const TypeRef* ref,
+                                        const GenericSubstMap& subst) {
+    if (!ref) return nullptr;
+    if (subst.empty()) return ref;
+    return substituteGenericArgs(const_cast<TypeRef*>(ref),
+                                 SubstArgs{ctx, subst});
+}
+
+static bool candidateListsBuiltinIfaceExtending(SemaContext& ctx,
+                                                const TypeSymbol* t,
                                                 const TypeRef* bound,
                                                 const TypeRef* candidate) {
     if (!t || !bound) return false;
     const std::string_view boundHead = bound->headName();
     if (boundHead.empty()) return false;
-    std::vector<const TypeSymbol*> queue{t};
+    // The walk's level: the DECLARATION and the type arguments that
+    // instantiate it (§14.1).
+    struct Level {
+        const TypeSymbol* sym;
+        std::vector<TypeRef*> args;
+    };
+    std::vector<Level> queue;
+    queue.push_back(Level{t, candidate ? candidate->genericArgs
+                                       : std::vector<TypeRef*>{}});
     std::unordered_set<const TypeSymbol*> seen{t};
     for (std::size_t qi = 0; qi < queue.size(); ++qi) {
-        const TypeSymbol* cur = queue[qi];
+        const Level lvl = queue[qi];  // a copy: `queue` may reallocate
+        const TypeSymbol* cur = lvl.sym;
         if (!cur) continue;
+        // §14.1: this level's type arguments instantiate this level's
+        // declaration's type parameters.
+        const GenericSubstMap subst = genericSubstAt(cur, lvl.args);
         // The BUILT-IN bases the type LISTS (`nonSymbolBaseRefs`), read at
         // their own instantiation.
         for (const TypeRef* b : nonSymbolBaseRefsOf(cur)) {
             if (!b) continue;
-            if (b->headName() == boundHead) {
+            // fix #10707: the DECLARED base ref, re-expressed in THIS level's
+            // arguments (§14.1).
+            const TypeRef* listed = refSubstitutedAt(ctx, b, subst);
+            if (!listed) continue;
+            if (listed->headName() == boundHead) {
                 // The head ITSELF.
-                if (builtinIfaceArgsMatch(b->genericArgs, bound->genericArgs,
-                                          candidate))
+                if (builtinIfaceArgsMatch(listed->genericArgs,
+                                          bound->genericArgs, candidate))
                     return true;
                 continue;
             }
             // A built-in head that EXTENDS the bound's head: the ancestor's
             // instantiation is the one the extension edge carries.
-            const std::string_view leaf = namedLeafName(b);
+            const std::string_view leaf = namedLeafName(listed);
             if (!builtinInterfaceExtends(leaf, boundHead)) continue;
             // A NON-GENERIC bound names its head alone, so any instantiation
             // of that head satisfies it (§14.2's own rule for a non-generic
@@ -15101,8 +15179,8 @@ static bool candidateListsBuiltinIfaceExtending(const TypeSymbol* t,
             // chain, its ancestors taking no type argument at all.
             if (bound->genericArgs.empty()) return true;
             std::vector<TypeRef*> ancestorArgs;
-            if (!builtinIfaceAncestorArgs(leaf, boundHead, b->genericArgs,
-                                          ancestorArgs))
+            if (!builtinIfaceAncestorArgs(leaf, boundHead,
+                                          listed->genericArgs, ancestorArgs))
                 continue;
             if (builtinIfaceArgsMatch(ancestorArgs, bound->genericArgs,
                                       candidate))
@@ -15115,8 +15193,21 @@ static bool candidateListsBuiltinIfaceExtending(const TypeSymbol* t,
         for (const TypeSymbol* b : cur->baseTypes)
             if (b && b->isSynthesizedBuiltinInterface && b->name == boundHead)
                 return true;
-        for (const TypeSymbol* b : cur->baseTypes)
-            if (b && seen.insert(b).second) queue.push_back(b);
+        // The USER bases — each read at ITS OWN instantiation (§14.1): the
+        // declared base ref, re-expressed in this level's arguments, carries
+        // the arguments the next level is read at.
+        for (std::size_t bi = 0; bi < cur->baseTypes.size(); ++bi) {
+            const TypeSymbol* b = cur->baseTypes[bi];
+            if (!b) continue;
+            if (!seen.insert(b).second) continue;
+            std::vector<TypeRef*> bargs;
+            if (bi < cur->baseTypeRefs.size()) {
+                const TypeRef* bref = refSubstitutedAt(ctx, cur->baseTypeRefs[bi],
+                                                        subst);
+                if (bref) bargs = bref->genericArgs;
+            }
+            queue.push_back(Level{b, std::move(bargs)});
+        }
     }
     return false;
 }
@@ -15129,18 +15220,43 @@ static bool candidateListsBuiltinIfaceExtending(const TypeSymbol* t,
 // and 7 read the candidate's own inheritance clause and the chain of USER
 // interfaces it extends), so a class that extends a user interface that lists
 // `IList<int>` lists `IList<int>` too.
-static void collectCandidateBuiltinBases(const TypeSymbol* t,
+//
+// fix #10707 (spec §14.1 *Instantiation and its site*, v0.361): each level of
+// the closure is read AT ITS OWN INSTANTIATION, so the listed base a generic
+// candidate declares (`IList<T>`) is collected as the INSTANTIATION lists it
+// (`IList<int]`).
+static void collectCandidateBuiltinBases(SemaContext& ctx,
+                                         const TypeSymbol* t,
+                                         const std::vector<TypeRef*>& args,
                                          std::vector<const TypeRef*>& out) {
     if (!t) return;
-    std::vector<const TypeSymbol*> queue{t};
+    struct Level {
+        const TypeSymbol* sym;
+        std::vector<TypeRef*> args;
+    };
+    std::vector<Level> queue;
+    queue.push_back(Level{t, args});
     std::unordered_set<const TypeSymbol*> seen{t};
     for (std::size_t qi = 0; qi < queue.size(); ++qi) {
-        const TypeSymbol* cur = queue[qi];
+        const Level lvl = queue[qi];  // a copy: `queue` may reallocate
+        const TypeSymbol* cur = lvl.sym;
         if (!cur) continue;
-        for (const TypeRef* b : nonSymbolBaseRefsOf(cur))
-            if (b) out.push_back(b);
-        for (const TypeSymbol* b : cur->baseTypes)
-            if (b && seen.insert(b).second) queue.push_back(b);
+        const GenericSubstMap subst = genericSubstAt(cur, lvl.args);
+        for (const TypeRef* b : nonSymbolBaseRefsOf(cur)) {
+            const TypeRef* listed = refSubstitutedAt(ctx, b, subst);
+            if (listed) out.push_back(listed);
+        }
+        for (std::size_t bi = 0; bi < cur->baseTypes.size(); ++bi) {
+            const TypeSymbol* b = cur->baseTypes[bi];
+            if (!b || !seen.insert(b).second) continue;
+            std::vector<TypeRef*> bargs;
+            if (bi < cur->baseTypeRefs.size()) {
+                const TypeRef* bref = refSubstitutedAt(ctx, cur->baseTypeRefs[bi],
+                                                        subst);
+                if (bref) bargs = bref->genericArgs;
+            }
+            queue.push_back(Level{b, std::move(bargs)});
+        }
     }
 }
 
@@ -15490,7 +15606,8 @@ static TypeRef* builtinIfacePropertyType(SemaContext& ctx,
 static bool builtinIfaceMethodMatches(SemaContext& ctx,
                                        const BuiltinIfaceMember& req,
                                        const std::vector<TypeRef*>& subst,
-                                       const MethodSymbol* ms) {
+                                       const MethodSymbol* ms,
+                                       const GenericSubstMap& classSubst) {
     IfaceMemberTypeCompare cmp;
     const std::vector<BuiltinIfaceType> expectedParams =
         builtinIfaceExpectedParamsOf(req);
@@ -15501,13 +15618,17 @@ static bool builtinIfaceMethodMatches(SemaContext& ctx,
         const TypeRef* pt = builtinIfaceParamType(ctx, ps);
         if (!pt) continue;  // NO OPINION
         if (pt->kind == TypeRef::Kind::Error) continue;  // NO OPINION
+        // fix #10707 (§11.2, §14.1, v0.361): the declared parameter type,
+        // read AT THE CANDIDATE'S INSTANTIATION.
+        const TypeRef* ptInst = refSubstitutedAt(ctx, pt, classSubst);
+        if (!ptInst) continue;  // NO OPINION
         const BuiltinIfaceExpected expected =
-            builtinIfaceExpectedOf(ctx, expectedParams[i], subst, pt);
+            builtinIfaceExpectedOf(ctx, expectedParams[i], subst, ptInst);
         if (expected.mismatch) return false;
         if (!expected.ref) continue;  // NO OPINION
         // §11.2's ONE parameter-type comparison — the house's own rule, with
         // its `T -> T?` widening admitted for EVERY declared type.
-        if (!cmp.parameterTypesMatch(expected.ref, pt,
+        if (!cmp.parameterTypesMatch(expected.ref, ptInst,
                                      /*im=*/nullptr, /*impl=*/nullptr,
                                      /*interfaceSubstEmpty=*/subst.empty()))
             return false;
@@ -15523,12 +15644,16 @@ static bool builtinIfaceMethodMatches(SemaContext& ctx,
         return expectedReturn.kind == BuiltinIfaceType::Kind::Unit;
     }
     if (rt->kind == TypeRef::Kind::Error) return true;  // NO OPINION
+    // fix #10707 (§11.2, §14.1, v0.361): the declared return type, read AT
+    // THE CANDIDATE'S INSTANTIATION.
+    const TypeRef* rtInst = refSubstitutedAt(ctx, rt, classSubst);
+    if (!rtInst) return true;  // NO OPINION
     const BuiltinIfaceExpected expected =
-        builtinIfaceExpectedOf(ctx, expectedReturn, subst, rt);
+        builtinIfaceExpectedOf(ctx, expectedReturn, subst, rtInst);
     if (expected.mismatch) return false;
     if (!expected.ref) return true;  // NO OPINION
     // §11.2 is STRICT on returns: no covariance, no widening.
-    return cmp.returnTypesMatch(expected.ref, rt,
+    return cmp.returnTypesMatch(expected.ref, rtInst,
                                  /*im=*/nullptr, /*impl=*/nullptr);
 }
 
@@ -15539,7 +15664,8 @@ static bool builtinIfaceMethodMatches(SemaContext& ctx,
 static bool builtinIfacePropertyMatches(SemaContext& ctx,
                                          const BuiltinIfaceMember& req,
                                          const std::vector<TypeRef*>& subst,
-                                         const PropertySymbol* ps) {
+                                         const PropertySymbol* ps,
+                                         const GenericSubstMap& classSubst) {
     IfaceMemberTypeCompare cmp;
     const std::vector<BuiltinIfaceType> expectedParams =
         builtinIfaceExpectedParamsOf(req);
@@ -15552,11 +15678,15 @@ static bool builtinIfacePropertyMatches(SemaContext& ctx,
             const TypeRef* pt = builtinIfaceParamType(ctx, isp);
             if (!pt) continue;  // NO OPINION
             if (pt->kind == TypeRef::Kind::Error) continue;  // NO OPINION
+            // fix #10707 (§11.2, §14.1, v0.361): the declared parameter type,
+            // read AT THE CANDIDATE'S INSTANTIATION.
+            const TypeRef* ptInst = refSubstitutedAt(ctx, pt, classSubst);
+            if (!ptInst) continue;  // NO OPINION
             const BuiltinIfaceExpected expected =
-                builtinIfaceExpectedOf(ctx, expectedParams[i], subst, pt);
+                builtinIfaceExpectedOf(ctx, expectedParams[i], subst, ptInst);
             if (expected.mismatch) return false;
             if (!expected.ref) continue;  // NO OPINION
-            if (!cmp.parameterTypesMatch(expected.ref, pt,
+            if (!cmp.parameterTypesMatch(expected.ref, ptInst,
                                          /*im=*/nullptr, /*impl=*/nullptr,
                                          /*interfaceSubstEmpty=*/subst.empty()))
                 return false;
@@ -15569,19 +15699,28 @@ static bool builtinIfacePropertyMatches(SemaContext& ctx,
     const TypeRef* pt = builtinIfacePropertyType(ctx, ps);
     if (!pt) return true;  // NO OPINION
     if (pt->kind == TypeRef::Kind::Error) return true;  // NO OPINION
+    // fix #10707 (§11.2, §14.1, v0.361): the declared property type, read AT
+    // THE CANDIDATE'S INSTANTIATION.
+    const TypeRef* ptInst = refSubstitutedAt(ctx, pt, classSubst);
+    if (!ptInst) return true;  // NO OPINION
     const BuiltinIfaceExpected expected =
-        builtinIfaceExpectedOf(ctx, expectedReturn, subst, pt);
+        builtinIfaceExpectedOf(ctx, expectedReturn, subst, ptInst);
     if (expected.mismatch) return false;
     if (!expected.ref) return true;  // NO OPINION
     // §11.2 is strict on a property's type — no covariance, no widening (the
     // house's own user-interface path: "property types must match exactly
     // (no covariance) (§11.2)").
-    return cmp.returnTypesMatch(expected.ref, pt,
+    return cmp.returnTypesMatch(expected.ref, ptInst,
                                  /*im=*/nullptr, /*impl=*/nullptr);
 }
 
+// fix #10707 (§11.2, §14.1 *Instantiation and its site*, v0.361): the
+// candidate's DECLARED member types are read AT THE CANDIDATE'S
+// INSTANTIATION — `classSubst` is that substitution (§14.1). It is EMPTY for a
+// non-generic candidate, and then the declared types are read as they are.
 static bool candidateDeclaresMember(SemaContext& ctx, const TypeSymbol* decl,
                                      const CollectedBuiltinIfaceMember& req,
+                                     const GenericSubstMap& classSubst,
                                      bool skipAbstract = false) {
     if (!decl) return false;
     const BuiltinIfaceMember& member = *req.member;
@@ -15620,7 +15759,8 @@ static bool candidateDeclaresMember(SemaContext& ctx, const TypeSymbol* decl,
             // declaration is NOT the interface's member, and the search
             // CONTINUES — a class that declares an OVERLOAD of the right
             // shape discharges the obligation through that one.
-            if (!builtinIfaceMethodMatches(ctx, member, req.subst, ms))
+            if (!builtinIfaceMethodMatches(ctx, member, req.subst, ms,
+                                           classSubst))
                 continue;
             return true;
         } else if (const auto* ps = dynamic_cast<const PropertySymbol*>(mem)) {
@@ -15635,12 +15775,14 @@ static bool candidateDeclaresMember(SemaContext& ctx, const TypeSymbol* decl,
                 // (parameter count)").
                 if (!ps->isIndexer || ps->indexerParams.size() != member.arity)
                     continue;
-                if (!builtinIfacePropertyMatches(ctx, member, req.subst, ps))
+                if (!builtinIfacePropertyMatches(ctx, member, req.subst, ps,
+                                                 classSubst))
                     continue;
                 return true;
             }
             if (ps->isIndexer || ps->name != member.member) continue;
-            if (!builtinIfacePropertyMatches(ctx, member, req.subst, ps))
+            if (!builtinIfacePropertyMatches(ctx, member, req.subst, ps,
+                                             classSubst))
                 continue;
             return true;
         }
@@ -15671,8 +15813,9 @@ static bool candidateDeclaresMember(SemaContext& ctx, const TypeSymbol* decl,
 // the #10687 reading exactly — the bound's own head plus the heads that
 // EXTEND it — and #10659 does not settle the question.
 static void collectBoundScopedBuiltinIfaceMembers(
-    const TypeSymbol* decl, std::string_view boundHead,
+    SemaContext& ctx, const TypeSymbol* decl, std::string_view boundHead,
     const std::vector<TypeRef*>& boundArgs,
+    const std::vector<TypeRef*>& candArgs,
     std::vector<CollectedBuiltinIfaceMember>& out) {
     if (!decl) return;
     // The BOUND's own head, at the BOUND's own instantiation: the bound's
@@ -15681,7 +15824,10 @@ static void collectBoundScopedBuiltinIfaceMembers(
     // `builtinIfaceArgsMatch` reads).
     collectBuiltinIfaceMembers(boundHead, boundArgs, out);
     std::vector<const TypeRef*> listed;
-    collectCandidateBuiltinBases(decl, listed);
+    // fix #10707 (§14.1, v0.361): the candidate's LISTED bases are read AT
+    // THE CANDIDATE'S INSTANTIATION, so a generic candidate's own listing
+    // (`IList<T>`) contributes its INSTANTIATION's members (`IList<int>`'s).
+    collectCandidateBuiltinBases(ctx, decl, candArgs, listed);
     for (const TypeRef* b : listed) {
         if (!b) continue;
         const std::string_view leaf = namedLeafName(b);
@@ -15764,8 +15910,13 @@ static bool isCompilerGeneratedDisposeMember(const BuiltinIfaceMember& m) {
 //
 // The walk is a WORKLIST over the candidate's BASE-CLASS CLOSURE with a
 // VISITED set — the cycle guard, and the reason the walk terminates.
+// fix #10707 (§11.2, §14.1 *Instantiation and its site*, v0.361): the
+// base-class closure is walked AT EACH LEVEL'S INSTANTIATION, so a generic
+// base class's own declared member types are read at the arguments that
+// instantiate it.
 static bool candidateOrBaseDeclaresMember(SemaContext& ctx,
                                           const TypeSymbol* decl,
+                                          const std::vector<TypeRef*>& declArgs,
                                           const CollectedBuiltinIfaceMember& req) {
     if (!decl) return false;
     // THE TERMINATION ARGUMENT. The walk READS the base-type graph; it never
@@ -15785,22 +15936,42 @@ static bool candidateOrBaseDeclaresMember(SemaContext& ctx,
     // looking at a class twice cannot change the verdict. The visited set
     // therefore skips work and nothing else, and it makes the walk LINEAR in
     // the closure's size instead of exponential in a diamond-shaped hierarchy.
-    std::vector<const TypeSymbol*> worklist{decl};
+    // The worklist carries each class's OWN instantiation (§14.1).
+    struct Level {
+        const TypeSymbol* sym;
+        std::vector<TypeRef*> args;
+    };
+    std::vector<Level> worklist;
+    worklist.push_back(Level{decl, declArgs});
     std::unordered_set<const TypeSymbol*> visited;
     while (!worklist.empty()) {
-        const TypeSymbol* cur = worklist.back();
+        const Level lvl = worklist.back();
         worklist.pop_back();
+        const TypeSymbol* cur = lvl.sym;
         if (!cur) continue;
         if (!visited.insert(cur).second) continue;  // already looked at
+        // §14.1: this level's type arguments instantiate this level's
+        // declaration's type parameters, so the class's own declared member
+        // types are read AT THE INSTANTIATION.
+        const GenericSubstMap subst = genericSubstAt(cur, lvl.args);
         // The class's OWN members — matched by the house's own member
         // predicate, with the ABSTRACT half skipped (an abstract declaration
         // is a promise, not an implementation).
-        if (candidateDeclaresMember(ctx, cur, req, /*skipAbstract=*/true))
+        if (candidateDeclaresMember(ctx, cur, req, subst, /*skipAbstract=*/true))
             return true;
         if (cur->kind != ast::TypeDeclKind::Class) continue;  // sealed
-        for (const TypeSymbol* b : cur->baseTypes) {
+        for (std::size_t bi = 0; bi < cur->baseTypes.size(); ++bi) {
+            const TypeSymbol* b = cur->baseTypes[bi];
             if (!b || b->kind != ast::TypeDeclKind::Class) continue;
-            worklist.push_back(b);
+            // The base class, read at ITS OWN instantiation (§14.1).
+            std::vector<TypeRef*> bargs;
+            if (bi < cur->baseTypeRefs.size()) {
+                const TypeRef* bref = refSubstitutedAt(ctx,
+                                                        cur->baseTypeRefs[bi],
+                                                        subst);
+                if (bref) bargs = bref->genericArgs;
+            }
+            worklist.push_back(Level{b, std::move(bargs)});
         }
     }
     return false;
@@ -15833,16 +16004,31 @@ static bool candidateOrBaseDeclaresMember(SemaContext& ctx,
 // implementation ("direct (the class declares the matching members), inherited
 // (a base class declares them), or compiler-generated (the implicit
 // `Dispose`)").
+// fix-forward for #10707 (spec §14.2 rule 1, §14.1, v0.363): this is the
+// DECLARATION site of the class — the check reads the class's own DECLARED
+// member types and compares them with the built-in head's DECLARED member
+// types. The declaration site therefore has NO instantiation to read: the
+// class's own type parameters are the declaration's own, so the class's side
+// is read AS IT IS DECLARED.
+//
+// #10707 gave `candidateOrBaseDeclaresMember` and `builtinIfaceMethodMatches`
+// an INSTANTIATION to read the candidate's side at (§14.1). The EMPTY
+// argument list and the EMPTY substitution map are that reading's identity
+// case: `genericSubstAt` returns an EMPTY map when the argument count does
+// not match the declared arity (and when the declaration declares no
+// parameter at all), and `refSubstitutedAt` returns the declared ref
+// unchanged for an empty map — so the class's own declared member types are
+// read EXACTLY as #10541 read them, byte for byte.
 static bool builtinHeadMemberMatchesAtDeclaration(
     SemaContext& ctx, const TypeSymbol* decl,
     const CollectedBuiltinIfaceMember& req) {
     if (!decl || !req.member) return false;
     const BuiltinIfaceMember& member = *req.member;
     if (!member.isProperty)
-        return candidateOrBaseDeclaresMember(ctx, decl, req);
+        return candidateOrBaseDeclaresMember(ctx, decl, {}, req);
     // The PROPERTY form — the house's own predicate (a `public` property of
     // the same name, with §11.2's type comparison).
-    if (candidateOrBaseDeclaresMember(ctx, decl, req)) return true;
+    if (candidateOrBaseDeclaresMember(ctx, decl, {}, req)) return true;
     // The METHOD form — a `public` method of the same name and arity whose
     // return type is the property's declared type (§11.2's comparison, read
     // through the method arm).
@@ -15860,7 +16046,7 @@ static bool builtinHeadMemberMatchesAtDeclaration(
             if (ms->params.size() != member.arity) continue;
             if (!memberIsPublic(ms)) continue;
             if (memberIsAbstractDeclaration(ms)) continue;
-            if (!builtinIfaceMethodMatches(ctx, member, req.subst, ms))
+            if (!builtinIfaceMethodMatches(ctx, member, req.subst, ms, {}))
                 continue;
             return true;
         }
@@ -15941,13 +16127,18 @@ static bool builtinHeadMemberMatchesAtDeclaration(
 // one.
 static bool candidateDeclaresBuiltinIfaceMembers(
     SemaContext& ctx, const TypeSymbol* decl, std::string_view boundHead,
-    const std::vector<TypeRef*>& boundArgs) {
+    const std::vector<TypeRef*>& boundArgs,
+    const std::vector<TypeRef*>& candArgs) {
     if (!decl) return true;
     std::vector<CollectedBuiltinIfaceMember> required;
-    collectBoundScopedBuiltinIfaceMembers(decl, boundHead, boundArgs, required);
+    collectBoundScopedBuiltinIfaceMembers(ctx, decl, boundHead, boundArgs,
+                                          candArgs, required);
     if (required.empty()) return true;
+    // fix #10707 (§11.2, §14.1, v0.361): the candidate's declared member
+    // types are read AT THE CANDIDATE'S INSTANTIATION.
+    const GenericSubstMap subst = genericSubstAt(decl, candArgs);
     for (const CollectedBuiltinIfaceMember& m : required)
-        if (!candidateDeclaresMember(ctx, decl, m)) return false;
+        if (!candidateDeclaresMember(ctx, decl, m, subst)) return false;
     return true;
 }
 
@@ -15981,11 +16172,13 @@ static bool candidateDeclaresBuiltinIfaceMembers(
 // — and it is exempted below, because it is the compiler-generated one.
 static bool candidateClassDeclaresBuiltinIfaceMembers(
     SemaContext& ctx, const TypeSymbol* decl, std::string_view boundHead,
-    const std::vector<TypeRef*>& boundArgs) {
+    const std::vector<TypeRef*>& boundArgs,
+    const std::vector<TypeRef*>& candArgs) {
     if (!decl) return true;
     if (typeIsAbstractOrClosed(decl)) return true;
     std::vector<CollectedBuiltinIfaceMember> required;
-    collectBoundScopedBuiltinIfaceMembers(decl, boundHead, boundArgs, required);
+    collectBoundScopedBuiltinIfaceMembers(ctx, decl, boundHead, boundArgs,
+                                          candArgs, required);
     std::vector<CollectedBuiltinIfaceMember> enforced;
     for (const CollectedBuiltinIfaceMember& m : required) {
         if (isDeferredCollectionFamilyMember(*m.member)) continue;
@@ -15994,7 +16187,8 @@ static bool candidateClassDeclaresBuiltinIfaceMembers(
     }
     if (enforced.empty()) return true;
     for (const CollectedBuiltinIfaceMember& m : enforced)
-        if (!candidateOrBaseDeclaresMember(ctx, decl, m)) return false;
+        if (!candidateOrBaseDeclaresMember(ctx, decl, candArgs, m))
+            return false;
     return true;
 }
 
@@ -16324,7 +16518,7 @@ DeclLessBuiltinIfaceConformance candidateConformsToDeclLessBuiltinIface(
         if (isStdlibValueBuiltinType(arg))
             return DeclLessBuiltinIfaceConformance::Rejects;
         if (decl)
-            return candidateListsBuiltinIfaceExtending(decl, bound, arg)
+            return candidateListsBuiltinIfaceExtending(ctx, decl, bound, arg)
                        ? DeclLessBuiltinIfaceConformance::Conforms
                        : DeclLessBuiltinIfaceConformance::Rejects;
         // fix #10723 (spec §14.2 *Interface conformance* rule 1, §5.1,
@@ -16587,7 +16781,7 @@ DeclLessBuiltinIfaceConformance candidateConformsToDeclLessBuiltinIface(
     // *Instantiation and its site*, stdlib §4.1 / §4.12, v0.361): the
     // comparison is at the INSTANTIATION — the candidate that lists
     // `IEnumerable<char>` does not conform at `where T: IEnumerable<int>`.
-    if (!candidateListsBuiltinIfaceExtending(decl, bound, arg))
+    if (!candidateListsBuiltinIfaceExtending(ctx, decl, bound, arg))
         return DeclLessBuiltinIfaceConformance::Rejects;
     // fix #10533 (spec §14.2 *Interface conformance* rules 2, 4 and 7,
     // stdlib §2.18 / §4.12, v0.361): the OTHER half of rules 2, 4 and 7 —
@@ -16608,7 +16802,8 @@ DeclLessBuiltinIfaceConformance candidateConformsToDeclLessBuiltinIface(
          decl->kind == ast::TypeDeclKind::Enum ||
          decl->kind == ast::TypeDeclKind::Choice) &&
         !candidateDeclaresBuiltinIfaceMembers(ctx, decl, head,
-                                                bound->genericArgs))
+                                                bound->genericArgs,
+                                                arg->genericArgs))
         return DeclLessBuiltinIfaceConformance::Rejects;
     // fix #10659 (spec §14.2 *Interface conformance* rule 1, stdlib §2.18,
     // v0.361): the CLASS side of the member half.
@@ -16629,7 +16824,8 @@ DeclLessBuiltinIfaceConformance candidateConformsToDeclLessBuiltinIface(
     // that has no such member.
     if (decl->kind == ast::TypeDeclKind::Class &&
         !candidateClassDeclaresBuiltinIfaceMembers(ctx, decl, head,
-                                                     bound->genericArgs))
+                                                     bound->genericArgs,
+                                                     arg->genericArgs))
         return DeclLessBuiltinIfaceConformance::Rejects;
     return DeclLessBuiltinIfaceConformance::Conforms;
 }
