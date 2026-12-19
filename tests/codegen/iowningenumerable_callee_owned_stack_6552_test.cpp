@@ -47,7 +47,8 @@
 
 // UPDATED FOR #10789 (stdlib §4.11, §4.13, spec §5.1 / §14.2 rule 1,
 // v0.363). This file's rows returned a callee-owned `OwningStack<Item>` AT an
-// `IOwningEnumerable<Item>` head. stdlib §4.11 declares
+// `IOwningEnumerable<Item>` head (stdlib §4.13 — the owning enumeration
+// interface). stdlib §4.11 declares
 // `public class OwningStack<T>: IReadOnlyCollection<T>,
 // IOwningCollectionLiteralTarget<OwningStack<T>, T>` and says "The owning
 // forms, like the borrowing forms, conform to `IReadOnlyCollection<T>` only",
@@ -57,13 +58,14 @@
 // remainder, the §4.13 no-replay re-enumeration, the exactly-once count under
 // ASan/LSan — is kept, over the LEGAL owning path: the factory returns the
 // `owned OwningStack<Item>` itself and the caller binds the stack's own
-// `Drain()` view (stdlib §4.11 `public method Drain(): IOwningEnumerable<T>;`;
-// §4.13: every owning collection's `Drain()` "mints a fresh drain-view
-// frame"). A `return c.Drain();` from the factory is NOT that path: it is
-// refused (§28.3 *Returning a deferred-activation frame* — the view would
-// alias a scope-bound local). The un-yielded remainder is now paid by the
-// stack's own Dispose at the caller's scope end rather than by a frame that
-// owned the stack; the counts every row asserts are unchanged.
+// `Drain()` view (stdlib §4.11 / §4.13 `public method Drain():
+// IOwningEnumerable<T>;`: every owning collection's `Drain()` "mints a
+// fresh drain-view frame"). A `return c.Drain();` from the factory is NOT
+// that path: it is refused (§28.3 *Returning a deferred-activation frame*
+// — the view would alias a scope-bound local). The un-yielded remainder is
+// now paid by the stack's own Dispose at the caller's scope end rather than
+// by a frame that owned the stack; the counts every row asserts are
+// unchanged.
 //
 #include <cstdio>
 #include <cstdlib>
@@ -83,8 +85,8 @@ namespace {
 // A class with a counting destructor, and a factory that returns a callee-OWNED
 // `OwningStack<Item>` (an `owned` return, §28.3 K3); the caller drains it
 // through the stack's own `Drain()` view (#10789: the stack is not an
-// `IOwningEnumerable<Item>`, stdlib §4.11). `body` is what `Inner` does
-// with the bound value; `iters` how many elements the stack holds, so a
+// `IOwningEnumerable<Item>`, stdlib §4.11 / §4.13). `body` is what `Inner`
+// does with the bound value; `iters` how many elements the stack holds, so a
 // partial read leaves a measurable remainder.
 //
 // `Push` is the stack family's own insert (§4.11's take order is pop order, so

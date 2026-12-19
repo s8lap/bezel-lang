@@ -112,7 +112,8 @@
 
 // UPDATED FOR #10789 (stdlib §4.7, §4.13, spec §5.1 / §14.2 rule 1, §28.6,
 // v0.363). Every face above read an `OwningLinkedList<Item>` AT an
-// `IOwningEnumerable<Item>` head. stdlib §4.7 declares
+// `IOwningEnumerable<Item>` head (stdlib §4.13 — the owning enumeration
+// interface). stdlib §4.7 declares
 // `public class OwningLinkedList<T>: IOwningCollection<T>,
 // IOwningCollectionLiteralTarget<OwningLinkedList<T>, T> where T: class`, and
 // §4.2's `IOwningCollection<T>: IReadOnlyCollection<T>, IDisposable` does not
@@ -338,8 +339,9 @@ BEZEL_TEST(iowningenumerable_linkedlist_drain_3461,
 // (E) Both families at owning heads in ONE program — the machinery-key row.
 //   per stdlib §4.5 / §4.7 / §4.13, §29.1. Since #10789 both families are
 //   drained through their own `Drain()` (the list is not an
-//   `IOwningEnumerable<Item>`, stdlib §4.7, v0.363), so the two drain frames
-//   are still minted in one program and must still not share machinery.
+//   `IOwningEnumerable<Item>`, stdlib §4.7 / §4.13, v0.363), so the two
+//   drain frames are still minted in one program and must still not share
+//   machinery.
 // ---------------------------------------------------------------------------
 BEZEL_TEST(iowningenumerable_linkedlist_drain_3461,
            linked_list_and_array_owning_views_coexist_4_13) {

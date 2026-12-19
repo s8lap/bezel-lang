@@ -56,7 +56,8 @@ using bezel::test::runAotChecked;
 
 // UPDATED FOR #10789 (stdlib §4.7, §4.13, spec §5.1 / §14.2 rule 1, v0.363).
 // The LIST-TWIN rows returned a callee-owned `OwningLinkedList<Item>` AT an
-// `IOwningEnumerable<Item>` head. stdlib §4.7 declares
+// `IOwningEnumerable<Item>` head (stdlib §4.13 — the owning enumeration
+// interface). stdlib §4.7 declares
 // `public class OwningLinkedList<T>: IOwningCollection<T>,
 // IOwningCollectionLiteralTarget<OwningLinkedList<T>, T> where T: class`, and
 // §4.2's `IOwningCollection<T>: IReadOnlyCollection<T>, IDisposable` does not
@@ -68,10 +69,11 @@ using bezel::test::runAotChecked;
 // remainder, head-to-tail drain order, the exactly-once count under ASan/LSan
 // — is kept over the LEGAL owning path: the factory returns the
 // `owned OwningLinkedList<Item>` and the caller binds the list's own
-// `Drain()` view (stdlib §4.7 `public method Drain(): IOwningEnumerable<T>;`,
-// §4.13). `return c.Drain();` from the factory is refused (§28.3 *Returning a
-// deferred-activation frame*), so it is not that path. The remainder is now
-// paid by the list's own Dispose; every count asserted is unchanged.
+// `Drain()` view (stdlib §4.7 / §4.13
+// `public method Drain(): IOwningEnumerable<T>;`). `return c.Drain();` from
+// the factory is refused (§28.3 *Returning a deferred-activation frame*), so
+// it is not that path. The remainder is now paid by the list's own Dispose;
+// every count asserted is unchanged.
 
 namespace {
 
@@ -118,7 +120,7 @@ std::string binding(const std::string& body) {
 // #10789: the LIST twin's program. The factory returns the collection itself
 // (an `owned` return, §28.3 K3) and `listBinding` drains it through its own
 // `Drain()` view — an `OwningLinkedList<Item>` is not an
-// `IOwningEnumerable<Item>` (stdlib §4.7, v0.363).
+// `IOwningEnumerable<Item>` (stdlib §4.7 / §4.13, v0.363).
 std::string listProgram(const std::string& body, int iters) {
     std::string adds;
     for (int i = 0; i < iters; ++i) adds += "c.Add(move (new Item())); ";

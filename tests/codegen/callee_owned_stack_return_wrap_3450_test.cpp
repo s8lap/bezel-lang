@@ -269,7 +269,8 @@ BEZEL_TEST(callee_owned_stack_return_wrap_3450,
 //   per spec §5.1 / §14.2 rule 1, stdlib §4.11 (v0.363)
 //
 // This row pinned the RETURN coercion of a callee-owned `OwningStack<Item>`
-// to an `IOwningEnumerable<Item>` result. stdlib §4.11 declares
+// to an `IOwningEnumerable<Item>` result (stdlib §4.13 — the owning
+// enumeration interface). stdlib §4.11 declares
 // `public class OwningStack<T>: IReadOnlyCollection<T>,
 // IOwningCollectionLiteralTarget<OwningStack<T>, T>` — "The owning forms, like
 // the borrowing forms, conform to `IReadOnlyCollection<T>` only" — so the

@@ -125,7 +125,8 @@ std::string declaredTypeFor(const std::string& head) {
 
 // #10789 (§5.1 / §14.2 rule 1, v0.363): the source class must DECLARE the
 // head. `OwningArray<T>` is declared `: IOwningList<T>, IOwningEnumerable<T>,
-// IOwningCollectionLiteralTarget<…>` (stdlib §4.5), so it converts to
+// IOwningCollectionLiteralTarget<…>` (stdlib §2.19 — the pair; §4.5 — the
+// class), so it converts to
 // IOwningCollection / IOwningList / IDisposable / IOwningEnumerable, but not to
 // IEnumerator<T> (stdlib §4.12), IOwningEnumerator<T> (§4.13),
 // IAsyncEnumerator<T> (§4.12), IOwningAsyncEnumerator<T> (§4.13) or

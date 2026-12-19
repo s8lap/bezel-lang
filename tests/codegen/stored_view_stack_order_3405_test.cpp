@@ -94,7 +94,8 @@
 // UPDATED FOR #10789 (stdlib §4.11, §4.13, spec §5.1 / §14.2 rule 1, §28.6,
 // v0.363). The prelude's `Owning` property, (G)'s `OwningQueue` property and
 // (H)'s `S` property exposed an `OwningStack` / `OwningQueue` field AT an
-// `IOwningEnumerable<Item>` head. stdlib §4.11 declares both as
+// `IOwningEnumerable<Item>` head (stdlib §4.13 — the owning enumeration
+// interface). stdlib §4.11 declares both as
 // `: IReadOnlyCollection<T>, IOwningCollectionLiteralTarget<…>` and says "The
 // owning forms, like the borrowing forms, conform to `IReadOnlyCollection<T>`
 // only", so those conversions do not exist (§5.1 / §14.2 rule 1) and #10723's
@@ -494,11 +495,12 @@ BEZEL_TEST(stored_view_stack_order_3405,
 // order assertion over two families in one program can catch it.
 //
 // #10789: those two measurements were taken on the STORED-VIEW shape
-// (`S: IOwningEnumerable<Item> => _s`), which stdlib §4.11 (v0.363) makes a
-// §5.1 error. The row now drains both fields through their own `Drain()`,
-// so it guards the SAME order oracle over the `Drain()` lowering — the one
-// path a legal program has to a LIFO and a forward drain in one compilation
-// unit. The `lifo$` key measurement above was not repeated on this shape.
+// (`S: IOwningEnumerable<Item> => _s`), which stdlib §4.11 / §4.13
+// (v0.363) makes a §5.1 error. The row now drains both fields through
+// their own `Drain()`, so it guards the SAME order oracle over the
+// `Drain()` lowering — the one path a legal program has to a LIFO and a
+// forward drain in one compilation unit. The `lifo$` key measurement above
+// was not repeated on this shape.
 //   per stdlib §4.11 "Iteration order" (both halves of the sentence at once),
 //   §4.5 / §4.13
 // ---------------------------------------------------------------------------
