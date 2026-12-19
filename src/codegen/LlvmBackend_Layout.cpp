@@ -3696,6 +3696,55 @@ Emitter::RecordSubstGuard::RecordSubstGuard(Emitter* em, const sema::TypeRef* rt
     const std::vector<std::string_view> gpNames =
         sema::genericParamNames(rt->declaration);
     if (!gpNames.empty() && gpNames.size() == rt->genericArgs.size()) {
+        // fix #7056 (§14.1 / §2.5 / §35.4, v0.363): the #732 / #5242 `allUnbound`
+        // RULE — a generic record/choice instantiation whose type arguments are
+        // ALL still-unbound template parameters is laid out as the ERASED struct
+        // (`%choice.Opt` / `%record.Box`), never as a `%…$spec0` one.
+        //
+        // WHY. §14.1 binds a generic type's declared parameters to the type
+        // ARGUMENTS at the use site; a generic METHOD's own (dead) template body
+        // has no arguments to bind, so every argument there is still unbound and
+        // the whole template is emitted at the ERASED layout: its declared
+        // types (`lowerTypeRef`'s generic-record AND generic-choice branches,
+        // LlvmBackend_Layout.cpp, both of which apply exactly this rule) are
+        // `%choice.Opt` / `%record.Box`. This guard is the FOURTH place that
+        // decides the same question — "does this instantiation specialize?" —
+        // and it did NOT apply the rule: it installed `T := i32` (the erased
+        // placeholder) for an unbound argument, so `choiceStruct` /
+        // `recordStruct` minted a NOMINALLY DISTINCT `%choice.Opt$spec0` (same
+        // layout, different LLVM type) for the VALUE, while every surrounding
+        // site — the enclosing method's/lambda's declared `Opt<T>`, the outer
+        // payload slot, the case-expression PHI, the async task's result — used
+        // the ERASED `%choice.Opt`. The two then disagreed at the boundary and
+        // the module failed LLVM's verifier:
+        //   * "Function return type does not match operand type of return inst!"
+        //     (`ret %"choice.Opt$spec0"` against `%choice.Opt`) — a generic
+        //     method's lambda returning a generic choice (#7056 shape 1);
+        //   * "PHI node operands are not the same type as the result!" — a
+        //     case expression whose arms are generic-choice constructions
+        //     (#7056 shape 3).
+        //
+        // The predicate is the house's ONE `isUnboundTemplateArg` — the same
+        // one `lowerTypeRef`'s record and choice branches and `lowerNew` read
+        // (#3143: "so all three call this rather than open-coding the test") —
+        // so the four sites cannot disagree again. It reads the OUTER
+        // substitution, which is exactly the question ("is this argument
+        // bound by an enclosing instantiation?").
+        //
+        // Applying it here also makes this guard AGREE with `lowerTypeRef` in
+        // the one case where they could differ: with all arguments unbound,
+        // `lowerTypeRef` returns the erased struct and this guard now leaves
+        // the ambient substitution in place, so `choiceStruct` /
+        // `recordStruct` compute the same struct. With any bound argument
+        // nothing changes (the substitution is installed exactly as before).
+        bool allUnbound = true;
+        for (const auto& arg : rt->genericArgs) {
+            if (!e->isUnboundTemplateArg(arg)) {
+                allUnbound = false;
+                break;
+            }
+        }
+        if (allUnbound) return;  // ERASED layout — nothing to install.
         savedSubst = e->genericSubst_;
         savedSemaTy = e->genericSubstSemaTy_;
         std::unordered_map<std::string_view, llvm::Type*> newSubst;
