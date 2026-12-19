@@ -32310,6 +32310,24 @@ llvm::Value* Emitter::emitVirtualGenericDispatch(
                     impl->parent != staticType &&
                     !isSubclassOf(staticType, impl->parent))
                     return nullptr;  // generic declarer we could not bind
+            } else if (!staticType->genericParams.empty()) {
+                // fix #10840 (§12.1 / §14.1 / §12.9, v0.363): a NON-generic
+                // subclass of a DIFFERENT instantiation of the generic static
+                // type (`class BoxS: Box<string>` under a `Box<double>`
+                // dispatch) is not an instantiation of the receiver's static
+                // type at all, so it can never be the dynamic type and must
+                // not be a candidate. Only generic links went through
+                // deriveDescendantGenericSubst's #10813 check; this class
+                // has none, so its override was specialized under the call
+                // site's substitution (`BoxS$Take$spec(ptr, double)`, body
+                // read as a double: "SIToFP source must be integer", ret type
+                // mismatch) and the module failed IR verification once two
+                // instantiations of one generic base each had an override.
+                std::vector<DescendantLevelSubst> levels10840;
+                bool neverDynamic10840 = false;
+                (void)deriveDescendantGenericSubst(staticType, c, levels10840,
+                                                   &neverDynamic10840);
+                if (neverDynamic10840) continue;
             }
             branches.push_back(std::move(b));
         }
