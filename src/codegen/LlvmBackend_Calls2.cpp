@@ -32076,6 +32076,13 @@ llvm::Value* Emitter::emitVirtualGenericDispatch(
     // (the bail below), whose widening thunk on a generic chain is #10788's
     // defect and whose erased template is #10763's.
     bool unboundNeedsGuard = false;
+    // fix #10811 (§12.1 / §2.8.3 rule 4 / §14.1, v0.363): set when ANY class
+    // this module can SEE widens the dispatched member's parameters (§12.1's
+    // `T` -> `T?`). The family's vtable slot then holds the UNIFORM (wide)
+    // ABI, which the call site of an IMPORTED owner cannot reproduce (the
+    // exporter publishes the vtable, not the family's ABI — #10816), so a
+    // dispatch that falls back to the slot must not be taken there.
+    bool anyVisibleWidening = false;
     // fix #5124: the descriptors of the known classes whose instances run
     // `defaultImpl` (see `unknownDescriptorTrap`), and whether one of them is
     // generic below the static type.
@@ -32120,13 +32127,53 @@ llvm::Value* Emitter::emitVirtualGenericDispatch(
         if (auto sit = descArray_.find(staticType); sit != descArray_.end())
             defaultDescs.push_back(sit->second);
         if (!staticType->genericParams.empty()) defaultGeneric = true;
+        // fix #10788 (§12.1, v0.363): the static class's own most-derived
+        // override may itself WIDEN a parameter (§12.1's `T` -> `T?`), which
+        // makes the family's slot hold the UNIFORM (wide) ABI.
+        {
+            bool defWidened = false;
+            findMethodBySignature(staticType, ms, &defWidened);
+            if (defWidened) anyVisibleWidening = true;
+        }
+        // fix #10811 (§12.1 / §2.8.3 rule 4 / §14.1, v0.363): set when a
+        // candidate class that carries NO descriptor in this module OVERRIDES
+        // the dispatched member — the dispatch is then UNENUMERABLE and must
+        // DECLINE (see the decline at the end of this scan).
+        bool skippedExactOverride = false;
         for (const sema::TypeSymbol* c : candidateClasses) {
             if (c == staticType) continue;
             if (!isSubclassOf(c, staticType)) continue;
-            if (!descArray_.count(c)) continue;
+            if (!descArray_.count(c)) {
+                // fix #10811 (§12.1 / §2.8.3 rule 4 / §14.1, v0.363): an
+                // IMPORTED GENERIC class carries NO descriptor here — the
+                // exporter keeps a generic class's descriptor module-local
+                // (its PER-INSTANTIATION one, #1843) — so the scan cannot
+                // tell whether the receiver is an instance of it, and skips
+                // it. The dispatch then degenerates to its DEFAULT: the
+                // declaring class's own body, which is the WRONG body for a
+                // receiver that is an instance of the skipped class (§12.1:
+                // the most-derived override runs).
+                //
+                // MEASURED (issue #10811): a generic base `VB<T>` with an
+                // override in the EXPORTING module, called from the
+                // importing module through `VB<R>`, printed the BASE body
+                // ("base") where the one-module program prints the
+                // override. The non-generic twin dispatches correctly: an
+                // imported NON-generic class has a PUBLISHED descriptor
+                // (`td$<Type>`, §2.8.3 rule 4), so it reaches the branch
+                // below and is matched by its descriptor.
+                bool skippedWidened = false;
+                sema::MethodSymbol* skippedImpl =
+                    findMethodBySignature(c, ms, &skippedWidened);
+                if (skippedWidened) anyVisibleWidening = true;
+                else if (skippedImpl && skippedImpl != defaultImpl)
+                    skippedExactOverride = true;
+                continue;
+            }
             bool implWidened = false;
             sema::MethodSymbol* impl =
                 findMethodBySignature(c, ms, &implWidened);
+            if (implWidened) anyVisibleWidening = true;
             if (!impl || impl == defaultImpl) {  // inherits the default
                 // fix #5124: remember it for the unknown-class guard. A
                 // generic link below the static type gives the instances
@@ -32266,6 +32313,19 @@ llvm::Value* Emitter::emitVirtualGenericDispatch(
             }
             branches.push_back(std::move(b));
         }
+        // fix #10811 (§12.1 / §2.8.3 rule 4 / §14.1, v0.363): the dispatch
+        // DECLINES when the scan skipped a candidate that OVERRIDES the
+        // dispatched member: the caller then dispatches through the object's
+        // VTABLE SLOT, which holds the defining module's own most-derived
+        // implementation (§12.1) — the same decline the one-module twin
+        // reaches through #5247's `unboundNeedsGuard`.
+        //
+        // A WIDENED override (§12.1's `T` -> `T?`) keeps the pre-existing
+        // shape: the slot holds the family's UNIFORM (wide) ABI, which this
+        // module cannot reproduce at the call site (the exporter publishes the
+        // vtable, not the family's ABI — #10816), so declining there would
+        // turn today's wrong value into a mis-ABI call.
+        if (skippedExactOverride && !anyVisibleWidening) return nullptr;
     } else if (ifaceArgs) {
         // fix #6307 (§11.2 / §12.1, v0.338): INTERFACE parent, receiver typed
         // at a known instantiation `I<A>`. §11.2: "the implementing member
