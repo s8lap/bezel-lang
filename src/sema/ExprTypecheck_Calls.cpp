@@ -9513,11 +9513,21 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
     //     extends — "an `Array<int>` argument against `xs: IEnumerable<T>`
     //     binds `T` to `int`" (§14.5 phase 1; the §12.9 ancestor walk
     //     `unifyArgSubst` runs in #4183);
-    //   * every other shape — a function-typed formal or argument (a
-    //     lambda's return is phase 2's), a bare `null` (phase 1:
-    //     "contributes no binding"), an inline `out var` (§22.4: no type of
-    //     its own) — binds NOTHING here, so it can only HIDE a
-    //     disagreement, never invent one.
+    //   * a FUNCTION-TYPED formal `f: (T) -> T` binds through its slots,
+    //     for the IMPORTED channel only (fix #10787): §14.5 phase 1's
+    //     component-wise unification of a function-typed VALUE argument
+    //     ("each parameter slot against the argument's slot in order, the
+    //     return slot against the return slot") and §14.5 phase 2's
+    //     unification of a LAMBDA LITERAL's inferred return type against
+    //     the formal's return position ("binding type parameters still
+    //     free"). A local candidate's own unification already makes these
+    //     bindings and reports a disagreement in the same words, so making
+    //     them here too would report it twice over and would change the
+    //     local path's candidate selection;
+    //   * every other shape — a bare `null` (phase 1: "contributes no
+    //     binding"), an inline `out var` (§22.4: no type of its own) —
+    //     binds NOTHING here, so it can only HIDE a disagreement, never
+    //     invent one.
     //
     // The ancestor reach is the piece the imported channel was missing:
     // without it `IEnumerable<T>` against `Array<string>` bound NOTHING, so
@@ -9526,6 +9536,22 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
     // `unifyArgSubst`'s own (#4183), so the local channel and this one
     // cannot disagree about which instantiations an argument reaches.
     //
+    // fix #10787 (§14.5 *Agreement* / §2.8.2 clause 1, v0.363): does the
+    // candidate carry its formals as AST nodes? An IMPORTED method has none
+    // — `ModuleLoader` reconstructs a bare `sema::MethodSymbol` whose
+    // formal types survive only as `ParameterSymbol::resolvedDeclType`
+    // (#2657's comment in `Loader::convertParams`) — so a null here marks
+    // the IMPORTED channel. It is the ONE reading of "who reports a
+    // disagreement": a LOCAL candidate is reported by `typeCall`, which runs
+    // the local channel's own unification, and an IMPORTED one is reported
+    // HERE, in the same words.
+    const auto candidateHasAstFormal = [&](std::size_t c) -> bool {
+        if (c >= cands.size()) return false;
+        const std::size_t np = sema::formalParamCount(*cands[c]);
+        for (std::size_t j = 0; j < np; ++j)
+            if (sema::formalParamDeclType(*cands[c], j)) return true;
+        return false;
+    };
     // RETURNS true when the candidate's arguments bind one type parameter
     // to two different types; `outParam` names that parameter and
     // `outFirst` is its FIRST binding (the one the report names).
@@ -9621,6 +9647,69 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
             for (std::size_t g = 0; g < ft->genericArgs.size(); ++g)
                 self(self, ft->genericArgs[g], inst->genericArgs[g], nullptr);
         };
+        // fix #10787 (§14.5 phase 1 + phase 2, v0.363): the FUNCTION-TYPED
+        // formal's own bindings — the one shape the phase-1 rows above do
+        // not reach.
+        //
+        // §14.5 phase 1: "a function-typed parameter unifies component-wise
+        // — each parameter slot against the argument's slot in order, the
+        // return slot against the return slot — and only against a function
+        // type of the SAME parameter count".
+        // §14.5 phase 2: "the lambda's inferred return type then unifies
+        // against the function type's return position, binding type
+        // parameters still free".
+        //
+        // WHY IT MATTERS HERE. A lambda literal has no static type of its
+        // own (§22.6 *Lambda-literal arguments*), so the phase-1 rows bind
+        // nothing through a function-typed formal — and the lambda's RETURN
+        // (phase 2's binding) was therefore INVISIBLE to the agreement
+        // check. The local channel does not care: `typeCall` runs the local
+        // channel's own unification (`unifyArgSubst`'s function arm, which
+        // binds the same slots) and reports the disagreement in the same
+        // words. The IMPORTED channel has no such unification — `typeCall`
+        // binds an imported generic through `unifyReturnAgainstTarget`,
+        // which binds nothing through a function-typed formal and abandons a
+        // disagreeing substitution SILENTLY — so `F<T>(xs: Array<T>, f: (T)
+        // -> T)` called with `xs: Array<int>` and `lambda(x) => "s"` was
+        // ADMITTED across the module boundary (it printed `2`) where the
+        // one-module twin is REFUSED with the §14.5 agreement report
+        // (#10787).
+        //
+        // The two halves are separate helpers because the PHASE they belong
+        // to differs: the parameter slots are phase 1's, the return slot of
+        // a LAMBDA LITERAL is phase 2's (and a function-typed VALUE
+        // argument's return slot is phase 1's).
+        const auto bindFunctionSlots = [&](const auto& self, const TypeRef* ft,
+                                            const TypeRef* at) -> void {
+            if (!ft || !at || !conflictParam.empty()) return;
+            if (ft->kind != TypeRef::Kind::Function ||
+                at->kind != TypeRef::Kind::Function)
+                return;
+            // §14.5 phase 1: "only against a function type of the SAME
+            // parameter count" — another count reaches no unification.
+            if (ft->funcParams.size() != at->funcParams.size()) return;
+            for (std::size_t i = 0; i < ft->funcParams.size(); ++i)
+                self(self, ft->funcParams[i].type, at->funcParams[i].type,
+                     nullptr);
+        };
+        const auto bindFunctionReturn = [&](const auto& self, const TypeRef* ft,
+                                            const TypeRef* at) -> void {
+            if (!ft || !at || !conflictParam.empty()) return;
+            if (ft->kind != TypeRef::Kind::Function ||
+                at->kind != TypeRef::Kind::Function)
+                return;
+            if (ft->funcParams.size() != at->funcParams.size()) return;
+            self(self, ft->funcReturn, at->funcReturn, nullptr);
+        };
+        // The lambda-literal rows whose RETURN slot is phase 2's — held
+        // back from the phase-1 pass and bound after it (§14.5's phase
+        // order).
+        struct LambdaReturnRow {
+            const TypeRef* formal;
+            const TypeRef* argTy;
+            const ast::Expr* argExpr;
+        };
+        std::vector<LambdaReturnRow> lambdaRows;
         const std::size_t np = sema::formalParamCount(*cands[c]);
         for (std::size_t j = 0;
              j < np && j < binds[c].paramToArg.size() &&
@@ -9639,7 +9728,7 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
             const TypeRef* ft =
                 declTy ? ctx_.resolvedType(*declTy)
                        : sema::formalParamResolvedType(*cands[c], j);
-            if (!ft || ft->kind == TypeRef::Kind::Function) continue;
+            if (!ft) continue;
             const TypeRef* at = ctx_.exprType(*a.value);
             if (!at) continue;
             // §14.5 phase 1: a bare `null` (the nullable-`Object`
@@ -9647,11 +9736,54 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
             if (at->kind == TypeRef::Kind::Primitive &&
                 at->primitive == PrimitiveType::Object && at->nullable)
                 continue;
+            // fix #10787 (§14.5 phase 1 + phase 2, v0.363): a FUNCTION-TYPED
+            // formal binds through its slots — for the IMPORTED channel only.
+            // A local candidate's own unification (`unifyArgSubst`'s function
+            // arm, run by `typeCall`) already makes these bindings and
+            // reports a disagreement in the same words, so making them here
+            // too would report it twice over and would change the local
+            // path's candidate selection (§14.5 *Interaction with
+            // overloading*: a candidate whose inference fails drops out).
+            if (ft->kind == TypeRef::Kind::Function) {
+                if (candidateHasAstFormal(c)) continue;
+                // The PARAMETER slots are phase 1's: a function-typed VALUE
+                // argument's slots are self-determined, and a lambda literal's
+                // ANNOTATED parameter types are too ("a lambda's annotated
+                // parameter types" — phase 1's own list).
+                bindFunctionSlots(bindRow, ft, at);
+                // The RETURN slot: phase 1's for a function-typed VALUE
+                // argument ("the return slot against the return slot"), and
+                // phase 2's for a lambda literal (whose inferred return type
+                // "unifies against the function type's return position,
+                // binding type parameters still free"). The lambda's row is
+                // therefore held back for the phase-2 pass below.
+                if (!dynamic_cast<const ast::LambdaExpr*>(a.value.get()))
+                    bindFunctionReturn(bindRow, ft, at);
+                else
+                    lambdaRows.push_back({ft, at, a.value.get()});
+                continue;
+            }
             // A `ref`/`out` argument names the binding's declared location,
             // so §7.4's narrowing does not apply there (the peel
             // `typeCall`'s own binding loop skips too).
             bindRow(bindRow, ft, at,
                     isRefOutArgModifier(a.modifier) ? nullptr : a.value.get());
+        }
+        // §14.5's PHASE ORDER (fix #10787): "It proceeds in three phases" —
+        // phase 1 completes over ALL the arguments before phase 2 starts, so
+        // the phase-1 bindings are established FIRST and a phase-2 binding
+        // (a lambda literal's inferred return type) can only DISAGREE with
+        // them, never be the parameter's FIRST binding. The pass below
+        // therefore runs after the loop above, and the report names the same
+        // first binding the local channel's own unification names.
+        for (const auto& lr : lambdaRows) {
+            if (!conflictParam.empty()) break;
+            // A lambda literal whose body is a BARE `null` has no inferred
+            // return type and contributes no return binding (phase 2 binds
+            // "the lambda's inferred return type") — the same exclusion
+            // `unifyArgSubst`'s `bindFunctionReturnSlot` makes.
+            if (lambdaBodyIsBareNull(lr.argExpr, lr.argTy)) continue;
+            bindFunctionReturn(bindRow, lr.formal, lr.argTy);
         }
         if (conflictParam.empty()) return false;
         outParam = conflictParam;
@@ -9686,11 +9818,7 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
         const TypeRef* conflictFirst = nullptr;
         if (!callTypeArgs || callTypeArgs->empty()) {
             if (candidateAgreementConflict(0, conflictParam, conflictFirst)) {
-                bool hasAstFormal = false;
-                const std::size_t np = sema::formalParamCount(*cands[0]);
-                for (std::size_t j = 0; j < np && !hasAstFormal; ++j)
-                    hasAstFormal = sema::formalParamDeclType(*cands[0], j);
-                if (!hasAstFormal)
+                if (!candidateHasAstFormal(0))
                     ctx_.diagnostics().report(
                         Severity::Error, ce.span.begin,
                         "inconsistent type-argument inference: type "
@@ -10349,14 +10477,22 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
                 // §22.6; an `X?` formal binds a nullable argument's
                 // non-nullable type), and a constructed formal unifies
                 // component-wise against an argument of the SAME generic
-                // head. Every other shape — a function-typed formal or
-                // argument (a lambda's return is phase 2's), a reach through
-                // a §12 ancestor, a bare `null` (phase 1: "contributes no
-                // binding"), an inline `out var` (§22.4: no type of its own)
-                // — binds NOTHING here, so it can only hide a disagreement,
-                // never invent one: each binding recorded here is one
-                // `unifyArgSubst` records too. An explicit type-argument list
-                // runs no inference (§14.5), so it is not judged.
+                // head. Every other shape — a bare `null` (phase 1:
+                // "contributes no binding"), an inline `out var` (§22.4: no
+                // type of its own) — binds NOTHING here, so it can only hide
+                // a disagreement, never invent one: each binding recorded
+                // here is one `unifyArgSubst` records too. An explicit
+                // type-argument list runs no inference (§14.5), so it is not
+                // judged.
+                //
+                // fix #10787 (§14.5 phase 1 + phase 2, v0.363): a
+                // FUNCTION-TYPED formal binds through its slots, for the
+                // IMPORTED channel only — the shared
+                // `candidateAgreementConflict` above owns that reading (and
+                // its local/imported gate). A local candidate's own
+                // unification already makes those bindings and reports the
+                // disagreement, so the local path's candidate selection is
+                // unchanged.
                 const bool explicitTypeArgList =
                     callTypeArgs && !callTypeArgs->empty();
                 for (std::size_t c = 0;
@@ -10408,11 +10544,7 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
                 // without this report the call compiled (rev-m55-ff1).
                 for (std::size_t c = 0; c < cands.size(); ++c) {
                     if (!failsByAgreement[c]) continue;
-                    bool hasAstFormal = false;
-                    const std::size_t np = sema::formalParamCount(*cands[c]);
-                    for (std::size_t j = 0; j < np && !hasAstFormal; ++j)
-                        hasAstFormal = sema::formalParamDeclType(*cands[c], j);
-                    if (!hasAstFormal)
+                    if (!candidateHasAstFormal(c))
                         ctx_.diagnostics().report(
                             Severity::Error, ce.span.begin,
                             "inconsistent type-argument inference: type "
