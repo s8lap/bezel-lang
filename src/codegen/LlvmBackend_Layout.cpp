@@ -6961,11 +6961,16 @@ llvm::GlobalVariable* Emitter::importedCalleeBoxVtable(
     // `pvt$<nm>` / `pvtvb$<nm>`: linkonce_odr, one address program-wide.
     if (valueBuiltinBoxName(&bare)) return ownVt;
     if (bare.kind == K::Primitive) return ownVt;
-    // `Range<T>` (a Named kind with a builtin declaration), an inline array,
-    // a span and the unit value box with a vtable and a descriptor minted on
-    // demand PER MODULE, and the callee can name every one of those types.
-    if (bare.kind != K::Named || !bare.declaration || rangeBoxable(&bare))
-        return nullptr;
+    // An INLINE ARRAY, a SPAN and the unit value box with a vtable and a
+    // descriptor minted on demand PER MODULE and with no exported twin: the
+    // callee cannot recognise such a box, so they stay REFUSED.
+    if (bare.kind != K::Named || !bare.declaration) return nullptr;
+    // fix #10782 (§8.6 / §2.8.3 rule 4, v0.363): a `Range<T>` boxes like every
+    // other value type (§8.6 "Boxing of `Range<T>`") — its box vtable is
+    // minted on demand and is now PROGRAM-WIDE (linkonce_odr, see
+    // ensureRangeBoxVtable), and the callee can name the type, so the box
+    // crosses with the vtable of THIS module's mint.
+    if (rangeBoxable(&bare)) return ownVt;
     const sema::TypeSymbol* ts = bare.declaration;
     if (ts->kind != ast::TypeDeclKind::Record &&
         ts->kind != ast::TypeDeclKind::Enum &&
@@ -6978,11 +6983,35 @@ llvm::GlobalVariable* Emitter::importedCalleeBoxVtable(
     if (!ctx_.isImported(ts)) return ownVt;
     // An IMPORTED type: this module's own box vtable for it is an internal
     // copy. The exporter's is exported, and declared here (declareVtables),
-    // for a public non-generic record/enum only (#2797's gate).
-    if (ts->kind == ast::TypeDeclKind::Choice ||
-        ts->visibility != ast::Visibility::Public ||
-        !ts->genericParams.empty())
+    // for a public non-generic record/enum/choice only (#2797's gate).
+    //
+    // fix #10782 (§8.6 / §2.8.3 rule 4, v0.363): a CHOICE joins the
+    // record/enum here — the exporter mints its box vtable under the SAME
+    // export gate (setupBoxDescriptors Pass D: a public, non-generic type's
+    // box vtable is `bvt$box$<module>.<Type>`, ExternalLinkage), so the box
+    // that crosses into the imported callee carries the vtable the callee's
+    // own module emits and recognises (§2.8.3 rule 4: one runtime type
+    // identity, whichever artifact produced the value).
+    //
+    // fix #10782: an imported GENERIC RECORD keeps its OWN per-instantiation
+    // box vtable (minted by specializedBoxVtableFor, linkonce_odr under the
+    // instantiation's full §2.8.3 rule-3 identity, so every module's copy of
+    // ONE instantiation merges and two types never do): the exporter mints one only for the
+    // instantiations IT uses, so there is no exported twin to name (an
+    // undefined symbol at link time). What the callee compares is the box's
+    // DESCRIPTOR chain, and the per-instantiation descriptor IS program-wide
+    // (`td$<Type>_<args>`, linkonce_odr — the #3359 precedent), so the
+    // callee's `is Gen<int>` answers for the box the importer minted.
+    //
+    // ONLY a RECORD takes that arm: a generic CHOICE or ENUM has no
+    // per-instantiation box vtable (specializedBoxVtableFor is the record's
+    // factory) and no exported twin either (#2797's gate is non-generic), so
+    // it keeps the refusal below.
+    if (ts->visibility != ast::Visibility::Public)
         return nullptr;
+    if (ts->kind == ast::TypeDeclKind::Record &&
+        !ts->genericParams.empty())
+        return ownVt;
     llvm::GlobalVariable* exported =
         module_->getNamedGlobal("bvt$box$" + mangledTypeName(ts));
     return exported && exported->isDeclaration() ? exported : nullptr;

@@ -6063,8 +6063,8 @@ void Emitter::declareVtables() {
     // record/enum half of the box-vtable problem — #2792 fixed the class
     // half, this fixes the box half (#2792's "remaining half").
     //
-    // A box vtable the dependency mints for a public, non-generic record or
-    // enum is now emitted with ExternalLinkage and a module-qualified name
+    // A box vtable the dependency mints for a public, non-generic record, enum
+    // or choice is now emitted with ExternalLinkage and a module-qualified name
     // (setupBoxDescriptors, just below the box-vtable emission); the consumer
     // DECLARES that symbol here and pushes the resulting declaration into
     // `allVtables_`, so `bz_obj_is_string`'s whitelist contains the address of
@@ -6074,15 +6074,22 @@ void Emitter::declareVtables() {
     // discriminator's "not a vtable ⇒ a string" premise mis-fires).
     //
     // Same export gate as #2792's class-vtable fix above (public and
-    // non-generic). A non-public or generic record/enum keeps Internal
+    // non-generic). A non-public or generic record/enum/choice keeps Internal
     // linkage in the exporter — referencing it here would be an undefined
     // symbol at link time — so it is skipped.
     if (ctx_.hasImports()) {
         for (sema::Symbol* sym : ctx_.importedSymbols()) {
             auto* ts = dynamic_cast<sema::TypeSymbol*>(sym);
             if (!ts) continue;
+            // fix #10782 (§8.6 / §2.8.3 rule 4, v0.363): a CHOICE joins the
+            // record/enum here — the exporter emits its box vtable with the
+            // SAME export gate (a public, non-generic type's box vtable is
+            // `bvt$box$<module>.<Type>`, ExternalLinkage — setupBoxDescriptors
+            // Pass D), so the consumer can declare and use it for a box that
+            // crosses into an imported callee.
             if (ts->kind != ast::TypeDeclKind::Record &&
-                ts->kind != ast::TypeDeclKind::Enum)
+                ts->kind != ast::TypeDeclKind::Enum &&
+                ts->kind != ast::TypeDeclKind::Choice)
                 continue;
             if (ts->visibility != ast::Visibility::Public) continue;
             if (!ts->genericParams.empty()) continue;
@@ -12357,9 +12364,10 @@ llvm::GlobalVariable* Emitter::instanceDescriptorFor(
     // the same symbol with the same contents and still merge — while
     // `td$App.Box.1_int` stays distinct.
     //
-    // The `readable` rendering below stays for the two INTERNAL-linkage
-    // globals that quote it (`btd$box$` / `bvt$box$`), whose names are
-    // per-module cosmetics.
+    // The `readable` rendering below stays for the INTERNAL-linkage
+    // `btd$box$` chain that quotes it, whose name is a per-module cosmetic
+    // (the per-instantiation `bvt$box$` vtable is linkonce_odr since #10782
+    // and is named by the same rule-3 identity as this descriptor).
     std::string identityMangle;
     {
         auto tmp = std::make_unique<sema::TypeRef>();
@@ -86759,10 +86767,13 @@ bool Emitter::rangeBoxable(const sema::TypeRef* rt) {
 // relied on is exactly what a merged symbol cannot do, and it is not needed
 // because the suffix is not lossy for the ten admitted element types.
 //
-// The box VTABLE's own linkage is a separate matter (it is the dispatch
-// identity, not the type identity) and is left as it is here; #10782's
-// branch moves it to LinkOnceODR. The two compose: the merged vtable's slot 0
-// is the merged descriptor.
+// The box VTABLE `bvt$rngbox$<T>` is LinkOnceODR too, since fix #10782
+// (§2.8.3 rule 4, v0.363): the box's `Equals` slot compares the two boxes'
+// word 0 (the vtable), so two boxes of one `Range<T>` minted in different
+// modules compared UNEQUAL where the single-module twin compares equal. Its
+// name carries the same element-type suffix, drawn from the same closed set
+// of nine keywords, so it is a safe ODR key for the same reason; the merged
+// vtable's slot 0 is the merged descriptor.
 llvm::GlobalVariable* Emitter::ensureRangeBoxVtable(const sema::TypeRef* rt) {
     if (!rangeBoxable(rt)) return nullptr;
     const std::string key = typeRefIdentityKey(rt);
@@ -86842,10 +86853,24 @@ llvm::GlobalVariable* Emitter::ensureRangeBoxVtable(const sema::TypeRef* rt) {
     // thunks, so those thunks can name it (the same forward-reference
     // device #2906 used in specializedVtableFor and that
     // ensureUnitBoxVtable uses below).
+    //
+    // fix #10782 (§2.8.3 rule 4, §8.6, v0.363): the Range<T> box vtable is
+    // PROGRAM-WIDE (linkonce_odr), like the `btd$<R>` descriptor and the
+    // `td$<inst>` per-instantiation descriptor (#3359): the box's Equals slot
+    // compares word 0 — the vtable — against the other box's word 0, so two
+    // boxes of one Range<T> minted in DIFFERENT modules must carry the SAME
+    // vtable address or the comparison answers FALSE where the single-module
+    // twin answers TRUE (§2.8.3 rule 4: one runtime type identity, whichever
+    // artifact produced the value). The name is the element type's spelling
+    // (`bvt$rngbox$int`), which both modules compute identically, so the
+    // linker ODR-merges the two copies into one address. The copies' slot
+    // bodies differ only in the per-module helper thunks they name, and the
+    // merged copy is the one both modules dispatch through — the same shape
+    // the `td$<inst>` merge (#3359) already relies on.
     auto* vtTy = llvm::ArrayType::get(ptrTy(), kVirtualMethodsBase);
     auto* vtGV = new llvm::GlobalVariable(
         *module_, vtTy, /*isConstant=*/true,
-        llvm::GlobalValue::InternalLinkage, /*Initializer=*/nullptr,
+        llvm::GlobalValue::LinkOnceODRLinkage, /*Initializer=*/nullptr,
         "bvt$rngbox$" + sfx);
 
     // --- Equals: §8.3 body-record "property-by-property" over storage -
@@ -87414,10 +87439,167 @@ llvm::GlobalVariable* Emitter::specializedBoxVtableFor(const sema::TypeRef* rt) 
     if (vtElems.size() > 1)
         vtElems[1] = specializedIEquatableItmap(ts, args, readable, vtElems[1]);
     auto* vtTy = llvm::ArrayType::get(ptrTy(), vtElems.size());
+    // fix #10782 (§2.8.3 rule 4, §8.6, v0.363): the per-instantiation BOX
+    // vtable of a generic record is PROGRAM-WIDE (linkonce_odr), like the
+    // `td$<inst>` per-instantiation descriptor (#3359) whose chain this
+    // vtable's slot 0 carries: the box's Equals slot compares word 0 — the
+    // vtable — against the other box's word 0, so two boxes of one `Gen<int>`
+    // minted in DIFFERENT modules must carry the SAME vtable address or the
+    // comparison answers FALSE where the single-module twin answers TRUE
+    // (§2.8.3 rule 4: one runtime type identity, whichever artifact produced
+    // the value). The name is the instantiation's readable mangle QUALIFIED BY
+    // THE RECORD'S DECLARING MODULE (`bvt$box$<module>.<Type>_<args>` — the
+    // shape the non-generic record's exported vtable already uses, #2797's
+    // `bvt$box$<module>.<Type>`), which every module computes identically
+    // from the TYPE (both sides read the type's declaring module, so the
+    // importer's copy of a `MA.Gen<int>` is named after MA too), so the
+    // linker ODR-merges the copies into one address; the copies' slot bodies
+    // differ only in the per-module helper thunks they name, and the merged
+    // copy is the one both modules dispatch through.
+    //
+    // fix-forward #10782 round 1 (§2.8.3 rule 3, v0.363): the module
+    // qualifier is what makes that merge SAFE. An unqualified
+    // `bvt$box$<Type>_<args>` merged the box vtables of TWO UNRELATED types
+    // — §2.8.3 rule 3: "two modules each declaring a public type of the same
+    // name declare two unrelated types" — and the merged copy kept ONE
+    // module's layout-dependent `Equals` thunk, which the other module's
+    // (smaller) box was then compared through: an out-of-bounds read of the
+    // payload (MEASURED: SIGSEGV, exit 139). Rule 4 applies PER TYPE; these
+    // are two types, so they must not share one vtable. The remedy is local:
+    // qualify the name with the DECLARING module, so the two unrelated
+    // declarations mint two different globals while the legitimate
+    // cross-module merge (ONE `Gen<int>`, declared in MA, boxed in MA and in
+    // the importer MB) still happens — both sides compute the name from the
+    // type, whose declaring module is MA on both sides.
+    //
+    // fix #10782 round 2 (§2.8.3 rule 3, v0.363): the module qualifier alone
+    // is still COARSER than the identity. Rule 3 identifies a type by "its
+    // declaring module name, its qualified type name (including any
+    // enclosing-type path ...), and its generic arity; a constructed generic
+    // type is identified by its generic's identity plus the identities of its
+    // arguments" — and `readable` (descReadableMangle) spells the head and
+    // every argument by its SIMPLE name. So ONE module holding a top-level
+    // `Gen<T>` and a nested `Outer.Gen<T>`, or two nested `Gen<T>`s, or
+    // `Gen<Outer1.X>` beside `Gen<Outer2.X>`, still minted ONE linkonce_odr
+    // name for two types, and the merged copy ran one type's layout-dependent
+    // Equals thunk against the other type's box (MEASURED: an 8-byte read
+    // past a 24-byte block, SIGSEGV; with equal layouts, `True` where rule 3
+    // requires `False`). The name is now the instantiation's FULL rule-3
+    // identity — the head by `mangledTypeName` (module + enclosing path +
+    // arity) and each argument by its own identity (`identityOf` below, an
+    // encoding injective over the shapes that reach it — round 3), so every module still computes the same
+    // name for the same type and the legitimate merge survives.
+    //
+    // The argument identity must be INJECTIVE over the type grammar — two
+    // different types must never spell the same name, or the linker merges
+    // their box vtables (the round-1/round-2 SIGSEGV). `mangleTypeRefForSymbol`
+    // is NOT injective: it marks a nullable type by appending `n` and joins
+    // arguments with `_`, so `Q?` and a record named `Qn` both spell
+    // `MA.Qn`, and `Q2<int>?` and `Q2<int?>` both spell `MA.Q2.1_intn`
+    // (MEASURED, three real modules: SIGSEGV, or `True` for two unrelated
+    // types). So the box vtable spells its arguments with its OWN encoding, a
+    // serialization of the TypeRef tree in which every delimiter is a
+    // character no identifier, module name or arity can contain:
+    //
+    //   T      := Node ['?']                    '?' = nullable, postfix
+    //   Node   := Decl ['<' T {',' T} '>']      a declared Named type
+    //           | '%' Ident ['<' T {',' T} '>'] a declaration-less builtin head
+    //           | '%p.' Ident ['.' Arity] ['<' … '>']   a synthesized PRELUDE type
+    //           | '%' PrimKeyword | '%unit' | '%err' | '%v'
+    //           | '[' Size ['o'] ']' T          an inline array (o = owned)
+    //           | '(' [Param {',' Param}] ')=' ['owned:'] T   a function type
+    //   Param  := [Modifier ':'] T
+    //
+    // `Decl` is `mangledTypeName` — the declaring module, the enclosing-type
+    // path and the arity, the rule-3 key the descriptors and class vtables
+    // already use — and consists only of identifier characters, `.`, `+`
+    // and digits. None of `% [ ] ( ) < > , ? = :` can occur in it, and the
+    // first character of every Node decides its production, so for the
+    // argument shapes that reach the box vtable (declared and builtin Named
+    // types with their arguments, primitives, unit, inline arrays, at any
+    // depth) the string parses back to exactly one tree (an LL(1) grammar):
+    // two distinct TypeRefs have two distinct spellings. The FUNCTION-type
+    // spelling is NOT injective — `(A)=B?` reads both as a nullable function
+    // returning `B` and as a function returning `B?` — and is unreachable
+    // here today (no function-typed argument reaches this factory, measured
+    // by the #10782 review); bracket the return type before one does. A synthesized PRELUDE type
+    // (`DayOfWeek`, …) is injected into EVERY module with that module's
+    // `moduleName`, so it is spelled module-independently (`%p.DayOfWeek`,
+    // `descriptorGlobalName`'s convention, #10783 round 1) — ONE name for
+    // the one type, distinct from every user type (`%` never starts a Decl).
+    using TK = sema::TypeRef::Kind;
+    std::function<std::string(const sema::TypeRef*)> identityOf =
+        [&](const sema::TypeRef* t) -> std::string {
+        if (!t) return "%v";
+        auto argList = [&](const sema::TypeRef* n) {
+            std::string l;
+            if (n->genericArgs.empty()) return l;
+            l += "<";
+            for (std::size_t i = 0; i < n->genericArgs.size(); ++i) {
+                if (i) l += ",";
+                l += identityOf(n->genericArgs[i]);
+            }
+            l += ">";
+            return l;
+        };
+        std::string s;
+        switch (t->kind) {
+            case TK::Named:
+                if (t->declaration && t->declaration->isSynthesizedPrelude) {
+                    const sema::TypeSymbol* d = t->declaration;
+                    s = "%p." + std::string(d->name);
+                    if (!d->genericParams.empty())
+                        s += "." + std::to_string(d->genericParams.size());
+                } else if (t->declaration) {
+                    s = mangledTypeName(t->declaration);
+                } else {
+                    s = "%" + std::string(t->headName());
+                }
+                s += argList(t);
+                break;
+            case TK::Primitive: {
+                sema::TypeRef bare = *t;
+                bare.nullable = false;
+                s = "%" + mangleTypeRefForSymbol(&bare);
+                break;
+            }
+            case TK::Unit:
+                s = "%unit";
+                break;
+            case TK::InlineArray:
+                s = "[" + std::to_string(t->arraySizeValue) +
+                    (t->arrayOwned ? "o" : "") + "]" +
+                    identityOf(t->arrayElement);
+                break;
+            case TK::Function:
+                s = "(";
+                for (std::size_t i = 0; i < t->funcParams.size(); ++i) {
+                    if (i) s += ",";
+                    if (!t->funcParams[i].modifier.empty())
+                        s += std::string(t->funcParams[i].modifier) + ":";
+                    s += identityOf(t->funcParams[i].type);
+                }
+                s += ")=";
+                if (t->funcReturnOwned) s += "owned:";
+                s += identityOf(t->funcReturn);
+                break;
+            case TK::Error:
+            default:
+                s = "%err";
+                break;
+        }
+        if (t->nullable) s += "?";
+        return s;
+    };
+    std::string vtName = "bvt$box$" + mangledTypeName(ts);
+    for (const sema::TypeRef* a : args) {
+        vtName += "$";
+        vtName += identityOf(a);
+    }
     auto* vtGV = new llvm::GlobalVariable(
         *module_, vtTy, /*isConstant=*/true,
-        llvm::GlobalValue::InternalLinkage,
-        llvm::ConstantArray::get(vtTy, vtElems), "bvt$box$" + readable);
+        llvm::GlobalValue::LinkOnceODRLinkage,
+        llvm::ConstantArray::get(vtTy, vtElems), vtName);
     allVtables_.push_back(vtGV);  // §8.6 #417: bz_obj_is_string discriminator
     specBoxVtable_[key] = vtGV;
     return vtGV;

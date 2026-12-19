@@ -35,11 +35,18 @@
 // crosses carries the EXPORTER's exported one (`bvt$box$<module>.<Type>`,
 // #2797), which both modules name. A type the CALLER's module declares keeps
 // its own vtable (the callee cannot name the type). A type whose box vtable
-// is minted per module and has no exported twin (`Range<T>`, an imported
-// generic record or choice, an inline array, a span, the unit value) is
-// REFUSED with a located diagnostic naming the argument's type and the
-// formal's — every such shape aborted in the verifier on the base, so no
-// program that compiled before is refused.
+// is minted per module and has no exported twin (an inline array, a span,
+// the unit value) is REFUSED with a located diagnostic naming the argument's
+// type and the formal's — every such shape aborted in the verifier on the
+// base, so no program that compiled before is refused.
+//
+// fix #10782 (§8.6 / §2.8.3 rule 4, v0.363) EXTENDED the set that crosses: an
+// imported CHOICE (the exporter mints its box vtable under #2797's export
+// gate, exactly like a record's and an enum's), an imported GENERIC record
+// and a `Range<T>` (both box vtables are now program-wide, linkonce_odr, like
+// the per-instantiation descriptor `td$<inst>` of #3359). The refusal row
+// below therefore names an INLINE ARRAY — the shape whose box still has no
+// program-wide identity.
 //
 // §16.3 KEEPS PRECEDENCE: a `Range<T>` at an imported `IEnumerable<T>` formal
 // is converted by its own rule (#6998) and never reaches the §8.6 box — pinned
@@ -353,21 +360,28 @@ BEZEL_TEST(xmod_imported_object_formal_narrowed_arg_10661,
     expectRan(r, "Pt3(X: 1, Y: 2)\nTrue\n");
 }
 
-// A shape whose box has NO program-wide identity — a `Range<int>` at an
+// A shape whose box has NO program-wide identity — an INLINE ARRAY at an
 // imported `Object` formal: its box vtable is minted per module, so the
-// callee's `x is Range<int>` would answer for a different identity. It is
-// REFUSED with a located diagnostic that names the ARGUMENT's type and the
-// FORMAL's own type — not the verifier's module dump.
+// callee's type test on the box would answer for a different identity. It
+// is REFUSED with a located diagnostic that names the ARGUMENT's type and
+// the FORMAL's own type — not the verifier's module dump.
+//
+// (This row named a `Range<int>` until #10782: a `Range<T>`'s box vtable is
+// program-wide now, so the `Range<int>` at an imported `Object` formal is
+// ADMITTED and runs — pinned by
+// xmod_imported_object_formal_choice_gen_range_10782's `imported_range_*`
+// rows.)
 //
 // RED on the base: the compile aborts in the verifier, which names neither.
 BEZEL_TEST(xmod_imported_object_formal_narrowed_arg_10661,
-           range_at_imported_object_formal_refusal_names_both_types_spec_8_6) {
-    JitResult r = runShapes("", "Console.WriteLine(S.IsInt(1..4)); ");
+           inline_array_at_imported_object_formal_refusal_names_both_types_spec_8_6) {
+    JitResult r = runShapes("", "var a: [3]int := [1, 2, 3]; "
+                                 "Console.WriteLine(S.IsInt(a)); ");
     BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
     bool named = false;
     for (const auto& d : r.diagnostics.diagnostics()) {
         if (d.severity == bezel::Severity::Error &&
-            d.message.find("passing a `Range<int>` value to the `Object` "
+            d.message.find("passing a `[3]int` value to the `Object` "
                            "parameter of an imported member") !=
                 std::string::npos)
             named = true;
