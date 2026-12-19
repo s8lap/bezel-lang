@@ -37218,13 +37218,57 @@ bool Emitter::isTypeParamStringFieldLvalue(const ast::Expr& target) {
 // INSTANTIATION, after substituting the type arguments — so the substitution
 // is exactly what decides the row here, and the same substitution the
 // discharge half reads (isTypeParamBoundToFunction → resolveTypeParamRef).
+//
+// fix #10804 (§28.9 / §9.7 / §28.3, v0.363): the RECORD twin of the CLASS
+// field — a record's COMPONENT (a FieldSymbol whose parent is a Record) whose
+// DECLARED type is a bare type parameter that the ACTIVE substitution binds
+// to a FUNCTION type (`record R<T> public v: T; constructor(v: T)
+// this.v := v;` at `R<() -> long>`).
+//
+// §28.3's *Set-erasing positions* (v0.363): "a field ..., parameter, return
+// slot, `ref` or `out` location, RECORD COMPONENT, choice payload or
+// inline-array slot whose declared, pre-substitution type ... is a bare type
+// parameter, at an instantiation substituting a function type or `Object` ...
+// is a set-erasing position" — and "at every set-erasing position a function
+// value with a non-empty source set is rejected, and a capture-free one is
+// admitted". So the generic record's component is a legal holder of the
+// capture-free function value the construction site's argument carries —
+// unlike the spelled-out twin (`record R public v: () -> long; constructor(v:
+// () -> long) this.v := v;`), which §28.14's call-bounded default REJECTS
+// ("parameter `v` is call-bounded; declare it `scoped` to store it").
+//
+// §28.9's *Held while referenced* (v0.363): "a runtime-managed value is not
+// reclaimed while any live location refers to it — ... a field of an instance
+// not yet disposed ... whatever that location's declared type". The component
+// IS such a live location, so its slot holds a reference of its own: the
+// class twin's discipline (the arm above), whose DISCHARGE half for a record
+// is the record local's scope-end `recordClosureFields` release (not a class
+// disposal — a record has no disposer, §9.7).
+//
+// The record's arm is INLINED here (no NEW shape predicate — the owner's
+// #9543 Q11 condition): the classification is the class twin's, with the
+// parent's kind read instead of the shared class-only helper's.
 bool Emitter::isTypeParamFunctionFieldLvalue(const ast::Expr& target) {
     if (isClosureFieldLvalue(target)) return false;  // the concrete twin's case
     if (!isTypeParamBoundToFunction(ctx_.exprType(target))) return false;
     // The storage classification (everything after the type test) is the
     // string row's own shared helper, so the two rows can never disagree about
     // WHICH locations are class field storage.
-    return isClassFieldStorageLvalue(target);
+    if (isClassFieldStorageLvalue(target)) return true;
+    // fix #10804: the RECORD component's twin of that classification — the
+    // same exclusions (a plain local / parameter slot, a ref/out alias,
+    // program-lifetime static storage), the RECORD parent.
+    if (localSlot(target)) return false;
+    {
+        llvm::Type* dummy = nullptr;
+        if (refParamAddr(target, dummy)) return false;
+    }
+    if (staticFieldGlobal(target)) return false;
+    sema::Symbol* sym = ctx_.exprSymbol(target);
+    if (!sym) return false;
+    if (auto* fs = dynamic_cast<sema::FieldSymbol*>(sym))
+        return fs->parent && fs->parent->kind == ast::TypeDeclKind::Record;
+    return false;
 }
 
 // fix #4965: the storage classification (everything after the type test),
@@ -49994,6 +50038,27 @@ bool Emitter::lowerClosureFieldStore(const ast::Expr& target,
     // below does (retain-or-transfer-new, store-new). This is the TAKE half of
     // the pair whose DISCHARGE half is isTypeParamFunctionStorageMember's
     // release at the owner's disposal.
+    //
+    // fix #10804 (§28.9 / §9.7 / §28.3, v0.363): the RECORD twin's half of
+    // the same pair — a record's COMPONENT declared at a bare type parameter,
+    // at an instantiation that binds that parameter to a function type
+    // (`record R<T> public v: T; constructor(v: T) this.v := v;` at
+    // `R<() -> long>`). THE DEFECT: the store was a BARE store, so the
+    // component ALIASED the construction site's producer cell, whose only
+    // owner was that site's statement temp — released at the end of the
+    // construction statement, while the record still named the cell. The next
+    // read of the component then retained a FREED cell: a heap-use-after-free
+    // (issue #10804, MEASURED under ASan: "heap-use-after-free ... freed by
+    // bz_closure_release ... in main").
+    //
+    // THE FIX: §28.9's *Held while referenced* makes the component a live
+    // location that refers to the runtime-managed value, so its slot holds a
+    // reference of its own — the same TAKE half the class field takes here.
+    // The right-hand side is a BORROW in the record's case (the constructor's
+    // own parameter, §28.14's call-bounded contract), so the store RETAINS:
+    // the component's count is independent of the parameter's. Its DISCHARGE
+    // half is the record local's scope-end `recordClosureFields` release (a
+    // record has no disposer, §9.7).
     //
     // fix-forward #9112 (§28.9 / §9.7, v0.359): the displaced value is NOT
     // released (fix #4965's leak-over-UAF default, kept). The release would
@@ -64379,7 +64444,46 @@ bool Emitter::recordCtorOwnsFnComponents(const sema::TypeSymbol* recTs,
         // at this construction site is not decided by this walk, and a
         // record-with-closures binding would make the holder's release walk
         // into it. Fail closed: DECLINE.
-        if (isBareTypeParamRef(mt)) return false;
+        //
+        // fix #10804 (§28.9 / §9.7 / §28.3, v0.363): the binding IS decided
+        // here now — the caller installs the instantiation's substitution
+        // around this walk (the same RecordSubstGuard
+        // freshClosureBodyInitsOwned installs for the body members), so the
+        // arm reads it. At a FUNCTION-TYPE binding the component is §28.3's
+        // *set-erasing position* — a capture-free function value is admitted
+        // there — and §28.9's *Held while referenced* makes the component a
+        // live location that refers to the runtime-managed value: the
+        // holder's scope-end release (`recordClosureFields`) discharges a
+        // reference the STORE must have taken, and the store takes it (the
+        // retain at the store site, isTypeParamFunctionFieldLvalue).
+        //
+        // The right-hand side is therefore a BORROW the store may take a
+        // reference of: the CONSTRUCTOR'S OWN PARAMETER (§28.14's
+        // call-bounded contract — the callee receives the value for the
+        // duration of the call, and the component's retain makes the
+        // component's count independent of it). A local read is a borrow the
+        // store does not take, and a fresh producer is a +1 the store would
+        // TRANSFER rather than retain — neither is the shape this arm admits.
+        if (isBareTypeParamRef(mt)) {
+            if (!isTypeParamBoundToFunction(mt)) return false;
+            const auto* idv =
+                dynamic_cast<const ast::IdentifierExpr*>(as->value.get());
+            if (!idv) return false;
+            if (!dynamic_cast<sema::ParameterSymbol*>(
+                    ctx_.exprSymbol(*idv)))
+                return false;
+            // The parameter must be declared at the SAME bare type parameter
+            // as the component: at the instantiation both then bind to the
+            // same type, so the value's kind and the component's kind agree
+            // (a parameter at a DIFFERENT type parameter could bind to
+            // another kind entirely, and the store's retain would then count
+            // the wrong reference).
+            const sema::TypeRef* pt = ctx_.exprType(*idv);
+            if (!pt || !isBareTypeParamRef(pt) ||
+                pt->headName() != mt->headName())
+                return false;
+            continue;
+        }
         // Any other component type (a primitive, a string, a choice) holds
         // no reference the holder's closure release discharges: that release
         // walks function-typed components and record components only
@@ -64456,8 +64560,19 @@ bool Emitter::freshClosureRecordOwnsItsComponents(const ast::Expr* ne,
     // constructor, not at this construction: nothing is collected through it.
     auto* savedBorrowed = freshClosureBorrowedReads_;
     freshClosureBorrowedReads_ = nullptr;
-    const bool ctorOwns = recordCtorOwnsFnComponents(ts, depth) &&
-                          freshClosureBodyInitsOwned(ne, tr, depth);
+    // fix #10804 (§28.9 / §9.7 / §28.3, v0.363): the constructor's own proof
+    // reads the component's BINDING at THIS instantiation (a bare type
+    // parameter bound to a function type is §28.3's set-erasing position, and
+    // the component is then a §28.9 +1 slot), so the substitution is
+    // installed around the walk — the same RecordSubstGuard
+    // freshClosureBodyInitsOwned installs for the body members' initializers
+    // (a nested guard saves and restores the outer one).
+    bool ctorOwns = false;
+    {
+        RecordSubstGuard guard(this, tr);
+        ctorOwns = recordCtorOwnsFnComponents(ts, depth) &&
+                   freshClosureBodyInitsOwned(ne, tr, depth);
+    }
     freshClosureBorrowedReads_ = savedBorrowed;
     return ctorOwns;
 }
