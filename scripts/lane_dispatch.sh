@@ -57,7 +57,8 @@
 #   The API key: $MINIMAX_API_KEY if set, else read from the shared server's
 #   credential table ($BEZEL_OPENCODE_DB, default
 #   /mnt/fast/opencode-data/opencode.db, opened read-only).
-#   PRINTS "<client-pid> <log>"; record live:<role>:sa-<pid> in claims.tsv.
+#   PRINTS "<client-pid> <log>" (the CLIENT, found by title + data dir, never the
+#   setsid wrapper's $!); record live:<role>:sa-<pid> in claims.tsv.
 #   The lane's session id is in its data dir.  Stop a lane by its PID only.
 #   When the lane is reaped, delete its data dir (runbook, *Reaping*).
 #   --dry-run prints the command instead of running it.
@@ -134,7 +135,23 @@ PY
   fi
   mkdir -p "$DATA" "$(dirname "$LOG")" || die "cannot create $DATA or the log's directory"
   ( cd "$PROJECT" && XDG_DATA_HOME="$DATA" setsid nohup opencode run --standalone "${SARG[@]}" \
-      --model "$MODEL" --agent "$AGENT" --title "$TITLE" "$BRIEF" >"$LOG" 2>&1 </dev/null & echo "$! $LOG" )
+      --model "$MODEL" --agent "$AGENT" --title "$TITLE" "$BRIEF" >"$LOG" 2>&1 </dev/null & )
+  # Print the CLIENT's pid, never `$!`: setsid FORKS when its caller is already a
+  # process-group leader, so `$!` can name a short-lived wrapper and the client gets
+  # the next pid. MEASURED R47 2026-12-19: this script printed 3784220, the client was
+  # 3784221; a kill of the printed pid left the lane running, and it built in a
+  # worktree that had since been handed to another lane. The title is unique per
+  # lane, so the newest `opencode run` with this title and this data dir is the client.
+  CPID=""
+  for _ in $(seq 1 25); do
+    for p in $(pgrep -f -- "opencode run --standalone.* --title $TITLE( |$)" 2>/dev/null); do
+      if tr '\0' '\n' <"/proc/$p/environ" 2>/dev/null | grep -qx "XDG_DATA_HOME=$DATA"; then CPID=$p; fi
+    done
+    [ -n "$CPID" ] && break
+    sleep 0.2
+  done
+  [ -n "$CPID" ] || { echo "lane_dispatch: launched '$TITLE' but found no client process; check $LOG" >&2; exit 70; }
+  echo "$CPID $LOG"
   exit 0
 fi
 
