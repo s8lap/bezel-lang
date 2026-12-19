@@ -378,30 +378,31 @@ BEZEL_TEST(constraint_collection_member_7086,
         "`GetEnumerator` through a type parameter has no dispatch");
 }
 
-// CONTROL 9 — a USER-CLASS substitution: the compiler can call a collection
-// member through a constrained type parameter only for an array-backed
-// collection. The class claims `IList<int>` (which the compiler accepts — the
-// builtin heads carry no member table to check the claim against, unlike
-// §12.5's check for a USER interface), and the call has no dispatch: sema
-// bound no member symbol (the head carries no declaration) and the collection
-// dispatch is structural. A loud refusal is the honest answer for a shape the
-// compiler cannot lower.
+// CONTROL 9 — a USER-CLASS substitution.
 //
-// WHAT WAS MEASURED (the comment here used to claim something else, and the
-// claim was FALSE). The "silently dropped, wrong answer, NO diagnostic" state
-// existed only in the producer's INTERMEDIATE tree and NEVER SHIPPED. At the
-// base (c1be4e19) this shape is a hard COMPILE-TIME REJECT — "no member
-// `Add` on bare type parameter `T`: a bare type parameter exposes only the
-// members its constraints establish (§3.6 rule 2 / §14.2)" — and the
-// coordinator measured the same rejection on the staging tip 3e3fc480. What
-// the parent commit actually changed is the TEXT of the refusal: the shape is
-// now refused with a LOCATED error of its own ("`Add` through a type
-// parameter has no dispatch for the substituted receiver type `MyL`")
-// instead of the base's "no member" wording. The row's needle below is
-// therefore unchanged, and this comment now says what was measured.
+// fix #10825 (§14.2 / §11.2 / §12.1, v0.363) FLIPS THIS ROW. It used to
+// assert a REFUSAL ("`Add` through a type parameter has no dispatch for the
+// substituted receiver type `MyL`"), on the reasoning that "the collection
+// dispatch is structural" and a user class is not an array-backed collection.
+// That reasoning was right about the COLLECTION dispatch and wrong about the
+// RULE: §14.2 puts the bound's members on the parameter's surface, and
+// §11.2 / §12.1 make the conforming CLASS's own declaration the witness —
+// "Implementation may be direct (the class declares the matching members)".
+// `MyL` DOES declare `Add`, so `x.Add(7)` through the parameter reaches
+// `MyL.Add` — exactly as the direct spelling does. The row now asserts the
+// call RUNS: the class's own `Add` prints "added", and the generic method
+// returns 1.
+//
+// The refusal this row pinned is still there for the shape it was actually
+// about: a substituted class that declares NO such member has no dispatch
+// (the collection dispatch has no arm for it and sema bound no member
+// symbol). §12.5's completeness check (#10718) reads the STANDARD LIBRARY's
+// own member table for the head, so a class that lists `IList<int>` must
+// declare `IList<int>`'s members — and the member this row calls is one of
+// them.
 BEZEL_TEST(constraint_collection_member_7086,
-           user_class_substitution_is_rejected_spec_4_1) {
-    expectRejected(
+           user_class_substitution_calls_the_class_own_member_spec_4_1) {
+    expectStdout(
         "module M7086; public class MyL : IList<int> "
         "private _n: int; "
         "public property Count: int => 0; "
@@ -421,7 +422,7 @@ BEZEL_TEST(constraint_collection_member_7086,
         "var m: MyL := new MyL(); "
         "Console.WriteLine(G(m)); "
         "return 0; end Main; end C;",
-        "`Add` through a type parameter has no dispatch");
+        "added\n1\n");
 }
 
 // ===========================================================================

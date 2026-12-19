@@ -382,6 +382,74 @@ static bool k8TransferMemberName(std::string_view member) {
 // frame whose function differs from its PARENT frame's is by construction the
 // outermost expression of a different function, hence that function's own K8
 // boundary. `fullExprFn_` carries the parent frame's function down.
+// fix #10825 (§14.2 / §11.2 / §12.1, v0.363): the RAII that carries a
+// BOUND MEMBER's dispatch onto the CONCRETE type a type parameter is
+// substituted with.
+//
+// WHAT IT DOES. For a call whose receiver is a BARE TYPE PARAMETER whose
+// active substitution is a USER TYPE (a class or a record) that DECLARES the
+// member, the receiver's static type is restated to that concrete type and
+// the callee's symbol is bound to the type's own member — for the duration of
+// this call's lowering, and restored afterwards.
+//
+// WHY IT IS RESTORED. The AST and its sema types are SHARED by every
+// specialization of a generic body (§2.8.3 rule 4 — one body, one
+// substitution at a time): a type or a symbol left restated would be read
+// by the NEXT specialization, whose concrete type is a different one.
+//
+// WHY THE RESTATEMENT IS NEEDED AT ALL (and why it happens HERE).
+// §14.2 puts the bound's members on the type parameter's surface, and
+// §11.2 / §12.1 make the conforming type's own declaration the witness:
+// "Implementation may be direct (the class declares the matching
+// members)". A call reached through the parameter therefore has to reach
+// the TYPE's member. The receiver's static type is what the dispatch
+// reads, so it is restated to the concrete type — the same restatement
+// #7086 makes for a BUILT-IN collection substitution, and the same one
+// this scope restores.
+//
+// The scope sits at `lowerExpr`'s call site rather than inside the call
+// block of `lowerExprInner` because the latter's collection-substitution
+// arm REFUSES the shape: it recognises "a member of a bound reached
+// through a type parameter" and rejects it unless the substituted type is
+// one the STRUCTURAL collection dispatch can serve (a built-in array-backed
+// collection). A user type is not one — but it carries the member itself,
+// so the dispatch that serves it is the ordinary member dispatch, on the
+// type's own declaration. Restating the receiver's type BEFORE that arm
+// reads it makes the arm see what the call actually is: a member call on a
+// concrete type.
+struct BoundMemberOnConcreteClass {
+    sema::SemaContext& ctx;
+    const ast::Expr* target = nullptr;
+    sema::TypeRef* savedTy = nullptr;
+    const ast::Expr* callee = nullptr;
+    sema::Symbol* savedSym = nullptr;
+    bool active = false;
+
+    BoundMemberOnConcreteClass(const BoundMemberOnConcreteClass&) = delete;
+    BoundMemberOnConcreteClass& operator=(const BoundMemberOnConcreteClass&) =
+        delete;
+
+    BoundMemberOnConcreteClass(sema::SemaContext& c, const ast::Expr* tgt,
+                               const sema::TypeRef* concrete,
+                               const ast::Expr* cal, sema::MethodSymbol* impl)
+        : ctx(c) {
+        if (!tgt || !concrete || !cal || !impl) return;
+        target = tgt;
+        callee = cal;
+        savedTy = c.exprType(*tgt);
+        savedSym = c.exprSymbol(*cal);
+        ctx.setExprType(target, const_cast<sema::TypeRef*>(concrete));
+        ctx.setExprSymbol(callee, impl);
+        active = true;
+    }
+
+    ~BoundMemberOnConcreteClass() {
+        if (!active) return;
+        ctx.setExprType(target, savedTy);
+        ctx.setExprSymbol(callee, savedSym);
+    }
+};
+
 llvm::Value* Emitter::lowerExpr(const ast::Expr& e) {
     llvm::Function* parentFn = fullExprFn_;
     llvm::Function* thisFn = currentFn_;
@@ -596,8 +664,123 @@ llvm::Value* Emitter::lowerExpr(const ast::Expr& e) {
     declared_.reset();
     if (isNullCondChain(e))
         v = lowerNullCondChain(e);
-    else
+    else {
+        // fix #10825 (§14.2 / §11.2 / §12.1, v0.363): a member of a type
+        // parameter's BOUND, reached on a USER-TYPE substitution, is the
+        // TYPE's own member (§11.2 / §12.1: the conforming type declares
+        // the matching members, and that declaration is the witness). The
+        // receiver's static type is restated to the concrete type and the
+        // callee's symbol is bound to the type's own member, so the
+        // ORDINARY member dispatch reaches it — exactly as the direct
+        // spelling `myList.GetEnumerator()` reaches it.
+        //
+        // The gates, in order:
+        //   * the receiver's type is a BARE TYPE PARAMETER (the §14.2
+        //     surface's shape) and the ACTIVE substitution resolves it to a
+        //     CONCRETE USER TYPE that has a DECLARATION — a class or a
+        //     record. A built-in collection has no declaration and keeps the
+        //     #7086 path, unchanged;
+        //   * the member is one the BUILT-IN COLLECTION HEADS declare — the
+        //     house's own surface list (`isCollectionSurfaceMemberName`,
+        //     the #7086 refusal's own predicate) plus the enumeration
+        //     member. That is the member set the issue is about, and it
+        //     keeps the fix away from the members that have their OWN
+        //     dispatch on a bare type-parameter receiver: §9.2's
+        //     value-semantics members (`Equals` / `GetHashCode` /
+        //     `ToString`) are lowered by `tryLowerValueSemanticsCall`,
+        //     which this scope must not preempt — the #5924 row
+        //     (`generic_declared_equals_slot_9_2_5924`) answers a boxed
+        //     equal record through that path. The OWNING enumerator
+        //     (`GetOwningEnumerator`) is left alone too: sema refuses it
+        //     outright at an owning bound, and admitting it SEGFAULTs
+        //     (the #7086 family's measurement);
+        //   * the call is one the compiler REFUSES today — which is every
+        //     such member reached on a user-class substitution: the #7086
+        //     refusal arm in `lowerExprInner` rejects the ENUMERATION
+        //     members outright (the substituted type is not an array-backed
+        //     collection), and rejects a call that sema bound NO member
+        //     symbol for (the declaration-less collection head carries no
+        //     member to dispatch through). A call that sema DID bind a
+        //     symbol for — a bound that DECLARES the member (a user
+        //     interface) — is dispatched the ordinary way today, and this
+        //     scope does not touch it;
+        //   * the TYPE DECLARES a method of that name — the lookup is by
+        //     the type's own DECLARATION (no name list), so it works for
+        //     every member the type declares, and a type that declares
+        //     none keeps the existing refusal;
+        //   * the member's arity is the CALL's arity — the required count
+        //     up to the full count (§22.5's optional parameters). §12.5's
+        //     completeness check (#10718) already requires the class to
+        //     declare the head's members with "the same arity, with its
+        //     parameter and return types matching exactly under the
+        //     interface's substitution", so the class's member IS the
+        //     bound's member as far as the call is concerned — and a
+        //     class that does not declare it is refused before codegen
+        //     ("concrete class `MyList` does not implement inherited
+        //     abstract member `Add`").
+        const ast::Expr* boundTarget = nullptr;
+        const sema::TypeRef* boundConcrete = nullptr;
+        const ast::Expr* boundCallee = nullptr;
+        sema::MethodSymbol* boundImpl = nullptr;
+        if (auto* call = dynamic_cast<const ast::CallExpr*>(&e)) {
+            if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(
+                    call->callee.get())) {
+                if (ma->target) {
+                    // The ENUMERATION member is the one the #7086 refusal
+                    // arm rejects outright; the collection-surface members
+                    // are the other half of that refusal (the collection
+                    // head carries no declaration, hence no member symbol
+                    // for sema to bind).
+                    const bool enumeratorMember =
+                        ma->member == "GetEnumerator";
+                    const bool surfaceMember =
+                        isCollectionSurfaceMemberName(ma->member);
+                    const bool noBoundSymbol = ctx_.exprSymbol(*ma) == nullptr;
+                    const sema::TypeRef* recvTy = ctx_.exprType(*ma->target);
+                    if ((enumeratorMember ||
+                         (surfaceMember && noBoundSymbol)) &&
+                        isBareTypeParamRef(recvTy)) {
+                        const sema::TypeRef* concTy =
+                            resolveTypeParamRef(recvTy);
+                        if (concTy && concTy != recvTy &&
+                            concTy->kind == sema::TypeRef::Kind::Named &&
+                            concTy->declaration &&
+                            (concTy->declaration->kind ==
+                                 ast::TypeDeclKind::Class ||
+                             concTy->declaration->kind ==
+                                 ast::TypeDeclKind::Record)) {
+                            sema::MethodSymbol* impl =
+                                findDispatchableMethodByName(
+                                    concTy->declaration, ma->member);
+                            // §22.5: a formal may carry a DEFAULT, so the
+                            // arity the dispatch can answer is a RANGE — the
+                            // required count up to the full count — not one
+                            // number.
+                            std::size_t required = 0;
+                            if (impl) {
+                                for (sema::Symbol* p : impl->params) {
+                                    auto* ps = dynamic_cast<
+                                        const sema::ParameterSymbol*>(p);
+                                    if (!ps || !ps->hasDefault) ++required;
+                                }
+                            }
+                            if (impl &&
+                                call->args.size() >= required &&
+                                call->args.size() <= impl->params.size()) {
+                                boundTarget = ma->target.get();
+                                boundConcrete = concTy;
+                                boundCallee = ma;
+                                boundImpl = impl;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        BoundMemberOnConcreteClass boundMember(
+            ctx_, boundTarget, boundConcrete, boundCallee, boundImpl);
         v = lowerExprInner(e);
+    }
     {
         std::optional<DeclaredResult> decl = std::exchange(declared_, std::nullopt);
         if (decl && decl->v != v) decl.reset();
