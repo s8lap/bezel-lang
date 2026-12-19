@@ -123,6 +123,65 @@ std::string declaredTypeFor(const std::string& head) {
     return head + "<Res>";
 }
 
+// #10789 (§5.1 / §14.2 rule 1, v0.363): the source class must DECLARE the
+// head. `OwningArray<T>` is declared `: IOwningList<T>, IOwningEnumerable<T>,
+// IOwningCollectionLiteralTarget<…>` (stdlib §4.5), so it converts to
+// IOwningCollection / IOwningList / IDisposable / IOwningEnumerable, but not to
+// IEnumerator<T> (stdlib §4.12), IOwningEnumerator<T> (§4.13),
+// IAsyncEnumerator<T> (§4.12), IOwningAsyncEnumerator<T> (§4.13) or
+// IAsyncDisposable (§2.10): #10723 refuses those five bindings. For them the
+// source is a USER class that declares the head and implements its members, as
+// the stdlib declares them:
+//   §4.12 `public interface IEnumerator<out T>: IDisposable` (Current, MoveNext)
+//   §4.12 `public interface IAsyncEnumerator<out T>: IAsyncDisposable`
+//         (Current, MoveNextAsync(): Task<bool>)
+//   §4.13 `public interface IOwningEnumerator<T>: IDisposable where T: class`
+//         (TakeCurrent(): owned T, MoveNext)
+//   §4.13 `public interface IOwningAsyncEnumerator<T>: IAsyncDisposable where
+//         T: class` (TakeCurrent(): owned T, MoveNextAsync(): Task<bool>)
+//   §2.10 `public interface IAsyncDisposable: IDisposable` (DisposeAsync(): Task;
+//         the class also declares a destructor, §28.12).
+// Each conformer OWNS a destructor-bearing `Res`, so the obligation the lint
+// would deny is real. The alias shape the lint keys on is unchanged
+// (`using var owner := new Src(); var src := owner; using var c: <head> :=
+// src;`), and the lint classifies the DECLARED head, not the source's type
+// (#2451's precedence; only an `Object` head is replaced by the
+// initializer's), so the rows reach the same `rhsIsDisposableClassType`
+// built-in-family arm as before.
+bool needsDeclaredConformer(const std::string& head) {
+    return head == "IEnumerator" || head == "IOwningEnumerator" ||
+           head == "IAsyncEnumerator" || head == "IOwningAsyncEnumerator" ||
+           head == "IAsyncDisposable";
+}
+
+std::string conformerClass(const std::string& head) {
+    const std::string field =
+        "  private owned _r: Res; "
+        "  public constructor() _r := new Res(); end constructor; ";
+    const std::string asyncDispose =
+        "  public async method DisposeAsync(): Task end DisposeAsync; "
+        "  destructor end destructor; ";
+    std::string body;
+    if (head == "IEnumerator")
+        body = "  public property Current: Res => _r; "
+               "  public method MoveNext(): bool return false; end MoveNext; ";
+    else if (head == "IOwningEnumerator")
+        body = "  public method TakeCurrent(): owned Res return new Res(); end TakeCurrent; "
+               "  public method MoveNext(): bool return false; end MoveNext; ";
+    else if (head == "IAsyncEnumerator")
+        body = "  public property Current: Res => _r; "
+               "  public async method MoveNextAsync(): Task<bool> return false; end MoveNextAsync; " +
+               asyncDispose;
+    else if (head == "IOwningAsyncEnumerator")
+        body = "  public method TakeCurrent(): owned Res return new Res(); end TakeCurrent; "
+               "  public async method MoveNextAsync(): Task<bool> return false; end MoveNextAsync; " +
+               asyncDispose;
+    else  // IAsyncDisposable
+        body = asyncDispose;
+    return "public class Src: " + declaredTypeFor(head) + " " + field + body +
+           "end Src; ";
+}
+
 // The alias form the issue measures: a destructor-bearing `Res` inside an
 // `OwningArray`, bound at the given disposal head.
 //
@@ -146,11 +205,14 @@ std::string aliasProgram(const std::string& head) {
         "public class Res "
         "  public constructor() end constructor; "
         "  destructor Console.WriteLine(\"RES-DISPOSED\"); end destructor; "
-        "end Res; "
+        "end Res; " +
+        (needsDeclaredConformer(head) ? conformerClass(head) : std::string()) +
         "public class Program "
-        "  public static method Main() "
-        "    using var owner := new OwningArray<Res>(); "
-        "    owner.Add(new Res()); "
+        "  public static method Main() " +
+        (needsDeclaredConformer(head)
+             ? std::string("    using var owner := new Src(); ")
+             : std::string("    using var owner := new OwningArray<Res>(); "
+                           "    owner.Add(new Res()); ")) +
         "    var src := owner; "
         "    using var c: " + declaredTypeFor(head) + " := src; "
         "    Console.WriteLine(\"in-scope\"); "

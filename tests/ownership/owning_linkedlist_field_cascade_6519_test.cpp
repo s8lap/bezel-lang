@@ -58,6 +58,21 @@
 // that site at all, so it is NOT a second falsifier — its own comment says
 // why, and this header used to overclaim that it was one.
 //
+// NOTE (#10789, stdlib §4.7 / §4.13, v0.363): rows (f) and (g) below
+// bound an `OwningLinkedList<Item>` at an `IOwningEnumerable<Item>` head.
+// stdlib v0.363 declares `OwningLinkedList<T>: IOwningCollection<T>,
+// IOwningCollectionLiteralTarget<…>` (§4.7), and `IOwningCollection<T>` extends
+// `IReadOnlyCollection<T>, IDisposable` (§4.2), not `IOwningEnumerable<T>`,
+// so that conversion is not an implicit reference conversion (§5.1, v0.363)
+// and #10723 refuses it. Both rows now keep their runtime oracle over a legal
+// program: the list is held at its own type and iterated through its own
+// `Drain()` (an `IOwningEnumerable<Item>` the stdlib declares). Consequence
+// for the paragraph above: the two programs that reached the owning-head
+// wraps are no longer legal, so row (f) is no longer the falsifier of a
+// header-always variant at `wrapOwnedLinkedListAsIEnumerable`; it is now a
+// drain-path no-double-dispose row like (g). The history above is kept as the
+// record of why the fix took the shape it did.
+//
 // THE CACHE KEY. `bz$llenumown$<elemName>$` is keyed on the lowered element
 // type, and `string`, a class and `IGrouping` all lower to `ptr` — so the
 // disposer (#3450's reason) and now the head (#6439's reason) are both part
@@ -387,6 +402,12 @@ BEZEL_TEST(owning_linkedlist_field_cascade_6519,
 // ---------------------------------------------------------------------------
 // (f) RETURN face: a callee-owned `OwningLinkedList<Item>` returned at an
 //     `IOwningEnumerable<Item>` head and iterated. Expected sum 3+4 = 7.
+//
+//     #10789: that return is refused by §5.1 (v0.363; stdlib §4.7 declares no
+//     `IOwningEnumerable<T>` on `OwningLinkedList<T>`). The callee now returns
+//     the list at its own type, `owned OwningLinkedList<Item>`, and the caller
+//     owns it and iterates its `Drain()`. Same elements, same owned loop
+//     variable, same oracle: each `Item` disposed once, total=7, no report.
 // ---------------------------------------------------------------------------
 BEZEL_TEST(owning_linkedlist_field_cascade_6519,
            owning_head_callee_owned_return_no_double_dispose_28_11) {
@@ -397,7 +418,7 @@ BEZEL_TEST(owning_linkedlist_field_cascade_6519,
         "  public constructor(v: int) V := v; end constructor; "
         "end Item; "
         "class G "
-        "  public static method Make(): IOwningEnumerable<Item> "
+        "  public static method Make(): owned OwningLinkedList<Item> "
         "    var a := new OwningLinkedList<Item>(); "
         "    a.Add(new Item(3)); "
         "    a.Add(new Item(4)); "
@@ -407,7 +428,8 @@ BEZEL_TEST(owning_linkedlist_field_cascade_6519,
         "class P "
         "  public static method Main(): int "
         "    var total := 0; "
-        "    for var x in G.Make() do "
+        "    using var l := G.Make(); "
+        "    for var x in l.Drain() do "
         "      using var y := owned x; "
         "      total := total + y.V; "
         "    end for; "
@@ -427,6 +449,12 @@ BEZEL_TEST(owning_linkedlist_field_cascade_6519,
 // (g) Stored-view face: the same owning head reached through a property
 //     over an owned `OwningLinkedList<Item>` field, iterated with an `owned`
 //     loop variable. Expected sum 3+4 = 7.
+//
+//     #10789: the property's `IOwningEnumerable<Item>` head over the
+//     `OwningLinkedList<Item>` field is refused by §5.1 (v0.363; stdlib §4.7).
+//     The property now returns the field at its own type (a borrow) and the
+//     loop iterates `h.Items.Drain()`, which keeps the drain path and the
+//     oracle. The MEASURED symbol list below is of the pre-#10789 program.
 //
 //     NOT A FALSIFIER, and this comment does not claim it is one — only row
 //     (f) above can fail under a header-always variant of this fix, while
@@ -479,15 +507,13 @@ BEZEL_TEST(owning_linkedlist_field_cascade_6519,
         "    _a.Add(new Item(3)); "
         "    _a.Add(new Item(4)); "
         "  end constructor; "
-        "  public property Items: IOwningEnumerable<Item> "
-        "    get => do return _a; end; "
-        "  end Items; "
+        "  public property Items: OwningLinkedList<Item> => _a; "
         "end Holder; "
         "class P "
         "  public static method Main(): int "
         "    var total := 0; "
         "    using var h := new Holder(); "
-        "    for var x in h.Items do "
+        "    for var x in h.Items.Drain() do "
         "      using var y := owned x; "
         "      total := total + y.V; "
         "    end for; "
