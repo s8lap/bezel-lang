@@ -32756,6 +32756,55 @@ llvm::Value* Emitter::emitVirtualGenericDispatch(
         // specialized body reads the param as `{i8, T}` — so the argument must be
         // wrapped HERE before building the function type, matching what
         // emitGenericSpecialization does at its call to wrapArgForNullableValueFormal.
+        //
+        // fix #10814 (§12.1 / §14.1, v0.363): the SAME wrap, and what happens
+        // when it CANNOT be done. A §12.1 WIDENED OVERRIDE declares its
+        // formal as `T?` where the overridden member declares `T`, so the
+        // branch's body reads that parameter as the tagged `{i8 hasValue; T}`
+        // CARRIER (§7.2) while the call site's argument arrives in the base's
+        // shape.
+        // wrapArgForNullableValueFormal adapts the argument when it can (a
+        // bare payload, a carrier of another nullable type, a numeric lift);
+        // when it CANNOT — the argument's type is neither the carrier nor the
+        // bare payload — the branch would be built with a parameter type its
+        // OWN body does not read, and the compiler then crashes inside that
+        // body (MEASURED on r30-c1: the widened override's specialization
+        // extracted the hasValue field from an `i32` — the ERASED placeholder
+        // a type parameter lowers to — and `CreateExtractValue` on a
+        // non-aggregate SEGV'd the compiler; the issue's repro is a generic
+        // class's STATIC member reached through an explicit instantiation,
+        // `Client<R>.Run(b, r)`, whose ERASED template body dispatches to the
+        // widened override with exactly that erased argument).
+        //
+        // Such a branch CANNOT be built: its specialization's ABI would
+        // disagree with its body. Refuse it (return null) so the dispatch
+        // declines — the same fallback it takes when a candidate cannot be
+        // specialized (#5124) — instead of emitting a specialization that
+        // crashes the compiler or reads the wrong shape. The MONOMORPHIZED
+        // call site is unaffected: there the argument carries the concrete
+        // payload and the wrap applies.
+        auto carrierTyForFormal = [&](const sema::TypeRef* formal) -> llvm::Type* {
+            if (!formal) return nullptr;
+            sema::TypeRef concBuf;
+            const sema::TypeRef* nvTy = nullptr;
+            if (isNullableValueTy(formal)) {
+                nvTy = formal;
+            } else if (formal->nullable &&
+                       formal->kind == sema::TypeRef::Kind::Named &&
+                       !formal->declaration &&
+                       nullableTypeParamConcrete(formal, concBuf) &&
+                       isNullableValueTy(&concBuf)) {
+                nvTy = &concBuf;
+            } else if (!formal->nullable &&
+                       formal->kind == sema::TypeRef::Kind::Named &&
+                       !formal->declaration) {
+                if (const sema::TypeRef* resolved = resolveTypeParamRef(formal);
+                    resolved && resolved != formal && isNullableValueTy(resolved))
+                    nvTy = resolved;
+            }
+            if (!nvTy) return nullptr;
+            return nullableValueStructTy(nvTy);
+        };
         std::size_t ifThisOff = isStaticMethod(impl) ? 0u : 1u;
         for (std::size_t ai = ifThisOff; ai < args.size(); ++ai) {
             std::size_t pi = ai - ifThisOff;
@@ -32768,8 +32817,16 @@ llvm::Value* Emitter::emitVirtualGenericDispatch(
                 // fix #8298 (§22.3, v0.363): a `ref`/`out` argument is the caller's
                 // ADDRESS; with a pointer-payload carrier (`CancellationToken?`) it has
                 // the payload's type, so the wrap must not see it.
-                if (!isByRefMod(ps->modifier))
+                if (!isByRefMod(ps->modifier)) {
                     args[ai] = wrapArgForNullableValueFormal(args[ai], formal);
+                    // fix #10814 (§12.1 / §14.1, v0.363): the wrap left the
+                    // argument in a shape the formal's carrier does not
+                    // match, so this branch's body would read a parameter
+                    // this branch's own signature does not have. Refuse it.
+                    if (llvm::Type* carrierTy = carrierTyForFormal(formal))
+                        if (args[ai]->getType() != carrierTy)
+                            return nullptr;
+                }
             }
         }
         paramTys.clear();
