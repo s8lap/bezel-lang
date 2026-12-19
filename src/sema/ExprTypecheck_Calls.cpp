@@ -2492,6 +2492,31 @@ static bool isDefinitelyValueTypedElem(const TypeRef* el) {
     return sema::isDefinitelyValueTypedElement(el);
 }
 
+// fix #10820 (stdlib §4.14, v0.363): is `m` a stdlib §5 LINQ OPERATOR name
+// that reaches an `OwningBuffer<T>` receiver ONLY through the §5
+// `extension IEnumerable<T>` block?
+//
+// THE NAME SET is stdlib §5's own operator table
+// (`sema/LinqStdlibOverloads.hpp`'s `kStdlibLinqOverloads`), so the §5 surface
+// is read from the compiler's model of the standard library's declaration
+// rather than from a hand-written list.
+//
+// TWO names are excluded, each for a reason the table cannot carry:
+//   * `Count` — it has its OWN refusal (#6128), whose wording names the
+//     remedy (`Length`).
+//   * `Reverse` — on the §4.14 head it is NOT the §5 operator: the buffer is
+//     `bz_array_t*`-backed and the compiler dispatches an IN-PLACE mutator
+//     under that name (MEASURED: `b.Reverse()` on `OwningBuffer<int>`
+//     reversed the slots in place — 1,2,3 became 3,2,1), so refusing the name
+//     would break a member the head really dispatches.
+//
+// `OfType` is not a row of the §5 table at all (it was REMOVED from stdlib §5
+// at v0.284), so it is not reached here and keeps its own removal handling.
+static bool isLinqOperatorNameReachingOwningBuffer(std::string_view m) {
+    if (m == "Count" || m == "Reverse") return false;
+    return bezel::sema::stdlibLinqLookup(m, /*arity=*/-1) != nullptr;
+}
+
 // Simple (last-component) name of a Named TypeRef, or empty for non-Named.
 // (A file-local copy of ExprTypecheck.cpp's `namedTypeSimpleName`, which is
 // static to its own translation unit.)
@@ -55357,6 +55382,66 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                 }
             }
         }
+        // fix #10820 (stdlib §4.14, v0.363): the §5 LINQ OPERATORS on a
+        // VALUE-typed `OwningBuffer<T>` — #6128's rule (the `Count()` refusal
+        // above) extended to the whole §5 surface.
+        //
+        // THE RULE. stdlib §4.14 declares the VALUE-typed presentation with NO
+        // interface conformance:
+        //   `public class OwningBuffer<T>      // no IEnumerable conformance`
+        // so the stdlib §5 `extension IEnumerable<T>` block does not reach it
+        // (spec §14.2 *Interface conformance* rule 1 — the buffer conforms to
+        // no interface, so no §5 operator applies to it). `Count()` was the
+        // one operator #6128 closed; the rest were still admitted.
+        //
+        // MEASURED on the base (r30-c1): on `OwningBuffer<int>` —
+        //   `b.Select(lambda(x: int) => x + 1)` compiled and RAN;
+        //   `b.ToArray()` compiled and printed `0` for a two-slot buffer
+        //     (#2434's silent zero-degrade — a wrong answer, not a refusal);
+        //   `b.Contains(2)` compiled and emitted NOTHING (the #3079 "failed to
+        //     lower to a value" warning);
+        // and the `IEnumerable<T?>` HEAD of the same buffer overflowed the
+        // heap under AddressSanitizer (the nullable interface view strides
+        // NULLABLE slots over the buffer's PLAIN value slots — #10790's
+        // defect, which #10820 extends to the stdlib value records).
+        // Every one of them types the operator against that same mismatched
+        // view, so the operator must be REFUSED, not lowered.
+        //
+        // THE NAME SET is stdlib §5's own operator table
+        // (`isLinqOperatorNameReachingOwningBuffer` above), with `Count` and
+        // `Reverse` excluded for the reasons that helper records. A
+        // same-named user extension (§26.5) keeps the call accepted, exactly
+        // as the `Count` arm above does.
+        if (ma.target && isLinqOperatorNameReachingOwningBuffer(ma.member)) {
+            if (auto* tt = ctx_.exprType(*ma.target)) {
+                const bool isBuiltinColl =
+                    tt->kind == TypeRef::Kind::Named && !tt->declaration &&
+                    ((tt->astNode && tt->astNode->name &&
+                      !tt->astNode->name->parts.empty()) ||
+                     (!tt->astNode && !tt->importedName.empty()));
+                const std::string_view cn = isBuiltinColl
+                    ? std::string_view(tt->headName())
+                    : std::string_view();
+                if (cn == "OwningBuffer" && !tt->genericArgs.empty() &&
+                    isDefinitelyValueTypedElem(tt->genericArgs[0]) &&
+                    !lookupExtensionMember(tt, ma.member, nullptr,
+                                           ma.span.begin,
+                                           /*reportAmbiguity=*/false)) {
+                    auto loc = ma.span.begin;
+                    if (loc.line == 0 && ma.target)
+                        loc = ma.target->span.begin;
+                    ctx_.diagnostics().report(
+                        Severity::Error, loc,
+                        "no member `" + std::string(ma.member) +
+                            "` on `OwningBuffer<T>`: it is a "
+                            "stdlib §5 LINQ operator, and the value-typed "
+                            "presentation of `OwningBuffer<T>` declares no "
+                            "`IEnumerable` conformance "
+                            "(stdlib §4.14)");
+                    return;
+                }
+            }
+        }
         // fix #6081 (stdlib §3.1 / §4.1, v0.338): the bare `.` reads that the
         // stdlib does not declare. `StringBuilder` declares `Length` (§3.1) and
         // no `Count`; `ICollection<T>` declares `Count` (inherited from
@@ -63526,6 +63611,60 @@ void ExprTC::resolveNullCondMember(const ast::NullCondMemberExpr& nm) {
                 SourceLocation loc = nm.span.begin;
                 if (loc.line == 0 && nm.target) loc = nm.target->span.begin;
                 ctx_.diagnostics().report(Severity::Error, loc, msg);
+                return;
+            }
+        }
+        // fix #10820 (stdlib §4.14, v0.363): the `?.` twin of the `.`-form's
+        // §5-LINQ-operator refusal on a VALUE-typed `OwningBuffer<T>` — the
+        // same predicate, the same message, and the same reason (the
+        // value-typed presentation declares no `IEnumerable` conformance, so
+        // no stdlib §5 operator reaches it). MEASURED on the base (r30-c1):
+        // `b?.Select(lambda(x: int) => x + 1)` on an `OwningBuffer<int>`
+        // compiled with no diagnostic.
+        //
+        // fix-forward round 1 (rev-m124 §10 items 1-2): the `?.` arm now
+        // carries the SAME TWO ESCAPES the `.`-form's arm carries, so the two
+        // spellings of ONE member cannot disagree (§7.5 rule 2: "`x?.M`
+        // resolves `M` as `x.M` does"; §26.5 rule 2):
+        //
+        //   * the USER-EXTENSION escape — a same-named user extension IS the
+        //     member for `b?.Select(…)`, exactly as it is for `b.Select(…)`
+        //     (§26.5 rule 2). Without it this arm REFUSED a program the
+        //     `.`-form admitted: MEASURED on the base, `b?.Select(…)` with
+        //     `extension OwningBuffer<int> { method Select(…) }` compiled and
+        //     printed `42`; with the arm and no escape it was REFUSED — a
+        //     regression of a legal program.
+        //   * the CROSS-MODULE receiver shape — a receiver whose TypeRef is
+        //     reconstructed from another module's artifact has NO `astNode`,
+        //     so the `astNode` clause alone missed it and the operator stayed
+        //     ADMITTED across a module boundary in the `?.` spelling while the
+        //     `.` spelling refused it. The `.`-form's `isBuiltinColl` test
+        //     reads BOTH shapes, and this arm now reads the same two.
+        if (recvTy && isLinqOperatorNameReachingOwningBuffer(nm.member) &&
+            recvTy->kind == TypeRef::Kind::Named && !recvTy->declaration) {
+            // The `.`-form's twin shape test (its `isBuiltinColl`, above): a
+            // NAMED built-in head spelled either by an AST node or by an
+            // IMPORTED artifact's `importedName`.
+            const bool isBuiltinColl =
+                (recvTy->astNode && recvTy->astNode->name &&
+                 !recvTy->astNode->name->parts.empty()) ||
+                (!recvTy->astNode && !recvTy->importedName.empty());
+            if (isBuiltinColl && recvTy->headName() == "OwningBuffer" &&
+                !recvTy->genericArgs.empty() &&
+                isDefinitelyValueTypedElem(recvTy->genericArgs[0]) &&
+                !lookupExtensionMember(recvTy, nm.member, nullptr,
+                                       nm.span.begin,
+                                       /*reportAmbiguity=*/false)) {
+                SourceLocation loc = nm.span.begin;
+                if (loc.line == 0 && nm.target) loc = nm.target->span.begin;
+                ctx_.diagnostics().report(
+                    Severity::Error, loc,
+                    "no member `" + std::string(nm.member) +
+                        "` on `OwningBuffer<T>`: it is a "
+                        "stdlib §5 LINQ operator, and the value-typed "
+                        "presentation of `OwningBuffer<T>` declares no "
+                        "`IEnumerable` conformance "
+                        "(stdlib §4.14)");
                 return;
             }
         }

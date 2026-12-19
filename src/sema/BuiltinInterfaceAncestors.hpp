@@ -194,26 +194,74 @@ inline TypeRef* nullableFormRefOf(SemaContext& ctx, const TypeRef* t) {
 // ALONE.
 //
 // THE ANSWER IS CONSERVATIVE. True only for the shapes that are DEFINITELY
-// value types (a non-string primitive, or a user record / enum / choice);
-// every other shape (a class, an interface, `string`, a built-in head, a type
-// parameter, an unresolved name) answers false, so no program the base
-// accepted is newly refused on an uncertain read.
+// value types (a non-string primitive, a user record / enum / choice, or a
+// STDLIB value record); every other shape (a class, an interface, `string`, a
+// built-in head that is not a value record, a type parameter, an unresolved
+// name) answers false, so no program the base accepted is newly refused on an
+// uncertain read.
 //
 // ONE IMPLEMENTATION OF THE RULE. The §5 LINQ `Count()` arm
 // (`OwningBuffer<T>.Count()` — src/sema/ExprTypecheck_Calls.cpp, #6128) reads
 // the SAME predicate, so the §4.14 presentation split cannot be answered two
 // ways: the value-typed buffer neither conforms to `IEnumerable` nor admits
 // the LINQ operator that needs it.
+//
+// fix #10820 (stdlib §4.14, v0.363): a STDLIB VALUE RECORD is a value-typed T
+// too. stdlib §4.14's value-typed list is "primitives, records, enums, value-
+// like and borrow-bearing choices, non-move-only inline arrays" — and the
+// standard library declares its own built-in value types as `public record`:
+//
+//   public record DateTime: IComparable<DateTime>, IEquatable<DateTime>  (§2.5)
+//   public record Guid: IComparable<Guid>, IEquatable<Guid>              (§2.6)
+//   public record DictionaryEntry<K, V>(Key: K, Value: V)                 (§4.8)
+//   public record CancellationToken                                       (§6.1)
+//   public record Range<T>: IEnumerable<T>                                (§9.8)
+//   public record IntPtr / public record UIntPtr                          (§10.0)
+//
+// so a `Guid` / `DateTime` / `Range<int>` / `DictionaryEntry<K, V>` element is
+// a RECORD and therefore value-typed — and #10790's category test read only
+// USER records, so those elements stayed CLASS-typed for §4.14's purposes and
+// the buffer kept its `IEnumerable<T?>` conformance.
+//
+// THE DECLARATION'S RECORD-NESS, NEVER A NAME LIST. Two house models of the
+// standard library's own declarations answer here, and no new list is
+// written:
+//   * `isStdlibValueBuiltinType` (sema/SemaContext.hpp) — the built-ins the
+//     standard library declares as `public record`, read from the
+//     `isValueBuiltin` flag the compiler mints on their symbol
+//     (`builtinClassSym`) or, for the DECLARATION-LESS spelling (#1463), from
+//     the same set by name. It covers §2.5's temporal family, §2.6's `Guid`,
+//     §6.1's `CancellationToken`, §9.8's `Range`, §10.0's `IntPtr`/`UIntPtr`
+//     and the §3.3 / §4.14 / §4.15 span records.
+//   * `isPositionalCtorOnlyBuiltinRecord` (common/BuiltinRegistry.hpp) — the
+//     registry's OWN authority for "this builtin is a VALUE-shaped record"
+//     (the arm-2 positional records: stdlib §4.8's `DictionaryEntry<K, V>`,
+//     §31.4's `ExceptionInfo`, §3.3's `ReadOnlyStringSpan`).
+// A USER type of the same name is NOT one of them (`isUserDeclaredTypeSym`,
+// the #5272 discriminator).
 inline bool isDefinitelyValueTypedElement(const TypeRef* el) {
     if (!el) return false;
     if (el->kind == TypeRef::Kind::Primitive)
         return el->primitive != PrimitiveType::String;
-    if (el->kind == TypeRef::Kind::Named && el->declaration) {
+    if (el->kind != TypeRef::Kind::Named) return false;
+    if (el->declaration) {
         auto k = el->declaration->kind;
-        return k == ast::TypeDeclKind::Record ||
-               k == ast::TypeDeclKind::Enum || k == ast::TypeDeclKind::Choice;
+        if (k == ast::TypeDeclKind::Record ||
+            k == ast::TypeDeclKind::Enum || k == ast::TypeDeclKind::Choice)
+            return true;
+        // A BUILT-IN value record's synthetic symbol carries
+        // `kind == ast::TypeDeclKind::Class` — a deliberate simplification
+        // ("They carry kind==Class so that the sema and codegen paths that
+        // inspect class-typed member accesses continue to work unchanged",
+        // sema/SemaContext.hpp) — so the KIND alone reads a value builtin as a
+        // reference type; the RECORD-ness is the `isValueBuiltin` flag.
+        return isStdlibValueBuiltinType(el);
     }
-    return false;
+    // The DECLARATION-LESS spelling (#1463): the standard library's own
+    // declaration model answers for it.
+    if (isStdlibValueBuiltinType(el)) return true;
+    const std::string_view head = el->headName();
+    return !head.empty() && common::isPositionalCtorOnlyBuiltinRecord(head);
 }
 
 inline std::vector<const TypeRef*> builtinInterfaceAncestors(
