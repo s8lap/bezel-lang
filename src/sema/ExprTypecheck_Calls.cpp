@@ -4411,7 +4411,9 @@ ExprTC::OverloadResult ExprTC::resolveOverload(
     const std::vector<const ast::Expr*>& argExprs,
     const std::vector<bool>& isGeneric,
     const std::vector<bool>& inferenceFailed, bool gradeLambdaArgs,
-    bool gradeCollectionArgs, const std::vector<bool>& refOutCol) {
+    bool gradeCollectionArgs, const std::vector<bool>& refOutCol,
+    bool neutralLambdaCols,
+    const std::vector<std::vector<LambdaCellGrade>>* lambdaGrades) {
     OverloadResult res;
     const std::size_t nCand = paramTypes.size();
     const std::size_t nArg = argTypes.size();
@@ -4423,7 +4425,7 @@ ExprTC::OverloadResult ExprTC::resolveOverload(
     // the co-equal rule; ambiguity). Only the constructor overload paths pass
     // it: the method path keeps its own `Undecidable` arm for these calls.
     std::vector<const ast::LambdaExpr*> lambdaCol(nArg, nullptr);
-    if (gradeLambdaArgs)
+    if (gradeLambdaArgs || neutralLambdaCols)
         for (std::size_t i = 0; i < nArg && i < argExprs.size(); ++i)
             lambdaCol[i] = dynamic_cast<const ast::LambdaExpr*>(argExprs[i]);
     // fix #10611 (§15.4 *Collection literals* / §22.6, v0.361): with
@@ -4615,15 +4617,50 @@ ExprTC::OverloadResult ExprTC::resolveOverload(
             }
             if (lambdaCol[i]) {
                 ArgMatch m = ArgMatch::Exact;
-                switch (gradeLambdaLiteralCell(*lambdaCol[i],
-                                               paramTypes[c][i])) {
+                // fix #10604 fix-forward (§22.6 *Lambda-literal arguments*,
+                // §14.5 *Function-typed arguments, left to right*, v0.363):
+                // the cell's grade comes from the resolution's §14.5 phase-2
+                // pass, which typed the lambda at THIS candidate's own row
+                // — the grade is this candidate's, not the recorded (ONE
+                // member's) lambda type's.
+                LambdaCellGrade g = LambdaCellGrade::Unknown;
+                bool haveGrade = false;
+                if (lambdaGrades && c < lambdaGrades->size() &&
+                    i < (*lambdaGrades)[c].size()) {
+                    g = (*lambdaGrades)[c][i];
+                    haveGrade = true;
+                } else {
+                    g = gradeLambdaLiteralCell(*lambdaCol[i], paramTypes[c][i]);
+                }
+                switch (g) {
                     case LambdaCellGrade::Unknown:
+                        // fix #10604 fix-forward (§22.6 *Lambda-literal
+                        // arguments*, v0.363): with `neutralLambdaCols` the
+                        // column decides NOTHING — the lambda was typed
+                        // against ONE member of the overload set, so the
+                        // recorded row is that member's and no other
+                        // candidate's. Reading it here would narrow the
+                        // candidate set to the member the pre-resolution
+                        // visit happened to read first, and the resolution
+                        // would answer in DECLARATION ORDER (§22.6's
+                        // pipeline has no order rule). The column is a TIE
+                        // for every candidate; §22.6's ranking on the other
+                        // columns, the defaulted-arity tie-break and the
+                        // non-generic preference decide.
+                        if (neutralLambdaCols) break;
                         lambdaUnknown[c] = true;
                         break;
                     case LambdaCellGrade::NotApplicable:
                         m = ArgMatch::NotApplicable;
                         break;
                     case LambdaCellGrade::Convert:
+                        // fix #10604 fix-forward: a CONVERTING grade read
+                        // from the RECORDED row is a statement about that
+                        // row, so it is a tie here too — see the `Unknown`
+                        // arm. The per-candidate grade is a real CONVERSION
+                        // (§22.6: "converting otherwise"), and it loses to
+                        // an exact match at the same position.
+                        if (neutralLambdaCols && !haveGrade) break;
                         m = ArgMatch::Convert;
                         break;
                     case LambdaCellGrade::Exact:
@@ -5925,7 +5962,8 @@ void ExprTC::unifyArgSubst(
     std::unordered_map<std::string_view, TypeRef*>& argSubst,
     std::unordered_set<std::string_view>* conflicts,
     bool bindFunctionReturnSlot,
-    const ast::Expr* argExpr) {
+    const ast::Expr* argExpr,
+    const ast::LambdaExpr* argLambda) {
     if (!pt || !argTy) return;
     if (pt->kind == ast::TypeKind::Named && pt->name &&
         pt->name->parts.size() == 1 && paramNames.count(pt->name->parts[0])) {
@@ -6156,6 +6194,20 @@ void ExprTC::unifyArgSubst(
         if (pt->funcParams.size() != argTy->funcParams.size()) return;  // drop out silently
         for (std::size_t i = 0; i < pt->funcParams.size(); ++i) {
             if (!pt->funcParams[i].type) continue;
+            // fix #10604 fix-forward (§14.5 *Inputs and phases*, §22.6
+            // *Lambda-literal arguments*, v0.363): a LAMBDA LITERAL's
+            // parameter slots bind only where the lambda ANNOTATED them —
+            // §14.5 phase 1 unifies "a lambda's ANNOTATED parameter types",
+            // and an UNANNOTATED parameter takes the type the CANDIDATE's
+            // row gives it (§27.4), which is phase 2's business. The type
+            // the pre-resolution visit gave that parameter is ONE member of
+            // the overload set's row, and binding from it made a candidate
+            // whose own inference binds the parameter differently fail the
+            // §14.1 *Agreement* rule — a verdict that depended on the
+            // DECLARATION ORDER.
+            if (argLambda && i < argLambda->params.size() &&
+                !argLambda->params[i].type)
+                continue;
             TypeRef* argParamTy = argTy->funcParams[i].type;
             if (argParamTy)
                 unifyArgSubst(pt->funcParams[i].type.get(), argParamTy,
@@ -6167,7 +6219,17 @@ void ExprTC::unifyArgSubst(
         // return type, so it contributes none — the parameter slots still
         // bind (a lambda's ANNOTATED parameter types are self-determined,
         // §14.5 phase 1).
-        if (bindFunctionReturnSlot && pt->funcReturn && argTy->funcReturn)
+        //
+        // fix #10604 fix-forward (§14.5 *Inputs and phases*, §22.6
+        // *Lambda-literal arguments*, v0.363): a LAMBDA LITERAL's return
+        // slot is not phase-1 business at all — phase 2 binds it ("the
+        // lambda's inferred return type then unifies against the function
+        // type's return position, binding type parameters still free"), and
+        // the inferred return type is the CANDIDATE's own. Binding it from
+        // the pre-resolution visit's row made the binding — and so the
+        // candidate's very applicability — depend on the DECLARATION ORDER.
+        if (bindFunctionReturnSlot && !argLambda && pt->funcReturn &&
+            argTy->funcReturn)
             unifyArgSubst(pt->funcReturn.get(), argTy->funcReturn, paramNames,
                           argSubst, conflicts);
     }
@@ -7813,11 +7875,28 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
     // return of a candidate goes through this helper, so the bound reported is
     // always the one the winner was actually selected at — the caller judges
     // the arguments against the formal substituted at THAT instantiation.
+    //
+    // fix #10604 fix-forward (§22.6 *Lambda-literal arguments*, v0.363): the
+    // index of the WINNING candidate, so the call site can re-type the call's
+    // lambda-literal argument against the winner's SUBSTITUTED formal (§22.6:
+    // "The lambda's parameters take the candidate's (substituted) parameter
+    // types").
+    std::size_t chosenCandIdx = cands.size();
     auto pickCand = [&](std::size_t c) -> MethodSymbol* {
+        chosenCandIdx = c;
         if (outBound)
             *outBound = c < candBounds.size() ? candBounds[c] : nullptr;
         return cands[c];
     };
+    // fix #10604 fix-forward (§22.6 *Lambda-literal arguments*, v0.363): the
+    // WINNER's substituted row, recorded when this function returns, so the
+    // call site can re-type the call's lambda-literal argument against the
+    // winner's formal (§22.6: "The lambda's parameters take the candidate's
+    // (substituted) parameter types"). The recorder is installed below, once
+    // the rows are final; until then it is empty and nothing is recorded (the
+    // call site then keeps the diagnostics the pre-resolution visit produced,
+    // which are the winner's own — a call with ONE candidate).
+    std::function<void()> recordWinnerSlots;
 
     // fix #6312 (§14.5, §22.6, v0.338): the one conservative "this argument
     // certainly does not reach this parameter" test the explicit-list paths
@@ -8324,6 +8403,19 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
     // it is a separate concern.
     std::vector<std::unordered_map<std::string_view, TypeRef*>> phase1Subst(
         cands.size());
+    // fix #10604 fix-forward (§22.6 *Lambda-literal arguments*, §14.5
+    // *Interaction with overloading*, v0.363): the pre-resolution visit
+    // registered this call because it typed a LAMBDA-LITERAL argument
+    // against ONE member of the overload set. §22.6 judges that argument per
+    // candidate — "The lambda's parameters take the candidate's (substituted)
+    // parameter types … applicability and ranking at that argument position
+    // are decided by its inferred return type" — so the recorded row (one
+    // candidate's) must not narrow the candidate set: the column is a TIE for
+    // every candidate and §22.6's ranking on the other columns, the
+    // defaulted-arity tie-break and the non-generic preference decide. The
+    // pipeline contains no declaration-order rule, so the answer is the same
+    // in every order.
+    const bool neutralLambdaCols = overloadLambdaCalls_.count(&ce) != 0;
     // fix-forward #8682 (A3, §14.5 phase 1, v0.361): did the phase-1
     // unification RUN for this candidate? Only a candidate whose declared
     // parameter types were walked can be judged on the evidence of an
@@ -8464,9 +8556,26 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
             if (!isRefOutArgModifier(amod))
                 argTy = const_cast<TypeRef*>(
                     argStaticTypeForOverload(arg.value.get(), argTy));
+            // fix #10604 fix-forward (§14.5 *Inputs and phases*, §22.6
+            // *Lambda-literal arguments*, v0.363): the pre-resolution visit
+            // typed a LAMBDA-LITERAL argument against ONE member of the
+            // overload set, so the type it recorded is that member's and no
+            // other candidate's. §14.5 phase 1 unifies "a lambda's ANNOTATED
+            // parameter types" only — an UNANNOTATED parameter is not
+            // self-determined and takes the type the CANDIDATE's row gives it
+            // (§27.4) — and the lambda's RETURN slot is phase 2's business.
+            // So the phase-1 unification below binds NOTHING from an
+            // unannotated lambda argument, and the candidate's own inference
+            // no longer depends on the DECLARATION ORDER.
+            const ast::LambdaExpr* lamArg2 =
+                (neutralLambdaCols && arg.value)
+                    ? dynamic_cast<const ast::LambdaExpr*>(arg.value.get())
+                    : nullptr;
             unifyArgSubst(md->params[j].type.get(), argTy, gpNames,
                           phase1Subst[c], &conflicts,
-                          /*bindFunctionReturnSlot=*/!nullBodyLambda);
+                          /*bindFunctionReturnSlot=*/!nullBodyLambda,
+                          /*argExpr=*/nullptr,
+                          /*argLambda=*/lamArg2);
         }
         if (!conflicts.empty()) phase1Subst[c].clear();
         // fix #6334: record WHICH kind of empty this is. An empty map from a
@@ -8562,6 +8671,31 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
                                    const TypeRef* bound) -> const TypeRef* {
         return formalTypeAtReceiver(pt, cand, recvTarget, bound);
     };
+    // fix #10604 fix-forward (§14.5 *Function-typed arguments, left to
+    // right*, §22.6 *Lambda-literal arguments*, v0.363): the candidate's
+    // formal at parameter `j`, substituted with the candidate's CURRENT
+    // §14.5 bindings. §14.5 phase 2 substitutes "the bindings established
+    // so far" into the lambda argument's parameter's function type — so the
+    // row the phase-2 pass below types the lambda at is this one, and it
+    // must be the SAME row the ranking below builds.
+    auto candFormal = [&](std::size_t c, std::size_t j) -> const TypeRef* {
+        const ast::Type* at0 = sema::formalParamDeclType(*cands[c], j);
+        const TypeRef* pt = at0 ? ctx_.resolvedType(*at0)
+                                : sema::formalParamResolvedType(*cands[c], j);
+        // fix #6001 (§22.6 / §14.1, v0.338): a candidate declared on a
+        // GENERIC type ranks at the receiver's instantiation — §22.6's
+        // "substituted signatures".
+        {
+            const TypeRef* before = pt;
+            pt = paramTypeAtReceiver(pt, cands[c],
+                                     c < candBounds.size() ? candBounds[c]
+                                                           : nullptr);
+            if (pt != before) spelledWithTypeParam[c] = true;
+        }
+        if (pt && !phase1Subst[c].empty())
+            pt = substituteReturnType(const_cast<TypeRef*>(pt), phase1Subst[c]);
+        return pt;
+    };
     // fix #6722 (§22.6 *The argument's static type*, §5.1, v0.340): "A
     // compile-time integer constant ... is read at its own static type too",
     // and the narrowing "enters resolution as an *applicability* rule only".
@@ -8575,6 +8709,196 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
     for (const auto& a : ce.args)
         if (a.value) pristineArgType.emplace(a.value.get(),
                                              ctx_.exprType(*a.value));
+    // fix #10604 fix-forward (§14.5 *Function-typed arguments, left to
+    // right*, §22.6 *Lambda-literal arguments*, v0.363): §14.5's PHASE 2,
+    // run PER CANDIDATE.
+    //
+    // §14.5 phase 2: "For each lambda-literal argument in argument order:
+    // the bindings established so far are substituted into its parameter's
+    // function type; if every parameter position of the lambda is then
+    // closed, the lambda's parameters take those types (§27.4) and the body
+    // is typed (§27.3); the lambda's inferred return type then unifies
+    // against the function type's return position, binding type parameters
+    // still free."
+    //
+    // It runs PER CANDIDATE because the lambda's parameters take THIS
+    // candidate's substituted parameter types: the inferred RETURN type —
+    // the thing §22.6 judges the position by — is this candidate's. The
+    // pre-resolution visit typed the lambda against ONE member's row, so
+    // the type it recorded is that member's and no other candidate's:
+    // reading it for every candidate is what made the resolution answer in
+    // DECLARATION ORDER (§22.6's pipeline contains no order rule).
+    //
+    // The pass also GRADES the position — §22.6 *Lambda-literal arguments*:
+    // "the candidate is applicable at the position when the lambda's
+    // inferred return type equals the candidate's return slot, implicitly
+    // converts to it (§5.1), or binds it (§14.5 phase 2 …); the candidate is
+    // exact at the position when the inferred return type equals the return
+    // slot after type-argument substitution, and converting otherwise". A
+    // candidate whose row the lambda's body does not type under is
+    // INAPPLICABLE at that position and drops out — never an error reported
+    // at that candidate (§14.5 *Interaction with overloading*).
+    //
+    // The diagnostics the pass produces are rolled back: the WINNER's row is
+    // the call's row, and the call site re-types the lambda against it once
+    // the resolution has picked one (and reports THAT row's diagnostics).
+    std::vector<std::vector<LambdaCellGrade>> lambdaGrades;
+    if (neutralLambdaCols) {
+        lambdaGrades.assign(
+            cands.size(), std::vector<LambdaCellGrade>(
+                              ce.args.size(), LambdaCellGrade::Unknown));
+        // The argument types before the pass — restored afterwards, so the
+        // ranking below reads the same argument types it read before.
+        std::unordered_map<const ast::Expr*, TypeRef*> prePassArgTypes;
+        for (const auto& a : ce.args)
+            if (a.value)
+                prePassArgTypes.emplace(a.value.get(), ctx_.exprType(*a.value));
+        for (std::size_t c = 0; c < cands.size(); ++c) {
+            // The candidate's OWN type-parameter names (§14.5's inference
+            // binds those and no other) — read off the SYMBOL, not off the
+            // AST decl: an IMPORTED candidate has no local `MethodDecl`, so
+            // the AST walk would silently answer "this candidate owns no
+            // type parameter" for exactly the candidates whose own
+            // parameters §14.5 binds (the imported-symbol audit, §4 of
+            // docs/proposals/papers/imported-symbol-audit-2026-08-13.md).
+            std::unordered_set<std::string_view> gpNames;
+            for (Symbol* gp : cands[c]->genericParams)
+                if (gp)
+                    gpNames.insert(gp->name);
+            // Does this type still name one of the candidate's own type
+            // parameters, i.e. is it not yet CLOSED by the bindings so far?
+            std::function<bool(const TypeRef*)> stillFree =
+                [&](const TypeRef* t) -> bool {
+                if (!t) return false;
+                if (t->kind == TypeRef::Kind::Named) {
+                    if (gpNames.count(t->headName()) &&
+                        !phase1Subst[c].count(t->headName()))
+                        return true;
+                    for (const TypeRef* ga : t->genericArgs)
+                        if (stillFree(ga)) return true;
+                } else if (t->kind == TypeRef::Kind::Function) {
+                    for (const auto& fp : t->funcParams)
+                        if (stillFree(fp.type)) return true;
+                    if (stillFree(t->funcReturn)) return true;
+                } else if (t->kind == TypeRef::Kind::InlineArray) {
+                    if (stillFree(t->arrayElement)) return true;
+                }
+                return false;
+            };
+            // §14.5 phase 2: the lambda-literal arguments, in ARGUMENT order
+            // ("Argument order is call-site textual order").
+            for (std::size_t ai = 0; ai < ce.args.size(); ++ai) {
+                const ast::CallArgument& carg = ce.args[ai];
+                if (!carg.value) continue;
+                const auto* lam =
+                    dynamic_cast<const ast::LambdaExpr*>(carg.value.get());
+                if (!lam) continue;
+                // The parameter this argument binds for THIS candidate.
+                std::size_t j = 0;
+                bool bound = false;
+                for (std::size_t k = 0; k < binds[c].paramToArg.size(); ++k)
+                    if (binds[c].paramToArg[k] == static_cast<int>(ai)) {
+                        j = k;
+                        bound = true;
+                        break;
+                    }
+                if (!bound) continue;
+                const TypeRef* pt = candFormal(c, j);
+                if (!pt || pt->kind != TypeRef::Kind::Function) continue;
+                // §14.5 phase 2: "if every parameter position of the lambda
+                // is then closed" — a parameter slot still naming one of the
+                // candidate's own free type parameters leaves the lambda's
+                // parameters OPEN, and the phase's last sentence makes the
+                // inference FAIL ("annotate the lambda's parameters or
+                // supply explicit type arguments") — the candidate drops out
+                // (§14.5 *Interaction with overloading*).
+                bool openSlot = false;
+                for (const auto& fp : pt->funcParams)
+                    if (stillFree(fp.type)) openSlot = true;
+                if (openSlot) continue;
+                // The return slot's free type parameters are BOUND by the
+                // lambda's inferred return type (phase 2), so the slot is
+                // left open for this typing: the §27.3 target check must
+                // compare the body's type with the INFERRED one, not with a
+                // type parameter that is not bound yet.
+                const bool openReturn = stillFree(pt->funcReturn);
+                const std::size_t diagMark =
+                    ctx_.diagnostics().diagnostics().size();
+                const std::size_t errsBefore = ctx_.diagnostics().errorCount();
+                const TypeRef* inferred =
+                    retypeOverloadLambda(*lam, pt, /*openReturn=*/openReturn);
+                const bool bodyFailed =
+                    ctx_.diagnostics().errorCount() > errsBefore;
+                ctx_.diagnostics().rollbackTo(diagMark);
+                if (bodyFailed || !inferred) {
+                    // The lambda's body does not type under this candidate's
+                    // row: the candidate is inapplicable at this position.
+                    lambdaGrades[c][ai] = LambdaCellGrade::NotApplicable;
+                    continue;
+                }
+                // A BARE-`null` body contributes NO return binding (§14.5
+                // phase 1: "a bare `null` literal argument is not
+                // self-determined and contributes no binding"; phase 2 binds
+                // "the lambda's INFERRED RETURN TYPE", and a bare-`null` body
+                // has none — #8626 reads the block-body spelling the same
+                // way). So the return slot's free type parameter stays
+                // UNBOUND, the candidate's INFERENCE FAILS, and §14.5
+                // *Interaction with overloading* makes it inapplicable: it
+                // drops out ("a candidate whose inference fails is
+                // inapplicable and drops out").
+                //
+                // Binding it here would DESTROY that verdict: the
+                // #8682 dropout test reads "is this type parameter still
+                // unbound after phase 1?", and a binding here answers "no" —
+                // so the candidate that must drop out would survive, be
+                // selected, and the call would be rejected with the §14.5
+                // phase-3 "cannot infer the type argument" error, where
+                // §14.5 requires the OTHER candidate to win.
+                {
+                    const auto pit = prePassArgTypes.find(carg.value.get());
+                    const TypeRef* preTy =
+                        pit != prePassArgTypes.end() ? pit->second : nullptr;
+                    if (lambdaBodyIsBareNull(carg.value.get(), preTy))
+                        continue;
+                }
+                // Phase 2's binding: "the lambda's inferred return type
+                // then unifies against the function type's return position,
+                // binding type parameters still free".
+                if (openReturn && pt->funcReturn &&
+                    pt->funcReturn->kind == TypeRef::Kind::Named &&
+                    pt->funcReturn->genericArgs.empty() &&
+                    gpNames.count(pt->funcReturn->headName())) {
+                    const std::string_view nm = pt->funcReturn->headName();
+                    auto it = phase1Subst[c].find(nm);
+                    if (it == phase1Subst[c].end()) {
+                        phase1Subst[c][nm] = const_cast<TypeRef*>(inferred);
+                    } else if (it->second && it->second != inferred &&
+                               !sameTypeBySpelling(it->second, inferred)) {
+                        // §14.1 "Agreement": two different bindings are an
+                        // inference failure — the same verdict the phase-1
+                        // unification records.
+                        phase1Subst[c].clear();
+                        phase1Conflicted[c] = true;
+                    }
+                }
+                // The cell, graded against the candidate's SUBSTITUTED row
+                // (§22.6: "the candidate is exact at the position when the
+                // inferred return type equals the return slot after
+                // type-argument substitution").
+                const TypeRef* pt2 = pt;
+                if (!phase1Subst[c].empty())
+                    pt2 = substituteReturnType(const_cast<TypeRef*>(pt),
+                                               phase1Subst[c]);
+                lambdaGrades[c][ai] = gradeLambdaLiteralCell(*lam, pt2);
+            }
+        }
+        // Restore the argument types the pass replaced, so the ranking below
+        // reads the same argument types it read before.
+        for (const auto& kv : prePassArgTypes)
+            if (kv.second)
+                ctx_.setExprType(const_cast<ast::Expr*>(kv.first), kv.second);
+    }
+
     for (std::size_t c = 0; c < cands.size(); ++c) {
         const std::size_t np = sema::formalParamCount(*cands[c]);
         for (std::size_t j = 0; j < np; ++j) {
@@ -8588,33 +8912,12 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
             // still goes through `ctx_.resolvedType`, so a local overload set
             // ranks byte-identically to before), the loader's already-resolved
             // `TypeRef` for an imported one.
-            const ast::Type* at0 = sema::formalParamDeclType(*cands[c], j);
-            const TypeRef* pt =
-                at0 ? ctx_.resolvedType(*at0)
-                    : sema::formalParamResolvedType(*cands[c], j);
-            // fix #5101 (§14.5 / §22.6): rank against the phase-1-substituted
-            // parameter type when this candidate is generic and inference
-            // bound something. `substituteReturnType` returns the same
-            // pointer unchanged when `pt` is non-generic or mentions no
-            // method type parameter, so this is a no-op for every
-            // pre-existing (non-generic, or already-conflicting) candidate
-            // shape — see `phase1Subst`'s computation above.
-            // fix #6001 (§22.6 / §14.1, v0.338): a candidate declared on a
-            // GENERIC type ranks at the receiver's instantiation — §22.6's
-            // "substituted signatures". A parameter spelled with the type's
-            // own parameter (`x: T` on `G<T>` or `IL<T>`) was graded as the
-            // bare, declaration-less `T`, which no argument converts to, so
-            // every candidate was inapplicable.
-            {
-                const TypeRef* before = pt;
-                pt = paramTypeAtReceiver(pt, cands[c],
-                                         c < candBounds.size() ? candBounds[c]
-                                                               : nullptr);
-                if (pt != before) spelledWithTypeParam[c] = true;
-            }
-            if (pt && !phase1Subst[c].empty())
-                pt = substituteReturnType(const_cast<TypeRef*>(pt),
-                                          phase1Subst[c]);
+            //
+            // fix #10604 fix-forward (§14.5 / §22.6, v0.363): the row is
+            // read through `candFormal`, the helper the §14.5 phase-2 pass
+            // above reads too — the phase-2 row and the ranked row must be
+            // the SAME row.
+            const TypeRef* pt = candFormal(c, j);
             const ast::CallArgument* carg =
                 ce.args[static_cast<std::size_t>(ai)].value
                     ? &ce.args[static_cast<std::size_t>(ai)]
@@ -9170,6 +9473,36 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
                 initial = cands.front();
         }
     }
+    // fix #10604 fix-forward (§22.6 *Lambda-literal arguments*, v0.363):
+    // the WINNER's substituted row, recorded when this function returns. The
+    // rows are final here (every compaction above has run), so the winner's
+    // row and its argument indices are the ones the ranking used.
+    recordWinnerSlots = [&]() {
+        if (chosenCandIdx >= cands.size()) return;
+        auto it = overloadLambdaCalls_.find(&ce);
+        if (it == overloadLambdaCalls_.end()) return;
+        if (chosenCandIdx >= paramTypes.size() ||
+            chosenCandIdx >= argIdxRows.size())
+            return;
+        const auto& row = paramTypes[chosenCandIdx];
+        const auto& idx = argIdxRows[chosenCandIdx];
+        auto& slots = it->second.winnerSlots;
+        slots.assign(ce.args.size(), nullptr);
+        for (std::size_t i = 0; i < row.size() && i < idx.size(); ++i) {
+            const int ai = idx[i];
+            if (ai < 0 || static_cast<std::size_t>(ai) >= ce.args.size())
+                continue;
+            slots[static_cast<std::size_t>(ai)] = row[i];
+        }
+    };
+    // The guard is declared HERE, after the rows it reads: a local declared
+    // earlier is destroyed LATER, and the recorder reads the rows.
+    struct WinnerSlotsGuard {
+        std::function<void()>& fn;
+        ~WinnerSlotsGuard() {
+            if (fn) fn();
+        }
+    } winnerSlotsGuard{recordWinnerSlots};
     // resolveOverload classifies column i of every candidate against a single
     // shared argument-type vector, so each column must correspond to the SAME
     // call argument across all candidates. This holds when the surviving
@@ -9919,6 +10252,38 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
         return argStaticTypeForOverload(
             ce.args[static_cast<std::size_t>(ai)].value.get(), at);
     };
+    // fix #10604 fix-forward (§22.6 *Lambda-literal arguments*, §14.5
+    // *Interaction with overloading*, v0.363): the pre-resolution visit
+    // registered this call because it typed a LAMBDA-LITERAL argument
+    // against ONE member of the overload set. §22.6 judges that argument per
+    // candidate — "The lambda's parameters take the candidate's (substituted)
+    // parameter types … applicability and ranking at that argument position
+    // are decided by its inferred return type" — so the recorded row (one
+    // candidate's) must not narrow the candidate set: the column is a TIE for
+    // every candidate and §22.6's ranking on the other columns, the
+    // defaulted-arity tie-break and the non-generic preference decide. The
+    // pipeline contains no declaration-order rule, so the answer is the same
+    // in every order.
+    // fix #10604 fix-forward (§22.6 *Lambda-literal arguments*, §14.5
+    // *Function-typed arguments, left to right*, v0.363): the §14.5 phase-2
+    // pass's PER-CANDIDATE grade of the lambda column, mapped from the
+    // argument index onto the RANKED column (the bound-parameter position
+    // `resolveOverload` grades).
+    std::vector<std::vector<LambdaCellGrade>> lambdaGradesByCol;
+    if (!lambdaGrades.empty()) {
+        lambdaGradesByCol.assign(cands.size(), std::vector<LambdaCellGrade>());
+        for (std::size_t c = 0; c < cands.size(); ++c) {
+            lambdaGradesByCol[c].assign(argIdxRows[c].size(),
+                                        LambdaCellGrade::Unknown);
+            for (std::size_t i = 0; i < argIdxRows[c].size(); ++i) {
+                const int ai = argIdxRows[c][i];
+                if (ai < 0 || static_cast<std::size_t>(ai) >=
+                                  lambdaGrades[c].size())
+                    continue;
+                lambdaGradesByCol[c][i] = lambdaGrades[c][ai];
+            }
+        }
+    }
     OverloadResult r = resolveOverload(
         paramTypes, argTypes, fillsDefault, candNames, ce.span.begin,
         std::string("`") + std::string(initial->name) + "`", extNote,
@@ -9980,7 +10345,18 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
         // literal with no known target type) leaves the whole call
         // `Undecidable`; and when NO candidate's parameter can be the literal's
         // target the column decides NOTHING and the call stays `Undecidable`.
-        /*gradeCollectionArgs=*/true, refOutCol);
+        /*gradeCollectionArgs=*/true, refOutCol,
+        // fix #10604 fix-forward (§22.6 *Lambda-literal arguments*, v0.363):
+        // the lambda column decides NOTHING when the pre-resolution visit
+        // typed this call's lambda-literal argument against ONE member of the
+        // overload set — see `resolveOverload`'s `neutralLambdaCols` arm.
+        neutralLambdaCols,
+        // fix #10604 fix-forward (§22.6 *Lambda-literal arguments*, §14.5
+        // *Function-typed arguments, left to right*, v0.363): the §14.5
+        // phase-2 pass's PER-CANDIDATE grade of the lambda column, mapped
+        // from the argument index onto the RANKED column (the bound-parameter
+        // position `resolveOverload` grades).
+        lambdaGradesByCol.empty() ? nullptr : &lambdaGradesByCol);
     // fix #5859 (§22.6 / §5.1 / §31.4, v0.334): §22.6's ranking is
     // `Undecidable` — and so decides NOTHING — whenever an ARGUMENT's type is
     // a BUILT-IN CLASS REFERENCE. Such a type is a `TypeRef::Kind::Named`
@@ -16679,6 +17055,43 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
     const TypeRef* chosenBound = nullptr;
     if (auto* ms0 = dynamic_cast<MethodSymbol*>(calleeSym)) {
         MethodSymbol* chosen = resolveMethodOverload(ms0, ce, &chosenBound);
+        // fix #10604 fix-forward (§22.6 *Lambda-literal arguments*, v0.363):
+        // the call's lambda-literal argument was typed by the pre-resolution
+        // visit against ONE member of the overload set; §22.6 gives it the
+        // WINNER's substituted formal ("The lambda's parameters take the
+        // candidate's (substituted) parameter types"), so the lambda is
+        // re-typed here — after the resolution, before the per-argument §5.1
+        // check, which judges the lambda against the same row.
+        //
+        // The diagnostics the pre-resolution visit produced for the losing
+        // candidate's row are replaced by the winner's row's diagnostics; a
+        // lambda the winner's row does not bind keeps the ones it had (there
+        // is only one candidate for it, so that row IS its row).
+        {
+            auto olIt = overloadLambdaCalls_.find(&ce);
+            if (olIt != overloadLambdaCalls_.end()) {
+                auto& info = olIt->second;
+                for (std::size_t k = 0; k < info.lambdaArgs.size(); ++k) {
+                    const std::size_t ai = info.lambdaArgs[k];
+                    const TypeRef* slot =
+                        ai < info.winnerSlots.size() ? info.winnerSlots[ai]
+                                                    : nullptr;
+                    const auto* lam =
+                        ai < ce.args.size()
+                            ? dynamic_cast<const ast::LambdaExpr*>(
+                                  ce.args[ai].value.get())
+                            : nullptr;
+                    if (lam && slot && slot->kind == TypeRef::Kind::Function) {
+                        retypeOverloadLambda(*lam, slot);
+                        continue;
+                    }
+                    for (const auto& d : info.lambdaDiags[k])
+                        ctx_.diagnostics().report(d.severity, d.location,
+                                                  d.message);
+                }
+                overloadLambdaCalls_.erase(olIt);
+            }
+        }
         // fix #10112 (§14.2 *Type-parameter bounds* / §11.1 / §11.2, v0.361):
         // record the bound this call's member was read at, for the itable
         // dispatch. A class may implement ONE generic interface at SEVERAL

@@ -2798,7 +2798,24 @@ private:
         std::unordered_map<std::string_view, TypeRef*>& argSubst,
         std::unordered_set<std::string_view>* conflicts = nullptr,
         bool bindFunctionReturnSlot = true,
-        const ast::Expr* argExpr = nullptr);
+        const ast::Expr* argExpr = nullptr,
+        // fix #10604 fix-forward (§14.5 *Inputs and phases*, §22.6
+        // *Lambda-literal arguments*, v0.363): the argument is a LAMBDA
+        // LITERAL. §14.5 phase 1 unifies "each argument whose type is
+        // self-determined — every non-function-typed argument, a
+        // function-typed value, and a lambda's ANNOTATED parameter types" —
+        // so an UNANNOTATED lambda parameter is not self-determined and binds
+        // nothing in phase 1 (it takes the type the candidate's row gives it,
+        // §27.4), and the lambda's RETURN slot is phase 2's business ("the
+        // lambda's inferred return type then unifies against the function
+        // type's return position, binding type parameters still free").
+        // Without this the phase-1 unification bound a candidate's type
+        // parameter from the type the PRE-RESOLUTION visit gave the lambda —
+        // ONE member of the overload set's row — so a candidate whose own
+        // inference binds the parameter differently was ruled INAPPLICABLE by
+        // a §14.1 *Agreement* conflict that depended on the DECLARATION
+        // ORDER.
+        const ast::LambdaExpr* argLambda = nullptr);
 
     // fix #10499 (§22.3 / §22.6, v0.361): the ONE predicate for the
     // `ref`/`out` argument-modifier family. §22.6: "a `ref` or `out`
@@ -6049,6 +6066,7 @@ private:
         // an overload whose classifyArg result was NotApplicable.
         std::vector<bool> applicable;
     };
+    enum class LambdaCellGrade { Unknown, NotApplicable, Convert, Exact };
 
     // `paramTypes[i]` holds candidate i's ordered parameter TypeRefs (each
     // may be null when unresolved). `argTypes` holds the call's positional
@@ -6093,7 +6111,31 @@ private:
         const std::vector<bool>& inferenceFailed = std::vector<bool>(),
         bool gradeLambdaArgs = false,
         bool gradeCollectionArgs = false,
-        const std::vector<bool>& refOutCol = std::vector<bool>());
+        const std::vector<bool>& refOutCol = std::vector<bool>(),
+        // fix #10604 fix-forward (§22.6 *Lambda-literal arguments*, v0.363):
+        // `neutralLambdaCols` makes a LAMBDA-LITERAL argument column decide
+        // NOTHING. §22.6 judges that column by the lambda's INFERRED RETURN
+        // TYPE, per candidate — and the pre-resolution visit typed the lambda
+        // against ONE member of the overload set, so the recorded type is that
+        // member's and no other candidate's. A column read from it would
+        // NARROW the candidate set (a candidate whose slot differs from the
+        // recorded row would be ruled out), which is what pinned the
+        // resolution to the first-declared candidate. The column is therefore
+        // a TIE for every candidate, and the §22.6 tie-breaks (the ranking on
+        // the other columns, the defaulted-arity tie-break, the non-generic
+        // preference) decide — the same answer in every declaration order.
+        bool neutralLambdaCols = false,
+        // fix #10604 fix-forward (§22.6 *Lambda-literal arguments*, §14.5
+        // *Function-typed arguments, left to right*, v0.363): the LAMBDA
+        // column's grade PER CANDIDATE, computed by the resolution's §14.5
+        // phase-2 pass (the lambda typed at each candidate's own row). When
+        // it is present the grid reads the grade from it instead of from
+        // the recorded (ONE member's) lambda type — the recorded type is
+        // that member's and no other candidate's, so reading it for every
+        // candidate is what narrowed the candidate set and made the
+        // resolution answer in DECLARATION ORDER.
+        const std::vector<std::vector<LambdaCellGrade>>* lambdaGrades =
+            nullptr);
     // fix #6593 (a) (§22.6 *The argument's static type*, v0.361): the type
     // overload resolution grades a BY-VALUE argument at. "The argument's
     // static type is its type at the call: a read of a binding §7.4 has
@@ -6117,7 +6159,6 @@ private:
     // lambda, a non-function or generic slot, a return type the grid cannot
     // judge): one on a candidate that is otherwise applicable leaves the
     // whole call `Undecidable`, exactly as before the column was graded.
-    enum class LambdaCellGrade { Unknown, NotApplicable, Convert, Exact };
     LambdaCellGrade gradeLambdaLiteralCell(const ast::LambdaExpr& lam,
                                            const TypeRef* slot);
     // fix #10611 (§15.4 *Collection literals* / §22.6 *Implicit conversions
@@ -6241,6 +6282,46 @@ private:
         const std::vector<ast::CallArgument>& args,
         const std::vector<int>& paramToArg,
         const std::function<const TypeRef*(std::size_t)>& formalTypeAt);
+
+    // fix #10604 fix-forward (§22.6 *Lambda-literal arguments*, §14.5
+    // *Interaction with overloading*, v0.363): a call whose LAMBDA-LITERAL
+    // argument the pre-resolution visit typed against ONE member of an
+    // overload set. §22.6: "The lambda's parameters take the CANDIDATE's
+    // (substituted) parameter types" — so a lambda typed against one
+    // candidate's row is evidence about THAT candidate only, and the §22.6
+    // resolution must judge every candidate on its own row. The
+    // pre-resolution visit registers the call here; the resolution reads the
+    // registration to judge the lambda column per candidate and to record
+    // the WINNER's substituted formal, and the call site re-types the lambda
+    // against that formal once the resolution has picked one.
+    struct OverloadLambdaCall {
+        // The lambda-literal arguments, by their index in `ce.args`.
+        std::vector<std::size_t> lambdaArgs;
+        // The diagnostics the pre-resolution visit's typing of each lambda
+        // argument produced, in the same order as `lambdaArgs`. They are
+        // rolled back where they were produced and re-reported by the
+        // WINNER's typing (§22.6 — the losing candidate's row must not
+        // blame the program).
+        std::vector<std::vector<Diagnostic>> lambdaDiags;
+        // The WINNER's substituted formal at each argument index, filled by
+        // the resolution; null where the winner's row has no formal there.
+        std::vector<const TypeRef*> winnerSlots;
+    };
+    std::unordered_map<const ast::CallExpr*, OverloadLambdaCall>
+        overloadLambdaCalls_;
+    // fix #10604 fix-forward (§22.6 *Lambda-literal arguments*, v0.363):
+    // re-type a lambda-literal argument against a CANDIDATE's substituted
+    // formal (§22.6: "The lambda's parameters take the candidate's
+    // (substituted) parameter types"). The lambda's parameters take that
+    // row, its body is typed against them (§27.3), and its INFERRED RETURN
+    // TYPE is returned — the type §22.6 judges the position by. The
+    // winner's row is the call's row; a losing candidate's row never speaks
+    // for this call. `openReturn` leaves the return slot open, for the
+    // §14.5 phase-2 case where the slot names a type parameter the inferred
+    // return type is to bind.
+    const TypeRef* retypeOverloadLambda(const ast::LambdaExpr& lam,
+                                         const TypeRef* slot,
+                                         bool openReturn = false);
 
     // fix #6312 (§14.5, §22.6, v0.338): a call whose explicit type-argument
     // list left exactly ONE generic candidate of an overload set, mapped to

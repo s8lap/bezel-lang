@@ -17308,6 +17308,64 @@ static std::string_view calleeDisplayName(const ast::CallExpr* ce) {
     return {};
 }
 
+// fix #10604 fix-forward (§22.6 *Lambda-literal arguments*, v0.363): re-type
+// a lambda-literal argument against a candidate's substituted formal.
+//
+// §22.6: "The lambda's parameters take the CANDIDATE's (substituted)
+// parameter types (§27.4) and the body is typed (§27.3); the candidate is
+// applicable at the position when the lambda's inferred return type equals
+// the candidate's return slot". The candidate is the one the §22.6 resolution
+// CHOSE, so the lambda's parameters take the WINNER's row — the row of a
+// losing candidate never speaks for this call, and the diagnostics the
+// winner's row produces are the ones the program is told about.
+//
+// The §27.3 TARGET check stays deferred (`pendingLambdaTargetAmbiguous_`),
+// exactly as the pre-resolution visit left it: the winner's own §27.3 check
+// runs at the call site, against the winner's formal
+// (`checkDeferredProcedureLambdaArgs`).
+//
+// `openReturn` leaves the RETURN SLOT open (§14.5 phase 2): the slot may name
+// a type parameter the lambda's own inferred return type is to BIND, and the
+// §27.3 check must then compare the body's type with the INFERRED one, not
+// with a type parameter that is not bound yet. The inferred return type is
+// the value returned.
+const TypeRef* ExprTC::retypeOverloadLambda(const ast::LambdaExpr& lam,
+                                             const TypeRef* slot,
+                                             bool openReturn) {
+    if (!slot || slot->kind != TypeRef::Kind::Function) return nullptr;
+    std::vector<TypeRef*> savedParams = pendingLambdaParamTypes_;
+    TypeRef* savedRet = pendingLambdaTargetReturn_;
+    bool savedOwned = pendingLambdaTargetReturnOwned_;
+    bool savedWritten = pendingLambdaTargetIsWritten_;
+    bool savedCtx = pendingLambdaArgContext_;
+    pendingLambdaParamTypes_.clear();
+    for (const auto& fp : slot->funcParams)
+        pendingLambdaParamTypes_.push_back(fp.type);
+    pendingLambdaTargetReturn_ = openReturn ? nullptr : slot->funcReturn;
+    pendingLambdaTargetReturnOwned_ = openReturn ? false : slot->funcReturnOwned;
+    // fix #10094 (§5.1, §14.2, §3.6 rule 2, §27.3, v0.361): the slot is the
+    // winner's INFERRED formal, not a type written at the call site, so the
+    // §27.3 returned-value check does not read it as a written target.
+    pendingLambdaTargetIsWritten_ = false;
+    // fix #3756 (§27.4): a call-argument lambda always has a target-type
+    // context — here the winner's formal.
+    pendingLambdaArgContext_ = true;
+    // fix #6161 (§22.6): a formal of an OVERLOADED callee is one
+    // candidate's, not the resolution's pick — the §27.3 target check is
+    // deferred to the call site, which runs it against the chosen
+    // candidate's formal.
+    pendingLambdaTargetAmbiguous_ = true;
+    visitExpr(lam);
+    pendingLambdaParamTypes_ = savedParams;
+    pendingLambdaTargetReturn_ = savedRet;
+    pendingLambdaTargetReturnOwned_ = savedOwned;
+    pendingLambdaTargetIsWritten_ = savedWritten;
+    pendingLambdaArgContext_ = savedCtx;
+    const TypeRef* lt = ctx_.exprType(lam);
+    if (!lt || lt->kind != TypeRef::Kind::Function) return nullptr;
+    return lt->funcReturn;
+}
+
 void ExprTC::visitChildren(const ast::Expr& e) {
     if (auto* be = dynamic_cast<const ast::BinaryExpr*>(&e)) {
         if (be->left) visitExpr(*be->left);
@@ -17950,6 +18008,58 @@ void ExprTC::visitChildren(const ast::Expr& e) {
         // candidate's, not the resolution's pick (#6161), but a formal of a
         // callee the resolution has already picked IS the pick.
         bool calleeResolutionUnique2 = false;
+        // fix #10604 (§14.5 *Interaction with overloading* / §22.6, v0.361):
+        // "Several survivors keep the old path" was the DEFECT: the callee
+        // symbol this visit reads is the FIRST same-name member, and when
+        // that member is a GENERIC one whose formal mentions its own type
+        // parameter, the phase-2 machinery was switched off — so the call's
+        // lambda-literal argument was left UNTYPED and lowered at the
+        // placeholder (a SEGV, or malformed IR when the placeholder's width
+        // does not match the call's).
+        //
+        // §14.5 settles the shape: "Inference is per candidate and precedes
+        // applicability: each generic candidate infers against the call
+        // independently; a candidate whose inference fails is inapplicable
+        // and drops out (the call then resolves among the remaining
+        // candidates as usual)." So the phase-2 inference runs for the
+        // generic candidate of the set EVEN WHEN the set has several
+        // survivors, and the lambda is typed against that candidate's
+        // SUBSTITUTED formal (§14.5 phase 2: "the bindings established so
+        // far are substituted into its parameter's function type").
+        //
+        // The §22.6 resolution that runs AFTER this visit then selects a
+        // candidate CONSISTENT with that typing, because the resolution
+        // ranks the candidates by their SUBSTITUTED signatures (§22.6
+        // "Generic candidates": "Surviving candidates enter the ranking
+        // below with their substituted signatures"):
+        //   * when the generic candidate's substituted row and the
+        //     non-generic candidate's row COINCIDE, §22.6's non-generic
+        //     preference ("When a non-generic candidate and a generic
+        //     candidate are both applicable, and neither the ranking below
+        //     nor the defaulted-arity tie-break separates them, the
+        //     non-generic candidate is selected") selects the non-generic
+        //     one — whose formal IS the lambda's type, so the lambda is
+        //     typed by the CHOSEN overload;
+        //   * when the rows DIFFER, the generic candidate's row IS the
+        //     lambda's type (§14.5 phase 2 binds the lambda's return slot
+        //     into it), so the generic candidate is the better match at the
+        //     lambda's position and is selected.
+        // Either way the lambda carries the chosen overload's formal.
+        //
+        // `genericCalleeInferenceOk2` is set only for a callee whose own
+        // §14.5 inference SUCCEEDS: a candidate whose inference FAILS is
+        // inapplicable (§14.5) and drops out of the resolution, so the
+        // phase-2 machinery must not report ITS failure for a call another
+        // candidate admits.
+        bool genericCalleeInferenceOk2 = false;
+        // fix #10604 fix-forward (§22.6 *Lambda-literal arguments*, v0.363):
+        // how many same-name candidates SURVIVE the §22.5 binding and their
+        // own inference. §22.6 judges a lambda-literal argument per candidate,
+        // so with more than one survivor the lambda this visit types against
+        // ONE member's row is evidence about that member only — the §22.6
+        // resolution must judge every candidate on its own row, and the
+        // lambda must be re-typed against the WINNER's row.
+        std::size_t overloadCandidateCount2 = 0;
         if (auto* cms2 = dynamic_cast<sema::MethodSymbol*>(calleeSym2);
             cms2 && !cms2->extensionDecl && cms2->parent &&
             !isSoleNamedCandidate(cms2)) {
@@ -17996,6 +18106,14 @@ void ExprTC::visitChildren(const ast::Expr& e) {
             }
             // fix #10487: drop the candidate whose §14.5 INFERENCE FAILS, so
             // the surviving candidate is the one the §22.6 resolution picks.
+            //
+            // fix #10604 fix-forward (§22.6 *Lambda-literal arguments*, v0.363):
+            // how many same-name candidates SURVIVE the §22.5 binding and
+            // their own inference. §22.6 judges a lambda-literal argument per
+            // candidate, so with more than one survivor the lambda this visit
+            // types against ONE member's row is evidence about that member
+            // only — the resolution must judge every candidate on its own row
+            // and the lambda must be re-typed against the WINNER's row.
             if (survivorList2.size() > 1) {
                 std::vector<std::pair<sema::MethodSymbol*, std::vector<int>>>
                     kept2;
@@ -18008,7 +18126,35 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                     calleeSym2 = kept2.front().first;
                     calleeArityUnique2 = true;
                     calleeResolutionUnique2 = true;
+                } else if (kept2.size() > 1) {
+                    // fix #10604 (§14.5 *Interaction with overloading* /
+                    // §22.6, v0.361): several candidates survive the §22.5
+                    // binding AND their own §14.5 inference, so the callee
+                    // (the FIRST same-name member) stays where it is and its
+                    // phase-2 inference runs for it — the lambda is typed
+                    // against its SUBSTITUTED formal, and the §22.6
+                    // resolution selects a candidate consistent with that
+                    // typing (see the comment above).
+                    //
+                    // Only a callee whose inference SUCCEEDS gets that: a
+                    // candidate whose inference FAILS is inapplicable
+                    // (§14.5) and drops out of the resolution, so the
+                    // phase-2 machinery must not report ITS failure for a
+                    // call another candidate admits.
+                    for (auto& cand2 : kept2)
+                        if (cand2.first == calleeSym2)
+                            genericCalleeInferenceOk2 = true;
                 }
+                // fix #10604 fix-forward (§22.6 *Lambda-literal arguments*,
+                // §14.5 *Interaction with overloading*, v0.363): how many
+                // same-name candidates SURVIVE the §22.5 binding and their
+                // own inference. §22.6 judges a lambda-literal argument per
+                // candidate, so with more than one survivor the lambda this
+                // visit types against ONE member's row is evidence about that
+                // member only — the §22.6 resolution must judge every
+                // candidate on its own row, and the lambda must be re-typed
+                // against the WINNER's row.
+                overloadCandidateCount2 = kept2.size();
             } else if (survivors2 == 1 && survivor2) {
                 // fix #10797 (§22.6 stage 1 / §27.3, v0.363): the
                 // swap is the RESOLUTION's pick, generic or not — see the
@@ -18627,7 +18773,25 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                 list2 && !list2->empty())
                 return false;
             if (!calleeArityUnique2 && !extensionCalleeIsSole2() &&
-                !isSoleNamedCandidate(calleeMs2))
+                !isSoleNamedCandidate(calleeMs2) &&
+                // fix #10604 (§14.5 *Interaction with overloading* / §22.6,
+                // v0.361): an OVERLOAD SET with several survivors keeps the
+                // phase-2 machinery ON when the callee is a GENERIC member
+                // whose own §14.5 inference SUCCEEDS. §14.5: "Inference is
+                // per candidate and precedes applicability: each generic
+                // candidate infers against the call independently" — so the
+                // inference runs for the generic candidate of the set, the
+                // lambda is typed against that candidate's SUBSTITUTED
+                // formal, and the §22.6 resolution that runs after selects
+                // a candidate CONSISTENT with that typing (the comment above
+                // `genericCalleeInferenceOk2` spells the two cases out).
+                //
+                // Before this, the machinery was off for EVERY multi-
+                // survivor call, so the call's lambda-literal argument was
+                // left UNTYPED and lowered at the placeholder — a SEGV, or
+                // malformed IR when the placeholder's width does not match
+                // the call's.
+                !genericCalleeInferenceOk2)
                 return false;
             // fix #10061 (§22.5 / §14.5, v0.361): a named argument is fine
             // wherever it is written, provided the call BINDS — every formal
@@ -19478,6 +19642,49 @@ void ExprTC::visitChildren(const ast::Expr& e) {
             }
             return pt;
         };
+        // fix #10604 fix-forward (§22.6 *Lambda-literal arguments*, §14.5
+        // *Interaction with overloading*, v0.363): this call has SEVERAL
+        // same-name candidates and a LAMBDA-LITERAL argument whose formal is
+        // a FUNCTION type — so this visit types the lambda against ONE
+        // member's row (§22.6: "The lambda's parameters take the CANDIDATE's
+        // (substituted) parameter types"), and the row it used is that
+        // member's alone. The call is registered so that (a) the §22.6
+        // resolution judges the lambda column per candidate instead of
+        // narrowing the candidate set with this visit's row, and (b) the
+        // lambda is re-typed against the WINNER's row once the resolution has
+        // picked one — the winner's row is the call's row.
+        std::vector<std::size_t> overloadLambdaArgs2;
+        if (overloadCandidateCount2 >= 2) {
+            for (std::size_t i = 0; i < ce->args.size(); ++i) {
+                const auto& ea = ce->args[i];
+                if (!ea.value) continue;
+                if (!dynamic_cast<const ast::LambdaExpr*>(ea.value.get()))
+                    continue;
+                // The RAW formal type — `formalFnParamType2` would run the
+                // §14.5 inference (and can report), and the question here is
+                // only whether the formal is function-typed at all.
+                TypeRef* pt = formalOutParamType2(formalIndexOf2(i));
+                if (!pt || pt->kind != TypeRef::Kind::Function) continue;
+                // An ANNOTATED lambda parameter is SELF-DETERMINED (§14.5
+                // phase 1), so the lambda's type is the same whatever
+                // candidate's row it is typed against: there is no
+                // candidate-dependent row to be confused about, and the call
+                // keeps its pre-existing path.
+                const auto* lam =
+                    dynamic_cast<const ast::LambdaExpr*>(ea.value.get());
+                bool unannotated = false;
+                for (const auto& lp : lam->params)
+                    if (!lp.type) unannotated = true;
+                if (!unannotated) continue;
+                overloadLambdaArgs2.push_back(i);
+            }
+            if (!overloadLambdaArgs2.empty()) {
+                auto& info = overloadLambdaCalls_[ce];
+                info.lambdaArgs = overloadLambdaArgs2;
+                info.lambdaDiags.assign(overloadLambdaArgs2.size(),
+                                        std::vector<Diagnostic>());
+            }
+        }
         // fix #10551 (§14.5, §22.4, #8394, v0.361): the inline `out`
         // declarations of this call, each with the argument it was written
         // at.  An inline `out` declaration puts a name in scope, and a
@@ -20671,6 +20878,29 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                 // argument's own visit reported nothing.
                 const std::size_t errsBeforeArg =
                     ctx_.diagnostics().errorCount();
+                // fix #10604 fix-forward (§22.6 *Lambda-literal arguments*,
+                // v0.363): this argument is a LAMBDA-LITERAL of a call whose
+                // same-name set has SEVERAL candidates, so the typing below
+                // was against ONE member's row — that member's row alone
+                // (§22.6: "The lambda's parameters take the candidate's
+                // (substituted) parameter types"). The diagnostics it
+                // produces are kept aside and rolled back below: the WINNER's
+                // row is the call's row, and the losing candidate's row must
+                // not blame the program (the §5.1 diagnostic the review
+                // measured on the generic-first order of the swapped-parameter
+                // shape). The call site re-types the lambda against the
+                // winner's row once the §22.6 resolution has picked one, and
+                // reports THAT row's diagnostics instead.
+                const bool overloadLambdaArg2 = [&]() {
+                    auto olIt = overloadLambdaCalls_.find(ce);
+                    if (olIt == overloadLambdaCalls_.end()) return false;
+                    const auto& info = olIt->second;
+                    return std::find(info.lambdaArgs.begin(),
+                                     info.lambdaArgs.end(),
+                                     argIdx2) != info.lambdaArgs.end();
+                }();
+                const std::size_t olDiagMark2 =
+                    ctx_.diagnostics().diagnostics().size();
                 visitExpr(*a.value);
                 if (argScope2)
                     for (const auto& h : hiddenOutNames2)
@@ -20832,6 +21062,27 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                                               evSlotAsync, evSlotAsyncKnown,
                                               std::string_view(),
                                               evMa->member);
+                }
+                // fix #10604 fix-forward (§22.6 *Lambda-literal arguments*,
+                // v0.363): keep this lambda argument's diagnostics aside and
+                // roll them back — the WINNER's row is the call's row, and
+                // the call site re-types the lambda against it (and reports
+                // that row's diagnostics) once the §22.6 resolution has
+                // picked a candidate.
+                if (overloadLambdaArg2) {
+                    auto olIt = overloadLambdaCalls_.find(ce);
+                    if (olIt != overloadLambdaCalls_.end()) {
+                        auto& info = olIt->second;
+                        for (std::size_t k = 0; k < info.lambdaArgs.size();
+                             ++k) {
+                            if (info.lambdaArgs[k] != argIdx2) continue;
+                            const auto& ds = ctx_.diagnostics().diagnostics();
+                            for (std::size_t d = olDiagMark2; d < ds.size(); ++d)
+                                info.lambdaDiags[k].push_back(ds[d]);
+                            break;
+                        }
+                    }
+                    ctx_.diagnostics().rollbackTo(olDiagMark2);
                 }
                 currentLiteralWideningHint_ = savedArgHint;
                 pendingLambdaParamType_ = savedPending;
