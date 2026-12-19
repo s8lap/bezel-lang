@@ -24206,6 +24206,23 @@ static bool isBareTypeParamRef(const sema::TypeRef* arg) {
             (!arg->astNode && !arg->importedName.empty()));
 }
 
+// fix #10813 (§14.1 / §12.1, v0.363): is this type argument a CONCRETE type
+// — one that NAMES a type, so that two of them can be compared for identity?
+// A bare type-parameter placeholder (still open) is not: its value depends on
+// the instantiation. A null-DECLARATION builtin generic (`Array<T>`,
+// `Dictionary<K,V>` — the declaration is intentionally null, §2.5/§29.3) is
+// not either: it is told apart by its HEAD NAME, which the identity key
+// encodes, but its own arguments may still be open. A DECLARED generic whose
+// arguments are all concrete IS comparable.
+static bool isConcreteTypeArgument(const sema::TypeRef* arg) {
+    if (!arg) return false;
+    if (arg->kind != sema::TypeRef::Kind::Named) return true;  // primitive / inline array / function
+    if (!arg->declaration) return false;
+    for (const sema::TypeRef* a : arg->genericArgs)
+        if (!isConcreteTypeArgument(a)) return false;
+    return true;
+}
+
 // fix #6530 (§14.1 / §2.7, v0.355): is `arg` — a bare-parameter-SHAPED ref
 // (the test above, plus no generic args of its own) — one of the parameters
 // `levelParams` DECLARES? The scope's own parameter list is the only sound
@@ -24817,6 +24834,45 @@ bool Emitter::deriveDescendantGenericSubst(
             for (std::size_t gi = 0; gi < aboveParams.size(); ++gi) {
                 const sema::TypeRef* arg = baseRef->genericArgs[gi];
                 if (!isBareTypeParamRef(arg)) {
+                    auto kit2 = known.find(aboveParams[gi]);
+                    // fix #10813 (§12.1 / §14.1 / §7.2, v0.363): the base
+                    // clause names a CONCRETE argument for this position and
+                    // the RECEIVER'S STATIC TYPE names a DIFFERENT concrete
+                    // argument for the same position. The class is then not
+                    // an instantiation of the receiver's static type at all
+                    // — `class E2<U> : VB<S>` is not a `VB<R>` — so it can
+                    // never be the receiver's dynamic type and must not be a
+                    // candidate of this dispatch.
+                    //
+                    // MEASURED (issue #10813, the reviewer's probe p17): the
+                    // candidate WAS taken, and its specialization was built
+                    // with the CALL SITE's argument types while its BODY was
+                    // compiled under the candidate's own substitution. The
+                    // two disagreed — `class E2<U> : VB<S>` with
+                    // `override M(x: S?)` was specialized at the call site
+                    // `VB<R>` with the bare `%record.R` the call passed,
+                    // while the body read the carrier `{ i8, %record.S }` — so
+                    // the leaf's null test read the RECORD's first field
+                    // (the record's own `string` slot) as the carrier's
+                    // `hasValue` tag:
+                    //
+                    //     %has.val8 = extractvalue %record.R %6, 0
+                    //     %has.val  = icmp ne ptr %has.val8, i8 0
+                    //
+                    // and the AOT verifier rejected the whole module ("Both
+                    // operands to ICmp instruction are not of the same type!"
+                    // → "IR verification failed (malformed IR emitted)"), so
+                    // the program never compiled. The SAME family with ONE
+                    // payload type compiled, because there the candidate's
+                    // carrier IS the call site's carrier.
+                    if (kit2 != known.end() && kit2->second && arg &&
+                        isConcreteTypeArgument(arg) &&
+                        isConcreteTypeArgument(kit2->second) &&
+                        typeRefIdentityKey(arg) !=
+                            typeRefIdentityKey(kit2->second)) {
+                        if (impossible) *impossible = true;
+                        return false;
+                    }
                     // fix #6301 (§12.1 / §12.9 / §14.1, v0.338): an argument
                     // that is a generic type over the level's parameters
                     // (`D<X> : B<Array<X>>`) is inverted by matching its
@@ -24824,7 +24880,6 @@ bool Emitter::deriveDescendantGenericSubst(
                     // carries (`Array<int>` pins `X = int`). A shape that can
                     // never equal it (`B<string>` against `Array<X>`) proves
                     // this level cannot be the receiver's dynamic type.
-                    auto kit2 = known.find(aboveParams[gi]);
                     if (kit2 != known.end() && kit2->second && arg &&
                         arg->kind == sema::TypeRef::Kind::Named &&
                         !arg->genericArgs.empty()) {
