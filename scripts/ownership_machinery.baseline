@@ -37,7 +37,7 @@ raw_sites = 37
 wrapper_sites = 538
 disposal_rc_registrations = 85
 eligible_sets = 26
-legacy_guards = 0
+legacy_guards = 90
 
 [predicate_names]
 collectBoxReleaseEligible = 4
@@ -105,7 +105,7 @@ isOrderedBorrowCallResult = 3
 isPlusOneBoxProducer = 7
 isPlusOneClosureProducer = 70
 isPlusOneClosureProducerPeelingBang = 3
-isPlusOneStringProducer = 185
+isPlusOneStringProducer = 191
 isPlusOneStringProducerUnder = 5
 isProducer = 23
 isProducerClosureOperand = 5
