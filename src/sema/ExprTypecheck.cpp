@@ -10177,6 +10177,12 @@ bool ExprTC::builtinGenericTargetUnreachable(const TypeRef* from,
         // any other head, or an element type that is concretely not
         // `char`, is not. An element still naming a type variable is
         // left to inference / instantiation.
+        //
+        // fix #10799 (§5.1 "Reference conversions" / stdlib §9.6, v0.363):
+        // the DECIDED conformance is read from
+        // `builtinSourceConformsToGenericTarget` — this model's POSITIVE
+        // form — so the refusal and the admission cannot drift.
+        if (builtinSourceConformsToGenericTarget(from, to)) return false;
         const TypeRef* el = to->genericArgs.size() == 1 ? to->genericArgs[0]
                                                         : nullptr;
         const bool elConcreteNonChar =
@@ -10187,6 +10193,59 @@ bool ExprTC::builtinGenericTargetUnreachable(const TypeRef* from,
     }
     if (fromUser && spanHead) return true;
     return false;
+}
+
+// fix #10799 (§5.1 "Reference conversions" / §4.6 / §14.2 *Interface
+// conformance* rule 5, stdlib §9.6, v0.363): the POSITIVE form of the model
+// `builtinGenericTargetUnreachable` refuses — does a BUILT-IN source CONFORM
+// to a BUILT-IN GENERIC target, by the standard library's own declaration?
+//
+// THE ONE CONFORMANCE. spec §4.6: "`string` implements `IEnumerable<char>`";
+// stdlib §9.6 declares the `string` keyword's class as `public class String:
+// IEnumerable<char>, IComparable<string>, IEquatable<string>`; and spec §14.2
+// *Interface conformance* rule 5 reads a primitive's conformance off exactly
+// that declaration — "A primitive conforms to the interfaces its
+// standard-library declaration lists … and stdlib §9 declares that type in
+// record syntax". So a `string` conforms to `IEnumerable<char>` and to NO
+// other instantiation of that head: §12.9's variance is for reference-typed
+// arguments only, so `IEnumerable<char?>` is not among them. The comparison
+// family of the same declaration (`IComparable<string>` /
+// `IEquatable<string>`) is decided by the §8.6 BOXING predicate
+// (`primitiveBoxesIntoBuiltinIface`), which reads those same stdlib §9
+// declarations; the COLLECTION head is decided here.
+//
+// THE MODEL IT IS THE POSITIVE FORM OF. `builtinGenericTargetUnreachable`
+// (fix #6312, v0.338) is the §5.1 CONVERSION TABLE's own REFUSAL of a
+// built-in generic target, and its `string` branch reads exactly this:
+// "`string` → `IEnumerable<char>` is its declared conformance; any other
+// head, or an element type that is concretely not `char`, is not." That model
+// refuses the pairs it does not admit; this predicate is the same facts read
+// the other way, so the ASSIGNMENT path (which asks the refusal, through
+// `checkAssignable`) and the §22.6 OVERLOAD GRID (which asks this, through
+// `implicitlyConvertible`) read ONE model and cannot drift — the same "ONE
+// model, two callers" shape fix #10520 established.
+//
+// The scope is deliberately the DECIDED case only: an element still naming a
+// type variable is left to inference / instantiation, exactly as the refusal
+// model leaves it.
+bool ExprTC::builtinSourceConformsToGenericTarget(const TypeRef* from,
+                                                   const TypeRef* to) {
+    if (!from || !to) return false;
+    // The SOURCE: the `string` keyword's own class (stdlib §9.6; spec §4.6).
+    // A user type's conformance is read from its DECLARED bases (§11.2 /
+    // §14.2 rule 2), not from the standard library's.
+    if (from->kind != TypeRef::Kind::Primitive ||
+        from->primitive != PrimitiveType::String)
+        return false;
+    // The TARGET: a built-in generic instantiation — a declaration-less head
+    // carrying exactly one type argument.
+    if (to->kind != TypeRef::Kind::Named || to->declaration ||
+        to->genericArgs.size() != 1)
+        return false;
+    if (to->headName() != "IEnumerable") return false;
+    const TypeRef* el = to->genericArgs[0];
+    return el && el->kind == TypeRef::Kind::Primitive &&
+           el->primitive == PrimitiveType::Char && !el->nullable;
 }
 
 void ExprTC::checkAssignable(

@@ -3469,6 +3469,27 @@ private:
     bool builtinGenericTargetUnreachable(const TypeRef* from,
                                           const TypeRef* to);
 
+    // fix #10799 (§5.1 "Reference conversions" / §4.6 / §14.2 *Interface
+    // conformance* rule 5, stdlib §9.6, v0.363): the POSITIVE form of the
+    // model `builtinGenericTargetUnreachable` refuses — does a BUILT-IN
+    // source CONFORM to a BUILT-IN GENERIC target, by the standard
+    // library's own declaration?
+    //
+    // spec §4.6: "`string` implements `IEnumerable<char>`"; stdlib §9.6
+    // declares the `string` keyword's class as `public class String:
+    // IEnumerable<char>, IComparable<string>, IEquatable<string>`; and spec
+    // §14.2 *Interface conformance* rule 5 reads a primitive's conformance
+    // off exactly that declaration. The comparison family of the same
+    // declaration is decided by the §8.6 BOXING predicate
+    // (`primitiveBoxesIntoBuiltinIface`).
+    //
+    // The two callers read ONE model: `checkAssignable` (the assignment path
+    // and the single-candidate argument check) asks the REFUSAL
+    // (`builtinGenericTargetUnreachable`) and the §22.6 overload grid asks
+    // this, so a pair the assignment path admits is a pair the grid admits.
+    bool builtinSourceConformsToGenericTarget(const TypeRef* from,
+                                               const TypeRef* to);
+
     // fix #8687 / #10470 (§5.1, §3.6 rule 2, §14.2, §22.5, §22.10, v0.361):
     // the #8687 GATE — a CONCRETE PRIMITIVE source into a BARE type-parameter
     // target — shared by the TWO optional-parameter default sites: a method /

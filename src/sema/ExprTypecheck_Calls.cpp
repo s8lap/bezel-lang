@@ -2426,6 +2426,40 @@ bool ExprTC::implicitlyConvertible(const TypeRef* from, const TypeRef* to) {
         if (from->nullable && !to->nullable) return false;
         return true;
     }
+    // fix #10799 (§5.1 "Reference conversions" / §4.6 / §14.2 *Interface
+    // conformance* rule 5, stdlib §9.6, v0.363): a BUILT-IN type's DECLARED
+    // interface conformance. spec §4.6: "`string` implements
+    // `IEnumerable<char>`"; stdlib §9.6 declares the `string` keyword's class
+    // as `public class String: IEnumerable<char>, IComparable<string>,
+    // IEquatable<string>`; and §14.2 *Interface conformance* rule 5 reads a
+    // primitive's conformance off exactly that declaration. So §5.1's "a type
+    // to an interface it implements or conforms to" row admits a `string` at
+    // an `IEnumerable<char>` parameter. The comparison family of that same
+    // declaration is decided by the §8.6 BOXING arm above; the COLLECTION
+    // head is decided by `builtinSourceConformsToGenericTarget` — the
+    // POSITIVE form of the model `builtinGenericTargetUnreachable` refuses
+    // with.
+    //
+    // WHY IT WAS MISSING. That model is the §5.1 CONVERSION TABLE's own
+    // refusal of a built-in generic target, and the ASSIGNMENT path
+    // (`checkAssignable`) asks it — so the assignment path and the
+    // single-candidate argument check ADMITTED this conversion while this
+    // predicate, which decides a §22.6 overload cell, did not model the
+    // conformance at all and refused the pair. MEASURED on the base
+    // (r30-c1): a DECIDABLE overload grid (`F(xs: Animal, p:
+    // IEnumerable<char>)` beside `F<T>(xs: T, p: IEnumerable<char>)`, called
+    // with a `string`) was REFUSED with "no overload of `F` is applicable to
+    // these arguments; every candidate would require a conversion that §5.1
+    // does not admit as implicit (§22.6)", while the single-candidate path
+    // (`G(p: IEnumerable<char>)`) and the undecidable-grid path admitted and
+    // RAN the very same conversion.
+    //
+    // §7: a nullable source never converts to a non-nullable target (that
+    // would drop the null case).
+    if (builtinSourceConformsToGenericTarget(from, to)) {
+        if (from->nullable && !to->nullable) return false;
+        return true;
+    }
     return false;
 }
 
