@@ -1162,6 +1162,22 @@ struct Loader {
                 m->name = ctx.internString(mm.name);
                 m->visibility = fromMetaVisibility(mm.visibility);
                 m->modifiers = intern(mm.modifiers);
+                // fix #10785 fix-forward round 1 (§12.1 / §2.8.3 rule 3 /
+                // rule 4, v0.363): a member carried ONLY to hold a VTABLE SLOT
+                // whose signature names a NON-EXPORTED type is a SLOT
+                // PLACEHOLDER: the importer cannot reconstruct the
+                // declaration (the type it names is not exported, so the
+                // importer's TypeRef for it resolves to nothing), and it must
+                // not LOWER it — lowering that type is the "cannot lower
+                // imported Named type" refusal that stopped the WHOLE import.
+                // The codegen instead declares the exporter's implementation
+                // under its linkage name with an opaque type, to fill the
+                // slot. The marker rides the reconstructed symbol's modifier
+                // list — the wire's own channel for a member's traits — so
+                // the codegen can recognise it
+                // (`Emitter::isVtableSlotPlaceholder`).
+                if (mm.isVtableSlotOnly)
+                    m->modifiers.push_back(ctx.internString("vslot"));
                 m->parent = &parent;
                 m->scope = scope;
                 m->isOperator = mm.isOperator;

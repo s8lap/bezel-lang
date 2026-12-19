@@ -3209,6 +3209,36 @@ void Emitter::declareImportedFunctions() {
     for (sema::Symbol* sym : ctx_.importedSymbols()) {
         auto* ms = dynamic_cast<sema::MethodSymbol*>(sym);
         if (!ms || methodFns_.count(ms)) continue;
+        // fix #10785 (§12.1 / §2.8.2 / §2.8.3 rule 4, v0.363): a VTABLE-SLOT
+        // PLACEHOLDER (see `isVtableSlotPlaceholder`) is declared under the
+        // EXPORTER's own linkage name with an OPAQUE function type. Its slot
+        // must hold the exporter's implementation: §2.8.2 keeps a
+        // non-exported member's implementation the exporter's, and the
+        // exporter's own `this.Hidden(...)` reads that slot of a consumer's
+        // DERIVED class's vtable (left NULL, the call jumped to address 0).
+        // The name is `functionName(ms)`, whose signature-key suffix the
+        // importer renders from the wire's parameter spellings exactly as
+        // the exporter did (LlvmBackend_SignatureKey.hpp), so no signature
+        // type is LOWERED — lowering one would hit the "cannot lower
+        // imported Named type" refusal for the hidden type it names. The
+        // declaration is only ever an ADDRESS stored in a vtable: the
+        // consumer cannot call the member (§13.1) nor override it (it cannot
+        // repeat a signature naming a type it cannot see, §12.1), so the
+        // opaque type is never called through. An ABSTRACT placeholder has
+        // no body anywhere, so it gets no declaration (its slot stays empty
+        // in the exporter's own vtable too).
+        if (isVtableSlotPlaceholder(ms)) {
+            bool isAbstractPlaceholder = false;
+            for (auto mod : ms->modifiers)
+                if (mod == "abstract") isAbstractPlaceholder = true;
+            if (isAbstractPlaceholder) continue;
+            auto* opaqueTy = llvm::FunctionType::get(
+                llvm::Type::getVoidTy(llvm_), {ptrTy()}, /*isVarArg=*/false);
+            methodFns_[ms] = llvm::Function::Create(
+                opaqueTy, llvm::Function::ExternalLinkage, functionName(ms),
+                module_.get());
+            continue;
+        }
         // Reconstruct the function type from the imported signature. Static
         // methods take no implicit receiver; instance methods take a `this`
         // pointer as the leading parameter (matching declareFunctions above).

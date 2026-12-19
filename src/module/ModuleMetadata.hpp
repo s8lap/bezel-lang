@@ -358,7 +358,21 @@ inline constexpr std::uint32_t kSchemaVersion = 7;
 // An artifact written before it carries no requirement, and a compiler
 // loading it under the same stamp would ADMIT `Rec<C>` in the importer and
 // reproduce the heap-use-after-free the requirement exists to reject.
-inline constexpr std::uint32_t kProducerContentRevision = 6;
+// fix #10785 (§12.1 / §13.1 / §2.8.3 rule 4, v0.363) bumped 6 -> 7: the
+// exporting module now ships a class's NON-EXPORTED VIRTUAL members (the
+// `private`/`internal` ones §13.1 keeps out of the exported surface) as
+// signature-only stubs, because a virtual member occupies a VTABLE SLOT whose
+// POSITION is fixed by DECLARATION ORDER — the exporter's slot list and the
+// importer's reconstructed list must agree on EVERY virtual member, the
+// hidden ones included, or every later slot is off by one (the exporter's
+// `vt$<Type>` array and the consumer's slot indices disagree). This is the
+// importer-visible codegen ABI this stamp exists to police (the vtable slot
+// keys and layout an importer reproduces from the metadata — see the rule
+// above): without the bump, a compiler reading an artifact written before
+// #10785 would reconstruct the class WITHOUT the hidden virtuals, compute
+// the OLD (short) slot list, and dispatch every later virtual call to the
+// WRONG slot — the silent wrong-value mix the stamp exists to prevent.
+inline constexpr std::uint32_t kProducerContentRevision = 7;
 
 // --- Type representation (decoupled mirror of sema::TypeRef) ----------------
 
@@ -746,6 +760,31 @@ struct MetaMember {
     // an explicit bit in addition to the general modifier list so consumers
     // need not infer behavioral metadata from spelling conventions.
     bool isPure = false;
+
+    // fix #10785 fix-forward round 1 (§12.1 / §2.8.3 rule 3 / rule 4,
+    // v0.363): this member is carried ONLY to hold a VTABLE SLOT and its
+    // signature names a NON-EXPORTED type, so the importer cannot
+    // reconstruct the declaration (§2.8.3 rule 3: the artifact interface
+    // must carry enough to reconstruct every public signature — this one
+    // is NOT public, and the type it names is not exported at all).
+    //
+    // The importer needs the SLOT (its EXISTENCE and its INDEX — every
+    // later virtual's slot is numbered after it), not a callable
+    // declaration: the member is not callable from the consumer's source
+    // (§13.1 keeps its visibility), and the consumer cannot even name the
+    // type in its signature, so the consumer can neither call nor override
+    // it. Carrying the signature anyway made the IMPORTER resolve a type
+    // it cannot resolve and then REFUSE THE WHOLE IMPORT ("cannot lower
+    // imported Named type `Q.Secret`") — a program that compiled and ran
+    // on the base stopped compiling (issue #10785's fix-forward review,
+    // FINDING 1).
+    //
+    // So the member crosses with its shape (name, visibility, the
+    // virtual/abstract modifiers, a property's setter bit) and WITHOUT a
+    // reconstructible signature, and the importer must NOT treat it as a
+    // declaration to lower. A blob written before this field has no such
+    // scalar; the reader defaults this to `false` (the pre-fix shape).
+    bool isVtableSlotOnly = false;
 
     // §23 / §2.8.2/§2.8.3 rule 4 (fix #2400, additive within v7 — same rule as
     // #2392's outNullWhen above): for a Property (or Indexer) member, whether

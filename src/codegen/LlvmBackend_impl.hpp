@@ -6775,6 +6775,23 @@ private:
         return false;
     }
 
+    // fix #10785 (§12.1 / §2.8.2 / §2.8.3 rule 4, v0.363): this IMPORTED
+    // method is a VTABLE-SLOT PLACEHOLDER — the exporter carried it to hold
+    // its slot, and its signature names a NON-EXPORTED type the importer
+    // cannot reconstruct. The member is not callable from the consumer's
+    // source (§13.1 keeps its visibility) and the consumer cannot name the
+    // type in its signature, so it can neither call nor override it; but its
+    // SLOT must still hold the exporter's implementation, which the
+    // exporter's own `this.M(...)` reads on a consumer's derived instance.
+    // `declareImportedFunctions` therefore declares it under the exporter's
+    // linkage name with an opaque function type, lowering no signature type.
+    static bool isVtableSlotPlaceholder(const sema::MethodSymbol* ms) {
+        for (auto mod : ms->modifiers) {
+            if (mod == "vslot") return true;
+        }
+        return false;
+    }
+
     // #481 / §12.1 / §12.5: a PROPERTY participates in virtual dispatch if it
     // is `virtual`, `override`, or `abstract`. A property declared on an
     // interface is implicitly virtual (an interface member, like an interface

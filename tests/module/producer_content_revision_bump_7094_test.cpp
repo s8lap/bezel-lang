@@ -136,8 +136,15 @@ const char* kLocalSrc =
 // 5 -> 6 (MetaGenericParam::requiresBorrowFreeReceiver, a new metadata field
 // and a new fold into the semantic hash), so "expected" moved again. The
 // forged artifact still says 3.
+//
+// fix #10785 (§12.1 / §2.8.2, v0.363) bumped the stamp 6 -> 7 (the exporter
+// now ships a class's non-exported VIRTUAL members as signature-only stubs,
+// because a virtual member's vtable SLOT POSITION is fixed by declaration
+// order — the slot layout an importer reproduces from the metadata is
+// importer-visible codegen ABI), so the loader's "expected" side moved once
+// more. The forged artifact still says 3.
 const char* kStampMismatchText = "different metadata content revision";
-const char* kStampMismatchPair = "(got 3, expected 6)";
+const char* kStampMismatchPair = "(got 3, expected 7)";
 
 struct ForgedDep {
     bool ok = false;              // false → the toolchain was unavailable

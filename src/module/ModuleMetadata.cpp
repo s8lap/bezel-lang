@@ -308,6 +308,13 @@ void hashMember(std::uint64_t& h, const MetaMember& m) {
     hashU64(h, m.modifiers.size());
     for (const std::string& s : m.modifiers) hashStr(h, s);
     hashBool(h, m.isPure);
+    // fix #10785 fix-forward round 1 (§12.1 / §2.8.3 rule 3): the VTABLE-SLOT
+    // placeholder bit is part of the member's identity — a library changing a
+    // carried member from a full-signature declaration to a slot-only
+    // placeholder (or back) changes what the importer can reconstruct from
+    // it, so it must fold into the semantic hash the same way the other
+    // signature-identity bits do above (§2.8.3 rule 3 staleness detection).
+    hashBool(h, m.isVtableSlotOnly);
     // fix #2400 (§23/§2.8.2/§2.8.3 rule 3): hasSetter is part of a Property's
     // signature identity — a library changing a property from getter-only to
     // read-write (or vice versa) changes the cross-module contract exactly
@@ -819,6 +826,12 @@ bool MetaMember::operator==(const MetaMember& o) const {
     return kind == o.kind && name == o.name && visibility == o.visibility &&
            modifiers == o.modifiers && type == o.type &&
            isPure == o.isPure &&
+           // fix #10785 fix-forward round 1 (§12.1 / §2.8.3 rule 3): the
+           // VTABLE-SLOT placeholder bit is part of the member's identity —
+           // a slot placeholder and a full-signature member are NOT the same
+           // member (one is a declaration the importer can lower, the other
+           // is only a slot reservation), so the two must compare unequal.
+           isVtableSlotOnly == o.isVtableSlotOnly &&
            // fix #2400 (§23/§2.8.2/§2.8.3 rule 3): hasSetter is part of a
            // Property's signature identity — see the hashMember comment
            // above for why it must compare unequal when it differs (a
@@ -1210,6 +1223,13 @@ void emitMember(llvm::BitstreamWriter& w, const MetaMember& m) {
         // does not let its receiver's payload outlive the call (see the
         // field's comment).
         m.receiverNonEscaping ? 1u : 0u,
+        // 24th: fix #10785 fix-forward round 1 (always emitted; a pre-fix
+        // reader never looks past index 22). The member is a VTABLE-SLOT
+        // placeholder — carried only to hold its slot, with a signature the
+        // importer cannot reconstruct (see the field's comment in
+        // ModuleMetadata.hpp). A pre-fix reader reads `false` — the pre-fix
+        // shape, which is what an artifact written before this fix carries.
+        m.isVtableSlotOnly ? 1u : 0u,
     };
     w.EmitRecord(REC_SCALARS, sc);
     emitString(w, m.name);
@@ -2228,6 +2248,11 @@ bool readMemberBody(Reader& r, MetaMember& m) {
     // (at most 22 scalars) reads `false` — the member ESCAPES, the
     // conservative direction the importer answered before the field existed.
     m.receiverNonEscaping = sc.size() >= 23 && sc[22] != 0;
+    // fix #10785 fix-forward round 1 (§12.1 / §2.8.3 rule 3): 24th scalar; a
+    // pre-fix blob (at most 23 scalars) reads `false` — the pre-fix shape (the
+    // member is not a slot placeholder), which is exactly what an artifact
+    // written before this fix carries.
+    m.isVtableSlotOnly = sc.size() >= 24 && sc[23] != 0;
     if (!expectString(r, m.name)) return false;
     if (!readStringList(r, m.modifiers)) return false;
     if (!readType(r, m.type)) return false;

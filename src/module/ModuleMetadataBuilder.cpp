@@ -2877,8 +2877,18 @@ MetaTypeDecl convertTypeDecl(const sema::TypeSymbol& t, sema::SemaContext& ctx,
     // reconstruction ("cannot lower imported Named type"). Decided by name
     // (the wire carries a type as a name): a name collision with an exported
     // type only makes the stub decline, which is the base behaviour.
+    //
+    // fix #10785 fix-forward round 1 (§12.1 / §2.8.3 rule 3, v0.363): the
+    // set is now collected UNCONDITIONALLY. It used to be collected only when
+    // the class also carried a lowerable pos-param default (the §22.10
+    // default-helper path below), so the VTABLE-SLOT carriage — which has
+    // the same "a signature naming a non-exported type cannot be
+    // re-declared" shape — never saw it, and the importer refused the WHOLE
+    // import instead (issue #10785's fix-forward review, FINDING 1). The
+    // default-helper path keeps its own trigger below, so its behaviour is
+    // unchanged.
     std::unordered_set<std::string> hiddenTypeNames;
-    if (!defaultSourceNames.empty()) {
+    {
         auto collectNested = [&](auto&& self, const sema::TypeSymbol& owner) -> void {
             // A nested type is a `NestedTypeSymbol` wrapper in `members`
             // (its visibility is the WRAPPER's; the inner TypeSymbol is
@@ -3001,6 +3011,70 @@ MetaTypeDecl convertTypeDecl(const sema::TypeSymbol& t, sema::SemaContext& ctx,
                 break;
             }
         }
+        // fix #10785 (§12.1 / §13.1 / §2.8.3 rule 4, v0.363): a non-exported
+        // VIRTUAL member occupies a VTABLE SLOT, and the slot's POSITION is
+        // fixed by DECLARATION ORDER, not by §13's exported surface — the very
+        // shape of #2456's instance-layout rule ("a non-static instance field
+        // occupies a slot in the class's PHYSICAL layout regardless of its §13
+        // visibility — declaration order, not exported-surface membership,
+        // drives §22.8's storage layout"), applied to the vtable instead of
+        // the struct.
+        //
+        // THE DEFECT. `Emitter::buildVtable` (LlvmBackend_Setup.cpp) numbers a
+        // class's virtual members in `t->members` order, and the importer
+        // rebuilds that very list from the wire — where §13.1's exported
+        // surface (public/protected) had DROPPED every private/internal
+        // member. So the exporter's slot list held one entry more than the
+        // importer's, and EVERY slot after the hidden virtual was off by one.
+        // MEASURED on the issue's repro (`private virtual method Priv()` beside
+        // `public virtual method Priv(x: int)` and `Priv(y: string)`): the
+        // consumer's `Priv(21)` reached the PRIVATE body (`v1=999`, where the
+        // single-module twin answers `v1=42`) and `Priv("abc")` read the
+        // string argument as the int parameter of the NEXT slot (`v2=4945856`,
+        // twin `v2=3`). §2.8.3 rule 4 requires the program to behave the same
+        // whichever artifact declared the class.
+        //
+        // WHY THE SLOT CANNOT BE DROPPED. A private virtual IS overridable:
+        // §12.1's override-matching rule requires an override to repeat the
+        // base member's VISIBILITY, and `private override method P()` in a
+        // derived class compiles and DISPATCHES (MEASURED: the derived body
+        // runs). So the hidden virtual holds a real slot whose value the
+        // exporter's own `this.Priv()` call reads — dropping the slot would
+        // trade a wrong body for a null call.
+        //
+        // WHAT CROSSES. The member's SIGNATURE ONLY — name, dispatch modifier
+        // (`virtual`/`override`/`abstract`), parameter and return types — with
+        // its §13 visibility UNCHANGED (`private`/`internal`), so the stub is
+        // NOT callable from the consumer's source (§13.1's visibility filter
+        // reads the imported symbol's own visibility; MEASURED: a consumer's
+        // call to an imported private member is still rejected with the §13.1
+        // diagnostic). That is §2.8.2's definition-site clause — "the
+        // interface must therefore carry whatever internal machinery its
+        // exported generic bodies reach; internal declarations so carried do
+        // not become visible to the consumer's source (visibility is
+        // unchanged)" — and the same pattern the generic class's private
+        // method stubs (#695) already use.
+        //
+        // The predicate is the codegen's own, spelled once here: a
+        // `virtual`/`override`/`abstract` member that is not `static`
+        // (`Emitter::isVirtual` / `isVirtualProperty` / `isVirtualIndexer`,
+        // LlvmBackend_impl.hpp) — a METHOD and a PROPERTY/INDEXER both take a
+        // slot (§12.1 / §12.5 / #481 / #1080). Only a CLASS has this vtable
+        // (`buildVtable` runs for classes; an interface dispatches through its
+        // itable and a record/enum is a value kind with no vtable).
+        bool isVtableSlotMember = false;
+        bool isStaticSlotMember = false;
+        for (auto mod : member->modifiers) {
+            if (mod == "static") { isStaticSlotMember = true; break; }
+            if (mod == "virtual" || mod == "override" || mod == "abstract")
+                isVtableSlotMember = true;
+        }
+        bool isPropertySlotMember =
+            dynamic_cast<const sema::PropertySymbol*>(ms) != nullptr;
+        bool includeForVtableSlot =
+            !exported && isVtableSlotMember && !isStaticSlotMember &&
+            (isMethod || isPropertySlotMember) &&
+            t.kind == ast::TypeDeclKind::Class;
         // fix #4572 (§15.1 / §2.8.3 rule 3, v0.306): for a generic class or
         // record, also include private/internal CONST members. #4514 taught
         // `buildConstStubs` (ModuleLoader.cpp) to declare every `MetaMemberKind
@@ -3126,7 +3200,7 @@ MetaTypeDecl convertTypeDecl(const sema::TypeSymbol& t, sema::SemaContext& ctx,
              t.kind == ast::TypeDeclKind::Record);
         if (!exported && !includeForCtorBody && !includeForMethodBody &&
             !includeForConst && !includeForLayout &&
-            !includeForDefaultHelper)
+            !includeForDefaultHelper && !includeForVtableSlot)
             continue;
         MetaMember mm;
         if (convertMember(*member, inInterface, ctx, mm, isGenericMonomorphized, source)) {
@@ -3138,10 +3212,77 @@ MetaTypeDecl convertTypeDecl(const sema::TypeSymbol& t, sema::SemaContext& ctx,
             // WORSE than before), and — the case that matters — it cannot
             // poison a default whose own names resolve (an overload of the
             // same name with an exported signature).
+            //
+            // fix #10785 fix-forward round 1: the hidden-type set is now
+            // collected unconditionally (the VTABLE-SLOT carriage below needs
+            // it), so this decline keeps its own trigger — the class carries
+            // a lowerable pos-param default — to leave this path's behaviour
+            // exactly as it was.
             if (includeForDefaultHelper && !includeForCtorBody &&
                 !includeForMethodBody && !includeForConst && !includeForLayout &&
+                !defaultSourceNames.empty() &&
                 metaMemberSignatureNamesAny(mm, hiddenTypeNames))
                 continue;
+            // fix #10785 (§12.1 / §2.8.3 rule 4, v0.363): a member carried
+            // ONLY to hold its VTABLE SLOT crosses as a SIGNATURE, like the
+            // generic class's private-method stubs (#695) — no body text. The
+            // body is not needed to place the slot, and a body would make the
+            // importer re-parse and attach a private body it must never run
+            // (the member is not callable from the consumer's source at all).
+            if (includeForVtableSlot && !exported && !includeForCtorBody &&
+                !includeForMethodBody && !includeForConst &&
+                !includeForLayout && !includeForDefaultHelper) {
+                mm.methodBodyText.clear();
+                mm.propertyBodyText.clear();
+                // fix #10785 fix-forward round 1 (§12.1 / §2.8.3 rule 3 /
+                // rule 4, v0.363): a member carried ONLY to hold its VTABLE
+                // SLOT whose signature names a NON-EXPORTED type cannot be
+                // reconstructed by the importer — the importer's TypeRef for
+                // that type is a qualified name it cannot resolve, and the
+                // codegen then REFUSED THE WHOLE IMPORT ("cannot lower
+                // imported Named type `Q.Secret`"): a program that compiled
+                // and ran on the base stopped compiling (the fix-forward
+                // review's FINDING 1).
+                //
+                // The importer needs the SLOT (its EXISTENCE and its INDEX —
+                // every later virtual's slot is numbered after it), not a
+                // callable declaration: the member is not callable from the
+                // consumer's source (§13.1 keeps its visibility unchanged),
+                // and the consumer cannot even NAME the type in its
+                // signature, so it can neither call nor override the member
+                // (§12.1's override must repeat the base member's
+                // signature). So the member crosses as a SLOT PLACEHOLDER
+                // (the `isVtableSlotOnly` bit): its shape crosses (name,
+                // visibility, the virtual/abstract modifiers, a property's
+                // setter bit) and the importer must not lower it.
+                if (metaMemberSignatureNamesAny(mm, hiddenTypeNames)) {
+                    mm.isVtableSlotOnly = true;
+                    // A PROPERTY/INDEXER's type is lowered by the importer's
+                    // accessor machinery (the extern it declares for the
+                    // exporter's accessor, and the local thunk it builds for a
+                    // derived class's slot), so a hidden-typed one is
+                    // replaced by a primitive: the accessor is not callable
+                    // from the consumer's source (§13.1), so its ABI is never
+                    // observed by anyone. A METHOD's parameter types are NOT
+                    // lowered (the importer declares the exporter's body for
+                    // a slot placeholder with an OPAQUE type), and they are
+                    // kept as they are so the member's SLOT KEY and its
+                    // LINKAGE suffix stay exactly the ones the exporter
+                    // computed (`methodSlotKey` / `functionName`: the name,
+                    // the arity and each parameter's type spelling).
+                    if (mm.kind == MetaMemberKind::Property ||
+                        mm.kind == MetaMemberKind::Indexer) {
+                        MetaType opaque;
+                        opaque.kind = TypeKind::Primitive;
+                        opaque.primitive = PrimitiveKind::Int;
+                        if (metaTypeNamesAny(mm.type, hiddenTypeNames))
+                            mm.type = opaque;
+                        for (MetaParam& p : mm.params)
+                            if (metaTypeNamesAny(p.type, hiddenTypeNames))
+                                p.type = opaque;
+                    }
+                }
+            }
             // A field included ONLY for layout (not otherwise exported, and
             // not already carried for generic-body name resolution) is
             // name-invisible outside the class — strip the initializer text
