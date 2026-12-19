@@ -34457,6 +34457,74 @@ void ExprTC::checkImportedCallArity(
                 callsNamedTypeSimpleName(pt));
             continue;
         }
+        // fix #10821 (§14.5 *An argument that bound nothing is still
+        // checked*, §15.4, §5.1, §2.8.2 clause 2, v0.363): the §15.4
+        // collection-literal ELEMENT check, against the SUBSTITUTED
+        // parameter type — the imported twin of the local channel's own
+        // element check (`checkArgsAgainstParams`'s call-argument arm, and
+        // the `typeCall` #8625 block that judges the literal against the
+        // INFERRED substitution).
+        //
+        // THE DEFECT (MEASURED on r30-c1 @ cc5ba6790, on a REAL two-module
+        // build — `bezelc -c lib.bzl` then `bezelc --import lib.o app.bzl`).
+        // The library
+        //
+        //     public static method K<T>(xs: Array<T>, y: T): int
+        //
+        // called as `Q.K(["a"], 2)` — the literal's element is a `string`
+        // and `T` is inferred to `int` from the SECOND argument — was
+        // ADMITTED across the boundary and RAN (printing `7`), where the
+        // one-module twin is REFUSED: "the collection-literal element has a
+        // type that is not implicitly convertible to the target type
+        // (§5.1)". The same divergence held for a `double` element
+        // (`[1.5]`) and a `bool` element (`[true]`) at the same formal.
+        //
+        // §14.5 (v0.363), *An argument that bound nothing is still
+        // checked*: "A collection literal there is typed against its
+        // substituted parameter type (§15.4 — `[]` at `extra: Array<K>` is
+        // an empty `Array<string>`); if that type still contains a free
+        // type parameter, the literal has no target"; §15.4: "A collection
+        // literal has no standalone type. It is well-typed only in a context
+        // that provides the target type"; §2.8.2 clause 2 (v0.363): "An
+        // external instantiation behaves identically to a same-module
+        // instantiation of the same generic at the same arguments" — so the
+        // imported call is judged against the same substituted signature
+        // the one-module call is judged against.
+        //
+        // WHY THE IMPORTED CHANNEL HAD NOTHING TO DECIDE. It ran only the
+        // interface-target arm of §15.4 above (fix #5328). The per-element
+        // §5.1 check had no target to compare with: a collection literal is
+        // UNTYPED (§15.4 — it has no exprType of its own), so the general
+        // per-argument check below no-ops on a null source, and the
+        // element's type was therefore never compared with the substituted
+        // ELEMENT type at all.
+        //
+        // THE FREE-TYPE-PARAMETER SET. A type parameter that is still free
+        // in the formal's type leaves the literal without a target (§14.5),
+        // so the element check DEFERS on it — the local channel's own
+        // deferral, and the same one. The names are the callee's own type
+        // parameters minus the ones this call BOUND explicitly, and the
+        // receiver class's own parameters beside them (the class-level
+        // substitution above rewrites a class parameter only when the
+        // receiver's instantiation is known, so one that survives in the
+        // formal's type is still free). A name this call INFERRED is left in
+        // the set: the substitution above has already replaced it in `pt`,
+        // so it cannot make the check defer where the type is concrete —
+        // and where the substitution did NOT reach it, the name IS still
+        // free and the check must defer.
+        if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(
+                a.value.get())) {
+            std::unordered_set<std::string_view> elementFreeNames;
+            for (Symbol* gp : ms->genericParams)
+                if (gp && !explicitSubst.count(gp->name))
+                    elementFreeNames.insert(gp->name);
+            if (recvParent)
+                for (Symbol* cgp : recvParent->genericParams)
+                    if (cgp && !explicitSubst.count(cgp->name))
+                        elementFreeNames.insert(cgp->name);
+            checkCollectionLiteralElementAssignability(*cl, pt,
+                                                      &elementFreeNames);
+        }
         checkAssignableRangeSite(ctx_.exprType(*a.value), pt,
                         a.value->span.begin,
                         desc + ": argument " + std::to_string(ai + 1),
