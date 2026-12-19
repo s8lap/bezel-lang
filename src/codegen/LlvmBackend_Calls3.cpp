@@ -11577,18 +11577,63 @@ llvm::Value* Emitter::tryLowerTcsCall(const ast::CallExpr& call) {
         llvm::Value* val = lowerExpr(*call.args[0].value);
         if (!val) return nullptr;
         llvm::Type* valTy = val->getType();
+        // §30.3 / §28.9 (v0.362): a `TaskCompletionSource<string>` — the inner
+        // task's result slot takes a reference of its OWN (the runtime's
+        // bz_tcs_try_set_result_str retains nothing and takes the operand's
+        // reference over, and arms the string-element release thunk so the
+        // slot gives that reference back at the inner task's teardown — the
+        // TCS owns the inner task). The plain bz_tcs_try_set_result copies the
+        // bytes BARE, so a `.Result` read of such a task found a slot that
+        // owned no reference — and the sharing read's own reference was then
+        // the only one, with nothing to give it back (MEASURED, fix-forward
+        // of #10771: a clean TCS read became a 7290 B / 400-allocation leak).
+        //
+        // Which reference the slot takes is `Task.FromResult`'s rule
+        // (LlvmBackend_Calls.cpp): a +1 PRODUCER rvalue operand carries a
+        // reference this call site does not release, so the slot takes THAT
+        // one over (and a losing call gives it back); every other operand — a
+        // NAMED local (the string escape walk's TCS row reads it as a
+        // call-bounded borrow, so it keeps its own scope-end release), a
+        // by-value parameter, a field or index read — keeps its reference with
+        // its owner, and a WINNING call's slot retains one of its own while a
+        // LOSING call touches nothing. Consuming a borrowed operand on the
+        // losing edge freed a string the caller still held (MEASURED, review
+        // of #10771's fix-forward: `TrySetResult(s)` twice on one source — a
+        // heap-use-after-free at the second, losing call; the
+        // `operandOwnedHere` gate below keeps the OWNING twin off the same
+        // hazard).
+        const sema::TypeRef* tcsElem =
+            recvTy->genericArgs.empty() ? nullptr : recvTy->genericArgs[0];
+        const bool tcsStringResult =
+            tcsElem && tcsElem->kind == sema::TypeRef::Kind::Primitive &&
+            tcsElem->primitive == sema::PrimitiveType::String &&
+            !tcsElem->nullable;
         llvm::AllocaInst* slot = builder_.CreateAlloca(valTy, nullptr,
                                                         "tcs.setres.slot");
         builder_.CreateStore(val, slot);
-        int64_t sz = static_cast<int64_t>(
-            module_->getDataLayout().getTypeAllocSize(valTy));
-        auto* tryFn = declareC("bz_tcs_try_set_result", i32(),
-                                {ptrTy(), ptrTy(), i64()});
-        llvm::Value* ok32 = builder_.CreateCall(tryFn,
-            {tcs, builder_.CreateBitCast(slot, ptrTy()), builder_.getInt64(sz)},
-            "tcs.trysetres");
-        llvm::Value* ok1 = builder_.CreateICmpNE(
-            ok32, llvm::ConstantInt::get(i32(), 0), "tcs.trysetres.b");
+        llvm::Value* ok1 = nullptr;
+        if (tcsStringResult) {
+            const int32_t argCarriesRef =
+                isPlusOneStringProducer(call.args[0].value.get()) ? 1 : 0;
+            auto* tryStrFn = declareC("bz_tcs_try_set_result_str", i32(),
+                                      {ptrTy(), ptrTy(), i32()});
+            llvm::Value* ok32 = builder_.CreateCall(
+                tryStrFn,
+                {tcs, val, llvm::ConstantInt::get(i32(), argCarriesRef)},
+                "tcs.trysetstr");
+            ok1 = builder_.CreateICmpNE(
+                ok32, llvm::ConstantInt::get(i32(), 0), "tcs.trysetstr.b");
+        } else {
+            int64_t sz = static_cast<int64_t>(
+                module_->getDataLayout().getTypeAllocSize(valTy));
+            auto* tryFn = declareC("bz_tcs_try_set_result", i32(),
+                                    {ptrTy(), ptrTy(), i64()});
+            llvm::Value* ok32 = builder_.CreateCall(tryFn,
+                {tcs, builder_.CreateBitCast(slot, ptrTy()), builder_.getInt64(sz)},
+                "tcs.trysetres");
+            ok1 = builder_.CreateICmpNE(
+                ok32, llvm::ConstantInt::get(i32(), 0), "tcs.trysetres.b");
+        }
         // §30.11 (stdlib §6.6): `OwningTaskCompletionSource<T>.TrySetResult(
         // owned result: T)` — "If `TrySetResult` returns `false` because the
         // task is already in a terminal state, the implementation disposes

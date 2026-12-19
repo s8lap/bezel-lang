@@ -10969,8 +10969,46 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                     // disposal is deferred to the end of the full expression
                     // rather than performed at the await, so the borrowed result
                     // outlives its uses."
-                    llvm::Value* resultVal =
-                        builder_.CreateLoad(resTy, resPtr, "result.value");
+                    // §30.3 / §28.9 (v0.361): a `Task<string>` result is a
+                    // RUNTIME-MANAGED reference (§28.9 *Held while referenced*):
+                    // the task's result slot holds a reference of its OWN (given
+                    // back at the task's teardown), so a read hands the READER a
+                    // reference of its OWN and leaves the task's alone.
+                    //
+                    // §30.3: "Reading `Result` on a completed `Task<T>`" is
+                    // REPEATABLE and yields the value each time (the
+                    // `OwningTask<T>` sibling is the one whose second read
+                    // raises) — so the read must NOT consume the task's
+                    // reference. Consuming it is what made a second read meet
+                    // freed memory (MEASURED, issue #10771: reading `t.Result`
+                    // twice from an async `Task<string>` — a heap-use-after-free
+                    // — and the same twice through `Task.FromResult`).
+                    //
+                    // The sharing read is the RUNTIME's, the same shape as the
+                    // function-value sibling bz_task_share_fnval_result: it
+                    // retains the task's result and returns it, so the reader's
+                    // own release discharges the reader's reference and the
+                    // task's teardown discharges the task's.
+                    //
+                    // The `OwningTask<T>` receiver is EXCLUDED: §30.5 Pattern B
+                    // — the read TAKES the result (the slot's reference
+                    // transfers to the reader, and the second read raises).
+                    const sema::TypeRef* resElem = tt->genericArgs[0];
+                    const bool stringResultShare =
+                        !isOwningTaskReceiver && resElem &&
+                        resElem->kind == sema::TypeRef::Kind::Primitive &&
+                        resElem->primitive == sema::PrimitiveType::String &&
+                        !resElem->nullable;
+                    llvm::Value* resultVal = nullptr;
+                    if (stringResultShare) {
+                        auto* shareFn = declareC("bz_task_share_str_result",
+                                                 ptrTy(), {ptrTy()});
+                        resultVal =
+                            builder_.CreateCall(shareFn, {task}, "result.share");
+                    } else {
+                        resultVal =
+                            builder_.CreateLoad(resTy, resPtr, "result.value");
+                    }
                     // §30.5 (#1127): reclaim anonymous task on the ok path too.
                     if (!isBoundTask) {
                         // fix #3099: the predicate is patternAResultDisposerFor

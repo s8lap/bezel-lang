@@ -2606,6 +2606,15 @@ private:
     // read. Handles, not raw pointers: a later fixup may erase either
     // instruction (see PendingHolderRead above).
     bool pendingObjectAwaitRead_ = false;
+    // §30.3 / §28.9 (v0.361): the awaited result of a `Task<string>` is a
+    // RUNTIME-MANAGED reference, and the task's result slot holds a reference
+    // of its OWN (given back at the task's teardown). So the AWAIT takes a
+    // reference of its own — the string twin of the function-value sharing
+    // read above — BEFORE anything below can free the task: without it the
+    // task's teardown released the string while the awaiter's own retain
+    // (the bind) had not happened yet (MEASURED, issue #10771: a
+    // heap-use-after-free in the awaiting resume).
+    bool pendingStringAwaitShare_ = false;
     // #9543 lane D (§28.9 / §30.5, v0.361): the SHARING read of a
     // `Task<Object>` result. With the result PAIRED (`FnSlotSink::TaskResult`)
     // the task holds its own reference to a function-value result until its

@@ -35707,6 +35707,43 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
             }
         }
     }
+    // §30.3 / §28.9 (v0.362): `await <task>` over a `Task<string>` — the
+    // AWAIT's twin of the `Result` arm above (#3961).
+    //
+    // The awaited task's result slot holds a reference of its OWN, given back
+    // at that task's teardown (§30.3: "Reading `Result` on a completed
+    // `Task<T>`" is repeatable; the slot's reference is the task's). So the
+    // await must hold the value alive PAST the awaited task's teardown — the
+    // await takes a reference of its OWN (bz_task_share_str_result), the
+    // string twin of the function-value sharing read.
+    //
+    // And that reference is the CONSUMER's to take: the await yields a +1
+    // producer, exactly as the `.Result` read does. Without the recognition
+    // the consumer took the awaited value for a BORROW and retained on top of
+    // the await's own reference, so the await's reference was stranded and
+    // the awaited string leaked once per await (MEASURED, fix-forward of
+    // #10771: an awaited `Task<string>` leaked 7290 B / 400 allocations over
+    // 200 iterations).
+    //
+    // The gate is the awaited OPERAND's static type — a `Task<string>` (the
+    // same test the `.Result` arm reads off the member's target), NOT the
+    // await expression's own type: that is the RESULT's type, and a
+    // `Task<string?>` result has no runtime-managed reference discipline this
+    // arm is about (the nullable spelling stays on the borrow path, like the
+    // `.Result` arm's own nullable exclusion).
+    if (auto* un = dynamic_cast<const ast::UnaryExpr*>(init)) {
+        if (un->op == "await" && un->operand) {
+            const sema::TypeRef* tt = ctx_.exprType(*un->operand.get());
+            if (isTaskTypeName(tt) && tt->kind == sema::TypeRef::Kind::Named &&
+                !tt->genericArgs.empty() && tt->genericArgs[0]) {
+                const sema::TypeRef* tElem = tt->genericArgs[0];
+                if (tElem && tElem->kind == sema::TypeRef::Kind::Primitive &&
+                    tElem->primitive == sema::PrimitiveType::String &&
+                    !tElem->nullable)
+                    return true;
+            }
+        }
+    }
     // fix #4546 / stdlib §4.17 / §28.6 / §28.9 (v0.306): `SortedDictionary<K,
     // V>.FirstKey` / `.LastKey`, K = string, are +1 string producers. BOTH
     // codegen sites for these two ordering properties — the PROPERTY-syntax
@@ -43886,6 +43923,75 @@ struct StringEscapeWalker {
                 a.modifier.empty() && a.name.empty() && !a.isDiscard &&
                 isTargetIdent(a.value.get()))
                 safeArg = true;
+            // §28.9 / §30.3 (v0.361): `Task.FromResult<T>(value)` with T a
+            // runtime-managed `string` COPIES the value into the task's result
+            // slot, and that slot takes a reference of its OWN — the runtime
+            // retains what it stores (bz_task_from_result_str) and gives that
+            // reference back at the task's teardown. So the argument is a
+            // CALL-BOUNDED BORROW: the CALLER keeps its own reference (and
+            // releases it at its scope end) and the task's slot reference is
+            // what keeps the value alive meanwhile.
+            //
+            // THIS ARM ONLY ARMS: it turns the conservative ESCAPE (a leak)
+            // into the call-bounded borrow; it never turns a borrow into an
+            // escape, so no shape that is clean on the base can become a
+            // use-after-free here.
+            //
+            // The row is the STRING one only, and it is the same shape the
+            // lowering's string row tests (LlvmBackend_Calls.cpp's
+            // `Task.FromResult` arm), so the two agree: the runtime retains
+            // exactly the arguments this arm admits. Every other T (a value
+            // type, a boxed Object) is copied BARE by the runtime, so the
+            // caller's reference IS the task's and the conservative ESCAPE
+            // stands. Before this row the caller's reference was consumed by
+            // the call and the task held a bare pointer — so a by-value
+            // `string` PARAMETER (a borrow, §28.3) dangled there (MEASURED,
+            // issue #10771: a heap-use-after-free on the first `.Result` read).
+            if (!safeArg && stringReleaseMode && a.modifier.empty() &&
+                a.name.empty() && !a.isDiscard && a.value &&
+                isTargetIdent(a.value.get())) {
+                const auto* ma =
+                    dynamic_cast<const ast::MemberAccessExpr*>(callee);
+                if (ma && ma->member == "FromResult" && ma->target) {
+                    const auto* tsym = dynamic_cast<sema::TypeSymbol*>(
+                        ctx.exprSymbol(*ma->target));
+                    const sema::TypeRef* aty = ctx.exprType(*a.value);
+                    if (tsym == ctx.builtinClassSym("Task") && aty &&
+                        aty->kind == sema::TypeRef::Kind::Primitive &&
+                        aty->primitive == sema::PrimitiveType::String &&
+                        !aty->nullable)
+                        safeArg = true;
+                }
+                // §30.11 / §30.3 / §28.9 (v0.363): the SAME row for
+                // `TaskCompletionSource<string>.SetResult(x)` /
+                // `TrySetResult(x)`: the inner task's slot takes a reference
+                // of its OWN for a named-local operand
+                // (bz_tcs_try_set_result_str retains on the winning call and
+                // touches nothing on a losing one), so the caller keeps its
+                // own reference and releases it at its scope end. The
+                // receiver test is the lowering's (tryLowerTcsCall's
+                // `tcsStringResult`): the plain builtin source with a
+                // non-nullable `string` result. The OWNING twin is excluded
+                // (its T is a class, §30.11).
+                if (!safeArg && ma && ma->target &&
+                    (ma->member == "SetResult" ||
+                     ma->member == "TrySetResult")) {
+                    const sema::TypeRef* rt = ctx.exprType(*ma->target);
+                    const sema::TypeRef* el =
+                        rt && rt->genericArgs.size() == 1
+                            ? rt->genericArgs[0]
+                            : nullptr;
+                    if (rt && rt->kind == sema::TypeRef::Kind::Named &&
+                        rt->headName() == "TaskCompletionSource" &&
+                        (!rt->declaration ||
+                         rt->declaration ==
+                             ctx.builtinClassSym("TaskCompletionSource")) &&
+                        el && el->kind == sema::TypeRef::Kind::Primitive &&
+                        el->primitive == sema::PrimitiveType::String &&
+                        !el->nullable)
+                        safeArg = true;
+                }
+            }
             // fix #9361 (§28.11 / §28.9, §15.4, v0.360): a COLLECTION
             // LITERAL passed as a CALL ARGUMENT — §15.4's SECOND target-type
             // context ("the parameter type of a method call"; resolution 1:

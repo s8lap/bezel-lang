@@ -23202,6 +23202,38 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             if (!val) return nullptr;
             protoRecordAdopt(val, call.args[0].value.get());  // #9543: the task keeps the +1
             llvm::Type* valTy = val->getType();
+            // §30.3 / §28.9 (v0.361): a `string` result is a RUNTIME-MANAGED
+            // reference (§28.9 *Held while referenced*): the task's result slot
+            // holds a reference of its OWN — the runtime retains the string it
+            // stores, and gives that reference back at the task's teardown
+            // (the per-T result disposer bz_task_from_result_str arms).
+            //
+            // The plain bz_task_from_result copies the bytes and owns NO
+            // reference, so a by-VALUE `string` PARAMETER (a borrow, §28.3)
+            // was stored bare: the source died with the caller's frame and the
+            // stored pointer dangled (MEASURED, issue #10771 — a
+            // heap-use-after-free on the first `.Result` read, and a double
+            // free on the second). The string twin of the function-value
+            // sharing read (bz_task_share_fnval_result) is the other half.
+            const sema::TypeRef* argTy = ctx_.exprType(*call.args[0].value);
+            if (argTy && stringUnderActiveSubst(argTy) && !argTy->nullable) {
+                // A +1 PRODUCER rvalue argument (`Mk(i)`, `"a" + b`) carries a
+                // reference of its own that this call site does NOT release (a
+                // builtin call has no call-argument disposal), so the task's
+                // slot takes THAT reference over. Every other argument (a
+                // by-value PARAMETER — a borrow, §28.3; a named local, whose
+                // own reference the caller releases at its scope end) leaves
+                // its reference with the caller, and the slot takes one of its
+                // own.
+                const int32_t argCarriesRef =
+                    isPlusOneStringProducer(call.args[0].value.get()) ? 1 : 0;
+                auto* fromResultStrFn = declareC("bz_task_from_result_str",
+                                                 ptrTy(), {ptrTy(), i32()});
+                return builder_.CreateCall(
+                    fromResultStrFn,
+                    {val, llvm::ConstantInt::get(i32(), argCarriesRef)},
+                    "task.from_result.str");
+            }
             // Store the value to a stack slot so we can pass a pointer.
             llvm::AllocaInst* slot = builder_.CreateAlloca(valTy, nullptr,
                                                             "from_result.slot");

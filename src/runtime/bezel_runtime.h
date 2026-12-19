@@ -1307,6 +1307,46 @@ int8_t bz_cd_may_free(void* obj);
 // (produces an already-completed no-value task, like CompletedTask).
 void* bz_task_from_result(const void* result, int64_t result_size);
 
+// §30.3 / §28.9 (v0.361): Task.FromResult<T>(value) with T a `string` — the
+// task's result slot takes a reference of its OWN (the runtime retains the
+// string it stores), so the value the caller passed keeps its own reference
+// and the slot's is given back at the task's teardown (the result disposer
+// the producer arms, §30.5). The plain bz_task_from_result (a value-typed T)
+// copies the bytes and owns no reference.
+// `argCarriesRef` says the caller hands its own reference over (a +1 producer
+// rvalue the call site does not release); then the slot takes THAT reference.
+void* bz_task_from_result_str(const void* str, int32_t argCarriesRef);
+
+// §30.3 / §28.9 (v0.361): the SHARING half of a `.Result` read of a
+// runtime-managed (`string`) result. §30.3: "Reading `Result` on a completed
+// `Task<T>`" is repeatable — every read yields the value — so the read hands
+// the reader a reference of its OWN (the task keeps its own until its
+// teardown), exactly as the function-value sibling bz_task_share_fnval_result
+// does for a `Task<Object>` result. Called on a settled, non-faulted task
+// whose result is a string; returns the retained value, or null when the
+// task carries no result.
+void* bz_task_share_str_result(void* tp);
+
+// §30.3 / §28.9 (v0.361): the PRODUCER's half — the task's result slot takes
+// a reference of its OWN for a runtime-managed (`string`) result, and the
+// per-T result disposer (the string-element release thunk) is armed so the
+// slot gives that reference back at the task's teardown.
+//
+// `slotOwnsRef` says the slot ALREADY holds a counted reference of its own:
+// a +1 producer rvalue's reference transfers into the slot (§28.3), and a
+// returned local's reference was minted for the slot by the return edge
+// (#9726 / #9756). Otherwise the value is a LEND (a storage read — §28.9
+// *Accessor faces are uniform*: a field, index or property read lends), and
+// the slot mints a reference of its OWN here, so the value stays alive at
+// least until the task's teardown (§28.9 *Held while referenced*).
+//
+// Called with the PRODUCER's own task and the value it is about to complete
+// with, BEFORE the producer's scope-end releases run (the value a local
+// lends must be retained before that local's release frees it) and before
+// the completion (bz_task_complete may let a racing thread free the task).
+void bz_task_str_result_prepare(void* tp, const void* str,
+                                 int32_t slotOwnsRef);
+
 // stdlib §6.7 / §30.10: Task.WhenAll(tasks: Array<Task>). Takes a
 // bz_array_t* of `n` task pointers (ptr-sized elements), returns a NEW
 // task that completes (with no value) once ALL input tasks are done.
@@ -3028,6 +3068,21 @@ void* bz_tcs_task(void* tcs);
 // ownership and must not use the result further (for class T, the caller must
 // dispose the object separately when TrySetResult returns 0).
 int32_t bz_tcs_try_set_result(void* tcs, const void* result, int64_t result_size);
+
+// §30.3 / §28.9 (v0.361): `TaskCompletionSource<string>.SetResult(x)` /
+// `TrySetResult(x)` — the inner task's result slot takes a reference of its
+// OWN (the same model as the async producer's and `Task.FromResult`'s), and
+// the per-T result disposer (the string-element release thunk) is armed so
+// the slot gives that reference back at the inner task's teardown (the TCS
+// owns the inner task; its disposal frees it, §30.11).
+//
+// `argCarriesRef` (as for bz_task_from_result_str) says the operand is a +1
+// producer rvalue the call site does not release: a winning call's slot takes
+// THAT reference over and a losing call gives it back. Otherwise the operand
+// is a call-bounded borrow (its owner keeps its reference): a winning call's
+// slot retains one of its own and a losing call releases nothing.
+int32_t bz_tcs_try_set_result_str(void* tcs, const void* str,
+                                  int32_t argCarriesRef);
 
 // Attempt to complete the inner task with an exception object.
 // Returns 1 if this call completed the task, 0 if already done.

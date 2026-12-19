@@ -5435,6 +5435,13 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
             // exactly once, on this path and on every other). Without the mint
             // the slot's release freed the very value the result held (MEASURED:
             // heap-use-after-free). Any other returned expression is untouched.
+            //
+            // §30.3 / §28.9 (v0.362): the slot's reference is what the task
+            // gives back at its teardown (the string-element release thunk),
+            // and the give-back is armed at THIS edge (the runtime's
+            // `bz_task_str_result_prepare` below). So a mint here IS the
+            // slot's own reference: record it, and do not mint a second one.
+            bool asyncStringSlotMinted = false;
             if (v && rs->value && v->getType()->isPointerTy() &&
                 currentFn_ == stringReleaseEligibleFn_) {
                 if (auto* mid = dynamic_cast<const ast::IdentifierExpr*>(
@@ -5450,8 +5457,10 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                              static_cast<const void*>(mloc->decl)) ||
                          // fix #9772: the cell keeps its reference too.
                          capturedStringReturnedCellOwned(
-                             static_cast<const void*>(mloc->decl))))
+                             static_cast<const void*>(mloc->decl)))) {
                         emitStringRetain(v);
+                        asyncStringSlotMinted = true;
+                    }
                 }
             }
             auto moveAsyncKind1LocalToReturnSlot = [&]() {
@@ -5508,8 +5517,76 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                                     (e.slot == rslot ||
                                      e.capturedCellFallbackSlot == rslot))
                                     mintResult = true;
-                    if (mintResult) emitStringRetain(v);
+                    if (mintResult) {
+                        emitStringRetain(v);
+                        asyncStringSlotMinted = true;
+                    }
                 }
+            }
+            // §30.3 / §28.9 (v0.362): the PRODUCER's half of a `Task<string>`
+            // result — the task's result slot takes a reference of its OWN and
+            // the task gives it back at its teardown (the string-element
+            // release thunk, armed here through the runtime's
+            // `bz_task_str_result_prepare`).
+            //
+            // §30.3: "Reading `Result` on a completed `Task<T>`" is REPEATABLE
+            // and yields the value each time, so a read hands the reader a
+            // reference of its OWN (bz_task_share_str_result) and never
+            // consumes the task's — the consuming read is what made a second
+            // read meet freed memory (MEASURED, issue #10771: reading
+            // `t.Result` twice from an async `Task<string>`).
+            //
+            // The slot's reference is the value's own when the value brought
+            // one: a +1 producer rvalue's reference transfers into the slot
+            // (§28.3), a returned local's reference was minted for the slot
+            // just above (#9726 / #9756), and a returned local that OWNS a +1
+            // hands that one over (returnedStringLocalOwnsPlusOne — the sync
+            // return edge's own test for "this local's single +1 flows out to
+            // the caller", and the caller here is the task's result slot).
+            // Otherwise the value is a LEND (a storage read — §28.9 *Accessor
+            // faces are uniform*: a field, index or property read lends) and
+            // the slot mints a reference of its own, so the value stays alive
+            // at least until the task's teardown (§28.9 *Held while
+            // referenced*).
+            //
+            // The returned-local term is what keeps the escaped local's +1
+            // from being stranded: an async body returns a local by name, the
+            // local keeps its scope-end release only when the escape walk
+            // proved it non-escaping (the #9726 mint above), and an ESCAPING
+            // local is released by nobody — so its single +1 must be the
+            // slot's, or it leaks (MEASURED, fix-forward of #10771: an async
+            // method returning a local leaked one string per call — 7290 B /
+            // 400 allocations over 200 iterations).
+            //
+            // Emitted BEFORE this edge's releases (a local the value lends is
+            // released below — the mint must precede that) and before the
+            // completion (bz_task_complete may let a racing thread free the
+            // task, so the disposer must be in place before it). A CHAINED
+            // (`return await <task>;`) or BORROWED (§30.5 kind 3) return
+            // attaches nothing: the outer task's slot holds the SOURCE task's
+            // value, and the source's own task gives that back.
+            if (v && rs->value && v->getType()->isPointerTy() &&
+                !chainedReturn && !borrowedReturn && smStateStruct_ && smSelf_ &&
+                asyncResultSemaType_ &&
+                asyncResultSemaType_->kind == sema::TypeRef::Kind::Primitive &&
+                asyncResultSemaType_->primitive == sema::PrimitiveType::String &&
+                !asyncResultSemaType_->nullable &&
+                !terminatorOrNull(builder_.GetInsertBlock())) {
+                const bool slotOwnsRef =
+                    asyncStringSlotMinted ||
+                    isPlusOneStringProducer(rs->value.get()) ||
+                    returnedStringLocalOwnsPlusOne(rs->value.get());
+                llvm::Value* otField = builder_.CreateStructGEP(
+                    smStateStruct_, smSelf_, asyncOuterTaskField_);
+                llvm::Value* outerTask =
+                    builder_.CreateLoad(ptrTy(), otField, "strres.outer");
+                auto* prepareFn = declareC(
+                    "bz_task_str_result_prepare", llvm::Type::getVoidTy(llvm_),
+                    {ptrTy(), ptrTy(), i32()});
+                builder_.CreateCall(
+                    prepareFn,
+                    {outerTask, v,
+                     llvm::ConstantInt::get(i32(), slotOwnsRef ? 1 : 0)});
             }
             // #721 C1 / §30.9: a `return` exiting a try-with-finally must run the
             // finally first. Stash the unwrapped result and route through the

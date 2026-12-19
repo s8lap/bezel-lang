@@ -1757,6 +1757,85 @@ void* bz_task_from_result(const void* result, int64_t result_size) {
     return task;
 }
 
+// §30.3 / §28.9 (v0.361): Task.FromResult<T>(value) with T a `string`.
+//
+// The task's result slot holds a reference of its OWN: the runtime retains the
+// string it stores. §28.9 (*Held while referenced*): a runtime-managed value
+// "is not reclaimed while any live location refers to it", and the task's
+// result slot is such a location — so the slot's reference is what keeps the
+// string alive, and the value the caller passed keeps its own (a caller that
+// passes a borrowed `string` parameter, §28.3, releases its own reference
+// when the call returns; without the slot's own reference the stored pointer
+// would dangle — MEASURED, issue #10771).
+//
+// The slot's reference is given back at the task's teardown by the per-T
+// result disposer armed here (§30.5, bz_task_set_result_disposer): the
+// string-element release thunk, the same one §28.11's runtime-managed row
+// uses for a collection slot. The task is already settled when this runs,
+// so the disposer is in place before anything can free the task.
+//
+// `argCarriesRef` says the CALLER hands its own reference over: the argument
+// is a +1 producer rvalue whose reference the call site does NOT release (a
+// builtin call has no call-argument disposal), so the slot takes THAT
+// reference — one reference, not two. Otherwise (a by-value `string`
+// PARAMETER, a borrow, §28.3; a named local, whose own reference the caller
+// releases at its scope end) the slot takes a reference of its OWN and the
+// runtime retains the string it stores.
+void* bz_task_from_result_str(const void* str, int32_t argCarriesRef) {
+    if (!argCarriesRef) bz_string_retain((void*)str);
+    void* task = bz_task_from_result(&str, sizeof(void*));
+    bz_task_set_result_disposer(task, bz_string_release);
+    return task;
+}
+
+// §30.3 / §28.9 (v0.361): the SHARING half of a `.Result` read of a
+// runtime-managed (`string`) result.
+//
+// §30.3: "Reading `Result` on a completed `Task<T>`" — the read is REPEATABLE
+// and yields the value each time (the `OwningTask<T>` sibling is the one
+// whose second read raises). So a read of a `Task<string>` hands the reader a
+// reference of its OWN: the task keeps its own until its teardown, and the
+// reader's reference is what the reader's own release discharges. The
+// function-value sibling (bz_task_share_fnval_result) is the same shape for a
+// `Task<Object>` result; the reader that keeps a reference of its own is the
+// one that must not consume the task's.
+//
+// Called on a settled task (the `.Result` read blocks until then). A
+// faulted task carries no result and raises at the call site instead; a
+// task with no result yields null.
+void* bz_task_share_str_result(void* tp) {
+    if (!tp) return nullptr;
+    auto* task = (bz_task_t*)tp;
+    std::lock_guard<std::mutex> lk(task->mtx);
+    if (!task->done || task->is_error || !task->result ||
+        task->result_size < (int64_t)sizeof(void*))
+        return nullptr;
+    void* obj = *(void**)task->result;
+    if (!obj) return nullptr;
+    bz_string_retain(obj);
+    return obj;
+}
+
+// §30.3 / §28.9 (v0.361): the PRODUCER's half — see the header's contract.
+//
+// `slotOwnsRef` says the slot already holds a counted reference of its own
+// (a +1 producer rvalue's reference transferred into the slot; a returned
+// local's reference was minted for the slot by the return edge). Otherwise
+// the value is a LEND and the slot mints a reference of its OWN, so the
+// value stays alive at least until the task's teardown (§28.9 *Held while
+// referenced*).
+//
+// The disposer is armed here — before the completion (bz_task_complete may
+// let a racing thread free the task, and the disposer must be in place
+// before that) and before the producer's scope-end releases (which may free
+// a local the value lends).
+void bz_task_str_result_prepare(void* tp, const void* str,
+                                 int32_t slotOwnsRef) {
+    if (!tp || !str) return;
+    if (!slotOwnsRef) bz_string_retain((void*)str);
+    bz_task_set_result_disposer(tp, bz_string_release);
+}
+
 // stdlib §6.7 / §30.10: Task.WhenAll(tasks: Array<Task>): Task.
 // Returns a new task that completes (with no value) once ALL input tasks are
 // done — WhenAll never abandons laggards (§30.10 "Aggregation contracts").
@@ -4709,6 +4788,43 @@ int32_t bz_tcs_try_set_result(void* t, const void* result, int64_t result_size) 
             std::memory_order_acq_rel, std::memory_order_acquire))
         return 0;
     bz_task_complete(tcs->inner_task, result, result_size);
+    return 1;
+}
+
+// §30.3 / §28.9 (v0.361): `TaskCompletionSource<string>.SetResult(x)` — the
+// inner task's result slot takes a reference of its OWN and the per-T result
+// disposer (the string-element release thunk) is armed, so the slot gives
+// that reference back at the inner task's teardown.
+//
+// `argCarriesRef` is `Task.FromResult`'s flag (bz_task_from_result_str), with
+// the same meaning: the operand is a +1 producer rvalue whose reference the
+// call site does NOT release, so a WINNING call's slot takes THAT reference
+// over, and a LOSING call (the source was already terminal) gives it back
+// here — nobody else holds it. Every other operand (a NAMED local, a by-value
+// parameter, a field or index read) is a CALL-BOUNDED BORROW: its reference
+// stays with its owner, so a winning call's slot RETAINS one of its own and a
+// losing call touches nothing. Releasing a borrowed operand on the losing
+// edge freed a string its owner (the caller's local, or the slot an earlier
+// winning call filled from the same local) still held (MEASURED, review of
+// #10771's fix-forward: a heap-use-after-free on a losing `TrySetResult(s)` —
+// the hazard the `OwningTaskCompletionSource` arm's `operandOwnedHere` gate
+// keeps off its own rejected-path disposal).
+int32_t bz_tcs_try_set_result_str(void* t, const void* str,
+                                  int32_t argCarriesRef) {
+    if (!t) return 0;
+    auto* tcs = static_cast<bz_tcs_t*>(t);
+    int32_t expected = 0;
+    if (!tcs->completed.compare_exchange_strong(expected, 1,
+            std::memory_order_acq_rel, std::memory_order_acquire)) {
+        if (argCarriesRef) bz_string_release((void*)str);
+        return 0;
+    }
+    if (!argCarriesRef) bz_string_retain((void*)str);
+    // The disposer is armed BEFORE the completion: bz_task_complete may let a
+    // racing thread free the inner task, and the slot's give-back must be in
+    // place before that can happen (§30.5, bz_task_set_result_disposer).
+    bz_task_set_result_disposer(tcs->inner_task, bz_string_release);
+    bz_task_complete(tcs->inner_task, &str, sizeof(void*));
     return 1;
 }
 

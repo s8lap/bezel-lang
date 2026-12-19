@@ -798,6 +798,21 @@ llvm::Function* Emitter::patternAResultDisposerFor(
     // Exclude nested Task-family results explicitly so the two policies stay
     // disjoint. // per §30.5 (Task<T> doesn't own its T)
     if (isTaskTypeName(tElem)) return nullptr;
+    // §30.3 / §28.9 (v0.361): a `Task<string>` result is a RUNTIME-MANAGED
+    // reference (§28.9), and its slot's reference is the PRODUCER's to give
+    // (the return edge's `bz_task_str_result_prepare`), NOT this function's
+    // to classify. §30.5's Pattern-A rows are about a CLASS-typed result the
+    // task OWNS and DISPOSES at its teardown; a `string` is not a class, and
+    // the Pattern-A rejection this function's answer keys on (#4285 / #6306)
+    // must not fire for it — an async `Task<string>` may `return` a storage
+    // read (`return xs[0];`, `return k.V;`) like any other value (MEASURED,
+    // fix-forward of #10771: arming the disposer HERE made those valid
+    // programs fail to compile).
+    //
+    // So the string row is NOT here: the answer stays "no Pattern-A
+    // disposer", and the producer arms the string-element release thunk on
+    // its OWN task, at the return edge (the slot's reference of its own,
+    // §28.9 *Held while referenced*, given back at the task's teardown).
     // fix #5949 (§30.5, v0.338): `Task<Object>` is Pattern A and the task owns
     // an `Object` instance result; elementPolicyFor has no `Object` row.
     if (isPlainObjectRef(tElem)) return objectReclaimThunk();
@@ -1680,6 +1695,22 @@ void Emitter::emitAsyncMethod(sema::MethodSymbol* ms, llvm::Function* fn,
     // task at each non-chained `return <owned>` site. Null for `Task`,
     // `Task<non-class T>`, and `OwningTask<T>` (Pattern B).
     asyncPatternAResultDisposer_ = patternAResultDisposerFor(declaredTaskTy);
+    // §30.3 / §28.9 (v0.361): a `Task<string>` result is a RUNTIME-MANAGED
+    // reference (§28.9 *Held while referenced*) and the slot's reference is
+    // the PRODUCER's to give back — but the give-back is NOT this field's
+    // business. `asyncPatternAResultDisposer_` is the §30.5 Pattern-A
+    // CLASSIFICATION (the task owns a class-typed result and disposes it at
+    // its teardown), and the #4285 / #6306 rejection keys on it: a non-null
+    // answer there refuses an async `Task<string>` that `return`s a storage
+    // read (`return xs[0];`, `return k.V;`) — programs that are valid and
+    // that the base compiles (MEASURED, fix-forward of #10771: arming the
+    // disposer here made them fail to compile).
+    //
+    // So the string's give-back is armed at the RETURN EDGE instead, on the
+    // producer's own task, through the runtime's `bz_task_str_result_prepare`
+    // (the slot's reference of its own, §28.9, given back at the task's
+    // teardown) — see the async return edge in LlvmBackend_Stmts.cpp. The
+    // Pattern-A classification is untouched.
 
     // Build the kind-agnostic frame with three trailing async fields:
     //   [.. ] outerTask (ptr), [.. ] pendingTask (ptr), [.. ] spillArea (ptr).
@@ -3666,6 +3697,45 @@ void Emitter::emitAsyncLambda(const ast::LambdaExpr& lam, llvm::Function* fn,
                     !isUserMethodClosureReturnCall(be) &&
                     !returnedClosureLocalOwnsPlusOne(be))
                     emitClosureRetain(v);
+            }
+            // §30.3 / §28.9 (v0.362): the PRODUCER's half of a `Task<string>`
+            // result — the task's result slot takes a reference of its OWN and
+            // the task gives it back at its teardown (the string-element
+            // release thunk, armed here through the runtime's
+            // `bz_task_str_result_prepare`). The async-lambda twin of the
+            // async-method return edge (LlvmBackend_Stmts.cpp), for the
+            // EXPRESSION body; the block body goes through that edge.
+            //
+            // The slot's reference is the value's own when the value brought
+            // one: a +1 producer rvalue's reference transfers into the slot
+            // (§28.3). Otherwise the value is a LEND (a storage read — §28.9
+            // *Accessor faces are uniform*) and the slot mints a reference of
+            // its own, so the value stays alive at least until the task's
+            // teardown (§28.9 *Held while referenced*).
+            //
+            // Emitted BEFORE this scope's disposals (a captured local the
+            // value lends is released below — the mint must precede that) and
+            // before the completion (bz_task_complete may let a racing thread
+            // free the task, so the disposer must be in place before it).
+            if (v && resultTy && bodySemaTy && v->getType()->isPointerTy() &&
+                bodySemaTy->kind == sema::TypeRef::Kind::Primitive &&
+                bodySemaTy->primitive == sema::PrimitiveType::String &&
+                !bodySemaTy->nullable && !chainedReturn && !borrowedReturn &&
+                smStateStruct_ && smSelf_ &&
+                !terminatorOrNull(builder_.GetInsertBlock())) {
+                const bool slotOwnsRef =
+                    isPlusOneStringProducer(lam.exprBody.get());
+                llvm::Value* otField = builder_.CreateStructGEP(
+                    smStateStruct_, smSelf_, asyncOuterTaskField_);
+                llvm::Value* outerTask =
+                    builder_.CreateLoad(ptrTy(), otField, "strres.outer");
+                auto* prepareFn = declareC(
+                    "bz_task_str_result_prepare", llvm::Type::getVoidTy(llvm_),
+                    {ptrTy(), ptrTy(), i32()});
+                builder_.CreateCall(
+                    prepareFn,
+                    {outerTask, v,
+                     llvm::ConstantInt::get(i32(), slotOwnsRef ? 1 : 0)});
             }
             // fix #3728 (§28.3 / §28.10 / §30.6, v0.286): dispose this scope's
             // registrations (a match-arm scrutinee backstop is the only thing
@@ -6036,6 +6106,31 @@ llvm::Value* Emitter::lowerAwait(const ast::UnaryExpr& un) {
          resultTy->isPointerTy())
             ? sharedObjectAwaitReadSlot(un)
             : nullptr;
+    // §30.3 / §28.9 (v0.361): a `Task<string>` result is a RUNTIME-MANAGED
+    // reference whose task-side reference is given back at the task's
+    // teardown, so the AWAIT takes a reference of its OWN before the task can
+    // be freed below (the string twin of the function-value sharing read).
+    //
+    // §30.5 kind 2 / kind 3 (v0.362): a CHAINED or BORROWED `return await
+    // <source>;` is the exception. There the outer task's result slot holds a
+    // BORROW THROUGH THE SOURCE TASK (§30.5: "the outer task's result slot
+    // records a borrow through the source task"), and the source task is NOT
+    // freed at the await (asyncChainedReturn_ suppresses the immediate free;
+    // the source is chained into the outer task and freed with it). So the
+    // source's own reference keeps the value alive until the outer task's
+    // teardown, and the await needs no reference of its own — taking one
+    // would strand it (the outer task's slot owns nothing to give it back:
+    // MEASURED, fix-forward of #10771: `return await <Task<string>>;` leaked
+    // one string per call — 70 B / 4 allocations over two calls).
+    {
+        const sema::TypeRef* awaitedTy = ctx_.exprType(un);
+        pendingStringAwaitShare_ =
+            !resultBoxedTy && awaitedTy &&
+            awaitedTy->kind == sema::TypeRef::Kind::Primitive &&
+            awaitedTy->primitive == sema::PrimitiveType::String &&
+            !awaitedTy->nullable &&
+            !asyncChainedReturn_ && !asyncBorrowedReturn_;
+    }
     return emitAwaitSuspend(task, resultTy, freeTaskAfter, takeResultAfter,
                             markSpentAfter, deferTaskFree, freeOnFault,
                             /*onFault=*/{}, deferToScopeOnly, drainChainOnTake,
@@ -6066,6 +6161,10 @@ llvm::Value* Emitter::emitAwaitSuspend(llvm::Value* task, llvm::Type* resultTy,
     // fix #8743: read and reset before anything else can lower an await.
     const bool recordObjectRead = pendingObjectAwaitRead_;
     pendingObjectAwaitRead_ = false;
+    // §30.3 / §28.9 (v0.361): the `Task<string>` sharing read — see
+    // lowerAwait's pendingStringAwaitShare_.
+    const bool stringShare = pendingStringAwaitShare_;
+    pendingStringAwaitShare_ = false;
     // #9543 lane D: see sharedObjectAwaitReadSlot.
     llvm::AllocaInst* const shareSlot =
         recordObjectRead ? pendingObjectAwaitShareSlot_ : nullptr;
@@ -6391,7 +6490,22 @@ llvm::Value* Emitter::emitAwaitSuspend(llvm::Value* task, llvm::Type* resultTy,
             result = decodeChannelItemWord(cell, resultBoxedTy, resultTy,
                                            "await.boxed");
         } else {
-            result = builder_.CreateLoad(resultTy, resPtr, "await.result");
+            if (stringShare) {
+                // §30.3 / §28.9 (v0.361): the awaited `string` is a
+                // RUNTIME-MANAGED reference whose task-side reference the
+                // task's teardown gives back — so the AWAITER takes a
+                // reference of its OWN here, BEFORE the task can be freed
+                // below (`freeTaskAfter`). Without it the teardown released
+                // the string while the awaiter's own retain (the bind) had
+                // not happened yet (MEASURED, issue #10771: a
+                // heap-use-after-free in the awaiting resume).
+                auto* shareFn = declareC("bz_task_share_str_result", ptrTy(),
+                                         {ptrTy()});
+                result = builder_.CreateCall(shareFn, {awaitedTask},
+                                             "await.result.share");
+            } else {
+                result = builder_.CreateLoad(resultTy, resPtr, "await.result");
+            }
             // fix #8743 (§28.9 / §30.5, v0.359): see objectAwaitResultReads_.
             if (recordObjectRead && !sharingRead && resultTy->isPointerTy())
                 objectAwaitResultReads_.emplace_back(
