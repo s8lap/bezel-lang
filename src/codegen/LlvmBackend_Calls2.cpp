@@ -31714,21 +31714,48 @@ const sema::TypeRef* Emitter::ifaceBoundForDispatch10112(
 sema::MethodSymbol* Emitter::boundInterfaceWitness(
         sema::MethodSymbol* ms, const sema::TypeRef* recvTy,
         const sema::TypeSymbol* recvDecl) {
-    if (!ms || !ms->parent || !recvDecl || !ifaceBoundCall_) return nullptr;
-    // The bound decides THIS call's own member only: a member REFERENCE
-    // (§27.6) formed inside a call's arguments resolves its own member, and
-    // the enclosing call's bound says nothing about that one.
-    const sema::MethodSymbol* callMs = dynamic_cast<const sema::MethodSymbol*>(
-        ctx_.exprSymbol(*ifaceBoundCall_->callee.get()));
-    if (callMs != ms) return nullptr;
+    if (!ms || !ms->parent || !recvDecl) return nullptr;
     std::vector<const sema::TypeRef*> args;
-    // The call site's bound — the instantiation the member was read at.
-    if (const sema::TypeRef* bound =
-                ifaceBoundForDispatch10112(*ifaceBoundCall_, ms)) {
-        args.assign(bound->genericArgs.begin(), bound->genericArgs.end());
-    } else {
+    // The CALL SITE's own bound — read ONLY for that call's OWN member: a
+    // member REFERENCE (§27.6) formed inside a call's arguments resolves its
+    // own member, and the enclosing call's bound says nothing about that one.
+    if (ifaceBoundCall_) {
+        const sema::MethodSymbol* callMs =
+            dynamic_cast<const sema::MethodSymbol*>(
+                ctx_.exprSymbol(*ifaceBoundCall_->callee.get()));
+        if (callMs == ms) {
+            // The call site's bound — the instantiation the member was read at.
+            if (const sema::TypeRef* bound =
+                        ifaceBoundForDispatch10112(*ifaceBoundCall_, ms))
+                args.assign(bound->genericArgs.begin(),
+                            bound->genericArgs.end());
+        }
+    }
+    if (args.empty()) {
         // No call-site bound: the receiver's own type parameter's constraint
         // names the instantiation (#10457's reader).
+        //
+        // fix #10800 (§27.6 / §14.2 / §11.1 / §11.2, v0.363): this
+        // fallback is REACHABLE WITHOUT A CALL CONTEXT. §27.6 (v0.363): the
+        // receiver-qualified reference forms "the member resolved on the
+        // value exactly as the call `v.Scaled()` is" (§26.5) — so a
+        // reference and a call over the same receiver resolve the SAME
+        // member, at the SAME instantiation. A reference formation is not a
+        // call: there is no call site to read a bound from, and a reference
+        // formed inside ANOTHER call's arguments has a call site whose
+        // callee is a DIFFERENT symbol — so the fallback was unreachable
+        // from either formation and the reference fell back to the shared
+        // pick (`findInterfaceImpl`), which reads the receiver's FIRST
+        // instantiation's witness (§11.1 / §11.2 give each instantiation its
+        // own obligation and its own witness).
+        //
+        // MEASURED on r30-c1 (issue #10800's own repro): with
+        // `where E: IA<string>` over `record R: IA<Item>, IA<string>`, the
+        // call `e.Get("abcd")` printed 403 (§11.2's `IA<string>` witness)
+        // while the reference `var f := e.Get; f("abcd")` — and the
+        // reference formed inside a call's arguments, `Apply(e.Get, "abcd")`
+        // — printed 3 (the `IA<Item>` witness reading the string as an
+        // `Item`).
         args = boundIfaceInstArgs10457(recvTy, ms->parent);
     }
     if (args.empty()) return nullptr;

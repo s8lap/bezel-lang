@@ -9982,6 +9982,62 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
     auto vtSlotIt = vtableSlot_.find(ms);
     bool dynamicDispatch = instMethod &&
         (ifaceIt != ifaceMethodIndex_.end() || vtSlotIt != vtableSlot_.end());
+    // fix #10800 (§27.6 / §14.2 / §11.1 / §11.2, v0.363): the interface
+    // INSTANTIATION this reference's member is read at.
+    //
+    // §27.6 (v0.363): the receiver-qualified reference forms "the member
+    // resolved on the value exactly as the call `v.Scaled()` is" (§26.5) — so
+    // a reference and a call over the same receiver resolve the SAME member,
+    // at the SAME instantiation. §14.2 (v0.363): a member of a type
+    // parameter's surface is read at the BOUND that establishes it
+    // (`where E: IA<string>` reads `IA<string>.Get`), and §11.1 / §11.2
+    // (v0.363): "A generic interface may be listed at two or more
+    // instantiations … §11.2's matching rule is applied once per obligation,
+    // each under its own instantiation's substitution" — so each
+    // instantiation has its OWN itab and its OWN witness.
+    //
+    // The instantiation is the receiver's own interface type where the
+    // receiver is typed at one (`var b: IA<string>` — the #2766 arm's source),
+    // and otherwise the receiver's type parameter's CONSTRAINT (#10457's
+    // reader — the SAME reader the CALL path uses, `bindBoundReceiverIface-
+    // Inst10079`).
+    //
+    // MEASURED on r30-c1 (issue #10800's own repro): the thunk dispatched
+    // through the SHARED `td$IA` itab, whose slot holds the FIRST
+    // instantiation's witness — the reference over a class receiver bound at
+    // `IA<string>` printed 3 (the `IA<Item>` witness) where the CALL of the
+    // same shape printed 403. And the reference over an interface-typed
+    // receiver (`var b: IA<string> := new R(3); var f := b.Get;`) printed 3
+    // too, while the CALL of the same shape printed 403.
+    std::vector<const sema::TypeRef*> mrefIfaceArgs;
+    if (!origFn && dynamicDispatch && instMethod && !extRef && ms->parent &&
+        ms->parent->kind == ast::TypeDeclKind::Interface && recvStaticTy) {
+        // The receiver's own type, read under the ACTIVE substitution: the
+        // receiver's arguments are spelled in the CALLER's scope (`IA<U>`
+        // inside `D<U>`), and the itab key names the CONCRETE instantiation
+        // (`IA<string>`) — the CALL path's own reading (`emitMethodCall`'s
+        // `substituteTypeRefLocal(rt, genericSubstSemaTy_)`).
+        const sema::TypeRef* selTy = recvStaticTy;
+        if (!genericSubstSemaTy_.empty())
+            selTy = substituteTypeRefLocal(selTy, genericSubstSemaTy_);
+        if (selTy && selTy->kind == sema::TypeRef::Kind::Named &&
+            selTy->declaration == ms->parent &&
+            selTy->genericArgs.size() == ms->parent->genericParams.size())
+            mrefIfaceArgs.assign(selTy->genericArgs.begin(),
+                                 selTy->genericArgs.end());
+        else {
+            // The receiver's type parameter's CONSTRAINT (#10457's reader) —
+            // the SAME reader the CALL path uses. Its arguments are written
+            // in the ENCLOSING declaration's scope (§14.2), so they are read
+            // THERE: the bound's own type parameters bind to their concrete
+            // arguments under the active substitution, exactly as
+            // `bindBoundReceiverIfaceInst10079` reads them.
+            for (const sema::TypeRef* a :
+                 boundIfaceInstArgs10457(recvStaticTy, ms->parent))
+                mrefIfaceArgs.push_back(
+                    substituteTypeRefLocal(a, genericSubstSemaTy_));
+        }
+    }
     llvm::FunctionType* methTy =
         origFn ? origFn->getFunctionType() : methodFnType(ms);
     if (!methTy) return nullptr;
@@ -10027,10 +10083,22 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
     // `ps->declType` AST node carries the bare name `T`). Both feed
     // `isBareTypeParamRef`, which is the same predicate every other generic-
     // substitution site uses, so the substitution shape is uniform.
+    // fix #10800 (§27.6 / §14.2, v0.363): the INSTANTIATION the substitution
+    // reads is the reference's OWN — the receiver's interface type where the
+    // receiver is typed at one, and otherwise the receiver's type parameter's
+    // CONSTRAINT (`where E: IA<string>`). The bound case is the one the
+    // #2766 arm could not serve: the receiver's static type there is the bare
+    // type parameter `E`, so the thunk advertised the ERASED ABI
+    // (`i32 (ptr, i32)`) and forwarded the reference's argument TRUNCATED to
+    // 32 bits — the very defect #2766 fixed for the interface-typed
+    // receiver.
+    const std::vector<const sema::TypeRef*>* const ifaceArgs =
+        (ms->parent && !mrefIfaceArgs.empty() &&
+         mrefIfaceArgs.size() == ms->parent->genericParams.size())
+            ? &mrefIfaceArgs
+            : nullptr;
     if (!origFn && dynamicDispatch && instMethod && !extRef && recvStaticTy &&
-        ms->parent && recvStaticTy->kind == sema::TypeRef::Kind::Named &&
-        recvStaticTy->declaration == ms->parent &&
-        recvStaticTy->genericArgs.size() == ms->parent->genericParams.size()) {
+        ms->parent && ifaceArgs) {
         // Map type-param name -> generic-args index. Linear scan over a small
         // list (stdlib interfaces: 1-2 entries; no realistic size limit for
         // user interfaces, but the position-by-name lookup is still cheap).
@@ -10072,9 +10140,9 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
             if (pname.empty()) continue;
             int gi = findGenericArgIdx(pname);
             if (gi < 0 ||
-                gi >= static_cast<int>(recvStaticTy->genericArgs.size()))
+                gi >= static_cast<int>(ifaceArgs->size()))
                 continue;
-            sema::TypeRef* arg = recvStaticTy->genericArgs[gi];
+            const sema::TypeRef* arg = (*ifaceArgs)[gi];
             if (!arg) continue;
             llvm::Type* nt = lowerTypeRef(arg);
             if (!nt || nt == newParamTys[i + 1]) continue;
@@ -10095,8 +10163,8 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
                 if (isBareTypeParamRef(retRt)) {
                     int gi = findGenericArgIdx(retRt->headName());
                     if (gi >= 0 &&
-                        gi < static_cast<int>(recvStaticTy->genericArgs.size())) {
-                        if (sema::TypeRef* arg = recvStaticTy->genericArgs[gi]) {
+                        gi < static_cast<int>(ifaceArgs->size())) {
+                        if (const sema::TypeRef* arg = (*ifaceArgs)[gi]) {
                             if (llvm::Type* nt = lowerTypeRef(arg)) {
                                 if (nt != newRetTy) newRetTy = nt;
                             }
@@ -10435,8 +10503,21 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
         primRecvTy ? primRecvTy->primitive : sema::PrimitiveType::None;
     const std::string thunkRecvVb =
         vbRecvTy ? std::string(valueBuiltinName(vbRecvTy)) : std::string();
+    // fix #10800 (§27.6 / §11.1 / §11.2, v0.363): the interface
+    // INSTANTIATION the reference's member is read at is part of the thunk's
+    // identity — the thunk's BODY selects that instantiation's itab (each
+    // instantiation has its own witness, §11.1 / §11.2), so two references to
+    // the SAME interface member at TWO instantiations must not share one
+    // thunk. The LLVM signature alone does not separate them (`IA<int>.Get`
+    // and `IA<char>.Get` are both `i32` at the ABI). The discriminator is the
+    // itab key's name — the SAME name the class's itmap is keyed by
+    // (`ifaceInstItabKeyName`).
+    const std::string thunkIfaceInst =
+        (!mrefIfaceArgs.empty() && ifaceInstArgsConcrete(mrefIfaceArgs))
+            ? ifaceInstItabKeyName(ms->parent, mrefIfaceArgs)
+            : std::string();
     if (auto cit = methodThunks_.find(
-            {ms, extRef, thunkSig, thunkRecvPrim, thunkRecvVb});
+            {ms, extRef, thunkSig, thunkRecvPrim, thunkRecvVb, thunkIfaceInst});
         cit != methodThunks_.end())
         return buildMethodClosureCell(cit->second, instMethod, receiverVal, kind);
 
@@ -10887,10 +10968,44 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
                 llvm::Value* itmapPtr = builder_.CreateLoad(
                     ptrTy(),
                     builder_.CreateGEP(ptrTy(), vptr, {builder_.getInt32(1)}));
-                auto* lookupFn = declareC("bz_itable_lookup", ptrTy(),
-                                          {ptrTy(), ptrTy()});
-                llvm::Value* itab = builder_.CreateCall(
-                    lookupFn, {itmapPtr, descIt->second}, "thunk.itab");
+                // fix #10800 (§27.6 / §14.2 / §11.1 / §11.2, v0.363): the
+                // INSTANTIATION's itab, not the shared one. §11.1: "A generic
+                // interface may be listed at two or more instantiations …
+                // §11.2's matching rule is applied once per obligation, each
+                // under its own instantiation's substitution" — so each
+                // instantiation has its OWN witness, in its OWN itab, and the
+                // SHARED `td$I` entry holds only the FIRST one's. The CALL
+                // selects the instantiation's itab (the #5115 / #10112 /
+                // #10457 arm in `emitMethodCall`), and §27.6 requires the
+                // REFERENCE to resolve "the member resolved on the value
+                // exactly as the call `v.Scaled()` is" — so the reference
+                // selects the same one.
+                //
+                // `bz_itable_lookup_inst` falls back to the shared entry when
+                // the runtime type does not list the interface at that
+                // instantiation, so a receiver that does not is unaffected.
+                llvm::GlobalVariable* instTd = nullptr;
+                if (!mrefIfaceArgs.empty() &&
+                    ifaceInstArgsConcrete(mrefIfaceArgs))
+                    instTd = ifaceInstItabKey(ms->parent, mrefIfaceArgs);
+                llvm::Value* itab = nullptr;
+                if (instTd) {
+                    auto* instLookupFn = declareC("bz_itable_lookup_inst",
+                                                  ptrTy(),
+                                                  {ptrTy(), ptrTy(), ptrTy()});
+                    itab = builder_.CreateCall(
+                        llvm::FunctionType::get(ptrTy(),
+                                                {ptrTy(), ptrTy(), ptrTy()},
+                                                false),
+                        instLookupFn,
+                        {itmapPtr, instTd, descIt->second},
+                        "thunk.itab");
+                } else {
+                    auto* lookupFn = declareC("bz_itable_lookup", ptrTy(),
+                                              {ptrTy(), ptrTy()});
+                    itab = builder_.CreateCall(
+                        lookupFn, {itmapPtr, descIt->second}, "thunk.itab");
+                }
                 dynFnPtr = builder_.CreateLoad(
                     ptrTy(),
                     builder_.CreateGEP(
@@ -10983,7 +11098,8 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
 
     // #1170 / §24: cache the thunk so subsequent references to this method
     // (e.g. the `-=` matching an earlier `+=`) reuse the SAME fn pointer.
-    methodThunks_[{ms, extRef, thunkSig, thunkRecvPrim, thunkRecvVb}] = thunk;
+    methodThunks_[{ms, extRef, thunkSig, thunkRecvPrim, thunkRecvVb,
+                    thunkIfaceInst}] = thunk;
 
     return buildMethodClosureCell(thunk, instMethod, receiverVal, kind);
 }

@@ -3092,8 +3092,17 @@ private:
     // inherited the placeholder's thunk. The EMPTY string is the key of every
     // receiver that is NEITHER a primitive nor a value-builtin, whose thunks
     // are unchanged.
+    // fix #10800 (§27.6 / §14.2 / §11.1 / §11.2, v0.363): the INTERFACE
+    // INSTANTIATION the reference's member is read at is part of the key too.
+    // The thunk's BODY selects that instantiation's itab (each instantiation
+    // has its own witness, §11.1 / §11.2), so two references to the SAME
+    // interface member at TWO instantiations must not share one thunk — and
+    // the LLVM signature alone does not separate them (`IA<int>.Get` and
+    // `IA<char>.Get` are both `i32` at the ABI). The EMPTY string is the key
+    // of every reference that names no instantiation, whose thunks are
+    // unchanged.
     std::map<std::tuple<sema::MethodSymbol*, bool, llvm::FunctionType*,
-                        sema::PrimitiveType, std::string>,
+                        sema::PrimitiveType, std::string, std::string>,
              llvm::Function*> methodThunks_;
     // §27.6 (v0.184, #1758): cached thunk per primitive-intrinsic static method
     // reference, keyed by (primitive kind, member name). A primitive intrinsic
