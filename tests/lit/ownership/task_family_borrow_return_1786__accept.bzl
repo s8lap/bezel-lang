@@ -27,15 +27,18 @@ class Svc
   private _c: Conn;
   public constructor(c: Conn) _c := c; end constructor;
 
-  // A fresh async task producer used as a forward source below.
-  public async method Produce(): Task<Conn> return _c; end Produce;
+  // A fresh async task producer used as a forward source below. (#10835,
+  // §30.5 *No fourth kind*, v0.363: the async body returns a FRESH owned
+  // value — `return _c;`, a borrow of the field, is rejected at a
+  // trivial-dispose class as at any other.)
+  public async method Produce(): Task<Conn> return new Conn(); end Produce;
 
   // ADMIT: forward a task-returning call (non-`async` body).
   public method Forward(): Task<Conn> return Produce(); end Forward;
 
   // ADMIT: an `async` body — the return expression is the awaited value (a
   // Conn), not a task; the async state machine is its own fresh frame.
-  public async method AsyncBody(): Task<Conn> return _c; end AsyncBody;
+  public async method AsyncBody(): Task<Conn> return new Conn(); end AsyncBody;
 
   // ADMIT: `null` on a nullable `Task`-family return.
   public method Maybe(): Task<Conn>? return null; end Maybe;

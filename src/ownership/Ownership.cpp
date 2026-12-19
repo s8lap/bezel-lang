@@ -21455,8 +21455,22 @@ bool isAsyncPatternAClassResultType(const sema::TypeRef* rt,
     if (rt->genericArgs.empty() || !rt->genericArgs.front())
         return false;  // plain `Task` (unit) — no result to classify
     const sema::TypeRef* arg = rt->genericArgs.front();
-    // User class with a disposal obligation — the primary arm.
+    // fix #10835 (§30.5 *No fourth kind*, §28.9, v0.363): EVERY user class
+    // T is gated, the trivial-dispose class included. The rule reads "a
+    // compile error at the return site, for a trivial-dispose class as for
+    // any other (the kinds are read off the operand's ownership state,
+    // §28.3, not off the class's disposal ceremony, K1.6)", which reverses
+    // the Round-2 carve recorded above (it predates the sentence, #5704). A
+    // trivial-dispose class still has a task teardown that frees it (kind
+    // 1: codegen's Pattern A result disposer), so a borrowed operand
+    // admitted here was freed under its owner (MEASURED: `GB(x: Box):
+    // Task<Box>` returning `x`, `Box` holding only a `string` field, a
+    // heap-use-after-free at the caller's next read of its `b`). The
+    // non-trivial arm is the same verdict and stays as written.
     if (common::isNonTrivialDisposeClass(arg, ctx)) return true;
+    if (arg->kind == sema::TypeRef::Kind::Named && arg->declaration &&
+        arg->declaration->kind == ast::TypeDeclKind::Class)
+        return true;
     // narrow #5723 (§30.5 *No fourth kind*, v0.338): the rule reads
     // "`Task<T>` for class or interface T". An interface T has no destructor of
     // its own to classify, and the kinds are read off the operand's ownership
