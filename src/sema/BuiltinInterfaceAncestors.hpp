@@ -179,6 +179,43 @@ inline TypeRef* nullableFormRefOf(SemaContext& ctx, const TypeRef* t) {
     return n;
 }
 
+// fix #10790 (stdlib §4.14, v0.363): is this element type DEFINITELY
+// value-typed?
+//
+// THE RULE. stdlib §4.14 gives `OwningBuffer<T>` TWO presentations, selected
+// by T's category: the CLASS-typed one —
+//   `public class OwningBuffer<T>: IEnumerable<T?>            // class T only`
+// — and the VALUE-typed one —
+//   `public class OwningBuffer<T>                              // no IEnumerable conformance`
+// — and the section says so in prose: "The two presentations are different
+// specializations of the same generic class. The compiler resolves T's
+// category at instantiation and emits the appropriate slot semantics."
+// So the `IEnumerable<T?>` conformance belongs to the CLASS-typed presentation
+// ALONE.
+//
+// THE ANSWER IS CONSERVATIVE. True only for the shapes that are DEFINITELY
+// value types (a non-string primitive, or a user record / enum / choice);
+// every other shape (a class, an interface, `string`, a built-in head, a type
+// parameter, an unresolved name) answers false, so no program the base
+// accepted is newly refused on an uncertain read.
+//
+// ONE IMPLEMENTATION OF THE RULE. The §5 LINQ `Count()` arm
+// (`OwningBuffer<T>.Count()` — src/sema/ExprTypecheck_Calls.cpp, #6128) reads
+// the SAME predicate, so the §4.14 presentation split cannot be answered two
+// ways: the value-typed buffer neither conforms to `IEnumerable` nor admits
+// the LINQ operator that needs it.
+inline bool isDefinitelyValueTypedElement(const TypeRef* el) {
+    if (!el) return false;
+    if (el->kind == TypeRef::Kind::Primitive)
+        return el->primitive != PrimitiveType::String;
+    if (el->kind == TypeRef::Kind::Named && el->declaration) {
+        auto k = el->declaration->kind;
+        return k == ast::TypeDeclKind::Record ||
+               k == ast::TypeDeclKind::Enum || k == ast::TypeDeclKind::Choice;
+    }
+    return false;
+}
+
 inline std::vector<const TypeRef*> builtinInterfaceAncestors(
     SemaContext& ctx, std::string_view name,
     const std::vector<TypeRef*>& genericArgs,
@@ -342,14 +379,40 @@ inline std::vector<const TypeRef*> builtinInterfaceAncestors(
         // assignment is REJECTed, rather than the variant search's
         // conservative-accept fallback.
         ancestors.push_back(makeBuiltin("ISharedEvent", {T}));
-    else if (name == "OwningBuffer")
+    else if (name == "OwningBuffer") {
         // fix #10723 (spec §14.2 *Interface conformance* rule 1, stdlib
         // §4.14, v0.362): `public class OwningBuffer<T>: IEnumerable<T?>`
         // (stdlib §4.14) — the element is the NULLABLE form of the buffer's
         // own type parameter (§7.1), so `OwningBuffer<int>` conforms to
         // `IEnumerable<int?>` and to no other instantiation of that head.
-        ancestors.push_back(makeBuiltin("IEnumerable", {nullableFormRefOf(ctx, T)}));
-    else if (name == "OwningSlotMap") {
+        //
+        // fix #10790 (spec §14.2 *Interface conformance* rule 1, stdlib §4.14,
+        // v0.363): THAT CONFORMANCE IS THE CLASS-TYPED PRESENTATION'S ONLY.
+        // stdlib §4.14 declares the buffer TWICE — the class-typed form
+        // (`public class OwningBuffer<T>: IEnumerable<T?>            // class
+        // T only`) and the value-typed form (`public class OwningBuffer<T>
+        //                              // no IEnumerable conformance`) —
+        // and the row published `IEnumerable<T?>` for EVERY T, so a
+        // VALUE-typed buffer was ADMITTED at an `IEnumerable<int?>` target: a
+        // §5.1 conversion the standard library declares does not exist.
+        //
+        // MEASURED on the base (r30-c1): `using var e: IEnumerable<int?> :=
+        // new OwningBuffer<int>(2);` compiled with NO diagnostic, and the
+        // program then died with an AddressSanitizer heap-buffer-overflow in
+        // the enumerator (`bz$arrenum$f8$Current` — the interface view
+        // strides nullable slots over the value-typed buffer's plain slots).
+        //
+        // The split is read from the ELEMENT's own category
+        // (`isDefinitelyValueTypedElement` — the §4.14 presentation split, the
+        // same predicate the §5 LINQ `Count()` arm reads), and it is
+        // CONSERVATIVE: an element whose category is not DEFINITELY
+        // value-typed (a class, an interface, a type parameter, an unresolved
+        // name) keeps the conformance, so no program the base accepted is
+        // newly refused on an uncertain read.
+        if (!isDefinitelyValueTypedElement(T))
+            ancestors.push_back(
+                makeBuiltin("IEnumerable", {nullableFormRefOf(ctx, T)}));
+    } else if (name == "OwningSlotMap") {
         // fix #10723 (spec §14.2 *Interface conformance* rule 1, stdlib
         // §4.21, v0.362): `public class OwningSlotMap<T>: IEnumerable<T>,
         // IOwningEnumerable<T> where T: class` (stdlib §4.21; stdlib §4.13 for

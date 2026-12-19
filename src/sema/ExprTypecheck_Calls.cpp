@@ -10,6 +10,7 @@
 #include "common/AwaitScan.hpp"  // forEachSyncSubExpr — the chain-continuation transfer scan (#6070)
 #include "common/BuiltinRegistry.hpp"  // isArrayBackedCollectionName/isDictionaryName/isLinkedListName (#2465)
 #include "common/OwnershipFacts.hpp"  // isBorrowBearingRecordOrSpan (§30.1, #1595)
+#include "sema/BuiltinInterfaceAncestors.hpp"  // fix #10790: the §4.14 presentation split
 #include "sema/BuiltinValueTypes.hpp"  // isStdlibGuidType — §2.6's built-in Guid
 #include "sema/AgentSurface.hpp"  // fix #10244: the stdlib §2.14 agent surface — the §5.1 check at an agent call site
                                         // value record (fix #8237; shared with
@@ -2480,16 +2481,14 @@ static bool isCountOnlyCollection(std::string_view cn) {
 // interface, string, built-in head, type parameter, unresolved) is left to the
 // existing handling so no program the base accepted is newly rejected on an
 // uncertain read.
+//
+// fix #10790 (stdlib §4.14, v0.363): the §4.14 PRESENTATION SPLIT is now ONE
+// predicate — the §26.5 table's `OwningBuffer` row
+// (src/sema/BuiltinInterfaceAncestors.hpp) reads the same definition, so the
+// value-typed buffer's conformance to `IEnumerable` and its LINQ surface
+// cannot be answered two ways.
 static bool isDefinitelyValueTypedElem(const TypeRef* el) {
-    if (!el) return false;
-    if (el->kind == TypeRef::Kind::Primitive)
-        return el->primitive != PrimitiveType::String;
-    if (el->kind == TypeRef::Kind::Named && el->declaration) {
-        auto k = el->declaration->kind;
-        return k == ast::TypeDeclKind::Record ||
-               k == ast::TypeDeclKind::Enum || k == ast::TypeDeclKind::Choice;
-    }
-    return false;
+    return sema::isDefinitelyValueTypedElement(el);
 }
 
 // Simple (last-component) name of a Named TypeRef, or empty for non-Named.
