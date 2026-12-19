@@ -264,8 +264,19 @@ BEZEL_TEST(callee_owned_stack_return_wrap_3450,
 }
 
 // ---------------------------------------------------------------------------
-// (D) The `IOwningEnumerable<Item>` head at the SAME arm — the further cell.
-//   per §29.2 (owning desugaring), stdlib §4.11 / §4.13, §28.9
+// (D) The `IOwningEnumerable<Item>` head at the SAME arm — now REFUSED
+//     (#10789).
+//   per spec §5.1 / §14.2 rule 1, stdlib §4.11 (v0.363)
+//
+// This row pinned the RETURN coercion of a callee-owned `OwningStack<Item>`
+// to an `IOwningEnumerable<Item>` result. stdlib §4.11 declares
+// `public class OwningStack<T>: IReadOnlyCollection<T>,
+// IOwningCollectionLiteralTarget<OwningStack<T>, T>` — "The owning forms, like
+// the borrowing forms, conform to `IReadOnlyCollection<T>` only" — so the
+// conversion itself is a §5.1 error (#10723's fix, cee51c73b, refuses it) and
+// no legal program has this face: `return s.Drain();` is refused too (§28.3
+// *Returning a deferred-activation frame*). The row asserts the specific
+// refusal at the returned expression's own column.
 // ---------------------------------------------------------------------------
 BEZEL_TEST(callee_owned_stack_return_wrap_3450,
            callee_owned_stack_at_the_owning_head_does_not_fault_29_2) {
@@ -298,13 +309,17 @@ BEZEL_TEST(callee_owned_stack_return_wrap_3450,
         "end Main;";
     JitResult r = runAotChecked(src);
     BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(r));
-    // Pre-fix on 0c5ecd1 this cell SEGV'd on both compilers: the owning-head
-    // drain divert fired inside `wrapStackAsIEnumerator`, and the
-    // `freeCollectionSourceNow` that followed it freed the array the drain
-    // enumerator had just been handed.
-    BEZEL_EXPECT_TRUE(r.ran);
-    // stdlib §4.11 pop order: 2 then 1.
-    BEZEL_EXPECT_TRUE(has(r.stdoutText, "order=21"));
+    // The refusal is at `s` in `return s;` — line 1 (the program is one
+    // source line), the 1-based column of the returned expression.
+    const std::size_t at = src.find("return s;");
+    BEZEL_EXPECT_TRUE(at != std::string::npos);
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
+    const std::string needle =
+        ":1:" + std::to_string(at + 7 + 1) +
+        ": the returned value has a type that is not implicitly convertible "
+        "to the target type (§5.1)";
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, needle.c_str()));
 }
 
 // ---------------------------------------------------------------------------

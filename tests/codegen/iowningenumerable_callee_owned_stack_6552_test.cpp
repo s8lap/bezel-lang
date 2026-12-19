@@ -45,6 +45,26 @@
 // AFTER `Inner` returns, so the count observed is the count at the frame's own
 // scope end.
 
+// UPDATED FOR #10789 (stdlib §4.11, §4.13, spec §5.1 / §14.2 rule 1,
+// v0.363). This file's rows returned a callee-owned `OwningStack<Item>` AT an
+// `IOwningEnumerable<Item>` head. stdlib §4.11 declares
+// `public class OwningStack<T>: IReadOnlyCollection<T>,
+// IOwningCollectionLiteralTarget<OwningStack<T>, T>` and says "The owning
+// forms, like the borrowing forms, conform to `IReadOnlyCollection<T>` only",
+// so that conversion does not exist (§5.1 / §14.2 rule 1) and #10723's fix
+// (cee51c73b) refuses it. The rows pinned a silent acceptance. What they
+// MEASURE — the drain's pop order, the §28.11 cascade over the un-yielded
+// remainder, the §4.13 no-replay re-enumeration, the exactly-once count under
+// ASan/LSan — is kept, over the LEGAL owning path: the factory returns the
+// `owned OwningStack<Item>` itself and the caller binds the stack's own
+// `Drain()` view (stdlib §4.11 `public method Drain(): IOwningEnumerable<T>;`;
+// §4.13: every owning collection's `Drain()` "mints a fresh drain-view
+// frame"). A `return c.Drain();` from the factory is NOT that path: it is
+// refused (§28.3 *Returning a deferred-activation frame* — the view would
+// alias a scope-bound local). The un-yielded remainder is now paid by the
+// stack's own Dispose at the caller's scope end rather than by a frame that
+// owned the stack; the counts every row asserts are unchanged.
+//
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -61,8 +81,9 @@ using bezel::test::runAotChecked;
 namespace {
 
 // A class with a counting destructor, and a factory that returns a callee-OWNED
-// `OwningStack<Item>` at an `IOwningEnumerable<Item>` head — the §28.3 K3
-// transfer that leaves the frame as sole owner. `body` is what `Inner` does
+// `OwningStack<Item>` (an `owned` return, §28.3 K3); the caller drains it
+// through the stack's own `Drain()` view (#10789: the stack is not an
+// `IOwningEnumerable<Item>`, stdlib §4.11). `body` is what `Inner` does
 // with the bound value; `iters` how many elements the stack holds, so a
 // partial read leaves a measurable remainder.
 //
@@ -79,7 +100,7 @@ std::string program(const std::string& body, int iters) {
         "  destructor _n := _n + 1; end destructor; "
         "end Item; "
         "class C "
-        "  public static method Build(): IOwningEnumerable<Item> "
+        "  public static method Build(): owned OwningStack<Item> "
         "    var c := new OwningStack<Item>(); " + adds +
         "    return c; "
         "  end Build; "
@@ -93,11 +114,13 @@ std::string program(const std::string& body, int iters) {
         "end C;";
 }
 
-// `using var d := C.Build();` is the §28.3 scope-bound discharge. The body is
-// what the loop does with each yield; an empty body is the never-iterated
-// case, which is the shape #6552 reports.
+// `using var s := C.Build();` is the §28.3 scope-bound discharge of the stack,
+// and `d` its `Drain()` view (stdlib §4.11 / §4.13). The body is what the loop
+// does with each yield; an empty body is the never-iterated case, which is
+// the shape #6552 reports.
 std::string binding(const std::string& body) {
-    return "using var d := C.Build(); " + body + " return 0;";
+    return "using var s := C.Build(); using var d := s.Drain(); " + body +
+           " return 0;";
 }
 
 // Run under generated-code ASan/LSan. Returns the program's stdout, or a
@@ -197,12 +220,13 @@ BEZEL_TEST(iowningenumerable_callee_owned_stack_6552,
         "  public static method Inner(): int "
         "    var k := 0; "
         "    while k < 200 do "
-        "      using var d := C.Build(); "
+        "      using var s := C.Build(); "
+        "      using var d := s.Drain(); "
         "      k := k + 1; "
         "    end while; "
         "    return 0; "
         "  end Inner; "
-        "  public static method Build(): IOwningEnumerable<Item> "
+        "  public static method Build(): owned OwningStack<Item> "
         "    var c := new OwningStack<Item>(); "
         "    c.Push(move (new Item())); c.Push(move (new Item())); "
         "    c.Push(move (new Item())); "
@@ -241,15 +265,15 @@ BEZEL_TEST(iowningenumerable_callee_owned_stack_6552,
         "  destructor _n := _n + 1; end destructor; "
         "end Item; "
         "class C "
-        "  public static method Build(): IOwningEnumerable<Item> "
+        "  public static method Build(): owned OwningStack<Item> "
         "    var c := new OwningStack<Item>(); "
         "    c.Push(move (new Item(1))); c.Push(move (new Item(2))); "
         "    c.Push(move (new Item(3))); "
         "    return c; "
         "  end Build; "
         "  public static method Inner(): int "
-        "    using var d := C.Build(); "
-        "    for var e in d do "
+        "    using var s := C.Build(); "
+        "    for var e in s.Drain() do "
         "      using var u := move e; "
         "      Console.WriteLine(u.V); "
         "    end; "

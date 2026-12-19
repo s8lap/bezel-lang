@@ -110,6 +110,26 @@
 // and LeakSanitizer, so `r.ran` is simultaneously a no-UAF and a no-leak
 // assertion; the exit code carries the ownership observable.
 
+// UPDATED FOR #10789 (stdlib §4.7, §4.13, spec §5.1 / §14.2 rule 1, §28.6,
+// v0.363). Every face above read an `OwningLinkedList<Item>` AT an
+// `IOwningEnumerable<Item>` head. stdlib §4.7 declares
+// `public class OwningLinkedList<T>: IOwningCollection<T>,
+// IOwningCollectionLiteralTarget<OwningLinkedList<T>, T> where T: class`, and
+// §4.2's `IOwningCollection<T>: IReadOnlyCollection<T>, IDisposable` does not
+// reach `IOwningEnumerable<T>`: the conversion does not exist (§5.1 / §14.2
+// rule 1), #10723's fix (cee51c73b) refuses it, and these rows pinned a silent
+// acceptance. Per row:
+//   (A)(B)(C)(E) keep their DRAIN oracles (order, remainder, no replay, no
+//       double dispose under ASan/LSan) over the LEGAL path — the field is
+//       exposed at its own type and drained with the list's own `Drain()`
+//       (stdlib §4.7, §4.13). The stored-view property cannot carry the drain
+//       instead: `get => _l.Drain()` is §28.6's A4 error.
+//   (D) is unchanged; it went red only because the shared prelude declared the
+//       now-refused `IOwningEnumerable` property.
+//   (F)(G) pinned a COERCION FACE (argument, local-decl) of the refused
+//       conversion itself, so no legal program keeps their point: each now
+//       asserts the specific §5.1 refusal at the real location.
+//
 #include <string>
 
 #include "support/aot_support.hpp"
@@ -126,8 +146,28 @@ bool has(const std::string& hay, const char* needle) {
     return hay.find(needle) != std::string::npos;
 }
 
-// The §28.6 stored-view face over an owning-LINKED-LIST field, exposed at both
-// enumerable heads, with a window onto the field's residual count.
+// #10789: the specific §5.1 refusal #10723's fix reports for a built-in class
+// at a declaration-less built-in interface it does not conform to, at its REAL
+// location. Every program here is one source line, so the location is line 1
+// and the 1-based column of the converted expression — `anchor`'s first
+// occurrence in `src`, plus `offset` characters into it.
+void expectRefusedAt(const JitResult& r, const std::string& src,
+                     const std::string& anchor, std::size_t offset,
+                     const std::string& what) {
+    const std::size_t at = src.find(anchor);
+    BEZEL_EXPECT_TRUE(at != std::string::npos);
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
+    const std::string needle =
+        ":1:" + std::to_string(at + offset + 1) + ": " + what +
+        " has a type that is not implicitly convertible to the target type "
+        "(§5.1)";
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, needle.c_str()));
+}
+
+// The §28.6 stored-view face over an owning-LINKED-LIST field, exposed at its
+// own type (drained with its own `Drain()`, #10789) and at the borrowing
+// head, with a window onto the field's residual count.
 // (Never put a C++ `//` comment inside these literals: it is lexed as Bezel
 // source and comments out the rest of the program. Bezel's own comment forms
 // are `//`, `/* ... */` and `///` -- spec §1.5, which is exhaustive.)
@@ -145,7 +185,7 @@ const char* const kPrelude =
     "    _l.AddLast(new Item(10)); "
     "    _l.AddLast(new Item(20)); "
     "  end constructor; "
-    "  public property Owning: IOwningEnumerable<Item> => _l; "
+    "  public property List: OwningLinkedList<Item> => _l; "
     "  public property Borrowing: IEnumerable<Item> => _l; "
     "  public property Remaining: int => _l.Count; "
     "end C; ";
@@ -165,7 +205,7 @@ BEZEL_TEST(iowningenumerable_linkedlist_drain_3461,
         "  public static method Run(): int "
         "    using var c := new C(); "
         "    var order := 0; "
-        "    for var x in c.Owning do "
+        "    for var x in c.List.Drain() do "
         "      using var y := owned x; "
         "      order := order * 100 + y.V; "
         "    end for; "
@@ -203,7 +243,7 @@ BEZEL_TEST(iowningenumerable_linkedlist_drain_3461,
         "  public static method Run(): int "
         "    using var c := new C(); "
         "    var total := 0; "
-        "    for var x in c.Owning do "
+        "    for var x in c.List.Drain() do "
         "      using var y := owned x; "
         "      total := total + y.V; "
         "      break; "
@@ -239,11 +279,11 @@ BEZEL_TEST(iowningenumerable_linkedlist_drain_3461,
         "  public static method Run(): int "
         "    using var c := new C(); "
         "    var total := 0; "
-        "    for var x in c.Owning do "
+        "    for var x in c.List.Drain() do "
         "      using var y := owned x; "
         "      total := total + y.V; "
         "    end for; "
-        "    for var z in c.Owning do "
+        "    for var z in c.List.Drain() do "
         "      using var w := owned z; "
         "      total := total + w.V; "
         "    end for; "
@@ -296,7 +336,10 @@ BEZEL_TEST(iowningenumerable_linkedlist_drain_3461,
 
 // ---------------------------------------------------------------------------
 // (E) Both families at owning heads in ONE program — the machinery-key row.
-//   per stdlib §4.5 / §4.7 / §4.13, §29.1
+//   per stdlib §4.5 / §4.7 / §4.13, §29.1. Since #10789 both families are
+//   drained through their own `Drain()` (the list is not an
+//   `IOwningEnumerable<Item>`, stdlib §4.7, v0.363), so the two drain frames
+//   are still minted in one program and must still not share machinery.
 // ---------------------------------------------------------------------------
 BEZEL_TEST(iowningenumerable_linkedlist_drain_3461,
            linked_list_and_array_owning_views_coexist_4_13) {
@@ -317,20 +360,20 @@ BEZEL_TEST(iowningenumerable_linkedlist_drain_3461,
         "    _a.Add(new Item(3)); "
         "    _a.Add(new Item(4)); "
         "  end constructor; "
-        "  public property ListView: IOwningEnumerable<Item> => _l; "
-        "  public property ArrView: IOwningEnumerable<Item> => _a; "
+        "  public property ListView: OwningLinkedList<Item> => _l; "
+        "  public property ArrView: OwningArray<Item> => _a; "
         "  public property Left: int => _l.Count * 10 + _a.Count; "
         "end D; "
         "class Main "
         "  public static method Run(): int "
         "    using var d := new D(); "
         "    var lo := 0; "
-        "    for var x in d.ListView do "
+        "    for var x in d.ListView.Drain() do "
         "      using var y := owned x; "
         "      lo := lo * 10 + y.V; "
         "    end for; "
         "    var ao := 0; "
-        "    for var p in d.ArrView do "
+        "    for var p in d.ArrView.Drain() do "
         "      using var q := owned p; "
         "      ao := ao * 10 + q.V; "
         "    end for; "
@@ -349,14 +392,14 @@ BEZEL_TEST(iowningenumerable_linkedlist_drain_3461,
 }
 
 // ---------------------------------------------------------------------------
-// (F) The ARGUMENT-coercion face over the same stored view — anti-drift.
-//   per §29.2, stdlib §4.5 / §4.13
+// (F) The ARGUMENT-coercion face over the same field — now REFUSED (#10789).
+//   per spec §5.1 / §14.2 rule 1, stdlib §4.7 (v0.363)
 //
-// ⚠ `runAot`, deliberately: the wrapper FRAME minted for a stored-view read in
-// ARGUMENT position is claimed by nobody (24 B). Measured identical for the
-// `OwningArray` family on this same build, so it is a pre-existing
-// family-independent mint-vs-claim gap and is filed separately. The observable
-// here is the drain, which is what this fix changes.
+// This row pinned the argument coercion `Walk(c.Owning)` of an
+// `OwningLinkedList<Item>` to an `IOwningEnumerable<Item>` parameter. stdlib
+// §4.7 lists no interface reaching `IOwningEnumerable<T>`, so the conversion
+// itself is a §5.1 error; there is no legal program with this face. The row
+// asserts the specific refusal, at the argument's own column.
 // ---------------------------------------------------------------------------
 BEZEL_TEST(iowningenumerable_linkedlist_drain_3461,
            argument_face_over_the_stored_view_drains_too_29_2) {
@@ -373,7 +416,7 @@ BEZEL_TEST(iowningenumerable_linkedlist_drain_3461,
         "  end Walk; "
         "  public static method Run(): int "
         "    using var c := new C(); "
-        "    var o := Walk(c.Owning); "
+        "    var o := Walk(c.List); "
         "    Console.WriteLine($\"o={o} rem={c.Remaining}\"); "
         "    return 0; "
         "  end Run; "
@@ -381,22 +424,20 @@ BEZEL_TEST(iowningenumerable_linkedlist_drain_3461,
         "    return Run(); "
         "  end Main; "
         "end Main;";
-    JitResult r = runAot(src);
-    BEZEL_EXPECT_TRUE(r.ran);
-    // Pre-fix on 0c5ecd1 this face read the same borrowing wrap: `rem=3` and
-    // the same double dispose at the receiver's scope end.
-    BEZEL_EXPECT_TRUE(has(r.stdoutText, "o=51020 rem=0"));
-    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    expectRefusedAt(runAot(src), src, "Walk(c.List)", 5,
+                    "the argument `e` to call to `Walk`");
 }
 
 // ---------------------------------------------------------------------------
-// (G) The LOCAL-DECL coercion face — the fourth face, added on review.
-//   per §29.2 (the owning desugaring), stdlib §4.5 / §4.13, §28.3
+// (G) The LOCAL-DECL coercion face — now REFUSED (#10789).
+//   per spec §5.1 / §14.2 rule 1, stdlib §4.7 (v0.363)
 //
-// This is `LlvmBackend_Setup.cpp`'s local-decl arm, which routes a borrowed
-// LinkedList source through the same `wrapLinkedListAsIEnumerable` leaf. It was
-// repaired by the same one-line divert and was not claimed by the original
-// commit — the issue named only the stored-view property face.
+// This row pinned `using var e: IOwningEnumerable<Item> := lv;` over an
+// `OwningLinkedList<Item>` alias. stdlib §4.7 lists no interface reaching
+// `IOwningEnumerable<T>`, so the initializer's conversion is a §5.1 error and
+// no legal program keeps this face; the legal owning path is `lv.Drain()`
+// (stdlib §4.7, §4.13), which rows (A)-(C) measure. The row asserts the
+// specific refusal at the initializer's own column.
 // ---------------------------------------------------------------------------
 BEZEL_TEST(iowningenumerable_linkedlist_drain_3461,
            local_decl_face_over_a_linked_list_drains_too_29_2) {
@@ -427,10 +468,7 @@ BEZEL_TEST(iowningenumerable_linkedlist_drain_3461,
         "end Main;";
     JitResult r = runAotChecked(src);
     BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(r));
-    // Pre-fix on 0c5ecd1: `order=12 left=2` reaches stdout, then SIGSEGV in the
-    // local's own scope-end disposal pass over elements the loop discharged.
-    BEZEL_EXPECT_TRUE(r.ran);
-    BEZEL_EXPECT_TRUE(has(r.stdoutText, "order=12 left=0"));
-    BEZEL_EXPECT_FALSE(has(r.stdoutText, "left=2"));
-    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    expectRefusedAt(r, src,
+                    "using var e: IOwningEnumerable<Item> := lv;", 40,
+                    "the initializer for `e`");
 }

@@ -91,6 +91,24 @@
 //       bare-`this` property reads (`LlvmBackend_Assign.cpp:2301`). Same
 //       routing, same defect: 51020 on 1e3861a, 201005 with the fix.
 
+// UPDATED FOR #10789 (stdlib §4.11, §4.13, spec §5.1 / §14.2 rule 1, §28.6,
+// v0.363). The prelude's `Owning` property, (G)'s `OwningQueue` property and
+// (H)'s `S` property exposed an `OwningStack` / `OwningQueue` field AT an
+// `IOwningEnumerable<Item>` head. stdlib §4.11 declares both as
+// `: IReadOnlyCollection<T>, IOwningCollectionLiteralTarget<…>` and says "The
+// owning forms, like the borrowing forms, conform to `IReadOnlyCollection<T>`
+// only", so those conversions do not exist (§5.1 / §14.2 rule 1) and #10723's
+// fix (cee51c73b) refuses them; the rows pinned a silent acceptance. A getter
+// cannot carry the drain instead (`get => _s.Drain()` is §28.6's A4 error), so
+// the field is read at its OWN type and drained at the call site with the
+// collection's own `Drain()` (stdlib §4.11 `public method Drain():
+// IOwningEnumerable<T>;`, §4.13) — the pop order, the destructiveness, the
+// partial-drain remainder and the two-family order oracles are all kept.
+// (B)(C)(I) are unchanged: they went red only because the shared prelude
+// declared the refused property. (H)'s `OwningArray` half (stdlib §4.5 DOES
+// list `IOwningEnumerable<T>`) is drained the same way so both families take
+// the same `Drain()` lowering in one program.
+//
 #include <string>
 
 #include "support/aot_support.hpp"
@@ -111,8 +129,9 @@ bool has(const std::string& hay, const char* needle) {
     return hay.find(needle) != std::string::npos;
 }
 
-// The §28.6 stored-view face over an owning-stack field, exposed at both
-// enumerable heads and (for the cross-face row) at its own concrete type.
+// The §28.6 stored-view face over an owning-stack field, exposed at the
+// borrowing head and at its own concrete type (drained with its own
+// `Drain()` — #10789: the stack is not an `IOwningEnumerable<Item>`).
 // Pushed 5, 10, 20 — bottom to top per stdlib §4.11's literal convention, so
 // pop order is 20, 10, 5.
 const char* const kPrelude =
@@ -129,7 +148,6 @@ const char* const kPrelude =
     "    _s.Push(new Item(10)); "
     "    _s.Push(new Item(20)); "
     "  end constructor; "
-    "  public property Owning: IOwningEnumerable<Item> => _s; "
     "  public property Borrowing: IEnumerable<Item> => _s; "
     "  public property Raw: OwningStack<Item> => _s; "
     "  public property Remaining: int => _s.Count; "
@@ -151,7 +169,7 @@ BEZEL_TEST(stored_view_stack_order_3405,
         "  public static method Run(): int "
         "    using var c := new C(); "
         "    var order := 0; "
-        "    for var x in c.Owning do "
+        "    for var x in c.Raw.Drain() do "
         "      using var y := owned x; "
         "      order := order * 100 + y.V; "
         "    end for; "
@@ -373,7 +391,7 @@ BEZEL_TEST(stored_view_stack_order_3405,
         "  public static method Run(): int "
         "    using var c := new C(); "
         "    var order := 0; "
-        "    for var x in c.Owning do "
+        "    for var x in c.Raw.Drain() do "
         "      using var y := owned x; "
         "      order := order * 100 + y.V; "
         "      break; "
@@ -425,14 +443,14 @@ BEZEL_TEST(stored_view_stack_order_3405,
         "    _q.Enqueue(new Item(10)); "
         "    _q.Enqueue(new Item(20)); "
         "  end constructor; "
-        "  public property Owning: IOwningEnumerable<Item> => _q; "
+        "  public property Raw: OwningQueue<Item> => _q; "
         "  public property Remaining: int => _q.Count; "
         "end C; "
         "class Main "
         "  public static method Run(): int "
         "    using var c := new C(); "
         "    var order := 0; "
-        "    for var x in c.Owning do "
+        "    for var x in c.Raw.Drain() do "
         "      using var y := owned x; "
         "      order := order * 100 + y.V; "
         "    end for; "
@@ -474,6 +492,13 @@ BEZEL_TEST(stored_view_stack_order_3405,
 // Both builds drain both collections (srem=0 arem=0), so the failure mode is
 // a SILENT wrong order, never a crash or a leak — nothing but an
 // order assertion over two families in one program can catch it.
+//
+// #10789: those two measurements were taken on the STORED-VIEW shape
+// (`S: IOwningEnumerable<Item> => _s`), which stdlib §4.11 (v0.363) makes a
+// §5.1 error. The row now drains both fields through their own `Drain()`,
+// so it guards the SAME order oracle over the `Drain()` lowering — the one
+// path a legal program has to a LIFO and a forward drain in one compilation
+// unit. The `lifo$` key measurement above was not repeated on this shape.
 //   per stdlib §4.11 "Iteration order" (both halves of the sentence at once),
 //   §4.5 / §4.13
 // ---------------------------------------------------------------------------
@@ -498,8 +523,8 @@ BEZEL_TEST(stored_view_stack_order_3405,
         "    _a.Add(new Item(10)); "
         "    _a.Add(new Item(20)); "
         "  end constructor; "
-        "  public property S: IOwningEnumerable<Item> => _s; "
-        "  public property A: IOwningEnumerable<Item> => _a; "
+        "  public property S: OwningStack<Item> => _s; "
+        "  public property A: OwningArray<Item> => _a; "
         "  public property SRem: int => _s.Count; "
         "  public property ARem: int => _a.Count; "
         "end C; "
@@ -507,12 +532,12 @@ BEZEL_TEST(stored_view_stack_order_3405,
         "  public static method Run(): int "
         "    using var c := new C(); "
         "    var s := 0; "
-        "    for var x in c.S do "
+        "    for var x in c.S.Drain() do "
         "      using var y := owned x; "
         "      s := s * 100 + y.V; "
         "    end for; "
         "    var a := 0; "
-        "    for var p in c.A do "
+        "    for var p in c.A.Drain() do "
         "      using var q := owned p; "
         "      a := a * 100 + q.V; "
         "    end for; "

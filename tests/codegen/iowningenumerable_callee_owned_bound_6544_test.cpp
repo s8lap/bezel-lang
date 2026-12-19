@@ -54,12 +54,32 @@
 using bezel::test::runAot;
 using bezel::test::runAotChecked;
 
+// UPDATED FOR #10789 (stdlib §4.7, §4.13, spec §5.1 / §14.2 rule 1, v0.363).
+// The LIST-TWIN rows returned a callee-owned `OwningLinkedList<Item>` AT an
+// `IOwningEnumerable<Item>` head. stdlib §4.7 declares
+// `public class OwningLinkedList<T>: IOwningCollection<T>,
+// IOwningCollectionLiteralTarget<OwningLinkedList<T>, T> where T: class`, and
+// §4.2's `IOwningCollection<T>: IReadOnlyCollection<T>, IDisposable` does not
+// reach `IOwningEnumerable<T>` — so that conversion does not exist (§5.1 /
+// §14.2 rule 1) and #10723's fix (cee51c73b) refuses it; the list twins pinned
+// a silent acceptance. The ARRAY rows are untouched: stdlib §4.5 declares
+// `OwningArray<T>: IOwningList<T>, IOwningEnumerable<T>, …`.
+// What the list twins MEASURE — the §28.11 cascade over the un-yielded
+// remainder, head-to-tail drain order, the exactly-once count under ASan/LSan
+// — is kept over the LEGAL owning path: the factory returns the
+// `owned OwningLinkedList<Item>` and the caller binds the list's own
+// `Drain()` view (stdlib §4.7 `public method Drain(): IOwningEnumerable<T>;`,
+// §4.13). `return c.Drain();` from the factory is refused (§28.3 *Returning a
+// deferred-activation frame*), so it is not that path. The remainder is now
+// paid by the list's own Dispose; every count asserted is unchanged.
+
 namespace {
 
 // A class with a counting destructor, and a factory that returns a callee-OWNED
 // owning collection at an `IOwningEnumerable<Item>` head — the §28.3 K3
-// transfer that leaves the frame as sole owner. `family` selects the twin
-// (OwningArray / OwningLinkedList); the two must agree.
+// transfer that leaves the frame as sole owner. `family` selects the twin;
+// since #10789 only `OwningArray` (stdlib §4.5) is passed — the list twin
+// uses `listProgram` below — and the two must still agree.
 //
 // `body` is what `Inner` does with the bound value. `iters` how many elements
 // the collection holds, so a partial read leaves a measurable remainder.
@@ -93,6 +113,39 @@ std::string program(const std::string& family, const std::string& body,
 // case, which is the shape #6544 reports.
 std::string binding(const std::string& body) {
     return "using var d := C.Build(); " + body + " return 0;";
+}
+
+// #10789: the LIST twin's program. The factory returns the collection itself
+// (an `owned` return, §28.3 K3) and `listBinding` drains it through its own
+// `Drain()` view — an `OwningLinkedList<Item>` is not an
+// `IOwningEnumerable<Item>` (stdlib §4.7, v0.363).
+std::string listProgram(const std::string& body, int iters) {
+    std::string adds;
+    for (int i = 0; i < iters; ++i) adds += "c.Add(move (new Item())); ";
+    return
+        "module M; import System.Console; "
+        "class Item "
+        "  public static _n: int := 0; "
+        "  destructor _n := _n + 1; end destructor; "
+        "end Item; "
+        "class C "
+        "  public static method Build(): owned OwningLinkedList<Item> "
+        "    var c := new OwningLinkedList<Item>(); " + adds +
+        "    return c; "
+        "  end Build; "
+        "  public static method Inner(): int " + body +
+        "  end Inner; "
+        "  public static method Main(): int "
+        "    C.Inner(); "
+        "    Console.WriteLine(Item._n); "
+        "    return 0; "
+        "  end Main; "
+        "end C;";
+}
+
+std::string listBinding(const std::string& body) {
+    return "using var s := C.Build(); using var d := s.Drain(); " + body +
+           " return 0;";
 }
 
 // Run under generated-code ASan/LSan. Returns the program's stdout, or a
@@ -130,7 +183,7 @@ BEZEL_TEST(iowningenumerable_callee_owned_bound_6544,
 // family, not a coincidence, and this row is what makes that claim testable.
 BEZEL_TEST(iowningenumerable_callee_owned_bound_6544,
            bound_never_iterated_list_twin_disposes_every_element_28_11) {
-    std::string src = program("OwningLinkedList", binding(""), 2);
+    std::string src = listProgram(listBinding(""), 2);
     BEZEL_EXPECT_EQ(checkedStdout(src), "2\n");
 }
 
@@ -150,9 +203,8 @@ BEZEL_TEST(iowningenumerable_callee_owned_bound_6544,
 
 BEZEL_TEST(iowningenumerable_callee_owned_bound_6544,
            partially_iterated_list_twin_disposes_the_unyielded_remainder_28_11) {
-    std::string src = program(
-        "OwningLinkedList",
-        binding("for var e in d do using var u := move e; break; end;"), 3);
+    std::string src = listProgram(
+        listBinding("for var e in d do using var u := move e; break; end;"), 3);
     BEZEL_EXPECT_EQ(checkedStdout(src), "3\n");
 }
 
@@ -173,9 +225,8 @@ BEZEL_TEST(iowningenumerable_callee_owned_bound_6544,
 
 BEZEL_TEST(iowningenumerable_callee_owned_bound_6544,
            fully_iterated_list_twin_disposes_each_element_once_28_11) {
-    std::string src = program(
-        "OwningLinkedList",
-        binding("for var e in d do using var u := move e; end;"), 3);
+    std::string src = listProgram(
+        listBinding("for var e in d do using var u := move e; end;"), 3);
     BEZEL_EXPECT_EQ(checkedStdout(src), "3\n");
 }
 
@@ -249,12 +300,13 @@ BEZEL_TEST(iowningenumerable_callee_owned_bound_6544,
         "  public static method Inner(): int "
         "    var k := 0; "
         "    while k < 200 do "
-        "      using var d := C.Build(); "
+        "      using var s := C.Build(); "
+        "      using var d := s.Drain(); "
         "      k := k + 1; "
         "    end while; "
         "    return 0; "
         "  end Inner; "
-        "  public static method Build(): IOwningEnumerable<Item> "
+        "  public static method Build(): owned OwningLinkedList<Item> "
         "    var c := new OwningLinkedList<Item>(); "
         "    c.Add(move (new Item())); c.Add(move (new Item())); "
         "    c.Add(move (new Item())); "
@@ -327,15 +379,15 @@ BEZEL_TEST(iowningenumerable_callee_owned_bound_6544,
         "  destructor _n := _n + 1; end destructor; "
         "end Item; "
         "class C "
-        "  public static method Build(): IOwningEnumerable<Item> "
+        "  public static method Build(): owned OwningLinkedList<Item> "
         "    var c := new OwningLinkedList<Item>(); "
         "    c.Add(move (new Item(1))); c.Add(move (new Item(2))); "
         "    c.Add(move (new Item(3))); "
         "    return c; "
         "  end Build; "
         "  public static method Inner(): int "
-        "    using var d := C.Build(); "
-        "    for var e in d do "
+        "    using var s := C.Build(); "
+        "    for var e in s.Drain() do "
         "      using var u := move e; "
         "      Console.WriteLine(u.V); "
         "    end; "

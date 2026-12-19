@@ -42,6 +42,7 @@
 // rather than passing quietly.
 
 #include "support/aot_support.hpp"
+#include "support/aot_result_asserts.hpp"  // failedAtCompileTimeWithRealLocation
 #include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
@@ -90,16 +91,31 @@ BEZEL_TEST(codegen_iface_head_owned_coll_temp_2975,
 
 // A Stack source keeps the (borrowing) reverse-order wrap #2486 installed for
 // iteration order, so it is deliberately NOT switched to the owning wrapper —
-// its residual leak is recorded on #2975 rather than papered over here. The
-// case pinned instead is the one the fix DOES cover with a non-`Array` head
-// name in the same family: `OwningBuffer<T>` is bz_array_t-backed (stdlib
-// §4.14) and takes the same wrap.
+// its residual leak is recorded on #2975 rather than papered over here.
+//
+// #10789: this row used to pin `OwningBuffer<int>` (bz_array_t-backed, stdlib
+// §4.14) at the same wrap. stdlib §4.14 (v0.363) gives the VALUE-typed buffer
+// no such conformance — its declaration reads `public class OwningBuffer<T>
+// // no IEnumerable conformance` and its *Iteration* paragraph says "For
+// value-typed T, `OwningBuffer<T>` does *not* implement `IEnumerable<T>`" —
+// so the conversion is a §5.1 / §14.2 rule-1 error, refused since #10723's
+// fix (cee51c73b). The row pinned a silent acceptance; it now asserts the
+// specific refusal at the initializer's own column (line 1: the program is
+// one source line).
 BEZEL_TEST(codegen_iface_head_owned_coll_temp_2975,
            owning_buffer_temp_at_ienumerable_head_leak_free_28_9) {
-    BEZEL_EXPECT_EQ(
-        runChecked(prog(loop(
-            "using var e: IEnumerable<int> := new OwningBuffer<int>(2);"))),
-        0);
+    const std::string src = prog(loop(
+        "using var e: IEnumerable<int> := new OwningBuffer<int>(2);"));
+    const auto r = runAotChecked(src);
+    const std::size_t at = src.find("new OwningBuffer<int>(2)");
+    BEZEL_EXPECT_TRUE(at != std::string::npos);
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
+    const std::string needle =
+        ":1:" + std::to_string(at + 1) +
+        ": the initializer for `e` has a type that is not implicitly "
+        "convertible to the target type (§5.1)";
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, needle.c_str()));
 }
 
 // ---------------------------------------------------------------------------
