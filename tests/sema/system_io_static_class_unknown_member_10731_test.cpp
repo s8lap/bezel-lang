@@ -80,6 +80,7 @@
 #include <vector>
 
 #include "support/aot_support.hpp"
+#include "support/test_data_paths.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;
@@ -270,16 +271,16 @@ BEZEL_TEST(system_io_static_class_unknown_member_10731,
     }
     // §7.3 File — `Exists` and a `WriteAllText` / `ReadAllText` round trip.
     {
-        auto r = runAot(
+        auto r = runAot(bezel::test::spliceDataPaths(
             "module App;\n"
             "public class Program\n"
             "  public static method Main(): int\n"
             "    Console.WriteLine(File.Exists(\"/nonexistent-bezel-10731\"));\n"
-            "    File.WriteAllText(\"/tmp/bezel-10731.txt\", \"hi\");\n"
-            "    Console.WriteLine(File.ReadAllText(\"/tmp/bezel-10731.txt\"));\n"
+            "    File.WriteAllText(\"@DATA@/bezel-10731.txt\", \"hi\");\n"
+            "    Console.WriteLine(File.ReadAllText(\"@DATA@/bezel-10731.txt\"));\n"
             "    return 0;\n"
             "  end Main;\n"
-            "end Program;\n");
+            "end Program;\n", "bzt10731"));
         BEZEL_EXPECT_TRUE(r.ran);
         BEZEL_EXPECT_EQ(r.exitCode, 0);
         BEZEL_EXPECT_TRUE(r.stdoutText.find("False") != std::string::npos);
@@ -333,13 +334,13 @@ BEZEL_TEST(system_io_static_class_unknown_member_10731,
         "end Program;\n"));
     // stdlib §7.2's `FileStream` — an INSTANCE class of the same module,
     // whose instance surface the fix must leave alone.
-    BEZEL_EXPECT_TRUE(ranCleanly(
+    BEZEL_EXPECT_TRUE(ranCleanly(bezel::test::spliceDataPaths(
         "module App;\n"
         "public class Program\n"
         "  public static method Main(): int\n"
-        "    using var st := new FileStream(\"/tmp/bezel-10731-stream.txt\", "
+        "    using var st := new FileStream(\"@DATA@/bezel-10731-stream.txt\", "
         "FileMode.Create);\n"
         "    return 0;\n"
         "  end Main;\n"
-        "end Program;\n"));
+        "end Program;\n", "bzt10731")));
 }
