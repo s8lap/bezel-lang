@@ -18874,162 +18874,31 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         // completion, not by any argument — skip it
                         // (without this skip, every no-arg generic call
                         // would regress on inference).
+                        // fix #10832 (§14.5 phase 3, §2.8.2 clause 2,
+                        // v0.363): the check itself is now
+                        // `checkPhase3CollectionLiteralInference` — the ONE
+                        // helper the IMPORTED channel calls too, so the two
+                        // channels report the same rule in the same words
+                        // (§2.8.2 clause 2: "An external instantiation
+                        // behaves identically to a same-module
+                        // instantiation of the same generic at the same
+                        // arguments"). The predicate, the report and the
+                        // §22.5 pairing are UNCHANGED; only the CALL moved.
                         if (md && !md->genericParams.empty()) {
-                            for (const auto& gp : md->genericParams) {
-                                std::unordered_set<std::string_view> single{gp.name};
-                                // Does ANY argument whose formal mentions
-                                // T bind T? A non-literal argument's
-                                // static type unifies with the formal via
-                                // §14.5 phase 1; a collection literal
-                                // binds T iff every element shares a
-                                // single TypeRef (per
-                                // `collectionLiteralBindsTypeParam`).
-                                // Track also whether ANY visited
-                                // collection literal was heterogeneous —
-                                // that is the rework-redo's catch for
-                                // silent binder-coercion (D1/D2/D3 shapes).
-                                bool gpMentionedInArgs = false;
-                                bool tBoundByArg = false;
-                                bool gpHasHeterogeneousLiteral = false;
-                                for (std::size_t pi = 0;
-                                     pi < md->params.size(); ++pi) {
-                                    const auto& p = md->params[pi];
-                                    if (!p.type) continue;
-                                    TypeRef* pty =
-                                        ctx_.resolvedType(*p.type);
-                                    if (!pty) continue;
-                                    if (!refOutParamTypeMentionsTypeParam(
-                                            pty, single))
-                                        continue;
-                                    gpMentionedInArgs = true;
-                                    // fix #10240 (§22.5 / §14.5 phase 3,
-                                    // §15.4, v0.361): the walk pairs the
-                                    // FORMAL with the argument §22.5 binds
-                                    // it to, not with the argument at the
-                                    // same WRITTEN index. A named argument
-                                    // binds the parameter it NAMES, whatever
-                                    // its written position (§22.5), so in
-                                    // `Take2(xs := [1, "s"], b := true)` the
-                                    // literal is the argument bound to the
-                                    // formal `xs` (parameter index 1) and the
-                                    // argument at written index 0 is the one
-                                    // bound to `b` (parameter index 0).
-                                    // Pairing by written index read the
-                                    // literal against the formal `b: bool`
-                                    // — a type that mentions no type
-                                    // parameter — and skipped it, so this
-                                    // §14.5 phase-3 collection-literal
-                                    // inference-failure check never fired on
-                                    // the REORDERED spelling of a call the
-                                    // in-order spelling rejects (the two
-                                    // spellings are the SAME call, §22.5).
-                                    //
-                                    // A call that does NOT bind at all
-                                    // (§22.5 reports it below) keeps the
-                                    // positional pairing it always had, so a
-                                    // REJECTED program's diagnostics are
-                                    // unchanged.
-                                    int ai = -1;
-                                    if (callBindingOk) {
-                                        ai = callBinding[pi];
-                                    } else {
-                                        // The call does not bind at all
-                                        // (§22.5 reports it below): keep
-                                        // the positional pairing.
-                                        if (pi < ce.args.size())
-                                            ai = static_cast<int>(pi);
-                                    }
-                                    // A parameter no argument binds (a
-                                    // DEFAULTED one) contributes nothing
-                                    // (§14.5, *Inputs and phases*).
-                                    if (ai < 0) continue;
-                                    const ast::CallArgument& cArg =
-                                        ce.args[static_cast<std::size_t>(ai)];
-                                    if (!cArg.value) continue;
-                                    auto* arg = cArg.value.get();
-                                    if (auto* lit =
-                                            dynamic_cast<const ast::CollectionLiteralExpr*>(
-                                                arg)) {
-                                        // Heterogeneous-literal classifier
-                                        // (rework-redo): elements do not
-                                        // share a single TypeRef. Run
-                                        // before the binder can silently
-                                        // coerce them.
-                                        if (collectionLiteralIsHeterogeneous(
-                                                *lit)) {
-                                            gpHasHeterogeneousLiteral = true;
-                                        }
-                                        // A binding literal (all elements
-                                        // share a TypeRef) binds T; a
-                                        // non-binding literal (heterogeneous,
-                                        // empty, dict-form, error-cascade)
-                                        // does NOT bind T. Keep scanning:
-                                        // the rework-redo's classifier also
-                                        // needs to inspect subsequent
-                                        // parameter positions for
-                                        // heterogeneous literals.
-                                        if (collectionLiteralBindsTypeParam(
-                                                *lit, gp.name)) {
-                                            tBoundByArg = true;
-                                        }
-                                    } else {
-                                        // Non-literal argument: by §14.5
-                                        // phase 1, its static type unifies
-                                        // with the formal. If we reached
-                                        // this predicate (the prior
-                                        // stillUnbound check passed), T
-                                        // is determined by this argument.
-                                        // Keep scanning: the rework-redo's
-                                        // classifier also needs to inspect
-                                        // subsequent parameter positions
-                                        // for heterogeneous literals.
-                                        tBoundByArg = true;
-                                    }
-                                }
-                                if (!gpMentionedInArgs) {
-                                    // T is not mentioned in any parameter
-                                    // type — it's bound by §14.5 phase 3's
-                                    // target-typed completion (the return
-                                    // type ascription) or by lambda return
-                                    // inference, NOT by any argument. The
-                                    // collection-literal-only-source
-                                    // pathology the predicate guards
-                                    // against cannot arise here (there is
-                                    // no argument whose type mentions T),
-                                    // so this type parameter is not the
-                                    // predicate's concern.
-                                    continue;
-                                }
-                                // Two reject arms:
-                                //   (a) original #4895: NO argument binds
-                                //       T (every T-mentioning arg is a
-                                //       non-binding collection literal).
-                                //   (b) rework-redo: ANY visited
-                                //       collection literal is
-                                //       heterogeneous — the binder will
-                                //       silently coerce its elements
-                                //       against T once T is determined
-                                //       (truncated pointer values,
-                                //       measured: D1 `F(["s", 1], xs:
-                                //       Array<int>)` printed `v=4435280`).
-                                if (!tBoundByArg ||
-                                    gpHasHeterogeneousLiteral) {
-                                    ctx_.diagnostics().report(
-                                        Severity::Error, ce.span.begin,
-                                        "cannot infer the type argument `"
-                                        + std::string(gp.name) + "` of `"
-                                        + std::string(md->name) + "`'s "
-                                        "call — phase 3 of §14.5: a "
-                                        "collection literal at a T-mentioning "
-                                        "argument position has elements that "
-                                        "do not all share a single determined "
-                                        "type, so it cannot safely bind or "
-                                        "be coerced against `"
-                                        + std::string(gp.name)
-                                        + "` (§14.5, §15.4, v0.307)");
-                                    return;
-                                }
-                            }
+                            std::vector<std::string_view> gpNames;
+                            gpNames.reserve(md->genericParams.size());
+                            for (const auto& gp : md->genericParams)
+                                gpNames.push_back(gp.name);
+                            std::vector<const TypeRef*> formalTypes;
+                            formalTypes.reserve(md->params.size());
+                            for (const auto& p : md->params)
+                                formalTypes.push_back(
+                                    p.type ? ctx_.resolvedType(*p.type)
+                                           : nullptr);
+                            if (checkPhase3CollectionLiteralInference(
+                                    ce, gpNames, std::string(md->name),
+                                    callBinding, callBindingOk, formalTypes))
+                                return;
                         }
                     }
                     // fix #8625 (§14.5 phase 1 + phase 2 + §22.6 + §15.4,
@@ -34646,6 +34515,13 @@ void ExprTC::checkImportedCallArity(
     // Clipped to min(genericParams, typeArgs) like the return-type arm;
     // a count mismatch is reported there.
     std::unordered_map<std::string_view, TypeRef*> explicitSubst;
+    // fix #10832 (§14.5 phase 3, §2.8.2 clause 2, v0.363): the local
+    // channel's own `hadExplicitTypeArgs` guard — an EXPLICIT type-argument
+    // list short-circuits the phase-3 inference check (`Show<int>(["s", 1])`
+    // is accepted), so the imported channel needs the same guard. The local
+    // channel sets it when the call site carried a NON-EMPTY type-argument
+    // list, whether or not the list resolved; this reads the same fact.
+    bool hadExplicitTypeArgs = false;
     {
         const std::vector<std::unique_ptr<ast::Type>>* callTypeArgs =
             nullptr;
@@ -34658,6 +34534,8 @@ void ExprTC::checkImportedCallArity(
         else if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(
                      ce.callee.get()))
             callTypeArgs = &id->typeArgs;
+        if (callTypeArgs && !callTypeArgs->empty())
+            hadExplicitTypeArgs = true;
         if (callTypeArgs)
             for (std::size_t gi = 0; gi < ms->genericParams.size() &&
                                      gi < callTypeArgs->size(); ++gi) {
@@ -34668,6 +34546,59 @@ void ExprTC::checkImportedCallArity(
             }
         for (const auto& [nm, ty] : explicitSubst)
             calleeMethodGenericParamNames.erase(nm);
+    }
+    // fix #10832 (§14.5 phase 3, §2.8.2 clause 2, v0.363): the §14.5
+    // phase-3 COLLECTION-LITERAL inference check, in the IMPORTED channel
+    // too — the LOCAL channel's own helper (`checkPhase3CollectionLiteral-
+    // Inference`), so the two channels report the same rule in the same
+    // words at the same place.
+    //
+    // THE DEFECT (MEASURED on the base r30-c1 @ 56532d8a9, on a REAL
+    // two-module build — `bezelc -c lib.bzl` then `bezelc --import lib.o
+    // app.bzl`). The library
+    //
+    //     public static method K<T>(xs: Array<T>, y: T): int
+    //
+    // called as `K(["a", 1], 2)` — a HETEROGENEOUS literal at a
+    // T-mentioning argument position — was refused across the boundary with
+    // the §5.1 ELEMENT report ("the collection-literal element has a type
+    // that is not implicitly convertible to the target type (§5.1)"), while
+    // the character-identical ONE-module program was refused with the
+    // LOCAL channel's phase-3 report ("cannot infer the type argument `T` of
+    // `K`'s call — phase 3 of §14.5: a collection literal at a T-mentioning
+    // argument position has elements that do not all share a single
+    // determined type, so it cannot safely bind or be coerced against `T`").
+    // The imported channel had no phase-3 check at all — it ran only the
+    // §15.4 element check (#10821) — so the two channels named two
+    // different rules for the same program, which §2.8.2 clause 2 forbids
+    // ("An external instantiation behaves identically to a same-module
+    // instantiation of the same generic at the same arguments").
+    //
+    // WHERE IT RUNS. Before the per-argument loop below, so the phase-3
+    // report wins over the §5.1 element report exactly as it does in the
+    // local channel (where the phase-3 check runs before the local §15.4
+    // element check). The §22.5 binding is `b.paramToArg` — the same
+    // correspondence the local channel's own `callBinding` carries — so a
+    // NAMED argument binds the formal it names, whatever its written
+    // position (§22.5; the local channel's #10240 fix).
+    //
+    // The DECLARED formal types are read here, BEFORE the substitutions
+    // below: the check asks whether a formal MENTIONS the callee's own type
+    // parameter, which is a fact about the declaration.
+    if (!hadExplicitTypeArgs && !ms->genericParams.empty()) {
+        std::vector<std::string_view> gpNames;
+        gpNames.reserve(ms->genericParams.size());
+        for (Symbol* gp : ms->genericParams)
+            if (gp) gpNames.push_back(gp->name);
+        std::vector<const TypeRef*> formalTypes;
+        const std::size_t nparams = sema::formalParamCount(*ms);
+        formalTypes.reserve(nparams);
+        for (std::size_t j = 0; j < nparams; ++j)
+            formalTypes.push_back(sema::formalParamResolvedType(*ms, j));
+        if (checkPhase3CollectionLiteralInference(
+                ce, gpNames, std::string(ms->name), b.paramToArg,
+                /*bindingOk=*/true, formalTypes))
+            return;
     }
     // fix #5002 (§14.1 / §14.5, v0.307): mirror the local
     // `checkArgsAgainstParams` path's class-generic-param shadowing
@@ -47672,6 +47603,111 @@ bool ExprTC::collectionLiteralIsHeterogeneous(
             continue;
         }
         if (!sameTypeRef(elTy, commonTy)) return true;
+    }
+    return false;
+}
+
+// fix #10832 (§14.5 phase 3, §2.8.2 clause 2, v0.363): the §14.5 phase-3
+// collection-literal inference check, as the ONE helper both channels call.
+// See the header comment in ExprTypecheck_impl.hpp for the contract.
+//
+// THE PREDICATE (the #4895 rework-redo's, unchanged): a type parameter T that
+// NO argument binds leaves the call without an instantiation, and a
+// collection literal whose elements do not all share a single determined type
+// can neither BIND T nor be safely coerced against it once another argument
+// binds it — the silent binder-coercion class (D1 `F(["s", 1], xs:
+// Array<int>)` printed v=4435280). Either fact refuses the call.
+//
+// The report is the LOCAL channel's exact text, character for character — the
+// hardcoded "T-mentioning" included, so the two channels' reports are
+// identical (§2.8.2 clause 2: "the same rule … in the same words").
+bool ExprTC::checkPhase3CollectionLiteralInference(
+    const ast::CallExpr& ce,
+    const std::vector<std::string_view>& genericParamNames,
+    const std::string& calleeName, const std::vector<int>& paramToArg,
+    bool bindingOk, const std::vector<const TypeRef*>& formalTypes) {
+    for (std::string_view gpName : genericParamNames) {
+        std::unordered_set<std::string_view> single{gpName};
+        // Does ANY argument whose formal mentions T bind T? A non-literal
+        // argument's static type unifies with the formal via §14.5 phase 1;
+        // a collection literal binds T iff every element shares a single
+        // TypeRef (per `collectionLiteralBindsTypeParam`). Track also
+        // whether ANY visited collection literal was heterogeneous — the
+        // rework-redo's catch for silent binder-coercion.
+        bool gpMentionedInArgs = false;
+        bool tBoundByArg = false;
+        bool gpHasHeterogeneousLiteral = false;
+        for (std::size_t pi = 0; pi < formalTypes.size(); ++pi) {
+            const TypeRef* pty = formalTypes[pi];
+            if (!pty) continue;
+            if (!refOutParamTypeMentionsTypeParam(pty, single)) continue;
+            gpMentionedInArgs = true;
+            // fix #10240 (§22.5 / §14.5 phase 3, §15.4, v0.361): the walk
+            // pairs the FORMAL with the argument §22.5 binds it to, not
+            // with the argument at the same WRITTEN index. A call that does
+            // NOT bind at all keeps the positional pairing it always had,
+            // so a REJECTED program's diagnostics are unchanged.
+            int ai = -1;
+            if (bindingOk) {
+                if (pi < paramToArg.size()) ai = paramToArg[pi];
+            } else {
+                if (pi < ce.args.size()) ai = static_cast<int>(pi);
+            }
+            // A parameter no argument binds (a DEFAULTED one) contributes
+            // nothing (§14.5, *Inputs and phases*).
+            if (ai < 0) continue;
+            const ast::CallArgument& cArg =
+                ce.args[static_cast<std::size_t>(ai)];
+            if (!cArg.value) continue;
+            auto* arg = cArg.value.get();
+            if (auto* lit =
+                    dynamic_cast<const ast::CollectionLiteralExpr*>(arg)) {
+                // Heterogeneous-literal classifier (rework-redo): elements
+                // do not share a single TypeRef. Run before the binder can
+                // silently coerce them.
+                if (collectionLiteralIsHeterogeneous(*lit)) {
+                    gpHasHeterogeneousLiteral = true;
+                }
+                // A binding literal (all elements share a TypeRef) binds T; a
+                // non-binding literal (heterogeneous, empty, dict-form,
+                // error-cascade) does NOT bind T. Keep scanning: the
+                // rework-redo's classifier also needs to inspect subsequent
+                // parameter positions for heterogeneous literals.
+                if (collectionLiteralBindsTypeParam(*lit, gpName)) {
+                    tBoundByArg = true;
+                }
+            } else {
+                // Non-literal argument: by §14.5 phase 1, its static type
+                // unifies with the formal. If we reached this predicate (the
+                // prior stillUnbound check passed), T is determined by this
+                // argument. Keep scanning: the rework-redo's classifier also
+                // needs to inspect subsequent parameter positions for
+                // heterogeneous literals.
+                tBoundByArg = true;
+            }
+        }
+        // A type parameter that appears in NO parameter type (only in the
+        // return type) is bound by §14.5 phase 3's target-typed completion,
+        // not by any argument — skip it (without this skip, every no-arg
+        // generic call would regress on inference).
+        if (!gpMentionedInArgs) continue;
+        // Two reject arms:
+        //   (a) original #4895: NO argument binds T (every T-mentioning arg
+        //       is a non-binding collection literal).
+        //   (b) rework-redo: ANY visited collection literal is
+        //       heterogeneous — the binder will silently coerce its elements
+        //       against T once T is determined.
+        if (!tBoundByArg || gpHasHeterogeneousLiteral) {
+            ctx_.diagnostics().report(
+                Severity::Error, ce.span.begin,
+                "cannot infer the type argument `" + std::string(gpName) +
+                "` of `" + calleeName + "`'s call — phase 3 of §14.5: a "
+                "collection literal at a T-mentioning argument position has "
+                "elements that do not all share a single determined type, "
+                "so it cannot safely bind or be coerced against `" +
+                std::string(gpName) + "` (§14.5, §15.4, v0.307)");
+            return true;
+        }
     }
     return false;
 }

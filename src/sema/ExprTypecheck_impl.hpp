@@ -7504,6 +7504,46 @@ private:
     bool collectionLiteralIsHeterogeneous(
         const ast::CollectionLiteralExpr& cl);
 
+    // fix #10832 (§14.5 phase 3, §2.8.2 clause 2, v0.363): the §14.5
+    // phase-3 COLLECTION-LITERAL inference check, as the ONE helper BOTH
+    // channels call.
+    //
+    // §14.5 (v0.363) phase 3: a type argument that no argument binds is a
+    // compile error, and the #4895 rework-redo's classifier: a collection
+    // literal at a T-mentioning argument position whose elements do not all
+    // share a single DETERMINED type can neither BIND T nor be safely
+    // coerced against it — so the call is refused with the phase-3 report.
+    //
+    // THE LOCAL CHANNEL has run this since #4895 (v0.307) — `typeCall`'s own
+    // block. The IMPORTED channel did NOT: the same program was refused in
+    // one module with the phase-3 report and, across the boundary, with the
+    // §5.1 ELEMENT report (the imported channel's own #10821 element check)
+    // — a divergence §2.8.2 clause 2 forbids ("An external instantiation
+    // behaves identically to a same-module instantiation of the same generic
+    // at the same arguments").
+    //
+    // THE INPUTS. The check needs the callee's own type-parameter names, the
+    // callee's DECLARED formal types, and the §22.5 argument-to-parameter
+    // binding (a named argument binds the formal it NAMES, whatever its
+    // written position — §22.5; the local channel's #10240 fix). The local
+    // channel reads the first two off its `ast::MethodDecl` and the third
+    // off its own §22.5 binder; the imported channel reads them off the
+    // reconstructed `MethodSymbol` (`formalParamResolvedType`) and its own
+    // §22.5 binder. `paramToArg` is that binding — the argument index
+    // filling each formal (-1 for a defaulted one). `bindingOk` false means
+    // the call did not bind at all (§22.5 reports that elsewhere), and the
+    // POSITIONAL pairing is used instead — a REJECTED program's diagnostics
+    // are then unchanged.
+    //
+    // Returns true when the check REJECTED the call (the diagnostic is
+    // reported here, in the local channel's exact words); the caller returns
+    // on a true result.
+    bool checkPhase3CollectionLiteralInference(
+        const ast::CallExpr& ce,
+        const std::vector<std::string_view>& genericParamNames,
+        const std::string& calleeName, const std::vector<int>& paramToArg,
+        bool bindingOk, const std::vector<const TypeRef*>& formalTypes);
+
     // Recursive unification of a declared return TypeRef against a concrete
     // target TypeRef, binding any type-parameter names in `paramNames` into
     // `solved`. Returns false on a structural mismatch that prevents solving.
