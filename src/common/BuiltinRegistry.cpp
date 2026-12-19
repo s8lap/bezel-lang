@@ -147,7 +147,7 @@ constexpr std::array<std::string_view, 2> kSyncOwningIterableInterfaceHeads = {
     "IOwningEnumerable", "IOwningEnumerator",
 };
 
-// fix #3468 / §29.2 / stdlib §4.12–§4.13 / §4.5 / §4.14: the SIX iteration-
+// fix #3468 / §29.2 / stdlib §4.12–§4.13 / §4.5 / §4.14: the iteration-
 // interface heads the §29.2 builtin `for-in` desugaring
 // (`Emitter::lowerIEnumerableBuiltinFor`) handles — the two iterator-format
 // enumerable heads plus the four richer read/collection interfaces whose
@@ -159,9 +159,29 @@ constexpr std::array<std::string_view, 2> kSyncOwningIterableInterfaceHeads = {
 // frame-slot predicate that DECLARES ITSELF ITS MIRROR — and the mirror had
 // drifted in four independent ways (issue 3468). Both now read
 // `classifyBuiltinForInSource`, which reads this table.
-constexpr std::array<std::string_view, 6> kBuiltinForInEnumerableHeads = {
+//
+// fix #10805 / §29.2 / stdlib §4.2 (v0.363): the OWNING collection family
+// joins the borrowing one. `IOwningCollection<T>` (stdlib §4.2) extends
+// `IReadOnlyCollection<T>` — and `IOwningList<T>` (stdlib §4.2) extends
+// `IReadOnlyList<T>` — so a value at either head IS an iteration interface,
+// and its runtime value is the SAME erased backing the borrowing heads carry
+// (the `bz_array_t*` / `bz_llist_t*` / `bz_dict_t*` of the backing
+// collection, #8363's reading). The two heads were missing from this table,
+// so a `for` over an `IOwningCollection<T>`-typed local fell through every
+// `for`-handler to "not yet implemented: codegen for this for statement"
+// (issue #10805) — the same shape the borrowing family already lowers.
+//
+// NOT `IOwningEnumerable<T>` twice: that head is already here (it is the
+// ITERATOR-FORMAT head whose value is an iterator FRAME, not a backing).
+// `IOwningCollection<T>` is the OWNING-COLLECTION head, a VIEW over a
+// backing, and its iteration is the BORROWING one (stdlib §4.2 inherits
+// `IEnumerable<T>`'s `Current: T` — a borrow, stdlib §4.12 — not
+// `IOwningEnumerable<T>`'s owning `TakeCurrent(): owned T`, stdlib §4.13),
+// which is why it takes the array protocol with these four.
+constexpr std::array<std::string_view, 8> kBuiltinForInEnumerableHeads = {
     "IEnumerable", "IOwningEnumerable",
     "IReadOnlyCollection", "IReadOnlyList", "ICollection", "IList",
+    "IOwningCollection", "IOwningList",
 };
 
 // #3419 / §29.2 / stdlib §4.4–§4.5 / §4.11 / §4.14: the SOURCE-FAMILY axis —

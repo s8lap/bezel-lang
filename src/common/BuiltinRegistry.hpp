@@ -188,13 +188,20 @@ bool isSyncIterFormatEnumeratorHead(std::string_view head);
 // question. // per §29.1 / §29.3, #3606
 bool isSyncOwningIterableInterfaceHead(std::string_view head);
 
-// fix #3468 / §29.2 / stdlib §4.12–§4.13 / §4.5 / §4.14: the SIX iteration-
+// fix #3468 / §29.2 / stdlib §4.12–§4.13 / §4.5 / §4.14: the iteration-
 // interface heads the §29.2 builtin `for-in` desugaring handles —
 // `IEnumerable<T>` and `IOwningEnumerable<T>` (the iterator-format enumerables)
 // plus `IReadOnlyCollection<T>`, `IReadOnlyList<T>`, `ICollection<T>` and
 // `IList<T>` (the richer read/collection interfaces, which keep the
 // indexer-based array protocol). A source typed at any other head belongs to a
 // different for-handler.
+//
+// fix #10805 / §29.2 / stdlib §4.2 (v0.363): the OWNING collection family
+// (`IOwningCollection<T>`, `IOwningList<T>`) is here too — stdlib §4.2 has
+// them extend the borrowing heads (`IReadOnlyCollection<T>` /
+// `IReadOnlyList<T>`), so their runtime value is the same erased backing and
+// their iteration is the borrowing one (stdlib §4.12's `Current: T`).
+// per §29.2, #3468, #10805
 //
 // This is the FAMILY GATE, not the protocol decision: whether such a source is
 // array-backed or vtable-backed is `Emitter::classifyBuiltinForInSource`'s
