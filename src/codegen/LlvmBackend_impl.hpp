@@ -37412,6 +37412,21 @@ private:
     // wrong type produces a silent misread or segfault, **not** a verifyModule
     // failure. Pinning the helper as the only spelling is what keeps the next
     // sibling site from regressing in this exact shape.
+    //
+    // fix #3677 (§29.2 / §28.9 / stdlib §4.4 / §4.11, v0.363): the
+    // `"f<allocSize>"` fallback is MEASURED insufficient — the x86-64 SysV ABI
+    // classifies a by-value aggregate return by its LAYOUT, not by its size,
+    // so two element types of the SAME size but a DIFFERENT layout (an
+    // all-integer record vs one with a `double` field; `Guid` vs a
+    // two-`double` record) shared one `Current` and the second type's
+    // elements were read through the first type's return-register class — a
+    // WRONG VALUE, not a crash. The key therefore now carries the element
+    // type's IDENTITY: a named struct keys on its own (per-declaration,
+    // per-instantiation) LLVM type name, an anonymous struct on a structural
+    // signature (LLVM uniques literal structs structurally, so the signature
+    // IS its identity), and a bare floating-point element on its bit width.
+    // The integer / pointer arms are unchanged. See the definition site in
+    // LlvmBackend_Assign.cpp for the measured repros and the full rationale.
     std::string enumMachineryElementName(llvm::Type* elemTy) const;
 
     // §29.2 / §28.9 / stdlib §4.6 / §4.7 — fix #3663 (v0.286). See

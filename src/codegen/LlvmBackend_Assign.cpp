@@ -16326,17 +16326,88 @@ Emitter::ArrEnumMachinery Emitter::ensureArrayEnumMachinery(llvm::Type* elemTy) 
     return {stTy, vtGV, esz};
 }
 
-// §29.2 / §28.9 / stdlib §4.8 — fix #3570 / #3661 (v0.286). See declaration in
-// LlvmBackend_impl.hpp. The shared cache-key element-name segment for the
-// four enumerable-machinery families. Integer / pointer kinds keep their
-// discriminating `i<bitwidth>` / `"ptr"` segments; the non-int / non-ptr
-// fallback broadens to `"f<allocSize>"` so distinct struct strides get
-// distinct machinery.
+// §29.2 / §28.9 / stdlib §4.8 — fix #3570 / #3661 (v0.286); widened by
+// fix #3677 (v0.363). See declaration in LlvmBackend_impl.hpp. The shared
+// cache-key element-name segment for the enumerable-machinery families.
+// Integer / pointer kinds keep their discriminating `i<bitwidth>` / `"ptr"`
+// segments; the non-int / non-ptr fallback broadens to `"f<allocSize>"` so
+// distinct struct strides get distinct machinery.
+//
+// fix #3677 (§29.2 / §28.9 / stdlib §4.4 / §4.11, v0.363): the allocSize-only
+// fallback is NOT sufficient, and #3663 already MEASURED why — every one of
+// these families' `Current` returns `elemTy` BY VALUE
+// (`FunctionType::get(elemTy, {ptrTy()}, false)`, `CreateRet(CreateLoad(elemTy,
+// ep))`), and the x86-64 SysV ABI classifies a by-value aggregate return by
+// its LAYOUT, not by its size: an all-integer aggregate is returned in the
+// INTEGER registers and an aggregate with a `double` in the SSE registers.
+// Two element types of the SAME alloc size but a DIFFERENT layout therefore
+// share one `f<allocSize>`-keyed `Current`, and the second type's elements
+// are read through the first type's return-register class — a WRONG VALUE
+// (both register classes are architecturally valid, so nothing traps), not a
+// crash.
+//
+// MEASURED on the base (r30-c1) at the ARRAY family (`ensureArrayEnumMachinery`
+// / `wrapArrayAsIEnumerable`): `record Pt(X: int, Y: int)` (two ints, 8 B,
+// INTEGER class) and `record Db(V: double)` (one double, 8 B, SSE class) in
+// one module — `Array<Pt>` alone read `sum=4` (correct), `Array<Db>` alone
+// read `sum=4` (correct), and BOTH in one module read `pt sum=4` but
+// `db sum=0`. A STDLIB value record is in the same class: `Array<Guid>`
+// ({i64,i64}, 16 B, INTEGER class) beside `record D2(a: double, b: double)`
+// (16 B, SSE class) read the Guid elements as the D2 elements' bytes — the
+// first Guid printed `38123c00-0000-0000-1000-000000000000`.
+//
+// THE KEY. `enumMachineryElementName` now carries the element type's IDENTITY,
+// exactly as the LinkedList family's `linkedListEnumElementName` does since
+// #3663 (the same hazard, the same shape, the same fix):
+//   * a NAMED struct (`recordStruct` / `classStruct` mint one per declaration
+//     and per generic instantiation — LLVM's own struct-name uniquing is the
+//     safety net across two same-named declarations in different modules) keys
+//     on its own LLVM type name — `"s$<name>"`;
+//   * an ANONYMOUS (literal) struct keys on a STRUCTURAL signature — LLVM
+//     uniques literal structs STRUCTURALLY, so two literal structs with the
+//     same signature ARE the same LLVM type (hence the same layout, hence the
+//     same return class), and the signature separates two literal structs of
+//     the same SIZE but a different layout (e.g. the §7.2 nullable carrier
+//     `{ i8, {i64,i64} }` vs `{ i8, {double,double} }`);
+//   * a bare floating-point element gets its own `"fp<bits>"` arm — a bare
+//     `double` is not an `llvm::StructType`, and under the old key it shared
+//     `"f8"` with every 8-byte struct element type;
+//   * an inline-array element (`[N]T`, §15.1.2) keys on its length and its
+//     element type;
+//   * the integer / pointer arms are unchanged, and the `"f<allocSize>"`
+//     fallback remains for any type kind not covered above.
+//
+// This is the WIDENING of the shared helper that #3677 asked for ("deciding
+// whether to widen `enumMachineryElementName` itself ... or add per-site
+// overrides the way #3663 did for LinkedList"): the allocation-size-only key
+// was the ROOT CAUSE, and every one of the helper's adoption sites shares the
+// identical `Current`-returns-by-value shape, so one key fixes the class. The
+// per-site shape stays one spelling — the dict-entry site
+// (`wrapDictionaryEntryArrayAsIEnumerable`) still derives its key from the
+// SAME helper on the SAME element struct type, so it keeps sharing the plain
+// array family's `MoveNext`/`Current` (#3570's requirement) — and the
+// LinkedList family's own twin is left untouched (it already keys on the
+// struct's name; only the literal-struct arm differs, and #3663's own family
+// is out of this fix's scope).
 std::string Emitter::enumMachineryElementName(llvm::Type* elemTy) const {
     if (elemTy->isIntegerTy())
         return "i" + std::to_string(elemTy->getIntegerBitWidth());
     if (elemTy->isPointerTy())
         return "ptr";
+    if (elemTy->isFloatingPointTy())
+        return "fp" + std::to_string(elemTy->getPrimitiveSizeInBits());
+    if (elemTy->isStructTy()) {
+        auto* st = llvm::cast<llvm::StructType>(elemTy);
+        if (!st->isLiteral() && st->hasName())
+            return "s$" + st->getName().str();
+        std::string sig = "l$";
+        for (unsigned i = 0; i < st->getNumElements(); ++i)
+            sig += enumMachineryElementName(st->getElementType(i)) + ".";
+        return sig;
+    }
+    if (elemTy->isArrayTy())
+        return "a$" + std::to_string(elemTy->getArrayNumElements()) + "$" +
+               enumMachineryElementName(elemTy->getArrayElementType());
     return "f" + std::to_string(
         (int64_t)module_->getDataLayout().getTypeAllocSize(elemTy));
 }
