@@ -5143,6 +5143,129 @@ llvm::Function* Emitter::ensureNullableWideningThunk(
 }
 
 
+// fix #10815 (§11.2 rule 1, v0.363): an ITABLE slot's ABI is the INTERFACE's
+// obligation ABI — the ABI the dispatch site types its call against.
+// `ensureNullableWideningThunk` (the shared itable's own bridge) states the
+// contract: "The thunk has the interface's ABI and wraps each widened
+// argument (T -> {i8 1, T}) before forwarding to the impl body."
+//
+// A per-CLASS-instantiation itable (specializedVtableFor's block (b)) installs
+// a SPECIALIZED implementation body in the slot — the erased template body has
+// the wrong layout for this instantiation, which is why the specialized body
+// is built at all. That body's own ABI is the IMPLEMENTATION's, which for a
+// §11.2 widened parameter is the tagged {i8 hasValue, T} carrier, NOT the
+// interface's. Installing it verbatim left the specialized slot's ABI
+// different from the shared slot's (and from the call site's), so the
+// dispatch passed the NARROW argument where the callee read the WIDE carrier:
+// the implementation ran with the argument read from the WRONG BYTES (§11.2
+// rule 1: the implementation "accepts more inputs than the interface promises
+// to pass" — it must still receive the caller's VALUE).
+//
+// The bridge presents the SLOT's ABI and boxes each widened argument before
+// forwarding to the specialized body — the same adaptation
+// ensureNullableWideningThunk performs, but over the specialized body.
+//
+// Narrow by construction: the bridge is built only when the difference is
+// EXACTLY the nullability widening — every mismatching parameter is the
+// tagged carrier whose payload IS the slot's own parameter type. Any other
+// difference keeps the slot's current content: the §14.1 erasure mismatch
+// (the specialized body's parameter type is the substituted payload while the
+// slot's is the erased placeholder) is handled by the call site, which
+// retypes the call from the argument types (emitMethodCall's interface arm).
+//
+// A free function, not an Emitter member: `LlvmBackend_impl.hpp` is included
+// by EVERY codegen translation unit, and this fix must not turn every
+// worktree's build into a full rebuild (lane contract item 20). The Emitter
+// state it needs is passed in; `currentFn` is passed BY REFERENCE so the
+// bridge's save/restore of the insertion point is the same one the member
+// functions do.
+static llvm::Function* buildItableSlotAbiBridge(
+        llvm::LLVMContext& llvmCtx, llvm::Module& module,
+        llvm::IRBuilder<>& builder, llvm::Function*& currentFn,
+        llvm::FunctionType* slotTy, llvm::Function* specFn,
+        const std::string& name) {
+    if (!slotTy || !specFn) return nullptr;
+    llvm::FunctionType* specTy = specFn->getFunctionType();
+    if (slotTy == specTy) return nullptr;  // the same ABI: nothing to bridge
+    if (slotTy->getNumParams() != specTy->getNumParams()) return nullptr;
+    if (slotTy->getReturnType() != specTy->getReturnType()) return nullptr;
+    for (unsigned i = 1; i < slotTy->getNumParams(); ++i) {
+        if (slotTy->getParamType(i) == specTy->getParamType(i)) continue;
+        // The implementation's parameter must be the tagged carrier whose
+        // payload IS the slot's own (narrow) parameter type.
+        auto* carrier =
+            llvm::dyn_cast<llvm::StructType>(specTy->getParamType(i));
+        if (!carrier || carrier->getNumElements() != 2) return nullptr;
+        if (!carrier->getElementType(0)->isIntegerTy()) return nullptr;
+        if (carrier->getElementType(1) != slotTy->getParamType(i))
+            return nullptr;
+    }
+    auto* thunk = llvm::Function::Create(
+        slotTy, llvm::GlobalValue::InternalLinkage, name, &module);
+    // Save/restore builder state (the same pattern as
+    // ensureNullableWideningThunk / ensureVtableWideningThunk — this runs
+    // while the specialized vtable is being built, before any method body).
+    llvm::Function* savedFn = currentFn;
+    llvm::BasicBlock* savedBB = builder.GetInsertBlock();
+    currentFn = thunk;
+    auto* entry = llvm::BasicBlock::Create(llvmCtx, "entry", thunk);
+    builder.SetInsertPoint(entry);
+    std::vector<llvm::Value*> implArgs;
+    unsigned paramIdx = 0;
+    for (llvm::Argument& arg : thunk->args()) {
+        llvm::Type* slotArgTy = slotTy->getParamType(paramIdx);
+        llvm::Type* specArgTy = specTy->getParamType(paramIdx);
+        if (paramIdx == 0 || slotArgTy == specArgTy) {
+            // The receiver, or a position this implementation did not widen:
+            // pass through unchanged.
+            implArgs.push_back(&arg);
+        } else {
+            // Box: {hasValue = 1, payload}. The slot's parameter is the
+            // interface's non-nullable declaration, so the value is always
+            // present — the same reasoning ensureNullableWideningThunk's own
+            // thunk uses.
+            auto* carrier = llvm::cast<llvm::StructType>(specArgTy);
+            llvm::Value* res = builder.CreateInsertValue(
+                llvm::UndefValue::get(carrier),
+                llvm::ConstantInt::get(carrier->getElementType(0), 1), {0u});
+            implArgs.push_back(builder.CreateInsertValue(res, &arg, {1u}));
+        }
+        ++paramIdx;
+    }
+    // A void-returning method must not be given a name (the IR verifier
+    // rejects a named void value) — the same guard as
+    // ensureNullableWideningThunk's.
+    bool isVoidRet = specTy->getReturnType()->isVoidTy();
+    llvm::Value* result = builder.CreateCall(
+        specTy, specFn, implArgs, isVoidRet ? llvm::Twine() : "nw.ret");
+    if (isVoidRet)
+        builder.CreateRetVoid();
+    else
+        builder.CreateRet(result);
+    currentFn = savedFn;
+    if (savedBB) builder.SetInsertPoint(savedBB);
+    return thunk;
+}
+
+
+// fix #10815 (§11.2 rule 1, v0.363): the FUNCTION TYPE an itable slot's
+// constant presents — the shared slot holds either the implementation's own
+// body or the §11.2 widening thunk (which has the INTERFACE's ABI). Null when
+// the slot holds no function at all (an unimplemented member) or a value that
+// is not a function pointer.
+static llvm::FunctionType* itableSlotFnType(llvm::Constant* slot) {
+    if (!slot) return nullptr;
+    if (auto* fn = llvm::dyn_cast<llvm::Function>(slot))
+        return fn->getFunctionType();
+    if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(slot))
+        if (ce->isCast())
+            if (auto* fn =
+                    llvm::dyn_cast<llvm::Function>(ce->getOperand(0)))
+                return fn->getFunctionType();
+    return nullptr;
+}
+
+
 // #1592 / §12.1: find the INTRODUCING (non-override) virtual declaration for
 // `ms` by walking the base-class chain while the same vtable slot continues
 // to be present on the ancestor. buildVtable copies + overwrites the base's
@@ -11236,8 +11359,29 @@ llvm::GlobalVariable* Emitter::specializedVtableFor(const sema::TypeSymbol* ts) 
                 for (unsigned pi = 0; pi < concFnTy->getNumParams(); ++pi)
                     paramTys.push_back(concFnTy->getParamType(pi));
                 if (llvm::Function* specFn =
-                        buildSpecializedMethodFn(impl, ci, paramTys))
-                    newItabElems[mi] = llvm::cast<llvm::Constant>(specFn);
+                        buildSpecializedMethodFn(impl, ci, paramTys)) {
+                    // fix #10815 (§11.2 rule 1, v0.363): the slot's ABI is the
+                    // INTERFACE's obligation ABI (ensureNullableWideningThunk's
+                    // contract), while the specialized body's own ABI is the
+                    // IMPLEMENTATION's — the tagged {i8 hasValue, T} carrier
+                    // where the implementation widened the parameter. Installing
+                    // the body verbatim made the dispatch pass the NARROW
+                    // argument where the callee read the WIDE carrier, so the
+                    // implementation ran with the argument read from the wrong
+                    // bytes. Bridge back to the slot's ABI.
+                    llvm::Constant* slotVal =
+                        llvm::cast<llvm::Constant>(specFn);
+                    if (llvm::FunctionType* slotTy = itableSlotFnType(
+                            existingInit->getAggregateElement(mi)))
+                        if (llvm::Function* bridge = buildItableSlotAbiBridge(
+                                llvm_, *module_, builder_, currentFn_,
+                                slotTy, specFn,
+                                "bz$nw$spec$" + mangledTypeName(ts) + "$" +
+                                    std::string(ifaceMethods[mi]->name) +
+                                    "$" + std::to_string(mi)))
+                            slotVal = llvm::cast<llvm::Constant>(bridge);
+                    newItabElems[mi] = slotVal;
+                }
             }
             // fix #2928 (§14.1 / §12 / §13 / §23 / §2.8.3 rule 4, v0.240): the
             // INTERFACE-TYPED face of the accessor defect. The loop above
@@ -11383,9 +11527,35 @@ llvm::GlobalVariable* Emitter::specializedVtableFor(const sema::TypeSymbol* ts) 
                                 concFnTy->param_begin(), concFnTy->param_end());
                             if (llvm::Function* specFn =
                                     buildSpecializedMethodFn(impl, ici,
-                                                             iparamTys))
-                                instElems[mi] =
+                                                             iparamTys)) {
+                                // fix #10815 (§11.2 rule 1, v0.363): the same
+                                // ABI bridge as the per-class itable above —
+                                // this slot's ABI is the INTERFACE's obligation
+                                // ABI, while the specialized body's is the
+                                // IMPLEMENTATION's (the tagged carrier where
+                                // the implementation widened the parameter).
+                                llvm::Constant* slotVal =
                                     llvm::cast<llvm::Constant>(specFn);
+                                if (llvm::FunctionType* slotTy =
+                                        itableSlotFnType(
+                                            existingInit
+                                                ->getAggregateElement(mi)))
+                                    if (llvm::Function* bridge =
+                                            buildItableSlotAbiBridge(
+                                                llvm_, *module_, builder_,
+                                                currentFn_,
+                                                slotTy, specFn,
+                                                "bz$nw$spec$" +
+                                                    mangledTypeName(ts) + "$" +
+                                                    std::string(
+                                                        ifaceMethods[mi]->name) +
+                                                    "$inst" +
+                                                    std::to_string(instIdx) +
+                                                    "$" + std::to_string(mi)))
+                                        slotVal =
+                                            llvm::cast<llvm::Constant>(bridge);
+                                instElems[mi] = slotVal;
+                            }
                         }
                         auto* instGV = new llvm::GlobalVariable(
                             *module_, newItabArrTy, /*isConstant=*/true,
