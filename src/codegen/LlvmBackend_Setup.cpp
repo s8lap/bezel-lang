@@ -5183,7 +5183,7 @@ static llvm::Function* buildItableSlotAbiBridge(
         llvm::LLVMContext& llvmCtx, llvm::Module& module,
         llvm::IRBuilder<>& builder, llvm::Function*& currentFn,
         llvm::FunctionType* slotTy, llvm::Function* specFn,
-        const std::string& name) {
+        const std::string& name, const std::vector<bool>& implDeclaresNullable) {
     if (!slotTy || !specFn) return nullptr;
     llvm::FunctionType* specTy = specFn->getFunctionType();
     if (slotTy == specTy) return nullptr;  // the same ABI: nothing to bridge
@@ -5191,6 +5191,20 @@ static llvm::Function* buildItableSlotAbiBridge(
     if (slotTy->getReturnType() != specTy->getReturnType()) return nullptr;
     for (unsigned i = 1; i < slotTy->getNumParams(); ++i) {
         if (slotTy->getParamType(i) == specTy->getParamType(i)) continue;
+        // fix-forward of 45a0ae805 (#10815; §11.2 rule 1, §14.1, §7.10,
+        // v0.363): a §11.2 widening exists only where the IMPLEMENTATION
+        // DECLARES the parameter `T?`. A bare-`T` formal of a generic class
+        // instantiated at a nullable value type (`Holder<int?>: IId<int?>`,
+        // `IsNull(v: T)`, #4900) also shows the carrier-vs-placeholder
+        // mismatch (`{i8, i32}` against the erased `i32` slot), but that is
+        // the §14.1 erasure mismatch the call site already handles (it passes
+        // the carrier, wrapArgForNullableValueFormal): boxing it as
+        // `{1, arg}` read the caller's carrier as a payload and made a null
+        // argument "present". The same guard ensureNullableWideningThunk
+        // applies (the impl param's DECLARED type is a nullable value type).
+        if (i - 1 >= implDeclaresNullable.size() ||
+            !implDeclaresNullable[i - 1])
+            return nullptr;
         // The implementation's parameter must be the tagged carrier whose
         // payload IS the slot's own (narrow) parameter type.
         auto* carrier =
@@ -11318,6 +11332,27 @@ llvm::GlobalVariable* Emitter::specializedVtableFor(const sema::TypeSymbol* ts) 
     // a buildSpecializedMethodFn result under the active genericSubst_.
     llvm::GlobalVariable* specItmapGV = nullptr;
     if (needsSpecItable) {
+        // fix-forward of 45a0ae805 (#10815; §11.2 rule 1, v0.363): per
+        // parameter, whether the implementation DECLARES a nullable value type
+        // (`x: int?`) — the only shape buildItableSlotAbiBridge may box. Read
+        // from the declaration, never the substitution, exactly as
+        // ensureNullableWideningThunk reads it: a bare `T` at `T := int?`
+        // is the §14.1 erasure mismatch, not a §11.2 widening.
+        auto implDeclaresNullableParams =
+            [this](const sema::MethodSymbol* impl) {
+                std::vector<bool> out;
+                for (sema::Symbol* p : impl->params) {
+                    const sema::TypeRef* pr = nullptr;
+                    if (auto* ps = dynamic_cast<sema::ParameterSymbol*>(p))
+                        pr = ps->resolvedDeclType
+                                 ? ps->resolvedDeclType
+                                 : (ps->declType
+                                        ? ctx_.resolvedType(*ps->declType)
+                                        : nullptr);
+                    out.push_back(pr && isNullableValueTy(pr));
+                }
+                return out;
+            };
         std::vector<const sema::TypeSymbol*> supers;
         collectTypeAndBases(ts, supers);
         std::vector<llvm::Constant*> newItmapElems;
@@ -11385,7 +11420,8 @@ llvm::GlobalVariable* Emitter::specializedVtableFor(const sema::TypeSymbol* ts) 
                                 slotTy, specFn,
                                 "bz$nw$spec$" + mangledTypeName(ts) + "$" +
                                     std::string(ifaceMethods[mi]->name) +
-                                    "$" + std::to_string(mi)))
+                                    "$" + std::to_string(mi),
+                                implDeclaresNullableParams(impl)))
                             slotVal = llvm::cast<llvm::Constant>(bridge);
                     newItabElems[mi] = slotVal;
                 }
@@ -11558,7 +11594,9 @@ llvm::GlobalVariable* Emitter::specializedVtableFor(const sema::TypeSymbol* ts) 
                                                         ifaceMethods[mi]->name) +
                                                     "$inst" +
                                                     std::to_string(instIdx) +
-                                                    "$" + std::to_string(mi)))
+                                                    "$" + std::to_string(mi),
+                                                implDeclaresNullableParams(
+                                                    impl)))
                                         slotVal =
                                             llvm::cast<llvm::Constant>(bridge);
                                 instElems[mi] = slotVal;
