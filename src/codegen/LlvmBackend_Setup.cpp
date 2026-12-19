@@ -25433,13 +25433,30 @@ const sema::TypeSymbol* Emitter::rawUserClassInBuiltinInterfaceSlot(
     // `emitDisposeAndReclaim` (vtable slot 2 + reclaim) is exactly right for it.
     // A record/enum/interface declaration is not admitted.
     //
-    // `declaration->decl` is what makes it a USER class and it is load-bearing,
-    // not belt-and-braces. A RESERVED BUILT-IN also carries a `declaration` — a
-    // `builtinClassSym` TypeSymbol, whose `kind` is likewise
+    // "USER class" is `sema::isUserDeclaredTypeSym` — the ONE discriminator
+    // (src/sema/Symbol.hpp): a real `ast::TypeDecl` in-module, OR a populated
+    // `moduleName` when IMPORTED. A RESERVED BUILT-IN also carries a
+    // `declaration` — a `builtinClassSym` TypeSymbol, whose `kind` is likewise
     // `TypeDeclKind::Class` — and differs only in having NO `ast::TypeDecl`
-    // behind it. (This is the same `!declaration->decl` test
-    // `attachOwningTaskResultDisposer` and `builtinTypeName` use to tell the two
-    // apart.) The two TypeRef spellings are not symmetric: a built-in named in
+    // behind it AND no declaring module; that empty/non-empty split is what
+    // `builtinTypeName` (#2997) and `attachOwningTaskResultDisposer` read to
+    // tell the two apart, and it is the same one read here.
+    //
+    // fix #10791 (§2.8.3 rule 4 / §28.2 / §26.5, v0.363): the IMPORTED user
+    // class is the SAME shape as the in-module one — §2.8.3 rule 3 gives it
+    // one program-wide identity, so its runtime value carries the same class
+    // vtable and §26.5's discharge points ("which dispatch to the runtime
+    // type's `Dispose()`", stdlib §4.1) must reach the same destructor. The
+    // `decl`-only test DECLINED it, because an imported class has no
+    // `ast::TypeDecl` (the loader keeps that gap deliberately load-bearing,
+    // src/sema/Symbol.hpp:505) — so the slot fell through to the
+    // builtin-collection arm and the scope-end release called
+    // `bz_array_free_dynamic` on a CLASS instance: MEASURED, `free():
+    // invalid pointer` (exit 134) for an `IList<int>` head, a SEGV (exit 139)
+    // for an `IEnumerable<int>` head, and a silent leak (the destructor never
+    // ran) for an `ICollection<int>` head.
+    //
+    // The two TypeRef spellings are not symmetric: a built-in named in
     // an ANNOTATION resolves declaration-less, while the same built-in as a
     // CALL's result type resolves to the builtinClassSym — so a declaration-less
     // declared type paired with a declaration-carrying initializer does NOT
@@ -25451,9 +25468,10 @@ const sema::TypeSymbol* Emitter::rawUserClassInBuiltinInterfaceSlot(
     // crash).
     const sema::TypeRef* initTR = ctx_.exprType(*ld->initializer);
     if (!initTR || initTR->kind != sema::TypeRef::Kind::Named ||
-        !initTR->declaration || !initTR->declaration->decl ||
+        !initTR->declaration ||
         initTR->declaration->kind != ast::TypeDeclKind::Class)
         return nullptr;
+    if (!sema::isUserDeclaredTypeSym(initTR->declaration)) return nullptr;
     // If the §29.2 coercion built an iterator-format wrapper for THIS decl, the
     // slot does not hold the raw instance and the existing slot-1 dispatch is
     // correct — say nothing.
