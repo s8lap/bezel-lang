@@ -1363,6 +1363,38 @@ bool truncatedDoubleFits(double t, PrimitiveType pt) {
     }
 }
 
+// fix #10823 (§2.8.2 clause 2, §5.1, v0.363): the §5.1 argument-site
+// description of a CALL — the FORMAL's name, then the callee.
+//
+// ONE spelling for the one-module channel and the IMPORTED one. §2.8.2
+// clause 2: "An external instantiation behaves identically to a same-module
+// instantiation of the same generic at the same arguments", so a cross-module
+// rejection must be indistinguishable from the local one — the property
+// #3141 pins and #3173 exists to keep, and `checkImportedCallArity`'s own
+// header already claims it ("the same rule, the same five diagnostic
+// strings, and the same `ce.span.begin` location the local path reports
+// at").
+//
+// THE DEFECT (MEASURED). The imported channel named the ARGUMENT's POSITION
+// where the one-module channel names the FORMAL:
+//
+//   imported: "the call to `H`: argument 2 has a type that is not implicitly
+//             convertible to the target type (§5.1)"
+//   local:    "the argument `f` to call to `H` has a type that is not
+//             implicitly convertible to the target type (§5.1)"
+//
+// The same program, the same rule, the same location — two spellings. The
+// imported channel HAS the formal's name: `sema::formalParamName` reads the
+// `ParameterSymbol` the loader reconstructs from the dependency's metadata
+// (`ModuleLoader.cpp`'s `convertParams` fills `p->name` from the wire), and
+// the very same function already uses it for the imported-default
+// diagnostic ("parameter `x` of an imported method declares a default ...").
+std::string argumentSiteWhat(std::string_view formalName,
+                             std::string_view calleeDesc) {
+    return "argument `" + std::string(formalName) + "` to " +
+           std::string(calleeDesc);
+}
+
 }  // namespace
 
 // fix-forward #10511 (§14.5 *Agreement*): defined below; the undecidable arm
@@ -34531,9 +34563,9 @@ void ExprTC::checkCallArity(
                     at->kind != TypeRef::Kind::Function)
                     continue;
                 checkAssignable(at, pt, a.value->span.begin,
-                                std::string("argument `") +
-                                    std::string(md->params[j].name) + "` to "
-                                    "call to `" + std::string(ms->name) + "`",
+                                argumentSiteWhat(
+                                    md->params[j].name,
+                                    "call to `" + std::string(ms->name) + "`"),
                                 a.value.get());
             }
         }
@@ -34812,7 +34844,10 @@ void ExprTC::checkImportedCallArity(
         // f: (T) -> int)` called with `xs: Array<int>` and an AGREEING
         // method group `Q.IdentInt : (int) -> int` was REFUSED at §5.1 —
         // "the call to `F`: argument 2 has a type that is not implicitly
-        // convertible to the target type (§5.1)" — where the one-module
+        // convertible to the target type (§5.1)" (the WORDING is since
+        // #10823's: the imported channel now names the FORMAL, as the
+        // one-module channel does — the DEFECT here is the SUBSTITUTION the
+        // refusal came from, not the words) — where the one-module
         // twin compiles and prints `2`. The target the check compared
         // against was the still-free `(T) -> int`, and §27.1.1's function-
         // value slot comparison has no deferral for a target slot that still
@@ -34965,7 +35000,14 @@ void ExprTC::checkImportedCallArity(
         }
         checkAssignableRangeSite(ctx_.exprType(*a.value), pt,
                         a.value->span.begin,
-                        desc + ": argument " + std::to_string(ai + 1),
+                        // fix #10823 (§2.8.2 clause 2, §5.1, v0.363): the
+                        // FORMAL's name, through the SAME formatter the
+                        // one-module channel uses, so the two legs report one
+                        // spelling. The imported channel used to name the
+                        // ARGUMENT's POSITION here ("the call to `H`:
+                        // argument 2 has a type that is not implicitly
+                        // convertible to the target type (§5.1)").
+                        argumentSiteWhat(sema::formalParamName(*ms, j), desc),
                         a.value.get(),  // per §7.4 / §27.6 (#1191)
                         &calleeMethodGenericParamNames);  // fix #4199
     }
@@ -43314,8 +43356,7 @@ void ExprTC::checkArgsAgainstParams(
         checkAssignable(argTy_,
                         assignTargetTy,
                         a.value->span.begin,
-                        std::string("argument `") + std::string(p.name) +
-                        "` to " + calleeDesc,
+                        argumentSiteWhat(p.name, calleeDesc),
                         a.value.get(),  // per §7.4 / §27.6 (#1191)
                         &calleeFreeParamNames);  // fix #4199, narrow #4915
     }

@@ -15,6 +15,14 @@
 // §2.8.3 rule 4 (v0.307): the imported twin must accept every call the local
 // twin accepts (and reject every call the local twin rejects).
 //
+// ⚠ BEHAVIOUR FLIP (fix #10823, §2.8.2 clause 2, v0.363). T1's expected §5.1
+// substring CHANGED: the imported channel used to name the ARGUMENT's
+// POSITION ("the call to `Echo`: argument 1 has a type that is not implicitly
+// convertible to the target type (§5.1)") where the one-module channel names
+// the FORMAL. The imported channel now names the FORMAL (`x`) — the SAME
+// string T2 (the local twin) already asserts. T1's VERDICT is unchanged
+// (rejected); only the words are, and the two legs now say the same thing.
+//
 // ── WHAT THE DEFECT WAS (measured at `466a28e2`, the r21-c25 base) ─────
 //
 // `checkImportedCallArity` passed the imported method's already-resolved
@@ -282,7 +290,7 @@ BEZEL_TEST(xmod_imported_call_receiver_class_generic_shadowing_5002,
     auto r = compileImportRun5002(lib, app, "t1");
     BEZEL_EXPECT_FALSE(r.compiled);  // post-fix: REJECTED at sema (§5.1)
     BEZEL_EXPECT_TRUE(
-        r.out.find("the call to `Echo`: argument 1 has a type that is not "
+        r.out.find("the argument `x` to call to `Echo` has a type that is not "
                    "implicitly convertible to the target type (§5.1)") !=
         std::string::npos);
 }

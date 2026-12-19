@@ -22,6 +22,15 @@
 // Rows: two reject rows assert the §5.1 diagnostic substring; two accept rows
 // RUN and assert the exit code (an inferred same-name call — the #4915 accept
 // — and an explicit `<int>` call inside a generic caller).
+//
+// ⚠ BEHAVIOUR FLIP (fix #10823, §2.8.2 clause 2, v0.363). The reject row's
+// expected §5.1 substring CHANGED: the imported channel used to name the
+// ARGUMENT's POSITION ("the call to `Show`: argument 1 has a type that is not
+// implicitly convertible to the target type (§5.1)") where the one-module
+// channel names the FORMAL. The imported channel now names the FORMAL
+// (`x`), through the same formatter the one-module channel uses, so the two
+// legs are indistinguishable. The row's VERDICT is unchanged (rejected); only
+// the words are.
 
 #include <cstdio>
 #include <fcntl.h>
@@ -168,7 +177,7 @@ BEZEL_TEST(xmod_explicit_typearg_arg_check_4915,
     BEZEL_EXPECT_TRUE(r.libOk);
     BEZEL_EXPECT_FALSE(r.compiled);
     BEZEL_EXPECT_TRUE(
-        r.err.find("the call to `Show`: argument 1 has a type that is not "
+        r.err.find("the argument `x` to call to `Show` has a type that is not "
                    "implicitly convertible to the target type (§5.1)") !=
         std::string::npos);
 }
