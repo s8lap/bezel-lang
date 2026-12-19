@@ -666,6 +666,50 @@ const sema::TypeRef* Emitter::genericBackingType(const sema::TypeRef* collTy,
         }
         return ty;
     }
+    // fix #10831 (§14.1 / §15.4 / §2.8.2, v0.363): the SAME arm for an
+    // IMPORTED type-parameter placeholder. A generic METHOD's formal that
+    // mentions the METHOD's own type parameter crosses the boundary as a
+    // metadata-built TypeRef with NO astNode and NO declaration — the name
+    // rides on `importedName` (`T`) — so the arm above (which reads
+    // `ty->astNode`) declined it and the collection was classified as NOT
+    // generic-backed.
+    //
+    // THE DEFECT (MEASURED on r30-c1 @ 56532d8a9, a REAL two-module build).
+    // The library
+    //
+    //     public static method S<T>(s: Set<T>, y: T): int
+    //
+    // called as `L.S([1], 2)` — §15.4 admits a collection literal at a `Set`
+    // formal, and the one-module twin compiles and prints `7` — was REFUSED
+    // across the boundary by the imported call arm's own error ("a collection
+    // literal `[...]` cannot target the imported parameter type here"), because
+    // `materializeHeapSetLiteral` had no path: `genericBackingType` returned
+    // null for the placeholder element, so the set fell to the array-backed
+    // shape, which declines a non-class element.
+    //
+    // WHY THE GENERIC PATH IS THE RIGHT ONE (MEASURED, not assumed). The
+    // library's own exported symbol for that method is the UNSPECIALIZED
+    // template `bz$Lib.L9006$S$Set_3c_T_3e__2c_T`, and its body reads the
+    // formal through `bz_dict_count` — the callee's `Set<T>` formal IS the
+    // generic-dict-backed set, exactly the object this placeholder path
+    // builds. The same-module twin of an unspecialized template body reaches
+    // this very arm (its `T` keeps an astNode), so the imported channel now
+    // takes the SAME path the local one takes.
+    //
+    // `isBareTypeParamRef` is the ONE existing predicate for "this Named
+    // reference is a bare type parameter": it already covers the local
+    // `astNode` shape AND the imported `importedName` shape, and it excludes
+    // the built-in names (so an imported `Array<int>` element is not mistaken
+    // for a placeholder). The arm above is kept verbatim for the local shape;
+    // this arm ADDS the imported one, so no local verdict changes.
+    if (isBareTypeParamRef(ty)) {
+        if (byteSize) {
+            llvm::Type* lt = lowerTypeRef(ty);  // i32 placeholder
+            *byteSize = lt ? module_->getDataLayout().getTypeAllocSize(lt)
+                           : (uint64_t)8;
+        }
+        return ty;
+    }
     // Eligible generic-backed types: a record (existing path) or a non-nullable
     // primitive/enum scalar (D3) — plus string for sets (D8). Nullable keys and
     // other shapes are not wired here.

@@ -80914,6 +80914,39 @@ Emitter::Disposal Emitter::buildCollectionTempDisposal(
     // `slot` is null for the one caller that wants the POLICY alone
     // (stampErasedDisposalRecord, fix #8533), which never emits the Disposal.
     auto* alloca = llvm::cast_or_null<llvm::AllocaInst>(slot);
+    // fix #10831 (§15.1 / §15.4 / §28.3, v0.363): an INLINE-ARRAY target
+    // `[N]T` is a §15.1 VALUE type — an aggregate of N elements, not a heap
+    // collection — so it has NO backing to release. The same-module twin
+    // registers no disposal for an inline-array literal at all (the
+    // explicit-argument arm in `buildOrderedArgs`, LlvmBackend_Assign.cpp, and
+    // the `formalTy->kind != InlineArray` guard on the default-value path in
+    // the same file — "it is materialized now, but as an aggregate, not as an
+    // owned heap object", fix #10214), so the classifier must agree: an
+    // inline-array target gets NO free.
+    //
+    // THE DEFECT (MEASURED on r30-c1 @ 56532d8a9, a REAL two-module build —
+    // `bezelc -c lib.bzl` then `bezelc --import lib.o app.bzl`). The library
+    //
+    //     public static method Inl(a: [3]int): int
+    //
+    // called as `L.Inl([1, 2, 3])` — the IMPORTED channel's literal arm
+    // materializes the aggregate correctly (the callee read it and printed
+    // `7`) and then registers the scope-end disposal through THIS classifier.
+    // The classifier read an inline-array target as an array-backed heap
+    // collection, so the scope exit emitted `bz_array_free` on the slot
+    // holding the `[3 x i32]` AGGREGATE:
+    //
+    //   AddressSanitizer: SEGV on unknown address 0x000200000011
+    //     #0 bz_array_drop_all_str_dict_keys(void*, bool) bezel_runtime_collections.cpp:457
+    //     #1 bz_array_free bezel_runtime_collections.cpp:1455
+    //
+    // — the aggregate's bytes read as a `bz_array_t*` (exit 139, the value
+    // already printed). An INERT disposal is the right answer: the slot holds
+    // a value, and a value has nothing to free.
+    if (collTy && collTy->kind == sema::TypeRef::Kind::InlineArray) {
+        Disposal d{alloca, nullptr};
+        return d;
+    }
     // fix #2957 (§15.4.1, v0.240): a USER-DEFINED class type (a FCL factory's
     // `owned C<U>` result) — dispose via the class's vtable slot-2 Dispose,
     // NOT via bz_array_free (the previous fall-through treated every
