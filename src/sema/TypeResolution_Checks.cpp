@@ -9016,6 +9016,42 @@ static bool memberBlocksHiding(SemaContext& ctx, TypeSymbol* derived,
     return true;
 }
 
+// fix #10838 (§11.2, v0.363): the member NAMES an ancestor INTERFACE
+// declares. §11.2's matching rule is satisfied by a `public` member of the
+// implementing class, and the `override` spelling of that member is
+// admitted (the compiler accepts it and the member satisfies the
+// interface), so a name an interface declares is NOT a name the base types
+// lack: §12.1's "an `override` matches exactly one virtual member" is not
+// violated by it. Interface members "do not declare visibility (they are
+// always public)" (§11.2), so even an IMPORTED interface's member list is
+// the whole of what it declares and this walk is complete across a module
+// boundary.
+static void collectInterfaceMemberNames(
+    TypeSymbol* iface,
+    std::unordered_set<std::string_view>& out,
+    std::unordered_set<TypeSymbol*>& visited) {
+    if (!iface || iface->kind != ast::TypeDeclKind::Interface) return;
+    if (!visited.insert(iface).second) return;
+    for (Symbol* m : iface->members) {
+        if (auto* ms = dynamic_cast<MemberSymbol*>(m)) out.insert(ms->name);
+    }
+    for (TypeSymbol* b : iface->baseTypes)
+        collectInterfaceMemberNames(b, out, visited);
+}
+
+// fix #10838 (§8.1 / §12.2, v0.363): the member names `Object` itself
+// declares, and every class inherits: the three virtual members (§8.1 —
+// `Equals(other: Object?)`, `GetHashCode()`, `ToString()`) and `GetType` /
+// `ReferenceEquals` (§12.2: "GetType and ReferenceEquals block as every
+// other inherited member does"). A class that declares one of them with
+// `override` reaches `Object`'s member, so the base DOES declare a member
+// of that name and §12.1's override-matching rule — not the "no member of
+// that name" rule — is the one that applies.
+static bool isObjectInheritedMemberName(std::string_view name) {
+    return name == "Equals" || name == "GetHashCode" || name == "ToString" ||
+           name == "GetType" || name == "ReferenceEquals";
+}
+
 // §12.2 / #1749: the hiding/override check runs over `t` (if it's a class)
 // plus every class reachable through its NestedTypeSymbol members,
 // transitively — §11.6 states nested types "may themselves contain nested
@@ -9118,6 +9154,31 @@ void Resolver::checkHidingAndOverride() {
         // of them (most-derived first) and pick the matching overload below.
         std::unordered_map<std::string_view, std::vector<MemberSymbol*>>
             baseMembers;
+        // fix #10838 (§12.1 / §11.2, v0.363): an `override` must override an
+        // INHERITED member — "An `override` matches exactly one virtual
+        // member" (§12.1). A declaration whose base classes declare NO member
+        // of that name overrides nothing, and was ACCEPTED: the "no user
+        // ancestor declares this name" path below has no `override` check for
+        // a general name (the root #10817 fixed one level up, for the
+        // `private` spelling). The two facts below decide whether the base
+        // DOES declare a member of that name:
+        //
+        //  * `interfaceMemberNames` — the names the ancestor INTERFACES
+        //    declare (§11.2's matching rule: a `public` member of the
+        //    implementing class satisfies an interface member, and the
+        //    `override` spelling of that member is admitted);
+        //  * `hasUnseenBaseMembers` — an ancestor whose member list the
+        //    resolver cannot see IN FULL: an IMPORTED class (the artifact
+        //    carries the exported surface plus the virtual slots and the
+        //    generic bodies' members, §2.8.2 — not every member the class
+        //    declares), or a base with NO TypeSymbol at all (a built-in class
+        //    or interface: `Stream`, `TextReader`, `IEnumerable<T>`,
+        //    `Exception`, …). The NEGATIVE ("the base declares no member of
+        //    that name") cannot be established for those, and the check
+        //    below does not fire there.
+        std::unordered_set<std::string_view> interfaceMemberNames;
+        std::unordered_set<TypeSymbol*> visitedInterfaces;
+        bool hasUnseenBaseMembers = !nonSymbolBaseRefsOf(t).empty();
         // §12.2 (v0.181, #1562): operator declarations are covered by the
         // no-hiding rule PER OPERATOR TOKEN — a derived class may not declare an
         // `operator <op>` overload when any base class declares an overload of
@@ -9176,11 +9237,33 @@ void Resolver::checkHidingAndOverride() {
                 frontier.push_back(b);
             }
         }
+        // fix #10838 (§11.2, v0.363): the names the class's own INTERFACES
+        // declare join `interfaceMemberNames` — an `override` that
+        // implements an interface member names a member a base type DOES
+        // declare.
+        for (TypeSymbol* ib : t->baseTypes)
+            collectInterfaceMemberNames(ib, interfaceMemberNames,
+                                        visitedInterfaces);
         std::unordered_set<TypeSymbol*> seen;
         std::size_t i = 0;
         while (i < frontier.size()) {
             TypeSymbol* cur = frontier[i++];
             if (!seen.insert(cur).second) continue;
+            // fix #10838 (§12.1 / §2.8.2, v0.363): an IMPORTED ancestor's
+            // member list is the artifact's exported surface plus its virtual
+            // slots and its generic bodies' members — NOT every member it
+            // declares — and a base with NO TypeSymbol (a built-in class or
+            // interface) has no member list the resolver can read at all. For
+            // those, the negative "the base declares no member of that name"
+            // cannot be established.
+            if (ctx_.isImported(cur) || !nonSymbolBaseRefsOf(cur).empty())
+                hasUnseenBaseMembers = true;
+            // fix #10838 (§11.2, v0.363): an ancestor class's own INTERFACES
+            // declare members too, and the derived class inherits the
+            // conformance.
+            for (TypeSymbol* ib : cur->baseTypes)
+                collectInterfaceMemberNames(ib, interfaceMemberNames,
+                                            visitedInterfaces);
             for (Symbol* m : cur->members) {
                 // Constructors and destructors are not inherited, so
                 // they never participate in hiding/override.
@@ -9372,6 +9455,43 @@ void Resolver::checkHidingAndOverride() {
                 auto inv = invisibleBaseMembers.find(ms->name);
                 if (inv != invisibleBaseMembers.end())
                     invisibleBases = inv->second;
+            }
+            // fix #10838 (§12.1, v0.363): an `override` must override an
+            // INHERITED member — "An `override` matches exactly one virtual
+            // member" (§12.1). A declaration whose base classes declare NO
+            // member of that name overrides nothing, and was ACCEPTED: the
+            // "no user ancestor declares this name" path below has no
+            // `override` check for a general name (the root #10817 fixed one
+            // level up, for the `private` spelling). The name is not absent
+            // when
+            //  * an ancestor INTERFACE declares it (§11.2 — an `override`
+            //    that implements an interface member names a member a base
+            //    type does declare);
+            //  * `Object` declares it (§8.1 / §12.2 — `Equals`,
+            //    `GetHashCode`, `ToString`, `GetType`, `ReferenceEquals`);
+            //  * the BUILT-IN exception base declares it (§31.4 — that
+            //    surface has its own §31.4 diagnostic below);
+            //  * an IMPORTED ancestor may declare it without carrying it
+            //    across the module boundary (§2.8.2 — the negative cannot be
+            //    established there);
+            //  * a BUILT-IN ancestor may declare it with no member list the
+            //    resolver can read (§2.3 / §31.4 — same reason).
+            // In every other case the base classes declare no member of that
+            // name, and the declaration is refused.
+            if (hasMod(ms, "override") && it == baseMembers.end() &&
+                invisibleBases.empty() && !hasUnseenBaseMembers &&
+                !interfaceMemberNames.count(ms->name) &&
+                !isObjectInheritedMemberName(ms->name) &&
+                (builtinExcBase.empty() ||
+                 builtinExceptionSurfaceMemberOf(builtinExcBase, ms->name) ==
+                     BuiltinExcMember::None)) {
+                ctx_.diagnostics().report(
+                    Severity::Error, ms->declLoc,
+                    std::string("`override ") + std::string(ms->name) +
+                    "` matches no virtual member: no base class declares a "
+                    "member named `" + std::string(ms->name) +
+                    "`, and `override` requires one (\xC2\xA7""12.1)");
+                continue;
             }
             if (it == baseMembers.end() && invisibleBases.empty()) {
                 // fix #2984 (§12.2 / §31.4, v0.240): no USER ancestor declares
