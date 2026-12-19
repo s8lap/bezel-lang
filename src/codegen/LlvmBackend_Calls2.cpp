@@ -28966,31 +28966,96 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
         // against `ms`'s own (already wide) declared type. Reference-typed
         // widening (#1560) is unaffected: isNullableValueTy is false for
         // those, so `widened` stays all-false and this block is a no-op.
-        // Interface dispatch and any active generic substitution don't use
-        // this mechanism (out of scope — gated out below).
-        if (!isIfaceMethod && genericSubst_.empty()) {
+        // Interface dispatch doesn't use this mechanism (the itable has its own
+        // §11.2 widening thunk, ensureNullableWideningThunk).
+        //
+        // fix #10788 (§12.1, v0.363): an active generic substitution does NOT
+        // take the call off this mechanism. The uniform ABI is the SLOT's ABI
+        // (declareVtables installed it at every contributing class's slot), so
+        // the call site must use it WHENEVER the call reaches the slot. The
+        // `genericSubst_.empty()` guard this block used to carry skipped the
+        // boxing exactly when the receiver's type is a generic instantiation
+        // (the substitution is then active) — i.e. on the vtable path a
+        // #5247-unbound generic candidate forces, where the slot holds the
+        // uniform (wide) function and the call passed the NARROW value, so the
+        // callee read the argument from the wrong bytes (§12.1: the override
+        // must receive the argument's VALUE).
+        //
+        // The uniform ABI is ONE MODULE's view of the family: the slot's
+        // owner builds its vtable with the family it can see, and an
+        // IMPORTED class's slot was built in the module that DEFINES it (the
+        // exporter publishes the vtable, not its ABI). So the boxing applies
+        // where this module sees the WHOLE family — the base class and every
+        // class that contributes to it are local. An imported owner's slot
+        // keeps the pre-#10788 shape (the exporter's own class and the
+        // importer's own subclasses then disagree on the ABI: the
+        // cross-module widening gap, which needs the ABI published, not this
+        // fix).
+        if (!isIfaceMethod) {
             const sema::MethodSymbol* rootMs = introducingVirtualMethod(ms);
-            const std::vector<bool>& widened = widenedParamPositions(rootMs);
-            bool anyWiden = false;
-            for (bool w : widened) if (w) { anyWiden = true; break; }
-            if (anyWiden) {
-                if (llvm::FunctionType* uniformTy =
-                        uniformVtableFnType(rootMs, widened)) {
-                    for (std::size_t pi = 0; pi < widened.size(); ++pi) {
-                        if (!widened[pi]) continue;
-                        std::size_t ai = pi + 1;  // skip the receiver
-                        if (ai >= args.size() || !fnTy ||
-                            ai >= fnTy->getNumParams())
-                            continue;
-                        if (fnTy->getParamType(ai) == uniformTy->getParamType(ai))
-                            continue;  // ms's own declared param is already wide.
-                        sema::TypeRef* pt = paramTypeOf(rootMs->params[pi]);
-                        if (!pt) continue;
-                        sema::TypeRef nn = *pt;
-                        nn.nullable = true;
-                        args[ai] = wrapNullableValue(&nn, args[ai]);
+            bool familyLocal = rootMs && rootMs->parent &&
+                               !ctx_.isImported(rootMs->parent);
+            if (familyLocal && ctx_.hasImports()) {
+                for (sema::Symbol* sym : ctx_.importedSymbols()) {
+                    auto* ts = dynamic_cast<sema::TypeSymbol*>(sym);
+                    if (!ts || ts->kind != ast::TypeDeclKind::Class) continue;
+                    for (const sema::TypeSymbol* t = ts; t; t = baseClassOf(t))
+                        if (t == rootMs->parent) { familyLocal = false; break; }
+                    if (!familyLocal) break;
+                }
+            }
+            // An IMPORTED owner keeps the pre-#10788 condition verbatim: the
+            // substitution that hides the boxing there is the exporter's ABI
+            // business, and changing it would flip the cross-module shapes.
+            bool applyUniform = familyLocal ? true : genericSubst_.empty();
+            if (applyUniform) {
+                const std::vector<bool>& widened =
+                    widenedParamPositions(rootMs);
+                bool anyWiden = false;
+                for (bool w : widened) if (w) { anyWiden = true; break; }
+                if (anyWiden) {
+                    if (llvm::FunctionType* uniformTy =
+                            uniformVtableFnType(rootMs, widened)) {
+                        std::vector<llvm::Value*> boxed = args;
+                        bool boxable = true;
+                        for (std::size_t pi = 0;
+                             pi < widened.size() && boxable; ++pi) {
+                            if (!widened[pi]) continue;
+                            std::size_t ai = pi + 1;  // skip the receiver
+                            if (ai >= args.size() || !fnTy ||
+                                ai >= fnTy->getNumParams())
+                                continue;
+                            if (fnTy->getParamType(ai) ==
+                                uniformTy->getParamType(ai))
+                                continue;  // ms's own param is already wide.
+                            sema::TypeRef* pt =
+                                paramTypeOf(rootMs->params[pi]);
+                            if (!pt) { boxable = false; break; }
+                            sema::TypeRef nn = *pt;
+                            nn.nullable = true;
+                            // The uniform carrier holds the ERASED payload
+                            // (the slot's own ABI, §2.8.3 rule 4's erasure),
+                            // while the caller's value is in the SUBSTITUTED
+                            // representation. The two agree only when the
+                            // substitution does not move the value's
+                            // representation; where it does, the call is the
+                            // ERASURE defect (#2896 / §14.1), not the widening
+                            // one, and it keeps its current shape.
+                            llvm::StructType* carrier =
+                                nullableValueStructTy(&nn);
+                            llvm::Value* v = args[ai];
+                            if (!carrier || !v ||
+                                v->getType() != carrier->getElementType(1)) {
+                                boxable = false;
+                                break;
+                            }
+                            boxed[ai] = wrapNullableValue(&nn, v);
+                        }
+                        if (boxable) {
+                            args = std::move(boxed);
+                            fnTy = uniformTy;
+                        }
                     }
-                    fnTy = uniformTy;
                 }
             }
         }
