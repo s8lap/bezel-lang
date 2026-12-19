@@ -8926,7 +8926,51 @@ llvm::Value* Emitter::tryLowerArraySpanCall(const ast::CallExpr& call) {
         // temporary first — source and destination may be the same slot of the
         // same array — and stored through `storeSpanSlot`.
         builder_.CreateStore(val, cpyValSlot);
-        storeSpanSlot(dstSrc, di, dp, cpyValSlot, ety, esz);
+        // fix #10801 (§28.11 / §28.9 / §4.15, v0.363): the copy STORES into
+        // the DESTINATION ARRAY's slots (§4.15's span is a view over an
+        // `Array<T>`), and §28.11's element-slot policy for the
+        // RUNTIME-MANAGED-REFERENCE row (a `string` or a function type) is a
+        // PAIR: the store takes a reference of the COLLECTION's own on the
+        // element it stores, and the collection's free (and every overwriting
+        // store) gives that reference back.
+        //
+        // The raw store here applied NEITHER half: the destination slot named
+        // the SOURCE slot's reference without taking one of its own, so the two
+        // slots co-owned ONE reference — MEASURED on the base, r30-c1:
+        // `sp.CopyFrom(other.AsReadOnlySpan())` on an `Array<string>` aborts
+        // with §28.9's "refcount over-release (string) — two releases for one
+        // reference" fatal, and a FUNCTION element aborts with the same fatal
+        // for a closure ("refcount over-release (closure)"). This is the
+        // sibling of #10774's `Fill` / indexer-set fix, on the two bulk-copy
+        // arms.
+        //
+        // The store is the SHARED helper the two indexer-set sites use
+        // (`storeRuntimeManagedElementSlot`) — the same take / give-back pair,
+        // spelled once. The take is PER SLOT: every copied slot takes a
+        // reference of its OWN (the source slot keeps its own), which is the
+        // same discipline as N direct `a[0] := v; a[1] := v;` stores; and the
+        // DISPLACED slot's co-owned reference is given back by the DISPOSING
+        // setter, exactly as the indexer-set does.
+        //
+        // The take is a RETAIN, never a transfer: the copied value is a slot
+        // READ, not a producer, so there is no single reference to move into
+        // the destination (`transferRef = false`).
+        {
+            const sema::TypeRef* cpElemR = resolveTypeParamRef(spanElemRef);
+            const bool cpIsStr = isStringElementTypeRefResolved(cpElemR);
+            const bool cpIsFn = !cpIsStr && isFunctionElementTypeRef(cpElemR);
+            if (cpIsStr || cpIsFn) {
+                storeRuntimeManagedElementSlot(dstSrc, di, val,
+                                               /*valueExpr=*/nullptr,
+                                               /*isStringSlot=*/cpIsStr,
+                                               /*transferRef=*/false, esz);
+            } else {
+                // opaque ptr; store writes ety bytes (fix #6557: through
+                // bz_array_set when the backing array may co-own the slot's
+                // Key)
+                storeSpanSlot(dstSrc, di, dp, cpyValSlot, ety, esz);
+            }
+        }
         builder_.CreateStore(
             builder_.CreateAdd(idx32, builder_.getInt32(1)), idxSlot);
         builder_.CreateBr(condBB);
