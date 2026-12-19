@@ -9478,7 +9478,20 @@ void Resolver::checkHidingAndOverride() {
             //    resolver can read (§2.3 / §31.4 — same reason).
             // In every other case the base classes declare no member of that
             // name, and the declaration is refused.
+            //
+            // fix-forward (f9de1fb28, #10838; §2.8.2 / §14.1, v0.363): only a
+            // class that DECLARES a base is judged here. ModuleLoader's body
+            // reconstruction (buildSyntheticMethodSource / buildMethodStub)
+            // re-declares an imported class WITHOUT its base clause but keeps
+            // each member's `override` modifier, and re-runs this pass over
+            // it in a fresh context; refusing there failed every imported
+            // virtual/override generic body's re-parse, so codegen's #5009
+            // backstop refused the cross-module virtual call that used to run
+            // (xmod_virtual_generic_dispatch_5124 and siblings). A base-less
+            // class is the shape #10838's own rows do not pin; it stays as it
+            // was before #10838.
             if (hasMod(ms, "override") && it == baseMembers.end() &&
+                !t->baseTypes.empty() &&
                 invisibleBases.empty() && !hasUnseenBaseMembers &&
                 !interfaceMemberNames.count(ms->name) &&
                 !isObjectInheritedMemberName(ms->name) &&
