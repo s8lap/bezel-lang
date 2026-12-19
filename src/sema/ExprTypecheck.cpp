@@ -19436,6 +19436,76 @@ static bool builtinBorrowingCollectionFullyModeled(std::string_view name) {
            name == "IEnumerable";
 }
 
+// fix #10829 (stdlib §4.12 / §2.10, §14.2 rule 1, §5.1, §22.6 stage 3,
+// v0.363): the heads whose COMPLETE declared interface closure the compiler
+// models, so that "the conformance walk did not find it" is PROOF of
+// non-conformance at that head rather than an unmodelled gap — the set the
+// family above holds, PLUS the BORROWING ENUMERATION head `IEnumerator<T>`,
+// DERIVED from the standard library's own declarations.
+//
+// THE DERIVATION (stdlib §4.12's own declaration). stdlib §4.12 declares the
+// borrowing enumeration interfaces:
+//
+//     public interface IEnumerable<out T>
+//     public interface IEnumerator<out T>: IDisposable
+//
+// so `IEnumerator<T>`'s COMPLETE declared interface closure is
+// {IEnumerator<T>, IDisposable}: `IDisposable` is its ONLY super-interface,
+// and `IDisposable` is a ROOT (stdlib §2.10: `public interface IDisposable`,
+// no extension clause). The compiler models BOTH halves of that closure
+// COMPLETELY:
+//
+//   * the DISPOSAL half — `kBuiltinDisposalFamilyHeads`
+//     (src/common/BuiltinRegistry.cpp) carries `{"IEnumerator",
+//     "IDisposable"}` and `{"IDisposable", ""}`, and
+//     `scripts/check_disposal_family_chain.py` DERIVES that table from
+//     `docs/Bezel_Standard_Library.md` itself and fails closed on any
+//     disagreement — so the disposal closure the compiler reads IS the
+//     document's own;
+//   * the COLLECTION half — EMPTY: `IEnumerator<T>` extends no collection
+//     head (stdlib §4.12 names no other), and the standard library declares
+//     NO interface extending `IEnumerator` (§4.12–§4.13, §5, §6.5,
+//     §2.10–§2.15), so no modelled head's closure can reach it.
+//
+// ⇒ a not-found result in the conformance walk over a source's declared-base
+// closure is PROOF of non-conformance at this head (the #1851 rationale the
+// family rests on), and the §5.1 refusal the overload path needs can fire at
+// an `IEnumerator<T>` parameter.
+//
+// WHY IT MATTERS (MEASURED on the base `r30-c1` @ 2680bc0f8). With
+// `IEnumerable<T>` in the family and `IEnumerator<T>` out of it, the walk
+// answered "conforms" — the conservative direction — for EVERY source at an
+// `IEnumerator<T>` target, so the refusal never fired: an overload call whose
+// applicability grid is UNDECIDABLE ACCEPTED a user class at an
+// `IEnumerator<Animal>` parameter (issue #10829's probe p12 — COMPILED and
+// printed `2`).
+//
+// THE MEMBERSHIP IS DERIVED, not spelled: a BORROWING iteration head — the
+// iterator-convention family `kIterableInterfaceHeads` MINUS the owning half
+// `kOwningIterableInterfaceHead`, whose owning graph this table does not
+// model — whose DISPOSAL chain parent is the ROOT `IDisposable`. Today that
+// is exactly `IEnumerator` (stdlib §4.12): `IEnumerable` and
+// `IAsyncEnumerable` extend nothing (no disposal parent), and
+// `IAsyncEnumerator`'s chain parent is `IAsyncDisposable` (stdlib §2.10) — so
+// the rule adds the borrowing ENUMERATION head and no other.
+//
+// ⇒ THIS SET IS NOT THE FAMILY ABOVE, and the difference is deliberate. The
+// family above also carries the BOTH-BUILTIN variance proof
+// (`variantGenericAssignable`), where a modelled SOURCE is proved
+// non-conforming to a modelled TARGET; adding `IEnumerator<T>` to IT would
+// also flip that direction (a BUILT-IN `IEnumerator<int>` at an
+// `IEnumerable<int>` target), which is a DIFFERENT permissiveness — one that
+// two existing green rows pin in a shape §5.1 does not admit (an enumerator
+// stored in an `IEnumerable`-typed field, #6414's control rows). Closing
+// that one is a separate change; this set is consulted only where the walk
+// DECIDES a HEAD for a USER source.
+static bool builtinConformanceSetFullyModeled(std::string_view name) {
+    return builtinBorrowingCollectionFullyModeled(name) ||
+           (common::isIterableInterfaceHead(name) &&
+            !common::isOwningIterableInterfaceHead(name) &&
+            common::builtinDisposalFamilyParent(name) == "IDisposable");
+}
+
 // ---------------------------------------------------------------------------
 // §12.9 (issue #1180) — generic variance helpers
 // ---------------------------------------------------------------------------
@@ -19814,7 +19884,17 @@ bool ExprTC::userTypeImplementsBuiltinIface(TypeRef* from,
     // sound "not reachable ⇒ does not implement" conclusion. For any other
     // builtin `to`, absence from the walk is not proof — keep the conservative
     // accept (#1851's discipline: reject only where the model is complete).
-    if (!builtinBorrowingCollectionFullyModeled(builtinBaseName))
+    //
+    // fix #10829 (stdlib §4.12, §14.2 rule 1, §5.1, §22.6 stage 3,
+    // v0.363): the modelled set is `builtinConformanceSetFullyModeled` — the
+    // borrowing-collection family PLUS the borrowing ENUMERATION head
+    // `IEnumerator<T>`, whose complete declared interface closure is
+    // {IEnumerator<T>, IDisposable} (stdlib §4.12's own declaration, with
+    // `IDisposable` a root, stdlib §2.10) and is therefore modelled in full.
+    // ⇒ at an `IEnumerator<T>` target the walk DECIDES, so the §5.1 refusal
+    // fires for a source that does not declare the head, instead of the
+    // conservative "conforms" this gate used to answer.
+    if (!builtinConformanceSetFullyModeled(builtinBaseName))
         return true;
     // Ancestors synthesised by builtinInterfaceAncestors are owned here so their
     // TypeRefs outlive the walk (the frontier holds raw pointers into them).
