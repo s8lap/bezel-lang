@@ -44274,8 +44274,9 @@ struct StringEscapeWalker {
                 // own reference and releases it at its scope end. The
                 // receiver test is the lowering's (tryLowerTcsCall's
                 // `tcsStringResult`): the plain builtin source with a
-                // non-nullable `string` result. The OWNING twin is excluded
-                // (its T is a class, §30.11).
+                // `string` or `string?` result (fix #10834, §7.1: the
+                // nullable slot is the same runtime-managed slot). The OWNING
+                // twin is excluded (its T is a class, §30.11).
                 if (!safeArg && ma && ma->target &&
                     (ma->member == "SetResult" ||
                      ma->member == "TrySetResult")) {
@@ -44290,8 +44291,7 @@ struct StringEscapeWalker {
                          rt->declaration ==
                              ctx.builtinClassSym("TaskCompletionSource")) &&
                         el && el->kind == sema::TypeRef::Kind::Primitive &&
-                        el->primitive == sema::PrimitiveType::String &&
-                        !el->nullable)
+                        el->primitive == sema::PrimitiveType::String)
                         safeArg = true;
                 }
             }

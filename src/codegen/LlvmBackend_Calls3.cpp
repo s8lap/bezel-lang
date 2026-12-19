@@ -11664,11 +11664,24 @@ llvm::Value* Emitter::tryLowerTcsCall(const ast::CallExpr& call) {
             tcsElem && !tcsElem->nullable && isBareTypeParamRef(tcsElem)
                 ? resolveTypeParamRef(tcsElem)
                 : tcsElem;
+        //
+        // fix #10834 (§30.11, §30.3, §28.9, §7.1, v0.363): a
+        // `TaskCompletionSource<string?>` slot is the SAME runtime-managed
+        // slot: `string?` is `string` plus `null` (§7.1), and the runtime
+        // treats a null operand as nothing to retain or give back
+        // (bz_string_retain / bz_string_release ignore null, and the armed
+        // disposer is not run on a null slot). Excluding the nullable element
+        // sent it down the BARE byte copy above, so the slot owned no
+        // reference: a by-value `string?` parameter stored there dangled once
+        // the caller released its temporary (MEASURED: `SetN(tcs, x: string?)`
+        // fed `Pick(i)`, a heap-use-after-free on the first `.Result` read —
+        // generic `TaskCompletionSource<T>` at T=string? alike), and a +1
+        // temporary operand was never given back (a 3645 B / 200-allocation
+        // leak per 200 calls).
         const bool tcsStringResult =
             tcsElemRes &&
             tcsElemRes->kind == sema::TypeRef::Kind::Primitive &&
-            tcsElemRes->primitive == sema::PrimitiveType::String &&
-            !tcsElemRes->nullable;
+            tcsElemRes->primitive == sema::PrimitiveType::String;
         llvm::AllocaInst* slot = builder_.CreateAlloca(valTy, nullptr,
                                                         "tcs.setres.slot");
         builder_.CreateStore(val, slot);
