@@ -9536,7 +9536,13 @@ llvm::Value* Emitter::makeGenericMethodThunk(sema::MethodSymbol* ms,
             !(body && (isPlusOneStringProducer(body) ||
                        returnedStringLocalOwnsPlusOne(body))))
             emitStringRetain(result);
-        else if (mint == ClosureResultMint::Closure &&
+        // fix-forward #10775 (§28.3 *Bare-type-parameter returns* row 5 /
+        // clause 1 / §28.9, v0.363): the CLOSURE arm reads the same
+        // `calleeMintedBareT` guard the string arm reads. At a FUNCTION-type
+        // substitution the callee already took its clause-1 copy at its
+        // return site, so a second mint here left every call through the
+        // function value one reference over (a 64 B closure leak per object).
+        else if (mint == ClosureResultMint::Closure && !calleeMintedBareT &&
                  !(body && (isPlusOneClosureProducer(body) ||
                             isUserMethodClosureReturnCall(body) ||
                             isLambdaClosureReturnCall(body) ||
