@@ -6177,6 +6177,24 @@ llvm::Value* Emitter::tryLowerValueSemanticsCall(const ast::CallExpr& call) {
     llvm::Value* recv = lowerExpr(*ma->target);
     if (!recv) return nullptr;
     // fix #3481: read the §7.4-narrowed payload out of the tagged struct.
+    //
+    // fix #10794 (§7.4 / §22.6 / §16.3 / stdlib §9.8, v0.363): the unwrap
+    // fires ONLY when the receiver is still the TAGGED CARRIER — the exact
+    // carrier of the receiver's own nullable type. A §7.4-narrowed read of a
+    // nullable value type is handed the PAYLOAD by codegen's ONE central
+    // unwrap (the #6674 unwrap in `lowerExpr`) when the sema PUBLISHED it,
+    // and the Range now joins the published families (the date/time value
+    // builtins and the span views) — so the carrier is NOT always what
+    // arrives. The old `isStructTy()` shape test was true of the PAYLOAD too
+    // (the Range's payload is the {i64,i64,i64,i8} struct), so the unwrap
+    // read the payload's field 1 — the Range's `End` word — as the value.
+    //
+    // The exact-carrier test is the SAME one the central unwrap uses ("Only
+    // the exact carrier of the read's own sema type is unwrapped"), so the
+    // two agree by construction. It is also STRICTLY stronger than the
+    // `isStructTy()` guard it replaces, so the "never `extractvalue` a
+    // non-aggregate" guarantee that guard existed for is preserved.
+    //
     // ⚠ The shape test is a GUARD ON THE UNWRAP ONLY, not a second
     // classification: `dispatchTy` is already the non-nullable form by this
     // point either way, so a receiver that somehow did not materialize as the
@@ -6186,7 +6204,8 @@ llvm::Value* Emitter::tryLowerValueSemanticsCall(const ast::CallExpr& call) {
     // `{i8 hasValue; T}` lowering, so `lowerTypeRef` gives every value of such a
     // type that shape — and the test exists so an unreachable case cannot become
     // `extractvalue` applied to a non-aggregate if that ever stops holding.
-    if (nullableValueRecv && recv->getType()->isStructTy())
+    if (nullableValueRecv && recv->getType()->isStructTy() &&
+        recv->getType() == nullableValueStructTy(recvTy))
         recv = nullablePrimValue(recv);
     return lowerValueSemMethodOn(dispatchTy, recv, call, member);
 }

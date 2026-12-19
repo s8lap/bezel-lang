@@ -50868,6 +50868,53 @@ static TypeRef* qualifiedGenericInstantiation(SemaContext& ctx,
 }
 
 void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
+    // fix #10794 (§7.4 / §22.6 / §16.3 / stdlib §9.8, v0.363): publish a
+    // §7.4-NARROWED read of a nullable `Range<T>?` receiver, so codegen
+    // extracts the PAYLOAD of the `{i8 hasValue; {i64,i64,i64,i8}}` carrier
+    // the local still loads (SemaContext::markNarrowedValueRead; codegen's ONE
+    // central unwrap, fix #6674, does the extraction).
+    //
+    // A nullable `Range<T>?` is a nullable VALUE type — the Range is one of
+    // the nullable VALUE-STRUCT builtins (#2763) — and every Range consumer
+    // wants the BARE {i64,i64,i64,i8} struct: the member reads (`Start` /
+    // `End` / `Step` / `IsEndInclusive` / `IsOpenEnded` / `IsEmpty`),
+    // `Contains`, `ToString` and the LINQ receiver path all read the Range's
+    // four fields out of the value. The carrier reached them and bezelc
+    // CRASHED — the carrier's field 2 is out of range for the payload's four
+    // fields, and `llvm::ExtractValueInst::Create` SIGSEGVs (exit 139) — the
+    // same signature #8211 recorded for the span family.
+    //
+    // #10794 is what made the carrier REACHABLE from a cast: §17.4 says the
+    // result of `as` is always nullable, so `o as Range<int>` is a
+    // `Range<int>?` and the carrier. Before that change the cast produced
+    // the BARE struct, and every consumer read the bare struct.
+    //
+    // SOUNDNESS: the un-narrowed form is REFUSED (§7.4's member-access gate
+    // below), so the unwrap applies to a narrowed read only — §22.6: "a read
+    // of a binding §7.4 has narrowed non-null is of its non-nullable type".
+    auto publishNarrowedRangeRead = [&](const ast::Expr* target) {
+        auto* tid = dynamic_cast<const ast::IdentifierExpr*>(target);
+        if (!tid || tid->name == "this" || tid->name == "base") return;
+        Symbol* tsym = lookupName(tid->name);
+        if (!tsym || !(dynamic_cast<LocalSymbol*>(tsym) ||
+                       dynamic_cast<ParameterSymbol*>(tsym)))
+            return;
+        TypeRef* dt = declaredTypeOf(tsym);
+        if (!dt || !dt->nullable || dt->kind != TypeRef::Kind::Named)
+            return;
+        // the compiler's own Range (a USER's `record Range` is a DIFFERENT
+        // type that merely shares the name, §2.8.3), in either spelling: the
+        // SYMBOL form (the TypeSymbol carries the builtin-range stamp) and
+        // the DECLARATION-LESS one (an annotation the resolver could not
+        // attach a symbol to — a user type of that name always carries a
+        // declaration).
+        const bool isRange =
+            (dt->declaration && dt->declaration->isBuiltinRangeSym()) ||
+            (!dt->declaration && dt->headName() == "Range");
+        if (!isRange) return;
+        if (!isKnownNonNull(tsym)) return;  // the un-narrowed form is refused
+        ctx_.markNarrowedValueRead(tid);
+    };
     // fix #9605 (§26.5 rule 1, §22.6, §27.1, §27.7, stdlib §9.8, v0.360): the
     // rule-1 commitment for the built-in `Range<T>`. stdlib §9.8 declares SIX
     // arity-0 PROPERTIES (`Start`, `End`, `Step`, `IsEndInclusive`,
@@ -50909,6 +50956,16 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                 tt->declaration == ctx_.builtinClassSym("Range") &&
                 tt->genericArgs.size() == 1 && tt->genericArgs[0] &&
                 tt->genericArgs[0]->kind == TypeRef::Kind::Primitive) {
+                // fix #10794 (§7.4 / §22.6, v0.363): this arm TYPED the read
+                // and returned EARLY — before §7.4's member-access gate and
+                // before the narrowed-read publishing that gate does — so a
+                // narrowed `Range<int>?`'s receiver was never published, and
+                // codegen read the {i8 hasValue; {i64,i64,i64,i8}} CARRIER's
+                // fields as the Range's four (the carrier's field 2 is out of
+                // range, and `llvm::ExtractValueInst::Create` SIGSEGVs — exit
+                // 139). Publish the read here too, for the same reason and
+                // with the same mechanism as the gate below.
+                publishNarrowedRangeRead(ma.target.get());
                 auto* et = ctx_.makeTypeRef();
                 *et = *tt->genericArgs[0];
                 et->nullable = true;
@@ -51293,6 +51350,10 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                     (isScalarValueBuiltinHead(dt) ||
                      isSpanFamilyTypeRef(dt)))
                     ctx_.markNarrowedValueRead(tid);
+                // fix #10794 (§7.4 / §22.6 / §16.3 / stdlib §9.8, v0.363):
+                // the compiler-intrinsic `Range<T>` joins the two families
+                // above, for the same reason and with the same mechanism.
+                publishNarrowedRangeRead(ma.target.get());
                 // per §7.4 (#862): a bare identifier resolving to a FIELD or
                 // PROPERTY is never narrowable — fields can be reassigned by
                 // another thread between the null check and the use (TOCTOU).

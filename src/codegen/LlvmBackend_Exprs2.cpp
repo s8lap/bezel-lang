@@ -22823,9 +22823,29 @@ llvm::Value* Emitter::patternMatches(const ast::Pattern* pat, llvm::Value* scrut
                     if (llvm::GlobalVariable* pid =
                             perInstDescriptorForTarget(rt))
                         return emitStringGuardedIsA(scrut, pid, scrutTy);
-                    auto dit = descArray_.find(rt->declaration);
-                    if (dit != descArray_.end())
-                        return emitStringGuardedIsA(scrut, dit->second, scrutTy);
+                    // fix #10794 (§19.3 / §8.6 / §12.7, v0.363): the target of
+                    // a type PATTERN is the BOX's descriptor for a boxable VALUE
+                    // type — the same descriptor the value's box carries at
+                    // vtable[0], which is what emitIsA compares against.
+                    //
+                    // `boxDescriptorFor` is the ONE resolver for that tag, and
+                    // for every type except the compiler-intrinsic `Range<T>` it
+                    // resolves exactly the global `descArray_.find(declaration)`
+                    // resolved before (a record/enum/choice's box descriptor IS
+                    // its descArray_ entry; a class/interface's is its class
+                    // descriptor; a value-builtin's is its class descriptor,
+                    // #1945). The Range is the one boxable value type whose box
+                    // descriptor is a DIFFERENT global — the per-T
+                    // `btd$rngbox$<T>` (ensureRangeBoxVtable) — while
+                    // descArray_ holds the Range CLASS's `td$Range`. So the
+                    // `descArray_` lookup made `case o of var r: Range<int>`
+                    // NEVER match a boxed Range<int> (§19.3: a type pattern is
+                    // the type test, and §12.7: the boxed Range IS a Range).
+                    // The per-instantiation descriptor above still wins for a
+                    // constructed generic, and the descArray_ miss still falls
+                    // through to descriptorForPatternName below (#473).
+                    if (llvm::GlobalVariable* bdesc = boxDescriptorFor(rt))
+                        return emitStringGuardedIsA(scrut, bdesc, scrutTy);
                     // #473: a named class with no descArray_ entry can still
                     // be resolved by name (mirrors the bare-NamedPattern path).
                     if (llvm::GlobalVariable* desc =

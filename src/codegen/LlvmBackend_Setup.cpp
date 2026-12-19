@@ -86594,12 +86594,60 @@ bool Emitter::rangeBoxable(const sema::TypeRef* rt) {
 // "Computed ... are not part of the equality comparison" rule, which is
 // why comparing the storage bits is the right thing to do).
 //
-// LINKAGE: InternalLinkage, matching the inline-array box and the unit box
-// rather than the primitives' LinkOnceODR. The readable suffix encodes the
-// element-type spelling (a lossy mangle, cosmetic only — the identity is
-// the structural `key`, and LLVM uniquifies Internal-linkage globals on
-// collision). Cross-artifact box identity is separately broken for every
-// boxable kind (#2301/#2797) and is not made worse here.
+// LINKAGE of the box DESCRIPTOR: LinkOnceODR since fix #10794 (§2.8.3 rule 4
+// / §8.6, v0.363) — it was InternalLinkage, matching the inline-array box and
+// the unit box rather than the primitives' LinkOnceODR.
+//
+// WHY IT IS NOT COSMETIC HERE. The descriptor IS the box's runtime type tag:
+// the box's vtable stores it at slot 0, and the type test walks the box's
+// descriptor chain against the TARGET's descriptor (emitIsA). With
+// InternalLinkage, every module minted its OWN `btd$rngbox$<T>`, so a
+// `Range<int>` boxed in one module carried a tag the callee in another module
+// could not name — and the callee's `o is Range<int>` answered FALSE for it
+// (the issue's own repro: a `Range<int>` passed at an `Object` formal). The
+// primitives solved the same problem exactly this way (#2301: "LinkOnceODR
+// (not Internal) — every compilation unit previously minted its OWN private
+// `ptd$int` … §2.8.3 rule 4 wants ONE runtime type identity program-wide,
+// and two InternalLinkage copies are two distinct addresses").
+//
+// ODR-SAFETY — the two questions a LinkOnceODR global must answer.
+//
+// (1) ARE THE INITIALIZERS BYTE-IDENTICAL? Yes: the descriptor's content is
+// `{self, null}` — a self-reference and a null, no module-specific data (the
+// primitive box descriptor `ptd$<nm>` is the same shape with the same
+// LinkOnceODR linkage, and #2301's verification note MEASURED the merge:
+// "both objects now emit `ptd$int` as `V` (weak/ODR, merges at link) and the
+// link succeeds with no duplicate-definition error"). The self-reference
+// resolves to the MERGED global, so the merged content is the same either way.
+//
+// (2) DOES THE NAME DENOTE THE SAME TYPE EVERYWHERE? The name is
+// `btd$rngbox$` + the element type's CANONICAL spelling (the PascalCase alias
+// `Range<Int32>` spells `int` — the spelling comes from the TypeRef's
+// primitive, not from the source text). The element type of a `Range<T>` is
+// RESTRICTED BY THE COMPILER to the integer types and `char` (spec §16.3:
+// "`T` is restricted by the compiler to the integer types (byte, sbyte, short,
+// ushort, int, uint, long, ulong) and `char`"; stdlib §9.8 says the same —
+// so a user type is a compile error, MEASURED: the compiler's diagnostic
+// reads "`Range<T>` requires T to be one of the integer types or `char` — got
+// `MyRec` (§16.3)"), and a bare `Range` with no
+// argument is refused ("generic-argument count does not match built-in type
+// `Range`"). So the suffix is drawn from a CLOSED set of NINE distinct
+// keywords (byte, sbyte, short, ushort, int, uint, long, ulong, char — spec
+// §16.3: "the integer types (byte, sbyte, short, ushort, int, uint, long,
+// ulong) and char. The nine admitted types …"; stdlib §9.8 says the same) —
+// no two element types can produce the same name, and no user type can
+// collide with one (the element type can never be a user type).
+//
+// ⇒ The name is a safe ODR key, unlike the general case the old comment
+// warned about ("a lossy mangle, cosmetic only — … LLVM uniquifies
+// Internal-linkage globals on collision"): the uniquification the mangle
+// relied on is exactly what a merged symbol cannot do, and it is not needed
+// because the suffix is not lossy for the ten admitted element types.
+//
+// The box VTABLE's own linkage is a separate matter (it is the dispatch
+// identity, not the type identity) and is left as it is here; #10782's
+// branch moves it to LinkOnceODR. The two compose: the merged vtable's slot 0
+// is the merged descriptor.
 llvm::GlobalVariable* Emitter::ensureRangeBoxVtable(const sema::TypeRef* rt) {
     if (!rangeBoxable(rt)) return nullptr;
     const std::string key = typeRefIdentityKey(rt);
@@ -86630,10 +86678,17 @@ llvm::GlobalVariable* Emitter::ensureRangeBoxVtable(const sema::TypeRef* rt) {
     // this one element and nothing else; the same hole inline arrays
     // have by §15.1.2 ("inline arrays are not class types and do not
     // implement interfaces"). The itmap stays null for the same reason.
+    //
+    // LINKAGE: LinkOnceODR since fix #10794 — see the LINKAGE derivation at
+    // the head of this function. The descriptor is the box's runtime TYPE
+    // TAG (§2.8.3 rule 4: one runtime identity per type program-wide), so it
+    // must be ONE global program-wide; with the previous InternalLinkage the
+    // callee in another module could not name the caller's tag and the type
+    // test answered FALSE for a boxed Range crossing the boundary.
     auto* descTy = llvm::ArrayType::get(ptrTy(), 2);
     auto* desc = new llvm::GlobalVariable(
         *module_, descTy, /*isConstant=*/true,
-        llvm::GlobalValue::InternalLinkage, nullptr, "btd$rngbox$" + sfx);
+        llvm::GlobalValue::LinkOnceODRLinkage, nullptr, "btd$rngbox$" + sfx);
     desc->setInitializer(llvm::ConstantArray::get(
         descTy, {desc, llvm::ConstantPointerNull::get(ptrTy())}));
     rangeBoxDesc_[key] = desc;
@@ -86988,6 +87043,44 @@ llvm::GlobalVariable* Emitter::boxDescriptorFor(const sema::TypeRef* rt) {
         auto it = primBoxDesc_.find(vb);
         return it != primBoxDesc_.end() ? it->second : nullptr;
     }
+    // fix #3127 / fix-forward #10794 (§8.6 "Boxing of `Range<T>`" / §12.7 /
+    // §17.4, v0.363): `o is Range<T>` — the same global boxValue stores at
+    // vtable[0], so the box and the type-test target agree (minted on demand,
+    // keyed structurally, #2001-class).
+    //
+    // ⚠ WHY THIS ARM IS CHECKED BEFORE THE Named-with-declaration arm BELOW
+    // (the #3127 comment placed it AFTER, and that placement made it DEAD):
+    // `Range<T>` is a Named kind with a compiler-intrinsic CLASS-symbol
+    // declaration, and `declareVtables`'s Pass B creates a `descArray_` entry
+    // for EVERY Class/Interface TypeSymbol — the builtin Range class sym among
+    // them (`td$Range`). So the Named arm did NOT miss: it resolved the Range
+    // CLASS's own descriptor, and the Named arm's early `return` meant this
+    // arm was never reached for the one type it was written for.
+    //
+    // The two descriptors are DIFFERENT globals, and only this one is the
+    // box's tag: the box's vtable stores `btd$rngbox$<T>` at slot 0
+    // (ensureRangeBoxVtable), while `td$Range` is the class descriptor. The
+    // type test compares the box's descriptor chain against the target's
+    // (emitIsA), so targeting `td$Range` made `o is Range<int>` answer FALSE
+    // for a boxed `Range<int>` — SILENTLY, with no #2775 "dropped" warning,
+    // because a descriptor DID resolve. §12.7: "`is T` tests whether a value
+    // is an instance of `T`"; §8.6: the boxed Range IS a Range, so the test
+    // must be TRUE.
+    //
+    // The NULLABILITY is stripped first: §12.7 — "A nullable target tests as
+    // its underlying type: `x is T?` has the answer of `x is T`" — and §8.6's
+    // nullable-value-type boxing strips the wrapper, so a nullable Range's box
+    // carries the UNDERLYING type's tag. The strip is the same one §12.7's
+    // `rtBase` performs at the type-test site, and it is REQUIRED because
+    // `typeRefIdentityKey` DOES encode the top-level nullability
+    // (`appendDescKey`: `if (t->nullable) out += "?";`) — so the key of the
+    // nullable form is a DIFFERENT key, and the descriptor was minted under
+    // the non-nullable one.
+    {
+        sema::TypeRef rangeBase = *rt;
+        rangeBase.nullable = false;
+        if (rangeBoxable(&rangeBase)) return rangeBoxDescriptor(&rangeBase);
+    }
     if (rt->kind == K::Named && rt->declaration) {
         auto it = descArray_.find(rt->declaration);
         return it != descArray_.end() ? it->second : nullptr;
@@ -87005,16 +87098,6 @@ llvm::GlobalVariable* Emitter::boxDescriptorFor(const sema::TypeRef* rt) {
     // fix #2915 (§8.6 "Boxing of the unit value"): `o is ()` — the same global
     // boxUnitValue stores at vtable[0], so the box and the target agree.
     if (rt->kind == K::Unit) return unitBoxDescriptor();
-    // fix #3127 (§8.6 "Boxing of `Range<T>`"): `o is Range<T>` — the same
-    // global boxValue stores at vtable[0], so the box and the type-test
-    // target agree (minted on demand, keyed structurally, #2001-class).
-    // Placed AFTER the Named-with-declaration arm below would have been,
-    // because `Range<T>` is a Named kind with a builtin class sym declaration
-    // — and the Named branch's `boxVtable_` map has no entry for that sym
-    // (only user-declared records/enums populate it). So this branch is
-    // reached for `Range<T>` — the explicit per-T structurally-keyed
-    // descriptor matches what boxValue stored.
-    if (rangeBoxable(rt)) return rangeBoxDescriptor(rt);
     return nullptr;
 }
 

@@ -5926,6 +5926,23 @@ llvm::Value* Emitter::lowerTypeTest(const ast::TypeTestExpr& te) {
             if (rt->kind == sema::TypeRef::Kind::Primitive ||
                 isNullableRecordTy(rt) ||
                 valueBuiltinName(rt) != nullptr ||
+                // fix #10794 (§9.8 / §17.4 / §7.2, v0.363): the compiler-
+                // intrinsic `Range<T>` (stdlib §9.8) is a VALUE type that boxes
+                // (§8.6), so `o as Range<int>` must produce `Range<int>?` — the
+                // tagged {hasValue, payload} carrier whose payload is the
+                // {i64,i64,i64,i8} Range struct (nullableValueStructTy routes
+                // the Range through isNullableValueStructBuiltinTy, §7.2).
+                //
+                // The Range's compiler-intrinsic class symbol carries
+                // TypeDeclKind::CLASS (not Record/Enum), so the declaration-kind
+                // disjunct above did not admit it, and the result was the BARE
+                // Range struct — while every consumer read the carrier: the
+                // `<> null` test extracted element 0 as the hasValue tag and
+                // compared an i64 (the Range's Start word) with an i8 zero
+                // ("Both operands to ICmp instruction are not of the same
+                // type!"), so the cast emitted MALFORMED IR. The bare-value arm
+                // below is for the kinds with no carrier; the Range HAS one.
+                isRangeType(rt) ||
                 (rt->kind == sema::TypeRef::Kind::Named && rt->declaration &&
                  (rt->declaration->kind == ast::TypeDeclKind::Record ||
                   rt->declaration->kind == ast::TypeDeclKind::Enum ||
@@ -5958,13 +5975,13 @@ llvm::Value* Emitter::lowerTypeTest(const ast::TypeTestExpr& te) {
                   // it and the reference-target arm below still answers.
                   rt->declaration->kind == ast::TypeDeclKind::Choice))) {
                 // §8.6 / §17.4 (issue #416, enum #1072, value-builtin #1953): a
-                // value primitive, record, ENUM, CHOICE, or VALUE-BUILTIN
-                // (DateTime/…/Guid) unboxes to a non-null T? on a compatible cast,
-                // a null T? otherwise. The result is the tagged {hasValue, payload}
-                // struct: hasValue=1 + the loaded payload on success, the zero
-                // struct on failure. For a record/Guid the payload is the bare
-                // struct; for a choice it is the bare choice struct (the
-                // `{i32 tag, case0, case1}` layout §35.13 leaves
+                // value primitive, record, ENUM, CHOICE, VALUE-BUILTIN
+                // (DateTime/…/Guid) or Range unboxes to a non-null T? on a
+                // compatible cast, a null T? otherwise. The result is the tagged
+                // {hasValue, payload} struct: hasValue=1 + the loaded payload on
+                // success, the zero struct on failure. For a record/Guid/Range the
+                // payload is the bare struct; for a choice it is the bare choice
+                // struct (the `{i32 tag, case0, case1}` layout §35.13 leaves
                 // implementation-defined); for a primitive/enum/DateTime it is
                 // the scalar (the enum's underlying integer, §10.3). `rt` is the
                 // (non-nullable) target type, so build the nullable form's tagged
@@ -5992,16 +6009,11 @@ llvm::Value* Emitter::lowerTypeTest(const ast::TypeTestExpr& te) {
             // Other boxable value kinds — unboxed bare value on success; zeroed
             // on a failed cast (the nullable-tag form via `as` is a separate
             // item). fix #10793 moved the CHOICE out of this arm (it is a
-            // tagged-carrier kind); what is left here is the `Range<T>` body
-            // record (#3127's boxable builtin class sym) and the boxable inline
-            // arrays. The `Range<T>` residual is a SEPARATE defect of the same
-            // shape — `x as Range<int>` yields the bare range struct where
-            // `Range<int>?` is `{i8 hasValue, rangeStruct}`, so `r <> null`
-            // emits malformed IR ("icmp ne i64 %has.val8, i8 0") and the
-            // module fails the verifier. It is left as found: the Range's own
-            // `is` test is ALSO dropped (`x is Range<int>` answers false — the
-            // box descriptor is unreachable), so the Range needs its own fix
-            // and its own issue, not a drive-by here.
+            // tagged-carrier kind) and fix #10794 moved the `Range<T>` out of it
+            // (stdlib §9.8's compiler-intrinsic `Range<T>` is a VALUE type that
+            // boxes, §8.6, so `x as Range<int>` yields the `Range<int>?`
+            // carrier `{i8 hasValue, rangeStruct}`); what is left here is the
+            // boxable inline arrays.
             auto* recPhi = builder_.CreatePHI(valTy, 2);
             recPhi->addIncoming(loaded, loadBB);
             recPhi->addIncoming(llvm::Constant::getNullValue(valTy), preBB);

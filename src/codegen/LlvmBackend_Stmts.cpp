@@ -11882,10 +11882,49 @@ bool Emitter::lowerRangeFor(const ast::ForStmt& fs) {
         llvm::Value* rv = lowerExpr(*fs.iterable);
         if (!rv) return false;
 
-        llvm::Value* lo64 = builder_.CreateExtractValue(rv, {0u}, "rfv.lo");
-        llvm::Value* hi64 = builder_.CreateExtractValue(rv, {1u}, "rfv.hi");
-        llvm::Value* step64 = builder_.CreateExtractValue(rv, {2u}, "rfv.step");
-        llvm::Value* flags8 = builder_.CreateExtractValue(rv, {3u}, "rfv.flg");
+        // fix #10794 (§7.2 / §17.4 / §21.4, v0.363): the source may be the
+        // NULLABLE form of the Range — a `Range<int>?` — whose LLVM value is
+        // the TAGGED {hasValue, payload} carrier, not the bare
+        // {i64,i64,i64,i8} Range struct. Two spellings produce it: the `as`
+        // cast (§17.4: "The result type of `as` is always nullable", so
+        // `o as Range<int>` IS a `Range<int>?`) and an explicitly nullable
+        // local (`var r: Range<int>? := 1..4`). Reading {0},{1},{2},{3} out of
+        // the CARRIER took the carrier's two elements for the Range's four
+        // fields — index 2 is out of range for a two-element struct, and
+        // `CreateExtractValue` SEGFAULTED the compiler (exit 139) on
+        // `for var x in (o as Range<int>) do` and on
+        // `var r := o as Range<int>; for var x in r do`, programs that
+        // compiled before #10794 moved the `as` result to the carrier.
+        //
+        // The carrier's PAYLOAD is the bare Range struct, so the fields are
+        // read out of the payload. The two shapes cannot be confused: the
+        // carrier is a two-element struct whose element 0 is the i8 hasValue
+        // tag; the bare Range struct has four elements and an i64 first.
+        //
+        // A null carrier is a null Range where the loop needs the range's
+        // value: raise NullReferenceException, exactly as the `!` unwrap does
+        // on the same carrier (§17.8 / §31.4 — "null encountered where non-null
+        // required"), so `for var x in (o as Range<int>)` and
+        // `for var x in (o as Range<int>)!` answer alike.
+        llvm::Value* rangeStruct = rv;
+        if (auto* carrier = llvm::dyn_cast<llvm::StructType>(rv->getType())) {
+            if (carrier->getNumElements() == 2 &&
+                carrier->getElementType(0) == nullablePrimHasValTy()) {
+                llvm::Value* hasVal = nullablePrimHasValue(rv);
+                emitGuardThrow(builder_.CreateNot(hasVal),
+                               "NullReferenceException");
+                rangeStruct = nullablePrimValue(rv);
+            }
+        }
+
+        llvm::Value* lo64 =
+            builder_.CreateExtractValue(rangeStruct, {0u}, "rfv.lo");
+        llvm::Value* hi64 =
+            builder_.CreateExtractValue(rangeStruct, {1u}, "rfv.hi");
+        llvm::Value* step64 =
+            builder_.CreateExtractValue(rangeStruct, {2u}, "rfv.step");
+        llvm::Value* flags8 =
+            builder_.CreateExtractValue(rangeStruct, {3u}, "rfv.flg");
         llvm::Value* incl   = builder_.CreateTrunc(flags8, i1(), "rfv.incl");
 
         // The loop variable has the element type's width and signedness
