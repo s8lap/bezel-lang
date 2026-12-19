@@ -10192,6 +10192,63 @@ bool ExprTC::builtinGenericTargetUnreachable(const TypeRef* from,
         return toH != "IEnumerable" || elConcreteNonChar;
     }
     if (fromUser && spanHead) return true;
+    // fix #10798 (§5.1 "Reference conversions", §14.2 rule 1, §22.6 stage 3,
+    // v0.363): the SOURCE shapes the #6312 block did not decide.
+    //
+    // §5.1's row that reaches an interface is "a type to an interface it
+    // IMPLEMENTS OR CONFORMS TO" (§5.1, *Reference conversions*), and §14.2
+    // rule 1 decides the conformance ("T is a class that lists I (or any
+    // interface extending I) in its inheritance clause, that inherits from a
+    // class which conforms to I, or that conforms implicitly"). The
+    // ASSIGNMENT path asks that question in three places; this predicate
+    // asks the SAME three questions, so the two paths cannot drift:
+    //
+    //  * a USER-DECLARED source reaches a built-in generic head only by
+    //    DECLARING it, and the ASSIGNMENT path's OWN conformance check
+    //    (`userTypeImplementsBuiltinIface` — the #1935 arm, the walk over the
+    //    source's transitive declared-base closure) decides it. A source that
+    //    does NOT conform is CERTAINLY inapplicable (§22.6 stage 3): the
+    //    candidate cannot be applicable, and a call with no applicable
+    //    candidate is §22.6's error.
+    //
+    //    The check is the ASSIGNMENT path's own, so it inherits that path's
+    //    discipline: it answers only for the heads whose conformance set the
+    //    compiler models COMPLETELY (`builtinBorrowingCollectionFullyModelled`
+    //    — the #1851 rationale) and answers "conforms", the conservative
+    //    direction, for every other head. A head the model does not capture
+    //    is therefore never over-refused, and a class that DOES declare the
+    //    interface — directly or through a base — is still admitted.
+    //
+    //  * the `Object` ROOT conforms to nothing but `IDisposable` (§8.1:
+    //    `public class Object` lists no interface; §28.2's implicit grant
+    //    names `IDisposable` alone), so it reaches no built-in generic
+    //    INTERFACE — the same answer the assignment path's #10723 arm gets
+    //    from the shared §14.2 predicate (`candidateConformsToDeclLessBuiltin-
+    //    Iface`, whose own `Object` arm reads "conforms to no declaration-less
+    //    built-in interface but `IDisposable`"). The head is restricted to the
+    //    INTERFACE heads, because that is where the assignment path refuses
+    //    it: `Object` at a built-in generic CLASS head is left on the
+    //    permissive path there (§5.1's "any type to `Object`" root-type
+    //    early-return), and this predicate must not refuse what that path
+    //    admits.
+    //
+    //  * a FUNCTION value is not a class and implements no interface at all
+    //    (§27.6: "A Function value is not implicitly convertible to a
+    //    non-Function type"; §5.1's reference conversions list no row whose
+    //    source is a function type), so it reaches no built-in generic
+    //    target — the same refusal the assignment path makes at its own
+    //    function-source arm.
+    const bool ifaceHead = common::isBuiltinInterfaceHead(toH);
+    if (from->kind == TypeRef::Kind::Named && from->declaration &&
+        isUserDeclaredTypeSym(from->declaration) &&
+        !userTypeImplementsBuiltinIface(const_cast<TypeRef*>(from),
+                                        namedTypeSimpleName(to)))
+        return true;
+    if (from->kind == TypeRef::Kind::Primitive &&
+        from->primitive == PrimitiveType::Object && !from->nullable &&
+        ifaceHead)
+        return true;
+    if (from->kind == TypeRef::Kind::Function) return true;
     return false;
 }
 
