@@ -5290,6 +5290,42 @@ llvm::Function* Emitter::ensureVtableWideningThunk(
     llvm::FunctionType* uniformTy = uniformVtableFnType(rootMs, widened);
     if (!uniformTy || uniformTy == implTy) return nullptr;  // no thunk needed
     if (uniformTy->getNumParams() != implTy->getNumParams()) return nullptr;
+    // fix #10796 / §12.1 / §14.1 (v0.363): this thunk's body UNBOXES each
+    // widened argument — it extracts the payload of the uniform (boxed) struct
+    // and forwards the BARE value to the leaf's own body, then returns the
+    // leaf's result unchanged. That forwarding is well-typed only when the two
+    // ABIs differ EXACTLY by that boxing: the uniform parameter must be a
+    // nullable-value struct whose payload IS the leaf's parameter type, and the
+    // two functions must agree on the RETURN type.
+    //
+    // It is NEITHER when the leaf's own parameter is already the boxed (wide)
+    // form with a DIFFERENT payload. The uniform ABI is derived from the ROOT
+    // declaration (the introducing member), whose parameter type in a GENERIC
+    // root is the erased type parameter (the `i32` placeholder), while the
+    // leaf — an override in a derived generic class over a CONCRETE type
+    // argument (`class E<U>: VB<R>` with `override M(x: R?)`) — compiles
+    // against the concrete type. Extracting the erased `i32` payload and
+    // passing it where the concrete `{ i8, %record.R }` is expected emitted
+    // malformed IR ("Call parameter type does not match function signature!")
+    // and the AOT verifier rejected the WHOLE module, so the program never
+    // compiled. The interface-side twin (ensureNullableWideningThunk, #1183 /
+    // §11.2) declines the same shape: "A thunk here would emit a malformed
+    // forwarding call (passing an i32 thunk-arg to a concrete-T parameter).
+    // Skip the thunk whenever any mismatch is not a nullable-value widening."
+    // Decline it here too: the vtable slot is an opaque `ptr`, so the slot
+    // holds the leaf's OWN function and the virtual call site types the call
+    // on its own (the generic dispatch path, emitVirtualGenericDispatch,
+    // reaches the CONCRETE per-instantiation body, which agrees with this
+    // contributor's ABI).
+    if (uniformTy->getReturnType() != implTy->getReturnType()) return nullptr;
+    for (unsigned ai = 1; ai < uniformTy->getNumParams(); ++ai) {
+        llvm::Type* uniformArgTy = uniformTy->getParamType(ai);
+        llvm::Type* implArgTy = implTy->getParamType(ai);
+        if (uniformArgTy == implArgTy) continue;
+        auto* boxed = llvm::dyn_cast<llvm::StructType>(uniformArgTy);
+        if (!boxed || boxed->getNumElements() != 2) return nullptr;
+        if (boxed->getElementType(1) != implArgTy) return nullptr;
+    }
 
     std::string name = "bz$vw$" +
                        std::string(leafMs->parent ? leafMs->parent->name : "") +
