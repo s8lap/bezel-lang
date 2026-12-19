@@ -19144,6 +19144,29 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                             callTy = substituteReturnType(rt, argSubst);
                             checkMethodGenericConstraints(argSubst, true);
                             checkAsyncInstantiationBorrowBearing(argSubst);
+                            // fix #10807 (§14.5 phase 1, §22.6 step 3,
+                            // §2.8.2 clause 1, v0.363): publish the IMPORTED
+                            // channel's INFERRED type-argument binding, the
+                            // sibling of the local arm's publication above
+                            // (#9956). §14.5 phase 1: "Conversions get their
+                            // say afterward, argument by argument, at the
+                            // §22.6 applicability check against the
+                            // SUBSTITUTED signature"; §22.6 step 3:
+                            // "Applicability over the (substituted)
+                            // signatures". The imported channel's per-argument
+                            // §5.1 check (`checkImportedCallArity`) therefore
+                            // has to see the substitution this inference
+                            // made — without it the formal's function-typed
+                            // target stayed `(T) -> int` and an AGREEING
+                            // argument was refused at §5.1 where the
+                            // one-module twin compiles.
+                            //
+                            // Only a DETERMINED binding is published (a
+                            // non-null, non-error type), exactly as the local
+                            // arm's publication does.
+                            for (const auto& [nm, ty] : argSubst)
+                                if (ty && ty->kind != TypeRef::Kind::Error)
+                                    inferredSubst[nm] = ty;
                         }
                     } else {
                         // fix #4622 (§14.5 "An explicit type-argument list
@@ -33831,7 +33854,14 @@ void ExprTC::checkCallArity(
     // case is checked here (cross-module overload selection is deferred); a named
     // or modifier argument is left to the deferred path rather than misreported.
     if (!md && ctx_.isImported(ms)) {
-        checkImportedCallArity(ce, ms);
+        // fix #10807 (§14.5 phase 1, §22.6 step 3, §2.8.2 clause 1,
+        // v0.363): the IMPORTED channel's per-argument §5.1 check judges
+        // each argument against the SUBSTITUTED signature, exactly as the
+        // local channel's `checkArgsAgainstParams` does — the local arm
+        // already receives this map (the #9956 publication) and substitutes
+        // it into each formal's declared type before `checkAssignable`.
+        // The imported arm receives it here for the same reason.
+        checkImportedCallArity(ce, ms, inferredSubst);
         return;
     }
     // fix #2328 (§26.5, v0.236): extension methods have a null `ms->parent`
@@ -34111,7 +34141,9 @@ void ExprTC::checkCallArity(
 // through `checkArgsAgainstParams`; answering them here would be a NEW claim
 // rather than a shared one. The BINDING now covers those calls (arity, parameter
 // names, required-parameter coverage) where before nothing did.
-void ExprTC::checkImportedCallArity(const ast::CallExpr& ce, MethodSymbol* ms) {
+void ExprTC::checkImportedCallArity(
+    const ast::CallExpr& ce, MethodSymbol* ms,
+    const std::unordered_map<std::string_view, TypeRef*>* inferredSubst) {
     const std::string desc =
         std::string("call to `") + std::string(ms->name) + "`";
     // §22.5 binding. `emit=true`: this is the only call check an imported callee
@@ -34331,6 +34363,44 @@ void ExprTC::checkImportedCallArity(const ast::CallExpr& ce, MethodSymbol* ms) {
         }
         if (!explicitSubst.empty())
             pt = substituteReturnType(pt, explicitSubst);  // narrow #4915
+        // fix #10807 (§14.5 phase 1, §22.6 step 3, §2.8.2 clause 1, v0.363):
+        // the INFERRED type-argument substitution goes into the formal's
+        // type, the sibling of the local channel's own step
+        // (`checkArgsAgainstParams`'s `assignTargetTy` substitution, #9956).
+        //
+        // THE DEFECT (MEASURED). The imported channel judged each argument
+        // against the UNSUBSTITUTED formal: an imported `F<T>(xs: Array<T>,
+        // f: (T) -> int)` called with `xs: Array<int>` and an AGREEING
+        // method group `Q.IdentInt : (int) -> int` was REFUSED at §5.1 —
+        // "the call to `F`: argument 2 has a type that is not implicitly
+        // convertible to the target type (§5.1)" — where the one-module
+        // twin compiles and prints `2`. The target the check compared
+        // against was the still-free `(T) -> int`, and §27.1.1's function-
+        // value slot comparison has no deferral for a target slot that still
+        // names a type parameter.
+        //
+        // §14.5 phase 1: "Conversions get their say afterward, argument by
+        // argument, at the §22.6 applicability check against the SUBSTITUTED
+        // signature"; §22.6 step 3: "Applicability over the (substituted)
+        // signatures"; §2.8.2 clause 2 (v0.361): "An external instantiation
+        // behaves identically to a same-module instantiation of the same
+        // generic at the same arguments" — so the imported call is judged
+        // against the same substituted signature the one-module call is
+        // judged against.
+        //
+        // A BARE type-parameter formal is left unsubstituted, exactly as
+        // the local channel leaves it: §14.5 phase 1's own rule for that
+        // position is "a parameter type that is a bare type parameter X
+        // binds X to the argument's static type", so the argument IS the
+        // target there, and `checkAssignable`'s free-type-parameter arm
+        // already defers it (#5178). Substituting it would judge a lambda
+        // argument (§14.5 phase 2 — a lambda is target-typed, not self-
+        // determined) against its own inferred type and ADMIT a program
+        // whose type argument the inference never determined.
+        if (pt && inferredSubst && !inferredSubst->empty() &&
+            !(bareTypeParamRef(pt) && calleeMethodGenericParamNames.count(
+                                             pt->headName())))
+            pt = substituteReturnType(pt, *inferredSubst);
         // fix #5328 (§15.4, v0.313): the §15.4 collection-literal TARGET
         // check, imported twin of `checkArgsAgainstParams`'s gate. §15.4:
         // "A collection literal has no standalone type. It is well-typed only
@@ -46565,6 +46635,34 @@ static void collectBoundParamNamesFromRef(
         collectBoundParamNamesFromRef(fp.type, paramNames, boundByArg);
 }
 
+// fix #10807 (§14.5 phase 1, §2.8.2 clause 1, v0.363): the ONE same-head
+// test the imported channel's structural unifier (`unifyReturnAgainstTarget`
+// below) and the shared §14.5 *Agreement* check (`candidateAgreementConflict`
+// in `resolveMethodOverload`) use, so the two cannot drift.
+//
+// A Named TypeRef with a DECLARATION names a user type (or a synthesized
+// builtin the resolver gave an identity): it matches only the SAME
+// declaration. A Named TypeRef WITHOUT a declaration is either an IMPORTED
+// name the loader could not resolve to a user type — a compiler built-in
+// (`Array`, `Set`, `List`, ...) — or a local spelling of one: it matches a
+// declaration-less target of the SAME HEAD NAME and the same arity.
+//
+// WHY THE NAME MATCH IS THE RIGHT ONE. §2.8.2 clause 1 (v0.361): an imported
+// declaration has the SAME surface as the declaration it was exported from,
+// so an imported `Array<T>` and a local `Array<int>` are the same type — the
+// module boundary does not make them two. The loader records an imported
+// builtin's name in `importedName` and leaves `declaration` null
+// (`Loader::convert`, ModuleLoader.cpp: the `lookupNamed` miss for a
+// built-in), while a local builtin's TypeRef carries the AST node and no
+// declaration — so the head NAME is the identity both sides carry.
+static bool sameTypeRefHead(const TypeRef* a, const TypeRef* b) {
+    if (!a || !b) return false;
+    if (a->declaration) return a->declaration == b->declaration;
+    if (b->declaration) return false;
+    const std::string_view ah = a->headName();
+    return !ah.empty() && ah == b->headName();
+}
+
 // per §14.1/§14.2 + §A.7 (issue #391) — see the header comment on this
 // helper. Recursively unify a declared return TypeRef against the concrete
 // target, binding type-parameter names into `solved`.
@@ -46606,12 +46704,39 @@ bool ExprTC::unifyReturnAgainstTarget(
         return true;
     }
     // A constructed generic return type (`Box<T>`) unifies structurally
-    // against a same-shaped target (`Box<Widget>`): same declaration and arg
+    // against a same-shaped target (`Box<Widget>`): same head and arg
     // count, recurse pairwise so the nested T is solved from the target's arg.
-    if (declared->kind == TypeRef::Kind::Named && declared->declaration &&
+    //
+    // fix #10807 (§14.5 phase 1, §2.8.2 clause 1, v0.363): the head test is
+    // `sameTypeRefHead` (above) — the ONE reading the shared §14.5
+    // *Agreement* check uses — so a DECLARATION-LESS constructed head (an
+    // IMPORTED built-in: `Array<T>`, `Set<T>`, ...) unifies against a
+    // declaration-less target of the same head and arity.
+    //
+    // THE DEFECT (MEASURED). The imported channel's phase-1 binder is this
+    // helper — the TypeRef-side twin of the local channel's `unifyArgSubst`
+    // (#4611) — and its constructed-generic arm demanded a DECLARATION on
+    // both sides. An imported built-in has none (`Loader::convert` leaves
+    // `declaration` null for a built-in and records the name in
+    // `importedName`), so `F<T>(xs: Array<T>, f: (T) -> int)` NEVER bound
+    // `T` from its `Array<int>` argument: the imported call's type stayed
+    // the unbound `T` (rendered `?` — MEASURED: `Q.Echo(xs) + 1` over an
+    // imported `Echo<T>(xs: Array<T>): T` drew "operator `+` is not defined
+    // for type `?`"), and the imported channel's function-typed formal was
+    // left unsubstituted — so an AGREEING method group `(int) -> int` was
+    // REFUSED at §5.1 against the still-free `(T) -> int`, and a lambda's
+    // parameter position stayed open. The LOCAL channel reaches the same
+    // binding (`unifyArgSubst` walks the AST's `Array<T>` structurally), so
+    // the one-module twin compiled and printed `2`.
+    //
+    // With the reach, the imported channel binds `T` from the same argument
+    // the local channel binds it from, and §14.5 phase 1's own rule — "a
+    // function-typed parameter unifies component-wise" — applies to the
+    // imported signature exactly as it applies to the local one.
+    if (declared->kind == TypeRef::Kind::Named &&
         target->kind == TypeRef::Kind::Named &&
-        declared->declaration == target->declaration &&
-        declared->genericArgs.size() == target->genericArgs.size()) {
+        declared->genericArgs.size() == target->genericArgs.size() &&
+        sameTypeRefHead(declared, target)) {
         for (std::size_t i = 0; i < declared->genericArgs.size(); ++i) {
             if (!unifyReturnAgainstTarget(declared->genericArgs[i],
                                           target->genericArgs[i], paramNames,

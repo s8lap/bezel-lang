@@ -5718,7 +5718,19 @@ private:
     // §2.2 / §2.5 / §2.6 step 3 (issue #328 inc 3): type-check a call to an
     // IMPORTED method (no ast::MethodDecl) against its reconstructed
     // ParameterSymbol signature — argument count + per-argument assignability.
-    void checkImportedCallArity(const ast::CallExpr& ce, MethodSymbol* ms);
+    //
+    // fix #10807 (§14.5 phase 1, §22.6 step 3, §2.8.2 clause 1, v0.363): the
+    // IMPORTED channel's INFERRED type-argument substitution — the sibling of
+    // the local channel's `inferredSubst` (the #9956 publication). The
+    // per-argument §5.1 check runs against the SUBSTITUTED signature
+    // (§14.5 phase 1: "the §22.6 applicability check against the substituted
+    // signature"; §22.6 step 3), so the imported formal's type carries this
+    // call's inference before `checkAssignable` judges the argument against
+    // it. Null when the call inferred nothing.
+    void checkImportedCallArity(
+        const ast::CallExpr& ce, MethodSymbol* ms,
+        const std::unordered_map<std::string_view, TypeRef*>* inferredSubst =
+            nullptr);
 
     // §22.5 argument-to-parameter binding. Maps a call's argument list
     // (positional, then named) onto a parameter list:
