@@ -1830,26 +1830,101 @@ bool ExprTC::linqSelectorUnsatisfied(const ast::CallExpr& ce, const TypeRef* u,
 // call); `false` means "satisfied OR not decidable here" — the sound
 // direction, the call is KEPT. The undecidable shapes are kept on purpose:
 // a `U` that cannot be read (a generic method group, an untyped argument),
-// a `U` that is not a Named declared type, and a NON-ENUM `U` (a class, a
-// record, an interface, a primitive) — those are the selector gate's own
-// business, not this one's.
+// and a `U` that is not a Named declared type — those are the selector
+// gate's own business, not this one's.
+//
+// fix #10138 (stdlib §5, spec §14.2 *Conditions* / *Interface conformance*,
+// v0.363): a NULLABLE `U` is DECIDED here, not kept.
+//
+// THE RULE. `U: IComparable<U>` names an INTERFACE, and spec §14.2 (v0.363)
+// reads such a bound as admitting "only non-nullable substitutions":
+//
+//     "A type-bound constraint — naming a class or interface — implies
+//      non-null T. A nullable type `MyClass?` or `IFoo?` is distinct from
+//      its non-nullable form (§7.1) and a `null` value satisfies no interface
+//      contract, so a class or interface bound admits only non-nullable
+//      substitutions, as `where T: class` does; inside the generic body, T
+//      is non-nullable and `T?` is its nullable companion."
+//
+// `U` here is the SELECTOR'S RETURN type, so `U = string?` cannot satisfy the
+// bound — a `null` projection has no place in an order, and the documents
+// define no order over nulls. §14.2 *Conditions* (v0.363) then reads the
+// call as "not a call at a non-satisfying instantiation", so the compiler
+// must REFUSE it.
+//
+// THE SHAPE. `U` is the PROJECTION, not the element: the corpus case
+// `l5_1_9912` pins that "the selector overload bounds U (the projected
+// int), not T" — a NULLABLE ELEMENT with a non-nullable projection stays
+// admitted. This gate reads `U` alone, so it does not touch that.
+//
+// THE SIBLINGS AGREE, and they are the measure of this fix:
+//   * the NO-SELECTOR family refuses a nullable ELEMENT for exactly this
+//     reason (#9537's enum, #9544's record / class — the same phrase, "a
+//     class or interface bound admits only non-nullable substitutions
+//     (spec §14.2)", in `linqNoSelectorEnumNotComparable`);
+//   * the `Sum` / `Average` SELECTOR gates refuse a nullable `U` for their
+//     own bounds (#8690's `linqSelectorUnsatisfied` — "`int?` is nullable").
+// The `Min` / `Max` selector gate was the only one of the three that left a
+// nullable `U` undecided.
+//
+// WHAT WAS BROKEN. MEASURED on the base (r30-c1 @ 1e59c7dd7), a nullable
+// `U` fell through to CODEGEN's numeric path, whose accumulator is the
+// `int` PLACEHOLDER: the closure was called through an `i32` signature while
+// it returned a pointer, and the result was an `i32` where sema typed
+// `string?`. The issue's own repro (#10138) ended in an LLVM IR
+// verification failure —
+//     GEP base pointer is not a vector or a vector of pointers
+//       %169 = getelementptr inbounds nuw %bz.string, i32 %168, 0, 1
+//     Load operand must be a pointer.
+//       %str.len251 = load i64, i32 %169, align 8
+//     bezelc: codegen error: IR verification failed
+// — and the `Guid?` / nullable-record projections of #8107 SEGFAULTED the
+// compiler instead (`Emitter::nullablePrimHasValue`). Both are the same
+// defect: the call reached a lowering that has no shape for a nullable `U`.
 bool ExprTC::linqSelectorComparableUnsatisfied(const ast::CallExpr& ce,
                                                std::string_view m) {
     TypeRef* u = linqSelectorResultOf(ce);
     if (!u) return false;
-    if (u->kind != TypeRef::Kind::Named || !u->declaration) return false;
-    if (u->declaration->kind != ast::TypeDeclKind::Enum) return false;
-    if (enumSelfComparable(u)) return false;
-    if (!linqSelectorGateReported_.insert(&ce).second) return true;
-    const std::string spelling = spellTypeRefForDiag(u);
-    ctx_.diagnostics().report(
-        Severity::Error, ce.span.begin,
-        std::string(m) +
-            "(selector) requires the selector's result type to satisfy "
-            "`U: IComparable<U>` (stdlib §5 / spec §14.2 / #9471); `" +
-            spelling + "` does not conform to `IComparable<" + spelling +
-            ">` — an enum has no intrinsic ordering (spec §10.5).");
-    return true;
+    // The ENUM arm keeps its PRIORITY: an enum `U` — nullable or not — has
+    // always been reported with the §10.5 clause ("an enum has no intrinsic
+    // ordering"), and that text is pinned (#9471's rows, the corpus cases
+    // l5_9982 / l5_9983 / l5_9984). fix #10138 therefore adds the NULLABLE
+    // arm BELOW the enum arm, so it decides only the `U`s the enum arm does
+    // not: a primitive, a class, a record, an interface — every one of which
+    // is decided by §14.2's "a class or interface bound admits only
+    // non-nullable substitutions" and by nothing else.
+    if (u->kind == TypeRef::Kind::Named && u->declaration &&
+        u->declaration->kind == ast::TypeDeclKind::Enum) {
+        if (enumSelfComparable(u)) return false;
+        if (!linqSelectorGateReported_.insert(&ce).second) return true;
+        const std::string spelling = spellTypeRefForDiag(u);
+        ctx_.diagnostics().report(
+            Severity::Error, ce.span.begin,
+            std::string(m) +
+                "(selector) requires the selector's result type to satisfy "
+                "`U: IComparable<U>` (stdlib §5 / spec §14.2 / #9471); `" +
+                spelling + "` does not conform to `IComparable<" + spelling +
+                ">` — an enum has no intrinsic ordering (spec §10.5).");
+        return true;
+    }
+    // fix #10138 (stdlib §5, spec §14.2, v0.363): a NULLABLE `U` cannot
+    // satisfy `U: IComparable<U>` — see the comment above. This arm is
+    // decided for every `U` the enum arm above did not decide.
+    if (u->nullable) {
+        if (!linqSelectorGateReported_.insert(&ce).second) return true;
+        const std::string spelling = spellTypeRefForDiag(u);
+        ctx_.diagnostics().report(
+            Severity::Error, ce.span.begin,
+            std::string(m) +
+                "(selector) requires the selector's result type to satisfy "
+                "`U: IComparable<U>`"
+                " (stdlib §5 / spec §14.2 / #9471 / #10138); `" +
+                spelling + "` does not conform to `IComparable<" + spelling +
+                ">` — a class or interface bound admits only non-nullable "
+                "substitutions (spec §14.2).");
+        return true;
+    }
+    return false;
 }
 
 // fix #9471 (stdlib §5.1, spec §14.2 *Interface conformance* rule 4 / §10.5,
