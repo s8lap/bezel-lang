@@ -573,3 +573,49 @@ The three structural classes, restated with this pass's evidence:
   (`diff -rq` against a scratch extraction). A regeneration renumbers every id
   and is a batch of its own — the v0.247/v0.278 records above document the
   merge-by-content protocol it must follow.
+
+---
+
+## Harness change — 2026-12-20 (#10849): a member declaration lands in the class that follows it
+
+**What changed.** `wrap_mixed` now moves a member declaration into the CLASS
+declaration that FOLLOWS it in the same doc block (`member_owner_class` /
+`splice_member_into_class` in `conformance.py`), instead of sorting every
+member into the synthesized `class W`.
+
+**Why.** A member declaration written at the top level of a doc block is
+written as a member of the class the block goes on to declare. §12.4's sealing
+example is exactly that shape:
+
+```bezel
+public sealed override method Speak(): string => "Woof!";
+
+public sealed class Bulldog: Dog
+  // ...
+end Bulldog;
+```
+
+The `sealed override` is **Bulldog's** member — it seals the `Speak` that
+`Dog` declares (which overrides `Animal`'s virtual `Speak`). The synthesized
+`class W` has **no base**, and §12.1 refuses an `override` that matches no
+virtual member an ancestor declares, so the member landed in a class where the
+document's own `override` cannot live: the case failed on the harness's
+scaffolding, not on the document. (`spec_0050` was refused from the moment
+#10838's refusal reached base-less classes; the `!baseTypes.empty()` gate that
+#exempted them was what kept the row green until #10849 removed it.)
+
+**Measured.** `tests/conformance/run_conformance.sh build/bezelc`, same
+compiler, harness with and without the change: **254 PASS / 1 FAIL** (the
+failure is `spec_0050`) → **255 PASS / 0 FAIL**. The corpus scan behind the
+change: of the 29 `wrap:mixed` rows, 8 carry a `member` group and **exactly
+one** — `spec_0050` — has a member followed by a class declaration, so no
+other row's wrap changes.
+
+**The discipline is unchanged.** The member's bytes are moved whole: nothing
+inside it is rewritten, re-indented or dropped, and the member is not moved at
+all unless a class declaration follows it in the same block and closes with its
+own `end` (a record, an enum, an interface, a choice, an extension, a type
+alias and an extern block are module declarations too — a member cannot live in
+any of them). Unit-pinned in `test_conformance.py`
+(`MemberOwnerClassTest`: one pin RED without the change, three controls green
+on both arms).

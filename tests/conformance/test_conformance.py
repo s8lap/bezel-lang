@@ -335,6 +335,52 @@ class WrapMixedTest(unittest.TestCase):
             self.assertIn(line.strip(), src)
 
 
+class MemberOwnerClassTest(unittest.TestCase):
+    # spec §12.4's sealing example, verbatim from the doc block:
+    #
+    #     public sealed override method Speak(): string => "Woof!";
+    #
+    #     public sealed class Bulldog: Dog
+    #       // ...
+    #     end Bulldog;
+    #
+    # The member declaration is written at the top level of the block, but it
+    # is a member of the class the block goes on to declare. The synthesized
+    # `class W` has NO base, and §12.1 refuses an `override` that matches no
+    # virtual member an ancestor declares — so the member must land in the
+    # class, where the ancestor it names is in scope.
+    MEMBER = 'public sealed override method Speak(): string => "Woof!";\n'
+    CODE = (MEMBER + "\n"
+            "public sealed class Bulldog: Dog\n"
+            "  // ...\n"
+            "end Bulldog;\n")
+
+    def test_member_lands_in_the_class_that_follows_it(self):
+        _, src = cf.wrap_mixed(self.CODE)
+        # inside the class's body — after its header, before its own `end`
+        self.assertLess(src.index("public sealed class Bulldog: Dog"),
+                        src.index(self.MEMBER))
+        self.assertLess(src.index(self.MEMBER), src.index("end Bulldog;"))
+        # and NOT in the synthesized class, which comes after the declarations
+        self.assertLess(src.index(self.MEMBER), src.index("class W\n"))
+
+    def test_the_moved_member_is_byte_identical(self):
+        _, src = cf.wrap_mixed(self.CODE)
+        self.assertIn(self.MEMBER, src)
+
+    def test_member_without_a_following_class_stays_in_the_synthesized_class(self):
+        # The control: with no class declaration after it, the member keeps the
+        # old shape — inside `class W`.
+        _, src = cf.wrap_mixed("public method M() end M;\nvar v := 1;\n")
+        self.assertLess(src.index("class W\n"), src.index("public method M() end M;"))
+
+    def test_only_a_class_can_own_the_member(self):
+        # A record is a module declaration too, but a member cannot live in
+        # one — so the member keeps the old shape.
+        _, src = cf.wrap_mixed("public method M() end M;\npublic record P(X: int);\n")
+        self.assertLess(src.index("class W\n"), src.index("public method M() end M;"))
+
+
 class EnvTest(unittest.TestCase):
     CAT = ("// header prose\n"
            "//@ local score\n"

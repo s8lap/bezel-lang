@@ -511,6 +511,15 @@ _ITEM_MEMBER_RE = re.compile(
 _ITEM_FIELD_RE = re.compile(
     r'^\s*(?:public|private|internal|protected)\s+'
     r'(?:(?:owned|readonly|static|scoped)\s+)*_?\w+\s*:\s*\S')
+# A CLASS declaration — the kind of top-level item a member declaration ahead
+# of it in the same doc block belongs to (see `member_owner_class`). A record,
+# an enum, an interface, a choice, an extension, a type alias and an extern
+# block are module declarations too, but a member cannot live in any of them,
+# so only `class` can own one.
+_ITEM_CLASS_RE = re.compile(
+    r'^\s*(?:(?:public|private|internal)\s+)?'
+    r'(?:(?:sealed|abstract|closed|static)\s+)*'
+    r'class\b')
 
 
 def _is_lead_in(lines):
@@ -578,6 +587,66 @@ def classify_top_level_item(item):
     return "stmt"
 
 
+def member_owner_class(items, kinds, member_index):
+    """The index of the top-level item that OWNS the member declaration at
+    `member_index` — the first CLASS declaration that FOLLOWS it in the same
+    doc block and closes with its own `end`. -1 when there is none.
+
+    WHY: a member declaration written at the top level of a doc block is
+    written as a member of the class the block goes on to declare. spec §12.4's
+    sealing example is exactly that shape —
+
+        public sealed override method Speak(): string => "Woof!";
+        public sealed class Bulldog: Dog
+          // ...
+        end Bulldog;
+
+    — the `sealed override` is Bulldog's member: it seals the `Speak` that
+    `Dog` declares (which overrides `Animal`'s virtual `Speak`). The mixed
+    wrap used to sort such a member into the synthesized `class W`, which has
+    NO base, and §12.1 refuses an `override` that matches no virtual member an
+    ancestor declares — so the case failed on the harness's own scaffolding
+    rather than on the document. The member has to land in the class the
+    document declares, where the ancestor it names is in scope.
+
+    Only a CLASS can own a member (a record, an enum, an interface, a choice,
+    an extension, a type alias and an extern block are module declarations
+    too, and a member cannot live in any of them), and only a class that
+    closes with its own `end` can host one."""
+    for j in range(member_index + 1, len(items)):
+        if kinds[j] != "moddecl":
+            continue
+        if not _ITEM_CLASS_RE.match(item_head_line(items[j])):
+            continue
+        if _class_close_index(items[j]) < 0:
+            continue  # a class with no closing `end` cannot host a member
+        return j
+    return -1
+
+
+def _class_close_index(class_item):
+    """The index of the line that closes `class_item` — its own column-0 `end`
+    — or -1 when the item has none. The LAST such line is the class's own: a
+    nested declaration inside the body is indented, so its `end` is too."""
+    idx = -1
+    for i, line in enumerate(class_item.splitlines(keepends=True)):
+        if _ITEM_END_RE.match(line):
+            idx = i
+    return idx
+
+
+def splice_member_into_class(class_item, member_item):
+    """`class_item` with `member_item` spliced into its body, immediately
+    before the class's own closing `end`.
+
+    The member's bytes are untouched: it is moved, whole, and nothing inside
+    it is rewritten, re-indented or dropped — the same discipline the mixed
+    wrap keeps for the block's own text."""
+    lines = class_item.splitlines(keepends=True)
+    idx = _class_close_index(class_item)
+    return "".join(lines[:idx]) + member_item + "".join(lines[idx:])
+
+
 def wrap_mixed(code, instance_body=False):
     """The composite wrap. Always yields a `Main`, so the case is an executable
     program (WRAP_STMT) and its run phase is checked like any other.
@@ -588,9 +657,28 @@ def wrap_mixed(code, instance_body=False):
     bare-calls it (see `member_group_binds_instance_member`). The `member` group
     is unaffected — it is already inside `class W`, where an instance member is
     in scope for an instance method."""
+    items = split_top_level_items(code)
+    kinds = [classify_top_level_item(item) for item in items]
+    # A member declaration that a class declaration FOLLOWS in the same block
+    # belongs to that class (`member_owner_class`): it is moved into the
+    # class's body, because the synthesized `class W` has no base and so cannot
+    # hold an `override` (spec §12.1).
+    owner = {}
+    for i, kind in enumerate(kinds):
+        if kind != "member":
+            continue
+        j = member_owner_class(items, kinds, i)
+        if j >= 0:
+            owner.setdefault(j, []).append(i)
+    moved = set(m for ms in owner.values() for m in ms)
     groups = {"import": [], "moddecl": [], "member": [], "stmt": []}
-    for item in split_top_level_items(code):
-        groups[classify_top_level_item(item)].append(item)
+    for i, (item, kind) in enumerate(zip(items, kinds)):
+        if i in moved:
+            continue
+        text = item
+        for m in owner.get(i, []):
+            text = splice_member_into_class(text, items[m])
+        groups[kind].append(text)
     stmts = "".join(groups["stmt"])
     # §2.7 bites on the case's OWN `member` group exactly as on an env member: a
     # fragment that declares an instance method and then calls it by bare name
