@@ -222,6 +222,66 @@ const char* kSlotMapBareNullCondRef =
     "  end Main;\n"
     "end C;\n";
 
+// The `?.` CALL spelling of the INHERITED member (language spec §7.5 rule 2:
+// the `?.` spelling of a member access resolves the member "exactly as the
+// call `v.Scaled()` is", §26.5 rule 2). The `.` CALL spelling is refused --
+// codegen's #2457 backstop draws it -- and the `?.` spelling reached neither
+// that arm nor a sema refusal: the `?.` call's typing goes through the
+// SPECULATIVE twin in typeCall, whose diagnostics are DISCARDED. So the
+// programme was ADMITTED: the local degraded to a ZERO value behind #2434's
+// backstop and the enumeration silently yielded nothing, where the `.`
+// spelling refuses. The member is read here so the shape is the one a
+// program would write.
+const char* kSlotMapNullCondCall =
+    "module M;\n"
+    "class C\n"
+    "  public static method Take(m: OwningSlotMap<int>): int\n"
+    "    var e := m?.GetEnumerator();\n"
+    "    Console.WriteLine(\"got\");\n"
+    "    return 0;\n"
+    "  end Take;\n"
+    "  public static method Main(): int\n"
+    "    Console.WriteLine(\"ok\");\n"
+    "    return 0;\n"
+    "  end Main;\n"
+    "end C;\n";
+
+// The same for the OTHER inherited member (stdlib §4.13's
+// `GetOwningEnumerator`, inherited from `IOwningEnumerable<T>`).
+const char* kSlotMapNullCondOwningCall =
+    "module M;\n"
+    "class C\n"
+    "  public static method Take(m: OwningSlotMap<int>): int\n"
+    "    var e := m?.GetOwningEnumerator();\n"
+    "    Console.WriteLine(\"got\");\n"
+    "    return 0;\n"
+    "  end Take;\n"
+    "  public static method Main(): int\n"
+    "    Console.WriteLine(\"ok\");\n"
+    "    return 0;\n"
+    "  end Main;\n"
+    "end C;\n";
+
+// The SIBLING diagnostic of the closed-surface refusal: the bare read of an
+// undeclared name on an `IGrouping` receiver (language spec §27.6, #6740).
+// After fix #10592 the grouping's surface is `Key` PLUS the member it INHERITS
+// from `IEnumerable<T>` (`GetEnumerator`, stdlib §4.12), so the message that
+// enumerates the surface must name the inherited member too -- the review's
+// finding F2, the same incompleteness the issue itself removed from the
+// closed-surface refusal.
+const char* kGroupingBareUnknownMember =
+    "module M;\n"
+    "class C\n"
+    "  public static method Main(): int\n"
+    "    var xs: Array<int> := [1, 2, 3, 1];\n"
+    "    for var g in xs.GroupBy(lambda(x) => x) do\n"
+    "      var n := g.Nope;\n"
+    "      Console.WriteLine(n.ToString());\n"
+    "    end for;\n"
+    "    return 0;\n"
+    "  end Main;\n"
+    "end C;\n";
+
 // Every diagnostic's text, one per line -- the input the leak census reads.
 std::string diagnosticText(const JitResult& r) {
     std::string out;
@@ -273,6 +333,32 @@ void expectBareInheritedRefRejected(const std::string& src,
         r, ("a bare reference to `" + member +
             "` (language spec \xC2\xA7""27.6) is not yet supported on "
             "`OwningSlotMap<T>`").c_str()));
+    bool sawFalseClaim = false;
+    for (const auto& d : r.diagnostics.diagnostics()) {
+        if (d.severity != bezel::Severity::Error) continue;
+        if (d.message.find("`" + member + "` is not on it") != std::string::npos)
+            sawFalseClaim = true;
+    }
+    BEZEL_EXPECT_FALSE(sawFalseClaim);
+}
+
+// The `?.` CALL spelling of an INHERITED member of a head with NO
+// implementation is refused at the FORMATION, like the bare spelling: the
+// member is on the head's surface (the standard library declares it by
+// inheritance), but no implementation exists to produce the value, so the
+// value must not be formed at all. The refusal names the base the member is
+// inherited from and says the compiler does not implement it -- and it is
+// NOT the base's false claim ("`GetEnumerator` is not on it").
+void expectUnimplementedInheritedCallRejected(const std::string& src,
+                                               const std::string& member,
+                                               const std::string& base) {
+    const JitResult r = runAot(src);
+    BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(
+        r, ("`" + member + "` on `OwningSlotMap<T>` is documented by stdlib "
+            "\xC2\xA7""4.21 -- it is inherited from `" + base + "`").c_str()));
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(
+        r, "NOT IMPLEMENTED by this compiler (#2457)"));
     bool sawFalseClaim = false;
     for (const auto& d : r.diagnostics.diagnostics()) {
         if (d.severity != bezel::Severity::Error) continue;
@@ -350,4 +436,47 @@ BEZEL_TEST(sema_builtin_closed_surface_inherited_10592,
 BEZEL_TEST(sema_builtin_closed_surface_inherited_10592,
            slotmap_bare_nullcond_getenumerator_reference_rejected_stdlib_4_21_27_6) {
     expectBareInheritedRefRejected(kSlotMapBareNullCondRef, "GetEnumerator");
+}
+
+// §26.5 rule 2 / §7.5 / stdlib §4.21 / §4.12 (v0.363): the `?.` CALL
+// spelling of the INHERITED `GetEnumerator`. The `.` CALL spelling is refused
+// (codegen's #2457 backstop), and the `?.` spelling reached NEITHER that arm
+// nor a sema refusal -- the `?.` call's typing goes through the SPECULATIVE
+// twin in typeCall, whose diagnostics are DISCARDED -- so the programme was
+// ADMITTED: the local degraded to a ZERO value behind #2434's backstop and
+// the enumeration silently yielded nothing. §26.5 rule 2: the `?.` spelling
+// "resolves its member exactly as the call does", so it must answer as the
+// `.` spelling does. RED before the fix (the programme compiled).
+BEZEL_TEST(sema_builtin_closed_surface_inherited_10592,
+           slotmap_nullcond_call_getenumerator_rejected_stdlib_4_21) {
+    expectUnimplementedInheritedCallRejected(kSlotMapNullCondCall,
+                                              "GetEnumerator", "IEnumerable<T>");
+}
+
+// The same for the OTHER inherited member (stdlib §4.13's
+// `GetOwningEnumerator`, via `IOwningEnumerable<T>`).
+BEZEL_TEST(sema_builtin_closed_surface_inherited_10592,
+           slotmap_nullcond_call_getowningenumerator_rejected_stdlib_4_21) {
+    expectUnimplementedInheritedCallRejected(kSlotMapNullCondOwningCall,
+                                              "GetOwningEnumerator",
+                                              "IOwningEnumerable<T>");
+}
+
+// §26.5 rule 1 / stdlib §5 / §4.12 (v0.363): the SIBLING diagnostic -- the
+// bare read of an undeclared name on an `IGrouping` receiver -- must name
+// the grouping's INHERITED member too. The grouping's surface is `Key` plus
+// the `GetEnumerator` it inherits from `IEnumerable<T>` (stdlib §4.12), so a
+// message that enumerates the surface as {`Key`} alone is incomplete -- the
+// same incompleteness the issue removed from the closed-surface refusal (the
+// review's finding F2). RED before the fix: the message named only `Key`.
+// The pinned substring "it declares only `Key`" stays, so the conformance
+// corpus's three rows (`l5_0021`, `l5_0022`, `s7_5_0017`) keep matching.
+BEZEL_TEST(sema_builtin_closed_surface_inherited_10592,
+           igrouping_bare_unknown_member_names_inherited_getenumerator_stdlib_5_4_12) {
+    const JitResult r = runAot(kGroupingBareUnknownMember);
+    BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(
+        r, "no member `Nope` on `IGrouping<TKey, T>`: it declares only `Key`"));
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(
+        r, "inherits `GetEnumerator` from `IEnumerable<T>` (stdlib \xC2\xA7""4.12)"));
 }

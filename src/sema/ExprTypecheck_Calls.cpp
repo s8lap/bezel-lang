@@ -5315,36 +5315,129 @@ std::string bareStructuralMemberReference(std::string_view head,
 // not implemented by this compiler" refusal, which the call layer draws — so
 // only the BARE form is refused here (the guard's callers are the bare-form
 // arms: `calleeOfCallCtx_` exempts the call).
-std::string bareUnimplementedInheritedMemberReference(
+//
+// fix #10592 round 3 (language spec \xC2\xA7""26.5 rule 2, \xC2\xA7""7.5,
+// v0.363): the TABLE the two refusals below share. One table, one authority:
+// a second hand-written copy of the same (head, member, base) triples would be
+// the duplicated-predicate defect the house's rules warn against, and the two
+// SPELLINGS of one member must not be able to disagree about whether the
+// member can be formed at all.
+//
+// A row is a declaration-less built-in head, an INHERITED member of it, and
+// the base the member is inherited from. The head is `OwningSlotMap<T>`
+// (stdlib \xC2\xA7""4.21), whose stdlib declaration is
+//
+//   public class OwningSlotMap<T>: IEnumerable<T>, IOwningEnumerable<T>
+//     where T: class
+//
+// so it inherits `GetEnumerator` (stdlib \xC2\xA7""4.12's `IEnumerable<T>`)
+// and `GetOwningEnumerator` (stdlib \xC2\xA7""4.13's `IOwningEnumerable<T>`).
+// stdlib \xC2\xA7""4.21 states of the type: "Spec-ahead-of-implementation
+// (#4604, #4777): `OwningSlotMap<T>` and `SlotHandle` are not implemented: no
+// member has a sema or codegen arm, and the runtime does not provide the map."
+//
+// NOT IN THIS TABLE: a member the head declares ITSELF — `IGrouping`'s
+// `GetEnumerator` HAS an implementation (the \xC2\xA7""29.11 grouping
+// enumerator) — and the members whose refusal belongs to a DIFFERENT rule:
+// `TaskScope`'s inherited `DisposeAsync` (stdlib \xC2\xA7""2.10's
+// `IAsyncDisposable`) is refused because a BORROW may not reach a disposal
+// path (stdlib \xC2\xA7""6.10: "No borrow reaches a disposal path ...
+// `Dispose()` or a direct `DisposeAsync()` through one is a compile error
+// (\xC2\xA7""28.6)"), which is the OWNERSHIP pass's rule, not a formation
+// rule; `IAsyncDisposable`'s own `DisposeAsync` and `Range`'s inherited
+// `GetEnumerator` are not inherited-and-unimplemented either (the first is the
+// head's own member, the second was on the head's surface BEFORE fix #10592).
+struct InheritedUnimplementedMember {
+    std::string_view head;        // the receiver's head name
+    std::string_view display;     // the head as a diagnostic names it
+    std::string_view member;      // the inherited member
+    std::string_view base;        // the base the member is inherited from
+    std::string_view baseSection; // the stdlib section that declares the base
+    std::string_view headSection; // the stdlib section that declares the head
+    std::string_view reason;      // why the compiler has no implementation
+};
+
+const InheritedUnimplementedMember* inheritedUnimplementedMember(
     const TypeRef* receiver, std::string_view member) {
-    if (!receiver || receiver->kind != TypeRef::Kind::Named) return "";
+    if (!receiver || receiver->kind != TypeRef::Kind::Named) return nullptr;
     // a USER type that reuses the name carries a declaration (or a module),
-    // and its own declared surface answers (§2.3).
-    if (receiver->declaration) return "";
+    // and its own declared surface answers (\xC2\xA7""2.3).
+    if (receiver->declaration) return nullptr;
     // `headName()` is the ONE read every builtin-collection identity check
     // uses (#1462): it covers the ANNOTATION's `astNode` shape and the
-    // metadata `importedName` shape alike (§2.5's reconstruction of a
+    // metadata `importedName` shape alike (\xC2\xA7""2.5's reconstruction of a
     // built-in in an importing module).
-    if (receiver->headName() != "OwningSlotMap") return "";
-    std::string_view base;
-    std::string_view baseSection;
-    if (member == "GetEnumerator") {
-        base = "IEnumerable<T>";
-        baseSection = "\xC2\xA7""4.12";
-    } else if (member == "GetOwningEnumerator") {
-        base = "IOwningEnumerable<T>";
-        baseSection = "\xC2\xA7""4.13";
-    } else {
-        return "";
-    }
-    return "a bare reference to `" + std::string(member) +
-           "` (language spec \xC2\xA7""27.6) is not yet supported on "
-           "`OwningSlotMap<T>` (stdlib \xC2\xA7""4.21, #6784): `" +
-           std::string(member) + "` is inherited from `" + std::string(base) +
-           "` (stdlib " + std::string(baseSection) + "), and stdlib \xC2\xA7""4.21 "
-           "states that `OwningSlotMap<T>` is not implemented (no member has a "
-           "sema or codegen arm, and the runtime does not provide the map), so "
-           "no function value can be formed for it yet";
+    const std::string_view head = receiver->headName();
+    if (head.empty()) return nullptr;
+    static constexpr InheritedUnimplementedMember kRows[] = {
+        {"OwningSlotMap", "OwningSlotMap<T>", "GetEnumerator", "IEnumerable<T>",
+         "\xC2\xA7""4.12", "\xC2\xA7""4.21",
+         "stdlib \xC2\xA7""4.21 states that `OwningSlotMap<T>` is not "
+         "implemented (no member has a sema or codegen arm, and the runtime "
+         "does not provide the map)"},
+        {"OwningSlotMap", "OwningSlotMap<T>", "GetOwningEnumerator",
+         "IOwningEnumerable<T>", "\xC2\xA7""4.13", "\xC2\xA7""4.21",
+         "stdlib \xC2\xA7""4.21 states that `OwningSlotMap<T>` is not "
+         "implemented (no member has a sema or codegen arm, and the runtime "
+         "does not provide the map)"},
+    };
+    for (const InheritedUnimplementedMember& r : kRows)
+        if (r.head == head && r.member == member) return &r;
+    return nullptr;
+}
+
+std::string bareUnimplementedInheritedMemberReference(
+    const TypeRef* receiver, std::string_view member) {
+    const InheritedUnimplementedMember* r =
+        inheritedUnimplementedMember(receiver, member);
+    if (!r) return "";
+    return "a bare reference to `" + std::string(r->member) +
+           "` (language spec \xC2\xA7""27.6) is not yet supported on `" +
+           std::string(r->display) + "` (stdlib " + std::string(r->headSection) +
+           ", #6784): `" + std::string(r->member) + "` is inherited from `" +
+           std::string(r->base) + "` (stdlib " + std::string(r->baseSection) +
+           "), and " + std::string(r->reason) + ", so no function value can be "
+           "formed for it yet";
+}
+
+// fix #10592 round 3 (language spec \xC2\xA7""26.5 rule 2, \xC2\xA7""7.5,
+// stdlib \xC2\xA7""4.21 / \xC2\xA7""4.12 / \xC2\xA7""4.13, v0.363): the
+// diagnostic for the `?.` CALL spelling of a member a declaration-less built-in
+// INHERITS and has NO implementation for.
+//
+// \xC2\xA7""26.5 rule 2: "The outcome is the same for every member access on a
+// value, not only a call -- a property or field read or write, and a method
+// reference, which resolves its member exactly as the call does (\xC2\xA7""27.6)
+// -- with a `?.` or postfix-`!` receiver read at its underlying non-nullable
+// type (\xC2\xA7""7.5, \xC2\xA7""7.8)." So `m?.GetEnumerator()` must answer as
+// `m.GetEnumerator()` does.
+//
+// MEASURED (base r30-c1, and the tip WITHOUT this refusal): the `.` CALL
+// spelling is REFUSED -- the #2457 backstop in codegen draws it -- while the
+// `?.` CALL spelling was REFUSED on the base (the closed-surface diagnostic)
+// and, after fix #10592 put the inherited member on the head's surface, it
+// became ADMITTED: the `?.` path's typing goes through a SPECULATIVE twin of
+// the `.` callee whose diagnostics are DISCARDED (the #7015 comment says so),
+// so nothing refused it, codegen's zero-value backstop degraded the local
+// (the "internal: lowerLocalDecl's initializer expression failed to lower to
+// a value ... #2434" warning) and the programme RAN with a ZERO-initialised
+// enumerator -- a silent wrong answer where the `.` spelling refuses.
+//
+// So the refusal is drawn HERE, at the `?.` member access, before the value
+// is formed. The CALL spelling's own wording is the call layer's (#2457's
+// "produced no value, and no dispatch arm emitted any code for this call"),
+// and this one names the base the member is inherited from -- the same shape
+// as the BARE spelling's refusal, which the same table draws.
+std::string unimplementedInheritedMemberCall(const TypeRef* receiver,
+                                             std::string_view member) {
+    const InheritedUnimplementedMember* r =
+        inheritedUnimplementedMember(receiver, member);
+    if (!r) return "";
+    return "`" + std::string(r->member) + "` on `" + std::string(r->display) +
+           "` is documented by stdlib " + std::string(r->headSection) +
+           " -- it is inherited from `" + std::string(r->base) + "` (stdlib " +
+           std::string(r->baseSection) + ") -- but it is NOT IMPLEMENTED by this "
+           "compiler (#2457): " + std::string(r->reason);
 }
 
 // fix #6805 (language spec §27.6, v0.340; stdlib §5; #6784's siblings): the
@@ -5415,21 +5508,39 @@ std::string igroupingBareMemberReject(std::string_view name) {
         "SkipWhile", "Sum", "Take", "TakeWhile", "ThenBy", "ThenByDescending",
         "ToArray", "ToDictionary", "ToSet", "Union", "Where", "Zip",
         "GetEnumerator", "ToString", "Equals", "GetHashCode", "GetType"};
+    // fix #10592 round 3 (language spec §26.5 rule 1, stdlib §5, v0.363): the
+    // grouping's SURFACE is `Key` PLUS the member it INHERITS from
+    // `IEnumerable<T>` (`GetEnumerator`, declared by stdlib §4.12) — fix
+    // #10592 made the closed-surface table follow the stdlib's declared
+    // inheritance, so the message that enumerates the surface must enumerate
+    // it COMPLETELY: the review's finding F2. The claim "it declares only
+    // `Key`" stays (it is the head's OWN declaration block) and the inherited
+    // member is named beside it.
+    //
+    // The wording keeps the substring "it declares only `Key`" — the
+    // conformance corpus's three rows (`l5_0021`, `l5_0022`, `s7_5_0017`) pin
+    // it, and the corpus matches a diagnostic as a SUBSTRING, so the pinned
+    // rows keep matching.
     if (name == "Key") return "";
     if (name == "Count")
         return "no member `Count` on `IGrouping<TKey, T>`: it declares only "
                "`Key` and no count property — use the `Count()` operator "
-               "(stdlib §5)";
+               "(stdlib §5); "
+               "it also inherits `GetEnumerator` from `IEnumerable<T>` "
+               "(stdlib §4.12)";
     if (name == "Length")
         return "no member `Length` on `IGrouping<TKey, T>`: it declares only "
-               "`Key` and no length — use the `Count()` operator (stdlib §5)";
+               "`Key` and no length — use the `Count()` operator (stdlib §5); "
+               "it also inherits `GetEnumerator` from `IEnumerable<T>` "
+               "(stdlib §4.12)";
     // fix #6784: a bare §5 operator / Object member is a method reference
     // (§27.6) with no formable function value; rejected, never a zero value.
     for (const char* m : methods)
         if (name == m)
             return bareStructuralMemberReference("IGrouping<K, T>", name);
     return "no member `" + std::string(name) +
-           "` on `IGrouping<TKey, T>`: it declares only `Key` (stdlib §5)";
+           "` on `IGrouping<TKey, T>`: it declares only `Key` (stdlib §5) and "
+           "inherits `GetEnumerator` from `IEnumerable<T>` (stdlib §4.12)";
 }
 
 // fix #3730 (stdlib §4.18 / §26.5 rule 1, v0.286), sharpened after review:
@@ -64770,6 +64881,44 @@ void ExprTC::resolveNullCondMember(const ast::NullCondMemberExpr& nm) {
         std::string msg =
             builtinCollectionMemberReject(recvTyForDiag, nm.member,
                                           /*callForm=*/true);
+        if (!msg.empty() &&
+            !lookupExtensionMember(recvTyForDiag, nm.member, nullptr, loc,
+                                   /*reportAmbiguity=*/false)) {
+            ctx_.diagnostics().report(Severity::Error, loc, msg);
+            return;
+        }
+    }
+    // fix #10592 round 3 (language spec §26.5 rule 2, §7.5, stdlib §4.21 /
+    // §4.12 / §4.13, v0.363): the `?.` CALL spelling of a member a
+    // declaration-less built-in INHERITS and has NO implementation for.
+    //
+    // The `.` CALL spelling is refused by CODEGEN (the #2457 backstop in
+    // `lowerCallDispatch`), and this `?.` path does not reach that arm — the
+    // `?.` call's typing goes through the SPECULATIVE twin in typeCall (the
+    // member-access typing is keyed on the `.` callee), and that twin
+    // DISCARDS anything it reports. So after fix #10592 put the inherited
+    // member on the head's surface, `m?.GetEnumerator()` was ADMITTED: the
+    // local degraded to a ZERO value behind #2434's backstop and the
+    // programme ran with a zero-initialised enumerator, where the `.`
+    // spelling refuses. MEASURED: the base refuses the programme (the
+    // closed-surface diagnostic); the tip without this arm compiles, warns
+    // "#2434" and runs.
+    //
+    // §26.5 rule 2: "The outcome is the same for every member access on a
+    // value, not only a call ... with a `?.` ... receiver read at its
+    // underlying non-nullable type (§7.5, §7.8)" — so the `?.` spelling
+    // answers as the `.` spelling does. The refusal is drawn here, at the
+    // member access, BEFORE the value is formed.
+    //
+    // The `.` spelling's own wording stays the call layer's (#2457's
+    // "produced no value, and no dispatch arm emitted any code for this
+    // call"); this one names the base the member is inherited from, like the
+    // BARE spelling's refusal (the same table draws both).
+    if (!member && &nm == calleeOfCallCtx_ && recvTyForDiag) {
+        SourceLocation loc = nm.span.begin;
+        if (loc.line == 0 && nm.target) loc = nm.target->span.begin;
+        std::string msg =
+            unimplementedInheritedMemberCall(recvTyForDiag, nm.member);
         if (!msg.empty() &&
             !lookupExtensionMember(recvTyForDiag, nm.member, nullptr, loc,
                                    /*reportAmbiguity=*/false)) {
