@@ -17232,6 +17232,56 @@ private:
     // direction, and what the residuals filed against this fix cover.
     llvm::Value* lastBoxMint_ = nullptr;
 
+    // fix #10808 (§4.6 / §5.1 / §29.2; stdlib §9.6, v0.363): the LAST
+    // `string` → `IEnumerable<char>` enumerator frame this coercion made, as
+    // an SSA value. Written by `wrapStringAsIEnumerable`'s callers; read by
+    // `wrapAsIEnumerableForTarget`'s string arm, which DECLINES when the
+    // value it is handed is already that frame.
+    //
+    // WHY A FLAG AND NOT A RUNTIME TEST. The coercion runs at BOTH the
+    // `boxForTarget` face and the `wrapAsIEnumerableForTarget` face of every
+    // conversion position (the local declaration, the argument, the return),
+    // and the second one sees the first one's result. The frame's first word
+    // is its vtable, so the "already wrapped?" question COULD be asked at
+    // run time — but a run-time answer would need a branch, and the question
+    // is a compile-time one: the compiler KNOWS whether it made the frame a
+    // moment earlier. Pointer identity answers it without any IR (the same
+    // discipline `lastBoxMint_` uses, for the same reason).
+    //
+    // Deliberately NOT a set: the only claim needed is "this exact SSA value
+    // is the frame this coercion just made", and pointer identity answers it
+    // without bookkeeping a consumer could forget to update. A value that
+    // does not hand the frame straight through — a load from a slot, a PHI, a
+    // call result — simply does not match, and the consumer re-wraps: the
+    // SAFE direction (an extra frame), not a nested enumerator.
+    llvm::Value* lastStringEnumWrap_ = nullptr;
+
+    // fix #10808 (§4.6 / §5.1 / §29.2; stdlib §9.6, v0.363): the `string` →
+    // `IEnumerable<char>` coercion. `string` implements `IEnumerable<char>`
+    // (stdlib §9.6; spec §4.6), so §5.1 admits the reference conversion — but
+    // a Bezel string's run-time representation is a BARE `bz_string*` whose
+    // first word is the `char* data`, not a vtable, so the interface dispatch
+    // read the string's own payload as a vtable. The conversion must produce
+    // a value the dispatch can iterate: the string's code points are
+    // materialized (`bz_str_to_char_array`) and wrapped in the existing owning
+    // array enumerator — the same machinery the lazy-pipeline drain uses.
+    //
+    // `isCharEnumerableTarget` is the TARGET test (the declaration-less
+    // `IEnumerable<char>` (stdlib §4.12) is the interface stdlib §9.6 gives
+    // `string`; the SOURCE test is
+    // "the source's static type is `string`" and is read at each call site.
+    llvm::Value* wrapStringAsIEnumerable(llvm::Value* str,
+                                         const sema::TypeRef* iEnumTy);
+    bool isCharEnumerableTarget(const sema::TypeRef* t);
+    // The SOURCE half of the same coercion: "the target is the
+    // declaration-less `IEnumerable<char>` AND the initializer's static type
+    // is `string`". One predicate, so the coercion site and the two OWNERSHIP
+    // CLAIM sites cannot disagree about which declarations hold a frame the
+    // compiler minted (a claim over a slot that holds a bare string would be
+    // a wild read; a missing claim is a leak).
+    bool isStringToCharEnumerableCoercion(const sema::TypeRef* targetTy,
+                                          const ast::Expr* init);
+
     // §8.6: given a coercion of `init`'s lowered value `v` into a declared
     // location of type `declTy`, box `v` if the location is Object/interface
     // and the source expression is a value type. Returns the (possibly boxed)

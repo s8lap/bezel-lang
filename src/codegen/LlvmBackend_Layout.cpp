@@ -6685,6 +6685,29 @@ llvm::Value* Emitter::boxForTarget(llvm::Value* v, const sema::TypeRef* declTy,
     if (v && !v->getType()->isPointerTy() &&
         isRangeToIEnumerableCoercion(ctx_.exprType(*init), declTy))
         return wrapRangeAsOwnedIEnumerable(v, ctx_.exprType(*init), declTy);
+    // fix #10808 (§4.6 / §5.1 / §29.2; stdlib §9.6, v0.363): a `string`
+    // reaching an `IEnumerable<char>` location. This function is the ONE
+    // coercion the local-declaration, argument, return and assignment faces
+    // all call (the `Range<T>` arm above is its precedent: the same
+    // `IEnumerable<T>` coercion, the same four faces, the same reason it
+    // sits BEFORE the `isObjectOrInterfaceTarget` gate — a declaration-less
+    // `IEnumerable<T>` is not an "interface target" for §8.6's boxing, but
+    // it IS a location this conversion must realize).
+    //
+    // `string` implements `IEnumerable<char>` (stdlib §9.6; §4.6), so §5.1
+    // admits the conversion — but a string's run-time representation is a
+    // BARE `bz_string*` (its first word is the `char* data`, not a vtable),
+    // and the interface dispatch read that word as a vtable: MEASURED on
+    // r30-c1 (6714958fc), `scripts/agent_check.sh --probe --asan` on
+    // `var e: IEnumerable<char> := "abc"; for var c in e do … end for;` gave
+    // `ERROR: AddressSanitizer: global-buffer-overflow … READ of size 8 … in
+    // main` and the program never printed its count. The conversion must
+    // produce a value the dispatch can iterate, so the string's code points
+    // are materialized and wrapped in the vtable-backed enumerator — see
+    // `wrapStringAsIEnumerable`.
+    if (v && v->getType()->isPointerTy() &&
+        isStringToCharEnumerableCoercion(declTy, init))
+        return wrapStringAsIEnumerable(v, declTy);
     // fix #2901 (§8.6 / §14.1, v0.240): resolve a bare TYPE-PARAMETER target
     // through the active monomorphization before classifying it. §8.6 states,
     // verbatim: "When a value type is used where `Object` (or an interface

@@ -13373,6 +13373,35 @@ llvm::Value* Emitter::wrapAsIEnumerableForTarget(
     // property face). One table now, in the registry, so adding a family
     // member is one edit rather than a search.
     bool actualIsArray = common::isArrayEnumeratorWrapSourceName(an);
+    // fix #10808 (§4.6 / §5.1 / §29.2; stdlib §9.6, v0.363): the `string`
+    // SOURCE family — the one source that implements `IEnumerable<char>`
+    // (stdlib §9.6) and whose run-time representation is NOT a vtable-backed
+    // object, so it cannot be handed to the interface dispatch as it stands.
+    // See `wrapStringAsIEnumerable` for the measurement and the repair.
+    //
+    // The arm is placed BEFORE the array / set / dictionary / user-class
+    // dispatch because a `string` is none of them: its static type is the
+    // PRIMITIVE `string`, so every one of those source tests is false and the
+    // value would otherwise fall through the whole grid unwrapped.
+    if (isCharEnumerableTarget(targetTy) && actualTy &&
+        actualTy->kind == sema::TypeRef::Kind::Primitive &&
+        actualTy->primitive == sema::PrimitiveType::String) {
+        // The frame is a FRESH one this coercion owns, whoever makes it: the
+        // report is the face's cue to register the disposal (the argument
+        // face's scope-end `iterEnumDispose`). It is set even when this arm
+        // DECLINES below, because the frame was made by `boxForTarget` a
+        // moment earlier — the same conversion, one face earlier — and the
+        // face must still reclaim it.
+        if (outWrapMade) *outWrapMade = true;
+        // Already wrapped? `boxForTarget` applies this very coercion at the
+        // local-declaration, argument and return faces, and runs BEFORE this
+        // function at each of them; re-wrapping would nest one enumerator
+        // inside another and yield the inner frame instead of the code
+        // points. The pointer identity answers it without any IR — see
+        // `lastStringEnumWrap_`.
+        if (v == lastStringEnumWrap_) return v;
+        return wrapStringAsIEnumerable(v, targetTy);
+    }
     // fix #1069 / stdlib §4.10 / §29.2: a `Set<T>`/`OwningSet<T>` widened to a
     // pure `IEnumerable<T>` used to pass through UNWRAPPED — the callee's for-in
     // then read the raw backing pointer's first word as a vtable (SIGSEGV; the
@@ -14884,6 +14913,96 @@ llvm::Value* Emitter::wrapOwnedArrayAsIEnumerable(llvm::Value* arr,
     builder_.CreateStore(builder_.getInt64(wrapEsz),
         builder_.CreateStructGEP(stTy, en, 3));
     return en;
+}
+
+// fix #10808 (§4.6 / §5.1 / §29.2; stdlib §9.6, v0.363): the TARGET test of
+// the `string` → `IEnumerable<char>` coercion — the DECLARATION-LESS
+// `IEnumerable<char>` (stdlib §4.12) is the interface stdlib §9.6 gives
+// `string`.
+//
+// The declaration-less shape is the discriminator: a USER interface named
+// `IEnumerable` carries a `declaration`, and `string` conforms to no user
+// interface (§5.1 admits it into the builtin one and into `Object`). The
+// element must be `char` and non-nullable — §9.6's `String:
+// IEnumerable<char>` says exactly that, and the covariance rule (§12.9) does
+// not widen `IEnumerable<char>` into any other instantiation for a `string`
+// source (the source IS `IEnumerable<char>`).
+bool Emitter::isCharEnumerableTarget(const sema::TypeRef* t) {
+    if (!t || t->kind != sema::TypeRef::Kind::Named) return false;
+    if (t->declaration) return false;
+    if (t->headName() != "IEnumerable") return false;
+    if (t->genericArgs.size() != 1 || !t->genericArgs[0]) return false;
+    const sema::TypeRef* a = t->genericArgs[0];
+    return a->kind == sema::TypeRef::Kind::Primitive &&
+           a->primitive == sema::PrimitiveType::Char && !a->nullable;
+}
+
+// fix #10808 (§4.6 / §5.1 / §29.2; stdlib §9.6, v0.363): the SOURCE half of
+// the `string` → `IEnumerable<char>` coercion — "the target is the
+// declaration-less `IEnumerable<char>` AND the initializer's static type is
+// `string`". The coercion site and the two OWNERSHIP CLAIM sites (the plain
+// `var` local and the `using var` local) all read this one predicate, so they
+// cannot disagree about which declarations hold a frame the compiler minted.
+bool Emitter::isStringToCharEnumerableCoercion(const sema::TypeRef* targetTy,
+                                               const ast::Expr* init) {
+    if (!isCharEnumerableTarget(targetTy) || !init) return false;
+    const sema::TypeRef* srcTy = ctx_.exprType(*init);
+    return srcTy && srcTy->kind == sema::TypeRef::Kind::Primitive &&
+           srcTy->primitive == sema::PrimitiveType::String;
+}
+
+// fix #10808 (§4.6 / §5.1 / §29.2; stdlib §9.6, v0.363): a `string` in an
+// `IEnumerable<char>` slot is a BARE `bz_string*`, and the interface dispatch
+// read it as an itable.
+//
+// THE DEFECT. stdlib §9.6 declares `public class String: IEnumerable<char>,
+// IComparable<string>, IEquatable<string>` and §4.6 says "`string` implements
+// `IEnumerable<char>`, so strings may be iterated with `for`"; §5.1 admits the
+// reference conversion. But a Bezel string's run-time representation is a bare
+// `bz_string*` — its first word is the `char* data`, NOT a vtable — so the
+// `IEnumerable<char>` slot held a pointer whose first word the dispatch read
+// as a vtable, and `vtable[4]` (GetEnumerator) was read out of the string's
+// own payload buffer. MEASURED on r30-c1 (6714958fc) with
+// `scripts/agent_check.sh --probe --asan` on
+//
+//   var e: IEnumerable<char> := "abc";
+//   for var c in e do n := n + 1; end for;
+//
+// => `ERROR: AddressSanitizer: global-buffer-overflow on address 0x00000024a160
+// ... READ of size 8 ... in main` — the read landed past the end of the
+// "abc" literal's payload — and the program never printed its count. The SAME
+// fault, byte for byte, at an `IEnumerable<char>` formal, at a `return`, and
+// behind every compiler-known `IEnumerable<T>` member (`Count()`, `First()`,
+// `ToArray()`, `GetEnumerator()`): they all dispatch through the same bare
+// value.
+//
+// THE REPAIR. §29.2's desugaring reads the source's `GetEnumerator` (slot 4)
+// and the enumerator's `MoveNext` (slot 2) / `Current` (slot 3), so the slot
+// must hold a VTABLE-BACKED object — exactly like every other `IEnumerable<T>`
+// value the compiler hands a consumer (the array wrap, the user-class wrap,
+// the lazy drain). The string's CODE POINTS are materialized
+// (`bz_str_to_char_array` — the runtime helper stdlib §9.6's `ToCharArray()`
+// is built on: one i32 code point per slot, elem_size 4) and wrapped in the
+// EXISTING owning array enumerator, the same machinery the lazy-pipeline
+// drain uses (#1911 / #1916). §4.6's "the internal representation is
+// implementation-defined" and "strings are immutable" make the copy
+// observationally identical to iterating the string itself; the loop
+// variable's type is `char` (§4.5: a 32-bit code point), which is the
+// element width the wrapper's `Current` returns by value.
+//
+// The frame is OWNING (its slot-1 Dispose frees the frame AND the
+// materialized array exactly once) because nothing else owns them: the
+// materialized array is fresh, and a `string` is runtime-managed (§28.9) and
+// carries no reclamation obligation of its own.
+llvm::Value* Emitter::wrapStringAsIEnumerable(llvm::Value* str,
+                                              const sema::TypeRef* iEnumTy) {
+    if (!str) return str;
+    auto* toArrFn = declareC("bz_str_to_char_array", ptrTy(), {ptrTy()});
+    llvm::Value* chars =
+        builder_.CreateCall(toArrFn, {str}, "str.chars");
+    llvm::Value* frame = wrapOwnedArrayAsIEnumerable(chars, iEnumTy);
+    lastStringEnumWrap_ = frame;
+    return frame;
 }
 
 // #1916 / #1911 / stdlib §5 / §29.11: drain a lazy LINQ pipeline (bz_lazy_t*)

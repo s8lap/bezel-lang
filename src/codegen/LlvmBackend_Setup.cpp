@@ -24716,9 +24716,27 @@ bool Emitter::registerIterableSourceDisposal(const ast::Node* declNode) {
     bool wrappedHere = iterFormatWrappedDecls_.count(declNode) != 0;
     bool isCall = dynamic_cast<const ast::CallExpr*>(init) != nullptr;
     bool isNew = dynamic_cast<const ast::NewExpr*>(init) != nullptr;
+    // fix #10808 (§4.6 / §5.1 / §29.2 / §28.3; stdlib §9.6, v0.363): a
+    // `string` initializer at the `IEnumerable<char>` head is coerced into a
+    // vtable-backed enumerator frame by the SHARED coercion authority
+    // (`boxForTarget` → `wrapStringAsIEnumerable`), and that coercion runs
+    // BEFORE `lowerLocalDecl`'s `preIterWrap` self-report — so the report
+    // does not see the frame and this claim would not be made. Without it
+    // the frame (and the materialized code-point array it owns) leaks once
+    // per declaration.
+    //
+    // The claim is the local's own: the slot holds the WRAPPER (not the bare
+    // string), and the wrapper's slot-1 Dispose frees the frame and the
+    // materialized array exactly once (§28.2: every heap object is disposed
+    // exactly once). The predicate is the SOURCE/TARGET pair, which is what
+    // decides the coercion — the wrap is unconditional for that pair, so the
+    // claim can never be made over a slot that holds a bare string (whose
+    // slot-1 dispatch would be a wild read).
+    bool stringEnumSource = isStringToCharEnumerableCoercion(tr, init);
     // fix #7960 (§28.8.1, v0.357): `move X` transfers the obligation here.
     bool ownsSource =
-        isCall || isNew || wrappedHere || initIsMoveOfOwned(init);
+        isCall || isNew || wrappedHere || stringEnumSource ||
+        initIsMoveOfOwned(init);
     // fix #9781 (§28.3 / §28.6, v0.360): for the `IOrderedEnumerable<T>` head
     // admitted above, claim ONLY a frame this decl's coercion minted (the
     // owning drain of an ordered query, `iterFormatWrappedDecls_`) or a moved
@@ -26600,6 +26618,21 @@ void Emitter::registerUsingDisposal(const ast::LocalDecl* ld) {
                 dynamic_cast<const ast::NewExpr*>(
                     peelForInSourceBang(ld->initializer.get())) ||
                 initIsMoveOfOwned(ld->initializer.get()) ||
+                // fix #10808 (§4.6 / §5.1 / §29.2 / §28.10; stdlib §9.6,
+                // v0.363): the `using var` twin of the plain-`var` claim in
+                // `registerIterableSourceDisposal`. A `string` initializer at
+                // the `IEnumerable<char>` head is coerced into a
+                // vtable-backed enumerator frame by the shared coercion
+                // authority (`boxForTarget` → `wrapStringAsIEnumerable`),
+                // which runs BEFORE `lowerLocalDecl`'s `preIterWrap`
+                // self-report — so `wrappedHere` does not see it and the
+                // `using var` would register no disposal for the frame it
+                // owns. §28.10: a `using var` is scope-bound, and its scope
+                // end is where the frame's slot-1 Dispose belongs. The
+                // predicate is the coercion's own (source, target) pair, so
+                // the claim can never be made over a slot that holds a bare
+                // string.
+                isStringToCharEnumerableCoercion(lt, ld->initializer.get()) ||
                 wrappedHere;
             // fix #9781 (§28.3 / §28.6, v0.360): the `using var` twin of the
             // narrowing in registerIterableSourceDisposal — an
