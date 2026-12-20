@@ -70,11 +70,11 @@
 //
 // NOTE for a later editor: no row here ITERATES the parameter. Iterating a
 // user class whose `GetEnumerator` returns a BUILT-IN collection's enumerator
-// hits a SEPARATE, PRE-EXISTING defect (the iteration SEGFAULTS; ASan:
-// "global-buffer-overflow" reading `itmap$Conf.Box` — reproducible on the
-// ASSIGNMENT path and on the single-candidate path, with no overload
-// involved). Adding a `for`-in over the parameter here would fail on THAT
-// defect, not on this one.
+// was a SEPARATE defect (#10862: the iteration SEGFAULTED on the ASSIGNMENT
+// path and on the single-candidate path too, with no overload involved). It
+// is fixed in codegen, and its rows — including this grid's admitted call
+// with a callee that iterates the parameter — live in
+// tests/codegen/user_ienumerable_delegating_enumerator_10862_test.cpp.
 
 #include <string>
 

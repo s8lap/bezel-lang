@@ -4373,6 +4373,10 @@ llvm::Value* Emitter::lowerFnValObjectMemberCall(const ast::CallExpr& call) {
     return r;
 }
 
+// fix #10862: defined beside `wrapUserClassAsIEnumerable`
+// (LlvmBackend_Assign.cpp), which registers each view vtable it mints.
+llvm::Function* userEnumViewVtablePredicate(llvm::Module& m);
+
 llvm::Value* Emitter::lowerObjectToString(llvm::Value* recv) {
     if (!recv || !recv->getType()->isPointerTy()) return nullptr;
 
@@ -4393,6 +4397,30 @@ llvm::Value* Emitter::lowerObjectToString(llvm::Value* recv) {
 
     // non-null: string or vtable-bearing?
     builder_.SetInsertPoint(liveBB);
+    // fix #10862 (spec §5.1, §8.5, §29.2, v0.363): a user class viewed as
+    // `IEnumerable<T>` is held as its §29.2 wrapper, whose vtable is in §29.11
+    // iterator format (slot 3 is `Current`, not `ToString`) and is listed in
+    // no class-vtable table (so `bz_obj_is_string` would answer "a string").
+    // The conversion keeps the object's identity, so the answer is the
+    // SOURCE's `ToString`: read the source out of the wrapper (field 2) and
+    // render it instead. Comparing word 0 against the view vtables is safe for
+    // every receiver (the runtime's own string test reads the same word).
+    llvm::Value* word0 = builder_.CreateLoad(ptrTy(), recv, "ts.obj.w0");
+    llvm::Value* isView = builder_.CreateCall(
+        userEnumViewVtablePredicate(*module_), {word0}, "ts.obj.isview");
+    auto* viewBB = llvm::BasicBlock::Create(llvm_, "ts.obj.view", currentFn_);
+    auto* chkBB = llvm::BasicBlock::Create(llvm_, "ts.obj.chk", currentFn_);
+    builder_.CreateCondBr(isView, viewBB, chkBB);
+    builder_.SetInsertPoint(viewBB);
+    llvm::Value* viewSrc = builder_.CreateLoad(
+        ptrTy(), builder_.CreateGEP(ptrTy(), recv, {builder_.getInt32(2)}),
+        "ts.obj.viewsrc");
+    builder_.CreateBr(chkBB);
+    builder_.SetInsertPoint(chkBB);
+    auto* effRecv = builder_.CreatePHI(ptrTy(), 2, "ts.obj.recv");
+    effRecv->addIncoming(recv, liveBB);
+    effRecv->addIncoming(viewSrc, viewBB);
+    recv = effRecv;
     auto* isStrFn = declareC("bz_obj_is_string", i32(), {ptrTy(), ptrTy()});
     llvm::Value* isStr = builder_.CreateCall(
         isStrFn, {recv, vtableTablePtr()}, "ts.obj.isstr");

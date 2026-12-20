@@ -19562,6 +19562,41 @@ void Emitter::emitEnumeratorClassSwitch(
     if (exact.empty() && nRoots == 0) b.CreateBr(defaultBB);
 }
 
+// fix #10862 (spec §5.1, §8.5, §29.2, v0.363): "is this vtable one of the
+// §29.2 user-class VIEW wrappers' vtables?" -- a module-internal predicate,
+// `bz$userenumenum$isview(ptr vt) -> i1`, that starts as `ret false` and gains
+// one `vt == @<vtable>` test each time `wrapUserClassAsIEnumerable` mints a
+// wrapper vtable (`registerUserEnumViewVtable`). §5.1's reference conversion
+// keeps the object's identity, so §8.5's dynamic `ToString` over the
+// `IEnumerable<T>` view must answer the SOURCE's; the wrapper's own vtable is
+// in §29.11 iterator format (slot 3 is `Current`), so `lowerObjectToString`
+// asks this predicate and reads the source out of the wrapper (field 2)
+// instead of dispatching the wrapper's slot 3.
+llvm::Function* userEnumViewVtablePredicate(llvm::Module& m) {
+    static const char* const kName = "bz$userenumenum$isview";
+    if (llvm::Function* f = m.getFunction(kName)) return f;
+    llvm::LLVMContext& c = m.getContext();
+    auto* fty = llvm::FunctionType::get(llvm::Type::getInt1Ty(c),
+                                        {llvm::PointerType::get(c, 0)}, false);
+    auto* f = llvm::Function::Create(fty, llvm::Function::InternalLinkage,
+                                     kName, m);
+    auto* none = llvm::BasicBlock::Create(c, "none", f);
+    llvm::ReturnInst::Create(c, llvm::ConstantInt::getFalse(c), none);
+    return f;
+}
+
+void registerUserEnumViewVtable(llvm::Module& m, llvm::GlobalVariable* vt) {
+    llvm::Function* f = userEnumViewVtablePredicate(m);
+    llvm::LLVMContext& c = m.getContext();
+    llvm::BasicBlock* next = &f->getEntryBlock();
+    auto* test = llvm::BasicBlock::Create(c, "is", f, next);
+    auto* yes = llvm::BasicBlock::Create(c, "yes", f, next);
+    llvm::IRBuilder<> b(test);
+    b.CreateCondBr(b.CreateICmpEQ(f->getArg(0), vt), yes, next);
+    b.SetInsertPoint(yes);
+    b.CreateRet(b.getTrue());
+}
+
 // §29.2 (#552): wrap a user class instance (implementing IEnumerable<T>) in a
 // type-specific, vtable-backed enumerator whose MoveNext/Current/Dispose
 // delegate to the enumerator class returned by GetEnumerator().  Layout:
@@ -19835,7 +19870,54 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
             return true;
         }();
     }
-    if (!enumTs && !enumIsYieldGenerator) return src;
+    // fix #10862 (spec §5.1, §11.2, §29.1, §29.2, §29.11, v0.363): THE
+    // DELEGATING ENUMERATOR WITH NO ENUMERATOR CLASS IN THE PROGRAM.
+    //
+    // A source whose `GetEnumerator` DELEGATES to a built-in collection —
+    // `return _items.GetEnumerator();` over an `Array<T>` field, or
+    // `return new Array<T>(0).GetEnumerator();` — returns a value already in
+    // §29.11 iterator-vtable format. When the program declares NO class that
+    // exposes `MoveNext` + `Current` (the structural scan above finds
+    // nothing, so `enumTs` is null) and the body does not `yield`, every
+    // arm above declined and the RAW class instance was handed to the
+    // `IEnumerable<T>` consumer — at a call argument
+    // (`F(p: IEnumerable<Animal>)` called with a `Box`) and at a local
+    // (`var a: IEnumerable<Animal> := v;`) alike. The consumer then drove the
+    // class vtable as an iterator vtable: MEASURED, a SEGV on
+    // `p.GetEnumerator()` inside the callee (ASan: a wild jump into
+    // `td$…Animal` / a global-buffer-overflow before `itmap$…Q`), and the
+    // local's scope-end Dispose SEGV after the program printed its answer.
+    // When the same program also declares an unrelated enumerator class, the
+    // scan picks that class and #6343's per-instance identity test routes the
+    // delegated value to the `$ad` family — which is why the defect hid
+    // behind the presence of any enumerator class at all.
+    //
+    // The `$ad` family needs no enumerator class: it drives an inner value
+    // through that value's own slots 1/2/3, and every consumer of the view
+    // takes its enumerator from slot 4 (`wrapGetEnumFn`, a fresh
+    // `GetEnumerator()` on the source per claim, #943). So the delegating
+    // source takes the same `$ad`-only wrapper the yield generator does,
+    // minted WITHOUT the eager step-9 call (see there). The static gate is the
+    // part of #8292's that does not depend on reading a body: the declared
+    // return is the built-in NON-owning `IEnumerator<T>` head (the owning
+    // heads put `TakeCurrent` at slot 3), whose values are §29.11
+    // iterator-format, and the method is not
+    // `async` (an async iterator's object has a different vtable, §30.7).
+    //
+    // The arm serves the callers that want an ENUMERABLE view (an argument,
+    // a local, a §5 terminal: `iEnumTy` is an `IEnumerable<T>`-family head).
+    // The `.GetEnumerator()` call-expression caller (`iEnumTy` is the
+    // ENUMERATOR head) keeps the decline: it falls through to the ordinary
+    // call, which already returns the delegated enumerator itself (#6326).
+    const bool wantsEnumeratorView =
+        iEnumTy && iEnumTy->kind == sema::TypeRef::Kind::Named &&
+        common::isSyncIterFormatEnumeratorHead(iEnumTy->headName());
+    const bool enumIsDelegatingFormat = !enumTs && !enumIsYieldGenerator &&
+        !wantsEnumeratorView && enumTyRef &&
+        enumTyRef->kind == sema::TypeRef::Kind::Named &&
+        enumTyRef->headName() == "IEnumerator" && !isAsyncMethod(getEnumSym);
+    if (!enumTs && !enumIsYieldGenerator && !enumIsDelegatingFormat)
+        return src;
 
     // fix #9810 (stdlib §5, §4.12, §14.1, §2.8.3 rule 4, v0.360): THE
     // INSTANTIATION THE WRAPPER DRIVES.
@@ -20951,6 +21033,7 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
             llvm::ConstantArray::get(vtTy, elems), vtName);
         elems[0] = llvm::ConstantExpr::getPointerCast(vtGV, ptrTy());
         vtGV->setInitializer(llvm::ConstantArray::get(vtTy, elems));
+        registerUserEnumViewVtable(*module_, vtGV);  // fix #10862
     }
 
     // fix #6343 (§29.1 / §29.11, v0.338): the `$ad` twin of the vtable global
@@ -20978,6 +21061,7 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
             llvm::ConstantArray::get(vtTy, elems), vtAdName);
         elems[0] = llvm::ConstantExpr::getPointerCast(vtAdGV, ptrTy());
         vtAdGV->setInitializer(llvm::ConstantArray::get(vtTy, elems));
+        registerUserEnumViewVtable(*module_, vtAdGV);  // fix #10862
     }
 
     // 9. Eagerly call GetEnumerator() on the source to get the enumerator ptr.
@@ -21007,7 +21091,16 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
         disposeStack_.back().push_back(d);
     }
     llvm::Value* enumPtr = nullptr;
-    if (srcSpecUsed) {
+    if (enumIsDelegatingFormat) {
+        // fix #10862: the delegating arm makes NO eager call. Every consumer
+        // of the view takes its enumerator from slot 4 (`wrapGetEnumFn`, a
+        // fresh `GetEnumerator()` on the source per claim, #943), so an eager
+        // one would only be an extra call of the user's method that §5.1's
+        // conversion does not perform -- and an extra copy of whatever that
+        // body leaks. The inner slot stays null; the `$ad` functions are
+        // null-guarded.
+        enumPtr = llvm::ConstantPointerNull::get(ptrTy());
+    } else if (srcSpecUsed) {
         enumPtr = builder_.CreateCall(srcGetEnumFn, geArgs, "ue.getenum");
         emitPendingCheck();
     } else {
@@ -21104,10 +21197,15 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
     // SSA renumbering of three instructions inside this block and nothing
     // else: same instructions, same `and` operand order, and all of them read
     // `enumPtr` with no store in between.
-    llvm::Value* enumIsSelfRef = isIterVtableSelfReferenced(enumPtr);
-    llvm::Value* useAdFamily = builder_.CreateAnd(
-        builder_.CreateNot(builder_.CreateIsNull(enumPtr)), enumIsSelfRef,
-        "enum.usead");
+    llvm::Value* useAdFamily = nullptr;
+    if (enumIsDelegatingFormat) {
+        useAdFamily = builder_.getTrue();  // fix #10862: no eager value to test
+    } else {
+        llvm::Value* enumIsSelfRef = isIterVtableSelfReferenced(enumPtr);
+        useAdFamily = builder_.CreateAnd(
+            builder_.CreateNot(builder_.CreateIsNull(enumPtr)), enumIsSelfRef,
+            "enum.usead");
+    }
 
     // 10. Allocate wrapper struct and fill fields (vtable, enumerator, source,
     // ownsSrc).
