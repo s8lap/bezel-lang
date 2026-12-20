@@ -6286,8 +6286,13 @@ private:
         eventAccessorFns_;
     // fix #1139 / §11.2 nullability-widening: adapter thunks for itable slots
     // where the implementing method declares T? and the interface declares T.
-    // Keyed by (ifaceMethod, implMethod) pair; generated once per pair.
-    std::map<std::pair<const sema::MethodSymbol*, const sema::MethodSymbol*>,
+    // Keyed by (ifaceMethod, implMethod, forwarded-to body) — the body is the
+    // third key dimension since the SPECIALIZED itab's thunk forwards to the
+    // per-instantiation body (#10812) while the shared itab's forwards to the
+    // template body: they are different functions with different receivers'
+    // layouts, so they must not share one thunk.
+    std::map<std::tuple<const sema::MethodSymbol*, const sema::MethodSymbol*,
+                         llvm::Function*>,
              llvm::Function*>
         nullableWideningThunks_;
     // #1592 / §12.1: per virtual-slot FAMILY (keyed by the introducing,
@@ -15107,9 +15112,16 @@ private:
     // and the erased `T` must resolve through THAT instantiation (the
     // nullable carrier for `int?`, a pointer for `string?`), never through
     // another one the same class also lists.
+    // fix #10812 (§11.2 / §12.1 / §14.1, v0.363): `targetImplFn`, when
+    // given, is the body this thunk FORWARDS to — the per-instantiation body
+    // the SPECIALIZED itab installs (the template body's `this` GEP offsets
+    // are computed against the TEMPLATE struct, §14.1's erased layout, so a
+    // thunk over it would read the wrong fields). `null` (the default) means
+    // the template body in `methodFns_`.
     llvm::Function* ensureNullableWideningThunk(
         const sema::MethodSymbol* ifaceMs, const sema::MethodSymbol* implMs,
-        const std::vector<const sema::TypeRef*>* instArgs = nullptr);
+        const std::vector<const sema::TypeRef*>* instArgs = nullptr,
+        llvm::Function* targetImplFn = nullptr);
     llvm::Function* emitEventAccessor(const sema::TypeSymbol* cls,
                                       const sema::EventSymbol* es);
 

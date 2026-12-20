@@ -4905,12 +4905,21 @@ void Emitter::buildVtable(const sema::TypeSymbol* t) {
 llvm::Function* Emitter::ensureNullableWideningThunk(
     const sema::MethodSymbol* ifaceMs,
     const sema::MethodSymbol* implMs,
-    const std::vector<const sema::TypeRef*>* instArgs)
+    const std::vector<const sema::TypeRef*>* instArgs,
+    llvm::Function* targetImplFn)
 {
-    // Fetch the implementation's compiled LLVM function.
-    auto fIt = methodFns_.find(const_cast<sema::MethodSymbol*>(implMs));
-    if (fIt == methodFns_.end()) return nullptr;
-    llvm::Function* implFn = fIt->second;
+    // Fetch the implementation's compiled LLVM function — the TEMPLATE body
+    // by default, or the PER-INSTANTIATION body the specialized itab names
+    // (fix #10812: the template body's `this` GEP offsets are computed
+    // against the TEMPLATE struct, §14.1's erased layout, so a thunk over it
+    // would read the wrong fields of a generic class whose field types
+    // depend on the type argument).
+    llvm::Function* implFn = targetImplFn;
+    if (!implFn) {
+        auto fIt = methodFns_.find(const_cast<sema::MethodSymbol*>(implMs));
+        if (fIt == methodFns_.end()) return nullptr;
+        implFn = fIt->second;
+    }
     if (!implFn) return nullptr;
 
     // Get both function types and compare.
@@ -4951,27 +4960,32 @@ llvm::Function* Emitter::ensureNullableWideningThunk(
     // `int?`, a pointer for `string?`). Anything not proven (no clause at
     // all, an open argument, a mixed mismatch) keeps the widening logic
     // below unchanged.
+    //
+    // fix #10812 (§11.2 *Generic members* / §12.1, v0.363): the candidate
+    // list is collected OUT of the #4918 block, because the INSTANTIATED
+    // signature (#10812, below) is computed from the SAME list.
+    //
+    // The interface's type ARGUMENTS at the instantiation THIS witness
+    // belongs to. A witness implements ONE instantiation's obligation,
+    // so the erased `T` resolves through that instantiation's
+    // arguments — never through another one the same class also lists.
+    // The candidates, most specific first:
+    //   * `instArgs` — the caller names the instantiation (the
+    //     per-instantiation table of #5115 knows its own substitution);
+    //   * the DIRECT clause (`K: IId<int?>`);
+    //   * the CHAIN walk (`D: IDer<int?>`, `IDer<U>: IGet<U>`), which
+    //     yields every concrete instantiation the class reaches the
+    //     interface at.
+    // Each candidate is proved ON ITS OWN below: the carrier check
+    // (`nullableValueStructTy(sub) == implTy->getParamType(ci)`) rejects
+    // the candidates that do not belong to this witness, so the
+    // substitution that applies is the witness's own.
+    std::vector<std::string_view> ifaceParams;
+    std::vector<std::vector<const sema::TypeRef*>> candidates;
     if (implMs->parent && ifaceMs->parent &&
         !ifaceMs->parent->genericParams.empty()) {
         const sema::TypeSymbol* implCls = implMs->parent;
-        const std::vector<std::string_view> ifaceParams =
-            sema::genericParamNames(ifaceMs->parent);
-        // The interface's type ARGUMENTS at the instantiation THIS witness
-        // belongs to. A witness implements ONE instantiation's obligation,
-        // so the erased `T` resolves through that instantiation's
-        // arguments — never through another one the same class also lists.
-        // The candidates, most specific first:
-        //   * `instArgs` — the caller names the instantiation (the
-        //     per-instantiation table of #5115 knows its own substitution);
-        //   * the DIRECT clause (`K: IId<int?>`);
-        //   * the CHAIN walk (`D: IDer<int?>`, `IDer<U>: IGet<U>`), which
-        //     yields every concrete instantiation the class reaches the
-        //     interface at.
-        // Each candidate is proved ON ITS OWN below: the carrier check
-        // (`nullableValueStructTy(sub) == implTy->getParamType(ci)`) rejects
-        // the candidates that do not belong to this witness, so the
-        // substitution that applies is the witness's own.
-        std::vector<std::vector<const sema::TypeRef*>> candidates;
+        ifaceParams = sema::genericParamNames(ifaceMs->parent);
         if (instArgs && ifaceParams.size() == instArgs->size())
             candidates.push_back(*instArgs);
         for (std::size_t bi = 0; bi < implCls->baseTypes.size(); ++bi)
@@ -5021,6 +5035,26 @@ llvm::Function* Emitter::ensureNullableWideningThunk(
         }
     }
 
+    // The implementation's DECLARED parameter type at `pIdx` (0-based, the
+    // receiver excluded): the symbol-side resolved type first, the AST type
+    // when the symbol side carries none.
+    auto implParamTypeAt = [&](std::size_t pIdx) -> sema::TypeRef* {
+        if (pIdx >= implMs->params.size()) return nullptr;
+        auto* ps = dynamic_cast<sema::ParameterSymbol*>(implMs->params[pIdx]);
+        if (ps)
+            return ps->resolvedDeclType
+                       ? ps->resolvedDeclType
+                       : (ps->declType ? ctx_.resolvedType(*ps->declType)
+                                       : nullptr);
+        // SEAM-ACCESSOR: symbol-side ps->resolvedDeclType /
+        // ps->declType is consulted first (just above); this AST
+        // cast is only the local-path fallback when neither is set. #3152
+        auto* md = dynamic_cast<const ast::MethodDecl*>(implMs->decl);
+        if (md && pIdx < md->params.size() && md->params[pIdx].type)
+            return ctx_.resolvedType(*md->params[pIdx].type);
+        return nullptr;
+    };
+
     // #1183 / §11.2 / §12.1: only emit a thunk for NULLABLE-WIDENING
     // mismatches (impl declares T? where iface declares T, e.g. {i8,T}
     // vs T). For GENERIC-T erasure mismatches (iface has i32 as the T
@@ -5033,41 +5067,95 @@ llvm::Function* Emitter::ensureNullableWideningThunk(
     for (unsigned ci = 1; ci < ifaceTy->getNumParams(); ++ci) {
         if (ifaceTy->getParamType(ci) == implTy->getParamType(ci)) continue;
         unsigned pIdx = ci - 1;
-        sema::TypeRef* pr = nullptr;
-        if (pIdx < implMs->params.size()) {
-            auto* ps = dynamic_cast<sema::ParameterSymbol*>(
-                           implMs->params[pIdx]);
-            if (ps) pr = ps->resolvedDeclType
-                          ? ps->resolvedDeclType
-                          : (ps->declType ? ctx_.resolvedType(*ps->declType)
-                                          : nullptr);
-        }
-        if (!pr) {
-            // SEAM-ACCESSOR: symbol-side ps->resolvedDeclType /
-            // ps->declType is consulted first (just above); this AST
-            // cast is only the local-path fallback when neither is set. #3152
-            auto* md = dynamic_cast<const ast::MethodDecl*>(implMs->decl);
-            if (md && pIdx < md->params.size() && md->params[pIdx].type)
-                pr = ctx_.resolvedType(*md->params[pIdx].type);
-        }
+        sema::TypeRef* pr = implParamTypeAt(pIdx);
         // If the mismatch is not a nullable-value widening (impl param is
         // not T?), a thunk cannot be correctly generated — return nullptr
         // so the itable slot holds the direct concrete function.
         if (!pr || !isNullableValueTy(pr)) return nullptr;
     }
 
-    // Cache lookup.
-    auto key = std::make_pair(ifaceMs, implMs);
+    // fix #10812 / §11.2 *Generic members* / §12.1 / §14.1 (v0.363): the
+    // signature this witness is CALLED with is the INSTANTIATED one — the
+    // interface's type parameters substituted with the arguments the
+    // implementing class reaches the interface at (§11.2: "The interface's
+    // substitution maps each of the interface's type parameters to the
+    // implementing type's argument"), and the call site types the call from
+    // the ACTUAL argument types (fix #1183). `methodFnType(ifaceMs)` above
+    // is the ERASED signature (the `i32` placeholder) for a GENERIC
+    // interface, so a thunk built against it boxed the PLACEHOLDER into the
+    // CONCRETE carrier of the widened parameter:
+    //     insertvalue { i8, %record.R } { i8 1, %record.R undef }, i32 %1, 1
+    // — malformed IR ("Invalid InsertValueInst operands!") that the AOT
+    // verifier rejected, so the program never compiled. (The vtable-side
+    // twin is #10796, fixed in 2efa1a9a5.)
+    //
+    // Read the INSTANTIATED signature and build the thunk with it, but only
+    // where it PROVES the forwarding well-typed: every widened parameter's
+    // carrier payload IS the instantiated parameter type (so the boxing
+    // inserts a value of the right type), and the two functions agree on
+    // the return type (§12.1: "Return types must still match exactly").
+    // Otherwise keep the erased signature, so no shape that compiled before
+    // compiles differently.
+    llvm::FunctionType* thunkTy = ifaceTy;
+    for (const std::vector<const sema::TypeRef*>& ifaceArgs : candidates) {
+        if (ifaceArgs.size() != ifaceParams.size()) continue;
+        // The interface method's signature at this instantiation: the same
+        // `methodFnType` the CALL SITE uses, lowered with the interface's
+        // type parameters bound to the instantiation's arguments (the
+        // substitution the per-instantiation bodies are built under — the
+        // same pattern as boxRecordEqualsThunkFor's #2176 substitution).
+        llvm::FunctionType* instTy = nullptr;
+        {
+            auto savedLLVM = genericSubst_;
+            auto savedSema = genericSubstSemaTy_;
+            genericSubst_.clear();
+            genericSubstSemaTy_.clear();
+            bool ok = true;
+            for (std::size_t gi = 0; gi < ifaceParams.size(); ++gi) {
+                if (!ifaceArgs[gi]) { ok = false; break; }
+                genericSubst_[ifaceParams[gi]] = lowerTypeRef(ifaceArgs[gi]);
+                genericSubstSemaTy_[ifaceParams[gi]] = ifaceArgs[gi];
+            }
+            if (ok) instTy = methodFnType(ifaceMs);
+            genericSubst_ = std::move(savedLLVM);
+            genericSubstSemaTy_ = std::move(savedSema);
+        }
+        if (!instTy) continue;
+        if (instTy->getNumParams() != implTy->getNumParams()) continue;
+        if (instTy->getReturnType() != implTy->getReturnType()) continue;
+        bool wellTyped = true;
+        for (unsigned ci = 1; ci < instTy->getNumParams() && wellTyped; ++ci) {
+            if (instTy->getParamType(ci) == implTy->getParamType(ci)) continue;
+            // A widened parameter: the implementation's carrier payload must
+            // BE the instantiated parameter type, or the boxing would
+            // insert a value of the wrong type (§7.2's tagged carrier).
+            sema::TypeRef* pr = implParamTypeAt(ci - 1);
+            llvm::StructType* carrier =
+                pr && isNullableValueTy(pr) ? nullableValueStructTy(pr)
+                                            : nullptr;
+            if (!carrier || carrier->getElementType(1) !=
+                               instTy->getParamType(ci))
+                wellTyped = false;
+        }
+        if (wellTyped) { thunkTy = instTy; break; }
+    }
+
+    // Cache lookup. The forwarded-to body is part of the key (fix #10812):
+    // the shared itab's thunk forwards to the template body, the specialized
+    // itab's to the per-instantiation body — different callees, different
+    // receivers' layouts, one thunk each.
+    auto key = std::make_tuple(ifaceMs, implMs, targetImplFn);
     if (auto it = nullableWideningThunks_.find(key);
         it != nullableWideningThunks_.end())
         return it->second;
 
     // Emit the thunk with the interface's signature.
-    std::string name = "bz$nw$" +
+    std::string name = std::string("bz$nw$") +
+                       (targetImplFn ? "spec$" : "") +
                        std::string(implMs->parent ? implMs->parent->name : "") +
                        "$" + std::string(implMs->name);
     auto* thunk = llvm::Function::Create(
-        ifaceTy, llvm::GlobalValue::InternalLinkage, name, module_.get());
+        thunkTy, llvm::GlobalValue::InternalLinkage, name, module_.get());
     nullableWideningThunks_[key] = thunk;
 
     // Save/restore builder state (same pattern as emitEventAccessor).
@@ -5081,7 +5169,7 @@ llvm::Function* Emitter::ensureNullableWideningThunk(
     std::vector<llvm::Value*> implArgs;
     unsigned paramIdx = 0;
     for (llvm::Argument& arg : thunk->args()) {
-        llvm::Type* ifaceArgTy = ifaceTy->getParamType(paramIdx);
+        llvm::Type* ifaceArgTy = thunkTy->getParamType(paramIdx);
         llvm::Type* implArgTy  = implTy ->getParamType(paramIdx);
         if (implArgTy == ifaceArgTy || paramIdx == 0) {
             // Receiver (ptr) or type-identical param: pass through unchanged.
@@ -5090,30 +5178,10 @@ llvm::Function* Emitter::ensureNullableWideningThunk(
             // §11.2 rule-1 widening: impl expects T? ({i8,T}), iface passed T.
             // Build {hasValue=1, value=arg} using the impl param's resolved type.
             unsigned pIdx = paramIdx - 1;  // 0-based, excluding receiver
-            sema::TypeRef* implParamRef = nullptr;
-            if (pIdx < implMs->params.size()) {
-                auto* ps = dynamic_cast<sema::ParameterSymbol*>(
-                               implMs->params[pIdx]);
-                if (ps) {
-                    // Prefer the pre-resolved TypeRef; fall back to resolving
-                    // from the AST type when resolvedDeclType was not populated
-                    // (which can happen for method-symbol params at itable-build
-                    // time — sema populates resolvedDeclType lazily per call-site).
-                    if (ps->resolvedDeclType)
-                        implParamRef = ps->resolvedDeclType;
-                    else if (ps->declType)
-                        implParamRef = ctx_.resolvedType(*ps->declType);
-                }
-            }
-            // If still null, fall back via the impl method's AST MethodDecl.
-            if (!implParamRef) {
-                // SEAM-ACCESSOR: symbol-side ps->resolvedDeclType /
-                // ps->declType is consulted first (just above); this AST
-                // cast is only the local-path fallback when neither is set. #3152
-                auto* md = dynamic_cast<const ast::MethodDecl*>(implMs->decl);
-                if (md && pIdx < md->params.size() && md->params[pIdx].type)
-                    implParamRef = ctx_.resolvedType(*md->params[pIdx].type);
-            }
+            // The symbol-side resolved type first, the AST type when the
+            // symbol side carries none (resolvedDeclType is populated lazily
+            // per call-site, so it can be absent at itable-build time).
+            sema::TypeRef* implParamRef = implParamTypeAt(pIdx);
             llvm::Value* wrapped = nullptr;
             if (implParamRef && isNullableValueTy(implParamRef))
                 wrapped = wrapNullableValue(implParamRef, &arg);
@@ -5129,7 +5197,7 @@ llvm::Function* Emitter::ensureNullableWideningThunk(
     // name a void-typed Value (the LLVM verifier rejects "Instruction has a
     // name, but provides a void value!"). Mirrors ensureVtableWideningThunk's
     // isVoidRet guard (#1592, §12.1).
-    bool isVoidRet = ifaceTy->getReturnType()->isVoidTy();
+    bool isVoidRet = thunkTy->getReturnType()->isVoidTy();
     llvm::Value* result = builder_.CreateCall(
         implTy, implFn, implArgs, isVoidRet ? llvm::Twine() : "nw.ret");
     if (isVoidRet)
@@ -11494,31 +11562,49 @@ llvm::GlobalVariable* Emitter::specializedVtableFor(const sema::TypeSymbol* ts) 
                 std::vector<llvm::Type*> paramTys;
                 for (unsigned pi = 0; pi < concFnTy->getNumParams(); ++pi)
                     paramTys.push_back(concFnTy->getParamType(pi));
-                if (llvm::Function* specFn =
-                        buildSpecializedMethodFn(impl, ci, paramTys)) {
-                    // fix #10815 (§11.2 rule 1, v0.363): the slot's ABI is the
-                    // INTERFACE's obligation ABI (ensureNullableWideningThunk's
-                    // contract), while the specialized body's own ABI is the
-                    // IMPLEMENTATION's — the tagged {i8 hasValue, T} carrier
-                    // where the implementation widened the parameter. Installing
-                    // the body verbatim made the dispatch pass the NARROW
-                    // argument where the callee read the WIDE carrier, so the
-                    // implementation ran with the argument read from the wrong
-                    // bytes. Bridge back to the slot's ABI.
-                    llvm::Constant* slotVal =
-                        llvm::cast<llvm::Constant>(specFn);
-                    if (llvm::FunctionType* slotTy = itableSlotFnType(
-                            existingInit->getAggregateElement(mi)))
-                        if (llvm::Function* bridge = buildItableSlotAbiBridge(
-                                llvm_, *module_, builder_, currentFn_,
-                                slotTy, specFn,
-                                "bz$nw$spec$" + mangledTypeName(ts) + "$" +
-                                    std::string(ifaceMethods[mi]->name) +
-                                    "$" + std::to_string(mi),
-                                implDeclaresNullableParams(impl)))
-                            slotVal = llvm::cast<llvm::Constant>(bridge);
-                    newItabElems[mi] = slotVal;
+                // The PER-INSTANTIATION body: the template body's `this` GEP
+                // offsets are computed against the TEMPLATE struct (§14.1's
+                // erased layout), so the slot must hold the body re-lowered
+                // under this instantiation's substitution.
+                llvm::Function* specFn =
+                    buildSpecializedMethodFn(impl, ci, paramTys);
+                if (!specFn) continue;
+                llvm::Constant* slotVal = llvm::cast<llvm::Constant>(specFn);
+                // fix #10812 (§11.2 *Generic members* / §12.1 / §14.1,
+                // v0.363): the itable slot must hold a function with the
+                // INTERFACE's (instantiated) ABI — the call site types the
+                // call with the interface's types (fix #1183). The body above
+                // has the IMPLEMENTATION's ABI, which for a witness that
+                // WIDENS a parameter to nullable (§11.2's rule 1 / §12.1) is
+                // the WIDENED one ({i8,T}); installing it here would make the
+                // call site pass the NARROW value where the widened one is
+                // expected — an ABI mismatch (the callee reads the carrier's
+                // tag out of the value's first bytes). The shared itab
+                // installs the CONVERTING THUNK for such a witness
+                // (ensureNullableWideningThunk); install the same thunk here
+                // — over the PER-INSTANTIATION body, whose receiver has this
+                // instantiation's layout.
+                if (llvm::Function* thunk = ensureNullableWideningThunk(
+                        ifaceMethods[mi], impl, /*instArgs=*/nullptr, specFn)) {
+                    slotVal = llvm::cast<llvm::Constant>(thunk);
+                } else if (llvm::FunctionType* slotTy = itableSlotFnType(
+                               existingInit->getAggregateElement(mi))) {
+                    // fix #10815 (§11.2 rule 1, v0.363): the ABI bridge from
+                    // the SLOT's own ABI over the same per-instantiation body
+                    // — the shapes #10812's thunk declines (the §14.1 erasure
+                    // mismatch). fix-forward of 45a0ae805 (7d18dec45): the
+                    // bridge boxes only a parameter the implementation
+                    // DECLARES nullable.
+                    if (llvm::Function* bridge = buildItableSlotAbiBridge(
+                            llvm_, *module_, builder_, currentFn_,
+                            slotTy, specFn,
+                            "bz$nw$spec$" + mangledTypeName(ts) + "$" +
+                                std::string(ifaceMethods[mi]->name) +
+                                "$" + std::to_string(mi),
+                            implDeclaresNullableParams(impl)))
+                        slotVal = llvm::cast<llvm::Constant>(bridge);
                 }
+                newItabElems[mi] = slotVal;
             }
             // fix #2928 (§14.1 / §12 / §13 / §23 / §2.8.3 rule 4, v0.240): the
             // INTERFACE-TYPED face of the accessor defect. The loop above
@@ -11665,35 +11751,78 @@ llvm::GlobalVariable* Emitter::specializedVtableFor(const sema::TypeSymbol* ts) 
                             if (llvm::Function* specFn =
                                     buildSpecializedMethodFn(impl, ici,
                                                              iparamTys)) {
-                                // fix #10815 (§11.2 rule 1, v0.363): the same
-                                // ABI bridge as the per-class itable above —
+                                // fix #10812, fix-forward round 1 (§11.2
+                                // *Generic members* / §12.1 / §14.1, v0.363):
                                 // this slot's ABI is the INTERFACE's obligation
-                                // ABI, while the specialized body's is the
-                                // IMPLEMENTATION's (the tagged carrier where
-                                // the implementation widened the parameter).
-                                llvm::Constant* slotVal =
-                                    llvm::cast<llvm::Constant>(specFn);
-                                if (llvm::FunctionType* slotTy =
-                                        itableSlotFnType(
-                                            existingInit
-                                                ->getAggregateElement(mi)))
-                                    if (llvm::Function* bridge =
-                                            buildItableSlotAbiBridge(
-                                                llvm_, *module_, builder_,
-                                                currentFn_,
-                                                slotTy, specFn,
-                                                "bz$nw$spec$" +
-                                                    mangledTypeName(ts) + "$" +
-                                                    std::string(
-                                                        ifaceMethods[mi]->name) +
-                                                    "$inst" +
-                                                    std::to_string(instIdx) +
-                                                    "$" + std::to_string(mi),
-                                                implDeclaresNullableParams(
-                                                    impl)))
-                                        slotVal =
-                                            llvm::cast<llvm::Constant>(bridge);
-                                instElems[mi] = slotVal;
+                                // ABI AT THIS INSTANTIATION — the interface's
+                                // type parameters substituted with THIS
+                                // table's own arguments (`bargs`; §11.2: "The
+                                // interface's substitution maps each of the
+                                // interface's type parameters to the
+                                // implementing type's argument"). The
+                                // witness's own body carries the
+                                // IMPLEMENTATION's ABI (the tagged {i8,T}
+                                // carrier where the implementation widened the
+                                // parameter, §11.2 rule 1), so the slot needs
+                                // the CONVERTING THUNK — the same one the
+                                // shared itab installs
+                                // (ensureNullableWideningThunk), built over
+                                // the PER-INSTANTIATION body (the template
+                                // body's `this` GEP offsets are computed
+                                // against the TEMPLATE struct, §14.1's erased
+                                // layout).
+                                //
+                                // MEASURED without it: the SECOND
+                                // instantiation's slot kept the widened-ABI
+                                // body, so the call site passed the NARROW
+                                // argument where the callee read the WIDE
+                                // carrier — the callee read the carrier's tag
+                                // out of the argument's first bytes and the
+                                // payload out of the bytes after it, and the
+                                // program printed a WRONG VALUE (the review's
+                                // `tR2490432|tB6` where `tR9|tB5` is the
+                                // answer; the `long` twin printed `tl2482512`
+                                // where `tl9` is the answer).
+                                if (llvm::Function* thunk =
+                                        ensureNullableWideningThunk(
+                                            ifaceMethods[mi], impl,
+                                            /*instArgs=*/&bargs, specFn)) {
+                                    instElems[mi] =
+                                        llvm::cast<llvm::Constant>(thunk);
+                                } else {
+                                    // fix #10815 (§11.2 rule 1, v0.363): the same
+                                    // ABI bridge as the per-class itable above —
+                                    // this slot's ABI is the INTERFACE's obligation
+                                    // ABI, while the specialized body's is the
+                                    // IMPLEMENTATION's (the tagged carrier where
+                                    // the implementation widened the parameter).
+                                    // fix-forward of 45a0ae805 (7d18dec45): the
+                                    // bridge boxes only a parameter the
+                                    // implementation DECLARES nullable.
+                                    llvm::Constant* slotVal =
+                                        llvm::cast<llvm::Constant>(specFn);
+                                    if (llvm::FunctionType* slotTy =
+                                            itableSlotFnType(
+                                                existingInit
+                                                    ->getAggregateElement(mi)))
+                                        if (llvm::Function* bridge =
+                                                buildItableSlotAbiBridge(
+                                                    llvm_, *module_, builder_,
+                                                    currentFn_,
+                                                    slotTy, specFn,
+                                                    "bz$nw$spec$" +
+                                                        mangledTypeName(ts) + "$" +
+                                                        std::string(
+                                                            ifaceMethods[mi]->name) +
+                                                        "$inst" +
+                                                        std::to_string(instIdx) +
+                                                        "$" + std::to_string(mi),
+                                                    implDeclaresNullableParams(
+                                                        impl)))
+                                            slotVal =
+                                                llvm::cast<llvm::Constant>(bridge);
+                                    instElems[mi] = slotVal;
+                                }
                             }
                         }
                         auto* instGV = new llvm::GlobalVariable(
