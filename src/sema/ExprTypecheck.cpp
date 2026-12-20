@@ -13767,6 +13767,236 @@ void ExprTC::checkAssignable(
                 return;
             }
         }
+        // fix #10162 (§5.1 *Reference conversions*, §14.2 *Interface
+        // conformance* rule 6, v0.363): a value of a TYPE PARAMETER at a
+        // USER interface its constraints do NOT guarantee conformance to.
+        //
+        // THE RULE. §5.1's reference conversions are a CLOSED list ("The
+        // following conversions are implicit"), and its type-parameter row
+        // reads: "a type parameter to an interface or class its constraints
+        // guarantee conformance to (§14.2 — a type-bound constraint `where T:
+        // IFoo`/`where T: SomeClass`, directly or through a `where T: U`
+        // chain): inside the generic body a `T`-typed value converts to the
+        // bound; the conversion is realized at instantiation by the
+        // substituted type's own conversion of this section, boxing where the
+        // substitution is a value type". §14.2 *Interface conformance* rule 6
+        // spells the guarantee out: "T is a type parameter whose constraints
+        // guarantee conformance to I ("Type-parameter bounds" above): a
+        // type-bound constraint naming I or an interface extending I, or a
+        // class bound naming a class that conforms to I under rule 1, directly
+        // or through a `where T: U` chain."
+        //
+        // So a type parameter's SURFACE is its CONSTRAINT SET, not its
+        // spelling: `where T: IList<int>` guarantees conformance to
+        // `IList<int>` and to nothing else — a built-in interface's extension
+        // list is its standard-library declaration, which names no user
+        // interface — so a `T` bounded only by a built-in interface does NOT
+        // convert to an unrelated user interface.
+        //
+        // WHAT WAS BROKEN. `checkAssignable` had NO arm for that row: every
+        // type parameter was accepted at every target and fell through to the
+        // catch-all at the end of this function. The #10146 arm above refuses
+        // the CONCRETE twin — a built-in INTERFACE VALUE at a user interface
+        // target — and it deliberately SKIPS a type-parameter source
+        // (`!isInScopeTypeParamRef(from)`), because a type parameter is not
+        // spelled like the built-in it is bounded by. So this shape reached
+        // the catch-all accept, and a user-interface call on the value
+        // dispatched on an object implementing none of the interface's
+        // members (#10131's crash shape).
+        // MEASURED on the base (r30-c1 @ ad18fbb46): the issue's repro
+        // compiled with rc=0 and NO diagnostic.
+        //
+        // WHAT STAYS ADMITTED, each for its own §5.1 row or §14.2 clause:
+        //   * `T` at `T` — identity (the #8808 arm at the end of this
+        //     function);
+        //   * `T` at `Object` — "any type to `Object`" (the root-type early
+        //     return far above);
+        //   * `T` at the interface or class its constraints guarantee — this
+        //     arm's own walk: a bound naming the target, an interface
+        //     extending it, or a class conforming to it under §14.2 rule 1,
+        //     directly or through a `where T: U` chain;
+        //   * `T` at a BUILT-IN interface — the target here is a USER
+        //     interface, so the built-in targets keep their own paths (the
+        //     #10146 arm above, and the catch-all below);
+        //   * the issue's own admitting controls: `where T: IMine` (IMine:
+        //     IList<int>) at `IList<int>`, and `where T: IMine, IUser` at
+        //     `IUser`.
+        {
+            // The SOURCE: a BARE type parameter — a declaration-less Named
+            // with no generic arguments, naming a type parameter of the
+            // enclosing scope (the shape the #8808 arm below reads).
+            const std::string_view fromHead = from->headName();
+            const bool fromIsTypeParam =
+                from->kind == TypeRef::Kind::Named && !from->declaration &&
+                from->genericArgs.empty() && !fromHead.empty() &&
+                isInScopeTypeParam(fromHead) && isInScopeTypeParamRef(from);
+            // The TARGET: a USER interface — a declaration of kind
+            // `Interface` that is not one of the standard library's
+            // SYNTHESIZED ones (`IComparable` / `IEquatable` / …), whose
+            // conformance the compiler provides for the primitives (§8.6).
+            const bool toIsUserInterface =
+                to->kind == TypeRef::Kind::Named && to->declaration &&
+                to->declaration->kind == ast::TypeDeclKind::Interface &&
+                !to->declaration->isSynthesizedBuiltinInterface;
+            if (!fromIsTypeParam || !toIsUserInterface) {
+                // Not this arm's shape — every other arm's answer stands.
+            } else {
+                TypeSymbol* target = to->declaration;
+                // §14.2 rule 6: the guarantee is a TYPE bound naming the
+                // target or an interface extending it, or a CLASS bound
+                // naming a class that conforms to it (rule 1).
+                auto guarantees = [&](TypeRef* ctr) -> bool {
+                    if (!ctr || !ctr->declaration) return false;
+                    // `isSubtype` walks the bound's own base chain, so a bound
+                    // that EXTENDS the target guarantees it too.
+                    return isSubtype(ctr->declaration, target);
+                };
+                bool guaranteed = false;
+                // (1) The WRITTEN constraint set: the enclosing method's, the
+                // enclosing type's and the enclosing extension's `where`
+                // clauses. `forEachConstraintBound` is the ONE §14.2 walk, and
+                // it already follows a `where T: U` chain inside this scope.
+                // Its `includeDeclarationless` flag is OFF: a bound with no
+                // declaration is a BUILT-IN interface head, whose extension
+                // list names no user interface and so guarantees no
+                // conformance to one.
+                forEachConstraintBound(
+                    fromHead,
+                    [&](TypeRef* ctr) -> bool {
+                        if (!guarantees(ctr)) return false;
+                        guaranteed = true;
+                        return true;
+                    },
+                    /*includeDeclarationless=*/false);
+                // (2) The INHERITED constraint set — §14.2 *Constraints on
+                // overrides and interface implementations*: "An `override` of
+                // a generic method, and a method implementing a generic
+                // interface method …, inherits the overridden or implemented
+                // declaration's constraints. Omitting the `where` clauses is
+                // the recommended spelling and means exactly the inherited
+                // set."
+                //
+                // The inherited set is consulted ONLY when the written walk
+                // found no guarantee: the two walks are two views of ONE
+                // constraint set (the method's own, or the one it inherits),
+                // not additive sources of a guarantee.
+                if (!guaranteed) {
+                    const ast::MethodDecl* md = currentMethodDecl_;
+                    // The parameter must be the CURRENT METHOD's own type
+                    // parameter: a class's or an extension block's parameter
+                    // inherits nothing (its constraint set is the type's own).
+                    std::size_t gi = md ? md->genericParams.size() : 0;
+                    if (md) {
+                        for (std::size_t i = 0; i < md->genericParams.size(); ++i)
+                            if (md->genericParams[i].name == fromHead) {
+                                gi = i;
+                                break;
+                            }
+                    }
+                    const MethodSymbol* self = nullptr;
+                    if (md && currentType_) {
+                        for (const Symbol* mem : currentType_->members)
+                            if (auto* ms = dynamic_cast<const MethodSymbol*>(mem))
+                                if (ms->decl == md) {
+                                    self = ms;
+                                    break;
+                                }
+                    }
+                    if (self && md && gi < md->genericParams.size()) {
+                        // The `where T: U` CHAIN, in the INHERITED set: a
+                        // bound that is the inherited declaration's own type
+                        // parameter carries no declaration, and the guarantee
+                        // it establishes is the INHERITED declaration's clause
+                        // for that parameter — read at the SAME POSITION
+                        // (§14.2: "The two declarations' method-level type
+                        // parameters, equal in number, correspond by position
+                        // (§11.2's *Generic members*)"). `visited` guards the
+                        // walk against a cycle.
+                        std::unordered_set<std::size_t> visited;
+                        std::vector<std::size_t> work{gi};
+                        while (!work.empty() && !guaranteed) {
+                            const std::size_t pos = work.back();
+                            work.pop_back();
+                            if (!visited.insert(pos).second) continue;
+                            const auto sets =
+                                inheritedConstraintSets(self, md, pos);
+                            if (sets.empty()) continue;
+                            // The bounds EACH set names — #8649's rule: only a
+                            // bound every inherited set names is guaranteed.
+                            std::vector<std::vector<TypeRef*>> all;
+                            for (const auto& s : sets) {
+                                std::vector<TypeRef*> bs;
+                                if (s.clause) {
+                                    for (const ast::ConstraintItem& item :
+                                         s.clause->items) {
+                                        if (item.kind != "type" ||
+                                            !item.typeArg)
+                                            continue;
+                                        TypeRef* ctr =
+                                            ctx_.resolvedType(*item.typeArg);
+                                        if (!ctr ||
+                                            ctr->kind != TypeRef::Kind::Named)
+                                            continue;
+                                        bs.push_back(inheritedBound(s, ctr));
+                                    }
+                                } else if (s.imported) {
+                                    for (TypeRef* ctr :
+                                         s.imported->constraintTypes)
+                                        if (ctr)
+                                            bs.push_back(inheritedBound(s, ctr));
+                                }
+                                all.push_back(bs);
+                            }
+                            for (TypeRef* b : all[0]) {
+                                bool everywhere = true;
+                                for (std::size_t k = 1;
+                                     k < all.size() && everywhere; ++k)
+                                    everywhere = std::any_of(
+                                        all[k].begin(), all[k].end(),
+                                        [&](const TypeRef* o) {
+                                            return Resolver::
+                                                typeRefEqualSameScope(b, o);
+                                        });
+                                if (!everywhere) continue;
+                                if (guarantees(b)) {
+                                    guaranteed = true;
+                                    break;
+                                }
+                                // The chain step: the bound names a type
+                                // parameter of the method, and THAT
+                                // parameter's own inherited set carries the
+                                // guarantee.
+                                if (!b || b->declaration) continue;
+                                const std::string_view bn = b->headName();
+                                if (bn.empty()) continue;
+                                for (std::size_t p = 0;
+                                     p < md->genericParams.size(); ++p)
+                                    if (md->genericParams[p].name == bn) {
+                                        work.push_back(p);
+                                        break;
+                                    }
+                            }
+                        }
+                    }
+                }
+                if (!guaranteed) {
+                    const std::string toN(target->name);
+                    reportNotConvertible(
+                        std::string("the type parameter `") +
+                        std::string(fromHead) +
+                        "` does not conform to the interface `" + toN +
+                        "` — §5.1 converts a type parameter only to an "
+                        "interface or class its constraints guarantee "
+                        "conformance to, and the constraints on `" +
+                        std::string(fromHead) +
+                        "` name none that conforms to `" + toN +
+                        "` (§14.2); test the runtime type with `if e is " +
+                        toN + " then … end;` (§12.7) or `e as " + toN +
+                        "` (§17.4)");
+                    return;
+                }
+            }
+        }
         // …and NOT to a CONCRETE primitive either. Same root cause, same
         // fall-through, worse failure mode: a class reference reinterpreted
         // as a primitive value is silent wrong code rather than a rejection
