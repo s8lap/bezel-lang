@@ -3121,11 +3121,48 @@ llvm::Value* Emitter::lowerGroupByMaterialize(const ast::CallExpr& srcCall,
 // named field as `_s.Count()`, so the `!` wrapper is unwrapped first (as
 // `isOrderedBorrowCallResult` does). A `call()!` still reaches the fresh-
 // temporary arm, because its operand is a CallExpr.
+//
+// fix #10491 (spec §26.7, §28.3 K3, §28.9, v0.363): the RECEIVER — the
+// `this` of the enclosing EXTENSION body — is a NAMED source too: it is owned
+// by the CALLER's scope, not by this expression.
+//
+// §26.7: "The receiver is always a borrow; extensions cannot store `this`,
+// return it as `owned`, or dispose it." A §5 terminal over the receiver
+// therefore LENDS the source: the drain may read it and must not discharge
+// it. MEASURED on r30-c1 (issue #10491): a user `extension IEnumerable<T>`
+// body whose terminal is `this.Count()` disposed the extension's receiver —
+// the vtable-backed drain's end-of-drain path called the receiver's vtable
+// slot 1 (Dispose) on `this` — and the CALLER's own scope-end auto-drop
+// (§28.3) then read the freed wrapper: a heap-use-after-free (ASan:
+// "heap-use-after-free … READ of size 8 in main", freed by
+// `bz$arrenum$i32$Dispose`). The `this` arm below answers the SAME
+// ownership question the arms above answer ("is this value owned by a scope
+// or an object rather than by this expression?"), and the receiver's answer
+// is the caller's.
+//
+// The two shapes this arm must NOT swallow are unchanged: a fresh temporary
+// (`P.Seq().Count()`) is still the terminal's to dispose, and a member access
+// (`obj.seq`) is still the object's. The receiver is the ONE identifier the
+// old test read as "nobody owns it" — it owns nothing, but the CALLER owns
+// IT, which is the whole point.
+//
+// THE ARM'S REACH. `this` reaches THIS predicate only from an extension body
+// over a compiler-known enumerable interface (the head whose type is a
+// declaration-less builtin — `isVtableBackedIEnumerableType`): a class body's
+// `this` has the class's own type, and the §5 terminal does not resolve on a
+// user class (`no member `Count` on type `C``, §11.3 / §12.1), so the
+// class-typed receiver takes the USER drain (`materializeUserEnumerableToArray`),
+// which already asks the OWNERSHIP question (`isFreshOwnedClassProducer` —
+// "a variable / field / `this` / property receiver is … never a fresh
+// producer") and so already leaves the receiver alone. This arm is the
+// vtable-backed drain's half of that same rule.
 bool Emitter::materializeSourceIsNamed(const ast::Expr& recvExpr) {
     const ast::Expr* x = &recvExpr;
     while (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(x))
         x = pb->operand.get();
     if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(x)) {
+        if (id->name == "this")
+            return true;
         sema::Symbol* sym = ctx_.exprSymbol(*id);
         if (dynamic_cast<sema::LocalSymbol*>(sym) != nullptr ||
             dynamic_cast<sema::ParameterSymbol*>(sym) != nullptr ||
