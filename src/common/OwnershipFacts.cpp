@@ -3819,12 +3819,36 @@ bool owningTaskResultReadClassifiesOwned(const ast::Expr* e,
 //
 // The written-vs-synthetic carve-out: a USER class named `DrainedEntry` keeps
 // its declaration and is excluded (the same carve-out every other
-// DrainedEntry site makes). // per §4.9, §28.5, v0.363
+// DrainedEntry site makes).
+//
+// fix-forward #10123 (§7.2 / stdlib §4.9, v0.363): the NULLABLE spelling
+// (`DrainedEntry<K, V>?`) is NOT this predicate's subject either. The
+// predicate's consumers all read the entry's BY-VALUE `{K, V}` layout — the
+// two fields the discharge protocol GEPs into — and the nullable spelling is
+// §7.2's optional VALUE type, whose lowering is the TAGGED carrier (not the
+// bare `{K, V}`), so the protocol's field[1] load reads the carrier's tag /
+// the NEXT slot's payload as the entry's owned `V` pointer and dereferences
+// it. MEASURED on the #10123 fix's own tree: `OwningArray<DrainedEntry<string,
+// R>?>` compiled and ran on the base (leaking) and CRASHED under ASan with
+// `heap-buffer-overflow` on the fix — the fix's own element walk striding 16
+// bytes over 8-byte slots.
+//
+// The exclusion is the SAME carve-out `Emitter::isDictEntryRecordTy` makes for
+// the nullable `DictionaryEntry` ("the nullable form's LLVM layout is the
+// tagged `{i8 hasValue; {K, V}}` struct, NOT the bare `{K, V}` this
+// predicate's components describe"). Excluding it here restores the BASE's
+// behaviour for every nullable spelling of the entry — a leak, never a wild
+// pointer — and leaves the four non-nullable shapes of #10123 fixed.
+// per §4.9, §7.2, v0.363
 bool isDrainedEntryClassType(const sema::TypeRef* t) {
     if (!t || t->kind != sema::TypeRef::Kind::Named) return false;
     if (t->declaration) return false;
     if (t->headName() != "DrainedEntry") return false;
-    return t->genericArgs.size() >= 2;
+    if (t->genericArgs.size() < 2) return false;
+    // The NULLABLE spelling — §7.2's optional value type, whose layout is
+    // NOT the by-value `{K, V}` struct this predicate's consumers read.
+    if (t->nullable) return false;
+    return true;
 }
 
 }  // namespace bezel::common

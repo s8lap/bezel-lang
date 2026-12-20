@@ -92,6 +92,7 @@ using bezel::test::checkedToolchainSkipped;
 using bezel::test::JitResult;
 using bezel::test::runAot;
 using bezel::test::runAotChecked;
+using bezel::test::runAotCheckedLenient;
 
 namespace {
 
@@ -283,4 +284,78 @@ BEZEL_TEST(drained_entry_disposal_10123,
             "      end for;\n"
             "      Console.WriteLine(\"end\");"),
         expected("k1\ndisp 1\nk2\ndisp 2\nend\n"));
+}
+
+// ── 5. THE NULLABLE ELEMENT (§7.2) — the SOUNDNESS row ───────────────────────
+
+BEZEL_TEST(drained_entry_disposal_10123,
+           the_nullable_element_collection_does_not_crash_spec_7_2_stdlib_4_9) {
+    // §7.2: `DrainedEntry<K, V>?` is §7.2's optional VALUE type, and its LLVM
+    // layout is the TAGGED carrier — NOT the by-value `{K, V}` struct that
+    // the entry's discharge protocol reads (the protocol GEPs into the
+    // struct's two fields and disposes the owned `V` at field[1]).
+    //
+    // So the owning-collection walk of rows 1–4 must NOT run the entry
+    // protocol over a NULLABLE element. MEASURED on the #10123 fix's own tree
+    // (the base of this fix-forward): `OwningArray<DrainedEntry<string, R>?>`
+    // compiled and ran on r30-c1 (leaking 20 400 B in 1 200 allocations over
+    // 200 iterations) and CRASHED on the fix with
+    // `AddressSanitizer: heap-buffer-overflow` — the walk strided 16 bytes
+    // over the array's 8-byte slots and dereferenced the NEXT slot's payload
+    // as the entry's owned `V` pointer. A program the compiler ACCEPTS may
+    // not become a wild-pointer dereference.
+    //
+    // WHAT THIS ROW PINS: the program compiles, runs to completion and exits
+    // 0, and the ASan leg reports NO memory error.
+    //
+    // WHAT IT DOES NOT PIN: the leak. The NULLABLE spelling of the builtin
+    // entry is broken INDEPENDENTLY of #10123 — its lowering carries no
+    // `{K, V}` payload at all (`DrainedEntry<string, R>?` lowers to the
+    // 8-byte `{i8, i32}` carrier), so the entries' `V`s still leak here even
+    // after this fix-forward. That is a separate defect (the nullable
+    // LOWERING), and it is the BASE's behaviour for this shape — so this row
+    // asserts only that the program does not CRASH.
+    const std::string prog = program(
+        "",
+        twoEntryDictionary() +
+        "using var xs := new OwningArray<DrainedEntry<string, R>?>();\n"
+        "      for var entry in d.Drain() do\n"
+        "        xs.Add(move entry);\n"
+        "      end for;\n"
+        "      Console.WriteLine(\"end\");");
+    const std::string want = expected("end\n");
+    {
+        // The CRASH oracle: the program must run to completion, exit 0 and
+        // print exactly the expected lines. Without the fix-forward the walk
+        // dereferences a wild pointer — the run dies on a signal (`exitCode`
+        // -1) or the last iteration's output is lost.
+        JitResult r = runAot(prog);
+        BEZEL_EXPECT_FALSE(checkedToolchainSkipped(r));
+        BEZEL_EXPECT_TRUE(r.ran);
+        BEZEL_EXPECT_EQ(r.exitCode, 0);
+        BEZEL_EXPECT_EQ(r.stdoutText, want);
+    }
+    {
+        // The ASan oracle: the walk's out-of-bounds read is reported by the
+        // sanitizer, and the harness turns that report into `ran = false` plus
+        // an Error diagnostic.
+        //
+        // WHY THE LENIENT ORACLE (issue #2214's `runAotCheckedLenient`) and
+        // NOT `runAotChecked`: `runAotChecked` hardcodes
+        // `detect_leaks=1:exitcode=99`, so a LEAK is a VERDICT there — and
+        // the NULLABLE spelling's own lowering defect still leaks (see the
+        // comment above). The Lenient oracle disables LeakSanitizer at
+        // runtime (`detect_leaks=0`) while leaving the generated-code
+        // AddressSanitizer ACTIVE, so the walk's out-of-bounds READ — the
+        // defect this row exists for — is still caught, and the unrelated
+        // leak is not mistaken for one.
+        JitResult r = runAotCheckedLenient(prog);
+        BEZEL_EXPECT_FALSE(checkedToolchainSkipped(r));
+        BEZEL_EXPECT_TRUE(r.ran);
+        BEZEL_EXPECT_EQ(r.exitCode, 0);
+        BEZEL_EXPECT_EQ(r.stdoutText, want);
+        for (const auto& d : r.diagnostics.diagnostics())
+            BEZEL_EXPECT_TRUE(d.message.find("AddressSanitizer") ==
+                              std::string::npos);
+    }
 }

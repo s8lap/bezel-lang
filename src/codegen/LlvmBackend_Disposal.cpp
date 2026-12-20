@@ -10135,7 +10135,25 @@ bool Emitter::markDrainedEntryElementCollection(Disposal& d,
                                                 bool owningFamily) {
     if (!owningFamily) return false;
     if (!elemTy) return false;
+    // fix-forward #10123 (§7.2 / stdlib §4.9, v0.363): the NULLABLE spelling
+    // (`DrainedEntry<K, V>?`) is §7.2's optional VALUE type, and its LLVM
+    // layout is NOT the by-value `{K, V}` aggregate this walk's protocol
+    // describes — it is the TAGGED carrier (8 bytes: `{ i8, i32 }`), while
+    // the entry's own `{K, V}` struct is 16 bytes.
+    //
+    // WITHOUT this the walk strided 16 bytes over the array's 8-byte slots and
+    // loaded the NEXT slot's tag/payload as the entry's owned `V` pointer — a
+    // wild-pointer dereference. MEASURED: `OwningArray<DrainedEntry<string,
+    // R>?>` compiled and ran on r30-c1 (leaking 20 400 byte(s) in 1 200
+    // allocation(s) over 200 iterations) and CRASHED on the #10123 fix with
+    // `AddressSanitizer: heap-buffer-overflow, READ of size 8`. A program the
+    // compiler ACCEPTS may not become a wild-pointer dereference.
+    //
+    // The check is on the WRITTEN type as well as the resolved one (a
+    // substitution may hand back a type whose flag differs).
+    if (elemTy->nullable) return false;
     const sema::TypeRef* rt = resolveTypeParamRef(elemTy);
+    if (rt && rt->nullable) return false;
     // The written-vs-synthetic carve-out every other DrainedEntry site makes
     // (a USER class named `DrainedEntry` keeps its declaration and is
     // excluded) — `common::isDrainedEntryClassType`.
@@ -10146,6 +10164,23 @@ bool Emitter::markDrainedEntryElementCollection(Disposal& d,
     llvm::Type* kLlvm = lowerTypeRef(kTy);
     llvm::Type* vLlvm = lowerTypeRef(vTy);
     if (!kLlvm || !vLlvm) return false;
+    // THE ELEMENT'S OWN LAYOUT — the type the array's ALLOCATION uses for one
+    // slot (`collectionElemSize` derives the element's size from exactly this
+    // `lowerTypeRef` call), so the walk's stride and the buffer's slots agree
+    // BY CONSTRUCTION.
+    //
+    // The walk hands each element's ADDRESS to `emitDrainedEntryDischarge`,
+    // which GEPs into the entry's TWO fields — so the element's layout must
+    // BE the `{K, V}` struct, field for field. The comparison is on the FIELD
+    // TYPES (the protocol's own `StructType::get` is uniqued, while the
+    // element's type may be a literal struct, so the pointers may differ).
+    llvm::Type* elLlvm = lowerTypeRef(elemTy);
+    if (!elLlvm || !elLlvm->isStructTy() ||
+        elLlvm->getStructNumElements() != 2)
+        return false;
+    if (elLlvm->getStructElementType(0) != kLlvm ||
+        elLlvm->getStructElementType(1) != vLlvm)
+        return false;
     d.collectionDrainedEntries = true;
     // The entry's own protocol — the SAME fields the entry-as-a-slot
     // discharge reads, so the two cannot drift.
@@ -10157,13 +10192,11 @@ bool Emitter::markDrainedEntryElementCollection(Disposal& d,
     d.drainedEntryKeyIsString =
         kCls && kCls->kind == sema::TypeRef::Kind::Primitive &&
         kCls->primitive == sema::PrimitiveType::String;
-    // The element STRIDE — the alloc size of the `{K, V}` aggregate, the size
-    // of ONE slot in the array's data buffer. The SAME derivation the
-    // array's allocation uses (`getTypeAllocSize` of the element type), so
-    // the walk and the buffer agree.
-    llvm::StructType* entStTy = llvm::StructType::get(llvm_, {kLlvm, vLlvm});
+    // The element STRIDE — the alloc size of the ELEMENT'S OWN lowered type,
+    // which is the size of ONE slot in the array's data buffer (the array's
+    // allocation derives it from the same call — see the comment above).
     d.collectionDrainedEntryStride =
-        (int64_t)module_->getDataLayout().getTypeAllocSize(entStTy);
+        (int64_t)module_->getDataLayout().getTypeAllocSize(elLlvm);
     return d.collectionDrainedEntryStride > 0;
 }
 

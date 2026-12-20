@@ -7869,7 +7869,16 @@ OwnershipState MethodOwnership::producerState(const ast::Expr& e) {
                 // The classification is the SHARED one (the same predicate the
                 // four discharge sites read), so the ownership pass and the
                 // codegen arms cannot disagree about which transfers own an
-                // entry. // per §4.9, §28.3, §28.5, v0.363, #10123
+                // entry.
+                //
+                // fix-forward #10123 (§7.2 / stdlib §4.9, v0.363): the
+                // predicate also declines the NULLABLE spelling
+                // (`DrainedEntry<K, V>?`), whose lowering is §7.2's TAGGED
+                // carrier and NOT the by-value `{K, V}` struct the discharge
+                // protocol reads — so a moved nullable entry keeps the BASE's
+                // Borrowed verdict here, and no codegen arm claims a
+                // discharge it cannot perform. // per §4.9, §28.3, §28.5,
+                // v0.363, #10123
                 if (common::isDrainedEntryClassType(opTy))
                     return OwnershipState::Owned;
                 // fix #3709 / #4191 / #4196 (§21.1 / §28.3 "Move semantics for
