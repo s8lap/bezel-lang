@@ -4458,6 +4458,40 @@ const TypeRef* ExprTC::argStaticTypeForOverload(const ast::Expr* e,
     return nn;
 }
 
+// fix #10806 (§22.6 *Lambda-literal arguments*, §5.1): can a CLOSURE reach
+// this parameter slot at all?
+//
+// A lambda literal has no static type of its own (§22.6), so §22.6 decides
+// its applicability at a candidate's parameter by the candidate's own slot —
+// and a slot that is NOT function-typed receives no closure: §5.1's
+// conversion table admits no conversion from a function type to a PRIMITIVE
+// target (its reference conversion reaches `Object`, and a closure is a
+// reference, so it reaches `Object` and nothing else).
+//
+// So a candidate whose (substituted) parameter is a primitive is CERTAINLY
+// inapplicable at a lambda-literal argument — §22.6 stage 3 reads the
+// substituted signatures, and the resolution can decide this pair. Until it
+// does, the call may select that candidate and hand the closure's BITS to
+// the callee as the parameter's value.
+//
+// MEASURED on the base (`r30-c1`): the overload set
+//
+//     Ov<T>(xs: Array<T>, f: (T) -> T)   beside   Ov<T>(xs: Array<T>, n: int)
+//
+// called `Ov(xs, lambda(x) => "s")` with `xs: Array<int>` COMPILED and RAN
+// the sibling, passing the closure's bits as the sibling's `int` (the R47
+// review rev-m91's F1 — "the local channel never checks the conversion and
+// passes the closure's bits as an `int`"; #10806).
+//
+// `Object` / `Object?` is NOT one of these: §5.1's reference conversion
+// admits any type to `Object`, so a closure reaches it. Nor is a slot that
+// names a free type parameter: the target may still bind it (§14.5).
+static bool lambdaSlotAdmitsNoClosure(const TypeRef* slot) {
+    if (!slot) return false;
+    if (slot->kind != TypeRef::Kind::Primitive) return false;
+    return slot->primitive != PrimitiveType::Object;
+}
+
 // §22.6 overload resolution among same-arity, all-positional candidates.
 ExprTC::OverloadResult ExprTC::resolveOverload(
     const std::vector<std::vector<const TypeRef*>>& paramTypes,
@@ -4673,6 +4707,20 @@ ExprTC::OverloadResult ExprTC::resolveOverload(
                 continue;
             }
             if (lambdaCol[i]) {
+                // fix #10806 (§22.6 *Lambda-literal arguments*, §5.1): a
+                // closure does not reach a PRIMITIVE parameter (§5.1 admits
+                // no conversion from a function type to one), so a candidate
+                // whose (substituted) parameter is one is inapplicable at
+                // this position — §22.6 stage 3 reads the substituted
+                // signatures. Without this the cell stayed an Exact match
+                // (the lambda column's default), the candidate SURVIVED and
+                // the call handed the closure's bits to the callee as the
+                // parameter's value (#10806).
+                if (lambdaSlotAdmitsNoClosure(paramTypes[c][i])) {
+                    grid[c][i] = ArgMatch::NotApplicable;
+                    res.applicable[c] = false;
+                    continue;
+                }
                 ArgMatch m = ArgMatch::Exact;
                 // fix #10604 fix-forward (§22.6 *Lambda-literal arguments*,
                 // §14.5 *Function-typed arguments, left to right*, v0.363):
@@ -10728,6 +10776,24 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
                     if (argExpr &&
                         dynamic_cast<const ast::NullLiteralExpr*>(argExpr))
                         return pt->nullable ? kReaches : kFails;
+                    // fix #10806 (§22.6 *Lambda-literal arguments* / stage 3
+                    // "Applicability over the (substituted) signatures",
+                    // §5.1): a LAMBDA-LITERAL argument at a parameter that
+                    // cannot receive a CLOSURE (§5.1 admits no conversion
+                    // from a function type to a primitive) makes this
+                    // candidate inapplicable — the pair is CERTAIN
+                    // evidence, so the candidate drops out (§14.5
+                    // *Interaction with overloading*) instead of surviving
+                    // and receiving the closure's bits as the parameter's
+                    // value (#10806).
+                    //
+                    // The GRID judges the same pair (its lambda column's
+                    // cell), but the grid's verdict is discarded on the
+                    // UNDECIDABLE path this ladder serves — the grid judged
+                    // NOTHING there — so the pair is judged here too.
+                    if (argExpr && lambdaSlotAdmitsNoClosure(pt) &&
+                        dynamic_cast<const ast::LambdaExpr*>(argExpr))
+                        return kFails;
                     // fix #10646 (§22.6 *Lambda-literal arguments* / stage 3
                     // "Applicability over the (substituted) signatures",
                     // §14.5 phase 2, §7.3, v0.363): a LAMBDA-LITERAL argument
