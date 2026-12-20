@@ -5336,17 +5336,39 @@ std::string bareStructuralMemberReference(std::string_view head,
 // (#4604, #4777): `OwningSlotMap<T>` and `SlotHandle` are not implemented: no
 // member has a sema or codegen arm, and the runtime does not provide the map."
 //
+// The third row is `TaskScope` (stdlib \xC2\xA7""6.10), declared
+//
+//   public class TaskScope: IAsyncDisposable
+//
+// so it inherits `DisposeAsync` (stdlib \xC2\xA7""2.10's `IAsyncDisposable`).
+// The call layer types `Spawn` / `Join` / `Cancel` / `CancelAfter` /
+// `Dispose` on a `TaskScope` and NOTHING ELSE: a direct `DisposeAsync()` has
+// no sema or codegen arm (the `.` CALL spelling is refused there, "no member
+// `DisposeAsync` on `TaskScope`; documented surface: ..."). The scope is
+// drained only at the exit of the `await using var` binding that solely owns
+// it, and stdlib \xC2\xA7""6.10 makes a direct `DisposeAsync()` through a
+// borrow a compile error ("No borrow reaches a disposal path ... `Dispose()`
+// or a direct `DisposeAsync()` through one is a compile error
+// (\xC2\xA7""28.6)").
+//
+// fix #10592 round 4 (review rev-r48-10592, finding R1): an earlier round
+// left `TaskScope` OUT of this table on the ground that "the OWNERSHIP
+// pass's rule" refuses every spelling. MEASURED, that ground is FALSE for
+// the `?.` spellings: the \xC2\xA7""28.6 check refuses the bare `.` spelling
+// `ts.DisposeAsync` (and `ts?.Dispose()`), but NOT `ts?.DisposeAsync()` nor
+// the bare `ts?.DisposeAsync` -- once fix #10592 put the inherited member
+// on the head's surface, both were ADMITTED, degraded to a ZERO value
+// (#2434) and RAN (a zero `Task`; a called reference a silent no-op), on a
+// borrowed receiver and on the owning `await using var` binding alike. The
+// row closes them as the `OwningSlotMap` rows close theirs, and on every
+// receiver (an ownership-pass arm would reach only the borrow).
+//
 // NOT IN THIS TABLE: a member the head declares ITSELF — `IGrouping`'s
 // `GetEnumerator` HAS an implementation (the \xC2\xA7""29.11 grouping
-// enumerator) — and the members whose refusal belongs to a DIFFERENT rule:
-// `TaskScope`'s inherited `DisposeAsync` (stdlib \xC2\xA7""2.10's
-// `IAsyncDisposable`) is refused because a BORROW may not reach a disposal
-// path (stdlib \xC2\xA7""6.10: "No borrow reaches a disposal path ...
-// `Dispose()` or a direct `DisposeAsync()` through one is a compile error
-// (\xC2\xA7""28.6)"), which is the OWNERSHIP pass's rule, not a formation
-// rule; `IAsyncDisposable`'s own `DisposeAsync` and `Range`'s inherited
-// `GetEnumerator` are not inherited-and-unimplemented either (the first is the
-// head's own member, the second was on the head's surface BEFORE fix #10592).
+// enumerator) — and `IAsyncDisposable`'s own `DisposeAsync` and `Range`'s
+// inherited `GetEnumerator`, which are not inherited-and-unimplemented (the
+// first is the head's own member, the second was on the head's surface
+// BEFORE fix #10592).
 struct InheritedUnimplementedMember {
     std::string_view head;        // the receiver's head name
     std::string_view display;     // the head as a diagnostic names it
@@ -5380,6 +5402,13 @@ const InheritedUnimplementedMember* inheritedUnimplementedMember(
          "stdlib \xC2\xA7""4.21 states that `OwningSlotMap<T>` is not "
          "implemented (no member has a sema or codegen arm, and the runtime "
          "does not provide the map)"},
+        {"TaskScope", "TaskScope", "DisposeAsync", "IAsyncDisposable",
+         "\xC2\xA7""2.10", "\xC2\xA7""6.10",
+         "a direct `DisposeAsync()` on a `TaskScope` has no sema or codegen "
+         "arm: the scope is drained only at the exit of the `await using var` "
+         "binding that solely owns it (stdlib \xC2\xA7""6.10), and a direct "
+         "`DisposeAsync()` through a borrow is a compile error (language spec "
+         "\xC2\xA7""28.6)"},
     };
     for (const InheritedUnimplementedMember& r : kRows)
         if (r.head == head && r.member == member) return &r;

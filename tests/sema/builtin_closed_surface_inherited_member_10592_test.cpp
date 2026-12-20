@@ -368,6 +368,53 @@ void expectUnimplementedInheritedCallRejected(const std::string& src,
     BEZEL_EXPECT_FALSE(sawFalseClaim);
 }
 
+// stdlib §6.10 / §2.10 (v0.363): the `?.` CALL spelling of a `TaskScope`'s
+// INHERITED `DisposeAsync` (`public class TaskScope: IAsyncDisposable`),
+// over a BORROWED receiver -- stdlib §6.10: "`Dispose()` or a direct
+// `DisposeAsync()` through one is a compile error (language spec §28.6)".
+const char* kTaskScopeNullCondCall =
+    "module M;\n"
+    "class C\n"
+    "  public static method Take(ts: TaskScope): int\n"
+    "    var t := ts?.DisposeAsync();\n"
+    "    Console.WriteLine(\"got\");\n"
+    "    return 0;\n"
+    "  end Take;\n"
+    "  public static method Main(): int\n"
+    "    Console.WriteLine(\"ok\");\n"
+    "    return 0;\n"
+    "  end Main;\n"
+    "end C;\n";
+
+// The BARE `?.` spelling of the same member, formed over the OWNING
+// `await using var` binding (stdlib §6.10's one admitted production) and then
+// CALLED -- the receiver is NOT a borrow, so a §28.6 "no borrow reaches a
+// disposal path" arm could not refuse it.
+const char* kTaskScopeBareNullCondOwner =
+    "module M;\n"
+    "class C\n"
+    "  public static async method Main(): Task<int>\n"
+    "    await using var ts := new TaskScope();\n"
+    "    var f := ts?.DisposeAsync;\n"
+    "    Console.WriteLine(\"before call\");\n"
+    "    f();\n"
+    "    Console.WriteLine(\"after call\");\n"
+    "    await ts.Join();\n"
+    "    return 0;\n"
+    "  end Main;\n"
+    "end C;\n";
+
+// No error diagnostic carries the base's false claim that `member` is not on
+// the head's surface.
+bool sawNotOnItClaim(const JitResult& r, const std::string& member) {
+    for (const auto& d : r.diagnostics.diagnostics()) {
+        if (d.severity != bezel::Severity::Error) continue;
+        if (d.message.find("`" + member + "` is not on it") != std::string::npos)
+            return true;
+    }
+    return false;
+}
+
 }  // namespace
 
 // §26.5 rule 1 / stdlib §5 / §4.12 (v0.362): the issue's own repro. On the
@@ -479,4 +526,44 @@ BEZEL_TEST(sema_builtin_closed_surface_inherited_10592,
         r, "no member `Nope` on `IGrouping<TKey, T>`: it declares only `Key`"));
     BEZEL_EXPECT_TRUE(diagnosticMessageContains(
         r, "inherits `GetEnumerator` from `IEnumerable<T>` (stdlib \xC2\xA7""4.12)"));
+}
+
+
+// fix #10592 round 4 (review rev-r48-10592, finding R1). §26.5 rule 2 / §7.5 /
+// stdlib §6.10 / §2.10 (v0.363): the `?.` CALL spelling of `TaskScope`'s
+// INHERITED `DisposeAsync`. The `.` CALL spelling is refused by the call
+// layer (it types no direct `DisposeAsync()` on a `TaskScope`), and once fix
+// #10592 put the inherited member on the head's surface the `?.` spelling was
+// ADMITTED: the local degraded to a ZERO `Task` behind #2434's backstop and the
+// programme RAN -- over a borrow, which stdlib §6.10 makes a compile error.
+// RED before the fix (the programme compiled). A plausible wrong fix -- leaving
+// `TaskScope` out of the table, as round 3 did -- keeps it red.
+BEZEL_TEST(sema_builtin_closed_surface_inherited_10592,
+           taskscope_nullcond_call_disposeasync_rejected_stdlib_6_10) {
+    const JitResult r = runAot(kTaskScopeNullCondCall);
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(
+        r, "`DisposeAsync` on `TaskScope` is documented by stdlib "
+           "\xC2\xA7""6.10 -- it is inherited from `IAsyncDisposable`"));
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(
+        r, "NOT IMPLEMENTED by this compiler (#2457)"));
+    BEZEL_EXPECT_FALSE(sawNotOnItClaim(r, "DisposeAsync"));
+}
+
+// The BARE `?.` spelling (§27.6), formed over the OWNING `await using var`
+// binding and CALLED. RED before the fix: the reference was admitted, degraded
+// to a zero function value (#2434), and the call was a SILENT NO-OP (the
+// programme printed "before call" / "after call" and exited 0). The receiver is
+// the scope's OWNER, not a borrow, so the other plausible wrong fix -- widening
+// the §28.6 ownership check's `?.` arm to `DisposeAsync` -- keeps it red.
+BEZEL_TEST(sema_builtin_closed_surface_inherited_10592,
+           taskscope_bare_nullcond_disposeasync_owner_rejected_stdlib_6_10_27_6) {
+    const JitResult r = runAot(kTaskScopeBareNullCondOwner);
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(
+        r, "a bare reference to `DisposeAsync` (language spec \xC2\xA7""27.6) "
+           "is not yet supported on `TaskScope`"));
+    BEZEL_EXPECT_FALSE(sawNotOnItClaim(r, "DisposeAsync"));
 }
