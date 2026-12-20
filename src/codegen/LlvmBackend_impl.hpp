@@ -25322,6 +25322,17 @@ private:
                                     unsigned spillPtrField,
                                     llvm::AllocaInst* slot,
                                     const Disposal& d);
+    // fix #10036 (§8.6 / §28.9 / §29.7, v0.363): the sibling of the K8 one
+    // for the §8.6 BOX an `Object`-annotated loop variable holds. The box
+    // lives in the loop variable's slot, which the promotion into the frame's
+    // spill area moves OUT of the frame's (dead) local field, so the
+    // abandonment replay must release it from the spill area's field. Reads
+    // the box there, releases it with `bz_box_release` (§8.6 / §28.9) and
+    // nulls the field; null-safe on the spill area and on the field.
+    void emitIterDisposeBoxSpillSlot(llvm::Value* self,
+                                     llvm::StructType* stateStructTy,
+                                     unsigned spillPtrField,
+                                     llvm::AllocaInst* slot);
     struct RetiredSlotDeleter {
         void operator()(llvm::AllocaInst* a) const { a->deleteValue(); }
     };

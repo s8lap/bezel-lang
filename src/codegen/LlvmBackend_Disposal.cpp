@@ -12755,6 +12755,75 @@ void Emitter::emitIterDisposeK8SpillSlot(llvm::Value* self,
 }
 
 
+void Emitter::emitIterDisposeBoxSpillSlot(llvm::Value* self,
+                                           llvm::StructType* stateStructTy,
+                                           unsigned spillPtrField,
+                                           llvm::AllocaInst* slot) {
+    // fix #10036 (§8.6 / §28.9 / §29.7, v0.363): the §8.6 BOX an
+    // `Object`-annotated `for` variable holds, released from the frame's
+    // SPILL AREA.
+    //
+    // THE DEFECT. §21.4 gives the annotated loop variable the annotated
+    // type, and §8.6 makes an `Object`-annotated variable over a VALUE-typed
+    // element hold a BOX — a fresh +1 per ITERATION (§28.9). The release is
+    // registered per iteration and runs at the end of THAT iteration, so a
+    // completed enumeration is clean.
+    //
+    // When the enumeration is ABANDONED — the consumer's `break` disposes the
+    // enumerator while it is suspended INSIDE the body — that per-iteration
+    // scope end NEVER RUNS, and the abandonment replay (§29.7 "as if the body
+    // had exited at the suspension point") is what has to give the box back.
+    //
+    // WHY THE SPILL AREA AND NOT THE FRAME'S LOCAL FIELD. The box lives in
+    // the loop variable's own slot, and that slot is PROMOTED to the frame's
+    // heap spill area when the body suspends (the slot is live across the
+    // suspension, so it cannot stay a stack alloca). The frame's LOCAL FIELD
+    // for the loop variable is then dead — nothing writes it — while the
+    // replay's node-keyed path rebinds the disposal to the slot RESTORED from
+    // that field, so it released NULL and the box leaked (MEASURED on r30-c1:
+    // 2400 byte(s) in 100 allocation(s) over 100 abandoned enumerations — one
+    // 24-byte box each, allocated in the iterator's MoveNext).
+    //
+    // So the release reads the box where it LIVES — the spill area's field
+    // for that slot — and nulls the field, which is the same
+    // exactly-once discipline `emitIterDisposeK8SpillSlot` uses for the
+    // construct-extended `case` scrutinee temporary: the scope end nulls the
+    // field after it releases, and the abandonment path and the scope end are
+    // mutually exclusive (Dispose stamps the DISPOSED sentinel, so no MoveNext
+    // resumes into the iteration afterwards).
+    auto it = smSpillSlotField_.find(slot);
+    llvm::BasicBlock* bb = builder_.GetInsertBlock();
+    if (it == smSpillSlotField_.end() || !self || !stateStructTy || !bb ||
+        !currentFn_)
+        return;
+    llvm::Value* spillField =
+        builder_.CreateStructGEP(stateStructTy, self, spillPtrField);
+    llvm::Value* spill =
+        builder_.CreateLoad(ptrTy(), spillField, "boxspill.area");
+    auto* haveBB = llvm::BasicBlock::Create(llvm_, "boxspill.have", currentFn_);
+    auto* dispBB =
+        llvm::BasicBlock::Create(llvm_, "boxspill.dispose", currentFn_);
+    auto* contBB = llvm::BasicBlock::Create(llvm_, "boxspill.cont", currentFn_);
+    builder_.CreateCondBr(
+        builder_.CreateICmpEQ(spill, llvm::ConstantPointerNull::get(ptrTy())),
+        contBB, haveBB);
+    builder_.SetInsertPoint(haveBB);
+    llvm::Value* fptr =
+        builder_.CreateStructGEP(it->second.first, spill, it->second.second);
+    llvm::Value* box = builder_.CreateLoad(ptrTy(), fptr, "boxspill.box");
+    builder_.CreateCondBr(
+        builder_.CreateICmpEQ(box, llvm::ConstantPointerNull::get(ptrTy())),
+        contBB, dispBB);
+    builder_.SetInsertPoint(dispBB);
+    // §8.6 / §28.9: the box is runtime-managed — `bz_box_release` drops the
+    // wrapper's reference and frees it at zero (null-safe).
+    emitBoxRelease(box);
+    builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), fptr);
+    builder_.CreateBr(contBB);
+    builder_.SetInsertPoint(contBB);
+}
+
+
 void Emitter::flushK8RecvTemps() {
     // Mirrors flushFfiExprTemps / flushAwaitedTaskTemps exactly, including the
     // two retains those document: an entry belonging to ANOTHER function is

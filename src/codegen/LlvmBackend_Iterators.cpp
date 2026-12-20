@@ -3914,6 +3914,33 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
                          rit != cit->second.rend(); ++rit) {
                         const IterCleanup& ac = *rit;
                         if (ac.kind == IterCleanup::Kind::Disposal) {
+                            // fix #10036 (§8.6 / §28.9 / §29.7, v0.363): the
+                            // §8.6 BOX an `Object`-annotated loop variable
+                            // holds. The box lives in the loop variable's
+                            // slot, and that slot is PROMOTED to the frame's
+                            // spill area when the body suspends — which leaves
+                            // the frame's LOCAL FIELD for it dead (nothing
+                            // writes it), so the node-keyed rebind below
+                            // would release NULL and the box would leak
+                            // (MEASURED on r30-c1: 2400 byte(s) in 100
+                            // allocation(s) over 100 abandoned enumerations).
+                            // Release it where it LIVES — the spill area's
+                            // field — exactly as the scope end does.
+                            //
+                            // Only a box with NO state bit takes this path:
+                            // the bit (`boxReleaseState`) is a sidecar alloca
+                            // the abandonment cleanup cannot name (it is
+                            // only minted outside a state machine), and a
+                            // state-machine body never has one.
+                            if (ac.disposal.boxRelease &&
+                                !ac.disposal.boxReleaseState &&
+                                ac.disposal.slot &&
+                                smSpillSlotField_.count(ac.disposal.slot)) {
+                                emitIterDisposeBoxSpillSlot(
+                                    self, stateStructTy, SPILL_PTR_FIELD,
+                                    ac.disposal.slot);
+                                continue;
+                            }
                             // #821 / §29.7: rebind the Disposal's slot to the
                             // Dispose-restored local (the frame field was restored
                             // into locals_ above) and run the normal disposal.
