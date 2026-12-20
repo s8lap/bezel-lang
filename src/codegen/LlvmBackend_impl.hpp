@@ -27770,6 +27770,17 @@ private:
                                            bool nullable = false);
     llvm::Function* boxedChoiceValueFreer(const sema::TypeRef* valTy,
                                           bool nullable = false);
+    // fix #10092 (spec §15.1 / §28.9, stdlib §4.8, v0.361): the inline-array
+    // counterpart of the two above — a `Dictionary<K, [N]T>` value box holds
+    // the array's bytes, and its runtime-managed elements (§28.9: `string`)
+    // are SHARED with the source (§28.11's "shared references" slot row), so
+    // the box owns a +1 on each and this per-V freer drains them before
+    // `free(box)`s the storage. The TAKE is per STORE (the `.Add`/`.TryAdd`
+    // and indexer-set stores retain each element into the box — §28.11's
+    // value slot copies the value in, so every slot owns its own +1 and the
+    // source local keeps its own), and this is the matching release.
+    // Cached per V, like the record/choice twins.
+    llvm::Function* boxedInlineArrayValueFreer(const sema::TypeRef* valTy);
     std::unordered_map<const sema::TypeRef*, llvm::Function*>
         boxedRecordValueFreers_;
     std::unordered_map<const sema::TypeRef*, llvm::Function*>
@@ -27778,6 +27789,8 @@ private:
         boxedNullableRecordValueFreers_;
     std::unordered_map<const sema::TypeRef*, llvm::Function*>
         boxedNullableChoiceValueFreers_;
+    std::unordered_map<const sema::TypeRef*, llvm::Function*>
+        boxedInlineArrayValueFreers_;
     // fix #2660: if `declNode` is a proven literal-tree aggregate root of type
     // `collTy`, return the interior-node disposer to install on the root's
     // Disposal; null otherwise. Single entry point for the three registration
@@ -35373,8 +35386,33 @@ private:
     // widens what each site ADMITS without narrowing anything any of them
     // already handled — see each call site's own comment for its
     // object-parity measurement.
+    //
+    // fix #10092 (spec §15.1 / §3.2, stdlib §4.8, v0.361): the predicate is
+    // now "is this V an AGGREGATE too wide for the pointer-sized slot", not
+    // "is it a struct". An INLINE ARRAY `[N]T` is a value type (§3.2: "Records,
+    // enums, choices, primitives, inline arrays (`[N]T` ...) and the unit type
+    // are value types") and stdlib §4.8's `Dictionary<K, V>` admits any V — but
+    // an inline array lowers to the LLVM ARRAY type `[2 x ptr]`, NOT a struct,
+    // so the struct-only test read it as a SCALAR that fits in the slot: the
+    // store emitted `zext [2 x ptr] → i64 → inttoptr` and the load
+    // `ptrtoint → trunc → [2 x ptr]`, and the IR verifier rejected both
+    // ("ZExt only operates on integer", "Trunc only produces integer") —
+    // MEASURED on r30-c1, issue #10092's repro
+    // (`Dictionary<int, [2]string>`, 200 iterations).
+    //
+    // `llvm::Type::isAggregateType()` is exactly "a struct OR an array" — the
+    // two aggregate lowerings a value type can have (a record / nullable value
+    // type / choice lowers to a struct; an inline array lowers to an array) —
+    // and both are too wide for the slot, so both are heap-boxed. Every other
+    // V keeps its old answer: a scalar (int, bool, enum, decimal's parts) is
+    // not an aggregate; a string / class pointer is not an aggregate. So the
+    // widening ADDS exactly the inline-array V and narrows nothing.
+    //
+    // The predicate's NAME is historical (it was struct-only when #3770 wrote
+    // it); it is left alone so the ONE decision keeps ONE spelling in the
+    // sites that read it — the widening is what changed, not the name.
     static bool dictValueIsBoxedStruct(llvm::Type* valLlvm) {
-        return valLlvm && valLlvm->isStructTy();
+        return valLlvm && valLlvm->isAggregateType();
     }
 
     // fix #3758 (§4.8 / §9.x choice lowering, v0.286): decodeDictValueAt

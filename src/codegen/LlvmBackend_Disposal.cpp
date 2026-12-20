@@ -8444,6 +8444,17 @@ llvm::Function* Emitter::dictValueBoxFreer(const sema::TypeRef* dictTy) {
             return boxedChoiceValueFreer(valTyEff, valTyEff->nullable);
         }
     }
+    // fix #10092 (spec §15.1 / §28.9, stdlib §4.8, v0.361): an INLINE-ARRAY V
+    // (`Dictionary<int, [2]string>`) is a boxed aggregate like a record, and
+    // its ELEMENTS are runtime-managed references (§28.9) the box shares
+    // (§28.11's "shared references" slot row) — so the box's release must
+    // drain the +1 the box-mint site took on each element BEFORE it frees
+    // the box's storage. Without this arm the box would be reclaimed by the
+    // plain `valueBoxFreeThunk` (a bare `free(box)`), leaving every element's
+    // +1 unreleased — a leak of one string per stored value (the same shape
+    // #3770 fixed for a `choice` V and #3798 for a record V).
+    if (valTyEff && valTyEff->kind == sema::TypeRef::Kind::InlineArray)
+        return boxedInlineArrayValueFreer(valTyEff);
     return valueBoxFreeThunk();
 }
 
@@ -8519,7 +8530,31 @@ bool Emitter::boxValueNeedsStringRetain(const ast::Expr* valueExpr,
     // unchanged for anything that is not a bare type parameter and outside an
     // active substitution, so every non-generic dictionary is byte-identical.
     const sema::TypeRef* vt = dictValueTyEff(valTy);
-    if (!vt || !vt->declaration) return false;  // nothing to retain
+    if (!vt) return false;  // nothing to retain
+    // fix-forward #10092 (rev-m96 FINDING F1, §28.11 / §3.2 / §28.9,
+    // v0.361): an INLINE-ARRAY V (`Dictionary<int, [2]string>`) is a VALUE
+    // type (§3.2) whose ELEMENTS are runtime-managed references (§28.9:
+    // `string`). §28.11's value-slot row says the slot COPIES the value in,
+    // so the SLOT owns its OWN +1 on each element — the box's per-V freer
+    // (`boxedInlineArrayValueFreer`) drains exactly those +1s. A BORROW
+    // source (a local, a field, a parameter, a call result) therefore needs
+    // the box to take its own +1; without it two boxes over one source share
+    // a single +1 and the second box's release is a §28.9 over-release
+    // ("refcount over-release (string) — two releases for one reference",
+    // rc=134 — MEASURED on the review's two-dicts / two-keys probes).
+    //
+    // The ONE shape that hands its +1s over is a fresh inline-array LITERAL
+    // construction: its elements' +1 producers are consumed by the copy the
+    // box receives, so the box needs no second +1. Every other shape is a
+    // borrow → retain (the conservative direction: an extra +1 leaks, a
+    // missing one is an over-release).
+    if (vt->kind == sema::TypeRef::Kind::InlineArray) {
+        if (!valueExpr) return true;  // defensive: retain
+        if (dynamic_cast<const ast::CollectionLiteralExpr*>(valueExpr))
+            return false;  // a fresh literal hands its +1s over
+        return true;       // a borrow: the box takes its own +1
+    }
+    if (!vt->declaration) return false;  // nothing to retain
     if (vt->declaration->kind == ast::TypeDeclKind::Record) {
         // Empty valueExpr (defensive): retain.
         if (!valueExpr) return true;
@@ -8832,6 +8867,107 @@ llvm::Function* Emitter::boxedRecordValueFreer(const sema::TypeRef* valTy,
     }
     // retBB's terminator MUST be on retBB itself. builder_ here is irrelevant
     // (about to restore); use b explicitly so the ret void lands in retBB.
+    b.SetInsertPoint(retBB);
+    b.CreateRetVoid();
+    currentFn_ = savedFn;
+    if (savedBB) builder_.SetInsertPoint(savedBB, savedIP);
+    cache[valTy] = fn;
+    return fn;
+}
+
+
+// fix #10092 (spec §15.1 / §28.9, stdlib §4.8, v0.361): the inline-array
+// counterpart to boxedRecordValueFreer (above) — a `Dictionary<K, [N]T>` value
+// box holds the array's BYTES (the box IS the array's storage), and the
+// array's runtime-managed elements (§28.9: `string`) are SHARED with the
+// source (§28.11's element-slot policy: a runtime-managed reference in a
+// borrowing slot is a "shared references" slot), so the box owns a +1 on each
+// element.
+//
+// THE TWO HALVES (fix-forward of rev-m96 FINDING F1). The TAKE is at the
+// store site — `emitInlineArrayStringRetains_impl` on the box, in the
+// `.Add`/`.TryAdd` store (LlvmBackend_Calls.cpp) and in the indexer-set store
+// (LlvmBackend_Assign.cpp) — and this release is the other half. The take is
+// PER STORE, not per source: §28.11's value slot COPIES the value in, so
+// EVERY slot owns its own +1 on each element, and the source local keeps its
+// own +1 (its scope-end release stays armed — the #4296 escape walk no longer
+// treats a copy into a Dictionary value slot as an escape). A single take for
+// the whole source would be false for a SECOND store of the same array (two
+// boxes over one +1 → the second box's release is a §28.9 over-release,
+// rc=134).
+//
+// The thunk takes the box pointer as a `void*`, walks the N unrolled slots
+// and releases each element's string (the SAME walker the scope-end Disposal
+// uses for a plain `var` inline-array local), then `free(box)`s the storage.
+// Cached per V, like the record/choice twins.
+llvm::Function* Emitter::boxedInlineArrayValueFreer(const sema::TypeRef* valTy) {
+    if (!valTy || valTy->kind != sema::TypeRef::Kind::InlineArray)
+        return nullptr;
+    auto& cache = boxedInlineArrayValueFreers_;
+    auto cached = cache.find(valTy);
+    if (cached != cache.end()) return cached->second;
+    auto* fnTy = llvm::FunctionType::get(llvm::Type::getVoidTy(llvm_),
+                                         {ptrTy()}, /*isVarArg=*/false);
+    // §2.8.3 rule 3 (the same discipline the record / choice twins use, which
+    // name their thunk after the value type): the name is derived from the
+    // VALUE TYPE, not from the emission order, so the same module always
+    // produces the same symbol. The element type's identity (its head name,
+    // or its primitive kind) and the element count are both in the name, so
+    // two inline-array Vs of different shapes get different thunks.
+    std::string elemName = "V";
+    if (valTy->arrayElement) {
+        const sema::TypeRef* elem = valTy->arrayElement;
+        if (elem->kind == sema::TypeRef::Kind::Primitive)
+            elemName = "p" + std::to_string(static_cast<int>(elem->primitive));
+        else {
+            std::string_view h = elem->headName();
+            if (!h.empty()) elemName = std::string(h);
+        }
+    }
+    auto* fn = llvm::Function::Create(
+        fnTy, llvm::Function::InternalLinkage,
+        ("bz$inlArrValBoxFree$" + elemName + "$" +
+         std::to_string(valTy->arraySizeValue))
+            .c_str(),
+        module_.get());
+    llvm::Argument* box = &*fn->args().begin();
+    auto* entry = llvm::BasicBlock::Create(llvm_, "entry", fn);
+    auto* doBB  = llvm::BasicBlock::Create(llvm_, "box.do", fn);
+    auto* retBB = llvm::BasicBlock::Create(llvm_, "box.ret", fn);
+    llvm::IRBuilder<> b(entry);
+    // A null box (a never-stored slot) is safe to skip — mirrors
+    // valueBoxFreeThunk's null-check.
+    llvm::Value* isNull = b.CreateICmpEQ(
+        box, llvm::ConstantPointerNull::get(ptrTy()));
+    b.CreateCondBr(isNull, retBB, doBB);
+    b.SetInsertPoint(doBB);
+
+    // emitInlineArrayStringReleases_impl uses builder_/currentFn_ — save
+    // both, point them at this thunk, then restore.
+    llvm::Function* savedFn = currentFn_;
+    auto* savedBB = builder_.GetInsertBlock();
+    auto savedIP = savedBB ? builder_.GetInsertPoint()
+                           : decltype(savedBB->begin()){};
+    currentFn_ = fn;
+    builder_.SetInsertPoint(doBB);
+    // The box IS the array's storage (the store site copied the array's
+    // bytes into it), so the walker's address is the box itself — the same
+    // shape as the record variant, whose box base is T's struct base.
+    emitInlineArrayStringReleases_impl(box, valTy);
+    // The walker emits non-terminator instructions only — append the free +
+    // branch to retBB on the local IRBuilder (NOT builder_, which we are about
+    // to restore), so the storage reclaim runs on every walk path.
+    if (!terminatorOrNull(builder_.GetInsertBlock())) {
+        b.SetInsertPoint(builder_.GetInsertBlock());
+        b.CreateCall(freeFn(), {box});
+        b.CreateBr(retBB);
+    } else {
+        auto* tailBB = llvm::BasicBlock::Create(llvm_, "box.tail", fn);
+        builder_.SetInsertPoint(tailBB);
+        b.SetInsertPoint(tailBB);
+        b.CreateCall(freeFn(), {box});
+        b.CreateBr(retBB);
+    }
     b.SetInsertPoint(retBB);
     b.CreateRetVoid();
     currentFn_ = savedFn;

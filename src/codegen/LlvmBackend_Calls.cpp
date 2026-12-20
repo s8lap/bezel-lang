@@ -14386,7 +14386,25 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // illegal on aggregate types.  (Records and nullable-value-types are
             // already handled by the valRec/valNullableVal guards above; this arm
             // catches remaining struct types — decimal is the current case.)
-            if (v->getType()->isStructTy()) {
+            //
+            // fix #10092 (spec §15.1 / §3.2, stdlib §4.8, v0.361): the test is
+            // now the SHARED predicate `dictValueIsBoxedStruct`
+            // (LlvmBackend_impl.hpp) — "is this V an aggregate too wide for the
+            // pointer-sized slot" — instead of this arm's own
+            // `isStructTy()` copy. An INLINE ARRAY V (`Dictionary<int,
+            // [2]string>`) lowers to the LLVM ARRAY type `[2 x ptr]`, not a
+            // struct, so the old struct-only test read it as a SCALAR: this arm
+            // fell through to the `CreateZExt` below and emitted
+            // `zext [2 x ptr] → i64`, which the IR verifier rejects
+            // ("ZExt only operates on integer", issue #10092). §15.1/§3.2: an
+            // inline array is a VALUE type and stdlib §4.8's `Dictionary<K, V>`
+            // admits any V — so the value slot must hold it the way it holds
+            // every other aggregate V (a record, a nullable value type, a
+            // choice): heap-boxed, one block per value. Reading the SHARED
+            // predicate (rather than a local copy of it) is what keeps this
+            // site and the decoder (`decodeDictValueAt`) and the box freer
+            // (`dictValueBoxFreer`) from drifting apart again.
+            if (dictValueIsBoxedStruct(v->getType())) {
                 // Box the struct into a malloc'd region (size = LLVM alloc size).
                 uint64_t vsz =
                     module_->getDataLayout().getTypeAllocSize(v->getType());
@@ -14447,6 +14465,37 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                                boxValueNeedsStringRetain(valueExpr, valTyR)) {
                         emitChoiceStringFieldRetains_impl(
                             recAddr, valTyR->declaration);
+                    } else if (valTyR &&
+                               valTyR->kind ==
+                                   sema::TypeRef::Kind::InlineArray &&
+                               valTyR->arrayElement &&
+                               inlineArrayElementCarriesString(
+                                   valTyR->arrayElement) &&
+                               !dictValIsOwning &&
+                               boxValueNeedsStringRetain(valueExpr, valTyR)) {
+                        // fix-forward #10092 (rev-m96 FINDING F1, §28.11 /
+                        // §3.2 / §28.9, v0.361): an INLINE-ARRAY V's
+                        // elements are runtime-managed references, and
+                        // §28.11's value slot COPIES the value in — so the
+                        // SLOT owns its own +1 on each element, and the
+                        // box's per-V freer (`boxedInlineArrayValueFreer`)
+                        // drains exactly those. Without this retain two
+                        // boxes over one source share a single +1 and the
+                        // second box's release is a §28.9 over-release
+                        // ("refcount over-release (string) — two releases
+                        // for one reference", rc=134 — MEASURED on the
+                        // review's two-dicts / two-keys probes).
+                        //
+                        // The box IS the array's storage (the array's bytes
+                        // were copied into it), so the walker's address is
+                        // the box — the same shape as the record variant,
+                        // whose box base is T's struct base.
+                        //
+                        // `!dictValIsOwning`: an OWNING dictionary TRANSFERS
+                        // the value (it takes the reference the source had),
+                        // so its slot must not take a second +1 — the same
+                        // exclusion #8278 makes for the string-valued slot.
+                        emitInlineArrayStringRetains_impl(recAddr, valTyR);
                     }
                 }
                 return box;

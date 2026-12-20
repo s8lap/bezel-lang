@@ -1869,7 +1869,32 @@ llvm::Value* Emitter::lowerCollectionIndexerGet(const ast::IndexExpr& ix) {
     llvm::Value* valPtr = builder_.CreateLoad(ptrTy(), tmpSlot);
     // fix #685: any struct-valued type (record, nullable, or e.g. decimal) stored
     // as a heap-boxed void* — load the struct bytes back from the box.
-    if (valLlvm->isStructTy())
+    //
+    // fix #10170 (spec §15.1 / §3.2, stdlib §4.8, §28.11, v0.361): route this
+    // arm through the SHARED predicate `dictValueIsBoxedStruct`
+    // (LlvmBackend_impl.hpp) instead of keeping its OWN `isStructTy()` copy.
+    // The value slot is ONE decision and ONE spelling: the encode side boxes
+    // every AGGREGATE V (`lowerCollectionIndexerSet`'s `encodeValue` and
+    // `LlvmBackend_Calls.cpp`'s `.Add` / `.TryGetValue` encode both read the
+    // shared predicate), and `decodeDictValueAt` (LlvmBackend_Stmts.cpp) reads
+    // it back the same way. An INLINE ARRAY V lowers to the LLVM ARRAY type
+    // `[2 x ptr]`, not to a struct, so this arm's own `isStructTy()` copy sent
+    // it down the SCALAR tail below and the decoder emitted
+    // `trunc i64 -> [2 x ptr]`, which the IR verifier rejects
+    // ("Trunc only produces integer") — `d[k]` on a `Dictionary<int, [2]string>`
+    // did not compile at all, although `d.Add(k, a)` (the store side, #10092)
+    // did. §15.1 makes an inline array a VALUE type and §4.8 admits any V, so
+    // a V that can be STORED must also be READ back.
+    //
+    // The widening ADDS the inline-array V and narrows nothing: the predicate
+    // was `isStructTy()` and is now `isAggregateType()` (a struct OR an
+    // array), so every V this arm used to load from the box it still loads
+    // from the box, byte for byte. §28.11's ownership half is unchanged: the
+    // box holds the +1 on the elements and the reader BORROWS them (the
+    // reader's local is not scope-end-release-eligible — the eligibility gate
+    // registers only a CALL or a COLLECTION LITERAL initializer, and an
+    // index expression is neither), so no matching retain is owed here.
+    if (dictValueIsBoxedStruct(valLlvm))
         return builder_.CreateLoad(valLlvm, valPtr, "ix.rec");
     if (!valLlvm->isPointerTy()) {
         llvm::Value* asI64 = builder_.CreatePtrToInt(valPtr, i64());
@@ -3121,6 +3146,31 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
                            boxValueNeedsStringRetain(valueExpr, valTyR)) {
                     emitChoiceStringFieldRetains_impl(
                         recAddr, valTyR->declaration);
+                } else if (valTyR &&
+                           valTyR->kind == sema::TypeRef::Kind::InlineArray &&
+                           valTyR->arrayElement &&
+                           inlineArrayElementCarriesString(
+                               valTyR->arrayElement) &&
+                           !common::isOwningPrefixedName(recvTy->headName()) &&
+                           boxValueNeedsStringRetain(valueExpr, valTyR)) {
+                    // fix-forward #10092 (rev-m96 FINDING F1, §28.11 / §3.2 /
+                    // §28.9, v0.361): the indexer-SET twin of the `.Add`
+                    // store's inline-array retain (LlvmBackend_Calls.cpp).
+                    // §28.11's value slot COPIES the value in, so the SLOT
+                    // owns its own +1 on each runtime-managed element and the
+                    // box's per-V freer drains exactly those; without the
+                    // retain two boxes over one source share a single +1 and
+                    // the second box's release is a §28.9 over-release
+                    // (rc=134).
+                    //
+                    // The box IS the array's storage (the array's bytes were
+                    // copied into it), so the walker's address is the box.
+                    //
+                    // The OWNING dictionary is excluded: it TRANSFERS the
+                    // value (it takes the reference the source had), so its
+                    // slot must not take a second +1 — the same exclusion
+                    // #8278 makes for the string-valued slot.
+                    emitInlineArrayStringRetains_impl(recAddr, valTyR);
                 }
             }
             return box;

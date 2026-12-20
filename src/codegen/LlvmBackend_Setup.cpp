@@ -42932,6 +42932,54 @@ struct StringEscapeWalker {
         return isValueShapedMethodSymbol(ms, ctx.exprType(*m->target.get()));
     }
 
+    // fix-forward #10092 (§28.11 / §3.2 / §28.9, v0.361): the resolved
+    // type of an expression, read from the sema type map and — when the
+    // expression was never type-resolved — from its binding SYMBOL's
+    // resolved type. The second source is load-bearing: an ASSIGNMENT
+    // TARGET's receiver has no `exprTypes_` entry (the sema resolves a write
+    // position's receiver through the indexer, not through an expression
+    // type), so `ctx.exprType(*ix->target)` answers null there while the
+    // same lookup succeeds for a READ of the same receiver.
+    const sema::TypeRef* valueTypeOf(const ast::Expr* e) {
+        if (!e) return nullptr;
+        if (const sema::TypeRef* t = ctx.exprType(*e)) return t;
+        if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(e))
+            if (auto* sym = ctx.exprSymbol(*id)) {
+                if (auto* ls = dynamic_cast<sema::LocalSymbol*>(sym))
+                    return ls->declType;
+                if (auto* ps = dynamic_cast<sema::ParameterSymbol*>(sym)) {
+                    if (ps->resolvedDeclType) return ps->resolvedDeclType;
+                    if (ps->declType) return ctx.resolvedType(*ps->declType);
+                }
+            }
+        // fix-forward #10092: the LOCAL DECLARATION's type, recorded as the
+        // walk visits the declaration (`localTypes_` below). This is the
+        // third source, and it is the one that answers for an ASSIGNMENT
+        // TARGET's receiver: the sema resolves a write position's receiver
+        // through the indexer without recording an expression type for it, so
+        // neither the type map nor the binding symbol answers there.
+        if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(e)) {
+            auto it = localTypes_.find(id->name);
+            if (it != localTypes_.end()) return it->second;
+        }
+        return nullptr;
+    }
+    // fix-forward #10092: is this expression's value an INLINE ARRAY
+    // (§3.2: an inline array is a VALUE type)? The inline-array
+    // relaxations below are gated on it, so the record / choice walks that
+    // share this walker keep their verdicts.
+    bool isInlineArrayValue(const ast::Expr* e) {
+        const sema::TypeRef* t = valueTypeOf(e);
+        return t && t->kind == sema::TypeRef::Kind::InlineArray &&
+               !t->nullable;
+    }
+
+    // fix-forward #10092: the types of the LOCAL DECLARATIONS the walk has
+    // visited, keyed by name. The walk visits a declaration before any later
+    // statement that mentions it, so a receiver's type is available by the
+    // time an assignment that uses it is walked.
+    std::unordered_map<std::string_view, const sema::TypeRef*> localTypes_;
+
     bool isTargetIdent(const ast::Expr* e) {
         if (outVarIntroSite && static_cast<const void*>(e) == outVarIntroSite)
             return false;
@@ -43952,6 +44000,46 @@ struct StringEscapeWalker {
                 }
             }
         }
+        // fix-forward #10092 (rev-m96 FINDING F1, §28.11 / §3.2 / §28.9,
+        // v0.361): a copy of an INLINE ARRAY into a built-in Dictionary's
+        // VALUE slot is a COPY-IN, not a hand-off of the source's reference:
+        // §28.11's value-slot row says the slot "copies the value in", and
+        // the store RETAINS each runtime-managed element into the box (the
+        // box's per-V freer drains exactly those +1s). So the SOURCE keeps
+        // its own +1 and its own scope-end release — the copy is not an
+        // ESCAPE of the source.
+        //
+        // WITHOUT this relaxation the #4296 escape walk taints the source
+        // local (`d.Add(k, a)` is a call argument), its scope-end release is
+        // suppressed, and the source's +1 has no discharge point — the leak
+        // the review measured on the two-dicts / two-keys shapes (the box
+        // held ONE +1 that two boxes shared, and the second box's release
+        // was a §28.9 over-release: "refcount over-release (string) — two
+        // releases for one reference", rc=134).
+        //
+        // Gated on inlineArrayReleaseMode — the walk that tracks an INLINE
+        // ARRAY local's own scope-end release (the #4296 collector). Every
+        // other reuse of this walker (string / record / choice /
+        // dict-materializer / grouping / borrowing-Array) leaves it false and
+        // keeps its conservative ESCAPE.
+        //
+        // The admitted VALUE position is argument index 1 of Add / TryAdd
+        // (the KEY is index 0, already covered for string keys by #3886's
+        // `dictMethodStrKeySafe`). GetOrAdd is NOT admitted: stdlib §4.8's
+        // `GetOrAdd(key, factory)` takes a FACTORY, not a value.
+        bool dictValueSlotCopySafe = false;
+        if (inlineArrayReleaseMode && callee) {
+            if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(callee)) {
+                if (ma->target &&
+                    (ma->member == "Add" || ma->member == "Set" ||
+                     ma->member == "TryAdd")) {
+                    if (const sema::TypeRef* rt = valueTypeOf(ma->target.get()))
+                        if (isBuiltinDictionaryTypeRef(rt) &&
+                            rt->headName() != "OwningDictionary")
+                            dictValueSlotCopySafe = true;
+                }
+            }
+        }
         // fix #9912 (§14.1 / §28.9 / §27.5, v0.361): a scalar-result generic
         // callee is admitted (plainBorrowAnalysisCallee) for a concrete
         // `string` formal only; a `T` formal's store discipline is not
@@ -44417,6 +44505,33 @@ struct StringEscapeWalker {
                 isBuiltinReaderCollectionArg(callee, i, a.value.get(), ctx)) {
                 safeArg = true;
             }
+            // fix-forward #10092 (rev-m96 FINDING F1, §28.11 / §3.2 / §28.9,
+            // v0.361): the VALUE position of a built-in Dictionary's Add /
+            // TryAdd (argument index 1) COPIES the value in — §28.11's
+            // value-slot row — and the store RETAINS each runtime-managed
+            // element of an inline-array V into the box, so the SOURCE keeps
+            // its own +1 and its own scope-end release. The copy is therefore
+            // NOT an escape of the source: the tracked inline-array local
+            // stays scope-end-release eligible.
+            //
+            // MEASURED before this relaxation (the review's probes, 200
+            // iterations each): the source local's release was suppressed, so
+            // the +1 the box inherited had no discharge point left when the
+            // SAME array was stored twice (`d1.Add(k, a); d2.Add(k, a);` and
+            // `d.Add(1, a); d.Add(2, a);`) — two boxes over one +1, and the
+            // second box's release aborted the program with "refcount
+            // over-release (string) — two releases for one reference" (rc=134).
+            //
+            // Gated on inlineArrayReleaseMode (the #4296 inline-array walk
+            // only), on the argument's value being an INLINE ARRAY (§3.2 —
+            // so the record / choice walks that share this walker keep their
+            // verdicts), and on the plain argument shape, exactly like the
+            // #3872 / #3886 dictionary-key relaxations above.
+            if (!safeArg && dictValueSlotCopySafe && i == 1 &&
+                a.modifier.empty() && a.name.empty() && !a.isDiscard &&
+                isTargetIdent(a.value.get()) &&
+                isInlineArrayValue(a.value.get()))
+                safeArg = true;
             // fix #2222 residue: a string local passed in a plain
             // (no-modifier, no-name) parameter position of an EXTERN
             // (FFI) callee is a CALL-BOUNDED borrow — the C side does
@@ -46435,6 +46550,27 @@ struct StringEscapeWalker {
     void stmt(const ast::Stmt* s) {
         if (!s || escaped) return;
         if (auto* ld = dynamic_cast<const ast::LocalDecl*>(s)) {
+            // fix-forward #10092 (§28.11 / §3.2 / §28.9, v0.361): record
+            // this local's type as the walk passes its declaration, so a
+            // LATER statement that uses the local as a receiver can read it
+            // (`valueTypeOf`). The sema does not record an expression type
+            // for a receiver in a WRITE position, so this is the only source
+            // there — see `valueTypeOf`'s comment.
+            {
+                const sema::TypeRef* lt = nullptr;
+                if (ld->type) lt = ctx.resolvedType(*ld->type);
+                if (!lt && ld->initializer)
+                    lt = ctx.exprType(*ld->initializer);
+                if (!lt && ld->initializer)
+                    if (auto* id2 =
+                                dynamic_cast<const ast::IdentifierExpr*>(
+                                    ld->initializer.get()))
+                        if (auto* sym2 = ctx.exprSymbol(*id2))
+                            if (auto* ls2 = dynamic_cast<sema::LocalSymbol*>(
+                                    sym2))
+                                lt = ls2->declType;
+                if (lt) localTypes_[ld->name] = lt;
+            }
             // fix-forward #8162 (stdlib §3.3, v0.355): the DERIVED-SPAN
             // BINDING shape — `var d := sp.Slice(1, 3);`, a local declaration
             // whose initializer DERIVES a new span from the TRACKED span.
@@ -47289,6 +47425,68 @@ struct StringEscapeWalker {
                     expr(as->value.get(), /*safeRead=*/true);
                     return;
                 }
+            }
+            // fix-forward #10092 (rev-m96 FINDING F1, §28.11 / §3.2 /
+            // §28.9, v0.361): the INLINE-ARRAY-V twin of #8278's
+            // `builtinDictStrIdxSet` below — `d[k] := a;` on a built-in
+            // borrowing `Dictionary<K, [N]T>`.
+            //
+            // WHY THE WALKER MUST KNOW. The indexer-set lowering
+            // (LlvmBackend_Assign.cpp's `lowerCollectionIndexerSet`)
+            // RETAINS each runtime-managed element of an inline-array V
+            // into the box before the store — the same "the container takes
+            // its own +1, the source keeps its own" fact #8278 established
+            // for the string-valued slot — so the SOURCE local's own +1
+            // stays in its slot and its scope-end release must fire. Before
+            // this arm the store was a conservative ESCAPE: the source local
+            // lost its scope-end release, its +1 was orphaned, and (with two
+            // boxes over one source) the second box's release was a §28.9
+            // over-release — the review's measured rc=134.
+            //
+            // The OWNING dictionary is excluded for the same reason #8278
+            // excludes it: it TRANSFERS the value (it takes the reference
+            // the source had), so the source's own release must NOT fire.
+            //
+            // Gated on inlineArrayReleaseMode (the #4296 inline-array walk
+            // only) and on `!inLambda` (a store inside a lambda body
+            // outlives the producing scope — the env holds the captured
+            // value — the same `inLambda` clause #8278 uses). It sits
+            // OUTSIDE the `stringReleaseMode` block below, because the
+            // inline-array walk is not the string-release walk: the
+            // string-valued slot's arm is gated on that mode, and this one
+            // on the inline-array one.
+            bool builtinDictInlineArrayIdxSet = false;
+            if (inlineArrayReleaseMode && !inLambda) {
+                if (auto* ix = dynamic_cast<const ast::IndexExpr*>(
+                        as->target.get())) {
+                    if (ix->target) {
+                        // The receiver's type comes from `valueTypeOf`, not
+                        // from `ctx.exprType` alone: an ASSIGNMENT TARGET's
+                        // receiver has no `exprTypes_` entry (the sema
+                        // resolves a write position's receiver through the
+                        // indexer), so the type map answers null here while
+                        // the same lookup succeeds for a READ of the same
+                        // receiver.
+                        if (const sema::TypeRef* rt =
+                                valueTypeOf(ix->target.get())) {
+                            const sema::TypeRef* vt =
+                                rt->genericArgs.size() > 1
+                                    ? rt->genericArgs[1] : nullptr;
+                            builtinDictInlineArrayIdxSet =
+                                isBuiltinDictionaryTypeRef(rt) &&
+                                rt->headName() != "OwningDictionary" &&
+                                vt &&
+                                vt->kind ==
+                                    sema::TypeRef::Kind::InlineArray &&
+                                isInlineArrayValue(as->value.get());
+                        }
+                    }
+                }
+            }
+            if (builtinDictInlineArrayIdxSet) {
+                expr(as->target.get(), /*safeRead=*/false);
+                expr(as->value.get(), /*safeRead=*/true);
+                return;
             }
             // fix #2505 / fix #2535 (§23.3/§28.9/§11, v0.236): a bare-
             // identifier (or safe-sub-positioned) RHS of a property-SET on a

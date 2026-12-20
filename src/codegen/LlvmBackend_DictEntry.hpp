@@ -203,8 +203,14 @@ inline llvm::Value* Emitter::emitDictEntryMatch(llvm::Value* recv,
     // Decode the stored void* into the value's own representation — the same
     // decode TryGetValue/GetOrNull perform (issue D4 / #685: an aggregate V is
     // heap-boxed and the bytes are loaded back).
+    // fix #10092 (spec §15.1 / §3.2, stdlib §4.8, v0.361): the "is this V a
+    // boxed aggregate" test is the SHARED predicate `dictValueIsBoxedStruct`
+    // (LlvmBackend_impl.hpp), not this arm's own `isStructTy()` copy — an
+    // INLINE ARRAY V lowers to the LLVM ARRAY type `[2 x ptr]`, so the
+    // struct-only test sent it down the scalar arm and this decode tried to
+    // `trunc` an i64 into an array type ("Trunc only produces integer").
     llvm::Value* dv;
-    if (valLlvm->isStructTy()) {
+    if (dictValueIsBoxedStruct(valLlvm)) {
         dv = builder_.CreateLoad(valLlvm, valPtr, "de.rec");
     } else if (!valLlvm->isPointerTy()) {
         llvm::Value* asI64 = builder_.CreatePtrToInt(valPtr, i64());
