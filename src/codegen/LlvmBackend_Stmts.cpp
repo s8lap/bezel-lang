@@ -16359,6 +16359,85 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
     }
     const bool mcSwitch = !mcArmSyms.empty() || mcChecked;
 
+    // fix #10032 (spec §14.1, §14.2, §29.2, stdlib §5, v0.363): the EXACT
+    // enumerator class -- the one `GetEnumerator` DECLARES (`owned Mid`) --
+    // can be a NON-GENERIC class over a GENERIC ancestor (`Mid: AbsG<long>`),
+    // whose parameters the base clause CLOSES (§14.1). The `MoveNext` /
+    // `Current` it INHERITS then run at those bindings, not at the ERASED
+    // template (`T -> i32`): the erased body GEPs the ERASED layout's
+    // offsets, so on the specialized object the erased `Current` read the
+    // PADDING before `_t` and the erased `MoveNext` wrote its counter over
+    // the low half of `_t` (MEASURED: the element read as `0`, exit 0, no
+    // diagnostic).
+    //
+    // The CHECKED set's arms already read the closed bindings
+    // (`enumeratorGenericArmFns`, #9907 / #10005 / #10076); the EXACT class
+    // had no such reader, and `emitMethodCall` cannot supply one: it has no
+    // receiver type, so it cannot know what `Mid` closes, and with an EMPTY
+    // `genericSubst_` it takes the ERASED template (the CG-generic
+    // specialisation is gated on a live substitution, Calls2.cpp ~L30418).
+    //
+    // A DISPATCHED member (`virtual` / `abstract` / `override`) keeps the
+    // object's own vtable slot: the slot is the class's dispatch point, and
+    // reading the ancestor's body here would run it over a subclass's
+    // object. (The slot's own content -- the ancestor's ERASED member -- is a
+    // separate defect; see the handback.)
+    auto closedAncestorMemberFn = [&](const sema::TypeSymbol* cls,
+                                      sema::MethodSymbol* ms) -> llvm::Function* {
+        if (!cls || !ms || !ms->parent || ms->parent->genericParams.empty())
+            return nullptr;
+        // A GENERIC class's own parameters are not closed by its base
+        // clause, so nothing can be proved for it here.
+        if (!cls->genericParams.empty()) return nullptr;
+        if (vtableSlot_.count(ms)) return nullptr;  // dispatched: keep the slot
+        std::unordered_map<std::string_view, llvm::Type*> ll;
+        std::unordered_map<std::string_view, const sema::TypeRef*> sm;
+        CallableInfo ci;
+        if (!accessorAncestorGenericSubst(cls, ll, sm, ms->parent))
+            return nullptr;
+        if (!callableInfo(ms, ci)) return nullptr;
+        auto savedLl = genericSubst_;
+        auto savedSm = genericSubstSemaTy_;
+        genericSubst_ = ll;
+        genericSubstSemaTy_ = sm;
+        llvm::Function* f = buildSpecializedMethodFn(ms, ci, {ptrTy()});
+        genericSubst_ = std::move(savedLl);
+        genericSubstSemaTy_ = std::move(savedSm);
+        return f;
+    };
+    // The EXACT class's closed bindings -- null when the class closes no
+    // generic ancestor, when the member is dispatched, or when the class is
+    // imported (its body cannot be rebuilt importer-side).
+    llvm::Function* exactMoveNext = nullptr;
+    llvm::Function* exactCurrent = nullptr;
+    llvm::Function* exactCurrentProp = nullptr;
+    if (!mcSwitch && enumTs && !ctx_.isImported(enumTs)) {
+        exactMoveNext = closedAncestorMemberFn(enumTs, moveNextSym);
+        exactCurrent = closedAncestorMemberFn(enumTs, currentSym);
+        // The PROPERTY spelling of `Current` (`public property Current: T` on
+        // the generic ancestor) -- the same closed bindings, through the
+        // accessor's own specialisation tag (#2928), so the getter body is
+        // lowered against the SPECIALIZED layout.
+        if (!currentSym && currentPropSym &&
+            currentPropSym->parent &&
+            !currentPropSym->parent->genericParams.empty() &&
+            !propGetSlot_.count(currentPropSym) && propertyDeclOf(currentPropSym)) {
+            std::unordered_map<std::string_view, llvm::Type*> ll;
+            std::unordered_map<std::string_view, const sema::TypeRef*> sm;
+            if (accessorAncestorGenericSubst(enumTs, ll, sm,
+                                             currentPropSym->parent)) {
+                auto savedLl = genericSubst_;
+                auto savedSm = genericSubstSemaTy_;
+                genericSubst_ = ll;
+                genericSubstSemaTy_ = sm;
+                exactCurrentProp = buildSpecializedAccessorFn(
+                    currentPropSym->parent, currentPropSym, /*isSet=*/false);
+                genericSubst_ = std::move(savedLl);
+                genericSubstSemaTy_ = std::move(savedSm);
+            }
+        }
+    }
+
     // fix #9838 (spec §14.1, §29.2, stdlib §4.12, v0.360): a for-in over a
     // user generic `Gen<string>: IEnumerable<string>` drives `GetEnumerator`,
     // and the enumerator class's `MoveNext` / `Current`, AT the source's
@@ -16791,6 +16870,17 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
     if (gsSourceSet && !mcGenCurrentFns.empty() &&
         !mcGenCurrentFns[0]->getReturnType()->isVoidTy())
         elemTy = mcGenCurrentFns[0]->getReturnType();
+    // fix #10032 (spec §14.1, §14.2, §29.2, v0.363): the EXACT enumerator
+    // class's CLOSED bindings give the element type (the specialized
+    // `Current`'s own return type), not the erased template's `i32`
+    // placeholder -- the loop variable's slot was an `i32` while the element
+    // was a `long`, so the read was truncated even where it was not zero.
+    if (exactCurrent && !exactCurrent->getReturnType()->isVoidTy())
+        elemTy = exactCurrent->getReturnType();
+    // ... and the PROPERTY spelling of `Current` reads its element type the
+    // same way.
+    if (exactCurrentProp && !exactCurrentProp->getReturnType()->isVoidTy())
+        elemTy = exactCurrentProp->getReturnType();
 
     // Loop variable slot — the body sees `x` here.
     auto* varSlot = entryAlloca(elemTy);
@@ -16922,10 +17012,16 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
         // fix #9858: with several candidate classes, the MoveNext of the class
         // the object IS (one block per candidate, the first as the default).
         std::vector<std::pair<llvm::Value*, llvm::BasicBlock*>> directIn;
-        auto emitDirectMoveNext = [&](sema::MethodSymbol* mn) {
+        auto emitDirectMoveNext = [&](sema::MethodSymbol* mn,
+                                       llvm::Function* spec = nullptr) {
             std::vector<llvm::Value*> mnArgs2 = {enumObj};
             llvm::Value* directMoved = nullptr;
-            if (specMoveNext) {  // fix #9838: at the source's instantiation
+            if (spec) {
+                // fix #10032: the EXACT enumerator class's closed bindings.
+                directMoved = builder_.CreateCall(
+                    spec->getFunctionType(), spec, mnArgs2);
+                emitPendingCheck();
+            } else if (specMoveNext) {  // fix #9838: at the source's instantiation
                 directMoved = builder_.CreateCall(
                     specMoveNext->getFunctionType(), specMoveNext, mnArgs2);
                 emitPendingCheck();
@@ -16943,7 +17039,7 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
             builder_.CreateBr(mergeBB);
         };
         if (!mcSwitch) {
-            emitDirectMoveNext(moveNextSym);
+            emitDirectMoveNext(moveNextSym, exactMoveNext);
         } else {
             std::vector<llvm::BasicBlock*> armBBs, rootBBs, genBBs;
             for (std::size_t i = 0; i < mcArmSyms.size(); ++i)
@@ -17004,7 +17100,13 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
         moved = movedPhi;
     } else {
         std::vector<llvm::Value*> mnArgs = {enumObj};
-        if (specMoveNext) {  // fix #9838: at the source's instantiation
+        if (exactMoveNext) {
+            // fix #10032: the EXACT enumerator class's closed bindings.
+            moved = builder_.CreateCall(exactMoveNext->getFunctionType(),
+                                        exactMoveNext, mnArgs);
+            emitPendingCheck();
+            if (moved->getType() != i1()) moved = builder_.CreateTrunc(moved, i1());
+        } else if (specMoveNext) {  // fix #9838: at the source's instantiation
             moved = builder_.CreateCall(specMoveNext->getFunctionType(),
                                         specMoveNext, mnArgs);
             emitPendingCheck();
@@ -17030,7 +17132,17 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
         // that still takes it.
         auto emitDirectCurrent = [&](llvm::Value* enumObj2) -> llvm::Value* {
         llvm::Value* curVal = nullptr;
-        if (specCurrent) {
+        if (exactCurrent) {
+            // fix #10032: the EXACT enumerator class's closed bindings.
+            curVal = builder_.CreateCall(exactCurrent->getFunctionType(),
+                                         exactCurrent, {enumObj2});
+            emitPendingCheck();
+        } else if (exactCurrentProp) {
+            // fix #10032: the PROPERTY spelling, at the same closed bindings.
+            curVal = builder_.CreateCall(exactCurrentProp->getFunctionType(),
+                                         exactCurrentProp, {enumObj2});
+            emitPendingCheck();
+        } else if (specCurrent) {
             // fix #9838: `Current` at the source's instantiation.
             curVal = builder_.CreateCall(specCurrent->getFunctionType(),
                                          specCurrent, {enumObj2});
