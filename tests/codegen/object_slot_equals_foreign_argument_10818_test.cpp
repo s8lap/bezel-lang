@@ -72,6 +72,50 @@ std::string countingProg(const std::string& setup,
     return s;
 }
 
+// fix-forward #10818 (§8.3, v0.363): the same shape, but the class that
+// DECLARES the own-typed `Equals` is GENERIC (`Base<T>`) and the receiver is
+// a NON-generic class deriving from a concrete instantiation of it
+// (`Derived: Base<int>`). §8.3's rule is unchanged — the slot's argument must
+// be an instance of the DECLARING class, at THAT instantiation — but the
+// receiver is not a monomorphization itself, so the declaring class's
+// descriptor is resolved from the receiver's own chain (the `Base<int>` the
+// chain carries), not from an active substitution.
+const char* kGenericBaseClasses =
+    "module M;\n"
+    "public class Base<T>\n"
+    "  public constructor(x: T) X := x; end constructor;\n"
+    "  public property X: T;\n"
+    "  public method Equals(other: Base<T>): bool return true; end Equals;\n"
+    "  public override method GetHashCode(): int return 1; end GetHashCode;\n"
+    "end Base;\n"
+    "public class Derived: Base<int>\n"
+    "  public constructor(x: int) base(x); end constructor;\n"
+    "end Derived;\n"
+    "public class Other\n"
+    "  public constructor(x: int) X := x; end constructor;\n"
+    "  public property X: int;\n"
+    "end Other;\n";
+
+// The counting program of `countingProg`, over the generic-base classes.
+std::string genericBaseCountingProg(const std::string& setup,
+                                     const std::vector<std::string>& checks) {
+    std::string s = std::string(kGenericBaseClasses) +
+                    "public class Program\n"
+                    "  public static method Main(): int\n";
+    for (std::size_t i = 0; i < checks.size(); ++i)
+        s += "    var n" + std::to_string(i) + " := 0;\n";
+    s += "    for var j in 0..<200 do\n" + setup;
+    for (std::size_t i = 0; i < checks.size(); ++i)
+        s += "      n" + std::to_string(i) + " := n" + std::to_string(i) +
+             " + (if " + checks[i] + " then 1 else 0);\n";
+    s += "    end for;\n    Console.WriteLine(";
+    for (std::size_t i = 0; i < checks.size(); ++i)
+        s += std::string(i ? " + \" \" + " : "") + "n" + std::to_string(i) +
+             ".ToString()";
+    s += ");\n    return 0;\n  end Main;\nend Program;\n";
+    return s;
+}
+
 }  // namespace
 
 // #10818 / §8.3: through the slot an argument that is not a `C` compares
@@ -103,4 +147,32 @@ BEZEL_TEST(object_slot_equals_foreign_argument_8_3_10818,
     BEZEL_EXPECT_TRUE(r.ran);
     BEZEL_EXPECT_EQ(r.exitCode, 0);
     BEZEL_EXPECT_EQ(r.stdoutText, std::string("0\n"));
+}
+
+// fix-forward #10818 / §8.3: the same rule where the class that DECLARES the
+// own-typed `Equals` is GENERIC and the receiver is a NON-generic class
+// deriving from a concrete instantiation of it (`class Derived: Base<int>`).
+// The declaring class's descriptor is then the `Base<int>` the receiver's own
+// chain carries (the §2.8.3 rule-4 runtime identity of THAT instantiation),
+// not one resolved from an active substitution — the receiver is not a
+// monomorphization.
+//
+// The pre-fix-forward thunk named no descriptor at all for this shape, so the
+// slot's argument reached the own-typed body raw: the counters read
+// "200 200 200 200" (the foreign object, the SIBLING instantiation
+// `Base<string>` and `null` all ran the body). §8.3 makes the three of them
+// unequal without the body running, and the `Base<int>` argument still
+// reaches it (it IS an instance of the declaring class — §12.7).
+BEZEL_TEST(object_slot_equals_foreign_argument_8_3_10818,
+           class_object_equals_foreign_argument_at_a_generic_base_is_unequal) {
+    JitResult r = runAotChecked(genericBaseCountingProg(
+        "      var o: Object := new Derived(1);\n"
+        "      var foreign: Object := new Other(1);\n"
+        "      var same: Object := new Base<int>(1);\n"
+        "      var sibling: Object := new Base<string>(\"a\");\n",
+        {"o.Equals(foreign)", "o.Equals(same)", "o.Equals(sibling)",
+         "o.Equals(null)"}));
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, std::string("0 200 0 0\n"));
 }

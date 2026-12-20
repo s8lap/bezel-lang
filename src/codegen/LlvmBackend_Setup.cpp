@@ -84939,9 +84939,10 @@ sema::MethodSymbol* Emitter::classSlotEqualsImpl(
 //   * a GENERIC declaring class — the PER-MONOMORPHIZATION descriptor
 //     (#1843), which the shared entry does NOT name: a generic class's
 //     instances carry `td$<C>$<args>`, and the shared `td$<C>` is in no
-//     instantiation's chain. It resolves only where the instantiation is
-//     known — the specialized vtable's thunk, minted under the active
-//     substitution.
+//     instantiation's chain. It resolves where the instantiation is known:
+//     the specialized vtable's thunk, minted under the active substitution
+//     (the declaring class IS the receiver's own class), or the receiver's
+//     own chain (a generic declaring class ABOVE it — fix-forward #10818).
 llvm::GlobalVariable* Emitter::classEqualsArgumentDescriptor(
         sema::MethodSymbol* userEq, const sema::TypeSymbol* recvClass) {
     if (!userEq || !userEq->parent || userEq->params.size() != 1) return nullptr;
@@ -84962,15 +84963,16 @@ llvm::GlobalVariable* Emitter::classEqualsArgumentDescriptor(
         auto dit = descArray_.find(declCls);
         return dit != descArray_.end() ? dit->second : nullptr;
     }
-    // A GENERIC declaring class. The per-monomorphization descriptor resolves
-    // only under the ACTIVE substitution — the one the specialized vtable's
-    // thunk is minted under (the instantiation's own arguments). Without it
-    // (the shared template thunk) no descriptor is named and no test is
-    // made: naming the SHARED descriptor would answer "not an instance" for
-    // every argument, which is the wrong answer in the "unequal" direction.
-    if (genericSubstSemaTy_.empty()) return nullptr;
+    // A GENERIC declaring class.
     if (declCls == recvClass) {
-        // The declaring class IS the receiver's class: its own arguments.
+        // The declaring class IS the receiver's class: its own arguments. They
+        // resolve only under the ACTIVE substitution — the one the specialized
+        // vtable's thunk is minted under (the instantiation's own arguments).
+        // Without it (the shared template thunk) no descriptor is named and no
+        // test is made: naming the SHARED descriptor would answer "not an
+        // instance" for every argument, which is the wrong answer in the
+        // "unequal" direction.
+        if (genericSubstSemaTy_.empty()) return nullptr;
         sema::TypeRef rt;
         rt.kind = sema::TypeRef::Kind::Named;
         rt.declaration = const_cast<sema::TypeSymbol*>(declCls);
@@ -84984,6 +84986,21 @@ llvm::GlobalVariable* Emitter::classEqualsArgumentDescriptor(
     // A GENERIC declaring class ABOVE the receiver's class: the concrete
     // instantiation of it that the receiver's own chain carries (#1939's walk,
     // which substitutes the receiver's arguments through the base chain).
+    //
+    // fix-forward #10818 (§8.3, v0.363): the walk needs NO active
+    // substitution of its own — it reads the CONCRETE instantiation the
+    // receiver's chain already carries (`class Derived: Base<int>` reaches
+    // `Base<int>`), and #1939 leg 3 appends that very instantiation's
+    // per-monomorphization descriptor to the receiver's descriptor chain (the
+    // chain builder calls `instanceDescriptorFor` with the same arguments, so
+    // the global named here IS the one the chain carries). The guard that
+    // stood here (`if (genericSubstSemaTy_.empty()) return nullptr;`) fired
+    // for EVERY receiver that is not itself a monomorphization — a
+    // non-generic class deriving from a generic instantiation above all — and
+    // so the slot's §8.3 test was never made for them: a foreign argument
+    // still reached the own-typed body. The guard now sits in the branch that
+    // genuinely needs the substitution (the declaring class IS the receiver's
+    // own class, whose arguments are the ACTIVE ones).
     for (const auto& [bsym, bargs] :
             collectConcreteGenericBaseInsts(recvClass, &genericSubstSemaTy_))
         if (bsym == declCls)
