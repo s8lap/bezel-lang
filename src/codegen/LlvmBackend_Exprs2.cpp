@@ -8900,7 +8900,7 @@ llvm::Value* Emitter::lowerWith(const ast::WithExpr& we) {
                         dynamic_cast<const ast::CallExpr*>(a.value.get()))
                 if (const ast::Expr* fwd =
                             closureIdentityCallForwardedArg(ctx_, *c))
-                    bareTCallBorrow = protoValueIsPlusOne(*fwd);
+                    bareTCallBorrow = fnOwnedRvalues_.count(fwd) != 0;
         if (bareTCallBorrow) (void)forward(managedFnValue(v));
         // fix #5978 (§8.1 / §9.5, v0.338): the positional-field conversion of
         // `lowerNew`, at the `with` spelling of the same store.

@@ -49433,7 +49433,8 @@ bool Emitter::isUserMethodClosureReturnCall(const ast::Expr* init) const {
     // 200 iterations).
     //
     // THE ONE QUESTION, IN ONE PLACE (the +1 convention of the call result —
-    // `protoValueIsPlusOne` reads THIS predicate in raw mode, so the caller
+    // the call arm's declaration, `declareCallFnResult`, reads THIS predicate
+    // in raw mode, so the caller
     // that owns the minted copy and the callee that minted it read the SAME
     // answer): does the CALLEE mint the copy at its return site? It does when
     // its DECLARED result is a bare type parameter (pre-substitution keying,

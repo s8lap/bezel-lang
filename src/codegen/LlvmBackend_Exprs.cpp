@@ -662,8 +662,15 @@ llvm::Value* Emitter::lowerExpr(const ast::Expr& e) {
     // #9543 step P0.4 (design note 3.1): the result register is cleared
     // before the arm runs and read once after it; see `declared_`.
     declared_.reset();
-    if (isNullCondChain(e))
+    if (isNullCondChain(e)) {
         v = lowerNullCondChain(e);
+        // #9543 step F1: the chain's value is its continuation's, joined
+        // with null; it is declared as the continuation would be.
+        if (auto* c = dynamic_cast<const ast::CallExpr*>(&e))
+            v = declareCallFnResult(*c, v);
+        else
+            v = declareMemberFnRead(e, v);
+    }
     else if (isNullCondRangeMember(e)) {
         // fix #10844 (§7.5 / §16.3 / stdlib §9.8, v0.363): the `?.` MEMBER
         // read over a nullable `Range<T>?` — `r?.Start` / `r?.End` / ...
@@ -790,10 +797,22 @@ llvm::Value* Emitter::lowerExpr(const ast::Expr& e) {
         BoundMemberOnConcreteClass boundMember(
             ctx_, boundTarget, boundConcrete, boundCallee, boundImpl);
         v = lowerExprInner(e);
+        // #9543 step F1: every arm of `lowerExprInner` returns through
+        // here; a call and a member read (a method reference, a property
+        // read) that no inner producer declared declare their function value
+        // by their family's rule.
+        if (auto* c = dynamic_cast<const ast::CallExpr*>(&e))
+            v = declareCallFnResult(*c, v);
+        else
+            v = declareMemberFnRead(e, v);
     }
+    // #9543 step F1: a function value's declaration is read at the K8 temp
+    // below, where its cleanup has always been pushed.
+    std::optional<DeclaredResult> fnDecl;
     {
         std::optional<DeclaredResult> decl = std::exchange(declared_, std::nullopt);
         if (decl && decl->v != v) decl.reset();
+        if (decl && decl->kind == RcKind::Closure) fnDecl = decl;
         // Design note 3.2: inside a legacy consumer of the kind the raw
         // pointer is handed over; elsewhere a declared Owned result is parked
         // on a cleanup, and `lowerManaged` reads the result from here.
@@ -803,7 +822,7 @@ llvm::Value* Emitter::lowerExpr(const ast::Expr& e) {
                 if (g.depth + 1 == fullExprDepth_ && g.kind == decl->kind)
                     legacy = true;
         lastManaged_.reset();
-        if (decl && !legacy) {
+        if (decl && !legacy && decl->kind != RcKind::Closure) {
             if (decl->own == Ownership::Owned)
                 lastManaged_ = ManagedValue::owned(v, decl->kind,
                                                    pushCleanup(v, decl->kind));
@@ -901,14 +920,30 @@ llvm::Value* Emitter::lowerExpr(const ast::Expr& e) {
     }
     // #9543: a +1 function-value rvalue becomes a statement-scoped
     // temporary; any slot that keeps it retains (the producer predicates now
-    // answer false, so every consumer takes its borrow branch).
+    // answer false, so every consumer takes its borrow branch). Step F1
+    // (design note 3.1): the producer's DECLARATION decides it; nothing is
+    // asked of the expression here.
     // narrow #10762: a P1-Owned function-value read is the same temp, holding
     // the reference it takes here (a fresh load, never a parked temp, so a
     // plain retain), which the cleanup below then owns.
     if (p1OwnedFnRead) emitRetainValue(v, RcKind::Closure, ctx_.exprType(e));
-    if (protoUniformFn() && v && v->getType()->isPointerTy() &&
-        (protoValueIsPlusOne(e) || v == freshFnJoin_ || p1OwnedFnRead))
-        (void)pushCleanup(v, RcKind::Closure);
+    if (censusPath_) noteFnValueCensus(e, v, fnDecl, p1OwnedFnRead);
+    // A declared +1 is parked when the value's static type is a function
+    // type (under the active substitution): a reference whose type sema left
+    // unset (a bare method reference, #9170) is not parked here, as before.
+    const sema::TypeRef* fnStaticTy = ctx_.exprType(e);
+    const bool fnTyped = protoFnType(fnStaticTy) ||
+                         protoFnType(resolveTypeParamRef(fnStaticTy));
+    const bool fnOwned = protoUniformFn() && v && v->getType()->isPointerTy() &&
+                         ((fnDecl && fnDecl->own == Ownership::Owned && fnTyped) ||
+                          v == freshFnJoin_ || p1OwnedFnRead);
+    if (fnOwned) (void)pushCleanup(v, RcKind::Closure);
+    // The register's answer for `e`, for a consumer that asks after the
+    // value was consumed (the `with` store of a forwarded argument).
+    if (fnOwned && fnDecl && fnDecl->own == Ownership::Owned)
+        fnOwnedRvalues_.insert(&e);
+    else if (!fnOwnedRvalues_.empty())
+        fnOwnedRvalues_.erase(&e);
     if (v && v == freshFnJoin_) freshFnJoin_ = nullptr;
     // fix #5978: `e` sits where an `Object` is expected (see `fnAtObject_`).
     // After the stamp above, which names the cell base.
@@ -1087,6 +1122,102 @@ void Emitter::noteOwnershipCensus(const ast::Expr& e, llvm::Value* v,
                      module_->getSourceFileName().c_str(),
                      unsigned(e.span.begin.line), unsigned(e.span.begin.column));
     }
+}
+
+// #9543 step F1 (design note 3.1): a CALL's function-value result is
+// declared by the call arm, from the callee's return convention (§28.9,
+// v0.363: every return holds +1; a bare-`T` return at a function
+// substitution is a borrow unless the callee mints it, §28.3 caller-side
+// clause 1). A declaration an inner producer already made for the same
+// value stands (a thunk or getter cell the call arm handed back).
+llvm::Value* Emitter::declareCallFnResult(const ast::CallExpr& call,
+                                          llvm::Value* v) {
+    if (!v || !v->getType()->isPointerTy()) return v;
+    if (declared_ && declared_->v == v) return v;
+    const sema::TypeRef* t = ctx_.exprType(call);
+    if (!protoFnType(t) && !protoFnType(resolveTypeParamRef(t))) return v;
+    bool plusOne = false;
+    {
+        ProtoRaw raw(this);
+        plusOne = isPlusOneClosureProducer(&call) ||
+                  isUserMethodClosureReturnCall(&call) ||
+                  isLambdaClosureReturnCall(&call) ||
+                  isChainClosureReturnCall(&call);
+    }
+    // invoking a function-typed FIELD / property / element whose result is a
+    // function: the invoked closure's return holds +1 (#9554)
+    if (!plusOne && call.callee &&
+        !dynamic_cast<sema::MethodSymbol*>(ctx_.exprSymbol(*call.callee))) {
+        const sema::TypeRef* ct = ctx_.exprType(*call.callee);
+        plusOne = ct && ct->kind == sema::TypeRef::Kind::Function &&
+                  protoFnType(ct->funcReturn);
+    }
+    return plusOne ? ownedResult(v, RcKind::Closure)
+                   : borrowedResult(v, RcKind::Closure);
+}
+
+// #9543 step F1 (design note 3.1, rule P2 of 2.5): a MEMBER or name read's
+// function value. A method reference (every formation: a user method, an
+// `Object` / primitive / built-in-list / dispose member, `?.`) is a fresh
+// cell, and a getter that mints the reader's reference (an out-of-line
+// block getter, an inlined expression getter whose body is a producer,
+// `propertyReadMintsClosureRef`) hands it over: both Owned. Any other read
+// (a field, a local, a non-minting property) is a +0 view. A value an inner
+// producer already declared stands.
+llvm::Value* Emitter::declareMemberFnRead(const ast::Expr& e, llvm::Value* v) {
+    if (!v || !v->getType()->isPointerTy()) return v;
+    if (declared_ && declared_->v == v) return v;
+    if (!dynamic_cast<const ast::MemberAccessExpr*>(&e) &&
+        !dynamic_cast<const ast::IdentifierExpr*>(&e) &&
+        !dynamic_cast<const ast::NullCondMemberExpr*>(&e))
+        return v;
+    const sema::TypeRef* t = ctx_.exprType(e);
+    if (!protoFnType(t) && !protoFnType(resolveTypeParamRef(t))) return v;
+    bool plusOne = false;
+    {
+        ProtoRaw raw(this);
+        plusOne = isPlusOneClosureProducer(&e);
+    }
+    return plusOne ? ownedResult(v, RcKind::Closure)
+                   : borrowedResult(v, RcKind::Closure);
+}
+
+// #9543 step F1 (design note 3.3): the function-value census. Every value
+// of a function type (or declared as one) appends: kind, declared, `-`
+// (the legacy belief, retired by step F1), `join` for the `?.` join, the
+// arm, whether a cleanup already owned the value, and the source position.
+// An UNDECLARED fresh line is a producer that has not declared.
+void Emitter::noteFnValueCensus(const ast::Expr& e, llvm::Value* v,
+                                const std::optional<DeclaredResult>& decl,
+                                bool p1Owned) {
+    if (!v || !v->getType()->isPointerTy() || !builder_.GetInsertBlock())
+        return;
+    const sema::TypeRef* t = ctx_.exprType(e);
+    if (!decl && !protoFnType(t) && !protoFnType(resolveTypeParamRef(t)))
+        return;
+    const bool believed = false;
+    const char* why = v == freshFnJoin_ ? "join" : "-";
+    const char* declared =
+        p1Owned ? "owned-p1"
+        : !decl ? "UNDECLARED"
+                : decl->own == Ownership::Owned
+                      ? "owned"
+                      : decl->own == Ownership::Borrowed ? "borrowed" : "trivial";
+    if (!censusFile_) {
+        censusFile_.reset(std::fopen(censusPath_, "a"));
+        if (!censusFile_) {
+            censusPath_ = nullptr;
+            return;
+        }
+        std::setvbuf(censusFile_.get(), nullptr, _IOLBF, 4096);
+    }
+    std::string arm = llvm::demangle(std::string("_ZTS") + typeid(e).name());
+    if (auto p = arm.rfind("::"); p != std::string::npos) arm = arm.substr(p + 2);
+    std::fprintf(censusFile_.get(), "Closure\t%s\t%s\t%s\t%s\t%s\t%s:%u:%u\n",
+                 declared, believed ? "+1" : "+0", why, arm.c_str(),
+                 protoTempVals_.count(v) ? "parked" : "fresh",
+                 module_->getSourceFileName().c_str(),
+                 unsigned(e.span.begin.line), unsigned(e.span.begin.column));
 }
 
 // fix #7098 (§5.1, v0.343): does `from` derive from `to`? The class /
@@ -2124,7 +2255,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
         expectedFunctionType_ = saved;
         canonicalizeTypeQualifiedGetter(
             static_cast<const ast::MemberAccessExpr&>(e), *getter, closure);
-        return closure;
+        return ownedResult(closure, RcKind::Closure);  // #9543 F1: a fresh getter cell
     }
     // CG30: an enum constant (`Color.Green`) is its integer value.
     if (llvm::Value* ev = enumConstant(e)) return ev;
@@ -3812,7 +3943,14 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
         return lowerBinary(*bin);
     }
     if (auto* un = dynamic_cast<const ast::UnaryExpr*>(&e)) {
-        return lowerUnary(*un);
+        llvm::Value* r = lowerUnary(*un);
+        // #9543 step F1: an awaited function value is the task's result,
+        // handed over at +1 (§28.9 uniform scheme: every return holds +1).
+        if (un->op == "await" && r && (!declared_ || declared_->v != r))
+            if (const sema::TypeRef* t = ctx_.exprType(*un);
+                t && !t->nullable && t->kind == sema::TypeRef::Kind::Function)
+                return ownedResult(r, RcKind::Closure);
+        return r;
     }
     if (auto* cond = dynamic_cast<const ast::ConditionalExpr*>(&e)) {
         return lowerConditional(*cond);
@@ -6394,7 +6532,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
     // nested LLVM function; the lambda value is its function pointer.
     // Non-capturing only (per §A.7, captures are a later slice).
     if (auto* lam = dynamic_cast<const ast::LambdaExpr*>(&e)) {
-        return lowerLambda(*lam);
+        return ownedResult(lowerLambda(*lam), RcKind::Closure);  // #9543 F1
     }
     // §27.7 (#738): null-conditional invocation `f?(args)`. Invoke the nullable
     // function value when non-null, else skip; the result is the function's
@@ -14680,7 +14818,8 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             // substitution simply does not apply and the erased signature is
             // used, exactly as before.
             if (isStaticMethod(emitMs))
-                return makeMethodThunk(emitMs, nullptr, nullptr, &e);
+                return ownedResult(makeMethodThunk(emitMs, nullptr, nullptr, &e),
+                                   RcKind::Closure);  // #9543 F1
             else if (currentThis_) {
                 // fix #9492 (§27.6 / §28.9 / §35.4, v0.360): the BARE
                 // spelling — a member read resolving to the receiver (§9 "Value
@@ -14702,7 +14841,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                     makeMethodThunk(emitMs, currentThis_, nullptr, &e);
                 installValueShapedMRefCapture(cell, emitMs,
                                               thisReceiverTypeRef(nullptr));
-                return cell;
+                return ownedResult(cell, RcKind::Closure);  // #9543 F1
             }
         }
     }
@@ -15029,7 +15168,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             // env disposer discharges it (see
             // installValueShapedMRefCapture above).
             installValueShapedMRefCapture(cell, emitMs, captureRecvTy);
-            return cell;
+            return ownedResult(cell, RcKind::Closure);  // #9543 F1
         }
         // fix #7025 (§8.7 / §27.6 / §28.2, v0.340): a bare method-group
         // reference to a CLASS's own compiler-generated `Dispose`
@@ -15132,7 +15271,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             } else if (ls) {
                 ls->declType = fnTy;
             }
-            return makeClassDisposeThunk(*ma);
+            return ownedResult(makeClassDisposeThunk(*ma), RcKind::Closure);
         }
         // §27.6 (v0.184, #1758): a bare reference to a primitive-intrinsic static
         // method (`int.Parse`, `char.IsDigit`, …) — no MethodSymbol (intrinsics
@@ -15141,7 +15280,8 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
         // (which produced a null fn pointer → SIGSEGV when the pipeline invoked
         // it). isPrimIntrinsicMethodRef keys the disposal sites to this same set.
         if (isPrimIntrinsicMethodRef(&e))
-            return makePrimIntrinsicThunk(*ma, ctx_.exprType(e));
+            return ownedResult(makePrimIntrinsicThunk(*ma, ctx_.exprType(e)),
+                               RcKind::Closure);
         // fix #7014 (stdlib §4.1, spec §27.6, v0.340): a bare method-group
         // reference to a member of the array-backed BORROWING LIST interface
         // `IList<T>` (`il.Contains`, `il.Add`, `il.Insert`, …).
@@ -15251,7 +15391,8 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 ls->declType = fnTy;
             }
             ctx_.setExprType(&e, fnTy);
-            return makeBuiltinListMemberThunk(*ma, fnTy);
+            return ownedResult(makeBuiltinListMemberThunk(*ma, fnTy),
+                               RcKind::Closure);
         }
         // fix #7014 (stdlib §4.1 / §4.2, spec §27.6, v0.340): a bare
         // method-group reference to a member a BUILTIN COLLECTION INTERFACE

@@ -17214,47 +17214,6 @@ void Emitter::RootCleanupScope::close(llvm::Value* keep) {
     if (e.protoFnTemps_.size() > fnTempMark) e.protoFnTemps_.resize(fnTempMark);
 }
 
-// Does lowering `e` hand back a reference the expression itself OWNS (+1)?
-// The pre-#9543 producer predicates answer exactly that; they answer false
-// to consumers (protoKill), so they are consulted here in raw mode.
-// A conditional / `??` join is never +1 itself: each producer ARM registers
-// its own temp in its own block.
-bool Emitter::protoValueIsPlusOne(const ast::Expr& e) const {
-    const sema::TypeRef* t = ctx_.exprType(e);
-    // fix #10775 (§28.3 *Bare-type-parameter returns* row 5 / clause 1 /
-    // §28.9, v0.362): the value is a FUNCTION value at this substitution even
-    // when the EXPRESSION's own type is the bare type parameter it resolves
-    // to. Inside a monomorphized generic body the call's result type is still
-    // the bare `T` (§28.3's keying is pre-substitution), so the type test
-    // reads the CONCRETE type the active substitution binds it to — the same
-    // resolution the callee's own mint reads (`mintedBareTypeParamResult`).
-    // Without this the callee's minted copy (the +1 the caller owns) would
-    // not be seen as a +1 rvalue here, so no statement temp would own it and
-    // the copy would leak (the "every return holds +1" rule of §28.9's
-    // uniform scheme, #9543).
-    if (!protoFnType(t) && !protoFnType(resolveTypeParamRef(t))) return false;
-    if (dynamic_cast<const ast::ConditionalExpr*>(&e)) return false;
-    if (dynamic_cast<const ast::BinaryExpr*>(&e)) return false;
-    if (dynamic_cast<const ast::CaseExpr*>(&e)) return false;
-    ProtoRaw raw(this);
-    if (isPlusOneClosureProducer(&e) || isUserMethodClosureReturnCall(&e) ||
-        isLambdaClosureReturnCall(&e) || isAwaitedClosureReturnCall(&e) ||
-        isChainClosureReturnCall(&e))
-        return true;
-    // invoking a function-typed FIELD / property / element whose result is a
-    // function: the invoked closure's return holds +1 (#9554)
-    if (auto* call = dynamic_cast<const ast::CallExpr*>(&e)) {
-        if (call->callee &&
-            !dynamic_cast<sema::MethodSymbol*>(ctx_.exprSymbol(*call->callee))) {
-            const sema::TypeRef* ct = ctx_.exprType(*call->callee);
-            if (ct && ct->kind == sema::TypeRef::Kind::Function &&
-                protoFnType(ct->funcReturn))
-                return true;
-        }
-    }
-    return false;
-}
-
 // The first capture of a function-typed variable adopts its cell: from here
 // on the CELL owns the content's +1 and every holder (frame + env) holds a
 // cell reference. A variable whose frame slot already owned a +1 (a local

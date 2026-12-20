@@ -7913,7 +7913,7 @@ private:
         }
         for (const ast::Expr* arm : arms) {
             if (!arm || fnJoinArms(*arm, out, underIf)) continue;
-            if (protoValueIsPlusOne(*arm)) {
+            if (fnOwnedRvalues_.count(arm)) {  // declared +1 (step F1)
                 out.temp = true;
             } else if (isOwnedFnLocalRead(arm)) {
                 out.local = true;
@@ -8149,6 +8149,14 @@ private:
                                                                 &std::fclose};
     void noteOwnershipCensus(const ast::Expr& e, llvm::Value* v,
                              const std::optional<DeclaredResult>& decl);
+    // Step F1: the function-value census (declared against the legacy
+    // the legacy predicate union step F1 retired), written at the K8 temp
+    // in `lowerExpr`.
+    llvm::Value* declareCallFnResult(const ast::CallExpr& call, llvm::Value* v);
+    llvm::Value* declareMemberFnRead(const ast::Expr& e, llvm::Value* v);
+    void noteFnValueCensus(const ast::Expr& e, llvm::Value* v,
+                           const std::optional<DeclaredResult>& decl,
+                           bool p1Owned);
 
     // ---- #9543 step P0.3 (§28.9, v0.363): kind and component plan ----
     // The ONE classifier of what a value of type `ty` carries (design note
@@ -8486,7 +8494,9 @@ private:
     void emitFullExprCleanups(std::size_t mark);
     // The `?.` method reference's join of null with the cell it just formed.
     llvm::Value* freshFnJoin_ = nullptr;
-    bool protoValueIsPlusOne(const ast::Expr& e) const;
+    // #9543 step F1: the expressions whose last lowering produced a
+    // DECLARED +1 function value (parked on a cleanup by `lowerExpr`).
+    std::unordered_set<const ast::Expr*> fnOwnedRvalues_;
     bool protoRawProducer(const ast::Expr* e) const {
         ProtoRaw raw(this);
         return isPlusOneClosureProducer(e);
