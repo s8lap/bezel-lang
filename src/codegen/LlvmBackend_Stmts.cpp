@@ -15393,6 +15393,18 @@ bool Emitter::lowerIEnumerableBuiltinFor(const ast::ForStmt& fs) {
         auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
         auto* ptrAtFn2 = declareC("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
         llvm::Value* len = builder_.CreateCall(lenFn, {scanObj});
+        // fix #10841 (§29.12, v0.363): "Standard collections detect this and
+        // throw `InvalidOperationException` on the next `MoveNext()`", and
+        // the elision "must preserve these faults". The erased scan below
+        // fixes `len` (and, for a list or dict backing, a SNAPSHOT) once, so
+        // without a check a `Clear()` in the body left it reading cleared
+        // slots (SIGSEGV) or the snapshot's disposed elements. The epoch is
+        // read from the BACKING (`enumObj`), never from the snapshot, and is
+        // compared at every advance, as the concrete paths do.
+        auto* epochFn = declareC("bz_runtime_get_mod", i64(), {ptrTy()});
+        auto* ibEpochSlot = entryAlloca(i64());
+        builder_.CreateStore(
+            builder_.CreateCall(epochFn, {enumObj}, "ib.epoch"), ibEpochSlot);
         // fix #8265 (stdlib §4.11 "Iteration order", v0.355): the ORDER of an
         // ERASED collection-interface scan is decided by the BACKING, and at
         // this point the backing is known only at RUN TIME — the interface slot
@@ -15473,18 +15485,67 @@ bool Emitter::lowerIEnumerableBuiltinFor(const ast::ForStmt& fs) {
         builder_.CreateStore(idxInit, idxSlot);
         auto* varSlot = entryAlloca(elemTy);
         locals_[&fs] = varSlot;
-        registerForLoopSpillSlots(fs, {idxSlot, varSlot});  // #747 R42
+        registerForLoopSpillSlots(fs, {idxSlot, varSlot, ibEpochSlot});  // #747 R42
         // fix #8363: the MATERIALIZED snapshot's own slot is read AFTER the
         // loop (to reclaim it), so it must survive a suspend in the body
         // exactly like the loop's own slots do.
         if (materializedSlot)
             registerForLoopSpillSlots(fs, {materializedSlot});
+        // fix #10841: the reclaim of the MATERIALIZED snapshot, shared by the
+        // loop's end and the §29.12 throw edge below (which leaves the loop
+        // without reaching `endBB`).
+        auto reclaimMaterialized = [&]() {
+            if (materializedSlot) {
+                llvm::Value* matArr = builder_.CreateLoad(ptrTy(), materializedSlot);
+                if (entryPairLayout && entryStringKey) {
+                    auto* snapFreeFn = declareC("bz_dict_entry_snapshot_free",
+                                                llvm::Type::getVoidTy(llvm_),
+                                                {ptrTy(), i64(), ptrTy()});
+                    // The CAPTURE GATE. An escaping closure may hold the loop
+                    // var's Key pointer past the loop, so the Keys are NOT
+                    // released then — a bounded leak is the safe direction, the
+                    // same trade the CONCRETE `for var e in d` path makes (see
+                    // `lowerDictEntryFor`'s `forVarCapturedEscaping`).
+                    llvm::Value* relFn = llvm::ConstantPointerNull::get(ptrTy());
+                    if (!forVarCapturedInBody(fs)) {
+                        relFn = declareC("bz_string_release",
+                                          llvm::Type::getVoidTy(llvm_), {ptrTy()});
+                    }
+                    builder_.CreateCall(snapFreeFn,
+                                        {matArr, builder_.getInt64(esz), relFn});
+                } else {
+                    auto* arrFreeFn = declareC("bz_array_free",
+                                               llvm::Type::getVoidTy(llvm_),
+                                               {ptrTy(), ptrTy()});
+                    builder_.CreateCall(
+                        arrFreeFn,
+                        {matArr, llvm::ConstantPointerNull::get(ptrTy())});
+                }
+            }
+        };
         auto* condBB = llvm::BasicBlock::Create(llvm_, "ib.cond", currentFn_);
         auto* bodyBB = llvm::BasicBlock::Create(llvm_, "ib.body", currentFn_);
         auto* incBB  = llvm::BasicBlock::Create(llvm_, "ib.inc",  currentFn_);
         auto* endBB  = llvm::BasicBlock::Create(llvm_, "ib.end",  currentFn_);
         builder_.CreateBr(condBB);
         builder_.SetInsertPoint(condBB);
+        // fix #10841 (§29.12): the per-advance epoch check, ahead of any read.
+        // The throw edge leaves the loop without reaching `endBB`, so it
+        // reclaims the materialized snapshot itself first.
+        {
+            llvm::Value* modChk = builder_.CreateICmpNE(
+                builder_.CreateCall(epochFn, {enumObj}, "ib.curmod"),
+                builder_.CreateLoad(i64(), ibEpochSlot, "ib.epv"), "ib.modchk");
+            auto* modErrBB =
+                llvm::BasicBlock::Create(llvm_, "ib.moderr", currentFn_);
+            auto* modOkBB =
+                llvm::BasicBlock::Create(llvm_, "ib.modok", currentFn_);
+            builder_.CreateCondBr(modChk, modErrBB, modOkBB);
+            builder_.SetInsertPoint(modErrBB);
+            reclaimMaterialized();
+            emitThrowBuiltin("InvalidOperationException");
+            builder_.SetInsertPoint(modOkBB);
+        }
         llvm::Value* idx = builder_.CreateLoad(i64(), idxSlot);
         llvm::Value* inRange = builder_.CreateICmpSLT(idx, len);
         if (takeRev) {
@@ -15526,33 +15587,7 @@ bool Emitter::lowerIEnumerableBuiltinFor(const ast::ForStmt& fs) {
         // OWNS (each an owned `bz_string*`), so its free gives them back
         // before freeing the array (the same walk
         // `wrapDictionaryEntryArrayAsIEnumerable`'s Dispose performs).
-        if (materializedSlot) {
-            llvm::Value* matArr = builder_.CreateLoad(ptrTy(), materializedSlot);
-            if (entryPairLayout && entryStringKey) {
-                auto* snapFreeFn = declareC("bz_dict_entry_snapshot_free",
-                                            llvm::Type::getVoidTy(llvm_),
-                                            {ptrTy(), i64(), ptrTy()});
-                // The CAPTURE GATE. An escaping closure may hold the loop
-                // var's Key pointer past the loop, so the Keys are NOT
-                // released then — a bounded leak is the safe direction, the
-                // same trade the CONCRETE `for var e in d` path makes (see
-                // `lowerDictEntryFor`'s `forVarCapturedEscaping`).
-                llvm::Value* relFn = llvm::ConstantPointerNull::get(ptrTy());
-                if (!forVarCapturedInBody(fs)) {
-                    relFn = declareC("bz_string_release",
-                                      llvm::Type::getVoidTy(llvm_), {ptrTy()});
-                }
-                builder_.CreateCall(snapFreeFn,
-                                    {matArr, builder_.getInt64(esz), relFn});
-            } else {
-                auto* arrFreeFn = declareC("bz_array_free",
-                                           llvm::Type::getVoidTy(llvm_),
-                                           {ptrTy(), ptrTy()});
-                builder_.CreateCall(
-                    arrFreeFn,
-                    {matArr, llvm::ConstantPointerNull::get(ptrTy())});
-            }
-        }
+        reclaimMaterialized();
         // fix #9617 (§28.3.11 / §28.5 / §28.9 / §28.11 / §29.2, stdlib §4.1,
         // v0.360): the SOURCE of this loop — a CALL whose result is an
         // interface-typed collection VIEW — is a FRESH OWNED TEMPORARY that

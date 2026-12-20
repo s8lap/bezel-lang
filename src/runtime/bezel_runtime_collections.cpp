@@ -4158,6 +4158,23 @@ int64_t bz_llist_get_mod(void* listp) {
     return listp ? ((bz_llist_t*)listp)->mod_count : 0;
 }
 
+// fix #10841 (§29.12, v0.363): the epoch of an ERASED collection backing — the
+// value behind an `IReadOnlyCollection<T>` / `IOwningCollection<T>` view,
+// whose kind is known only at run time. The three backings are told apart by
+// their word-0 vtable, exactly as bz_runtime_kind tells them apart, so nothing
+// is read past word 0 of a block whose kind is not one of the three. Any other
+// value (a user class behind the view) answers a constant 0, so the codegen's
+// per-advance comparison never trips for it.
+extern "C" int64_t bz_runtime_get_mod(void* p) {
+    if (!p) return 0;
+    if (bz_word0_is_array(p)) return ((bz_array_t*)p)->mod_count;
+    if (bz_word0_is(p, (void*)bz_llist_vtable))
+        return ((bz_llist_t*)p)->mod_count;
+    if (bz_word0_is(p, (void*)bz_dict_vtable))
+        return ((bz_dict_t*)p)->mod_count;
+    return 0;
+}
+
 void* bz_llist_add_first(void* listp, const void* elem, int64_t elem_size) {
     auto* l = (bz_llist_t*)listp;
     if (!l) return nullptr;

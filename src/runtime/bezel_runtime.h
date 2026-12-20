@@ -310,6 +310,12 @@ int64_t bz_llist_count(void* list);
 // Mismatch → codegen throws InvalidOperationException (per §29.12).
 int64_t bz_llist_get_mod(void* list);
 
+// §29.12 / #10841: the modification epoch of an ERASED collection backing,
+// whichever of the three it is (array, list or dict, told apart by word 0 as
+// bz_runtime_kind does); 0 for any other value, which therefore never trips
+// the per-advance check.
+int64_t bz_runtime_get_mod(void* p);
+
 // Prepend a new node (copies elem_size bytes from `elem`). Returns the new node*.
 void* bz_llist_add_first(void* list, const void* elem, int64_t elem_size);
 
