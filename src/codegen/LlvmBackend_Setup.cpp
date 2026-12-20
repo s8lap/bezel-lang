@@ -12501,16 +12501,26 @@ llvm::GlobalVariable* Emitter::instanceDescriptorFor(
     // makes two unrelated types one runtime identity (the `is`/`as`/`catch`/
     // §19 tests then cross-match).
     //
-    // `mangleTypeRefForSymbol` is the EXISTING deterministic mangling of a
-    // resolved TypeRef for a linker symbol (the one the disposal thunks and
-    // the imported-member wrappers use): it renders a Named type through
-    // `mangledTypeName` — the module-qualified rule-3 identity — and recurses
-    // through the arguments. It is computed from the same `TypeSymbol` facts
-    // on BOTH sides (`TypeSymbol::moduleName` is populated for local types by
-    // the collector and for imported ones by the ModuleLoader), so the
-    // exporter's `td$ML.Box.1_int` and every importer's `td$ML.Box.1_int` are
-    // the same symbol with the same contents and still merge — while
-    // `td$App.Box.1_int` stays distinct.
+    // `typeIdentitySpelling` is the INJECTIVE spelling #10833 gave the itab
+    // key and the per-instantiation box vtable: it renders a Named type
+    // through `mangledTypeName` — the module-qualified rule-3 identity — and
+    // recurses through the arguments, marking a NULLABLE type with a `?` that
+    // no identifier can end in. It is computed from the same `TypeSymbol`
+    // facts on BOTH sides (`TypeSymbol::moduleName` is populated for local
+    // types by the collector and for imported ones by the ModuleLoader), so
+    // the exporter's `td$ML.Box.1<%int>` and every importer's
+    // `td$ML.Box.1<%int>` are the same symbol with the same contents and still
+    // merge — while `td$App.Box.1<%int>` stays distinct.
+    //
+    // fix #10826 (§12.7 / §2.8.3 rule 3, v0.363): the OLD spelling was
+    // `mangleTypeRefForSymbol`, which marks a NULLABLE type by appending `n`
+    // to the mangled name — so `Q?` and a record NAMED `Qn` spelled the same
+    // `<module>.Qn`, and `Gen<Q?>` and `Gen<Qn>` minted the SAME `td$` global
+    // in two modules; the LinkOnceODR link then merged the two descriptors
+    // into ONE runtime type identity, so `is Gen<Q?>` on a `Gen<Qn>` value
+    // answered True (MEASURED: `td$MA.Gen.1_MA.Qn` in both objects, one weak
+    // symbol in the linked program). `typeIdentitySpelling` spells them `Q?`
+    // and `Qn` — two names, two identities (#10833's spelling, reused).
     //
     // The `readable` rendering below stays for the INTERNAL-linkage
     // `btd$box$` chain that quotes it, whose name is a per-module cosmetic
@@ -12524,7 +12534,7 @@ llvm::GlobalVariable* Emitter::instanceDescriptorFor(
         for (const sema::TypeRef* a : args)
             tmp->genericArgs.push_back(const_cast<sema::TypeRef*>(a));
         readable = descReadableMangle(tmp.get());
-        identityMangle = mangleTypeRefForSymbol(tmp.get());
+        identityMangle = typeIdentitySpelling(tmp.get());
         descArena_.push_back(std::move(tmp));
     }
     // fix #3359 (§2.8.3 rule 4, §14.1, §2.8.2 clause 2, v0.278): the
