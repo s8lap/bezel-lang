@@ -19440,8 +19440,7 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                         const SourceLocation at =
                             lam->params[i].loc.line ? lam->params[i].loc
                                                     : lam->span.begin;
-                        ctx_.diagnostics().report(
-                            Severity::Error, at,
+                        const std::string msg =
                             "the parameter `" + pname + "` of this lambda "
                             "cannot be typed: the callee's type parameter `" +
                             openName +
@@ -19457,7 +19456,44 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                                  ? ", or write the argument that binds `" +
                                        openName + "` first"
                                  : std::string()) +
-                            " (§14.5)");
+                            " (§14.5)";
+                        // fix #10842 (§22.6 *Generic candidates*, §14.5
+                        // *Interaction with overloading*, v0.363): this
+                        // report is about the PRE-RESOLUTION visit's CALLEE —
+                        // ONE member of the overload set — and the §22.6
+                        // resolution judges the lambda column PER CANDIDATE
+                        // (the #10604 per-candidate pass), so the row that
+                        // fails here is not necessarily the call's row.
+                        // §22.6 *Generic candidates*: "inference runs
+                        // independently for each generic candidate, and a
+                        // candidate whose inference fails is inapplicable —
+                        // the call resolves among the remaining candidates
+                        // WITHOUT ERROR FROM THE FAILED ONE".  So the failure
+                        // of one candidate's row must not blame the program:
+                        // the candidate drops out silently and the call
+                        // resolves among the others.
+                        //
+                        // So the report is kept aside with the rest of this
+                        // argument's pre-resolution diagnostics and rolled
+                        // back (the #10604 mechanism): the WINNER's re-type
+                        // reports the WINNER's row's diagnostics, and this one
+                        // is re-reported only where the winner's row does not
+                        // type the lambda at all.
+                        bool keptAside = false;
+                        auto olIt = overloadLambdaCalls_.find(ce);
+                        if (olIt != overloadLambdaCalls_.end()) {
+                            auto& info = olIt->second;
+                            for (std::size_t k = 0; k < info.lambdaArgs.size();
+                                 ++k) {
+                                if (info.lambdaArgs[k] != pos) continue;
+                                info.lambdaDiags[k].push_back(
+                                    Diagnostic{Severity::Error, msg, at});
+                                keptAside = true;
+                                break;
+                            }
+                        }
+                        if (!keptAside)
+                            ctx_.diagnostics().report(Severity::Error, at, msg);
                     }
                 }
             }
