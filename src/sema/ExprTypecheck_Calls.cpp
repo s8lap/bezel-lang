@@ -34547,6 +34547,55 @@ void ExprTC::checkCallArity(
 // through `checkArgsAgainstParams`; answering them here would be a NEW claim
 // rather than a shared one. The BINDING now covers those calls (arity, parameter
 // names, required-parameter coverage) where before nothing did.
+// fix #10619 (§8.1 / §8.3 / §9.2 / §12.2 / stdlib §2.9, v0.362): the
+// IMPORTED twin of `callReachesObjectSlotEquals` — the same three
+// spellings, read off the imported member's SYMBOLS (an imported member has
+// no syntactic `ast::Type` for its formal: the loader publishes the already-
+// resolved type on `ParameterSymbol::resolvedDeclType`, §2.5).
+//
+// The rule is the one the local path applies (§2.6's cross-module twin of a
+// local rule): the OBJECT SLOT's `Equals` — the one virtual member that fills
+// the `Object` slot of a class or a record — takes the slot's UNIVERSAL
+// argument (§8.1: `Equals(other: Object?)`), not the member's own-typed one,
+// so an `Object`-typed argument reaches it.
+static bool importedCallReachesObjectSlotEquals(
+    const SemaContext& ctx, const sema::MethodSymbol* ms,
+    const ast::Expr* classTarget) {
+    if (!ms || ms->name != "Equals" || ms->params.size() != 1) return false;
+    // The own-typed spelling — a class's or a record's `Equals(other: C)`
+    // (§8.3's own-typed spelling on a reference type, §9.2's on a value kind,
+    // §12.2's "the `Object` slot's second spelling").
+    if (ms->parent &&
+        (ms->parent->kind == ast::TypeDeclKind::Class ||
+         ms->parent->kind == ast::TypeDeclKind::Record)) {
+        const TypeRef* paramTy = sema::formalParamResolvedType(*ms, 0);
+        if (!paramTy || paramTy->kind != TypeRef::Kind::Named ||
+            paramTy->declaration != ms->parent)
+            return false;
+        // The RETURN TYPE must be the SLOT's `bool` — the same rule the
+        // local arm applies (`callReachesObjectSlotEquals`'s header states
+        // it: §8.1's `Equals(other: Object?): bool`, §8.3's "two spellings of
+        // one virtual member", §12.1's "return type ... must match the base
+        // member exactly"). Read through the both-sources accessor
+        // `methodReturnResolvedType` (§2.5: an imported member has no AST
+        // decl; the loader publishes the resolved return type).
+        const TypeRef* retTy = sema::methodReturnResolvedType(*ms, ctx);
+        if (!retTy || retTy->kind != TypeRef::Kind::Primitive ||
+            retTy->primitive != PrimitiveType::Bool || retTy->nullable)
+            return false;
+        return true;
+    }
+    // The built-in `IEquatable<T>`'s member at an INTERFACE-typed receiver
+    // (§8.3: "an `Object`- or interface-typed receiver" is one of the paths
+    // that reach the one member).
+    const TypeSymbol* ieq = ctx.builtinInterfaceSymIfCached("IEquatable");
+    if (!ieq || ms->parent != ieq || !classTarget) return false;
+    const TypeRef* recvTy = ctx.exprType(*classTarget);
+    return recvTy && recvTy->kind == TypeRef::Kind::Named &&
+           recvTy->declaration &&
+           recvTy->declaration->kind == ast::TypeDeclKind::Interface;
+}
+
 void ExprTC::checkImportedCallArity(
     const ast::CallExpr& ce, MethodSymbol* ms,
     const std::unordered_map<std::string_view, TypeRef*>* inferredSubst) {
@@ -34995,6 +35044,16 @@ void ExprTC::checkImportedCallArity(
             checkCollectionLiteralElementAssignability(*cl, pt,
                                                       &elementFreeNames);
         }
+        // fix #10619 (§8.1 / §8.3 / §9.2 / §12.2 / stdlib §2.9, v0.362):
+        // the OBJECT SLOT's `Equals` — the one virtual member that fills the
+        // `Object` slot of a class or a record, in any of its spellings —
+        // takes the slot's UNIVERSAL argument (§8.1: `Equals(other:
+        // Object?)`), not the member's own-typed one, so an `Object`-typed
+        // argument reaches it. The imported twin of the local path's
+        // `callReachesObjectSlotEquals` arm (§2.6's cross-module twin of a
+        // local rule: the same rule, the same words, at the same location).
+        if (importedCallReachesObjectSlotEquals(ctx_, ms, recvTarget))
+            pt = ctx_.primitiveTypeRef(PrimitiveType::Object, /*nullable=*/true);
         checkAssignableRangeSite(ctx_.exprType(*a.value), pt,
                         a.value->span.begin,
                         // fix #10823 (§2.8.2 clause 2, §5.1, v0.363): the
@@ -42788,32 +42847,59 @@ static bool argumentBoundNothing(const ast::CallArgument* a) {
     return false;
 }
 
-// fix-forward #10512 (§8.1 / §8.3 / §9.2 / §14.2, v0.361): does this call
-// reach the OBJECT SLOT's `Equals` — the member that FILLS the `Object` slot
-// of a record that lists `IEquatable<Self>`?
+// fix-forward #10512 (§8.1 / §8.3 / §9.2 / §14.2, v0.361), widened by
+// fix #10619 (§8.1 / §8.3 / §9.2 / §12.2 / stdlib §2.9, v0.362): does this
+// call reach the OBJECT SLOT's `Equals` — the ONE virtual member that FILLS
+// the `Object` slot of a class or a record, in ANY of its spellings?
 //
-// §9.2: "On every value kind the `Equals` is the one taking the kind's own
-// type ... declared `override` or plain, the two spellings declaring one
-// member: the one member that fills the kind's `Object` slot"; "An interface
-// member at that signature ... is satisfied by the kind's own member for that
-// slot, declared or generated" (§14.2). stdlib §2.9: "Records implement this
-// implicitly" — the generated member is the one that answers
-// `IEquatable<Self>`. So the `Equals` a record listing `IEquatable<Self>`
-// resolves to IS the record's own member filling the `Object` slot, and the
-// argument that reaches it reaches the SLOT.
+// §8.3: "On a class, an `Equals` whose one parameter is the declaring class's
+// own type, `C` or `C?` (`C` with its own type parameters), is the `Object`
+// slot's implementation, as a value kind's own-typed `Equals` is; unlike the
+// value kinds, a class keeps the slot's `Object?` spelling too, so the
+// own-typed `Equals` and `override Equals(other: Object?)` are two spellings
+// of one virtual member." §12.2: "An `Equals` at the class's own type, `C` or
+// `C?` (`Equals(other: Point)` for `IEquatable<Point>`), is not an overload
+// but the `Object` slot's second spelling (§8.3): it declares the slot's
+// override, `override` written or not, and a deriving class overrides the slot
+// in either spelling."
 //
 // §8.3 on that slot: "To §22.6 the member is one candidate, applicable at
-// every argument"; "Through the slot an argument that is not a `C`, `null`
-// included, compares unequal without the body running, so a `C?`- or
-// `Object?`-typed argument reaches the member the same way" (§9.2 says the
-// same of a value kind: "Through the slot — a boxed receiver, or `Object`'s
-// surface reached with an argument that is not a `T`, `null` included — the
-// member runs only on a `T` payload and any other argument compares unequal
-// without the body running"). The argument is therefore NOT converted to the
-// record's own type: the slot's parameter is the universal one (§8.1:
-// `Equals(other: Object?)`), and a value kind's member is reached through it.
+// every argument"; "Every path reaches that one member, virtually: `=` and
+// `<>` (§8.4), a `Set<C>` or `Dictionary<C, V>` built without a comparer, a
+// use through a type parameter at `C` or at a class deriving from `C`
+// (§9.2), `IEquatable<C>`, and an `Object`- or interface-typed receiver";
+// "Through the slot an argument that is not a `C`, `null` included, compares
+// unequal without the body running, so a `C?`- or `Object?`-typed argument
+// reaches the member the same way" (§9.2 says the same of a value kind:
+// "Through the slot — a boxed receiver, or `Object`'s surface reached with an
+// argument that is not a `T`, `null` included — the member runs only on a `T`
+// payload and any other argument compares unequal without the body running").
+// stdlib §2.9 (`IEquatable<T>`): "reached by `a.Equals(b)` and `a = b`
+// (§8.4), by a `Dictionary<T, V>` or `Set<T>` constructed without a comparer
+// ..., by a deriving class that inherits or overrides it, and through an
+// `Object`-typed receiver or argument, where a non-`T` or `null` argument
+// compares unequal — as `string`'s does".
 //
-// THE DEFECT THIS RESTORES. fix #10512 taught `substituteMemberType` to walk
+// So in EVERY spelling the parameter the CALL is checked against is the
+// slot's UNIVERSAL one (§8.1: `Equals(other: Object?)`), and the argument is
+// NOT converted to the member's own-typed parameter.
+//
+// THE THREE SPELLINGS #10619 adds to the #10512 arm (the arm scoped them
+// OUT, with reasons §8.3 / §9.2 / stdlib §2.9 do not sustain — the slot's
+// member's own-typed parameter is not the slot's parameter, and the slot's
+// rule — an argument that is not a `C` compares unequal without the body
+// running — applies to every spelling alike):
+//   * a CLASS's own-typed `Equals(other: C)` — §8.3's own-typed spelling on
+//     a reference type, and §8.3's "the `Object` slot's implementation";
+//   * a RECORD that DECLARES its own `Equals(other: R)` — §9.2: "a declared
+//     own-typed `Equals`, the record's one `Equals` and its `Object` slot,
+//     answers every `.Equals` call, directly at a `T`-typed argument and
+//     through the slot at any other";
+//   * an INTERFACE-typed receiver (`e: IEquatable<Point>`) — §8.3: "an
+//     `Object`- or interface-typed receiver" is one of the paths that reach
+//     the one member.
+//
+// THE DEFECT #10512 RESTORED. fix #10512 taught `substituteMemberType` to walk
 // the INTERFACE chain, so the inherited `IEquatable<T>.Equals(other: T)` is
 // now substituted at the receiver to the record's own type. That is the right
 // member SIGNATURE — but the member the CALL reaches is the slot's, whose
@@ -42822,24 +42908,12 @@ static bool argumentBoundNothing(const ast::CallArgument* a) {
 // value type") refused `p.Equals(o)` at `o: Object` — a program that compiled
 // and ran on the base (MEASURED on r30-c1: exit 0) and that the UNLISTED
 // record's own slot member still admits.
-//
-// SCOPE — the three shapes that stay out, each for its own reason:
-//   * a CLASS's own `Equals(other: C)` (§8.3's own-typed spelling on a
-//     reference type): the compiler lowers THAT member with a `C` parameter,
-//     so the slot's universal parameter is not its parameter — the call keeps
-//     its §5.1 check (and it was refused before #10512 too);
-//   * a record that DECLARES its own `Equals`: the callee is then the
-//     record's member, not the interface's — the declaring type is the record
-//     and not the built-in `IEquatable`;
-//   * an INTERFACE-typed receiver (`e: IEquatable<Point>`): the member there
-//     is the interface's own declaration and its parameter is the interface's
-//     `T`; the slot's own-typed spelling is spelled at the RECEIVER's own
-//     type, and an interface receiver has none.
-static bool callReachesSynthesizedObjectSlotEquals(
+static bool callReachesObjectSlotEquals(
     const SemaContext& ctx, const ast::MethodDecl* md, TypeSymbol* classParent,
     const ast::Expr* classTarget) {
     if (!md || md->name != "Equals" || md->params.size() != 1)
         return false;
+    if (!md->params[0].type) return false;
     // The built-in `IEquatable<T>` — the one interface whose `Equals` a
     // record's synthesized witness answers (stdlib §2.9). Read by IDENTITY:
     // a user interface named `IEquatable` is a different declaration. The
@@ -42848,14 +42922,65 @@ static bool callReachesSynthesizedObjectSlotEquals(
     // before any call is type-checked, and the creating form would push into
     // `symbols_` (a push_back can reallocate).
     const TypeSymbol* ieq = ctx.builtinInterfaceSymIfCached("IEquatable");
-    if (!ieq || classParent != ieq) return false;
-    // The RECEIVER must be the record itself.
-    if (!classTarget) return false;
-    const TypeRef* recvTy = ctx.exprType(*classTarget);
-    if (!recvTy || recvTy->kind != TypeRef::Kind::Named ||
-        !recvTy->declaration)
+    if (ieq && classParent == ieq) {
+        // The callee is the INTERFACE's member. The RECEIVER decides which
+        // spelling of the slot the call reaches:
+        if (!classTarget) return false;
+        const TypeRef* recvTy = ctx.exprType(*classTarget);
+        if (!recvTy || recvTy->kind != TypeRef::Kind::Named ||
+            !recvTy->declaration)
+            return false;
+        const ast::TypeDeclKind rk = recvTy->declaration->kind;
+        // The RECEIVER is the RECORD itself — the synthesized witness (#10512):
+        // "the `Equals` a record listing `IEquatable<Self>` resolves to IS the
+        // record's own member filling the `Object` slot".
+        if (rk == ast::TypeDeclKind::Record) return true;
+        // The RECEIVER is an INTERFACE — §8.3's "an `Object`- or interface-
+        // typed receiver" path to the one member.
+        if (rk == ast::TypeDeclKind::Interface) return true;
         return false;
-    return recvTy->declaration->kind == ast::TypeDeclKind::Record;
+    }
+    // The callee is a CLASS's or a RECORD's OWN member: the own-typed
+    // `Equals` — the slot's SECOND SPELLING (§8.3 / §9.2 / §12.2). The
+    // declaring type must be a class or a record: an INTERFACE's own
+    // `Equals(other: I)` is an ordinary member that fills no slot (§8.3:
+    // "an `Equals` taking any other type ... fills no slot and obliges
+    // nothing"), and the built-in `IEquatable<T>` is handled above.
+    if (!classParent) return false;
+    if (classParent->kind != ast::TypeDeclKind::Class &&
+        classParent->kind != ast::TypeDeclKind::Record)
+        return false;
+    // The parameter must be the DECLARING type's OWN type — `C` or `C?`,
+    // `C` with its own type parameters (§8.3). §9.2: "On every value kind
+    // the `Equals` is the one taking the kind's own type".
+    const TypeRef* paramTy = ctx.resolvedType(*md->params[0].type);
+    if (!paramTy || paramTy->kind != TypeRef::Kind::Named) return false;
+    if (paramTy->declaration != classParent) return false;
+    // The member's RETURN TYPE must be the SLOT's — `bool`. §8.1: the slot's
+    // member is `public virtual method Equals(other: Object?): bool;`. §8.3:
+    // the own-typed `Equals` and `override Equals(other: Object?)` "are two
+    // spellings of ONE virtual member", so the own-typed spelling carries
+    // the slot's `bool` return as well; §12.1: "Visibility, return type,
+    // parameter types, and parameter modifiers must match the base member
+    // exactly".
+    //
+    // A member at a NULLABLE return (`bool?`) is a DIFFERENT signature: it
+    // fills no slot, so §8.3's slot rule ("the member is one candidate,
+    // applicable at every argument") does not reach it, and the call keeps
+    // its §5.1 check against the member's OWN parameter — the answer the base
+    // gives for such a member (MEASURED on r30-c1: `a.Equals(o)` at
+    // `o: Object` is refused with "the argument `other` to call to `Equals`
+    // has type `Object` which has no implicit conversion to the value type
+    // (§3, §5.1)"). #6011 (OPEN, unruled) is the DECLARATION-level question
+    // of whether a nullable return matches the base member; the compiler
+    // keeps accepting the declaration, as #6011 holds it. What this guard
+    // decides is only that such a member is not the SLOT's member.
+    if (!md->returnType) return false;
+    const TypeRef* retTy = ctx.resolvedType(*md->returnType);
+    if (!retTy || retTy->kind != TypeRef::Kind::Primitive ||
+        retTy->primitive != PrimitiveType::Bool || retTy->nullable)
+        return false;
+    return true;
 }
 
 // Slices T5/T6/T7: shared check of an argument list against a parameter
@@ -42941,14 +43066,16 @@ void ExprTC::checkArgsAgainstParams(
     if (classParent)
         for (auto* cgp : classParent->genericParams)
             if (cgp) calleeFreeParamNames.erase(cgp->name);
-    // fix-forward #10512 (§8.1 / §8.3 / §9.2, v0.361): the OBJECT SLOT's
-    // `Equals` — the member that fills the `Object` slot of a record that
-    // lists `IEquatable<Self>` — takes the SLOT's argument, not the
-    // interface's own-typed one (the helper's header states the rule and the
-    // three shapes that stay out of it). The check below therefore reads the
-    // parameter as `Object?` for that member, exactly as the UNLISTED
-    // record's own slot member is checked.
-    const bool objectSlotEquals = callReachesSynthesizedObjectSlotEquals(
+    // fix-forward #10512 (§8.1 / §8.3 / §9.2, v0.361), widened by fix #10619
+    // (§8.1 / §8.3 / §9.2 / §12.2 / stdlib §2.9, v0.362): the OBJECT SLOT's
+    // `Equals` — the ONE virtual member that fills the `Object` slot of a
+    // class or a record, in ANY of its spellings (the synthesized witness, the
+    // own-typed spelling of a class or a record, and the interface-typed
+    // receiver) — takes the SLOT's UNIVERSAL argument, not the member's own-
+    // typed one (the helper's header states the rule and the spellings). The
+    // check below therefore reads the parameter as `Object?` for that member,
+    // exactly as the UNLISTED record's own slot member is checked.
+    const bool objectSlotEquals = callReachesObjectSlotEquals(
         ctx_, calleeMethodDecl, classParent, classTarget);
     // per §5.1: each bound argument must be assignable to its parameter.
     // Iterate in parameter order so a reordered named-arg call checks each

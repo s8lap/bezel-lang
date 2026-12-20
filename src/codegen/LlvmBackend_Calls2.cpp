@@ -5748,6 +5748,113 @@ llvm::Value* Emitter::tryLowerRootObjectBareCall(const ast::CallExpr& call) {
 }
 
 
+// fix #10619 (§8.1 / §8.3 / §9.2 / §12.2 / stdlib §2.9, v0.362): does this
+// `Equals` call reach the OBJECT SLOT's member with an argument that is NOT
+// the member's own-typed parameter — so that the call must go through the
+// slot's uniform dispatch (`vtable[kEqualsSlot]`) instead of the member's
+// own-typed lowering?
+//
+// §8.3: "To §22.6 the member is one candidate, applicable at every argument";
+// "Through the slot an argument that is not a `C`, `null` included, compares
+// unequal without the body running, so a `C?`- or `Object?`-typed argument
+// reaches the member the same way". §9.2 says the same of a value kind
+// ("Through the slot — a boxed receiver, or `Object`'s surface reached with an
+// argument that is not a `T`, `null` included — the member runs only on a `T`
+// payload and any other argument compares unequal without the body running").
+// stdlib §2.9: "reached ... through an `Object`-typed receiver or argument,
+// where a non-`T` or `null` argument compares unequal — as `string`'s does".
+//
+// The member's OWN-TYPED parameter is the type its own-typed lowering takes;
+// the SLOT's parameter is the universal one (§8.1: `Equals(other: Object?)`).
+// The two spellings are ONE virtual member (§8.3 / §12.2), so an argument the
+// own-typed parameter cannot take reaches the member THROUGH THE SLOT — and
+// the slot's rule (a non-`C` compares unequal without the body running) is
+// what answers it.
+//
+// The member's own type, read two ways:
+//   * the OWN-TYPED SPELLING — a class's or a record's `Equals(other: C)`,
+//     where `C` is the declaring type (§8.3: "On a class, an `Equals` whose
+//     one parameter is the declaring class's own type, `C` or `C?` ..., is the
+//     `Object` slot's implementation"; §9.2: "On every value kind the
+//     `Equals` is the one taking the kind's own type");
+//   * the built-in `IEquatable<T>`'s member, read at the RECEIVER's
+//     instantiation — `IEquatable<Point>`'s member takes a `Point` (stdlib
+//     §2.9).
+static bool slotEqualsArgumentIsUniversal(const sema::SemaContext& ctx,
+                                           const sema::MethodSymbol* callee,
+                                           const sema::TypeRef* recvTy,
+                                           const sema::TypeRef* argTy,
+                                           const sema::TypeSymbol** outOwnDecl) {
+    if (outOwnDecl) *outOwnDecl = nullptr;
+    if (!callee || callee->name != "Equals" || callee->params.size() != 1)
+        return false;
+    const sema::TypeSymbol* ownDecl = nullptr;
+    bool ownTypedSpelling = false;
+    auto* ps = dynamic_cast<const sema::ParameterSymbol*>(callee->params[0]);
+    if (ps) {
+        const sema::TypeRef* ownTy =
+            ps->declType ? ctx.resolvedType(*ps->declType)
+                         : ps->resolvedDeclType;
+        if (ownTy && ownTy->kind == sema::TypeRef::Kind::Named &&
+            ownTy->declaration &&
+            (ownTy->declaration->kind == ast::TypeDeclKind::Class ||
+             ownTy->declaration->kind == ast::TypeDeclKind::Record) &&
+            ownTy->declaration == callee->parent) {
+            ownDecl = ownTy->declaration;      // the own-typed spelling
+            ownTypedSpelling = true;
+        }
+    }
+    if (!ownDecl) {
+        // The built-in `IEquatable<T>`'s member — read by IDENTITY, as the
+        // sema side does (a user interface named `IEquatable` is a different
+        // declaration).
+        const sema::TypeSymbol* ieq =
+            ctx.builtinInterfaceSymIfCached("IEquatable");
+        if (!ieq || callee->parent != ieq) return false;
+        // The RECEIVER must be the INTERFACE — `e: IEquatable<Point>`. §8.3:
+        // "an `Object`- or interface-typed receiver" is one of the paths that
+        // reach the one member. (A record receiver is the synthesized
+        // witness, routed by `isSynthesizedIEquatableEquals`.)
+        if (!recvTy || recvTy->kind != sema::TypeRef::Kind::Named ||
+            !recvTy->declaration ||
+            recvTy->declaration->kind != ast::TypeDeclKind::Interface)
+            return false;
+        if (recvTy->genericArgs.size() != 1) return false;
+        const sema::TypeRef* t = recvTy->genericArgs[0];
+        if (!t || t->kind != sema::TypeRef::Kind::Named || !t->declaration)
+            return false;
+        ownDecl = t->declaration;
+    }
+    if (!ownDecl) return false;
+    // The member's RETURN TYPE must be the SLOT's `bool` — the same rule the
+    // sema arms apply (§8.1: the slot's member is `Equals(other: Object?):
+    // bool`; §8.3: the own-typed `Equals` and `override Equals(other:
+    // Object?)` "are two spellings of one virtual member"; §12.1: "return
+    // type ... must match the base member exactly"). A member at a NULLABLE
+    // return fills no slot: it is not the slot's member, so §8.3's slot rule
+    // does not apply to it and the call keeps its own-parameter lowering.
+    //
+    // The built-in `IEquatable<T>`'s member returns `bool` by definition
+    // (stdlib §2.9), so only the OWN-TYPED spelling is checked here — the
+    // built-in has no declared return type to read.
+    if (ownTypedSpelling) {
+        const sema::TypeRef* retTy =
+            sema::methodReturnResolvedType(*callee, ctx);
+        if (!retTy || retTy->kind != sema::TypeRef::Kind::Primitive ||
+            retTy->primitive != sema::PrimitiveType::Bool || retTy->nullable)
+            return false;
+    }
+    // The argument must NOT be the member's own type. A NULLABLE argument of
+    // the own type (`C?`) is NOT it either: §8.3 — "a `C?`- or `Object?`-
+    // typed argument reaches the member the same way" (through the slot).
+    if (argTy && argTy->kind == sema::TypeRef::Kind::Named &&
+        argTy->declaration == ownDecl && !argTy->nullable)
+        return false;
+    if (outOwnDecl) *outOwnDecl = ownDecl;
+    return true;
+}
+
+
 // §8 / §9 / §10: intercept the compiler-synthesized value-semantics members
 // — `ToString`, `GetHashCode`, and (for records) `Equals` — on a record- or
 // enum-typed receiver when the type declares no user member of that name.
@@ -5844,8 +5951,195 @@ llvm::Value* Emitter::tryLowerValueSemanticsCall(const ast::CallExpr& call) {
                  builtinTypeName(rr) == "TimeOnly");
         }
         if (!valueBuiltinIEquatable &&
-            !isSynthesizedIEquatableEquals(callee, recRecv))
-            return nullptr;
+            !isSynthesizedIEquatableEquals(callee, recRecv)) {
+            // fix #10619 (§8.1 / §8.3 / §9.2 / §12.2 / stdlib §2.9, v0.362):
+            // the call reaches the OBJECT SLOT's `Equals` — the ONE virtual
+            // member that fills the `Object` slot of a class or a record — with
+            // an argument that is NOT the member's own-typed parameter.
+            //
+            // §8.3: "To §22.6 the member is one candidate, applicable at every
+            // argument"; "Through the slot an argument that is not a `C`,
+            // `null` included, compares unequal without the body running, so a
+            // `C?`- or `Object?`-typed argument reaches the member the same
+            // way". §9.2 says the same of a value kind. stdlib §2.9: "reached
+            // ... through an `Object`-typed receiver or argument, where a
+            // non-`T` or `null` argument compares unequal — as `string`'s
+            // does".
+            //
+            // The member's own-typed lowering takes the member's OWN type, so
+            // such an argument cannot be handed to it: the call goes through
+            // the SLOT's uniform dispatch instead — the vtable's `kEqualsSlot`
+            // (a class's thunk, or a box's declared thunk), which is where the
+            // "not a `C` compares unequal without the body running" rule
+            // lives.
+            const sema::TypeRef* argTy =
+                (call.args.size() == 1 && call.args[0].value)
+                    ? ctx_.exprType(*call.args[0].value)
+                    : nullptr;
+            const sema::TypeSymbol* ownDecl = nullptr;
+            // A RECORD receiver is a VALUE, not a heap pointer: it is boxed on
+            // the route below (#5924's arm in `lowerValueSemMethodOn`), so it
+            // does not come through the uniform dispatch here.
+            const bool recordReceiver =
+                recRecv && recRecv->kind == ast::TypeDeclKind::Record;
+            const bool slotReaching =
+                isEquals && slotEqualsArgumentIsUniversal(ctx_, callee, recvTy,
+                                                          argTy, &ownDecl);
+            if (slotReaching && !recordReceiver) {
+                // The RECEIVER is already a universal heap value: a CLASS
+                // instance, or an INTERFACE reference (which holds a box for a
+                // value implementer). A RECORD receiver is a VALUE and is
+                // boxed on the route below (#5924's arm in
+                // `lowerValueSemMethodOn`), so it does not come here.
+                llvm::Value* recv = lowerExpr(*ma->target);
+                if (!recv) return nullptr;
+                // §8.3's slot rule: "Through the slot an argument that is not
+                // a `C`, `null` included, compares unequal WITHOUT the body
+                // running". A CLASS's own-typed implementation is reached
+                // through the slot with the argument's runtime type checked
+                // against the class — the check the box's declared thunk
+                // already makes for a value kind (#5924), and the one the
+                // class's uniform thunk does not make.
+                //
+                // The check is against the DECLARING class of the member: the
+                // own-typed `Equals` is the slot's own implementation and
+                // §12.2 forbids a derived class from declaring another one
+                // over it, so the member that runs is that one.
+                llvm::GlobalVariable* ownDesc = nullptr;
+                if (ownDecl && ownDecl->kind == ast::TypeDeclKind::Class) {
+                    // fix #10619 (§8.3 / §19.6, v0.362): a GENERIC class's
+                    // runtime identity is the PER-MONOMORPHIZATION descriptor
+                    // (#1843), not the generic declaration's shared one. The
+                    // shared descriptor (`descArray_[Box]`) is in NO
+                    // instantiation's descriptor chain — `Box<int>`'s chain is
+                    // `[td$Box_int, …]` — so a check against it would answer
+                    // FALSE for every instantiation (the check's answer would
+                    // be wrong in the "unequal" direction, and the member's
+                    // body would never run).
+                    //
+                    // The instantiation is the RECEIVER's own type arguments
+                    // (§19.6): the member's own type is the declaring class
+                    // instantiated at them, so the receiver's static type
+                    // names it when the receiver's static type IS the declaring
+                    // class. A receiver whose static type is a DERIVED class
+                    // keeps the shared descriptor: the declaring class's own
+                    // descriptor is in a derived instance's chain, which is
+                    // what §8.3's "an argument that is not a `C`" asks.
+                    if (!ownDecl->genericParams.empty() && recvTy &&
+                        recvTy->kind == sema::TypeRef::Kind::Named &&
+                        recvTy->declaration == ownDecl &&
+                        recvTy->genericArgs.size() == ownDecl->genericParams.size())
+                        ownDesc = perInstDescriptorForTarget(recvTy);
+                    if (!ownDesc) {
+                        auto dit = descArray_.find(ownDecl);
+                        if (dit != descArray_.end()) ownDesc = dit->second;
+                    }
+                }
+                if (!ownDesc) {
+                    // An INTERFACE-typed receiver: the receiver holds the
+                    // implementer's BOX, and the box's `kEqualsSlot` thunk
+                    // makes §8.3's check itself (the #5924 declared thunk, which
+                    // reads the payload). The dispatch and the argument's
+                    // fresh-box discharge are the EXISTING uniform ones
+                    // (`lowerUniversalEqualsDispatch`: #3480's release of the
+                    // mint when the receiver is provably a box) — this path
+                    // adds no ownership decision of its own.
+                    return lowerUniversalEqualsDispatch(
+                        recv, *call.args[0].value,
+                        isKnownBoxReceiverExpr(ma->target.get()));
+                }
+                // A CLASS receiver: the argument's runtime type is checked
+                // against the class BEFORE the slot's dispatch, so that a
+                // foreign argument compares unequal WITHOUT the member's body
+                // running (§8.3) — the class's uniform thunk forwards the
+                // argument raw and makes no check of its own.
+                llvm::Value* other =
+                    lowerUniversalEqualsArg(*call.args[0].value, nullptr);
+                if (!other || !other->getType()->isPointerTy()) {
+                    // fix-forward #10619 (round 2, §8.3 / §8.1, v0.363): the
+                    // slot's dispatch CANNOT be lowered at this argument — the
+                    // argument did not lower to a heap value (an ERASED type
+                    // parameter in a generic body: the generic method's
+                    // parameters are erased to placeholders, so the argument
+                    // carries no runtime type for the slot's test to read).
+                    //
+                    // The member's own-typed lowering CANNOT take it either:
+                    // the member's parameter is the class (a pointer), so the
+                    // ordinary dispatch would hand it the argument's
+                    // non-pointer value — MALFORMED IR, which the verifier
+                    // rejects ("IR verification failed (malformed IR
+                    // emitted)"). So the fall-through this arm used to take
+                    // is not an answer; the program cannot be compiled as
+                    // written.
+                    //
+                    // The refusal is the compiler's own limit, in the class
+                    // the base refuses this shape in (issue #605's permissive
+                    // acceptance — the base's diagnostic for the same program
+                    // is an `internal:` one too), and it names the real cause
+                    // instead of the base's incidental member-read failure.
+                    // §8.3's slot rule needs the argument's RUNTIME type,
+                    // which an erased type parameter does not carry.
+                    ctx_.diagnostics().report(
+                        Severity::Error, call.args[0].value->span.begin,
+                        "internal: the `Object` slot's `Equals` cannot be "
+                        "lowered at this argument: the argument carries no "
+                        "runtime type to test against the class (an erased "
+                        "type parameter), and the member's own-typed "
+                        "parameter cannot take it either (spec §3 / issue "
+                        "#605 admits this site but no concrete member "
+                        "dispatch exists)");
+                    // The value is never used — the diagnostic above refuses
+                    // the program — but it keeps the emitted IR well-formed
+                    // if the diagnostic is ever downgraded: §8.3's slot rule
+                    // answers "unequal" for an argument that is not the own
+                    // type.
+                    return builder_.getFalse();
+                }
+                // §12.7's runtime type test — guarded for a STRING operand
+                // (`bz_obj_is_string`), which carries no descriptor chain.
+                llvm::Value* isOwn =
+                    emitStringGuardedIsA(other, ownDesc, nullptr);
+                auto* yesBB =
+                    llvm::BasicBlock::Create(llvm_, "eqslot.yes", currentFn_);
+                auto* noBB =
+                    llvm::BasicBlock::Create(llvm_, "eqslot.no", currentFn_);
+                auto* joinBB =
+                    llvm::BasicBlock::Create(llvm_, "eqslot.join", currentFn_);
+                builder_.CreateCondBr(isOwn, yesBB, noBB);
+                builder_.SetInsertPoint(yesBB);
+                llvm::Value* r = lowerObjectEquals(recv, other);
+                llvm::BasicBlock* yesEnd = builder_.GetInsertBlock();
+                builder_.CreateBr(joinBB);
+                builder_.SetInsertPoint(noBB);
+                builder_.CreateBr(joinBB);
+                builder_.SetInsertPoint(joinBB);
+                auto* phi = builder_.CreatePHI(i1(), 2, "eqslot.res");
+                phi->addIncoming(r ? r : builder_.getFalse(), yesEnd);
+                phi->addIncoming(builder_.getFalse(), noBB);
+                // The ARGUMENT's fresh box is NOT discharged here: the
+                // receiver is a USER CLASS instance, and #3480's discipline
+                // (a user class's `Equals` may store its borrowed `Object?`
+                // parameter) keeps the box — the deliberate leak direction,
+                // the same one the `Object`-receiver path keeps.
+                return phi;
+            }
+            // A RECORD receiver whose own `Equals` is user-declared: the
+            // member is the slot's (§9.2: "a declared own-typed `Equals`, the
+            // record's one `Equals` and its `Object` slot, answers every
+            // `.Equals` call, directly at a `T`-typed argument and through the
+            // slot at any other"). `lowerValueSemMethodOn`'s #5924 arm
+            // answers the slot-reaching argument shapes; the own-typed one
+            // falls through to the ordinary dispatch below, unchanged.
+            //
+            // ONLY the slot-reaching shape enters the value-semantics path
+            // here. The own-typed one must NOT: the value-semantics lowering
+            // answers a `bool` return, and a member whose return is `bool?`
+            // (a nullable return, #6011) has no value-semantics answer — the
+            // call would lower to nothing and the coalesce that reads it
+            // would fault. The own-typed shape keeps the ordinary dispatch,
+            // which is where the member's own return type is honoured.
+            if (!slotReaching) return nullptr;
+        }
     }
 
     if (!recvTy) return nullptr;

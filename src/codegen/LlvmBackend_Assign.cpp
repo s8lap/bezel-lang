@@ -28002,6 +28002,48 @@ bool Emitter::recordLocalStrictlyCallBounded(
 bool Emitter::boxArgToUserCallNonEscaping(
         const ast::Expr* callee, const std::vector<ast::CallArgument>& args,
         std::size_t i) {
+    // fix #10619 (§8.1 / §8.3 / §9.2 / stdlib §2.9, v0.362): the OBJECT
+    // SLOT's `Equals` in a DECLARED spelling — a class's / record's own-typed
+    // `Equals(other: T)` (§8.3 / §9.2) and an interface's `Equals(other: T)`
+    // (stdlib §2.9) — reaches the slot's uniform dispatch, and that dispatch
+    // hands the callee the argument's VALUE: the §8.6 box that holds it is
+    // unwrapped at the slot's boundary, so the callee never sees the box and
+    // cannot keep it alive. The caller's scope-end release of the box is
+    // therefore sound.
+    //
+    // The callee is admitted by its SHAPE: a one-parameter member named
+    // `Equals` whose parameter is NOT `Object`/interface-typed. An
+    // `Object`-typed argument reaches such a member only THROUGH THE SLOT —
+    // §5.1 refuses an `Object` argument for a value-typed parameter ("an
+    // `Object` ... has no implicit conversion to the value type"), and the
+    // slot's own-typed spelling is the one §8.3 admits — so the shape IS the
+    // slot's own.
+    //
+    // The #2952 walk below (`isCalleeParamNonEscaping`) answers "escapes" for
+    // a VALUE-typed formal by construction: it walks only the `Object`/
+    // interface-typed formals, because a value-typed formal "never box[es]
+    // anyway" — an assumption that held until the slot's own-typed spelling
+    // admitted a box at this position.
+    if (i == 0) {
+        auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(callee);
+        if (ma && ma->member == "Equals") {
+            auto* sm = dynamic_cast<sema::MethodSymbol*>(ctx_.exprSymbol(*ma));
+            if (sm && sm->name == "Equals" && sm->params.size() == 1) {
+                auto* ps =
+                    dynamic_cast<sema::ParameterSymbol*>(sm->params[0]);
+                const sema::TypeRef* pt = nullptr;
+                if (ps) {
+                    if (ps->declType)
+                        pt = ctx_.resolvedType(*ps->declType);
+                    else if (ps->resolvedDeclType)
+                        pt = ps->resolvedDeclType;
+                }
+                if (pt && !pt->isResolvedTypeParam() &&
+                    !isObjectOrInterfaceTarget(pt))
+                    return true;
+            }
+        }
+    }
     const sema::MethodSymbol* ms = plainLocalUserCallee(callee, args, i);
     if (!ms) return false;
     auto* decl = dynamic_cast<const ast::Member*>(ms->decl);
