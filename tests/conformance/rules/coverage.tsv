@@ -72,7 +72,7 @@ spec	8.6	Boxing	0	4	48	0	0	8	0	40	covered
 spec	8.7	Dispose is not on Object	0	2	13	0	0	7	0	6	covered
 spec	9	Records	0	0	3	0	0	0	0	3	covered
 spec	9.1	Positional records	1	0	9	2	0	3	0	4	covered
-spec	9.2	Body records	0	7	44	0	0	17	0	27	covered
+spec	9.2	Body records	0	7	44	0	0	16	0	28	covered
 spec	9.3	Combined form	7	1	14	0	0	5	0	9	covered
 spec	9.4	Mutability	0	4	114	2	0	32	0	80	covered
 spec	9.5	Non-destructive update: with	6	2	39	1	0	12	0	26	covered
