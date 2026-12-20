@@ -20369,6 +20369,33 @@ bool Resolver::decideOpenParamTypeBound(const ast::Type& t, TypeSymbol* tsym,
         ~Guard() { flag = false; }
     } guard{inOpenParamTypeBound_};
     for (const GenericParamConstraint& item : gp.constraints) {
+        // fix #10096 (§14.2 *A type parameter as the type argument* case 2,
+        // v0.363): a NULLABLE open argument fails the SPECIAL bounds too —
+        // `notnull`, `class` and `value`. §14.2 case 2 states it outright:
+        // "So `C<W?>` fails `notnull`, `class`, `value` and every type
+        // bound" — and the `?` is on the naming's ARGUMENT, so the refusal
+        // is decided HERE, at the naming, whatever the argument parameter's
+        // own constraints guarantee (a `where B: notnull` parameter still
+        // binds to a NULLABLE type there — §7.1 makes `B?` a type distinct
+        // from `B`). The CONCRETE spelling of the same naming (`C<int?>`) is
+        // refused for the same bound — `checkOneConstraint`'s notnull/class/
+        // value arms — and the two spellings of one type must not disagree.
+        //
+        // The kinds the `?` does NOT decide keep their own question:
+        // `new()` has a rule of its own (§14.2 case 2: "`new()` exactly where
+        // `W`'s constraints guarantee a value type"), and the derived
+        // properties are decided by the guarantee question below.
+        if (item.kind == "notnull" || item.kind == "class" ||
+            item.kind == "value") {
+            if (!argAst.nullable) continue;
+            ctx_.diagnostics().report(
+                Severity::Error, t.span.begin,
+                std::string("type argument `") + std::string(argName) +
+                "?` does not satisfy the constraint `where " +
+                std::string(gp.name) + ": " + std::string(item.kind) +
+                "` (§14.2)");
+            return true;
+        }
         if (item.kind != "type") continue;
         TypeRef* bound = item.importedBound;
         if (!bound) {
@@ -20542,12 +20569,29 @@ void Resolver::recordDeferredNested(const ast::Type& argAst,
             // own constraints guarantee it at EVERY substitution — or refused,
             // with the §14.2 diagnostic reported at the naming site).
             if (skipTypeItems && item.kind == "type") continue;
+            // fix #10096 (§14.2 *A type parameter as the type argument* case 2,
+            // v0.363): a NULLABLE argument fails `notnull`, `class` and
+            // `value` on the `?` ALONE — "So `C<W?>` fails `notnull`, `class`,
+            // `value` and every type bound" — so the site refuses the naming
+            // for those kinds (`decideOpenParamTypeBound`) and the question
+            // asked here — does the ARGUMENT PARAMETER's own constraint set
+            // GUARANTEE the bound — is not the deciding one: the bound fails
+            // whatever the parameter's constraints are, and the remedy this
+            // diagnostic offers (a constraint on the parameter) would not make
+            // the naming legal. So the guarantee question is not asked for
+            // those kinds here; the kinds the `?` does NOT decide (`new()`,
+            // the derived properties) keep it.
+            const bool nullableDecidesKind =
+                argAst.nullable &&
+                (item.kind == "notnull" || item.kind == "class" ||
+                 item.kind == "value");
             // fix #5998: decided at this naming site by `P`'s own constraints
             // (§14.2 L2391), not at `P`'s instantiation sites: a declaration
             // that is never instantiated (`class Keep<W>` with `Box<W>` and
             // `Box` requiring `W: new()`) was admitted with no check at all.
-            if (outerSym && paramGuarantees(*outerSym, item.kind) ==
-                                TypeParamGuarantee::No) {
+            if (!nullableDecidesKind && outerSym &&
+                paramGuarantees(*outerSym, item.kind) ==
+                    TypeParamGuarantee::No) {
                 std::string req = item.kind == "new" ? "new()"
                                                      : std::string(item.kind);
                 ctx_.diagnostics().report(
