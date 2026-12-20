@@ -2489,22 +2489,29 @@ void* bz_channel_new_sender(void* ch);
 // after every Call to this function.
 // v0.174 (#809): on a FULL bounded channel the sync Send never blocks — it
 // disposes the item and stores a ChannelFullException in bz_exc (cfe_vtable).
-void bz_channel_send(void* ch, void* item, void* cce_vtable, void* cfe_vtable);
+// fix #10850: `borrowedStr` 1 = the item is a `string` the caller keeps
+// (stdlib §6.9: the modifiers drop out for a `string` element) — the channel
+// takes a reference of its own, and a faulting send gives back only that one;
+// 0 = the item's reference is the call's (see channel_send_core).
+void bz_channel_send(void* ch, void* item, void* cce_vtable, void* cfe_vtable,
+                     int32_t borrowedStr);
 
 // Send one item via a ChannelSender handle.
 // Per fix #634: also signals ChannelClosedException via bz_exc when closed.
 // v0.174 (#809): cfe_vtable supplies the ChannelFullException vtable for the
 // full-bounded case.
 void bz_channel_sender_send(void* tx, void* item, void* cce_vtable,
-                            void* cfe_vtable);
+                            void* cfe_vtable, int32_t borrowedStr);
 
 // v0.174 (#809): SendAsync — returns a bz_task_t* that completes when the item
 // is accepted (immediately when space is free or the channel is unbounded;
 // after a Receive frees a slot on a full bounded channel). If the channel
 // closes while the send waits, the pending item is disposed and the task faults
 // with ChannelClosedException (cce_vtable supplies the vtable).
-void* bz_channel_send_async(void* ch, void* item, void* cce_vtable);
-void* bz_channel_sender_send_async(void* tx, void* item, void* cce_vtable);
+void* bz_channel_send_async(void* ch, void* item, void* cce_vtable,
+                            int32_t borrowedStr);
+void* bz_channel_sender_send_async(void* tx, void* item, void* cce_vtable,
+                                   int32_t borrowedStr);
 
 // Receive one item asynchronously. Returns a bz_task_t* (already-done if
 // an item is buffered; pending if empty+open; faulted with ChannelClosedException

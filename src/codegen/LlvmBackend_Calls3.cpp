@@ -9759,6 +9759,39 @@ llvm::Value* Emitter::tryLowerChannelAndDomainCall(const ast::CallExpr& call) {
             return llvm::ConstantPointerNull::get(ptrTy());
         return vit->second;
     };
+    // fix #10850 (§30.15, stdlib §6.9, v0.363): the runtime send entry
+    // points' `borrowedStr` flag, decided by the element type AND the shape
+    // of the argument, in ONE place for the three send sites below. stdlib
+    // §6.9 drops the ownership modifiers for a `string` element (`Send(item:
+    // T)`), so a NAMED argument (a local, a by-value parameter, a field read)
+    // stays the caller's: the runtime takes a reference of the channel's own
+    // (1), and a send that faults gives back only that one. A +1 PRODUCER
+    // (`Mk(i)`, a concatenation) carries a reference no caller scope releases
+    // — a builtin call has no call-argument disposal — so the channel takes
+    // THAT one over (0), exactly as before. The split is the
+    // `isPlusOneStringProducer` gate `Task.FromResult` and
+    // `TaskCompletionSource<string>.SetResult` pass to the runtime (their
+    // `argCarriesRef`); the escape walk's `Send` arm (LlvmBackend_Setup.cpp,
+    // `channelSendBorrowsArg`) arms a named local's own scope-end release,
+    // so the local's reference and the channel's have one owner each.
+    // Every other element keeps 0: a class item is moved in by `owned`, an
+    // aggregate item is a fresh cell (encodeChannelItemWord), a scalar has no
+    // reference.
+    auto sendBorrowedStrArg = [&](const sema::TypeRef* chTy,
+                                  const ast::Expr* arg) -> llvm::Value* {
+        const sema::TypeRef* el =
+            chTy && !chTy->genericArgs.empty() ? chTy->genericArgs[0] : nullptr;
+        // The element as WRITTEN: a bare type parameter bound to `string` is
+        // left on the pre-fix transfer, because the escape walk's generic
+        // formal summary (`isCalleeParamNonEscaping`) is read without the
+        // binding and would keep the caller's argument escaped — a reference
+        // taken here would then strand the caller's own.
+        const bool borrowed = el && arg &&
+                              el->kind == sema::TypeRef::Kind::Primitive &&
+                              el->primitive == sema::PrimitiveType::String &&
+                              !isPlusOneStringProducer(arg);
+        return builder_.getInt32(borrowed ? 1 : 0);
+    };
     auto getDFEVtable = [&]() -> llvm::Value* {
         auto vit = builtinVtable_.find("DomainFaultedException");
         if (vit == builtinVtable_.end())
@@ -9806,9 +9839,11 @@ llvm::Value* Emitter::tryLowerChannelAndDomainCall(const ast::CallExpr& call) {
                     "send");
                 auto* fn = declareC("bz_channel_send",
                                     llvm::Type::getVoidTy(llvm_),
-                                    {ptrTy(), ptrTy(), ptrTy(), ptrTy()});
+                                    {ptrTy(), ptrTy(), ptrTy(), ptrTy(), i32()});
                 builder_.CreateCall(fn, {ch, itemArg, getCCEVtable(),
-                                         getCFEVtable()});
+                                         getCFEVtable(),
+                                         sendBorrowedStrArg(
+                                             recvTy, call.args[0].value.get())});
                 emitPendingCheck();  // per fix #634 / v0.174 #809: bz_exc on closed or full
                 return nullptr;  // void — handled; fallthrough is benign (no symbol match)
             }
@@ -9854,6 +9889,21 @@ llvm::Value* Emitter::tryLowerChannelAndDomainCall(const ast::CallExpr& call) {
                     emitAccessorRefArgWriteBacks(outArgs, /*emit=*/false);
                     return nullptr;
                 }
+                // fix #10850 (§30.15, §22.3, stdlib §6.9, v0.363): a
+                // pre-declared `string` recipient that owns its value — the
+                // TRANSFERRING out of `Stack.TryPop` (#8268): the received item
+                // carries the CHANNEL's reference (the send took one of its own,
+                // or took a producer's over), which moves into the slot, and the
+                // displaced value is released after the call. The escape walk
+                // admits this slot (`isBuiltinTryOutStringSlot`), so the slot's
+                // scope-end release is armed. The slot is nulled first, so an
+                // empty channel leaves it null rather than holding the released
+                // value.
+                llvm::Value* trStrOld =
+                    beginTryOutStringWrite(call.args[0], outSlot, outEty, outArgs);
+                if (trStrOld)
+                    builder_.CreateStore(
+                        llvm::ConstantPointerNull::get(ptrTy()), outSlot);
                 // Allocate a ptr-sized slot for the raw item pointer.
                 llvm::AllocaInst* rawSlot = entryAlloca(ptrTy());
                 builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()),
@@ -9960,6 +10010,7 @@ llvm::Value* Emitter::tryLowerChannelAndDomainCall(const ast::CallExpr& call) {
                 builder_.SetInsertPoint(contBB);
                 // fix #2938 / §22.3: flush any bracket on the normal-return edge.
                 emitAccessorRefArgWriteBacks(outArgs, /*emit=*/true);
+                finishTryOutStringWrite(outSlot, trStrOld, /*borrowed=*/false);
                 llvm::Value* tryRecvOk =
                     builder_.CreateICmpNE(ok, builder_.getInt32(0), "ch.try.r");
                 if (call.args[0].isDiscard)
@@ -10154,9 +10205,11 @@ llvm::Value* Emitter::tryLowerChannelAndDomainCall(const ast::CallExpr& call) {
                     "send");
                 auto* fn = declareC("bz_channel_sender_send",
                                     llvm::Type::getVoidTy(llvm_),
-                                    {ptrTy(), ptrTy(), ptrTy(), ptrTy()});
+                                    {ptrTy(), ptrTy(), ptrTy(), ptrTy(), i32()});
                 builder_.CreateCall(fn, {tx, itemArg, getCCEVtable(),
-                                         getCFEVtable()});
+                                         getCFEVtable(),
+                                         sendBorrowedStrArg(
+                                             recvTy, call.args[0].value.get())});
                 emitPendingCheck();  // fix #634 / v0.174 #809: bz_exc on closed or full
                 return nullptr;
             }
@@ -10234,9 +10287,12 @@ llvm::Value* Emitter::tryLowerChannelAndDomainCall(const ast::CallExpr& call) {
                                                      : recvTy->genericArgs[0],
                     "sendasync");
                 auto* fn = declareC("bz_channel_sender_send_async", ptrTy(),
-                                    {ptrTy(), ptrTy(), ptrTy()});
-                return builder_.CreateCall(fn, {tx, itemArg, getCCEVtable()},
-                                           "ch.sendasync");
+                                    {ptrTy(), ptrTy(), ptrTy(), i32()});
+                return builder_.CreateCall(
+                    fn,
+                    {tx, itemArg, getCCEVtable(),
+                     sendBorrowedStrArg(recvTy, call.args[0].value.get())},
+                    "ch.sendasync");
             }
 
             // Dispose() — release this sender handle (may close the channel).

@@ -477,8 +477,10 @@ inline bool isBuiltinDictionaryTypeRef(const sema::TypeRef* rt) {
 // value slot (index 1) on a builtin Dictionary / OwningDictionary /
 // SortedDictionary at a `string` / `string?` V, or `TryPeek` / `TryPop` /
 // `TryDequeue`'s item slot (index 0) on a builtin `Stack` / `Queue` at a
-// `string` / `string?` T? Those are exactly the receivers the Calls.cpp
-// TryGetValue (`isDict` block) and Stack/Queue `Try*` arms lower. Shared by
+// `string` / `string?` T, or `TryReceive`'s item slot (index 0) on a
+// builtin `Channel` at a `string` / `string?` T (fix #10850)? Those are
+// exactly the receivers the Calls.cpp TryGetValue (`isDict` block) and
+// Stack/Queue `Try*` arms, and the Calls3.cpp `TryReceive` arm, lower. Shared by
 // the StringEscapeWalker, which may then treat a pre-declared string local
 // named there as written-and-balanced rather than escaped.
 inline bool isBuiltinTryOutStringSlot(const ast::Expr* callee, std::size_t i,
@@ -502,6 +504,11 @@ inline bool isBuiltinTryOutStringSlot(const ast::Expr* callee, std::size_t i,
                (ma->member == "TryPeek" ||
                 (head == "Stack" ? ma->member == "TryPop"
                                  : ma->member == "TryDequeue"));
+    // fix #10850 (§30.15, stdlib §6.9, v0.363): `Channel<string>.TryReceive`'s
+    // item slot — a TRANSFERRING out, like `TryPop`: the channel's reference
+    // moves into the recipient (tryLowerChannelAndDomainCall's TryReceive arm).
+    if (head == "Channel")
+        return ma->member == "TryReceive" && i == 0 && isStringArg(0);
     return false;
 }
 

@@ -4967,7 +4967,10 @@ void Emitter::registerBuiltinOutVarStringRelease(const ast::CallExpr& call,
     if (!slot || disposeStack_.empty()) return;                    // gate 5
     if (currentFn_ != stringReleaseEligibleFn_) return;            // gate 3
     auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(call.callee.get());
-    if (!ma || (ma->member != "TryPop" && ma->member != "TryDequeue")) return;
+    // fix #10850: `Channel<string>.TryReceive` is a transferring out too.
+    if (!ma || (ma->member != "TryPop" && ma->member != "TryDequeue" &&
+                ma->member != "TryReceive"))
+        return;
     if (!isBuiltinTryOutStringSlot(call.callee.get(), pos, ctx_)) return;
     outVarOwnedStringRecipients_.insert(static_cast<const void*>(&id));
     if (!outVarStringReleaseEligible(&id)) return;                 // gate 4

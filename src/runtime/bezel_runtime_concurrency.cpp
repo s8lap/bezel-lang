@@ -3526,8 +3526,27 @@ void* bz_channel_new_sender(void* chp) {
 // The codegen caller must call emitPendingCheck() after every Send call.
 // fix #8608: the body takes the CORE (a sender holds the core, not a
 // handle); the exported bz_channel_send below unwraps the Channel<T> handle.
+//
+// fix #10850 (§30.15, stdlib §6.9, v0.363): `borrowedStr` says the item is a
+// `string` whose reference STAYS WITH THE CALLER — a named local, a by-value
+// parameter, a field read: stdlib §6.9 drops the ownership modifiers for a
+// `string` element (`Send(item: T)`), so the caller keeps its value and may
+// read it, or send it again, after the call. The channel then takes a reference
+// of its OWN before anything else happens, and from there on the item is the
+// call's like any other: a buffered or delivered item carries the channel's
+// reference, and a send that faults gives back exactly that reference (the
+// channel's `dispose_elem`, the string-element release thunk) — the caller's
+// is untouched (§30.15: "a channel never retains an item it did not accept").
+// Before this the codegen handed the caller's own pointer over with no
+// reference of the channel's, so a faulting send freed the caller's string (a
+// heap-use-after-free at its next read, issue #10850) and a successful send of
+// a by-value parameter stored a pointer the channel did not own. 0 for every
+// other item: a +1 producer string (its one reference is the call's, which no
+// caller scope releases), a class item moved in by `owned`, an aggregate cell.
+// The same contract as `bz_tcs_try_set_result_str`'s `argCarriesRef`, inverted.
 static void channel_send_core(bz_channel_t* ch, void* item, void* cce_vtable,
-                              void* cfe_vtable) {
+                              void* cfe_vtable, int32_t borrowedStr) {
+    if (borrowedStr && item) bz_string_retain(item);
     bz_pending_receiver_t recv{nullptr, nullptr};
     // §30.15 / stdlib §6.9 v0.186 (#1724): a ReceiveAll drain waiter parked in
     // MoveNextAsync. If set, the new item is delivered straight to it
@@ -3539,6 +3558,8 @@ static void channel_send_core(bz_channel_t* ch, void* item, void* cce_vtable,
             // Dispose the item first (ownership was transferred to us).
             if (item && ch->dispose_elem)
                 ch->dispose_elem(item);
+            else if (item && borrowedStr)
+                bz_string_release(item);  // fix #10850: the reference taken above
             else if (item && !ch->dispose_elem) {
                 // Value/string item: string refs need releasing; value scalars
                 // are stored as inttoptr and must not be freed via free().
@@ -3577,6 +3598,8 @@ static void channel_send_core(bz_channel_t* ch, void* item, void* cce_vtable,
             // closed-Send path above (class-T disposes; value/string drops).
             if (item && ch->dispose_elem)
                 ch->dispose_elem(item);
+            else if (item && borrowedStr)
+                bz_string_release(item);  // fix #10850: the reference taken above
             if (cfe_vtable) {
                 void* excObj = calloc(1, (size_t)BZ_EXC_OBJ_SIZE);
                 memcpy(excObj, &cfe_vtable, sizeof(void*));
@@ -3614,9 +3637,9 @@ static void channel_send_core(bz_channel_t* ch, void* item, void* cce_vtable,
 // emitPendingCheck after the call).
 extern "C"
 void bz_channel_sender_send(void* txp, void* item, void* cce_vtable,
-                            void* cfe_vtable) {
+                            void* cfe_vtable, int32_t borrowedStr) {
     auto* tx = (bz_channel_sender_t*)txp;
-    channel_send_core(tx->ch, item, cce_vtable, cfe_vtable);
+    channel_send_core(tx->ch, item, cce_vtable, cfe_vtable, borrowedStr);
 }
 
 // bz_channel_send_async: §6.9 / §30.15 v0.174 (#809). Returns a Task that
@@ -3635,8 +3658,13 @@ void bz_channel_sender_send(void* txp, void* item, void* cce_vtable,
 // cce_vtable is the ChannelClosedException vtable (from codegen). The mirror of
 // the receiver-parking machinery in bz_channel_receive.
 // fix #8608: core-taking body; bz_channel_send_async unwraps the handle.
+// fix #10850: `borrowedStr` is `channel_send_core`'s flag, with the same
+// meaning — the channel takes a reference of its own up front, so a parked item
+// that a later close disposes, and an item refused on a closed channel, give
+// back the channel's reference and never the caller's.
 static void* channel_send_async_core(bz_channel_t* ch, void* item,
-                                     void* cce_vtable) {
+                                     void* cce_vtable, int32_t borrowedStr) {
+    if (borrowedStr && item) bz_string_retain(item);
     bz_main_domain_get();  // per fix #632: lazy-init with permanent ref
     auto* task = new bz_task_t();
     // fix #713: route completion to the caller's domain (as bz_channel_receive).
@@ -3660,6 +3688,8 @@ static void* channel_send_async_core(bz_channel_t* ch, void* item,
         if (ch->closed || ch->disposed) {
             if (item && ch->dispose_elem)
                 ch->dispose_elem(item);
+            else if (item && borrowedStr)
+                bz_string_release(item);  // fix #10850: the reference taken above
             closed_fault = true;
         } else if (ch->recv_all_waiter_task) {
             drain_waiter = ch->recv_all_waiter_task;
@@ -3717,9 +3747,10 @@ static void* channel_send_async_core(bz_channel_t* ch, void* item,
 
 // bz_channel_sender_send_async: codegen wrapper for ChannelSender.SendAsync.
 extern "C"
-void* bz_channel_sender_send_async(void* txp, void* item, void* cce_vtable) {
+void* bz_channel_sender_send_async(void* txp, void* item, void* cce_vtable,
+                                   int32_t borrowedStr) {
     auto* tx = (bz_channel_sender_t*)txp;
-    return channel_send_async_core(tx->ch, item, cce_vtable);
+    return channel_send_async_core(tx->ch, item, cce_vtable, borrowedStr);
 }
 
 // bz_channel_receive: return a task that will complete with the next item.
@@ -3730,12 +3761,16 @@ void* bz_channel_sender_send_async(void* txp, void* item, void* cce_vtable) {
 // The codegen-supplied cce_vtable is the ChannelClosedException vtable global.
 // fix #8608: the exported Channel<T>-handle forms of Send / SendAsync.
 extern "C"
-void bz_channel_send(void* chp, void* item, void* cce_vtable, void* cfe_vtable) {
-    channel_send_core(channel_core_of(chp), item, cce_vtable, cfe_vtable);
+void bz_channel_send(void* chp, void* item, void* cce_vtable, void* cfe_vtable,
+                     int32_t borrowedStr) {
+    channel_send_core(channel_core_of(chp), item, cce_vtable, cfe_vtable,
+                      borrowedStr);
 }
 extern "C"
-void* bz_channel_send_async(void* chp, void* item, void* cce_vtable) {
-    return channel_send_async_core(channel_core_of(chp), item, cce_vtable);
+void* bz_channel_send_async(void* chp, void* item, void* cce_vtable,
+                            int32_t borrowedStr) {
+    return channel_send_async_core(channel_core_of(chp), item, cce_vtable,
+                                   borrowedStr);
 }
 
 extern "C"

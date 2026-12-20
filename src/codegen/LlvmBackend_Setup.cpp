@@ -43823,6 +43823,38 @@ struct StringEscapeWalker {
         // — #9233 — so the source's release must stay suppressed there; a
         // CHOICE V is #9276's twin, not this arm's), and the source being the
         // tracked local itself.
+        // fix #10850 (§30.15, stdlib §6.9, v0.363): a `ChannelSender<string>`
+        // (or `Channel<string>`) `Send` / `SendAsync` ARGUMENT is a BORROW.
+        // stdlib §6.9 drops the ownership modifiers for a `string` element
+        // (`Send(item: T)`): the caller keeps its value, and the send lowering
+        // (LlvmBackend_Calls3.cpp, `sendBorrowedStrArg`) has the runtime take a
+        // reference of the CHANNEL's own for a named argument, which a send
+        // that faults gives back. Read as the walk's default for a built-in
+        // callee (no parameter list to map: an ESCAPE), the local's scope-end
+        // release never armed and its +1 was stranded beside the channel's.
+        // The element as written, the lowering's own test (a type parameter
+        // element keeps the pre-fix transfer there, so it stays an ESCAPE here).
+        bool channelSendBorrowsArg = false;
+        if (stringReleaseMode && !inLambda) {
+            if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(callee)) {
+                if ((ma->member == "Send" || ma->member == "SendAsync") &&
+                    ma->target) {
+                    if (const sema::TypeRef* rt = ctx.exprType(*ma->target)) {
+                        const sema::TypeRef* et =
+                            rt->genericArgs.size() == 1 ? rt->genericArgs[0]
+                                                        : nullptr;
+                        channelSendBorrowsArg =
+                            rt->kind == sema::TypeRef::Kind::Named &&
+                            !rt->declaration &&
+                            (rt->headName() == "ChannelSender" ||
+                             rt->headName() == "Channel") &&
+                            et &&
+                            et->kind == sema::TypeRef::Kind::Primitive &&
+                            et->primitive == sema::PrimitiveType::String;
+                    }
+                }
+            }
+        }
         bool dictRecordValueStoreSafe = false;
         if (recordFieldReleaseMode && !inLambda && callee) {
             if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(callee)) {
@@ -44819,6 +44851,23 @@ struct StringEscapeWalker {
                 a.modifier.empty() && a.name.empty() && !a.isDiscard &&
                 isTargetIdent(a.value.get()))
                 safeArg = true;
+            // fix #10850 (§30.15, stdlib §6.9, v0.363): the channel send's
+            // ARGUMENT is a BORROW (see `channelSendBorrowsArg` above). The
+            // operand may be the local itself or its `!` (`expr` forwards the
+            // parent's position through `!`), the two shapes for which the
+            // lowering's `isPlusOneStringProducer` gate is false, so the
+            // runtime takes the channel's own reference. This arm ONLY ARMS:
+            // it turns the conservative ESCAPE (a leak, or, before the
+            // lowering took its own reference, the channel's ownership of the
+            // caller's string) into the call-bounded borrow.
+            if (!safeArg && channelSendBorrowsArg && i == 0 &&
+                a.modifier.empty() && a.name.empty() && !a.isDiscard &&
+                a.value) {
+                const ast::Expr* op = a.value.get();
+                while (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(op))
+                    op = pb->operand.get();
+                if (isTargetIdent(op)) safeArg = true;
+            }
             expr(a.value.get(), safeArg);
         }
     }
