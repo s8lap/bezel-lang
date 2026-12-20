@@ -2999,8 +2999,19 @@ static bool parseAndAttachCtorBody(
     // symbol to translate to), so the fresh arena that owns it cannot be torn
     // down on return. Heap-allocate both; SemaContext holds a
     // DiagnosticEngine&, so the engine is owned first (destroyed last).
+    //
+    // fix #10849 (§12.1 / §2.8.2, v0.363): EVERY importer-side re-parse
+    // context is marked `importedReparse` — it holds a RECONSTRUCTION of an
+    // imported declaration, never user source. The reconstruction carries the
+    // exported surface only (§2.8.2) and DROPS the class's base clause, so a
+    // reconstructed class is BASE-LESS even when the class it reconstructs has
+    // ancestors; §12.1's override-matching rule cannot be judged on it (the
+    // negative "no ancestor declares a member of that name" is not
+    // establishable there), while it IS establishable for a base-less class in
+    // user source. The sibling re-parse paths below mark their contexts the
+    // same way — see SemaContext::isImportedReparse().
     auto semaDiag = std::make_shared<DiagnosticEngine>();
-    auto freshCtxPtr = std::make_shared<sema::SemaContext>(*semaDiag);
+    auto freshCtxPtr = std::make_shared<sema::SemaContext>(*semaDiag, /*importedReparse=*/true);
     sema::SemaContext& freshCtx = *freshCtxPtr;
     sema::collectSymbols(*sf, freshCtx);
     if (semaDiag->hasErrors()) return false;
@@ -3394,7 +3405,7 @@ static bool parseAndAttachDtorBody(
     // (destroyed last) and the context SECOND (destroyed first).
     auto semaDiagPtr = std::make_shared<DiagnosticEngine>();
     DiagnosticEngine& semaDiag = *semaDiagPtr;
-    auto freshCtxPtr = std::make_shared<sema::SemaContext>(semaDiag);
+    auto freshCtxPtr = std::make_shared<sema::SemaContext>(semaDiag, /*importedReparse=*/true);
     sema::SemaContext& freshCtx = *freshCtxPtr;
     sema::collectSymbols(*sf, freshCtx);
     if (semaDiag.hasErrors()) return false;
@@ -3766,7 +3777,7 @@ static bool parseAndAttachBaseCtorArgs(
     // DiagnosticEngine&), so push the engine FIRST.
     auto semaDiagPtr = std::make_shared<DiagnosticEngine>();
     DiagnosticEngine& semaDiag = *semaDiagPtr;
-    auto freshCtxPtr = std::make_shared<sema::SemaContext>(semaDiag);
+    auto freshCtxPtr = std::make_shared<sema::SemaContext>(semaDiag, /*importedReparse=*/true);
     sema::SemaContext& freshCtx = *freshCtxPtr;
     sema::collectSymbols(*sf, freshCtx);
     if (semaDiag.hasErrors()) return false;
@@ -4407,7 +4418,7 @@ static bool parseAndAttachMethodBody(
     // so the engine is owned first and outlives the context (declared first here,
     // captured in the keep-alive lambda below in reverse-destruction order).
     auto semaDiag = std::make_shared<DiagnosticEngine>();
-    auto freshCtxPtr = std::make_shared<sema::SemaContext>(*semaDiag);
+    auto freshCtxPtr = std::make_shared<sema::SemaContext>(*semaDiag, /*importedReparse=*/true);
     sema::SemaContext& freshCtx = *freshCtxPtr;
     sema::collectSymbols(*sf, freshCtx);
     if (semaDiag->hasErrors()) return false;
@@ -5280,7 +5291,7 @@ static bool parseAndAttachPropertyBody(
     // instantiation and queries resolvedType/exprType on the body's
     // nodes, whose TypeRefs live in the fresh context's arena.
     auto semaDiag = std::make_shared<DiagnosticEngine>();
-    auto freshCtxPtr = std::make_shared<sema::SemaContext>(*semaDiag);
+    auto freshCtxPtr = std::make_shared<sema::SemaContext>(*semaDiag, /*importedReparse=*/true);
     sema::SemaContext& freshCtx = *freshCtxPtr;
     sema::collectSymbols(*sf, freshCtx);
     if (semaDiag->hasErrors()) return false;
@@ -5624,7 +5635,7 @@ static bool parseAndAttachExtensionPropertyBody(
     if (!sf || freshDiag.hasErrors()) return false;
 
     auto semaDiag = std::make_shared<DiagnosticEngine>();
-    auto freshCtxPtr = std::make_shared<sema::SemaContext>(*semaDiag);
+    auto freshCtxPtr = std::make_shared<sema::SemaContext>(*semaDiag, /*importedReparse=*/true);
     sema::SemaContext& freshCtx = *freshCtxPtr;
     sema::collectSymbols(*sf, freshCtx);
     if (semaDiag->hasErrors()) return false;
@@ -6028,7 +6039,7 @@ static bool reconstructInFreshContext(
     // Fresh context/diagnostics must OUTLIVE this function on success — see
     // the ctor/method-body precedents' identical keep-alive discipline.
     out.diag = std::make_shared<DiagnosticEngine>();
-    out.ctx = std::make_shared<sema::SemaContext>(*out.diag);
+    out.ctx = std::make_shared<sema::SemaContext>(*out.diag, /*importedReparse=*/true);
     sema::SemaContext& freshCtx = *out.ctx;
     sema::collectSymbols(*out.sf, freshCtx);
     if (out.diag->hasErrors()) {
@@ -6912,7 +6923,7 @@ static bool parseAndAttachInvariants(const MetaTypeDecl& td,
     // fresh context's arena. Engine first (destroyed last), context second —
     // the same ordering discipline every sibling path documents.
     auto semaDiag = std::make_shared<DiagnosticEngine>();
-    auto freshCtxPtr = std::make_shared<sema::SemaContext>(*semaDiag);
+    auto freshCtxPtr = std::make_shared<sema::SemaContext>(*semaDiag, /*importedReparse=*/true);
     sema::SemaContext& freshCtx = *freshCtxPtr;
     sema::collectSymbols(*sf, freshCtx);
     if (semaDiag->hasErrors()) return false;

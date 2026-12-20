@@ -51,11 +51,29 @@ struct ImportedGenericConstraint {
 
 class SemaContext {
 public:
-    explicit SemaContext(DiagnosticEngine& diagnostics)
-        : diagnostics_(diagnostics) {}
+    // fix #10849 (§12.1 / §2.8.2, v0.363): `importedReparse` marks a context
+    // that holds an IMPORTER-side re-parse of an imported declaration's
+    // RECONSTRUCTION — never user source. See `isImportedReparse()` below.
+    explicit SemaContext(DiagnosticEngine& diagnostics,
+                          bool importedReparse = false)
+        : diagnostics_(diagnostics), importedReparse_(importedReparse) {}
 
     SemaContext(const SemaContext&) = delete;
     SemaContext& operator=(const SemaContext&) = delete;
+
+    // fix #10849 (§12.1 / §2.8.2, v0.363): true when this context holds an
+    // importer-side re-parse of an imported declaration's RECONSTRUCTION —
+    // never user source. The reconstruction carries the exported surface only
+    // (§2.8.2: the artifact carries the exported surface plus the virtual
+    // slots and the generic bodies' members, not the ancestor chain), so it
+    // DROPS the class's base clause: a reconstructed class is BASE-LESS even
+    // when the class it reconstructs has ancestors. §12.1's override-matching
+    // rule ("an `override` matches exactly one virtual member") therefore
+    // cannot be judged on a reconstruction — the negative ("no ancestor
+    // declares a member of that name") is not establishable there — while it
+    // IS establishable for a base-less class in user source, whose ancestor
+    // set is empty and known to be so.
+    bool isImportedReparse() const { return importedReparse_; }
 
     // §22.16 (v0.250, #3038): a stable-address LocalSymbol standing in for
     // the contextual keyword `result` inside an `ensures` clause. Owned by
@@ -1839,6 +1857,9 @@ private:
     ScopeId nextScope_ = kModuleScope + 1;
     // §28.3 *Diagnostics* trust-admission report mode (v0.307, #4605).
     bool reportTrustAdmissions_ = false;
+    // fix #10849 (§12.1 / §2.8.2, v0.363): this context holds an importer-side
+    // re-parse of an imported declaration's RECONSTRUCTION, never user source.
+    bool importedReparse_ = false;
 };
 
 inline TypeRef* SemaContext::primitiveTypeRef(PrimitiveType p, bool nullable) {

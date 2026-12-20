@@ -9373,6 +9373,35 @@ void Resolver::checkHidingAndOverride() {
         // and its three virtual members block a non-override declaration at
         // their own signature, so an empty user-base set no longer means
         // there is nothing to check: the loop below always runs.
+        //
+        // fix #10849 (§12.1 / §2.8.2, v0.363): §12.1's override-matching rule
+        // — "An `override` matches exactly one virtual member" — is judged for
+        // a class with NO base as well: a class with no ancestor at all
+        // inherits no virtual member, so its `override` matches none, and the
+        // declaration is refused.
+        //
+        // The ONE exception is the IMPORTER's re-parse of an imported class's
+        // RECONSTRUCTION (ModuleLoader's buildSyntheticMethodSource and its
+        // siblings): the reconstruction carries the exported surface only
+        // (§2.8.2 — the artifact carries the exported surface plus the
+        // virtual slots and the generic bodies' members, NOT the ancestor
+        // chain) and DROPS the class's base clause, so a reconstructed class
+        // is BASE-LESS even when the class it reconstructs has ancestors.
+        // There the negative ("no ancestor declares a member of that name")
+        // cannot be established — exactly as for an imported or a built-in
+        // ancestor above — and refusing it failed every imported
+        // virtual/override generic body's re-parse, so codegen's #5009
+        // backstop refused the cross-module virtual call that used to run
+        // (xmod_virtual_generic_dispatch_5124 and siblings). ModuleLoader
+        // marks every re-parse context (SemaContext::isImportedReparse), so
+        // the re-parse succeeds again while a base-less class in USER SOURCE
+        // is refused.
+        //
+        // f6a1936ab (the #10838 fix-forward) gated this refusal on
+        // `!t->baseTypes.empty()` instead, which exempted every base-less
+        // SOURCE class as well — the residual #10849 tracks.
+        const bool overrideRuleApplies =
+            !t->baseTypes.empty() || !ctx_.isImportedReparse();
         for (Symbol* m : t->members) {
             if (dynamic_cast<ConstructorSymbol*>(m) ||
                 dynamic_cast<DestructorSymbol*>(m)) {
@@ -9515,19 +9544,14 @@ void Resolver::checkHidingAndOverride() {
             // In every other case the base classes declare no member of that
             // name, and the declaration is refused.
             //
-            // fix-forward (f9de1fb28, #10838; §2.8.2 / §14.1, v0.363): only a
-            // class that DECLARES a base is judged here. ModuleLoader's body
-            // reconstruction (buildSyntheticMethodSource / buildMethodStub)
-            // re-declares an imported class WITHOUT its base clause but keeps
-            // each member's `override` modifier, and re-runs this pass over
-            // it in a fresh context; refusing there failed every imported
-            // virtual/override generic body's re-parse, so codegen's #5009
-            // backstop refused the cross-module virtual call that used to run
-            // (xmod_virtual_generic_dispatch_5124 and siblings). A base-less
-            // class is the shape #10838's own rows do not pin; it stays as it
-            // was before #10838.
+            // fix #10849 (§12.1 / §2.8.2, v0.363): a base-less class is judged
+            // here too — see `overrideRuleApplies` above. The IMPORTER's
+            // re-parse of an imported class's RECONSTRUCTION is the only
+            // shape exempt from it, because that reconstruction's base-less
+            // shape is an artifact of the dropped base clause, not a fact
+            // about the class it reconstructs.
             if (hasMod(ms, "override") && it == baseMembers.end() &&
-                !t->baseTypes.empty() &&
+                overrideRuleApplies &&
                 invisibleBases.empty() && !hasUnseenBaseMembers &&
                 !interfaceMemberNames.count(ms->name) &&
                 !isObjectInheritedMemberName(ms->name) &&
