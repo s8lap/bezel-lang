@@ -372,6 +372,10 @@ end Program;
 }
 
 // §8.3 / §12.1: Equals at the class's own type is the slot's second spelling and stays admitted.
+// fix #10818 (§8.3, v0.363): the `null` argument through the slot now compares
+// unequal — "Through the slot an argument that is not a `C`, `null` included,
+// compares unequal without the body running" — while a `C` argument still
+// reaches the own-typed member and its answer is the answer.
 BEZEL_TEST(object_slot_override_signature_6009, own_typed_equals_second_spelling_dispatches_spec_8_3) {
     auto r = runAot(R"(
 module M;
@@ -388,6 +392,7 @@ public class Program
     var c: C := new C();
     var o: Object := c;
     Console.WriteLine(o.Equals(null));
+    Console.WriteLine(o.Equals(c));
     Console.WriteLine(o.GetHashCode());
     Console.WriteLine(o.ToString());
     return 0;
@@ -397,7 +402,7 @@ end Program;
     BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
     BEZEL_EXPECT_TRUE(r.ran);
     BEZEL_EXPECT_EQ(r.exitCode, 0);
-    BEZEL_EXPECT_EQ(r.stdoutText, "True\n7\ns\n");
+    BEZEL_EXPECT_EQ(r.stdoutText, "False\nTrue\n7\ns\n");
 }
 
 // §27.8: an alias is a pure synonym; `OAlias?` is `Object?`.

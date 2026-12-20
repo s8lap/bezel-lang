@@ -16432,8 +16432,22 @@ private:
     void emitClassToStringThunkBody(const sema::TypeSymbol* ts,
                                     llvm::Function* thunk,
                                     llvm::Function* target);
+    // fix #10818 (§8.3, v0.363): the descriptor the slot-4 thunk's argument
+    // must be an instance of (the class that DECLARED the own-typed
+    // `Equals`), or nullptr when no test applies.
+    llvm::GlobalVariable* classEqualsArgumentDescriptor(
+        sema::MethodSymbol* userEq, const sema::TypeSymbol* recvClass);
+    // fix #10818 (§8.3, v0.363): `userEq` is the member the slot-4 thunk
+    // forwards to (null when the slot holds the §8.3 default), and
+    // `recvClass` is the class whose vtable holds the thunk. They name the
+    // DECLARING class of the own-typed `Equals` — the class the slot's
+    // argument must be an instance of (§8.3: "Through the slot an argument
+    // that is not a `C`, `null` included, compares unequal without the body
+    // running").
     void emitClassEqualsThunkBody(llvm::Function* thunk,
-                                  llvm::Function* target);
+                                  llvm::Function* target,
+                                  sema::MethodSymbol* userEq,
+                                  const sema::TypeSymbol* recvClass);
     void emitClassHashCodeThunkBody(llvm::Function* thunk,
                                     llvm::Function* target);
 

@@ -10840,7 +10840,10 @@ llvm::GlobalVariable* Emitter::buildImportedGenericVtable(
                                     /*isVarArg=*/false),
             llvm::Function::InternalLinkage, "bz$eq$" + mangledTypeName(ts) + suffix,
             module_.get());
-        emitClassEqualsThunkBody(thunk, t4);
+        // fix #10818 (§8.3, v0.363): the member the thunk forwards to, so the
+        // thunk can make §8.3's "an argument that is not a `C` ... compares
+        // unequal without the body running" test itself.
+        emitClassEqualsThunkBody(thunk, t4, classSlotEqualsImpl(ts), ts);
         elems[kEqualsSlot] = llvm::cast<llvm::Constant>(thunk);
     } else {
         elems[kEqualsSlot] = classEqualsThunk(ts);
@@ -12095,7 +12098,13 @@ llvm::GlobalVariable* Emitter::specializedVtableFor(const sema::TypeSymbol* ts) 
                                         /*isVarArg=*/false),
                 llvm::Function::InternalLinkage,
                 "bz$eq$" + mangledTypeName(ts) + suffix, module_.get());
-            emitClassEqualsThunkBody(thunk, specTarget);
+            // fix #10818 (§8.3, v0.363): the member the thunk forwards to, so
+            // the thunk can make §8.3's "an argument that is not a `C` ...
+            // compares unequal without the body running" test itself. The
+            // specialized vtable is minted UNDER the active substitution, so
+            // a generic declaring class resolves its per-monomorphization
+            // descriptor here.
+            emitClassEqualsThunkBody(thunk, specTarget, os.user, ts);
         } else if (os.slot == kGetHashCodeSlot) {
             // fix #3543: see the kToStringSlot twin above.
             thunk = llvm::Function::Create(
@@ -84912,17 +84921,132 @@ sema::MethodSymbol* Emitter::classSlotEqualsImpl(
 }
 
 
+// fix #10818 (§8.3, v0.363): the descriptor the slot-4 thunk's argument must
+// be an instance of — the class that DECLARED the own-typed `Equals` — or
+// nullptr when no test applies.
+//
+// §8.3: "Through the slot an argument that is not a `C`, `null` included,
+// compares unequal without the body running, so a `C?`- or `Object?`-typed
+// argument reaches the member the same way". The slot's own-typed spelling
+// takes the DECLARING class's own type, so the argument must be an instance
+// of that class before the body runs; the class's `override Equals(other:
+// Object?)` spelling takes the slot's universal parameter and answers every
+// argument itself, so no test applies to it.
+//
+// The descriptor is the class's RUNTIME IDENTITY (§2.8.3 rule 4):
+//   * a NON-generic declaring class — the shared `descArray_` entry, which is
+//     the entry its own instances' descriptor chains carry;
+//   * a GENERIC declaring class — the PER-MONOMORPHIZATION descriptor
+//     (#1843), which the shared entry does NOT name: a generic class's
+//     instances carry `td$<C>$<args>`, and the shared `td$<C>` is in no
+//     instantiation's chain. It resolves only where the instantiation is
+//     known — the specialized vtable's thunk, minted under the active
+//     substitution.
+llvm::GlobalVariable* Emitter::classEqualsArgumentDescriptor(
+        sema::MethodSymbol* userEq, const sema::TypeSymbol* recvClass) {
+    if (!userEq || !userEq->parent || userEq->params.size() != 1) return nullptr;
+    const sema::TypeSymbol* declCls = userEq->parent;
+    // The OWN-TYPED spelling: the one parameter is the declaring class's own
+    // type (§8.3: "an `Equals` whose one parameter is the declaring class's
+    // own type, `C` or `C?`"). The `Object?` spelling's parameter declares
+    // the built-in `Object`, not the class, so it is not this member's own
+    // type and no test applies to it.
+    auto* ps = dynamic_cast<const sema::ParameterSymbol*>(userEq->params[0]);
+    if (!ps) return nullptr;
+    const sema::TypeRef* paramTy =
+        ps->declType ? ctx_.resolvedType(*ps->declType) : ps->resolvedDeclType;
+    if (!paramTy || paramTy->kind != sema::TypeRef::Kind::Named ||
+        paramTy->declaration != declCls)
+        return nullptr;
+    if (declCls->genericParams.empty()) {
+        auto dit = descArray_.find(declCls);
+        return dit != descArray_.end() ? dit->second : nullptr;
+    }
+    // A GENERIC declaring class. The per-monomorphization descriptor resolves
+    // only under the ACTIVE substitution — the one the specialized vtable's
+    // thunk is minted under (the instantiation's own arguments). Without it
+    // (the shared template thunk) no descriptor is named and no test is
+    // made: naming the SHARED descriptor would answer "not an instance" for
+    // every argument, which is the wrong answer in the "unequal" direction.
+    if (genericSubstSemaTy_.empty()) return nullptr;
+    if (declCls == recvClass) {
+        // The declaring class IS the receiver's class: its own arguments.
+        sema::TypeRef rt;
+        rt.kind = sema::TypeRef::Kind::Named;
+        rt.declaration = const_cast<sema::TypeSymbol*>(declCls);
+        for (const sema::Symbol* gp : declCls->genericParams) {
+            auto it = genericSubstSemaTy_.find(gp->name);
+            if (it == genericSubstSemaTy_.end()) return nullptr;
+            rt.genericArgs.push_back(const_cast<sema::TypeRef*>(it->second));
+        }
+        return perInstDescriptorForTarget(&rt);
+    }
+    // A GENERIC declaring class ABOVE the receiver's class: the concrete
+    // instantiation of it that the receiver's own chain carries (#1939's walk,
+    // which substitutes the receiver's arguments through the base chain).
+    for (const auto& [bsym, bargs] :
+            collectConcreteGenericBaseInsts(recvClass, &genericSubstSemaTy_))
+        if (bsym == declCls)
+            return instanceDescriptorFor(declCls, bargs);
+    return nullptr;
+}
+
+
 // fix #2947: emit slot 4's body into `thunk`, forwarding to `target` when one
 // was resolved (see the ToString twin for why `target` is a parameter). With no
 // target, §8.3's compiler-generated default for a Class — the table there reads
 // "Reference equality" — which this emits as a pointer comparison.
 void Emitter::emitClassEqualsThunkBody(llvm::Function* thunk,
-                                       llvm::Function* target) {
+                                       llvm::Function* target,
+                                       sema::MethodSymbol* userEq,
+                                       const sema::TypeSymbol* recvClass) {
     auto* entry = llvm::BasicBlock::Create(llvm_, "entry", thunk);
     ThunkScope scope(currentFn_, builder_, thunk, entry);
     ThunkUnwindIsolation unwindIso(*this);  // fix-forward #8142
     llvm::Value* result = nullptr;
-    if (target) {
+    // fix #10818 (§8.3, v0.363): the slot's argument must be an instance of
+    // the class that DECLARED the own-typed `Equals` before the body runs.
+    // The thunk forwards the slot's argument RAW otherwise, so a foreign
+    // argument reached the body — which then read a field of an unrelated
+    // object (or dereferenced `null`) — and the answer was the body's.
+    //
+    // The test is made HERE, at the slot's boundary, because the slot is the
+    // one place every route through it passes: an `Object`-typed receiver
+    // (§9.6's `lowerObjectEquals` → `vtable[kEqualsSlot]`), an interface
+    // receiver, and the `Object`-typed argument of #10619's call-site arm.
+    llvm::GlobalVariable* argDesc =
+        target ? classEqualsArgumentDescriptor(userEq, recvClass) : nullptr;
+    if (target && argDesc &&
+        target->getFunctionType()->getReturnType()->isIntegerTy()) {
+        llvm::Value* other = thunk->getArg(1);
+        // §12.7's runtime type test, guarded for a STRING operand
+        // (`bz_obj_is_string`), which carries no descriptor chain.
+        llvm::Value* isOwn = emitStringGuardedIsA(other, argDesc, nullptr);
+        auto* yesBB = llvm::BasicBlock::Create(llvm_, "eqslot.yes", thunk);
+        auto* noBB = llvm::BasicBlock::Create(llvm_, "eqslot.no", thunk);
+        auto* joinBB = llvm::BasicBlock::Create(llvm_, "eqslot.join", thunk);
+        builder_.CreateCondBr(isOwn, yesBB, noBB);
+        builder_.SetInsertPoint(yesBB);
+        // Call the real user Equals non-virtually (the thunk IS the
+        // dispatch target; calling it directly avoids re-entry).
+        llvm::Value* r = builder_.CreateCall(
+            target->getFunctionType(), target,
+            {thunk->getArg(0), other});
+        // Coerce to i1 (a bool result may be a wider integer).
+        if (r->getType()->isIntegerTy() && !r->getType()->isIntegerTy(1))
+            r = builder_.CreateICmpNE(
+                r, llvm::ConstantInt::get(r->getType(), 0));
+        llvm::BasicBlock* yesEnd = builder_.GetInsertBlock();
+        builder_.CreateBr(joinBB);
+        builder_.SetInsertPoint(noBB);
+        builder_.CreateBr(joinBB);
+        builder_.SetInsertPoint(joinBB);
+        auto* phi = builder_.CreatePHI(i1(), 2, "eqslot.res");
+        phi->addIncoming(r->getType()->isIntegerTy(1) ? r : builder_.getFalse(),
+                         yesEnd);
+        phi->addIncoming(builder_.getFalse(), noBB);
+        result = phi;
+    } else if (target) {
         // Call the real user Equals non-virtually (the thunk IS the
         // dispatch target; calling it directly avoids re-entry).
         llvm::Value* r = builder_.CreateCall(
@@ -84963,7 +85087,10 @@ llvm::Constant* Emitter::classEqualsThunk(const sema::TypeSymbol* ts) {
     if (userEq)
         if (auto fit = methodFns_.find(userEq); fit != methodFns_.end())
             target = fit->second;
-    emitClassEqualsThunkBody(thunk, target);
+    // fix #10818 (§8.3, v0.363): the member the thunk forwards to, so the
+    // thunk can make §8.3's "an argument that is not a `C` ... compares
+    // unequal without the body running" test itself.
+    emitClassEqualsThunkBody(thunk, target, userEq, ts);
     return thunk;
 }
 
