@@ -12780,6 +12780,25 @@ void Emitter::flushK8RecvTemps() {
 }
 
 
+// fix #10451 (§27.5 / §28.9 / §29.7, v0.363): null the FRAME's copy of a
+// capture-cell holder at the moment the scope end frees the cell, and record
+// the field so the iterator's Dispose can reclaim the frame's own reference
+// to a cell whose scope end never ran. See the declaration in
+// LlvmBackend_impl.hpp for the full argument.
+void Emitter::nullFrameCellHolderField(llvm::AllocaInst* holder) {
+    // The frame is reachable only from the frame's OWN function (the
+    // iterator's MoveNext), which is what `smCellFrameFn_` names; in a plain
+    // body the lookup finds nothing and this is a no-op.
+    if (currentFn_ != smCellFrameFn_ || !smStateStruct_ || !smSelf_) return;
+    auto fit = smAllocaToField_.find(holder);
+    if (fit == smAllocaToField_.end()) return;
+    unsigned fieldIdx = fit->second;
+    llvm::Value* fptr = builder_.CreateStructGEP(
+        smStateStruct_, smSelf_, fieldIdx, "cell.framefield");
+    builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), fptr);
+    smCellFreeFields_.insert(fieldIdx);
+}
+
 void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
     // fix #2892 / §28.10 (v0.241): the UNWIND-EXCLUSIVE entries (`unwindOnly`,
     // `releaseOnUnwindOnly`) fire when the scope's owned locals never reached
@@ -13633,6 +13652,37 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             // a fresh cell instead of reusing freed storage.
             builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()),
                                  it->slot);
+            // fix #10451 (§27.5 / §28.9 / §29.7, v0.363): the FRAME's copy of
+            // the holder — the field the per-suspend spill writes — is nulled
+            // at the same moment, and the field recorded, so that the
+            // iterator's Dispose can tell "this cell is LIVE" from "this cell
+            // was already reclaimed".
+            //
+            // THE REASON. Inside an iterator body the cell's owning scope is
+            // the loop body's own scope, and that scope's end is this arm. The
+            // frame, however, holds the cell across the body's suspensions:
+            // the per-suspend spill writes the holder into the frame's field
+            // and the resume restores it from there. So the frame's field is a
+            // SECOND reference to the cell, and it outlives this free. Left
+            // stale, the field names a cell this arm has just freed — and the
+            // iterator's Dispose, which reclaims the frame's own reference to
+            // a cell whose scope end never ran (the ABANDONED enumeration),
+            // would free it a SECOND time.
+            //
+            // The field is nulled HERE (at the free) and not at the spill,
+            // because the spill writes the holder's value back — a nulled
+            // holder would otherwise be overwritten by the stale value.
+            //
+            // WHY THE FIELD IS RECORDED. This arm is the ONLY place that knows
+            // the cell's scope-end reclaim IS a plain free: a COUNTED cell
+            // (`refcountedCellSlots_`) is skipped above and is reclaimed by
+            // the counted protocol's `bz_cell_release*` instead, and a
+            // function-typed cell is owned by the closure release
+            // (`bz_cell_release_closure`, #9543). The recorded fields are
+            // exactly the cells THIS arm freed, so the iterator's Dispose can
+            // never reclaim a cell some other protocol owns — and a cell this
+            // arm never saw is never reclaimed there.
+            nullFrameCellHolderField(it->slot);
             continue;
         }
         // #1017: a DEFERRED boxed-cell free is handled in the SECOND pass below
@@ -15968,6 +16018,13 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
         builder_.CreateCall(freeFn(), {cell});
         // Null the guarded holder so a later re-entry allocates a fresh cell.
         builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), d.slot);
+        // fix #10451 (§27.5 / §28.9 / §29.7, v0.363): the FRAME's copy of the
+        // holder, nulled at the free for the reason the `boxedCellFree` arm
+        // gives — the frame field names the same cell, and the iterator's
+        // Dispose reads it to reclaim the frame's own reference to a cell whose
+        // scope end never ran. The field is recorded for that reclaim, exactly
+        // as the `boxedCellFree` arm records its own.
+        nullFrameCellHolderField(d.slot);
     }
 
     // fix #4509 (§27.5 / §28.9, v0.306) SECOND PASS, second half: drop the

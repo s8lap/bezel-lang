@@ -2597,6 +2597,17 @@ private:
     // perform the frame's counted release with the same funnel.
     llvm::Value* loadCaptureCellHolder(llvm::AllocaInst* holder,
                                        const char* name);
+    // fix #10451 (§27.5 / §28.9 / §29.7, v0.363): null the FRAME's copy of a
+    // capture-cell holder — the field the per-suspend spill writes — at the
+    // moment the scope end frees the cell, and record the field, so the
+    // iterator's Dispose can tell "this cell is LIVE" from "this cell was
+    // already reclaimed" and reclaim the frame's own reference to a cell
+    // whose scope end never ran (the ABANDONED enumeration).
+    //
+    // A NO-OP outside a state-machine body: the frame is reachable only from
+    // the frame's own function (`smCellFrameFn_`), and the holder is
+    // frame-backed only when the per-suspend spill carries it.
+    void nullFrameCellHolderField(llvm::AllocaInst* holder);
 
     // fix #8743 (§28.9 / §30.5, v0.359): an `await` whose result is `Object`
     // reads the task's result with bz_task_await_sync, which DISOWNS a
@@ -24371,6 +24382,14 @@ private:
     // above — this fold must not silently change its container (and hence its
     // iteration-order properties) as a side effect of protecting it.
     using SmFrameAllocaIndexMap = std::unordered_map<llvm::AllocaInst*, unsigned>;
+    // fix #10451 (§27.5 / §28.9 / §29.7, v0.363): the frame's CAPTURE-CELL
+    // fields — the fields whose §27.5 cell the enclosing scope frees.
+    // A plain set of field indices: the ORDER is irrelevant (the reclaim
+    // emits one free per field, and the fields are independent), and the
+    // iteration order of an unordered_set is not observable in the emitted
+    // IR here — unlike `SmFrameAllocaFieldMap` above, whose order IS the
+    // emitted spill/restore group.
+    using SmFrameFieldSet      = std::unordered_set<unsigned>;
     // fix #7705 (§28.12, v0.350): ONE exception-edge `await DisposeAsync`
     // block per `await using` head per resume function, shared by every
     // unwind pass that reaches the head (emitDisposals' asyncDispose arm).
@@ -24411,6 +24430,17 @@ private:
     X(SmFrameNodeFieldMap,    smLocalPreBoxField_,       {}) /* #3484 f/u */   \
     X(SmFrameAllocaSet,       smRestoredParamSlots_,     {}) /* #3484 f/u */   \
     X(llvm::Function*,        smCellFrameFn_,            nullptr)              \
+    /* fix #10451 (§27.5 / §28.9 / §29.7, v0.363): the frame fields whose   \
+       §27.5 CAPTURE CELL the enclosing scope FREES with a plain `free` (the \
+       `boxedCellFree` arm of `emitDisposals`), recorded by that arm at the  \
+       free. The frame's OWN reference to such a cell is reclaimed by the   \
+       iterator's Dispose when the scope end never ran — the enumeration was \
+       ABANDONED (a `break` in the consumer) — and the frame field is nulled \
+       at the free, so the field is an exact "the cell is live" indicator.   \
+       A COUNTED cell is RELEASED, not freed, and a function-typed cell is   \
+       released through `bz_cell_release_closure`; neither is recorded here, \
+       so neither is reclaimed by a plain free (which would double-free). */ \
+    X(SmFrameFieldSet,        smCellFreeFields_,         {}) /* fix #10451 */ \
     /* fix #4169: sibling of smForInSrcFields_ above (same §29.7 #944 tag,     \
        same "reset per iterator body" contract) -- was not folded in when     \
        #3505 first built this list. */                                        \
@@ -25203,6 +25233,44 @@ private:
     // than for either map: they are two halves of one publication and must never
     // be gated on different keys.
     llvm::Function* smCellFrameFn_ = nullptr;
+    // fix #10451 (§27.5 / §28.9 / §29.7, v0.363): the frame fields whose §27.5
+    // CAPTURE CELL the enclosing scope FREES with a plain `free` — the
+    // `boxedCellFree` arm of `emitDisposals` — recorded by that arm at the
+    // free.
+    //
+    // WHY THE FRAME OWNS A REFERENCE TO THE CELL. §27.5 gives a captured
+    // variable ONE cell per binding, and the cell lives as long as the
+    // DECLARING scope. Inside an iterator body that scope is the loop body's
+    // own scope, whose end frees the cell (the `boxedCellFree` arm). The
+    // frame, however, keeps the cell across the suspensions that the body's
+    // yields cause: the per-suspend spill writes the cell holder into the
+    // frame's field, and the resume restores it from there. So the frame
+    // holds a reference to the cell, and the cell's own reclamation (the
+    // scope end) is the only thing that can end it.
+    //
+    // THE DEFECT THIS RECORDS FOR. When the enumeration is ABANDONED — the
+    // consumer's `break` disposes the enumerator while it is suspended inside
+    // the body — the body's scope end NEVER RUNS, so nothing frees the cell
+    // and it leaks (MEASURED on r30-c1: 800 byte(s) in 200 allocation(s) over
+    // 200 abandoned enumerations — one 4-byte `int` cell per call, allocated
+    // in the iterator's MoveNext).
+    //
+    // HOW THE DISPOSE KNOWS. The `boxedCellFree` arm is EMITTED for the scope
+    // end whatever the runtime does, so the arm is the one place that knows
+    // "this field holds a cell that the scope end reclaims". It records the
+    // field here, and NULLS the field at the free (LlvmBackend_Disposal.cpp),
+    // so the field is an exact "the cell is live" indicator: a non-null field
+    // is a cell nobody has reclaimed (the scope end never ran) and a null
+    // field is one the scope end already reclaimed. The iterator's Dispose
+    // (LlvmBackend_Iterators.cpp) reads the set and frees what is left.
+    //
+    // ONLY THE CELLS THE SCOPE END FREES. A COUNTED cell is RELEASED, not
+    // freed (the `Disposal::cellRelease` entry owns it, and the abandonment
+    // snapshot #9822 replays that release), and a function-typed cell is owned
+    // by the closure release (`bz_cell_release_closure`, #9543): the arm skips
+    // the counted one, so neither is recorded here, and neither is reclaimed by
+    // a plain free.
+    std::unordered_set<unsigned> smCellFreeFields_;
     // fix #3484 follow-up: the PARAMETER pre-boxing allocas a state-machine body
     // restores UNCONDITIONALLY in its prologue (emitFrameCaptureRestores, and
     // emitAsyncLambda's capture restore). They carry no smAllocaToField_ entry

@@ -5341,6 +5341,69 @@ void Emitter::emitAsyncIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn
 
         auto* freeFn2 = declareC("free", llvm::Type::getVoidTy(llvm_), {ptrTy()});
 
+        // fix #10451 (§27.5 / §28.9 / §29.7, v0.363): the frame's own
+        // reference to a §27.5 CAPTURE CELL, reclaimed when the frame is
+        // disposed — the ASYNC twin of the sync iterator's `reclaimFrameCells`
+        // (LlvmBackend_Iterators.cpp).
+        //
+        // THE DEFECT. §27.5 gives a captured variable ONE cell per binding, and
+        // the cell lives as long as the DECLARING scope. Inside an iterator
+        // body that scope is the loop body's own scope, whose end frees the
+        // cell (the `boxedCellFree` arm of `emitDisposals`). The frame,
+        // however, holds the cell across the body's suspensions — the
+        // per-suspend spill writes the holder into the frame's field and the
+        // resume restores it from there — so the frame owns a reference to the
+        // cell, and the scope end is the only thing that can end it.
+        //
+        // When the enumeration is ABANDONED — the consumer disposes the
+        // enumerator while it is suspended inside the body — the body's scope
+        // end NEVER RUNS, so nothing frees the cell and it leaks.
+        //
+        // WHY THE FRAME'S FIELD IS THE RIGHT PLACE TO READ. The frame holds
+        // the cell pointer in two places: the holder alloca (which the scope
+        // end nulls) and the frame's SPILL copy of that holder (the field the
+        // per-suspend spill writes). #10451's companion change
+        // (LlvmBackend_Disposal.cpp) nulls the FRAME'S COPY at the same moment
+        // as the scope end frees the cell, so the frame field is an exact "the
+        // cell is live" indicator: a non-null field is a cell nobody has
+        // reclaimed (the scope end never ran) and a null field is one the
+        // scope end already reclaimed. free(null) is a no-op, so the reclaim is
+        // safe on every path.
+        //
+        // WHICH CELLS. Only the cells the scope end FREES — `smCellFreeFields_`
+        // is the set of frame fields the `boxedCellFree` arm recorded, i.e.
+        // exactly the cells that arm freed. A COUNTED cell is RELEASED, not
+        // freed (its reclaim belongs to the `Disposal::cellRelease` entry,
+        // which the abandonment snapshot #9822 already replays), and a
+        // function-typed cell is owned by the closure release
+        // (`bz_cell_release_closure`, #9543); neither is recorded, so neither
+        // is reclaimed here.
+        //
+        // WHY IT RUNS LAST. The cell holds the captured VALUE, and the frame's
+        // own disposal of that value reads it THROUGH the cell. Freeing the
+        // cell before that disposal would be a use-after-free. So the reclaim
+        // runs after every disposal the frame owes — after the state-keyed
+        // cleanups, the owned-param/local sweeps and the closure/string
+        // releases — and before the frame's own memory goes.
+        auto reclaimFrameCells = [&]() {
+            if (smCellFreeFields_.empty()) return;
+            // The field indices are sorted so the emitted IR is canonical: the
+            // set's own iteration order is a function of its insertion history,
+            // and the order of these frees reaches the emitted module.
+            std::vector<unsigned> fields(smCellFreeFields_.begin(),
+                                         smCellFreeFields_.end());
+            std::sort(fields.begin(), fields.end());
+            for (unsigned fieldIdx : fields) {
+                llvm::Value* fptr = builder_.CreateStructGEP(
+                    stateStructTy, self, fieldIdx, "cell.heldf");
+                llvm::Value* cell =
+                    builder_.CreateLoad(ptrTy(), fptr, "cell.held");
+                builder_.CreateCall(freeFn2, {cell});
+                builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()),
+                                     fptr);
+            }
+        };
+
         auto emitFreeAndReturn = [&]() {
             // §29.1 v0.236 / #2591: the async sibling of the sync iterator's
             // disposeYieldedVal (§29 / #1120, LlvmBackend_Iterators.cpp:1719).
@@ -5601,6 +5664,12 @@ void Emitter::emitAsyncIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn
                 emitStringRelease(
                     builder_.CreateLoad(ptrTy(), fptr, "aits.str"));
             }
+            // fix #10451 (§27.5 / §28.9 / §29.7, v0.363): the frame's own
+            // reference to a CAPTURE CELL whose scope end never ran (the
+            // ABANDONED enumeration), reclaimed after every disposal the frame
+            // owes and before the frame's own memory goes — the ASYNC twin of
+            // the sync iterator's `reclaimFrameCells`.
+            reclaimFrameCells();
             // Free the spill area first (null-safe: free(null) is a no-op).
             llvm::Value* spillField2 =
                 builder_.CreateStructGEP(stateStructTy, self, SPILL_PTR_FIELD);
