@@ -37132,6 +37132,30 @@ private:
     // the chain (§7.5), so it is not one.
     bool isNullCondChain(const ast::Expr& e);
     llvm::Value* lowerNullCondChain(const ast::Expr& e);
+    // fix #10844 (§7.5 / §16.3 / stdlib §9.8, v0.363): the `?.` MEMBER read
+    // over a nullable `Range<T>?` — `r?.Start` / `r?.End` / `r?.Step` /
+    // `r?.IsEndInclusive` / `r?.IsOpenEnded` / `r?.IsEmpty`.
+    //
+    // §7.5 (v0.363): "`x?.M` returns null if `x` is null; otherwise it
+    // performs the access. The result type is always nullable." A
+    // `Range<T>?` receiver is a nullable VALUE type (§7.2 / §17.4) — the
+    // tagged `{i8 hasValue; {i64,i64,i64,i8}}` carrier — so the read is the
+    // receiver's null check and, on the non-null edge, the member read off
+    // the carrier's PAYLOAD.
+    //
+    // The unit is lowered as ONE whole (the receiver ONCE, the null check,
+    // the member read) for the same reason the CHAIN CONTINUATION is: the
+    // member read and the null check are ONE evaluation, and the result is
+    // the §7.5 nullable of the member's DECLARED type (stdlib §9.8).
+    //
+    // `isNullCondRangeMember(e)` — is `e` such a read? The receiver must be
+    // the compiler's own `Range<T>` (a USER type of that name is a DIFFERENT
+    // type, §2.8.3) and the member must be one of stdlib §9.8's six
+    // PROPERTIES — the same head-and-member test the `.` form's rule-1
+    // commitment reads (`common::builtinDeclaredProperty`), so the two
+    // spellings commit to the same surface.
+    bool isNullCondRangeMember(const ast::Expr& e);
+    llvm::Value* lowerNullCondRangeMember(const ast::Expr& e);
     // fix #6070 (§7.5, v0.357): keep-alive for the synthetic `.`-spelled
     // nodes the chain continuation builds — the segment's twin and the
     // continuation's twin (the latter inside the synthetic call). Their

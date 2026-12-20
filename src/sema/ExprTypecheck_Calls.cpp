@@ -64608,6 +64608,84 @@ void ExprTC::resolveNullCondMember(const ast::NullCondMemberExpr& nm) {
             return;
         }
     }
+    // fix #10844 (§7.5 / §16.3 / stdlib §9.8, v0.363): the `?.` twin of the
+    // `.` spelling's `Range<T>` PROPERTY read — `r?.Start` / `r?.End` /
+    // `r?.Step` / `r?.IsEndInclusive` / `r?.IsOpenEnded` / `r?.IsEmpty` on a
+    // nullable `Range<T>?` receiver.
+    //
+    // THE DEFECT (issue #10844). `Range<T>` is a compiler-intrinsic record
+    // with NO user member table (stdlib §9.8), so the ordinary member walk
+    // finds no `Start` / `End` / ... on it; the `.` spelling types them in
+    // resolveMemberAccess's own `Range` arm (§16.3 / stdlib §9.8, #6798,
+    // #10794, #10827). A `?.` access is a DISTINCT AST node
+    // (`ast::NullCondMemberExpr`), resolved by THIS function, which had NO
+    // `Range` arm at all — so the node stayed UNTYPED, and an UNTYPED `?.`
+    // node is a SILENT ACCEPT: `Console.WriteLine(r?.Start ?? -1)` compiled
+    // (exit 0) and the enclosing statement emitted NOTHING (codegen's #3079
+    // note: "the argument of this `Console.WriteLine` failed to lower to a
+    // value, so the whole statement emits nothing — not even the line
+    // terminator"), so the program printed NOTHING where §7.5 requires the
+    // endpoint. MEASURED on the base (r30-c1): the `Start` / `End` / `Step`
+    // / `IsEmpty` / `IsOpenEnded` / `IsEndInclusive` reads each print
+    // nothing, and the NULL receiver prints nothing too (where `?? -1` must
+    // answer the default).
+    //
+    // THE RULE. §7.5 (v0.363): "`x?.M` returns null if `x` is null; otherwise
+    // it performs the access. The result type is always nullable" — and
+    // §7.5 rule 2 (v0.359): "`x?.M` resolves `M` as `x.M` does." So the
+    // `?.` spelling's type is the `.` spelling's, lifted to nullable; the
+    // `.` spelling's type comes from the `.` TWIN this arm builds (the #7778
+    // arm's discipline, for the time value records), so the two spellings of
+    // ONE member cannot disagree about its type.
+    //
+    // The twin is built over a placeholder typed with the receiver's
+    // NON-nullable type — the type the access meets on the path where it runs
+    // (§7.5) — so the `.` form's §7.4 member-access gate, which refuses an
+    // UN-narrowed NULLABLE receiver, does not fire on the twin, and the `.`
+    // form's own `Range` arm types the read exactly as it types `r.Start`.
+    //
+    // The receiver must be the compiler's own `Range` (a USER type of that
+    // name is a DIFFERENT type, §2.8.3) and the member must be one of
+    // stdlib §9.8's six PROPERTIES — the same head-and-member test the `.`
+    // form's rule-1 commitment uses (`builtinRangeDeclaresProperty`), so the
+    // two spellings commit to the same surface. `Contains` is a METHOD and
+    // not in this arm: the `?.` CALL spelling is a different mechanism
+    // (`typeCall`'s speculative twin and codegen's `?.`-call lowering).
+    if (!member && &nm != calleeOfCallCtx_ && recvTyForDiag &&
+        recvTyForDiag->nullable && !ctx_.exprType(nm) &&
+        builtinRangeDeclaresProperty(recvTyForDiag, nm.member)) {
+        const std::size_t mark = ctx_.diagnostics().diagnostics().size();
+        const std::size_t errsBefore = ctx_.diagnostics().errorCount();
+        TypeRef* rcvTy = ctx_.makeTypeRef(*recvTyForDiag);
+        rcvTy->nullable = false;
+        auto ph = std::make_unique<ast::IdentifierExpr>();
+        ph->name = "<nullcond-receiver>";  // unspellable (#6681)
+        ph->span = nm.target->span;
+        ctx_.setExprType(ph.get(), rcvTy);
+        auto dotted = std::make_unique<ast::MemberAccessExpr>();
+        dotted->span = nm.span;
+        dotted->member = nm.member;
+        dotted->target = std::move(ph);
+        resolveMemberAccess(*dotted);
+        TypeRef* twinTy = ctx_.exprType(*dotted);
+        const bool clean = ctx_.diagnostics().errorCount() == errsBefore;
+        ctx_.diagnostics().rollbackTo(mark);
+        // fix #7661: the twin is RETAINED whether or not it typed, as the
+        // call-form twin's `nullCondBuiltinSynth_` always is (the context's
+        // expression maps are keyed by node address, so freeing an unused
+        // twin let the NEXT twin land on the freed placeholder's address).
+        nullCondBuiltinMemberSynth_.push_back(std::move(dotted));
+        if (clean && twinTy && twinTy->kind != TypeRef::Kind::Function) {
+            if (twinTy->nullable) {
+                ctx_.setExprType(&nm, twinTy);
+            } else {
+                TypeRef* nn = ctx_.makeTypeRef(*twinTy);
+                nn->nullable = true;
+                ctx_.setExprType(&nm, nn);
+            }
+            return;
+        }
+    }
     if (!member) {
         // #3019 (§9.2/§9.3/§35.7): the `?.` form of a direct Equals/GetHashCode
         // call is the SAME use-site violation as the `.` form — route it

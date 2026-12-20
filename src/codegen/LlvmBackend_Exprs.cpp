@@ -664,6 +664,16 @@ llvm::Value* Emitter::lowerExpr(const ast::Expr& e) {
     declared_.reset();
     if (isNullCondChain(e))
         v = lowerNullCondChain(e);
+    else if (isNullCondRangeMember(e)) {
+        // fix #10844 (§7.5 / §16.3 / stdlib §9.8, v0.363): the `?.` MEMBER
+        // read over a nullable `Range<T>?` — `r?.Start` / `r?.End` / ...
+        // Lowered as ONE unit (the receiver once, the null check, the member
+        // read off the carrier's payload), for the same reason the CHAIN
+        // CONTINUATION above is: the member read and the null check are ONE
+        // evaluation, and the result is the §7.5 nullable of the member's
+        // declared type.
+        v = lowerNullCondRangeMember(e);
+    }
     else {
         // fix #10825 (§14.2 / §11.2 / §12.1, v0.363): a member of a type
         // parameter's BOUND, reached on a USER-TYPE substitution, is the
@@ -15559,6 +15569,160 @@ llvm::Value* Emitter::lowerNullCondChain(const ast::Expr& e) {
                   llvm::ConstantPointerNull::get(ptrTy())),
         entryBB);
     phi->addIncoming(wrapped, accessEnd);
+    return phi;
+}
+
+
+// fix #10844 (§7.5 / §16.3 / stdlib §9.8, v0.363): the `?.` MEMBER read over
+// a nullable `Range<T>?` — `r?.Start` / `r?.End` / `r?.Step` /
+// `r?.IsEndInclusive` / `r?.IsOpenEnded` / `r?.IsEmpty`.
+//
+// THE DEFECT (issue #10844). A `NullCondMemberExpr` is a DISTINCT AST node,
+// so the `.` form's `Range<T>` member arm (LlvmBackend_Exprs.cpp's #499 arm)
+// never ran for a `?.` access: the `?.` node was UNTYPED in sema (there was no
+// `Range` arm in `resolveNullCondMember` at all), and codegen's generic `?.`
+// path ends at the storage-member read, which needs a POINTER receiver — so
+// the whole access lowered to NOTHING and the enclosing statement emitted
+// nothing at all (codegen's #3079 note: "the argument of this
+// `Console.WriteLine` failed to lower to a value, so the whole statement
+// emits nothing — not even the line terminator"). MEASURED on the base
+// (r30-c1): `Console.WriteLine(r?.Start ?? -1)` compiled (exit 0) and printed
+// NOTHING, where §7.5 requires the endpoint.
+//
+// THE RULE. §7.5 (v0.363): "`x?.M` returns null if `x` is null; otherwise it
+// performs the access. The result type is always nullable" — and §7.5 rule 2
+// (v0.359): "`x?.M` resolves `M` as `x.M` does." So the member is read
+// through the `.` spelling's OWN lowering (over a synthetic `.` node whose
+// target is a pinned placeholder carrying the carrier's PAYLOAD, the #6024 /
+// #6681 pattern the `?.` arms use), and the result is the member's DECLARED
+// type (stdlib §9.8) lifted to nullable. The two spellings of ONE member
+// therefore cannot disagree about the value.
+//
+// The receiver is the tagged `{i8 hasValue; {i64,i64,i64,i8}}` carrier
+// (§7.2 — a nullable VALUE type; §17.4 — `Range<T>?` is one; #2763's
+// `isNullableValueStructBuiltinTy` puts `Range` in the value-STRUCT family),
+// so the null test is the carrier's TAG and the member is read off the
+// carrier's PAYLOAD.
+bool Emitter::isNullCondRangeMember(const ast::Expr& e) {
+    const auto* ncm = dynamic_cast<const ast::NullCondMemberExpr*>(&e);
+    if (!ncm || !ncm->target) return false;
+    const sema::TypeRef* rcvTy = ctx_.exprType(*ncm->target);
+    if (!rcvTy || !rcvTy->nullable) return false;
+    if (rcvTy->kind != sema::TypeRef::Kind::Named) return false;
+    // The compiler's own `Range<T>` — a USER type of that name is a DIFFERENT
+    // type (§2.8.3). The SYMBOL form (the TypeSymbol carries the
+    // builtin-range stamp) and the DECLARATION-LESS form (an annotation the
+    // resolver could not attach a symbol to — a user type of that name always
+    // carries a declaration), the same two forms sema's
+    // `publishNarrowedRangeRead` accepts.
+    const bool isBuiltinRange =
+        (rcvTy->declaration && rcvTy->declaration->isBuiltinRangeSym()) ||
+        (!rcvTy->declaration && rcvTy->headName() == "Range");
+    if (!isBuiltinRange) return false;
+    // stdlib §9.8's six PROPERTIES — the same table the `.` form's rule-1
+    // commitment reads (`common::builtinDeclaredProperty`), so the two
+    // spellings commit to the same surface. `Contains` is a METHOD and not in
+    // this table: the `?.` CALL spelling is a different mechanism.
+    return common::builtinDeclaredProperty("Range", ncm->member) != nullptr;
+}
+
+llvm::Value* Emitter::lowerNullCondRangeMember(const ast::Expr& e) {
+    const auto* ncm = dynamic_cast<const ast::NullCondMemberExpr*>(&e);
+    if (!ncm || !ncm->target) return nullptr;
+    const sema::TypeRef* rcvTy = ctx_.exprType(*ncm->target);
+    const sema::TypeRef* resTy = ctx_.exprType(e);
+    if (!rcvTy || !resTy || !resTy->nullable) return nullptr;
+    // stdlib §9.8's declaration for the member: `T?` for `Start` / `End`,
+    // `long` for `Step`, `bool` for the three flags. The §7.5 lift ("the
+    // result type is always nullable") is a NO-OP for the two whose declared
+    // type is already nullable.
+    const common::BuiltinPropertyDecl* d =
+        common::builtinDeclaredProperty("Range", ncm->member);
+    if (!d) return nullptr;
+    const bool declaredNullable = !d->type.empty() && d->type.back() == '?';
+    // The `.` twin's type IS the member's DECLARED type: the `.` form's own
+    // Range arm reads the node's own type to decide whether the read yields
+    // the tagged `{i8 hasValue; T}` (a `T?` member) or the bare value.
+    sema::TypeRef* twinTy = nullptr;
+    if (declaredNullable) {
+        // `T?` — the receiver's element type, nullable (§9.8).
+        if (rcvTy->genericArgs.empty() || !rcvTy->genericArgs[0]) return nullptr;
+        twinTy = ctx_.makeTypeRef(*rcvTy->genericArgs[0]);
+        twinTy->nullable = true;
+    } else {
+        sema::PrimitiveType pt = sema::PrimitiveType::None;
+        if (d->type == "long") pt = sema::PrimitiveType::Long;
+        else if (d->type == "bool") pt = sema::PrimitiveType::Bool;
+        else return nullptr;
+        twinTy = ctx_.primitiveTypeRef(pt);
+    }
+    llvm::Value* rcv = lowerExpr(*ncm->target);
+    if (!rcv || !rcv->getType()->isStructTy()) return nullptr;
+    // The receiver is either the carrier (§7.2) or — a §7.4-NARROWED read the
+    // compiler already unwrapped (fix #6674's central unwrap) — the bare
+    // Range, which cannot be null.
+    llvm::StructType* carrierTy = nullableValueStructTy(rcvTy);
+    const bool isCarrier = rcv->getType() == carrierTy;
+    sema::TypeRef bareRcvtTy = *rcvTy;
+    bareRcvtTy.nullable = false;
+    llvm::Type* bareRcvtLlvm = lowerTypeRef(&bareRcvtTy);
+    const bool isBare = !isCarrier && bareRcvtLlvm &&
+                        rcv->getType() == bareRcvtLlvm;
+    if (!isCarrier && !isBare) return nullptr;
+    llvm::Value* payload = rcv;
+    llvm::BasicBlock* entryBB = nullptr;
+    llvm::BasicBlock* endBB = nullptr;
+    if (isCarrier) {
+        entryBB = builder_.GetInsertBlock();
+        auto* accessBB =
+            llvm::BasicBlock::Create(llvm_, "ncr.access", currentFn_);
+        endBB = llvm::BasicBlock::Create(llvm_, "ncr.end", currentFn_);
+        payload = nullablePrimValue(rcv);
+        builder_.CreateCondBr(nullablePrimHasValue(rcv), accessBB, endBB);
+        builder_.SetInsertPoint(accessBB);
+    }
+    // The member is read through the `.` twin over a placeholder carrying the
+    // carrier's PAYLOAD, typed as the receiver's NON-nullable type — the
+    // type the access meets on the path where it runs (§7.5).
+    sema::TypeRef* innerRcvTy = ctx_.makeTypeRef(*rcvTy);
+    innerRcvTy->nullable = false;
+    auto ph = std::make_unique<ast::IdentifierExpr>();
+    ph->name = "<nullcond-receiver>";  // unspellable (#6681)
+    ctx_.setExprType(ph.get(), innerRcvTy);
+    exprValueOverride_[ph.get()] = payload;
+    auto dotted = std::make_unique<ast::MemberAccessExpr>();
+    dotted->span = e.span;
+    dotted->member = ncm->member;
+    dotted->target = std::move(ph);
+    const ast::Expr* phKey = dotted->target.get();
+    ctx_.setExprType(dotted.get(), twinTy);
+    llvm::Value* inner = lowerExpr(*dotted);
+    exprValueOverride_.erase(phKey);
+    nullCondCountSynth_.push_back(std::move(dotted));
+    if (!inner || inner->getType()->isPointerTy() ||
+        inner->getType()->isVoidTy()) {
+        // Unrecognised shape: close the CFG validly and keep the old
+        // "lowered to nothing" result (the #3079 backstop reports it).
+        if (isCarrier) {
+            builder_.CreateBr(endBB);
+            builder_.SetInsertPoint(endBB);
+        }
+        return nullptr;
+    }
+    // §7.5: the result is the member's DECLARED type lifted to nullable. For
+    // `Start` / `End` the declared type is ALREADY nullable, so the `.`
+    // twin's tagged `{i8 hasValue; T}` IS the result; for the rest the twin
+    // yields the bare value, which is wrapped into the tagged form.
+    llvm::StructType* resLlvm = nullableValueStructTy(resTy);
+    llvm::Value* lifted = inner;
+    if (inner->getType() != resLlvm) lifted = wrapNullableValue(resTy, inner);
+    if (!isCarrier) return lifted;
+    auto* accessEnd = builder_.GetInsertBlock();
+    builder_.CreateBr(endBB);
+    builder_.SetInsertPoint(endBB);
+    auto* phi = builder_.CreatePHI(resLlvm, 2, "ncr.res");
+    phi->addIncoming(nullableValueNull(resTy), entryBB);
+    phi->addIncoming(lifted, accessEnd);
     return phi;
 }
 
