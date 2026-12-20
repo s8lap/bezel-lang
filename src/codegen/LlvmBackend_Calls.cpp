@@ -820,64 +820,6 @@ bool Emitter::tryLowerConsoleCall(const ast::CallExpr& call) {
             strPtr = emitValueToString(arg, argTy);
             if (!strPtr) return false;
             if (freshFnArg) emitClosureRelease(arg);
-            // fix #7803 / §28.3.11 *Unbound owned temporaries* + §28.3 *A callee
-            // that stores a plain argument* (v0.355): the console's ONE argument
-            // is a BORROWING USE whenever the argument is a FRESH OWNED
-            // PRODUCER. A FUNCTION VALUE IS A CLOSURE (§28.9: a function value
-            // is runtime-managed, its cell a heap object with a reference
-            // count), so a fresh closure cell is an owned producer in exactly
-            // the sense §28.3.11 governs: the call that mints it holds a +1
-            // that the CALL SITE solely owns, and a call site that hands the
-            // value to a plain parameter and binds nothing must release that
-            // +1 at the end of the full expression (§28.3.11, spec line 7712:
-            // such a temporary "is disposed at the **end of the full
-            // expression** in which it is produced, after every use of it
-            // within that expression has completed"). §28.3 (spec line 7759)
-            // *A callee that stores a plain argument*: "A non-`owned` argument
-            // position is a borrowing use whatever the callee's body does with
-            // the parameter" — `Console.WriteLine(value: Object)` (stdlib §2.1)
-            // takes its parameter PLAIN, so the console never takes the +1 and
-            // the temporary's discharge is the call site's own obligation.
-            //
-            // THE DEFECT. The console lowering had NO closure discharge at all:
-            // the ONLY release it emitted was `freshFnArg`'s, the #5943
-            // INLINE-LAMBDA form (`lastStampedFnCell_` — a forming expression
-            // nothing binds). A closure cell minted by a CALL — `MkFn()`,
-            // whose callee "mints exactly +1 on return" (#429 RETURN category)
-            // — reached the console as an unbound owned temporary that NOBODY
-            // released. MEASURED on this tree's base under
-            // `bezelc --sanitize=address` (ASan/LSan),
-            // `Console.WriteLine(MkFn())` in a 200-iteration loop leaked
-            // 12800 B in 200 allocations (64 B per call — the closure cell;
-            // `bz.closure` is {ptr, ptr, i64, ptr, i64, i8, ptr, ptr} = 64 B).
-            // The byte-identical BOUND arm (`var g := MkFn();`) is CLEAN — the
-            // binding takes the +1 and the local's scope-end discharge owns it.
-            //
-            // THE FIX. The SAME two recognizers the closure-local binding path
-            // uses to decide that the slot owns the producer's +1:
-            // `isUserMethodClosureReturnCall` (a call to a user-defined,
-            // locally-compiled method whose declared return type is a function
-            // type — the callee mints exactly +1 on return) and its lambda twin
-            // `isLambdaClosureReturnCall` (a call to a lambda-typed local or
-            // parameter, whose body shape is statically known to mint +1).
-            // Both are the NARROW forms of the blanket "every closure-valued
-            // call is a +1 producer" that `isPlusOneClosureProducer`'s own
-            // comment DECLINED ("the callee may hand back a function value
-            // WITHOUT a fresh +1 ... so caller-side release of a call result
-            // could free a value the callee still references (UAF)") — so the
-            // discharge can never free a value the callee still holds.
-            //
-            // ⇒ THE GATE IS THE ARGUMENT EXPRESSION'S SHAPE, NEVER ITS VALUE:
-            // only a CALL can match. A NAMED LOCAL, a field, a parameter or an
-            // alias is an IdentifierExpr / MemberAccessExpr and can NEVER
-            // match, so the local's own scope-end discharge keeps sole
-            // ownership of its +1 — no double release, no double free. (That
-            // is the §28.9 contract for a function-typed local: it holds the
-            // producer's single reference and releases it at its scope end.)
-            if (!freshFnArg && call.args[0].value &&
-                (isUserMethodClosureReturnCall(call.args[0].value.get()) ||
-                 isLambdaClosureReturnCall(call.args[0].value.get())))
-                emitClosureRelease(arg);
             releaseRender = true;
         } else if (argTy->kind == sema::TypeRef::Kind::Named &&
                    (argTy->declaration || isVtablelessBuiltinRef(argTy) ||
@@ -5959,10 +5901,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // op fully consumes and must release at loop-end — same inline-
             // producer shape as a lambda literal (#1758 pre-gate review).
             if (isPrimIntrinsicMethodRef(a)) return true;
-            // fix #9012 (§27.6 / §28.9, v0.359): an ORDINARY method reference
-            // (`arr.Sum(P)`, `arr.Sum(c.P)`) — the #9012 shape — is the same
-            // fresh +1 producer.
-            return isPlusOneClosureProducer(a);
+            return false;
         };
 
         // per §5 LINQ: .Any(pred: (T)->bool): bool
@@ -15502,14 +15441,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // reference — #422 / #9012's shared `isPlusOneClosureProducer`
             // question); the eager operator consumes it during the call, so
             // the CALL SITE releases it at the scan's end.
-            bool dtRelCl = false;
-            {
-                const ast::Expr* dtArg = call.args[0].value.get();
-                dtRelCl = !protoUniformFn() &&  // #9543
-                          (dynamic_cast<const ast::LambdaExpr*>(dtArg) != nullptr ||
-                          isPrimIntrinsicMethodRef(dtArg) ||
-                          isPlusOneClosureProducer(dtArg));
-            }
+            const bool dtRelCl = false;  // #9543: the K8 temp owns the +1
             // ---- the snapshot (the no-argument tier's own snapshot) ----
             auto* dtFreeFn =
                 declareC("free", llvm::Type::getVoidTy(llvm_), {ptrTy()});
@@ -16053,12 +15985,6 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             builder_.SetInsertPoint(dupBB);
             if (dictValIsOwning && dictValClassDisposer)
                 builder_.CreateCall(dictValClassDisposer, {v});
-            // #9543 lane A: the value is not stored, so a +1 producer's
-            // reference (which the insert would have transferred) is dropped
-            // here; a borrowed value took nothing.
-            if (dictFnValuePaired &&
-                isClosureSlotProducer(call.args[1].value.get()))
-                emitDictFnValueDrop(v);
             llvm::BasicBlock* dupEnd = builder_.GetInsertBlock();
             builder_.CreateBr(endBB);
             // insBB: absent — the insert path is `Add`'s, verbatim (#429 / §28.9
@@ -18009,64 +17935,6 @@ llvm::Value* Emitter::tryLowerResultCombinatorCall(const ast::CallExpr& call) {
     auto* phi = builder_.CreatePHI(resultSt, 2, "rescomb.phi");
     phi->addIncoming(okResult, okEnd);
     phi->addIncoming(errResult, errEnd);
-    // The combinator's callback is a PLAIN, hence call-bounded, parameter
-    // (spec §28.14: the callee may invoke the callback during the call but
-    // may not retain it past the call; stdlib §2.20 restates it for these four
-    // members -- "invoked during the call, never retained" -- and adds that
-    // "no disposal obligation arises anywhere in a combinator call"). That
-    // constraint binds the CALLEE; it does not discharge the PRODUCER's own
-    // +1 on the cell `lowerLambda` just calloc'd with rc := 1 (spec §28.9).
-    //
-    // This lowering is dispatched at LlvmBackend_Calls2.cpp:7132, BEFORE the
-    // method-symbol path, so it never reaches lowerCall's
-    // `callBoundedClosureArgs` collection and its #1073/#4078 normal-return
-    // `bz_closure_release`; nothing dropped the cell, and every combinator
-    // call carrying a lambda literal leaked 48 bytes
-    // ({fn, env, rc, envdtor, kind}). MEASURED under LSan on the Ok AND the
-    // Error arm alike -- so the pass-through payload is not the leaked object
-    // -- and at 12000 bytes in 250 allocations for a 250-iteration loop, i.e.
-    // exactly 48 x 250.
-    //
-    // WHY HERE: both arms have finished reading the cell by the merge (the Ok
-    // arm invokes it, the Error arm passes the payload through), and exactly
-    // one of them ran, so a single release covers both paths. It is emitted
-    // AFTER the PHI because a PHI node must lead its basic block.
-    //
-    // WHY `isPlusOneClosureProducer`: the same predicate lowerCall uses to arm
-    // `callBoundedClosureArgs`. Only a +1 PRODUCER -- a lambda literal, or the
-    // §17/§20 conditional-of-lambdas form -- mints a fresh reference whose
-    // producer owns the drop. An argument that is a closure-typed LOCAL is a
-    // borrow of that local's cell, which the local's own scope-end release
-    // owns; releasing here too would double-free. `UnwrapOr` returns above:
-    // its argument is an ordinary T VALUE (stdlib §2.20, "not a deferred
-    // computation"), never a closure cell.
-    //
-    // The throw edge is deliberately left undischarged, matching #4078's
-    // `!diverged_` discipline on the ordinary call path: a lambda body that
-    // throws diverts to `unwindBB` and never reaches this merge, and leaking
-    // on the unwind edge is the safe direction -- over-releasing is not.
-    const bool argIsPlusOneProducer =
-        isPlusOneClosureProducer(call.args[0].value.get());
-    if (argIsPlusOneProducer)
-        emitClosureRelease(argVal);
-    // fix #3498: the CAPTURE-CELL half of the release above.
-    // `bz_closure_release` drops the cell and its env, but the boxed capture
-    // cells the env points AT are a separate allocation that
-    // `collectCellFreeEligible` classifies as non-escaping at this
-    // call-bounded position, so `lowerLambda` recorded them in
-    // `lastLambdaCapturedCells_` -- and nothing consumed them here, so a
-    // CAPTURING callback leaked its box cell and env on top of the closure
-    // cell (MEASURED: 60 bytes in 3 allocations for a single
-    // `Map(lambda(x) => x * k)`; 14940 bytes in 747 allocations over 250
-    // iterations). Consumed AFTER the closure release, the order the ordinary
-    // call path uses, so the envdtor never runs against an already-freed
-    // cell. The helper re-runs each per-cell soundness check itself, so this
-    // adds the OPPORTUNITY to free, not an unconditional free. Nothing
-    // between the `lowerExpr` of the argument and here lowers a LambdaExpr
-    // (the arms are raw `CreateCall`s and `buildChoiceStructValue`), so the
-    // recorded set is still this call's own.
-    if (argIsPlusOneProducer)
-        consumeLastLambdaCapturedCells();
     return phi;
 }
 

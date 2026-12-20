@@ -4036,7 +4036,6 @@ llvm::Value* Emitter::lowerIndexerGet(const ast::IndexExpr& ix) {
         // `!diverged_` discipline and #9068's own gate on the VTABLE sibling:
         // the release is not emitted into unreachable IR, and the unwind
         // edge's leak is the safe direction.
-        if (!diverged_) releaseIndexArgClosureProducers(ix, ps, idxArgVals);
         // fix #2814 (§28.3 "Unbound owned temporaries", v0.240): the INDEX half
         // of the same sentence the property half (#2751) covers — "used only by
         // borrowing operations within the expression … as a member or INDEX
@@ -4189,7 +4188,6 @@ llvm::Value* Emitter::lowerIndexerGet(const ast::IndexExpr& ix) {
         // Gated on `!diverged_` (the accessor threw), mirroring #429's and
         // #9068's discipline: the release is not emitted into unreachable IR,
         // and the unwind edge's leak is the safe direction.
-        if (!diverged_) releaseIndexArgClosureProducers(ix, ps, idxArgVals);
         // fix #2814 (§28.3 "Unbound owned temporaries", v0.240): the INDEX half
         // of the same sentence the property half (#2751) covers — "used only by
         // borrowing operations within the expression … as a member or INDEX
@@ -4326,7 +4324,6 @@ llvm::Value* Emitter::lowerIndexerGet(const ast::IndexExpr& ix) {
                 // `!diverged_` discipline: the release is not emitted into
                 // unreachable IR, and the unwind edge's leak is the safe
                 // direction.
-                if (!diverged_) releaseIndexArgClosureProducers(ix, ps, idxArgVals);
                 // fix #2814 (§28.3 "Unbound owned temporaries", v0.240): the INDEX half
                 // of the same sentence the property half (#2751) covers — "used only by
                 // borrowing operations within the expression … as a member or INDEX
@@ -4481,7 +4478,6 @@ llvm::Value* Emitter::lowerIndexerGet(const ast::IndexExpr& ix) {
         // expression-bodied indexer-getter twin's call site below for the same
         // pattern. `diverged_` is already false here — the release sits past
         // emitPendingCheck on the post-call straight-line.
-        releaseIndexArgClosureProducers(ix, ps, idxArgVals);
         // fix #2814 (§28.3 "Unbound owned temporaries", v0.240): the INDEX half
         // of the same sentence the property half (#2751) covers — "used only by
         // borrowing operations within the expression … as a member or INDEX
@@ -4659,7 +4655,6 @@ llvm::Value* Emitter::lowerIndexerGet(const ast::IndexExpr& ix) {
     // direction; an exact mirror of the §28.14 release already established in
     // the method-call path (LlvmBackend_Calls2.cpp ~11000) and in the
     // function-value call path (#4078's own other half).
-    if (!diverged_) releaseIndexArgClosureProducers(ix, ps, argVals);
     thisRecvScope.close();  // fix-forward #8127
     currentThis_ = savedThis;
     locals_ = std::move(savedLocals);
@@ -4815,98 +4810,6 @@ void Emitter::releaseIndexArgStringProducers(
         if (exprValueOverride_.count(ie)) continue;
         if (!isPlusOneStringProducer(ie)) continue;
         emitStringRelease(argVals[k]);   // null/sentinel-safe, NOT idempotent
-    }
-}
-
-// fix #4078 (§28.14 / §27.5 / §28.9, v0.294): the closure-arg twin of
-// `releaseIndexArgStringProducers` (immediately above). Drops the producer's
-// +1 on every +1 closure-producer index argument after the indexer getter has
-// consumed it.
-//
-// WHY A RELEASE IS OWED. The same §28.14 / §23.5 / #429 logic the string
-// release cites: §23.5 forbids `ref`/`out`/`owned` on indexer parameters, so
-// an index argument is always an unmodified by-value borrow — the getter body
-// never consumes it — and a producer temporary (`box[lambda() => ...]`) is
-// bound to no local, so no scope-end release covers it. The §28.14
-// call-boundedness guarantee runs on the getter body: `MethodOwnership::callBoundedScan`
-// (or its function-value equivalent) rejects every sink, so the producer's +1
-// is provably the sole remaining reference once the getter returns.
-//
-// WHY IT CANNOT OVER-RELEASE. The predicate is the UNION of the closure
-// producers an index argument can be:
-//
-//   * `isPlusOneClosureProducer` — a LambdaExpr literal or a bare/qualified
-//     method reference (the codegen-internal +1 producers), the same
-//     predicate #429 / #1073 / #3498 use;
-//   * `isUserMethodClosureReturnCall` and `isLambdaClosureReturnCall` —
-//     fix #9115 (§28.14 / §28.9, v0.359): a CALL whose result is a +1
-//     closure. See the block comment on the predicate union below.
-//
-// A CALLER-OWNED LOCAL passed as an index (`var g := lambda() => …; t[g];`) is
-// matched by NONE of them — its +1 belongs to the local's own scope, and an
-// extra release here would be a double-free (the local's scope-end release
-// runs and frees again). Mirrors `releaseIndexArgStringProducers`'s
-// identifier-exclusion exactly.
-//
-// GATED ON `!diverged_` (already enforced by every call site that names this
-// helper): on a path the getter body diverged from (a `throw`), the release
-// would be in unreachable IR. The unwind edge's leak is the safe direction —
-// an exact mirror of #429's `!diverged_` discipline at line 7834.
-//
-// RELEASE TARGET. `emitClosureRelease` (defined in LlvmBackend_Disposal.cpp)
-// is null-safe and decrements the rc atomically; a spurious double release on
-// a transferred closure would be caught as a use-after-free by the bz_closure_
-// release atomic sub_fetch returning > 0.
-void Emitter::releaseIndexArgClosureProducers(
-        const ast::IndexExpr& ix, const sema::PropertySymbol* ps,
-        const std::vector<llvm::Value*>& argVals) {
-    if (!ps) return;
-    for (std::size_t k = 0; k < ps->indexerParams.size() &&
-         k < ix.indices.size() && k < argVals.size(); ++k) {
-        const ast::Expr* ie = ix.indices[k].value.get();
-        if (!ie || !argVals[k] || !argVals[k]->getType()->isPointerTy())
-            continue;
-        // §22.3: the same PINNED index exclusion the string release applies
-        // — a `ref`/`out` copy-in/copy-out bracket owns the index's lifetime
-        // across both getter and setter halves, and releasing here would
-        // double-free it. The indexer parameter list itself forbids `ref`/`out`
-        // per §23.5, so exprValueOverride_ is the only way this arm fires.
-        if (exprValueOverride_.count(ie)) continue;
-        // fix #9115 (§28.14 / §28.9 / §23.5, v0.359): the predicate is the
-        // UNION of the closure producers an index argument can be.
-        //
-        // `isPlusOneClosureProducer` admits a LAMBDA LITERAL and a method
-        // reference — the producers whose cell is allocated IN the caller's
-        // frame. It DELIBERATELY declines a closure-returning CALL ("the
-        // callee may hand back a function value WITHOUT a fresh +1 ... so
-        // caller-side release of a call result could free a value the callee
-        // still references (UAF)"), because it cannot see the callee's body.
-        //
-        // The index argument is not that case. §23.5 (v0.359) forbids
-        // `ref`/`out`/`owned` on an indexer parameter list, so an indexer's
-        // function-typed parameter is plain and therefore CALL-BOUNDED
-        // (§28.14, v0.359: "the callee receives the callback for the
-        // duration of the call only"). The accessor never consumes the
-        // callback and keeps no reference to it, so the caller's +1 is the
-        // caller's to drop once the accessor has returned — whatever minted
-        // it. The two NARROW recognizers that DO know the callee mints exactly
-        // +1 (`isUserMethodClosureReturnCall`: a call to a user method whose
-        // DECLARED return type is a function type; `isLambdaClosureReturnCall`:
-        // a call through a lambda-typed local or parameter, whose body shape
-        // is statically known to mint +1) are the SAME pair the console
-        // discharge uses for an unbound closure temporary
-        // (LlvmBackend_Calls.cpp ~920) and the closure-local binding path uses
-        // to decide that the slot owns the producer's +1.
-        //
-        // MEASURED on r30-c1 @ 4e5dbd3fe, the issue's own 200-iteration repro
-        // `fl[g.MkClosure()]`: "SUMMARY: AddressSanitizer: 17600 byte(s)
-        // leaked in 600 allocation(s)" — the closure, its capture cell and the
-        // cell's payload, three allocations per call, all attributed to the
-        // caller's `MkClosure`.
-        if (!isPlusOneClosureProducer(ie) && !isUserMethodClosureReturnCall(ie) &&
-            !isLambdaClosureReturnCall(ie))
-            continue;
-        emitClosureRelease(argVals[k]);  // null-safe; atomic rc dec
     }
 }
 
@@ -5109,7 +5012,6 @@ bool Emitter::lowerIndexerSet(const ast::IndexExpr& ix, llvm::Value* val,
         // 7834) so the release is not emitted into unreachable IR after a
         // setter that threw. The unwind edge's caller is responsible for the
         // throw path — leaks on the unwind edge are the safe direction.
-        if (!diverged_) releaseIndexArgClosureProducers(ix, ps, idxArgVals);
         return true;
     }
     // fix #2548 (§23.4/§28.9/§4.6, v0.236): the INDEXER twin of
@@ -5140,9 +5042,6 @@ bool Emitter::lowerIndexerSet(const ast::IndexExpr& ix, llvm::Value* val,
     auto emitProducerRelease = [&] {
         if (valueExpr && isPlusOneStringProducer(valueExpr))
             emitStringRelease(val);
-        else if (valueExpr && (isPlusOneClosureProducer(valueExpr) ||
-                               isUserMethodClosureReturnCall(valueExpr)))
-            emitClosureRelease(val);
         else if (valueExpr && val && val->getType()->isPointerTy()) {
             // fix #2500 (§23.3/§28.9, v0.236): the box twin of the string/
             // closure release above — same isProducer predicate as
@@ -5279,7 +5178,6 @@ bool Emitter::lowerIndexerSet(const ast::IndexExpr& ix, llvm::Value* val,
         //
         // Gated on `!diverged_` (the setter threw), mirroring #429's, #9068's
         // and #4078's discipline.
-        if (!diverged_) releaseIndexArgClosureProducers(ix, ps, idxArgVals);
         // fix #2540 (§23.4/§28.9/§11, v0.236): the INDEXER twin of
         // lowerVirtualPropertySet's #2535 paired call-site retain
         // (LlvmBackend_Exprs.cpp ~5178 — `lowerVirtualPropertySet`'s
@@ -5475,7 +5373,6 @@ bool Emitter::lowerIndexerSet(const ast::IndexExpr& ix, llvm::Value* val,
                 // discipline at line 7834) so the release is not emitted into
                 // unreachable IR after a setter that threw. Leaks on the
                 // unwind edge are the safe direction.
-                if (!diverged_) releaseIndexArgClosureProducers(ix, ps, idxArgVals);
                 // fix #2548 (§23.4/§28.9/§4.6, v0.236): the CLASS-VTABLE
                 // twin of the interface-dispatch classBB emitProducerRelease
                 // above. The class-vtable path is unconditional-class-backed
@@ -5692,7 +5589,6 @@ bool Emitter::lowerIndexerSet(const ast::IndexExpr& ix, llvm::Value* val,
     // established in the method-call path (LlvmBackend_Calls2.cpp ~11000),
     // in the function-value call path (#4078's own other half), and in the
     // GETTER twin's expression-bodied and block-form paths above.
-    if (!diverged_) releaseIndexArgClosureProducers(ix, ps, argVals);
     thisRecvScope.close();  // fix-forward #8127
     currentThis_ = savedThis;
     locals_ = std::move(savedLocals);
@@ -6094,7 +5990,6 @@ bool Emitter::lowerIndexerCompoundCore(const ast::Expr& targetExpr,
         // call and #9068's vtable sibling) so the release is not emitted into
         // unreachable IR after a setter that threw; the unwind edge's
         // caller owns the throw path (a leak there is the safe direction).
-        if (!diverged_) releaseIndexArgClosureProducers(*ix, ps, idxArgVals);
         return true;
     }
 
@@ -6348,7 +6243,6 @@ bool Emitter::lowerIndexerCompoundCore(const ast::Expr& targetExpr,
         // compound assignment.
         //
         // Gated on `!diverged_` (the same discipline as #9110's own release).
-        if (!diverged_) releaseIndexArgClosureProducers(*ix, ps, idxArgVals);
         // fix #2847 (§23.4 / §6.6 / §9.7, v0.240): the INTERFACE-itable
         // compound-assign twin of the class-vtable branch's
         // `releaseCompoundProducers(newVal, rhs, /*classBacked=*/true)` below
@@ -6562,8 +6456,6 @@ bool Emitter::lowerIndexerCompoundCore(const ast::Expr& targetExpr,
                 // by-value borrow (§23.5 forbids `ref`/`out`/`owned` on an
                 // indexer parameter list), so the producer's +1 is the
                 // caller's to drop after the setter returns.
-                if (!diverged_)
-                    releaseIndexArgClosureProducers(*ix, ps, idxArgVals);
                 return true;
             }
         }
@@ -7055,7 +6947,6 @@ bool Emitter::lowerIndexerCompoundCore(const ast::Expr& targetExpr,
     // indexer parameter list, so the accessor receives the callback as a
     // plain by-value borrow and never consumes it — the producer's +1 is the
     // caller's to drop once the accessor has returned.
-    if (!diverged_) releaseIndexArgClosureProducers(*ix, ps, idxArgVals);
     thisRecvScope.close();  // fix-forward #8127
     currentThis_ = savedThis;
     locals_ = std::move(savedLocals);
@@ -11565,9 +11456,6 @@ bool Emitter::lowerPropertySetValue(const ast::Expr& target, llvm::Value* v,
     auto emitProducerRelease = [&] {
         if (valueExpr && isPlusOneStringProducer(valueExpr))
             emitStringRelease(v);
-        else if (valueExpr && (isPlusOneClosureProducer(valueExpr) ||
-                               isUserMethodClosureReturnCall(valueExpr)))
-            emitClosureRelease(v);
         else if (valueExpr && v && v->getType()->isPointerTy()) {
             // fix #2500 (§23.3/§28.9, v0.236): the box twin of the string/
             // closure release above — same isProducer predicate as
@@ -12133,10 +12021,6 @@ bool Emitter::lowerImportedPropertySetValue(const ast::Expr& target,
     bool classOwned = ps->parent && ps->parent->kind == ast::TypeDeclKind::Class;
     if (classOwned && valueExpr && isPlusOneStringProducer(valueExpr))
         emitStringRelease(v);
-    else if (classOwned && valueExpr &&
-             (isPlusOneClosureProducer(valueExpr) ||
-              isUserMethodClosureReturnCall(valueExpr)))
-        emitClosureRelease(v);
     else if (classOwned && valueExpr && v->getType()->isPointerTy()) {
         // fix #2500 (§23.3/§28.9, v0.236): the box twin of the string/closure
         // ARGUMENT-PASS release above. The class-owning setter this call just
@@ -12906,64 +12790,6 @@ bool Emitter::lowerAccessorNullCoalescingAssign(const ast::AssignmentStmt& as) {
     if (!diverged_ && cur->getType()->isPointerTy() &&
         isPlusOneStringProducer(as.target.get()))
         emitStringRelease(cur);
-    // fix #9134 (§28.14 / §28.9 / §6.6, v0.359): the `??=` path's OWN
-    // discharge of the index argument's CLOSURE producer.
-    //
-    // `releaseIndexArgClosureProducers` DECLINES a PINNED index expression —
-    // §22.3's copy-in/copy-out bracket exclusion: a `ref`/`out` bracket owns
-    // the index's lifetime across the getter and the setter halves, so
-    // releasing it there would double-free it.
-    //
-    // §6.6 evaluates the LHS chain ONCE ("every constituent of the
-    // left-hand side's lvalue chain ... is evaluated exactly once, left to
-    // right: ... and every index expression in the chain"), so this path
-    // PINS the index expression (#2929's `exprValueOverride_` pin) and the
-    // getter and the setter share ONE lowered index value. The getter's
-    // discharge (#9083's) and the setter's (#4078's) therefore BOTH decline
-    // it, and the producer's +1 was stranded: a lambda written AT the index
-    // position of a `??=` minted its +1 and nobody dropped it.
-    //
-    // MEASURED on r30-c1 @ 4e5dbd3fe, `bezelc --sanitize=address --link=system
-    // --checked-disposal`, the issue's own 200-iteration repro
-    // `fl[lambda() => 7] ??= 3;`:
-    //
-    //     SUMMARY: AddressSanitizer: 12800 byte(s) leaked in 200 allocation(s).
-    //
-    // 64 bytes per call — the closure object alone (the probe's lambda
-    // captures nothing, so there is no capture cell and no cell payload).
-    //
-    // The pin here is this path's OWN (§6.6's once-only pin), not §22.3's
-    // bracket, so the discharge belongs to this path — ONCE, at the JOIN,
-    // after the getter (unconditional) and the setter (the assign branch) have
-    // both consumed the index. §23.5 (v0.359) forbids `ref`/`out`/`owned` on
-    // an indexer parameter list, so the accessor's function-typed parameter is
-    // plain and therefore CALL-BOUNDED (§28.14, v0.359): it keeps no
-    // reference to the callback, so the producer's +1 is the caller's to drop
-    // once the accessor has returned.
-    //
-    // The `!diverged_` gate is the discipline every sibling discharge uses
-    // (#429 / #9068 / #4078 / #9110): the release is not emitted into
-    // unreachable IR after an accessor that threw; the unwind edge's caller
-    // owns the throw path (a leak there is the safe direction — the indexer's
-    // THROW path is #9135, deferred).
-    if (ix && !diverged_) {
-        for (const auto& iv : ix->indices) {
-            const ast::Expr* ie = iv.value.get();
-            if (!ie) continue;
-            auto pit = exprValueOverride_.find(ie);
-            if (pit == exprValueOverride_.end() || !pit->second) continue;
-            llvm::Value* v = pit->second;
-            if (!v->getType()->isPointerTy()) continue;
-            // The SAME producer union `releaseIndexArgClosureProducers`
-            // discharges (fix #9115): a lambda literal, a method reference, a
-            // function-typed property read, or a CALL whose result is a +1
-            // closure.
-            if (!isPlusOneClosureProducer(ie) && !isUserMethodClosureReturnCall(ie) &&
-                !isLambdaClosureReturnCall(ie))
-                continue;
-            emitClosureRelease(v);  // null-safe; atomic rc dec
-        }
-    }
     // fix #2929: the getter (unconditional) and the setter (assign branch) are
     // both behind us, so the pins have no further readers — drop them at the
     // JOIN, where any later lowering of the same nodes is a genuinely new
@@ -23125,23 +22951,6 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
         if (!calleeParams || calleeParams->data() != params.data())
             argBoxCallee = nullptr;
     }
-    // fix #9516 (§27.6 / §28.3 / §28.9, v0.360): the EXCEPTION-edge ARMING for
-    // the +1 closure cells the ARGUMENTS of this call have already formed. A
-    // producer argument (a method reference — §27.6) forms a fresh cell when it
-    // is EVALUATED; the call site's release of a call-bounded argument (§28.14)
-    // is what discharges it — but that release runs only if the CALL runs, and
-    // a LATER argument whose evaluation THROWS leaves the argument list before
-    // the callee is entered, so the earlier argument's cell is orphaned
-    // (§28.3's *Exception-path discharge*). The arm's cleanup block releases
-    // the cells on that throw edge; the call site's own release owns them on
-    // the normal edge — the two edges are mutually exclusive, so each cell is
-    // released EXACTLY ONCE.
-    //
-    // MEASURED on the base (r30-c1 @ 1ba97aa6e), the issue's own repro under
-    // `bezelc --sanitize=address`: "SUMMARY: AddressSanitizer: 12800 byte(s)
-    // leaked in 200 allocation(s)" — one 64 B cell per iteration, for both the
-    // method-call and the constructor-argument-list spellings.
-    ClosureCellArm closureArm(this);
     // fix-forward #9457 / fix #9551 (§22.3 / §28.3 / §28.9, v0.360): THE ONE
     // PLACE decides whether the CALLEE's own store discipline fires for the
     // function-typed `ref` / `out` formal at `idx` —
@@ -23170,18 +22979,10 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
     auto calleeClosureStoreFires = [&](std::size_t idx) -> bool {
         if (params[idx].modifier != "ref" && params[idx].modifier != "out")
             return false;
-        if (protoKill()) {
-            // §28.9 (v0.361): every function-typed alias (isFnRefAliasFormal)
-            const sema::TypeRef* pt =
-                params[idx].type ? ctx_.resolvedType(*params[idx].type) : nullptr;
-            return pt && pt->kind == sema::TypeRef::Kind::Function;
-        }
-        sema::MethodSymbol* ms = currentCalleeSym_;
-        if (!ms) return false;
-        if (ctx_.isImported(ms)) return importedClosureRefParamStoreFires(ms, idx);
-        CallableInfo ci;
-        return callableInfo(ms, ci) && ci.params == &params &&
-               closureRefParamStoreDisciplineFires(ms, idx);
+        // §28.9 (v0.361): every function-typed alias (isFnRefAliasFormal)
+        const sema::TypeRef* pt =
+            params[idx].type ? ctx_.resolvedType(*params[idx].type) : nullptr;
+        return pt && pt->kind == sema::TypeRef::Kind::Function;
     };
     for (const auto& a : args) {
         std::size_t idx = params.size();
@@ -23484,13 +23285,6 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
         // future arm that declines without assigning now fails loudly rather
         // than reading garbage. // per §15.1
         llvm::Value* v = nullptr;
-        // fix #9516 (§27.6 / §28.3 / §28.9, v0.360): ARM the exception edge
-        // for the cells the EARLIER arguments have already formed, so that a
-        // throw inside THIS argument's evaluation releases them (§28.3's
-        // *Exception-path discharge*). The arm is installed BEFORE the
-        // argument is evaluated, so it covers every spelling of that
-        // evaluation (the collection-literal materialization included).
-        closureArm.arm();
         if (isByRefMod(params[idx].modifier)) {
             llvm::Type* et = nullptr;
             v = lvalueAddr(*a.value, et);
@@ -23790,25 +23584,6 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
             // fix #9516 (§27.6 / §28.3 / §28.9, v0.360): the arm is already
             // installed above (before this argument's evaluation).
             v = lowerExpr(*a.value);
-            // fix #9516 (§27.6 / §28.3 / §28.9, v0.360): record the fresh cell
-            // THIS producer argument has formed, so that a LATER argument's
-            // throw releases it (§28.3's *Exception-path discharge*).
-            //
-            // The formal must be FUNCTION-TYPED: only then does the argument
-            // pass the closure itself (the cell) to the callee, and only then
-            // is the cell the caller's to discharge. A `ref`/`out` formal takes
-            // the CALLER'S LOCATION (§22.3), not the cell — its `v` is an
-            // address, and releasing that would be a wild release. The
-            // producer question is the SHARED one (`isPlusOneClosureProducer`
-            // — the same predicate every other discharge site asks) plus the
-            // conditional operand (#9257's set, seen through the
-            // null-forgiving `!`).
-            if (v && v->getType()->isPointerTy() && params[idx].type &&
-                !isByRefMod(params[idx].modifier) &&
-                resolvedFormalIsFunction(*params[idx].type, ctx_) &&
-                (isPlusOneClosureProducer(a.value.get()) ||
-                 isPlusOneClosureConditionalOperand(a.value.get())))
-                closureArm.add(v);
             inAsyncCallBoundedArgLambda_ = savedAsyncCbArg;
             inArgumentLambda_ = savedInArg;
             expectedFunctionType_ = savedExpected;

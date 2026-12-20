@@ -1136,14 +1136,10 @@ llvm::Value* Emitter::declareCallFnResult(const ast::CallExpr& call,
     if (declared_ && declared_->v == v) return v;
     const sema::TypeRef* t = ctx_.exprType(call);
     if (!protoFnType(t) && !protoFnType(resolveTypeParamRef(t))) return v;
-    bool plusOne = false;
-    {
-        ProtoRaw raw(this);
-        plusOne = isPlusOneClosureProducer(&call) ||
-                  isUserMethodClosureReturnCall(&call) ||
-                  isLambdaClosureReturnCall(&call) ||
-                  isChainClosureReturnCall(&call);
-    }
+    bool plusOne = isPlusOneClosureProducer(&call) ||
+                   isUserMethodClosureReturnCall(&call) ||
+                   isLambdaClosureReturnCall(&call) ||
+                   isChainClosureReturnCall(&call);
     // invoking a function-typed FIELD / property / element whose result is a
     // function: the invoked closure's return holds +1 (#9554)
     if (!plusOne && call.callee &&
@@ -1173,11 +1169,7 @@ llvm::Value* Emitter::declareMemberFnRead(const ast::Expr& e, llvm::Value* v) {
         return v;
     const sema::TypeRef* t = ctx_.exprType(e);
     if (!protoFnType(t) && !protoFnType(resolveTypeParamRef(t))) return v;
-    bool plusOne = false;
-    {
-        ProtoRaw raw(this);
-        plusOne = isPlusOneClosureProducer(&e);
-    }
+    const bool plusOne = isPlusOneClosureProducer(&e);
     return plusOne ? ownedResult(v, RcKind::Closure)
                    : borrowedResult(v, RcKind::Closure);
 }
@@ -6904,21 +6896,6 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
         // never released TWICE).
         if (calleeIsField && !diverged_ && closurePtr &&
             closurePtr->getType()->isPointerTy())
-            emitClosureRelease(closurePtr);
-        // fix #9307 (§28.9 / §27.5 / §7.5, v0.359): the MINT twin. A
-        // NULLABLE function-typed property whose EXPRESSION-bodied getter
-        // produces a fresh lambda hands the READER a +1 reference (the cell is
-        // allocated in the reader's frame, §23.2), so `P?(this)` owns it and
-        // gives it back once the call has returned — the same release the
-        // non-nullable `P(this)` takes (`calleeMintsRef`, LlvmBackend_Calls2.cpp).
-        // It is on the CALL edge only: when the property reads null the call
-        // is skipped and nothing was minted. Gated on the SHARED predicate
-        // `propertyReadMintsClosureRef`, which is mutually exclusive with
-        // `calleeReadsClosureField` (a lend), so the two releases cannot both
-        // fire. `!diverged_` as above.
-        if (!calleeIsField && !diverged_ && closurePtr &&
-            closurePtr->getType()->isPointerTy() &&
-            propertyReadMintsClosureRef(nc->callee.get()))
             emitClosureRelease(closurePtr);
         auto* callEndBB = builder_.GetInsertBlock();
         builder_.CreateBr(endBB);
@@ -16449,9 +16426,6 @@ bool Emitter::lowerVirtualPropertySet(const ast::Expr& target, llvm::Value* v,
         }
         if (valueExpr && isPlusOneStringProducer(valueExpr))
             emitStringRelease(v);
-        else if (valueExpr && (isPlusOneClosureProducer(valueExpr) ||
-                               isUserMethodClosureReturnCall(valueExpr)))
-            emitClosureRelease(v);
         else if (valueExpr && v->getType()->isPointerTy()) {
             // fix #2500 (§23.3/§28.9, v0.236): the box twin of the string/
             // closure release above — same isProducer predicate as
@@ -17828,144 +17802,8 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
         return nullptr;
     }
     const auto& op = bin.op;
-    // fix #9386 (§27.6 / §27.7.1 / §28.9, v0.360): a COMPARISON operand that
-    // is a +1 closure PRODUCER owns the fresh cell it forms, and the
-    // comparison only READS the operand — so it is that cell's LAST USE and
-    // the comparison expression is what discharges it (§28.9: "Runtime
-    // management governs the *function value itself* — the heap-allocated
-    // closure object that backs it").
-    //
-    // The question is the PRODUCER question — the one every other discharge
-    // site asks (`isPlusOneClosureProducer`) — plus the CONDITIONAL operand
-    // (#9257's set), which is seen through the null-forgiving `!` (§17.8) and
-    // which `isPlusOneClosureProducer` does not peel. Both halves are asked
-    // through THIS ONE lambda, so the null-test arm below and the §27.7.1
-    // function-value arm further down cannot drift apart.
-    //
-    // fix #9513 (§27.5 / §27.7.1 / §28.9, v0.360): the CALL producers join
-    // the set. `isPlusOneClosureProducer` DELIBERATELY declines every
-    // `CallExpr` (its own comment: "the callee may hand back a function
-    // value WITHOUT a fresh +1"), so the comparison consulted neither of the
-    // two narrow recognizers that DO know the callee mints exactly +1:
-    //
-    //   * `isUserMethodClosureReturnCall` — a call to a user-defined,
-    //     locally-compiled method whose DECLARED return type is a function
-    //     type (§27.5 / §28.9: the callee mints exactly +1 on return, so the
-    //     CALLER owns that single reference);
-    //   * `isLambdaClosureReturnCall` — a call through a lambda-typed local
-    //     or parameter (and the immediately-invoked lambda twin), whose body
-    //     shape is statically known to mint +1;
-    //
-    // The comparison only READS its operands, so the call's +1 is the
-    // comparison expression's LAST USE and the comparison is what discharges
-    // it — the same protocol every other discharge site already follows for
-    // these two recognizers (the index-argument release, LlvmBackend_Assign.cpp
-    // ~L4332; the console's unbound closure temporary, LlvmBackend_Calls.cpp
-    // ~L855; the closure slot's producer set, LlvmBackend_ElementPolicy.cpp
-    // ~L620). MEASURED on the base (r30-c1 @ aba40331b, `bezelc
-    // --sanitize=address`, the issue's own repro over 200 iterations):
-    // "SUMMARY: AddressSanitizer: 12800 byte(s) leaked in 200 allocation(s)."
-    // — one 64 B cell per comparison.
-    //
-    // NO OVER-RELEASE. The gate is the OPERAND EXPRESSION'S SHAPE, never its
-    // value: only a CALL can match these two recognizers, so a NAMED LOCAL, a
-    // field, a parameter or an alias — which owns its own reference and
-    // discharges it at its scope end — can NEVER match, and the comparison
-    // cannot double-free it. (The same discipline the console's closure
-    // discharge states, LlvmBackend_Calls.cpp ~L846.)
-    //
-    // A spelling that does NOT mint a cell (the bare-identifier arm's "no
-    // `this`" case lowers to null) is discharged harmlessly: every discharge
-    // (`bz_closure_release`) is null-safe.
-    //
-    // fix #9525 (§27.5 / §27.7.1 / §28.9, v0.360): the CHAIN-CALL producer
-    // joins the operand set. A chain call whose CALLEE is itself a call
-    // (`Mk2()()`) produces the closure the invoked closure's body minted, and
-    // that cell is a +1 the chain's CALLER owns (§28.9) — the comparison only
-    // READS its operands, so the comparison is that cell's LAST USE and the
-    // comparison expression is what discharges it (§28.3.11: an unbound
-    // temporary "is disposed at the **end of the full expression** in which it
-    // is produced"). `isUserMethodClosureReturnCall` and
-    // `isLambdaClosureReturnCall` DELEGATE to `isChainClosureReturnCall` for
-    // the chain shape, so the SAME pair that #9513 adds to this set covers the
-    // chain with it: the two fixes compose, and this site names the chain
-    // predicate on its own so that the chain shape is discharged here even
-    // before that sibling is picked.
-    //
-    // MEASURED on this fix's base (r30-c1 @ a2cd4bf2e), `bezelc
-    // --sanitize=address`, the issue's own repro over 200 iterations
-    // (`if Mk2()() = g then …`): "SUMMARY: AddressSanitizer: 12800 byte(s)
-    // leaked in 200 allocation(s)." — one 64 B cell per comparison.
-    //
-    // fix #9526 (§28.9 / §27.7.1 / §28.3.11, v0.360): the AWAITED closure is
-    // the FOURTH producer class, and the set above was missing it. An `await`
-    // of a `Task<fn>` hands the awaiter an OWNED temporary: the task's
-    // completion mints the +1 on the closure cell and TRANSFERS it to the
-    // awaiter (§28.9: "Runtime management governs the *function value itself*
-    // — the heap-allocated closure object that backs it"), so the awaiter
-    // owns that single reference from there on. When the awaiter only READS
-    // the result — as a comparison operand — the comparison is the cell's
-    // LAST USE, so the comparison expression is what discharges it
-    // (§28.3.11: an unbound owned temporary "is disposed at the **end of the
-    // full expression** in which it is produced, after every use of it within
-    // that expression has completed").
-    //
-    // `isAwaitedClosureReturnCall` (#3927) is the recognizer every OTHER
-    // discharge site already asks — `collectClosureReleaseEligible`'s producer
-    // walk (LlvmBackend_Setup.cpp ~L40562), the closure-local reassignment
-    // path (~L41622) and the closure slot's producer set
-    // (LlvmBackend_ElementPolicy.cpp ~L623). The comparison arm asked for
-    // the CALL producers only, so the awaited class was the one producer the
-    // comparison never discharged.
-    //
-    // MEASURED on the base (r30-c1 @ 4adb29790, `bezelc --sanitize=address`,
-    // the issue's own repro over 200 iterations):
-    // "SUMMARY: AddressSanitizer: 12800 byte(s) leaked in 200 allocation(s)."
-    // — one 64 B cell per comparison, allocated in the awaited method's
-    // resume (`bz$async$M.C$MkA$Resume`).
-    //
-    // NO OVER-RELEASE. The gate is the OPERAND EXPRESSION'S SHAPE: only an
-    // `await` whose awaited type is a function type can match, so a NAMED
-    // LOCAL, a field, a parameter or an alias — which owns its own reference
-    // and discharges it at its scope end — can NEVER match, and the
-    // comparison cannot double-free it. An `await` BOUND to a local
-    // (`var f := await MkA();`) is that local's INITIALIZER, not an operand
-    // expression, so the comparison never sees it; the local's scope-end
-    // release discharges that cell, exactly as it always did.
-    const auto isProducerClosureOperand = [this](const ast::Expr* e) {
-        return isPlusOneClosureConditionalOperand(e) ||
-               isPlusOneClosureProducer(e) ||
-               isUserMethodClosureReturnCall(e) ||
-               isLambdaClosureReturnCall(e) ||
-               isChainClosureReturnCall(e) ||
-               isAwaitedClosureReturnCall(e);
-    };
     llvm::Value* l = lowerExpr(*bin.left);
-    // fix #9516 (§27.6 / §27.7.1 / §28.3 / §28.9, v0.360): the EXCEPTION edge
-    // of a COMPARISON whose LEFT operand is a +1 closure producer. The left
-    // operand forms its fresh cell (§27.6) and the comparison is what
-    // discharges it (the release below) — but the RIGHT operand is evaluated
-    // in between, and if THAT evaluation throws, control leaves the
-    // comparison before its release runs and the cell is orphaned (§28.3's
-    // *Exception-path discharge*). So the left operand's cell is ARMED for the
-    // unwind path across the right operand's evaluation: the arm's cleanup
-    // block releases the cell on the throw edge, and the comparison's own
-    // release owns it on the normal edge — the two are mutually exclusive
-    // (the arm is disarmed before the comparison is emitted), so the cell is
-    // released EXACTLY ONCE either way.
-    //
-    // MEASURED on the base (r30-c1 @ 1ba97aa6e), the issue's own repro
-    // (`P = Boom()` over 200 iterations) under `bezelc --sanitize=address`:
-    // "SUMMARY: AddressSanitizer: 12800 byte(s) leaked in 200 allocation(s)".
-    llvm::Value* r = nullptr;
-    {
-        ClosureCellArm closureArm(this);
-        if (l && l->getType()->isPointerTy() &&
-            isProducerClosureOperand(bin.left.get()))
-            closureArm.add(l);
-        closureArm.arm();
-        r = lowerExpr(*bin.right);
-    }  // the arm is disarmed here — the comparison's own release owns `l`
+    llvm::Value* r = lowerExpr(*bin.right);
     if (!l || !r) return nullptr;
     // fix #8125 (§8.4, §28.9, v0.357): `P = null` / `P <> null` where `P` is
     // a +1 string producer. The comparison only READS the operand's
@@ -17993,46 +17831,6 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
                         llvm::cast<llvm::PointerType>(pv->getType())),
                     "nullcmp.tmp");
                 emitStringRelease(pv);
-                return op == "=" ? isNull : builder_.CreateNot(isNull);
-            }
-            // fix-forward #9257 (§28.9 / §28.3.11, v0.359): the closure twin
-            // of the string arm above — a producer closure conditional's
-            // merge (a mixed-arm one, or one whose arms are producers,
-            // fix-forward 2) is "null or +1" (a `null` arm retains nothing),
-            // and the null test is its last use. `bz_closure_release` is
-            // null-safe.
-            //
-            // fix #9386 (§27.6 / §27.7.1 / §28.9, v0.360): the operand set
-            // is the PRODUCER set, not the conditional-only one: a method
-            // reference (§27.6) in operand position FORMS a fresh cell, and
-            // the null test only READS it, so the null test is that cell's
-            // last use — the cell is the comparison expression's to
-            // discharge (§28.9). MEASURED on the base (r30-c1 @ 7e5482078,
-            // `bezelc --sanitize=address`, `P = null` over 200 iterations):
-            // "SUMMARY: AddressSanitizer: 12800 byte(s) leaked in 200
-            // allocation(s)" — one 64 B cell per comparison.
-            //
-            // fix #9513 (§27.5 / §27.7.1 / §28.9, v0.360): the CALL
-            // producers join the operand set here too. A closure-returning
-            // CALL (`Mk()`) mints exactly +1 for the CALLER (§28.9), and the
-            // null test only READS the operand's null-ness, so the null test
-            // is that cell's last use. MEASURED on the base (r30-c1 @
-            // aba40331b, `bezelc --sanitize=address`, `Mk() = null` over 200
-            // iterations): "SUMMARY: AddressSanitizer: 12800 byte(s) leaked
-            // in 200 allocation(s)" — one 64 B cell per comparison.
-            //
-            // fix #9526 (§28.9 / §27.7.1 / §28.3.11, v0.360): the AWAITED
-            // closure joins the operand set here too — the awaited result is
-            // an owned temporary the awaiter owns (§28.9), and the null test
-            // only READS it. See `isProducerClosureOperand` above.
-            if (pv->getType()->isPointerTy() &&
-                isProducerClosureOperand(pe)) {
-                llvm::Value* isNull = builder_.CreateICmpEQ(
-                    pv,
-                    llvm::ConstantPointerNull::get(
-                        llvm::cast<llvm::PointerType>(pv->getType())),
-                    "nullcmp.tmp");
-                emitClosureRelease(pv);
                 return op == "=" ? isNull : builder_.CreateNot(isNull);
             }
         }
@@ -19377,55 +19175,6 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
             llvm::Value* raw = builder_.CreateCall(eqFn, {l, r}, "fn.eqraw");
             llvm::Value* eq = builder_.CreateICmpNE(
                 raw, builder_.getInt32(0), "fn.eq");
-            // fix-forward #9257 (§28.9 / §28.3.11, v0.359): a producer
-            // closure conditional operand (mixed-arm, or both-producer —
-            // fix-forward 2) OWNS its merge's one reference on every path
-            // (`lowerConditional`'s per-arm retain, or a producer arm's
-            // fresh cell), and the comparison is its last use — give it
-            // back once compared.
-            // MEASURED before this: `(if i < 0 then P else g) = g` (the
-            // borrow path only) leaked `g`'s cell.
-            //
-            // fix #9386 (§27.6 / §27.7.1 / §28.9, v0.360): the operand set
-            // is the PRODUCER set, not the conditional-only one. A method
-            // reference (§27.6) in operand position FORMS a fresh cell, and
-            // the comparison only READS it, so the comparison is that cell's
-            // last use — the cell is the comparison expression's to
-            // discharge (§28.9). MEASURED on the base (r30-c1 @ 7e5482078,
-            // `bezelc --sanitize=address`, the issue's own repro over 200
-            // iterations): "SUMMARY: AddressSanitizer: 12800 byte(s) leaked
-            // in 200 allocation(s)" — one 64 B cell per comparison, and
-            // 14400 B in 400 allocations for a BOUND instance-method
-            // reference (the cell plus its 8 B env).
-            //
-            // fix #9513 (§27.5 / §27.7.1 / §28.9, v0.360): the CALL
-            // producers join the operand set. A closure-returning CALL
-            // (`Mk()` — a user method whose declared return type is a
-            // function type, or a call through a lambda-typed local) mints
-            // exactly +1 for the CALLER, and the comparison only READS its
-            // operands, so the comparison is that cell's LAST USE — the
-            // comparison expression is what discharges it (§28.9). MEASURED on
-            // the base (r30-c1 @ aba40331b, `bezelc --sanitize=address`, the
-            // issue's own repro over 200 iterations): "SUMMARY:
-            // AddressSanitizer: 12800 byte(s) leaked in 200 allocation(s)."
-            // — one 64 B cell per comparison; 25600 B in 400 allocations
-            // when BOTH operands are such calls.
-            //
-            // fix #9526 (§28.9 / §27.7.1 / §28.3.11, v0.360): the AWAITED
-            // closure joins the operand set — the fourth producer class. An
-            // `await` of a `Task<fn>` hands the awaiter an owned temporary
-            // (§28.9: the task's completion mints the +1 and transfers it),
-            // and the comparison only READS the operand, so the comparison is
-            // that cell's LAST USE and the comparison expression is what
-            // discharges it (§28.3.11). MEASURED on the base (r30-c1 @
-            // 4adb29790, `bezelc --sanitize=address`, the issue's own repro
-            // over 200 iterations): "SUMMARY: AddressSanitizer: 12800
-            // byte(s) leaked in 200 allocation(s)." — one 64 B cell per
-            // comparison. See `isProducerClosureOperand` above.
-            if (isProducerClosureOperand(bin.left.get()))
-                emitClosureRelease(l);
-            if (isProducerClosureOperand(bin.right.get()))
-                emitClosureRelease(r);
             return op == "=" ? eq : builder_.CreateNot(eq);
         }
     }

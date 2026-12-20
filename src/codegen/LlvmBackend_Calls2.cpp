@@ -13688,22 +13688,6 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
         // Build call args first so we can reconcile types.
         std::vector<llvm::Value*> args;
         args.push_back(envPtr);  // env_ptr first
-        // fix #4078 (§28.14 / §27.5 / §28.9, v0.294): a +1 closure-producer
-        // argument (a lambda literal or method reference) passed to a function-
-        // typed parameter WITHOUT a `scoped`/`owned`/ref modifier is a
-        // call-bounded callback — the callee provably holds no reference to the
-        // cell once the call returns, so the producer's +1 is the caller's to
-        // drop. Without this release the 40-byte closure cell (and its 8-byte
-        // env) leaks per call (LSan-measured 40 B per call on the #4078 repro).
-        // Mirrors the per-method release that #1073 / #3498 installed in the
-        // METHOD-call path (LlvmBackend_Calls2.cpp ~11000–11056); here the callee
-        // is a function VALUE (parameter/local/field/method-ref), so the gate is
-        // re-stated against the function-TYPE's `funcParams[pi].modifier` — the
-        // shape #1921/#2248 proved can never silently arm wrongly (a bare `T` is
-        // `Kind::Named` at every instantiation). Every clause fails closed: a
-        // non-producer arg, a non-empty modifier, or a non-function-typed formal
-        // skips the release and the +1 simply leaks (the safe direction).
-        std::vector<llvm::Value*> callBoundedClosures;
         // fix #5347 (§27.6 / §28.3 / §28.9, v0.313): a bound-method thunk
         // takes no borrowed-argument pin. The closure-call path builds its own
         // argument list via direct `lowerExpr` calls and emits the call directly —
@@ -13726,27 +13710,6 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
         // `releaseBorrowedStringArgPins` releases them.  The post-call release is
         // installed below after the `CreateCall`.
         std::vector<llvm::Value*> closureStringPins;
-        // fix #7025 (follow-up, §28.3 / §27.6, v0.343): the fresh owned
-        // class arguments that are §28.3 unbound owned temporaries are queued
-        // on the K8 full-expression boundary in the argument loop below (the
-        // queue itself lives in `k8RecvTemps_`).
-        // fix #9516 (§27.6 / §28.3 / §28.9, v0.360): the EXCEPTION-edge ARMING
-        // for the +1 closure cells the ARGUMENTS of this call have already
-        // formed. A producer argument (a method reference — §27.6) forms a
-        // fresh cell when it is EVALUATED; the call site's release of a
-        // call-bounded argument (§28.14, `callBoundedClosures` below) is what
-        // discharges it — but that release runs only if the CALL runs, and a
-        // LATER argument whose evaluation THROWS leaves the argument list
-        // before the callee is entered, so the earlier argument's cell is
-        // orphaned (§28.3's *Exception-path discharge*). The arm's cleanup
-        // block releases the cells on that throw edge; the call site's own
-        // release owns them on the normal edge — the two edges are mutually
-        // exclusive, so each cell is released EXACTLY ONCE.
-        //
-        // MEASURED on the base (r30-c1 @ 1ba97aa6e), the issue's own repro
-        // under `bezelc --sanitize=address`: "SUMMARY: AddressSanitizer: 12800
-        // byte(s) leaked in 200 allocation(s)" — one 64 B cell per iteration.
-        ClosureCellArm closureArm(this);
         // fix #9860 (§29.11, §28.3, v0.360): the slots of the §29.11 wrappers
         // minted at `owned` IEnumerable-family formals, discharged before the
         // call (see `wrapFunctionValueEnumerableArg`).
@@ -13769,30 +13732,6 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                 if (!addr) return nullptr;
                 args.push_back(addr);
                 continue;
-            }
-            // Gate the post-call release: producer AST AND empty-modifier
-            // function-typed formal. Resolve through genericSubst_ so a
-            // instantiated `T → () -> int` parameter is still recognised —
-            // a bare `T` parameter in the function TYPE is `Kind::Named` at
-            // the AST source (and would not arm at any substitution), but
-            // a SPELLED-OUT function type under a generic wrapper is still
-            // `Kind::Function` after substitution. The `producerArg` check
-            // excludes non-closure arg exprs (an int literal, a local read,
-            // etc.) — those carry no +1 to drop.
-            // fix #9479 (§28.9 / §28.14, v0.360): the `!` is transparent for
-            // the producer question — a `!`-wrapped MIXED merge passed to a
-            // function VALUE's call-bounded formal is a producer whose
-            // reference this call site must drop (see the call-bounded arm's
-            // own note in `prepareCallClosureArgRelease`).
-            bool producerArg = isPlusOneClosureProducerPeelingBang(a.value.get());
-            bool callBoundedFormal = false;
-            if (producerArg && pi < rt->funcParams.size()) {
-                const auto& fp = rt->funcParams[pi];
-                if (fp.modifier.empty() && fp.type) {
-                    const sema::TypeRef* fpTy = resolveTypeParamRef(fp.type);
-                    if (fpTy && fpTy->kind == sema::TypeRef::Kind::Function)
-                        callBoundedFormal = true;
-                }
             }
             // fix #8813 (§15.4 / §28.3 *Unbound owned temporaries*, v0.359): a
             // COLLECTION-LITERAL argument to a function VALUE.
@@ -13823,15 +13762,6 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
             // takes ownership (the callee disposes it), a borrow formal
             // borrows it, so the caller disposes the temp once at scope exit.
             llvm::Value* v = nullptr;
-            // fix #9516 (§27.6 / §28.3 / §28.9, v0.360): ARM the exception edge
-            // for the cells the EARLIER arguments have already formed, so that
-            // a throw inside THIS argument's evaluation releases them — the
-            // function-VALUE invoke path's twin of `buildOrderedArgs`'s arm
-            // (this path builds its own argument list and never reaches
-            // `buildOrderedArgs`). The arm is installed BEFORE the argument is
-            // evaluated, so it covers every spelling of that evaluation (the
-            // collection-literal materialization included).
-            closureArm.arm();
             if (auto* argLit =
                         dynamic_cast<const ast::CollectionLiteralExpr*>(
                             a.value.get());
@@ -13863,23 +13793,6 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
             // fix #9516 (§27.6 / §28.3 / §28.9, v0.360): the arm is already
             // installed above (before this argument's evaluation).
             if (!v) v = lowerExpr(*a.value);
-            // fix #9516 (§27.6 / §28.3 / §28.9, v0.360): record the fresh cell
-            // THIS producer argument has formed, so that a LATER argument's
-            // throw releases it (§28.3's *Exception-path discharge*). The
-            // formal must be FUNCTION-TYPED: only then does the argument pass
-            // the closure itself (the cell) to the callee. A `ref`/`out` formal
-            // takes the CALLER'S LOCATION (§22.3) — its value is an address,
-            // and releasing that would be a wild release (the by-ref arm above
-            // `continue`s before this point, so it never reaches here).
-            if (v && v->getType()->isPointerTy() && pi < rt->funcParams.size() &&
-                rt->funcParams[pi].type &&
-                (isPlusOneClosureProducer(a.value.get()) ||
-                 isPlusOneClosureConditionalOperand(a.value.get()))) {
-                const sema::TypeRef* fpTy =
-                    resolveTypeParamRef(rt->funcParams[pi].type);
-                if (fpTy && fpTy->kind == sema::TypeRef::Kind::Function)
-                    closureArm.add(v);
-            }
             // fix #5347: emit the borrowed-string pin BEFORE the unit rescue
             // and boxing.  The retain must be on the value `lowerExpr` returned —
             // `boxForTarget` may replace `v` with a boxed copy; the retain is
@@ -14115,21 +14028,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     }
                 }
             }
-            // fix #4078 (§28.14 / §27.5 / §28.9, v0.294): collect the lowered
-            // closure-cell value for the post-call release when the AST was a
-            // +1 producer AND the formal parameter is call-bounded (computed
-            // above). Stored in call order; released in the same order below.
-            // Gated on a pointer-typed `v` so a non-closure lowering error
-            // cannot smuggle an unrelated value into the release set.
-            if (callBoundedFormal && v && v->getType()->isPointerTy())
-                callBoundedClosures.push_back(v);
         }
-        // fix #9516 (§27.6 / §28.3 / §28.9, v0.360): the arm has done its work
-        // — every argument is evaluated, so the call site's own release (the
-        // `callBoundedClosures` release below) owns the cells from here on.
-        // Restore the enclosing unwind target BEFORE the call's own exception
-        // -edge cleanup is installed, so the two cleanups are disjoint.
-        closureArm.disarm();
         // fix #9860 (§28.3 *Unbound owned temporaries*, v0.360): every
         // argument is evaluated, so a wrapper handed to an `owned` formal is
         // the callee's from here on — drop the caller's unwind-only entry.
@@ -14533,7 +14432,6 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
         // transferred closure would be caught as a use-after-free, not a
         // double-free).
         if (!diverged_) {
-            for (llvm::Value* cl : callBoundedClosures) emitClosureRelease(cl);
             // fix #7025 (follow-up, §28.3 / §27.6, v0.343): §28.3's unbound
             // owned temporaries — the fresh owned class arguments the callee
             // only BORROWED (a plain formal) — are NOT discharged here: they
@@ -14882,7 +14780,6 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                 // `emitClosureCall`: a closure that raised leaves the
                 // release to the unwind edge (a leak on the throw path is the
                 // safe direction; the reference is not released TWICE).
-                bool calleeMintsRef = propertyReadMintsClosureRef(call.callee.get());
                 // fix #9124 (§28.9 / §27.5 / §28.3 / §28.3.11, v0.359): an
                 // AUTO-PROPERTY's read is a LEND of the backing field's own
                 // reference (§28.9's *Accessor faces are uniform across type
@@ -14993,14 +14890,11 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                 // `!calleeMintsRef` guard below states that exclusion
                 // EXPLICITLY, so the two answers cannot drift apart.
                 const bool calleeIsLentGetterProp =
-                    !calleeMintsRef && propertyGetterLendsClosureField(ps);
+                    propertyGetterLendsClosureField(ps);
                 const bool calleeTakesOwnRef =
                     calleeIsField || calleeIsIfaceProp || calleeIsLentGetterProp;
                 if (calleeTakesOwnRef) emitClosureRetain(closurePtr);
                 llvm::Value* r = emitClosureCall(closurePtr, rt, &call);
-                if (calleeMintsRef && !diverged_ && closurePtr &&
-                    closurePtr->getType()->isPointerTy())
-                    emitClosureRelease(closurePtr);
                 // `!diverged_` mirrors #4078's release discipline in
                 // `emitClosureCall` and #9096's field arm: the release is
                 // emitted only where the code is still reachable (a leak on
@@ -15355,26 +15249,6 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
             // released twice).
             if ((calleeIsField || calleeIsDictSlot || calleeIsLlistSlot) &&
                 !diverged_ && closurePtr && closurePtr->getType()->isPointerTy())
-                emitClosureRelease(closurePtr);
-            // fix-forward #9257 (§28.9 / §28.3.11, v0.359): a DIRECTLY
-            // invoked mixed-arm conditional `(if c then P else g)(5)`. Its
-            // merge owns one reference on EVERY path (`lowerConditional`'s
-            // per-arm retain of the borrow arm, or the producer arm's fresh
-            // cell), and nothing else discharges it: no local slot holds it
-            // and this consumer never asks `isPlusOneClosureProducer`. So the
-            // call gives it back here, once. MEASURED before this: a
-            // borrow-only run (`c` never true) leaked `g`'s cell (the retain
-            // was never released) and every producer path leaked `P`'s cell.
-            // The callee is not a CallExpr, so the chain-call release below
-            // does not also fire; `!diverged_` as for the field arm above.
-            // fix-forward 2: the gate is the PRODUCER question
-            // (`isPlusOneClosureConditionalOperand`), so a both-producer
-            // merge — `(if c then P else (if d then Q else g))(5)`, whose
-            // inner mixed arm retained `g`, or a plain `(if c then P else
-            // Q)(5)` — is released here too.
-            if (!diverged_ && closurePtr &&
-                closurePtr->getType()->isPointerTy() &&
-                isPlusOneClosureConditionalOperand(call.callee.get()))
                 emitClosureRelease(closurePtr);
             // fix #9040 (§28.3.5 *The announcement table* row 4, v0.359): the
             // scope-end disposal is registered ONLY when the announcement
@@ -20721,7 +20595,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                             llvm::ConstantPointerNull::get(ptrTy()), scratch);
                         if (smStateStruct_)
                             keepSlotInFrame(scratch);
-                        if (importedClosureRefParamStoreFires(ms, pi)) {
+                        if (isFnRefAliasFormal(ms, pi)) {
                             AccessorRefArg rec;
                             rec.slot = scratch;
                             rec.valueTy = ptrTy();
@@ -20795,7 +20669,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                         // fix #9551: the plain `out` spelling too.
                         if (formalMod == "ref" || formalMod == "out")
                             calleeStoreOwnsSlot =
-                                importedClosureRefParamStoreFires(ms, pi);
+                                isFnRefAliasFormal(ms, pi);
                         // fix #9606 (§22.3 / §28.9, v0.360): a `string`
                         // formal — the library's store through it is the
                         // same `lowerStringRefParamStore` (always owning),
@@ -22819,7 +22693,6 @@ bool Emitter::isTypeParamReturnCall(const ast::CallExpr& inner) const {
 Emitter::CallClosureArgRelease Emitter::prepareCallClosureArgRelease(
     sema::MethodSymbol* ms, const std::vector<llvm::Value*>& args,
     const std::vector<const ast::Expr*>& argExprs, const ast::CallExpr& call) {
-    ProtoRaw protoRaw(this);  // #9543: classify raw; releases are skipped
     CallClosureArgRelease rel;
     // #1864 / §27.5 / §29.2 / §28.9: an inline-closure PRODUCER (a lambda or
     // method reference — isPlusOneClosureProducer) passed DIRECTLY as an
@@ -31872,12 +31745,7 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
                     !methodReturnsBareTypeParam(ctx_, ms);
                 if (declRet &&
                     (declRet->kind == sema::TypeRef::Kind::Function ||
-                     bareTypeCopy) &&
-                    !isPlusOneClosureProducer(ci.exprBody) &&
-                    !isUserMethodClosureReturnCall(ci.exprBody) &&
-                    (bareTypeCopy || !isLambdaClosureReturnCall(ci.exprBody)) &&
-                    !returnedClosureLocalOwnsPlusOne(ci.exprBody) &&
-                    !isCoalescedClosureTransfer(ci.exprBody))
+                     bareTypeCopy))
                     emitClosureRetain(rv);
             }
             // #2491 (twin of #2434): expression-body return failed to lower —
@@ -34192,12 +34060,7 @@ llvm::Value* Emitter::emitInlineGenericMethod(
                     (declRet->kind == sema::TypeRef::Kind::Function ||
                      bareTypeCopy) &&
                     result->getType()->isPointerTy() &&
-                    !(protoUniformFn() && protoTempVals_.count(result)) &&
-                    !isPlusOneClosureProducer(ci.exprBody) &&
-                    !isUserMethodClosureReturnCall(ci.exprBody) &&
-                    (bareTypeCopy || !isLambdaClosureReturnCall(ci.exprBody)) &&
-                    !returnedClosureLocalOwnsPlusOne(ci.exprBody) &&
-                    !isCoalescedClosureTransfer(ci.exprBody))
+                    !(protoUniformFn() && protoTempVals_.count(result)))
                     emitClosureRetain(result);
             }
             // fix #9874 (§22.2 / §28.9 / §28.3.11, v0.360): the STRING twin of
@@ -37020,7 +36883,7 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
                     // fix #9551: the plain `out` spelling too.
                     if (formalMod == "ref" || formalMod == "out")
                         calleeStoreOwnsSlot =
-                            importedClosureRefParamStoreFires(ms, pi);
+                            isFnRefAliasFormal(ms, pi);
                     // fix #9606: the `?.` twin of the string formal above.
                     if (isStringTypeRef(formalTy))
                         calleeStoreOwnsSlot = true;

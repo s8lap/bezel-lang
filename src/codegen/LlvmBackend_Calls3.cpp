@@ -159,61 +159,6 @@ bool Emitter::isLazyLinqCallbackArg(const ast::CallExpr& call,
     return isLazyEnumerableType(ctx_.exprType(call));
 }
 
-// fix #10158 (§28.9 / §28.14 / stdlib §5, v0.361): is argument `i` of `call`
-// a FRESH +1 closure CELL — a cell the reference site MINTS (an inline lambda
-// literal, a method reference, a type-qualified property reference)?
-//
-// §27.6 (v0.184, #1758): a bare primitive-intrinsic method reference
-// (`Where(char.IsDigit)`) is ALSO a fresh +1 cell; fix #9811: a
-// type-qualified property reference (`Select(DateTime.Year)`) is its getter
-// lambda — also fresh; fix #7160: an ordinary method reference
-// (`Select(Identity)`) is a fresh +1 cell too; fix #9292: a BARE identifier
-// naming an INSTANCE method (`Select(Conv)`) mints the same cell. All four
-// are the "produced" shapes `isPlusOneClosureProducer` recognizes.
-//
-// A fresh cell's +1 belongs to the site that minted it; a BORROWED callback
-// (a bound local, a field, a parameter) is the other shape, and the two are
-// discharged differently: a fresh cell's +1 is TRANSFERRED into the lazy
-// node (the node owns it and gives it back at its dispose), while a borrowed
-// callback's reference is RETAINED by the node (the node takes a reference of
-// its own) and the SOURCE keeps its own reference until its scope end.
-//
-// This is the ONE test the lazy lowering's ownership decision asks, so the
-// owned set matches the produced set exactly (the #422 convention: "release
-// the operator's closure only when it was an inline lambda literal we own" —
-// a BORROW is not ours to release).
-bool Emitter::isFreshClosureCellArg(const ast::CallExpr& call,
-                                     std::size_t i) const {
-    if (protoKill()) return false;  // #9543
-    if (i >= call.args.size() || !call.args[i].value) return false;
-    const ast::Expr* a = call.args[i].value.get();
-    if (dynamic_cast<const ast::LambdaExpr*>(a)) return true;
-    if (isPrimIntrinsicMethodRef(a)) return true;
-    if (ctx_.typeQualifiedPropertyRef(a)) return true;
-    // A function-typed PROPERTY read is a borrow here (as before): what a
-    // function-typed getter hands over is not uniform (a stored value is a
-    // borrow, a fresh lambda a +1 — #8481's open seam), so retaining it is the
-    // conservative side (a leak, never an early release).
-    sema::Symbol* sym = ctx_.exprSymbol(*a);
-    if (dynamic_cast<sema::PropertySymbol*>(sym)) return false;
-    if (dynamic_cast<sema::MethodSymbol*>(sym)) return isPlusOneClosureProducer(a);
-    // #9543 lane F (§28.9, stdlib §5 *Callback retention*, v0.361): every
-    // OTHER expression that owns a +1 closure reference of its own — a call
-    // to a user method or a function-typed local that returns a closure
-    // (`xs.Where(Make(k))`, `xs.Where(mk())`), an awaited closure return, a
-    // conditional / `case` merge whose arms are producers or whose single
-    // borrow arm the lowering retains (`isMixedArmClosureConditional`) — is
-    // the producer leg of the S37 sink. Its single reference is TRANSFERRED
-    // into the query value exactly as `emitFnSlotTake` transfers it into an
-    // `Array` element slot (`isClosureSlotProducer`, the shared steal test,
-    // asked of the same `lowerExpr` value). Before this the node RETAINED
-    // such a value as if it were a borrow and nobody gave the producer's own
-    // reference back: the whole closure leaked once per call (MEASURED, r30-c1:
-    // `xs.Where(Program.Mk(k))` over 200 calls -> 15200 B / 600 allocations;
-    // the `(if c then lambda… else lambda…)` and `mk()` spellings the same).
-    return isClosureSlotProducer(a);
-}
-
 // issue #995 / stdlib §5 / §29: a VTABLE-BACKED `IEnumerable<T>` receiver — an
 // interface-typed local/param/field (`var e: IEnumerable<int> := …`) or a
 // yield-method result bound to such a type. Unlike the lazy-LINQ sentinel
@@ -6376,50 +6321,6 @@ llvm::Value* Emitter::tryLowerLazyLinqCall(const ast::CallExpr& call) {
         return nullptr;
     };
 
-    // #422 / §28.9 / §28.3: a LAZY operator stores its closure in the enumerator
-    // (e->closure) and invokes it LATER during iteration — so the closure must
-    // OUTLIVE the call. When it was produced INLINE (a lambda literal, or a
-    // method reference — §27.6 — both of which mint a fresh +1 closure cell at
-    // the reference site), it is a +1 transient the enumerator owns; mark the
-    // enumerator with bz_lazy_own_closure so bz_lazy_dispose releases it at
-    // enumerator dispose (NOT here — a call-site release would be a
-    // use-after-free). A closure arriving via a variable/field is a BORROW and
-    // is left untouched. Mirrors the GetOrAdd/eager factoryIsInlineLambda guard.
-    // fix #10158 (§28.9 / §28.14 / stdlib §5, v0.361): the ONE "is this
-    // argument a FRESH +1 closure cell?" test — an inline lambda literal, a
-    // method reference, a type-qualified property reference. A fresh cell's
-    // +1 belongs to the reference site that minted it; a BORROWED callback (a
-    // bound local / field / parameter) is the other shape.
-    //
-    // §27.6 (v0.184, #1758): a bare primitive-intrinsic method reference
-    // (`Select(int.Parse)`, `Where(char.IsDigit)`) is ALSO a fresh +1 closure
-    // cell (makePrimIntrinsicThunk) the enumerator must own and release on
-    // dispose — the same inline-producer shape isPlusOneClosureProducer
-    // recognizes for the bound-local path. Without this the cell leaked
-    // (40 bytes; #1758 pre-gate review). Keyed off the shared predicate so
-    // the owned set matches the produced set exactly.
-    // fix #9811 (§27.6, v0.360): a type-qualified property reference
-    // (`Select(DateTime.Year)`, `Select(Person.Name)`) lowers as its
-    // getter lambda — the same fresh +1 cell as a lambda literal.
-    // fix #7160 (§27.6 / stdlib §5, v0.343): an ORDINARY method reference
-    // (`Select(Identity)`, `Select(c.Identity)`) is a fresh +1 closure cell
-    // too — `makeMethodThunk` -> `buildMethodClosureCell` callocs one cell
-    // PER REFERENCE (§27.6 / #1170), exactly like an inline lambda literal.
-    // The enumerator must own it and release it at dispose; without that
-    // the cell leaked (64 B per operator call) — the leak the §5
-    // method-reference selector family carried.
-    // fix #9292 (§27.6 / §28.9, v0.359): a BARE identifier naming an
-    // INSTANCE method (`Select(Conv)`) mints the same cell as the
-    // qualified spelling (#9216 made `isPlusOneClosureProducer` admit the
-    // bare identifier whatever the method's staticness). This site used to
-    // mirror the old static-only predicate, so the bare instance group's
-    // 72 B cell (64 B + the 8 B receiver capture) was never owned. Ask the
-    // SHARED predicate, restricted to a method symbol (a function-typed
-    // property read is a borrow here, as before), so the owned set cannot
-    // drift from the produced set again.
-    auto argIsFreshClosureCell = [&](size_t i) -> bool {
-        return isFreshClosureCellArg(call, i);
-    };
     // Thread the enumerator pointer through bz_lazy_own_closure(e) iff the
     // operator's closure arg was a fresh +1 closure cell (an inline lambda or
     // a method reference); otherwise return it unchanged.

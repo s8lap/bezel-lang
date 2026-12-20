@@ -2564,11 +2564,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                 // reference was the `Array`'s own, freed by
                 // `bz_closure_release`).
                 else if (rhs->getType()->isPointerTy() &&
-                         closureLocalSlotOwnsRef(*as->target) &&
-                         !(isPlusOneClosureProducer(as->value.get()) ||
-                           isUserMethodClosureReturnCall(as->value.get()) ||
-                           isLambdaClosureReturnCall(as->value.get()) ||
-                           isAwaitedClosureReturnCall(as->value.get())))
+                         closureLocalSlotOwnsRef(*as->target))
                     emitClosureRetain(rhs);
                 // fix #5253 (§22.3 / §28.9, v0.313): a `ref` / `out` string
                 // PARAMETER — the `??=` twin of lowerStringRefParamStore. The
@@ -5743,10 +5739,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                     bodySemaTy->kind == sema::TypeRef::Kind::Function &&
                     (!bodySemaTy->nullable || protoUniformFn()) &&
                     !arrivesFromCallee &&
-                    !isPlusOneClosureProducer(rs->value.get()) &&
-                    !isUserMethodClosureReturnCall(rs->value.get()) &&
-                    !armedClosureLocalReturnMinted &&  // fix-forward #8479
-                    !returnedClosureLocalOwnsPlusOne(rs->value.get())) {
+                    !armedClosureLocalReturnMinted) {  // fix-forward #8479
                     emitClosureRetain(v);
                     // #9543 lane D: this mint is a reference the result has
                     // always kept. It is given back only where the operand
@@ -5809,10 +5802,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                 } else if (bodySemaTy &&
                            bodySemaTy->kind == sema::TypeRef::Kind::Function &&
                            !bodySemaTy->nullable &&
-                           (isPlusOneClosureProducer(rs->value.get()) ||
-                            isUserMethodClosureReturnCall(rs->value.get()) ||
-                            armedClosureLocalReturnMinted ||
-                            returnedClosureLocalOwnsPlusOne(rs->value.get()))) {
+                           armedClosureLocalReturnMinted) {
                     asyncFnResultRef = AsyncResultRef::Existing;
                 }
             }
@@ -6383,11 +6373,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
         if (v && rs->value && !currentReturnTypeNode_ && lamRet &&
             v->getType()->isPointerTy() &&
             lamRet->kind == sema::TypeRef::Kind::Function &&
-            !isPlusOneClosureProducer(rs->value.get()) &&
-            !isUserMethodClosureReturnCall(rs->value.get()) &&
-            !isLambdaClosureReturnCall(rs->value.get()) &&
-            !armedClosureLocalReturnMinted &&  // fix-forward #8479
-            !returnedClosureLocalOwnsPlusOne(rs->value.get()))
+            !armedClosureLocalReturnMinted)  // fix-forward #8479
             emitClosureRetain(v);
         // ⚠ fix #2703 (v0.240) — THIS ARM DELIBERATELY KEEPS `currentReturnType
         // Node_` AND MUST NOT BE MOVED TO `returnReprTypeNode()`. It is a +1
@@ -6627,12 +6613,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
             if (declRet &&
                 (declRet->kind == sema::TypeRef::Kind::Function ||
                  bareTypeCopy) &&
-                !isPlusOneClosureProducer(rs->value.get()) &&
-                !isUserMethodClosureReturnCall(rs->value.get()) &&
-                (bareTypeCopy || !isLambdaClosureReturnCall(rs->value.get())) &&
-                !armedClosureLocalReturnMinted &&  // fix-forward #8479
-                !returnedClosureLocalOwnsPlusOne(rs->value.get()) &&
-                !isCoalescedClosureTransfer(rs->value.get()))
+                !armedClosureLocalReturnMinted)  // fix-forward #8479
                 emitClosureRetain(v);
         }
         // fix #1747 / §28.9 / §9.7 / §28.3: a method whose declared return
@@ -7310,40 +7291,6 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
             if (!diverged_ && v) emitStringRelease(v);
             return diverged_;
         }
-        // fix #8763 (follow-up, §21.9 / §28.3.11 / §28.9, v0.359): a
-        // DISCARDED read of a FUNCTION-TYPED property whose getter is a BLOCK
-        // body.
-        //
-        // #8763 gave that getter a protocol: the getter hands the reader ONE
-        // reference (it transfers the returned local's +1, or retains one for a
-        // borrowed value) and the reader gives it back. A read that is
-        // DISCARDED — an expression statement whose value nobody takes
-        // (§21.9: "the result is silently discarded") — never gives it back,
-        // so the closure never reaches zero.
-        //
-        // MEASURED on the #8763 commit (621997773), the discarded-read probe
-        // (`h.P;` over 200 iterations, P a block getter returning a field's
-        // closure): "SUMMARY: AddressSanitizer: 72 byte(s) leaked in 2
-        // allocation(s)".
-        //
-        // The predicate is the SHARED one (`propertyReadMintsClosureRef`), the
-        // same question the producer side asks, so this arm releases exactly
-        // the references the getter handed over and no others. It is
-        // deliberately NARROWER than `isPlusOneClosureProducer`: that
-        // predicate also admits a lambda literal and a method reference (the
-        // discarded-PRODUCER half of the family, tracked separately as
-        // #8869), and this arm must not change that defect's behaviour.
-        //
-        // The arm's PLACE among its siblings is immaterial: a discarded
-        // expression is a +1 string or a +1 closure, never both (a string
-        // producer is not a function-typed property read), so at most one of
-        // these arms fires.
-        if (es->expr && propertyReadMintsClosureRef(es->expr.get())) {
-            llvm::Value* v = lowerExpr(*es->expr);
-            if (!diverged_ && v && v->getType()->isPointerTy())
-                emitClosureRelease(v);
-            return diverged_;
-        }
         // fix #8506 (§21.9, §28.9, v0.357): the same release for EVERY
         // discarded +1 string, not the one primitive `ToString()` shape just
         // above. The question is "did the statement's expression hand over a
@@ -7360,59 +7307,6 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
             llvm::Value* v = lowerExpr(*es->expr);
             if (!diverged_ && v && v->getType()->isPointerTy())
                 emitStringRelease(v);
-            return diverged_;
-        }
-        // fix #7112 (§28.9, v0.359): the CLOSURE twin of #8506's arm above — a
-        // DISCARDED closure-typed CALL RESULT is a +1 closure cell that nobody
-        // released. The question is the same one #8506 asks ("did the
-        // statement's expression hand over a +1?"), and the answer is the
-        // classification's: a call whose result is a +1 closure. §28.9 puts a
-        // function value on the runtime-managed tier — "Runtime management
-        // governs the *function value itself* — the heap-allocated closure
-        // object that backs it" — so the statement must give the reference back,
-        // exactly as it must for a string.
-        //
-        // THE PRODUCERS. `isPlusOneClosureProducer` DELIBERATELY declines a
-        // closure-returning CALL ("the callee may hand back a function value
-        // WITHOUT a fresh +1 ... so caller-side release of a call result could
-        // free a value the callee still references (UAF)"), so the two narrow
-        // recognizers that DO know the callee mints exactly +1 are used here:
-        // `isUserMethodClosureReturnCall` (a call to a locally-compiled user
-        // method whose DECLARED return type is a function type — its return
-        // path retains, so the caller receives +1) and
-        // `isLambdaClosureReturnCall` (a call through a lambda-typed local or
-        // parameter whose declared result is a function type — the lambda body
-        // mints or transfers exactly +1). These are the SAME two recognizers
-        // #7803's console discharge uses for the unbound-owned-temporary
-        // argument (`Console.WriteLine(f())`), so the discard site and the
-        // console site agree on which calls mint a +1 closure.
-        //
-        // MEASURED on this fix's parent (r30-c1 @ cba27ac1f), the issue's own
-        // repro with the result DISCARDED instead of printed, 200 iterations:
-        //   var f := lambda() => d.Hi;   // the lambda's body is a METHOD
-        //                               // REFERENCE: it mints a fresh 64 B
-        //                               // closure cell + an 8 B env per call
-        //   f();
-        // ⇒ "Direct leak of 12800 byte(s) in 200 object(s)" + "Indirect leak
-        // of 1600 byte(s) in 200 object(s)", BOTH allocated in `lam$0` — the
-        // issue #7112 signature (64 B direct + 8 B indirect) and its allocation
-        // site. The bound twin (`var g := f();`) is clean: the local's scope-end
-        // release owns the +1 there.
-        //
-        // WHY IT CANNOT DOUBLE-FREE: the value the statement releases is the
-        // call's OWN result, which nothing else owns — the callee minted it and
-        // transferred it (#2691's transfer, not a retain), and no binding took
-        // it. The lambda's body returning a closure LOCAL (`lambda() => g`)
-        // transfers that local's +1 to the caller and the transfer machinery
-        // suppresses the local's scope-end release, so the single reference the
-        // caller holds is the only one; the console arm (#7803) already
-        // discharges exactly this value at the console's plain `Object`
-        // parameter, and that program is LSan-clean on the base.
-        if (es->expr && (isUserMethodClosureReturnCall(es->expr.get()) ||
-                         isLambdaClosureReturnCall(es->expr.get()))) {
-            llvm::Value* v = lowerExpr(*es->expr);
-            if (!diverged_ && v && v->getType()->isPointerTy())
-                emitClosureRelease(v);
             return diverged_;
         }
         // fix #6366 (§28.3 K8 *Unbound owned temporaries*, §28.9, §17.13, stdlib
@@ -8144,24 +8038,6 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                 if (!diverged_ && v)
                     freeUnboundOwnedBorrowingArrayTemp(
                         ds->value.get(), v, ctx_.exprType(*ds->value));
-                // fix #8763 (follow-up, §17.13 / §28.3.11 / §28.9, v0.359):
-                // `_ := h.P;` over a read of a FUNCTION-TYPED property whose
-                // getter is a BLOCK body. The getter handed the reader one
-                // reference and the discard drops it, so the discard is the
-                // discharge point (§17.13: "no disposal is required, so the
-                // discard does nothing beyond the warning suppression" — that
-                // removes the `Dispose()`, not the runtime's own release;
-                // §28.9 leaves the function value's lifetime to the runtime).
-                //
-                // The predicate is the SHARED one
-                // (`propertyReadMintsClosureRef`) — the same question the
-                // producer side asks — so this arm releases exactly the
-                // references the getter handed over. Its PLACE among the
-                // sibling releases is immaterial: a discarded expression is a
-                // +1 string or a +1 closure, never both.
-                if (!diverged_ && v && v->getType()->isPointerTy() &&
-                    propertyReadMintsClosureRef(ds->value.get()))
-                    emitClosureRelease(v);
                 // fix #6421 (§17.13, §28.9, v0.357): `_ := P;` over a +1
                 // string producer. §17.13: for `string` "no disposal is
                 // required, so the discard does nothing beyond the warning
@@ -8180,24 +8056,6 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                 if (!diverged_ && v && v->getType()->isPointerTy() &&
                     isPlusOneStringProducer(ds->value.get()))
                     emitStringRelease(v);
-                // fix #7112 (§28.9, v0.359): the CLOSURE twin of #6421's
-                // string release above — `_ := f();` over a +1 CLOSURE
-                // producer. §17.13's discard is a discharge point ("no
-                // disposal is required, so the discard does nothing beyond
-                // the warning suppression" — that removes the `Dispose()`,
-                // not the runtime's own release), and §28.9 leaves the
-                // function value's lifetime to the runtime. The same two
-                // recognizers the expression-statement arm uses (and #7803's
-                // console discharge uses) decide the producer: a call whose
-                // result is a +1 closure. MEASURED on this fix's parent,
-                // 200 discards of the issue's own repro
-                // (`var f := lambda() => d.Hi; _ := f();`): "Direct leak of
-                // 12800 byte(s) in 200 object(s)" + "Indirect leak of 1600
-                // byte(s) in 200 object(s)", both allocated in `lam$0`.
-                if (!diverged_ && v && v->getType()->isPointerTy() &&
-                    (isUserMethodClosureReturnCall(ds->value.get()) ||
-                     isLambdaClosureReturnCall(ds->value.get())))
-                    emitClosureRelease(v);
                 // fix #2728 / §32.6 + §28.3 + §17.13 (v0.240): the same reclaim
                 // for a DISCARDED FFI-buffer factory (`_ := CString.From(s);`).
                 // Neither existing path covered it: the helper just above is a

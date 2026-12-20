@@ -1017,7 +1017,6 @@ Emitter::AsyncResultRef Emitter::emitAsyncObjectResultTake(
         break;
     }
     if (!x) return R::None;
-    if (isPlusOneClosureProducer(x)) return R::Existing;
     if (asyncReturnTransfersClosureLocal(valueExpr)) return R::Existing;
     // A new reference is taken only on the edge that goes straight on to
     // complete the task (the caller passes `takenSlot`). A `return` routed
@@ -3724,10 +3723,7 @@ void Emitter::emitAsyncLambda(const ast::LambdaExpr& lam, llvm::Function* fn,
                 if (protoUniformFn() && protoTempVals_.count(v))
                     deactivateCleanup(v);
                 else if (bodySemaTy->kind == sema::TypeRef::Kind::Function &&
-                    (protoUniformFn() || !arrivesFromCallee) &&
-                    !isPlusOneClosureProducer(be) &&
-                    !isUserMethodClosureReturnCall(be) &&
-                    !returnedClosureLocalOwnsPlusOne(be))
+                    (protoUniformFn() || !arrivesFromCallee))
                     emitClosureRetain(v);
             }
             // §30.3 / §28.9 (v0.362): the PRODUCER's half of a `Task<string>`

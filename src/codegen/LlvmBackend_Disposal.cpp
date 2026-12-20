@@ -3875,44 +3875,6 @@ llvm::BasicBlock* Emitter::closureArgUnwindCleanup(
 }
 
 
-// fix #9516 (§27.6 / §27.7.1 / §28.3 / §28.9, v0.360): the EXCEPTION-edge
-// ARMING for a +1 closure cell that a producer operand/argument has already
-// formed. See Emitter::ClosureCellArm's declaration for the full argument.
-//
-// `arm` installs `closureArgUnwindCleanup` — the SAME cleanup block the call
-// site's own exception-edge release uses — as `unwindTarget_`, so every
-// pending check emitted while it is installed branches through it and drops
-// the cells on the way out.
-//
-// RE-ARMING CHAINING. The block captures `unwindBB()` at CREATION time, so a
-// re-arm must chain to the ENCLOSING target, never to the previous arm's
-// block: the previous block releases the SAME cells, and chaining to it would
-// release them twice (the first block's release, then the second's). Hence the
-// restore-then-install below.
-//
-// EXACTLY-ONCE. The block's only predecessors are the unwind edges emitted
-// while it is installed; the normal-path discharge of the same cells is
-// emitted elsewhere (the comparison's own release, the call site's release)
-// and is reached only from the pending check's `cont` block, which an
-// exception edge never rejoins.
-void Emitter::ClosureCellArm::arm() {
-    if (cells_.empty()) return;
-    if (!captured_) {
-        saved_ = em_->unwindTarget_;
-        captured_ = true;
-    } else {
-        // Detach from the previous arm's block: chain to the ENCLOSING target.
-        em_->unwindTarget_ = saved_;
-    }
-    em_->unwindTarget_ = em_->closureArgUnwindCleanup(cells_);
-}
-
-void Emitter::ClosureCellArm::disarm() {
-    if (!captured_) return;
-    em_->unwindTarget_ = saved_;
-    captured_ = false;
-}
-
 
 // fix #8980 (§27.5 / §28.3 / §28.9, v0.359): the EXCEPTION-edge half of the
 // capture-cell reclaim. See the declaration in LlvmBackend_impl.hpp for the
@@ -16532,7 +16494,6 @@ Emitter::LaneEPlan Emitter::laneEReturnPlan(const sema::MethodSymbol* ms) {
     // A record / choice cell is a bare alias (the sink is paired at the
     // return, not at the store): a fresh producer's reference still moves
     // into the cell, so the plan reads the producer predicates as they are.
-    ProtoRaw raw(this);
     // ---- eligibility of the method itself ----
     // SEAM-DEBT: #10235 an fn-slot sink callee MethodDecl read (#9543 lane E): read off the sema symbol, not its AST decl.
     auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl);

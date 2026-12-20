@@ -7987,15 +7987,14 @@ private:
     // rvalue that no slot adopts is a statement temp released at the
     // statement's end (§28.3.11 K8.1, v0.361). This is the only scheme: the
     // branches this guards the other way are the pre-#9543 lowering, kept
-    // until the analyses that still ask it in a ProtoRaw scope (the `Object`
-    // view of a function value, which is not a counted slot) are replaced.
+    // until the analyses that still ask it (the `Object` view of a function
+    // value, which is not a counted slot) are replaced.
     static constexpr bool protoUniformFn() { return true; }
-    // The closure PRODUCER predicates answer false to the lowering (every
-    // consumer takes its borrow branch, which retains into its slot); a
-    // ProtoRaw scope restores their original answer for the analyses that
-    // still need it (cell-free eligibility) and for the temp classifier.
-    mutable int protoRawPreds_ = 0;
-    bool protoKill() const { return protoUniformFn() && protoRawPreds_ == 0; }
+    // #9543 step F1: the closure PRODUCER predicates are no longer read by
+    // the lowering (every consumer retains into its slot, and a +1 rvalue is
+    // declared by its producer arm and parked on a cleanup by `lowerExpr`);
+    // only the analyses (cell-free eligibility, lane E's return plan) and the
+    // result declaration (`declareCallFnResult`) still ask them.
     std::unordered_map<const llvm::Value*, llvm::AllocaInst*> protoTempVals_;
     std::unordered_set<const llvm::Value*> protoUntracked_;
 
@@ -8252,7 +8251,7 @@ private:
         // releases its own reference at scope end: the cell is a bare alias
         // that nothing gives back, so it keeps a reference (a leak, never a
         // dangling cell).
-        if (protoRawProducer(e) || isOwnedFnLocalRead(e)) {
+        if (isPlusOneClosureProducer(e) || isOwnedFnLocalRead(e)) {
             (void)forward(ManagedValue::borrowed(v, RcKind::Closure));
             if (admitted) recordTakenFnArgsDone_.insert(e);
             return true;
@@ -8460,11 +8459,6 @@ private:
                closureEscapingScopeEndRelease_.count(key) != 0;
     }
     std::unordered_set<const void*> closureReassignedLocals_;
-    struct ProtoRaw {
-        const Emitter* e;
-        explicit ProtoRaw(const Emitter* x) : e(x) { ++e->protoRawPreds_; }
-        ~ProtoRaw() { --e->protoRawPreds_; }
-    };
     struct ProtoFnTemp {
         llvm::AllocaInst* slot = nullptr;
         llvm::Function* fn = nullptr;
@@ -8497,10 +8491,6 @@ private:
     // #9543 step F1: the expressions whose last lowering produced a
     // DECLARED +1 function value (parked on a cleanup by `lowerExpr`).
     std::unordered_set<const ast::Expr*> fnOwnedRvalues_;
-    bool protoRawProducer(const ast::Expr* e) const {
-        ProtoRaw raw(this);
-        return isPlusOneClosureProducer(e);
-    }
     void emitCellReleaseClosure(llvm::Value* cell) {
         if (!cell) return;
         auto* fn = declareC("bz_cell_release_closure",
@@ -11276,17 +11266,6 @@ private:
         const sema::TypeSymbol* recvDecl,
         const std::vector<llvm::Value*>& argVals,
         bool accessorResultEscapes);
-    // fix #4078 (§28.14 / §27.5 / §28.9, v0.294): the closure-arg twin of the
-    // string release above. Drops the producer's +1 on every +1 closure-producer
-    // index argument (lambda literal / method reference) after the indexer
-    // getter body has read it. §23.5 forbids `ref`/`out`/`owned` on indexer
-    // parameters, so the caller's +1 is provably the sole remaining reference
-    // once the getter returns (the body never stored the callback). See the
-    // definition for the gate details.
-    void releaseIndexArgClosureProducers(
-        const ast::IndexExpr& ix, const sema::PropertySymbol* ps,
-        const std::vector<llvm::Value*>& argVals);
-
     // fix #508 / stdlib §4.4 / §4.5 / §17.15: compound assignment `arr[i] OP= v`
     // on a HEAP-collection Array<T>/OwningArray<T>/Dictionary<K,V> indexer.
     // Evaluates receiver and index ONCE (array path), reads via bz_array_get /
@@ -19216,68 +19195,6 @@ private:
     llvm::BasicBlock* closureArgUnwindCleanup(
         const std::vector<llvm::Value*>& closures);
 
-    // fix #9516 (§27.6 / §27.7.1 / §28.3 / §28.9, v0.360): the EXCEPTION-edge
-    // ARMING for a +1 closure cell that a producer OPERAND or ARGUMENT has
-    // already formed.
-    //
-    // THE DEFECT. A +1 closure producer (a method reference — §27.6 — or any
-    // other shape `isPlusOneClosureProducer` admits) forms a FRESH cell when
-    // it is EVALUATED. The cell is discharged by whoever OWNS the value: the
-    // comparison that only READS it (§27.7.1, #9386), the call site's release
-    // of a call-bounded argument (§28.14, #1073), the scope-end release of a
-    // local (§28.9). NONE of those discharge sites runs when a LATER
-    // evaluation of the SAME expression THROWS: control leaves the expression
-    // before the comparison / before the call runs, so the cell is orphaned and
-    // leaks. §28.3's *Exception-path discharge* is the rule that leak
-    // violates ("Exceptions therefore do not produce leaks").
-    //
-    //   MEASURED on the base (r30-c1 @ 1ba97aa6e), the issue's own repro
-    //   under `bezelc --sanitize=address`: "SUMMARY: AddressSanitizer: 12800
-    //   byte(s) leaked in 200 allocation(s)" — one 64 B cell per iteration.
-    //
-    // THE ARMING. The same cleanup block the call site's own exception-edge
-    // release uses (`closureArgUnwindCleanup`), installed as `unwindTarget_`
-    // for the span in which a LATER evaluation may raise. The block's only
-    // predecessors are the unwind edges emitted while it is installed, and the
-    // normal-path discharge is emitted in the pending check's `cont` block —
-    // the two are mutually exclusive, so the cell is released EXACTLY ONCE on
-    // either edge, and never twice.
-    //
-    // THE DISCIPLINE this class enforces (the #5672 sibling trap the rest of
-    // this file warns about):
-    //   * `add` records a cell that a producer has JUST formed;
-    //   * `arm` installs the cleanup for the cells recorded so far, and it
-    //     RE-ARMS against the ENCLOSING unwind target — never against the
-    //     previous arm's cleanup, which releases the SAME cells (chaining to
-    //     it would release them twice);
-    //   * `disarm` restores the enclosing target, after which the normal-path
-    //     discharge owns the cells.
-    // The destructor disarms, so a scope-exit restore cannot be forgotten.
-    class ClosureCellArm {
-    public:
-        explicit ClosureCellArm(Emitter* em) : em_(em) {}
-        ~ClosureCellArm() { disarm(); }
-        ClosureCellArm(const ClosureCellArm&) = delete;
-        ClosureCellArm& operator=(const ClosureCellArm&) = delete;
-        // Record a cell that a producer operand/argument has just formed.
-        void add(llvm::Value* cell) {
-            if (cell) cells_.push_back(cell);
-        }
-        // Install the cleanup for the cells recorded so far, so that a LATER
-        // evaluation's unwind edge releases them. A no-op while no cell has
-        // been recorded (nothing to protect).
-        void arm();
-        // Restore the enclosing unwind target: from here on the normal-path
-        // discharge owns the cells.
-        void disarm();
-
-    private:
-        Emitter* em_;
-        std::vector<llvm::Value*> cells_;
-        llvm::BasicBlock* saved_ = nullptr;
-        bool captured_ = false;
-    };
-
     // fix #8980 (§27.5 / §28.3 / §28.9, v0.359): the EXCEPTION-edge discharge of
     // a non-escaping lambda's CAPTURE CELLS. Builds a cleanup block that frees
     // the cells (`cells` — one `boxedCellFree` Disposal per cell, as
@@ -21598,15 +21515,6 @@ private:
     // (issue #9112, exit 134). §14.1 / §3.6 rule 2 fix the element category at
     // the INSTANTIATION, so the substitution is what decides.
     bool isTypeParamFunctionFieldLvalue(const ast::Expr& target);
-    // fix-forward #9112: release, after a constructor call (either arm), each
-    // +1 closure producer passed to a formal declared at the class's own bare
-    // type parameter at a function-type instantiation, when the body only
-    // invokes / inspects it or stores it into a field that takes its own
-    // reference. Defined beside lowerNew (LlvmBackend_Exprs2.cpp).
-    void emitTypeParamClosureCtorArgReleases(
-        const ast::ConstructorDecl& cd, const sema::TypeSymbol* cls,
-        const std::vector<llvm::Value*>& args,
-        const std::vector<const ast::Expr*>& ctorArgExprs);
     // fix #9112 (stdlib §4.11 / §28.11 / §28.9, v0.359): is `inner` a call to
     // a BUILT-IN collection's element read whose result is a BORROW of the
     // collection's own element (`Stack<T>.Peek()` / `Queue<T>.Peek()`)? Such a
@@ -29468,34 +29376,6 @@ private:
     // *call*, which is not a value-producing reference). Used to gate release
     // eligibility.
     bool isPlusOneClosureProducer(const ast::Expr* init) const;
-    // fix #9613 (§27.6 / §27.5 / §28.9, v0.360): the ONE predicate "does this
-    // expression MINT a fresh +1 CLOSURE CELL that the holder of the value
-    // owns?" — the union of `isPlusOneClosureProducer` (a lambda literal, a
-    // method reference, a `?.` METHOD reference — #9602) and the three
-    // closure-RETURNING-CALL twins.
-    //
-    // WHY IT IS ONE PREDICATE AND NOT A SECOND LIST. The capture path asks
-    // this question in two places — "does the captured LOCAL own the cell its
-    // slot holds?" (`capturedLocalOwnsRef`) and "is the captured CONTENT a
-    // closure cell?" (`CaptureEntry::closureContent`) — and the two answers
-    // must agree: the first decides whether the capture takes a reference of
-    // its own, the second decides whether the env destructor gives one back.
-    // A disagreement is a leak (the capture takes no reference and the env
-    // destructor gives none back) or a double free (both do). So both sites
-    // read THIS predicate, and it reads the SAME producer predicates
-    // `isPlusOneClosureProducer` reads — so a shape admitted there (#9602's
-    // `hn?.M`) is admitted here, with no second list of producer shapes to
-    // keep in step.
-    bool exprMintsClosureCell(const ast::Expr* init) const;
-    // fix #9104 / #9112 / §28.11 / §28.9 (v0.359): does this value expression
-    // own a +1 closure reference of its OWN — a producer whose single
-    // reference the collection's element slot can TAKE OVER (a TRANSFER)
-    // rather than a borrow the slot must RETAIN on top of? The `string`
-    // row's answer is `isPlusOneStringProducer`, which includes the
-    // user-method return arm; the FUNCTION row's answer is the same shape,
-    // but `isPlusOneClosureProducer` DELIBERATELY declines every CallExpr,
-    // so the call arms are spelled out here.
-    bool isClosureSlotProducer(const ast::Expr* e) const;
     // fix #9257 (§27.6 / §28.9 / §20 / §28.3, v0.359): true when `cond` is an
     // `if` expression whose arms MIX exactly one +1 closure producer (a lambda
     // literal, a method reference — `isPlusOneClosureProducer`) with one arm
@@ -35805,28 +35685,6 @@ private:
     // excluded — the conservative direction (the position stays an escape, a
     // leak, never an early release).
     bool isLazyLinqCallbackArg(const ast::CallExpr& call, std::size_t ai) const;
-
-    // fix #10158 (§28.9 / §28.14 / stdlib §5, v0.361): is argument `i` of
-    // `call` a FRESH +1 closure CELL — a cell the reference site MINTS (an
-    // inline lambda literal, a method reference, a type-qualified property
-    // reference)?  A fresh cell's +1 belongs to the site that minted it; a
-    // BORROWED callback (a bound local, a field, a parameter) is the other
-    // shape, and the two are discharged differently.
-    //
-    // §27.6 (v0.184, #1758): a bare primitive-intrinsic method reference
-    // (`Where(char.IsDigit)`) is also a fresh +1 cell; fix #9811: a
-    // type-qualified property reference (`Select(DateTime.Year)`) is its
-    // getter lambda — also fresh; fix #7160: an ordinary method reference
-    // (`Select(Identity)`) is a fresh +1 cell too; fix #9292: a BARE
-    // identifier naming an INSTANCE method (`Select(Conv)`) mints the same
-    // cell. All four are the "produced" shapes `isPlusOneClosureProducer`
-    // recognizes.
-    //
-    // This is the ONE test the lazy lowering's ownership decision asks, so
-    // the owned set matches the produced set exactly (the #422 convention:
-    // "release the operator's closure only when it was an inline lambda
-    // literal we own" — a BORROW is not ours to release).
-    bool isFreshClosureCellArg(const ast::CallExpr& call, std::size_t i) const;
 
     // issue #995 / stdlib §5 / §29.11: is `rt` a VTABLE-BACKED IEnumerable<T> /
     // IOwningEnumerable<T> — an interface-typed local/param/field or a yield-method

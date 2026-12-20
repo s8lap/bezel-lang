@@ -636,43 +636,6 @@ llvm::Function* Emitter::fnSlotReleaseThunk(FnSlotSink kind) {
     return nullptr;
 }
 
-// fix #9104 / #9112 / §28.11 / §28.9 (v0.359): does the value expression own
-// a +1 closure reference of its OWN — a producer whose single reference the
-// collection's element slot can TAKE OVER (a TRANSFER), rather than a borrow
-// the slot must RETAIN on top of?
-//
-// The `string` row's answer is `isPlusOneStringProducer`, which INCLUDES the
-// user-method return arm (`isUserMethodStringReturnCall`): a call to a user
-// method whose declared return type is a `string` mints +1 for the CALLER
-// (§28.9 / #712), so the collection's slot takes that single reference over
-// and gives it back at the collection's free — one reference, one release.
-//
-// The FUNCTION row's answer is the same shape, but the closure producer
-// predicate DELIBERATELY declines every CallExpr (its own comment: "the callee
-// may hand back a function value WITHOUT a fresh +1"), so the call arms are
-// spelled out here. The set is the one the closure row's other "does this
-// expression own a +1" questions already ask (fix #2714 / #8925): a lambda
-// literal / method reference (`isPlusOneClosureProducer`), a user method's
-// closure return (`isUserMethodClosureReturnCall`), a lambda-typed local's
-// call (`isLambdaClosureReturnCall`) and an awaited closure return
-// (`isAwaitedClosureReturnCall`).
-//
-// WHY IT MATTERS (MEASURED): a slot that RETAINS a producer's value takes a
-// SECOND reference on a value whose producer never releases its own — the
-// producer's +1 is stranded, the closure's count never reaches 0 and its env
-// leaks (issue #9104's family: LSan 15 200 B / 600 allocations over 200
-// iterations of `fs[0] := MakeF(3)` and `new Array<() -> int>(3, MakeF(3))`).
-// The mirror image is the DANGEROUS direction: a value that does NOT own a +1
-// classified as a producer would be under-counted, so the transfer is
-// restricted to the four producer shapes above.
-bool Emitter::isClosureSlotProducer(const ast::Expr* e) const {
-    if (!e) return false;
-    return isPlusOneClosureProducer(e) ||
-           isUserMethodClosureReturnCall(e) ||
-           isLambdaClosureReturnCall(e) ||
-           isAwaitedClosureReturnCall(e);
-}
-
 // fix #9104 / #9112 / §28.11 / §28.9 (v0.359): the TAKE half of the function
 // row — the store into a shared-reference slot takes a reference of the
 // collection's OWN (the GIVE-BACK half is `functionElementReleaseThunk`,

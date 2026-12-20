@@ -4394,75 +4394,6 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         // closure cell when the local's DECLARED TYPE says so …
         ce.closureContent = ce.semaTy &&
                             ce.semaTy->kind == sema::TypeRef::Kind::Function;
-        // … OR when the local has NO declared type and its INITIALIZER mints a
-        // closure cell.
-        //
-        // THE DEFECT (issue #9613, MEASURED on r30-c1 @ 8af7f548b, the issue's
-        // own repro over 200 iterations under ASan):
-        //
-        //     var q := hn?.M;                               // a `?.` method reference
-        //     var l := lambda(x: int) => (q ?? dflt)(x);    // q CAPTURED
-        //
-        // -> "SUMMARY: AddressSanitizer: 14328 byte(s) leaked in 398
-        // allocation(s)" — one 64 B cell + its 8 B receiver env per iteration;
-        // the program's OUTPUT is correct (20900).
-        //
-        // WHY THE TYPE IS ABSENT. `hn?.M` is a METHOD reference through the
-        // null-conditional spelling: sema's `resolveNullCondMember` types the
-        // member's STORAGE component, and a method has none — so the `?.`
-        // node is left UNTYPED, and a local bound from it inherits no type
-        // (`lsym->declType = ctx_.exprType(*ld->initializer)` is null).
-        // #9602 made the `?.` method reference a +1 PRODUCER (the `ncmref`
-        // arm of `lowerExprInner` mints the §27.6 cell), so the local owns a
-        // +1 — but the capture path classifies the captured content by TYPE,
-        // and a typeless capture is "not a closure": the env destructor gave
-        // NOTHING back, while the capture took NO reference of its own
-        // (`capturedLocalOwnsRef` answers true for a producer initializer), so
-        // the cell's single +1 was never discharged.
-        //
-        // WHY THE PRODUCER PREDICATE IS THE RIGHT ANSWER. The dot form
-        // (`var q := h.M;`) is typed — sema types a method reference's
-        // FUNCTION type — so its capture is classified as a closure by type
-        // and the env destructor gives the cell back. The `?.` form mints the
-        // SAME cell by the SAME §27.6 rule, so it must be classified the SAME
-        // way: the ONE producer predicate (`exprMintsClosureCell`, which reads
-        // `isPlusOneClosureProducer` — #9602's own admission included) says
-        // the initializer mints a closure cell, so the capture IS a closure
-        // capture. The two sides of the accounting then agree, as they must:
-        // the capture takes no reference of its own (the local owns the +1)
-        // and the env destructor gives that +1 back.
-        // WHY A WRITTEN LOCAL IS EXCLUDED. `assignedCaptureVars_` is the
-        // codebase's own "the enclosing body WRITES this shared cell" fact
-        // (#2706's predicate, the one `mutatedSharedCaptureCell` reads). A
-        // captured local that is WRITTEN has its reference discharged by the
-        // WRITE path (the write releases the value it displaces), not by the
-        // environment destructor — and the environment destructor's release of
-        // the cell's FINAL content would then be a SECOND release of a value
-        // the write already accounted for.
-        //
-        // MEASURED, on the DOT form, on the base (r30-c1 @ 8af7f548b):
-        //
-        //     var q: ((int) -> int)? := h.M;
-        //     var l := lambda(x: int) => (q ?? dflt)(x);
-        //     q := dflt;                       // a BORROW written into the cell
-        //
-        // -> "ERROR: AddressSanitizer: heap-use-after-free" — the dot form
-        // over-releases there too. That is a PRE-EXISTING defect of the
-        // written-local accounting (in BOTH spellings) and it is NOT this
-        // issue's; it is filed separately. What matters here is that this
-        // fix must not EXTEND it to the `?.` spelling: with the exclusion the
-        // `?.` form keeps the base's behaviour on that shape exactly (the
-        // write discharges the cell; the environment destructor discharges
-        // nothing), so the fix is a strict no-op for a written local.
-        //
-        // Over-inclusion is the safe direction here (the base's behaviour is
-        // kept, so nothing new is released), exactly as `assignedCaptureVars_`
-        // 's own note says of its own over-inclusion.
-        if (!ce.closureContent && !ce.semaTy &&
-            !assignedCaptureVars_.count(static_cast<const void*>(decl))) {
-            LocalDeclInitView dv = localDeclInitView(decl);
-            ce.closureContent = exprMintsClosureCell(dv.init);
-        }
         // §27.5 / §28.9 / #672 / #802: arm the envdtor box release for a
         // +1-box-producer local captured by a closure. Every capturing env's
         // envdtor releases one box reference; the rc stays balanced via the
@@ -4773,14 +4704,6 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             // capture moved into the cell (above): the callee's +1 is the one
             // the cell now holds.
             if (outVarRefMovedIntoCell)
-                return true;
-            LocalDeclInitView dv = localDeclInitView(decl);
-            // fix #9613 (§27.6 / §27.5 / §28.9, v0.360): the ONE producer
-            // predicate (`exprMintsClosureCell`), so this answer and
-            // `CaptureEntry::closureContent` — the answer that decides whether
-            // the env destructor gives the reference back — are the SAME
-            // question asked the same way.
-            if (exprMintsClosureCell(dv.init))
                 return true;
             return false;
         }();
@@ -7540,11 +7463,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                 // 86ced0bec: 64 B in 1 allocation per call).
                 if (v && v->getType()->isPointerTy() &&
                     retRcSemaTy &&
-                    retRcSemaTy->kind == sema::TypeRef::Kind::Function &&
-                    !isPlusOneClosureProducer(lam.exprBody.get()) &&
-                    !isUserMethodClosureReturnCall(lam.exprBody.get()) &&
-                    !isLambdaClosureReturnCall(lam.exprBody.get()) &&
-                    !returnedClosureLocalOwnsPlusOne(lam.exprBody.get()))
+                    retRcSemaTy->kind == sema::TypeRef::Kind::Function)
                     emitClosureRetain(v);
                 // fix #6480 / §28.3.11 (v0.359): the scope's disposals run
                 // AFTER the retains above, never before. A `string`-returning
@@ -10939,47 +10858,6 @@ bool Emitter::rejectUnimplementedComparerCtor(const ast::NewExpr& ne,
     return true;
 }
 
-// fix-forward #9112 (§28.9 / §28.11 / §14.1 / §28.3 *Set-erasing positions*,
-// v0.359): see the declaration. A +1 closure producer (a capture-free lambda
-// literal, a method reference) passed to a constructor formal declared at the
-// class's own bare type parameter, at an instantiation binding it to a
-// function type (`new Box<() -> int>(lambda() => 2)`). The body's store of the
-// formal into a field declared at that parameter TAKES the field's own
-// reference (lowerClosureFieldStore's generic-`T` arm), so the literal's +1 is
-// still the caller's, exactly as the string loop's at the same two sites.
-// MEASURED before this arm: 64 B leaked per construction (200 iterations,
-// 12800 B in 200 allocations). The fail-closed formal walk proves the body
-// keeps nothing else — an invocation, a null- or type-test, or a store into
-// such a field, and nothing more; any other use keeps the +1 (a leak, the safe
-// direction). Disjoint from lowerNew's `ctorClosureArgs`, which admits only
-// formals DECLARED at a function type.
-void Emitter::emitTypeParamClosureCtorArgReleases(
-    const ast::ConstructorDecl& cd, const sema::TypeSymbol* cls,
-    const std::vector<llvm::Value*>& args,
-    const std::vector<const ast::Expr*>& ctorArgExprs) {
-    if (!cls || diverged_) return;
-    for (std::size_t pi = 0; pi < cd.params.size() &&
-                             pi < ctorArgExprs.size() && pi + 1 < args.size();
-         ++pi) {
-        const ast::Param& p = cd.params[pi];
-        if (!p.modifier.empty() || !p.type ||
-            p.type->kind != ast::TypeKind::Named || !p.type->name ||
-            p.type->name->parts.size() != 1)
-            continue;
-        const ast::Expr* ae = ctorArgExprs[pi];
-        if (!ae || !isPlusOneClosureProducer(ae)) continue;
-        const sema::TypeRef* argTy = ctx_.exprType(*ae);
-        if (!argTy || argTy->kind != sema::TypeRef::Kind::Function) continue;
-        const auto taking = typeParamFunctionTakingFields(
-            ctx_, cls, p.type->name->parts.front());
-        if (taking.empty() ||
-            !calleeBodyUsesFormalOnlyByInvocationInspectionOrTakingFieldStore(
-                ctx_, cd, p.name, taking))
-            continue;
-        emitClosureRelease(args[pi + 1]);
-    }
-}
-
 llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
     LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     // §17.7 `new(args)` shorthand: there is no explicit `ne.type` — the target
@@ -12836,22 +12714,6 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                             isPlusOneStringProducer(
                                 ne.args[fillArgIdx].value.get()))
                             emitStringRelease(fillVal);
-                        // fix #9104 / #9112 (§28.11, v0.359): the function
-                        // twin of that surplus release. The producer set is
-                        // `isClosureSlotProducer` (the closure row's four
-                        // producer shapes), NOT the narrower
-                        // `isPlusOneClosureProducer`: a closure-returning CALL
-                        // as the fill value (`new Array<() -> int>(3, MakeF(3))`)
-                        // mints +1 for the caller, and the slots' own retains
-                        // sit ON TOP of it — so the producer's reference is
-                        // surplus and must be given back here. Without this
-                        // the producer's +1 was stranded and the closure's env
-                        // leaked (MEASURED: LSan 15 200 B / 600 allocations
-                        // over 200 iterations).
-                        if (fillIsFunction &&
-                            isClosureSlotProducer(
-                                ne.args[fillArgIdx].value.get()))
-                            emitClosureRelease(fillVal);
                     }
                     // fix #6557: stamped AFTER the fill, so the stamp's walk
                     // takes one Key reference per pre-populated slot.
@@ -15022,10 +14884,6 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                             continue;
                         emitStringRelease(args[ai]);
                     }
-                    // fix-forward #9112: the closure twin of the string loop
-                    // above (see the helper's comment).
-                    emitTypeParamClosureCtorArgReleases(*cd, cs->parent, args,
-                                                        ctorArgExprs);
                 }
             } else {
                 // fix #2319: the ctor body never runs (buildOrderedArgs failed
@@ -16208,7 +16066,7 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                         const std::size_t ai = pi + 1;
                         if (ai < args.size() && ai - 1 < ctorArgExprs.size() &&
                             ctorArgExprs[ai - 1] &&
-                            protoRawProducer(ctorArgExprs[ai - 1]))  // #9543: raw
+                            isPlusOneClosureProducer(ctorArgExprs[ai - 1]))
                             ctorClosureArgs.push_back(args[ai]);
                     }
                 }
@@ -16655,10 +16513,6 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                 if (!diverged_) {
                     for (llvm::Value* t : ctorProducerTemps)
                         emitStringRelease(t);
-                    // fix-forward #9112: the closure twin of the string loop
-                    // above (see the helper's comment).
-                    emitTypeParamClosureCtorArgReleases(*cd, cs->parent, args,
-                                                        ctorArgExprs);
                 }
             } else {
                 // fix #2319: the ctor body / call never ran (buildOrderedArgs
@@ -20422,18 +20276,6 @@ llvm::Value* Emitter::lowerCaseExpr(const ast::CaseExpr& ce) {
                 v->getType()->isPointerTy() &&
                 !isPlusOneStringProducer(arm.exprBody.get()))
                 emitStringRetain(v);
-            // fix #9639 (§19.2 / §28.3.4 / §28.9, v0.360): the closure twin of
-            // the string mint above, and of `lowerConditional`'s #9257 per-arm
-            // retain. A `case` whose arms mix +1 closure producers with
-            // borrows (`isPlusOneClosureProducer` answers true for the
-            // join) carries ONE reference on every path: a producer arm
-            // transfers its fresh cell, every other arm is RETAINED here in
-            // its own block (`bz_closure_retain` is null-safe, so a `null`
-            // arm is a no-op). The same predicate drives the discharge.
-            if (v && v->getType()->isPointerTy() && !diverged_ &&
-                isPlusOneClosureProducer(&ce) &&
-                !isPlusOneClosureProducer(arm.exprBody.get()))
-                emitClosureRetain(v);
             // fix #573 / §19.2 / §7.1 / §7.5: defer the branch-to-endBB so
             // nullable widening can emit into this block after all arms are
             // seen (same discipline as lowerConditional — see Path A/B there).
@@ -23819,50 +23661,6 @@ llvm::Value* Emitter::lowerConditional(const ast::ConditionalExpr& c) {
             !isPlusOneStringProducer(c.elseValue.get())) {
             builder_.SetInsertPoint(elseEnd);
             emitStringRetain(ev);
-        }
-    }
-
-    // fix #9257 (§27.6 / §28.9 / §20 / §28.3, v0.359): an `if` expression
-    // whose arms MIX a +1 closure producer (a method reference — §27.6 forms
-    // it as a function value whose backing object §28.9 puts under the
-    // runtime's lifetime) with a BORROW (a closure-typed local), a `null`
-    // literal or a diverging `throw`.
-    //
-    // THE MERGE MUST CARRY ONE OWNERSHIP. Only the runtime-selected arm runs,
-    // so the merge is the producer arm's fresh +1 cell on the producer path
-    // and the borrow arm's +0 alias on the borrow path — a PATH-DEPENDENT
-    // reference that no consumer can discharge (the eager terminal's
-    // call-bounded argument release and the function-typed local's scope-end
-    // release both ask `isPlusOneClosureProducer`, which answers false for
-    // the mixed shape, so nobody dropped the producer's cell and it leaked).
-    //
-    // THE PER-ARM MINT. Exactly as the `string` result above (the #1948 /
-    // #2200 per-arm mint: a producer arm transfers its reference, a borrow arm
-    // is RETAINED so the merge carries +1 on EVERY path), the borrow arm is
-    // retained IN ITS OWN BLOCK here, so the merge carries exactly +1 on
-    // whichever arm the runtime selects. `bz_closure_retain` is null-safe, so
-    // the `null` arm's retain is a no-op and the merge is "null or +1" — a
-    // shape every discharge (`bz_closure_release`) handles, being null-safe.
-    // The diverging `throw` arm produces no value, so nothing is retained and
-    // the merge is the producer arm's +1 on every path.
-    //
-    // WHY IT CANNOT OVER-RELEASE. The retain mints exactly the one reference
-    // the merge needs, and the source's own reference is untouched (a borrow
-    // arm's +1 belongs to the source). The consumer that discharges the merge
-    // gives back exactly what the merge took. The producer side
-    // (`isPlusOneClosureProducer`'s conditional arm) asks the SAME
-    // `isMixedArmClosureConditional` question, so the mint and the discharge
-    // cannot drift apart.
-    if (isMixedArmClosureConditional(&c)) {
-        if (tv && !thenDiv && tv->getType()->isPointerTy() &&
-            !isPlusOneClosureProducer(c.thenValue.get())) {
-            builder_.SetInsertPoint(thenEnd);
-            emitClosureRetain(tv);
-        }
-        if (ev && !elseDiv && ev->getType()->isPointerTy() &&
-            !isPlusOneClosureProducer(c.elseValue.get())) {
-            builder_.SetInsertPoint(elseEnd);
-            emitClosureRetain(ev);
         }
     }
 
