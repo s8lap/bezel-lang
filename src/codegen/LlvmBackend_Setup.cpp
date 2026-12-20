@@ -6496,6 +6496,40 @@ void Emitter::declareVtables() {
                 : (exportedDesc ? llvm::GlobalValue::ExternalLinkage
                                 : llvm::GlobalValue::InternalLinkage),
             nullptr, "td$" + mangledTypeName(ts));
+        // fix #10055 (spec §14.2 / §29.2 / §2.8.3 rule 4, v0.363): a PUBLIC
+        // GENERIC CLASS publishes its PER-CLASS identity, so an importer can
+        // tell an instance of it from an instance of another class at RUN
+        // TIME. §14.2 makes a generic class's identity PER-INSTANTIATION, and
+        // the exporter keeps those descriptors module-local (#1843/#10811),
+        // so the §29.2 enumerator driver in the importing module cannot name
+        // the class of an imported generic instance — it drove every
+        // enumerator as ONE guessed class, reading another class's fields out
+        // of bounds (issue #10055's cross-module shape: an ASan
+        // heap-buffer-overflow, and a wrong sum).
+        //
+        // The published symbol holds the exporter's OWN erased descriptor —
+        // the descriptor the exporter's erased instances actually carry (the
+        // importing module drives the exporter's erased `GetEnumerator`, so
+        // the instance it gets IS an erased one). It is a POINTER, not the
+        // descriptor array itself, so the importer's declaration needs no
+        // size agreement with the exporter's array (the #3302 requirement).
+        //
+        // It is deliberately NOT the descriptor global itself: the erased
+        // descriptor is not an instantiation's identity (§14.2), so it must
+        // not answer `is` / `as` (which reason over instantiations) nor join
+        // the dispatched-member scan (#10811). It is read ONLY by the §29.2
+        // enumerator class switch.
+        if (!synthesizedBuiltinIface &&
+            ts->visibility == ast::Visibility::Public &&
+            !ts->genericParams.empty() &&
+            ts->kind == ast::TypeDeclKind::Class) {
+            auto* idGV = new llvm::GlobalVariable(
+                *module_, ptrTy(), /*isConstant=*/true,
+                llvm::GlobalValue::ExternalLinkage, nullptr,
+                "bz$enumid$" + mangledTypeName(ts));
+            idGV->setInitializer(llvm::ConstantExpr::getPointerCast(
+                descArray_[ts], ptrTy()));
+        }
     }
     // §2.5 / §2.6 / §12 (issue #328 / #103): declare EXTERNAL descriptor globals
     // for IMPORTED public, non-generic classes/interfaces that a local type's
@@ -6541,6 +6575,19 @@ void Emitter::declareVtables() {
                 "td$" + mangledTypeName(ts));
         }
     }
+    // fix #10055 (spec §14.2 / §29.2 / §2.8.3 rule 4, v0.363): the DECLARATION
+    // of an imported public generic class's PUBLISHED identity is made ON
+    // DEMAND (`importedGenericIdFor`), not here: only a class that is
+    // actually an arm of the §29.2 enumerator class switch needs it, and a
+    // declaration the exporter does not define is a link error.
+    //
+    // The importer drives the EXPORTER's ERASED `GetEnumerator` (an imported
+    // source's specialization is not built here), so the enumerator it gets is
+    // an ERASED instance, and the exporter publishes the erased descriptor
+    // that instance carries (§14.2). It is a POINTER, so the declaration needs
+    // no size agreement with the exporter's descriptor array (the #3302
+    // requirement) — only the symbol NAME must agree, and `mangledTypeName`
+    // computes the same name on both sides (§2.8.3 rule 3).
     // Pass C: fill each descriptor with [self + transitive bases, null]. A base
     // that is imported is in descArray_ as an EXTERNAL declaration from the loop
     // above; guard with .find so a not-yet-reconstructed base does not
@@ -7305,6 +7352,38 @@ void Emitter::collectTypeAndBases(const sema::TypeSymbol* ts,
             if (b && seen.insert(b).second) frontier.push_back(b);
         }
     }
+}
+
+
+// fix #10055 (spec §14.2 / §29.2 / §2.8.3 rule 4, v0.363): the PUBLISHED
+// per-class identity of an IMPORTED PUBLIC GENERIC class — the exporter's own
+// erased descriptor, the descriptor its ERASED instances carry.
+//
+// §14.2 makes a generic class's identity PER-INSTANTIATION, and the exporter
+// keeps those descriptors module-local, so the importer cannot name the class
+// of an imported generic instance by descriptor. The exporter publishes the
+// erased one under `bz$enumid$<qualified name>` (the exporter-side
+// publication), and the §29.2 enumerator class switch compares it with the
+// object's own descriptor (vtable slot 0).
+//
+// The declaration is made on demand, so a class that is never an arm of the
+// switch costs no symbol. Returns null for anything that is not an imported
+// PUBLIC GENERIC class — the exporter publishes no identity for those, and a
+// declaration it does not define is a link error.
+llvm::GlobalVariable* Emitter::importedGenericIdFor(const sema::TypeSymbol* ts) {
+    if (!ts) return nullptr;
+    if (!ctx_.isImported(ts)) return nullptr;
+    if (ts->kind != ast::TypeDeclKind::Class) return nullptr;
+    if (ts->genericParams.empty()) return nullptr;
+    if (ts->visibility != ast::Visibility::Public) return nullptr;
+    auto it = importedGenericIds_.find(ts);
+    if (it != importedGenericIds_.end()) return it->second;
+    auto* gv = new llvm::GlobalVariable(
+        *module_, ptrTy(), /*isConstant=*/true,
+        llvm::GlobalValue::ExternalLinkage, /*init=*/nullptr,
+        "bz$enumid$" + mangledTypeName(ts));
+    importedGenericIds_[ts] = gv;
+    return gv;
 }
 
 

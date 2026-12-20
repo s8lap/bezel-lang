@@ -18720,7 +18720,26 @@ std::vector<const sema::TypeSymbol*> Emitter::possibleEnumeratorClasses(
     bool genericSource = !srcTs->genericParams.empty() ||
                          (getEnumSym->parent &&
                           !getEnumSym->parent->genericParams.empty());
-    if (genericSource) {
+    // fix #10055 (spec §14.2 / §29.2 / §2.8.3 rule 4, v0.363): an IMPORTED
+    // source's `GetEnumerator` BODY is not the importer's to read — the
+    // §14.1/#783 loader does not re-parse a body that names a sibling type,
+    // and the sibling types are exactly what a multi-enumerator source's body
+    // names — so the class of the enumerator it returns is a RUN-TIME fact the
+    // importer must read off the instance (§14.2), and the set is the
+    // EXPORTER's classes (an imported source can only return an instance of
+    // one of them). Every candidate is ERASED: the importer drives the
+    // exporter's erased `GetEnumerator`, since an imported source's
+    // specialization is not built here — so an imported GENERIC candidate's
+    // identity is the exporter's PUBLISHED per-class identity
+    // (`bz$enumid$<name>`), not a per-instantiation descriptor (§14.2).
+    bool importedSource = ctx_.isImported(srcTs);
+    bool importedGenericSource = importedSource && genericSource;
+    // fix #10055: the generic-source exclusion above is about the SOURCE's
+    // OWN module: its body names the enumerator classes at its own type
+    // parameter, and the arms could not be built at an unknown
+    // specialization. An IMPORTED generic source has no body to read, so the
+    // set is the runtime-tested one (#9908) instead of no set at all.
+    if (genericSource && !importedGenericSource) {
         bool dispatched = false;
         if (md)
             for (auto mod : md->modifiers)
@@ -18731,6 +18750,20 @@ std::vector<const sema::TypeSymbol*> Emitter::possibleEnumeratorClasses(
     if (md && md->bodyKind == ast::MethodBodyKind::Block &&
         containsYield(md->stmts))
         return out;
+    // fix #10055 (spec §14.2 / §29.2 / §2.8.3 rule 4, v0.363): the PUBLISHED
+    // per-class identity of an IMPORTED PUBLIC GENERIC class. §14.2 makes a
+    // generic class's identity PER-INSTANTIATION and the exporter keeps those
+    // descriptors module-local, so the importer cannot name the class of an
+    // imported generic instance by descriptor — the exporter publishes the
+    // ERASED descriptor its erased instances carry under this symbol, and the
+    // §29.2 class switch compares it with the object's own (§14.2).
+    auto importedGenericArmClass = [&](const sema::TypeSymbol* c) {
+        return importedGenericSource && c &&
+               ctx_.isImported(c) &&
+               c->kind == ast::TypeDeclKind::Class &&
+               !c->genericParams.empty() &&
+               c->visibility == ast::Visibility::Public;
+    };
     // fix #9997 (spec §14.1, §14.2, §29.2, v0.361): a `Current` DECLARED ON A
     // GENERIC ANCESTOR (`AbsG<T>`) is read at the bindings THIS class fixes
     // for that ancestor (`Mid: AbsG<long>` fixes `T := long`), not at the
@@ -18889,20 +18922,35 @@ std::vector<const sema::TypeSymbol*> Emitter::possibleEnumeratorClasses(
     // would TRAP that object, where the single-class resolution the generic
     // source always had drives it (through the erased template). A generic
     // source whose module holds such a candidate keeps that resolution.
-    if (genericSource) {
+    //
+    // fix #10055 (spec §14.2 / §29.2 / §2.8.3 rule 4, v0.363): an IMPORTED
+    // generic source is the exception: the importer drives the exporter's
+    // ERASED `GetEnumerator`, so the enumerator it gets is an ERASED instance
+    // and the exporter PUBLISHES that class's identity (`bz$enumid$<name>`,
+    // the erased descriptor the instance carries) — the run-time test the
+    // checked set needs (§14.2). The single-class resolution the bail kept
+    // would drive every enumerator as ONE guessed class (issue #10055's
+    // cross-module shape: a wrong sum and an ASan heap-buffer-overflow).
+    if (genericSource && !importedGenericSource) {
         for (const sema::TypeSymbol* c : classes)
             if (qualifies(c) &&
                 (!c->genericParams.empty() || genericChain(c)))
                 return out;
     }
     // A dispatched `GetEnumerator` may run an override's body, not this one.
-    bool open = !md;
-    if (md)
+    // fix #10055 (spec §14.2 / §29.2, v0.363): an IMPORTED source's return
+    // is OPAQUE — its body is not the importer's to read (the §14.1/#783
+    // loader does not re-parse a body that names a sibling type), so the
+    // class of the enumerator is a RUN-TIME fact (§14.2) and the set is
+    // "every candidate in scope", the same set an imported NON-generic
+    // source gets. The body is therefore NOT walked for an imported source.
+    bool open = !md || importedSource;
+    if (md && !importedSource)
         for (auto mod : md->modifiers)
             if (mod == "virtual" || mod == "override" || mod == "abstract")
                 open = true;
     std::vector<const sema::TypeSymbol*> roots;
-    if (md) {
+    if (md && !importedSource) {
         std::vector<const ast::Expr*> returned;
         std::function<void(const std::vector<std::unique_ptr<ast::Stmt>>&)> walk;
         std::function<void(const ast::Stmt*)> walkOne;
@@ -18961,12 +19009,27 @@ std::vector<const sema::TypeSymbol*> Emitter::possibleEnumeratorClasses(
         }
     }
     for (const sema::TypeSymbol* c : classes) {
+        // fix #10055 (spec §14.2 / §29.2, v0.363): an IMPORTED source's
+        // `GetEnumerator` runs the EXPORTER's code, so it can only return an
+        // instance of one of the EXPORTER's classes — this module's own
+        // classes are never candidates of it.
+        if (importedGenericSource && !ctx_.isImported(c)) continue;
         // An open set cannot list the instances of a generic enumerator
         // class (one descriptor per instantiation): give no set at all.
         // fix #9907: unless the caller checks the set at run time; such an
         // instance is then tested by a returned instantiation's arm or a
         // root, else traps.
-        if (open && !c->genericParams.empty() && findMethodByName(c, "MoveNext")) {
+        // fix #10055 (spec §14.2 / §29.2 / §2.8.3 rule 4, v0.363): an
+        // IMPORTED generic enumerator class in an IMPORTED source's opaque
+        // return IS an exact arm: the importer drives the exporter's ERASED
+        // `GetEnumerator`, so the instance it gets is an ERASED one, and the
+        // exporter publishes that class's identity (`bz$enumid$`), which is
+        // the erased descriptor the instance carries. A LOCAL generic class
+        // keeps the exclusion (its instances carry a PER-INSTANTIATION
+        // descriptor, §14.2, which the erased source never produces).
+        bool importedGenericArm = importedGenericArmClass(c);
+        if (open && !c->genericParams.empty() && findMethodByName(c, "MoveNext") &&
+            !importedGenericArm) {
             if (!info) return {};
             excludedGeneric = true;
             continue;
@@ -18977,8 +19040,16 @@ std::vector<const sema::TypeSymbol*> Emitter::possibleEnumeratorClasses(
         if (!reach || !qualifies(c)) continue;
         if (std::find(out.begin(), out.end(), c) == out.end()) out.push_back(c);
     }
-    for (const sema::TypeSymbol* c : out)
-        if (c == srcTs || !descArray_.count(c)) return {};
+    for (const sema::TypeSymbol* c : out) {
+        if (c == srcTs) return {};
+        // fix #10055 (spec §14.2, v0.363): an IMPORTED generic class has no
+        // descriptor in this module (§14.2 makes its identity
+        // PER-INSTANTIATION, and the exporter keeps those module-local); its
+        // identity here is the exporter's PUBLISHED one (`bz$enumid$`).
+        if (descArray_.count(c)) continue;
+        if (importedGenericArmClass(c)) continue;
+        return {};
+    }
     // fix #9907 (spec §14.2, v0.360): a class with a generic ancestor was
     // reason to give no set at all, and the caller then drove every object
     // as one guessed class (MEASURED: `6 3 1 3 6` for `1000 4 100 4 1000`,
@@ -18988,6 +19059,14 @@ std::vector<const sema::TypeSymbol*> Emitter::possibleEnumeratorClasses(
         std::vector<const sema::TypeSymbol*> kept;
         for (const sema::TypeSymbol* c : out) {
             if (!genericChain(c)) {
+                kept.push_back(c);
+                continue;
+            }
+            // fix #10055 (spec §14.2, v0.363): an IMPORTED generic class
+            // whose identity the exporter PUBLISHES stays an exact arm: the
+            // erased instance the importer drives carries exactly that
+            // descriptor, so the run-time test names the class.
+            if (importedGenericArmClass(c)) {
                 kept.push_back(c);
                 continue;
             }
@@ -19529,8 +19608,26 @@ void Emitter::emitEnumeratorClassSwitch(
     // fix #9907: an instantiation's arm tests its own per-instantiation
     // descriptor, after the exact classes.
     std::vector<std::pair<llvm::Value*, llvm::BasicBlock*>> exact;
-    for (std::size_t i = 0; i < arms.size(); ++i)
-        exact.push_back({descArray_.at(arms[i]), armBBs[i]});
+    for (std::size_t i = 0; i < arms.size(); ++i) {
+        // fix #10055 (spec §14.2 / §29.2 / §2.8.3 rule 4, v0.363): an
+        // IMPORTED GENERIC class has no descriptor in this module — its
+        // identity is PER-INSTANTIATION (§14.2) and the exporter keeps those
+        // module-local — so the arm's identity is the exporter's PUBLISHED
+        // per-class symbol, whose VALUE is the erased descriptor the erased
+        // instance carries. An arm with neither never matches, and its
+        // objects reach the trap below (never another class's members).
+        llvm::Value* d = nullptr;
+        auto dit = descArray_.find(arms[i]);
+        if (dit != descArray_.end()) {
+            d = dit->second;
+        } else if (llvm::GlobalVariable* gid = importedGenericIdFor(arms[i])) {
+            d = b.CreateLoad(ptrTy(), gid, "enumcls.id");
+        } else {
+            d = static_cast<llvm::Value*>(
+                    llvm::ConstantPointerNull::get(ptrTy()));
+        }
+        exact.push_back({d, armBBs[i]});
+    }
     if (genDescs)
         for (std::size_t i = 0; i < genDescs->size(); ++i)
             exact.push_back({(*genDescs)[i], (*genBBs)[i]});

@@ -6391,6 +6391,24 @@ private:
     // by catch type-matching (CG20).
     std::unordered_map<const sema::TypeSymbol*, llvm::GlobalVariable*>
         descArray_;
+    // fix #10055 (spec §14.2 / §29.2 / §2.8.3 rule 4, v0.363): the PUBLISHED
+    // identity of a GENERIC class, for the IMPORTING module only. A generic
+    // class's own descriptor is PER-INSTANTIATION (§14.2) and the exporter
+    // keeps it module-local, so an importer cannot name the class of an
+    // imported generic instance at run time — and the §29.2 enumerator
+    // driver, which must tell the enumerator classes apart at run time
+    // (§14.2), then drives every enumerator as ONE guessed class (the
+    // out-of-bounds read of issue #10055's cross-module shape). This table
+    // holds the exporter's PUBLISHED per-CLASS identity symbol
+    // (`bz$enumid$<qualified name>`), whose VALUE is the exporter's own
+    // erased type descriptor — the descriptor the exporter's ERASED
+    // instances actually carry, so the comparison names the exact class.
+    // It is SEPARATE from `descArray_` on purpose: the erased descriptor is
+    // NOT an instantiation's identity (§14.2), so it must not answer `is` /
+    // `as` for an imported generic class, and it must not join the
+    // dispatched-member scan (#10811), which reasons over instantiations.
+    std::unordered_map<const sema::TypeSymbol*, llvm::GlobalVariable*>
+        importedGenericIds_;
     // §4.16 / §8.6 (#970): per-element-LLVM-type span box vtable. A span
     // value boxed into IReadOnlySpan<T> uses this vtable + a synthesized itable.
     // Keyed by the concrete element LLVM type (i32 for int, ptr for string, etc.)
@@ -18697,6 +18715,19 @@ private:
     std::vector<EnumGenericArm> genericSourceEnumeratorArms(
         sema::MethodSymbol* getEnumSym, const ast::MethodDecl* getEnumDecl,
         const sema::TypeSymbol* srcTs, const sema::TypeRef* srcTy);
+    // fix #10055 (spec §14.2 / §29.2 / §2.8.3 rule 4, v0.363): the PUBLISHED
+    // per-class identity of an IMPORTED PUBLIC GENERIC class — the exporter's
+    // own erased descriptor, the descriptor its ERASED instances carry.
+    // §14.2 makes a generic class's identity PER-INSTANTIATION and the
+    // exporter keeps those descriptors module-local, so the importer cannot
+    // name the class of an imported generic instance by descriptor; the
+    // exporter publishes the erased one under `bz$enumid$<qualified name>`
+    // and the §29.2 class switch compares it with the object's own (vtable
+    // slot 0). The DECLARATION is made on demand, so a class that is never an
+    // arm of the switch costs no symbol; null for anything that is not an
+    // imported PUBLIC GENERIC class (the exporter publishes no identity for
+    // those, and a declaration it does not define is a link error).
+    llvm::GlobalVariable* importedGenericIdFor(const sema::TypeSymbol* ts);
     // fix #9908: one callee of an enumerator arm: a direct function, or (for
     // a virtual member reached through a root) the object's own vtable slot.
     struct EnumArmCallee {
