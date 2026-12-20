@@ -2070,7 +2070,109 @@ llvm::Value* Emitter::tryLowerStringMethod(const ast::CallExpr& call,
         // it to a `ptr` parameter: malformed IR, and the compiler aborted with
         // "IR verification failed" (#7180).
         const std::size_t otherSrc = srcArgIdx(0);
+        // fix #10438 (§8.1 / §8.3 / §8.6 / §9.6, v0.363): the ARGUMENT of
+        // §8.1's ONE `Equals` is CLASSIFIED by its OWN type, and the member's
+        // two faces are chosen by that classification.
+        //
+        // THE DEFECT (issue #10438, residue (1)). This arm fetched the
+        // argument through `getStrArg` — a RAW `lowerExpr` — and handed it to
+        // `emitStringEq`, which compares two `bz_string*`. Nothing asked
+        // whether the argument IS a string, so a RECORD argument arrived as
+        // the `%record.R` STRUCT and a NULLABLE argument as the
+        // `{ i8 hasValue; T }` CARRIER, and the compiler ABORTED with
+        // malformed IR — "Both operands to ICmp instruction are not of the
+        // same type! / %str.sameptr = icmp eq ptr %6, %record.R %7" and "GEP
+        // base pointer is not a vector or a vector of pointers / %9 =
+        // getelementptr inbounds nuw %bz.string, %record.R %7, i32 0, i32 1"
+        // — a compiler CRASH. MEASURED on r30-c1 (40811f90f):
+        // `s.Equals(r)` over a record argument, `s.Equals(i)` over an `int?`
+        // argument, and the `?.` spellings of both, all abort the compiler
+        // with exactly that report.
+        //
+        // THE RULE. §8.1 declares exactly ONE `Equals`, and stdlib §9.6
+        // declares `string`'s own-typed spelling of it: "the Object slot's
+        // own-typed spelling (§8.3): content-based; satisfies
+        // IEquatable<string>; a `string?` or `Object?` argument reaches it
+        // through the slot, null and non-strings unequal". So an argument that
+        // is NOT a string reaches the slot through §8.1's UNIVERSAL face —
+        // `Object.Equals(Object?)` — whose answer for a non-string `other` is
+        // FALSE.
+        //
+        // This is the SAME rule the #10438 fix landed for a PRIMITIVE
+        // receiver (`primitiveEqualsArgSameFamily`, src/codegen/
+        // LlvmBackend_impl.hpp): "anything else — an `Object`, an interface, a
+        // class, a `string`, a NULLABLE form (the carrier), or the other
+        // numeric family — reaches the universal `Object.Equals(Object?)`".
+        // §8.1's ONE member therefore has ONE route for its argument, whatever
+        // the receiver's kind, and the two spellings of it (`.` and `?.`, which
+        // share this arm) answer alike.
+        //
+        // §22.5: the argument is CLASSIFIED before it is lowered, so the
+        // reroute below never lowers it twice.
+        //
+        // The classification reads the argument's type AFTER the active
+        // monomorphization has been applied to it (a bare `T` resolved to its
+        // concrete type) — the SAME `resolveTypeParamRef` the #10438 fix's
+        // primitive-receiver rule and stdlib §9.6's own arms read.
+        const ast::Expr* otherExpr = call.args[otherSrc].value.get();
+        const sema::TypeRef* rawArgTy =
+            otherExpr ? ctx_.exprType(*otherExpr) : nullptr;
+        const sema::TypeRef* at = resolveTypeParamRef(rawArgTy);
+        // A `string` — nullable or not (§9.6 declares `Equals(other: string?)`)
+        // — is the receiver's OWN family, so it reaches §9.6's own-typed
+        // spelling (content equality). A `string` lowers to a plain pointer
+        // (§4.6), never to the `{ i8 hasValue; T }` CARRIER a nullable VALUE
+        // lowers to, so the own-typed face is safe for the nullable spelling
+        // too — and `emitStringEq` is null-safe on both operands.
+        const bool otherIsString =
+            at && at->kind == sema::TypeRef::Kind::Primitive &&
+            at->primitive == sema::PrimitiveType::String;
+        // §8.1's UNIVERSAL face — the argument is not of the receiver's own
+        // family, so it reaches `Object.Equals(Object?)`.
+        //
+        // TWO SHAPES, and NEITHER MINTS A BOX:
+        //
+        // (a) The argument is a VALUE type (a primitive, a record, an enum, a
+        //     choice, a range, an inline array — §8.6's boxable kinds). A
+        //     value type can never BE a string (§4.6: a `string` is a
+        //     reference type), so stdlib §9.6's rule — "a `string?` or
+        //     `Object?` argument reaches it through the slot, null and
+        //     non-strings unequal" — settles the answer at FALSE. This is the
+        //     house's own `equalsArgSettlesFalse` pattern (#3538 / #3893): "the
+        //     answer is known statically and no box need be minted to
+        //     discover it. The caller still LOWERS the argument, for its §22.5
+        //     effects." §8.6's *Nullable value-type boxing* is what the
+        //     UNIVERSAL member would do with such an argument, and a box is
+        //     never a string either — the answer is the same, so the box is
+        //     not minted and there is nothing to discharge (§28.9).
+        //
+        // (b) The argument is a REFERENCE (an `Object`, an interface, a class,
+        //     an array, a handle) or an unresolved generic: it CAN be a string
+        //     at run time, so the slot's own comparison decides — and the
+        //     SHARED `lowerObjectEquals` (the same helper every §8.1 face
+        //     uses) asks the runtime exactly that: a string receiver compares
+        //     content against a string `other` and answers FALSE for a
+        //     non-string one. A reference needs no box (§8.6 boxes VALUE
+        //     sources only), so there is no box to discharge here either.
+        //
+        // ⇒ §8.1's ONE member therefore has ONE route for its argument,
+        // whatever the receiver's kind, and the two spellings of it (`.` and
+        // `?.`, which share this arm) answer alike.
+        auto universalFace = [&]() -> llvm::Value* {
+            if (!otherExpr) return nullptr;
+            // (a) the argument's static type settles the answer.
+            if (at && isBoxableValueType(at)) {
+                lowerExpr(*otherExpr);  // the argument still evaluates (§22.5)
+                return builder_.getFalse();
+            }
+            // (b) the argument could be a string at run time — the slot's own
+            // comparison decides.
+            llvm::Value* otherVal = lowerExpr(*otherExpr);
+            if (!otherVal || !otherVal->getType()->isPointerTy()) return nullptr;
+            return lowerObjectEquals(self, otherVal);
+        };
         if (call.args.size() == 1) {
+            if (!otherIsString) return universalFace();
             llvm::Value* other1 = getStrArg(otherSrc);
             if (!other1) return nullptr;
             return emitStringEq(self, other1);
@@ -2082,6 +2184,18 @@ llvm::Value* Emitter::tryLowerStringMethod(const ast::CallExpr& call,
         // CALL-SITE TEXTUAL order — the expression written FIRST runs first,
         // whatever parameter it binds to.
         if (otherSrc <= icSrc) {
+            if (!otherIsString) {
+                // §8.1's universal face: the `other` argument is evaluated and
+                // the comparison is built (a string equals only a string of
+                // equal content, so the answer does not depend on
+                // `ignoreCase`); the `ignoreCase` argument is evaluated next,
+                // in §22.5's textual order.
+                other = universalFace();
+                if (!other) return nullptr;
+                if (!call.args[icSrc].value) return nullptr;
+                ignoreCase = lowerArg(icSrc);
+                return other;
+            }
             other = getStrArg(otherSrc);
             if (!other) return nullptr;
             if (!call.args[icSrc].value) return nullptr;
@@ -2089,6 +2203,11 @@ llvm::Value* Emitter::tryLowerStringMethod(const ast::CallExpr& call,
         } else {
             if (!call.args[icSrc].value) return nullptr;
             ignoreCase = lowerArg(icSrc);
+            if (!otherIsString) {
+                other = universalFace();
+                if (!other) return nullptr;
+                return other;
+            }
             other = getStrArg(otherSrc);
             if (!other) return nullptr;
         }
