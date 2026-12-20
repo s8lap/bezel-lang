@@ -109,12 +109,31 @@ bool has5206(const std::string& h, const char* n) {
 }  // namespace
 
 // The issue's repro: int is not convertible to string, no candidate applies.
+//
+// fix #10851 (§2.8.2 clause 2, §2.8.3 rule 4, §5.1 / §22.6, v0.363): the
+// expectation is now the §5.1 PER-ARGUMENT refusal naming the FORMAL — the
+// ONE-MODULE twin's spelling, byte for byte. Pre-fix this row pinned the
+// §22.6 overload-resolution message ("no overload of `new B` is applicable
+// to these arguments; every candidate would require a conversion that §5.1
+// does not admit as implicit (§22.6)"), which the one-module twin does NOT
+// produce for this shape: `new B(6)` binds the ONE-argument candidate by
+// §22.5 (the two-argument one leaves `b` unbound), so exactly ONE candidate
+// survives — and the one-module overload arm judges that case by the §5.1
+// per-argument check ALONE. The imported channel had no such arm and
+// reported the §22.6 message instead — the divergence #10851 closes (§2.8.2
+// clause 2: "An external instantiation behaves identically to a same-module
+// instantiation of the same generic at the same arguments").
 BEZEL_TEST(xmod_imported_new_overload_5206,
            no_applicable_candidate_rejected_spec_22_6) {
     std::string err;
     int rc = run5206("var b := new B(6);\n return b.V;", &err);
     BEZEL_EXPECT_EQ(rc, -1);
-    BEZEL_EXPECT_TRUE(has5206(err, "no overload of `new B`"));
+    BEZEL_EXPECT_TRUE(has5206(err, "the argument `a` to `new B` has a type "
+                                 "that is not implicitly convertible to the "
+                                 "target type"));
+    // The §22.6 spelling must be GONE: it named no formal, and the one-module
+    // twin does not produce it for this shape.
+    BEZEL_EXPECT_TRUE(!has5206(err, "no overload of `new B`"));
     BEZEL_EXPECT_TRUE(!has5206(err, "#2658"));
 }
 

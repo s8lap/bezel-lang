@@ -45608,6 +45608,71 @@ void ExprTC::checkImportedNewExprArgs(
             candNames[c] = std::string("new ") + std::string(t->name) + "(" +
                            sig + ")";
         }
+        // fix #10851 (§2.8.2 clause 2, §2.8.3 rule 4, §5.1 / §22.6,
+        // v0.363): the IMPORTED OVERLOAD arm must refuse a non-conforming
+        // argument the way the ONE-MODULE overload arm refuses it. The
+        // local arm's `decls.size() == 1` case decides the call by the
+        // §5.1 PER-ARGUMENT check alone (`checkArgsAgainstParams`), so a
+        // `new Two("a")` against an overloaded one-module class is refused
+        // with
+        //
+        //   "the argument `n` to `new Two` has a type that is not
+        //    implicitly convertible to the target type (§5.1)"
+        //
+        // while the imported arm had NO such arm: it went straight to
+        // `resolveOverload`, whose §22.6 stage-4 diagnostic says
+        //
+        //   "no overload of `new Two` is applicable to these arguments;
+        //    every candidate would require a conversion that §5.1 does
+        //    not admit as implicit (§22.6)"
+        //
+        // — the SAME refusal in TWO SPELLINGS, and the imported one names
+        // no formal at all. §2.8.2 clause 2: "An external instantiation
+        // behaves identically to a same-module instantiation of the same
+        // generic at the same arguments"; §2.8.3 rule 4: the program types
+        // the same way whichever artifact declared the type. It is the
+        // twin rule #10823 enforced for the imported METHOD-call channel
+        // and #10843 for the imported SINGLE-constructor channel.
+        //
+        // The check is the imported SINGLE-constructor arm's own check
+        // (`checkImportedNewExprArgs`'s `ctors.size() == 1` arm): the
+        // candidate's formal type — substituted through this
+        // construction's concrete type arguments (#4543) — against the
+        // argument's own type, reported through `argumentSiteWhat` so the
+        // report names the FORMAL.
+        //
+        // It runs BEFORE the ranking, and a refusal STOPS the arm (ONE
+        // diagnostic, as in the one-module channel). An admissible argument
+        // falls through to the ranking UNCHANGED, so the §22.6 ranking, the
+        // collection-literal column (#10611) and the narrowed-read publish
+        // (#10655) keep their behaviour.
+        if (cands.size() == 1) {
+            const std::size_t errsBefore = ctx_.diagnostics().errorCount();
+            for (std::size_t j = 0; j < cands[0]->params.size(); ++j) {
+                if (j >= binds[0].paramToArg.size()) break;
+                const int ai = binds[0].paramToArg[j];
+                if (ai < 0) continue;  // a defaulted formal takes its default
+                if (static_cast<std::size_t>(ai) >= nSupplied) continue;
+                const ast::CallArgument& a =
+                    ne.args[static_cast<std::size_t>(ai)];
+                if (!a.value || a.isDiscard) continue;
+                auto* ps = dynamic_cast<ParameterSymbol*>(cands[0]->params[j]);
+                if (!ps || !ps->resolvedDeclType) continue;
+                // fix #4543 (§14.1 / §5.1 / §2.8.3 rule 4, v0.306): the
+                // formal is substituted through THIS construction's concrete
+                // type arguments, exactly as the imported single-constructor
+                // arm below does.
+                TypeRef* formal =
+                    substituteMemberType(ps->resolvedDeclType, &ne, t);
+                if (!formal) continue;
+                checkAssignable(ctx_.exprType(*a.value), formal,
+                                a.value->span.begin,
+                                argumentSiteWhat(
+                                    sema::formalParamName(*cands[0], j), newDesc),
+                                a.value.get());  // per §7.4 / §27.6 (#1191)
+            }
+            if (ctx_.diagnostics().errorCount() != errsBefore) return;
+        }
         std::vector<const TypeRef*> argTypes(nSupplied, nullptr);
         std::vector<const ast::Expr*> argExprs;
         argExprs.reserve(nSupplied);
