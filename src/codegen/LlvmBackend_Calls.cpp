@@ -18676,9 +18676,73 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             igrpRecvTy->astNode && igrpRecvTy->astNode->name &&
             !igrpRecvTy->astNode->name->parts.empty() &&
             igrpRecvTy->headName() == "IGrouping") {
+            const auto& mname = ma->member;
+            // fix #10592 (stdlib §5 `public interface IGrouping<TKey, T>:
+            // IEnumerable<T>`, §4.12 `public interface IEnumerable<out T> {
+            // method GetEnumerator(): owned IEnumerator<T>; }`, v0.362):
+            // GetEnumerator(): owned IEnumerator<T> — the INHERITED member of
+            // the grouping interface (stdlib §5), over the grouping's own
+            // element buffer ("its elements are the grouping's own buffer",
+            // stdlib §5).
+            //
+            // THE LOWERING — the §29.11 wrap+clone+dispose shape the concrete
+            // collections' explicit `.GetEnumerator()` uses (the #1002 /
+            // #2471 arms in LlvmBackend_Calls2.cpp): the grouping's elements
+            // are a concrete `bz_array_t*` reachable through
+            // `bz_grouping_elements`, so the grouping is wrapped as the
+            // §29.11 iterator-vtable enumerable and slot 4 (GetEnumerator)
+            // hands back a FRESH, INDEPENDENT cursor enumerator (§29.11: "each
+            // `GetEnumerator()` call produces an independent enumerator"). The
+            // wrap BORROWS the group's array — the GROUPING owns that array and
+            // frees it in `bz_grouping_free`, so an owning wrap would
+            // double-free — and the throwaway wrapper struct is freed at once
+            // (its Dispose is a plain free of the borrow-holding struct).
+            //
+            // The wrap helper reads the ELEMENT type from the enumerable's own
+            // type arguments, and a grouping's element is at genericArgs[1]
+            // (genericArgs[0] is the KEY), so the `IEnumerable<T>` shape is
+            // built here rather than passed as the receiver's own TypeRef.
+            if (mname == "GetEnumerator" && call.args.empty() &&
+                igrpRecvTy->genericArgs.size() >= 2 &&
+                igrpRecvTy->genericArgs[1]) {
+                llvm::Value* grp = lowerExpr(*ma->target);
+                if (!grp) return nullptr;
+                auto* elemsFn =
+                    declareC("bz_grouping_elements", ptrTy(), {ptrTy()});
+                llvm::Value* arr =
+                    builder_.CreateCall(elemsFn, {grp}, "grp.elems");
+                auto* iEnumTy = ctx_.makeTypeRef();
+                iEnumTy->kind = sema::TypeRef::Kind::Named;
+                iEnumTy->declaration = nullptr;
+                iEnumTy->importedName = "IEnumerable";
+                iEnumTy->genericArgs.push_back(igrpRecvTy->genericArgs[1]);
+                llvm::Value* iter = wrapArrayAsIEnumerable(arr, iEnumTy);
+                if (iter && iter->getType()->isPointerTy()) {
+                    llvm::Value* vt = builder_.CreateLoad(ptrTy(), iter);
+                    llvm::Value* geSlot = builder_.CreateGEP(
+                        ptrTy(), vt, {builder_.getInt32(4)});
+                    llvm::Value* geFn = builder_.CreateLoad(ptrTy(), geSlot);
+                    auto* geTy =
+                        llvm::FunctionType::get(ptrTy(), {ptrTy()}, false);
+                    llvm::Value* en = builder_.CreateCall(
+                        geTy, geFn, {iter}, "grp.getenum");
+                    // The wrapper is a throwaway: slot 4 produced an independent
+                    // clone, so free the wrapper struct (its Dispose is a plain
+                    // free of the borrow-holding struct; the group's array is
+                    // untouched — the GROUPING frees it).
+                    llvm::Value* iterVt = builder_.CreateLoad(ptrTy(), iter);
+                    llvm::Value* dSlot = builder_.CreateGEP(
+                        ptrTy(), iterVt, {builder_.getInt32(1)});
+                    llvm::Value* dFn = builder_.CreateLoad(ptrTy(), dSlot);
+                    auto* dTy = llvm::FunctionType::get(
+                        llvm::Type::getVoidTy(llvm_), {ptrTy()}, false);
+                    builder_.CreateCall(dTy, dFn, {iter});
+                    return en;
+                }
+                return nullptr;
+            }
             llvm::Value* grp = lowerExpr(*ma->target);
             if (!grp) return nullptr;
-            const auto& mname = ma->member;
             // Count(): int — number of elements in this group.
             if (mname == "Count" && call.args.empty()) {
                 auto* fn = declareC("bz_grouping_count", i64(), {ptrTy()});

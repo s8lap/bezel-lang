@@ -5285,6 +5285,68 @@ std::string bareStructuralMemberReference(std::string_view head,
            "(...)`) or wrap it in a lambda";
 }
 
+// fix #10592 round 2 (language spec §27.6, v0.363; stdlib §4.21 / §4.12 /
+// §4.13): the diagnostic for a BARE (§27.6 method-reference) reference to a
+// member a DECLARATION-LESS built-in INHERITS and has no implementation for.
+//
+// stdlib §4.21 declares
+//
+//   public class OwningSlotMap<T>: IEnumerable<T>, IOwningEnumerable<T>
+//     where T: class
+//
+// and states, of the type (verbatim): "Spec-ahead-of-implementation
+// (#4604, #4777): `OwningSlotMap<T>` and `SlotHandle` are not implemented: no
+// member has a sema or codegen arm, and the runtime does not provide the map.
+// The surface below is the normative contract the implementation will meet."
+//
+// fix #10592 made the surface lookup follow the stdlib's declared
+// INHERITANCE, so the members the head inherits — `GetEnumerator`, which
+// stdlib §4.12 declares on `IEnumerable<T>`, and `GetOwningEnumerator`, which
+// stdlib §4.13 declares on `IOwningEnumerable<T>` — ARE on the head's
+// surface: the standard library declares them. But NO implementation exists
+// to form a FUNCTION VALUE from, so the bare reference was left untyped,
+// codegen degraded the local to a ZERO function value (#2434) and calling it
+// SEGV'd.
+//
+// fix #6784's rule applies unchanged: until a function value can be formed for
+// the member, the FORMATION is rejected, located, never a crash.
+//
+// The CALL spelling keeps its own answer — #2457's truthful "documented but
+// not implemented by this compiler" refusal, which the call layer draws — so
+// only the BARE form is refused here (the guard's callers are the bare-form
+// arms: `calleeOfCallCtx_` exempts the call).
+std::string bareUnimplementedInheritedMemberReference(
+    const TypeRef* receiver, std::string_view member) {
+    if (!receiver || receiver->kind != TypeRef::Kind::Named) return "";
+    // a USER type that reuses the name carries a declaration (or a module),
+    // and its own declared surface answers (§2.3).
+    if (receiver->declaration) return "";
+    // `headName()` is the ONE read every builtin-collection identity check
+    // uses (#1462): it covers the ANNOTATION's `astNode` shape and the
+    // metadata `importedName` shape alike (§2.5's reconstruction of a
+    // built-in in an importing module).
+    if (receiver->headName() != "OwningSlotMap") return "";
+    std::string_view base;
+    std::string_view baseSection;
+    if (member == "GetEnumerator") {
+        base = "IEnumerable<T>";
+        baseSection = "\xC2\xA7""4.12";
+    } else if (member == "GetOwningEnumerator") {
+        base = "IOwningEnumerable<T>";
+        baseSection = "\xC2\xA7""4.13";
+    } else {
+        return "";
+    }
+    return "a bare reference to `" + std::string(member) +
+           "` (language spec \xC2\xA7""27.6) is not yet supported on "
+           "`OwningSlotMap<T>` (stdlib \xC2\xA7""4.21, #6784): `" +
+           std::string(member) + "` is inherited from `" + std::string(base) +
+           "` (stdlib " + std::string(baseSection) + "), and stdlib \xC2\xA7""4.21 "
+           "states that `OwningSlotMap<T>` is not implemented (no member has a "
+           "sema or codegen arm, and the runtime does not provide the map), so "
+           "no function value can be formed for it yet";
+}
+
 // fix #6805 (language spec §27.6, v0.340; stdlib §5; #6784's siblings): the
 // display name of a receiver type whose stdlib §5 LINQ operators are
 // dispatched structurally (no method symbol) AND that no other arm already
@@ -27067,6 +27129,46 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         tr->declaration = nullptr;
                         tr->astNode = kIEnumeratorNode;
                         tr->genericArgs.push_back(recvTy->genericArgs[0]);
+                        ctx_.setExprType(&ce, tr);
+                    }
+                    // fix #10592 (stdlib §5 `public interface IGrouping<TKey, T>:
+                    // IEnumerable<T>`, §4.12 `public interface IEnumerable<out T>
+                    // { method GetEnumerator(): owned IEnumerator<T>; }`,
+                    // v0.362): a GROUPING's explicit `.GetEnumerator()` call
+                    // yields the group's ELEMENT type — T at genericArgs[1]
+                    // (genericArgs[0] is the KEY), the same element the for-in
+                    // over a grouping reads (stdlib §5: "its elements are the
+                    // grouping's own buffer"). The member is INHERITED
+                    // (`IGrouping<TKey, T> : IEnumerable<T>`), so the call is a
+                    // §26.5 rule-1 commitment on the receiver's DECLARED type
+                    // — the surface lookup (`builtinSurfaceDeclaresMember`,
+                    // `src/sema/ExprTypecheck_Exprs.cpp`) finds the inherited
+                    // `GetEnumerator` through the stdlib's declared
+                    // inheritance, so the call reaches here instead of being
+                    // refused as naming no member.
+                    //
+                    // Type the result as the builtin IEnumerator<T> sentinel so
+                    // the manual-protocol MoveNext()→bool / `Current` typing
+                    // (#494) fires — the same typing the concrete collections'
+                    // `.GetEnumerator()` gets above.
+                    if (colName == "IGrouping" && m == "GetEnumerator" &&
+                        ce.args.empty() && recvTy &&
+                        recvTy->genericArgs.size() >= 2 &&
+                        recvTy->genericArgs[1]) {
+                        static const ast::Type* kIEnumeratorNodeGrouping =
+                            []() -> ast::Type* {
+                            auto* qn = new ast::QualifiedName;
+                            qn->parts.push_back("IEnumerator");
+                            auto* t = new ast::Type;
+                            t->kind = ast::TypeKind::Named;
+                            t->name.reset(qn);
+                            return t;
+                        }();
+                        auto* tr = ctx_.makeTypeRef();
+                        tr->kind = TypeRef::Kind::Named;
+                        tr->declaration = nullptr;
+                        tr->astNode = kIEnumeratorNodeGrouping;
+                        tr->genericArgs.push_back(recvTy->genericArgs[1]);
                         ctx_.setExprType(&ce, tr);
                     }
                     // #2471 (stdlib §4.8/§4.12; language spec §29.1, v0.236):
@@ -51360,7 +51462,26 @@ std::string ExprTC::bareStructuralOperatorReject(const TypeRef* receiver,
                    !isDocumentedBuiltinCollectionMember(h, name);
         }
     }
-    if (!isOp) return "";
+    if (!isOp) {
+        // fix #10592 round 2 (language spec §27.6, stdlib §4.21 / §4.12 /
+        // §4.13, v0.363): the guard above answers the §5 LINQ OPERATOR names
+        // on the eight builtin collection INTERFACE heads; a member a
+        // declaration-less CLASS head INHERITS and has no implementation for
+        // (`OwningSlotMap<T>`'s `GetEnumerator` / `GetOwningEnumerator`, stdlib
+        // §4.21) is the SAME shape of hole — the reference is left untyped,
+        // codegen degrades the local to a zero function value (#2434), and
+        // calling it SEGV'd. The CALL spelling keeps its own answer (#2457's
+        // truthful "documented but not implemented by this compiler"
+        // refusal); this guard is asked for the BARE form only (both callers
+        // exempt `calleeOfCallCtx_`).
+        std::string unimplemented =
+            bareUnimplementedInheritedMemberReference(receiver, name);
+        if (unimplemented.empty()) return "";
+        if (lookupExtensionMember(receiver, name, nullptr, loc,
+                                  /*reportAmbiguity=*/false))
+            return "";
+        return unimplemented;
+    }
     std::string recv = structuralLinqReceiverName(receiver, nullCond, name);
     if (recv.empty()) return "";
     if (lookupExtensionMember(receiver, name, nullptr, loc,
