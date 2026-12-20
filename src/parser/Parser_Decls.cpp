@@ -4304,7 +4304,30 @@ std::vector<ast::Param> Parser::parseCasePayloadList() {
             reportPositionalFieldModifier("a choice payload field");
         }
         // Optional leading `owned` marker.
-        if (isKeyword("owned")) {
+        //
+        // §1.4 / Appendix B.1 / A.3 (v0.363, #10066): A.3's `CaseField ::=
+        // "owned"? Identifier ":" Type SerializedClause? EqualityClause?` — the
+        // `owned` marker is always followed by the name it marks (Appendix A:
+        // "`owned` precedes the identifier in every named-declaration position
+        // — Param, LambdaParam (via FuncParamMods, A.7), FieldDecl,
+        // CaseField"), so the ':' that the name slot requires can NEVER follow
+        // the marker. A ':' DIRECTLY behind the word means the name slot begins
+        // AT the word: the marker is NOT consumed here, and the name slot below
+        // reports the reserved word AT its own token (the #9983 shape) instead
+        // of the marker swallowing the name and the ':' being read as the name.
+        //
+        // This is the SAME disambiguation the A.4 `FieldDecl` slot makes (the
+        // reserved member-modifier prefix ends before a ':', §1.4 / A.4,
+        // #10147) and the A.4 `Param` / A.7 `LambdaParam` slots make (§22.3,
+        // #9994) — so `owned` is reported the same way in every name slot that
+        // a marker can precede. Without it `owned` was the ONLY reserved word
+        // A.3's CaseField admitted as a marker, and therefore the ONLY one the
+        // name slot never saw: `Other(owned: int)` reported the generic
+        // "expected case payload field name" AT the ':' and named neither the
+        // word nor the slot.
+        if (isKeyword("owned") &&
+            !(peekAt(1).kind == TokenKind::Punctuator &&
+              peekAt(1).text == ":")) {
             p.modifier = "owned";
             advance();
         }
