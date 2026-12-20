@@ -10369,12 +10369,99 @@ llvm::GlobalVariable* Emitter::buildImportedGenericVtable(
                 // dispatch read the caller's argument from the wrong bytes —
                 // `e2494160` instead of `e22`, and a different value per run
                 // under ASan (an undefined read).
-                llvm::Constant* slotVal =
-                    llvm::cast<llvm::Constant>(mit->second);
+                //
+                // fix #10494 (§28.3 *Bare-type-parameter returns* clause 1 /
+                // §28.9 / §11.2 / §2.8.3 rule 4 / §14.1, v0.363): the
+                // SIGNATURE half of the local gate, asked of the FUNCTION
+                // that goes in the slot. #2943's arm above asks whether this
+                // instantiation's OBJECTS have the layout the exporter's body
+                // was compiled against; the LOCAL twin (`specializedVtableFor`'s
+                // condition (b), LlvmBackend_Setup.cpp ~10900 and ~11395) asks
+                // BOTH questions — the layout AND the signature:
+                //
+                //     llvm::FunctionType* concFnTy = methodFnType(impl);
+                //     if (concFnTy && concFnTy != mit->second->getFunctionType())
+                //         needsSpecItable = true;   // the SIGNATURE half
+                //
+                // and then re-lowers the body under THIS substitution and
+                // installs that. The imported path asked only the layout
+                // question, and a generic class whose storage does not move
+                // (`CS<E>` with no fields) therefore kept the EXPORTER's
+                // ERASED TEMPLATE in the slot.
+                //
+                // WHY THE ERASED TEMPLATE CANNOT GO IN THE SLOT. The
+                // exporter's `bz$<Class>$<M>` is compiled with every type
+                // parameter bound to the `int` (i32) PLACEHOLDER (§2.8.3
+                // rule 4 / §14.1), so its signature is the ERASED one; the
+                // dispatch site calls the slot through the INTERFACE's
+                // signature at THIS instantiation (§11.2). When the
+                // instantiation binds a type parameter to a RUNTIME-MANAGED
+                // type (§28.9 — `string`), the two signatures are not the
+                // same: the erased template takes and returns an `i32`
+                // where the dispatch site passes and reads a `ptr`.
+                //
+                // MEASURED (on r30-c1 @ 40811f90f): an imported generic
+                // implementer (`CS<E>: IGet<E>`, `Get(x: E): E`) reached
+                // through `IGet<string>` dispatched to the exporter's erased
+                // template and handed the caller its argument TRUNCATED to
+                // 32 bits — the ASan leg's register dump shows the caller
+                // passing `0x259e4b10` where the string object was at
+                // `0x7b93259e4b10` (`SEGV … in bz_string_to_utf8z`), and the
+                // plain leg (a non-PIE image, whose heap sits below 4 GB, so
+                // the truncation is invisible) aborted with the §28.9
+                // over-release, because the erased template cannot mint the
+                // §28.3 clause-1 copy that the caller then transfers.
+                //
+                // THE RULE IS THE LOCAL TWIN'S: the slot may hold the
+                // exporter's function only when its signature IS this
+                // instantiation's signature; otherwise the body is re-lowered
+                // under THIS substitution (the loader reconstructed it) and
+                // THAT goes in the slot. The re-lowered body is the same
+                // specialization the DIRECT call already builds
+                // (LlvmBackend_Calls2.cpp's imported-generic-class route), so
+                // the two spellings of the same call now run the same body —
+                // and the §28.3 clause-1 copy is minted once, by the callee,
+                // exactly as the same-module form does it.
+                llvm::Function* slotFn = mit->second;
+                llvm::FunctionType* concFnTy = methodFnType(impl);
+                if (concFnTy &&
+                    concFnTy != mit->second->getFunctionType()) {
+                    // THE LOADER RECONSTRUCTED A BODY — the same gate #2943's
+                    // arm above asks of `impl->decl`. Without one there is
+                    // nothing honest to re-lower, and the slot keeps the null
+                    // it has today rather than a body compiled for another
+                    // signature. Guessing here is the silent-wrong-value
+                    // direction, which is why nothing falls back to
+                    // `methodFns_`.
+                    // SEAM-ACCESSOR: deliberate decl-PRESENCE test ("did the
+                    // loader reconstruct a body"), documented at :10195 above
+                    // -- not a field read; #3152 NEEDS-AST-shaped, not a
+                    // UNIFY.
+                    if (!dynamic_cast<const ast::MethodDecl*>(impl->decl))
+                        continue;
+                    CallableInfo ci;
+                    if (!callableInfo(impl, ci)) continue;
+                    // The specialization is built under THIS substitution, so
+                    // its parameters and its result are the CONCRETE ones —
+                    // the signature the dispatch site uses. The erased
+                    // template's parameter types are the wrong ones here (an
+                    // `i32` where the dispatch passes a `ptr`).
+                    std::vector<llvm::Type*> paramTys(
+                        concFnTy->param_begin(), concFnTy->param_end());
+                    llvm::Function* specFn =
+                        buildSpecializedMethodFn(impl, ci, paramTys);
+                    if (!specFn || specFn->getFunctionType() != concFnTy)
+                        continue;
+                    slotFn = specFn;
+                }
+                // #10816's bridge, over whichever function the rule above
+                // picked: it presents the SLOT's ABI and boxes each widened
+                // argument before forwarding to the body.
+                llvm::Constant* slotVal = llvm::cast<llvm::Constant>(slotFn);
                 if (llvm::FunctionType* slotTy = methodFnType(im))
                     if (llvm::Function* bridge = buildItableSlotAbiBridge(
                             llvm_, *module_, builder_, currentFn_, slotTy,
-                            mit->second,
+                            slotFn,
                             "bz$nw$imp$" + mangledTypeName(ts) + "$" +
                                 std::string(im->name) + "$" +
                                 std::to_string(xi->second),
