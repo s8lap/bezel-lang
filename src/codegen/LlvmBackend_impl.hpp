@@ -16683,7 +16683,16 @@ private:
     // operand uses reference identity / hash 0; a class/box dispatches through
     // the fixed vtable slot. Equals returns i1 (so `not r` on an inferred result
     // is valid IR, #947); GetHashCode returns i32. nullptr if not lowerable.
-    llvm::Value* lowerObjectEquals(llvm::Value* recv, llvm::Value* other);
+    //
+    // fix-forward of #10438 (review FINDING 1; §9.6, v0.363): `ignoreCase` is
+    // the §9.6 `ignoreCase` OVERLOAD's flag, carried HERE so the string/string
+    // arm compares each code point's simple Unicode case-folded form when the
+    // flag is true (stdlib §9.6: "including the `ignoreCase` overloads —
+    // case-insensitive comparison compares each code point's simple Unicode
+    // case-folded form"). It is nullptr for every caller that has no such
+    // flag, and then the string/string arm is the plain ordinal compare.
+    llvm::Value* lowerObjectEquals(llvm::Value* recv, llvm::Value* other,
+                                   llvm::Value* ignoreCase = nullptr);
     llvm::Value* lowerObjectGetHashCode(llvm::Value* recv);
 
     // §8.6: build box descriptor + vtable globals for boxable value types

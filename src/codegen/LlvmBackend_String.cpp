@@ -2144,7 +2144,9 @@ llvm::Value* Emitter::tryLowerStringMethod(const ast::CallExpr& call,
         //     effects." §8.6's *Nullable value-type boxing* is what the
         //     UNIVERSAL member would do with such an argument, and a box is
         //     never a string either — the answer is the same, so the box is
-        //     not minted and there is nothing to discharge (§28.9).
+        //     not minted and there is nothing to discharge (§28.9). The
+        //     `ignoreCase` flag cannot change that answer: a value type is
+        //     never a string, so there is no content to fold.
         //
         // (b) The argument is a REFERENCE (an `Object`, an interface, a class,
         //     an array, a handle) or an unresolved generic: it CAN be a string
@@ -2158,21 +2160,40 @@ llvm::Value* Emitter::tryLowerStringMethod(const ast::CallExpr& call,
         // ⇒ §8.1's ONE member therefore has ONE route for its argument,
         // whatever the receiver's kind, and the two spellings of it (`.` and
         // `?.`, which share this arm) answer alike.
-        auto universalFace = [&]() -> llvm::Value* {
+        //
+        // fix-forward of #10438 (review FINDING 1; §9.6, v0.363): for the
+        // TWO-argument form the universal face HONOURS the `ignoreCase` flag.
+        // stdlib §9.6: "All comparison and equality methods in this version
+        // are ordinal (code-point-based), including the `ignoreCase`
+        // overloads — case-insensitive comparison compares each code point's
+        // simple Unicode case-folded form". An `Object?` argument reaches the
+        // member through the slot and is compared BY CONTENT, so when it
+        // holds a string at run time and the flag is true, the comparison is
+        // the case-folded one and `"abc"` equals `"ABC"`. The flag used to be
+        // evaluated and DISCARDED here, so this face answered the
+        // case-SENSITIVE comparison (`false`) where §9.6 answers `true`.
+        const bool otherSettlesFalse = at && isBoxableValueType(at);
+        // The universal face's ARGUMENT, lowered ONCE — §22.5's textual order
+        // decides WHEN it is lowered, not how often. Returns nullptr when the
+        // argument's static type settles the answer (shape (a) above), in
+        // which case the caller answers FALSE.
+        auto lowerUniversalArg = [&]() -> llvm::Value* {
             if (!otherExpr) return nullptr;
-            // (a) the argument's static type settles the answer.
-            if (at && isBoxableValueType(at)) {
+            if (otherSettlesFalse) {
                 lowerExpr(*otherExpr);  // the argument still evaluates (§22.5)
-                return builder_.getFalse();
+                return nullptr;
             }
-            // (b) the argument could be a string at run time — the slot's own
-            // comparison decides.
             llvm::Value* otherVal = lowerExpr(*otherExpr);
             if (!otherVal || !otherVal->getType()->isPointerTy()) return nullptr;
-            return lowerObjectEquals(self, otherVal);
+            return otherVal;
         };
         if (call.args.size() == 1) {
-            if (!otherIsString) return universalFace();
+            if (!otherIsString) {
+                llvm::Value* otherVal = lowerUniversalArg();
+                if (!otherVal && !otherSettlesFalse) return nullptr;
+                if (otherSettlesFalse) return builder_.getFalse();
+                return lowerObjectEquals(self, otherVal);
+            }
             llvm::Value* other1 = getStrArg(otherSrc);
             if (!other1) return nullptr;
             return emitStringEq(self, other1);
@@ -2185,16 +2206,17 @@ llvm::Value* Emitter::tryLowerStringMethod(const ast::CallExpr& call,
         // whatever parameter it binds to.
         if (otherSrc <= icSrc) {
             if (!otherIsString) {
-                // §8.1's universal face: the `other` argument is evaluated and
-                // the comparison is built (a string equals only a string of
-                // equal content, so the answer does not depend on
-                // `ignoreCase`); the `ignoreCase` argument is evaluated next,
-                // in §22.5's textual order.
-                other = universalFace();
-                if (!other) return nullptr;
+                // §8.1's universal face: the `other` argument is evaluated
+                // first, in §22.5's textual order, and the `ignoreCase`
+                // argument next; the comparison is built from BOTH, so the
+                // flag is honoured (fix-forward of #10438: it used to be
+                // evaluated and thrown away).
+                llvm::Value* otherVal = lowerUniversalArg();
+                if (!otherVal && !otherSettlesFalse) return nullptr;
                 if (!call.args[icSrc].value) return nullptr;
                 ignoreCase = lowerArg(icSrc);
-                return other;
+                if (otherSettlesFalse) return builder_.getFalse();
+                return lowerObjectEquals(self, otherVal, ignoreCase);
             }
             other = getStrArg(otherSrc);
             if (!other) return nullptr;
@@ -2204,9 +2226,10 @@ llvm::Value* Emitter::tryLowerStringMethod(const ast::CallExpr& call,
             if (!call.args[icSrc].value) return nullptr;
             ignoreCase = lowerArg(icSrc);
             if (!otherIsString) {
-                other = universalFace();
-                if (!other) return nullptr;
-                return other;
+                llvm::Value* otherVal = lowerUniversalArg();
+                if (!otherVal && !otherSettlesFalse) return nullptr;
+                if (otherSettlesFalse) return builder_.getFalse();
+                return lowerObjectEquals(self, otherVal, ignoreCase);
             }
             other = getStrArg(otherSrc);
             if (!other) return nullptr;
@@ -4440,7 +4463,8 @@ llvm::Value* Emitter::lowerObjectToString(llvm::Value* recv) {
 // a class/box dispatches through vtable[kEqualsSlot] to the override (or §8.3
 // reference-identity default). Returns i1 — so an inferred `var r := o.Equals(x)`
 // is bool-typed and `not r` produces valid IR (#947).
-llvm::Value* Emitter::lowerObjectEquals(llvm::Value* recv, llvm::Value* other) {
+llvm::Value* Emitter::lowerObjectEquals(llvm::Value* recv, llvm::Value* other,
+                                        llvm::Value* ignoreCase) {
     if (!recv || !recv->getType()->isPointerTy() ||
         !other || !other->getType()->isPointerTy())
         return nullptr;
@@ -4480,9 +4504,54 @@ llvm::Value* Emitter::lowerObjectEquals(llvm::Value* recv, llvm::Value* other) {
         builder_.CreateICmpNE(otherIsStr, builder_.getInt32(0)),
         strEqBB, strNeBB);
     builder_.SetInsertPoint(strEqBB);
-    llvm::Value* strEq = emitStringEq(recv, other);
-    llvm::BasicBlock* strEqEnd = builder_.GetInsertBlock();
-    builder_.CreateBr(endBB);
+    llvm::Value* strEq = nullptr;
+    llvm::BasicBlock* strEqEnd = nullptr;
+    if (!ignoreCase) {
+        strEq = emitStringEq(recv, other);
+        strEqEnd = builder_.GetInsertBlock();
+        builder_.CreateBr(endBB);
+    } else {
+        // fix-forward of #10438 (review FINDING 1; §9.6, v0.363): the
+        // `ignoreCase` OVERLOAD's flag reaches this arm — through §8.1's
+        // universal face, `Object.Equals(Object?)` — and must NOT be
+        // discarded. stdlib §9.6: "All comparison and equality methods in
+        // this version are ordinal (code-point-based), including the
+        // `ignoreCase` overloads — case-insensitive comparison compares each
+        // code point's simple Unicode case-folded form". So when the flag is
+        // true the string/string arm compares the case-folded forms, and
+        // `"abc"` equals `"ABC"`.
+        //
+        // The flag is a RUNTIME value, so BOTH compares are built and a PHI
+        // selects — the same shape the own-typed two-argument arm uses (§9.6's
+        // `Equals(other: string?, ignoreCase: bool)`), and the same runtime
+        // helper (`bz_str_equals_ignorecase`, #4483) that arm uses.
+        //
+        //   strEqBB --[ignoreCase]--> plainBB -> "str.eq.end" --\
+        //                             icBB -------------------> mergeBB -> endBB
+        auto* plainBB  = llvm::BasicBlock::Create(llvm_, "eq.obj.plain", currentFn_);
+        auto* icBB     = llvm::BasicBlock::Create(llvm_, "eq.obj.ic",    currentFn_);
+        auto* mergeBB  = llvm::BasicBlock::Create(llvm_, "eq.obj.icmrg", currentFn_);
+        builder_.SetInsertPoint(plainBB);
+        llvm::Value* plainEq = emitStringEq(recv, other);
+        auto* plainEnd = builder_.GetInsertBlock();
+        builder_.CreateBr(mergeBB);
+        builder_.SetInsertPoint(icBB);
+        auto* icFn = declareC("bz_str_equals_ignorecase", i32(), {ptrTy(), ptrTy()});
+        llvm::Value* icEq = builder_.CreateTrunc(
+            builder_.CreateCall(icFn, {recv, other}, "eq.obj.ic.res"), i1(),
+            "eq.obj.ic.bool");
+        builder_.CreateBr(mergeBB);
+        builder_.SetInsertPoint(mergeBB);
+        llvm::PHINode* icPhi = builder_.CreatePHI(i1(), 2, "eq.obj.str.res");
+        icPhi->addIncoming(plainEq, plainEnd);
+        icPhi->addIncoming(icEq, icBB);
+        strEq = icPhi;
+        strEqEnd = builder_.GetInsertBlock();
+        builder_.CreateBr(endBB);
+        // The flag's branch — the only way into the two compares.
+        builder_.SetInsertPoint(strEqBB);
+        builder_.CreateCondBr(ignoreCase, icBB, plainBB);
+    }
     builder_.SetInsertPoint(strNeBB);
     builder_.CreateBr(endBB);
 
