@@ -15068,6 +15068,39 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
         // The slot is a struct AllocaInst, not a pointer-to-heap-object; no
         // boxedStorage detour — load fields directly via GEP.
         if (it->drainedEntry) {
+            // fix #10464 (§27.5 / stdlib §4.9, v0.363): a CAPTURED entry's
+            // slot is NOT the `{K, V}` struct — §27.5's capture boxing
+            // REBINDS the local's storage to a ptr-sized cell HOLDER (the
+            // `rebindDisposalSlot` call re-points THIS disposal entry at
+            // the holder too), and the entry struct lives INSIDE the heap
+            // capture cell. GEP'ing the holder as the struct read field[1]
+            // (the owned `V`) 8 bytes past the end of the 8-byte holder —
+            // an AddressSanitizer stack-buffer-overflow — and disposed
+            // whatever the stack happened to hold there. MEASURED: the
+            // generated program died with "AddressSanitizer:
+            // stack-buffer-overflow ... in main".
+            //
+            // The scope-end arm is NOT the discharge site for a captured
+            // entry: the capture cell's own reclaim (the `boxedCellFree`
+            // arm, which reads the cell's struct BY VALUE) is, and it runs
+            // in the body's INNER scope — before this scope's arm — so the
+            // cell is already gone by the time this arm would read it.
+            // `cellVars_` is keyed by the holder (the slot itself), the
+            // same test the `stringRelease` arm uses for the same reason
+            // (fix #9773) and the one the #10168 fix-forward used for the
+            // drained entry's key release.
+            //
+            // WHAT THIS DOES NOT DISCHARGE (reported as separate defect
+            // material, not fixed here): the entry's own owned `V` (and,
+            // for a string key, the transferred key string) has no
+            // discharge site on the non-escaping capture path — the
+            // capture cell's reclaim frees the CELL, it does not dispose
+            // the entry's fields, and the environment destructor's
+            // `DrainedEntry` arm is gated on `freeCellInEnvdtor`, which a
+            // for-loop variable never satisfies. Before this fix the same
+            // shape did not leak but CRASHED, so the gap is not introduced
+            // here.
+            if (cellVars_.count(it->slot)) continue;
             // drainedEntryKeyType / drainedEntryValType carry the LLVM types for
             // fields 0 and 1 of the entry struct (same layout as the alloca in
             // lowerDictDrainFor: { keyLlvm, valLlvm }). They may be null if
