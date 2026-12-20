@@ -42006,6 +42006,33 @@ struct StringEscapeWalker {
     // walk keeps its stricter conservative treatment. Only the borrowing-array
     // eligibility analysis (collectBorrowingArrayFreeEligible) sets it.
     bool borrowingArrayMode = false;
+    // fix #10452 (§28.3 / §28.3.4 / §14.1, v0.363): the CALLEE-FORMAL walk.
+    // Set ONLY on the nested walk `arrayFormalStaysInCall` makes over a
+    // generic callee's body, with the callee's array-backed formal as the
+    // target (`targetSym`). The question is "can anything of the formal
+    // outlive the call?", and every position this walk cannot follow is read
+    // as an ESCAPE (the leak direction), never as a borrow:
+    //   * EVERY argument position (`walkCallArgs` / `walkNewArgs`): the
+    //     onward callee's own admission is not consulted, so the call-bounded
+    //     relaxations the caller-side walks make (#1430 / #2115c / #4350,
+    //     whose "a field store retains" premise does not hold for an array —
+    //     issue #10754) cannot leak into this verdict;
+    //   * a member reached THROUGH the formal (`xs.M(..)`, `xs.P`) whose
+    //     result is not `()` or a non-`Object` primitive (a view, an
+    //     enumerator or an element of the formal's element type may alias the
+    //     backing), and every EXTENSION member (§26.7: its `this` is the
+    //     formal itself);
+    //   * a reference `as` and a `??` over the formal (the result IS the
+    //     formal, §17.4 / §7.7), which inherit their parent position;
+    //   * an expression kind the walker has no arm for (a binding atom, a
+    //     marked transfer), which the caller-side walks skip.
+    // Off for every other walk, so their verdicts are bit-identical.
+    bool calleeFormalWalk = false;
+    // The target reads the callee-formal walk saw. A verdict that saw NONE
+    // proves nothing about the body (the symbol may not be the one the
+    // body's identifiers resolve to), so `arrayFormalStaysInCall` reads it
+    // as an escape.
+    int calleeFormalReads = 0;
     // fix #9362 / §28.7 / §28.9 / §28.11 (v0.359): OPT-IN predicate —
     // "is this expression a FRESH collection producer for THIS local?" — supplied
     // by the OWNER of the walk (the Emitter, which owns the fresh-producer
@@ -43490,10 +43517,148 @@ struct StringEscapeWalker {
     // safe pre-fix behavior, leak-over-UAF). The shared dict-materializer
     // (#1028), grouping (#1930), and borrowing-Array (#1003) walks also run in
     // mode=false and keep their conservative ESCAPE here for the same reason.
+    // fix #10452 (§28.3 / §28.3.4 / §26.7, v0.363): the callee-formal walk's
+    // reading of a member reached THROUGH the formal (`access` is the member
+    // access, `resultTy` the type of the whole read or call). It KEEPS the
+    // formal — the walk's escape — when the member is an EXTENSION member
+    // (§26.7: its `this` is the formal itself, and the sema gap #7823 /
+    // #7968 lets that body store it) or when its result could carry the
+    // backing out: anything but `()` and a non-`Object` primitive (a
+    // `string` owns a reference of its own, §22.2 / §28.9). A view, an
+    // enumerator, an element of the formal's element type: all escapes.
+    bool calleeFormalMemberKeeps(const ast::Expr* access,
+                                 const sema::TypeRef* resultTy) {
+        const ast::Expr* tgt = nullptr;
+        if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(access))
+            tgt = ma->target.get();
+        else if (auto* nm = dynamic_cast<const ast::NullCondMemberExpr*>(access))
+            tgt = nm->target.get();
+        while (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(tgt))
+            tgt = pb->operand.get();
+        if (!tgt || !isTargetIdent(tgt)) return false;
+        sema::Symbol* sym = ctx.exprSymbol(*access);
+        if (auto* m = dynamic_cast<sema::MethodSymbol*>(sym))
+            if (m->extensionDecl) return true;
+        if (auto* p = dynamic_cast<sema::PropertySymbol*>(sym))
+            if (!p->parent) return true;  // an extension property (§26.3)
+        if (!resultTy) return true;
+        if (resultTy->kind == sema::TypeRef::Kind::Unit) return false;
+        return !(resultTy->kind == sema::TypeRef::Kind::Primitive &&
+                 resultTy->primitive != sema::PrimitiveType::None &&
+                 resultTy->primitive != sema::PrimitiveType::Object);
+    }
+    // The member access a call's check already decided (so the access arm
+    // below does not re-read it at the access's own, function-shaped type).
+    const ast::Expr* calleeFormalDecidedCallee = nullptr;
+    // fix #10452: the callee-formal walk's escapes that the shared arms read
+    // as borrows (see `calleeFormalWalk`). True = the formal may be kept.
+    bool calleeFormalShapeKeeps(const ast::Expr* e, bool safeRead) {
+        auto peel = [](const ast::Expr* x) {
+            while (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(x))
+                x = pb->operand.get();
+            return x;
+        };
+        if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(e)) {
+            if (isTargetIdent(id)) ++calleeFormalReads;
+            return false;
+        }
+        if (auto* c = dynamic_cast<const ast::CallExpr*>(e)) {
+            if (calleeFormalMemberKeeps(c->callee.get(), ctx.exprType(*c)))
+                return true;
+            calleeFormalDecidedCallee = c->callee.get();
+            return false;
+        }
+        if (auto* c = dynamic_cast<const ast::NullCondCallExpr*>(e)) {
+            if (calleeFormalMemberKeeps(c->callee.get(), ctx.exprType(*c)))
+                return true;
+            calleeFormalDecidedCallee = c->callee.get();
+            return false;
+        }
+        if (dynamic_cast<const ast::MemberAccessExpr*>(e) ||
+            dynamic_cast<const ast::NullCondMemberExpr*>(e))
+            return e != calleeFormalDecidedCallee &&
+                   calleeFormalMemberKeeps(e, ctx.exprType(*e));
+        // An element read through the formal (`xs[i]`) is read at its
+        // result's type exactly as a member is: an element that is not `()`
+        // or a non-`Object` primitive may be one the backing's free releases.
+        if (auto* ix = dynamic_cast<const ast::IndexExpr*>(e)) {
+            if (!isTargetIdent(peel(ix->target.get()))) return false;
+            const sema::TypeRef* rt = ctx.exprType(*ix);
+            return !(rt && (rt->kind == sema::TypeRef::Kind::Unit ||
+                            (rt->kind == sema::TypeRef::Kind::Primitive &&
+                             rt->primitive != sema::PrimitiveType::None &&
+                             rt->primitive != sema::PrimitiveType::Object)));
+        }
+        // A reference `as` (§17.4) and a `??` (§7.7) yield the formal
+        // itself, so they take their parent's position.
+        if (auto* t = dynamic_cast<const ast::TypeTestExpr*>(e))
+            return t->op == "as" && !safeRead &&
+                   isTargetIdent(peel(t->operand.get()));
+        if (auto* b = dynamic_cast<const ast::BinaryExpr*>(e))
+            return b->op == "??" && !safeRead &&
+                   (isTargetIdent(peel(b->left.get())) ||
+                    isTargetIdent(peel(b->right.get())));
+        // The kinds the shared arms do not recurse into.
+        return dynamic_cast<const ast::BindExpr*>(e) != nullptr ||
+               dynamic_cast<const ast::MarkedTransferExpr*>(e) != nullptr;
+    }
+    // fix #10452 (§28.3 / §28.3.4 / §14.1, v0.363): does the GENERIC callee
+    // `ms` provably keep nothing of its plain formal `fi` past the call? The
+    // callee's own body is walked by this walker with the formal as its
+    // target (`targetSym`) in the borrowing-Array mode, under
+    // `calleeFormalWalk`. Refused (the leak direction): an imported callee
+    // (no body here), an interface member, a dispatched body (a `virtual` /
+    // `abstract` member or an `override` that is not `sealed`: the body that
+    // runs is the receiver's, §12.1), an `async` one (its frame holds the
+    // formal past the call's return, §30.1), and a walk that saw no read of
+    // the formal at all (it cannot tell the body's symbol from `ms`'s).
+    // Never nested: a callee-formal walk reads every argument as an escape.
+    bool arrayFormalStaysInCall(const sema::MethodSymbol* ms, std::size_t fi) {
+        if (calleeFormalWalk || !ms || ctx.isImported(ms) ||
+            fi >= ms->params.size())
+            return false;
+        if (ms->parent && ms->parent->kind == ast::TypeDeclKind::Interface)
+            return false;
+        auto* ps = dynamic_cast<const sema::ParameterSymbol*>(ms->params[fi]);
+        // SEAM-ACCESSOR: local-path cast — `ctx.isImported(ms)` returned
+        // early above (an imported callee has no body here: the leak answer).
+        auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl);
+        if (!ps || !ps->modifier.empty() || !md) return false;
+        bool dispatched = false, sealedMod = false;
+        for (auto mod : md->modifiers) {
+            if (mod == "async") return false;
+            if (mod == "virtual" || mod == "override" || mod == "abstract")
+                dispatched = true;
+            if (mod == "sealed") sealedMod = true;
+        }
+        if (dispatched && !sealedMod) return false;
+        StringEscapeWalker w{ctx, nullptr};
+        w.targetSym = ps;
+        w.borrowingArrayMode = true;
+        w.calleeFormalWalk = true;
+        if (md->bodyKind == ast::MethodBodyKind::Expression) {
+            w.expr(md->exprBody.get(), /*safeRead=*/false);
+        } else if (md->bodyKind == ast::MethodBodyKind::Block) {
+            for (auto& s : md->stmts) {
+                w.stmt(s.get());
+                if (w.escaped) break;
+            }
+        } else {
+            return false;
+        }
+        return !w.escaped && w.calleeFormalReads > 0;
+    }
+
     void walkCallArgs(const ast::Expr* callee,
                       const std::vector<ast::CallArgument>& args) {
         const sema::MethodSymbol* ms = nullptr;
         const sema::ExternDeclSymbol* xd = nullptr;
+        // fix #10452: the callee-formal walk reads every argument position
+        // as an ESCAPE (see `calleeFormalWalk`).
+        if (calleeFormalWalk) {
+            for (auto& a : args) expr(a.value.get(), /*safeRead=*/false);
+            return;
+        }
         if (callee) {
             // fix #5275: routed through plainBorrowAnalysisCallee, the ONE
             // spelling of the #1430 admission test — refFormalWriteVerdict
@@ -44102,8 +44267,83 @@ struct StringEscapeWalker {
             if (!ft)
                 if (const ast::Type* dt = sema::formalParamDeclType(*ms, fi))
                     ft = ctx.resolvedType(*dt);
-            return ft && ft->kind == sema::TypeRef::Kind::Primitive &&
-                   ft->primitive == sema::PrimitiveType::String;
+            if (ft && ft->kind == sema::TypeRef::Kind::Primitive &&
+                ft->primitive == sema::PrimitiveType::String)
+                return true;
+            // fix #10452 (§14.1 / §28.3 / §28.9 / §28.11, v0.363): the
+            // borrowing-Array walk — a formal whose DECLARED type is a
+            // BUILTIN COLLECTION (`Array<T>` and the rest of the array-backed
+            // family, stdlib §4.4) at a generic callee whose DECLARED RESULT
+            // cannot alias the argument.
+            //
+            // WHY. §28.3.4's parameter table reads a plain (no-modifier)
+            // parameter as "Borrowed (source: caller)" — the callee borrows
+            // the caller's value and the caller keeps its own — and §14.1
+            // reads a generic method as an ordinary method PER
+            // INSTANTIATION, so the plain parameter of the instantiation is
+            // the same plain parameter the non-generic twin declares. The
+            // genericity must not change the ownership: at `Count<T>(xs:
+            // Array<T>): int` the specialisation's `xs` is a plain
+            // `Array<() -> int>` parameter, and the caller's literal-backed
+            // array keeps its own backing — which the scope-end reclaim
+            // (stdlib §4.4's "the backing storage is released with it by the
+            // compiler-inserted free at the array's owner's release point",
+            // §28.9 / §28.11) then reclaims exactly once.
+            //
+            // The RESULT is what makes the argument call-bounded: §28.3's
+            // *Calls mint for the mint-announcing families* — a scalar
+            // primitive result mints no reference and cannot alias the
+            // argument, and a runtime-managed `string` result owns a +1 of
+            // its own (§22.2 / §28.9) and so cannot alias the argument
+            // without a reference of its own. That is the same argument
+            // #5300 / #9912 / #10130 already state for the bare-type-
+            // parameter, scalar-primitive and runtime-managed-string result
+            // families, and it is why `plainBorrowAnalysisCallee` ALREADY
+            // admits such a callee for this walk; only the FORMAL was
+            // restricted to a concrete `string` (the #9912 gate, whose reason
+            // is a `T` formal's store discipline — a formal declared at a
+            // type parameter, whose disposition depends on the binding). A
+            // COLLECTION formal is not that shape: the callee borrows the
+            // ARRAY (one reference, the caller's) for the call.
+            //
+            // THE BODY GATE (fix-forward, the two REJECT reviews of the first
+            // round). The declared types alone do NOT make the argument
+            // call-bounded: an `Array<T>` carries NO reference count (its
+            // backing is a raw `bz_array_t*` released by `bz_array_free`,
+            // runtime/bezel_runtime.h has no retain for it), so a callee that
+            // STORES the formal (`this.Slot := xs;`) keeps a bare alias of the
+            // backing, and the caller's scope-end free then leaves that field
+            // dangling (MEASURED, the review probes p18 / p39 / p40: a
+            // use-after-free where the base leaked and printed the right
+            // value). So the admission also requires
+            // `arrayFormalStaysInCall`: the callee's OWN body, walked by this
+            // very walker with the formal as its target, proves that nothing
+            // of the formal outlives the call.
+            //
+            // NARROW BY CONSTRUCTION: the admission is read off the formal's
+            // DECLARED type (the template's own text) and the callee's
+            // DECLARED result, so it is instantiation-independent — the
+            // question it answers ("does the callee let this ARRAY outlive
+            // the call?") does not depend on what the call binds the element
+            // type to. A formal declared at a bare type parameter (`xs: T`)
+            // is NOT admitted here: that is the #9912 shape and it keeps its
+            // conservative ESCAPE.
+            //
+            // The conservative direction (a leak, never a use-after-free) is
+            // kept for every callee this does not admit: an IMPORTED one (its
+            // body is never reconstructed — both result predicates answer
+            // false for it), an operator or an extension (refused by
+            // `plainBorrowAnalysisCallee` before this point), and a callee
+            // whose result CAN alias the argument (a record, a choice, a
+            // class, a collection, an `Object`, a bare type parameter).
+            if (borrowingArrayMode && ft &&
+                ft->kind == sema::TypeRef::Kind::Named && !ft->declaration &&
+                common::isArrayBackedCollectionName(ft->headName()) &&
+                (genericMethodReturnsScalarPrimitive(ctx, ms) ||
+                 genericMethodReturnsRuntimeManagedString(ctx, ms)) &&
+                arrayFormalStaysInCall(ms, fi))
+                return true;
+            return false;
         };
         for (size_t i = 0; i < args.size(); ++i) {
             const ast::CallArgument& a = args[i];
@@ -45227,6 +45467,12 @@ struct StringEscapeWalker {
         auto walkAllEscape = [&]() {
             for (auto& a : ne->args) expr(a.value.get(), /*safeRead=*/false);
         };
+        // fix #10452: the callee-formal walk reads every constructor argument
+        // position as an ESCAPE (see `calleeFormalWalk`).
+        if (calleeFormalWalk) {
+            walkAllEscape();
+            return;
+        }
         // #2023: relaxation gated on stringReleaseMode (the #1997 narrowing).
         // fix #4350 (round 2): mirror the same gate for borrowingArrayMode so a
         // plain (no-modifier) constructor parameter at a record target admits a
@@ -45846,6 +46092,12 @@ struct StringEscapeWalker {
         // fix-forward #7558: record, top-down, the lambda reads whose chain
         // reaches a value copy (see `lambdaValueReads`).
         if (lambdaReadLiftArmed()) noteLambdaValueReads(e, /*sawValue=*/false);
+        // fix #10452: the callee-formal walk's own escapes (see
+        // `calleeFormalWalk`). Inert on every other walk.
+        if (calleeFormalWalk && calleeFormalShapeKeeps(e, safeRead)) {
+            escaped = true;
+            return;
+        }
         if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(e)) {
             // FINDING [1]: inside a lambda body, a captured-local read always
             // escapes — the env outlives the scope (safe-read does not apply).
@@ -48341,13 +48593,52 @@ struct StringEscapeWalker {
                 // element type is a value read (see `lambdaValueReads`): the
                 // per-loop enumerator dies with the loop, inside the body, and
                 // each element is a copy.
+                //
+                // fix #10452 (§28.3 / §28.9 / §28.11, v0.363): the same
+                // relaxation for a FUNCTION-typed element (the issue's
+                // `Array<() -> int>` shape), which the value-copy test
+                // excluded only because a function value is not a copy.
+                //
+                // WHY A FUNCTION ELEMENT IS SAFE HERE. The read at this
+                // position is of the ARRAY, and what it produces is the
+                // per-loop enumerator — a compiler temporary that borrows the
+                // backing and frees only its own struct (§28.9 / §28.11: the
+                // array stays the owner of its backing), and that dies with
+                // the loop, INSIDE the lambda body. Nothing at this position
+                // can carry the backing out of the lambda: the enumerator is
+                // not a nameable value, so the lambda cannot return it.
+                //
+                // The loop's ELEMENT binding is a separate reference, and it
+                // is the array's element-slot policy that gives it one of its
+                // own (§28.11: the collection owns a reference of its own on
+                // the element it stores, and the reader of a slot gets its
+                // own), so the element cannot dangle when the array's
+                // scope-end reclaim releases the array's reference. MEASURED
+                // on the base (r30-c1 @ eb8cd0392): a `for var f in fs` over
+                // an `Array<() -> int>` emits `bz_closure_retain` on the
+                // element it binds (`bz_array_ptr_at` + retain), and a program
+                // that RETURNS that binding out of the method is ASan-clean
+                // with the array's reclaim armed.
+                //
+                // WHY NOT A `string` ELEMENT. The #7558 note's own reason: a
+                // read of a string element yields the string the array still
+                // owns, and a later step may BORROW it (`a[1].AsSpan()` is a
+                // span over the element's storage, which the scope-end array
+                // free releases). A closure has no such borrowable storage of
+                // its own: the value is the closure, and a reference to it
+                // (a capture, a method reference over it) takes a reference
+                // of its own. So the string element keeps its conservative
+                // ESCAPE and only the function element is admitted here.
                 if (lambdaReadLiftArmed() && !fs->isAwait) {
                     const auto* src = dynamic_cast<const ast::IdentifierExpr*>(
                         peelForInSourceBang(fs->iterable.get()));
                     const sema::TypeRef* it = ctx.exprType(*fs->iterable);
                     if (src && it && it->kind == sema::TypeRef::Kind::Named &&
                         it->genericArgs.size() == 1 &&
-                        isValueCopyType(it->genericArgs[0]))
+                        (isValueCopyType(it->genericArgs[0]) ||
+                         (it->genericArgs[0]->kind ==
+                              sema::TypeRef::Kind::Function &&
+                          !it->genericArgs[0]->nullable)))
                         lambdaValueReads.insert(src);
                 }
                 expr(fs->iterable.get(), /*safeRead=*/true);
