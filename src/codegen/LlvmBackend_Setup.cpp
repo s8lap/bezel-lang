@@ -71559,10 +71559,40 @@ void Emitter::collectObjectStringReleaseEligible(
                                    : LocalDeclInitView{};
             if (!nlv.init && !nlv.type) {
                 const sema::TypeRef* st = ctx_.exprType(*srcInit);
-                if (!st ||
-                    st->kind != sema::TypeRef::Kind::Primitive ||
-                    st->primitive != sema::PrimitiveType::String)
-                    return;
+                const bool stringSource =
+                    st && st->kind == sema::TypeRef::Kind::Primitive &&
+                    st->primitive == sema::PrimitiveType::String;
+                // fix #10653 (§28.9 / §14.1 / §3.6 rule 2, v0.363): the
+                // TYPE-PARAMETER source twin of the `string`-primitive test
+                // above. Inside a monomorphized generic body the source's
+                // STATIC type is the FORMAL's own declared type (`T`), never
+                // `string` — so at `T = string` the `Object`-typed alias took
+                // NO reference of its own, the CALLER's release of the
+                // argument (the #429 ARGUMENT-PASS release of an unbound `+1`
+                // producer) freed the string, and the alias's later read was a
+                // measured heap-use-after-free (issue #10653).
+                //
+                // §14.1 (v0.363) *Generic declarations* *Instantiation and
+                // its site*: "an instantiation of a generic declaration is the
+                // constructed type or constructed member obtained by
+                // substituting type arguments for its type parameters", and
+                // §3.6's rule 2 evaluates a derived type property per
+                // INSTANTIATION, after the substitution — so at `T = string`
+                // the source IS a `string`, a runtime-managed value (§28.9:
+                // "the type's lifetime is managed by the runtime without user
+                // involvement"), and the alias must hold a reference of its
+                // own exactly as the concrete-string twin does. The ACTIVE
+                // monomorphization binding is what says `string`
+                // (`isTypeParamBoundToString`, the same resolution the
+                // #10202 / #10212 store-side twins read).
+                //
+                // The erased TEMPLATE body is excluded: its `T` is an i32
+                // placeholder, so a retain there would treat an integer as a
+                // string (`emittingGenericTemplateBody_`).
+                const bool typeParamStringSource =
+                    !stringSource && !emittingGenericTemplateBody_ &&
+                    isTypeParamBoundToString(st);
+                if (!stringSource && !typeParamStringSource) return;
                 candidates.push_back(s);
                 objectStringBorrowAll_.insert(static_cast<const void*>(s));
                 return;

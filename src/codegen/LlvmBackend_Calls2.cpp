@@ -30745,6 +30745,22 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
     auto savedValueLikeChoiceStrReleaseEligible =
         valueLikeChoiceStrReleaseEligible_;
     llvm::Function* savedStringReleaseEligibleFn = stringReleaseEligibleFn_;
+    // fix #10653 (§28.9 / §14.1, v0.363): the same save/restore for the
+    // OBJECT-STRING alias state (fix #2900), for the same reason #2807 needed
+    // it for the string sets — this wrapper may run MID-EMISSION of an outer
+    // body (a lazy specialization is built at its first call site), and both
+    // the sets and their fn token are per-function state owned by that outer
+    // body. The specialization recomputes them below (see its comment), so
+    // without the restore the outer body's own `var o: Object := s;` alias
+    // would lose its bind-time retain once emission returned to it — the
+    // leak-direction, but a regression this fix would have introduced.
+    auto savedObjectStringBorrowAll = objectStringBorrowAll_;
+    auto savedObjectStringReleaseEligible = objectStringReleaseEligible_;
+    auto savedObjectStringReassignedLocals = objectStringReassignedLocals_;
+    auto savedObjectStringReassignRetain = objectStringReassignRetain_;
+    auto savedObjectStringLateLocals = objectStringLateLocals_;
+    llvm::Function* savedObjectStringReleaseEligibleFn =
+        objectStringReleaseEligibleFn_;
     // fix #2854 / #422 / §27.5 / §28.9: the same save/restore for the
     // CLOSURE-release eligibility, for the same reason #1483 needed it for
     // the unwind sets and #2807 needed it for the string sets — this wrapper
@@ -31131,8 +31147,45 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
     // method: bindParameters binds each param ONCE, in this entry block, which
     // dominates every assignment in the body.
     if (ci.bodyKind == ast::MethodBodyKind::Block && ci.stmts) {
+        // fix #10653 (§28.9 / §14.1 / §3.6 rule 2, v0.363): the
+        // OBJECT-STRING ALIAS walk (fix #2900) for THIS specialized body,
+        // mirroring the non-specialized method-body prolog
+        // (LlvmBackend_Setup.cpp emitFunctionBody:
+        // `collectObjectStringReleaseEligible(*ci.stmts);` before
+        // `collectStringReleaseEligible(*ci.stmts);` and again after it).
+        //
+        // THE DEFECT (issue #10653, MEASURED on r30-c1 with `bezelc
+        // --sanitize=address`, 200 iterations): inside a GENERIC method, an
+        // `Object`-typed local that aliases a `string` — `var o: Object := x;`
+        // with `x` a formal bound to `string` — took NO reference of its own:
+        // the walk that admits such an alias (fix #2900) never ran for a
+        // specialized body, so `objectStringBorrowAll_` was empty and the
+        // bind-site retain (fix #2900's `emitStringRetain` in lowerLocalDecl)
+        // never fired. The CALLER then released the argument (the #429
+        // ARGUMENT-PASS release of an unbound `+1` producer), the field the
+        // alias was stored into still named the string, and the later read was
+        // a measured heap-use-after-free.
+        //
+        // The walk is a function of the body AST plus the ACTIVE
+        // monomorphization binding (§14.1: an instantiation is the member
+        // obtained by substituting the type arguments, so at `T = string` the
+        // source IS a string — §3.6's rule 2 evaluates the derived type
+        // property per instantiation), which is exactly what the T=string
+        // specialization needs and the erased template must not have (its `T`
+        // is an i32 placeholder).
+        //
+        // The fn token is the same shape as `stringReleaseEligibleFn_` below:
+        // the bind site and the escape walk both read the sets THIS body
+        // computed, so they must belong to the same function.
+        collectObjectStringReleaseEligible(*ci.stmts);
+        objectStringReleaseEligibleFn_ = specFn;
         collectStringReleaseEligible(*ci.stmts);
         stringReleaseEligibleFn_ = specFn;
+        // The alias walk again, with `stringBorrowAll_` (the string walk's
+        // set) in place — the same second pass emitFunctionBody runs, whose
+        // verdicts can only move from escape to release (the walker reads the
+        // set only to RELAX).
+        collectObjectStringReleaseEligible(*ci.stmts);
         // fix #5253: the root lowerScopedBlock below drains the parameter's
         // scope-end release (pendingChainOutDisposals_ is saved/cleared above).
         retainAssignedStringParams(*ci.stmts, ms->params,
@@ -31519,6 +31572,15 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
     valueLikeChoiceStrReleaseEligible_ =
         std::move(savedValueLikeChoiceStrReleaseEligible);
     stringReleaseEligibleFn_ = savedStringReleaseEligibleFn;
+    // fix #10653: restore the outer body's OBJECT-STRING alias state (see the
+    // save).
+    objectStringBorrowAll_ = std::move(savedObjectStringBorrowAll);
+    objectStringReleaseEligible_ = std::move(savedObjectStringReleaseEligible);
+    objectStringReassignedLocals_ =
+        std::move(savedObjectStringReassignedLocals);
+    objectStringReassignRetain_ = std::move(savedObjectStringReassignRetain);
+    objectStringLateLocals_ = std::move(savedObjectStringLateLocals);
+    objectStringReleaseEligibleFn_ = savedObjectStringReleaseEligibleFn;
     // fix #2854: restore the outer body's closure-release state (see the save).
     closureReleaseEligible_ = std::move(savedClosureReleaseEligible);
     closureReleaseEligibleFn_ = savedClosureReleaseEligibleFn;
