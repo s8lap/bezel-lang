@@ -5262,6 +5262,36 @@ static llvm::Function* buildItableSlotAbiBridge(
 }
 
 
+// fix #10816 (§11.2 rule 1, v0.363): per parameter, whether the
+// IMPLEMENTATION DECLARES a nullable value type (`x: int?`) — the only shape
+// buildItableSlotAbiBridge may box. Read from the DECLARATION, never from the
+// substitution, exactly as ensureNullableWideningThunk reads it: a bare `T` at
+// `T := int?` is the §14.1 erasure mismatch, not a §11.2 widening.
+//
+// A free function, for the same reason buildItableSlotAbiBridge is one
+// (LlvmBackend_impl.hpp is included by EVERY codegen translation unit, and
+// this fix must not turn every worktree's build into a full rebuild — lane
+// contract item 20): the Emitter's state it needs is passed in. The
+// "is this a nullable value type" predicate is passed as a callable because
+// `isNullableValueTy` is a private Emitter member.
+static std::vector<bool> itableImplDeclaresNullable(
+        const sema::SemaContext& ctx, const sema::MethodSymbol* impl,
+        const std::function<bool(const sema::TypeRef*)>& isNullableValueTy) {
+    std::vector<bool> out;
+    if (!impl) return out;
+    for (sema::Symbol* p : impl->params) {
+        const sema::TypeRef* pr = nullptr;
+        if (auto* ps = dynamic_cast<sema::ParameterSymbol*>(p))
+            pr = ps->resolvedDeclType
+                     ? ps->resolvedDeclType
+                     : (ps->declType ? ctx.resolvedType(*ps->declType)
+                                     : nullptr);
+        out.push_back(pr && isNullableValueTy(pr));
+    }
+    return out;
+}
+
+
 // fix #10815 (§11.2 rule 1, v0.363): the FUNCTION TYPE an itable slot's
 // constant presents — the shared slot holds either the implementation's own
 // body or the §11.2 widening thunk (which has the INTERFACE's ABI). Null when
@@ -10209,13 +10239,84 @@ llvm::GlobalVariable* Emitter::buildImportedGenericVtable(
                                                       concFnTy->param_end());
                     llvm::Function* specFn =
                         buildSpecializedMethodFn(impl, ci, paramTys);
-                    if (specFn && specFn->getFunctionType() == concFnTy)
-                        itabElems[xi->second] =
+                    if (specFn && specFn->getFunctionType() == concFnTy) {
+                        // fix #10816 (§11.2 rule 1, v0.363): the SAME slot-ABI
+                        // rule as the arm below — the slot's ABI is the
+                        // INTERFACE's obligation ABI, and the re-lowered body
+                        // carries the IMPLEMENTATION's (the tagged
+                        // {i8 hasValue, T} carrier of a §11.2-widened
+                        // parameter). The bridge presents the slot's ABI and
+                        // boxes each widened argument before forwarding.
+                        //
+                        // MEASURED on the base (r30-c1), on the
+                        // layout-moving twin of the issue's repro (the
+                        // exported class carries a field of its type
+                        // parameter, so the instantiation's layout differs
+                        // from the erased template's and this arm runs
+                        // instead): the importing module printed `e2483584`
+                        // where `e22` is correct — the same wrong-bytes read as
+                        // the arm below, and the same fix.
+                        llvm::Constant* slotVal =
                             llvm::cast<llvm::Constant>(specFn);
+                        if (llvm::FunctionType* slotTy = methodFnType(im))
+                            if (llvm::Function* bridge = buildItableSlotAbiBridge(
+                                    llvm_, *module_, builder_, currentFn_,
+                                    slotTy, specFn,
+                                    "bz$nw$impspec$" + mangledTypeName(ts) +
+                                        "$" + std::string(im->name) + "$" +
+                                        std::to_string(xi->second),
+                                    itableImplDeclaresNullable(
+                                        ctx_, impl,
+                                        [this](const sema::TypeRef* t) {
+                                            return isNullableValueTy(t);
+                                        })))
+                                slotVal = llvm::cast<llvm::Constant>(bridge);
+                        itabElems[xi->second] = slotVal;
+                    }
                     continue;
                 }
-                itabElems[xi->second] =
+                // fix #10816 (§11.2 rule 1, v0.363): the slot's ABI is the
+                // INTERFACE's obligation ABI (ensureNullableWideningThunk's
+                // contract) — the ABI every dispatch site types its call
+                // against. An IMPORTED implementation whose parameter WIDENS
+                // the interface's (§11.2 rule 1: "An implementation may
+                // declare a parameter as `T?` where the interface requires
+                // `T`") has the WIDE ABI — the tagged {i8 hasValue, T}
+                // carrier — and installing it verbatim left the slot's ABI
+                // different from the call site's, so the dispatch passed the
+                // NARROW argument where the callee read the carrier: the
+                // implementation ran with the argument read from the WRONG
+                // BYTES (§11.2 rule 1: the implementation "accepts more inputs
+                // than the interface promises to pass" — it must still receive
+                // the caller's VALUE).
+                //
+                // The bridge presents the SLOT's ABI and boxes each widened
+                // argument before forwarding to the imported body — the same
+                // adaptation the same-module twin performs
+                // (buildItableSlotAbiBridge in specializedVtableFor, #10815).
+                // MEASURED on the issue's own two-module repro (the widened
+                // implementation in the EXPORTED module, the dispatch in the
+                // importing one): without it the importing module's
+                // per-instantiation itable held the exported WIDE body and the
+                // dispatch read the caller's argument from the wrong bytes —
+                // `e2494160` instead of `e22`, and a different value per run
+                // under ASan (an undefined read).
+                llvm::Constant* slotVal =
                     llvm::cast<llvm::Constant>(mit->second);
+                if (llvm::FunctionType* slotTy = methodFnType(im))
+                    if (llvm::Function* bridge = buildItableSlotAbiBridge(
+                            llvm_, *module_, builder_, currentFn_, slotTy,
+                            mit->second,
+                            "bz$nw$imp$" + mangledTypeName(ts) + "$" +
+                                std::string(im->name) + "$" +
+                                std::to_string(xi->second),
+                            itableImplDeclaresNullable(
+                                ctx_, impl,
+                                [this](const sema::TypeRef* t) {
+                                    return isNullableValueTy(t);
+                                })))
+                        slotVal = llvm::cast<llvm::Constant>(bridge);
+                itabElems[xi->second] = slotVal;
             }
             // An interface EVENT's slot is left null, deliberately and stated
             // rather than implied. §24 is titled "Events (retired member kind)"
@@ -11340,18 +11441,11 @@ llvm::GlobalVariable* Emitter::specializedVtableFor(const sema::TypeSymbol* ts) 
         // is the §14.1 erasure mismatch, not a §11.2 widening.
         auto implDeclaresNullableParams =
             [this](const sema::MethodSymbol* impl) {
-                std::vector<bool> out;
-                for (sema::Symbol* p : impl->params) {
-                    const sema::TypeRef* pr = nullptr;
-                    if (auto* ps = dynamic_cast<sema::ParameterSymbol*>(p))
-                        pr = ps->resolvedDeclType
-                                 ? ps->resolvedDeclType
-                                 : (ps->declType
-                                        ? ctx_.resolvedType(*ps->declType)
-                                        : nullptr);
-                    out.push_back(pr && isNullableValueTy(pr));
-                }
-                return out;
+                return itableImplDeclaresNullable(
+                    ctx_, impl,
+                    [this](const sema::TypeRef* t) {
+                        return isNullableValueTy(t);
+                    });
             };
         std::vector<const sema::TypeSymbol*> supers;
         collectTypeAndBases(ts, supers);
