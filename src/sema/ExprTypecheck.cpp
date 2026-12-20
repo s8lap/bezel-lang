@@ -2,6 +2,7 @@
 #include "sema/ExprTypecheck_impl.hpp"
 #include "sema/BuiltinInterfaceAncestors.hpp"  // fix #6828: the §26.5 built-in interface table, shared with codegen's cross-module generic gate
 #include "sema/EnumValues.hpp"  // enumDeclaredValues — §10.2/§17.11 (#3044)
+#include "sema/ExtHeadArg.hpp"   // fix #10152: sema::extHeadArgBindsTopLevelParam — §26.4's head argument
 #include "sema/EnumerableElem.hpp"  // fix #9899: userEnumerableElemType — the shared user-IEnumerable element recognizer (§29.2 / §14.1)
 #include "sema/Formattability.hpp"  // fix #8059: namedTypeName / isIntrinsicTemporalOrGuid — the shared stdlib-value-builtin name reader
 #include "sema/GenericParams.hpp"  // fix #3143: the ONE both-sources generic-param walk (§14.1/§12.9/§2.5)
@@ -7876,10 +7877,26 @@ ExprTC::TypeParamIdentity ExprTC::typeParamIdentity(std::string_view name,
         for (std::size_t i = 0; i < args.size(); ++i) {
             const ast::Type* ga = args[i].get();
             if (!ga) continue;
-            if (ga->kind != ast::TypeKind::Named || !ga->name) continue;
-            if (ga->name->parts.size() != 1) continue;
-            if (!ga->genericArgs.empty()) continue;  // a concrete head
-            if (ga->nullable) continue;               // `T?` binds nothing
+            // fix #10152 (§26.4 *Type-parameter binding*, v0.363): a head
+            // argument that spells a KEYWORD/PRIMITIVE type is a CONCRETE
+            // instantiation — "a concrete instantiation is written with
+            // keyword/primitive types, qualified names, or generic
+            // instantiations (`extension IEnumerable<int>`, `extension
+            // IEnumerable<Array<byte>>`), none of which are bare single-segment
+            // identifiers" — and binds NOTHING. The old reading took EVERY
+            // single-part name as a binding, so the head's `int` was read as a
+            // block parameter named `int`, and the extended type's parameter
+            // at that position carried THAT parameter's identity (`p<i>` /
+            // `int`) instead of the `x<i>` token that says "the head binds a
+            // CONCRETE type here". MEASURED on r30-c1 @ 860efdcc8:
+            // `extension Array<int>` is refused on an `Array<string>` receiver
+            // and admitted on an `Array<int>` one — the head's `int` is the
+            // primitive, and the identity must say so.
+            //
+            // The decision is `sema::extHeadArgBindsTopLevelParam` — the ONE
+            // answer, shared with the member-type substitution
+            // (`ExprTC::substituteMemberType`), so the two cannot drift.
+            if (!sema::extHeadArgBindsTopLevelParam(*ga)) continue;
             const std::string_view n = ga->name->parts[0];
             headArgBlockName[i] = n;
             blockPos.emplace(n, static_cast<int>(i));

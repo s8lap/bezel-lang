@@ -16,6 +16,7 @@
                                         // value record (fix #8237; shared with
                                         // codegen's comparator choice)
 #include "sema/EnumValues.hpp"  // enumDeclaresValue — §5.4's checked enum cast (#3044)
+#include "sema/ExtHeadArg.hpp"   // fix #10152: sema::extHeadArgBindsTypeParam — §26.4's head argument
 #include "sema/DeserializeFactory.hpp"  // recognizedDeserializeFactory — stdlib §2.14 factory shape (#2349)
 #include "sema/DictionaryElem.hpp"  // dictionaryEntryElementType — §4.8's `DictionaryEntry<K, V>` element type (#10196)
 #include "sema/Formattability.hpp"  // §2.18/§18.5: the shared format-spec
@@ -47698,6 +47699,87 @@ TypeRef* ExprTC::substituteMemberType(TypeRef* declared,
                                       /*throughInterfaces=*/true, classSubst,
                                       excludeNames))
                 return declared;  // ancestor not reached / unresolvable link
+        }
+    }
+    // fix #10152 (§26.4 *Type-parameter binding*, §14.1, §26.1, v0.363): inside
+    // an extension block, `this` is the block's HEAD INSTANTIATION.
+    //
+    // §26.1 (v0.363): "Inside the block, methods and computed properties are
+    // written as if they were instance members. `this` refers to the receiver."
+    // §26.4 (v0.363): the head names the extended type AT THE BLOCK-LEVEL
+    // PARAMETERS, and "a concrete instantiation is written with keyword/
+    // primitive types, qualified names, or generic instantiations". So under
+    // `extension Pair<K, int>` over `class Pair<K, V>` the receiver `this` is
+    // `Pair<K, int>`: the block's fresh `K` at position 0 and the CONCRETE
+    // `int` at position 1. The extended type's own parameter at position 1
+    // (`V`) IS that `int` — §14.1's substitution, read at the head.
+    //
+    // THE DEFECT (issue #10152, MEASURED on r30-c1 @ 860efdcc8). `this` carries
+    // no exprType (#4238's comment: it is deliberately left untyped), so
+    // `recvTy` is null, `classSubst` stays EMPTY and this function returned the
+    // member's DECLARED type unchanged: the extended type's own parameter
+    // spelling `V`. A bare type parameter converts (§5.1) only to `Object` and
+    // to the bounds its constraints guarantee, so the well-typed body
+    // `public method F(): int => this.b;` was REFUSED with §5.1's
+    // "the returned value has a type that is not implicitly convertible to the
+    // target type" — a FALSE REJECTION of a program §26.4 admits.
+    //
+    // THE FIX. The map this function builds for a CONCRETE receiver is built
+    // here for the head instantiation too: the extended type's parameter at
+    // each CONCRETE head position is replaced by that position's head
+    // argument. Only the CONCRETE positions are touched: at a BINDING position
+    // the extended type's parameter and the block's fresh parameter are ONE
+    // type (§26.4 binds them positionally) and the member-access spelling the
+    // compiler keeps — the EXTENDED type's own name — is already the one the
+    // §14.1 / §26.4 identity machinery (`typeParamIdentity`) reads, so
+    // rewriting it would change a spelling the rest of the machinery (and
+    // #10106 / #10145) is built on.
+    //
+    // The concrete/binding decision is `sema::extHeadArgBindsTypeParam` — the
+    // ONE answer, shared with `typeParamIdentity`'s head reading, so the two
+    // cannot drift (a keyword/primitive head argument is a CONCRETE
+    // instantiation, §26.4, and NOT a parameter named `int`).
+    //
+    // THIS ARM IS STRICTLY NARROWER THAN THE CONCRETE-RECEIVER PATH ABOVE:
+    // that path maps EVERY one of the declaring type's parameters to the
+    // receiver's arguments, this one maps only the CONCRETE head positions,
+    // and it excludes the accessed member's OWN type parameters (`excludeNames`,
+    // the same exclusion the concrete path applies) so a member parameter that
+    // shadows the declaring type's parameter of the same name (§14.1) is not
+    // rewritten here either.
+    if (classSubst.empty() && parent == currentType_ && currentExtension_ &&
+        currentExtension_->decl) {
+        // The receiver must be `this` (or an implicit `this`): a receiver with
+        // a type of its own was substituted by the arms above.
+        const bool thisReceiver =
+            !target ||
+            (dynamic_cast<const ast::IdentifierExpr*>(target) &&
+             static_cast<const ast::IdentifierExpr*>(target)->name == "this");
+        if (thisReceiver) {
+            const auto* ed = dynamic_cast<const ast::ExtensionDecl*>(
+                currentExtension_->decl);
+            if (ed && ed->targetType) {
+                const TypeRef* headTy = ctx_.resolvedType(*ed->targetType);
+                if (headTy && headTy->genericArgs.size() ==
+                                  ed->targetType->genericArgs.size()) {
+                    for (std::size_t i = 0;
+                         i < parent->genericParams.size() &&
+                         i < ed->targetType->genericArgs.size(); ++i) {
+                        const Symbol* gp = parent->genericParams[i];
+                        const ast::Type* ga = ed->targetType->genericArgs[i].get();
+                        if (!gp || !ga) continue;
+                        // A BINDING position: the extended type's parameter and
+                        // the block's fresh parameter are one type here — leave
+                        // the spelling alone.
+                        if (sema::extHeadArgBindsTypeParam(*ga)) continue;
+                        if (excludeNames && excludeNames->count(gp->name))
+                            continue;
+                        TypeRef* arg = headTy->genericArgs[i];
+                        if (!arg || arg->kind == TypeRef::Kind::Error) continue;
+                        classSubst[gp->name] = arg;
+                    }
+                }
+            }
         }
     }
     if (classSubst.empty()) return declared;
