@@ -3391,6 +3391,26 @@ private:
         // borrowing collection or value elements — only the backing is freed).
         bool collection = false;
         llvm::Value* collectionElemDisposer = nullptr;
+        // fix #10123 (stdlib §4.9 / §28.11 / §28.5, v0.363): an OWNING
+        // collection whose ELEMENTS are §4.9 `DrainedEntry<K, V>` STRUCTS.
+        //
+        // The entry is a CLASS that OWNS its `V` (stdlib §4.9's `public owned
+        // Value: V;`), so §28.11's element-slot policy makes the collection
+        // OWN every entry — but the entry is LOWERED as the by-value `{K, V}`
+        // struct, so the array's slot is 16 bytes wide and `bz_array_free`'s
+        // per-element walk (a STRIDE-8 offset) addresses neither field. The
+        // collection's free therefore runs the entry walk itself, at the
+        // element's own stride, with each element's ADDRESS.
+        //
+        // The entry's own protocol (the owned `V` at field[1], the key at
+        // field[0]) travels in the `drainedEntryKeyType` /
+        // `drainedEntryValType` / `drainedEntryKeyIsString` fields above —
+        // the SAME fields the entry-as-a-slot discharge reads, so the two
+        // cannot drift.
+        bool collectionDrainedEntries = false;
+        // The element STRIDE in bytes — the size of ONE `{K, V}` slot in the
+        // array's data buffer (the layout's alloc size).
+        int64_t collectionDrainedEntryStride = 0;
         // fix #2630 / §28.5/§28.11 / stdlib §4.3: a `using var` typed by an
         // erased-interface list (IReadOnlyList<T>/IList<T>) has a DYNAMIC backing
         // — could be borrowing Array<T> (no disposer) or owning OwningArray<T>
@@ -30820,6 +30840,17 @@ private:
     // isOwnedChoiceFieldLvalue so the store path and the disposal path cannot
     // drift apart.
     const sema::TypeRef* owningChoiceFieldType(const sema::FieldSymbol* fs);
+    // fix #10123 (stdlib §4.9, §28.5, v0.363): `ownedDrainedEntryFieldType` —
+    // the resolved §4.9 `DrainedEntry<K, V>` type of an `owned` field of that
+    // type, or null when the field is not one.
+    //
+    // The entry is a CLASS that OWNS its `V` (stdlib §4.9's `public owned
+    // Value: V;`), so an `owned` field of that type carries the §28.5
+    // owned-field cascade. It is LOWERED as the by-value `{K, V}` struct, so
+    // it has no user TypeDecl and every declaration-shaped field test rejects
+    // it — the field was SILENTLY SKIPPED by the cascade and its `V` leaked.
+    const sema::TypeRef* ownedDrainedEntryFieldType(
+        const sema::FieldSymbol* fs);
 
     // §28.7 / §15.3 (#1385): drop-on-overwrite for a WHOLE-VALUE reassignment
     // of a move-only OWNING inline-array local or field (`[N owned]T` /
@@ -33736,6 +33767,70 @@ private:
                                            llvm::Type* elemTy,
                                            llvm::Value* newVal,
                                            bool ownedAtStore = false);
+    // fix #10123 (stdlib §4.9, §28.5, v0.363): `makeDrainedEntryDisposal` —
+    // fill a `Disposal` with the §4.9 `DrainedEntry<K, V>` entry's OWNED
+    // discharge protocol (dispose the owned `V` at field[1], release the key
+    // at field[0] when K is `string`).
+    //
+    // The entry is a CLASS (stdlib §4.9) that OWNS its `V`, but it is LOWERED
+    // as the by-value `{K, V}` STRUCT, so every DECLARATION-shaped discharge
+    // mechanism (an owned parameter, an owned field, an owning collection's
+    // element, a moved local) must be told about the struct protocol
+    // explicitly — this helper is the ONE place that fills the four fields
+    // the `drainedEntry` arm of `emitDisposals` reads
+    // (`drainedEntryKeyType` / `drainedEntryValType` /
+    // `drainedEntryKeyIsString` / `drainedEntryValDisposer`), so the sites
+    // cannot disagree about the entry's shape.
+    //
+    // Returns false when `entryTy` is not the §4.9 entry class (the caller
+    // then registers nothing). The caller owns the SLOT: this helper only
+    // fills the protocol fields.
+    bool makeDrainedEntryDisposal(Disposal& d,
+                                   const sema::TypeRef* entryTy);
+    // fix #10123 (stdlib §4.9 / §28.11, v0.363):
+    // `markDrainedEntryElementCollection` — is `elemTy` the §4.9
+    // `DrainedEntry<K, V>` type, and if so (and the collection is an OWNING
+    // one) fill the collection `Disposal`'s entry-walk fields: the element
+    // STRIDE and the entry's own protocol (the `drainedEntryKeyType` /
+    // `drainedEntryValType` / `drainedEntryKeyIsString` triple).
+    //
+    // §28.11's element-slot policy makes an OWNING collection of entries own
+    // every entry (the entry is a CLASS that OWNS its `V` — stdlib §4.9's
+    // `public owned Value: V;`), but the entry is LOWERED as the by-value
+    // `{K, V}` struct, so `bz_array_free`'s per-element walk (a STRIDE-8
+    // offset) addresses neither field. The collection's free therefore runs
+    // the entry walk itself.
+    //
+    // Returns false (and fills nothing) for any other element type.
+    bool markDrainedEntryElementCollection(Disposal& d,
+                                            const sema::TypeRef* elemTy,
+                                            bool owningFamily);
+    // fix #10123 (stdlib §4.9 / §28.5, v0.363): `emitDrainedEntryDischarge` —
+    // emit the §4.9 `DrainedEntry<K, V>` entry's OWNED discharge for a slot
+    // that holds the entry's `{K, V}` struct: dispose the owned `V` at
+    // field[1] and release the key at field[0] when K is `string`.
+    //
+    // `slotAddr` is a POINTER to the entry struct — an alloca (a local, an
+    // owned parameter) or a FIELD's address inside an object. It is the ONE
+    // emitter of the protocol, so the scope-end path and the owned-field
+    // cascade cannot drift from each other.
+    void emitDrainedEntryDischarge(llvm::Value* slotAddr, llvm::Type* kTy,
+                                    llvm::Type* vTy, bool keyIsString);
+    // fix #10123 (stdlib §4.9 / §28.11 / §28.5, v0.363):
+    // `emitDrainedEntryCollectionDischarge` — dispose EVERY element of an
+    // OWNING collection whose elements are §4.9 `DrainedEntry<K, V>` structs.
+    //
+    // The collection's own free walks the slots at a STRIDE-8 offset, which
+    // addresses neither field of a 16-byte `{K, V}` element; this helper
+    // walks them at the element's OWN stride (`stride`), handing each
+    // element's ADDRESS to `emitDrainedEntryDischarge` — the SAME protocol
+    // the entry-as-a-slot discharge runs.
+    //
+    // `arr` is the collection's header pointer (the `bz_array_t*`), `stride`
+    // the element size in bytes.
+    void emitDrainedEntryCollectionDischarge(llvm::Value* arr,
+                                             llvm::Type* kTy, llvm::Type* vTy,
+                                             bool keyIsString, int64_t stride);
 
     // fix #5421 (§28.7 / §28.9, v0.315): drop-on-overwrite for collection locals.
     // When a Dictionary/Array/LinkedList local is reassigned, the displaced value

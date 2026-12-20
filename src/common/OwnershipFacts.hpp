@@ -1305,4 +1305,37 @@ bool owningTaskResultReadOwnsClassResult(
 bool owningTaskResultReadClassifiesOwned(const ast::Expr* e,
                                          const sema::SemaContext& ctx);
 
+// fix #10123 (stdlib §4.9, §28.5, v0.363): the §4.9 `DrainedEntry<K, V>`
+// CLASS.
+//
+// stdlib §4.9 (v0.363), verbatim:
+//
+//     public class DrainedEntry<K, V>: IDisposable where V: class
+//       public constructor(key: K, owned value: V);  // ownership of value transfers in
+//       public readonly property Key: K;             // borrow / value copy of the key
+//       public owned Value: V;                        // owned — DrainedEntry is a class,
+//                                                     //   so it may own its Value field
+//     end DrainedEntry;
+//
+// ⇒ the entry is a CLASS that OWNS its `V` (stdlib §4.9's `public owned
+// Value: V;` — §28.5's owned-field cascade). It is LOWERED as the by-value
+// `{K, V}` struct (LlvmBackend_Layout.cpp's `DrainedEntry` branch), so it
+// carries NO user TypeDecl — and every DECLARATION-shaped class test rejects
+// it. That is why the four declaration-shaped discharge mechanisms (an owned
+// PARAMETER, an owned FIELD, an owning collection's ELEMENT, a moved LOCAL)
+// all miss it and the entry's owned `V` leaks.
+//
+// This predicate is the ONE place that answers "is this type the §4.9 entry
+// class?", so the ownership pass's classification and the four discharge sites
+// cannot disagree about it (the #1414 "one fact, one home" rule).
+//
+// The written-vs-synthetic carve-out is the one every other DrainedEntry site
+// makes: a USER class named `DrainedEntry` keeps its declaration and is
+// excluded. The ARITY gate (`genericArgs.size() >= 2`) is the stdlib §4.9
+// `DrainedEntry<K, V>` shape.
+//
+// The `V: class` constraint is a STDLIB-level constraint (sema enforces it at
+// the instantiation), so this predicate does not re-derive it.
+bool isDrainedEntryClassType(const sema::TypeRef* t);
+
 }  // namespace bezel::common

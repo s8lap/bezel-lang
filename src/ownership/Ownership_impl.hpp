@@ -7432,6 +7432,24 @@ private:
                                              bool fromLambdaBody) const;
     std::unordered_set<const sema::Symbol*> lambdaCapturedSyms_;
 
+    // fix #10123 (§28.3 / §28.9, v0.363): EVERY local captured by ANY lambda
+    // in this method — the accumulation of `lambdaCapturedSyms_` across the
+    // per-lambda pre-pass windows (`applyUsingVarBorrowPinInLambdas`).
+    //
+    // WHY A SEPARATE SET. `lambdaCapturedSyms_` is saved/restored per lambda
+    // (it names the CURRENT lambda's captures), so it is empty again by the
+    // time the method body's dataflow runs. This set is never restored: it
+    // accumulates, so the method-level classification can ask "is this local
+    // captured by a closure?" — the question the §4.9 `DrainedEntry`'s
+    // capture shape needs (see `handleLocalDecl`'s `move`-of-entry gate).
+    //
+    // CONSERVATIVE BY CONSTRUCTION: a capture by a NON-escaping closure also
+    // lands here. That is deliberate — the gate's purpose is to DECLINE a
+    // classification, never to grant one, so a missed escape can only cost
+    // the base behaviour (a leak the base already had), never a double
+    // discharge.
+    std::unordered_set<const sema::Symbol*> capturedByAnyLambda_;
+
     // §28.8: report the owned-sink violation for `argValue` (at `loc`) when
     // `ownedArgSourceIsBorrow` holds. Returns true when it reported (the
     // caller then skips the bogus `markMovedByName` that would silently treat

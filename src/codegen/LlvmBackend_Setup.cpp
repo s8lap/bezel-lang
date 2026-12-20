@@ -28858,6 +28858,21 @@ void Emitter::registerUsingDisposal(const ast::LocalDecl* ld) {
                     (!collTy->genericArgs.empty()) ? collTy->genericArgs[0] : nullptr;
                 ElementPolicy cp = elementPolicyFor(collEl, collIsOwning);
                 d.collectionElemDisposer = cp.disposerThunk;
+                // fix #10123 (stdlib §4.9 / §28.11 / §28.5, v0.363): an
+                // OWNING collection whose ELEMENTS are §4.9
+                // `DrainedEntry<K, V>` structs owns every entry (§28.11's
+                // element-slot policy: a "class / interface type" element in
+                // the OWNING family is an OWNED slot), and the entry OWNS its
+                // `V` (stdlib §4.9's `public owned Value: V;`).
+                //
+                // The entry is LOWERED as the by-value `{K, V}` struct — no
+                // user TypeDecl, hence no vtable — so `elementPolicyFor`
+                // classifies it as a VALUE row (a null disposer thunk) and
+                // `bz_array_free`'s per-element walk (a STRIDE-8 offset)
+                // addresses neither field of a 16-byte element. The entries'
+                // owned `V`s leaked. The collection's free therefore runs the
+                // entry walk itself, at the element's own stride.
+                markDrainedEntryElementCollection(d, collEl, collIsOwning);
                 // #429 / §4.6 / §28.9: a borrowing Array/Stack/Queue<string>
                 // co-owns a +1 per element — use the string-release thunk.
                 // Mutually exclusive with the class-disposer above.
@@ -32557,6 +32572,47 @@ void Emitter::registerUnwindOwnedParam(sema::Symbol* psym,
     // twin is widened identically, so a generic parameter bound to a built-in
     // exception is admitted too.
     const sema::TypeRef* resolvedRt = resolveTypeParamRef(rt);
+    // fix #10123 (stdlib §4.9, §28.3, §28.5, v0.363): an `owned` PARAMETER of
+    // the §4.9 `DrainedEntry<K, V>` type.
+    //
+    // The entry is a CLASS that OWNS its `V` (stdlib §4.9's `public owned
+    // Value: V;` — §28.5's owned-field cascade), but it is LOWERED as the
+    // by-value `{K, V}` struct, so it carries no user TypeDecl and
+    // `isClassOrInterfaceRef` below rejects it: the §28.3 auto-drop / unwind
+    // registration was SKIPPED ENTIRELY, and the entry's owned `V` — and the
+    // key's reference — LEAKED at every call. MEASURED on r30-c1 under
+    // ASan/LSan: `Take(move entry)` with `static method Take(owned e:
+    // DrainedEntry<string, R>)` printed no `disp` line and leaked 102 B in 6
+    // allocations; the §28.3 diagnostic this very site prints ("owned
+    // parameter `e` is implicitly disposed at the end of the method") promised
+    // a release that never ran.
+    //
+    // The discharge is the `drainedEntry` protocol (the struct's own
+    // discharge — dispose the owned `V` at field[1], release the key at
+    // field[0]), NOT the class-vtable dispatch, which would read the struct's
+    // first word as a vtable pointer. The protocol's fields are filled by the
+    // ONE helper the other three discharge sites use, so the sites cannot
+    // disagree about the entry's shape.
+    //
+    // The EDGE split mirrors the class arm below exactly: a never-discharged
+    // owner (`autoDropAtScopeEnd`) is disposed at method end on BOTH edges; a
+    // parameter the body discharges on the normal path is discharged here on
+    // the UNWIND edge only (`releaseOnUnwindOnly` — the flag the
+    // `drainedEntry` arm of `emitDisposals` reads), and the walker's
+    // `unwindIneligible_` verdict declines the registration altogether (the
+    // documented residual leak, never a double free). // per §4.9, §28.3,
+    // §28.5, v0.363
+    if (common::isDrainedEntryClassType(resolvedRt) ||
+        common::isDrainedEntryClassType(rt)) {
+        Disposal d{slot, nullptr};
+        if (!makeDrainedEntryDisposal(d, resolvedRt ? resolvedRt : rt)) return;
+        if (!ps->autoDropAtScopeEnd) {
+            if (unwindIneligible_.count(static_cast<const void*>(psym))) return;
+            d.releaseOnUnwindOnly = true;
+        }
+        disposeStack_.front().push_back(d);
+        return;
+    }
     if (!isClassOrInterfaceRef(rt) && !isClassOrInterfaceRef(resolvedRt) &&
         !isBuiltinExceptionTypeRef(rt) && !isBuiltinExceptionTypeRef(resolvedRt))
         return;
@@ -53110,6 +53166,65 @@ const sema::TypeRef* Emitter::owningChoiceFieldType(
     auto verdict = common::classifyChoiceType(res, ctx_);
     if (!verdict || *verdict != common::ChoiceClassification::Owning)
         return nullptr;
+    return res;
+}
+
+// fix #10123 (stdlib §4.9, §28.5, v0.363): the resolved §4.9
+// `DrainedEntry<K, V>` type of an `owned` field of that type — or null.
+//
+// stdlib §4.9 (v0.363), verbatim:
+//
+//     public class DrainedEntry<K, V>: IDisposable where V: class
+//       public constructor(key: K, owned value: V);
+//       public readonly property Key: K;
+//       public owned Value: V;                        // owned
+//     end DrainedEntry;
+//
+// ⇒ the entry OWNS its `V`, so an `owned` field of that type carries the
+// §28.5 owned-field cascade: the field's HOLDER must dispose the entry, and
+// disposing the entry disposes its `V`.
+//
+// THE DEFECT. The entry is LOWERED as the by-value `{K, V}` struct (no user
+// TypeDecl), so every declaration-shaped field test — `isOwnedReferenceField`
+// and its siblings — rejects it, and the field was SILENTLY SKIPPED by
+// `emitOwnedFieldDisposals`' cascade: the field's `V` was never disposed.
+// MEASURED on r30-c1 under ASan/LSan: `class H { public owned E:
+// DrainedEntry<string, R>; }` — one `H` per drained entry — leaked 67 B in 4
+// allocations and printed no `disp` line.
+//
+// The classification mirrors `owningChoiceFieldType`'s shape: the `owned`
+// modifier comes from the FIELD (`hasOwnedModifier`), and the type from the
+// field's declaration — or from the imported metadata for an IMPORTED field
+// (the `!fs->decl` arm), so both channels are covered.
+const sema::TypeRef* Emitter::ownedDrainedEntryFieldType(
+        const sema::FieldSymbol* fs) {
+    if (!fs) return nullptr;
+    if (fs->posParam) {
+        // A captured `owned` primary-ctor parameter (§22.10) — the same shape
+        // the sibling field classifiers admit.
+        const sema::TypeRef* pt = capturedOwnedPrimaryParamType(fs);
+        if (!pt) return nullptr;
+        const sema::TypeRef* res = resolveTypeParamRef(pt);
+        return common::isDrainedEntryClassType(res) ? res : nullptr;
+    }
+    if (!hasOwnedModifier(fs)) return nullptr;
+    const sema::TypeRef* rt = nullptr;
+    if (!fs->decl) {
+        rt = ctx_.importedMemberType(fs);
+    } else {
+        // SEAM-ACCESSOR: both-sources carry — the `!fs->decl` arm above is the
+        // symbol-side channel for an IMPORTED field (#3671), this the local
+        // half; an AST-only read answers WRONG for every imported field and
+        // would re-open #5440's double-dispose. Mirrors
+        // `isOwnedChoiceFieldLvalue`'s identical pair. // per §4.9, §28.5,
+        // v0.363
+        auto* fd = dynamic_cast<const ast::FieldDecl*>(fs->decl);
+        if (!fd || !fd->type) return nullptr;
+        rt = ctx_.resolvedType(*fd->type);
+    }
+    if (!rt) return nullptr;
+    const sema::TypeRef* res = resolveTypeParamRef(rt);
+    if (!common::isDrainedEntryClassType(res)) return nullptr;
     return res;
 }
 
@@ -82240,6 +82355,14 @@ Emitter::Disposal Emitter::buildCollectionTempDisposal(
     Disposal d{alloca, nullptr};
     d.collection = true;
     d.collectionElemDisposer = elementPolicyFor(el, isOwning).disposerThunk;
+    // fix #10123 (stdlib §4.9 / §28.11 / §28.5, v0.363): an OWNING
+    // collection whose ELEMENTS are §4.9 `DrainedEntry<K, V>` structs owns
+    // every entry, and the entry is LOWERED as the by-value `{K, V}` struct —
+    // so the ordinary element disposer (a VALUE row, no vtable) and
+    // `bz_array_free`'s STRIDE-8 element walk cannot serve it. The
+    // collection's free runs the entry walk itself, at the element's own
+    // stride.
+    markDrainedEntryElementCollection(d, el, isOwning);
     // fix #9064 / §3.6 / §28.11 (v0.359): the ARRAY-backed family takes a +1
     // per string element (the `arrIsStringElem` retain in
     // LlvmBackend_Calls.cpp and the `litIsStrArr` retain in

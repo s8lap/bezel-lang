@@ -1491,6 +1491,19 @@ void Emitter::emitOwnedFieldDisposals(const sema::TypeSymbol* ts) {
         // emitOwningChoiceLocationDisposal so it can resolve the choice's
         // case declarations and per-case payload types under any substitution.
         const sema::TypeRef* owningChoiceRef = nullptr;
+        // fix #10123 (stdlib §4.9, §28.5, v0.363): true for an `owned` field
+        // of the §4.9 `DrainedEntry<K, V>` type. The entry is a CLASS that
+        // OWNS its `V` (stdlib §4.9's `public owned Value: V;`), so the field
+        // carries the §28.5 owned-field cascade — but the entry is LOWERED as
+        // the by-value `{K, V}` struct (no user TypeDecl), so every
+        // declaration-shaped field test rejects it and the cascade SKIPPED it:
+        // the field's `V` leaked. The discharge is the entry's OWN protocol
+        // (`emitDrainedEntryDischarge`), not the class-vtable dispatch, which
+        // would read the struct's first word (the KEY) as a vtable pointer.
+        bool drainedEntryField = false;
+        // The resolved §4.9 entry TypeRef for a `drainedEntryField` field — the
+        // K and V types the entry's protocol needs.
+        const sema::TypeRef* drainedEntryRef = nullptr;
     };
     std::vector<OwnedField> owned;
     for (const sema::Symbol* m : ts->members) {
@@ -1562,6 +1575,19 @@ void Emitter::emitOwnedFieldDisposals(const sema::TypeSymbol* ts) {
             owned.push_back({fs, nullptr});
         } else if (const sema::TypeRef* ct = ownedCollectionFieldType(fs)) {
             owned.push_back({fs, ct});
+        } else if (const sema::TypeRef* de = ownedDrainedEntryFieldType(fs)) {
+            // fix #10123 (stdlib §4.9, §28.5, v0.363): an `owned` field of the
+            // §4.9 `DrainedEntry<K, V>` type. The entry OWNS its `V`
+            // (stdlib §4.9's `public owned Value: V;`), so the field's holder
+            // must dispose the entry — §28.5's owned-field cascade. The entry
+            // is LOWERED as the by-value `{K, V}` struct, so no
+            // declaration-shaped arm above claims it and the cascade SKIPPED
+            // it (the field's `V` leaked). MEASURED on r30-c1 under ASan/LSan:
+            // 67 B in 4 allocations per `H`, and no `disp` line.
+            OwnedField of{fs, nullptr};
+            of.drainedEntryField = true;
+            of.drainedEntryRef = de;
+            owned.push_back(of);
         } else if (isOwnedSubscriptionField(fs)) {
             // §28.5/§24 (#879): an `owned` field of Subscription (or
             // Subscription?) type.  Subscription is a compiler-known opaque
@@ -1703,6 +1729,24 @@ void Emitter::emitOwnedFieldDisposals(const sema::TypeSymbol* ts) {
         llvm::StructType* st = classStruct(ts);
         unsigned idx = fieldIndex_[it->fs];
         llvm::Value* addr = builder_.CreateStructGEP(st, currentThis_, idx);
+        // fix #10123 (stdlib §4.9, §28.5, v0.363): an `owned` field of the
+        // §4.9 `DrainedEntry<K, V>` type holds the entry's `{K, V}` STRUCT —
+        // the class-pointer load below would read the field's FIRST WORD (the
+        // key) as an object pointer and dispatch on it, so the entry's OWN
+        // protocol runs here instead (§28.5's owned-field cascade: the holder
+        // disposes the entry, the entry disposes its `V`).
+        if (it->drainedEntryField) {
+            // The SLOT is the field's address (not an alloca), so the shared
+            // helper is used for its PROTOCOL FIELDS only — the entry's K and V
+            // types and the key classification — and the discharge is emitted
+            // against the field's own address.
+            Disposal proto{nullptr, nullptr};
+            if (makeDrainedEntryDisposal(proto, it->drainedEntryRef))
+                emitDrainedEntryDischarge(addr, proto.drainedEntryKeyType,
+                                           proto.drainedEntryValType,
+                                           proto.drainedEntryKeyIsString);
+            continue;
+        }
         llvm::Value* val = builder_.CreateLoad(ptrTy(), addr);
         // #362 / stdlib §4.5: an owned collection field frees its backing and
         // cascades disposal into its class elements (for an owning collection).
@@ -9926,6 +9970,262 @@ bool Emitter::isDrainedEntryOwnedProducer(const ast::Expr* e,
 }
 
 
+// fix #10123 (stdlib §4.9, §28.5, v0.363): the §4.9 `DrainedEntry<K, V>`
+// entry's OWNED-discharge protocol, as a `Disposal` — see the declaration in
+// LlvmBackend_impl.hpp.
+//
+// stdlib §4.9 (v0.363), verbatim:
+//
+//     public class DrainedEntry<K, V>: IDisposable where V: class
+//       public constructor(key: K, owned value: V);  // ownership of value transfers in
+//       public readonly property Key: K;             // borrow / value copy of the key
+//       public owned Value: V;                        // owned — DrainedEntry is a class,
+//                                                     //   so it may own its Value field
+//     end DrainedEntry;
+//
+// ⇒ the entry OWNS its `V` (stdlib §4.9's `public owned Value: V;` — §28.5's
+// owned-field cascade) and — at K = string — holds a reference of its own on
+// the key (§28.9: the runtime manages a `string` by reference counting).
+//
+// THE REPRESENTATION. The entry is LOWERED as the by-value `{K, V}` STRUCT
+// (LlvmBackend_Layout.cpp's `DrainedEntry` branch), so it has NO user TypeDecl
+// and every DECLARATION-shaped discharge mechanism (an owned parameter, an
+// owned field, an owning collection's element, a moved local) misses it. The
+// discharge is therefore NOT a vtable dispatch: it is the `drainedEntry` arm
+// of `emitDisposals`, which disposes the owned `V` at field[1] and releases
+// the key at field[0]. This helper fills the four fields that arm reads, so
+// every site registers the SAME protocol and none can drift from it.
+//
+// The KEY is classified from the RESOLVED key (§14.1) — the same derivation
+// `registerUsingDisposal` and the drain-loop variable's own registration
+// perform, so the release cannot disagree with the mint.
+bool Emitter::makeDrainedEntryDisposal(Disposal& d,
+                                        const sema::TypeRef* entryTy) {
+    if (!entryTy) return false;
+    const sema::TypeRef* rt = resolveTypeParamRef(entryTy);
+    if (!rt || rt->kind != sema::TypeRef::Kind::Named) return false;
+    // The written-vs-synthetic carve-out every other DrainedEntry site makes
+    // (a USER class named `DrainedEntry` keeps its declaration and is
+    // excluded).
+    if (!common::isDrainedEntryClassType(rt)) return false;
+    const sema::TypeRef* kTy = rt->genericArgs[0];
+    const sema::TypeRef* vTy = rt->genericArgs[1];
+    if (!kTy || !vTy) return false;
+    llvm::Type* kLlvm = lowerTypeRef(kTy);
+    llvm::Type* vLlvm = lowerTypeRef(vTy);
+    if (!kLlvm || !vLlvm) return false;
+    d.drainedEntry = true;
+    const sema::TypeRef* kCls = resolveTypeParamRef(kTy);
+    d.drainedEntryKeyIsString =
+        kCls && kCls->kind == sema::TypeRef::Kind::Primitive &&
+        kCls->primitive == sema::PrimitiveType::String;
+    d.drainedEntryKeyType = kLlvm;
+    d.drainedEntryValType = vLlvm;
+    // The VALUE disposer thunk (for an owning class V) — the same derivation
+    // the drain-loop variable's own registration makes. Null for a builtin's
+    // own release path (the `drainedEntry` arm falls back to the dynamic
+    // dispatch).
+    d.drainedEntryValDisposer = elementPolicyFor(vTy, /*owning=*/true)
+                                     .disposerThunk;
+    return true;
+}
+
+
+// fix #10123 (stdlib §4.9, §28.5, v0.363): the §4.9 `DrainedEntry<K, V>`
+// entry's OWNED-discharge protocol, emitted for a slot that holds the entry's
+// `{K, V}` struct — see the declaration in LlvmBackend_impl.hpp.
+//
+// THE PROTOCOL (stdlib §4.9's `public owned Value: V;` — §28.5's owned-field
+// cascade):
+//
+//   1. dispose the owned `V` at field[1] (a class instance — the dynamic
+//      vtable dispatch `emitDisposeAndReclaim` performs — and free it);
+//   2. release the key at field[0] when K is `string` (§28.9: the runtime
+//      manages a `string` by reference counting, and the drain runtime
+//      transferred its reference to the entry).
+//
+// `slotAddr` is a POINTER to the entry struct — an alloca (a local, a
+// parameter) or a field's address inside an object. Both fields are NULLed
+// after their release, so the protocol is idempotent: a scope whose disposal
+// pass runs twice on one path (the §28.3 unwind edge beside the normal one)
+// releases each exactly once.
+//
+// The `V must be a pointer` guard: stdlib §4.9's `where V: class` makes it a
+// class in well-formed code; the guard keeps an ill-formed program from
+// crashing the compiler.
+void Emitter::emitDrainedEntryDischarge(llvm::Value* slotAddr,
+                                         llvm::Type* kTy, llvm::Type* vTy,
+                                         bool keyIsString) {
+    if (!slotAddr || !kTy || !vTy) return;
+    llvm::StructType* entStTy = llvm::StructType::get(llvm_, {kTy, vTy});
+    // Step 1: dispose the owned V class value (field[1]).
+    if (vTy->isPointerTy()) {
+        llvm::Value* valFldPtr =
+            builder_.CreateStructGEP(entStTy, slotAddr, 1, "de.val.ptr");
+        llvm::Value* valPtr =
+            builder_.CreateLoad(ptrTy(), valFldPtr, "de.val");
+        llvm::Value* isNullVal = builder_.CreateICmpEQ(
+            valPtr, llvm::ConstantPointerNull::get(ptrTy()));
+        auto* dispBB = llvm::BasicBlock::Create(
+            llvm_, "de.dispose", currentFn_);
+        auto* afterValBB = llvm::BasicBlock::Create(
+            llvm_, "de.after_val", currentFn_);
+        builder_.CreateCondBr(isNullVal, afterValBB, dispBB);
+        builder_.SetInsertPoint(dispBB);
+        // Dispose via dynamic dispatch (emitDisposeAndReclaim handles
+        // the vtable call + bz_free; dynamic dispatch is correct for
+        // both user and builtin V class types).
+        emitDisposeAndReclaim(valPtr);
+        builder_.CreateStore(
+            llvm::ConstantPointerNull::get(ptrTy()), valFldPtr);
+        builder_.CreateBr(afterValBB);
+        builder_.SetInsertPoint(afterValBB);
+    }
+    // Step 2: if K is string, release the owned key string.
+    if (keyIsString) {
+        llvm::Value* keyFldPtr =
+            builder_.CreateStructGEP(entStTy, slotAddr, 0, "de.key.ptr");
+        llvm::Value* keyPtr =
+            builder_.CreateLoad(ptrTy(), keyFldPtr, "de.key");
+        emitStringRelease(keyPtr);
+        builder_.CreateStore(
+            llvm::ConstantPointerNull::get(ptrTy()), keyFldPtr);
+    }
+}
+
+
+// fix #10123 (stdlib §4.9 / §28.11, v0.363):
+// `markDrainedEntryElementCollection` — the OWNING collection whose ELEMENTS
+// are §4.9 `DrainedEntry<K, V>` structs.
+//
+// WHY A COLLECTION OF ENTRIES IS A DISPOSAL SITE. stdlib §4.9 declares the
+// entry a CLASS:
+//
+//     public class DrainedEntry<K, V>: IDisposable where V: class
+//       public constructor(key: K, owned value: V);
+//       public readonly property Key: K;
+//       public owned Value: V;                        // owned
+//     end DrainedEntry;
+//
+// ⇒ the entry OWNS its `V` (stdlib §4.9's `public owned Value: V;` — §28.5's
+// owned-field cascade), and §28.11's element-slot policy table puts a
+// "class / interface type" element in the OWNING family as an OWNED slot —
+// so an `OwningArray<DrainedEntry<K, V>>` OWNS every entry and its `Dispose()`
+// "disposes every live element".
+//
+// WHY THE ORDINARY ELEMENT DISPOSER CANNOT SERVE IT. The entry is LOWERED as
+// the by-value `{K, V}` STRUCT (LlvmBackend_Layout.cpp's `DrainedEntry`
+// branch) — it has no user `TypeDecl`, hence no vtable and no heap block — so
+// `elementPolicyFor` classifies it as a VALUE row (a null disposer thunk), and
+// the collection's free (`bz_array_free(arr, disp)`) walks the slots at a
+// STRIDE-8 offset (`((void**)arr->data)[i]`), which addresses NEITHER field of
+// a 16-byte `{K, V}` element. The entries' owned `V`s therefore leaked.
+//
+// THE FIX. The collection's free runs the entry walk itself, at the element's
+// OWN stride, handing each element's ADDRESS to `emitDrainedEntryDischarge` —
+// the SAME protocol the entry-as-a-slot discharge runs (dispose the owned `V`
+// at field[1], release the key at field[0] when K is `string`).
+//
+// THE GATE. Only an OWNING collection owns its elements (§28.11: the
+// borrowing family's column is "borrows"), so a BORROWING
+// `Array<DrainedEntry<K, V>>` is declined here — it must NOT dispose the
+// entries (their real owner does).
+bool Emitter::markDrainedEntryElementCollection(Disposal& d,
+                                                const sema::TypeRef* elemTy,
+                                                bool owningFamily) {
+    if (!owningFamily) return false;
+    if (!elemTy) return false;
+    const sema::TypeRef* rt = resolveTypeParamRef(elemTy);
+    // The written-vs-synthetic carve-out every other DrainedEntry site makes
+    // (a USER class named `DrainedEntry` keeps its declaration and is
+    // excluded) — `common::isDrainedEntryClassType`.
+    if (!common::isDrainedEntryClassType(rt)) return false;
+    const sema::TypeRef* kTy = rt->genericArgs[0];
+    const sema::TypeRef* vTy = rt->genericArgs[1];
+    if (!kTy || !vTy) return false;
+    llvm::Type* kLlvm = lowerTypeRef(kTy);
+    llvm::Type* vLlvm = lowerTypeRef(vTy);
+    if (!kLlvm || !vLlvm) return false;
+    d.collectionDrainedEntries = true;
+    // The entry's own protocol — the SAME fields the entry-as-a-slot
+    // discharge reads, so the two cannot drift.
+    d.drainedEntryKeyType = kLlvm;
+    d.drainedEntryValType = vLlvm;
+    // fix #9050 (F1): classify the RESOLVED key (§14.1) — the same
+    // derivation `registerUsingDisposal` performs.
+    const sema::TypeRef* kCls = resolveTypeParamRef(kTy);
+    d.drainedEntryKeyIsString =
+        kCls && kCls->kind == sema::TypeRef::Kind::Primitive &&
+        kCls->primitive == sema::PrimitiveType::String;
+    // The element STRIDE — the alloc size of the `{K, V}` aggregate, the size
+    // of ONE slot in the array's data buffer. The SAME derivation the
+    // array's allocation uses (`getTypeAllocSize` of the element type), so
+    // the walk and the buffer agree.
+    llvm::StructType* entStTy = llvm::StructType::get(llvm_, {kLlvm, vLlvm});
+    d.collectionDrainedEntryStride =
+        (int64_t)module_->getDataLayout().getTypeAllocSize(entStTy);
+    return d.collectionDrainedEntryStride > 0;
+}
+
+
+// fix #10123 (stdlib §4.9 / §28.11 / §28.5, v0.363):
+// `emitDrainedEntryCollectionDischarge` — dispose EVERY element of an OWNING
+// collection whose elements are §4.9 `DrainedEntry<K, V>` structs.
+//
+// THE WALK. `bz_array_len` gives the live element count; the elements are
+// visited in REVERSE insertion order (§28.11's "disposes every live element"
+// — the same order `bz_array_free`'s own per-element walk uses for the
+// ordered owning families). Each element's ADDRESS comes from
+// `bz_array_ptr_at(arr, i, stride)` — the runtime's own slot-address
+// accessor, at the element's OWN stride.
+//
+// Each element then runs `emitDrainedEntryDischarge` — the ONE emitter of
+// the entry's protocol: dispose the owned `V` at field[1] (dynamic dispatch
+// + reclaim, so §28.2's checked-mode quarantine is honoured), release the key
+// at field[0] when K is `string`, and null both fields so the protocol is
+// idempotent.
+void Emitter::emitDrainedEntryCollectionDischarge(llvm::Value* arr,
+                                                   llvm::Type* kTy,
+                                                   llvm::Type* vTy,
+                                                   bool keyIsString,
+                                                   int64_t stride) {
+    if (!arr || !kTy || !vTy || stride <= 0) return;
+    if (!currentFn_) return;
+    auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+    auto* ptrAtFn = declareC("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
+    llvm::Value* len = builder_.CreateCall(lenFn, {arr}, "de.coll.len");
+    // The reverse walk's start index: `len - 1`. An empty collection walks
+    // zero times (the compare below is false for -1).
+    llvm::Value* i0 = builder_.CreateSub(len, builder_.getInt64(1), "de.coll.i0");
+    llvm::Value* hasAny = builder_.CreateICmpSGE(
+        i0, builder_.getInt64(0), "de.coll.has");
+    auto* preBB = builder_.GetInsertBlock();
+    auto* loopBB = llvm::BasicBlock::Create(llvm_, "de.coll.loop", currentFn_);
+    auto* bodyBB = llvm::BasicBlock::Create(llvm_, "de.coll.body", currentFn_);
+    auto* nextBB = llvm::BasicBlock::Create(llvm_, "de.coll.next", currentFn_);
+    auto* doneBB = llvm::BasicBlock::Create(llvm_, "de.coll.done", currentFn_);
+    builder_.CreateCondBr(hasAny, loopBB, doneBB);
+    builder_.SetInsertPoint(loopBB);
+    llvm::PHINode* idx = builder_.CreatePHI(i64(), 2, "de.coll.i");
+    idx->addIncoming(i0, preBB);
+    builder_.CreateBr(bodyBB);
+    builder_.SetInsertPoint(bodyBB);
+    llvm::Value* slot = builder_.CreateCall(
+        ptrAtFn, {arr, idx, builder_.getInt64(stride)}, "de.coll.slot");
+    // The entry's OWNED discharge, on this element's address.
+    emitDrainedEntryDischarge(slot, kTy, vTy, keyIsString);
+    builder_.CreateBr(nextBB);
+    builder_.SetInsertPoint(nextBB);
+    llvm::Value* iNext = builder_.CreateSub(
+        idx, builder_.getInt64(1), "de.coll.inext");
+    llvm::Value* more = builder_.CreateICmpSGE(
+        iNext, builder_.getInt64(0), "de.coll.more");
+    builder_.CreateCondBr(more, loopBB, doneBB);
+    idx->addIncoming(iNext, nextBB);
+    builder_.SetInsertPoint(doneBB);
+}
+
+
 // fix #10122 (stdlib §4.9, v0.361): register the §4.9 entry's OWNED
 // discharge for the slot that holds it, and queue the §28.3 K8 boundary
 // discharge.
@@ -14223,6 +14523,39 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             auto* contBB = llvm::BasicBlock::Create(llvm_, "coll.cont", currentFn_);
             builder_.CreateCondBr(isNull, contBB, frBB);
             builder_.SetInsertPoint(frBB);
+            // fix #10123 (stdlib §4.9 / §28.11 / §28.5, v0.363): an OWNING
+            // collection whose ELEMENTS are §4.9 `DrainedEntry<K, V>` structs
+            // disposes each entry BEFORE the backing is freed.
+            //
+            // The entry is a CLASS that OWNS its `V` (stdlib §4.9's `public
+            // owned Value: V;`), so §28.11's element-slot policy makes the
+            // collection OWN every entry and its `Dispose()` "disposes every
+            // live element". But the entry is LOWERED as the by-value
+            // `{K, V}` struct, so `bz_array_free`'s per-element walk (a
+            // STRIDE-8 offset) addresses neither field of a 16-byte element —
+            // and `elementPolicyFor` classifies the entry as a VALUE row (no
+            // user TypeDecl, hence no vtable), so there is no element
+            // disposer to walk with. The entries' owned `V`s therefore
+            // leaked.
+            //
+            // The walk runs HERE — before the free — because the free
+            // reclaims the data buffer the entries live in. It hands each
+            // element's ADDRESS to `emitDrainedEntryDischarge`, the SAME
+            // protocol the entry-as-a-slot discharge runs (dispose the owned
+            // `V` at field[1], release the key at field[0] when K is
+            // `string`), so the two cannot drift.
+            //
+            // The walk is at the element's OWN stride
+            // (`collectionDrainedEntryStride`), the reverse of
+            // `bz_array_free`'s own element order (§28.11's "disposes every
+            // live element" — last-inserted first for the ordered owning
+            // families).
+            if (it->collectionDrainedEntries) {
+                emitDrainedEntryCollectionDischarge(
+                    arr, it->drainedEntryKeyType, it->drainedEntryValType,
+                    it->drainedEntryKeyIsString,
+                    it->collectionDrainedEntryStride);
+            }
             // fix #6433 / §28.1 / §28.3 / §28.5 / §28.11 / §8.1 (v0.338): the
             // slot's declared type is a POLYMORPHIC collection-interface head,
             // so the runtime backing is NOT determined by the declared type.
@@ -15318,51 +15651,27 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             // shape did not leak but CRASHED, so the gap is not introduced
             // here.
             if (cellVars_.count(it->slot)) continue;
+            // fix #10123 (stdlib §4.9, §28.3, v0.363): an `owned` PARAMETER of
+            // the §4.9 `DrainedEntry<K, V>` type that the body discharges on
+            // the NORMAL path is discharged here on the UNWIND edge only —
+            // the same `releaseOnUnwindOnly` split the channel / task arms
+            // read (`if (it->releaseOnUnwindOnly && !dropUndischarged)
+            // continue;`). The flag is FALSE for a never-discharged owner
+            // (§28.3's auto-drop), which is disposed on both edges.
+            //
+            // It is `releaseOnUnwindOnly` and NOT `unwindOnly` because the
+            // generic `unwindOnly` arm ABOVE reads the slot as a CLASS pointer
+            // (`boxedStorage` + a `ptr` load + a vtable dispatch) — which is
+            // the wrong shape for the `{K, V}` struct the entry is.
+            if (it->releaseOnUnwindOnly && !dropUndischarged) continue;
             // drainedEntryKeyType / drainedEntryValType carry the LLVM types for
             // fields 0 and 1 of the entry struct (same layout as the alloca in
             // lowerDictDrainFor: { keyLlvm, valLlvm }). They may be null if
             // lowerTypeRef failed at registration time; skip the whole disposal
             // in that case (should not happen in well-formed code).
-            llvm::Type* kTy = it->drainedEntryKeyType;
-            llvm::Type* vTy = it->drainedEntryValType;
-            if (kTy && vTy) {
-                llvm::StructType* entStTy =
-                    llvm::StructType::get(llvm_, {kTy, vTy});
-                // Step 1: dispose the owned V class value (field[1]).
-                // Guard: V must be a pointer type (class). OwningDictionary<K,V>
-                // requires V: class per §4.9, so in well-formed code this always
-                // holds; the guard prevents codegen crashes on ill-formed programs.
-                if (vTy->isPointerTy()) {
-                    llvm::Value* valFldPtr =
-                        builder_.CreateStructGEP(entStTy, it->slot, 1, "de.val.ptr");
-                    llvm::Value* valPtr =
-                        builder_.CreateLoad(ptrTy(), valFldPtr, "de.val");
-                    llvm::Value* isNullVal = builder_.CreateICmpEQ(
-                        valPtr, llvm::ConstantPointerNull::get(ptrTy()));
-                    auto* dispBB = llvm::BasicBlock::Create(
-                        llvm_, "de.dispose", currentFn_);
-                    auto* afterValBB = llvm::BasicBlock::Create(
-                        llvm_, "de.after_val", currentFn_);
-                    builder_.CreateCondBr(isNullVal, afterValBB, dispBB);
-                    builder_.SetInsertPoint(dispBB);
-                    // Dispose via dynamic dispatch (emitDisposeAndReclaim handles
-                    // the vtable call + bz_free; dynamic dispatch is correct for
-                    // both user and builtin V class types).
-                    emitDisposeAndReclaim(valPtr);
-                    builder_.CreateStore(
-                        llvm::ConstantPointerNull::get(ptrTy()), valFldPtr);
-                    builder_.CreateBr(afterValBB);
-                    builder_.SetInsertPoint(afterValBB);
-                }
-                // Step 2: if K is string, release the owned key string.
-                if (it->drainedEntryKeyIsString) {
-                    llvm::Value* keyFldPtr =
-                        builder_.CreateStructGEP(entStTy, it->slot, 0, "de.key.ptr");
-                    llvm::Value* keyPtr =
-                        builder_.CreateLoad(ptrTy(), keyFldPtr, "de.key");
-                    emitStringRelease(keyPtr);
-                }
-            }
+            emitDrainedEntryDischarge(it->slot, it->drainedEntryKeyType,
+                                       it->drainedEntryValType,
+                                       it->drainedEntryKeyIsString);
             continue;
         }
         // §30.15 (#600 phase c): a `using var` ChannelSender<T>. Release via

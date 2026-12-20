@@ -7852,6 +7852,26 @@ OwnershipState MethodOwnership::producerState(const ast::Expr& e) {
                     !opTy->declaration->isValueBuiltin) {
                     return OwnershipState::Owned;
                 }
+                // fix #10123 (stdlib §4.9, §28.3, §28.5, v0.363): the §4.9
+                // `DrainedEntry<K, V>` is a stdlib CLASS that OWNS its `V`
+                // (stdlib §4.9's `public owned Value: V;`), but it is LOWERED
+                // as the by-value `{K, V}` struct, so it has NO user TypeDecl
+                // and the declaration arm above rejects it. A `move` of one
+                // therefore classified Borrowed: the binding that received it
+                // carried no disposal obligation, so it was never disposed at
+                // scope end and the entry's owned `V` (and its key's
+                // reference) LEAKED — MEASURED under ASan/LSan on r30-c1:
+                // `for var entry in d.Drain() do var e := move entry; … end
+                // for;` printed no `disp` line and leaked 102 B in 6
+                // allocations; the chain `var a := move entry; var b := move
+                // a;` leaked the same.
+                //
+                // The classification is the SHARED one (the same predicate the
+                // four discharge sites read), so the ownership pass and the
+                // codegen arms cannot disagree about which transfers own an
+                // entry. // per §4.9, §28.3, §28.5, v0.363, #10123
+                if (common::isDrainedEntryClassType(opTy))
+                    return OwnershipState::Owned;
                 // fix #3709 / #4191 / #4196 (§21.1 / §28.3 "Move semantics for
                 // owned locals" / §28.3 Producers "new T(...) | Owned",
                 // v0.298): the user-declaration arm above requires a user
@@ -10312,6 +10332,43 @@ void MethodOwnership::handleLocalDecl(const ast::LocalDecl& ld,
         // locus where #2071 lived (an unmarked owned bare-id survived as a pre-v0.180
         // adoption in the using-var path only). // per §28.3
         lo.state = producerState(*ld.initializer);
+        // fix #10123 (stdlib §4.9 / §28.3 / §28.9, v0.363): a `move` of the
+        // §4.9 `DrainedEntry<K, V>` into a local that a CLOSURE CAPTURES must
+        // NOT arm that local's scope-end auto-drop.
+        //
+        // THE CAPTURE IS THE #4135 SHAPE. The closure's capture CELL holds the
+        // entry's `{K, V}` struct BY VALUE, and the closure's envdtor
+        // discharges it — the owned `V` disposed through the class dispatch,
+        // the key released (§4.9's own protocol, run on the cell). If the
+        // local ALSO carried the scope-end auto-drop, the SAME `V` would be
+        // disposed twice and the SAME key released twice. MEASURED with the
+        // auto-drop armed: `AddressSanitizer: stack-buffer-overflow` in
+        // `bz$M.C$MakeClosure` on the #4135 repro (`var e := move entry;`
+        // captured by a returned closure) — the local's scope-end release ran
+        // alongside the cell's.
+        //
+        // So the capture DECLINES the Owned classification: the local keeps
+        // the base's Borrowed verdict, and the closure's envdtor stays the
+        // entry's SOLE discharge site. THE GATE IS CONSERVATIVE — it fires
+        // for a capture by ANY lambda, not only an escaping one — so it can
+        // only DECLINE a classification, never grant one: a missed escape
+        // costs the base behaviour (the leak the base already had), never a
+        // double discharge.
+        //
+        // The §4.9 entry is the ONLY type this gate touches: every other
+        // `move` keeps the class/interface verdict `producerState` gave it.
+        // per §4.9, §28.3, §28.9, v0.363, #10123
+        if (lo.state == OwnershipState::Owned &&
+            capturedByAnyLambda_.count(lsym)) {
+            auto* moveUn = dynamic_cast<const ast::UnaryExpr*>(
+                ld.initializer.get());
+            const sema::TypeRef* moveOperandTy =
+                (moveUn && moveUn->op == "move" && moveUn->operand)
+                    ? ctx_.exprType(*moveUn->operand)
+                    : nullptr;
+            if (common::isDrainedEntryClassType(moveOperandTy))
+                lo.state = OwnershipState::Borrowed;
+        }
         // fix #7980 (§28.3 producers row / §15.4, v0.350): a collection LITERAL
         // whose TARGET type is a heap-collection type is an OWNED producer —
         // "Collection literal (`[1, 2, 3]`) targeting a reference type
@@ -16955,6 +17012,11 @@ void MethodOwnership::seedCapturedLocalFromDecl(sema::LocalSymbol* ls) {
     // §28.10 (v0.350): remember it is a CAPTURE, so the adoption rule can
     // tell it from the lambda body's own locals. // per §28.3, §28.10
     lambdaCapturedSyms_.insert(ls);
+    // fix #10123 (§28.3 / §28.9, v0.363): the METHOD-level accumulation of
+    // every captured local — the set the §4.9 `DrainedEntry` capture gate in
+    // `handleLocalDecl` reads. See the member's own comment for why it is a
+    // separate set. // per §28.3, §28.9, v0.363
+    capturedByAnyLambda_.insert(ls);
     LocalOwnership lo;
     lo.obligationOrigin = ld;
     // §28.3 binding-position `owned` marker (`var y := owned x;`) — the

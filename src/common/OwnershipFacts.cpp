@@ -3809,4 +3809,22 @@ bool owningTaskResultReadClassifiesOwned(const ast::Expr* e,
     return owningTaskResultReadOwnsClassResult(e, ctx, TypeParamResolver{});
 }
 
+// fix #10123 (stdlib §4.9, §28.5, v0.363) — see the header declaration.
+//
+// The §4.9 `DrainedEntry<K, V>` is a stdlib CLASS with an OWNED `Value`
+// field, but it is LOWERED as the by-value `{K, V}` struct, so it has no
+// user TypeDecl. The declaration-shaped class tests (the ownership pass's
+// `move` arm, codegen's owned-parameter / owned-field / owning-element
+// arms) therefore never see it — and the entry's owned `V` leaks.
+//
+// The written-vs-synthetic carve-out: a USER class named `DrainedEntry` keeps
+// its declaration and is excluded (the same carve-out every other
+// DrainedEntry site makes). // per §4.9, §28.5, v0.363
+bool isDrainedEntryClassType(const sema::TypeRef* t) {
+    if (!t || t->kind != sema::TypeRef::Kind::Named) return false;
+    if (t->declaration) return false;
+    if (t->headName() != "DrainedEntry") return false;
+    return t->genericArgs.size() >= 2;
+}
+
 }  // namespace bezel::common
