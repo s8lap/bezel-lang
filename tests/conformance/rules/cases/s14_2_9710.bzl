@@ -14,7 +14,7 @@ public class MyList: IList<int>
   public constructor()
     _a := [1, 2, 3];
   end constructor;
-  public property Count: int => _a.Count;
+  public pure property Count: int => _a.Count;
   public property IsReadOnly: bool => false;
   public property [i: int]: int
     get => _a[i];

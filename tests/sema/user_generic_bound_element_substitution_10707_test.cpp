@@ -125,6 +125,16 @@ void assertNoLeak(const JitResult& r) {
 
 }  // namespace
 
+// fix #10792 (§22.15 rule 1 "Checking and dispatch", stdlib §4.1, v0.363):
+// the three `Count` members below are declared `pure` because the head they
+// implement says so — stdlib §4.1 declares `IReadOnlyCollection<T>.Count` as
+// `pure readonly property Count: int;`, and §22.15 rule 1 ("a class member
+// implementing a pure interface member must be declared `pure`; omission is a
+// compile error at the … implementation") makes the pure-ness an OBLIGATION
+// the conforming class discharges. The body is pure either way (`Array<T>.Count`
+// is pure-declared, stdlib §4.4). NOTHING else about these rows changed: the
+// programs, the assertions and the expectations are the #10707 rows' own.
+//
 // ============================================================================
 // Row 1 — the issue's own repro: `MyList<int>` (a USER GENERIC class that
 // declares `IList<T>`) at `where T: IEnumerable<int>`.
@@ -150,7 +160,7 @@ import System;
 public class MyList<T>: IList<T>
   private _a: Array<T>;
   public constructor() _a := []; end constructor;
-  public property Count: int => _a.Count;
+  public pure property Count: int => _a.Count;
   public property IsReadOnly: bool => false;
   public property [i: int]: T
     get => _a[i];
@@ -218,7 +228,7 @@ end IMyList;
 public class MyList<T>: IMyList<T>
   private _a: Array<T>;
   public constructor() _a := []; end constructor;
-  public property Count: int => _a.Count;
+  public pure property Count: int => _a.Count;
   public property IsReadOnly: bool => false;
   public property [i: int]: T
     get => _a[i];
@@ -282,7 +292,7 @@ import System;
 public class MyList<T>: IList<T>
   private _a: Array<T>;
   public constructor() _a := []; end constructor;
-  public property Count: int => _a.Count;
+  public pure property Count: int => _a.Count;
   public property IsReadOnly: bool => false;
   public property [i: int]: T
     get => _a[i];

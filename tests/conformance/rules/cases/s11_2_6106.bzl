@@ -10,7 +10,7 @@
 module Conf;
 
 public class Base
-  public property Count: int => 0;
+  public pure property Count: int => 0;
   public property IsReadOnly: bool => false;
   public property [i: int]: int
     get => 0;

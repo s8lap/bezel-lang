@@ -12,7 +12,7 @@ module Conf;
 
 public class MyList: IList<int>
   private _a: Array<int> := [1, 2, 3];
-  public property Count: int => _a.Count;
+  public pure property Count: int => _a.Count;
   public property IsReadOnly: bool => false;
   public property [i: int]: int
     get => _a[i];

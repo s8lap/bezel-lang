@@ -7330,6 +7330,42 @@ bool Resolver::hasMod(MemberSymbol* m, std::string_view want) {
     return false;
 }
 
+// fix #10792 (§22.15 rule 1 "Checking and dispatch", §22.15 "Properties,
+// indexers, accessors", v0.363): the DECLARED purity of a member's GETTER.
+//
+// "Purity attaches to the getter" — a property's purity is spelled EITHER at
+// the PROPERTY level (`pure property P: T` / `pure readonly property P: T`)
+// OR at the ACCESSOR level (`property P: T { pure get => …; set => …; }`).
+// The two spellings are INDEPENDENT channels: the property-level one rides
+// `MemberSymbol::isPure` (and the modifier list `hasMod` reads), the
+// accessor-level one rides `PropertySymbol::accessorIsPure` (#3618's wire
+// scalar, filled on BOTH sides of the module boundary — locally from
+// `pd->accessors`, and on the wire from `MetaMember::accessorIsPure`).
+//
+// This predicate answers the REQUIREMENT side of §22.15 rule 1 — "a class
+// member implementing a pure interface member must be declared `pure`", and
+// "an `override` of a pure member must itself be declared `pure`": is the
+// DECLARED member pure?
+//
+// The CLASSIFIED form (an auto-property's implicitly pure getter, §22.15
+// "Members classified by rule (synthesized bodies)") is deliberately NOT
+// consulted here: an INTERFACE property declaration parses as
+// `ast::PropertyBodyKind::Auto` (the parser's default for a property with no
+// body), so `isAutoProperty` is TRUE for EVERY interface property — the
+// classified predicate would answer "pure" for every interface property and
+// refuse every implementation of a non-pure one.
+//
+// The IMPLEMENTATION side reads `propertyGetterIsPure` instead (declared OR
+// classified). §22.15 rejects `pure` on an auto-property as REDUNDANT ("the
+// auto-getter is implicitly pure-classified"), so an auto-property
+// implementation has no legal `pure` spelling at all and MUST be admitted —
+// the classified arm is forced by the spec's own spelling rule, not a
+// convenience.
+static bool declaredGetterIsPure(const PropertySymbol* ps) {
+    if (!ps) return false;
+    return memberIsPure(ps) || ps->accessorIsPure;
+}
+
 bool Resolver::baseMemberOverridable(MemberSymbol* m) {
     if (hasMod(m, "virtual") || hasMod(m, "abstract")) return true;
     if (hasMod(m, "override")) return !hasMod(m, "sealed");
@@ -9760,13 +9796,47 @@ void Resolver::checkHidingAndOverride() {
                     // of a pure base member must itself be declared pure.
                     // Rule 2 (strengthening) is permissive — an override
                     // MAY declare pure where the base does not.
-                    if (hasMod(base, "pure") && !hasMod(ms, "pure")) {
-                        ctx_.diagnostics().report(
-                            Severity::Error, ms->declLoc,
-                            std::string("override of pure member `") +
-                            std::string(ms->name) +
-                            "` must be declared `pure` — purity is never "
-                            "dropped down an override chain (\xC2\xA7""22.15)");
+                    //
+                    // fix #10792 (§22.15 rule 1, v0.363): the check read
+                    // the PROPERTY-LEVEL `pure` modifier only (`hasMod`), so
+                    // the ACCESSOR-level spelling — `property P: T { pure get
+                    // => …; }`, the spelling §22.15's "Properties, indexers,
+                    // accessors" gives a read-write block-form property — was
+                    // invisible on BOTH sides: a base whose getter is declared
+                    // `pure get` and an override that drops the purity both
+                    // compiled clean, and the base's `pure get` was not
+                    // recognised as a "pure member" at all.
+                    //
+                    // The base's DECLARED purity is now read through the
+                    // two-channel predicate (`declaredGetterIsPure` for a
+                    // property or indexer, `memberIsPure` for anything else)
+                    // and the override's through the matching one
+                    // (`propertyGetterIsPure`, which also admits an
+                    // auto-property — §22.15 rejects `pure` on an
+                    // auto-property as redundant, so an auto-property
+                    // override has no legal `pure` spelling).
+                    {
+                        bool basePure = false;
+                        bool overridePure = false;
+                        if (const auto* bps =
+                                dynamic_cast<const PropertySymbol*>(base)) {
+                            basePure = declaredGetterIsPure(bps);
+                            const auto* mps =
+                                dynamic_cast<const PropertySymbol*>(ms);
+                            overridePure =
+                                mps ? propertyGetterIsPure(mps) : false;
+                        } else {
+                            basePure = memberIsPure(base);
+                            overridePure = memberIsPure(ms);
+                        }
+                        if (basePure && !overridePure) {
+                            ctx_.diagnostics().report(
+                                Severity::Error, ms->declLoc,
+                                std::string("override of pure member `") +
+                                std::string(ms->name) +
+                                "` must be declared `pure` — purity is never "
+                                "dropped down an override chain (\xC2\xA7""22.15)");
+                        }
                     }
                     // fix #3611 (§22.16 / §12.1, v0.286): "Clauses bind
                     // overrides and implementations ([§12.1], [§11.2]): they
@@ -9967,6 +10037,24 @@ struct BuiltinAbstractSurface {
     // obligation §23.4's accessor rule carries on its own). So a head cannot
     // be OBLIGED by one view and not by the other.
     std::vector<CollectedBuiltinIfaceMember> ifaceMembers;
+    // fix #10792 (§22.15 rule 1, stdlib §4.1, v0.363): the PURE property
+    // obligations the head's closure carries — the DECLARING head and the
+    // member's name, one pair per `pure`-declared member in the closure.
+    //
+    // §22.15 rule 1: "a class member implementing a pure interface member
+    // must be declared `pure`; omission is a compile error at the …
+    // implementation" — so a `pure`-declared built-in member is an
+    // OBLIGATION the conforming class must discharge, exactly as a user
+    // interface's `pure` member is. The head has no user declaration to read
+    // the purity off, so the standard library's own table
+    // (`kBuiltinIfaceMembers`' `isPure` bit) is the authority — the same
+    // authority the member SET itself comes from.
+    //
+    // The DECLARING head is carried (not just the member's name) because the
+    // report names the interface whose member the obligation comes from, and
+    // a head's closure can reach the same member name through more than one
+    // edge.
+    std::vector<std::pair<std::string_view, std::string_view>> pureProperties;
 };
 
 static bool builtinAbstractSurface(std::string_view cls,
@@ -10143,6 +10231,12 @@ static bool builtinInterfaceAbstractSurface(std::string_view iface,
         out.ifaceMembers.push_back(collected);
         if (m->isProperty) {
             out.properties.push_back(m->member);
+            // fix #10792 (§22.15 rule 1, stdlib §4.1, v0.363): the head's
+            // PURE property obligation — the standard library's own table
+            // says this member is declared `pure`, so a class that lists the
+            // head owes a pure implementation of it.
+            if (m->isPure)
+                out.pureProperties.emplace_back(m->iface, m->member);
             continue;
         }
         out.methods.push_back({m->member, m->arity});
@@ -10763,6 +10857,64 @@ void Resolver::checkAbstractImplementations() {
         // the concrete subclass is checked on its own.
         const bool witnessOnly = isAbstract;
 
+        // fix #10792 (§22.15 rule 1 "Checking and dispatch", v0.363): the
+        // shared check for the INTERFACE-IMPLEMENTATION half of "Purity is
+        // never dropped" — "a class member implementing a pure interface
+        // member must be declared `pure`; omission is a compile error at the
+        // override or implementation".
+        //
+        // The rule had a site for the METHOD shape only. The PROPERTY and
+        // INDEXER shapes had NONE: a class implementing `pure readonly
+        // property P: T;` (or `pure readonly property [i: int]: T;`) with a
+        // non-pure member compiled clean, so a call dispatched through the
+        // interface's static type could reach a body that is not a checked
+        // pure body — the exact hole §22.15's own soundness sentence names
+        // ("every dynamic target of the dispatched call is a checked pure
+        // body").
+        //
+        // The REQUIREMENT side is the interface member's DECLARED getter
+        // purity (`declaredGetterIsPure` — the property-level `pure` modifier
+        // OR the accessor-level `pure get`); the IMPLEMENTATION side is the
+        // implementing member's getter purity, DECLARED OR CLASSIFIED
+        // (`propertyGetterIsPure` — an auto-property's getter is classified
+        // pure by §22.15 "Members classified by rule", and §22.15 rejects
+        // `pure` on an auto-property as REDUNDANT, so the classified form is
+        // the only legal spelling there).
+        //
+        // `implIsImported` picks the report's location: an IMPORTED
+        // implementing member has no location in this compilation (#3194's
+        // rule — the same one the §11.2 `owned`-return report below uses), so
+        // the report points at the conforming type's own declaration.
+        auto checkInterfaceGetterPurity =
+            [&](const PropertySymbol* ifaceMember,
+                const PropertySymbol* impl, std::string_view ifaceName,
+                std::string_view memberName, bool isIndexer) {
+                if (witnessOnly) return;  // abstract / `closed`: nothing reported
+                if (!declaredGetterIsPure(ifaceMember)) return;
+                if (propertyGetterIsPure(impl)) return;
+                const bool implIsImported = ctx_.isImported(impl);
+                // An INDEXER has no name to report (§23.4: "An indexer is a
+                // property whose name is replaced by `[parameters]`"), so the
+                // indexer arm names the member shape instead of a name.
+                std::string subject =
+                    isIndexer
+                        ? std::string("the indexer")
+                        : (std::string("property `") + std::string(memberName) +
+                           "`");
+                std::string obligation =
+                    isIndexer
+                        ? std::string("the pure indexer member")
+                        : (std::string("the pure member `") +
+                           std::string(memberName) + "`");
+                ctx_.diagnostics().report(
+                    Severity::Error,
+                    implIsImported ? t->declLoc : impl->declLoc,
+                    subject + " implements " + obligation +
+                    " of interface `" + std::string(ifaceName) +
+                    "` and must be declared `pure` — purity is never dropped "
+                    "across an interface implementation (\xC2\xA7""22.15)");
+            };
+
         std::unordered_set<std::string_view> abstractNames;
         std::unordered_set<std::string_view> concreteNames;
         // R39 / §11.2 + §12.1: also track each abstract/interface method's
@@ -10826,6 +10978,23 @@ void Resolver::checkAbstractImplementations() {
             CollectedBuiltinIfaceMember member;
         };
         std::vector<BuiltinStrictObligation> builtinStrictObligations;
+        // fix #10792 (§22.15 rule 1, stdlib §4.1, v0.363): the BUILT-IN head's
+        // PURE property obligations — the DECLARING head and the member's name
+        // for each `pure`-declared member the head's closure carries
+        // (`IReadOnlyCollection<T>.Count` is the one the standard library
+        // declares `pure`).
+        //
+        // §22.15 rule 1: "a class member implementing a pure interface member
+        // must be declared `pure`; omission is a compile error at the …
+        // implementation" — so the DECLARATION-LESS head's `pure` member is
+        // an obligation exactly as a user interface's is. It is kept apart
+        // from `builtinIfaceObligations` (the completeness obligations) and
+        // from `builtinAbstractPropertyNames` (the name-only completeness
+        // set) because it is a PURITY obligation, checked against the
+        // implementing member's own declaration rather than against the
+        // member's presence.
+        std::vector<std::pair<std::string_view, std::string_view>>
+            builtinPurePropertyObligations;
         // #2186: per-class substitution accumulated during the BFS, looked up
         // when verifying a conformance to substitute the impl-side signature
         // the same way. First-path-wins (a class declares one member set; the
@@ -11450,6 +11619,29 @@ void Resolver::checkAbstractImplementations() {
                             builtinIfaceObligations.push_back(obl);
                         }
                     }
+                    // fix #10792 (§22.15 rule 1, stdlib §4.1, v0.363): the
+                    // head's PURE property obligations — the `pure`-declared
+                    // members the head's closure carries. `IReadOnlyCollection
+                    // <T>.Count` is the one the standard library declares
+                    // `pure` (stdlib §4.1), so a class listing the head owes a
+                    // pure `Count` (§22.15 rule 1). The obligation is
+                    // recorded PER DECLARING HEAD (the pair the surface
+                    // carries), because the report names the interface whose
+                    // member the obligation comes from.
+                    for (const auto& [declaringHead, pn] :
+                         surf.pureProperties) {
+                        bool already = false;
+                        for (const auto& seen : builtinPurePropertyObligations) {
+                            if (seen.first == declaringHead &&
+                                seen.second == pn) {
+                                already = true;
+                                break;
+                            }
+                        }
+                        if (!already)
+                            builtinPurePropertyObligations.emplace_back(
+                                declaringHead, pn);
+                    }
                     // fix #10639 (§12.5 / §14.2 rule 1 / §23.4 / stdlib §4.1
                     // / §4.2, v0.362): the head's INDEXER obligation. An
                     // indexer is anonymous (§23.4), so it has no name for the
@@ -11614,6 +11806,45 @@ void Resolver::checkAbstractImplementations() {
                     "` does not implement inherited abstract member `" +
                     std::string(name) + "` (§12.5)");
             }
+        }
+        // fix #10792 (§22.15 rule 1, stdlib §4.1, v0.363): the BUILT-IN head's
+        // PURE property obligation — "a class member implementing a pure
+        // interface member must be declared `pure`; omission is a compile
+        // error at the … implementation" (§22.15 rule 1).
+        //
+        // `IReadOnlyCollection<T>.Count` is the one member the standard
+        // library declares `pure` on a built-in interface (stdlib §4.1's own
+        // listing: `pure readonly property Count: int;`), and the head has NO
+        // user declaration — so the DECLARATION-LESS path had nothing to read
+        // the obligation from, and a class listing the head implemented the
+        // `Count` with a non-pure property and compiled clean.
+        //
+        // The IMPLEMENTING side is read through `propertyGetterIsPure` — the
+        // DECLARED or CLASSIFIED purity of the implementing property's getter
+        // (an auto-property's getter is classified pure by §22.15 "Members
+        // classified by rule", and §22.15 rejects `pure` on an auto-property
+        // as redundant, so the classified form is the only legal spelling
+        // there). A class that provides the member as a METHOD (the built-in
+        // completeness path's name-only leniency, #10541) is NOT checked: the
+        // head's member is a PROPERTY, and a method of the same name is not
+        // the member the obligation is about.
+        for (const auto& [declaringHead, memberName] :
+             builtinPurePropertyObligations) {
+            if (isEnum) continue;
+            if (witnessOnly) continue;  // abstract / `closed`: nothing reported
+            auto cit = concreteProps.find(memberName);
+            if (cit == concreteProps.end()) continue;  // absent → §12.5's report
+            if (propertyGetterIsPure(cit->second)) continue;
+            const bool implIsImported = ctx_.isImported(cit->second);
+            ctx_.diagnostics().report(
+                Severity::Error,
+                implIsImported ? t->declLoc : cit->second->declLoc,
+                std::string("property `") + std::string(memberName) +
+                "` implements the pure member `" +
+                std::string(memberName) + "` of interface `" +
+                std::string(declaringHead) +
+                "` and must be declared `pure` — purity is never dropped "
+                "across an interface implementation (\xC2\xA7""22.15)");
         }
         // R39 / §11.2 + §12.1: the implementing method must match the abstract/
         // interface member's signature — at minimum its parameter COUNT. If the
@@ -12261,18 +12492,19 @@ void Resolver::checkAbstractImplementations() {
                 // pure. Rule 2 (strengthening) is permissive. Operators
                 // implementing pure static interface operators are also
                 // covered (the OperatorDecl AST carries isPure).
-                const bool imPure = hasMod(im, "pure");
-                bool implPure = hasMod(impl, "pure");
-                if (!implPure)
-                    // SEAM-ACCESSOR: `implPure` is already read from `hasMod(impl, "pure")` (symbol-side,
-                    // correct for imports) just above; this OperatorDecl cast only WIDENS
-                    // it further for a LOCAL operator whose purity rides the AST
-                    // (`OperatorDecl::isPure` is not mirrored onto `modifiers`). Null for
-                    // an import leaves `implPure` at its already-correct symbol-side
-                    // value — no silent answer change (#3152).
-                    if (auto* op = dynamic_cast<const ast::OperatorDecl*>(
-                            impl->decl))
-                        implPure = op->isPure;
+                //
+                // fix #10792 (§22.15 rule 1, v0.363): the check read the
+                // modifier list only (`hasMod`), so it did not see the
+                // `MemberSymbol::isPure` channel the importer fills for a
+                // cross-module member, and it did not see the
+                // `OperatorDecl::isPure` / `ConstructorDecl::isPure` AST
+                // arms. `memberIsPure` is the house's both-sources accessor
+                // for exactly that question (Symbol.hpp's contract on the
+                // field), so it replaces the inline reads here; the
+                // OperatorDecl arm it subsumes is deleted rather than
+                // duplicated.
+                const bool imPure = memberIsPure(im);
+                const bool implPure = memberIsPure(impl);
                 if (imPure && !implPure) {
                     ctx_.diagnostics().report(
                         Severity::Error, implLoc,
@@ -13452,6 +13684,21 @@ void Resolver::checkAbstractImplementations() {
             // so nothing else checks it.
             if (!obligationIsInterface) continue;
 
+            // fix #10792 (§22.15 rule 1, v0.363): the interface INDEXER arm
+            // of "Purity is never dropped" — "a class member implementing a
+            // pure interface member must be declared `pure`; omission is a
+            // compile error at the … implementation". The indexer shape had
+            // no site: a class implementing `pure readonly property [i:
+            // int]: T;` with a non-pure indexer compiled clean. The
+            // BUILT-IN head's obligation is exempt: no built-in head declares
+            // a pure indexer (stdlib §4.1 / §4.2 declare the collection
+            // indexers WITHOUT `pure`), and the head has no user declaration
+            // to read a declared purity from.
+            if (!builtinObligation && obl.iface)
+                checkInterfaceGetterPurity(obl.ips, candidate,
+                                            obl.iface->name, /*memberName=*/"",
+                                            /*isIndexer=*/true);
+
             // fix #10639 (§12.5 / §11.2 / stdlib §4.1 / §4.2, v0.362): the
             // BUILT-IN head's obligation stops at the CANDIDATE: §12.5 is a
             // COMPLETENESS rule ("every concrete subclass must override it"),
@@ -13605,6 +13852,14 @@ void Resolver::checkAbstractImplementations() {
                 const TypeRef* itype = propType(ips);
                 auto cit = concreteProps.find(name);
                 if (cit != concreteProps.end()) {
+                    // fix #10792 (§22.15 rule 1, v0.363): the interface
+                    // PROPERTY arm of "Purity is never dropped" — a class
+                    // member implementing a `pure` interface member must be
+                    // declared `pure`. Checked BEFORE the type compare below
+                    // (a type mismatch is a different refusal, and one
+                    // program may be wrong in both ways).
+                    checkInterfaceGetterPurity(ips, cit->second, iface->name,
+                                                name, /*isIndexer=*/false);
                     const TypeRef* ctype = propType(cit->second);
                     if (!itype || !ctype) continue;
                     // #6179 / §11.2 (v0.338): an implementing property
@@ -13677,6 +13932,14 @@ void Resolver::checkAbstractImplementations() {
             const TypeRef* isub = propTypeUnder(itype, obl.subst);
             auto cit = concreteProps.find(ips->name);
             if (cit != concreteProps.end()) {
+                // fix #10792 (§22.15 rule 1, v0.363): the GENERIC interface's
+                // property arm of "Purity is never dropped" — the same check
+                // the non-generic arm above makes. The obligation's
+                // substitution (`T -> int`) does not touch purity: the
+                // interface member's DECLARED purity is the same fact at
+                // every instantiation.
+                checkInterfaceGetterPurity(ips, cit->second, obl.iface->name,
+                                            ips->name, /*isIndexer=*/false);
                 const TypeRef* ctype = propType(cit->second);
                 if (!ctype) continue;
                 if (propTypeMatches(isub,

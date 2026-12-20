@@ -405,7 +405,7 @@ BEZEL_TEST(constraint_collection_member_7086,
     expectStdout(
         "module M7086; public class MyL : IList<int> "
         "private _n: int; "
-        "public property Count: int => 0; "
+        "public pure property Count: int => 0; "
         "public property IsReadOnly: bool => false; "
         "public property [i: int]: int get => _n; set => _n := value; end; "
         "public method Add(v: int) Console.WriteLine(\"added\"); end Add; "

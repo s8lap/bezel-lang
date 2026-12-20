@@ -23,7 +23,7 @@ module Conf;
 public class MyList: IList<string>
   private _a: Array<string>;
   public constructor() _a := ["a"]; end constructor;
-  public property Count: int => _a.Count;
+  public pure property Count: int => _a.Count;
   public property IsReadOnly: bool => false;
   public property [i: int]: string
     get => _a[i];

@@ -195,7 +195,7 @@ std::string app10791(const std::string& head, const std::string& spelling) {
 // The member set §12.5 requires of a conforming class at each head
 // (stdlib §4.1 / §4.12).
 const char* kMembersIList10791 =
-    "  public property Count: int => _a.Count;\n"
+    "  public pure property Count: int => _a.Count;\n"
     "  public property IsReadOnly: bool => false;\n"
     "  public property [i: int]: int get => _a[i]; set => _a[i] := value; end;\n"
     "  public method Add(item: int) _a.Add(item); end Add;\n"
@@ -206,7 +206,7 @@ const char* kMembersIList10791 =
     "  public method GetEnumerator(): IEnumerator<int> return _a.GetEnumerator(); end GetEnumerator;\n";
 
 const char* kMembersICollection10791 =
-    "  public property Count: int => _a.Count;\n"
+    "  public pure property Count: int => _a.Count;\n"
     "  public property IsReadOnly: bool => false;\n"
     "  public method Add(item: int) _a.Add(item); end Add;\n"
     "  public method Clear() _a.Clear(); end Clear;\n"
@@ -218,7 +218,7 @@ const char* kMembersIEnumerable10791 =
     "  public method GetEnumerator(): IEnumerator<int> return _a.GetEnumerator(); end GetEnumerator;\n";
 
 const char* kMembersIReadOnlyList10791 =
-    "  public property Count: int => _a.Count;\n"
+    "  public pure property Count: int => _a.Count;\n"
     "  public property [i: int]: int => _a[i];\n"
     "  public method GetEnumerator(): IEnumerator<int> return _a.GetEnumerator(); end GetEnumerator;\n";
 

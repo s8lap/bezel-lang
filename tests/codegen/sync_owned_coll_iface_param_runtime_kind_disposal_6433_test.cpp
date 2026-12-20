@@ -192,7 +192,7 @@ constexpr const char* kMyColl =
     "class MyColl: ICollection<int> "
     "  private owned _a: Array<int>; "
     "  public constructor() _a := new Array<int>(1); end constructor; "
-    "  public property Count: int => _a.Count; "
+    "  public pure property Count: int => _a.Count; "
     "  public property IsReadOnly: bool => false; "
     "  public method Add(item: int) end Add; "
     "  public method Clear() end Clear; "

@@ -162,6 +162,26 @@ struct BuiltinIfaceMember {
     // flag is false for every non-indexer member, and true only for the two
     // read-write rows (`IList<T>` and `IOwningList<T>` — stdlib §4.1 / §4.2).
     bool readWriteIndexer = false;
+    // fix #10792 (spec §22.15 rule 1 "Checking and dispatch", stdlib §4.1,
+    // v0.363): whether the member is DECLARED `pure` — the standard
+    // library's own spelling of the member, read here for the same reason
+    // the table exists at all ("the standard library's own declaration of the
+    // MEMBERS each built-in interface declares").
+    //
+    // §22.15 rule 1: "a class member implementing a pure interface member
+    // must be declared `pure`; omission is a compile error at the …
+    // implementation" — so a head that declares a `pure` member carries an
+    // OBLIGATION the conforming class must discharge, exactly as a user
+    // interface's `pure` member does.
+    //
+    // Exactly ONE stdlib interface member is `pure`-declared, on
+    // `IReadOnlyCollection<T>` — the standard library's own listing
+    // (stdlib §4.1) is `pure readonly property Count: int;`. Every other
+    // row is false — the collection
+    // INDEXERS are declared WITHOUT `pure` (stdlib §4.1 / §4.2 — §22.15's
+    // own body-rules text says so: "`IReadOnlyList<T>`'s indexer is not
+    // `pure`-declared"), and `IEnumerator<T>.Current` likewise.
+    bool isPure = false;
 };
 constexpr std::array<BuiltinIfaceMember, 63> kBuiltinIfaceMembers = {{
     // §2.10 — the disposal family. `Dispose` is the class's IMPLICIT member
@@ -220,7 +240,14 @@ constexpr std::array<BuiltinIfaceMember, 63> kBuiltinIfaceMembers = {{
     {"IOwningAsyncEnumerator", "TakeCurrent", 0, false, "", "T0"},
     {"IOwningAsyncEnumerator", "MoveNextAsync", 0, false, "", "Task<bool>"},
     // §4.1 / §4.2 — the borrowing and owning collection families.
-    {"IReadOnlyCollection", "Count", 0, true, "", "int"},
+    // fix #10792 (§22.15 rule 1, stdlib §4.1, v0.363): `IReadOnlyCollection`
+    // declares its `Count` PURE (`pure readonly property Count: int;` — the
+    // standard library's own listing), so a class that lists the head owes a
+    // pure `Count` (§22.15 rule 1: "a class member implementing a pure
+    // interface member must be declared `pure`"). The `IReadOnlyList` /
+    // `IList` indexers are declared WITHOUT `pure` (stdlib §4.1 / §4.2), so
+    // their rows carry no purity.
+    {"IReadOnlyCollection", "Count", 0, true, "", "int", false, true},
     {"IReadOnlyList", ".this", 1, true, "int", "T0"},
     {"ICollection", "IsReadOnly", 0, true, "", "bool"},
     {"ICollection", "Add", 1, false, "T0", "unit"},

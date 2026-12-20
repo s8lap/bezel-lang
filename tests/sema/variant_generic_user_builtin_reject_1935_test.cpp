@@ -165,7 +165,7 @@ BEZEL_TEST(variant_generic_user_builtin_reject_1935, user_class_multihop_to_ilis
         "class Dog end Dog;\n"
         "interface IMyList<T>: IList<T> end IMyList;\n"
         "class MyList<T>: IMyList<T>\n"
-        "  public property Count: int => 0;\n"
+        "  public pure property Count: int => 0;\n"
         "  public property IsReadOnly: bool => false;\n"
         "  public property [i: int]: T\n"
         "    get => default(T);\n"

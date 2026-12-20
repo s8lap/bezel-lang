@@ -161,7 +161,7 @@ const std::string kUserClassIListProgram =
     "class MyL: IList<int>\n"
     "  private owned _a: Array<int>;\n"
     "  public constructor() _a := new Array<int>(1); end constructor;\n"
-    "  public property Count: int => _a.Count;\n"
+    "  public pure property Count: int => _a.Count;\n"
     "  public property IsReadOnly: bool => false;\n"
     "  public property [i: int]: int\n"
     "    get => _a[i];\n"

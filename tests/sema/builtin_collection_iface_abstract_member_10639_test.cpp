@@ -142,7 +142,7 @@ BEZEL_TEST(builtin_collection_iface_abstract_member_10639,
     auto r = runAot(R"(
 module P;
 public class MyL: IList<int>
-  public property Count: int => 0;
+  public pure property Count: int => 0;
   public property IsReadOnly: bool => false;
   public method Add(item: int) end Add;
   public method Clear() end Clear;
@@ -215,7 +215,7 @@ BEZEL_TEST(builtin_collection_iface_abstract_member_10639,
     auto r = runAot(R"(
 module P;
 public class MyL<T>: IList<T>
-  public property Count: int => 0;
+  public pure property Count: int => 0;
   public property IsReadOnly: bool => false;
   public property [i: int]: T
     get => default(T);
@@ -255,7 +255,7 @@ BEZEL_TEST(builtin_collection_iface_abstract_member_10639,
     auto r = runAot(R"(
 module P;
 public class MyL: IReadOnlyList<int>, ICollection<int>
-  public property Count: int => 0;
+  public pure property Count: int => 0;
   public property IsReadOnly: bool => false;
   public property [i: int]: int
     get => 0;
@@ -317,7 +317,7 @@ public class MyEnum: IEnumerator<int>
 end MyEnum;
 public class MyList: IList<int>
   public constructor() end constructor;
-  public property Count: int => 3;
+  public pure property Count: int => 3;
   public property IsReadOnly: bool => false;
   public property [i: int]: int
     get => 0;

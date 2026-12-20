@@ -11,7 +11,7 @@
 module Conf;
 
 public class MyL<T>: IList<T>
-  public property Count: int => 0;
+  public pure property Count: int => 0;
   public property IsReadOnly: bool => false;
   public property [i: int]: T
     get => default(T);
