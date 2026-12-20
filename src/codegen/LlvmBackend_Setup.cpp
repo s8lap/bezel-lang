@@ -39502,6 +39502,53 @@ static bool genericMethodReturnsRuntimeManagedString(
            rt->primitive == sema::PrimitiveType::String;
 }
 
+// fix #10088 (§22.5 "Optional parameters and named arguments", v0.363): the
+// §22.5 ARGUMENT→FORMAL correspondence of a call, in the ONE direction the
+// compiler's analyses need.
+//
+// §22.5: "Positional arguments fill parameters in order; a named argument binds
+// to the parameter of that name; named arguments may appear in any order after
+// positional arguments." So an argument binds exactly ONE formal: a POSITIONAL
+// argument binds the next positional formal in declaration order, and a NAMED
+// argument binds the formal it NAMES, whatever its written position.
+//
+// This is sema's own binder (`ExprTC::bindArgsToParams`,
+// src/sema/ExprTypecheck_Calls.cpp) in the direction codegen needs; codegen's
+// other mirror of the same rule is `bindCallArgsToParams`
+// (src/codegen/LlvmBackend_Calls2.cpp, #10059). All three answer the same
+// question — WHICH formal an argument binds — so they cannot disagree.
+//
+// `kNoFormal` means the argument binds NO formal: a named argument naming no
+// formal, or a positional argument past the last one. Both shapes are
+// REJECTED by sema (§22.5), so they never reach codegen; the answer is the
+// fail-closed direction for every consumer (an unmappable argument is never
+// admitted by a relaxation).
+static const std::size_t kNoFormal = static_cast<std::size_t>(-1);
+
+static std::size_t callArgFormalIndex(
+        const sema::MethodSymbol& ms,
+        const std::vector<ast::CallArgument>& args, std::size_t ai) {
+    const ast::CallArgument& a = args[ai];
+    if (a.name.empty()) {
+        // §22.5: a positional argument binds the next POSITIONAL formal, in
+        // declaration order — the count of the positional arguments before it.
+        // (Sema rejects a positional argument that FOLLOWS a named one, so
+        // this count is also the argument's written position.)
+        std::size_t pos = 0;
+        for (std::size_t k = 0; k < ai; ++k)
+            if (args[k].name.empty()) ++pos;
+        return pos;
+    }
+    // §22.5: a named argument binds the formal it NAMES, whatever its written
+    // position.
+    for (std::size_t j = 0; j < ms.params.size(); ++j) {
+        const auto* ps =
+            dynamic_cast<const sema::ParameterSymbol*>(ms.params[j]);
+        if (ps && ps->name == a.name) return j;
+    }
+    return kNoFormal;
+}
+
 // fix #10130 (§14.1 / §14.5 / §28.3 / §28.9, v0.361): the type THIS CALL
 // binds one of the CALLEE's own type parameters to — the types the
 // SPECIALIZED body sees for the formals declared at them (§14.1: "an
@@ -39519,13 +39566,19 @@ static bool genericMethodReturnsRuntimeManagedString(
 // re-bound). A parameter the call does not bind stays null — the fail-closed
 // direction: an unbound parameter is never a `string`.
 //
-// THE ARGUMENT↔FORMAL CORRESPONDENCE READ HERE IS THE POSITIONAL ONE, and
-// that is all this needs: the only consumer is the walker's own admission,
-// whose arms read a POSITIONAL argument (`a.name.empty()` in walkCallArgs), so
-// a NAMED argument never reaches the admission and §22.5's named-argument
-// correspondence (#9328) is not involved. (A named argument would also make
-// the positional pairing read the WRONG argument's type, which can only make
-// this answer "not a string" — the conservative direction.)
+// THE ARGUMENT↔FORMAL CORRESPONDENCE READ HERE IS §22.5's, and that is what
+// it needs: the consumer is the walker's own admission, which now reads the
+// formal a NAMED argument binds (the #10088 fix in `walkCallArgs` below), so
+// the pairing must be the §22.5 one — a named argument binds the formal it
+// NAMES, whatever its written position (`callArgFormalIndex` above, sema's
+// own `bindArgsToParams`, and codegen's `bindCallArgsToParams`).
+//
+// BEFORE #10088 this reader paired by WRITTEN POSITION, which for a named
+// argument read the WRONG argument's type: the conservative direction for the
+// INFERRED binding ("not a string"), but it made the generic twin of #10088
+// leak as well — the inferred binding of the callee's own type parameter was
+// taken from the argument at the formal's index rather than from the argument
+// that BINDS that formal.
 static const sema::TypeRef* calleeTypeParamBindingAtCall(
         const sema::SemaContext& ctx, const sema::MethodSymbol* ms,
         const ast::Expr* callee, const std::vector<ast::CallArgument>& args,
@@ -39551,13 +39604,19 @@ static const sema::TypeRef* calleeTypeParamBindingAtCall(
     // SEAM-DEBT: #10235 a generic callee MethodDecl read (#9912/#10130/#10176): read off the sema symbol, not its AST decl.
     const ast::MethodDecl* md = dynamic_cast<const ast::MethodDecl*>(ms->decl);
     if (!md) return nullptr;
-    for (std::size_t pi = 0; pi < md->params.size() && pi < args.size(); ++pi) {
+    for (std::size_t pi = 0; pi < md->params.size(); ++pi) {
         const ast::Type* pt = md->params[pi].type.get();
         if (!pt || pt->kind != ast::TypeKind::Named || !pt->name ||
             pt->name->parts.size() != 1 || pt->name->parts[0] != gp->name)
             continue;
-        if (!args[pi].value) break;
-        return ctx.exprType(*args[pi].value);
+        // fix #10088 (§22.5, v0.363): the argument that BINDS this formal —
+        // §22.5's correspondence, not the formal's written position.
+        std::size_t ai = kNoFormal;
+        for (std::size_t k = 0; k < args.size(); ++k)
+            if (callArgFormalIndex(*ms, args, k) == pi) { ai = k; break; }
+        if (ai == kNoFormal) break;
+        if (!args[ai].value) break;
+        return ctx.exprType(*args[ai].value);
     }
     return nullptr;
 }
@@ -44348,6 +44407,27 @@ struct StringEscapeWalker {
         for (size_t i = 0; i < args.size(); ++i) {
             const ast::CallArgument& a = args[i];
             bool safeArg = false;
+            // fix #10088 (§22.5 "Optional parameters and named arguments",
+            // v0.363): the FORMAL this argument binds to. §22.5 binds a NAMED
+            // argument to the parameter it NAMES, whatever its written
+            // position; the walk paired an argument with a formal by its
+            // WRITTEN POSITION, so a named argument was compared against the
+            // formal at its OWN index — the relaxation that admits a plain
+            // `string` formal as a CALL-BOUNDED BORROW never fired for it, the
+            // argument was read as an ESCAPE, the caller's scope-end release
+            // never armed, and the local's +1 leaked once per call (MEASURED:
+            // 7290 B / 400 allocations at 200 iterations).
+            //
+            // `kNoFormal` — an argument that binds no formal (a shape sema
+            // rejects, §22.5) — keeps the conservative ESCAPE, which is the
+            // fail-closed direction.
+            //
+            // For a POSITIONAL argument this index is the argument's own
+            // written position (sema rejects a positional argument that
+            // follows a named one, §22.5), so the positional spelling is
+            // unchanged.
+            const std::size_t fi =
+                ms ? callArgFormalIndex(*ms, args, i) : kNoFormal;
             // fix #2115: gated on stringReleaseMode — see the SOUNDNESS note
             // above (a choice-typed param field-store is raw memcpy, no retain).
             //
@@ -44395,24 +44475,23 @@ struct StringEscapeWalker {
             // unchanged.
             if ((stringReleaseMode || borrowingArrayMode) && ms &&
                 !calleeReturnMayAliasArgUnretained &&
-                a.modifier.empty() && a.name.empty() &&
-                i < ms->params.size() &&
+                a.modifier.empty() && fi < ms->params.size() &&
                 (isTargetIdent(a.value.get()) ||
                  (stringReleaseMode &&
                   isTargetIdentThroughAs(a.value.get())) ||
                  isTargetThroughAsString(a.value.get()))) {
                 auto* ps =
-                    dynamic_cast<sema::ParameterSymbol*>(ms->params[i]);
-                const bool genericFormalOk = genericFormalAdmitted(i);
+                    dynamic_cast<sema::ParameterSymbol*>(ms->params[fi]);
+                const bool genericFormalOk = genericFormalAdmitted(fi);
                 // fix #10130 (§14.1 / §28.3 / §28.9, v0.361): the formal is
                 // declared at one of the CALLEE's own type parameters and
                 // THIS call binds that parameter to `string`.
-                const bool tFormalString = genericTFormalBoundToString(i);
+                const bool tFormalString = genericTFormalBoundToString(fi);
                 if (ps && ps->modifier.empty() && genericFormalOk) {
                     if (stringReleaseMode &&
-                        formalIsObjectOrInterface(ms, i))
+                        formalIsObjectOrInterface(ms, fi))
                         safeArg = objectFormalNonEscaping &&
-                                  (*objectFormalNonEscaping)(ms, i);
+                                  (*objectFormalNonEscaping)(ms, fi);
                     // `<target> as string` (fix #8307) at a plain formal that
                     // is not `Object`/interface-typed is the bare string
                     // local's case: the callee holds the string discipline.
@@ -44422,7 +44501,7 @@ struct StringEscapeWalker {
                 } else if (ps && ps->modifier.empty() && tFormalString &&
                            !methodReturnsBareTypeParam(ctx, ms) &&
                            stringReleaseMode && objectFormalNonEscaping &&
-                           (*objectFormalNonEscaping)(ms, i)) {
+                           (*objectFormalNonEscaping)(ms, fi)) {
                     // fix #10130 (§14.1 / §28.3 / §28.9, v0.361): a formal
                     // declared at the CALLEE's own type parameter, bound to
                     // `string` at this call, is an ordinary `string` parameter
