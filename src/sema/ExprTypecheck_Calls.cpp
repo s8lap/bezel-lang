@@ -51426,36 +51426,91 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
     // fields, and `llvm::ExtractValueInst::Create` SIGSEGVs (exit 139) — the
     // same signature #8211 recorded for the span family.
     //
+    // fix #10845 (§7.4 / §22.6 / §16.3 / stdlib §9.8, v0.363): the publisher
+    // below covered only the LOCAL / PARAMETER receiver. §7.4 narrows
+    // `readonly` FIELDS as well ("Narrowing applies to locals — and
+    // `readonly` fields — only"), and a field read is a DIFFERENT node
+    // shape, so the narrowed read of a `readonly Range<T>?` FIELD was never
+    // published — the carrier reached the Range member lowering and the
+    // compiler SIGSEGVed (exit 139) on every Range member over it.
+    //
     // #10794 is what made the carrier REACHABLE from a cast: §17.4 says the
     // result of `as` is always nullable, so `o as Range<int>` is a
     // `Range<int>?` and the carrier. Before that change the cast produced
     // the BARE struct, and every consumer read the bare struct.
     //
+    // the compiler's own Range (a USER's `record Range` is a DIFFERENT type
+    // that merely shares the name, §2.8.3), in either spelling: the SYMBOL
+    // form (the TypeSymbol carries the builtin-range stamp) and the
+    // DECLARATION-LESS one (an annotation the resolver could not attach a
+    // symbol to — a user type of that name always carries a declaration).
+    auto isBuiltinRangeTypeRef = [](const TypeRef* t) -> bool {
+        if (!t || t->kind != TypeRef::Kind::Named) return false;
+        return (t->declaration && t->declaration->isBuiltinRangeSym()) ||
+               (!t->declaration && t->headName() == "Range");
+    };
+    //
     // SOUNDNESS: the un-narrowed form is REFUSED (§7.4's member-access gate
     // below), so the unwrap applies to a narrowed read only — §22.6: "a read
     // of a binding §7.4 has narrowed non-null is of its non-nullable type".
     auto publishNarrowedRangeRead = [&](const ast::Expr* target) {
-        auto* tid = dynamic_cast<const ast::IdentifierExpr*>(target);
-        if (!tid || tid->name == "this" || tid->name == "base") return;
-        Symbol* tsym = lookupName(tid->name);
-        if (!tsym || !(dynamic_cast<LocalSymbol*>(tsym) ||
-                       dynamic_cast<ParameterSymbol*>(tsym)))
+        // §7.4's narrowing covers LOCALS and `readonly` FIELDS ("Narrowing
+        // applies to locals — and `readonly` fields — only"), and the receiver
+        // of a member access over either has THREE spellings:
+        //
+        //   (a) an IDENTIFIER that is a local / parameter — `r.Start`
+        //   (b) an IDENTIFIER that is a BARE `readonly` field — the implicit-
+        //       `this` spelling, `r.Start` inside the declaring type's body
+        //   (c) a MEMBER ACCESS — a `readonly` field PATH — `b.r.Start`
+        //
+        // (a) is #10794's shape. (b) and (c) are #10845's: both are
+        // `readonly` FIELDS, and both were never published — the
+        // {i8 hasValue; {i64,i64,i64,i8}} CARRIER the field still loads
+        // reached the Range member lowering, the carrier's field 2 is out of
+        // range for the payload's four fields, and
+        // `llvm::ExtractValueInst::Create` SIGSEGVs the compiler (exit 139).
+        // MEASURED on the base r30-c1 (issue #10845): `.Start`, `.End`,
+        // `.Step`, `.IsEmpty`, `.ToString()` and `.Contains()` over a narrowed
+        // `readonly Range<int>?` field all SIGSEGVed, in both the explicit
+        // path and the implicit-`this` spelling.
+        if (!target) return;
+        const TypeRef* dt = nullptr;
+        Symbol* tsym = nullptr;
+        bool isLocalish = false;
+        if (auto* tid = dynamic_cast<const ast::IdentifierExpr*>(target)) {
+            if (tid->name == "this" || tid->name == "base") return;
+            tsym = lookupName(tid->name);
+            if (!tsym) return;
+            if (dynamic_cast<LocalSymbol*>(tsym) ||
+                dynamic_cast<ParameterSymbol*>(tsym)) {
+                dt = declaredTypeOf(tsym);
+                isLocalish = true;
+            } else {
+                // the BARE `readonly` FIELD (the implicit-`this` spelling):
+                // the read's own exprType is NOT set for a bare field
+                // identifier, so the declared type comes from the field
+                // symbol — the SAME accessor the §7.4 gate below consults.
+                dt = storageComponentType(tsym, ctx_);
+            }
+        } else if (auto* fma =
+                       dynamic_cast<const ast::MemberAccessExpr*>(target)) {
+            // the `readonly` FIELD PATH (`b.r`): the read's own type.
+            dt = ctx_.exprType(*fma);
+        } else {
             return;
-        TypeRef* dt = declaredTypeOf(tsym);
-        if (!dt || !dt->nullable || dt->kind != TypeRef::Kind::Named)
-            return;
-        // the compiler's own Range (a USER's `record Range` is a DIFFERENT
-        // type that merely shares the name, §2.8.3), in either spelling: the
-        // SYMBOL form (the TypeSymbol carries the builtin-range stamp) and
-        // the DECLARATION-LESS one (an annotation the resolver could not
-        // attach a symbol to — a user type of that name always carries a
-        // declaration).
-        const bool isRange =
-            (dt->declaration && dt->declaration->isBuiltinRangeSym()) ||
-            (!dt->declaration && dt->headName() == "Range");
-        if (!isRange) return;
-        if (!isKnownNonNull(tsym)) return;  // the un-narrowed form is refused
-        ctx_.markNarrowedValueRead(tid);
+        }
+        if (!dt || !dt->nullable) return;
+        if (!isBuiltinRangeTypeRef(dt)) return;
+        // the narrowing must HOLD: §7.4's flow fact for a local / parameter,
+        // §7.4's readonly-field fact for a field. The fact is keyed on the
+        // (root, field) path and holds only inside the guarded region.
+        if (isLocalish) {
+            if (!isKnownNonNull(tsym)) return;  // the un-narrowed form is refused
+        } else {
+            auto key = readonlyFieldPathOf(target, /*assignIds=*/false);
+            if (!(key && fieldFactHolds(*key))) return;
+        }
+        ctx_.markNarrowedValueRead(target);
     };
     // fix #9605 (§26.5 rule 1, §22.6, §27.1, §27.7, stdlib §9.8, v0.360): the
     // rule-1 commitment for the built-in `Range<T>`. stdlib §9.8 declares SIX
@@ -51948,6 +52003,21 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                         "force-unwrap with `!`, or use `?.`");
                     return;
                 }
+                // fix #10845 (§7.4 / §22.6 / §16.3 / stdlib §9.8, v0.363): the
+                // fact HOLDS, so this read of the `readonly` field is a
+                // §7.4-NARROWED read (§22.6: "a read of a binding §7.4 has
+                // narrowed non-null is of its non-nullable type"). Publish it,
+                // so codegen's ONE central unwrap (fix #6674) extracts the
+                // PAYLOAD of the {i8 hasValue; {i64,i64,i64,i8}} carrier the
+                // field read still loads.
+                //
+                // The publish is HERE, in the GATE, and not in the `Start` /
+                // `End` typing arm below, because the gate is the ONE place
+                // that sees EVERY member access over the narrowed field — the
+                // `Start` / `End` arm sees only those two members, and
+                // `.Step` / `.IsEmpty` / `.ToString()` / `.Contains()` reach
+                // the same carrier and crashed the compiler the same way.
+                publishNarrowedRangeRead(ma.target.get());
             }
         } else if (dynamic_cast<const ast::IndexExpr*>(ma.target.get())) {
             // per §7.4 (#1161): the target is an index/indexer result
