@@ -44121,8 +44121,16 @@ void ExprTC::checkNewExprArgs(const ast::NewExpr& ne, TypeSymbol* t) {
                     checkAssignable(ctx_.exprType(*a.value),
                                     p->resolvedDeclType,
                                     a.value->span.begin,
-                                    desc + ": argument " +
-                                        std::to_string(j + 1),
+                                    // fix #10843 (§2.8.2 clause 2, §2.8.3
+                                    // rule 4, §5.1, v0.363): the FORMAL's
+                                    // name, through the SAME formatter the
+                                    // one-module channel uses — the imported
+                                    // constructor channel spelled the
+                                    // argument site with the POSITION
+                                    // ("the `new Box`: argument 1 ...").
+                                    argumentSiteWhat(
+                                        sema::formalParamName(*boundCs, j),
+                                        desc),
                                     a.value.get());  // per §7.4 / §27.6 (#1191)
                 }
                 return;
@@ -45615,8 +45623,14 @@ void ExprTC::checkImportedNewExprArgs(
                     substituteMemberType(ps->resolvedDeclType, &ne, t);
                 if (!formal || formal->nullable) continue;
                 checkAssignable(at, formal, av->span.begin,
-                                newDesc + ": argument " +
-                                    std::to_string(j + 1),
+                                // fix #10843 (§2.8.2 clause 2, §2.8.3 rule 4,
+                                // §5.1, v0.363): the FORMAL's name, through
+                                // the SAME formatter the one-module channel
+                                // uses — the imported constructor channel
+                                // spelled the argument site with the POSITION
+                                // ("the `new Box`: argument 1 ...").
+                                argumentSiteWhat(
+                                    sema::formalParamName(*win, j), newDesc),
                                 av);  // per §7.4 / §22.6 (#10655)
             }
         }
@@ -45745,7 +45759,20 @@ void ExprTC::checkImportedNewExprArgs(
         // with the #7029 diagnostic instead.
         checkAssignable(ctx_.exprType(*a.value), formal,
                         a.value->span.begin,
-                        desc + ": argument " + std::to_string(j + 1),
+                        // fix #10843 (§2.8.2 clause 2, §2.8.3 rule 4, §5.1,
+                        // v0.363): the FORMAL's name, through the SAME
+                        // formatter the one-module channel uses, so the two
+                        // legs report one spelling. The imported channel used
+                        // to name the ARGUMENT's POSITION here ("the `new
+                        // Box`: argument 1 has a type that is not implicitly
+                        // convertible to the target type (§5.1)"), where the
+                        // one-module channel names the FORMAL ("the argument
+                        // `n` to `new Box` has a type that is not implicitly
+                        // convertible to the target type (§5.1)") — and the
+                        // position it named was the FORMAL's ordinal anyway
+                        // (`j` walks the formals), so the report named
+                        // neither the argument nor the formal correctly.
+                        argumentSiteWhat(sema::formalParamName(*cs, j), desc),
                         a.value.get());  // per §7.4 / §27.6 (#1191)
     }
 }
