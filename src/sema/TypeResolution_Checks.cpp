@@ -19812,11 +19812,11 @@ void Resolver::checkGenericConstraints(const ast::Type& t, TypeSymbol* tsym,
     // deferral is needed.
     if (!tsym) return;
     // SEAM-ACCESSOR: fix #3146 (family F13 of #3152): `td` survives only for the ONE
-    // residual `recordDeferredNested` call ~25 lines below, explicitly
-    // gated on `if (td)` and documented there as a known, tracked gap for
-    // an imported `tsym`'s deferred-nested obligation — every other §14.2
-    // constraint check in this function now reads `GenericParamSymbol::
-    // constraints` instead.
+    // residual `recordDeferredNested` call ~25 lines below, explicitly gated on `if
+    // (td)` — the DEFERRED-OBLIGATION recording, whose record is still AST-shaped
+    // (a known, tracked gap for an imported `tsym`). Every other §14.2 constraint
+    // check in this function reads `GenericParamSymbol::constraints` instead,
+    // including the §14.2 case-1 GUARANTEE question (fix #10105's imported arm).
     auto* td = dynamic_cast<const ast::TypeDecl*>(tsym->decl);
     bool anyConstraint = false;
     for (Symbol* gpSym : tsym->genericParams) {
@@ -19886,8 +19886,22 @@ void Resolver::checkGenericConstraints(const ast::Type& t, TypeSymbol* tsym,
             // parameter's own constraints decide it at EVERY substitution).
             const bool typeBoundDecided = decideOpenParamTypeBound(
                 t, tsym, pi, *gp, *argAst, argRefs, scope);
-            if (td) recordDeferredNested(*argAst, *gp, *td, t,
-                                         typeBoundDecided);
+            if (td) {
+                recordDeferredNested(*argAst, *gp, *td, t, typeBoundDecided);
+            } else {
+                // fix #10105 (§14.2 "A type parameter as the type argument" case
+                // 1, v0.363): an IMPORTED inner type has no declaring node, so
+                // the guarantee question `recordDeferredNested` asks for the
+                // other constraint kinds (`notnull`, `class`, `value`,
+                // `new()`, the derived properties) was never asked AT THE
+                // IMPORTER: `C<B>` with an unconstrained `B` was admitted
+                // across the module boundary, while the same-module twin was
+                // refused with the §14.2 guarantee wording. The question is
+                // asked here of the SYMBOL's constraint items (the same data
+                // the metadata carries), by the same rule
+                // (`paramGuarantees`) and with the same diagnostic.
+                checkImportedOpenParamGuarantee(t, tsym, *gp, *argAst);
+            }
             continue;
         }
         if (arg->kind == TypeRef::Kind::Error) continue;
@@ -20108,6 +20122,31 @@ TypeParamGuarantee paramGuarantees(const GenericParamSymbol& p,
     TypeParamConstraintKinds kinds;
     for (const GenericParamConstraint& c : p.constraints) kinds.add(c.kind);
     return typeParamGuarantees(kinds, kind);
+}
+
+// fix #10105 (§14.2 "A type parameter as the type argument" case 1, v0.363):
+// the §14.2 refusal for a naming whose ARGUMENT is a type parameter whose own
+// declared constraints do NOT guarantee the inner type's constraint.
+//
+// ONE message builder, read by BOTH paths that ask the question — the
+// same-module path (`recordDeferredNested`) and the imported one
+// (`checkImportedOpenParamGuarantee`) — so the two cannot drift in wording.
+// The RULE itself is `paramGuarantees` above, the ONE authority.
+std::string openParamGuaranteeMessage(std::string_view outerParam,
+                                       std::string_view innerParamName,
+                                       std::string_view innerTypeName,
+                                       std::string_view kind) {
+    // §14.2's table spells the `new()` constraint with its parentheses; the
+    // kinds are the AST's (`ast::ConstraintItem::kind`), where it is "new".
+    const std::string req = (kind == "new") ? "new()" : std::string(kind);
+    return "type argument `" + std::string(outerParam) +
+        "` does not satisfy the constraint `where " +
+        std::string(innerParamName) + ": " + req + "` of `" +
+        std::string(innerTypeName) +
+        "` (§14.2): the parameter `" + std::string(outerParam) +
+        "` carries no constraint that guarantees it at every substitution its "
+        "constraints admit; add a constraint on `" + std::string(outerParam) +
+        "` that guarantees it (§14.2 \"A type parameter as the type argument\")";
 }
 } // namespace
 
@@ -20592,19 +20631,10 @@ void Resolver::recordDeferredNested(const ast::Type& argAst,
             if (!nullableDecidesKind && outerSym &&
                 paramGuarantees(*outerSym, item.kind) ==
                     TypeParamGuarantee::No) {
-                std::string req = item.kind == "new" ? "new()"
-                                                     : std::string(item.kind);
                 ctx_.diagnostics().report(
                     Severity::Error, innerSite.span.begin,
-                    "type argument `" + std::string(outerParam) +
-                    "` does not satisfy the constraint `where " +
-                    std::string(innerParam.name) + ": " + req + "` of `" +
-                    std::string(innerDecl.name) + "` (§14.2): the parameter `" +
-                    std::string(outerParam) + "` carries no constraint that "
-                    "guarantees it at every substitution its constraints admit; "
-                    "add a constraint on `" + std::string(outerParam) +
-                    "` that guarantees it (§14.2 \"A type parameter as the "
-                    "type argument\")");
+                    openParamGuaranteeMessage(outerParam, innerParam.name,
+                                              innerDecl.name, item.kind));
                 continue;
             }
             DeferredNestedObligation ob;
@@ -20615,6 +20645,102 @@ void Resolver::recordDeferredNested(const ast::Type& argAst,
             ob.innerSite = &innerSite;
             deferredNested_.push_back(ob);
         }
+    }
+}
+
+// fix #10105 (§14.2 "A type parameter as the type argument" case 1, v0.363):
+// the GUARANTEE question for a naming whose ARGUMENT is a type parameter,
+// asked AT THE IMPORTER.
+//
+// §14.2 case 1: "The argument is a type parameter `P` ... the constraint is
+// decided at that site, by `P`'s own constraints. `P` satisfies the constraint
+// exactly when its constraints guarantee it at every substitution they admit,
+// as a matter of language rule."
+//
+// THE DEFECT. The same-module path asks that question in
+// `recordDeferredNested`, which reads the inner type's constraint items off
+// the DECLARING NODE's `where` clauses. An IMPORTED type has no such node —
+// `ModuleLoader` never assigns `Symbol::decl` (the importing compilation has
+// no AST for a dependency's types) — so `checkGenericConstraints` could not
+// call that function for an imported `tsym` and the question was NEVER ASKED
+// at the importer: `C<B>` with an unconstrained `B` was ADMITTED across the
+// module boundary, while the SAME-MODULE twin was REFUSED with the §14.2
+// guarantee wording.
+//
+// MEASURED on `r30-c1` with a real two-module build (`bezelc -c lib.bzl -o
+// lib.o`, then `bezelc --import lib.o app.bzl`): an imported `class C<T> where
+// T: notnull` (and the same with `value` and with `class`) admitted
+// `class W<B> { private _c: C<B>; }` with no diagnostic, where the one-module
+// twin reported "type argument `B` does not satisfy the constraint `where T:
+// notnull` of `C` (§14.2): the parameter `B` carries no constraint that
+// guarantees it ...".
+//
+// THE DATA IS NOT MISSING. The inner parameter's constraints are carried on the
+// SYMBOL (`GenericParamSymbol::constraints`): `ModuleMetadataBuilder::
+// convertGenericParams` exports them and `ModuleLoader::convertGenericParams`
+// rebuilds them. So this asks the SAME question of the SAME rule
+// (`paramGuarantees` — `sema::typeParamGuarantees`, the one authority) over the
+// SYMBOL's items, and reports the SAME diagnostic (one message builder, read
+// by both paths).
+//
+// The TYPE bound is NOT asked here: `decideOpenParamTypeBound` decides it at
+// this site and reports it (§14.2 case 1 / *Interface conformance* rule 6),
+// for a local and an imported inner type alike.
+void Resolver::checkImportedOpenParamGuarantee(
+        const ast::Type& innerSite, TypeSymbol* innerType,
+        const GenericParamSymbol& innerParam, const ast::Type& argAst) {
+    // The argument must be a type parameter OF THE TYPE WHOSE BODY IS BEING
+    // RESOLVED — the same condition `recordDeferredNested` requires. A
+    // method's own parameter binds at the call site (§14.2 case 1), so the
+    // guarantee question cannot be answered here for it.
+    if (!currentOuterType_) return;
+    if (!argAst.name || argAst.name->parts.empty()) return;
+    const std::string_view outerParam = argAst.name->parts.front();
+    const GenericParamSymbol* outerSym = nullptr;
+    for (Symbol* gp : currentOuterType_->genericParams) {
+        if (gp && gp->name == outerParam) {
+            outerSym = dynamic_cast<const GenericParamSymbol*>(gp);
+            break;
+        }
+    }
+    if (!outerSym) return;
+    for (const GenericParamConstraint& item : innerParam.constraints) {
+        if (item.kind.empty()) continue;
+        // The TYPE bound is decided (and reported) at this site by
+        // `decideOpenParamTypeBound`; §14.2 case 1 sends it to the
+        // interface-conformance rule, which `paramGuarantees` does not answer.
+        if (item.kind == "type") continue;
+        // fix #10096 (§14.2 *A type parameter as the type argument* case 2,
+        // v0.363) — the IMPORTED arm's copy of the same rule the one-module
+        // arm applies in `recordDeferredNested`: a NULLABLE argument fails
+        // `notnull`, `class` and `value` on the `?` ALONE — "So `C<W?>`
+        // fails `notnull`, `class`, `value` and every type bound" — so
+        // `decideOpenParamTypeBound` has already refused the naming at THIS
+        // site (it reads the imported parameter's SYMBOL-carried items, so
+        // it fires across the module boundary exactly as it does in one
+        // module), and the GUARANTEE question asked here is not the deciding
+        // one: the bound fails whatever the argument parameter's own
+        // constraints are, and this diagnostic's remedy — a constraint on the
+        // parameter — would not make the naming legal.
+        //
+        // WITHOUT this the imported naming would carry TWO diagnostics for
+        // ONE defect (the `?` reason and this one), and the import/local
+        // parity this arm exists to establish would be broken: the one-module
+        // twin reports the `?` reason alone (the same `nullableDecidesKind`
+        // valve in `recordDeferredNested`), so the imported arm must report
+        // it alone too.
+        const bool nullableDecidesKind =
+            argAst.nullable &&
+            (item.kind == "notnull" || item.kind == "class" ||
+             item.kind == "value");
+        if (nullableDecidesKind) continue;
+        if (paramGuarantees(*outerSym, item.kind) != TypeParamGuarantee::No)
+            continue;
+        ctx_.diagnostics().report(
+            Severity::Error, innerSite.span.begin,
+            openParamGuaranteeMessage(outerParam, innerParam.name,
+                                      innerType ? innerType->name : "",
+                                      item.kind));
     }
 }
 

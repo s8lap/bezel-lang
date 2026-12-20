@@ -2387,6 +2387,25 @@ private:
                               const ast::Type& innerSite,
                               bool skipTypeItems = false);
 
+    // fix #10105 (§14.2 "A type parameter as the type argument" case 1,
+    // v0.363): the SAME guarantee question, asked for an IMPORTED inner type.
+    //
+    // `recordDeferredNested` reads the inner type's constraint items off the
+    // DECLARING NODE's `where` clauses, so it cannot run for an imported type
+    // (there is no `ast::TypeDecl` for one) — and with it the §14.2 case-1
+    // guarantee question for the `notnull` / `class` / `value` / `new()` /
+    // derived-property kinds was never asked at the importer. This asks it of
+    // the SYMBOL's items (`GenericParamSymbol::constraints`, carried by the
+    // metadata), by the same rule (`paramGuarantees`) and with the same
+    // diagnostic.
+    //
+    // The TYPE bound is not asked here: `decideOpenParamTypeBound` decides it
+    // at the naming site, for a local and an imported inner type alike.
+    void checkImportedOpenParamGuarantee(const ast::Type& innerSite,
+                                         TypeSymbol* innerType,
+                                         const GenericParamSymbol& innerParam,
+                                         const ast::Type& argAst);
+
     // fix #9209 (§14.2 *A type parameter as the type argument* case 1 and
     // *Interface conformance* rule 6, v0.361): the constraint a naming states
     // for an OPEN type parameter is decided AT THAT SITE, by the parameter's
