@@ -1133,6 +1133,8 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                         }
                     }
                     if (!rhsOnce) rhsOnce = lowerExpr(*as->value);
+                    // #9543 step F1: the value with its cleanup's handle.
+                    ManagedValue rhsOnceMv = followManaged(ManagedValue{}, rhsOnce);
                     // fix #3025 (§28.9/§28.3, v0.240): this dedicated
                     // indexer-setter arm precedes #2961's generic assignment
                     // fallback, so its null RHS still returned silently. Keep
@@ -1295,6 +1297,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                     // 4317_test.cpp).
                     rhsOnce = boxForTarget(rhsOnce, ctx_.exprType(*as->target),
                                            as->value.get());
+                    rhsOnceMv = followManaged(rhsOnceMv, rhsOnce);
                     // #813 / §15.1: an inline `[N]T?` element slot is a nullable-
                     // value struct `{i8, T}`; wrap the bare inner value so the
                     // hasValue byte is set (this fast path bypasses the general
@@ -1310,7 +1313,8 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                     if (protoUniformFn() && rhsOnce->getType()->isPointerTy() &&
                         isFnValuedExpr(*as->target) &&
                         isFnValuedExpr(*as->value))
-                        protoRecordAdopt(rhsOnce, as->value.get());
+                        protoRecordAdopt(followManaged(rhsOnceMv, rhsOnce),
+                                         as->value.get());
                     // fix #10765 (§5.1, v0.361): `x[i] := 5000000000L` into a
                     // `[N]double` slot stored the source bits — widen against
                     // the slot's payload type (the same `coerceNumericToType`
@@ -1461,6 +1465,9 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
             llvm::Type* elemTy = nullptr;
             llvm::Value* addr = nullptr;
             llvm::Value* rhs = nullptr;
+            // #9543 step F1: the right-hand side with its cleanup's handle,
+            // read where it is lowered and followed through its conversions.
+            ManagedValue rhsMv;
             // fix #4646 (§22.16, v0.307): the §22.16 AUTO-PROPERTY setter
             // boundary for `obj.P := v`. `invRecv4646` receives the receiver
             // pointer `lvalueAddr` already lowered for the field store (see
@@ -1895,6 +1902,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                 rhs = assignTargetOwns
                           ? lowerChainCallHandedOff(as->value.get())
                           : lowerExpr(*as->value);
+                rhsMv = followManaged(ManagedValue{}, rhs);
                 rhs = rescueUnitAssignRhs(rhs, *as);
                 // fix #2961 (§28.9/§28.3, v0.240): the `:=` arms of lowerStmt
                 // bailed silently on a null RHS — no diagnostic of any severity.
@@ -2031,6 +2039,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                 rhs = fallbackTargetOwns
                           ? lowerChainCallHandedOff(as->value.get())
                           : lowerExpr(*as->value);
+                rhsMv = followManaged(ManagedValue{}, rhs);
                 rhs = rescueUnitAssignRhs(rhs, *as);
                 // fix #2961 — same Warning the localSlot arm emits above; the
                 // generic lvalueAddr fallback covers every non-local-slot
@@ -2234,6 +2243,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                     rhs = coalesceTargetOwns(tsym)
                               ? lowerChainCallHandedOff(as->value.get())
                               : lowerExpr(*as->value);
+                    rhsMv = followManaged(ManagedValue{}, rhs);
                     --conditionalOperandDepth_;
                 }
                 if (!rhs) {
@@ -2328,6 +2338,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                 // The not-null path keeps the bit it had.
                 rhs = boxForTarget(rhs, ctx_.exprType(*as->target),
                                    as->value.get());
+                rhsMv = followManaged(rhsMv, rhs);
                 // §5.1: numeric widening to the target slot (mirror the `:=`
                 // path's coerceNumericToType, issue #408 / #421 / #410).
                 // fix #5005 (§5.1 "Nullable conversions" — `S` converts to `T?`
@@ -2472,7 +2483,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                             (pslot && cellVars_.count(pslot) != 0);
                     }
                 if (fnSlotTakes)
-                    (void)forward(managedFnValue(rhs));
+                    (void)forward(managedAs(rhsMv, rhs));
                 // #429 / §4.6 / §28.9: `field ??= e` stores into a (currently
                 // null) CLASS string field/auto-property only when null, so
                 // there is no old value to release — but the field still takes
@@ -2636,9 +2647,11 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
             // §8.6: a value-typed RHS assigned to an Object/interface lvalue is
             // boxed (so a later is/as/dispatch on the target sees a box). Keyed
             // off the target's static type; a no-op for reference RHS (#399).
-            if (as->op == ":=")
+            if (as->op == ":=") {
                 rhs = boxForTarget(rhs, ctx_.exprType(*as->target),
                                    as->value.get());
+                rhsMv = followManaged(rhsMv, rhs);
+            }
             // §5.1: an int assigned to a wider numeric slot (e.g. `d := n;`
             // with `d: double`, `n: int`) is implicitly widened. Materialize
             // the conversion sema admitted so the slot receives the value, not
@@ -2846,7 +2859,8 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                 // release-old), released on the owner's disposal.  Parallel to
                 // lowerStringFieldStore above.
                 if (!handled)
-                    handled = lowerClosureFieldStore(*as->target, addr, rhs,
+                    handled = lowerClosureFieldStore(*as->target, addr,
+                                                     managedAs(rhsMv, rhs),
                                                      as->value.get());
                 // fix #4174: closure-typed LOCAL/parameter reassignment —
                 // the closure twin of lowerStringLocalReassign just above
@@ -2865,7 +2879,8 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                 // independent +1 at bind before this release can ever run
                 // against it — see that function's comment.
                 if (!handled && protoUniformFn())  // #9543
-                    handled = protoRefParamFnStore(*as->target, addr, rhs);
+                    handled = protoRefParamFnStore(*as->target, addr,
+                                                   managedAs(rhsMv, rhs));
                 if (!handled && (protoUniformFn() ||  // #9543
                                  currentFn_ == closureReleaseEligibleFn_))
                     handled = lowerClosureLocalReassign(*as->target, addr,
@@ -3468,7 +3483,8 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                         protoFnType(ctx_.exprType(*as->target))) {
                         protoStaticOld = builder_.CreateLoad(ptrTy(), addr,
                                                              "proto.sf.old");
-                        forwardIntoHeapSlot(rhs, as->value.get());
+                        forwardIntoHeapSlot(managedAs(rhsMv, rhs),
+                                            as->value.get());
                     }
                     // #9543 lane G (§28.9 / §9.7, v0.361): a store into a
                     // RECORD's function-typed component.
@@ -3495,7 +3511,8 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                         if (isOwnedRecordFnComponentStore(*as->target)) {
                             protoRecOld = builder_.CreateLoad(
                                 ptrTy(), addr, "proto.rec.old");
-                            forwardIntoHeapSlot(rhs, as->value.get());
+                            forwardIntoHeapSlot(managedAs(rhsMv, rhs),
+                                                as->value.get());
                         } else {
                             auto* tma = dynamic_cast<
                                 const ast::MemberAccessExpr*>(
@@ -3521,7 +3538,8 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                             if (thisStore ||
                                 !isOwnedFnLocalRead(as->value.get()) ||
                                 !recordFnLocalStoreAliasSafe_.count(tma))
-                                protoRecordAdopt(rhs, as->value.get());
+                                protoRecordAdopt(managedAs(rhsMv, rhs),
+                                                 as->value.get());
                         }
                     }
                     // fix #10506 (§9 / §9.7 / §28.9, v0.361): the WHOLE-RECORD
@@ -4695,6 +4713,8 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
         // inline.
         detectAsyncPatternAKind(rs->value.get());
         llvm::Value* v = nullptr;
+        // #9543 step F1: the returned value with its cleanup's handle.
+        ManagedValue retMv;
         // fix-forward #8479 (§28.9 / §27.5, v0.357): set when the armed-local
         // mint below (right after `v` is evaluated) already gave the caller
         // its reference, so the venue-keyed closure mint arms further down
@@ -4817,6 +4837,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                          builder_.GetInsertBlock()->getParent()))
                         ? lowerExpr(*rs->value)
                         : lowerChainCallHandedOff(rs->value.get());
+                retMv = followManaged(ManagedValue{}, v);
                 returnedRecordStringArgsToRetain_ = std::move(savedArgs);
                 recordLocalStringHolderSink_ = savedSink;
                 // The two-statement spelling: `var e := new E(f[0], n); …
@@ -4832,8 +4853,8 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
             if (v) retainCoOwnedArrayCopyOutForReturn(rs->value.get(), v);
             // #9543: a returned statement temp hands its +1 to the
             // caller (the return slot holds +1); no return arm retains it.
-            if (protoUniformFn() && v && protoTempVals_.count(v)) {
-                const ManagedValue mv = managedFnValue(v);
+            if (protoUniformFn() && v && managedAs(retMv, v).parked()) {
+                const ManagedValue mv = managedAs(retMv, v);
                 (void)forward(mv);
                 if (mv.cleanup().valid())
                     fnRefsHandedToCaller_.insert(mv.cleanup().id);
@@ -6013,6 +6034,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                 sema::TypeRef* rnTy = ctx_.resolvedType(*rn);
                 llvm::Value* uv = unitValueForTarget(v, rnTy, rs->value.get());
                 v = (uv != v) ? uv : boxForTarget(v, rnTy, rs->value.get());
+                retMv = followManaged(retMv, v);
             }
         // fix #6998 review (§16.3, §5.1, v0.340): a lambda has no return-type
         // NODE, only its `retSemaTy` (currentLambdaReturnSemaTy_). A block
@@ -6486,7 +6508,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
             mintObjectReturnStringRef(v, rs->value.get(), declRet);
             // fix-forward #9061 (§28.9, v0.359): a minting method's `return`
             // of a kept dynamic function-value field.
-            mintDynFnvalReturnRef(v, rs->value.get());
+            mintDynFnvalReturnRef(followManaged(retMv, v), rs->value.get());
         }
         // #429 (closure RETURN category) / §27.5 / §28.9 / §28.3: a method
         // whose declared return type is a function type (Kind::Function) mints

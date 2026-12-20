@@ -653,9 +653,9 @@ llvm::Function* Emitter::fnSlotReleaseThunk(FnSlotSink kind) {
 // slot holds the function value at its function type
 // (LlvmBackend_FnSlotSink.hpp); `emitFunctionElementSlotRetain` is its
 // collection-element spelling.
-void Emitter::emitFnSlotTake(llvm::Value* v, const ast::Expr* arg) {
+void Emitter::emitFnSlotTake(const ManagedValue& mv, const ast::Expr* arg) {
     (void)arg;
-    (void)forward(managedFnValue(v));
+    (void)forward(managedAs(mv, mv.value()));
 }
 
 
@@ -698,11 +698,13 @@ void Emitter::emitSeqFnValueAdopt(llvm::Value* coll, llvm::Value* v,
         {coll, v});
 }
 
-void Emitter::emitSeqFnValueStoreHandoff(llvm::Value* coll, llvm::Value* v,
+void Emitter::emitSeqFnValueStoreHandoff(llvm::Value* coll,
+                                         const ManagedValue& mv,
                                          const sema::TypeRef* collTy,
                                          const ast::Expr* arg) {
+    llvm::Value* v = mv.value();
     if (!arg || !isSeqFnValueSlotPaired(collTy)) return;
-    if (deactivateCleanup(v)) {
+    if (forwardIfParked(managedAs(mv, v))) {
         emitSeqFnValueAdopt(coll, v, collTy);
         return;
     }
@@ -909,9 +911,11 @@ void Emitter::noteObjFnScanGuarded(const ast::CallExpr& call,
     objFnScanGuardedCall_ = &call;
 }
 
-void Emitter::emitSeqObjFnStoreHandoff(llvm::Value* coll, llvm::Value* v,
+void Emitter::emitSeqObjFnStoreHandoff(llvm::Value* coll,
+                                       const ManagedValue& mv,
                                        const sema::TypeRef* collTy,
                                        const ast::Expr* arg) {
+    llvm::Value* v = mv.value();
     if (!arg || !coll || !v || !coll->getType()->isPointerTy() ||
         !v->getType()->isPointerTy() || !isSeqObjFnSlotPaired(collTy))
         return;
@@ -925,7 +929,7 @@ void Emitter::emitSeqObjFnStoreHandoff(llvm::Value* coll, llvm::Value* v,
     };
     const sema::TypeRef* srcTy = ctx_.exprType(*arg);
     if (!srcTy || srcTy->kind != sema::TypeRef::Kind::Function) return;
-    if (takeProducerReference(v)) {
+    if (takeProducerReference(managedAs(mv, v))) {
         // The runtime adopt is occupant-tested and gives nothing back unless
         // the store counted an extra reference.
         builder_.CreateCall(declareC("bz_seq_fnval_adopt",
@@ -991,15 +995,17 @@ void Emitter::emitLlistObjFnStamp(llvm::Value* coll,
 // producer's reference becomes the slot's (`bz_llist_objfn_adopt`), a bare
 // closure LOCAL that releases its own at its scope end re-counts the slot's
 // reference as one the value always had (`bz_llist_objfn_relieved`).
-void Emitter::emitLlistObjFnStoreHandoff(llvm::Value* coll, llvm::Value* v,
+void Emitter::emitLlistObjFnStoreHandoff(llvm::Value* coll,
+                                          const ManagedValue& mv,
                                           const sema::TypeRef* collTy,
                                           const ast::Expr* arg) {
+    llvm::Value* v = mv.value();
     if (!arg || !coll || !v || !coll->getType()->isPointerTy() ||
         !v->getType()->isPointerTy() || !isLlistObjFnSlotPaired(collTy))
         return;
     const sema::TypeRef* srcTy = ctx_.exprType(*arg);
     if (!srcTy || srcTy->kind != sema::TypeRef::Kind::Function) return;
-    if (takeProducerReference(v)) {
+    if (takeProducerReference(managedAs(mv, v))) {
         builder_.CreateCall(
             declareC("bz_llist_objfn_adopt", llvm::Type::getVoidTy(llvm_),
                      {ptrTy(), ptrTy()}),
@@ -1212,9 +1218,11 @@ void Emitter::emitDictObjFnStamp(llvm::Value* dict,
         {dict, builder_.getInt32(v ? 1 : 0), builder_.getInt32(k ? 1 : 0)});
 }
 
-void Emitter::emitDictObjFnStoreHandoff(llvm::Value* dict, llvm::Value* v,
+void Emitter::emitDictObjFnStoreHandoff(llvm::Value* dict,
+                                        const ManagedValue& mv,
                                         const sema::TypeRef* dictTy,
                                         const ast::Expr* arg, bool isKey) {
+    llvm::Value* v = mv.value();
     bool sv = false, sk = false;
     if (!arg || !dict || !v || !dict->getType()->isPointerTy() ||
         !v->getType()->isPointerTy() || !isDictObjFnPaired(dictTy, &sv, &sk) ||
@@ -1230,7 +1238,7 @@ void Emitter::emitDictObjFnStoreHandoff(llvm::Value* dict, llvm::Value* v,
     const sema::TypeRef* srcTy = ctx_.exprType(*arg);
     if (!srcTy || srcTy->kind != sema::TypeRef::Kind::Function) return;
     const char* fn = nullptr;
-    if (takeProducerReference(v)) {
+    if (takeProducerReference(managedAs(mv, v))) {
         fn = isKey ? "bz_dict_objfn_adopt_key" : "bz_dict_objfn_adopt_val";
     } else {
         // A bare closure LOCAL, which releases its own reference at its

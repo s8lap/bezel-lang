@@ -17153,39 +17153,17 @@ void Emitter::laneETakeCallResult(const ast::CallExpr& call, llvm::Value* v) {
 // is registered at the full expression's own scope so an inner arm/block scope
 // that closes inside the expression does not release it early). A re-executed
 // registration (a loop condition) drops the previous iteration's value first.
-CleanupHandle Emitter::pushCleanup(llvm::Value* v, RcKind k) {
+CleanupHandle Emitter::pushCleanup(llvm::Value* v, RcKind k, bool* adopt) {
     if (k != RcKind::Closure) {
         managedValueDefect("a cleanup of a kind other than a function value "
                            "is pushed before its migration step");
         return {};
     }
     if (!v || !v->getType()->isPointerTy() || !currentFn_) return {};
-    // already parked (an inlined getter's own result)
-    if (auto it = protoTempVals_.find(v); it != protoTempVals_.end())
-        return cleanupOfSlot(it->second);
-    // A join of null with a value that is already a parked temp (`a?.P`) is
-    // that temp: one reference, one release.
-    if (auto* phi = llvm::dyn_cast<llvm::PHINode>(v)) {
-        llvm::AllocaInst* parked = nullptr;
-        bool sole = true;
-        for (llvm::Value* in : phi->incoming_values()) {
-            if (llvm::isa<llvm::ConstantPointerNull>(in)) continue;
-            auto it = protoTempVals_.find(in);
-            if (it == protoTempVals_.end() || (parked && parked != it->second))
-                sole = false;
-            else
-                parked = it->second;
-        }
-        if (parked) {
-            if (!sole) return {};
-            protoTempVals_[v] = parked;
-            return cleanupOfSlot(parked);
-        }
-    }
     llvm::BasicBlock* bb = builder_.GetInsertBlock();
     if (emittingDisposerBody_ || !bb || terminatorOrNull(bb) ||
         bb->getParent() != currentFn_) {
-        protoUntracked_.insert(v);  // nowhere to park: the next slot adopts it
+        if (adopt) *adopt = true;  // nowhere to park: the next slot adopts it
         return {};
     }
     // Design note 5 rule 6: a full expression no statement encloses opens a
@@ -17197,7 +17175,6 @@ CleanupHandle Emitter::pushCleanup(llvm::Value* v, RcKind k) {
     llvm::AllocaInst* slot = allocCleanupSlot();
     emitClosureRelease(builder_.CreateLoad(ptrTy(), slot, "proto.tmp.prev"));
     builder_.CreateStore(v, slot);
-    protoTempVals_[v] = slot;
     CleanupHandle h;
     h.id = cleanupLedger_.push();
     h.slot = slot;
@@ -17263,7 +17240,8 @@ llvm::Value* Emitter::forward(const ManagedValue& mv) {
         deactivateCleanup(mv.cleanup());
         break;
     case Ownership::Borrowed:
-        emitRetainValue(mv.value(), mv.kind(), nullptr);
+        // A reference no cleanup releases any more is adopted.
+        if (!mv.adopts()) emitRetainValue(mv.value(), mv.kind(), nullptr);
         break;
     }
     return mv.value();
@@ -17337,35 +17315,35 @@ void Emitter::emitReleaseValue(llvm::Value* v, RcKind k,
 
 // The normal end of a root cleanup scope (design note 5 rule 6): release
 // every cleanup of the scope except the one that owns `keep`, then pop it.
-void Emitter::RootCleanupScope::close(llvm::Value* keep) {
-    if (!open) return;
+bool Emitter::RootCleanupScope::close(const ManagedValue& keep) {
+    if (!open) return false;
     open = false;
     if (e.disposeStack_.size() != 1) {
         e.managedValueDefect("a root cleanup scope is not the only scope at "
                              "its end");
-        return;
+        return false;
     }
     std::vector<Disposal>& scope = e.disposeStack_.back();
-    if (keep)
-        if (auto it = e.protoTempVals_.find(keep); it != e.protoTempVals_.end()) {
-            llvm::AllocaInst* own = it->second;
-            const CleanupHandle h = e.cleanupOfSlot(own);
-            const auto before = scope.size();
-            if (h.valid() && e.cleanupLedger_.active(h.id))
-                scope.erase(std::remove_if(scope.begin(), scope.end(),
-                                           [&](const Disposal& d) {
-                                               return d.slot == own &&
-                                                      d.closureRelease;
-                                           }),
-                            scope.end());
-            if (scope.size() != before) e.protoUntracked_.insert(keep);
-        }
+    bool kept = false;
+    if (keep.parked()) {
+        const CleanupHandle& h = keep.cleanup();
+        const auto before = scope.size();
+        if (e.cleanupLedger_.active(h.id))
+            scope.erase(std::remove_if(scope.begin(), scope.end(),
+                                       [&](const Disposal& d) {
+                                           return d.slot == h.slot &&
+                                                  d.closureRelease;
+                                       }),
+                        scope.end());
+        kept = scope.size() != before;
+    }
     llvm::BasicBlock* bb = e.builder_.GetInsertBlock();
     if (!scope.empty() && bb && e.currentFn_ && bb->getParent() == e.currentFn_ &&
         !terminatorOrNull(bb))
         e.emitDisposals(scope, /*isUnwind=*/false);
     e.disposeStack_.pop_back();
     if (e.protoFnTemps_.size() > fnTempMark) e.protoFnTemps_.resize(fnTempMark);
+    return kept;
 }
 
 // The first capture of a function-typed variable adopts its cell: from here
@@ -17396,7 +17374,8 @@ void Emitter::protoAdoptFnCell(const void* key, llvm::AllocaInst* holder,
 // #9543: a store through a function-typed `ref`/`out` parameter writes
 // the CALLER's +1 slot: the old reference is dropped, the new one adopted.
 bool Emitter::protoRefParamFnStore(const ast::Expr& target, llvm::Value* addr,
-                                   llvm::Value* rhs) {
+                                   const ManagedValue& mv) {
+    llvm::Value* rhs = mv.value();
     if (!protoUniformFn() || !addr || !rhs || !rhs->getType()->isPointerTy())
         return false;
     if (!dynamic_cast<const ast::IdentifierExpr*>(&target)) return false;
@@ -17413,7 +17392,6 @@ bool Emitter::protoRefParamFnStore(const ast::Expr& target, llvm::Value* addr,
     // field store keeps it, until the bare-`T` return carries +1 (#9239).
     // An `out` slot is not readable before the callee's own store.
     const bool keepDisplaced = ps->modifier == "ref" && !protoFnType(declTy);
-    const ManagedValue mv = managedFnValue(rhs);
     if (keepDisplaced)
         builder_.CreateStore(forward(mv), addr);
     else

@@ -1407,9 +1407,11 @@ void Emitter::emitDictRetainFnValues(llvm::Value* dict, bool strKey) {
 // after the table has lent a value. A value that was itself just read out of
 // a dictionary is a reader taking a reference of its own, so the read is
 // confirmed.
-void Emitter::emitDictFnValueTake(llvm::Value* v, const ast::Expr* arg) {
+void Emitter::emitDictFnValueTake(const ManagedValue& mv,
+                                  const ast::Expr* arg) {
+    llvm::Value* v = mv.value();
     if (!v || !v->getType()->isPointerTy()) return;
-    if (deactivateCleanup(v)) return;
+    if (forwardIfParked(managedAs(mv, v))) return;
     builder_.CreateCall(
         declareC("bz_dict_fnval_take", llvm::Type::getVoidTy(llvm_), {ptrTy()}),
         {v});
@@ -3527,7 +3529,7 @@ llvm::Value* Emitter::makeBuiltinListMemberThunk(const ast::MemberAccessExpr& ma
     synthTarget->name = ma.member;  // unused: the value comes from the override
     ctx_.setExprType(synthTarget.get(), const_cast<sema::TypeRef*>(recvTy));
     const ast::Expr* targetKey = synthTarget.get();
-    exprValueOverride_[targetKey] = recvInThunk;
+    pinExprValue(targetKey, recvInThunk);
     {
         auto synthCallee = std::make_unique<ast::MemberAccessExpr>();
         synthCallee->target = std::move(synthTarget);
@@ -3540,8 +3542,7 @@ llvm::Value* Emitter::makeBuiltinListMemberThunk(const ast::MemberAccessExpr& ma
         ast::CallArgument arg;
         auto argExpr = std::make_unique<ast::IdentifierExpr>();
         argExpr->name = ma.member;  // unused: the value comes from the override
-        exprValueOverride_[argExpr.get()] =
-            thunk->getArg(static_cast<unsigned>(i) + 1);
+        pinExprValue(argExpr.get(), thunk->getArg(static_cast<unsigned>(i) + 1));
         // The collection lowering reads the argument's type (the element
         // comparison, the boxing decision) — give it the member's own
         // parameter type.
@@ -11789,7 +11790,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // #9543 lane C (§28.9 / §8.1, v0.361): a stamped `Set<Object>`
             // took a reference of its own on a function value it appended; a
             // fresh producer's reference is handed over to the slot.
-            emitSeqObjFnStoreHandoff(recv, item, recvTy,
+            emitSeqObjFnStoreHandoff(recv, followManaged(ManagedValue{}, item), recvTy,
                                      call.args[0].value.get());
             if (isFreshOwnedClassProducer(call.args[0].value.get()))
                 emitDisposeAndReclaim(item);
@@ -12261,12 +12262,13 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // reference through `functionElementReleaseThunk`.
             if (recvTy &&
                 isFunctionElementSlotPaired(recvTy, arrElemRef))
-                emitFunctionElementSlotRetain(v, call.args[0].value.get());
+                emitFunctionElementSlotRetain(followManaged(ManagedValue{}, v), call.args[0].value.get());
             else if (!isSeqFnValueSlotPaired(recvTy) &&
                      !isSeqObjFnSlotPaired(recvTy))
                 // A slot of a kind no sink pairs keeps a reference it never
                 // gives back (a leak, never a release).
-                forwardIntoHeapSlot(v, call.args[0].value.get());
+                forwardIntoHeapSlot(followManaged(ManagedValue{}, v),
+                                    call.args[0].value.get());
             // Store elem to stack alloca, pass pointer to runtime
             llvm::AllocaInst* slot = entryAlloca(v->getType());
             builder_.CreateStore(v, slot);
@@ -12276,12 +12278,12 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // #9543 lane C (§28.9 / §8.1, v0.361): a stamped `Array<Object>`
             // took a reference of its own on a function value's object view;
             // a fresh producer's reference is handed over to the slot.
-            emitSeqObjFnStoreHandoff(recv, v, recvTy, call.args[0].value.get());
+            emitSeqObjFnStoreHandoff(recv, followManaged(ManagedValue{}, v), recvTy, call.args[0].value.get());
             // #9543 lane B (§28.9 / §28.11, v0.361): a stamped `Queue<F>` /
             // `Stack<F>` took a reference of its own in the runtime; a fresh
             // producer's value hands its reference over to the slot.
             if (m != "Add")
-                emitSeqFnValueStoreHandoff(recv, v, recvTy,
+                emitSeqFnValueStoreHandoff(recv, followManaged(ManagedValue{}, v), recvTy,
                                            call.args[0].value.get());
             // fix #1881 / §28.3 Unbound owned temporaries / §28.11 "Storing a
             // borrow": a BORROWING collection's Add/Push/Enqueue takes a
@@ -12454,7 +12456,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy(), i64()});
                 builder_.CreateCall(addFn, {recv, slot, builder_.getInt64(esz)});
                 // #9543 lane C (§28.9, v0.361): see the borrowing `Add` arm.
-                emitSeqObjFnStoreHandoff(recv, item, recvTy,
+                emitSeqObjFnStoreHandoff(recv, followManaged(ManagedValue{}, item), recvTy,
                                          call.args[0].value.get());
             }
             builder_.CreateBr(endBB);
@@ -12893,14 +12895,14 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // (`Array`) — see `isFunctionSlotPairedCollectionName`.
             if (recvTy &&
                 isFunctionElementSlotPaired(recvTy, arrElemRef))
-                emitFunctionElementSlotRetain(v, call.args[1].value.get());
+                emitFunctionElementSlotRetain(followManaged(ManagedValue{}, v), call.args[1].value.get());
             llvm::AllocaInst* slot = entryAlloca(v->getType());
             builder_.CreateStore(v, slot);
             auto* fn = declareC("bz_array_insert_at", llvm::Type::getVoidTy(llvm_),
                                 {ptrTy(), i64(), ptrTy(), i64()});
             builder_.CreateCall(fn, {recv, idx, slot, builder_.getInt64(esz)});
             // #9543 lane C (§28.9, v0.361): see the `Add` arm.
-            emitSeqObjFnStoreHandoff(recv, v, recvTy, call.args[1].value.get());
+            emitSeqObjFnStoreHandoff(recv, followManaged(ManagedValue{}, v), recvTy, call.args[1].value.get());
             // fix #2204 / §28.3 Unbound owned temporaries / §28.11 "Storing a
             // borrow": the SAME fresh-producer argument leak the #1881 Add/
             // Push/Enqueue fix disposes exists here for a BORROWING array's
@@ -13043,7 +13045,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 // above gives the DISPLACED cell's reference back.
                 if (recvTy &&
                     isFunctionElementSlotPaired(recvTy, arrElemRef))
-                    emitFunctionElementSlotRetain(v, call.args[1].value.get());
+                    emitFunctionElementSlotRetain(followManaged(ManagedValue{}, v), call.args[1].value.get());
                 llvm::Value* oor2 = builder_.CreateICmpUGE(
                     idx, builder_.CreateCall(
                         declareC("bz_array_len", i64(), {ptrTy()}), {recv}),
@@ -13064,7 +13066,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                                 {ptrTy(), i64(), ptrTy(), i64()});
             builder_.CreateCall(fn, {recv, idx, slot, builder_.getInt64(esz)});
             // #9543 lane C (§28.9, v0.361): see the `Add` arm.
-            emitSeqObjFnStoreHandoff(recv, v, recvTy, call.args[1].value.get());
+            emitSeqObjFnStoreHandoff(recv, followManaged(ManagedValue{}, v), recvTy, call.args[1].value.get());
             return llvm::ConstantInt::get(i32(), 0);
         }
         // .RemoveAt(i) / .Pop(): T / .Dequeue(): T
@@ -16007,7 +16009,9 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
         if (m == "TryAdd" && call.args.size() == 2 &&
             call.args[0].value && call.args[1].value) {
             llvm::Value* k = lowerExpr(*call.args[0].value);
+            const ManagedValue kMv = followManaged(ManagedValue{}, k);
             llvm::Value* v = lowerExpr(*call.args[1].value);
+            const ManagedValue vMv = followManaged(ManagedValue{}, v);
             if (!k || !v) return nullptr;
             llvm::Value* isDup;
             if (keyTy) {
@@ -16043,7 +16047,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 !isPlusOneStringProducer(call.args[1].value.get()))
                 emitStringRetain(v);
             if (dictFnValuePaired)
-                emitDictFnValueTake(v, call.args[1].value.get());
+                emitDictFnValueTake(managedAs(vMv, v), call.args[1].value.get());
             llvm::Value* vPtr = encodeValue(v);
             if (keyTy) {
                 auto* fn = declareC("bz_dict_set_gen",
@@ -16059,9 +16063,9 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             }
             // #9543 lane C (§28.9 / §8.1, v0.361): an `Object` value / key
             // column of a stamped table.
-            emitDictObjFnStoreHandoff(recv, v, recvTy,
+            emitDictObjFnStoreHandoff(recv, managedAs(vMv, v), recvTy,
                                       call.args[1].value.get(), false);
-            emitDictObjFnStoreHandoff(recv, k, recvTy,
+            emitDictObjFnStoreHandoff(recv, managedAs(kMv, k), recvTy,
                                       call.args[0].value.get(), true);
             llvm::BasicBlock* insEnd = builder_.GetInsertBlock();
             builder_.CreateBr(endBB);
@@ -16134,7 +16138,10 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
         // takes its own +1 on the borrowed value).
         auto emitDictAdd = [&](llvm::Value* k, llvm::Value* v,
                                const ast::Expr* keyExpr,
-                               const ast::Expr* valExpr) -> llvm::Value* {
+                               const ast::Expr* valExpr,
+                               const ManagedValue& kMv = ManagedValue{},
+                               const ManagedValue& vMv = ManagedValue{})
+            -> llvm::Value* {
             // §4.8 / #1201 / #1214: Dictionary.Add and OwningDictionary.Add must
             // throw ArgumentException when the key is already present (the indexer
             // setter `d[k] := v` is the add-or-update / overwrite path and must
@@ -16223,7 +16230,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             if (dictIsStringValue &&
                 !isPlusOneStringProducer(valExpr))
                 emitStringRetain(v);
-            if (dictFnValuePaired) emitDictFnValueTake(v, valExpr);
+            if (dictFnValuePaired) emitDictFnValueTake(managedAs(vMv, v), valExpr);
             llvm::Value* vPtr = encodeValue(v);
             if (keyTy) {
                 auto* fn = declareC("bz_dict_set_gen", llvm::Type::getVoidTy(llvm_),
@@ -16231,8 +16238,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 builder_.CreateCall(fn, {recv, genKeyPtr(k, keyExpr), vPtr});
                 // #9543 lane C (§28.9 / §8.1, v0.361): an `Object` value /
                 // key column of a stamped table.
-                emitDictObjFnStoreHandoff(recv, v, recvTy, valExpr, false);
-                emitDictObjFnStoreHandoff(recv, k, recvTy, keyExpr, true);
+                emitDictObjFnStoreHandoff(recv, managedAs(vMv, v), recvTy, valExpr, false);
+                emitDictObjFnStoreHandoff(recv, managedAs(kMv, k), recvTy, keyExpr, true);
                 // fix #1970 / §28.4 / §28.6: for OwningDictionary<K,V>.Add the
                 // value parameter is `owned` and has just been stored into the
                 // dict's table (the duplicate-key branch above already disposed
@@ -16260,7 +16267,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             auto* fn = declareC("bz_dict_set_str", llvm::Type::getVoidTy(llvm_),
                                 {ptrTy(), ptrTy(), i64(), i8(), ptrTy()});
             builder_.CreateCall(fn, {recv, kd, kl, kw, vPtr});
-            emitDictObjFnStoreHandoff(recv, v, recvTy, valExpr,
+            emitDictObjFnStoreHandoff(recv, managedAs(vMv, v), recvTy, valExpr,
                                       false);  // #9543 lane C
             // fix #1970 / §28.4 / §28.6: see the gen-key branch above — for
             // OwningDictionary<K,V> with a string key, the value (arg 1) has
@@ -16287,11 +16294,13 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
         if ((m == "Add" || m == "Set") && call.args.size() == 2 &&
             call.args[0].value && call.args[1].value) {
             llvm::Value* k = lowerExpr(*call.args[0].value);
+            const ManagedValue kMv = followManaged(ManagedValue{}, k);
             llvm::Value* v = lowerExpr(*call.args[1].value);
+            const ManagedValue vMv = followManaged(ManagedValue{}, v);
             if (!k || !v) return nullptr;
             llvm::Value* addResult =
                 emitDictAdd(k, v, call.args[0].value.get(),
-                            call.args[1].value.get());
+                            call.args[1].value.get(), kMv, vMv);
             // fix #6419: the insert is the last read of `recv` — the table
             // now OWNS the value, and `.Add` returns `unit`, so nothing this
             // arm hands back aliases the backing and §28.3's reclaim goes
@@ -23182,9 +23191,10 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
         // natural width. Per the doc, this handles non-class T (value types, int,
         // bool, etc.) only — OwningTask<T> for class T is FromOwnedResult (deferred).
         if (m == "FromResult" && !call.args.empty() && call.args[0].value) {
-            llvm::Value* val = lowerExpr(*call.args[0].value);
+            const ManagedValue valMv = lowerFnValue(*call.args[0].value);
+            llvm::Value* val = valMv.value();
             if (!val) return nullptr;
-            protoRecordAdopt(val, call.args[0].value.get());  // #9543: the task keeps the +1
+            protoRecordAdopt(valMv, call.args[0].value.get());  // #9543: the task keeps the +1
             llvm::Type* valTy = val->getType();
             // §30.3 / §28.9 (v0.361): a `string` result is a RUNTIME-MANAGED
             // reference (§28.9 *Held while referenced*): the task's result slot

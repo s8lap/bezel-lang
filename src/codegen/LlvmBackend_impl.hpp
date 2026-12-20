@@ -3146,7 +3146,24 @@ private:
     // parameter so the reused intrinsic-call lowering (`lowerExpr` on the
     // synthetic arg) yields the thunk's incoming value. Empty outside thunk
     // emission; checked at the top of lowerExpr only when non-empty.
-    std::unordered_map<const ast::Expr*, llvm::Value*> exprValueOverride_;
+    //
+    // #9543 step F1: a pin carries the pinned value's `ManagedValue` (the
+    // handle of the cleanup that parked it, when one did), so the expression
+    // that reads the pin is the same parked value, not a second producer.
+    struct PinnedValue {
+        llvm::Value* v = nullptr;
+        std::optional<ManagedValue> mv;
+    };
+    std::unordered_map<const ast::Expr*, PinnedValue> exprValueOverride_;
+    // Pin `v` for `e`: with the result register's reading of it.
+    void pinExprValue(const ast::Expr* e, llvm::Value* v) {
+        PinnedValue p;
+        p.v = v;
+        if (v && lastManaged_ && lastManaged_->value() == v &&
+            lastManaged_->kind() == RcKind::Closure)
+            p.mv = lastManaged_;
+        exprValueOverride_[e] = p;
+    }
     // §27.6 (v0.184, #1758): owns the synthetic `Type.Member(args…)` call trees
     // built for primitive-intrinsic thunk bodies. Kept alive for the whole
     // compilation so the exprType entries set on their argument nodes never
@@ -7801,14 +7818,20 @@ private:
     // -> the reference an `Object` slot holds (the cell's object-view header).
     // Null-preserving, and idempotent on a value already converted — several
     // positions run `boxForTarget` twice over one argument.
+    // The last `Object` view conversion: (cell, view).
+    std::pair<const llvm::Value*, const llvm::Value*> lastFnView_{};
     llvm::Value* fnValToObjectView(llvm::Value* cell) {
         llvm::Value* view = builder_.CreateCall(
             declareC("bz_fnval_as_object", ptrTy(), {ptrTy()}), {cell},
             "fnval.obj");
         // The view of a statement temp's value is the same reference: a slot
-        // that takes the view takes the temp's reference (`forward`).
-        auto it = protoTempVals_.find(cell);
-        if (it != protoTempVals_.end()) protoTempVals_[view] = it->second;
+        // that takes the view takes the temp's reference (`forward`), so the
+        // result register follows the conversion (`followManaged`).
+        if (lastManaged_ && lastManaged_->value() == cell)
+            lastManaged_ = lastManaged_->rebased(view);
+        // A consumer that lowered more since the cell was produced follows
+        // the conversion from its own value (`followManaged`).
+        lastFnView_ = {cell, view};
         return view;
     }
     // The function-source half of `boxForTarget`, for the placements that do
@@ -7971,7 +7994,6 @@ private:
     // Used when a closure is copied into a longer-lived location (not armed in
     // this increment; provided for the symmetric retain-on-copy when it lands).
     void emitClosureRetain(llvm::Value* c) {
-        if (protoUniformFn() && c && protoUntracked_.erase(c)) return;  // #9543: adopt
         if (!c) return;
         auto* fn = declareC("bz_closure_retain",
                             llvm::Type::getVoidTy(llvm_), {ptrTy()});
@@ -7984,9 +8006,6 @@ private:
     // at scope-end release of a non-escaping closure local.
     void emitClosureRelease(llvm::Value* c) {
         if (!c) return;
-        // #9543: a +1 rvalue owned by a K8.1 temp is released by the temp;
-        // every older "caller drops the producer after the call" site is moot.
-        if (protoUniformFn() && protoTempVals_.count(c)) return;
         auto* fn = declareC("bz_closure_release",
                             llvm::Type::getVoidTy(llvm_), {ptrTy()});
         builder_.CreateCall(fn, {c});
@@ -8005,9 +8024,9 @@ private:
     // the lowering (every consumer retains into its slot, and a +1 rvalue is
     // declared by its producer arm and parked on a cleanup by `lowerExpr`);
     // only the analyses (cell-free eligibility, lane E's return plan) and the
-    // result declaration (`declareCallFnResult`) still ask them.
-    std::unordered_map<const llvm::Value*, llvm::AllocaInst*> protoTempVals_;
-    std::unordered_set<const llvm::Value*> protoUntracked_;
+    // result declaration (`declareCallFnResult`) still ask them. The parked
+    // temp travels with its handle in the `ManagedValue` `lowerManaged`
+    // returns; a consumer asks that value, never the `llvm::Value*`.
 
     // ---- #9543 (§28.9, v0.361): the managed-value operations ----
     // Design note step P0.1 (LlvmBackend_ManagedValue.hpp). Every cleanup
@@ -8023,38 +8042,83 @@ private:
     //      arms of a conditionally evaluated region. A violation is a
     //      compiler defect, reported as an internal error in every build
     //      type, never a silent double release in the program.
-    // Until step F1 a lowered value still reaches its cleanup by
-    // `llvm::Value*` identity (`protoTempVals_`); `managedFnValue` is that
-    // adapter.
+    // Step F1: a lowered value reaches its cleanup through the handle its
+    // `ManagedValue` carries (`lowerManaged`), never by `llvm::Value*`
+    // identity.
 
     // Push a cleanup for the +1 `v` in the innermost full-expression scope.
-    // Only `RcKind::Closure` before the string and box steps. Invalid handle when nothing was parked (no insertion block:
-    // the next slot adopts the reference, `protoUntracked_`).
-    CleanupHandle pushCleanup(llvm::Value* v, RcKind k);
+    // Only `RcKind::Closure` before the string and box steps. Invalid handle
+    // when nothing was parked; `*adopt` is then set when there was no block
+    // to park it in (the next slot adopts the reference).
+    CleanupHandle pushCleanup(llvm::Value* v, RcKind k, bool* adopt = nullptr);
     // Forward on consume: switch the cleanup off at run time (store null into
     // its slot) and record the forward.
     void deactivateCleanup(const CleanupHandle& h);
-    // The identity adapter of the above: forward the cleanup that owns `v`,
-    // if one does. Returns whether `v` was owned by a cleanup.
-    bool deactivateCleanup(llvm::Value* v) {
-        if (!protoUniformFn() || !v) return false;
-        auto it = protoTempVals_.find(v);
-        if (it == protoTempVals_.end()) return false;
-        deactivateCleanup(cleanupOfSlot(it->second));
+    // Forward the cleanup that owns `mv`, if one does. Returns whether a
+    // cleanup owned it.
+    bool forwardIfParked(const ManagedValue& mv) {
+        if (!mv.parked()) return false;
+        deactivateCleanup(mv.cleanup());
         return true;
     }
     CleanupHandle cleanupOfSlot(const llvm::AllocaInst* slot) const {
         auto it = cleanupBySlot_.find(slot);
         return it == cleanupBySlot_.end() ? CleanupHandle{} : it->second;
     }
-    // A function value as a ManagedValue: Owned when a cleanup owns it,
-    // Borrowed otherwise; Trivial for a value that is not a reference.
-    ManagedValue managedFnValue(llvm::Value* v) const {
+    // A function value no cleanup is known to own: Borrowed, or Trivial for
+    // a value that is not a reference.
+    static ManagedValue fnValueRef(llvm::Value* v) {
         if (!v || !v->getType()->isPointerTy()) return ManagedValue::trivial(v);
-        if (auto it = protoTempVals_.find(v); it != protoTempVals_.end())
-            return ManagedValue::owned(v, RcKind::Closure,
-                                       cleanupOfSlot(it->second));
         return ManagedValue::borrowed(v, RcKind::Closure);
+    }
+    // `mv` when it is still the value `v` (no conversion produced another
+    // value since it was lowered); otherwise `v` is a reference of its own
+    // that no cleanup owns.
+    ManagedValue managedAs(const ManagedValue& mv, llvm::Value* v) const {
+        return v && mv.value() == v ? mv : fnValueRef(v);
+    }
+    // `mv` after a conversion that produced `v` from it: the conversion
+    // that keeps the reference (`fnValToObjectView`) moved the result
+    // register to `v`.
+    ManagedValue followManaged(const ManagedValue& mv, llvm::Value* v) const {
+        ManagedValue r = fnValueRef(v);
+        if (v && mv.value() == v)
+            r = mv;
+        else if (v && mv.value() && lastFnView_.first == mv.value() &&
+                 lastFnView_.second == v)
+            r = mv.rebased(v);
+        else if (v && lastManaged_ && lastManaged_->value() == v &&
+                 lastManaged_->kind() == RcKind::Closure)
+            r = *lastManaged_;
+        return r;
+    }
+    // The take of a function value into a slot that holds +1: a reference
+    // no cleanup releases any more is adopted, any other is retained.
+    void retainFnValue(const ManagedValue& mv) {
+        if (mv.adopts()) return;
+        emitClosureRetain(mv.value());
+    }
+    // The release of a function value the caller dropped: a parked temp is
+    // released by its cleanup instead.
+    void releaseFnValue(const ManagedValue& mv) {
+        if (!mv.parked()) emitClosureRelease(mv.value());
+    }
+    // The arms of the last join a conditional built (`lowerConditional`):
+    // the K8 temp of `lowerExpr` reads them for that join, at once.
+    llvm::Value* joinPhi_ = nullptr;
+    std::vector<ManagedValue> joinArms_;
+    // The one arm that reached a join is its result: the register names it.
+    void noteJoinResult(const ManagedValue& mv) {
+        if (mv.value() && mv.kind() == RcKind::Closure &&
+            (mv.parked() || mv.adopts()))
+            lastManaged_ = mv;
+    }
+    // Lower `e` and read the result register for its value: a parked
+    // function value with the handle of its cleanup, else a reference no
+    // cleanup owns.
+    ManagedValue lowerFnValue(const ast::Expr& e) {
+        llvm::Value* v = lowerExpr(e);
+        return followManaged(ManagedValue{}, v);
     }
     // Use at +0, valid until the enclosing full expression ends.
     llvm::Value* borrow(const ManagedValue& mv);
@@ -8107,12 +8171,14 @@ private:
     }
     // The uniform-mode reading of the value `lowerExpr` just returned, kept
     // for `lowerManaged`: set only for a DECLARED result outside a legacy
-    // consumer (an Owned one already parked on a cleanup).
+    // consumer (an Owned one already parked on a cleanup), and for a function
+    // value `lowerExpr` parked (its K8 temp, with the handle of its cleanup).
+    // Read at once: the next `lowerExpr` overwrites it.
     std::optional<ManagedValue> lastManaged_;
-    // Lower `e` and take its ownership from the register. A result its arm
-    // did not declare is a function value read through `managedFnValue`
-    // (lane G), or else a defect: a uniform consumer is written only against
-    // producers that declare.
+    // Lower `e` and take its ownership from the register. A function value
+    // the register does not name is one no cleanup owns (`fnValueRef`); any
+    // other undeclared result is a defect: a uniform consumer is written only
+    // against producers that declare.
     ManagedValue lowerManaged(const ast::Expr& e);
     // CONSUMER MODE. A function that asks a legacy producer predicate
     // (`isPlusOneStringProducer` / `Under`, `isPlusOneBoxProducer`) opens
@@ -8166,7 +8232,7 @@ private:
     llvm::Value* declareMemberFnRead(const ast::Expr& e, llvm::Value* v);
     void noteFnValueCensus(const ast::Expr& e, llvm::Value* v,
                            const std::optional<DeclaredResult>& decl,
-                           bool p1Owned);
+                           bool p1Owned, bool parked);
 
     // ---- #9543 step P0.3 (§28.9, v0.363): kind and component plan ----
     // The ONE classifier of what a value of type `ty` carries (design note
@@ -8232,12 +8298,13 @@ private:
     // #9543: a slot the old scheme TRANSFERS a +1 producer into (record
     // component) adopts the temp's reference: the temp slot is nulled.
     bool protoRefParamFnStore(const ast::Expr& target, llvm::Value* addr,
-                              llvm::Value* rhs);
+                              const ManagedValue& rhs);
     // The ADOPT of a reference into a slot: a temp's +1 is stolen, a local's
     // or a producer's is retained. Returns whether a reference of its OWN was
     // taken (the store's, the slot's): fix #10670 (§28.9, v0.361) reads the
     // answer to know whether a pending scan keep is worth taking.
-    bool protoRecordAdopt(llvm::Value* v, const ast::Expr* e) {
+    bool protoRecordAdopt(const ManagedValue& mv, const ast::Expr* e) {
+        llvm::Value* v = mv.value();
         if (!protoUniformFn() || !v || !e) return false;
         // #10028 (§28.9 / §9.7, v0.361): `e` is a component argument the
         // closure-release walk admitted for a record local it releases at
@@ -8252,7 +8319,7 @@ private:
         const bool admitted =
             currentFn_ == recordClosureReleaseEligibleFn_ &&
             !disposeStack_.empty() && recordTakenFnArgs_.count(e) != 0;
-        if (deactivateCleanup(v)) {
+        if (forwardIfParked(mv)) {
             if (admitted) recordTakenFnArgsDone_.insert(e);
             return true;
         }
@@ -8263,12 +8330,12 @@ private:
         // that nothing gives back, so it keeps a reference (a leak, never a
         // dangling cell).
         if (isPlusOneClosureProducer(e) || isOwnedFnLocalRead(e)) {
-            (void)forward(ManagedValue::borrowed(v, RcKind::Closure));
+            retainFnValue(mv);
             if (admitted) recordTakenFnArgsDone_.insert(e);
             return true;
         }
         if (admitted) {
-            (void)forward(ManagedValue::borrowed(v, RcKind::Closure));
+            retainFnValue(mv);
             confirmFnSlotReadTaken(v);
             recordTakenFnArgsDone_.insert(e);
             return true;
@@ -8286,17 +8353,19 @@ private:
     // Returns whether a reference of its OWN was taken (the slot's): fix
     // #10670 (§28.9, v0.361) reads the answer to know whether a pending
     // scan keep is worth taking.
-    bool keepFnValueAtObjectSlot(llvm::Value* v, const sema::TypeRef* slotTy,
+    bool keepFnValueAtObjectSlot(const ManagedValue& mv,
+                                 const sema::TypeRef* slotTy,
                                  const ast::Expr* e) {
+        llvm::Value* v = mv.value();
         if (!protoUniformFn() || !v || !e || !resolvesToObject(slotTy))
             return false;
         e = fnObjectViewSource(e);
         if (!isFnValuedExpr(*e)) return false;
         // A join one of whose arms owns its value (`h.F ?? lambda …`,
         // `n ?? f`) is not that arm's slot: it keeps a reference of its own.
-        if (!protoTempVals_.count(v) && fnJoinKeepsItsValue(*e)) {
+        if (!mv.parked() && fnJoinKeepsItsValue(*e)) {
             if (v->getType()->isPointerTy()) {
-                emitClosureRetain(v);
+                retainFnValue(mv);
                 return true;
             }
             return false;
@@ -8304,9 +8373,8 @@ private:
         // The keep forwards a producer's cleanup: the reference is the
         // keep's now, and the `Object` slot the value is then stored in
         // takes it over from the keep (takeProducerReference).
-        const ManagedValue mv = managedFnValue(v);
-        const bool took = protoRecordAdopt(v, e);
-        if (took && mv.isOwned()) fnRefsHeldByObjectKeep_.insert(mv.cleanup().id);
+        const bool took = protoRecordAdopt(mv, e);
+        if (took && mv.parked()) fnRefsHeldByObjectKeep_.insert(mv.cleanup().id);
         return took;
     }
     // The cleanups an `Object`-position keep forwarded (keepFnValueAtObjectSlot).
@@ -8315,9 +8383,8 @@ private:
     // the reference an `Object`-position keep already took for the same
     // value is handed over to the slot; otherwise the slot forwards the
     // producer's cleanup. Returns whether `v` is a producer's value.
-    bool takeProducerReference(llvm::Value* v) {
-        const ManagedValue mv = managedFnValue(v);
-        if (!mv.isOwned()) return false;
+    bool takeProducerReference(const ManagedValue& mv) {
+        if (!mv.parked()) return false;
         if (fnRefsHeldByObjectKeep_.erase(mv.cleanup().id)) return true;
         (void)forward(mv);
         return true;
@@ -8326,12 +8393,13 @@ private:
     // forwards a returned statement temp, so the return slot holds its +1.
     std::unordered_set<std::uint32_t> fnRefsHandedToCaller_;
     // The same for an `Object` formal, unless the callee only borrows it.
-    void keepFnValueAtObjectFormal(llvm::Value* v, const sema::TypeRef* formalTy,
+    void keepFnValueAtObjectFormal(const ManagedValue& mv,
+                                   const sema::TypeRef* formalTy,
                                    const ast::Expr* e, const ast::Member* callee,
                                    std::size_t pi) {
         if (!protoUniformFn() || !resolvesToObject(formalTy)) return;
         if (objectFormalBorrowsFnValue(callee, pi)) return;
-        keepFnValueAtObjectSlot(v, formalTy, e);
+        keepFnValueAtObjectSlot(mv, formalTy, e);
     }
     // fix #10254 (§28.9 / §8.1, v0.361): a local bound from a READ of a kept
     // dynamic function-value field (`var l := sp.last;`) is a counted
@@ -8373,8 +8441,10 @@ private:
     // dispatches the value or hands it to a USER collection
     // (`fnObjSiteGivesBack`) does NOT get the give-back: there the caller's
     // reference is what keeps the value alive.
-    void keepFnValueAtObjectScan(llvm::Value* v, const sema::TypeRef* slotTy,
+    void keepFnValueAtObjectScan(const ManagedValue& mv,
+                                 const sema::TypeRef* slotTy,
                                  const ast::Expr* e, bool giveBack = false) {
+        llvm::Value* v = mv.value();
         if (!protoUniformFn() || !v || !e || !resolvesToObject(slotTy)) return;
         e = fnObjectViewSource(e);
         if (!isFnValuedExpr(*e)) return;
@@ -8389,7 +8459,7 @@ private:
         // back after the call (`emitObjFnScanKeepGiveBack`, the runtime's
         // `bz_objfn_scan_keep_end`). Before this the reference was never
         // given back: one closure leaked per call.
-        if (!keepFnValueAtObjectSlot(v, slotTy, e)) return;
+        if (!keepFnValueAtObjectSlot(mv, slotTy, e)) return;
         if (giveBack) emitObjFnScanKeepTake(v);
     }
     // The locals EVERY `return` of their body names: such a local's reference
@@ -8408,35 +8478,34 @@ private:
     // name is kept whatever holds it here (the `v` of
     // `Pass<T>(v: T): Object => v` at a function `T` is the caller's
     // statement temp).
-    void keepFnValueAtObjectReturn(llvm::Value* v, const sema::TypeRef* retTy,
+    void keepFnValueAtObjectReturn(const ManagedValue& mv,
+                                   const sema::TypeRef* retTy,
                                    const ast::Expr* e) {
+        llvm::Value* v = mv.value();
         if (!protoUniformFn() || !v || !e || !retTy) return;
         // The `Object` return slot is the slot the `return` already handed
         // the producer's reference to (fnRefsHandedToCaller_): it holds it.
-        {
-            const ManagedValue mv = managedFnValue(v);
-            if (mv.isOwned() && fnRefsHandedToCaller_.count(mv.cleanup().id))
-                return;
-        }
-        if (!protoTempVals_.count(v) && v->getType()->isPointerTy() &&
+        if (mv.parked() && fnRefsHandedToCaller_.count(mv.cleanup().id))
+            return;
+        if (!mv.parked() && v->getType()->isPointerTy() &&
             dynamic_cast<const ast::IdentifierExpr*>(e)) {
             const sema::TypeRef* t = resolveTypeParamRef(retTy);
             if (t && t->kind == sema::TypeRef::Kind::Primitive &&
                 t->primitive == sema::PrimitiveType::Object &&
                 isFnValuedExpr(*e))
-                emitClosureRetain(v);
+                retainFnValue(mv);
             return;
         }
-        keepFnValueAtObjectSlot(v, retTy, e);
+        keepFnValueAtObjectSlot(mv, retTy, e);
     }
     // a store into a +1 heap slot whose base lowering MOVED the value in: a
     // temp's +1 is forwarded, anything else that is a
     // function value (a +0 param / a +1 local that keeps its own scope-end
     // release) is retained.
-    void forwardIntoHeapSlot(llvm::Value* v, const ast::Expr* e) {
+    void forwardIntoHeapSlot(const ManagedValue& mv, const ast::Expr* e) {
+        llvm::Value* v = mv.value();
         if (!protoUniformFn() || !v) return;
-        ManagedValue mv = managedFnValue(v);
-        if (mv.isOwned() ||
+        if (mv.parked() ||
             (e && v->getType()->isPointerTy() &&
              protoFnType(ctx_.exprType(*e))))
             (void)forward(mv);
@@ -8559,13 +8628,13 @@ private:
         }
         RootCleanupScope(const RootCleanupScope&) = delete;
         RootCleanupScope& operator=(const RootCleanupScope&) = delete;
-        ~RootCleanupScope() { close(nullptr); }
+        ~RootCleanupScope() { close(ManagedValue{}); }
         // Release the scope's cleanups on the normal edge and pop it. The
         // cleanup that owns `keep`, the full expression's own value, is not
         // released: no scope outlives this one to take it, so the value's
-        // consumer takes the reference over (`protoUntracked_`: the next slot
-        // adopts it).
-        void close(llvm::Value* keep);
+        // consumer takes the reference over. Returns whether it was kept
+        // (`ManagedValue::adopted`: the next slot adopts it).
+        bool close(const ManagedValue& keep);
     };
     // ----------------------------------------------------------------------
 
@@ -19986,7 +20055,7 @@ private:
     // a dictionary store uses THESE, never `emitFnSlotTake` /
     // `emitClosureRelease`, because the slot's give-back tells the two kinds
     // of reference apart by a count the runtime take keeps.
-    void emitDictFnValueTake(llvm::Value* v, const ast::Expr* arg);
+    void emitDictFnValueTake(const ManagedValue& mv, const ast::Expr* arg);
     void emitDictFnValueDrop(llvm::Value* v);
 
     // #9543 lane A (§28.9 / §28.11, v0.361; stdlib §4.8, §4.17): is the VALUE
@@ -20026,7 +20095,7 @@ private:
     // slot's reference as one the value always had (`bz_seq_fnval_relieved`),
     // so the local may release its own at its scope end (the escape walk's
     // relief, `isStampedSequenceFunctionElementStore` in Setup.cpp).
-    void emitSeqFnValueStoreHandoff(llvm::Value* coll, llvm::Value* v,
+    void emitSeqFnValueStoreHandoff(llvm::Value* coll, const ManagedValue& mv,
                                     const sema::TypeRef* collTy,
                                     const ast::Expr* arg);
     // #9543 lane C (§28.9 / §8.1, v0.361): the OBJECT pairing of a built-in
@@ -20040,7 +20109,7 @@ private:
     // The hand-off half of a store of `v` (spelled `arg`, a FUNCTION-typed
     // source boxed at the Object slot) into a stamped `coll`: a fresh
     // producer's reference becomes the slot's (`bz_seq_fnval_adopt`).
-    void emitSeqObjFnStoreHandoff(llvm::Value* coll, llvm::Value* v,
+    void emitSeqObjFnStoreHandoff(llvm::Value* coll, const ManagedValue& mv,
                                   const sema::TypeRef* collTy,
                                   const ast::Expr* arg);
     // #10583 (§28.9 / §28.11, v0.361): the OBJECT pairing of a NODE-BACKED
@@ -20054,7 +20123,7 @@ private:
     void emitLlistObjFnStamp(llvm::Value* coll, const sema::TypeRef* collTy);
     // The hand-off half of a store of `v` (spelled `arg`, a FUNCTION-typed
     // source boxed at the `Object` slot) into a stamped linked list.
-    void emitLlistObjFnStoreHandoff(llvm::Value* coll, llvm::Value* v,
+    void emitLlistObjFnStoreHandoff(llvm::Value* coll, const ManagedValue& mv,
                                     const sema::TypeRef* collTy,
                                     const ast::Expr* arg);
     // #10584 (§28.9 / §28.11, v0.361): the READER of a paired collection's
@@ -20143,7 +20212,7 @@ private:
     void emitDictObjFnStamp(llvm::Value* dict, const sema::TypeRef* dictTy);
     // The hand-off half of a store of `v` (spelled `arg`, a FUNCTION-typed
     // source boxed at the Object value / key slot) into a stamped `dict`.
-    void emitDictObjFnStoreHandoff(llvm::Value* dict, llvm::Value* v,
+    void emitDictObjFnStoreHandoff(llvm::Value* dict, const ManagedValue& mv,
                                    const sema::TypeRef* dictTy,
                                    const ast::Expr* arg, bool isKey);
     // The `as`-to-a-function-type TypeTestExpr that is the CALLEE of the call
@@ -20216,8 +20285,9 @@ private:
     // #9543 (§28.9 / §28.11, v0.361): the take is the same for every sink
     // kind whose slot holds the function value at its function type, so it is
     // `emitFnSlotTake`; this name is the collection-element spelling of it.
-    void emitFunctionElementSlotRetain(llvm::Value* v, const ast::Expr* arg) {
-        emitFnSlotTake(v, arg);
+    void emitFunctionElementSlotRetain(const ManagedValue& mv,
+                                       const ast::Expr* arg) {
+        emitFnSlotTake(mv, arg);
     }
 
     // fix #10774 (§28.11 / §28.9 / §4.15, v0.361): the RUNTIME-MANAGED-
@@ -20250,7 +20320,7 @@ private:
     // them all, so every slot takes a reference of its own (N retains, no
     // transfer) and the source keeps its own.
     void storeRuntimeManagedElementSlot(llvm::Value* arr, llvm::Value* idx,
-                                         llvm::Value* val,
+                                        const ManagedValue& valMv,
                                          const ast::Expr* valueExpr,
                                          bool isStringSlot, bool transferRef,
                                          int64_t esz);
@@ -20261,7 +20331,7 @@ private:
     // TRANSFERRED into the slot, any other value is RETAINED. The caller asks
     // `isFnSlotPaired(kind, slotTy)` first: a take into an unpaired slot has
     // no give-back and strands the reference.
-    void emitFnSlotTake(llvm::Value* v, const ast::Expr* arg);
+    void emitFnSlotTake(const ManagedValue& mv, const ast::Expr* arg);
 
     // #9543 lane A (§28.9, v0.361): the READ half of the dictionary value
     // slot — see LlvmBackend_FnSlotSink.hpp, *The dictionary value slot*.
@@ -29109,7 +29179,8 @@ private:
     // returning call) is TRANSFERRED; anything else is RETAINED. Parallel to
     // lowerStringFieldStore. Returns true when handled.
     bool lowerClosureFieldStore(const ast::Expr& target, llvm::Value* fieldAddr,
-                                llvm::Value* newVal, const ast::Expr* valueExpr);
+                                const ManagedValue& newMv,
+                                const ast::Expr* valueExpr);
     // fix #4174: REASSIGNMENT `f := newVal` where `f` is a closure
     // (function-typed) LOCAL/parameter SLOT. Retain-new (transfer a
     // producer) / store / release-old, so the slot keeps owning an
@@ -30825,7 +30896,7 @@ private:
     // At a `return` / expression body of a fnvalMintMethods_ method, before
     // the scope's disposals: retain `v` iff it is a function value, unless
     // `value` is a mint call (its reference transfers).
-    void mintDynFnvalReturnRef(llvm::Value* v, const ast::Expr* value);
+    void mintDynFnvalReturnRef(const ManagedValue& mv, const ast::Expr* value);
     // At `as`-to-function-type over a kept field read in callee position:
     // retain the occupant (iff a function value) until the K8 boundary.
     void deferDynFnvalCastCalleeRetainToK8(llvm::Value* obj,

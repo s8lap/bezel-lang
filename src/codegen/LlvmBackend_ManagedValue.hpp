@@ -190,6 +190,11 @@ class ManagedValue {
     // null otherwise. No producer sets it before step F1.
     const sema::Symbol* slotRoot_ = nullptr;
     CleanupHandle cleanup_;  // valid iff own_ == Owned
+    // #9543 step F1: no cleanup releases this reference any more (there
+    // was no block to park it in, or it is the kept value of a root cleanup
+    // scope), so the first slot that takes it ADOPTS it: `retainFnValue` and
+    // `forward` emit no retain for it.
+    bool adopt_ = false;
 
 public:
     static ManagedValue trivial(llvm::Value* v) {
@@ -220,6 +225,21 @@ public:
     bool isOwned() const { return own_ == Ownership::Owned; }
     const sema::Symbol* slotRoot() const { return slotRoot_; }
     const CleanupHandle& cleanup() const { return cleanup_; }
+    // Owned by a cleanup this value can still be handed to.
+    bool parked() const { return own_ == Ownership::Owned && cleanup_.valid(); }
+    bool adopts() const { return adopt_; }
+    ManagedValue adopted() const {
+        ManagedValue m = *this;
+        m.adopt_ = true;
+        return m;
+    }
+    // The same reference under another value (the `Object` view of a
+    // function value is the cell's own reference).
+    ManagedValue rebased(llvm::Value* v) const {
+        ManagedValue m = *this;
+        m.v_ = v;
+        return m;
+    }
 };
 
 // `retainForSlot`'s two writes: an Init stores into a slot that holds

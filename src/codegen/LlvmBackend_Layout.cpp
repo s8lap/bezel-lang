@@ -11803,7 +11803,7 @@ llvm::Value* Emitter::makePrimIntrinsicThunk(const ast::MemberAccessExpr& ma,
             incoming = applyMethodRefSlotAdapt(sp.kind, incoming, sp.from,
                                                sp.to);
         }
-        exprValueOverride_[argExpr.get()] = incoming;
+        pinExprValue(argExpr.get(), incoming);
         // Some intrinsic handlers (numeric Parse) inspect the arg's exprType to
         // select the string-parse branch — give the synthetic arg its param type.
         //

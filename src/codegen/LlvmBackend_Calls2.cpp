@@ -11321,7 +11321,7 @@ Emitter::CallArgPins::CallArgPins(Emitter& e, const ast::CallExpr& call,
         if (recv && !e.exprValueOverride_.count(recv) &&
             !isTypePathExpr(e.ctx_, *recv)) {
             if (llvm::Value* rv = e.lowerExpr(*recv)) {
-                e.exprValueOverride_[recv] = rv;
+                e.pinExprValue(recv, rv);
                 pins.push_back(recv);
                 // narrow #7565 (§28 K8.1, v0.350: "on the normal edge as on
                 // the exception edge"): a claimed fresh `new
@@ -11345,7 +11345,7 @@ Emitter::CallArgPins::CallArgPins(Emitter& e, const ast::CallExpr& call,
         if (arg.isDiscard || !arg.modifier.empty()) continue;
         if (e.exprValueOverride_.count(arg.value.get())) continue;
         if (llvm::Value* pv = e.lowerExpr(*arg.value)) {
-            e.exprValueOverride_[arg.value.get()] = pv;
+            e.pinExprValue(arg.value.get(), pv);
             pins.push_back(arg.value.get());
         }
     }
@@ -13335,8 +13335,9 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                         // fix #5978 (§8.1, v0.338): a function value placed
                         // in an `Object` payload takes the object view.
                         const ast::Param& pf = cc->caseDecl->payload[fi];
-                        llvm::Value* raw = lowerExpr(*a->value);
-                        protoRecordAdopt(raw, a->value.get());
+                        const ManagedValue rawMv = lowerFnValue(*a->value);
+                        llvm::Value* raw = rawMv.value();
+                        protoRecordAdopt(rawMv, a->value.get());
                         payloadFields.push_back(fnValForObjectTarget(
                             raw,
                             pf.type ? ctx_.resolvedType(*pf.type) : nullptr,
@@ -14083,7 +14084,8 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     resolveTypeParamRef(rt->funcParams[pi].type);
                 llvm::Value* savedBoxMint = lastBoxMint_;
                 lastBoxMint_ = nullptr;
-                keepFnValueAtObjectSlot(v, boxFormal, a.value.get());
+                keepFnValueAtObjectSlot(followManaged(ManagedValue{}, v),
+                                        boxFormal, a.value.get());
                 v = boxForTarget(v, boxFormal, a.value.get());
                 lastBoxMint_ = savedBoxMint;
                 if (!v) return nullptr;
@@ -15357,7 +15359,8 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
             const bool llistFnChain = isLlistFnSlotChainCallee(call.callee.get());
             std::unordered_set<const llvm::Instruction*> llistReadsBefore;
             if (llistFnChain) collectLlistValueReads(llistReadsBefore);
-            llvm::Value* closurePtr = lowerExpr(*call.callee);
+            const ManagedValue calleeMv = lowerFnValue(*call.callee);
+            llvm::Value* closurePtr = calleeMv.value();
             fnSlotChainCalleeCall_ = savedChainCallee;
             llvm::CallInst* llistFnChainRead =
                 llistFnChain ? newLlistValueRead(llistReadsBefore) : nullptr;
@@ -15397,7 +15400,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                 !calleeIsField && !calleeIsDictSlot && llistFnChainRead &&
                 closurePtr && closurePtr->getType()->isPointerTy();
             if (calleeIsField || calleeIsDictSlot || calleeIsLlistSlot)
-                emitClosureRetain(closurePtr);
+                retainFnValue(managedAs(calleeMv, closurePtr));
             if (calleeIsDictSlot) confirmFnSlotReadTaken(closurePtr);
             if (calleeIsLlistSlot)
                 llistFnChainRead->setCalledFunction(module_->getOrInsertFunction(
@@ -15410,7 +15413,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
             // released twice).
             if ((calleeIsField || calleeIsDictSlot || calleeIsLlistSlot) &&
                 !diverged_ && closurePtr && closurePtr->getType()->isPointerTy())
-                emitClosureRelease(closurePtr);
+                releaseFnValue(managedAs(calleeMv, closurePtr));
             // fix #9040 (§28.3.5 *The announcement table* row 4, v0.359): the
             // scope-end disposal is registered ONLY when the announcement
             // table says the caller OWNS the chain-call result. The
@@ -15684,7 +15687,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
             if (innerChainCall &&
                 !isBuiltinCollectionElementBorrowCall(*innerChainCall) &&
                 !isTypeParamReturnCall(*innerChainCall))
-                emitClosureRelease(closurePtr);
+                releaseFnValue(managedAs(calleeMv, closurePtr));
             return ccRes;
         }
     }
@@ -19539,7 +19542,8 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
             if (targetIsObject && recvSemaTy && recv)
                 if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(
                         call.callee.get()))
-                    keepFnValueAtObjectSlot(recv, extTgt, ma->target.get());
+                    keepFnValueAtObjectSlot(followManaged(ManagedValue{}, recv),
+                                            extTgt, ma->target.get());
             // fix #8536 (§26.5 rule 2, §16.3, §26.7, stdlib §9.8, v0.361): a
             // builtin `Range<T>` receiver of a USER extension whose head is
             // the `IEnumerable<T>` interface the range implements.
@@ -34127,7 +34131,8 @@ llvm::Value* Emitter::emitInlineGenericMethod(
         const IrFootprint beforeBody = irFootprint();
         // fix #9874: the arrow faces' K8 hold (see the flush below).
         K8BoundaryHold k8InlineArrowHold(*this, ci.exprBody);
-        result = lowerExpr(*ci.exprBody);
+        ManagedValue resultMv = lowerFnValue(*ci.exprBody);
+        result = resultMv.value();
         bodyEmitted = result != nullptr || emittedSideEffectSince(beforeBody);
         bodyDiverged = diverged_;
         // §8.6 / §29.2 / §4.3 (#1316): apply the SAME return-coercion the
@@ -34166,8 +34171,10 @@ llvm::Value* Emitter::emitInlineGenericMethod(
             result = coerceReturnToNullableValue(
                 result, declRet, isUnsignedTargetExpr(*ci.exprBody),
                 srcNullableRef, ci.exprBody);
-            keepFnValueAtObjectReturn(result, declRet, ci.exprBody);
+            keepFnValueAtObjectReturn(managedAs(resultMv, result), declRet,
+                                      ci.exprBody);
             result = boxForTarget(result, declRet, ci.exprBody);
+            resultMv = followManaged(resultMv, result);
             // #1916: ownLazyPipeline=true — this is a RETURN position (the caller
             // owns the inlined result), so a lazy pipeline returned as
             // IEnumerable<T> is drained into an OWNING enumerator (leak-free).
@@ -34221,8 +34228,8 @@ llvm::Value* Emitter::emitInlineGenericMethod(
                     (declRet->kind == sema::TypeRef::Kind::Function ||
                      bareTypeCopy) &&
                     result->getType()->isPointerTy() &&
-                    !(protoUniformFn() && protoTempVals_.count(result)))
-                    emitClosureRetain(result);
+                    !managedAs(resultMv, result).parked())
+                    retainFnValue(managedAs(resultMv, result));
             }
             // fix #9874 (§22.2 / §28.9 / §28.3.11, v0.360): the STRING twin of
             // the closure mint just above — emitMethodBody's arrow arm's
@@ -34760,7 +34767,7 @@ llvm::Value* Emitter::lowerNullCondBuiltinCall(
             // `?.` call's placeholder carries it).
             if (sema::Symbol* tableSym = ctx_.exprSymbol(*dictViewSeg->target))
                 ctx_.setExprSymbol(placeholder.get(), tableSym);
-            exprValueOverride_[placeholder.get()] = rcv;
+            pinExprValue(placeholder.get(), rcv);
             dictViewTwin = std::make_unique<ast::MemberAccessExpr>();
             dictViewTwin->span = dictViewSeg->span;
             dictViewTwin->member = dictViewSeg->member;
@@ -34831,7 +34838,7 @@ llvm::Value* Emitter::lowerNullCondBuiltinCall(
         dotted->target = std::move(mutNm.target);
     } else if (rcvIsStringProducer) {
         rcvNodeKey = mutNm.target.get();
-        exprValueOverride_[rcvNodeKey] = rcv;
+        pinExprValue(rcvNodeKey, rcv);
         dotted->target = std::move(mutNm.target);
     } else if (dictViewTwin) {
         // fix #10582 (§7.5, §26.5 rule 2, stdlib §4.8, v0.361): the twin's
@@ -34866,8 +34873,7 @@ llvm::Value* Emitter::lowerNullCondBuiltinCall(
         // the dispose-the-temporary behaviour.
         if (sema::Symbol* targetSym = ctx_.exprSymbol(*nm.target))
             ctx_.setExprSymbol(placeholder.get(), targetSym);
-        exprValueOverride_[placeholder.get()] =
-            nullableValueRcv ? rcvPayload : rcv;
+        pinExprValue(placeholder.get(), nullableValueRcv ? rcvPayload : rcv);
         placeholderKey = placeholder.get();
         dotted->target = std::move(placeholder);
     }
@@ -35197,7 +35203,7 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
         placeholderTy->nullable = false;
         ctx_.setExprType(placeholder.get(), placeholderTy);
         const ast::Expr* placeholderKey = placeholder.get();
-        exprValueOverride_[placeholderKey] = payload;
+        pinExprValue(placeholderKey, payload);
         auto dotted = std::make_unique<ast::MemberAccessExpr>();
         dotted->span = nm.span;
         dotted->member = nm.member;
@@ -36034,7 +36040,7 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
             igcPlaceholder->name = "Count";
             ctx_.setExprType(igcPlaceholder.get(),
                              const_cast<sema::TypeRef*>(igcRcvTy));
-            exprValueOverride_[igcPlaceholder.get()] = igcRcv;
+            pinExprValue(igcPlaceholder.get(), igcRcv);
             auto igcDotted = std::make_unique<ast::MemberAccessExpr>();
             igcDotted->span = nm.span;
             igcDotted->member = "Count";
@@ -36172,7 +36178,7 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
                 ctx_.setExprType(pcPlaceholder.get(), pcPlaceholderTy);
                 if (sema::Symbol* pcTargetSym = ctx_.exprSymbol(*nm.target))
                     ctx_.setExprSymbol(pcPlaceholder.get(), pcTargetSym);
-                exprValueOverride_[pcPlaceholder.get()] = pcRcv;
+                pinExprValue(pcPlaceholder.get(), pcRcv);
                 const ast::Expr* pcPlaceholderKey = pcPlaceholder.get();
                 auto pcDotted = std::make_unique<ast::MemberAccessExpr>();
                 pcDotted->span = nm.span;

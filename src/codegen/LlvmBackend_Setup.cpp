@@ -14285,6 +14285,8 @@ void Emitter::emitFunctionBody(sema::MethodSymbol* ms, llvm::Function* fn) {
             v = (fn->getReturnType()->isVoidTy() || borrowReturnFns_.count(fn))
                     ? lowerExpr(*ci.exprBody)
                     : lowerChainCallHandedOff(ci.exprBody);
+        // #9543 step F1: the body's value with its cleanup's handle.
+        ManagedValue arrowMv = followManaged(ManagedValue{}, v);
         expectedFunctionType_ = savedArrowLambdaTarget;
         targetSlotLambda_ = savedArrowTargetLam;
         // CG40 / §17.12: an expression body whose whole expression diverges
@@ -14307,9 +14309,11 @@ void Emitter::emitFunctionBody(sema::MethodSymbol* ms, llvm::Function* fn) {
         } else {
             // §8.6: box a value-typed `=> expr` result returned through an
             // Object/interface return type (so the caller's is/as/dispatch works).
-            if (v && currentReturnTypeNode_)
+            if (v && currentReturnTypeNode_) {
                 v = boxForTarget(v, ctx_.resolvedType(*currentReturnTypeNode_),
                                  ci.exprBody);
+                arrowMv = followManaged(arrowMv, v);
+            }
             // §29.2 / §4.3 (#1310): wrap an array/user-class `=> expr` result
             // returned as IEnumerable<T> into the vtable-backed enumerator (a raw
             // array/instance returned as IEnumerable → SIGSEGV on the caller's
@@ -14363,7 +14367,7 @@ void Emitter::emitFunctionBody(sema::MethodSymbol* ms, llvm::Function* fn) {
                 mintObjectReturnStringRef(v, ci.exprBody, declRet);
                 // fix-forward #9061 (§28.9, v0.359): a minting method's
                 // expression body (`Get(): Object? => _o;`).
-                mintDynFnvalReturnRef(v, ci.exprBody);
+                mintDynFnvalReturnRef(followManaged(arrowMv, v), ci.exprBody);
             }
             // fix #8141 (§22.2 / §28.9 / §21.7, v0.355): the CLOSURE twin of
             // the string mint just above, which this face never had. §22.2:
@@ -14389,7 +14393,7 @@ void Emitter::emitFunctionBody(sema::MethodSymbol* ms, llvm::Function* fn) {
                 const sema::TypeRef* declRet =
                     ctx_.resolvedType(*currentReturnTypeNode_);
                 if (declRet && declRet->kind == sema::TypeRef::Kind::Function)
-                    emitClosureRetain(v);
+                    retainFnValue(followManaged(arrowMv, v));
             }
             // #843 / §7.1: an arrow body returning a nullable VALUE type must
             // wrap (and widen) the bare value into the `{i8, T}` struct, exactly
@@ -16848,6 +16852,7 @@ void Emitter::emitOwnFieldInitSeq(const sema::TypeSymbol* t, llvm::Value* obj,
                 for (std::size_t i = 0; i < cl->elements.size(); ++i) {
                     if (!cl->elements[i]) continue;
                     llvm::Value* ev = lowerExpr(*cl->elements[i]);
+                    ManagedValue evMv = followManaged(ManagedValue{}, ev);  // #9543 step F1
                     if (!ev) {
                         // fix #3712 (§3.2 / §15.1 / §17.11, v0.286): a
                         // UNIT-typed element is not a lowering failure — see
@@ -16925,7 +16930,7 @@ void Emitter::emitOwnFieldInitSeq(const sema::TypeSymbol* t, llvm::Value* obj,
                     // borrowed read keeps the pre-fix bare alias.
                     if (protoUniformFn() && elemTy == ptrTy() &&
                         cl->elements[i] && isFnValuedExpr(*cl->elements[i]))
-                        deactivateCleanup(ev);
+                        forwardIfParked(followManaged(evMv, ev));
                     // fix #10766 (§5.1 / §15.1 / §7.2, v0.361): a `[N]T?` field
                     // element is the carrier `{i8 hasValue, T}` — the static
                     // arm above and the local-decl arm wrap through
@@ -16985,6 +16990,8 @@ void Emitter::emitOwnFieldInitSeq(const sema::TypeSymbol* t, llvm::Value* obj,
             }
         }
         llvm::Value* v = lowerExpr(*init);
+        // #9543 step F1: the initializer's value with its cleanup's handle.
+        const ManagedValue initMv = followManaged(ManagedValue{}, v);
         if (!v) {
             // #1386: ICE — lowerExpr returned null for an instance
             // field/property initializer; the expression kind is unhandled.
@@ -17133,14 +17140,14 @@ void Emitter::emitOwnFieldInitSeq(const sema::TypeSymbol* t, llvm::Value* obj,
         // emitInstanceInit runs only for CLASS construction (records use the
         // by-value path in lowerNew, whose function fields are borrows, §9).
         if (v->getType()->isPointerTy() && isClosureStorageMember(m))
-            emitClosureRetain(v);
+            retainFnValue(followManaged(initMv, v));
         // fix #5389 (§23.1 / §28.9, v0.314): a bare-`T` auto-property
         // initializer at `T = function type` — the initializer is `T`-typed,
         // so it is never a recognised producer: always retain (a spurious retain
         // only leaks). The specialized disposer releases it.
         else if (v->getType()->isPointerTy() &&
                  isTypeParamFunctionStorageMember(m)) {
-            emitClosureRetain(v);
+            retainFnValue(followManaged(initMv, v));
         }
         // #429 (box FIELD-STORE category) / §8.6 / §28.9: a CLASS Object/
         // interface field / auto-property initializer that stores a boxable
@@ -18474,7 +18481,8 @@ void Emitter::emitChainCall(const ast::CallExpr* call, bool isThis,
                 lastBoxMint_ = nullptr;
                 // §28.9 (v0.361): as buildOrderedArgs, a borrow when the
                 // target's body provably keeps nothing.
-                keepFnValueAtObjectFormal(v, paramTypeOf(target->params[pi]),
+                keepFnValueAtObjectFormal(followManaged(ManagedValue{}, v),
+                                          paramTypeOf(target->params[pi]),
                                           a.value.get(), localCtorDeclOf(*target),
                                           static_cast<std::size_t>(pi));
                 v = boxForTarget(v, paramTypeOf(target->params[pi]),
@@ -19039,7 +19047,7 @@ void Emitter::emitChainCall(const ast::CallExpr* call, bool isThis,
                 if (!protoUniformFn()) emitClosureRelease(cl);
             // §28.3.11 K8.1 (v0.361): the chain call is the boundary of the
             // temps its arguments parked (no statement encloses it).
-            chainRoot.close(nullptr);
+            chainRoot.close(ManagedValue{});
             // fix #4077 (cell half, §27.5 / §28.9, v0.295): the §28.14
             // CAPTURE-CELL half of the closure release above. The closure's
             // ENV pointed at a freshly-allocated capture cell (the boxed `x`
@@ -22010,6 +22018,7 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
             for (std::size_t i = 0; i < cl->elements.size(); ++i) {
                 if (!cl->elements[i]) continue;
                 llvm::Value* ev = lowerExpr(*cl->elements[i]);
+                ManagedValue evMv = followManaged(ManagedValue{}, ev);  // #9543 step F1
                 if (!ev) {
                     // fix #3712 (§3.2 / §15.1 / §17.11, v0.286): a UNIT-typed
                     // element (`()`) is not a lowering failure; fall through
@@ -22132,7 +22141,7 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
                 // lowerAssignment).
                 if (protoUniformFn() && elemTy == ptrTy() && cl->elements[i] &&
                     isFnValuedExpr(*cl->elements[i]))
-                    protoRecordAdopt(ev, cl->elements[i].get());
+                    protoRecordAdopt(followManaged(evMv, ev), cl->elements[i].get());
                 llvm::Value* gep = builder_.CreateGEP(
                     arrTy, slot, {builder_.getInt32(0), builder_.getInt32(i)});
                 // #813 / §15.1: wrap into the nullable-value slot struct
@@ -22379,6 +22388,9 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
                                           storedGroupByScopeOwned_.count(
                                               storedGroupBy))
             : lowerChainCallHandedOff(init, /*handArmsOff=*/false);
+    // #9543 step F1: the initializer's value with the handle of the cleanup
+    // that parked it, if one did.
+    ManagedValue initMv = followManaged(ManagedValue{}, v);
     expectedFunctionType_ = savedExpectedForLambdaDecl;
     targetSlotLambda_ = savedTargetSlotLambdaForDecl;
     // fix #4342: restore the flags (saved above) so a subsequent LocalDecl
@@ -22440,9 +22452,10 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
         else if (!isRangeToIEnumerableCoercion(ctx_.exprType(*init), declTy0)) {
             // §28.9 (v0.361): the `Object` local takes the temp's reference
             // (an owned local's is decided where the pin is, below).
-            if (protoTempVals_.count(v))
-                keepFnValueAtObjectSlot(v, declTy0, init);
+            if (managedAs(initMv, v).parked())
+                keepFnValueAtObjectSlot(managedAs(initMv, v), declTy0, init);
             v = boxForTarget(v, declTy0, init);
+            initMv = followManaged(initMv, v);
         }
     }
     // §29.2 (#552): when a user class (implementing IEnumerable<T>) is assigned
@@ -23974,11 +23987,11 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
         // join the reference formed. A specialization's `var t: T` at a
         // function `T` is a function-typed local like any other (§14.2).
         if (protoFnType(resolveTypeParamRef(pt)) ||
-            (!declType && v && protoTempVals_.count(v) &&
+            (!declType && v && managedAs(initMv, v).parked() &&
              dynamic_cast<const ast::NullCondMemberExpr*>(init))) {
             protoFnLocal = true;
             if (v && v->getType()->isPointerTy()) {
-                emitClosureRetain(v);
+                retainFnValue(managedAs(initMv, v));
                 // #9543 lane B (§28.9, v0.361): a `Dequeue()` / `Pop()`
                 // bind's move-out read is confirmed by the reference just
                 // taken.
@@ -24243,8 +24256,9 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
         const ast::Expr* src = fnObjectViewSource(init);
         if (isOwnedFnLocalRead(src) ? !fnLocalReleasedBeforeTheFlip(src)
                                     : fnJoinKeepsItsValue(*src))
-            keepFnValueAtObjectSlot(v, declType ? ctx_.resolvedType(*declType)
-                                                : ctx_.exprType(*init),
+            keepFnValueAtObjectSlot(managedAs(initMv, v),
+                                    declType ? ctx_.resolvedType(*declType)
+                                             : ctx_.exprType(*init),
                                     init);
     }
     // #9543 lane D (§28.9 / §30.5, v0.361): the scope-end release of the
@@ -50866,6 +50880,9 @@ bool Emitter::lowerImportedRecordFnPropertyStore(const ast::Expr& target,
         return false;
     if (!isRecordFnComponentLvalue(target)) return false;
     llvm::Value* v = lowerExpr(value);
+    // #9543 step F1: the value with its cleanup's handle, read before the
+    // receiver's own lowering below replaces the result register.
+    const ManagedValue vMv = followManaged(ManagedValue{}, v);
     if (!v) return false;
     if (v->getType()->isPointerTy()) {
         // The component's own slot in the receiver's storage, at the
@@ -50895,7 +50912,7 @@ bool Emitter::lowerImportedRecordFnPropertyStore(const ast::Expr& target,
             // release gives back a value this store already released.
             llvm::Value* old =
                 builder_.CreateLoad(ptrTy(), slot, "proto.rec.imp.old");
-            forwardIntoHeapSlot(v, &value);
+            forwardIntoHeapSlot(managedAs(vMv, v), &value);
             builder_.CreateStore(v, slot);
             emitClosureRelease(old);
             return true;
@@ -50905,7 +50922,7 @@ bool Emitter::lowerImportedRecordFnPropertyStore(const ast::Expr& target,
         // fix #10525: see the same-module store in lowerStmt.
         if (thisStore || !isOwnedFnLocalRead(&value) ||
             !recordFnLocalStoreAliasSafe_.count(ma))
-            protoRecordAdopt(v, &value);
+            protoRecordAdopt(managedAs(vMv, v), &value);
     }
     return lowerImportedPropertySetValue(target, v, &value);
 }
@@ -51119,8 +51136,9 @@ bool Emitter::propertyGetterLendsClosureField(sema::PropertySymbol* ps) {
 // Parallel to lowerStringFieldStore for strings.
 bool Emitter::lowerClosureFieldStore(const ast::Expr& target,
                                      llvm::Value* fieldAddr,
-                                     llvm::Value* newVal,
+                                     const ManagedValue& newMv,
                                      const ast::Expr* valueExpr) {
+    llvm::Value* newVal = newMv.value();
     // fix #9112 (§28.9 / §14.1, v0.359): a bare-`T` class field stored from
     // inside the generic body at `T = () -> int` (Box<T>'s constructor
     // `item := x`, a method's `item := x`). It is the same §28.11
@@ -51191,7 +51209,7 @@ bool Emitter::lowerClosureFieldStore(const ast::Expr& target,
     // the field's count is independent of the source's. The transfer vs retain
     // decision mirrors lowerStringFieldStore.isPlusOneStringProducer exactly,
     // but for closure-valued expressions.
-    emitClosureRetain(newVal);
+    retainFnValue(newMv);
     builder_.CreateStore(newVal, fieldAddr);
     emitClosureRelease(oldVal);
     return true;
@@ -78837,7 +78855,9 @@ bool Emitter::isDynFnvalMintCall(const ast::Expr* e) {
 // minting call's reference transfers; `null` carries nothing. Only the
 // method's OWN body mints: a `return` in a lambda lowered inside it belongs
 // to the lambda.
-void Emitter::mintDynFnvalReturnRef(llvm::Value* v, const ast::Expr* value) {
+void Emitter::mintDynFnvalReturnRef(const ManagedValue& mv,
+                                    const ast::Expr* value) {
+    llvm::Value* v = mv.value();
     if (!v || !value || !v->getType()->isPointerTy()) return;
     auto it = currentMethod_ ? methodFns_.find(currentMethod_)
                              : methodFns_.end();
@@ -78847,7 +78867,7 @@ void Emitter::mintDynFnvalReturnRef(llvm::Value* v, const ast::Expr* value) {
         // `Object` slot (see keepFnValueAtObjectSlot).
         if (currentReturnTypeNode_)
             keepFnValueAtObjectReturn(
-                v, ctx_.resolvedType(*currentReturnTypeNode_), value);
+                mv, ctx_.resolvedType(*currentReturnTypeNode_), value);
         return;
     }
     if (dynamic_cast<const ast::NullLiteralExpr*>(value)) return;
@@ -80590,7 +80610,7 @@ llvm::Value* Emitter::materializeHeapCollectionLiteralImpl(
             // #10583 (§28.9 / §28.11, v0.361): a fresh producer's reference
             // becomes the stamped `LinkedList<Object>` slot's — the array
             // literal's lane-C hand-off, for the node-backed family.
-            emitLlistObjFnStoreHandoff(ll, ev, collTy, elemPtr.get());
+            emitLlistObjFnStoreHandoff(ll, followManaged(ManagedValue{}, ev), collTy, elemPtr.get());
         }
         return ll;
     }
@@ -81039,7 +81059,7 @@ llvm::Value* Emitter::materializeHeapCollectionLiteralImpl(
             // fix-forward #9104: every array-backed head (an `IList<T>` /
             // `FrozenArray<T>.From` literal target included).
             if (litIsFnArr)
-                emitFunctionElementSlotRetain(ev, elemPtr.get());
+                emitFunctionElementSlotRetain(followManaged(ManagedValue{}, ev), elemPtr.get());
         }
         // fix #2771 (§8.6, §15.4, v0.240): BOX the element against the declared
         // ELEMENT type before storing it. Without this the loop stored the raw
@@ -81075,7 +81095,7 @@ llvm::Value* Emitter::materializeHeapCollectionLiteralImpl(
         builder_.CreateCall(addFn, {arr, slot, builder_.getInt64(esz)});
         // #9543 lane C (§28.9, v0.361): a fresh producer's reference becomes
         // the stamped `Array<Object>` slot's.
-        emitSeqObjFnStoreHandoff(arr, ev, collTy, elemPtr.get());
+        emitSeqObjFnStoreHandoff(arr, followManaged(ManagedValue{}, ev), collTy, elemPtr.get());
     }
     // #1292: restore the enclosing unwind target now the element evals are done.
     unwindTarget_ = clitSavedUnwind;
@@ -81117,6 +81137,7 @@ llvm::Value* Emitter::lowerReturnCollectionLiteral(
         for (std::size_t i = 0; i < cl->elements.size(); ++i) {
             if (!cl->elements[i]) continue;
             llvm::Value* ev = lowerExpr(*cl->elements[i]);
+            ManagedValue evMv = followManaged(ManagedValue{}, ev);  // #9543 step F1
             if (!ev) {
                 // fix #3712 (§3.2 / §15.1 / §17.11, v0.286): a UNIT-typed
                 // element is not a lowering failure — see
@@ -81155,7 +81176,7 @@ llvm::Value* Emitter::lowerReturnCollectionLiteral(
             // returned array outlives the statement temp that minted it.
             if (protoUniformFn() && elemTy == ptrTy() && cl->elements[i] &&
                 isFnValuedExpr(*cl->elements[i]))
-                protoRecordAdopt(ev, cl->elements[i].get());
+                protoRecordAdopt(followManaged(evMv, ev), cl->elements[i].get());
             llvm::Value* gep = builder_.CreateGEP(
                 aty, tmp,
                 {builder_.getInt32(0), builder_.getInt32((int)i)});
@@ -82279,7 +82300,7 @@ llvm::Value* Emitter::materializeArrayBackedSetLiteral(
         }
         // #9543 lane C (§28.9, v0.361): a fresh producer's reference becomes
         // the stamped `Set<Object>` slot's.
-        emitSeqObjFnStoreHandoff(arr, ev, setTy, elemPtr.get());
+        emitSeqObjFnStoreHandoff(arr, followManaged(ManagedValue{}, ev), setTy, elemPtr.get());
     }
     unwindTarget_ = savedUnwind;
     unwindScopeDepth_ = savedDepth;
@@ -82743,6 +82764,9 @@ llvm::Value* Emitter::materializeHeapDictLiteralImpl(
         // (`Dictionary<string, long> := ["a": 5000000000L]` read back
         // 705032704 where the same-module twin read 5000000000).
         llvm::Value* k = lowerCollectionElementAtTargetType(*cl->keys[i], keyTy);
+        // #9543 step F1: the key with its cleanup's handle, read before the
+        // value's lowering replaces the result register.
+        const ManagedValue kMv = followManaged(ManagedValue{}, k);
         // fix #2660 / §15.4: a NESTED collection literal in dictionary VALUE
         // position — §15.4's own motivating examples, `Dictionary<string,
         // Array<int>> := ["primes": [2,3,5,7]]` and `Dictionary<string,
@@ -82765,6 +82789,7 @@ llvm::Value* Emitter::materializeHeapDictLiteralImpl(
             if (valTy) v = materializeCollectionLiteralForArg(nestedVal, valTy);
         }
         if (!v) v = lowerCollectionElementAtTargetType(*cl->elements[i], valTy);
+        const ManagedValue vMv = followManaged(ManagedValue{}, v);
         if (!k || !v) {
             // #1386: ICE — lowerExpr returned null for a dict literal key or
             // value; the expression kind is not yet handled by codegen.
@@ -82782,7 +82807,7 @@ llvm::Value* Emitter::materializeHeapDictLiteralImpl(
         if (dictIsStringValue && !isPlusOneStringProducer(cl->elements[i].get()))
             emitStringRetain(v);
         // #9543 lane A: each value takes a reference of the slot's own.
-        if (dictFnValuePaired) emitDictFnValueTake(v, cl->elements[i].get());
+        if (dictFnValuePaired) emitDictFnValueTake(managedAs(vMv, v), cl->elements[i].get());
         llvm::Value* vPtr = encodeVal(v, cl->elements[i].get());
         if (keyTy) {
             auto* fn = declareC("bz_dict_set_gen", llvm::Type::getVoidTy(llvm_),
@@ -82811,10 +82836,10 @@ llvm::Value* Emitter::materializeHeapDictLiteralImpl(
         }
         // #9543 lane C (§28.9 / §8.1, v0.361): an `Object` value / key
         // column of the (stamped) table.
-        emitDictObjFnStoreHandoff(dict, v, dictTy, cl->elements[i].get(),
+        emitDictObjFnStoreHandoff(dict, managedAs(vMv, v), dictTy, cl->elements[i].get(),
                                   false);
         if (keyTy)
-            emitDictObjFnStoreHandoff(dict, k, dictTy, cl->keys[i].get(), true);
+            emitDictObjFnStoreHandoff(dict, managedAs(kMv, k), dictTy, cl->keys[i].get(), true);
     }
     return dict;
 }

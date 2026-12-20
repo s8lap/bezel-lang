@@ -806,6 +806,16 @@ llvm::Value* Emitter::lowerExpr(const ast::Expr& e) {
         else
             v = declareMemberFnRead(e, v);
     }
+    // #9543 step F1: the function value an operand's own lowering left in
+    // the result register, read before this expression's own declaration
+    // replaces it: the value a `?.` join met, or this expression's very
+    // value (a parenthesised operand, an inlined getter's result), which is
+    // then already parked and keeps its handle.
+    std::optional<ManagedValue> operandFn;
+    if (v && lastManaged_ && lastManaged_->kind() == RcKind::Closure)
+        operandFn = lastManaged_;
+    std::optional<ManagedValue> fnMv;
+    if (operandFn && operandFn->value() == v) fnMv = operandFn;
     // #9543 step F1: a function value's declaration is read at the K8 temp
     // below, where its cleanup has always been pushed.
     std::optional<DeclaredResult> fnDecl;
@@ -927,7 +937,8 @@ llvm::Value* Emitter::lowerExpr(const ast::Expr& e) {
     // the reference it takes here (a fresh load, never a parked temp, so a
     // plain retain), which the cleanup below then owns.
     if (p1OwnedFnRead) emitRetainValue(v, RcKind::Closure, ctx_.exprType(e));
-    if (censusPath_) noteFnValueCensus(e, v, fnDecl, p1OwnedFnRead);
+    if (censusPath_)
+        noteFnValueCensus(e, v, fnDecl, p1OwnedFnRead, fnMv && fnMv->parked());
     // A declared +1 is parked when the value's static type is a function
     // type (under the active substitution): a reference whose type sema left
     // unset (a bare method reference, #9170) is not parked here, as before.
@@ -937,7 +948,44 @@ llvm::Value* Emitter::lowerExpr(const ast::Expr& e) {
     const bool fnOwned = protoUniformFn() && v && v->getType()->isPointerTy() &&
                          ((fnDecl && fnDecl->own == Ownership::Owned && fnTyped) ||
                           v == freshFnJoin_ || p1OwnedFnRead);
-    if (fnOwned) (void)pushCleanup(v, RcKind::Closure);
+    if (fnOwned && !(fnMv && fnMv->parked())) {
+        // A join of null with a value that is already a parked temp (`a?.P`)
+        // is that temp: one reference, one release. A join of it with any
+        // other value parks nothing.
+        std::optional<ManagedValue> joinParked;
+        bool soleParked = true;
+        if (auto* phi = llvm::dyn_cast<llvm::PHINode>(v))
+            for (llvm::Value* in : phi->incoming_values()) {
+                if (llvm::isa<llvm::ConstantPointerNull>(in)) continue;
+                std::optional<ManagedValue> arm;
+                if (operandFn && operandFn->parked() && operandFn->value() == in)
+                    arm = operandFn;
+                else if (joinPhi_ == v)
+                    for (const ManagedValue& a : joinArms_)
+                        if (a.value() == in && a.parked()) arm = a;
+                if (!arm || (joinParked &&
+                             joinParked->cleanup().slot != arm->cleanup().slot))
+                    soleParked = false;
+                else
+                    joinParked = arm;
+            }
+        if (joinParked) {
+            if (soleParked) fnMv = joinParked->rebased(v);
+            else fnMv.reset();
+        } else {
+            bool adopt = false;
+            const CleanupHandle h = pushCleanup(v, RcKind::Closure, &adopt);
+            if (h.valid())
+                fnMv = ManagedValue::owned(v, RcKind::Closure, h);
+            else if (adopt)
+                fnMv = ManagedValue::borrowed(v, RcKind::Closure).adopted();
+            else
+                fnMv.reset();
+        }
+    }
+    // The register names this expression's parked value from here on, and
+    // follows its `Object` view (`fnValToObjectView`).
+    if (fnMv) lastManaged_ = fnMv;
     // The register's answer for `e`, for a consumer that asks after the
     // value was consumed (the `with` store of a forwarded argument).
     if (fnOwned && fnDecl && fnDecl->own == Ownership::Owned)
@@ -949,15 +997,18 @@ llvm::Value* Emitter::lowerExpr(const ast::Expr& e) {
     // After the stamp above, which names the cell base.
     if (v && !fnAtObject_.empty())
         if (auto it = fnAtObject_.find(&e); it != fnAtObject_.end()) {
+            const ManagedValue here =
+                managedAs(fnMv ? *fnMv : ManagedValue{}, v);
             if (fnAtObjectKeep_.count(&e))
-                keepFnValueAtObjectSlot(v, it->second, &e);
+                keepFnValueAtObjectSlot(here, it->second, &e);
             else if (fnAtObjectScan_.count(&e))
                 // fix #10670 (§28.9 / §28.11, v0.361): only a member that
                 // stores into a PAIRED built-in slot may have its scan keep
                 // given back where it stores nothing (`fnObjSiteGivesBack`).
-                keepFnValueAtObjectScan(v, it->second, &e,
+                keepFnValueAtObjectScan(here, it->second, &e,
                                         fnAtObjectScanGiveBack_.count(&e) != 0);
             v = fnValForObjectTarget(v, it->second, &e);
+            if (fnMv) fnMv = followManaged(*fnMv, v);
         }
     // #4602 (§28.2, v0.338): checked-disposal escape mark — a class-like
     // value at a position not known to leave it in this frame may be retained
@@ -995,7 +1046,9 @@ llvm::Value* Emitter::lowerExpr(const ast::Expr& e) {
     // The normal end of a root cleanup scope this expression opened, after
     // the K8 flushes above: the expression's own value `v` goes to its
     // consumer.
-    rootScope.close(v);
+    if (rootScope.close(managedAs(fnMv ? *fnMv : ManagedValue{}, v)) && fnMv)
+        fnMv = fnMv->adopted();
+    if (fnMv && fnMv->value() == v) lastManaged_ = fnMv;
     // fix #3421 (spec §4.7 *The unit type*, §21.1 *Variable declarations*,
     // v0.283): ONE representation for "this expression produced no lowered
     // value". LLVM `void` is not a value — it has no size and no alignment, so
@@ -1063,10 +1116,9 @@ llvm::Value* Emitter::lowerExpr(const ast::Expr& e) {
 // #9543 step P0.4 (§28.9, v0.363; design note 3.1): see `lowerManaged`.
 ManagedValue Emitter::lowerManaged(const ast::Expr& e) {
     llvm::Value* v = lowerExpr(e);
-    if (lastManaged_ && lastManaged_->value() == v)
-        return *std::exchange(lastManaged_, std::nullopt);
+    if (v && lastManaged_ && lastManaged_->value() == v) return *lastManaged_;
     const RcKind k = rcKindOf(ctx_.exprType(e));
-    if (k == RcKind::Closure) return managedFnValue(v);
+    if (k == RcKind::Closure) return fnValueRef(v);
     if (k == RcKind::None || !v) return ManagedValue::trivial(v);
     managedValueDefect("lowerManaged reached a producer that declares no "
                        "ownership");
@@ -1181,7 +1233,7 @@ llvm::Value* Emitter::declareMemberFnRead(const ast::Expr& e, llvm::Value* v) {
 // An UNDECLARED fresh line is a producer that has not declared.
 void Emitter::noteFnValueCensus(const ast::Expr& e, llvm::Value* v,
                                 const std::optional<DeclaredResult>& decl,
-                                bool p1Owned) {
+                                bool p1Owned, bool parked) {
     if (!v || !v->getType()->isPointerTy() || !builder_.GetInsertBlock())
         return;
     const sema::TypeRef* t = ctx_.exprType(e);
@@ -1207,7 +1259,7 @@ void Emitter::noteFnValueCensus(const ast::Expr& e, llvm::Value* v,
     if (auto p = arm.rfind("::"); p != std::string::npos) arm = arm.substr(p + 2);
     std::fprintf(censusFile_.get(), "Closure\t%s\t%s\t%s\t%s\t%s\t%s:%u:%u\n",
                  declared, believed ? "+1" : "+0", why, arm.c_str(),
-                 protoTempVals_.count(v) ? "parked" : "fresh",
+                 parked ? "parked" : "fresh",
                  module_->getSourceFileName().c_str(),
                  unsigned(e.span.begin.line), unsigned(e.span.begin.column));
 }
@@ -2227,8 +2279,10 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
     // argument node lowers to the thunk's incoming parameter (see
     // makePrimIntrinsicThunk). Checked only when the override map is non-empty.
     if (!exprValueOverride_.empty()) {
-        if (auto it = exprValueOverride_.find(&e); it != exprValueOverride_.end())
-            return it->second;
+        if (auto it = exprValueOverride_.find(&e); it != exprValueOverride_.end()) {
+            if (it->second.mv) lastManaged_ = it->second.mv;
+            return it->second.v;
+        }
     }
     // fix #9811 (§27.6, v0.360): a type-qualified reference over an INSTANCE
     // property (`string.Length`, `Box.Size`) is the getter `(T) -> P`; sema
@@ -7131,7 +7185,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 }
                 ctx_.setExprType(ncTskDotted->target.get(),
                                  const_cast<sema::TypeRef*>(ncTskRecvTy));
-                exprValueOverride_[ncTskDotted->target.get()] = ncTskRecv;
+                pinExprValue(ncTskDotted->target.get(), ncTskRecv);
                 sema::TypeRef* ncTskDotTy = ctx_.makeTypeRef(*ncTskResT);
                 ncTskDotTy->nullable = false;
                 ctx_.setExprType(ncTskDotted.get(), ncTskDotTy);
@@ -7225,7 +7279,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 sema::TypeRef* ncTcsInnerRcvTy = ctx_.makeTypeRef(*ncTcsRecvTy);
                 ncTcsInnerRcvTy->nullable = false;
                 ctx_.setExprType(ncTcsDotted->target.get(), ncTcsInnerRcvTy);
-                exprValueOverride_[ncTcsDotted->target.get()] = ncTcsRecv;
+                pinExprValue(ncTcsDotted->target.get(), ncTcsRecv);
                 // The `.` form's arm types the read as the NON-nullable
                 // member type; §7.5's nullable is applied to the RESULT.
                 sema::TypeRef* ncTcsDotTy = ctx_.makeTypeRef(*ncTcsResT);
@@ -7284,7 +7338,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 auto tvPlaceholder = std::make_unique<ast::IdentifierExpr>();
                 tvPlaceholder->name = "<nullcond-receiver>";  // unspellable (#6681)
                 ctx_.setExprType(tvPlaceholder.get(), tvInnerRcvTy);
-                exprValueOverride_[tvPlaceholder.get()] = tvPayload;
+                pinExprValue(tvPlaceholder.get(), tvPayload);
                 auto tvDotted = std::make_unique<ast::MemberAccessExpr>();
                 tvDotted->span = e.span;
                 tvDotted->member = nm->member;
@@ -7454,7 +7508,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 auto joPlaceholder = std::make_unique<ast::IdentifierExpr>();
                 joPlaceholder->name = "<nullcond-receiver>";  // #6681
                 ctx_.setExprType(joPlaceholder.get(), joInnerRcvTy);
-                exprValueOverride_[joPlaceholder.get()] = joPayload;
+                pinExprValue(joPlaceholder.get(), joPayload);
                 auto joDotted = std::make_unique<ast::MemberAccessExpr>();
                 joDotted->span = e.span;
                 joDotted->member = nm->member;
@@ -7964,7 +8018,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 ncLlPlaceholder->name = "<nullcond-receiver>";
                 ctx_.setExprType(ncLlPlaceholder.get(),
                                  const_cast<sema::TypeRef*>(ncLlRcvTy));
-                exprValueOverride_[ncLlPlaceholder.get()] = ncLlRcv;
+                pinExprValue(ncLlPlaceholder.get(), ncLlRcv);
                 auto ncLlDotted = std::make_unique<ast::MemberAccessExpr>();
                 ncLlDotted->span = e.span;
                 ncLlDotted->member = nm->member;
@@ -8126,7 +8180,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 placeholder->name = nm->member;
                 ctx_.setExprType(placeholder.get(),
                                  const_cast<sema::TypeRef*>(ncRcvTy));
-                exprValueOverride_[placeholder.get()] = ncRcv;
+                pinExprValue(placeholder.get(), ncRcv);
                 auto dotted = std::make_unique<ast::MemberAccessExpr>();
                 dotted->span = e.span;
                 dotted->member = nm->member;
@@ -8235,7 +8289,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                     ctx_.makeTypeRef(*ncIroRcvTy);
                 ncIroPlaceholderTy->nullable = false;
                 ctx_.setExprType(ncIroPlaceholder.get(), ncIroPlaceholderTy);
-                exprValueOverride_[ncIroPlaceholder.get()] = ncIroRecv;
+                pinExprValue(ncIroPlaceholder.get(), ncIroRecv);
                 const ast::Expr* ncIroKey = ncIroPlaceholder.get();
                 auto ncIroDotted = std::make_unique<ast::MemberAccessExpr>();
                 ncIroDotted->span = e.span;
@@ -8324,7 +8378,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                     ctx_.makeTypeRef(*ncKvRcvTy);
                 ncKvPlaceholderTy->nullable = false;
                 ctx_.setExprType(ncKvPlaceholder.get(), ncKvPlaceholderTy);
-                exprValueOverride_[ncKvPlaceholder.get()] = ncKvRecv;
+                pinExprValue(ncKvPlaceholder.get(), ncKvRecv);
                 const ast::Expr* ncKvKey = ncKvPlaceholder.get();
                 auto ncKvDotted = std::make_unique<ast::MemberAccessExpr>();
                 ncKvDotted->span = e.span;
@@ -13236,14 +13290,15 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 // spelling of the instance-path box below; see there.
                 return boxForTarget(sv, ctx_.exprType(*ma), getter);
             }
-            llvm::Value* obj = lowerExpr(*ma->target);
+            const ManagedValue objMv = lowerFnValue(*ma->target);
+            llvm::Value* obj = objMv.value();
             if (!obj) return nullptr;
             // §28.9 (v0.361): a declared property on a function-valued
             // receiver is an extension on `Object` (§26.5), whose `this` is
             // a named `Object` slot. See keepFnValueAtObjectSlot.
             if (protoUniformFn() && propSym && ma->target &&
                 isFnValuedExpr(*ma->target))
-                protoRecordAdopt(obj, ma->target.get());
+                protoRecordAdopt(objMv, ma->target.get());
             // fix #2816 / §28.3 "Unbound owned temporaries" (v0.240): establish
             // the temporary's disposal AT ITS PRODUCTION, so an inlined getter
             // body that throws unwinds through it. Discharged by the reclaim
@@ -15531,7 +15586,7 @@ llvm::Value* Emitter::lowerNullCondChain(const ast::Expr& e) {
     // placeholder carries it).
     if (sema::Symbol* targetSym = ctx_.exprSymbol(*nm->target))
         ctx_.setExprSymbol(ph.get(), targetSym);
-    exprValueOverride_[ph.get()] = rcvPayload ? rcvPayload : rcv;
+    pinExprValue(ph.get(), rcvPayload ? rcvPayload : rcv);
     const ast::Expr* phKey = ph.get();
     auto segDot = std::make_unique<ast::MemberAccessExpr>();
     segDot->span = nm->span;
@@ -15810,7 +15865,7 @@ llvm::Value* Emitter::lowerNullCondRangeMember(const ast::Expr& e) {
     auto ph = std::make_unique<ast::IdentifierExpr>();
     ph->name = "<nullcond-receiver>";  // unspellable (#6681)
     ctx_.setExprType(ph.get(), innerRcvTy);
-    exprValueOverride_[ph.get()] = payload;
+    pinExprValue(ph.get(), payload);
     auto dotted = std::make_unique<ast::MemberAccessExpr>();
     dotted->span = e.span;
     dotted->member = ncm->member;
@@ -17669,8 +17724,8 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
                     auto& mutBin = const_cast<ast::BinaryExpr&>(bin);
                     const ast::Expr* rcvKey = mutBin.right.get();
                     const ast::Expr* elemKey = mutBin.left.get();
-                    exprValueOverride_[rcvKey] = recvVal;
-                    exprValueOverride_[elemKey] = elemVal;
+                    pinExprValue(rcvKey, recvVal);
+                    pinExprValue(elemKey, elemVal);
 
                     auto synth = std::make_unique<ast::CallExpr>();
                     synth->span = bin.span;
@@ -17750,8 +17805,8 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
                 auto& mutBin = const_cast<ast::BinaryExpr&>(bin);
                 const ast::Expr* rcvKey = mutBin.right.get();
                 const ast::Expr* elemKey = mutBin.left.get();
-                exprValueOverride_[rcvKey] = recvVal;
-                exprValueOverride_[elemKey] = elemVal;
+                pinExprValue(rcvKey, recvVal);
+                pinExprValue(elemKey, elemVal);
 
                 auto synth = std::make_unique<ast::CallExpr>();
                 synth->span = bin.span;

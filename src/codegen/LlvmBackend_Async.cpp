@@ -3567,6 +3567,7 @@ void Emitter::emitAsyncLambda(const ast::LambdaExpr& lam, llvm::Function* fn,
             llvm::Value* v = resultTy
                                  ? lowerChainCallHandedOff(lam.exprBody.get())
                                  : lowerExpr(*lam.exprBody);
+            const ManagedValue bodyMv = followManaged(ManagedValue{}, v);
             // fix #3960: read-and-reset, exactly like lowerReturnStmt's
             // block-body twin (LlvmBackend_Stmts.cpp) — lowerAwait has now
             // consumed the flag (if set) to suppress the source task's free;
@@ -3720,11 +3721,11 @@ void Emitter::emitAsyncLambda(const ast::LambdaExpr& lam, llvm::Function* fn,
                 // §28.9 (v0.361): the task's result slot holds +1. A
                 // statement temp hands its reference over; any other source
                 // is a borrow the result takes a reference of.
-                if (protoUniformFn() && protoTempVals_.count(v))
-                    deactivateCleanup(v);
+                if (protoUniformFn() && managedAs(bodyMv, v).parked())
+                    forwardIfParked(managedAs(bodyMv, v));
                 else if (bodySemaTy->kind == sema::TypeRef::Kind::Function &&
                     (protoUniformFn() || !arrivesFromCallee))
-                    emitClosureRetain(v);
+                    retainFnValue(managedAs(bodyMv, v));
             }
             // §30.3 / §28.9 (v0.362): the PRODUCER's half of a `Task<string>`
             // result — the task's result slot takes a reference of its OWN and

@@ -2305,11 +2305,12 @@ llvm::Value* Emitter::liftDictValueToNullableStruct(
 // heap-use-after-free (the closure the slot names is released by its own
 // producer while the array still names it).
 void Emitter::storeRuntimeManagedElementSlot(llvm::Value* arr, llvm::Value* idx,
-                                              llvm::Value* val,
+                                              const ManagedValue& valMv,
                                               const ast::Expr* valueExpr,
                                               bool isStringSlot, bool transferRef,
                                               int64_t esz) {
                                                   LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
+    llvm::Value* val = valMv.value();
     if (transferRef) {
         // ONE slot: the source's single reference may serve the slot — a +1
         // PRODUCER's reference is TRANSFERRED (the `string` row's
@@ -2321,7 +2322,7 @@ void Emitter::storeRuntimeManagedElementSlot(llvm::Value* arr, llvm::Value* idx,
             if (!valueExpr || !isPlusOneStringProducer(valueExpr))
                 emitStringRetain(val);
         } else {
-            emitFunctionElementSlotRetain(val, valueExpr);
+            emitFunctionElementSlotRetain(valMv, valueExpr);
         }
     } else {
         // N slots: the source's ONE reference cannot serve them all, so every
@@ -2346,6 +2347,9 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
                                             LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     if (!ix.target || ix.indices.empty() || !ix.indices[0].value || !val)
         return false;
+    // #9543 step F1: the stored value with its cleanup's handle, read before
+    // the receiver and the index are lowered (each replaces the register).
+    ManagedValue valMv = followManaged(ManagedValue{}, val);
     const sema::TypeRef* recvTy = ctx_.exprType(*ix.target);
     // fix #7203 (spec §3.6 rule 2 / §14.1 / stdlib §4.4, v0.343): resolve a generic type-PARAMETER
     // receiver through the active monomorphization before its shape (and the
@@ -2449,7 +2453,7 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
                 !elemDisp && !isOwningSpanTypeName(recvTy) &&
                 !spanStrSlot && isFunctionElementTypeRef(spElR);
             if (spanStrSlot || spanFnSlot) {
-                storeRuntimeManagedElementSlot(src, absIdx, val, valueExpr,
+                storeRuntimeManagedElementSlot(src, absIdx, managedAs(valMv, val), valueExpr,
                                                /*isStringSlot=*/spanStrSlot,
                                                /*transferRef=*/true, esz);
                 return true;
@@ -2707,6 +2711,7 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
         if (valueExpr && recvTy && !recvTy->genericArgs.empty() &&
             recvTy->genericArgs[0])
             val = boxForTarget(val, recvTy->genericArgs[0], valueExpr);
+        valMv = followManaged(valMv, val);
         // #429 / §4.6 / §28.9: a borrowing Array<string> overwrite via the
         // indexer `arr[i] := v` releases the displaced old element and takes a +1
         // on the new one (transfer a +1 producer, retain anything else). The
@@ -2766,7 +2771,7 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
                 // so the direct indexer-set and the `ArraySpan` indexer-set
                 // (the span is a view over the same array's slots — §4.15)
                 // cannot drift apart on the take / give-back pair.
-                storeRuntimeManagedElementSlot(recv, idx, val, valueExpr,
+                storeRuntimeManagedElementSlot(recv, idx, managedAs(valMv, val), valueExpr,
                                                /*isStringSlot=*/true,
                                                /*transferRef=*/true, esz);
                 return true;
@@ -2813,7 +2818,7 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
                 // fix #10774 (§28.11 / §28.9, v0.361): the same shared helper
                 // as the `string` row above (`storeRuntimeManagedElementSlot`)
                 // — the function row's take / give-back pair, spelled once.
-                storeRuntimeManagedElementSlot(recv, idx, val, valueExpr,
+                storeRuntimeManagedElementSlot(recv, idx, managedAs(valMv, val), valueExpr,
                                                /*isStringSlot=*/false,
                                                /*transferRef=*/true, esz);
                 return true;
@@ -2928,7 +2933,9 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
             emitSeqObjFnStoreHandoff(
                 recv,
                 val->getType()->isPointerTy()
-                    ? val : builder_.CreateLoad(ptrTy(), slot),
+                    ? managedAs(valMv, val)
+                    : followManaged(ManagedValue{},
+                                    builder_.CreateLoad(ptrTy(), slot)),
                 recvTy, valueExpr);
         // fix #2204 / §28.3 Unbound owned temporaries / §28.11 "Storing a
         // borrow": the SAME fresh-producer argument leak the #1881 Add/Push/
@@ -3203,6 +3210,7 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
     const std::size_t setKeepMark = objFnScanKeepTakes_.size();
     ++objFnIndexerDepth_;
     llvm::Value* k = lowerExpr(*ix.indices[0].value);
+    ManagedValue kMv = followManaged(ManagedValue{}, k);
     --objFnIndexerDepth_;
     if (!k) {
         emitObjFnScanKeepGiveBack(setKeepMark);
@@ -3233,6 +3241,7 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
     // reasons rather than taken silently.
     if (keyTy) {
         k = boxForTarget(k, keyTy, ix.indices[0].value.get());
+        kMv = followManaged(kMv, k);
     }
     // §4.9: an OWNING dictionary (OwningDictionary<K,V> where V: class/interface)
     // disposes the displaced value before storing the new owner. Unlike owning
@@ -3290,7 +3299,7 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
     // replaces.
     if (!dictIsOwning2 && isDictFnValueSlotPaired(recvTy)) {
         if (!valDisp) valDisp = fnSlotReleaseThunk(FnSlotSink::DictionaryValue);
-        emitDictFnValueTake(val, valueExpr);
+        emitDictFnValueTake(managedAs(valMv, val), valueExpr);
     }
     llvm::Value* vPtr = encodeValue(val);
     if (keyTy) {
@@ -3369,8 +3378,8 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
         // #9543 lane C (§28.9 / §8.1, v0.361): an `Object` value / key column
         // of a stamped table.
         if (!dictIsOwning2) {
-            emitDictObjFnStoreHandoff(recv, val, recvTy, valueExpr, false);
-            emitDictObjFnStoreHandoff(recv, k, recvTy,
+            emitDictObjFnStoreHandoff(recv, managedAs(valMv, val), recvTy, valueExpr, false);
+            emitDictObjFnStoreHandoff(recv, managedAs(kMv, k), recvTy,
                                       ix.indices[0].value.get(), true);
         }
         // fix #10679 (§28.9 / §28.11, v0.361): the give-back of the indexer
@@ -3428,7 +3437,7 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
     if (isPlusOneStringProducer(ix.indices[0].value.get()))
         emitStringRelease(k);
     if (!dictIsOwning2)  // #9543 lane C: an `Object` value column
-        emitDictObjFnStoreHandoff(recv, val, recvTy, valueExpr, false);
+        emitDictObjFnStoreHandoff(recv, managedAs(valMv, val), recvTy, valueExpr, false);
     // fix #10679 (§28.9 / §28.11, v0.361): the give-back of the indexer
     // SET's COMPARED key position (see the mark above) — the string-key arm
     // stores a string key, which is not a COMPARED `Object` position, so the
@@ -11298,6 +11307,7 @@ bool Emitter::lowerPropertySet(const ast::Expr& target, const ast::Expr& value) 
                 for (std::size_t i = 0; i < cl->elements.size(); ++i) {
                     if (!cl->elements[i]) continue;
                     llvm::Value* ev = lowerExpr(*cl->elements[i]);
+                    ManagedValue evMv = followManaged(ManagedValue{}, ev);  // #9543 step F1
                     if (!ev) {
                         ev = lowerCollectionLiteralElementOrUnitNull(
                             *cl->elements[i], elemTy);
@@ -11329,7 +11339,7 @@ bool Emitter::lowerPropertySet(const ast::Expr& target, const ast::Expr& value) 
                     // borrowed read keeps the pre-fix bare alias.
                     if (protoUniformFn() && elemTy == ptrTy() && cl->elements[i] &&
                         isFnValuedExpr(*cl->elements[i]))
-                        deactivateCleanup(ev);
+                        forwardIfParked(followManaged(evMv, ev));
                     llvm::Value* gep = builder_.CreateGEP(
                         aty, tmp,
                         {builder_.getInt32(0),
@@ -12709,7 +12719,7 @@ bool Emitter::lowerAccessorNullCoalescingAssign(const ast::AssignmentStmt& as) {
         if (!e || exprValueOverride_.count(e)) return true;
         llvm::Value* v = lowerExpr(*e);
         if (!v) return false;
-        exprValueOverride_[e] = v;
+        pinExprValue(e, v);
         pins.push_back(e);
         return true;
     };
@@ -21360,7 +21370,7 @@ llvm::Value* Emitter::emitAccessorRefArgCopyIn(
         if (!e) return true;
         llvm::Value* v = lowerExpr(*e);
         if (!v) return false;
-        exprValueOverride_[e] = v;
+        pinExprValue(e, v);
         rec.pins.push_back(e);
         return true;
     };
@@ -22166,7 +22176,7 @@ void Emitter::emitAccessorRefArgWriteBacks(std::vector<AccessorRefArg>& recs,
                         if (!isPlusOneStringProducer(ie)) continue;
                         auto it = exprValueOverride_.find(ie);
                         if (it == exprValueOverride_.end()) continue;
-                        llvm::Value* v = it->second;
+                        llvm::Value* v = it->second.v;
                         if (!v || !v->getType()->isPointerTy()) continue;
                         emitStringRelease(v);   // null/sentinel-safe, NOT
                                                  // idempotent — exactly one
@@ -23886,7 +23896,8 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
                      !formal0->nullable)
                 v = llvm::ConstantInt::get(unitPlaceholderTy(), 0);
             else {
-                keepFnValueAtObjectSlot(v, formal0, a.value.get());
+                keepFnValueAtObjectSlot(followManaged(ManagedValue{}, v), formal0,
+                                        a.value.get());
                 v = boxForTarget(v, formal0, a.value.get());
             }
         }
@@ -24066,8 +24077,8 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
             // §28.9 (v0.361): a function value at an `Object` formal is a
             // borrow when the callee's body provably keeps nothing; otherwise
             // the value keeps a reference (objectFormalBorrowsFnValue).
-            keepFnValueAtObjectFormal(v, formalTy, a.value.get(), argBoxCallee,
-                                      idx);
+            keepFnValueAtObjectFormal(followManaged(ManagedValue{}, v), formalTy,
+                                      a.value.get(), argBoxCallee, idx);
             v = boxForTarget(v, formalTy, a.value.get());
             // fix #2952: if THIS argument just minted a fresh box (lastBoxMint_
             // is now non-null and IS `v`) AND the callee's parameter is

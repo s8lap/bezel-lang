@@ -148,6 +148,9 @@ llvm::Value* Emitter::lowerCoalesce(const ast::BinaryExpr& bin) {
     LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     llvm::Value* l = lowerExpr(*bin.left);
     if (!l) return nullptr;
+    // #9543 step F1: the left operand with the handle of the cleanup that
+    // parked it, for the join below (`joinArms_`, `noteJoinResult`).
+    const ManagedValue lMv = followManaged(ManagedValue{}, l);
     // fix #9575 (§7.7, v0.361): a null-LITERAL left operand makes the join
     // DEGENERATE — the left is statically null, so the join has exactly ONE
     // reachable arm and the result IS the right operand's value.
@@ -270,6 +273,7 @@ llvm::Value* Emitter::lowerCoalesce(const ast::BinaryExpr& bin) {
                 llvm::BasicBlock::Create(llvm_, "coal.end", currentFn_);
             builder_.SetInsertPoint(endBB);
             diverged_ = false;
+            noteJoinResult(managedAs(lMv, l));
             return l;
         }
         return r;
@@ -644,9 +648,11 @@ llvm::Value* Emitter::lowerCoalesce(const ast::BinaryExpr& bin) {
     }
     // fix #9340 (§28.3.11, §7.7, v0.359): the right operand runs only when the
     // left is null (see the nullable-value arm above).
+    ManagedValue rMv;
     if (!r) {
         ++conditionalOperandDepth_;
         r = lowerExpr(*bin.right);
+        rMv = followManaged(ManagedValue{}, r);
         --conditionalOperandDepth_;
     }
     bool rhsDiverged = diverged_;  // CG40: e.g. `a ?? throw E`
@@ -692,11 +698,14 @@ llvm::Value* Emitter::lowerCoalesce(const ast::BinaryExpr& bin) {
     if (rhsDiverged) {
         // The right operand branched away (threw); endBB is reached only
         // by the non-null left path, so the result is always `l`.
+        noteJoinResult(managedAs(lMv, l));
         return l;
     }
     auto* phi = builder_.CreatePHI(ptrTy(), 2);
     phi->addIncoming(l, entryBB);  // left was non-null
     phi->addIncoming(r, rhsEndBB);
+    joinPhi_ = phi;
+    joinArms_ = {managedAs(lMv, l), managedAs(rMv, r)};
     return phi;
 }
 
@@ -8685,6 +8694,7 @@ llvm::Value* Emitter::lowerWith(const ast::WithExpr& we) {
                          k < aty->getNumElements(); ++k) {
                         if (!cl->elements[k]) continue;
                         llvm::Value* ev = lowerExpr(*cl->elements[k]);
+                        ManagedValue evMv = followManaged(ManagedValue{}, ev);  // #9543 step F1
                         if (!ev) {
                             // #1386: ICE — lowerExpr returned null for a
                             // with-expression inline-array field element.
@@ -8717,7 +8727,7 @@ llvm::Value* Emitter::lowerWith(const ast::WithExpr& we) {
                         // outlives the temp's end-of-statement release).
                         if (protoUniformFn() && elTy == ptrTy() && cl->elements[k] &&
                             isFnValuedExpr(*cl->elements[k]))
-                            deactivateCleanup(ev);
+                            forwardIfParked(followManaged(evMv, ev));
                         builder_.CreateStore(
                             coerceToNullableSlot(elTy, ev),
                             builder_.CreateGEP(
@@ -8770,6 +8780,7 @@ llvm::Value* Emitter::lowerWith(const ast::WithExpr& we) {
             }
         }
         llvm::Value* v = lowerExpr(*a.value);
+        const ManagedValue vMv = followManaged(ManagedValue{}, v);
         // fix #10764 (§28.9 / §9.5, v0.362): the NEW record's field owns a
         // reference of its OWN (§9.5's `with` rules; §28.9's *Held while
         // referenced*: a runtime-managed value is not reclaimed while any live
@@ -8812,7 +8823,7 @@ llvm::Value* Emitter::lowerWith(const ast::WithExpr& we) {
         // call), for that is the reference the statement's end discharges;
         // a forwarded BORROW keeps its reference in its own holder.
         const bool fnValued = protoFnType(ctx_.exprType(*a.value));
-        const bool adopted = protoRecordAdopt(v, a.value.get());
+        const bool adopted = protoRecordAdopt(managedAs(vMv, v), a.value.get());
         bool bareTCallBorrow = false;
         if (!adopted && fnValued && protoFnType(recordMemberTypeResolved(m)))
             if (const ast::CallExpr* c =
@@ -8820,7 +8831,7 @@ llvm::Value* Emitter::lowerWith(const ast::WithExpr& we) {
                 if (const ast::Expr* fwd =
                             closureIdentityCallForwardedArg(ctx_, *c))
                     bareTCallBorrow = fnOwnedRvalues_.count(fwd) != 0;
-        if (bareTCallBorrow) (void)forward(managedFnValue(v));
+        if (bareTCallBorrow) (void)forward(managedAs(vMv, v));
         // fix #5978 (§8.1 / §9.5, v0.338): the positional-field conversion of
         // `lowerNew`, at the `with` spelling of the same store.
         v = fnValForObjectTarget(v, recordMemberTypeResolved(m), a.value.get());
@@ -9840,7 +9851,8 @@ void Emitter::storePrimaryCtorPositionalArgs(
                        isTypeParamStringStorageMember(fs)) &&
                       !isPlusOneStringProducer(argExpr))
                       emitStringRetain(v);
-                  forwardIntoHeapSlot(v, argExpr);  // #9543: the field holds +1
+                  forwardIntoHeapSlot(followManaged(ManagedValue{}, v),
+                                      argExpr);  // #9543: the field holds +1
                   builder_.CreateStore(
                       v, builder_.CreateStructGEP(
                              st, obj, idxIt->second));
@@ -11068,7 +11080,7 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
         // block exits, whichever return the arm takes, so a second lowering of
         // the same node (a monomorphized clone) never sees a stale value.
         struct CtorArgPins {
-            std::unordered_map<const ast::Expr*, llvm::Value*>& map;
+            std::unordered_map<const ast::Expr*, PinnedValue>& map;
             std::vector<const ast::Expr*> pins;
             ~CtorArgPins() { for (const ast::Expr* e : pins) map.erase(e); }
         } ctorArgPins{exprValueOverride_, {}};
@@ -11083,7 +11095,7 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                         if (arg.isDiscard || !arg.modifier.empty()) continue;
                         if (exprValueOverride_.count(arg.value.get())) continue;
                         if (llvm::Value* pv = lowerExpr(*arg.value)) {
-                            exprValueOverride_[arg.value.get()] = pv;
+                            pinExprValue(arg.value.get(), pv);
                             ctorArgPins.pins.push_back(arg.value.get());
                         }
                     }
@@ -18212,6 +18224,7 @@ llvm::Value* Emitter::buildRecordValue(
                     for (std::size_t k = 0; k < cl->elements.size(); ++k) {
                         if (!cl->elements[k]) continue;
                         llvm::Value* ev = lowerExpr(*cl->elements[k]);
+                        ManagedValue evMv = followManaged(ManagedValue{}, ev);  // #9543 step F1
                         if (!ev)
                             ev = lowerCollectionLiteralElementOrUnitNull(
                                 *cl->elements[k], elemTy);
@@ -18241,7 +18254,7 @@ llvm::Value* Emitter::buildRecordValue(
                         // outlives the temp's end-of-statement release).
                         if (protoUniformFn() && elemTy == ptrTy() && cl->elements[k] &&
                             isFnValuedExpr(*cl->elements[k]))
-                            deactivateCleanup(ev);
+                            forwardIfParked(followManaged(evMv, ev));
                         builder_.CreateStore(
                             ev, builder_.CreateGEP(
                                     fty0, fieldGep,
@@ -18253,6 +18266,7 @@ llvm::Value* Emitter::buildRecordValue(
                 }
             }
             llvm::Value* v = lowerExpr(*init);
+            const ManagedValue initMv = followManaged(ManagedValue{}, v);
             if (!v) {
                 // #1386: ICE — lowerExpr returned null for a record field/
                 // property default initializer; the expression kind is not
@@ -18271,7 +18285,7 @@ llvm::Value* Emitter::buildRecordValue(
             // the field names (heap-use-after-free on `r.F(…)`, local or
             // imported record alike: the reconstructed initializer of #4480
             // reaches this same store).
-            protoRecordAdopt(v, init);
+            protoRecordAdopt(followManaged(initMv, v), init);
             // fix #2903 (§5.1 / §7.2 / §9.2 / §23.1, v0.240): a record body
             // field / auto-property initializer reaches its slot at the SLOT's
             // width. This loop had NEITHER direction of §5.1's numeric
@@ -18647,6 +18661,7 @@ llvm::Value* Emitter::buildRecordValue(
                                      ++k) {
                                     if (!cl->elements[k]) continue;
                                     llvm::Value* ev = lowerExpr(*cl->elements[k]);
+                                    ManagedValue evMv = followManaged(ManagedValue{}, ev);  // #9543 step F1
                                     if (!ev) {
                                         // #1386: ICE — lowerExpr returned null
                                         // for a record construction inline-array
@@ -18683,7 +18698,7 @@ llvm::Value* Emitter::buildRecordValue(
                                     // outlives the temp's end-of-statement release).
                                     if (protoUniformFn() && elemTy == ptrTy() && cl->elements[k] &&
                                         isFnValuedExpr(*cl->elements[k]))
-                                        deactivateCleanup(ev);
+                                        forwardIfParked(followManaged(evMv, ev));
                                     builder_.CreateStore(
                                         ev,
                                         builder_.CreateGEP(
@@ -18707,8 +18722,9 @@ llvm::Value* Emitter::buildRecordValue(
                 auto recSemaTy = genericSubstSemaTy_;
                 genericSubst_ = argSubst;
                 genericSubstSemaTy_ = argSemaTy;
-                llvm::Value* v = lowerExpr(*fieldArg[i]->value);
-                protoRecordAdopt(v, fieldArg[i]->value.get());  // #9543
+                const ManagedValue vMv = lowerFnValue(*fieldArg[i]->value);
+                llvm::Value* v = vMv.value();
+                protoRecordAdopt(vMv, fieldArg[i]->value.get());  // #9543
                 genericSubst_ = std::move(recSubst);
                 genericSubstSemaTy_ = std::move(recSemaTy);
                 // narrow #8386 (§9.7, §28.9, v0.357): a string the `return`
@@ -18864,9 +18880,10 @@ llvm::Value* Emitter::buildRecordValue(
                      ai < args.size() && ai + 1 < fnTy->getNumParams();
                      ++ai) {
                     if (!args[ai].value) return nullptr;
-                    llvm::Value* v = lowerExpr(*args[ai].value);
+                    const ManagedValue vMv = lowerFnValue(*args[ai].value);
+                    llvm::Value* v = vMv.value();
                     if (!v) return nullptr;
-                    protoRecordAdopt(v, args[ai].value.get());  // #9543
+                    protoRecordAdopt(vMv, args[ai].value.get());  // #9543
                     v = coerceNumericToType(
                         v, fnTy->getParamType(ai + 1),
                         isUnsignedTargetExpr(*args[ai].value));
@@ -20629,6 +20646,7 @@ llvm::Value* Emitter::lowerBindExpr(const ast::BindExpr& bx) {
             registerUsingDisposal(cl.get());
     }
     llvm::Value* v = bx.body ? lowerExpr(*bx.body) : nullptr;
+    const ManagedValue bodyMv = followManaged(ManagedValue{}, v);
     if (diverged_) {
         // A diverging body (`(var s := new X(); throw e)`): the throw's
         // unwind edge already disposed this scope's entries during
@@ -20645,11 +20663,24 @@ llvm::Value* Emitter::lowerBindExpr(const ast::BindExpr& bx) {
     // a reference before the atom's disposals and is parked after them.
     const bool fnLeavesAtom =
         protoUniformFn() && v && v->getType()->isPointerTy() &&
-        !protoTempVals_.count(v) && isFnValuedExpr(*bx.body);
-    if (fnLeavesAtom) emitClosureRetain(v);
+        !managedAs(bodyMv, v).parked() && isFnValuedExpr(*bx.body);
+    if (fnLeavesAtom) retainFnValue(managedAs(bodyMv, v));
     emitDisposals(disposeStack_.back(), /*isUnwind=*/false);
     disposeStack_.pop_back();
-    if (fnLeavesAtom) (void)pushCleanup(v, RcKind::Closure);
+    if (fnLeavesAtom) {
+        // The register names the parked value, for the expression's own K8
+        // temp (`lowerExpr`), which then keeps this cleanup.
+        bool adopt = false;
+        const CleanupHandle h = pushCleanup(v, RcKind::Closure, &adopt);
+        if (h.valid())
+            lastManaged_ = ManagedValue::owned(v, RcKind::Closure, h);
+        else if (adopt)
+            lastManaged_ = ManagedValue::borrowed(v, RcKind::Closure).adopted();
+        else
+            lastManaged_.reset();
+    } else if (bodyMv.value() == v && bodyMv.kind() == RcKind::Closure) {
+        lastManaged_ = bodyMv;
+    }
     return v;
 }
 
@@ -23443,6 +23474,7 @@ llvm::Value* Emitter::lowerConditional(const ast::ConditionalExpr& c) {
     armsRegion.emplace(*this);
     ++conditionalOperandDepth_;
     llvm::Value* tv = lowerExpr(*c.thenValue);
+    const ManagedValue tvMv = followManaged(ManagedValue{}, tv);
     --conditionalOperandDepth_;
     bool thenDiv = diverged_;  // CG40: e.g. `cond ? throw E : b`
     // fix #10056 (spec §20 / §5.1 / §29.2 / §29.11, v0.361): the arm is
@@ -23465,6 +23497,7 @@ llvm::Value* Emitter::lowerConditional(const ast::ConditionalExpr& c) {
     armsRegion->nextArm();
     ++conditionalOperandDepth_;
     llvm::Value* ev = lowerExpr(*c.elseValue);
+    const ManagedValue evMv = followManaged(ManagedValue{}, ev);
     --conditionalOperandDepth_;
     bool elseDiv = diverged_;
     // fix #10056: the else arm is converted to the join's common type, like
@@ -23688,8 +23721,17 @@ llvm::Value* Emitter::lowerConditional(const ast::ConditionalExpr& c) {
         builder_.CreateUnreachable();
         return llvm::PoisonValue::get(tv->getType());
     }
-    if (thenDiv) return ev;
-    if (elseDiv) return tv;
+    // #9543 step F1: the one arm that reaches the join is the result, with
+    // the handle of the cleanup that parked it; a join records both arms for
+    // the K8 temp of `lowerExpr` (`joinArms_`).
+    if (thenDiv) {
+        noteJoinResult(managedAs(evMv, ev));
+        return ev;
+    }
+    if (elseDiv) {
+        noteJoinResult(managedAs(tvMv, tv));
+        return tv;
+    }
     // Both branches reach the join: build the PHI over their (now
     // common-typed) values.
     llvm::PHINode* phi = builder_.CreatePHI(tv->getType(), 2);
@@ -23700,6 +23742,8 @@ llvm::Value* Emitter::lowerConditional(const ast::ConditionalExpr& c) {
         phi->eraseFromParent();
         return nullJoin;
     }
+    joinPhi_ = phi;
+    joinArms_ = {managedAs(tvMv, tv), managedAs(evMv, ev)};
     return phi;
 }
 
