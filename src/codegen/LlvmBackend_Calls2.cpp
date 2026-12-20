@@ -9194,6 +9194,145 @@ void Emitter::unifyMethodReturnTypeArg(
 }
 
 
+// fix #10124 (§17.13 / §28.3 / stdlib §4.9, v0.363): the addressable slot a
+// §4.9 `DrainedEntry<K, V>` BINDING's OWNED VALUE lives in.
+//
+// THE REPRESENTATION. stdlib §4.9 declares `public class DrainedEntry<K, V>:
+// IDisposable where V: class` with `public owned Value: V;`, but the compiler
+// lowers the entry as the BY-VALUE `{K key; V* value}` AGGREGATE (the drain
+// loop's `lowerDictDrainFor` alloca; the `.Key` / `.Value` reads GEP the same
+// two fields). So a `DrainedEntry` BINDING's storage is NOT a pointer to a
+// heap class object: its word 0 is the KEY (a `bz_string_t*` at K = string).
+//
+// THE DEFECT. The class-dispatch machinery the discard and the explicit-Dispose
+// chain use reads the slot's word 0 as a Bezel vtable and indirect-calls
+// through it. For a drained entry that word is the key POINTER, so the
+// dispatch called through whatever bytes followed the key allocation.
+// MEASURED on `r30-c1` (issue #10124): `_ := entry;` over a
+// `for var entry in d.Drain()` loop variable died with "AddressSanitizer:
+// heap-buffer-overflow ... READ of size 8 ... 13 bytes after 3-byte region",
+// the 3-byte region being the drained key string (`bz_key_dup` ←
+// `bz_dict_drain_next_str`) — the "vtable" was read out of the key's bytes and
+// `vtable + 0x10` landed past the allocation.
+//
+// THE FIX. The class machinery can discharge the entry's OWNED VALUE (a real
+// heap class instance at field[1]) — that is exactly what the entry's own
+// §4.9 protocol does (`emitDisposals`'s `drainedEntry` arm: dispose the owned
+// `V` at field[1], release the key at field[0]). So this helper returns the
+// address of field[1], the slot the caller may discharge-and-null.
+//
+// The entry's KEY half needs the OTHER half of the §4.9 protocol, and the
+// class machinery discharges only ONE pointer: the key is released HERE, at the
+// discharge site, unless the entry's own scope-end `drainedEntry` arm is
+// registered for this slot (that arm releases the key itself, and releasing it
+// here as well would be a double free). The two halves touch DIFFERENT fields
+// (field[1] the value, field[0] the key), so they cannot double-free each
+// other, and the key release nulls field[0] so a scope-end arm that does run
+// finds a null key (`bz_string_release` is null-safe).
+//
+// A CAPTURED binding (its slot REBOUND to a §27.5 capture-cell HOLDER, which
+// is ptr-sized) is DECLINED: the capture cell owns the entry's discharge (the
+// `drainedEntry` scope-end arm stands down for it, fix #10464), and GEP'ing
+// the holder would read past its end (the stack-buffer-overflow #10464 records).
+// The caller then emits NOTHING for the binding — no wild dispatch, and the
+// capture cell's own reclaim is the discharge site.
+//
+// Returns nullptr with `isDrainedEntry` set when the receiver IS such a binding
+// but this scope may not discharge it; `isDrainedEntry` is false when the
+// receiver is not a §4.9 entry binding at all.
+llvm::Value* Emitter::drainedEntryOwnedValueSlot(const ast::Expr& receiver,
+                                                  llvm::Type*& slotTy,
+                                                  bool& isDrainedEntry) {
+    isDrainedEntry = false;
+    auto* id = dynamic_cast<const ast::IdentifierExpr*>(&receiver);
+    if (!id) return nullptr;
+    const sema::TypeRef* rt = resolveTypeParamRef(ctx_.exprType(*id));
+    if (!rt || rt->kind != sema::TypeRef::Kind::Named) return nullptr;
+    // The §4.9 class is a DECLARATION-LESS builtin (no user TypeDecl), so a
+    // USER class of the same name keeps its declaration and is excluded —
+    // the same written-vs-synthetic carve-out every other DrainedEntry site
+    // makes (`isDrainedEntryOwnedProducer`).
+    if (rt->declaration) return nullptr;
+    if (rt->headName() != "DrainedEntry") return nullptr;
+    if (rt->genericArgs.size() < 2) return nullptr;
+    const sema::TypeRef* kTy = rt->genericArgs[0];
+    const sema::TypeRef* vTy = rt->genericArgs[1];
+    if (!kTy || !vTy) return nullptr;
+    isDrainedEntry = true;
+    // stdlib §4.9 (`where V: class`): the entry's value is a CLASS reference
+    // and it is OWNED — the value the entry's discharge disposes.
+    const sema::TypeRef* vCls = resolveTypeParamRef(vTy);
+    if (!vCls || vCls->kind != sema::TypeRef::Kind::Named ||
+        !vCls->declaration)
+        return nullptr;
+    if (vCls->declaration->kind != ast::TypeDeclKind::Class &&
+        vCls->declaration->kind != ast::TypeDeclKind::Interface)
+        return nullptr;
+    llvm::Type* kLlvm = lowerTypeRef(kTy);
+    llvm::Type* vLlvm = lowerTypeRef(vTy);
+    if (!kLlvm || !vLlvm) return nullptr;
+    // The binding's own storage must BE the `{K, V}` aggregate — the layout
+    // `lowerDictDrainFor` allocates and the `.Key` / `.Value` reads GEP.
+    llvm::AllocaInst* slot = localSlot(*id);
+    if (!slot) return nullptr;
+    llvm::StructType* entStTy = llvm::StructType::get(llvm_, {kLlvm, vLlvm});
+    if (slot->getAllocatedType() != entStTy) return nullptr;
+    // A CAPTURED binding's slot is the §27.5 capture-cell HOLDER (ptr-sized),
+    // not the aggregate: the cell holds the entry by value and owns its
+    // discharge (fix #10464's stand-down).
+    if (cellVars_.count(slot)) return nullptr;
+    // The entry's KEY half. The drain runtime minted a +1 on the key string
+    // and transferred it to the entry (stdlib §4.9), so the entry's discharge
+    // releases it. The class machinery the caller uses discharges ONE class
+    // instance (the owned `V`), so the key half is released HERE — at the
+    // discharge site — unless the entry's own scope-end `drainedEntry` arm is
+    // registered for this slot, which releases the key itself (and then this
+    // half must NOT run: the key would be released twice).
+    //
+    // `bz_string_release` is null-safe, and the field is nulled after the
+    // release, so the scope-end arm (if it does run) finds a null key and its
+    // own release is a no-op.
+    bool scopeEndReleasesKey = false;
+    for (const auto& scope : disposeStack_)
+        for (const auto& d : scope)
+            if (d.drainedEntry && d.slot == slot) scopeEndReleasesKey = true;
+    if (!scopeEndReleasesKey) {
+        const sema::TypeRef* kCls = resolveTypeParamRef(kTy);
+        if (kCls && kCls->kind == sema::TypeRef::Kind::Primitive &&
+            kCls->primitive == sema::PrimitiveType::String) {
+            llvm::Value* keyFldPtr = builder_.CreateStructGEP(
+                entStTy, slot, 0, "de.key.ptr");
+            llvm::Value* keyPtr = builder_.CreateLoad(
+                ptrTy(), keyFldPtr, "de.key");
+            auto* nullVal = llvm::ConstantPointerNull::get(ptrTy());
+            auto* isNullKey = builder_.CreateICmpEQ(keyPtr, nullVal);
+            auto* relBB = llvm::BasicBlock::Create(
+                llvm_, "de.keyrel", currentFn_);
+            auto* afterKeyBB = llvm::BasicBlock::Create(
+                llvm_, "de.after_key", currentFn_);
+            builder_.CreateCondBr(isNullKey, afterKeyBB, relBB);
+            builder_.SetInsertPoint(relBB);
+            // fix #10735 / #9543's ownership-machinery ratchet (v0.361): the
+            // release goes through the EMITTER's `bz_string_release`
+            // DECLARATION (`stringReleaseFn()` — the one the `emitStringRelease`
+            // wrapper calls), not a runtime-name literal of this site's own: a
+            // literal in a .cpp is a `raw_sites` site in #9543's
+            // ownership-machinery ratchet, and those counts may only FALL
+            // (#10219's box pair is the same shape). `declareC` returns the
+            // module's existing declaration, so the emitted call is the SAME
+            // one the wrapper emits (no behaviour change).
+            builder_.CreateCall(stringReleaseFn(), {keyPtr});
+            builder_.CreateStore(nullVal, keyFldPtr);
+            builder_.CreateBr(afterKeyBB);
+            builder_.SetInsertPoint(afterKeyBB);
+        }
+    }
+    slotTy = vLlvm;
+    // field[1] is the owned `V` (field 0 is the key).
+    return builder_.CreateStructGEP(entStTy, slot, 1, "de.val.slot");
+}
+
+
 llvm::Value* Emitter::explicitDisposeOwnedReceiverSlot(
         const ast::Expr& receiver, llvm::Type*& slotTy) {
     // #415: classify the `.Dispose()` receiver as a slot/field THIS scope owns —
@@ -9241,6 +9380,28 @@ llvm::Value* Emitter::explicitDisposeOwnedReceiverSlot(
             return nullptr;
         }
         if (auto* loc = dynamic_cast<sema::LocalSymbol*>(sym)) {
+            // fix #10124 (§17.13 / §28.3 / stdlib §4.9, v0.363): a §4.9
+            // `DrainedEntry<K, V>` binding's storage is the by-value `{K, V}`
+            // AGGREGATE, not a pointer to a heap class object — so the class
+            // dispatch this function's callers use (the discard's
+            // `emitDisposeAndReclaim`, the explicit-Dispose chain) would
+            // read the entry's KEY pointer as a Bezel vtable and call through
+            // it. MEASURED on `r30-c1`: `_ := entry;` over a
+            // `for var entry in d.Drain()` loop variable died with
+            // "AddressSanitizer: heap-buffer-overflow ... READ of size 8 ...
+            // 13 bytes after 3-byte region" (the 3-byte region is the drained
+            // key string). The helper returns the entry's OWNED VALUE field —
+            // the one thing the class machinery CAN discharge — so the
+            // discharge is exactly-once, and the entry's KEY half is released
+            // with it (the class machinery discharges only ONE pointer). A
+            // CAPTURED binding is declined (the capture cell owns the entry's
+            // discharge, fix #10464): the helper reports it as a drained
+            // entry with no slot, so this function returns nullptr and the
+            // caller emits NOTHING — no wild dispatch. // per §17.13, §28.3
+            bool isDrainedEntryBinding = false;
+            llvm::Value* deValSlot = drainedEntryOwnedValueSlot(
+                receiver, slotTy, isDrainedEntryBinding);
+            if (isDrainedEntryBinding) return deValSlot;
             // LOCALDECL-ONLY: this function classifies a slot as one THIS
             // SCOPE OWNS AND MUST RECLAIM — never true of a `const` local
             // (§21.1: "never takes a disposal obligation"). A

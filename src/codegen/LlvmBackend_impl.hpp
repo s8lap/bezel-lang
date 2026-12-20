@@ -19701,6 +19701,30 @@ private:
     llvm::Value* explicitDisposeOwnedReceiverSlot(const ast::Expr& receiver,
                                                   llvm::Type*& slotTy);
 
+    // fix #10124 (§17.13 / §28.3 / stdlib §4.9, v0.363): the addressable slot
+    // a §4.9 `DrainedEntry<K, V>` BINDING's OWNED VALUE lives in — the
+    // aggregate's field[1]. A `DrainedEntry` binding's storage is the
+    // BY-VALUE `{K key; V* value}` aggregate (stdlib §4.9 declares it a class,
+    // but the compiler lowers it as a struct), so the class-dispatch machinery
+    // (the discard's `emitDisposeAndReclaim`, the explicit-Dispose chain)
+    // would read the entry's KEY pointer as a Bezel vtable and call through it
+    // — the heap-buffer-overflow issue #10124 measures. Returns the field[1]
+    // address (the owned `V`, the one thing the class machinery can
+    // discharge); the entry's KEY half is released at the same site, unless
+    // the entry's own scope-end `drainedEntry` arm is registered for the slot
+    // (that arm releases the key itself — releasing it twice would be a double
+    // free). The two halves touch different fields, so they cannot double-free
+    // each other.
+    //
+    // `isDrainedEntry` reports "this receiver IS a §4.9 entry binding": it is
+    // set even when the address is null, which is how a CAPTURED binding (its
+    // slot REBOUND to a §27.5 capture-cell HOLDER, which owns the entry's
+    // discharge — fix #10464) is DECLINED, so the caller emits nothing
+    // instead of dispatching through the holder's bytes.
+    llvm::Value* drainedEntryOwnedValueSlot(const ast::Expr& receiver,
+                                            llvm::Type*& slotTy,
+                                            bool& isDrainedEntry);
+
     // fix #4221 (spec §28.2/§28.9/§8.1, v0.298): the FULL explicit-Dispose()
     // dispatch chain — collection/dict/linked-list/list-interface/
     // collection-interface classification, the vtable-less-builtin release,
