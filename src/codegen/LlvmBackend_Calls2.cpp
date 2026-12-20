@@ -7416,7 +7416,52 @@ llvm::Value* Emitter::lowerValueSemMethodOn(const sema::TypeRef* recvTy,
         recv = builder_.CreateLoad(st, recv);
     if (!recv->getType()->isStructTy()) return nullptr;
 
-    if (isToString)    return emitRecordToString(recv, ts);   // §8.5 / §9.1 / §9.2
+    if (isToString) {
+        // fix #10488 (§8.5 / §14.1 / §8.1 / §8.3, v0.363): §8.5's rule is ONE
+        // rule — "a record's DECLARED member wins over the synthesized
+        // field-listing default" — and the SIBLING spellings already apply it:
+        // the direct `.ToString()` call (the callee resolves to the user's own
+        // member, so `tryLowerValueSemanticsCall` declines and the ordinary
+        // dispatch calls it), the §18.5 hole (`emitValueToString`'s record
+        // arm, #3496) and the BOXED spelling (`boxToStringThunk`'s
+        // user-override arm, #3900). This arm was the ONE that did not: it
+        // rendered the §8.5 DEFAULT for a record that DECLARES its own
+        // `ToString()`.
+        //
+        // MEASURED (issue #10488, on r30-c1): `D<Pt>(p)` over
+        // `static method D<T>(e: T): string where T: IFormattable` printed
+        // "Pt(X: 3)" — the record's default field listing — where
+        // `p.ToString()` over the SAME value printed "Pt", the user's
+        // `override ToString()`. §14.1 makes the type parameter STAND FOR the
+        // concrete type the instantiation binds it to, and §8.5 makes the
+        // concrete type's own declaration the answer, so the two spellings of
+        // ONE member disagreed over the same value. §7.5 rule 2 ("`x?.M`
+        // resolves `M` as `x.M` does") is a two-way obligation, so the `?.`
+        // spelling — which lowers through this same dispatch — must agree too.
+        //
+        // The dispatch is the SAME one `emitValueToString`'s record arm uses
+        // for the §18.5 hole (#3496): the record value is spilled and the
+        // member is called with a `ptr` receiver (the value-struct shape).
+        // A record that declares NO `ToString` keeps the §8.5 default below,
+        // byte for byte.
+        sema::MethodSymbol* declared = nullptr;
+        for (const sema::TypeSymbol* cur = ts; cur && !declared;
+             cur = baseClassOf(cur)) {
+            for (sema::Symbol* sym : cur->members) {
+                auto* ms = dynamic_cast<sema::MethodSymbol*>(sym);
+                if (ms && !isStaticMethod(ms) && ms->name == "ToString" &&
+                    ms->params.empty()) { declared = ms; break; }
+            }
+        }
+        if (declared) {
+            llvm::AllocaInst* spill = entryAlloca(recv->getType());
+            builder_.CreateStore(recv, spill);
+            std::vector<llvm::Value*> args{spill};
+            if (llvm::Value* r = emitMethodCall(declared, args, false))
+                return r;
+        }
+        return emitRecordToString(recv, ts);   // §8.5 / §9.1 / §9.2
+    }
     if (isGetHashCode) return emitRecordHashCode(recv, ts);   // §8.3 / §9.1 / §9.2
     if (isEquals && call.args[0].value) {
         // fix #3538 (§8.1 / §8.3 / §8.6, v0.283): THREE argument shapes, not one.
