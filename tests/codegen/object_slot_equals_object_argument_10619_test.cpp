@@ -503,3 +503,71 @@ BEZEL_TEST(object_slot_equals_object_argument_10619,
     JitResult admitted = runAotChecked(kSlotAdmissionProbe);
     expectClean(admitted, 0, std::string("True\n"));
 }
+
+// fix-forward #10619 (review rev-r48-o-10619, F1): a receiver whose static type
+// DERIVES from a GENERIC declaring class. `Sub<T>: Box<T>` and
+// `IntBox: Box<int>` inherit `Box<T>`'s own-typed `Equals(other: Box<T>)`,
+// the slot's member (§8.3). An argument that IS a `Box<int>` (a `Sub<int>`, an
+// `IntBox`, statically or behind `Object`) runs the member's body, which
+// reads `V`. An argument that is not one (a `Sub<string>`, a `Box<string>`)
+// compares unequal without the body running.
+//
+// On 1c6a6c1a7 the slot's runtime test used the SHARED generic descriptor for
+// a derived receiver, and no instantiation's chain contains that descriptor, so
+// `sb.Equals(sb2)` printed False (True on the base) and `sb.Equals(o)` False.
+BEZEL_TEST(object_slot_equals_object_argument_10619,
+           generic_base_derived_receiver_runs_the_member_body) {
+    JitResult r = runAotChecked(R"(
+module M;
+class Box<T>: IEquatable<Box<T>>
+  public property V: int;
+  public constructor(v: int) V := v; end constructor;
+  public method Equals(other: Box<T>): bool return V = other.V; end Equals;
+  public override method GetHashCode(): int return V; end GetHashCode;
+end Box;
+class Sub<T>: Box<T>
+  public constructor(v: int) base(v); end constructor;
+end Sub;
+class IntBox: Box<int>
+  public constructor(v: int) base(v); end constructor;
+end IntBox;
+class App
+  public static method Main(): int
+    var sb := new Sub<int>(3);
+    var sb2 := new Sub<int>(3);
+    var b := new Box<int>(3);
+    var o: Object := new Sub<int>(3);
+    var ss := new Sub<string>(3);
+    var ss2 := new Sub<string>(3);
+    var os: Object := new Sub<string>(3);
+    var ib := new IntBox(3);
+    var ib2 := new IntBox(3);
+    var oib: Object := new IntBox(3);
+    var bs := new Box<string>(3);
+    Console.WriteLine(sb.Equals(sb2));
+    Console.WriteLine(sb.Equals(b));
+    Console.WriteLine(sb.Equals(o));
+    Console.WriteLine(ss.Equals(ss2));
+    Console.WriteLine(ss.Equals(os));
+    Console.WriteLine(sb.Equals(os));
+    Console.WriteLine(ib.Equals(ib2));
+    Console.WriteLine(ib.Equals(oib));
+    Console.WriteLine(ib.Equals(o));
+    Console.WriteLine(b.Equals(bs));
+    var hits := 0;
+    for var i in 0..<200 do
+      if sb.Equals(sb2) then hits := hits + 1; end if;
+      if sb.Equals(o) then hits := hits + 1; end if;
+      if ss.Equals(os) then hits := hits + 1; end if;
+      if ib.Equals(oib) then hits := hits + 1; end if;
+      if not sb.Equals(os) then hits := hits + 1; end if;
+    end for;
+    Console.WriteLine(hits.ToString());
+    return 0;
+  end Main;
+end App;
+)");
+    expectClean(r, 0,
+                std::string("True\nTrue\nTrue\nTrue\nTrue\nFalse\nTrue\nTrue\n"
+                            "True\nFalse\n1000\n"));
+}

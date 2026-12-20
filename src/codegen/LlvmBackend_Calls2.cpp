@@ -15,6 +15,13 @@
 
 namespace bezel::codegen {
 
+// fix #9916 (§14.1): defined in LlvmBackend_Exprs.cpp — `t` re-expressed as
+// the instantiation of `target` it inherits (`Sub<int> : Box<int>` ->
+// `Box<int>`); null when `target` is not on `t`'s base chain.
+sema::TypeRef* getterBaseInstantiation(sema::SemaContext& ctx, sema::TypeRef* t,
+                                       const sema::TypeSymbol* target,
+                                       int depth);
+
 namespace {
 
 // fix #7285 (spec §5.1, v0.344): the §5.1 WIDENING table — the integer-family
@@ -5780,7 +5787,7 @@ llvm::Value* Emitter::tryLowerRootObjectBareCall(const ast::CallExpr& call) {
 //   * the built-in `IEquatable<T>`'s member, read at the RECEIVER's
 //     instantiation — `IEquatable<Point>`'s member takes a `Point` (stdlib
 //     §2.9).
-static bool slotEqualsArgumentIsUniversal(const sema::SemaContext& ctx,
+static bool slotEqualsArgumentIsUniversal(sema::SemaContext& ctx,
                                            const sema::MethodSymbol* callee,
                                            const sema::TypeRef* recvTy,
                                            const sema::TypeRef* argTy,
@@ -5847,9 +5854,31 @@ static bool slotEqualsArgumentIsUniversal(const sema::SemaContext& ctx,
     // The argument must NOT be the member's own type. A NULLABLE argument of
     // the own type (`C?`) is NOT it either: §8.3 — "a `C?`- or `Object?`-
     // typed argument reaches the member the same way" (through the slot).
+    //
+    // fix-forward #10619 (§5.1 / §12.1 / §14.1, v0.363): an argument whose
+    // static type DERIVES from the own type is the own type too — §5.1's
+    // implicit upcast hands it to the own-typed parameter, and it IS a `C`,
+    // so the member's body runs on it (§8.3) and the direct lowering answers
+    // it with no runtime test. For a GENERIC own type the instantiation must
+    // be the receiver's (`Sub<int>` projects to `Box<int>`): a `Box<string>`
+    // argument at a `Box<int>` receiver is not a `C` and goes through the
+    // slot, where it compares unequal.
     if (argTy && argTy->kind == sema::TypeRef::Kind::Named &&
-        argTy->declaration == ownDecl && !argTy->nullable)
-        return false;
+        argTy->declaration && !argTy->nullable) {
+        sema::TypeRef* argInst = getterBaseInstantiation(
+            ctx, const_cast<sema::TypeRef*>(argTy), ownDecl, 0);
+        if (argInst) {
+            if (ownDecl->genericParams.empty()) return false;
+            sema::TypeRef* recvInst =
+                recvTy ? getterBaseInstantiation(
+                             ctx, const_cast<sema::TypeRef*>(recvTy), ownDecl, 0)
+                       : nullptr;
+            // No receiver instantiation to compare against (an interface
+            // receiver, whose own type is read off `IEquatable<T>`'s argument):
+            // the declaration match is the own type, as before.
+            if (!recvInst || sema::typeRefEqual(argInst, recvInst)) return false;
+        }
+    }
     if (outOwnDecl) *outOwnDecl = ownDecl;
     return true;
 }
@@ -6017,19 +6046,30 @@ llvm::Value* Emitter::tryLowerValueSemanticsCall(const ast::CallExpr& call) {
                     // be wrong in the "unequal" direction, and the member's
                     // body would never run).
                     //
-                    // The instantiation is the RECEIVER's own type arguments
-                    // (§19.6): the member's own type is the declaring class
-                    // instantiated at them, so the receiver's static type
-                    // names it when the receiver's static type IS the declaring
-                    // class. A receiver whose static type is a DERIVED class
-                    // keeps the shared descriptor: the declaring class's own
-                    // descriptor is in a derived instance's chain, which is
-                    // what §8.3's "an argument that is not a `C`" asks.
-                    if (!ownDecl->genericParams.empty() && recvTy &&
-                        recvTy->kind == sema::TypeRef::Kind::Named &&
-                        recvTy->declaration == ownDecl &&
-                        recvTy->genericArgs.size() == ownDecl->genericParams.size())
-                        ownDesc = perInstDescriptorForTarget(recvTy);
+                    // The instantiation is the declaring class at the
+                    // RECEIVER's type arguments (§19.6), projected up the
+                    // receiver's base chain (§14.1): a `Sub<int>` receiver
+                    // (`Sub<T>: Box<T>`) and an `IntBox: Box<int>` receiver
+                    // both reach the member at `Box<int>`, so the test is
+                    // against `td$Box_int`, which every `Box<int>`-derived
+                    // instance's chain carries.
+                    //
+                    // fix-forward #10619 (rev-r48-o-10619 F1): the test used the
+                    // per-instantiation descriptor only for a receiver whose
+                    // static type WAS the declaring class, and the shared one
+                    // for a DERIVED receiver. The shared one is in no
+                    // instantiation's chain, so `sb.Equals(o)` with `sb`
+                    // and `o` equal `Sub<int>` values answered False.
+                    sema::TypeRef* recvInst =
+                        (!ownDecl->genericParams.empty() && recvTy &&
+                         recvTy->kind == sema::TypeRef::Kind::Named)
+                            ? getterBaseInstantiation(
+                                  ctx_, const_cast<sema::TypeRef*>(recvTy),
+                                  ownDecl, 0)
+                            : nullptr;
+                    if (recvInst &&
+                        recvInst->genericArgs.size() == ownDecl->genericParams.size())
+                        ownDesc = perInstDescriptorForTarget(recvInst);
                     if (!ownDesc) {
                         auto dit = descArray_.find(ownDecl);
                         if (dit != descArray_.end()) ownDesc = dit->second;

@@ -1690,9 +1690,13 @@ void appendGetterTypeKey(const sema::TypeRef* t, std::string& out) {
     }
     if (t->nullable) out += "?";
 }
+}  // namespace
 
 // fix #9916 (§27.7.1, §14.1, v0.360): `t` re-expressed as the instantiation of
 // `target` it inherits (`IntBox : Box<int>` -> `Box<int>`); null when not found.
+// Outside the anonymous namespace: fix #10619's `Object`-slot `Equals` lowering
+// (LlvmBackend_Calls2.cpp, `slotEqualsArgumentIsUniversal`) reads the same
+// projection.
 sema::TypeRef* getterBaseInstantiation(sema::SemaContext& ctx,
                                        sema::TypeRef* t,
                                        const sema::TypeSymbol* target,
@@ -1712,7 +1716,6 @@ sema::TypeRef* getterBaseInstantiation(sema::SemaContext& ctx,
     }
     return nullptr;
 }
-}  // namespace
 
 // fix #9811 follow-up (§27.7.1, v0.360): "A reference that captures no
 // receiver ... equals every other such reference to `M`", and "property
