@@ -1982,16 +1982,73 @@ std::unique_ptr<ast::Member> Parser::parseMember() {
         ctor->isStatic = isStatic;
         ctor->isPure = isPure;
         advance(); // past `constructor`
-        if (!consumePunctuator("(")) {
+        // fix #10091 (§22.7 / Appendix A.4, v0.361): a constructor whose
+        // parameter list is malformed owes ONE report. A.4's
+        // `ConstructorDecl ::= Visibility "pure"? "constructor" "("
+        // ParamList? ")" …` has NO name slot, so a name written where the
+        // parameter list belongs is ONE mistake.
+        //
+        // The recovery: the word the author wrote there is the constructor's
+        // name, which A.4 has no slot for — it is skipped, and the
+        // parameter list that follows it (if the author wrote one) parses
+        // normally, so the parameter list's OWN diagnostics (a missing ':',
+        // a missing ')') stay a report of their own: a SECOND mistake is a
+        // second report. With no parameter list at all, the constructor has
+        // none and its body follows.
+        bool malformedParamList = false;
+        // The author's constructor name — the word A.4 has no slot for. It is
+        // kept so the `end` that repeats it can be recognised as this
+        // constructor's own (see closeConstructorAfterMalformedParamList).
+        std::string ctorName;
+        bool haveParamList = false;
+        if (consumePunctuator("(")) {
+            haveParamList = true;
+        } else {
             diagnostics_.report(
                 Severity::Error, current_.location,
                 "expected '(' to begin constructor parameter list");
+            malformedParamList = true;
+            // A.4's `ParamModifiers ::= "ref" | "out" "owned"? | "owned" |
+            // "scoped"` — the only words that can begin a parameter list.
+            const bool tokenCanBeginParamList =
+                current_.kind == TokenKind::Keyword &&
+                (current_.text == "ref" || current_.text == "out" ||
+                 current_.text == "owned" || current_.text == "scoped");
+            // The word at the error is the constructor's NAME — unless it is
+            // a parameter NAME, which the ':' behind it says (A.4's `Param
+            // ::= ParamModifiers? Identifier ":" Type …`). A parameter name
+            // means the parameter list IS there, without its '('; its own
+            // ')' closes it, and the list parses as it always did.
+            const bool wordIsParamName =
+                current_.kind == TokenKind::Identifier &&
+                peekAt(1).kind == TokenKind::Punctuator &&
+                peekAt(1).text == ":";
+            if (current_.kind == TokenKind::Identifier && !wordIsParamName) {
+                ctorName = std::string(current_.text);
+                advance();  // the author's constructor name
+                haveParamList = consumePunctuator("(");
+            } else if (wordIsParamName || tokenCanBeginParamList) {
+                // The parameter list IS there (without its '('): a parameter
+                // name, or a parameter modifier (A.4's ParamModifiers).
+                haveParamList = true;
+            } else if (isPunctuator(")")) {
+                // The author wrote the parameter list's CLOSER without its
+                // opener: the list is empty, and the ')' is consumed here —
+                // so the ')' is not reported as missing either.
+                (void)consumePunctuator(")");
+                haveParamList = false;
+            }
+            // Else: the token at the error cannot begin a parameter — it is
+            // the `end` that closes the constructor — so the author wrote NO
+            // parameter list and the body follows.
         }
-        ctor->params = parseParamList();
-        if (!consumePunctuator(")")) {
-            diagnostics_.report(
-                Severity::Error, current_.location,
-                "expected ')' to close constructor parameter list");
+        if (haveParamList) {
+            ctor->params = parseParamList();
+            if (!consumePunctuator(")")) {
+                diagnostics_.report(
+                    Severity::Error, current_.location,
+                    "expected ')' to close constructor parameter list");
+            }
         }
         // §22.16 (v0.203, #2053): A.4 places the constructor's ContractClause*
         // between `)` and the CtorChain/body. `requires` is evaluated after
@@ -2002,8 +2059,34 @@ std::unique_ptr<ast::Member> Parser::parseMember() {
         // CtorChain (`base(args);` / `this(args);`) is folded into the body's
         // first statement — sema recognises the pattern. Avoids parser
         // ambiguity with `this.field := ...`.
+        //
+        // fix #10091 (§22.7 / Appendix A.4, v0.361): the body is read by the
+        // statement parser, as it always is. But when the parameter list was
+        // malformed the constructor's own `end` may be MISSING, and the body
+        // must not swallow the members that follow it: it stops at the next
+        // member's start (A.4 `Member`), and the member loop is handed that
+        // member — so the member that follows keeps its own diagnostic.
+        //
+        // The LOCAL type keywords (`record` / `enum`, §21.10) are NOT member
+        // starts here: in a statement context they open a local type
+        // declaration, which the statement parser reads whole — with the
+        // Visibility keywords of that type's own members.
+        const auto atNextMemberStart = [&]() {
+            if (current_.kind != TokenKind::Keyword) return false;
+            if (isVisibilityKeyword(current_.text)) return true;
+            if (isMemberKindKeyword(current_.text)) {
+                return !isLocalTypeDeclKeyword(current_.text);
+            }
+            if (isMemberModifierKeyword(current_.text)) {
+                const Token& next = peekNext();
+                return isMemberKindKeyword(next.text) ||
+                       isMemberModifierKeyword(next.text);
+            }
+            return false;
+        };
         while (!isKeyword("end") &&
-               current_.kind != TokenKind::EndOfFile) {
+               current_.kind != TokenKind::EndOfFile &&
+               !(malformedParamList && atNextMemberStart())) {
             auto s = parseStatement();
             if (s) {
                 ctor->body.push_back(std::move(s));
@@ -2011,21 +2094,35 @@ std::unique_ptr<ast::Member> Parser::parseMember() {
                 advance();
             }
         }
-        if (!consumeKeyword("end")) {
-            diagnostics_.report(Severity::Error, current_.location,
-                                "expected 'end' to close constructor body");
-        }
-        // Optional `constructor` label after `end` per §1.6 keyword-labelled
-        // termination.
-        if (isKeyword("constructor")) advance();
         // #662c: capture end offset (the `;` + 1 byte) before consuming it so
         // the builder can slice the full declaration text for cross-module export.
-        SourceLocation memberEnd = current_.location;
-        memberEnd.offset += static_cast<std::uint32_t>(current_.text.size());
-        if (!consumePunctuator(";")) {
-            diagnostics_.report(
-                Severity::Error, current_.location,
-                "expected ';' after 'end' of constructor");
+        SourceLocation memberEnd{};
+        if (malformedParamList) {
+            // fix #10091 (§22.7 / Appendix A.4, v0.361): the ONE report at the
+            // malformed parameter list is the whole report for this
+            // constructor — its own `end` / `;` are NOT reported as missing
+            // because of it, and the member loop is handed a member boundary
+            // instead of the leftovers it would otherwise re-parse.
+            closeConstructorAfterMalformedParamList(ctorName);
+            memberEnd = current_.location;
+            memberEnd.offset +=
+                static_cast<std::uint32_t>(current_.text.size());
+        } else {
+            if (!consumeKeyword("end")) {
+                diagnostics_.report(Severity::Error, current_.location,
+                                    "expected 'end' to close constructor body");
+            }
+            // Optional `constructor` label after `end` per §1.6 keyword-labelled
+            // termination.
+            if (isKeyword("constructor")) advance();
+            memberEnd = current_.location;
+            memberEnd.offset +=
+                static_cast<std::uint32_t>(current_.text.size());
+            if (!consumePunctuator(";")) {
+                diagnostics_.report(
+                    Severity::Error, current_.location,
+                    "expected ';' after 'end' of constructor");
+            }
         }
         ctor->span.begin = memberStart;
         ctor->span.end   = memberEnd;
@@ -3153,6 +3250,46 @@ bool Parser::closePropertyAccessorBlockAfterMalformedAccessor(
     // the whole report for this property.
     (void)consumePunctuator(";");
     return true;
+}
+
+// fix #10091 (§22.7 / Appendix A.4, v0.361): close a constructor whose
+// parameter list was malformed.
+//
+// The ONE report at the malformed parameter list is the whole report for this
+// constructor: its own 'end' / ';' are NOT reported as missing because of it,
+// and the member loop is handed a member boundary instead of the leftovers it
+// would otherwise re-parse (the same rule the property's accessor-block
+// recovery uses, #10090).
+//
+// The 'end' that closes the constructor is the constructor's OWN only. A.4's
+// `ConstructorDecl ::= … Statement* "end" "constructor"? ";"` gives it three
+// forms: a bare 'end;', an 'end constructor;', and — in this malformed shape
+// — the 'end' that repeats the author's own constructor name, the name A.4
+// has no slot for. That name is the ONE mistake, so repeating it at the 'end'
+// is not a second one.
+//
+// An 'end' with a DIFFERENT label belongs to the ENCLOSING scope (the class's
+// own 'end C;') and is LEFT for it, so the class still closes on its own
+// 'end' — the same rule closePropertyAccessorBlockAfterMalformedAccessor
+// applies to a property's accessor block.
+void Parser::closeConstructorAfterMalformedParamList(std::string_view ctorName) {
+    if (!isKeyword("end")) return;
+    const Token& after = peekAt(1);
+    const bool bareEnd =
+        after.kind == TokenKind::Punctuator && after.text == ";";
+    const bool labelledWithCtorKeyword =
+        after.kind == TokenKind::Keyword && after.text == "constructor";
+    const bool labelledWithAuthorName =
+        !ctorName.empty() && after.kind == TokenKind::Identifier &&
+        after.text == ctorName;
+    if (!bareEnd && !labelledWithCtorKeyword && !labelledWithAuthorName) {
+        return;
+    }
+    advance();  // past `end`
+    if (!bareEnd) advance();  // past the label
+    // The ';' is not reported as missing either — the malformed parameter
+    // list's report is the whole report for this constructor.
+    (void)consumePunctuator(";");
 }
 
 // Slice 41: SerializedClause.

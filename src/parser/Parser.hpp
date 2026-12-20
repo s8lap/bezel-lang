@@ -455,6 +455,17 @@ private:
     // Returns true when the block's 'end' was consumed.
     bool closePropertyAccessorBlockAfterMalformedAccessor(
         ast::PropertyDecl* pd);
+    // fix #10091 (§22.7 / Appendix A.4, v0.361): close a constructor whose
+    // parameter list was malformed. The ONE report at the malformed
+    // parameter list is the whole report for the constructor, so the
+    // constructor's own 'end'/';' are NOT reported as missing; the 'end' is
+    // consumed only when it is THIS constructor's (A.4's form is
+    // `Statement* "end" "constructor"? ";"`, plus the author's own
+    // constructor name — the name A.4 has no slot for) — an 'end' that
+    // belongs to the ENCLOSING scope is left for it, so the enclosing scope
+    // still closes on it. ctorName is the author's name, empty when the
+    // constructor's header carried none.
+    void closeConstructorAfterMalformedParamList(std::string_view ctorName);
     // Slice 38: patterns and case expressions (§A.7).
     // parsePattern parses an AltPattern (§A.7, v0.167 #1371): a primary
     // pattern optionally followed by `|`-joined constant alternatives.
