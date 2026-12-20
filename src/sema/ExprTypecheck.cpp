@@ -10305,6 +10305,83 @@ bool ExprTC::builtinSourceConformsToGenericTarget(const TypeRef* from,
            el->primitive == PrimitiveType::Char && !el->nullable;
 }
 
+// fix #10830 (§5.1 "Reference conversions" / §12.9 / §14.2 *Interface
+// conformance* rule 1, v0.363): the answer §5.1's "a type to an interface it
+// implements or conforms to" row gives for a USER-DECLARED source at a
+// BUILT-IN GENERIC target — the POSITIVE form of the question
+// `builtinGenericTargetUnreachable` refuses, for the source shape that model
+// leaves to this question.
+//
+// THE RULE. §5.1 (v0.363), *Reference conversions*, lists the row that reaches
+// an interface: "a type to an interface it IMPLEMENTS OR CONFORMS TO" —
+// "classes by declaration or inheritance (§11.2)". §14.2 *Interface
+// conformance* rule 1 decides the conformance: "T is a class that lists I (or
+// any interface extending I) in its inheritance clause, that inherits from a
+// class which conforms to I, or that conforms implicitly". §12.9 then decides
+// the type ARGUMENT: "Reference-typed T admits the full covariant chain —
+// `IEnumerable<Dog>` is assignable to `IEnumerable<Animal>` and to
+// `IEnumerable<Object>` because the underlying references compose without
+// conversion" — and "Variance applies only when the type argument is a
+// reference type", so an `IEnumerable<int>` reaches no `IEnumerable<Animal>`.
+//
+// THE TWO FACTS ARE THE ASSIGNMENT PATH'S OWN. §14.2 rule 1 is read through
+// `userTypeImplementsBuiltinIface` (the #1935 walk over the source's
+// transitive declared-base closure) and §12.9 through
+// `userTypeBuiltinInstantiationConverts` (the #4892 variance check) — the two
+// house predicates `checkAssignable` asks below. This predicate IS that rule,
+// factored out, so the two paths cannot drift.
+//
+// WHY IT IS ASKED FROM TWO PLACES. The ASSIGNMENT path asks it and REFUSES
+// the pairs it does not admit. The §22.6 OVERLOAD GRID asks it and ADMITS the
+// pairs it does: the grid's own classifier (`classifyArg` →
+// `implicitlyConvertible`, src/sema/ExprTypecheck_Calls.cpp) modelled the
+// BUILT-IN source (`string` → `IEnumerable<char>`, fix #10799) but had NO arm
+// for a USER-DECLARED source at all, so it refused a conversion the
+// assignment path admits — the DECIDABLE grid refusing a CONFORMING user class
+// at an `IEnumerable<Animal>` parameter (issue #10830). ONE model, two
+// callers — the same shape `builtinGenericTargetUnreachable` (#10520) and
+// `builtinSourceConformsToGenericTarget` (#10799) established.
+//
+// `freeNames` is the caller's own free type-variable set (#4199). The overload
+// grid has none (it passes null), so a target element that still names a type
+// variable is judged by the conservative ground truth — the same reading the
+// grid's own `genericHeadReach` call at ExprTypecheck_Calls.cpp:4861 makes.
+ExprTC::UserGenericConformance ExprTC::userSourceConformsToGenericTarget(
+    const TypeRef* from, const TypeRef* to,
+    const std::unordered_set<std::string_view>* freeNames) {
+    UserGenericConformance out;
+    // The SOURCE: a USER-DECLARED type. A built-in source is decided by
+    // `builtinSourceConformsToGenericTarget` (#10799) and a built-in STUB
+    // source by the assignment path's own modelled-stub arm (#8257), so
+    // neither belongs here.
+    if (!from || from->kind != TypeRef::Kind::Named || !from->declaration ||
+        !isUserDeclaredTypeSym(from->declaration))
+        return out;
+    // The TARGET: a BUILT-IN GENERIC instantiation — a declaration-less head
+    // carrying type arguments.
+    if (!to || to->kind != TypeRef::Kind::Named || to->declaration ||
+        to->genericArgs.empty())
+        return out;
+    const std::string_view toName = namedTypeSimpleName(to);
+    if (toName.empty()) return out;
+    // §14.2 rule 1 — the source DECLARES the head (directly, or through a
+    // base that declares it). The walk answers only for the heads whose
+    // conformance set the compiler models COMPLETELY
+    // (`builtinConformanceSetFullyModeled` — the #1851 rationale) and answers
+    // "conforms", the conservative direction, for every other head, so no head
+    // the model does not capture is over-refused.
+    out.declares = userTypeImplementsBuiltinIface(
+        const_cast<TypeRef*>(from), toName);
+    if (!out.declares) return out;
+    // §12.9 — the source reaches the target's INSTANTIATION. The check
+    // answers "converts" for a source that reaches the head at NO
+    // instantiation it declares (the conformance is
+    // `userTypeImplementsBuiltinIface`'s job) and refuses the source that
+    // reaches the head only at OTHER type arguments.
+    out.reaches = userTypeBuiltinInstantiationConverts(from, to, freeNames);
+    return out;
+}
+
 void ExprTC::checkAssignable(
     TypeRef* from, TypeRef* to, SourceLocation loc, const std::string& what,
     const ast::Expr* fromExpr,
@@ -12449,23 +12526,55 @@ void ExprTC::checkAssignable(
             from->declaration && !isUserDeclaredTypeSym(from->declaration) &&
             builtinBorrowingCollectionFullyModeled(
                 namedTypeSimpleName(from));
-        if (from->declaration && !fromIsModeledBuiltinStub &&
-            !userTypeImplementsBuiltinIface(from, namedTypeSimpleName(to))) {
-            reportNotConvertible();
-            return;
-        }
-        // fix #4892 (§5.1, §12.9, v0.307): the builtin-target counterpart of
-        // the declared-interface instantiation check above — a user
-        // `A: IEnumerable<int>` must not convert to `IEnumerable<string>`.
-        // variantGenericAssignable leaves a user `from` to its conservative
-        // accept (no candidate), so compare the instantiations `from`
-        // actually reaches here.
-        if (from->declaration &&
-            !userTypeBuiltinInstantiationConverts(from, to,
-                                                  freeTypeParamNames)) {
-            reportNotConvertible(
-                genericIfaceInstantiationMismatchReason(from, to));
-            return;
+        //
+        // fix #10830 (§5.1 "Reference conversions" / §12.9 / §14.2 *Interface
+        // conformance* rule 1, v0.363): the two checks below are the
+        // ASSIGNMENT path's own §5.1 rule for a USER-DECLARED source at a
+        // built-in generic target, and for that population they are now read
+        // through the SHARED model `userSourceConformsToGenericTarget` — so
+        // the §22.6 OVERLOAD GRID, which asks the same model through
+        // `implicitlyConvertible`, and this path cannot drift (issue #10830:
+        // the grid REFUSED a conforming user class at an `IEnumerable<Animal>`
+        // parameter while this path admitted it). The two facts are still
+        // asked SEPARATELY here, because the two refusals carry DIFFERENT
+        // diagnostics.
+        //
+        // A BUILT-IN STUB source keeps the checks it had (#8257's modelled-stub
+        // exemption, and the #1935 walk it still asks), so the shared model
+        // covers exactly the population it is about.
+        if (from->declaration && isUserDeclaredTypeSym(from->declaration)) {
+            const UserGenericConformance conf =
+                userSourceConformsToGenericTarget(from, to,
+                                                 freeTypeParamNames);
+            if (!conf.declares) {
+                reportNotConvertible();
+                return;
+            }
+            // fix #4892 (§5.1, §12.9, v0.307): the builtin-target counterpart
+            // of the declared-interface instantiation check above — a user
+            // `A: IEnumerable<int>` must not convert to `IEnumerable<string>`.
+            // variantGenericAssignable leaves a user `from` to its
+            // conservative accept (no candidate), so compare the
+            // instantiations `from` actually reaches here.
+            if (!conf.reaches) {
+                reportNotConvertible(
+                    genericIfaceInstantiationMismatchReason(from, to));
+                return;
+            }
+        } else {
+            if (from->declaration && !fromIsModeledBuiltinStub &&
+                !userTypeImplementsBuiltinIface(from,
+                                               namedTypeSimpleName(to))) {
+                reportNotConvertible();
+                return;
+            }
+            if (from->declaration &&
+                !userTypeBuiltinInstantiationConverts(from, to,
+                                                      freeTypeParamNames)) {
+                reportNotConvertible(
+                    genericIfaceInstantiationMismatchReason(from, to));
+                return;
+            }
         }
         if (!variantGenericAssignable(ctx_, from, to, isSubtype,
                                       freeTypeParamNames)) {

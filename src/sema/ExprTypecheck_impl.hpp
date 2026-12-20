@@ -3507,6 +3507,47 @@ private:
     bool builtinSourceConformsToGenericTarget(const TypeRef* from,
                                                const TypeRef* to);
 
+    // fix #10830 (§5.1 "Reference conversions" / §12.9 / §14.2 *Interface
+    // conformance* rule 1, v0.363): the answer §5.1's "a type to an interface
+    // it implements or conforms to" row gives for a USER-DECLARED source at
+    // a BUILT-IN GENERIC target — the POSITIVE form of the question
+    // `builtinGenericTargetUnreachable` refuses, for the source shape that
+    // model leaves to this question.
+    //
+    // THE TWO FACTS. §14.2 *Interface conformance* rule 1 decides the first
+    // ("T is a class that lists I (or any interface extending I) in its
+    // inheritance clause, that inherits from a class which conforms to I, or
+    // that conforms implicitly") and §12.9 decides the second (the
+    // type-argument variance on the matched instantiation). Both are read
+    // through the house predicates the ASSIGNMENT path already reads —
+    // `userTypeImplementsBuiltinIface` (the #1935 walk over the source's
+    // transitive declared-base closure) and `userTypeBuiltinInstantiation-
+    // Converts` (the #4892 variance check) — so this predicate is the
+    // ASSIGNMENT path's own rule, factored out.
+    //
+    // WHY IT IS ASKED FROM TWO PLACES. The ASSIGNMENT path asks it and
+    // REFUSES the pairs it does not admit; the §22.6 OVERLOAD GRID asks it
+    // and ADMITS the pairs it does — the grid's own classifier
+    // (`classifyArg` → `implicitlyConvertible`) had no arm for a user-declared
+    // source at a built-in generic target at all, so it refused a conversion
+    // the assignment path admits (issue #10830). ONE model, two callers — the
+    // same shape `builtinGenericTargetUnreachable` and
+    // `builtinSourceConformsToGenericTarget` established.
+    //
+    // `freeNames` is the caller's own free type-variable set (#4199): the
+    // grid has none (it passes null), so a target element that still names a
+    // type variable is judged by the conservative ground truth.
+    struct UserGenericConformance {
+        // §14.2 rule 1: the source DECLARES the head — directly, or through
+        // a base that declares it.
+        bool declares = false;
+        // §12.9: the source reaches the target's INSTANTIATION.
+        bool reaches = false;
+    };
+    UserGenericConformance userSourceConformsToGenericTarget(
+        const TypeRef* from, const TypeRef* to,
+        const std::unordered_set<std::string_view>* freeNames = nullptr);
+
     // fix #8687 / #10470 (§5.1, §3.6 rule 2, §14.2, §22.5, §22.10, v0.361):
     // the #8687 GATE — a CONCRETE PRIMITIVE source into a BARE type-parameter
     // target — shared by the TWO optional-parameter default sites: a method /

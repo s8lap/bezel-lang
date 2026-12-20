@@ -2569,6 +2569,63 @@ bool ExprTC::implicitlyConvertible(const TypeRef* from, const TypeRef* to) {
         if (from->nullable && !to->nullable) return false;
         return true;
     }
+    // fix #10830 (§5.1 "Reference conversions" / §12.9 / §14.2 *Interface
+    // conformance* rule 1, v0.363): a USER-DECLARED source reaching a BUILT-IN
+    // GENERIC target — the shape §5.1's "a type to an interface it implements
+    // or conforms to" row is about, and the shape this predicate did not
+    // model at all.
+    //
+    // THE RULE. §5.1 (v0.363), *Reference conversions*: "a type to an
+    // interface it IMPLEMENTS OR CONFORMS TO" — "classes by declaration or
+    // inheritance (§11.2)". §14.2 *Interface conformance* rule 1 decides the
+    // conformance ("T is a class that lists I (or any interface extending I)
+    // in its inheritance clause, that inherits from a class which conforms to
+    // I, or that conforms implicitly"), and §12.9 decides the type argument
+    // ("Reference-typed T admits the full covariant chain").
+    //
+    // WHY IT WAS MISSING. The ASSIGNMENT path (`checkAssignable`) asks the
+    // same two house questions — `userTypeImplementsBuiltinIface` (§14.2
+    // rule 1, the #1935 walk) and `userTypeBuiltinInstantiationConverts`
+    // (§12.9, the #4892 variance check) — so it ADMITTED these conversions
+    // while this predicate, which decides a §22.6 overload cell, modelled
+    // neither the user-declared source nor its conformance and refused the
+    // pair. MEASURED on the base (r30-c1): a DECIDABLE overload grid
+    // (`F(xs: Animal, p: IEnumerable<Animal>)` beside `F<T>(xs: T, p:
+    // IEnumerable<Animal>)`, called with a `Box` that DECLARES
+    // `IEnumerable<Animal>`) was REFUSED with "no overload of `F` is
+    // applicable to these arguments; every candidate would require a
+    // conversion that §5.1 does not admit as implicit (§22.6)", while the
+    // ASSIGNMENT path (`var a: IEnumerable<Animal> := v;`) admitted and RAN the
+    // very same conversion (issue #10830).
+    //
+    // THE MODEL. `userSourceConformsToGenericTarget` — the SHARED predicate,
+    // asked by the assignment path too — so the two paths read ONE model and
+    // cannot drift.
+    //
+    // THE SOURCE IS A CLASS OR AN INTERFACE — a REFERENCE type, so the
+    // conversion is the REFERENCE conversion §5.1's row names ("classes by
+    // declaration or inheritance"), which the call site lowers as the
+    // interface's itable pointer. A RECORD or an ENUM reaches an interface by
+    // BOXING (§5.1's "records and enums by declaration, boxing"), and the
+    // call site does not lower that box: MEASURED on the base, the
+    // SINGLE-CANDIDATE path (which this fix does not touch) emits malformed
+    // IR for it — "Call parameter type does not match function signature!" —
+    // so admitting the pair here would trade this diagnostic for an
+    // IR-verifier abort. The record/enum population is therefore left where
+    // the grid already left it, and the lowering gap is reported separately.
+    if (from->kind == TypeRef::Kind::Named && from->declaration &&
+        (from->declaration->kind == ast::TypeDeclKind::Class ||
+         from->declaration->kind == ast::TypeDeclKind::Interface)) {
+        const UserGenericConformance conf =
+            userSourceConformsToGenericTarget(from, to,
+                                              /*freeNames=*/nullptr);
+        if (conf.declares && conf.reaches) {
+            // §7: a nullable source never converts to a non-nullable target
+            // (that would drop the null case).
+            if (from->nullable && !to->nullable) return false;
+            return true;
+        }
+    }
     return false;
 }
 
