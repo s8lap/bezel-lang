@@ -14,9 +14,10 @@
 //
 // So a head argument is a CONCRETE instantiation when it is
 //
-//   * a KEYWORD/PRIMITIVE type name (`int`, `string`, `bool`, `Object`, the
-//     §3.4 PascalCase aliases — `primitiveFromName` is the resolver's own
-//     authority on which spellings name a primitive), or
+//   * a KEYWORD type name — the LOWERCASE keyword spellings of §3.4's
+//     dual-form table (`int`, `string`, `bool`, `byte`, …;
+//     `common::isKeywordAliasBuiltinName` is the compiler's own list of the
+//     fourteen keyword spellings), or
 //   * a QUALIFIED name (more than one name part), or
 //   * a GENERIC INSTANTIATION that binds nothing of its own
 //     (`Array<byte>` — but NOT `Array<T>`, whose `T` binds at a nested depth,
@@ -25,6 +26,26 @@
 //
 // and a BINDING position when it is a bare single-segment non-nullable
 // identifier that is not a keyword.
+//
+// ⚠ NOT THE §3.4 PASCALCASE ALIASES, AND NOT `Object`. §26.4's OWN
+// PARENTHETICAL (the very paragraph this file cites) says: "each bare
+// single-segment non-nullable identifier introduces a fresh block-level type
+// parameter — always, shadowing any same-named type in scope (the compiler
+// warns on such shadowing; **a §3.4 reserved name there — `extension
+// IEnumerable<String>` — declares a type parameter that §3.4 rejects at the
+// declaration**, so write the keyword, `extension IEnumerable<string>`)". A
+// §3.4 PascalCase alias (`String`, `Int32`, …) is therefore a BARE IDENTIFIER
+// in a head argument position: it BINDS (and §3.4 rejects the declaration it
+// creates — a gap of its own, #8115's family, that this predicate does not
+// decide).
+//
+// `Object` binds for the RESOLVER's own reason: it is the root and has no
+// lowercase keyword alias (§3.4: "there is no `object` spelling"), and a
+// type parameter named `Object` SHADOWS the root (§8.1 / §2.7, fix #8008) —
+// so a bare `Object` in a type position is that type parameter, not the root
+// primitive. MEASURED: the resolver resolves the head's `Object` to the
+// block's type parameter, so the head's own `Object` position is a BINDING
+// position — the two readers must agree on that (fix-forward #10152).
 //
 // WHY THE KEYWORD TEST IS NOT OPTIONAL. The head's own resolver
 // (`Resolver::bindExtensionTargetTypeParams`, TypeResolution_Names.cpp) records
@@ -51,13 +72,14 @@
 #include <string_view>
 
 #include "ast/Node.hpp"
+#include "common/BuiltinRegistry.hpp"  // isKeywordAliasBuiltinName — §3.4's keyword spellings
 #include "sema/TypeRef.hpp"
 
 namespace bezel::sema {
 
 // §26.4 (v0.363): does this head argument introduce a block-level type
 // parameter AT THIS POSITION — a bare single-segment non-nullable identifier
-// that is not a keyword/primitive type name?
+// that is not a keyword type name (§3.4's lowercase spellings)?
 //
 // The generic-instantiation and nullable cases bind NOTHING here: §26.4 binds
 // "each bare single-segment non-nullable identifier", and a generic
@@ -71,9 +93,14 @@ inline bool extHeadArgBindsTopLevelParam(const ast::Type& arg) {
     if (arg.name->parts.size() != 1) return false;  // a qualified name
     if (!arg.genericArgs.empty()) return false;      // a generic instantiation
     if (arg.nullable) return false;                  // `T?` binds nothing
-    // A keyword/primitive type name is a CONCRETE instantiation (§26.4), not
-    // an identifier that binds.
-    return primitiveFromName(arg.name->parts[0]) == PrimitiveType::None;
+    // A KEYWORD type name is a CONCRETE instantiation (§26.4) and binds
+    // NOTHING. §3.4's PascalCase aliases (`String`, `Int32`, …) and the root
+    // `Object` are NOT keyword spellings: §26.4's parenthetical says a §3.4
+    // reserved name in a head argument position DECLARES A TYPE PARAMETER
+    // (§3.4 then rejects that declaration), and a type parameter named
+    // `Object` shadows the root (§8.1 / §2.7, fix #8008) — so both BIND
+    // here, exactly as the RESOLVER reads them.
+    return !common::isKeywordAliasBuiltinName(arg.name->parts[0]);
 }
 
 // §26.4 (v0.363): does this head argument bind a block-level type parameter

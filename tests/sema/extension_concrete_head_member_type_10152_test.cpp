@@ -42,6 +42,26 @@
 // GREEN with the fix. The all-binding head (`extension Pair<K, V>`) and the
 // typed-receiver twin are GREEN on the base and live in the conformance corpus
 // candidates, not here.
+//
+// FIX-FORWARD (the review's F2/F4). §26.4's OWN parenthetical — the paragraph
+// the fix cites — says: "each bare single-segment non-nullable identifier
+// introduces a fresh block-level type parameter — always, shadowing any
+// same-named type in scope (the compiler warns on such shadowing; **a §3.4
+// reserved name there — `extension IEnumerable<String>` — declares a type
+// parameter that §3.4 rejects at the declaration**, so write the keyword,
+// `extension IEnumerable<string>`)". So a §3.4 PascalCase ALIAS (`String`,
+// `Int32`, …) in a head argument position is a BARE IDENTIFIER: it BINDS, the
+// position is a BINDING position, and the member keeps the extended type's own
+// parameter — the program is REFUSED. The first fix read the alias as a
+// CONCRETE instantiation (it asked `primitiveFromName`, which maps the
+// aliases too), so `extension Pair<K, String>` compiled and ran (printing
+// "hello") — a SILENT ACCEPTANCE INVERSION of a program §26.4 requires to be
+// rejected. `Object` is the root and has no lowercase keyword alias (§3.4:
+// "there is no `object` spelling"), and a type parameter named `Object`
+// shadows the root (§8.1 / §2.7, fix #8008) — so it binds too, which is what
+// the RESOLVER already did (the review's F4: the two readers disagreed).
+// The LAST row below (the reserved alias) is RED on the fix-forward's parent
+// commit and GREEN with it.
 
 #include <iostream>
 #include <string>
@@ -51,6 +71,8 @@
 #include "test_harness.hpp"
 
 using bezel::test::JitResult;
+using bezel::test::diagnosticMessageContains;
+using bezel::test::failedAtCompileTimeWithRealLocation;
 using bezel::test::runAot;
 using bezel::test::runAotChecked;
 
@@ -231,4 +253,43 @@ BEZEL_TEST(extension_concrete_head_member_type_10152,
         "    Console.WriteLine(n);\n"));
     didNotCrash(r, 0, "200\n");
     assertNoLeak(r);
+}
+
+// The §3.4 PascalCase ALIAS in a head argument position is NOT a keyword
+// spelling, so it does not name a CONCRETE instantiation: §26.4's own
+// parenthetical says a §3.4 reserved name there "declares a type parameter
+// that §3.4 rejects at the declaration". The position therefore BINDS, the
+// extended type's own parameter (`V`) stands, and the body is REFUSED (§5.1:
+// a type parameter converts only to `Object` and to the bounds its constraints
+// guarantee).
+//
+// RED without the fix-forward: the alias was read as a CONCRETE
+// instantiation, so this program COMPILED and RAN (printing "hello") — the
+// silent acceptance inversion the review's F2 names. The refusal it gets is
+// the §5.1 one, not §3.4's declaration rejection: the compiler does not
+// implement §3.4's "a type parameter named one of them is a compile error at
+// the declaration" anywhere (a gap of its own, #8115's family).
+BEZEL_TEST(extension_concrete_head_member_type_10152,
+           reserved_alias_head_argument_is_refused_spec_26_4) {
+    const JitResult r = runAot(
+        "module M;\n"
+        "class Pair<K, V>\n"
+        "  public a: K;\n"
+        "  public b: V;\n"
+        "  public constructor(x: K, y: V) a := x; b := y; end;\n"
+        "end Pair;\n"
+        "extension Pair<K, String>\n"
+        "  public method F(): string => this.b;\n"
+        "end;\n"
+        "class C\n"
+        "  public static method Main(): int\n"
+        "    using var p := new Pair<string, string>(\"a\", \"hello\");\n"
+        "    Console.WriteLine(p.F());\n"
+        "    return 0;\n"
+        "  end Main;\n"
+        "end C;\n");
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_TRUE(
+        diagnosticMessageContains(r, "is not implicitly convertible to the target type"));
 }
