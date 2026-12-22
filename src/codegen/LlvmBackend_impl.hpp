@@ -17662,8 +17662,9 @@ private:
     // unwind, caught-exception normal-exit free), and (since #415) for an
     // explicit `obj.Dispose()` whose receiver is a slot/field this scope owns and
     // can null to block a second reclaim. free(null) is a no-op.
-    // #4602 (§28.2, v0.338): `cdMayFree` is true only at the scope-end release
-    // of a provably fresh, never-reassigned local (cdFreeEligibleSlots_); in
+    // #4602, #10003 (§28.2): `cdMayFree` is true at two release points: the
+    // scope-end release of a provably fresh, never-reassigned local
+    // (cdFreeEligibleSlots_), and the end of a caught exception's handling. In
     // checked mode the block is then freed when bz_cd_may_free says no escape
     // was recorded, and quarantined otherwise. Ignored in unchecked mode.
     void emitDisposeAndReclaim(llvm::Value* obj, bool cdMayFree = false);
@@ -17775,8 +17776,9 @@ private:
     //  * FREE-ELIGIBLE RELEASE. Only the scope-end disposal of a local bound
     //    to a fresh `new` (no slot-derived value, so no K5.6 slot borrow can
     //    reach it), never reassigned, never captured, never used outside a
-    //    borrow position (cdFreeEligibleDecls_) asks bz_cd_may_free. Every
-    //    other release site keeps the quarantine.
+    //    borrow position (cdFreeEligibleDecls_), and the release of a caught
+    //    exception after its arm, ask bz_cd_may_free. Every other release site
+    //    keeps the quarantine.
     std::unordered_set<const ast::Expr*> cdBenign_;
     std::unordered_set<const void*> cdFreeEligibleDecls_;
     std::unordered_set<const llvm::Value*> cdFreeEligibleSlots_;

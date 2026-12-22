@@ -3715,7 +3715,11 @@ void Emitter::emitEndExcHandling(llvm::Value* exc, llvm::Value* leaving) {
     auto* contBB = llvm::BasicBlock::Create(llvm_, "exc.end.cont", currentFn_);
     builder_.CreateCondBr(disposeIt, dispBB, contBB);
     builder_.SetInsertPoint(dispBB);
-    emitDisposeAndReclaim(exc);
+    // fix #10003 (§28.2, §31.1): the block of a caught exception is released
+    // after its catch arm. Checked mode asks the escape set first, so an
+    // exception that a live location still refers to stays quarantined and a
+    // later member access raises DisposedAccessException (§31.4).
+    emitDisposeAndReclaim(exc, /*cdMayFree=*/true);
     builder_.CreateBr(contBB);
     builder_.SetInsertPoint(contBB);
 }
@@ -4181,8 +4185,9 @@ void Emitter::emitReclaimBlock(llvm::Value* obj, bool cdMayFree) {
     // everything else the block owns — only the block header itself is kept
     // readable for the disposed-flag guard.)
     // #4602 (§28.2, v0.338): a checked build may still free a block no
-    // surviving borrow can reach. `cdMayFree` is set only by the scope-end
-    // release of a fresh, never-reassigned local; there the runtime's escaped
+    // surviving borrow can reach. `cdMayFree` is set by the scope-end release
+    // of a fresh, never-reassigned local and by the release of a caught
+    // exception after its arm (#10003); there the runtime's escaped
     // set decides (bz_cd_may_free: 1 = no escape recorded). A marked block,
     // and every block released anywhere else, keeps the quarantine.
     llvm::BasicBlock* cdKeepBB = nullptr;
