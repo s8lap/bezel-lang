@@ -23,29 +23,33 @@
 // (§14.2): both routes feed the same computation.
 //
 // Coinductive recursion over a class hierarchy is handled via the
-// `inProgress` set — pass an empty set on a top-level call (or use the
-// single-arg overload) and the implementation threads it through the
+// `underTest` list — pass an empty one on a top-level call (or use the
+// two-argument overload) and the implementation threads it through the
 // recursive sub-calls.
 
 #include <string>
-#include <unordered_set>
+#include <vector>
 
 #include "sema/SemaContext.hpp"
 #include "sema/TypeRef.hpp"
 
 namespace bezel::sema {
 
-// §30.14 sendability computation. Returns true iff `rt` satisfies the
-// §30.14 sendable-type table. `inProgress` carries the coinductive
-// assumption set across recursive sub-calls (assume the types under test
-// sendable, then check the rules); pass an empty set on the initial call.
-bool isSendableType(const TypeRef* rt, SemaContext& ctx,
-                    std::unordered_set<const TypeSymbol*>& inProgress);
+// §30.14's coinductive assumption set, "assume the types under test sendable,
+// then check the rules": the class TYPES whose rules are being checked, each
+// with its type arguments. `P<Klass>` met while `P<int>` is under test is
+// another type, with rules of its own to check (#10928).
+using ClassesUnderTest = std::vector<const TypeRef*>;
 
-// Convenience top-level entry: threads a fresh empty `inProgress` set.
+// §30.14 sendability computation. Returns true iff `rt` satisfies the
+// §30.14 sendable-type table. Pass an empty `underTest` on the initial call.
+bool isSendableType(const TypeRef* rt, SemaContext& ctx,
+                    ClassesUnderTest& underTest);
+
+// Convenience top-level entry: threads a fresh empty `underTest`.
 inline bool isSendableType(const TypeRef* rt, SemaContext& ctx) {
-    std::unordered_set<const TypeSymbol*> ip;
-    return isSendableType(rt, ctx, ip);
+    ClassesUnderTest underTest;
+    return isSendableType(rt, ctx, underTest);
 }
 
 // #5305 / §30.14 (v0.313) / §30.15: the AGGREGATE channel-element set.

@@ -16,9 +16,9 @@
 #include "sema/Sendability.hpp"
 
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
-#include <unordered_set>
 
 #include "ast/Node.hpp"
 #include "common/OwnershipFacts.hpp"  // §35.12 (#2045): classifyChoiceType
@@ -27,6 +27,7 @@
 #include "sema/SubstArgs.hpp"  // §3.6 rule 2: components at the instantiation
 #include "sema/Symbol.hpp"
 #include "sema/TypeRef.hpp"
+#include "sema/TypeResolution_impl.hpp"  // typeRefEqualSameScope
 
 namespace bezel::sema {
 
@@ -183,9 +184,9 @@ bool isBorrowedReferenceComponent(const TypeRef* rt) {
 // its own type is sendable. Every kind of component is judged; a kind this
 // file does not know is not sendable (#10879).
 bool valueComponentSendable(const TypeRef* rt, SemaContext& ctx,
-                            std::unordered_set<const TypeSymbol*>& inProgress) {
+                            ClassesUnderTest& underTest) {
     return !isBorrowedReferenceComponent(rt) &&
-           isSendableType(rt, ctx, inProgress);
+           isSendableType(rt, ctx, underTest);
 }
 
 // How deep the walk is in records and choices held by value in each other. A
@@ -193,8 +194,8 @@ bool valueComponentSendable(const TypeRef* rt, SemaContext& ctx,
 // its declaration (§9, §35.1), but a sendability question can come first, and
 // for `choice C Some(b: Box<C>)` or a generic one that grows its argument
 // (`G<Box<T>>` inside `G<T>`) it has no end. Past the cap the answer is "not
-// sendable". The declaration alone cannot key the guard, as `inProgress` does
-// for a class: `Box<Box<Klass>>` meets `Box` twice and must be walked twice.
+// sendable". The declaration alone cannot key the guard:
+// `Box<Box<Klass>>` meets `Box` twice and must be walked twice.
 class ValueNesting {
 public:
     ValueNesting() { ++depth_; }
@@ -208,6 +209,36 @@ private:
     static thread_local int depth_;
 };
 thread_local int ValueNesting::depth_ = 0;
+
+// One class entered into `underTest` for the time its rules are checked, or
+// the `answer` that needs no check: "sendable" for a class type that is already
+// under test, and "not sendable" past a cap on one class at ever new type
+// arguments (`P<T>` owning a `P<Box<T>>`), which §14.6 refuses.
+class ClassUnderTest {
+public:
+    ClassUnderTest(const TypeRef* rt, ClassesUnderTest& underTest)
+        : underTest_(underTest) {
+        int instantiations = 0;
+        for (const TypeRef* t : underTest) {
+            if (t->declaration != rt->declaration) continue;
+            // Every type here is written at one instantiation, so two
+            // built-in arguments are told apart by name.
+            if (Resolver::typeRefEqualSameScope(t, rt)) answer = true;
+            ++instantiations;
+        }
+        if (!answer && instantiations > kMaxInstantiations) answer = false;
+        underTest_.push_back(rt);
+    }
+    ~ClassUnderTest() { underTest_.pop_back(); }
+    ClassUnderTest(const ClassUnderTest&) = delete;
+    ClassUnderTest& operator=(const ClassUnderTest&) = delete;
+
+    std::optional<bool> answer;
+
+private:
+    static constexpr int kMaxInstantiations = 64;
+    ClassesUnderTest& underTest_;
+};
 
 // fix #10115 (stdlib §4.19 / spec §30.14, v0.361): does the TypeRef name the
 // BUILT-IN `FrozenArray<T>` — and not a USER-declared `class FrozenArray<T>`
@@ -407,7 +438,7 @@ bool forEachInheritedStorageMember(
 }  // namespace
 
 bool isSendableType(const TypeRef* rt, SemaContext& ctx,
-                    std::unordered_set<const TypeSymbol*>& inProgress) {
+                    ClassesUnderTest& underTest) {
     if (!rt) return false;
     if (rt->kind == TypeRef::Kind::Error) return false;
 
@@ -428,7 +459,7 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
         if (rt->arrayOwned) return false;
         // "an inline array (§15.1) iff its element type is sendable", and not
         // borrow-bearing (an array of class elements holds borrows).
-        return valueComponentSendable(rt->arrayElement, ctx, inProgress);
+        return valueComponentSendable(rt->arrayElement, ctx, underTest);
     }
 
     // §30.14: string is sendable.
@@ -449,7 +480,7 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
             if (row->holds != StdlibValueType::Holds::TypeArguments)
                 return row->holds == StdlibValueType::Holds::Copies;
             for (const TypeRef* component : rt->genericArgs)
-                if (!valueComponentSendable(component, ctx, inProgress))
+                if (!valueComponentSendable(component, ctx, underTest))
                     return false;
             return true;
         }
@@ -545,7 +576,7 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
                 // answer (the `FrozenArray` arm above) is read here — and the
                 // payload's element condition with it.
                 if (isBuiltinFrozenArray(T))
-                    return isSendableType(T, ctx, inProgress);
+                    return isSendableType(T, ctx, underTest);
                 // T must be in the compiler-known internally-synchronized set.
                 std::string_view tname = builtinTypeName(T);
                 if (tname == "Mutex")           return true;
@@ -565,7 +596,7 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
                 // Sendable iff element type is sendable.
                 if (rt->genericArgs.empty() || !rt->genericArgs[0])
                     return false;
-                return isSendableType(rt->genericArgs[0], ctx, inProgress);
+                return isSendableType(rt->genericArgs[0], ctx, underTest);
             }
             if (bname == "OwningDictionary") {
                 // Both K and V must be sendable.
@@ -582,8 +613,8 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
                     (K->declaration->kind == ast::TypeDeclKind::Class ||
                      K->declaration->kind == ast::TypeDeclKind::Interface))
                     return false;
-                return isSendableType(rt->genericArgs[0], ctx, inProgress) &&
-                       isSendableType(rt->genericArgs[1], ctx, inProgress);
+                return isSendableType(rt->genericArgs[0], ctx, underTest) &&
+                       isSendableType(rt->genericArgs[1], ctx, underTest);
             }
 
             // stdlib §4.20 (#8472): "`Counter<K>` is sendable iff `K`'s
@@ -608,7 +639,7 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
                 // A value-category key (record, enum, choice, ...): a
                 // sendable-value key is sendable.
                 if (K->kind == TypeRef::Kind::Named && K->declaration)
-                    return isSendableType(K, ctx, inProgress);
+                    return isSendableType(K, ctx, underTest);
                 return false;
             }
 
@@ -634,7 +665,7 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
                 // Class element: NOT sendable (array carries borrow slots).
                 if (isUserClass(elem)) return false;
                 // Record element: sendable iff not borrow-bearing.
-                if (isUserRecord(elem)) return isSendableType(elem, ctx, inProgress);
+                if (isUserRecord(elem)) return isSendableType(elem, ctx, underTest);
                 return false;
             }
 
@@ -707,7 +738,7 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
             if (bname == "OwningBuffer") {
                 if (rt->genericArgs.empty() || !rt->genericArgs[0])
                     return false;
-                return isSendableType(rt->genericArgs[0], ctx, inProgress);
+                return isSendableType(rt->genericArgs[0], ctx, underTest);
             }
 
             // Other builtin types with no user TypeDecl: conservatively
@@ -790,7 +821,7 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
                     if (!pf.type) continue;
                     if (!isSendableType(common::substitutedChoicePayloadType(
                                             pf, decl, rt, ctx),
-                                        ctx, inProgress))
+                                        ctx, underTest))
                         return false;
                 }
             }
@@ -820,16 +851,14 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
             if (nesting.tooDeep()) return false;
             return forEachStorageMember(
                 decl, rt, ctx, [&](const StorageMember& sm) {
-                    return valueComponentSendable(sm.type, ctx, inProgress);
+                    return valueComponentSendable(sm.type, ctx, underTest);
                 });
         }
 
         // Class: sendable iff "transfer-closed" per §30.14.
         if (decl->kind == ast::TypeDeclKind::Class) {
-            // Coinductive: if already in progress, assume sendable
-            // (break mutual recursion).
-            if (inProgress.count(decl)) return true;
-            inProgress.insert(decl);
+            const ClassUnderTest entered(rt, underTest);
+            if (entered.answer) return *entered.answer;
 
             // §30.14 rule 1 (v0.242, #3052), verbatim: "The class is `sealed`
             // (§12.4); or it is `closed` and every class in its module-closed
@@ -844,7 +873,7 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
                 if (mod == "abstract") isAbstract = true;
             }
             const bool isClosed = typeIsClosed(decl);
-            if (!isSealed && !isClosed) { inProgress.erase(decl); return false; }
+            if (!isSealed && !isClosed) return false;
 
             if (isClosed || isAbstract) {
                 // `closed`: sendable iff every concrete subclass in the
@@ -871,12 +900,11 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
                     auto* subTy = ctx.makeTypeRef();
                     subTy->kind = TypeRef::Kind::Named;
                     subTy->declaration = sub;
-                    if (!isSendableType(subTy, ctx, inProgress)) {
+                    if (!isSendableType(subTy, ctx, underTest)) {
                         allSendable = false;
                         break;
                     }
                 }
-                inProgress.erase(decl);
                 return allSendable;
             }
 
@@ -893,7 +921,7 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
                     // Rule 2's "a sendable value type" at a stdlib record,
                     // whose symbol's kind reads `Class` (#8591).
                     if (isStdlibValueType(ft))
-                        return isSendableType(ft, ctx, inProgress);
+                        return isSendableType(ft, ctx, underTest);
                     if (ft->kind == TypeRef::Kind::Named && ft->declaration &&
                         ft->declaration->kind == ast::TypeDeclKind::Interface)
                         return false;
@@ -901,7 +929,7 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
                         ft->declaration->kind == ast::TypeDeclKind::Class) {
                         // Class field: must be owned AND the class must be sendable.
                         if (!isOwned) return false;
-                        return isSendableType(ft, ctx, inProgress);
+                        return isSendableType(ft, ctx, underTest);
                     }
                     // fix #10115 (stdlib §4.19 / §30.14 rule 3, v0.361): a
                     // NON-`owned` `FrozenArray<T>`-typed field is a
@@ -917,7 +945,7 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
                     // admitted by rule 2 — the arm above answers for it.
                     if (!isOwned && isBuiltinFrozenArray(ft))
                         return false;
-                    return isSendableType(ft, ctx, inProgress);
+                    return isSendableType(ft, ctx, underTest);
                 };
 
                 auto memberSendable = [&](const StorageMember& sm) -> bool {
@@ -935,7 +963,6 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
                     for (const TypeSymbol* p = decl; p && guard < 256u;
                          ++guard) {
                         if (!p->builtinExceptionBase.empty()) {
-                            inProgress.erase(decl);
                             return false;
                         }
                         // Advance to the next CLASS base.
@@ -960,16 +987,15 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
                 // non-owned class-typed / interface-typed field) cross a domain
                 // boundary: a data race.
                 if (!forEachStorageMember(decl, rt, ctx, memberSendable)) {
-                    inProgress.erase(decl); return false;
+                    return false;
                 }
                 // §30.14 rule 2's "including inherited fields": the same walk
                 // over the whole ancestor chain, imported or local.
                 if (!forEachInheritedStorageMember(decl, rt, ctx,
                                                    memberSendable)) {
-                    inProgress.erase(decl); return false;
+                    return false;
                 }
             }
-            inProgress.erase(decl);
             return true;
         }
     }

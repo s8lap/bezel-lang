@@ -7974,19 +7974,7 @@ private:
     // §30.14 / §3.6 (#600): sendability derived-type property.
     // Returns true iff `rt` satisfies the §30.14 sendable table for a
     // Channel<T> element or Domain.Spawn argument/result.
-    //
-    // The `inProgress` set implements the coinductive recursion rule:
-    // a class or named type being evaluated is assumed sendable until
-    // proven otherwise.  Callers should pass an empty set on initial
-    // call; recursive sub-calls share the same set.
-    bool isSendable(const TypeRef* rt,
-                    std::unordered_set<const TypeSymbol*>& inProgress) const;
-
-    // Convenience overload with a private inProgress set (top-level call).
-    bool isSendable(const TypeRef* rt) const {
-        std::unordered_set<const TypeSymbol*> ip;
-        return isSendable(rt, ip);
-    }
+    bool isSendable(const TypeRef* rt) const;
 
     // §30.14 (#600): true iff the entry argument to Domain.Spawn is
     // capture-free: a static-method-reference (MemberAccessExpr whose

@@ -66667,9 +66667,8 @@ bool ExprTC::resolveNullCondChainCall(const ast::CallExpr& ce) {
 // same computation.
 // ===========================================================================
 
-bool ExprTC::isSendable(const TypeRef* rt,
-                        std::unordered_set<const TypeSymbol*>& inProgress) const {
-    return isSendableType(rt, ctx_, inProgress);
+bool ExprTC::isSendable(const TypeRef* rt) const {
+    return isSendableType(rt, ctx_);
 }
 
 // ===========================================================================
