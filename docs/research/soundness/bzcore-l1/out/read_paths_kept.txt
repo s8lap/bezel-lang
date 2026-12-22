@@ -5,8 +5,6 @@
              e.g. new a / call a / fst a / peek b / asg a / use b
         9  freeze: reported transfer, may race
              e.g. new a / call a / fst a / peek b / send a / use b
-       18  freeze: reported transfer, never races
-             e.g. new a / call a / fst a / peek b / move c a / use b
        12  full: accepted, every run FAULTs
              e.g. new a / call a / fst a / peek b / asg a / use b
        21  full: accepted, may FAULT
@@ -17,8 +15,6 @@
              e.g. new a / call a / fst a / fbrw b a / fst a / use b
         9  full: reported transfer, may race
              e.g. new a / call a / fst a / peek b / send a / use b
-       18  full: reported transfer, never races
-             e.g. new a / call a / fst a / peek b / move c a / use b
     99492  programs
     64727  today: accepted
        24  today: accepted, may FAULT

@@ -9,7 +9,7 @@ OK  new a / fmove c a / fbrw b a / send c / use b              ok | ok | ok
 OK  new a / fbrw b a / fmove c a / use b                       ok | ok | ok
 OK  new a / new d / fbrw b a / fmove c d / send c / use b      ok | ok | ok
 OK  new a / take c a / send c / use a                          ok | ok | ok
-OK  new a / fbrw b a / fmove c a / fstm a c / use b            ok | reject | reject
+OK  new a / fbrw b a / fmove c a / fstm a c / use b            ok | ok | ok
 OK  par p / par q / fbrw b p / fmove c q / send c / use b      RACE | RACE* | RACE*
 OK  new a / gbrw b a / fmove c a / send c / use b              RACE | RACE* | RACE*
 OK  new a / fbrw b a / take c a / send c / use b               RACE | RACE* | RACE*
@@ -30,12 +30,18 @@ OK  newx a / peek b / fmove c a / send c / use b               RACE | RACE* | RA
 OK  new a / new d / fbrw b a / pick b d / fmove c d / send c / use b RACE | RACE* | RACE*
 OK  new a / new d / fbrw b a / pick b d / fmove c a / send c / use b RACE | reject | reject
 OK  new a / new d / fbrw b a / pick b d / new e / send e / use b ok | ok | ok
+OK  new a / fbrw b a / fmove c a / move d c / use b            ok | ok | ok
+OK  new a / fbrw b a / fmove c a / move d c / send d / use b   RACE | reject | reject
+OK  new a / new d / fbrw b a / fmove c a / fstm d c / use b    ok | ok | ok
+OK  new a / new d / fbrw b a / fmove c a / fstm d c / send d / use b RACE | reject | reject
+OK  new a / new d / fbrw b a / fmove c a / fstm d c / fmove e d / send e / use b RACE | reject | reject
 OK  par p / par q / fbrw b p / fst p / use b                   FAULT | FAULT | reject
 OK  new a / fbrw b a / brw d b / fst a / use d                 FAULT | FAULT | reject
 OK  new a / fbrw b a / if [disp a] [fst a] / use b             FAULT | FAULT | FAULT
 OK  new a / fbrw b a / fmove c a / disp c / use b              FAULT | FAULT | reject
 OK  new a / fbrw b a / block [fmove c a] / use b               FAULT | FAULT | reject
 OK  new a / ret h a / fmove c a / fst h / use c                ok | ok | ok
-OK  front and back buffers, chosen together                    ok | ok* | ok*
+OK  a holder that changes each round                           RACE | reject | reject
+OK  front and back buffers, chosen together                    ok | reject | reject
 OK  one site, two objects: k is last round's a                 RACE | reject | reject
 OK  the taker dies each round, the new occupant is live        ok | ok | ok

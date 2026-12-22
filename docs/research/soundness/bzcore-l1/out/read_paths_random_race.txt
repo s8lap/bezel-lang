@@ -1,37 +1,29 @@
 # features=locals,fields,params,calls,kept,deep vars=6 len=9 random=600000 race
-     1239  freeze: accepted, every run FAULTs
+     1240  freeze: accepted, every run FAULTs
              e.g. par b / fbrw a b / fst b / brw d b / use a
-     3998  freeze: accepted, may FAULT
+     4003  freeze: accepted, may FAULT
              e.g. par f / peek d / call f / use d
-      720  freeze: newly rejected, every run bad
+      719  freeze: newly rejected, every run bad
              e.g. big a / fbrw e a / mix / fmove d a / send d / use e
-        5  freeze: newly rejected, needless (hands it to another local)
-             e.g. big e / fmove f e / fbrw a e / fmove d e / fst d / call a / move b d / send f / use a
-        3  freeze: newly rejected, needless (puts the value back)
-             e.g. big d / fbrw c d / fmove e d / fstm d e / take b c / send b / use c
-       59  freeze: newly rejected, some run bad
+       55  freeze: newly rejected, some run bad
              e.g. big e / fbrw c e / fmove b e / pick c e / send b / use c
-     8312  freeze: reported transfer, may race
+     8313  freeze: reported transfer, may race
              e.g. newx f / mix / mix / peek a / send f / use a
-    28395  freeze: reported transfer, never races
+    27943  freeze: reported transfer, never races
              e.g. par c / newx e / send e / call c
-      972  full: accepted, every run FAULTs
+      979  full: accepted, every run FAULTs
              e.g. mix / newx d / peek e / fst d / send d / use e
-     3718  full: accepted, may FAULT
+     3730  full: accepted, may FAULT
              e.g. par f / peek d / call f / use d
-       30  full: newly rejected, copies a dead borrow
+       29  full: newly rejected, copies a dead borrow
              e.g. par a / fbrw e a / fst a / brw f e
-      988  full: newly rejected, every run bad
+      980  full: newly rejected, every run bad
              e.g. par b / fbrw a b / fst b / brw d b / use a
-        5  full: newly rejected, needless (hands it to another local)
-             e.g. big e / fmove f e / fbrw a e / fmove d e / fst d / call a / move b d / send f / use a
-        3  full: newly rejected, needless (puts the value back)
-             e.g. big d / fbrw c d / fmove e d / fstm d e / take b c / send b / use c
-       71  full: newly rejected, some run bad
+       67  full: newly rejected, some run bad
              e.g. big e / fbrw c e / fmove b e / pick c e / send b / use c
-     8311  full: reported transfer, may race
+     8313  full: reported transfer, may race
              e.g. newx f / mix / mix / peek a / send f / use a
-    28294  full: reported transfer, never races
+    27844  full: reported transfer, never races
              e.g. par c / newx e / send e / call c
    600000  programs
    201092  today: accepted

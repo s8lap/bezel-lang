@@ -5,12 +5,8 @@
              e.g. big a / fbrw b a / fbrw c b / fst a / fst b
        11  freeze: newly rejected, every run bad
              e.g. big a / fbrw b a / fbrw c b / fmove d a / asg d / fst b
-        5  freeze: newly rejected, needless (puts the value back)
-             e.g. big a / fbrw b a / fbrw c b / fmove d a / fstm a d / fst b
         5  freeze: reported transfer, may race
              e.g. big a / fbrw b a / fbrw c b / take d a / send d / fst b
-        5  freeze: reported transfer, never races
-             e.g. big a / fbrw b a / fbrw c b / take d a / fstm a d / fst b
       113  full: accepted, every run FAULTs
              e.g. big a / fbrw b a / fbrw c b / fst a / use c
       625  full: accepted, may FAULT
@@ -19,12 +15,8 @@
              e.g. big a / fbrw b a / fbrw c b / fst a / brw d b
       411  full: newly rejected, every run bad
              e.g. big a / fbrw b a / fbrw c b / fst a / fst b
-        5  full: newly rejected, needless (puts the value back)
-             e.g. big a / fbrw b a / fbrw c b / fmove d a / fstm a d / fst b
         5  full: reported transfer, may race
              e.g. big a / fbrw b a / fbrw c b / take d a / send d / fst b
-        5  full: reported transfer, never races
-             e.g. big a / fbrw b a / fbrw c b / take d a / fstm a d / fst b
     38818  programs
      7998  today: accepted
      1031  today: accepted, may FAULT

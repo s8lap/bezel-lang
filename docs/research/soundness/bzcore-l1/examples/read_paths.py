@@ -101,7 +101,7 @@ SHAPES = [   # program, then the outcome today / freeze / full: ok, reject, or a
     ('new a / fbrw b a / fmove c a / use b', 'ok', 'ok', 'ok'),
     ('new a / new d / fbrw b a / fmove c d / send c / use b', 'ok', 'ok', 'ok'),
     ('new a / take c a / send c / use a', 'ok', 'ok', 'ok'),
-    ('new a / fbrw b a / fmove c a / fstm a c / use b', 'ok', 'reject', 'reject'),
+    ('new a / fbrw b a / fmove c a / fstm a c / use b', 'ok', 'ok', 'ok'),
     ('par p / par q / fbrw b p / fmove c q / send c / use b', 'RACE', 'RACE*', 'RACE*'),
     ('new a / gbrw b a / fmove c a / send c / use b', 'RACE', 'RACE*', 'RACE*'),
     ('new a / fbrw b a / take c a / send c / use b', 'RACE', 'RACE*', 'RACE*'),
@@ -122,6 +122,11 @@ SHAPES = [   # program, then the outcome today / freeze / full: ok, reject, or a
     ('new a / new d / fbrw b a / pick b d / fmove c d / send c / use b', 'RACE', 'RACE*', 'RACE*'),
     ('new a / new d / fbrw b a / pick b d / fmove c a / send c / use b', 'RACE', 'reject', 'reject'),
     ('new a / new d / fbrw b a / pick b d / new e / send e / use b', 'ok', 'ok', 'ok'),
+    ('new a / fbrw b a / fmove c a / move d c / use b', 'ok', 'ok', 'ok'),
+    ('new a / fbrw b a / fmove c a / move d c / send d / use b', 'RACE', 'reject', 'reject'),
+    ('new a / new d / fbrw b a / fmove c a / fstm d c / use b', 'ok', 'ok', 'ok'),
+    ('new a / new d / fbrw b a / fmove c a / fstm d c / send d / use b', 'RACE', 'reject', 'reject'),
+    ('new a / new d / fbrw b a / fmove c a / fstm d c / fmove e d / send e / use b', 'RACE', 'reject', 'reject'),
     ('par p / par q / fbrw b p / fst p / use b', 'FAULT', 'FAULT', 'reject'),
     ('new a / fbrw b a / brw d b / fst a / use d', 'FAULT', 'FAULT', 'reject'),
     ('new a / fbrw b a / if [disp a] [fst a] / use b', 'FAULT', 'FAULT', 'FAULT'),
@@ -140,9 +145,11 @@ def parse(text):
     return out
 
 LOOPS = [
+    ('a holder that changes each round',
+     [('new', 'a'), ('new', 'd'), ('brw', 'h', 'a'), ('while', [('fbrw', 'b', 'h'), ('fmove', 'c', 'a'), ('send', 'c'), ('use', 'b'), ('asgb', 'h', 'd')])], 'RACE', 'reject', 'reject'),
     ('front and back buffers, chosen together',
      [('new', 'a'), ('new', 'd'), ('decl', 'r'), ('decl', 's'), ('if', [('asgb', 'r', 'a'), ('asgb', 's', 'd')], [('asgb', 'r', 'd'), ('asgb', 's', 'a')]),
-      ('fbrw', 'b', 'r'), ('fmove', 'c', 's'), ('send', 'c'), ('use', 'b')], 'ok', 'ok*', 'ok*'),
+      ('fbrw', 'b', 'r'), ('fmove', 'c', 's'), ('send', 'c'), ('use', 'b')], 'ok', 'reject', 'reject'),
     ('one site, two objects: k is last round\'s a',
      [('new', 'k'), ('while', [('new', 'a'), ('fbrw', 'b', 'k'), ('fst', 'a'), ('fmove', 'c', 'k'), ('send', 'c'), ('use', 'b'), ('asgm', 'k', 'a')])],
      'RACE', 'reject', 'reject'),

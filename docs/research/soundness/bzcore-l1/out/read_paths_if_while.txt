@@ -5,14 +5,10 @@
              e.g. new a / fbrw b a / fst a / use b
        12  freeze: newly rejected, copies a dead borrow
              e.g. new a / fbrw b a / while { /   fmove c a /   asg c / } / brw c b
-       24  freeze: newly rejected, needless (puts the value back)
-             e.g. new a / fbrw b a / while { /   fmove c a /   fstm a c / } / use b
        36  freeze: newly rejected, some run bad
              e.g. new a / fbrw b a / while { /   fmove c a /   asg c / } / use b
        72  freeze: reported transfer, may race
              e.g. new a / fbrw b a / while { /   take c a /   send c / } / use b
-       72  freeze: reported transfer, never races
-             e.g. new a / fbrw b a / while { /   take c a /   fstm a c / } / use b
        24  full: accepted, every run FAULTs
              e.g. new a / gbrw b a / fst a / use b
      5940  full: accepted, may FAULT
@@ -21,14 +17,10 @@
              e.g. new a / fbrw b a / fst a / brw c b
        12  full: newly rejected, every run bad
              e.g. new a / fbrw b a / fst a / use b
-       24  full: newly rejected, needless (puts the value back)
-             e.g. new a / fbrw b a / while { /   fmove c a /   fstm a c / } / use b
       252  full: newly rejected, some run bad
              e.g. new a / fbrw b a / while { /   fst a /   use b / }
        72  full: reported transfer, may race
              e.g. new a / fbrw b a / while { /   take c a /   send c / } / use b
-       72  full: reported transfer, never races
-             e.g. new a / fbrw b a / while { /   take c a /   fstm a c / } / use b
   6201198  programs
   1387401  today: accepted
      6180  today: accepted, may FAULT

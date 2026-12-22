@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | under-review — accepted 2026-12-22 as value names, withdrawn the same day (§9), and reworked around field paths; awaiting a non-author review |
+| **Status** | under-review — accepted 2026-12-22 as value names, withdrawn the same day (§9), and reworked around field paths; revised after a fourth critique |
 | **Tracking issue** | [#7434](https://github.com/s8lap/bezel-lang/issues/7434) (its option 2); related: [#7432](https://github.com/s8lap/bezel-lang/issues/7432) (the model extension this uses), [#7479](https://github.com/s8lap/bezel-lang/issues/7479) (the report entry this replaces in part), [#5923](https://github.com/s8lap/bezel-lang/issues/5923) (the replacing `move`) |
 | **Target documents** | spec §28.3.1 (K2, K4.3, K5's opening, K5.5, K5.6, K9.1), §28.3.9 (*Scope* clause 1), §28.3.12 (clause 3 and the zero-report exclusions), §28.7 (*Use after a dominating field write*), §28.8.1 (one sentence). rationale §5.31 (one paragraph). code-generation reference §4.6 and §7.2 (one entry each). Guide 01 (one sentence). proposal 0047 (T3's condition). No grammar change. |
 | **Written against** | spec v0.368, `origin/main` at `3e1645878` |
@@ -39,23 +39,25 @@ MEASURED on the r48 prerelease, with a nullable field and the bare `move a.f`: t
 ### 2.1 Sources with paths
 
 1. A path is a root and the owned fields read from it: `a`, `a.f`, `a.g.f`. A null-forgiving `!` and a narrowing do not change it. The root is a local, a parameter, `this` or static storage.
-2. `var b := r.f;` has the source `r.f`. If `r` is itself a borrow with exactly one path, that path is written in its place: after `var h := a;`, `h.f` is `a.f`. A borrow with several sources, or whose source is not an exact path, is a root of its own.
+2. `var b := r.f;` has the source `s.f` for every source `s` of `r` that is an exact path, so after `var h := a;`, `h.f` is `a.f`. For a source of `r` that is not an exact path, `b` has that source, with "inside" (item 3), and also `r.f`, rooted at `r` itself.
 3. A borrow that a call, an accessor or an indexer returns, or that a pattern binds to a payload, is somewhere inside each source it has today: inside `doc.page` for `doc.page.First()`, inside `doc.page.Lines` for `doc.page.Lines[0]`. The value itself counts as inside.
-4. Paths go wherever sources go today: into re-borrows, captures, borrow-bearing values, frames and `ref` locations, and through joins as a union. The holder bound (K2.3) is computed as today.
-5. When the value at a path is moved into a binding `c`, every source that begins with that path begins with `c` instead. This holds for `move a.f`, with or without `with`, and for `move x` of a local.
-6. A source whose place is overwritten, disposed, reassigned or out of scope becomes an unknown place. So does a source under a value stored into a field, and one that would need more than eight fields.
+4. A read of a plain (non-`owned`) field gives an unknown place, since the holder does not own the value. K2.3's bound by the holder stays.
+5. Paths go wherever sources go today: into re-borrows, captures, borrow-bearing values, frames and `ref` locations, and through joins as a union. The holder bound (K2.3) is computed as today.
+6. When an owned value moves from a path to a new place, every source that begins with the old path begins with the new place instead. The new place is a binding (`var c := move a.f`, `var d := move c`) or a field (`a.f := move c`, `node.next := move head`). This holds with or without `with`, and through `!`, a cast, parentheses, `??`, and the arms of an `if` or `case` expression. An owned value that is never bound counts as bound to a hidden local.
+7. Where `r` has several sources, `r.f` names several places. A move out of it adds the new source beside the old ones, and a write to it adds an unknown place, because neither is certain.
+8. Otherwise a source whose place is overwritten, disposed, reassigned or out of scope becomes an unknown place. So does one that would need more than eight fields.
 
-Everything is computed within one body, with the fixpoint K7 already requires. The bound in item 6 keeps the sets finite in a class that owns a value of its own type.
+Everything is computed within one body, with the fixpoint K7 already requires. The bound in item 8 keeps the sets finite in a class that owns a value of its own type. More sources never remove a rejection, and the checks of §2.2 and §2.4 read the solved sets, so the result does not depend on the order of solving.
 
 ### 2.2 Stage A: transfers
 
-A consume that K5 freezes today is also frozen while a live local borrow has a source that begins with the consumed binding. This covers the transfers (K5.1) and drop-on-overwrite of a binding (K5.2). The site-announced kills stay unfrozen (K5.3).
+A consume that K5 freezes today is also frozen while a live local borrow has a source that begins with the consumed binding. This covers drop-on-overwrite of a binding (K5.2) and the transfers (K5.1), except a `move` into a local or a store into an owned field. There the value stays in the body's view and the borrow follows it by item 6. What K5 rejects today at those two sites, a borrow taken from the local itself, stays rejected.
 
-The `move` out of the field, written into a local, is not frozen: `b` stays usable for as long as `c` holds the object. Written directly into a consuming position, `Domain.Spawn(W, move a.f with e)`, it is a transfer, and it is frozen while a live borrow has a source that begins with `a.f`.
+A `move` out of a field directly into a consuming position, `Domain.Spawn(W, move a.f with e)`, is a transfer of a hidden local, and is frozen while a live borrow has a source that begins with `a.f`.
 
 ### 2.3 Stage B: uses of a dead value
 
-A use of a borrow is an error where, on every path to the use, the borrow had one source, that source was an exact path, no unseen code (§2.4) had run since it was read or moved, and the value at that exact path was then disposed. The disposals are the explicit ones, drop-on-overwrite of a binding or a field, and the implicit disposal at scope end.
+A use of a borrow is an error where, on every path to the use, the borrow had one source, that source was an exact path, no unseen code (§2.4) that could reach the value had run since it was read or moved, no value that may be the same object had been moved out of a field since, and the value at that exact path was then disposed. For an overwrite the window ends where its right-hand side begins, as in §28.7. The disposals are the explicit ones, drop-on-overwrite of a binding or a field, and the implicit disposal at scope end.
 
 The disposal of an owner does not count for the values it owned, because its destructor may have moved them out (K9.3).
 
@@ -63,26 +65,24 @@ The disposal of an owner does not count for the values it owned, because its des
 
 ### 2.4 What is reported, and what stays with the programmer
 
-Under `--report-trust-admissions`, a transfer of `c` that is not frozen is reported while a live local borrow `b` may be the same object as `c` or lie inside it, and only the caller or unseen code decides. The test is deliberately broad and tracks no objects.
+Under `--report-trust-admissions`, a transfer that is not frozen is reported while a live local borrow may be the same object as the transferred value or lie inside it, and only the caller or unseen code decides. The transfers are those of §2.2: a `move` into a local or a store into a field is not reported. The test is deliberately broad and tracks no objects.
 
-Unseen code is the list §28.7 gives for its window: calls, constructors included, accessors, user-defined operators, function-value invocations, `await`, `yield return` and the disposal of another value.
+Unseen code is the list §28.7 gives for its window, with lazy static initialization added: calls, constructors included, accessors, user-defined operators, function-value invocations, `await`, `yield return` and the disposal of another value.
 
-An owned local is exposed once unseen code can have reached its value: it was a receiver or an argument, a borrow of it was stored in a field, a collection or a closure, its class or a base class declares a constructor, a call returned it, or it was taken out of an exposed local or out of a place not rooted at an owned local. Exposure passes on with a move and does not end. A borrow is reachable unless every source it has is rooted at an owned local that is not exposed.
+An owned local is exposed once unseen code can have reached its value: it was a receiver or an argument, a borrow of it was stored in a field, a collection or a closure, a call returned it, an exposed value was stored in one of its fields, or it was taken out of an exposed local or out of a place not rooted at an owned local. A new object is exposed when its constructor was given an argument that can hold a reference. An `owned` parameter is exposed from the start. Exposure passes on with a move and does not end. A borrow is reachable unless every source it has is rooted at an owned local that is not exposed.
 
-The transfer is reported when the types allow it and one of these holds:
+The check keeps a set of pairs, a borrow and an owned local that may be one object or one inside the other. A transfer is reported when a live borrow is paired with the transferred local. A pair is added in these cases:
 
-- `b` was reachable when `c` was returned by a call;
-- unseen code ran, or returned `b`, while `c` was exposed and `b` was reachable;
-- `c` was moved out of a field, and the root of that field or a source of `b` is not an owned local, or unseen code had run with `b` reachable;
-- `c` was moved out of a value that `b` is somewhere inside of.
+- unseen code runs: every reachable borrow with every exposed owned local, those the code returned included. An `out owned` result, an awaited value and an iterator's element count as returned.
+- `c` is moved out of a field, for each borrow `b` with a source outside that field, when a source of `b` or the root of the field is not an owned local, or `b` was reachable when unseen code ran since it was read, or `b` is somewhere inside a value that owned the field, or `b` is already paired with that field's root.
 
-The types allow it when the static type of `b` can be that of `c`, or of something a value of `c`'s type can hold. Two unrelated classes cannot be one object. `Object`, an interface and a type parameter allow everything.
+A pair passes to a re-borrow of the borrow, to the local a value moves to, and to the root of the field it is stored in. The types must allow the pair: the static type of `b` can be that of the transferred value, or of something a value of that type can hold, its subclasses' fields included. Two unrelated classes cannot be one object. `Object`, an interface and a type parameter allow everything.
 
 The usual sources are two parameters, or `this` and a parameter, that the caller may have made one object; a getter; a method that takes a value out of a field; and a call that may have exchanged two fields.
 
 These are not rejected because most such code displaces nothing (§4). `var b := p.f;` beside a transfer out of `q.f` is ordinary code when `p` and `q` differ.
 
-One case has no line in the caller. A callee can move the value out of the field and send it to another domain itself. The caller holds `b` across the call and sees no transfer. K4.3 keeps this obligation, and closing it needs a fact in the callee's signature (§5).
+Two cases have no line at the transfer. A constructor given nothing that can hold a reference can still store `this` in a static field; that store has its own report line today. And a callee can move the value out of the field and send it to another domain itself. The caller holds `b` across the call and sees no transfer. K4.3 keeps both obligations, and closing the second needs a fact in the callee's signature (§5).
 
 ## 3. Traced examples
 
@@ -100,13 +100,15 @@ One case has no line in the caller. A callee can move the value out of the field
 | `var b := a.f;` read after the replacing `move` | accepted | accepted | accepted |
 | `var b := a;` (a borrow of the holder), then the same transfer, then `b.M()` | accepted | accepted | accepted |
 | `var c := move a.f with new Q(); b.M();` with `c` kept | accepted | accepted | accepted |
-| `var c := move a.f with new Q(); a.f := c; b.M();` (the value put back) | accepted | rejected | rejected |
+| `var c := move a.f with new Q(); a.f := c; b.M();` (the value put back) | accepted | accepted | accepted |
+| `var c := move a.f with new Q(); d.f := c; Domain.Spawn(W2, move d); b.M();` | accepted | rejected | rejected |
+| `var pg := doc.page; var old := move doc.page with …; archive.Add(move old); pg.M();` | accepted | rejected | rejected |
 | `var d := b; a.f := new Q(); d.M();` | accepted, faults | accepted, faults | rejected |
 | `var c := move a.f with new Q(); c.Dispose(); b.M();` | accepted, faults | accepted, faults | rejected |
 
 The row that borrows the holder is what the earlier experiment got wrong. It kept only the fact that some borrow of `a` was live, and could not tell a borrow of `a` from a borrow of `a.f`. That caused 510 needless rejections out of 552.
 
-The row that puts the value back is a needless rejection. The put-back is a transfer of `c`, and `var b := c; a.f := c; b.M();` is rejected today for the same reason. The repair is to read `b` again from `a.f`.
+The last of the added rejections, `archive.Add(move old)`, is correct code when `archive` is in the same domain and keeps the value. It is rejected today when `pg` borrows from a local, because an `owned` argument is a transfer wherever it goes.
 
 ## 4. Measurement
 
@@ -116,27 +118,28 @@ MEASURED:
 
 | Sweep | Accepted today | Can race today | Stage A rejects, bad on some run | Stage A rejects, needless | Stage B adds | Reported, can race | Reported, never races |
 |---|---|---|---|---|---|---|---|
-| Locals and fields, 5 statements | 142,986 | 6 | 12 | 6 | 294 | 0 | 0 |
-| After `var b := a.f;`, 4 more, with calls | 24,984 | 43 | 54 | 18 | 878 | 22 | 29 |
-| After `var b := a.F;`, 4 more, with calls | 24,984 | 43 | 0 | 0 | 28 | 43 | 56 |
-| After `var c := a.f;` on a parameter, 4 more | 182,922 | 400 | 354 | 244 | 3,043 | 210 | 430 |
-| The same with two parameters, 3 more | 10,042 | 4 | 2 | 2 | 74 | 3 | 6 |
-| After `var b := a.g; var c := b.f;`, 3 more | 7,998 | 10 | 11 | 5 | 400 | 5 | 5 |
+| Locals and fields, 5 statements | 142,986 | 6 | 12 | 0 | 294 | 0 | 0 |
+| After `var b := a.f;`, 4 more, with calls | 24,984 | 43 | 51 | 0 | 879 | 22 | 7 |
+| After `var b := a.F;`, 4 more, with calls | 24,984 | 43 | 0 | 0 | 28 | 43 | 12 |
+| After `var c := a.f;` on a parameter, 4 more | 182,922 | 400 | 344 | 0 | 3,037 | 210 | 94 |
+| The same with two parameters, 3 more | 10,042 | 4 | 2 | 0 | 72 | 3 | 0 |
+| After `var b := a.g; var c := b.f;`, 3 more | 7,998 | 10 | 11 | 0 | 400 | 5 | 0 |
 | After `Swap(a, b);`, 3 more, with kept objects | 16,088 | 4 | 0 | 0 | 2 | 4 | 12 |
-| After `a` is handed to a call and `a.f` replaced, 3 more, with kept objects | 64,727 | 9 | 0 | 0 | 3 | 9 | 18 |
-| 4 statements, with `if` and `while` | 1,387,401 | 96 | 36 | 24 | 228 | 72 | 72 |
-| 600,000 random bodies of 4 to 9 statements, with everything above | 280,068 | 48 | 11 | 14 | 104 | 40 | 863 |
-| 600,000 more, each ending in a transfer and a use | 201,092 | 9,060 | 779 | 8 | 280 | 8,312 | 28,395 |
+| After `a` is handed to a call and `a.f` replaced, 3 more, with kept objects | 64,727 | 9 | 0 | 0 | 3 | 9 | 0 |
+| 4 statements, with `if` and `while` | 1,387,401 | 96 | 36 | 0 | 228 | 72 | 0 |
+| 600,000 random bodies of 4 to 9 statements, with everything above | 280,068 | 48 | 11 | 0 | 103 | 40 | 218 |
+| 600,000 more, each ending in a transfer and a use | 201,092 | 9,060 | 774 | 0 | 273 | 8,313 | 27,943 |
 
 - No accepted program races without a report at that transfer, under either stage, in any sweep. Nothing is newly accepted.
-- Every needless rejection keeps the value in the program: it is put back into a field, or the taker hands it to another local (`var d := move c;`). Today both are rejected for a borrow of a local too.
-- The report is noisy. In the best sweeps about half of the reported transfers can race. In the random programs it is about one in twenty-three in the first row and one in four in the second. That is why these are reported and not rejected.
+- No sweep contains a needless rejection. The earlier forms had two to four kinds; the borrow now follows a value that is stored or moved to another local.
+- Three kinds of correct code are rejected that the sweeps do not show, because the model has no such statement or reaches it only with five more. A same-domain `owned` argument (§3). A call result that the moved value never owned, `var lg := doc.page.GetLog();`, since item 3 cannot tell. And two holders chosen together, `if x then r := a; s := d; else r := d; s := a; end;` with a borrow from `r.f` and a transfer out of `s.f`. For a borrow of a local, all three are rejected today. The remedy is the same in each: read the borrow again, or before.
+- The report is noisy. In the best sweeps most of the reported transfers can race. In the random programs it is about one in 6 in the first row and one in 4 in the second. That is why these are reported and not rejected.
 
 Limits. The model has one field per class, two levels deep, and no nullable field, closure, collection, borrow-bearing record, choice or frame. It has no callee that transfers a value itself, and it lets a parameter appear in mid-body, which adds reports that cannot race. Those parts of §2 are reasoned, not measured. The model says nothing about the rate in real programs. Proposal 0210 scanned 743 slot-`move` sites in `tests/` and `docs/` and found no instance of the direct form. Aliased parameters and stage B have not been scanned.
 
 ## 5. Declined rows reopened, and alternatives
 
-`DECLINED.md` defers "Freezing the transfer of a slot-displaced value" until a model separates a borrow of the field from a borrow of the holder and measures no needless rejection. This model makes the separation. It does not reach zero: the two shapes of §4 remain. The bar is relaxed for them (§8). Both are rejected today for a borrow of a local, so rejecting them for a field makes the rule uniform. Alternative 7's last sentence is a later repair.
+`DECLINED.md` defers "Freezing the transfer of a slot-displaced value" until a model separates a borrow of the field from a borrow of the holder and measures no needless rejection. This model makes the separation. It measures no needless rejection in its sweeps. The three kinds §4 names outside them remain. All are rejected today for a borrow of a local, so rejecting them for a field makes the rule uniform, and the bar is relaxed for them (§8).
 
 
 1. Keep the report only (proposal 0210 as it stands). Declined: the current compiler does not implement it, it needs a flag few builds pass, and it names only the direct form.
@@ -145,7 +148,7 @@ Limits. The model has one field per class, two levels deep, and no nullable fiel
 4. Require exclusive access to an object before moving out of its field, as Rust does. Declined: it is the exclusive-writer rule the language leaves out by design (rationale §1).
 5. Reject what is reported. Declined on §4's figures and on ordinary code: `var cur := buf.Current; var m := buf.Next(); ch.Send(move m); cur.Use();` displaces nothing in most buffers.
 6. Record in a method's signature that its result may come out of a field, or that it sends such a value away. Deferred. It would close §2.4, but it is a new announcement every caller reads, and an effect derived from the body is what `DECLINED.md` already turns down for interfaces. The bar is a count of real reported sites.
-7. Loosen the holder bound, so that after the exchange `b` may outlive `a` while `c` keeps the value. Sound in principle, and left for later: this proposal only adds rejections. The same goes for the two needless shapes of §4: §2.1's item 5 already follows the value into the next local, so K5.1 could admit them.
+7. Loosen the holder bound, so that after the exchange `b` may outlive `a` while `c` keeps the value. Sound in principle, and left for later: this proposal only adds rejections.
 
 Collection slots are not paths. "The same slot" is not a fact about a path, since an insertion shifts it, which is `DECLINED.md`'s ground for proposal 0210's slot leg. A borrow of an element is inside the collection (item 3), so a transfer of the collection is frozen, and a transfer of a value taken out of a slot is reported.
 
@@ -155,7 +158,7 @@ Kernel: stage A is a derivation from K5.1 with the subject of K5's "borrow of it
 
 T3 in proposal 0047 still needs a condition. For a program in which no transfer is reported and no callee transfers a value it took out of a field, T3 holds without the slot-kill clause.
 
-Migration. The replacing `move … with` does not compile yet, so stage A can reach today's code only through the bare `move` at a nullable field. HYPOTHESIS: few or no tests change. The implementing change must first run in counting mode over `tests/` and the examples and report each rejected site. Stage B lands only after the same count.
+Migration. The replacing `move … with` does not compile yet, so stage A can reach today's code only through the bare `move` at a nullable field. HYPOTHESIS: few tests change. The common linked-list and put-back shapes stay accepted. The implementing change must first run in counting mode over `tests/` and the examples and report each rejected site. Stage B lands only after the same count.
 
 Implementation. Each source in the flow state gains a list of fields and an "inside" mark, and a `move` rewrites the sources that begin with the moved path. The report needs three more facts per body: the exposed locals, the borrows unseen code has run past, and the pairs to report. HYPOTHESIS: the freeze costs what it costs now, and the pairs are bounded by live borrows times owned locals.
 
@@ -172,7 +175,7 @@ Taken on 2026-12-22 for the earlier form, and carried over:
 
 1. Stage A lands as an error.
 2. Stage B lands as an error, once the tree has been counted (§6). It adds to §28.7's rule and replaces none of it.
-3. The needless shapes are accepted, and the deferred `DECLINED.md` row's bar of none is relaxed for them. Four were accepted. The rework leaves two of them and adds none.
+3. Needless rejections are accepted where today's rule for a local has them too, and the deferred `DECLINED.md` row's bar of none is relaxed for them. The four shapes accepted then are gone; the three kinds in §4 are what remains.
 4. What depends on the caller or on an unseen body, two parameters included, is reported and not rejected. A signature marker is considered only after real sites are counted.
 
 The rework itself (§2) still needs to be accepted.
@@ -186,3 +189,11 @@ The first form gave each owned value a name. Three critiques on 2026-12-22 found
 - An independent check, after acceptance, returned NOT-READY for stage A. A borrow from inside the moved value raced unreported. A field read again after the `move` was rejected once any call had run on its holder. A local passed by `ref` and a constructor that registers its object raced unreported. The set of names grew quickly with calls and depth.
 
 Every one of these programs is a worked shape in `examples/read_paths.py`. The path form replaces the names, and leaves what unseen code may have done to the report alone.
+
+A fourth critic reviewed the path form and found the design sound: stage A and stage B ready with fixes, the report not ready as worded. No race went unreported in the model. The changes:
+
+- What `h.f` names depended on whether `h` had one source or several, so the verdict depended on the solving order. Items 2 and 7 now take the union.
+- The report's text left out pairs the model carries and values never bound. §2.4 now states the pairs, and item 6 the hidden local.
+- Stage B's text excluded its own examples, since `new Q()` is a call. The window now ends as §28.7's does.
+- A push onto the front of a linked list, with the bare `move`, would have been rejected. A store into a field no longer freezes a borrow that can follow the value.
+- Plain fields, `??` and arms, subclass fields and `owned` parameters had no rule. They do now.

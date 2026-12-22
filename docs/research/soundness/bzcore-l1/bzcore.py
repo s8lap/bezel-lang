@@ -255,7 +255,7 @@ def frozen(ids, G, live, x=None):
 
 # ----------------------------------------------------------------------------- read paths (K5_paths)
 # A borrow's st[4] is a set of entries: (root, path, inside, sure), GONE or DEAD.
-#   root    an owned local, a parameter, or a borrow local that has no single exact path of its own
+#   root    an owned local, a parameter, or a borrow local one of whose own sources is not an exact path
 #   path    owned fields from the root
 #   inside  the borrow came from a call on that value: it is that value or something the value holds
 #   sure    nothing unseen can have replaced the value at that path since it was read
@@ -273,16 +273,12 @@ def owners(G): return [v for v in G if not v.startswith('__') and G[v][0] != 'br
 def is_own(root, G): return root in G and not is_brw(root, G)
 
 def entries(x, G):
-    """What `x` denotes: an owned local is a root; a borrow with one exact path stands for it; any other is a root."""
-    if not is_brw(x, G): return frozenset({(x, (), False, True)})
-    es = G[x][4]
-    if len(es) == 1 and not next(iter(es))[2] and DEAD not in es: return es
-    return frozenset({(x, (), False, True)})
+    """What `x` denotes: an owned local is a root, and a borrow has the sources it has."""
+    return G[x][4] if is_brw(x, G) else frozenset({(x, (), False, True)})
 
 def field(x, G):
-    """The one place `x.f` names."""
-    (root, path, _, sure), = entries(x, G)
-    return (root, path + ('f',), False, sure)
+    """The places `x.f` may name: `.f` under each exact source, and `x.f` itself where a source is not exact."""
+    return {(x, ('f',), False, True) if e[2] or e == DEAD else (e[0], e[1] + ('f',), False, e[3]) for e in entries(x, G)}
 
 def set_entries(b, es, G):
     st = G[b]; G[b] = st[:4] + (frozenset(es),)
@@ -306,38 +302,60 @@ def inherit(y, x, G):
         G['__may'] |= {(y, c) for b, c in G['__may'] if b == x}
         if x in G['__stale']: G['__stale'] |= {y}
 
-def displace(place, G, dead):
-    """The value at `place` was disposed (dead) or otherwise left it unseen: borrows read through it lose their path."""
-    root, path = place[:2]
+def under(e, place): return e[0] == place[0] and e[1][:len(place[1])] == place[1]
+
+def displace(places, G, dead):
+    """The value at one of `places` was disposed (dead) or otherwise left it unseen: borrows read through it lose their path."""
+    sure = len(places) == 1
     for b in borrows(G):
         es = set()
         for e in G[b][4]:
-            if e[0] == root and e[1][:len(path)] == path and (path or e[1] or b != root):
-                es.add(DEAD if dead and e[1] == path and not e[2] and e[3] and place[3] else GONE)
-            else: es.add(e)
+            hit = [p for p in places if under(e, p) and (p[1] or e[1] or b != p[0])]
+            if not hit or not sure: es.add(e)
+            if hit: es.add(DEAD if dead and sure and e[1] == hit[0][1] and not e[2] and e[3] and hit[0][3] else GONE)
         set_entries(b, es, G)
 
 def end_owned(x, G):
     """The implicit or explicit disposal of what the owned local `x` holds."""
-    if on(): displace((x, (), False, True), G, True)
+    if on(): displace({(x, (), False, True)}, G, True)
 
-def taken(c, place, G):
-    """`c` takes the value at `place`. Called once `c` is declared and before the place is refilled."""
-    root, path = place[:2]; own = is_own(root, G)
-    if not own or root in G['__exp']: G['__exp'] |= {c}
+def taken(c, places, G):
+    """`c` takes the value at one of `places`. Called once `c` is declared and before the place is refilled."""
+    sure = len(places) == 1
+    if any(not is_own(p[0], G) or p[0] in G['__exp'] for p in places): G['__exp'] |= {c}
     for b in borrows(G):
-        es = set(); may = (b, root) in G['__may']; stale = b in G['__stale']
+        es = set(); stale = b in G['__stale']; may = any((b, p[0]) in G['__may'] for p in places)
         for e in G[b][4]:
-            if e[0] == root and e[1][:len(path)] == path:
-                es.add((c, e[1][len(path):], e[2], e[3] and place[3])); continue
+            hit = [p for p in places if under(e, p)]
+            es |= {(c, e[1][len(p[1]):], e[2], e[3] and sure and p[3]) for p in hit}
+            if hit and sure: continue
             es.add(e)
             if e == DEAD: continue
-            if e[0] == root:
-                if e[2]: may = True                     # somewhere inside a value that owned the taken one
-                elif e[1]: may |= stale                 # a different place, unless unseen code moved things since
-            else: may |= stale or not own or not is_own(e[0], G)
+            for p in places:
+                if p in hit: continue
+                if e[0] == p[0]:
+                    if e[2]: may = True                 # somewhere inside a value that owned the taken one
+                    elif e[1]: may |= stale             # a different place, unless unseen code moved things since
+                else: may |= stale or not is_own(p[0], G) or not is_own(e[0], G)
+        if may:                                         # then the borrowed value may be the one that left
+            G['__may'] |= {(b, c)}; es = {e if e == DEAD else e[:3] + (False,) for e in es}
         set_entries(b, es, G)
-        if may: G['__may'] |= {(b, c)}
+
+def stored(places, y, G):
+    """The owned local `y` was stored at one of `places`: what was read through `y` is read through them now."""
+    displace(places, G, True)
+    pairs = {b for b, c in G['__may'] if c == y}; G['__stale'] |= pairs
+    for p in places:
+        if is_own(p[0], G):
+            G['__may'] |= {(b, p[0]) for b in pairs}
+            if y in G['__exp']: G['__exp'] |= {p[0]}
+    for b in borrows(G):
+        es = set()
+        for e in G[b][4]:
+            if e[0] == y: es |= {(p[0], p[1] + e[1], e[2], e[3] and len(places) == 1 and p[3]) for p in places}
+            else: es.add(e)
+        set_entries(b, es, G)
+    forget(y, G)
 
 def unseen(xs, G):
     """Code the body does not show ran with `xs`."""
@@ -351,9 +369,8 @@ def unseen(xs, G):
 
 def result(y, x, G, ctx):
     """The borrow `y` is what an unseen body returned from `x`, or from nowhere the body shows (x None)."""
-    es = {GONE} if x is None else {(e[0], e[1], True, False) for e in entries(x, G)}
-    if x is not None and is_brw(x, G): es |= {e[:2] + (True, False) for e in G[x][4] if e != DEAD}
-    set_entries(y, es, G)
+    es = set() if x is None else {e[:2] + (True, False) for e in entries(x, G) if e != DEAD}
+    set_entries(y, es or {GONE}, G)
     G['__may'] |= {(y, c) for c in owners(G) if c in G['__exp']}
 
 def within(b, c, ctx):
@@ -399,12 +416,13 @@ def read_check(x, G, site, ctx):
     if RULES['K5_paths'] == 'full' and st[0] == 'brw' and st[4] == {DEAD}:
         raise Reject('K5p-use-of-disposed-value')
 
-def consume_check(x, G, site, ctx, live, freeze_rule):
+def consume_check(x, G, site, ctx, live, freeze_rule, kept=False):
     """A consume of binding x at a transfer row (K3.1, K3.3, K3.4) or at `throw` (K3.8).
     Only an owned binding is consumable (a borrow is K3-consume-of-non-owned); a pin is never
     moved out (A5); a moved/maybe/uninit binding is unreadable (K1.3); an explicitly-disposed
     binding draws §28.2's warning ("a consume exactly as a read does"); the transfer rows are
     frozen under a live borrow of the current value (K5.1), `throw` is not (K5.3).
+    `kept`: the value goes to a local or a field here, so a borrow follows it by its path (K5_paths).
     Returns the consumed value ids."""
     st = G[x]
     if st[0] in ('moved', 'maybe', 'uninit'):
@@ -421,9 +439,9 @@ def consume_check(x, G, site, ctx, live, freeze_rule):
         if RULES['warn_use_after_dispose']:
             ctx.warns.add((site, '§28.2-use-after-dispose'))
     ids = st[1]
-    if freeze_rule and RULES['K5_freeze_transfers'] and frozen(ids, G, live, x):
+    if freeze_rule and RULES['K5_freeze_transfers'] and frozen(ids, G, live, None if kept else x):
         raise Reject('K5.1-frozen-transfer')
-    if freeze_rule: report_check(x, G, site, ctx, live)
+    if freeze_rule and not kept: report_check(x, G, site, ctx, live)
     return ids
 
 def borrow_of(x, st, G):
@@ -493,11 +511,11 @@ def check_body(prog, path, G, live_out, exc_live, ctx, pre_declared=(), depth=0)
             ctx.types[y] = ctx.types[x]; declared.append(y); ctx.depth[y] = depth
         elif k == 'move':                               # K3.4: marked transfer; frozen (K5.1)
             y, x = s[1], s[2]
-            ids = consume_check(x, G, site, ctx, live, True)
+            ids = consume_check(x, G, site, ctx, live, True, kept=True)
             forget(y, G); G[x] = ('moved',); G[y] = ('own', ids); hand_over(y, x, G); ctx.types[y] = ctx.types[x]; declared.append(y); ctx.depth[y] = depth
         elif k == 'usingm':                             # K3.4 adoption into a pin (§28.10)
             y, x = s[1], s[2]
-            ids = consume_check(x, G, site, ctx, live, True)
+            ids = consume_check(x, G, site, ctx, live, True, kept=True)
             forget(y, G); G[x] = ('moved',); G[y] = ('own', ids); hand_over(y, x, G); ctx.types[y] = ctx.types[x]; ctx.pins.add(y); declared.append(y); ctx.depth[y] = depth
         elif k == 'usingb':                             # §28.10: unmarked `using var y := x` over an owned x is rejected; over a borrow it pins the borrow
             y, x = s[1], s[2]
@@ -543,7 +561,7 @@ def check_body(prog, path, G, live_out, exc_live, ctx, pre_declared=(), depth=0)
             sx = G[x]
             if sx[0] == 'brw':
                 raise Reject('state-match')
-            ids = consume_check(y, G, site, ctx, live, True)
+            ids = consume_check(y, G, site, ctx, live, True, kept=True)
             if sx[0] == 'own' and RULES['K5_freeze_overwrite'] and frozen(sx[1], G, live, x):
                 raise Reject('K5.2-frozen-overwrite')
             ctx.asg_static[site] = sx[0]; ctx.releases.append((order, x, sx[0], loop))
@@ -608,23 +626,16 @@ def check_body(prog, path, G, live_out, exc_live, ctx, pre_declared=(), depth=0)
         elif k == 'fstm':                               # K3.1: store into an owned field, marker-free; frozen (K5.1)
             x, y = s[1], s[2]
             read_check(x, G, site, ctx)
-            ids = consume_check(y, G, site, ctx, live, True)
+            ids = consume_check(y, G, site, ctx, live, True, kept=True)
             if on():
-                place = field(x, G); displace(place, G, True)
-                pairs = {b for b, c in G['__may'] if c == y}
-                G['__stale'] |= pairs
-                if is_own(place[0], G):
-                    G['__may'] |= {(b, place[0]) for b in pairs}
-                    if y in G['__exp']: G['__exp'] |= {place[0]}
-                forget(y, G)
+                stored(field(x, G), y, G)
             G[y] = ('moved',)
         elif k == 'fbrw':                               # K1.5 / K9.1: a storage read lends; its source is the holder
             y, x = s[1], s[2]
             read_check(x, G, site, ctx)
             nb = borrow_of(x, G[x], G)
             if on():
-                es = {field(x, G)}
-                if is_brw(x, G) and es != {G[x][4]} and len(G[x][4]) == 1 and next(iter(G[x][4]))[2]: es |= {e[:2] + (True, False) for e in G[x][4]}
+                es = field(x, G) | {e for e in entries(x, G) if e[2]}
                 nb = nb[:4] + (frozenset(es),)
             forget(y, G); G[y] = nb; inherit(y, x, G); ctx.types[y] = FIELD[ctx.types[x]]; declared.append(y); ctx.depth[y] = depth
         elif k == 'fmove':                              # K9.1 the replacing move: owned result, no intermediate state (K9.2)

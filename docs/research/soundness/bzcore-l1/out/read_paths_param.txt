@@ -1,40 +1,32 @@
 # features=locals,fields,params,calls vars=4 len=4 after=par a / fbrw c a
-     3834  freeze: accepted, every run FAULTs
+     3838  freeze: accepted, every run FAULTs
              e.g. par a / fbrw c a / fst a / use c
-     8426  freeze: accepted, may FAULT
+     8436  freeze: accepted, may FAULT
              e.g. par a / fbrw c a / fst a / use c
-       90  freeze: newly rejected, copies a dead borrow
+       84  freeze: newly rejected, copies a dead borrow
              e.g. par a / fbrw c a / fmove b a / asg b / brw d c
-      342  freeze: newly rejected, every run bad
+      338  freeze: newly rejected, every run bad
              e.g. par a / fbrw c a / fmove b a / asg b / use c
-       46  freeze: newly rejected, needless (hands it to another local)
-             e.g. par a / fbrw c a / fmove b a / move d b / use c
-      198  freeze: newly rejected, needless (puts the value back)
-             e.g. par a / fbrw c a / fmove b a / fstm a b / use c
-       12  freeze: newly rejected, some run bad
+        6  freeze: newly rejected, some run bad
              e.g. par a / fbrw c a / take b a / fmove d a / asg d / use c
       210  freeze: reported transfer, may race
              e.g. par a / fbrw c a / take b a / send b / use c
-      430  freeze: reported transfer, never races
-             e.g. par a / fbrw c a / take b a / fstm a b / use c
-      795  full: accepted, every run FAULTs
+       94  freeze: reported transfer, never races
+             e.g. par a / fbrw c a / new b / call b / send b / fst a
+      801  full: accepted, every run FAULTs
              e.g. par a / fbrw c a / call a / fst a / use c
-     5383  full: accepted, may FAULT
+     5399  full: accepted, may FAULT
              e.g. par a / fbrw c a / call a / use c
-     2388  full: newly rejected, copies a dead borrow
+     2384  full: newly rejected, copies a dead borrow
              e.g. par a / fbrw c a / fst a / brw b c
-     3381  full: newly rejected, every run bad
+     3375  full: newly rejected, every run bad
              e.g. par a / fbrw c a / fst a / use c
-       46  full: newly rejected, needless (hands it to another local)
-             e.g. par a / fbrw c a / fmove b a / move d b / use c
-      198  full: newly rejected, needless (puts the value back)
-             e.g. par a / fbrw c a / fmove b a / fstm a b / use c
-       16  full: newly rejected, some run bad
-             e.g. par a / fbrw c a / par b / fmove d b / fst a / use c
+        6  full: newly rejected, some run bad
+             e.g. par a / fbrw c a / take b a / fmove d a / asg d / use c
       210  full: reported transfer, may race
              e.g. par a / fbrw c a / take b a / send b / use c
-      412  full: reported transfer, never races
-             e.g. par a / fbrw c a / take b a / fstm a b / use c
+       90  full: reported transfer, never races
+             e.g. par a / fbrw c a / new b / call b / send b / fst a
   1438872  programs
    182922  today: accepted
      8592  today: accepted, may FAULT
