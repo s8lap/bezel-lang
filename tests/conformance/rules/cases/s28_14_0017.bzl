@@ -1,17 +1,17 @@
 //! case: s28_14_0017
 //! doc: spec
 //! section: 28.14
-//! title: scoped on a static method with an owned return resolves the returned object as the bound
-//! rule: A scoped parameter on a static method is admitted when the
-//!   method's return is owned, so that a call site can resolve bounding
-//!   form 2 or 3.
+//! title: a static factory may not store its scoped callback in a field of the object it returns
+//! rule: a store into a `scoped` field of an object the callee constructs and returns [is] not read through (liftable)
 //! cites: 28.14
-//! expect: run
-//! stdout: fired
+//! expect: reject
+//! diagnostic: callee's bound
+//! issue: 9275
+//! notes: Narrowed at v0.366 by proposal 0215 (Q3): formerly `run`. The remedy twin is s28_14_2719.
 module Conf;
 
 public class Registry
-  private scoped _cb: () -> ();
+  private scoped _cb: (() -> ())?;
 
   private constructor()
   end constructor;
@@ -23,7 +23,7 @@ public class Registry
   end Create;
 
   public method Fire()
-    _cb();
+    _cb?();
   end Fire;
 end Registry;
 

@@ -4527,7 +4527,7 @@ s28_14_0013	pass
 s28_14_0014	pass	
 s28_14_0015	pass	
 s28_14_0016	pass	
-s28_14_0017	fail	divergence
+s28_14_0017	pass	
 s28_14_0018	pass	
 s28_14_0019	pass	
 s28_14_0020	pass	
@@ -4546,7 +4546,7 @@ s28_14_7352	pass
 s28_14_7354	pass	
 s28_14_7355	pass	
 s28_14_7356	pass	
-s28_14_7357	pass	
+s28_14_7357	fail	#9275
 s28_14_7358	pass	
 s28_14_7359	pass	
 s28_14_7510	pass	

@@ -1,16 +1,15 @@
 //! case: s28_14_7357
 //! doc: spec
 //! section: 28.14
-//! title: a `scoped` function parameter passed to another object's
-//!   constructor is rejected
-//! rule: It may not return it, move it into non-`scoped` storage, or store it
-//!   in any other object
-//! cites: 22.10
-//! expect: reject
-//! diagnostic: scoped
-//! notes: Pins the #8803 fix: `E` builds a second `B` in `_o := new B(f)`,
-//!   which is a call on a different bounding object than the one under
-//!   construction.
+//! title: a scoped callback passed to a constructor placed in an owned field of this is admitted
+//! rule: a call whose result is directly assigned to an `owned` field of `this`
+//!   (form 3, or form 1 composed with its placement)
+//! cites: 28.14, 22.10
+//! expect: run
+//! stdout: 890
+//! issue: 9275
+//! notes: Formerly `reject` (it pinned the #8803 fix). Flipped at v0.366 by
+//!   proposal 0215 (Q8).
 module Conf;
 
 public class B

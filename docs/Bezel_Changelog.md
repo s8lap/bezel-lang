@@ -1,6 +1,6 @@
 # Bezel: Revision Changelog
 
-**Companion to the Bezel Language Specification, v0.365 — December 2026**
+**Companion to the Bezel Language Specification, v0.366 — December 2026**
 
 This document is the single narrative history of the normative Bezel documents — the language specification, the standard library specification, and the design rationale. One entry per revision, oldest first. Entries are normative for migration (each records what a revision made newly rejected, newly defined, newly warned, or doc-only) but are not part of the language definition: the current rule on any point is always the latest text of the specification itself, never an old entry here.
 
@@ -16819,3 +16819,50 @@ Guide pins stay at v0.359: a caveat line is not an idiom change (spec-change pro
   - The read order of a compound assignment (#10870).
 
   No rule-corpus case changes its verdict. The corpus has no case yet for the four rulings; that gap is recorded on the trackers.
+
+### v0.366 changelog (v0.365 → v0.366)
+
+**Proposals 0215 and 0217 graduate (2026-12-22).** Both were accepted on 2026-11-26 with every recommended answer and land here as written, except that two guide sentences are fitted to wording rewritten since. Nothing else changes.
+
+**The callee's bound.** (#9275; proposal [0215](proposals/0215-owned-return-callee-bound.md); spec §28.14, §28.3 row A11, Appendix C.3; stdlib §6.1, §6.5; rationale §5.26; Guide 01 §9.) Design change. Kernel: an extension of axiom A11. Body-locality: local; the check reads the callee's body and the declarations the member implements or overrides.
+
+- Decided: a callee's storage of a `scoped` parameter is checked against every object its call sites can resolve. That is the constructed object for a constructor, the receiver for an instance or extension method without an `owned` return, the returned object for a static method or a lambda, and both the receiver and the returned object for an instance or extension method whose return is `owned`. The bound is read at the member's own declaration and at every declaration it implements or overrides.
+- At an instance method whose return is `owned`, one shape remains: returning a forward on `this` or on an `owned` chain from it, as in `=> _changed.Subscribe(h)`. An `async` or iterator method with an `owned` return keeps no callback. A static method keeps a callback by returning the forward, a constructor call included.
+- A forward placed in an `owned` field of `this` (`_reg := tok.Register(cb);`, `_child := new Child(h);`) is severed by `this`.
+- `Register`'s bound is its `Subscription` alone. A user `IEvent<T>` wraps an owned `EventSource<T>` and never stores its handlers itself.
+- Declined: binding the caller's captures by the receiver as well; the returned object alone as the bound; a summary of the callee's body in the interface artifact; a trust clause on implementations. The `DECLINED.md` rows were added at acceptance.
+- Liftable: a forward bound to a local and returned later; a conditional over two forwards; a `Task<T>` result at an `async` callee; a store into a field of an object the callee constructs and returns.
+- Why: the forms name the bounding object at each call site, and the text did not say which one a callee's body answers to. A method that stored the callback in `this` and returned an unrelated handle was admitted, and a caller bounding its captures by that handle got a use-after-free.
+
+**A domain join's exception carries a snapshot of the original.** (#8401; proposal [0217](proposals/0217-domain-join-cause-snapshot.md); spec §30.14, §31.4; stdlib §6.8, §6.12; rationale §12.6; Guide 02 §4, Guide 04 §5.) Design change. Kernel: untouched.
+
+- Decided: the `CauseChain` of the exception a join raises holds the entries the `(message, cause)` constructor would copy with the original as its cause: the original's type name, message and stack-trace text, then its own `CauseChain`. This covers `DomainFaultedException`, `DomainFailedException`, a cancelled child, and the first body fault of a `Parallel` call. The snapshot is taken in the spawned domain, and only strings cross.
+- Declined: a property for the type name, as text or as a `Type`; the name inside `Message`; carrying the original's `SupersededChain`. The `DECLINED.md` rows were added at acceptance.
+- Why: a child's fault reached its handler and the crash report with no type name. The rules that print an exception already render `CauseChain`.
+
+**Documents touched.** Spec, standard library, rationale and guides as listed. Code-generation reference: §4, §5.6, §7.2, and its pins (v0.366). Proposals: both statuses and index rows, and the spec-change process §5, which now states the rules for emphasis in new text.
+
+**Migration.**
+
+  Newly rejected (#9275), at an instance or extension method whose return is `owned`:
+  - A store of a `scoped` callback in a field of `this`, or a `+=` or `.Add` forward that is not the returned value. Return no `owned` value, or return the forward whose handle severs the registration.
+  - A returned forward on a token or publisher the object does not own (`=> tok.Register(cb)`). Store the `Subscription` in an `owned` field of `this`, in a method that returns no `owned` value, or make the method `static`.
+  - A returned holder built from the callback (`=> new Button(on)`). Make the method `static`.
+  - A store of a class- or interface-typed `scoped` parameter. Use a static factory, or a method without an `owned` return.
+  - Any kept `scoped` callback in an `async` or iterator method.
+  - A forward whose result is bound to a local and returned later, or returned through a conditional. Return the call itself. The compiler already refuses the first.
+
+  A static factory that stores the callback in a field of the object it constructs is also rejected; it passes the callback to the constructor instead. The compiler already rejects this shape. No caller's verdict changes.
+
+  Newly admitted (#9275): a static method that returns a forward or a constructor call taking its `scoped` parameter, and a constructor call placed in an `owned` field of `this`.
+
+  Newly defined (#8401): a join exception's `CauseChain` is non-empty, so its `ToString()` and the uncaught-exception report name the original. No compile-time verdict changes, and no catch arm takes a different exception.
+
+  Spec-ahead-of-impl:
+  - The callee's bound (#9275). On the r48 prerelease a store in a field of `this`, a `+=` or `.Add` forward and an `async` forward compile at such a method. A returned forward on a token and a returned constructor call are refused at every method, so the static ones are refused too, and so is a constructor call placed in an `owned` field of `this`. One gtest row flips with the implementation: `expr_body_scoped_param_9201`, `static_expression_body_forwards_scoped_param_off_object_rejected_spec_28_14`, from reject to accept.
+  - The join snapshot (#8401), sequenced after #8634. On r48 the join exception's chain is empty.
+  - Calling `Subscribe` through `IEvent<T>` on a user class crashes (#10871). This is a compiler defect rather than a delta, and the wrapping spelling needs it fixed.
+
+  Rule corpus: `s28_14_0017` flips from `run` to `reject`, after a repair of its uninitialized field. `s28_14_7357` flips from `reject` to `run`: it places a constructor call in an `owned` field of `this`. Both are re-banked in `baseline.tsv`, and the coverage matrix is regenerated for v0.365 and v0.366. New: `s28_14_2701`–`2720`, `s30_14_0022`–`0026`, `l6_8_0006` and `l6_12_0007`, unclassified.
+
+  Doc-example corpus: not regenerated (#1380). `stdlib_0125` and the code-generation reference's `Domain` listing gain comment lines, and spec §28.14 and code-generation reference §7.2 each gain a block.

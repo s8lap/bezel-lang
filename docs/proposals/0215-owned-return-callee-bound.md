@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | accepted — accepted (2026-11-26, all recommended answers); critiqued (pc-0215, SOUND-WITH-FIXES), revised |
+| **Status** | graduated-v0.366 — graduated v0.366 (2026-12-22); accepted 2026-11-26 (all recommended answers); critiqued (pc-0215, SOUND-WITH-FIXES), revised; landed as written, §7.10 applied to Guide 01 §9's rewritten wording |
 | **Tracking issue** | [#9275](https://github.com/s8lap/bezel-lang/issues/9275); related: [#8397](https://github.com/s8lap/bezel-lang/issues/8397) (ruled v0.361, the registration-lifetime residual and form 1 composing with form 3), [#9311](https://github.com/s8lap/bezel-lang/issues/9311) (ruled v0.361, bound 6 stays deferred) |
 | **Target documents** | spec §28.14 (*The `scoped` modifier*, the callee bullet's first sentence; The registration-lifetime residual, one sentence; a new paragraph *The callee's bound* before *Quiescence*; *Class- and interface-typed `scoped` parameters*, the callee-side bullet, one sentence), §28.3 axiom register (row A11), Appendix C.3 (one bullet). stdlib §6.1 (`Register`, one sentence), §6.5 (*Subscribing*, one sentence). rationale §5.26 (the A11 entry of *The axioms' reasons*, one paragraph). Guide 1 §9 (one sentence). Code-generation reference §4 (*`scoped`*, one sentence) and §7.2 (one entry). No grammar change, no new keyword, no interface-artifact (§2.8.2) change. |
 | **Written against** | spec, stdlib and rationale v0.361, `origin/main` at `cdd2022c7` (v0.361 landed). Every `old` anchor in §7 was re-verified there: each occurs exactly once. The first draft was written against the v0.361 branch at `c85ce271c`; the documents differ from `cdd2022c7` in none of the anchored passages. Section numbers are v0.361's. |

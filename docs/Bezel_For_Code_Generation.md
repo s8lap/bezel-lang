@@ -1,6 +1,6 @@
 # Bezel for Code Generation
 
-*Validated against v0.365. Companion to the Bezel Language Specification — a writing reference, not a normative document.*
+*Validated against v0.366. Companion to the Bezel Language Specification — a writing reference, not a normative document.*
 
 A dense reference for writing correct Bezel without reading the spec. It covers the syntax surface, the ownership rules, the standard-library name index, the idioms that work, and the shapes that look right and are rejected.
 
@@ -12,7 +12,7 @@ A dense reference for writing correct Bezel without reading the spec. It covers 
 
 **What this is.** Everything needed to emit compiling Bezel: the whole statement and expression grammar, the ownership discipline the compiler enforces, and an index of every standard-library name you are allowed to spell.
 
-**What this is not.** Normative. Where this document and `Bezel_Language_Spec.md` disagree, the spec wins and this document has a defect. Citations (`§17.2`, `stdlib §4.5`) are to spec v0.365 and `Bezel_Standard_Library.md` v0.365 so any claim here can be re-checked at its source.
+**What this is not.** Normative. Where this document and `Bezel_Language_Spec.md` disagree, the spec wins and this document has a defect. Citations (`§17.2`, `stdlib §4.5`) are to spec v0.366 and `Bezel_Standard_Library.md` v0.366 so any claim here can be re-checked at its source.
 
 **The one rule that matters most.** If a type or member does not appear in section 5 of this document, look it up in `Bezel_Standard_Library.md` — and if it is not there, it does not exist. Never guess an API. Inventing a plausible standard-library name is the single most common failure mode when writing Bezel: `MemoryStream`, `File.Open(path)`, `List<T>`, `string.Format`, `.ToList()`, `Task.Run`, `Option<T>`, `x.Dispose()` on a borrow — all plausible, all absent. Bezel's library is small and deliberately shaped; the shape is not .NET's.
 
@@ -511,8 +511,8 @@ Disposing an owned field from code of its declaring type (`_resource.Dispose();`
 
 `scoped` (§28.14) declares storage-bounded retention — the callee may store the thing, bounded by the storing object's life.
 
-- On a function-typed parameter (`method Subscribe(scoped h: () -> ())`): the callee may store the callback in a `scoped` field of the bounding object, forward it to a same-bound `scoped` parameter, or invoke it. Function-typed arguments carry no call-site marker. Without `scoped` such a parameter is call-bounded — invocable during the call, never retained, not even in a local collection (a task or query it mints may wait in one until consumed) — and callers may pass any closure, except to a parameter whose return slot is a bare `T` that the call instantiates at a function type (§28.3's set-erasing positions). A plain function-typed primary-constructor parameter is call-bounded too: invoke it in initializers, but a body reference captures it into a field and is rejected (§22.10).
-- On a class- or interface-typed parameter (not `Object` or `Object?`, where `scoped` is rejected, §28.14): the callee may store the borrow in a direct non-owned field of the bounding object. The call site writes `M(scoped x)` — an argument modifier, not an expression; a fresh producer is rejected there. A record or other value reaching an interface-typed `scoped` parameter by boxing is admitted only if it is not borrow-bearing (§28.14). A primary-constructor parameter may be `scoped` at these types — `class Box(scoped src: Source)`, used from a body as `src` — and its compiler-generated capture field is that direct non-owned field; the holder must still be a `using var` local (or `this`) with the source declared before it. A function-typed `scoped` primary parameter is rejected (§22.10).
+- On a function-typed parameter (`method Subscribe(scoped h: () -> ())`): the callee may store the callback in a `scoped` field of the bounding object, forward it to a same-bound `scoped` parameter, or invoke it. A method with an `owned` return (an `IEvent<T>.Subscribe` implementation included) keeps it only as the returned call on an `owned` field, `=> _changed.Subscribe(h)`, never in a `scoped` field of `this` and never by `+=`; an `async` or iterator method with an `owned` return keeps none (§28.14 *The callee's bound*). Function-typed arguments carry no call-site marker. Without `scoped` such a parameter is call-bounded — invocable during the call, never retained, not even in a local collection (a task or query it mints may wait in one until consumed) — and callers may pass any closure, except to a parameter whose return slot is a bare `T` that the call instantiates at a function type (§28.3's set-erasing positions). A plain function-typed primary-constructor parameter is call-bounded too: invoke it in initializers, but a body reference captures it into a field and is rejected (§22.10).
+- On a class- or interface-typed parameter (not `Object` or `Object?`, where `scoped` is rejected, §28.14): the callee may store the borrow in a direct non-owned field of the bounding object. An instance method with an `owned` return stores none: use a method without an `owned` return, or a `static` factory, `=> new Account(scoped c)` (§28.14 *The callee's bound*). The call site writes `M(scoped x)` — an argument modifier, not an expression; a fresh producer is rejected there. A record or other value reaching an interface-typed `scoped` parameter by boxing is admitted only if it is not borrow-bearing (§28.14). A primary-constructor parameter may be `scoped` at these types — `class Box(scoped src: Source)`, used from a body as `src` — and its compiler-generated capture field is that direct non-owned field; the holder must still be a `using var` local (or `this`) with the source declared before it. A function-typed `scoped` primary parameter is rejected (§22.10).
 - The price: captured local sources are frozen while the bounding object lives — no move, no reassign, and no `Dispose()`. `scoped` on a static method is admitted only when that method's return is `owned`.
 
 ### 4.3 The announcement table, as a decision procedure
@@ -698,7 +698,7 @@ Section 7 lists each with its remedy. In frequency order they are: the must-use 
 
 ## 5. The standard-library index
 
-Everything below is transcribed from `Bezel_Standard_Library.md` v0.365 with its markers intact. A signature with its markers stripped is worse than no signature: `owned`, `pure`, `ref`, `out`, `scoped`, nullability and constraints are load-bearing. If a name is not here, look it up in the stdlib document; if it is not there either, it does not exist.
+Everything below is transcribed from `Bezel_Standard_Library.md` v0.366 with its markers intact. A signature with its markers stripped is worse than no signature: `owned`, `pure`, `ref`, `out`, `scoped`, nullability and constraints are load-bearing. If a name is not here, look it up in the stdlib document; if it is not there either, it does not exist.
 
 ### 5.0 Modules and imports
 
@@ -1364,7 +1364,8 @@ public static class Domain            // 18 Spawn rows: {no arg, `owned arg: A`,
 end                                   // the entry MUST be capture-free; EXACTLY ONE argument
                                       // a fault in the entry is joined as DomainFaultedException (cancellation
                                       //   included); as DomainFailedException (a subclass, IFailure) when its
-                                      //   class implements IFailure
+                                      //   class implements IFailure; either way the joined exception's CauseChain[0]
+                                      //   is the original's (TypeName, Message, StackTrace), for logs, not for dispatch
 public static class Parallel          // callbacks are SPAWN POSITIONS (capture-free); NOT YET IMPLEMENTED (#3557)
   public static readonly property DefaultDegree: int;    // = Environment.ProcessorCount; degree := 0 means it
   Map<A, R>(items: Array<A>, body: (A) -> R, degree: int := 0): owned Task<Array<R>> where A: sendable, notnull where R: sendable, notnull;
@@ -2361,6 +2362,19 @@ method Drop<T>(owned x: T) where T: class  x.Dispose();  end Drop;   // ERROR: `
 ```
 
 > §8.7, §28.9, §27.6: `Dispose()` is a member of class types and of the interfaces that are or extend `IDisposable` or declare it, and of nothing else — `Object`, `string`, `Type`, boxes, function values and every other interface type (`IList<T>`, `IEnumerable<T>`, a user interface without it) have none, nor has a `T` under `where T: class` alone, and an owned value held at such a type is disposed by scope end, `using var` or the discard, which dispatch to the runtime type. A method reference to `Dispose` or `DisposeAsync` is rejected at its formation on every receiver: disposal is announced at its site, never handed out as a function value. A callback that must dispose takes an `owned` parameter — `lambda(owned x: Connection) => x.Dispose()`, called with `move d`.
+
+```bezel
+class Keeper
+  private owned readonly _ticks: EventSource<double> := new();
+  private scoped _h: ((double) -> ())?;
+  public method Keep(scoped h: (double) -> ()): owned Subscription
+    _h := h;                                         // ERROR: an `owned`-return method's callers may bound the captures by the returned handle, which does not sever `_h` (§28.14)
+    return _ticks.Subscribe(lambda(t) => ());
+  end Keep;
+end Keeper;
+```
+
+> §28.14 *The callee's bound*: a method that returns an `owned` handle keeps a callback only by returning the forward that the handle severs — `=> _changed.Subscribe(h)` over an `owned` source field — or returns no `owned` value and stores in a `scoped` field of `this`. To register on a token or a publisher it does not own, store the returned `Subscription` in an `owned` field of `this` (`_reg := tok.Register(cb);`) in a member that returns no `owned` value, or write a `static` method that returns the registering call.
 
 ### 7.3 Value kinds
 
