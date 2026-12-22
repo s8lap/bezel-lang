@@ -26013,7 +26013,7 @@ bool MethodOwnership::methodReturnsOnlyReceiverSourcedBorrows(
 // ESCAPE by checkGetterReturnClosureEscapes / -FieldCaptures, not for §28.6
 // minting), and §28.6 bullet 2's mint-announcing carve leaves the DIRECT
 // spelling of a fresh Task-/iterable-family frame still rejected (measured at
-// #6404 — see getterEscapeIsMintAnnouncingFrame below). Relaxing here is sound
+// #6404 — see isMintAnnouncingFrameType below). Relaxing here is sound
 // for every shape the §28.6 check reaches and rests on a residual outside it.
 //
 // The pre-residual body-scan predicate (#2137 fix #1) carved a positive
@@ -28252,7 +28252,11 @@ void MethodOwnership::scanGetterReturnsStmt(const ast::Stmt* s,
 // direction this fix may not travel; it is reported, not taken.
 // // per §28.6, §28.3 (announcement table row 2), §28.3 "Returning a
 // // deferred-activation frame", K6.2, v0.338
-static bool getterEscapeIsMintAnnouncingFrame(const sema::TypeRef* rt) {
+//
+// `calleeReturnsFrame` asks the same of a `scoped` parameter's callee
+// (§28.14 *The callee's bound*). An alias is seen through (`headName`), and
+// `nullable` is not read: the table strips nullability. // per §28.3.5
+static bool isMintAnnouncingFrameType(const sema::TypeRef* rt) {
     if (!rt || rt->kind != sema::TypeRef::Kind::Named) return false;
     return common::isTaskFamilyHead(rt->headName()) ||
            common::isIterableInterfaceHead(rt->headName());
@@ -28301,7 +28305,7 @@ static bool getterEscapeIsMintAnnouncingFrame(const sema::TypeRef* rt) {
 //     makes the unmarked return type itself announce the transfer for the
 //     `Task` and iterable families, so a fresh frame there is not the A4
 //     escape. The key is the getter's declared return type — see
-//     getterEscapeIsMintAnnouncingFrame above.
+//     isMintAnnouncingFrameType above.
 //   * A local with no initializer, a PARAMETER, a `this`/field symbol, or any
 //     symbol that is not a LocalSymbol ends the walk. A getter accessor has no
 //     parameter of its own, so that arm is the defensive half of the same rule.
@@ -28447,7 +28451,7 @@ void MethodOwnership::scanGetterReturns(
                 // declared return type, NOT the producer expression's type
                 // (#6404 review) — §28.3's "Returning a deferred-activation
                 // frame": "The classification stays by declared return type".
-                if (getterEscapeIsMintAnnouncingFrame(getterReturnType))
+                if (isMintAnnouncingFrameType(getterReturnType))
                     return false;
                 return true;
             }
@@ -35343,7 +35347,7 @@ void MethodOwnership::walkSuspStmts(
 }
 
 bool MethodOwnership::builtinScopedCallbackFormal(const ast::Expr* callee,
-                                                  std::size_t argPos) {
+                                                  std::size_t argPos) const {
     // #1420 / #1541: builtin subscribe-and-store callees whose handler formal
     // the stdlib declares `scoped` (stdlib §6.5 Subscribe/Add, §6.1 Register;
     // spec §24, v0.175/v0.180). Enforcing here applies the §28.14 admission
@@ -36689,6 +36693,29 @@ MethodOwnership::ScopedBound MethodOwnership::resolveChainHead(
     return chainHeadRec(recv);
 }
 
+// Does the call return `owned`? — needed for §28.14 forms 2 and 3. User methods
+// carry `returnOwned`; the builtin `Subscribe`/`Register` return
+// `owned Subscription` (stdlib §2.11 / §6.5 / §6.1). `.Add` returns unit,
+// so it never satisfies forms 2/3 and falls to form 4 below.
+//
+// fix #3189 (family M2 of umbrella #3152): read the marker through the
+// both-sources accessor. `ms->decl` is null for a method of a non-generic
+// IMPORTED class, so `ownedReturn` was false for every cross-module callee
+// and forms 2/3 could never resolve — measured as a FALSE REJECT of
+// `using var sub := imported.Subscribe(lambda() => Touch(b));` whose
+// character-identical single-module twin compiles clean. (#3176 made this
+// newly REACHABLE by teaching `scoped`-formal detection to read the symbol,
+// so the §28.14 admission now runs for imported callees — and rejected
+// them.)
+bool MethodOwnership::scopedCallReturnsOwned(const ast::Expr* callee) const {
+    if (!callee) return false;
+    if (auto* ms = dynamic_cast<sema::MethodSymbol*>(ctx_.exprSymbol(*callee)))
+        if (sema::methodReturnsOwned(*ms, ctx_)) return true;
+    auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(callee);
+    return ma && (ma->member == "Subscribe" || ma->member == "Register") &&
+           builtinScopedCallbackFormal(callee, 0);
+}
+
 MethodOwnership::ScopedBound MethodOwnership::scopedBoundingLocal(
     const ast::Expr& callNode, const ast::Expr* callee,
     const ast::NewExpr* ne) {
@@ -36717,27 +36744,7 @@ MethodOwnership::ScopedBound MethodOwnership::scopedBoundingLocal(
         if (chainCall->callee.get() == callee &&
             resolveChainCtorParams(callee, chainCall->args).valid())
             return {K::This, nullptr};
-    // Does the call return `owned`? — needed for forms 2 and 3. User methods
-    // carry `returnOwned`; the builtin `Subscribe`/`Register` return
-    // `owned Subscription` (stdlib §2.11 / §6.5 / §6.1). `.Add` returns unit,
-    // so it never satisfies forms 2/3 and falls to form 4 below.
-    //
-    // fix #3189 (family M2 of umbrella #3152): read the marker through the
-    // both-sources accessor. `ms->decl` is null for a method of a non-generic
-    // IMPORTED class, so `ownedReturn` was false for every cross-module callee
-    // and forms 2/3 could never resolve — measured as a FALSE REJECT of
-    // `using var sub := imported.Subscribe(lambda() => Touch(b));` whose
-    // character-identical single-module twin compiles clean. (#3176 made this
-    // newly REACHABLE by teaching `scoped`-formal detection to read the symbol,
-    // so the §28.14 admission now runs for imported callees — and rejected
-    // them.)
-    bool ownedReturn = false;
-    if (auto* ms = dynamic_cast<sema::MethodSymbol*>(ctx_.exprSymbol(*callee)))
-        ownedReturn = sema::methodReturnsOwned(*ms, ctx_);
-    if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(callee))
-        if ((ma->member == "Subscribe" || ma->member == "Register") &&
-            builtinScopedCallbackFormal(callee, 0))
-            ownedReturn = true;
+    const bool ownedReturn = scopedCallReturnsOwned(callee);
     // Form 2 — owned-return call initializing a using/await-using local: the
     // returned object bounds the callback (its disposal severs the
     // registration — quiescence by removal, §28.14 / §24).
@@ -38534,10 +38541,10 @@ bool MethodOwnership::scopedRestrictedUse(const ast::Expr& e,
     if (kind == 1) {
         report(Severity::Error, e.span.begin,
                std::string("`") + std::string(name) +
-                   "` is a `scoped` parameter — it may only be invoked, "
-                   "stored into a `scoped` field of `this`, or forwarded to "
-                   "a `scoped` parameter of a call on `this`; it may not " +
-                   std::string(context) + " (§28.14, v0.175)");
+                   "` is a `scoped` parameter — " + scopedAdmittedUses(kind) +
+                   "; it may not " + std::string(context) +
+                   " (§28.14, v0.175)" +
+                   calleeBoundNote(kind));
     } else if (kind == 3) {
         // §28.14 (v0.180, #1439/#1545) "scoped construction": a class/
         // interface-typed scoped parameter's admitted uses are storing it
@@ -38546,11 +38553,10 @@ bool MethodOwnership::scopedRestrictedUse(const ast::Expr& e,
         // on `this` — spec: "may not return it or store it anywhere else."
         report(Severity::Error, e.span.begin,
                std::string("`") + std::string(name) +
-                   "` is a `scoped` borrow parameter — it may only be "
-                   "stored into a plain field of the bounding object `this` "
-                   "itself, or forwarded to a `scoped` parameter of a call "
-                   "on `this`; it may not " + std::string(context) +
-                   " (§28.14, v0.180)");
+                   "` is a `scoped` borrow parameter — " +
+                   scopedAdmittedUses(kind) + "; it may not " +
+                   std::string(context) + " (§28.14, v0.180)" +
+                   calleeBoundNote(kind));
     } else {
         report(Severity::Error, e.span.begin,
                std::string("`") + std::string(name) +
@@ -38977,9 +38983,25 @@ void MethodOwnership::scopedCarrierAtCallArg(
         // call) is the callee's own `this` — the same bounding object — and is
         // the admitted forward the direct `this.M(handler)` spelling is.
         const auto* callExpr = dynamic_cast<const ast::CallExpr*>(&callNode);
-        if (callExpr && scopedCallLiterallyOnThis(*callExpr)) return;
-        if (scopedBoundingLocal(callNode, callee, ne).kind ==
-            ScopedBound::Kind::None)
+        const bool onThis = callExpr && scopedCallLiterallyOnThis(*callExpr);
+        const ScopedBound::Kind bound =
+            scopedBoundingLocal(callNode, callee, ne).kind;
+        // A `using var` local of this body is torn down before the callee
+        // returns, so no object of the callee's bound is outlived.
+        if (!onThis && bound == ScopedBound::Kind::UsingLocal) return;
+        if (onThis || bound == ScopedBound::Kind::This) {
+            // The carrier keeps the callback it captures, so its forward
+            // meets the callee's bound as the bare parameter's does.
+            // // per §28.14 *The callee's bound*, v0.366
+            if (!scopedForwardMeetsBound(callNode, callee, ne, /*kind=*/1))
+                report(Severity::Error, arg.span.begin,
+                       std::string("this closure captures `") +
+                           std::string(formalName) +
+                           "`, a `scoped` parameter, and is passed to a "
+                           "`scoped` position that keeps it past the "
+                           "callee's bound (§28.14, §28.3)" +
+                           calleeBoundNote(1));
+        } else {
             report(Severity::Error, arg.span.begin,
                    std::string("this closure captures `") +
                        std::string(formalName) +
@@ -38990,6 +39012,7 @@ void MethodOwnership::scopedCarrierAtCallArg(
                        "4/5 — a static chain, a getter, a borrow-field hop or "
                        "a parameter receiver admits no capture-bearing "
                        "argument; §28.3; v0.359)");
+        }
         return;
     }
     // fix-forward #9310 (§28.3 *Function-typed holders*, §28.14, v0.359): an
@@ -39073,12 +39096,22 @@ void MethodOwnership::scopedCalleeWalkStmt(const ast::Stmt& s) {
         // is the "may not … store it anywhere else" rejection.
         if (as->op == ":=" && as->target && as->value &&
             scopedUseKind(*as->value) == 3) {
-            if (exprIsReceiverPlainFieldOfThis(*as->target)) return;
+            // A field of `this` is severed by `this` alone, so the store
+            // is admitted only where `this` is the whole of the callee's
+            // bound. // per §28.14 *The callee's bound*, v0.366
+            if (!calleeBoundHasReturned() &&
+                exprIsReceiverPlainFieldOfThis(*as->target))
+                return;
             report(Severity::Error, as->target->span.begin,
-                   "a `scoped` borrow parameter may be stored only into a "
-                   "plain (non-owned) field of the bounding object `this` "
-                   "itself — storing it elsewhere extends the borrow past "
-                   "its bound (§28.14, v0.180)");
+                   (calleeBoundHasReceiver()
+                        ? "a `scoped` borrow parameter may be stored only "
+                          "into a plain (non-owned) field of the bounding "
+                          "object `this` itself — storing it elsewhere "
+                          "extends the borrow past its bound (§28.14, v0.180)"
+                        : "a `static` method may not store a `scoped` borrow "
+                          "parameter: it has no bounding object of its own "
+                          "to store it in (§28.14, v0.366)") +
+                       calleeBoundNote(3));
             return;
         }
         // Store INTO a scoped field of `this`: RHS must be a scoped parameter
@@ -39093,7 +39126,19 @@ void MethodOwnership::scopedCalleeWalkStmt(const ast::Stmt& s) {
             if (as->value) {
                 if (dynamic_cast<const ast::NullLiteralExpr*>(as->value.get()))
                     return;  // clear — always admitted
-                if (scopedUseKind(*as->value) == 1) return;  // store the param
+                std::string_view name;
+                if (scopedUseKind(*as->value, &name) == 1) {
+                    // The field is severed by `this` alone.
+                    // // per §28.14 *The callee's bound*, v0.366
+                    if (calleeBoundHasReturned())
+                        report(Severity::Error, as->value->span.begin,
+                               std::string("`") + std::string(name) +
+                                   "` is a `scoped` parameter — a `scoped` "
+                                   "field of `this` keeps it until `this` is "
+                                   "disposed, past the callee's bound "
+                                   "(§28.14)" + calleeBoundNote(1));
+                    return;
+                }
                 report(Severity::Error, as->value->span.begin,
                        "a `scoped` field may only be assigned a `scoped` "
                        "parameter of the enclosing method/constructor, or "
@@ -39120,7 +39165,8 @@ void MethodOwnership::scopedCalleeWalkStmt(const ast::Stmt& s) {
                            "a callback may be stored only into a `scoped` "
                            "field of the bounding object ITSELF — storing "
                            "into another object's `scoped` field extends the "
-                           "callback past its bound (§28.14, v0.175)");
+                           "callback past its bound (§28.14, v0.175)" +
+                               calleeBoundNote(1));
                     return;
                 }
             }
@@ -39153,6 +39199,10 @@ void MethodOwnership::scopedCalleeWalkStmt(const ast::Stmt& s) {
              typeRefIsEventSourceLike(ctx_.exprType(*as->target))) &&
             resolveChainHead(as->target.get()).kind ==
                 ScopedBound::Kind::This) {
+            // The `+=` statement is severed by `this` alone: it "is never
+            // the returned value". // per §28.14 *The callee's bound*, v0.366
+            if (calleeBoundHasReturned())
+                reportScopedForward(*as->value);
             scopedCalleeWalkExpr(*as->target);
             return;
         }
@@ -39166,12 +39216,23 @@ void MethodOwnership::scopedCalleeWalkStmt(const ast::Stmt& s) {
             std::string_view carried;
             if (scopedCarrierSource(*as->value, carried)) {
                 if (as->op == "+=") {
-                    if ((dynamic_cast<sema::EventSymbol*>(
-                             ctx_.exprSymbol(*as->target)) ||
-                         typeRefIsEventSourceLike(
-                             ctx_.exprType(*as->target))) &&
-                        resolveChainHead(as->target.get()).kind ==
-                            ScopedBound::Kind::None)
+                    const bool onEvent =
+                        dynamic_cast<sema::EventSymbol*>(
+                            ctx_.exprSymbol(*as->target)) ||
+                        typeRefIsEventSourceLike(ctx_.exprType(*as->target));
+                    const ScopedBound::Kind bound =
+                        resolveChainHead(as->target.get()).kind;
+                    if (onEvent && bound == ScopedBound::Kind::This &&
+                        calleeBoundHasReturned())
+                        report(Severity::Error, as->value->span.begin,
+                               std::string("this closure captures `") +
+                                   std::string(carried) +
+                                   "`, a `scoped` parameter, and is "
+                                   "subscribed with `+=`, which keeps it "
+                                   "until `this` is disposed, past the "
+                                   "callee's bound (§28.14, §17.2, §28.3)" +
+                                   calleeBoundNote(1));
+                    else if (onEvent && bound == ScopedBound::Kind::None)
                         report(Severity::Error, as->value->span.begin,
                                std::string("this closure captures `") +
                                    std::string(carried) +
@@ -39219,6 +39280,7 @@ void MethodOwnership::scopedCalleeWalkStmt(const ast::Stmt& s) {
             if (scopedLambdaDepth_ == 0 &&
                 scopedCarrierEscape(*rs->value, "be returned"))
                 return;
+            if (scopedLambdaDepth_ == 0) scopedReturnedExpr_ = rs->value.get();
             scopedCalleeWalkExpr(*rs->value);
         }
         return;
@@ -39325,6 +39387,82 @@ void MethodOwnership::scopedCalleeWalkStmt(const ast::Stmt& s) {
     }
 }
 
+// §28.14 *The callee's bound* (v0.366). See the header declarations.
+bool MethodOwnership::calleeReturnsFrame() const {
+    return isAsync_ ||
+           (returnType_ &&
+            isMintAnnouncingFrameType(ctx_.resolvedType(*returnType_)));
+}
+
+std::string MethodOwnership::scopedAdmittedUses(int kind) const {
+    if (calleeBoundHasReceiver())
+        return kind == 3
+                   ? "it may only be stored into a plain field of the bounding "
+                     "object `this` itself, or forwarded to a `scoped` "
+                     "parameter of a call on `this`"
+                   : "it may only be invoked, stored into a `scoped` field of "
+                     "`this`, or forwarded to a `scoped` parameter of a call "
+                     "on `this`";
+    // A returned frame severs nothing, so not even a forward is left.
+    if (calleeReturnsFrame())
+        return kind == 3 ? "it may not be kept" : "it may only be invoked";
+    const std::string forwarded =
+        "forwarded to a `scoped` parameter of the call the method returns";
+    return (kind == 3 ? "it may only be " : "it may only be invoked, or ") +
+           forwarded;
+}
+
+std::string MethodOwnership::calleeBoundNote(int kind) const {
+    if (!calleeBoundHasReturned()) return "";
+    const std::string cite = " (§28.14 *The callee's bound*, v0.366)";
+    if (calleeReturnsFrame())
+        return " — the callee's bound here contains the returned object, and "
+               "a member whose return type is a `Task` or an iterable returns "
+               "a frame, which severs nothing the member forwards: such a "
+               "member may keep no `scoped` parameter" + cite;
+    if (!calleeBoundHasReceiver())
+        return " — the callee's bound of a static method is the returned "
+               "object: the parameter may be kept only by a forward whose "
+               "call is the method's returned value and returns `owned`" +
+               cite;
+    if (kind == 3)
+        return " — the callee's bound of a method whose return is `owned` is "
+               "both the receiver and the returned object, and an object that "
+               "stores the borrow is disposed by only one of them: such a "
+               "method may not keep a `scoped` borrow parameter" + cite;
+    return " — the callee's bound of a method whose return is `owned` is both "
+           "the receiver and the returned object, since a caller may bound "
+           "the captures by either: the callback may be kept only by a "
+           "forward that is the method's returned value, called on `this` or "
+           "on an `owned` field of `this`" + cite;
+}
+
+void MethodOwnership::reportScopedForward(const ast::Expr& arg) {
+    std::string_view name;
+    const int kind = scopedUseKind(arg, &name);
+    if (!calleeBoundHasReceiver())
+        report(Severity::Error, arg.span.begin,
+               std::string("`") + std::string(name) +
+                   (kind == 3 ? "` is a `scoped` borrow parameter — "
+                              : "` is a `scoped` parameter — ") +
+                   scopedAdmittedUses(kind) + " (§28.14, v0.366)" +
+                   calleeBoundNote(kind));
+    else if (kind == 3)
+        report(Severity::Error, arg.span.begin,
+               std::string("`") + std::string(name) +
+                   "` is a `scoped` borrow parameter — it may be "
+                   "forwarded only to another `scoped` parameter "
+                   "of a call on the same bounding object "
+                   "(`this`) (§28.14, v0.180)" + calleeBoundNote(kind));
+    else
+        report(Severity::Error, arg.span.begin,
+               std::string("`") + std::string(name) +
+                   "` is a `scoped` parameter — it may be forwarded "
+                   "only to another `scoped` parameter of a call on "
+                   "the same bounding object (`this`) (§28.14, "
+                   "v0.175)" + calleeBoundNote(kind));
+}
+
 // The §28.14 form-5 receiver `this`: the call's receiver is literally `this`
 // (`this.M(…)`), a bare instance-method name (the implicit `this`), or a
 // `this(...)` / `base(...)` constructor chain call. The bounding object is the
@@ -39358,6 +39496,78 @@ bool MethodOwnership::scopedCallLiterallyOnThis(const ast::CallExpr& ce) {
     return onThis;
 }
 
+bool MethodOwnership::scopedForwardResultOwned(const ast::Expr* callee) const {
+    if (scopedCallReturnsOwned(callee)) return true;
+    const sema::TypeRef* ft = callee ? ctx_.exprType(*callee) : nullptr;
+    return ft && ft->kind == sema::TypeRef::Kind::Function &&
+           ft->funcReturnOwned;
+}
+
+bool MethodOwnership::scopedCalleeBoundHasReceiver(const ast::CallExpr& ce) {
+    if (!ce.callee) return false;
+    if (auto* ms =
+            dynamic_cast<sema::MethodSymbol*>(ctx_.exprSymbol(*ce.callee))) {
+        for (std::string_view mod : ms->modifiers)
+            if (mod == "static") return false;
+        return true;
+    }
+    // A `this(...)` / `base(...)` chain call constructs `this` itself.
+    if (resolveChainCtorParams(ce.callee.get(), ce.args).valid()) return true;
+    // A standard-library callee's bound is the one its section states:
+    // `Subscribe` / `Add` / `Spawn` contain the receiver, `Register` omits it
+    // (stdlib §6.1). Any other callee is a function value.
+    auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(ce.callee.get());
+    if (!ma || !ma->target) return false;
+    if (builtinScopedCallbackFormal(ma, 0)) return ma->member != "Register";
+    return ma->member == "Spawn" &&
+           typeRefIsTaskScope(ctx_.exprType(*ma->target));
+}
+
+// "a forward whose bounding object, resolved in the callee's body by the forms
+// above, is `this` — a call on `this` or on a member chain rooted at `this`
+// through `owned` fields (form 4 …), or a call whose result is directly
+// assigned to an `owned` field of `this` (form 3, or form 1 composed with its
+// placement) — [is] severed by `this`" (§28.14, v0.366). So a getter hop
+// (`this.Changed.…`), a borrow-field hop, an indexer, a call result, and a
+// parameter / local root stay unsevered, as does a form-2 `using var` local in
+// the callee (a different, tighter object).
+bool MethodOwnership::scopedForwardSeveredByThis(const ast::Expr& callNode,
+                                                 const ast::Expr* callee,
+                                                 const ast::NewExpr* ne) {
+    const bool placed = scopedInitOfOwnedFieldOfThis_.count(&callNode) != 0;
+    if (ne) return placed;
+    if (placed && scopedForwardResultOwned(callee)) return true;
+    auto* ce = dynamic_cast<const ast::CallExpr*>(&callNode);
+    if (!ce || !scopedCalleeBoundHasReceiver(*ce)) return false;
+    return scopedCallLiterallyOnThis(*ce) ||
+           scopedBoundingLocal(callNode, callee, nullptr).kind ==
+               ScopedBound::Kind::This;
+}
+
+// "A forward whose call is the value the callee returns — the whole expression
+// body, or the whole operand of a `return` — and whose result is `owned` is
+// severed by the returned object, which the forwarded callee's own bound
+// contains (items 1, 3 and 4)" (§28.14, v0.366).
+bool MethodOwnership::scopedForwardSeveredByReturned(
+    const ast::Expr& callNode, const ast::Expr* callee,
+    const ast::NewExpr* ne) const {
+    return scopedReturnedExpr_ == &callNode && !calleeReturnsFrame() &&
+           (ne || scopedForwardResultOwned(callee));
+}
+
+bool MethodOwnership::scopedForwardMeetsBound(const ast::Expr& callNode,
+                                              const ast::Expr* callee,
+                                              const ast::NewExpr* ne,
+                                              int kind) {
+    const bool receiver = calleeBoundHasReceiver();
+    const bool returned = calleeBoundHasReturned();
+    // A class- or interface-typed parameter is kept by one storing object,
+    // which only one of the two bounds disposes. // per §28.14
+    if (kind == 3 && receiver && returned) return false;
+    return (!receiver || scopedForwardSeveredByThis(callNode, callee, ne)) &&
+           (!returned || scopedForwardSeveredByReturned(callNode, callee, ne));
+}
+
 void MethodOwnership::scopedCalleeWalkExpr(const ast::Expr& e) {
     // Admitted context 1: INVOCATION — the scoped param / field is the callee.
     if (auto* ce = dynamic_cast<const ast::CallExpr*>(&e)) {
@@ -39370,53 +39580,16 @@ void MethodOwnership::scopedCalleeWalkExpr(const ast::Expr& e) {
             std::string_view name;
             int kind = scopedUseKind(*a.value, &name);
             if (kind == 1 || kind == 3) {
-                // Admitted context 3: FORWARDING to a scoped parameter of a
-                // call whose bounding object is the same object (`this`).
-                // Applies equally to function-typed (kind 1) and class/
-                // interface-typed (kind 3, v0.180 — §28.14 "scoped
-                // construction": "may forward it only to another `scoped`
-                // parameter with the same bounding object") forwards.
-                bool formalScoped =
-                    scopedFormalAt(ce->callee.get(), nullptr, &ce->args, i);
-                bool onThis = scopedCallLiterallyOnThis(*ce);
-                // fix #9274 (§28.14 forms 3/4, v0.359): the forward's
-                // "same object" is the bounding object the INNER call
-                // resolves by §28.14's own forms at its own site — the
-                // literal `this.M` / bare `M` receiver above (form 5 on
-                // `this`) is only one of them. Since v0.180:
-                //   form 3 — an owned-return call directly assigned to an
-                //     `owned` field of `this` (`_sub := _changed.Subscribe(h)`)
-                //     resolves `this`;
-                //   form 4 — a receiver chain rooted at `this` (explicit or
-                //     implicit) in which every hop is an `owned` field
-                //     (`_changed.Add(h)`, `this._changed.Add(h)`,
-                //     `_child.Reg(h)`) resolves the chain head `this`.
-                // The caller-side resolver `scopedBoundingLocal` decides both,
-                // in the spec's order, so a getter hop (`this.Changed.…`), a
-                // borrow-field hop, an indexer, a call result, and a
-                // parameter / local root resolve no `this` and stay rejected,
-                // as does a form-2 `using var` local in the callee (a
-                // different, tighter object).
-                if (formalScoped && !onThis &&
-                    scopedBoundingLocal(*ce, ce->callee.get(), nullptr).kind ==
-                        ScopedBound::Kind::This)
-                    onThis = true;
-                if (formalScoped && onThis) continue;  // admitted forward
-                if (kind == 3) {
-                    report(Severity::Error, a.value->span.begin,
-                           std::string("`") + std::string(name) +
-                               "` is a `scoped` borrow parameter — it may be "
-                               "forwarded only to another `scoped` parameter "
-                               "of a call on the same bounding object "
-                               "(`this`) (§28.14, v0.180)");
+                // Admitted context 3: FORWARDING to a `scoped` parameter of a
+                // call severed by every object of the callee's bound
+                // (`scopedForwardMeetsBound`). Applies equally to function-
+                // typed (kind 1) and class/interface-typed (kind 3, v0.180 —
+                // §28.14 "scoped construction") forwards.
+                if (scopedFormalAt(ce->callee.get(), nullptr, &ce->args, i) &&
+                    scopedForwardMeetsBound(*ce, ce->callee.get(), nullptr,
+                                            kind))
                     continue;
-                }
-                report(Severity::Error, a.value->span.begin,
-                       std::string("`") + std::string(name) +
-                           "` is a `scoped` parameter — it may be forwarded "
-                           "only to another `scoped` parameter of a call on "
-                           "the same bounding object (`this`) (§28.14, "
-                           "v0.175)");
+                reportScopedForward(*a.value);
                 continue;
             }
             if (kind == 2) {
@@ -39474,8 +39647,15 @@ void MethodOwnership::scopedCalleeWalkExpr(const ast::Expr& e) {
         for (std::size_t ai = 0; ai < ne->args.size(); ++ai) {
             const auto& a = ne->args[ai];
             if (!a.value) continue;
-            // Forwarding into a CONSTRUCTOR is never same-object (the new
-            // object is a different bounding object). // per §28.14
+            // Forwarding into a CONSTRUCTOR is bounded by the new object, so
+            // it is admitted where that object is the returned value, or is
+            // held by an `owned` field of `this` (form 1 composed with form
+            // 3's placement). // per §28.14 *The callee's bound*, v0.366
+            const int kind = scopedUseKind(*a.value);
+            if ((kind == 1 || kind == 3) &&
+                scopedFormalAt(nullptr, ne, &ne->args, ai) &&
+                scopedForwardMeetsBound(*ne, nullptr, ne, kind))
+                continue;
             if (scopedRestrictedUse(*a.value,
                                     "be passed to a constructor"))
                 continue;

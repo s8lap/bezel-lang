@@ -52,7 +52,7 @@
 // block_getter_drain_return_still_rejected_spec_28_6` and
 // `drain_return_block_getter_rejected_28_6_6452.bzl`), while the laundered
 // form is admitted. The asymmetry is DELIBERATE and recorded in the compiler's
-// own source: the comment above `getterEscapeIsMintAnnouncingFrame`'s carve
+// own source: the comment above `isMintAnnouncingFrameType`'s carve
 // reads "⚠ THE DIRECT SPELLING OF THIS SHAPE IS STILL REJECTED TODAY … the
 // compiler is INTERNALLY INCONSISTENT — direct reject, laundered accept."
 // Whether §28.6's carve should reach the laundered form is a SPEC question,

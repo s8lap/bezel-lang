@@ -18048,6 +18048,54 @@ bool isAbstractOrClosedClass(const TypeSymbol* d) {
     return false;
 }
 
+std::vector<const MethodSymbol*> directlyInheritedMethods(
+    const MethodSymbol& from, const SemaContext& ctx) {
+    std::vector<const MethodSymbol*> found;
+    const TypeSymbol* owner = from.parent;
+    if (!owner) return found;
+    std::vector<const TypeSymbol*> queue;
+    std::unordered_set<const TypeSymbol*> seen{owner};
+    for (const TypeSymbol* b : owner->baseTypes)
+        if (b && seen.insert(b).second) queue.push_back(b);
+    for (std::size_t qi = 0; qi < queue.size(); ++qi) {
+        const TypeSymbol* cur = queue[qi];
+        const bool curIsIface = cur->kind == ast::TypeDeclKind::Interface;
+        for (const Symbol* mem : cur->members) {
+            auto* ms = dynamic_cast<const MethodSymbol*>(mem);
+            if (!ms || ms->isOperator || ms->name != from.name ||
+                ms->params.size() != from.params.size() ||
+                ms->genericParams.size() != from.genericParams.size())
+                continue;
+            if (curIsIface) {
+                const auto* wit = ctx.interfaceWitnesses(owner, ms);
+                if (!wit ||
+                    std::find(wit->begin(), wit->end(), &from) == wit->end())
+                    continue;
+            } else {
+                if (!ctx.interfaceWitnesses(&from, ms)) continue;
+            }
+            if (std::find(found.begin(), found.end(), ms) == found.end())
+                found.push_back(ms);
+        }
+        for (const TypeSymbol* b : cur->baseTypes)
+            if (b && seen.insert(b).second) queue.push_back(b);
+    }
+    return found;
+}
+
+// per §28.14 *The callee's bound* (v0.366) — see the header declaration.
+bool inheritsOwnedReturn(const MethodSymbol& m, const SemaContext& ctx) {
+    std::vector<const MethodSymbol*> work{&m};
+    std::unordered_set<const MethodSymbol*> visited{&m};
+    for (std::size_t i = 0; i < work.size(); ++i)
+        for (const MethodSymbol* inh : directlyInheritedMethods(*work[i], ctx)) {
+            if (!visited.insert(inh).second) continue;
+            if (methodReturnsOwned(*inh, ctx)) return true;
+            work.push_back(inh);
+        }
+    return false;
+}
+
 bool Resolver::argSatisfiesNew(const TypeRef* arg, bool& decided) {
     decided = false;
     if (!arg) return false;

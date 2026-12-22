@@ -75,9 +75,9 @@ const char* kScopedReturned =
 // §28.14's scoped-CONSTRUCTION return diagnostic, verbatim — the
 // class/interface-typed `scoped` parameter's twin of the above.
 const char* kScopedBorrowReturned =
-    "`s` is a `scoped` borrow parameter — it may only be stored into a plain "
-    "field of the bounding object `this` itself, or forwarded to a `scoped` "
-    "parameter of a call on `this`; it may not be returned (§28.14, v0.180)";
+    "`s` is a `scoped` borrow parameter — it may only be forwarded to a "
+    "`scoped` parameter of the call the method returns; it may not be returned "
+    "(§28.14, v0.180)";
 
 // §28.14's scoped-FIELD read-out diagnostic, verbatim.
 const char* kScopedFieldReturned =
@@ -197,14 +197,14 @@ BEZEL_TEST(expr_body_scoped_param_9201,
 
 // ---- THE STATIC-METHOD SIBLING OF THE FORWARD SINK -------------------------
 
-// REJECT — the same forward sink on a STATIC method: a static method has no
-// `this`, so NOTHING is the same bounding object — every forward of its own
-// `scoped` parameter is off-object.  (§28.14, v0.359: "a `scoped` parameter
-// on a static method is admitted only when the method's return is `owned`",
-// so the declaration itself is admitted and the OBLIGATION is what bites.)
-// RED on the base tree; the diagnostic is the BLOCK twin's.
+// The bound of a STATIC method is the returned object (§28.14 *The callee's
+// bound* item 3, v0.366), so a forward whose call IS the returned value and
+// returns `owned` is admitted: "public static method Watching(tok:
+// CancellationToken, scoped cb: () -> ()): owned Subscription =>
+// tok.Register(cb); // admitted". Until v0.366 this row pinned the rejection
+// ("a static method has no `this`, so every forward is off-object").
 BEZEL_TEST(expr_body_scoped_param_9201,
-           static_expression_body_forwards_scoped_param_off_object_rejected_spec_28_14) {
+           static_expression_body_returned_forward_admitted_spec_28_14) {
     auto r = runAot(
         "module M;\n"
         "import System;\n"
@@ -220,11 +220,42 @@ BEZEL_TEST(expr_body_scoped_param_9201,
         "end Fl;\n"
         "public class Program\n"
         "  public static method Main(): int\n"
+        "    using var s := Fl.S(lambda() => 1);\n"
+        "    Console.WriteLine(\"ok\");\n"
+        "    return 0;\n"
+        "  end Main;\n"
+        "end Program;\n");
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, std::string("ok\n"));
+}
+
+// REJECT — the INSTANCE twin: its bound is the receiver as well (item 4), and
+// `new Sink()` is not reached from `this`.
+BEZEL_TEST(expr_body_scoped_param_9201,
+           instance_expression_body_returned_forward_off_this_rejected_spec_28_14) {
+    auto r = runAot(
+        "module M;\n"
+        "import System;\n"
+        "public class Sink\n"
+        "  public constructor() end constructor;\n"
+        "  public method Make(scoped cb: () -> int): owned Sink "
+        "return new Sink(); end Make;\n"
+        "end Sink;\n"
+        "public class Fl\n"
+        "  public constructor() end constructor;\n"
+        "  public method S(scoped q: () -> int): owned Sink "
+        "=> new Sink().Make(q);\n"
+        "end Fl;\n"
+        "public class Program\n"
+        "  public static method Main(): int\n"
         "    Console.WriteLine(\"ok\");\n"
         "    return 0;\n"
         "  end Main;\n"
         "end Program;\n");
     expectReject(r, kScopedForward);
+    expectReject(r, "the callee's bound of a method whose return is `owned` "
+                    "is both the receiver and the returned object");
 }
 
 // ---- THE SCOPED-FIELD READ-OUT TWIN -----------------------------------------

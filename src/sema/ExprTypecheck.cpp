@@ -24709,45 +24709,6 @@ std::vector<ExprTC::InheritedConstraintSet> ExprTC::inheritedConstraintSets(
     // EQUIVALENT restatement of the inherited one — so nothing is inherited.
     for (const auto& gc : md->genericConstraints)
         if (gc.typeParam == md->genericParams[gi].name) return out;
-    // The declarations `from` (owned by `fromOwner`) directly inherits from,
-    // in its owner's BASE CLOSURE (classes AND interfaces — the
-    // interface-implementation case is not materialized onto the symbol by
-    // #5039, which runs for `override` only).
-    auto directInherited =
-        [&](const MethodSymbol* from) -> std::vector<const MethodSymbol*> {
-        std::vector<const MethodSymbol*> found;
-        const TypeSymbol* owner = from->parent;
-        if (!owner) return found;
-        std::vector<const TypeSymbol*> queue;
-        std::unordered_set<const TypeSymbol*> seen{owner};
-        for (const TypeSymbol* b : owner->baseTypes)
-            if (b && seen.insert(b).second) queue.push_back(b);
-        for (std::size_t qi = 0; qi < queue.size(); ++qi) {
-            const TypeSymbol* cur = queue[qi];
-            const bool curIsIface =
-                cur->kind == ast::TypeDeclKind::Interface;
-            for (const Symbol* mem : cur->members) {
-                auto* ms = dynamic_cast<const MethodSymbol*>(mem);
-                if (!ms || ms->isOperator || ms->name != from->name ||
-                    ms->params.size() != from->params.size() ||
-                    ms->genericParams.size() != from->genericParams.size())
-                    continue;
-                if (curIsIface) {
-                    const auto* wit = ctx_.interfaceWitnesses(owner, ms);
-                    if (!wit || std::find(wit->begin(), wit->end(), from) ==
-                                   wit->end())
-                        continue;
-                } else {
-                    if (!ctx_.interfaceWitnesses(from, ms)) continue;
-                }
-                if (std::find(found.begin(), found.end(), ms) == found.end())
-                    found.push_back(ms);
-            }
-            for (const TypeSymbol* b : cur->baseTypes)
-                if (b && seen.insert(b).second) queue.push_back(b);
-        }
-        return found;
-    };
     // The CLASS/INTERFACE substitution of `inhOwner`'s own type parameters,
     // read from `derived` along the base-clause path that reaches it and
     // re-expressed hop by hop: `prior` is the substitution of `derived`'s own
@@ -24802,7 +24763,8 @@ std::vector<ExprTC::InheritedConstraintSet> ExprTC::inheritedConstraintSets(
     for (std::size_t wi = 0; wi < work.size() && wi < 256; ++wi) {
         const MethodSymbol* from = work[wi].from;
         const auto fromSubst = work[wi].classSubst;
-        for (const MethodSymbol* inh : directInherited(from)) {
+        for (const MethodSymbol* inh :
+             directlyInheritedMethods(*from, ctx_)) {
             if (!visited.insert(inh).second) continue;
             auto cls = pathSubst(from->parent, inh->parent, fromSubst);
             InheritedConstraintSet set;
@@ -24823,8 +24785,8 @@ std::vector<ExprTC::InheritedConstraintSet> ExprTC::inheritedConstraintSets(
             // OMITS the clause" — the §14.2 recommended spelling — and the
             // climb went on to look for a SAME-MODULE ancestor to inherit from.
             // An imported member has no such ancestor (the resolver records no
-            // override witness for an imported member, so `directInherited`
-            // finds nothing), the climb ended in an EMPTY set, and the
+            // override witness for an imported member, so
+            // `directlyInheritedMethods` finds nothing), the climb ended in an EMPTY set, and the
             // inherited constraint was silently dropped: the importing
             // module's own override of the imported intermediate override was
             // admitted, and so was a call whose type argument violates the
@@ -24869,8 +24831,10 @@ std::vector<ExprTC::InheritedConstraintSet> ExprTC::inheritedConstraintSets(
                     // Omitted at this level too: climb to what IT inherits.
                     // A declaration that inherits nothing is the chain's end
                     // and constrains the parameter by nothing.
-                    if (directInherited(inh).empty()) out.push_back(set);
-                    else work.push_back({inh, std::move(cls)});
+                    if (directlyInheritedMethods(*inh, ctx_).empty())
+                        out.push_back(set);
+                    else
+                        work.push_back({inh, std::move(cls)});
                     continue;
                 }
             } else {

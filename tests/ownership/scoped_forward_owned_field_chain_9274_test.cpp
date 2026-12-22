@@ -86,6 +86,13 @@ const char* const kCounter =
     "  end Fire; "
     "end Child; ";
 
+// The forward diagnostic in a `static` method, which is offered nothing on
+// `this`: its bound is the returned object (§28.14 *The callee's bound* item 3,
+// v0.366).
+const char* kStaticScopedForward =
+    "`handler` is a `scoped` parameter — it may only be invoked, or forwarded "
+    "to a `scoped` parameter of the call the method returns (§28.14, v0.366)";
+
 // A Hub whose `On` member is `onMember`, with every field the rows need.
 std::string hub(const std::string& onMember) {
     return "public class Hub "
@@ -422,5 +429,6 @@ BEZEL_TEST(ownership_9274_scoped_forward_owned_chain,
         "  end Main; "
         "end Program;");
     BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
-    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(r, kScopedForward));
+    BEZEL_EXPECT_TRUE(
+        bezel::test::diagnosticMessageContains(r, kStaticScopedForward));
 }

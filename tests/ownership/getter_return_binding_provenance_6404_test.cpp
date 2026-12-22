@@ -282,7 +282,7 @@ class C public static method Main(): int return 0; end Main; end C;
 // caller discharges the elements with `using var y := owned x;`), and the
 // carve is what keeps that row green — without it the peel rejects it and flips
 // a pinned test. This row is the carve's own non-vacuity check: remove
-// getterEscapeIsMintAnnouncingFrame and both it and #3355 go red.
+// isMintAnnouncingFrameType and both it and #3355 go red.
 BEZEL_TEST(getter_return_binding_provenance_6404,
            owning_collection_frame_getter_accepted) {
     auto r = parseAndCheckOwnership(R"(

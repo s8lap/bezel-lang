@@ -424,4 +424,22 @@ bool typeHasNoDefault(const TypeRef* t, SemaContext& ctx,
 // refactor outside what #4472 asks for.
 bool isAbstractOrClosedClass(const TypeSymbol* d);
 
+// The declarations `from` DIRECTLY overrides or implements, in its owner's
+// base closure (classes and interfaces, imported ones included). The relation
+// is the one the Resolver recorded (`SemaContext::interfaceWitnesses`), never
+// a name-and-arity guess:
+//   * an `override` is the recorded witness of the base method it overrides;
+//   * an interface implementation is listed among the witnesses the §11.2
+//     conformance check chose for the interface member.
+// Empty for a member that is neither. Shared by §14.2's inherited `where` set
+// (`ExprTC::inheritedConstraintSets`) and `inheritsOwnedReturn` below.
+std::vector<const MethodSymbol*> directlyInheritedMethods(
+    const MethodSymbol& from, const SemaContext& ctx);
+
+// Has any declaration `m` overrides or implements, at any depth, an `owned`
+// return? `m`'s own declaration is not consulted. §28.14 *The callee's bound*
+// (v0.366) reads the bound "at the declaration a member implements or
+// overrides as well as at its own". // per §28.14, §11.2
+bool inheritsOwnedReturn(const MethodSymbol& m, const SemaContext& ctx);
+
 } // namespace bezel::sema

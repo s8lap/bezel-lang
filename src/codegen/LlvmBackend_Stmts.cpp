@@ -6172,7 +6172,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                     // is deliberate — it is a SPEC question about what §28.6's
                     // accessor carve means once the borrow is laundered through
                     // a local, and it is recorded as such in
-                    // `getterEscapeIsMintAnnouncingFrame`'s comment above
+                    // `isMintAnnouncingFrameType`'s comment above
                     // ("INTERNALLY INCONSISTENT — direct reject, laundered
                     // accept"). This arm does not touch which spellings are
                     // ADMITTED: it only stops publishing a verdict that is the

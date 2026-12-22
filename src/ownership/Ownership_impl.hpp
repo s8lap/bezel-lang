@@ -761,6 +761,10 @@ public:
     void setReceiverMemberName(std::string name) {
         receiverMemberName_ = std::move(name);
     }
+    // §28.14 *The callee's bound* (v0.366): does a declaration this member
+    // overrides or implements have an `owned` return? The bound is read there
+    // as well as at the member's own declaration. // per §28.14
+    void setInheritsOwnedReturn(bool v) { inheritsOwnedReturn_ = v; }
     // fix #9053 (§28.3 K3.1, §28.11, §14.2, §14.4, §3.6 rule 2, v0.359): the
     // analysed body's GENERIC SCOPE — this member's own type parameters and
     // the enclosing type's, with their `where` constraints — for the
@@ -1722,6 +1726,7 @@ private:
     // // per §28.3, §28.6, §5.11
     const ast::Type* returnType_ = nullptr;
     bool returnOwned_ = false;
+    bool inheritsOwnedReturn_ = false;  // see setInheritsOwnedReturn
     // §28.3 (v0.180, #1547): true when the enclosing method is `static` (and
     // therefore has no `this` / receiver). A static method's borrow-return
     // options are strictly narrower than an instance method's: the borrow-
@@ -8876,7 +8881,7 @@ private:
     // bounding form 4 (the event's containing instance). `Remove` stays
     // call-bounded.
     bool builtinScopedCallbackFormal(const ast::Expr* callee,
-                                     std::size_t argPos);
+                                     std::size_t argPos) const;
     // Name-head matchers for the builtin receiver types above (the same three
     // TypeRef fallbacks as typeRefIsTaskScope).
     bool typeRefIsEventSourceLike(const sema::TypeRef* rt) const;
@@ -9161,6 +9166,63 @@ private:
     // parameter of THIS method (kind=1) or a `scoped` field (kind=2, bare or
     // this-qualified). Returns 0 otherwise.
     int scopedUseKind(const ast::Expr& e, std::string_view* nameOut = nullptr);
+
+    // §28.14 *The callee's bound* (v0.366): the objects a call site's
+    // resolution of the bounding object can name. A callee cannot see which
+    // form its call sites resolve, so every store and every forward of a
+    // `scoped` parameter "must be severed by each of them":
+    //   1. a constructor: `this`;
+    //   2. an instance or extension method with no `owned` return: `this`;
+    //   3. a static method: the returned object;
+    //   4. an instance or extension method whose own or inherited declaration
+    //      has an `owned` return: both.
+    // A method body's lambdas are judged against the METHOD's bound: the
+    // walk reads the method's own `scoped` parameters only.
+    bool calleeBoundHasReceiver() const { return !isStatic_; }
+    bool calleeBoundHasReturned() const {
+        return isStatic_ || returnOwned_ || inheritsOwnedReturn_;
+    }
+    // "A callee whose declared return type is mint-announcing … returns a
+    // frame, not the forwarded call's result", so the returned object severs
+    // nothing it forwards. The type is read "with nullability stripped"
+    // (§28.3.5) and through its aliases, unlike the call-bounded tier's
+    // `returnTypeIsDeferredActivation`.
+    bool calleeReturnsFrame() const;
+    // What this callee may do with a `scoped` parameter of `kind` (1 or 3),
+    // for a diagnostic. A static method is offered nothing on `this`.
+    std::string scopedAdmittedUses(int kind) const;
+    // The sentence a rejection appends to say what the bound demands; empty
+    // where the bound is `this` alone, which the base text already names.
+    std::string calleeBoundNote(int kind) const;
+    // Report the bare `scoped` parameter `arg` forwarded where the callee's
+    // bound does not admit it.
+    void reportScopedForward(const ast::Expr& arg);
+    // Is the forward made by this call severed by `this` / by the returned
+    // object / by every object of the bound? `callee` is null for a
+    // constructor call (`ne`). `kind` is the forwarded parameter's
+    // `scopedUseKind` (1 or 3).
+    bool scopedForwardSeveredByThis(const ast::Expr& callNode,
+                                    const ast::Expr* callee,
+                                    const ast::NewExpr* ne);
+    bool scopedForwardSeveredByReturned(const ast::Expr& callNode,
+                                        const ast::Expr* callee,
+                                        const ast::NewExpr* ne) const;
+    bool scopedForwardMeetsBound(const ast::Expr& callNode,
+                                 const ast::Expr* callee,
+                                 const ast::NewExpr* ne, int kind);
+    // Does the bound of the called member contain its receiver? A function
+    // value names none, a static method has none, and
+    // `CancellationToken.Register`'s bound omits it (stdlib §6.1).
+    bool scopedCalleeBoundHasReceiver(const ast::CallExpr& ce);
+    // Is the call's result `owned`, so that forms 2 and 3 can resolve it?
+    bool scopedCallReturnsOwned(const ast::Expr* callee) const;
+    // The same question of a FORWARD in this body: a function value whose
+    // type returns `owned` counts too ("the returned object (forms 2/3; a
+    // function-value invocation names no receiver)", §28.14).
+    bool scopedForwardResultOwned(const ast::Expr* callee) const;
+    // The value the method returns — the whole expression body, or the whole
+    // operand of the `return` being walked (one inside a lambda excluded).
+    const ast::Expr* scopedReturnedExpr_ = nullptr;
 
     // fix #9310 (§28.14 *The `scoped` modifier*, §28.3 closure bullet, v0.359):
     // a CLOSURE that captures the method's own `scoped` function-typed

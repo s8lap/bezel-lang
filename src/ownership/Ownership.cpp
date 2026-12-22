@@ -2487,6 +2487,7 @@ void MethodOwnership::runExprBodyOwningReturnCheck(
     // touch it: #8825's repro still compiles here, MEASURED. // per §28.14,
     // v0.359
     scopedCarrierPrepare(nullptr, &exprBody);  // fix-forward #9310
+    scopedReturnedExpr_ = &exprBody;  // §28.14: "the whole expression body"
     if (!scopedRestrictedUse(exprBody, "be returned") &&
         !scopedCarrierEscape(exprBody, "be returned"))  // fix #9310
         scopedCalleeWalkExpr(exprBody);
@@ -23209,8 +23210,8 @@ static void checkMemberFlow(const ast::Member& m, sema::SemaContext& ctx,
         // borrow return (the caller dispatches through the generic signature). Only
         // meaningful for a method with a receiver — a static method has no receiver
         // attribution to unsettle, and checkInstanceBorrowReturn no-ops for it.
+        const sema::MethodSymbol* selfMs = nullptr;
         if (!methodIsStatic(*md)) {
-            const sema::MethodSymbol* selfMs = nullptr;
             for (const auto& s : ctx.symbols())
                 if (s->decl == &m) {
                     selfMs = dynamic_cast<sema::MethodSymbol*>(s.get());
@@ -23230,6 +23231,12 @@ static void checkMemberFlow(const ast::Member& m, sema::SemaContext& ctx,
                     inheritedBareTypeParamSourcePositions(*md, selfMs, ctx);
             }
         }
+        // §28.14 *The callee's bound* (v0.366): "a body is in item 4 when its
+        // own declaration or any declaration it implements or overrides has
+        // an `owned` return". A static member has no receiver, so its bound is
+        // the returned object either way. // per §28.14
+        const bool inheritsOwnedReturn =
+            selfMs && sema::inheritsOwnedReturn(*selfMs, ctx);
         // fix #6630 / #6634 (§28.3 sink rule, §9.4, v0.340): the receiver
         // type of an INSTANCE method, for the receiver-capture sink leg.
         sema::TypeSymbol* receiverType =
@@ -23254,6 +23261,7 @@ static void checkMemberFlow(const ast::Member& m, sema::SemaContext& ctx,
                 enclosingExtension &&
                 md->visibility == ast::Visibility::Public);
             mo.setReceiverMemberName(std::string(md->name));
+            mo.setInheritsOwnedReturn(inheritsOwnedReturn);
             // fix #10474 (§27.6, §9.4, §28.14, v0.361): the §27.6/§9.4
             // receiver-capture question is asked for a METHOD body: the
             // receiver is the enclosing type for a declared member's body
@@ -23305,6 +23313,7 @@ static void checkMemberFlow(const ast::Member& m, sema::SemaContext& ctx,
             MethodOwnership mo(ctx);
             mo.setReceiverType(receiverType);
             mo.setReceiverMemberName(std::string(md->name));
+            mo.setInheritsOwnedReturn(inheritsOwnedReturn);
             mo.runExprBodyOwningReturnCheck(
                 *md->exprBody, paramSymsOf(m, ctx),
                 md->returnType.get(), md->returnOwned, methodIsAsync(*md),

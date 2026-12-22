@@ -4537,6 +4537,26 @@ s28_14_0023	fail	divergence
 s28_14_0024	pass	
 s28_14_0025	pass	
 s28_14_0031	pass	#4602 default-build divergence (checked-mode row)
+s28_14_2701	pass	
+s28_14_2702	pass	
+s28_14_2703	pass	
+s28_14_2704	fail	#9280
+s28_14_2705	fail	#10871
+s28_14_2706	pass	
+s28_14_2707	pass	
+s28_14_2708	pass	
+s28_14_2709	pass	
+s28_14_2710	pass	
+s28_14_2711	pass	
+s28_14_2712	pass	
+s28_14_2713	pass	
+s28_14_2714	pass	
+s28_14_2715	pass	
+s28_14_2716	pass	
+s28_14_2717	pass	
+s28_14_2718	pass	
+s28_14_2719	pass	
+s28_14_2720	pass	
 s28_14_7201	pass	
 s28_14_7202	pass	
 s28_14_7203	pass	
@@ -4546,7 +4566,7 @@ s28_14_7352	pass
 s28_14_7354	pass	
 s28_14_7355	pass	
 s28_14_7356	pass	
-s28_14_7357	fail	#9275
+s28_14_7357	pass	
 s28_14_7358	pass	
 s28_14_7359	pass	
 s28_14_7510	pass	
