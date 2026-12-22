@@ -1,4 +1,6 @@
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/TypeIdentity.hpp"
+#include "codegen/TypeInstantiator.hpp"
 #include "sema/GenericParams.hpp"  // fix #3143: the ONE both-sources generic-param walk (§14.1/§12.9/§2.5)
 
 #include "common/AwaitScan.hpp"  // #9543 lane E: forEachSyncSubExpr (the return-plan walk)
@@ -2941,10 +2943,10 @@ llvm::Function* Emitter::emitSpecializedDisposer(const sema::TypeSymbol* ts,
     // disposer of another.
     auto* pubFn = llvm::Function::Create(
         fnType, llvm::Function::InternalLinkage,
-        "bz$" + mangledTypeName(ts) + "$Dispose" + suffix, module_.get());
+        "bz$" + type_identity::mangledTypeName(ts) + "$Dispose" + suffix, module_.get());
     auto* coreFn = llvm::Function::Create(
         fnType, llvm::Function::InternalLinkage,
-        "bz$" + mangledTypeName(ts) + "$DisposeCore" + suffix, module_.get());
+        "bz$" + type_identity::mangledTypeName(ts) + "$DisposeCore" + suffix, module_.get());
 
     // Save all state the disposer-emit clobbers, plus the builder insert point.
     llvm::Function* savedFn = currentFn_;
@@ -3061,7 +3063,7 @@ llvm::Function* Emitter::emitSpecializedReclaim(const sema::TypeSymbol* ts,
     // `bz$Box$DisposeReclaim$spec0`.
     auto* fn = llvm::Function::Create(
         fnType, llvm::Function::InternalLinkage,
-        "bz$" + mangledTypeName(ts) + "$DisposeReclaim" + suffix,
+        "bz$" + type_identity::mangledTypeName(ts) + "$DisposeReclaim" + suffix,
         module_.get());
 
     // Save all state the reclaim emission clobbers, plus the builder insert
@@ -3138,7 +3140,7 @@ llvm::Function* Emitter::emitSpecializedReclaim(const sema::TypeSymbol* ts,
 // METHOD the head's argument is the method's own type parameter (`Box<T>`
 // inside `Run<T>`), the same text for every monomorphization, so keying on
 // it collapses `Run<Dog>`, `Run<Cat>` and `Run<Task<int>>` onto one body.
-// `substituteTypeRefLocal` resolves them RECURSIVELY, so a constructed
+// `TypeInstantiator::substitute` resolves them RECURSIVELY, so a constructed
 // argument (`List<T>`) is resolved through to `List<Dog>` too.
 //
 // ⭐ THE FIELD-TYPE VECTOR IS NOT INJECTIVE, AND THAT IS THE WHO DEFECT. The
@@ -3201,7 +3203,7 @@ llvm::Function* Emitter::genericReclaimFor(const sema::TypeSymbol* ts,
     // emitted body is built against — so it, and not the syntax, is the
     // identity that matters.
     //
-    // `substituteTypeRefLocal` resolves RECURSIVELY, so a CONSTRUCTED
+    // `TypeInstantiator::substitute` resolves RECURSIVELY, so a CONSTRUCTED
     // argument (`List<T>`) is resolved through to `List<Dog>` and is not left
     // symbolic; a bare parameter placeholder is resolved by its head name.
     std::vector<const sema::TypeRef*> args;
@@ -3210,7 +3212,7 @@ llvm::Function* Emitter::genericReclaimFor(const sema::TypeSymbol* ts,
     std::unordered_map<std::string_view, const sema::TypeRef*> newSema;
     for (std::size_t gi = 0; gi < pnames.size(); ++gi) {
         const sema::TypeRef* a =
-            substituteTypeRefLocal(inst->genericArgs[gi], genericSubstSemaTy_);
+            types_->substitute(inst->genericArgs[gi], genericSubstSemaTy_);
         if (!a) a = inst->genericArgs[gi];
         args.push_back(a);
         newSubst[pnames[gi]] = lowerTypeRef(a);
@@ -3222,7 +3224,7 @@ llvm::Function* Emitter::genericReclaimFor(const sema::TypeSymbol* ts,
     // The RESOLVED instantiation's type arguments, in the shape the identity
     // key takes (`descIdentityKey` reads the SEMANTIC arguments, never the
     // lowered ones — that is the whole point).
-    const std::string descKey = descIdentityKey(ts, args);
+    const std::string descKey = type_identity::descIdentityKey(ts, args);
 
     // The erased field-type vector — the SIBLING'S SECOND KEY. Kept because
     // the second regime below is keyed by it; it is NOT used as a key on its
@@ -3239,7 +3241,7 @@ llvm::Function* Emitter::genericReclaimFor(const sema::TypeSymbol* ts,
     // all CONCRETE has a per-instantiation identity (`instanceDescriptorFor`
     // mints one for it); one whose arguments are not does not, and falls to
     // the second regime.
-    const bool hasIdentity = descArgsConcrete(args);
+    const bool hasIdentity = type_identity::descArgsConcrete(args);
 
     llvm::Function* result = nullptr;
     auto& descMap = genericReclaimFnsByDesc_[ts];
@@ -7445,7 +7447,7 @@ llvm::Function* Emitter::nestedCollectionDisposerThunk(const sema::TypeRef* elem
     // through genericArgs, so OwningArray<R1> and OwningArray<R2> still land
     // on distinct, but now deterministic, names).
     if (module_->getFunction(thunkName)) {
-        thunkName += "$" + mangleTypeRefForSymbol(elemCollTy);
+        thunkName += "$" + type_identity::mangleTypeRefForSymbol(elemCollTy);
     }
     auto* fn = llvm::Function::Create(fnTy, llvm::Function::InternalLinkage,
                                       thunkName, module_.get());
@@ -7524,7 +7526,7 @@ llvm::Function* Emitter::borrowingCollectionDisposerThunk(
     // nestedCollectionDisposerThunk above).
     std::string thunkName = std::string("bz$borrowFree$") + std::string(collName);
     if (module_->getFunction(thunkName)) {
-        thunkName += "$" + mangleTypeRefForSymbol(elemCollTy);
+        thunkName += "$" + type_identity::mangleTypeRefForSymbol(elemCollTy);
     }
     auto* fn = llvm::Function::Create(fnTy, llvm::Function::InternalLinkage,
                                       thunkName, module_.get());
@@ -7601,7 +7603,7 @@ llvm::Function* Emitter::vtablelessBuiltinElementDisposerThunk(
     auto* fnTy = llvm::FunctionType::get(llvm::Type::getVoidTy(llvm_),
                                          {ptrTy()}, /*isVarArg=*/false);
     // fix #3548 convention: a deterministic name from the type's identity.
-    std::string name = "bz$builtinElemRelease$" + mangleTypeRefForSymbol(elemTy);
+    std::string name = "bz$builtinElemRelease$" + type_identity::mangleTypeRefForSymbol(elemTy);
     auto* fn = llvm::Function::Create(fnTy, llvm::Function::InternalLinkage,
                                       name, module_.get());
     vtablelessBuiltinElementDisposerThunks_[elemTy] = fn;
@@ -7675,7 +7677,7 @@ llvm::Function* Emitter::taskElementDisposerThunk(const sema::TypeRef* taskTy) {
     // synchronously during a single-threaded, syntax-order codegen walk, not
     // from unordered-container iteration), so no manual counter is needed.
     std::string name = "bz$taskElemDispose";
-    name += "$" + mangleTypeRefForSymbol(taskTy);
+    name += "$" + type_identity::mangleTypeRefForSymbol(taskTy);
     auto* fn = llvm::Function::Create(fnTy, llvm::Function::InternalLinkage,
                                       name, module_.get());
     taskElementDisposerThunks_[taskTy] = fn;
@@ -8051,7 +8053,7 @@ llvm::Function* Emitter::patternAResultCollectionDisposer(
     // collapses e.g. OwningArray<R1> and OwningArray<R2>, and the pointer
     // suffix that used to disambiguate them was ASLR-fresh every process).
     if (module_->getFunction(thunkName)) {
-        thunkName += "$" + mangleTypeRefForSymbol(resultCollTy);
+        thunkName += "$" + type_identity::mangleTypeRefForSymbol(resultCollTy);
     }
     auto* fn = llvm::Function::Create(fnTy, llvm::Function::InternalLinkage,
                                       thunkName, module_.get());
@@ -9396,7 +9398,7 @@ llvm::Function* Emitter::specializedDisposerCoreFor(const sema::TypeSymbol* ts) 
         for (const auto& [nm, ty] : binds) {
             coreKey.subst += nm;
             coreKey.subst += '=';
-            coreKey.subst += typeRefIdentityKey(ty);
+            coreKey.subst += type_identity::typeRefIdentityKey(ty);
             coreKey.subst += ';';
         }
     }
@@ -9415,7 +9417,7 @@ llvm::Function* Emitter::specializedDisposerCoreFor(const sema::TypeSymbol* ts) 
     // thing keeping the two bases' core disposers apart.
     auto* coreFn = llvm::Function::Create(
         fnType, llvm::Function::InternalLinkage,
-        "bz$" + mangledTypeName(ts) + "$DisposeCore" + suffix, module_.get());
+        "bz$" + type_identity::mangledTypeName(ts) + "$DisposeCore" + suffix, module_.get());
     specMap[coreKey] = coreFn;  // register before emit (self/diamond safety)
 
     // Save the caller's (derived-disposer) emit state + insert point.
@@ -17102,7 +17104,7 @@ Emitter::LaneEPlan Emitter::laneEReturnPlan(const sema::MethodSymbol* ms) {
     // SEAM-DEBT: #10235 an fn-slot sink callee MethodDecl read (#9543 lane E): read off the sema symbol, not its AST decl.
     auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl);
     if (!md || ctx_.isImported(ms) || ms->isOperator ||
-        !isStaticMethod(const_cast<sema::MethodSymbol*>(ms)) ||
+        !symbol_queries::isStaticMethod(const_cast<sema::MethodSymbol*>(ms)) ||
         !ms->genericParams.empty() || ms->extensionDecl || !ms->parent ||
         !ms->parent->genericParams.empty() ||
         !(ms->visibility == ast::Visibility::Private ||

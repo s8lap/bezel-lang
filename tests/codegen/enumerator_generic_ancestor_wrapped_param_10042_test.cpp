@@ -27,7 +27,7 @@
 // `AbsG$MoveNext` / `AbsG$Current`).
 //
 // THE FIX: the walk COMPOSES the level's bindings THROUGH the wrapper
-// (`substituteTypeRefLocal`), so the ancestor's argument is the CONCRETE
+// (`TypeInstantiator::substitute`), so the ancestor's argument is the CONCRETE
 // `Pair<long>`.
 //
 // Every row is RED on the base (r30-c1 @ 43e78d832): the rows read `0`

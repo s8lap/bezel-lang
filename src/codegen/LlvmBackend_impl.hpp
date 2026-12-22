@@ -30,6 +30,8 @@
 
 #include "ast/Node.hpp"
 #include "codegen/LlvmBackend.hpp"
+#include "codegen/SlotSubst.hpp"
+#include "codegen/SymbolQueries.hpp"
 #include "codegen/LlvmBackend_FnSlotSink.hpp"  // #9543: the function-value slot SINK KINDS and their one pairing predicate
 #include "codegen/LlvmBackend_ManagedValue.hpp"  // #9543: the managed-value vocabulary (design note step P0.1)
 #include "common/BuiltinRegistry.hpp"  // #1414 stage 3: builtin name registry
@@ -1434,78 +1436,6 @@ bool isBuiltinEventRemoveHandlerArg(const ast::Expr* callee, std::size_t i,
                                     std::size_t argc,
                                     const sema::SemaContext& ctx);
 
-// fix #6075 (§12.1 / §14.1 / §27.8, v0.338): the type arguments of a generic
-// BASE, bound to the base's type-parameter names. `class G<T>` with a virtual
-// member over `T` (or over a type CONTAINING `T`: `Array<T>`, `Stack<T?>`),
-// overridden in `Dv: G<int>` with the argument spelled out, keyed the base
-// member by the declared `T` and the override by `int`, so the override got a
-// new slot and a base-typed call dispatched the base body. buildVtable adds
-// the base member's key with the arguments substituted, so the override
-// reuses the base slot. The substitution is ONE canonical rendering applied
-// at any depth of the parameter type: slotGenericArgSuffix and the bare-
-// parameter arm of the slot keys both resolve a type-parameter name through
-// the frames before spelling it.
-//
-// `frames[0]` binds the DECLARING class's parameters to arguments written in
-// the scope of its derived class; `frames[1]` binds THAT class's parameters
-// (`D<U>: G<Stack<U>>` -> U) to the arguments of its own derived class, and
-// so on up to the class being built, so a multi-level chain composes.
-struct SlotSubst {
-    struct Frame {
-        std::vector<std::string_view> names;     // declared type-parameter names
-        std::vector<const sema::TypeRef*> args;  // arguments, next frame's scope
-    };
-    std::vector<Frame> frames;
-};
-// The name `tr` carries when it is shaped like a bare type-parameter
-// reference (Named, no declaration, no generic arguments, not an alias, not
-// an import-alias-qualified builtin), on the local side (single-part AST
-// name) and the imported side (metadata importedName, no AST); else "".
-inline std::string_view slotBareParamName(const sema::TypeRef* tr) {
-    if (!tr || tr->kind != sema::TypeRef::Kind::Named || tr->declaration ||
-        !tr->genericArgs.empty() || tr->isAliasQualifiedBuiltin())
-        return {};
-    // fix #6323 (§27.8, §12.1, v0.338): an alias of a type parameter
-    // (`Id<X>`, `Id2<X>` with `type Id<T> := T`) resolves to that parameter
-    // with the use site as `astNode`; the parameter's name is its
-    // `aliasResolvedHead`. Read it as that parameter, so the base key is
-    // substituted like a bare `X` and an override spelled `Q` (or `Id2<Q>`)
-    // shares the base slot. A built-in head (`type E := Exception`) is not
-    // a parameter.
-    if (!tr->aliasResolvedHead.empty()) {
-        if (sema::isBuiltinTypeName(tr->aliasResolvedHead)) return {};
-        return tr->aliasResolvedHead;
-    }
-    if (tr->astNode) {
-        if (!tr->astNode->name || tr->astNode->name->parts.size() != 1)
-            return {};
-        return tr->astNode->name->parts[0];
-    }
-    return tr->importedName;
-}
-// A type reached through the substitution: the type itself and the index of
-// the frame its own names are bound by.
-struct SlotResolved {
-    const sema::TypeRef* type;
-    std::size_t frame;
-};
-// Follow `tr` through the frames while it is a bare parameter one of them
-// binds (`T` -> `U` -> `int`); otherwise return it unchanged.
-inline SlotResolved resolveSlotParam(const sema::TypeRef* tr,
-                                     const SlotSubst* s, std::size_t frame) {
-    while (s && tr && frame < s->frames.size()) {
-        std::string_view name = slotBareParamName(tr);
-        if (name.empty()) break;
-        const SlotSubst::Frame& f = s->frames[frame];
-        const sema::TypeRef* bound = nullptr;
-        for (std::size_t i = 0; i < f.names.size() && i < f.args.size(); ++i)
-            if (f.names[i] == name) { bound = f.args[i]; break; }
-        if (!bound) break;
-        tr = bound;
-        ++frame;
-    }
-    return {tr, frame};
-}
 
 // fix #10244 (spec §11.2, stdlib §2.14, v0.361): the §2.14 AGENT SURFACE —
 // the built-in `ISerializer` write surface (§2.14) and the mirror
@@ -1523,30 +1453,16 @@ inline SlotResolved resolveSlotParam(const sema::TypeRef* tr,
 // the `sema::` qualification (there is no `using namespace bezel::sema;`
 // here).
 
+class TypeInstantiator;
+class WitnessResolver;
+
 // Per-module emitter. Holds the LLVM context/module/builder and lowers the
 // checked AST. Grows one expression/statement kind per codegen slice.
 class Emitter {
 public:
     Emitter(sema::SemaContext& ctx, llvm::LLVMContext& llvmCtx,
-            const CodegenOptions& opts = {})
-        : ctx_(ctx), llvm_(llvmCtx),
-          module_(std::make_unique<llvm::Module>("bezel", llvmCtx)),
-          builder_(llvmCtx),
-          checkedDisposal_(opts.checkedDisposal),
-          checkedContracts_(opts.checkedContracts),
-          isMainModule_(opts.isMainModule) {
-        // fix #4593 (spec §7.2, stdlib §2.6 / §4.4 / §9.8, v0.306): stamp the host
-        // DataLayout BEFORE a single type is lowered. A fresh llvm::Module
-        // carries the EMPTY DataLayout, in which `i64` has a 4-byte ABI
-        // alignment; x86-64 gives it 8. Every `module_->getDataLayout()
-        // .getTypeAllocSize(T)` below — `collectionElemSize`, `lazyElemSize`,
-        // the dictionary entry stride, the async/iterator frame size, the box
-        // payload size — is handed to the runtime as a memcpy byte count for
-        // storage the BACKEND lays out with the host layout, so any aggregate
-        // whose padding depends on an i64 member was measured short. See
-        // setHostTargetLayout's comment in LlvmBackend.hpp for the full story.
-        setHostTargetLayout(*module_);
-    }
+            const CodegenOptions& opts = {});
+    ~Emitter();
 
     std::unique_ptr<llvm::Module> run() {
         // CG8: build every class's instance layout first (so field
@@ -6747,14 +6663,6 @@ private:
                m == "out owned" || m == "out owned var" || m == "out using var";
     }
 
-    // Is this member symbol a static method with a lowerable body?
-    static bool isStaticMethod(sema::MethodSymbol* ms) {
-        if (ms->isOperator) return true;  // §25: operators are always static
-        for (auto mod : ms->modifiers) {
-            if (mod == "static") return true;
-        }
-        return false;
-    }
 
     // §25: the callable's parameters / return / body, abstracting over a
     // MethodDecl vs an OperatorDecl (an operator overload's symbol points at
@@ -7652,20 +7560,7 @@ private:
     // declares, so both sides compute it alike) plus its formal list (each
     // formal's modifier and module-qualified mangled type), so two §22.6
     // overloads sharing one symbol stem stay two keys.
-    std::string methodRefIdentityKey(sema::MethodSymbol* ms) {
-        std::string key = functionName(ms) + "(";
-        for (sema::Symbol* p : ms->params) {
-            auto* ps = dynamic_cast<sema::ParameterSymbol*>(p);
-            if (ps && !ps->modifier.empty()) {
-                key += std::string(ps->modifier);
-                key += ' ';
-            }
-            key += mangleTypeRefForSymbol(paramTypeOf(p));
-            key += ',';
-        }
-        key += ')';
-        return key;
-    }
+    std::string methodRefIdentityKey(sema::MethodSymbol* ms);
 
     llvm::StructType* closureCellType() {
         if (!closureCellTy_)
@@ -7724,59 +7619,7 @@ private:
     // and the function type's own nullability disregarded". `top` drops the
     // outermost `?` only: a nested function type's nullability is part of the
     // enclosing type. `t` must already be concrete (no type parameter).
-    static std::string fnSigIdentityKey(const sema::TypeRef* t, bool top) {
-        if (!t) return "v";
-        using K = sema::TypeRef::Kind;
-        std::string s;
-        switch (t->kind) {
-            case K::Function:
-                s = "(";
-                for (std::size_t i = 0; i < t->funcParams.size(); ++i) {
-                    if (i) s += ",";
-                    if (!t->funcParams[i].modifier.empty())
-                        s += std::string(t->funcParams[i].modifier) + " ";
-                    s += fnSigIdentityKey(t->funcParams[i].type, false);
-                }
-                s += ")->";
-                if (t->funcReturnOwned) s += "owned ";
-                s += fnSigIdentityKey(t->funcReturn, false);
-                break;
-            case K::Named:
-                if (t->declaration) {
-                    s = mangledTypeName(t->declaration);
-                } else {
-                    s = std::string(!t->aliasResolvedHead.empty()
-                                        ? t->aliasResolvedHead
-                                    : !t->importedName.empty()
-                                        ? t->importedName
-                                        : t->headName());
-                }
-                if (!t->genericArgs.empty()) {
-                    s += "<";
-                    for (std::size_t i = 0; i < t->genericArgs.size(); ++i) {
-                        if (i) s += ",";
-                        s += fnSigIdentityKey(t->genericArgs[i], false);
-                    }
-                    s += ">";
-                }
-                break;
-            case K::InlineArray:
-                s = "[" + std::to_string(t->arraySizeValue) +
-                    (t->arrayOwned ? " owned" : "") + "]" +
-                    fnSigIdentityKey(t->arrayElement, false);
-                break;
-            default: {
-                // Primitive / Unit: the linker spelling is already injective;
-                // spell the nullability below, uniformly.
-                sema::TypeRef bare = *t;
-                bare.nullable = false;
-                s = mangleTypeRefForSymbol(&bare);
-                break;
-            }
-        }
-        if (t->nullable && !(top && t->kind == K::Function)) s += "?";
-        return s;
-    }
+    static std::string fnSigIdentityKey(const sema::TypeRef* t, bool top);
 
     // The descriptor of the function type `fnTy` (null: the "unknown formed
     // type" descriptor, which no `is`/`as` target ever names). One LinkOnceODR
@@ -7784,47 +7627,7 @@ private:
     // agree on its address — the same device `pvt$<nm>` uses. Word 0 is the
     // type's rendered name (stdlib §2.13 rule 5), which the shared ToString
     // slot returns; the address is the type's run-time identity.
-    llvm::Constant* fnSigDescriptorFor(const sema::TypeRef* fnTy) {
-        std::string key = "?";
-        std::string rendered = "System.Object";
-        if (fnTy && fnTy->kind == sema::TypeRef::Kind::Function) {
-            if (!genericSubstSemaTy_.empty())
-                fnTy = substituteTypeRefLocal(fnTy, genericSubstSemaTy_);
-            key = fnSigIdentityKey(fnTy, /*top=*/true);
-            sema::TypeRef bare = *fnTy;
-            bare.nullable = false;
-            rendered = spec85TypeRefQualifiedName(&bare);
-        }
-        auto it = fnSigDescs_.find(key);
-        if (it != fnSigDescs_.end()) return it->second;
-        // An injective, linker-safe spelling of the key.
-        std::string sym = "bz$fnsig$";
-        static const char* hex = "0123456789abcdef";
-        for (unsigned char c : key) {
-            if (std::isalnum(c) || c == '_' || c == '.') {
-                sym += static_cast<char>(c);
-            } else {
-                sym += '$';
-                sym += hex[c >> 4];
-                sym += hex[c & 15];
-            }
-        }
-        std::string lexeme = "\"";
-        for (char c : rendered) {
-            if (c == '"' || c == '\\') lexeme += '\\';
-            lexeme += c;
-        }
-        lexeme += "\"";
-        llvm::Constant* nameStr =
-            llvm::cast<llvm::Constant>(lowerStringLiteral(lexeme, false));
-        auto* arrTy = llvm::ArrayType::get(ptrTy(), 1);
-        auto* gv = new llvm::GlobalVariable(
-            *module_, arrTy, /*isConstant=*/true,
-            llvm::GlobalValue::LinkOnceODRLinkage,
-            llvm::ConstantArray::get(arrTy, {nameStr}), sym);
-        fnSigDescs_[key] = gv;
-        return gv;
-    }
+    llvm::Constant* fnSigDescriptorFor(const sema::TypeRef* fnTy);
 
     // fix #5978: fill the object-view header of a freshly calloc'd closure
     // cell (fields 6 and 7) and publish the cell as the freshest formation, so
@@ -11067,42 +10870,6 @@ private:
     // base whose generic arguments are not recorded (an imported base without a
     // TypeRef): that ancestor and the ones above it are not substituted, which
     // leaves their keys as before.
-    struct SlotChainLevel {
-        const sema::TypeSymbol* type;
-        SlotSubst subst;
-    };
-    std::vector<SlotChainLevel> slotChainLevels(const sema::TypeSymbol* t) const {
-        std::vector<SlotChainLevel> out;
-        if (!t) return out;
-        out.push_back({t, {}});
-        std::vector<SlotSubst::Frame> chain;  // chain[k-1]: ancestor k's parameters
-        const sema::TypeSymbol* child = t;
-        while (const sema::TypeSymbol* anc = baseClassOf(child)) {
-            SlotSubst::Frame f;
-            f.names = sema::genericParamNames(anc);
-            if (!f.names.empty()) {
-                const sema::TypeRef* ref = baseTypeRefOf(child, anc);
-                if (!ref || ref->genericArgs.size() != f.names.size()) break;
-                for (const sema::TypeRef* a : ref->genericArgs) f.args.push_back(a);
-            }
-            chain.push_back(std::move(f));
-            SlotChainLevel lv{anc, {}};
-            lv.subst.frames.assign(chain.rbegin(), chain.rend());
-            out.push_back(std::move(lv));
-            child = anc;
-        }
-        return out;
-    }
-    // The TypeRef through which `child` names its base `base` (carries the
-    // generic arguments); null when none is recorded.
-    static const sema::TypeRef* baseTypeRefOf(const sema::TypeSymbol* child,
-                                              const sema::TypeSymbol* base) {
-        for (std::size_t i = 0; i < child->baseTypes.size() &&
-                                i < child->baseTypeRefs.size(); ++i)
-            if (child->baseTypes[i] == base && child->baseTypeRefs[i])
-                return child->baseTypeRefs[i];
-        return nullptr;
-    }
 
     // §23.4 (#1172): select the indexer OVERLOAD for the access `ix` by its
     // FULL parameter list — the candidate's parameter count must equal the
@@ -12459,193 +12226,7 @@ private:
     // other static method gets a mangled, collision-free name.
     std::string functionName(sema::MethodSymbol* ms);
 
-    // #1488 / §2.8.3 rule 3: the module-qualified mangling name for a type —
-    // "<declaring-module>.<TypeName>" — used as the `<Class>` component
-    // everywhere a "bz$"/"vt$"/"td$"/... symbol name is built from a
-    // sema::TypeSymbol. Two modules exporting a same-named public type (e.g.
-    // both declaring `public class Tx`) previously mangled identically
-    // ("bz$Tx$Hello" from both), which the linker rejected as a multiple
-    // definition (issue #1488) and which — even before the link step — made
-    // one compilation's OWN two external declarations of the same bare name
-    // collide (LLVM auto-uniquifying the second as "bz$Tx$Hello.1", a symbol
-    // that exists nowhere). Qualifying by the declaring module — carried on
-    // every TypeSymbol as `moduleName`, populated identically for a local
-    // declaration (SymbolCollection) and an imported one (ModuleLoader) so
-    // the exporter's definition and every importer's external declaration
-    // agree — makes every such symbol program-wide unique, matching
-    // §2.8.3 rule 3's identity ("declaring module name, ... qualified type
-    // name, and generic arity"). `ts` is never null at a genuine call site;
-    // the guard only covers a defensive/degenerate caller.
-    //
-    // fix #3529 (§11.6 / §2.8.3 rule 3, v0.283): the CLASS component is the
-    // type's QUALIFIED name, not its simple one — rule 3's identity is "its
-    // declaring module name, its qualified type name (including any
-    // enclosing-type path, §11.6), and its generic arity", and #1488 supplied
-    // only the module half. Two nested types with the same simple name in one
-    // module ("Outer1.Ord" and "Outer2.Ord") both produced "M.Ord": ONE
-    // `bz$classcmp$M.Ord` thunk answered for both (the second type sorted by
-    // the first's `CompareTo`), and their remaining symbols were
-    // auto-uniquified into names no other TU can name.
-    // `TypeSymbol::enclosingTypePath` carries the missing half, populated
-    // identically for a local declaration (SymbolCollection) and an imported
-    // one (ModuleLoader) so the two sides agree. A top-level type has an empty
-    // enclosing path, so its mangled name is byte-identical to pre-#3529.
-    //
-    // ⚠ THE NESTING SEPARATOR IS '+', NOT '.', AND THAT IS LOAD-BEARING.
-    // Rule 3's identity is a TUPLE — (module name, qualified type name, arity)
-    // — and a mangled symbol is one flat string, so the separator has to make
-    // the tuple boundary recoverable. A dotted join does not: a module name is
-    // itself dotted, so `module M.Outer1;` + `class Ord` and `module M;` +
-    // `class Outer1` + nested `class Ord` would BOTH render "M.Outer1.Ord".
-    // That is not hypothetical — it was MEASURED while developing this fix, as
-    // six `multiple definition of bz$M.Outer1.Ord$ctor` / `…$Dispose` /
-    // `…$init` / `vt$…` / `td$…` link errors on a two-library build that links
-    // and runs cleanly with the dotted spelling absent. '+' cannot appear in a
-    // Bezel identifier or in a dotted module name (Appendix A.1 Lexical:
-    // `Identifier ::= Letter IdentCont*`, `IdentCont ::= IdentStart | Digit`;
-    // A.2 carries only the dotted-module half), so it can
-    // only ever mean "the enclosing-type path starts here", and it never
-    // collides with the '$' this scheme already uses as its FIELD separator
-    // (reusing '$' would have made `bz$<cls>$<member>` unparseable for the
-    // tooling that splits on it). The §11.6 surface spelling stays dotted where
-    // it belongs — `TypeSymbol::qualifiedTypeName()`, whose only two callers
-    // today are this fix's own population sites (an earlier revision of this
-    // comment called it the spelling "for diagnostics"; it has no diagnostic
-    // caller), and
-    // `spec85QualifiedTypeName` below for observable §8.5 output; this is the
-    // LINKER spelling and is deliberately not the same string, for the same
-    // reason that helper is deliberately a separate function.
-    // fix #10445 (§2.8.3 rule 3, v0.361): the type's OWN generic arity is the
-    // LAST component of rule 3's identity ("its declaring module name, its
-    // qualified type name (including any enclosing-type path, §11.6, each
-    // enclosing type in it keyed with its own generic arity, ...), and its
-    // generic arity"), so it belongs in the LINKER name too. The ENCLOSING
-    // types' arities are already carried by `enclosingTypePath`
-    // (`TypeSymbol::arityEnclosingPath()`, §11.6 / #3574); the type's OWN was
-    // missing, and a module may declare a non-generic `Box` and a generic
-    // `Box<T>` — TWO DISTINCT types under rule 3 — whose symbols were then
-    // emitted under ONE name.
-    //
-    // MEASURED on the issue's own repro (before this fix): a module declaring
-    // ONLY `public class Box<T>` and a module declaring ONLY
-    // `public class Box` emitted BYTE-IDENTICAL mangled symbol sets
-    // (`bz$M.Box$Dispose`, `vt$M.Box`, `td$M.Box`, `itmap$M.Box`,
-    // `bz$eq$M.Box`, `bz$hash$M.Box`, `bz$tostr$M.Box`), so a module
-    // declaring BOTH twins emitted two definitions of `bz$M.Box$Dispose` and
-    // two of `vt$M.Box` / `td$M.Box` — the linker sees a duplicate-symbol
-    // collision.
-    //
-    // The spelling is ".<arity>", the same convention
-    // `TypeSymbol::arityEnclosingPath()` uses for an ENCLOSING type's arity
-    // ("Outer+1+Inner"), and it is unambiguous: a type name is an identifier
-    // (never a number), so a trailing ".<digits>" can only be the arity, and
-    // a module name is dotted but can never end in a numeric component. It is
-    // NOT '$': '$' is this scheme's FIELD separator, and the tooling splits
-    // symbol names on it (see the '+' note above).
-    //
-    // The component is added for EVERY generic type, so a generic-only
-    // program's mangled names DO move (".<arity>" appears on each). That is
-    // accepted: the coordinator ruling on #10445 waives the issue's second
-    // constraint ("a generic-only program's pinned names must not move"),
-    // because the spec fixes no linker spelling and §2.8.5 disclaims ABI
-    // stability (https://github.com/s8lap/bezel-lang/issues/10445#issuecomment-7537393641).
-    //
-    // The arity is a property of the TYPE, not of the module's other
-    // declarations, so an exporter and every importer compute the same name
-    // from the same `TypeSymbol` — the §2.8.2 clause-3 agreement requirement
-    // holds without any metadata change beyond the importer-visible ABI
-    // stamp (`kProducerContentRevision`).
-    static std::string mangledTypeName(const sema::TypeSymbol* ts) {
-        if (!ts) return "";
-        std::string cls(ts->name);
-        if (!ts->enclosingTypePath.empty()) {
-            // `enclosingTypePath` is the dotted §11.6 surface path ("A.B");
-            // re-spell its separators for the linker.
-            std::string path = ts->enclosingTypePath;
-            for (char& c : path)
-                if (c == '.') c = '+';
-            cls = path + "+" + cls;
-        }
-        if (!ts->genericParams.empty())
-            cls += "." + std::to_string(ts->genericParams.size());
-        if (ts->moduleName.empty()) return cls;
-        return ts->moduleName + "." + cls;
-    }
 
-    // fix #3548 (§2.8.3 rule 3, v0.286): a deterministic, ASLR-independent
-    // mangling of a resolved sema::TypeRef* for embedding in an emitted LLVM
-    // symbol name. Companion to mangledTypeName(TypeSymbol*) above — that one
-    // alone is not enough here because a constructed generic type's §2.8.3
-    // rule-3 identity is "its generic's identity plus the identities of its
-    // ARGUMENTS", and mangledTypeName(ts) only ever sees the head declaration:
-    // `OwningArray<Task<int>>` and `OwningArray<Task<string>>` would both
-    // mangle to "OwningArray" and collide. This walks genericArgs recursively,
-    // mirroring the shape of the local `mangleTy` lambda in
-    // LlvmBackend_Setup.cpp's genericSubst path (#738) but as a HEADER-level
-    // function so callers outside that TU (the disposal-thunk and
-    // imported-member-wrapper namers fixed by #3548) can share it. Every
-    // branch bottoms out in the type's own name/enum tag or a literal — never
-    // a pointer value, which is what made the old names change between two
-    // runs of the same compiler (ASLR reassigns heap addresses per process).
-    static std::string mangleTypeRefForSymbol(const sema::TypeRef* t) {
-        if (!t) return "v";
-        std::string s;
-        switch (t->kind) {
-            case sema::TypeRef::Kind::Named:
-                if (t->declaration) {
-                    s = mangledTypeName(t->declaration);
-                } else {
-                    // Builtin generic head with no declaration symbol
-                    // (OwningArray<T>, Task<T>, ... per §2.5/§29.3) —
-                    // headName() is the alias-transparent syntactic head.
-                    s = std::string(t->headName());
-                    if (s.empty()) s = "u";
-                }
-                for (const sema::TypeRef* a : t->genericArgs)
-                    s += "_" + mangleTypeRefForSymbol(a);
-                break;
-            case sema::TypeRef::Kind::Primitive:
-                switch (t->primitive) {
-                    case sema::PrimitiveType::Bool:    s = "bool";    break;
-                    case sema::PrimitiveType::Char:    s = "char";    break;
-                    case sema::PrimitiveType::String:  s = "string";  break;
-                    case sema::PrimitiveType::Byte:    s = "byte";    break;
-                    case sema::PrimitiveType::SByte:   s = "sbyte";   break;
-                    case sema::PrimitiveType::Short:   s = "short";   break;
-                    case sema::PrimitiveType::UShort:  s = "ushort";  break;
-                    case sema::PrimitiveType::Int:     s = "int";     break;
-                    case sema::PrimitiveType::UInt:    s = "uint";    break;
-                    case sema::PrimitiveType::Long:    s = "long";    break;
-                    case sema::PrimitiveType::ULong:   s = "ulong";   break;
-                    case sema::PrimitiveType::Float:   s = "float";   break;
-                    case sema::PrimitiveType::Double:  s = "double";  break;
-                    case sema::PrimitiveType::Decimal: s = "decimal"; break;
-                    case sema::PrimitiveType::Object:  s = "object";  break;
-                    default:                           s = "prim";   break;
-                }
-                break;
-            case sema::TypeRef::Kind::Unit:
-                s = "unit";
-                break;
-            case sema::TypeRef::Kind::InlineArray:
-                s = "arr" + std::to_string(t->arraySizeValue) +
-                    (t->arrayOwned ? "o" : "") + "_" +
-                    mangleTypeRefForSymbol(t->arrayElement);
-                break;
-            case sema::TypeRef::Kind::Function:
-                s = "fn";
-                for (const auto& p : t->funcParams)
-                    s += "_" + mangleTypeRefForSymbol(p.type);
-                s += "_r" + mangleTypeRefForSymbol(t->funcReturn);
-                break;
-            case sema::TypeRef::Kind::Error:
-            default:
-                s = "err";
-                break;
-        }
-        if (t->nullable) s += "n";
-        return s;
-    }
 
     // fix #3119 (spec §8.5, v0.252; stdlib §2.13 rule 1 + rule 2): the module
     // path component of §8.5's qualified-name default for a reserved BUILT-IN
@@ -13004,14 +12585,7 @@ private:
     // keeps its ordinary dispatch) and for a body record that is not
     // auto-hashable (no synthesized package exists to route to).
     bool isSynthesizedIEquatableEquals(const sema::MethodSymbol* ms,
-                                       const sema::TypeSymbol* rec) {
-        if (!ms || !rec || ms->name != "Equals" || ms->params.size() != 1)
-            return false;
-        const sema::TypeSymbol* ieq =
-            ctx_.builtinInterfaceSymIfCached("IEquatable");
-        if (!ieq || ms->parent != ieq) return false;
-        return recordIsAutoBearing(rec) && !findInterfaceImpl(rec, ms);
-    }
+                                       const sema::TypeSymbol* rec);
 
     // fix #2934 (spec §8.5, v0.252): does §8.5's *name-only* `ToString` default
     // for `ts` render the QUALIFIED name? True for exactly the three bullets
@@ -13470,25 +13044,6 @@ private:
     // a statically-resolved call can index the runtime object's vtable.
     void buildVtable(const sema::TypeSymbol* t);
 
-    // CG17/CG19: build each class's vtable global, laid out as
-    //   [0] type descriptor, [1] Dispose, [2+] virtual-method slots.
-    // Also builds a runtime type descriptor for every class and interface
-    // (CG19). Runs after declareFunctions so the function pointers exist.
-    // CG35: the class's (or its bases') method implementing interface
-    // method `name`, by name match (signatures match per §11.2).
-    sema::MethodSymbol* findMethodByName(const sema::TypeSymbol* cls,
-                                         std::string_view name) const {
-        for (const sema::TypeSymbol* t = cls; t;) {
-            for (sema::Symbol* m : t->members) {
-                auto* ms = dynamic_cast<sema::MethodSymbol*>(m);
-                if (ms && !isStaticMethod(ms) && ms->name == name &&
-                    methodFns_.count(ms))
-                    return ms;
-            }
-            t = baseClassOf(t);
-        }
-        return nullptr;
-    }
 
     // fix #9868 (spec §12.1, §29.11, v0.360): `findMethodByName`, extended to
     // an `abstract` member. An abstract method has no body, so no
@@ -13497,373 +13052,10 @@ private:
     // the concrete subclass's override. For the `IEnumerable<T>` view of a
     // source whose static class declares `abstract method GetEnumerator()`.
     sema::MethodSymbol* findDispatchableMethodByName(
-        const sema::TypeSymbol* cls, std::string_view name) const {
-        if (sema::MethodSymbol* ms = findMethodByName(cls, name)) return ms;
-        for (const sema::TypeSymbol* t = cls; t; t = baseClassOf(t))
-            for (sema::Symbol* m : t->members) {
-                auto* ms = dynamic_cast<sema::MethodSymbol*>(m);
-                if (ms && !isStaticMethod(ms) && ms->name == name &&
-                    vtableSlot_.count(ms))
-                    return ms;
-            }
-        return nullptr;
-    }
+        const sema::TypeSymbol* cls, std::string_view name) const;
 
-    // fix #10705 (§12.1 / §11.2, v0.361): does the member `d` — declared
-    // `override` — TARGET the member that `b` is a declaration of, so that
-    // `b` is not a separate member of the derived class?
-    //
-    // §12.1 (v0.361) says three things this helper applies, in this order:
-    //
-    // 1. "An `override` matches exactly one virtual member (an inherited
-    //    override and the member it overrides being one)" — so the chain's
-    //    declarations are FIRST collapsed into MEMBERS: a declaration and the
-    //    more-derived declaration that overrides it are ONE member.  In the
-    //    chain `VBase.M(x: long)` -> `Mid.M(x: long)` -> `Leaf.M(x: long?)`
-    //    the two base declarations are ONE member, not two.
-    // 2. "Where the override's signature matches one such member exactly and
-    //    others only through the `T`-to-`T?` widening above, it overrides the
-    //    exact one alone — `override Q(x: Animal?)` over `virtual Q(x: Animal)`
-    //    beside `virtual Q(x: Animal?)` fills the `Animal?` slot and the
-    //    `Animal` slot keeps the base's body" — so the tie-break is applied
-    //    to the MEMBERS, not to the chain's raw declarations.
-    // 3. "Widening is **monotone down the chain**: an override matches
-    //    against the *nearest* overridden declaration" — so among the members
-    //    the override matches, the NEAREST one is its target (this is also
-    //    the rule sema applies, `TypeResolution_Checks.cpp`'s nearest
-    //    overridden-declaration rule).
-    //
-    // So the base member an override targets is the EXACT member it matches,
-    // and — only when no member matches it exactly — the NEAREST member it
-    // matches through §11.2 rule 1's admitted nullability widening (the
-    // relation `sema::overrideParamTypeMatches` is the §12.1 authority for,
-    // read here on SOURCE types under the chain's substitutions).
-    //
-    // The scan is over the override's OWN base chain, read through the chain
-    // substitutions `slotChainLevels` gives (the same construction
-    // `findInterfaceImpl` reads), so a generic base's member is compared at
-    // the derived class's instantiation of it (§14.1).
-    bool overrideTargetsMember(const std::vector<SlotChainLevel>& levels,
-                                const sema::MethodSymbol* d,
-                                const sema::MethodSymbol* b) const {
-        if (!d || !b || d == b) return false;
-        if (!d->parent) return false;
-        // Only an `override` supersedes a base member: §12.2 forbids a plain
-        // same-name member in a derived class (a hiding error), so a
-        // same-name, same-arity member at a more-derived level is an
-        // override or nothing.
-        auto isOverrideDecl = [](const sema::MethodSymbol* m) {
-            for (auto mod : m->modifiers)
-                if (mod == "override") return true;
-            return false;
-        };
-        if (!isOverrideDecl(d)) return false;
-        if (d->name != b->name) return false;
-        if (d->params.size() != b->params.size()) return false;
-        auto levelOf = [&](const sema::TypeSymbol* t) -> long {
-            for (std::size_t i = 0; i < levels.size(); ++i)
-                if (levels[i].type == t) return static_cast<long>(i);
-            return -1;
-        };
-        const long dLevel = levelOf(d->parent);
-        const long bLevel = levelOf(b->parent);
-        if (dLevel < 0 || bLevel < 0 || dLevel >= bLevel) return false;
-        auto paramTy = [&](const sema::Symbol* p) -> const sema::TypeRef* {
-            auto* ps = dynamic_cast<const sema::ParameterSymbol*>(p);
-            if (!ps) return nullptr;
-            const sema::TypeRef* t = ps->resolvedDeclType;
-            if (!t && ps->declType) t = ctx_.resolvedType(*ps->declType);
-            return t;
-        };
-        auto paramMod = [&](const sema::Symbol* p) -> std::string_view {
-            auto* ps = dynamic_cast<const sema::ParameterSymbol*>(p);
-            return ps ? std::string_view(ps->modifier) : std::string_view();
-        };
-        // `x`'s parameter against `y`'s, each side read through its OWN chain
-        // substitution. `widen` admits §11.2 rule 1's nullability widening
-        // (the DERIVED side is the nullable one, as §12.1's allowance has it).
-        auto paramsMatch = [&](const sema::MethodSymbol* x,
-                               const SlotSubst* xSubst,
-                               const sema::MethodSymbol* y,
-                               const SlotSubst* ySubst, bool widen) {
-            for (std::size_t i = 0; i < x->params.size(); ++i) {
-                const sema::TypeRef* xt = paramTy(x->params[i]);
-                const sema::TypeRef* yt = paramTy(y->params[i]);
-                if (!xt || !yt) return false;
-                // §12.1: "parameter modifiers must match the base member
-                // exactly" — a by-ref parameter and a by-value one are
-                // different overloads (§22.6), so a widened override never
-                // matches a by-ref base member.
-                if (paramMod(x->params[i]) != paramMod(y->params[i]))
-                    return false;
-                if (!witnessParamEqualUnder(xt, xSubst, 0, yt, ySubst, 0, widen))
-                    return false;
-            }
-            return true;
-        };
-        // ONE MEMBER of the chain: §12.1: "an inherited override and the
-        // member it overrides being one".  `rep` is the member's most-derived
-        // declaration — its signature, and the one the next override down the
-        // chain matches; `decls` are the member's declarations, base one
-        // first.
-        struct ChainMember {
-            const sema::MethodSymbol* rep = nullptr;
-            long level = 0;
-            std::vector<const sema::MethodSymbol*> decls;
-        };
-        // THE CHAIN'S MEMBERS.  The scan runs from the FARTHEST level up, so
-        // that each override is compared against the members its ancestors
-        // have already formed.  A declaration that is not an `override` opens
-        // a member of its own; an `override` belongs to the member it
-        // overrides — the EXACT member it matches, else the NEAREST member it
-        // matches through the admitted widening (§12.1's "it overrides the
-        // exact one alone", and its monotone-down-the-chain rule).
-        std::vector<ChainMember> members;
-        for (long i = static_cast<long>(levels.size()) - 1; i > dLevel; --i) {
-            for (sema::Symbol* m : levels[static_cast<std::size_t>(i)].type->members) {
-                auto* c = dynamic_cast<sema::MethodSymbol*>(m);
-                if (!c || c == d || c->name != b->name ||
-                    c->params.size() != b->params.size())
-                    continue;
-                if (!isOverrideDecl(c)) {
-                    members.push_back(ChainMember{c, i, {c}});
-                    continue;
-                }
-                std::size_t exactIdx = members.size();
-                std::size_t wideIdx = members.size();
-                for (std::size_t k = 0; k < members.size(); ++k) {
-                    const ChainMember& mem = members[k];
-                    const SlotSubst* memSubst =
-                        &levels[static_cast<std::size_t>(mem.level)].subst;
-                    if (paramsMatch(c, &levels[static_cast<std::size_t>(i)].subst,
-                                    mem.rep, memSubst, false)) {
-                        if (exactIdx == members.size() ||
-                            mem.level < members[exactIdx].level)
-                            exactIdx = k;
-                    } else if (paramsMatch(c, &levels[static_cast<std::size_t>(i)].subst,
-                                           mem.rep, memSubst, true)) {
-                        if (wideIdx == members.size() ||
-                            mem.level < members[wideIdx].level)
-                            wideIdx = k;
-                    }
-                }
-                const std::size_t idx =
-                    exactIdx != members.size() ? exactIdx : wideIdx;
-                if (idx == members.size()) {
-                    // It overrides nothing in this chain: a member of its own.
-                    members.push_back(ChainMember{c, i, {c}});
-                } else {
-                    members[idx].rep = c;
-                    members[idx].level = i;
-                    members[idx].decls.push_back(c);
-                }
-            }
-        }
-        // THE OVERRIDE'S TARGET: the EXACT member it matches, else the
-        // NEAREST member it matches through the admitted widening (§12.1:
-        // "an override matches against the *nearest* overridden declaration").
-        std::size_t exactIdx = members.size();
-        std::size_t wideIdx = members.size();
-        for (std::size_t k = 0; k < members.size(); ++k) {
-            const ChainMember& mem = members[k];
-            const SlotSubst* memSubst =
-                &levels[static_cast<std::size_t>(mem.level)].subst;
-            if (paramsMatch(d, &levels[static_cast<std::size_t>(dLevel)].subst,
-                            mem.rep, memSubst, false)) {
-                if (exactIdx == members.size() ||
-                    mem.level < members[exactIdx].level)
-                    exactIdx = k;
-            } else if (paramsMatch(d, &levels[static_cast<std::size_t>(dLevel)].subst,
-                                   mem.rep, memSubst, true)) {
-                if (wideIdx == members.size() ||
-                    mem.level < members[wideIdx].level)
-                    wideIdx = k;
-            }
-        }
-        const std::size_t idx = exactIdx != members.size() ? exactIdx : wideIdx;
-        if (idx == members.size()) return false;
-        // `b` belongs to the targeted member iff the override targets the
-        // member `b` is a declaration of.
-        for (const sema::MethodSymbol* decl : members[idx].decls)
-            if (decl == b) return true;
-        return false;
-    }
 
-    // fix #10705 (§12.1 / §11.2, v0.361): is the member `b` SUPERSEDED by a
-    // more-derived member of the chain — i.e. is `b` the base declaration an
-    // `override` in the chain targets?
-    //
-    // §12.1 makes an override and the member it overrides ONE member, so `b`
-    // is not a separate member of the derived class; and §11.2 judges the
-    // interface witness "at the implementing type's declaration", where the
-    // member is the OVERRIDE. So a base declaration that a more-derived
-    // `override` supersedes is not the witness — the override is, even when
-    // the base declaration is the EXACT match for the interface member and
-    // the override matches it only through §11.2 rule 1's nullability
-    // widening (`override WriteInt(value: long?)` over `virtual WriteInt(value:
-    // long)`).
-    bool memberSupersededByOverride(const std::vector<SlotChainLevel>& levels,
-                                    const sema::MethodSymbol* b) const {
-        if (!b || !b->parent) return false;
-        long bLevel = -1;
-        for (std::size_t i = 0; i < levels.size(); ++i)
-            if (levels[i].type == b->parent) { bLevel = static_cast<long>(i); break; }
-        if (bLevel <= 0) return false;   // no more-derived level to hold an override
-        for (long i = 0; i < bLevel; ++i)
-            for (sema::Symbol* m : levels[static_cast<std::size_t>(i)].type->members) {
-                auto* d = dynamic_cast<sema::MethodSymbol*>(m);
-                if (!d || d == b) continue;
-                // Only a same-name, same-arity member can override `b`.
-                if (d->name != b->name ||
-                    d->params.size() != b->params.size())
-                    continue;
-                if (overrideTargetsMember(levels, d, b)) return true;
-            }
-        return false;
-    }
 
-    // #742 / §11.2 / §13: the class method that implements a specific interface
-    // method `iface` for v/itable binding. findMethodByName matches by name
-    // ONLY, so when the class has multiple overloads of the interface method
-    // name it binds the WRONG overload into the itable slot (e.g. `Run()` for
-    // an interface `Run(x: int)` → dispatch ignores the argument). Prefer the
-    // overload whose parameter COUNT matches `iface` (sema already guarantees
-    // one exists — see the arity-conformance check in TypeResolution_Checks).
-    // Scans most-derived class first so an override wins. Falls back to a
-    // name-only match (single-overload cases are unchanged). NOTE: among
-    // same-arity overloads it still takes the first in declaration order;
-    // full parameter-TYPE disambiguation is a follow-up.
-    sema::MethodSymbol* findInterfaceImpl(const sema::TypeSymbol* cls,
-                                          const sema::MethodSymbol* iface) {
-        if (!iface) return nullptr;
-        sema::MethodSymbol* nameOnly = nullptr;
-        // fix #6158 (§11.2 / §22.6, v0.338): a GENERIC interface's method is
-        // matched under the class's instantiation of it (`Put(x: T)` of
-        // `IL<T>` on `Both: IL<string>` is witnessed by `Put(x: string)`),
-        // which is what `findInterfaceImplAt` compares. With the bare `T`
-        // the passes below match nothing and the arity pick took the
-        // first-declared same-arity overload, so `ib.Put("a")` ran
-        // `Put(x: bool)`. Only when the class reaches the interface at
-        // exactly ONE concrete instantiation: two or more get their own
-        // tables from the caller (#5115).
-        if (iface->parent && !iface->parent->genericParams.empty()) {
-            const std::vector<const sema::TypeRef*>* only = nullptr;
-            std::size_t n = 0;
-            auto insts = collectConcreteGenericBaseInsts(cls);
-            for (auto& inst : insts)
-                if (inst.first == iface->parent) {
-                    ++n;
-                    only = &inst.second;
-                }
-            // A generic class listing the interface at its OWN parameter
-            // (`Gen<U>: IL<U>`) has no concrete instantiation; match under
-            // the arguments as written on the one class that lists it.
-            std::vector<const sema::TypeRef*> written;
-            const sema::TypeSymbol* lister = cls;
-            if (n == 0) {
-                for (const sema::TypeSymbol* t = cls; t; t = baseClassOf(t))
-                    for (std::size_t bi = 0; bi < t->baseTypes.size() &&
-                                             bi < t->baseTypeRefs.size();
-                         ++bi)
-                        if (t->baseTypes[bi] == iface->parent &&
-                            t->baseTypeRefs[bi]) {
-                            ++n;
-                            lister = t;
-                            written.assign(
-                                t->baseTypeRefs[bi]->genericArgs.begin(),
-                                t->baseTypeRefs[bi]->genericArgs.end());
-                            only = &written;
-                        }
-            }
-            // fix #6075 (§12.1 / §14.1, v0.338): arguments written on an
-            // ANCESTOR (`G<T>: IG<T>` reached from `D<U>: G<U>`) name that
-            // ancestor's parameters, which findInterfaceImplAt compares
-            // against each candidate unsubstituted: `D.Foo(x: Array<U>)`
-            // failed against `Array<T>` and the base's `Foo(x: Array<T>)`
-            // became the witness. That case goes to the chain-substituted
-            // match below, which reads both sides into `cls`'s scope.
-            if (n == 1 && lister == cls)
-                if (sema::MethodSymbol* at =
-                        findInterfaceImplAt(cls, iface, *only))
-                    return at;
-        }
-        // fix #5999 (§22.6 / §11.2, v0.338): among same-name same-arity
-        // overloads the witness is the one whose parameter types equal the
-        // interface method's (an implementation may widen `T` to `T?`), so a
-        // call through the interface reaches the overload sema resolved.
-        // Types that cannot be compared (a generic interface's unsubstituted
-        // `T`) never match here and keep the arity pick below.
-        auto paramTy = [&](const sema::Symbol* p) -> const sema::TypeRef* {
-            auto* ps = dynamic_cast<const sema::ParameterSymbol*>(p);
-            if (!ps) return nullptr;
-            const sema::TypeRef* t = ps->resolvedDeclType;
-            if (!t && ps->declType) t = ctx_.resolvedType(*ps->declType);
-            return t;
-        };
-        // fix #6075: the interface's parameters read through the arguments the
-        // implementing class chain gives it, each candidate's through its own
-        // ancestor substitution (same construction as findIndexer).
-        const std::vector<SlotChainLevel> levels = slotChainLevels(cls);
-        SlotSubst ifaceSubst;
-        for (const SlotChainLevel& lv : levels) {
-            const sema::TypeSymbol* ifc = iface->parent;
-            const sema::TypeRef* ref = ifc ? baseTypeRefOf(lv.type, ifc) : nullptr;
-            if (!ref) continue;
-            SlotSubst::Frame f;
-            f.names = sema::genericParamNames(ifc);
-            if (f.names.empty() || ref->genericArgs.size() != f.names.size()) break;
-            for (const sema::TypeRef* a : ref->genericArgs) f.args.push_back(a);
-            ifaceSubst.frames.push_back(std::move(f));
-            for (const auto& fr : lv.subst.frames) ifaceSubst.frames.push_back(fr);
-            break;
-        }
-        auto sigMatches = [&](const sema::MethodSymbol* ms,
-                              const SlotSubst& cs, bool widen) {
-            for (std::size_t i = 0; i < ms->params.size(); ++i) {
-                const sema::TypeRef* ct = paramTy(ms->params[i]);
-                const sema::TypeRef* it = paramTy(iface->params[i]);
-                if (!ct || !it) return false;
-                if (!witnessParamEqualUnder(ct, &cs, 0, it, &ifaceSubst, 0,
-                                            widen && i < ms->params.size()))
-                    return false;
-            }
-            return true;
-        };
-        for (int widen = 0; widen < 2; ++widen) {
-            for (const SlotChainLevel& lv : levels) {
-                for (sema::Symbol* m : lv.type->members) {
-                    auto* ms = dynamic_cast<sema::MethodSymbol*>(m);
-                    if (!ms || isStaticMethod(ms) || ms->name != iface->name ||
-                        !methodFns_.count(ms) ||
-                        ms->params.size() != iface->params.size())
-                        continue;
-                    // fix #10705 (§12.1 / §11.2, v0.361): a base declaration
-                    // that a more-derived `override` supersedes is NOT the
-                    // member the class has (§12.1: "an inherited override and
-                    // the member it overrides being one"), so it is not the
-                    // witness — §11.2 judges the witness "at the implementing
-                    // type's declaration", where the member is the OVERRIDE.
-                    // Without this the exact-match pass took the base's
-                    // declaration and the widened pass never ran, so the
-                    // override's body never executed.
-                    if (memberSupersededByOverride(levels, ms)) continue;
-                    if (sigMatches(ms, lv.subst, widen != 0)) return ms;
-                }
-            }
-        }
-        for (const sema::TypeSymbol* t = cls; t;) {
-            for (sema::Symbol* m : t->members) {
-                auto* ms = dynamic_cast<sema::MethodSymbol*>(m);
-                if (!ms || isStaticMethod(ms) || ms->name != iface->name ||
-                    !methodFns_.count(ms))
-                    continue;
-                if (ms->params.size() == iface->params.size()) return ms;
-                if (!nameOnly) nameOnly = ms;  // remember first name match
-            }
-            t = baseClassOf(t);
-        }
-        return nameOnly;
-    }
 
     // fix #10052-ff1 (§14.2 / §14.1, v0.361): the receiver's CONCRETE type at
     // the active instantiation — a bare type parameter `T` resolved through
@@ -13918,31 +13110,7 @@ private:
     // INSTANTIATION the member is read at — `boundInterfaceWitness` — and the
     // shared pick (`findInterfaceImpl`) is kept for every other shape.
     sema::MethodSymbol* valueReceiverWitness(sema::MethodSymbol* ms,
-                                             const sema::TypeRef* recvTy) {
-        if (!ms || !ms->parent ||
-            ms->parent->kind != ast::TypeDeclKind::Interface)
-            return nullptr;
-        const sema::TypeRef* concrete = concreteReceiverType(recvTy);
-        if (!concrete || concrete->kind != sema::TypeRef::Kind::Named ||
-            !concrete->declaration)
-            return nullptr;
-        const auto k = concrete->declaration->kind;
-        if (k != ast::TypeDeclKind::Record &&
-            k != ast::TypeDeclKind::Choice &&
-            k != ast::TypeDeclKind::Enum)
-            return nullptr;
-        // fix #10612 (§11.1 / §11.2 / §14.2, v0.361): §14.2 reads a type
-        // parameter's member at the BOUND that establishes it, and §11.1 /
-        // §11.2 give each instantiation of a generic interface its own
-        // obligation and its own witness — so a record reaching the interface
-        // at TWO instantiations must run the SECOND instantiation's witness
-        // for a call read at the second one (the shared pick reads the
-        // interface's parameters through the FIRST instantiation).
-        if (sema::MethodSymbol* at =
-                boundInterfaceWitness(ms, recvTy, concrete->declaration))
-            return at;
-        return findInterfaceImpl(concrete->declaration, ms);
-    }
+                                             const sema::TypeRef* recvTy);
 
     // fix #10612 (§11.1 / §11.2 / §14.2, v0.361): the witness of an interface
     // member over a VALUE receiver, at the INSTANTIATION the member is read
@@ -13952,593 +13120,11 @@ private:
                                                const sema::TypeRef* recvTy,
                                                const sema::TypeSymbol* recvDecl);
 
-    // fix #5115 (§11.1 / §11.2, v0.313): the class method witnessing interface
-    // method `iface` at ONE instantiation of its generic interface — `args`
-    // are that instantiation's concrete type arguments. §11.1 lets a class
-    // list a generic interface at two or more instantiations
-    // (`Point: IEquatable<Point>, IEquatable<int>`) with one member set, and
-    // §11.2's matching rule applies once per obligation under its own
-    // substitution — so the witness of `IEquatable<int>.Equals` is the
-    // overload whose parameter types equal `iface`'s under `T := int`.
-    // Returns nullptr when no same-arity candidate matches exactly; the
-    // caller then keeps findInterfaceImpl's arity-based pick.
-    //
-    // fix #10501 (§14.2 / §11.2, v0.361): `classSubst`, when given, is the
-    // active monomorphization of `cls` itself (its own type parameters ->
-    // concrete types); each candidate's parameter types are read through it,
-    // so `Get(x: X)` of `G2<X>: IGet<X>, IGet<int>` is the witness of
-    // `IGet<string>.Get` at `X = string`. Null (Pass D, the erased template)
-    // compares the declared types, as before.
-    sema::MethodSymbol* findInterfaceImplAt(
-        const sema::TypeSymbol* cls, const sema::MethodSymbol* iface,
-        const std::vector<const sema::TypeRef*>& args,
-        const std::unordered_map<std::string_view, const sema::TypeRef*>*
-            classSubst = nullptr) {
-        if (!iface || !iface->parent) return nullptr;
-        const sema::TypeSymbol* idecl = iface->parent;
-        if (idecl->genericParams.size() != args.size() || args.empty())
-            return nullptr;
-        std::unordered_map<std::string_view, const sema::TypeRef*> subst;
-        for (std::size_t i = 0; i < args.size(); ++i)
-            if (idecl->genericParams[i])
-                subst[idecl->genericParams[i]->name] = args[i];
-        // The interface parameter's type under `subst`. A bare type-parameter
-        // reference (resolved or AST-only, as a builtin interface's may be)
-        // maps straight to its argument, carrying a `T?` declaration's
-        // nullability; anything else goes through substituteTypeRefLocal.
-        auto ifaceParamTy = [&](const sema::ParameterSymbol* p)
-            -> const sema::TypeRef* {
-            std::string_view head;
-            bool nullable = false;
-            const sema::TypeRef* rt = p->resolvedDeclType;
-            // fix #6158: a LOCALLY declared interface's parameter carries
-            // only its AST type, so a non-parameter type beside the `T` one
-            // (`Put(x: bool)`, `F(x: Animal, y: T)`) read as null here and
-            // the overload naming it could never be the witness.
-            if (!rt && p->declType) rt = ctx_.resolvedType(*p->declType);
-            if (rt && rt->kind == sema::TypeRef::Kind::Named &&
-                !rt->declaration && rt->genericArgs.empty()) {
-                head = rt->headName();
-                nullable = rt->nullable;
-            } else if (!rt && p->declType &&
-                       p->declType->kind == ast::TypeKind::Named &&
-                       p->declType->genericArgs.empty() && p->declType->name &&
-                       p->declType->name->parts.size() == 1) {
-                head = p->declType->name->parts[0];
-                nullable = p->declType->nullable;
-            }
-            if (!head.empty()) {
-                auto it = subst.find(head);
-                if (it == subst.end() || !it->second) return rt;
-                if (nullable && !it->second->nullable) {
-                    auto nn = std::make_unique<sema::TypeRef>(*it->second);
-                    nn->nullable = true;
-                    const sema::TypeRef* r = nn.get();
-                    descArena_.push_back(std::move(nn));
-                    return r;
-                }
-                return it->second;
-            }
-            return rt ? substituteTypeRefLocal(rt, subst) : nullptr;
-        };
-        // fix #6158 (§11.2 / §22.6, v0.338): two declaration-less Named
-        // types are the same type only under the same name — a built-in
-        // class (`Exception` beside `ArgumentException`) or a type parameter
-        // — where `methodSigTypeRefEqual` alone calls any two equal. And the
-        // EXACT witness is looked for before the `T` -> `T?` widening one:
-        // with `F(x: T?)` declared before `F(x: T)` in the class, a single
-        // pass handed the interface's `F(x: T)` slot to the widened overload.
-        auto sameTy = [](const sema::TypeRef* ct, const sema::TypeRef* it) {
-            if (ct->kind == sema::TypeRef::Kind::Named &&
-                it->kind == sema::TypeRef::Kind::Named && !ct->declaration &&
-                !it->declaration && ct->headName() != it->headName())
-                return false;
-            // fix #6228 (§11.2, v0.338): exact, as #6171's witness test —
-            // `Array<string>` is not `Array<int>`'s witness.
-            return methodSigTypeRefEqual(ct, it, true);
-        };
-        for (int widen = 0; widen < 2; ++widen) {
-            for (const sema::TypeSymbol* t = cls; t; t = baseClassOf(t)) {
-                for (sema::Symbol* m : t->members) {
-                    auto* ms = dynamic_cast<sema::MethodSymbol*>(m);
-                    if (!ms || isStaticMethod(ms) ||
-                        ms->name != iface->name || !methodFns_.count(ms) ||
-                        ms->params.size() != iface->params.size())
-                        continue;
-                    bool match = true;
-                    for (std::size_t i = 0; match && i < ms->params.size();
-                         ++i) {
-                        auto* cp = dynamic_cast<const sema::ParameterSymbol*>(
-                            ms->params[i]);
-                        auto* ip = dynamic_cast<const sema::ParameterSymbol*>(
-                            iface->params[i]);
-                        const sema::TypeRef* ct =
-                            cp ? cp->resolvedDeclType : nullptr;
-                        if (!ct && cp && cp->declType)
-                            ct = ctx_.resolvedType(*cp->declType);
-                        if (ct && classSubst)
-                            ct = substituteTypeRefLocal(ct, *classSubst);
-                        const sema::TypeRef* it =
-                            ip ? ifaceParamTy(ip) : nullptr;
-                        if (!ct || !it) { match = false; break; }
-                        if (sameTy(ct, it)) continue;
-                        // §11.2: an implementation may widen `T` to `T?`.
-                        if (widen && ct->nullable && !it->nullable) {
-                            sema::TypeRef stripped = *ct;
-                            stripped.nullable = false;
-                            if (sameTy(&stripped, it)) continue;
-                        }
-                        match = false;
-                    }
-                    if (match) {
-                        // fix #10705 (§12.1 / §11.2, v0.361): the
-                        // superseded-candidate skip `findInterfaceImpl`
-                        // applies is DELIBERATELY NOT applied here: this
-                        // matcher reads a GENERIC interface's member at a
-                        // concrete instantiation, and the widened witness it
-                        // would pick needs the itable nullability-widening
-                        // thunk (`ensureNullableWideningThunk`) — whose
-                        // interface-side ABI is the ERASED type parameter, so
-                        // the thunk it emits is malformed for a generic
-                        // interface whose argument is a NON-nullable value
-                        // type (`IG<long>` with `M(x: long?)`: the erased `T`
-                        // lowers to the placeholder, not to `long`). That
-                        // malformed-IR crash is PRE-EXISTING and reachable on
-                        // the base without any override (a class that declares
-                        // the widened member itself), so this path keeps the
-                        // base's declaration as the witness until the thunk's
-                        // generic erasure is fixed.
-                        return ms;
-                    }
-                }
-            }
-        }
-        return nullptr;
-    }
 
-    // fix #6075 (§12.1 / §14.1 / §22.6, v0.338): the witness predicate of
-    // findInterfaceImpl read through substitution. A bare type parameter on
-    // either side is followed through its frames first (the interface's `T`
-    // through the arguments the implementing chain gives it, a candidate's own
-    // `T` through its ancestor chain), and generic arguments are compared
-    // recursively, so `IG<T>.Foo(x: T)` meets `D.Foo(x: int)` for `D: G<int>`
-    // and does NOT meet an unrelated `Foo(x: int)` overload of `C<T>: IG<T>`.
-    // `widen` admits a nullable candidate parameter against a non-null one
-    // (§11.2, top level only). A leaf compares under the #6171 exact mode.
-    static bool witnessParamEqualUnder(const sema::TypeRef* c,
-                                       const SlotSubst* cs, std::size_t cf,
-                                       const sema::TypeRef* i,
-                                       const SlotSubst* is, std::size_t ifr,
-                                       bool widen) {
-        if (!c || !i) return c == i;
-        bool cn = c->nullable, in = i->nullable;
-        SlotResolved cr = resolveSlotParam(c, cs, cf);
-        SlotResolved ir = resolveSlotParam(i, is, ifr);
-        if (!cr.type || !ir.type) return false;
-        cn = cn || cr.type->nullable;
-        in = in || ir.type->nullable;
-        if (cn != in && !(widen && cn && !in)) return false;
-        if (cr.type->kind == sema::TypeRef::Kind::Named &&
-            ir.type->kind == sema::TypeRef::Kind::Named &&
-            !cr.type->genericArgs.empty() &&
-            cr.type->genericArgs.size() == ir.type->genericArgs.size()) {
-            if (!cr.type->declaration && !ir.type->declaration) {
-                if (cr.type->headName() != ir.type->headName()) return false;
-            } else if (cr.type->declaration != ir.type->declaration) {
-                return false;
-            }
-            for (std::size_t k = 0; k < cr.type->genericArgs.size(); ++k)
-                if (!witnessParamEqualUnder(cr.type->genericArgs[k], cs,
-                                            cr.frame, ir.type->genericArgs[k],
-                                            is, ir.frame, false))
-                    return false;
-            return true;
-        }
-        if (cr.type->kind == sema::TypeRef::Kind::Function &&
-            ir.type->kind == sema::TypeRef::Kind::Function) {
-            if (cr.type->funcParams.size() != ir.type->funcParams.size() ||
-                cr.type->funcReturnOwned != ir.type->funcReturnOwned)
-                return false;
-            for (std::size_t k = 0; k < cr.type->funcParams.size(); ++k)
-                if (cr.type->funcParams[k].modifier !=
-                        ir.type->funcParams[k].modifier ||
-                    !witnessParamEqualUnder(cr.type->funcParams[k].type, cs,
-                                            cr.frame,
-                                            ir.type->funcParams[k].type, is,
-                                            ir.frame, false))
-                    return false;
-            return witnessParamEqualUnder(cr.type->funcReturn, cs, cr.frame,
-                                          ir.type->funcReturn, is, ir.frame,
-                                          false);
-        }
-        sema::TypeRef a = *cr.type, b = *ir.type;
-        a.nullable = false;
-        b.nullable = false;
-        return methodSigTypeRefEqual(&a, &b, true);
-    }
-    // fix #5113 (§22.6 / §14.2 / §12, v0.307): structural TypeRef equality for
-    // method-signature matching in `findMethodBySignature`. Same KIND + same
-    // nullability; for Named types, same declaration pointer OR (for type
-    // parameters, where declaration is null) consider them equivalent at the
-    // SAME method-param position (a method's own `<T>` referenced by position
-    // is the same kind of thing on every override). Concrete types still
-    // recurse on genericArgs. Unit and Error kinds compare equal.
-    // `exact` (fix #6171, §11.2 / §22.6 stage 4): the witness predicate for
-    // findInterfaceImpl. Two declaration-less Named refs (a built-in or a type
-    // parameter) are equal only when their head names match, and Function /
-    // InlineArray types are compared structurally instead of never matching.
-    static bool methodSigTypeRefEqual(const sema::TypeRef* a,
-                                      const sema::TypeRef* b,
-                                      bool exact = false) {
-        if (a == b) return true;
-        if (!a || !b) return false;
-        if (a->kind != b->kind) return false;
-        if (a->nullable != b->nullable) return false;
-        switch (a->kind) {
-            case sema::TypeRef::Kind::Primitive:
-                return a->primitive == b->primitive;
-            case sema::TypeRef::Kind::Named: {
-                // Both are type-parameter references (no declaration): treat
-                // as equivalent. The candidate is in the same method-param
-                // position, so its own `<T>` (or `<U>`) is the same "kind of
-                // thing" — comparing the *name* would be wrong because the
-                // override redeclares the type param under its own scope.
-                if (!a->declaration && !b->declaration && !exact) return true;
-                if (!a->declaration && !b->declaration &&
-                    a->headName() != b->headName())
-                    return false;
-                if ((a->declaration == nullptr) != (b->declaration == nullptr))
-                    return false;
-                if (a->declaration && a->declaration != b->declaration)
-                    return false;
-                if (a->genericArgs.size() != b->genericArgs.size()) return false;
-                for (size_t i = 0; i < a->genericArgs.size(); ++i) {
-                    if (!methodSigTypeRefEqual(a->genericArgs[i],
-                                               b->genericArgs[i], exact))
-                        return false;
-                }
-                return true;
-            }
-            case sema::TypeRef::Kind::Unit:
-            case sema::TypeRef::Kind::Error:
-                return true;
-            case sema::TypeRef::Kind::InlineArray:
-                if (!exact) return false;  // not part of #5113 repro shapes
-                if (a->arrayOwned != b->arrayOwned) return false;
-                if (a->arraySizeValue >= 0 && b->arraySizeValue >= 0 &&
-                    a->arraySizeValue != b->arraySizeValue)
-                    return false;
-                return methodSigTypeRefEqual(a->arrayElement, b->arrayElement,
-                                             true);
-            case sema::TypeRef::Kind::Function:
-                if (!exact) return false;  // not part of #5113 repro shapes
-                if (a->funcParams.size() != b->funcParams.size() ||
-                    a->funcReturnOwned != b->funcReturnOwned)
-                    return false;
-                for (size_t i = 0; i < a->funcParams.size(); ++i)
-                    if (a->funcParams[i].modifier != b->funcParams[i].modifier ||
-                        !methodSigTypeRefEqual(a->funcParams[i].type,
-                                               b->funcParams[i].type, true))
-                        return false;
-                return methodSigTypeRefEqual(a->funcReturn, b->funcReturn, true);
-        }
-        return false;
-    }
 
-    // fix #5113 (§22.6 / §14.2 / §12, v0.307): compare two methods' parameter
-    // lists. When the param type is a method-level generic parameter (a
-    // Named AST whose single-part name matches one of the OWNING METHOD's
-    // genericParams), the override redeclares `<T>` under its own scope, so
-    // the AST pointers differ but the references are equivalent.
-    bool methodSigParamsMatch(const sema::MethodSymbol* a,
-                              const sema::MethodSymbol* b) const {
-        if (!a || !b) return false;
-        if (a->params.size() != b->params.size()) return false;
-        auto isOwnTypeParamRef = [](const sema::MethodSymbol* m,
-                                    const ast::Type* t) {
-            if (!t || t->kind != ast::TypeKind::Named) return false;
-            if (t->genericArgs.size() != 0) return false;
-            if (!t->name || t->name->parts.size() != 1) return false;
-            std::string_view nm = t->name->parts[0];
-            for (const auto* gp : m->genericParams)
-                if (gp && gp->name == nm) return true;
-            return false;
-        };
-        for (size_t i = 0; i < a->params.size(); ++i) {
-            const auto* pa = dynamic_cast<const sema::ParameterSymbol*>(a->params[i]);
-            const auto* pb = dynamic_cast<const sema::ParameterSymbol*>(b->params[i]);
-            if (!pa || !pb) return false;
-            const sema::TypeRef* ta = pa->resolvedDeclType;
-            const sema::TypeRef* tb = pb->resolvedDeclType;
-            // fix #5124 (§11 override semantics / §2.8.3 rule 4, v0.313): a
-            // LOCAL formal may carry only its AST type (resolved through the
-            // side table) while an IMPORTED one carries only the wire-built
-            // `resolvedDeclType`. Comparing the two needs both as TypeRefs;
-            // before, the mixed pair fell to the AST-only fallback, failed,
-            // and an importer's override of an imported virtual generic
-            // method was not recognised as one (MEASURED: its base-typed
-            // receiver ran the base body, 127 where the twin gives 37).
-            // Only the MIXED pair is resolved; two AST-only formals keep the
-            // #5113 T40 structural fallback below unchanged.
-            if (!ta && tb && pa->declType) ta = ctx_.resolvedType(*pa->declType);
-            else if (ta && !tb && pb->declType)
-                tb = ctx_.resolvedType(*pb->declType);
-            if (ta && tb) {
-                if (!methodSigTypeRefEqual(ta, tb)) return false;
-                continue;
-            }
-            // Fall back to the AST `ast::Type*`. An override's parameter AST is
-            // freshly allocated even when its source text matches the base's
-            // (fix #5113 T40, spec §22.6 / §14.2, v0.307), so pointer equality
-            // alone misses same-text overrides; compare structurally.
-            if (pa->declType && pb->declType) {
-                if (astTypesEqualForSig(pa->declType, pb->declType)) continue;
-                // fix #6228 (§14.2 / §22.6, v0.338): an own type parameter
-                // nested in a type argument (`S<V>(x: Array<V>)` against an
-                // interface's `S<U>(x: Array<U>)`) is the same kind of thing
-                // at the same position as a top-level one, so the walk
-                // recurses; before, only a top-level own `<T>` matched and
-                // the nested pair fell to the arity pick.
-                auto sameOwnShape = [&](auto& self, const ast::Type* x,
-                                        const ast::Type* y) -> bool {
-                    if (!x || !y) return false;
-                    if (isOwnTypeParamRef(a, x) && isOwnTypeParamRef(b, y))
-                        return true;
-                    // fix #6228 (§22.6 / §14.2, v0.338): a function-typed
-                    // formal's parameters and return are walked the same way,
-                    // so `(V) -> int` of `T<V>` meets `(U) -> int` of an
-                    // interface's `T<U>` position for position.
-                    if (x->kind == ast::TypeKind::Function &&
-                        y->kind == ast::TypeKind::Function) {
-                        if (x->nullable != y->nullable ||
-                            x->funcReturnOwned != y->funcReturnOwned ||
-                            x->funcParams.size() != y->funcParams.size())
-                            return false;
-                        for (size_t k = 0; k < x->funcParams.size(); ++k) {
-                            if (x->funcParams[k].modifier !=
-                                    y->funcParams[k].modifier ||
-                                !self(self, x->funcParams[k].type.get(),
-                                      y->funcParams[k].type.get()))
-                                return false;
-                        }
-                        return (!x->funcReturn && !y->funcReturn) ||
-                               self(self, x->funcReturn.get(),
-                                    y->funcReturn.get());
-                    }
-                    if (x->kind != ast::TypeKind::Named ||
-                        y->kind != ast::TypeKind::Named ||
-                        x->nullable != y->nullable || !x->name || !y->name ||
-                        x->name->parts.size() != y->name->parts.size() ||
-                        x->genericArgs.size() != y->genericArgs.size())
-                        return false;
-                    for (size_t k = 0; k < x->name->parts.size(); ++k)
-                        if (x->name->parts[k] != y->name->parts[k]) return false;
-                    for (size_t k = 0; k < x->genericArgs.size(); ++k)
-                        if (!self(self, x->genericArgs[k].get(),
-                                  y->genericArgs[k].get()))
-                            return false;
-                    return true;
-                };
-                if (sameOwnShape(sameOwnShape, pa->declType, pb->declType))
-                    continue;
-                return false;
-            }
-            return false;
-        }
-        return true;
-    }
 
-    // fix #5113 T40 (spec §22.6 / §14.2, v0.307): structural equality on the
-    // raw `ast::Type*` for the no-resolvedDeclType fallback. Two declarations
-    // of the same-named type (a base and its override, a class in two modules)
-    // produce DIFFERENT AST nodes but represent the same shape — comparing
-    // pointers rejects identical signatures and breaks the dispatch.
-    static bool astTypesEqualForSig(const ast::Type* a, const ast::Type* b) {
-        if (a == b) return true;
-        if (!a || !b) return false;
-        if (a->kind != b->kind) return false;
-        if (a->nullable != b->nullable) return false;
-        if (a->kind == ast::TypeKind::Named) {
-            const auto* an = a->name.get();
-            const auto* bn = b->name.get();
-            if (!an || !bn) return an == bn;
-            if (an->parts.size() != bn->parts.size()) return false;
-            for (size_t k = 0; k < an->parts.size(); ++k)
-                if (an->parts[k] != bn->parts[k]) return false;
-            if (a->genericArgs.size() != b->genericArgs.size()) return false;
-            for (size_t k = 0; k < a->genericArgs.size(); ++k)
-                if (!astTypesEqualForSig(a->genericArgs[k].get(),
-                                         b->genericArgs[k].get()))
-                    return false;
-            return true;
-        }
-        // Unit / InlineArray / Function: not part of the #5113 T40 path.
-        return false;
-    }
 
-    // fix #5113 (§22.6 / §14.2 / §12, v0.307): the most-derived OVERLOAD of
-    // `ms` reachable from class `c`. Match by signature (same name + same
-    // generic-param count + same param arity + same param types), not by
-    // name alone. Scoped to `emitVirtualGenericDispatch`; the other two
-    // `findMethodByName` call sites in LlvmBackend_Calls2.cpp (8319, 11423)
-    // are pre-narrowed to single-overload shapes and are not changed.
-    // `viaWidening` (fix #10784): set when the result was matched only
-    // through §12.1's `T`-to-`T?` widening.
-    sema::MethodSymbol* findMethodBySignature(const sema::TypeSymbol* cls,
-                                              const sema::MethodSymbol* ms,
-                                              bool* viaWidening = nullptr)
-                                              const {
-        if (viaWidening) *viaWidening = false;
-        if (!cls || !ms) return nullptr;
-        // fix #6298 (§12.1, v0.338): a generic-method override of a GENERIC
-        // base's virtual (`C: B<int>` overriding `Q<U>(e: U, t: T)` as
-        // `Q<V>(e: V, t: int)`) differs from the base only by the base's
-        // type argument, so the unsubstituted comparison never matched it and
-        // the walk reached the base's own method, an exact self-match: the
-        // base body ran for a derived receiver. Both sides are read through
-        // the chain substitution into `cls`'s scope (the one #6075 builds for
-        // findInterfaceImpl), and an own type parameter matches by position.
-        const std::vector<SlotChainLevel> levels = slotChainLevels(cls);
-        const SlotSubst* msSubst = nullptr;
-        for (const SlotChainLevel& lv : levels)
-            if (lv.type == ms->parent) { msSubst = &lv.subst; break; }
-        // fix #6301 (§12.1 / §11.2, v0.338): an INTERFACE method is read
-        // through the level that names the interface (`B<T> : I<T>`): the
-        // interface's own frame (its parameters -> the arguments written in
-        // that level's scope), then that level's chain frames.
-        SlotSubst ifaceSubst;
-        // Only for a NON-generic `cls`: a generic implementer's per-
-        // instantiation descriptors are not enumerated by the interface
-        // dispatch (#1843), so it keeps the unsubstituted comparison (see
-        // the issue filed with #6301).
-        if (!msSubst && ms->parent && cls->genericParams.empty() &&
-            ms->parent->kind == ast::TypeDeclKind::Interface) {
-            const std::vector<std::string_view> names =
-                sema::genericParamNames(ms->parent);
-            for (const SlotChainLevel& lv : levels) {
-                const sema::TypeRef* ref = baseTypeRefOf(lv.type, ms->parent);
-                if (!ref || ref->genericArgs.size() != names.size()) continue;
-                SlotSubst::Frame f;
-                f.names = names;
-                for (const sema::TypeRef* a : ref->genericArgs)
-                    f.args.push_back(a);
-                ifaceSubst.frames.push_back(std::move(f));
-                for (const SlotSubst::Frame& fr : lv.subst.frames)
-                    ifaceSubst.frames.push_back(fr);
-                msSubst = &ifaceSubst;
-                break;
-            }
-        }
-        sema::MethodSymbol* nameOnly = nullptr;
-        for (const sema::TypeSymbol* t = cls; t;) {
-            const SlotSubst* candSubst = nullptr;
-            for (const SlotChainLevel& lv : levels)
-                if (lv.type == t) { candSubst = &lv.subst; break; }
-            for (sema::Symbol* m : t->members) {
-                auto* cand = dynamic_cast<sema::MethodSymbol*>(m);
-                if (!cand || isStaticMethod(cand) || cand->name != ms->name)
-                    continue;
-                if (cand->genericParams.size() != ms->genericParams.size())
-                    continue;
-                if (!methodFns_.count(cand)) continue;
-                if (methodSigParamsMatch(cand, ms)) return cand;
-                if (msSubst && candSubst && cand != ms &&
-                    methodSigParamsMatchUnder(cand, candSubst, ms, msSubst))
-                    return cand;
-                // fix #10784 (§12.1, v0.363): "an override may declare a
-                // parameter as `T?` where the overridden member declares
-                // `T`", and "an inherited override and the member it
-                // overrides being one". A WIDENED override matches `ms`
-                // through neither comparison above (both demand equal
-                // nullability), so the walk went on up the chain and reached
-                // `ms` itself, an exact self-match: the base body ran for a
-                // derived receiver. This was latent until narrow #10763 sent
-                // EVERY virtual call of a generic class through this dispatch
-                // (before, only a class whose instance layout moves came here;
-                // the rest used the vtable slot, which holds the override).
-                // `overrideTargetsMember` is #10705's §12.1 authority: it
-                // collapses the chain into members, applies "it overrides the
-                // exact one alone", and otherwise takes the nearest member the
-                // override matches through the widening, so a widened override
-                // beside an exact base twin still leaves that twin's slot alone.
-                if (cand != ms && overrideTargetsMember(levels, cand, ms)) {
-                    if (viaWidening) *viaWidening = true;
-                    return cand;
-                }
-                if (!nameOnly) nameOnly = cand;
-            }
-            t = baseClassOf(t);
-        }
-        return nameOnly;
-    }
 
-    // fix #6298 (§12.1, v0.338): `methodSigParamsMatch` read through the
-    // chain substitutions (see findMethodBySignature). A bare reference to the
-    // method's OWN type parameter (checked before any substitution, so a
-    // class parameter of the same name does not shadow it) matches the other
-    // side's own parameter at the same position; everything else is followed
-    // through its frames and compared structurally.
-    bool methodSigParamsMatchUnder(const sema::MethodSymbol* a,
-                                   const SlotSubst* as,
-                                   const sema::MethodSymbol* b,
-                                   const SlotSubst* bs) const {
-        if (a->params.size() != b->params.size()) return false;
-        auto ownIndex = [](const sema::MethodSymbol* m,
-                           const sema::TypeRef* tr) -> int {
-            std::string_view nm = slotBareParamName(tr);
-            if (nm.empty()) return -1;
-            for (std::size_t i = 0; i < m->genericParams.size(); ++i)
-                if (m->genericParams[i] && m->genericParams[i]->name == nm)
-                    return static_cast<int>(i);
-            return -1;
-        };
-        auto paramTy = [&](const sema::Symbol* p) -> const sema::TypeRef* {
-            auto* ps = dynamic_cast<const sema::ParameterSymbol*>(p);
-            if (!ps) return nullptr;
-            const sema::TypeRef* t = ps->resolvedDeclType;
-            if (!t && ps->declType) t = ctx_.resolvedType(*ps->declType);
-            return t;
-        };
-        auto eq = [&](auto& self, const sema::TypeRef* x, std::size_t xf,
-                      const sema::TypeRef* y, std::size_t yf) -> bool {
-            if (!x || !y) return false;
-            int xo = xf == 0 ? ownIndex(a, x) : -1;
-            int yo = yf == 0 ? ownIndex(b, y) : -1;
-            if (xo >= 0 || yo >= 0)
-                return xo == yo && x->nullable == y->nullable;
-            SlotResolved xr = resolveSlotParam(x, as, xf);
-            SlotResolved yr = resolveSlotParam(y, bs, yf);
-            const sema::TypeRef* rx = xr.type;
-            const sema::TypeRef* ry = yr.type;
-            if (!rx || !ry || rx->kind != ry->kind ||
-                (x->nullable || rx->nullable) != (y->nullable || ry->nullable))
-                return false;
-            if (rx->kind == sema::TypeRef::Kind::Named) {
-                if (rx->declaration != ry->declaration) return false;
-                if (!rx->declaration && rx->headName() != ry->headName())
-                    return false;
-                if (rx->genericArgs.size() != ry->genericArgs.size())
-                    return false;
-                for (std::size_t k = 0; k < rx->genericArgs.size(); ++k)
-                    if (!self(self, rx->genericArgs[k], xr.frame,
-                              ry->genericArgs[k], yr.frame))
-                        return false;
-                return true;
-            }
-            // fix #6301 (§12.1, v0.338): a function / inline-array type is
-            // compared structurally THROUGH the frames, so a class parameter
-            // inside it (`(T) -> U`) is read as its argument.
-            if (rx->kind == sema::TypeRef::Kind::Function) {
-                if (rx->funcParams.size() != ry->funcParams.size() ||
-                    rx->funcReturnOwned != ry->funcReturnOwned)
-                    return false;
-                for (std::size_t k = 0; k < rx->funcParams.size(); ++k)
-                    if (rx->funcParams[k].modifier !=
-                            ry->funcParams[k].modifier ||
-                        !self(self, rx->funcParams[k].type, xr.frame,
-                              ry->funcParams[k].type, yr.frame))
-                        return false;
-                if (!rx->funcReturn && !ry->funcReturn) return true;
-                return self(self, rx->funcReturn, xr.frame, ry->funcReturn,
-                            yr.frame);
-            }
-            if (rx->kind == sema::TypeRef::Kind::InlineArray) {
-                if (rx->arrayOwned != ry->arrayOwned) return false;
-                if (rx->arraySizeValue >= 0 && ry->arraySizeValue >= 0 &&
-                    rx->arraySizeValue != ry->arraySizeValue)
-                    return false;
-                return self(self, rx->arrayElement, xr.frame, ry->arrayElement,
-                            yr.frame);
-            }
-            sema::TypeRef nx = *rx, ny = *ry;
-            nx.nullable = ny.nullable = false;
-            return methodSigTypeRefEqual(&nx, &ny, true);
-        };
-        for (std::size_t i = 0; i < a->params.size(); ++i)
-            if (!eq(eq, paramTy(a->params[i]), 0, paramTy(b->params[i]), 0))
-                return false;
-        return true;
-    }
 
     // fix #2768 (stdlib §4.4 / §2.8, spec §14.2, v0.240): the `CompareTo` that
     // `Array<T>.Sort()` / `.Sorted()` must dispatch to when T is an INTERFACE,
@@ -14605,7 +13191,7 @@ private:
         // itable slot.
         for (sema::Symbol* m : icmpSym->members) {
             auto* ms = dynamic_cast<sema::MethodSymbol*>(m);
-            if (ms && !isStaticMethod(ms) && ms->name == "CompareTo" &&
+            if (ms && !symbol_queries::isStaticMethod(ms) && ms->name == "CompareTo" &&
                 ms->params.size() == 1)
                 return ms;
         }
@@ -14651,45 +13237,7 @@ private:
     // stdlib §4.4 constraint, and the dispatch performed is the ordinary one
     // every other interface call already uses.
     llvm::Function* ensureIfaceCmpThunk(const sema::TypeSymbol* elemIface,
-                                        sema::MethodSymbol* cmpMs) {
-        if (!elemIface || !cmpMs) return nullptr;
-        auto descIt = descArray_.find(cmpMs->parent);
-        auto idxIt = ifaceMethodIndex_.find(cmpMs);
-        if (descIt == descArray_.end() || idxIt == ifaceMethodIndex_.end())
-            return nullptr;
-        std::string thunkName =
-            std::string("bz$ifacecmp$") + mangledTypeName(elemIface);
-        if (llvm::Function* existing = module_->getFunction(thunkName))
-            return existing;
-        auto* thunkTy =
-            llvm::FunctionType::get(i32(), {ptrTy(), ptrTy()}, false);
-        auto* fn = llvm::Function::Create(
-            thunkTy, llvm::Function::InternalLinkage, thunkName, module_.get());
-        auto* bb = llvm::BasicBlock::Create(llvm_, "entry", fn);
-        llvm::IRBuilder<> tb(bb);
-        // Each argument is a ptr* — a pointer to the element slot in the array
-        // buffer (the bz_array_sort comparator ABI the other thunks use).
-        llvm::Value* aPtr = tb.CreateLoad(ptrTy(), &*fn->arg_begin());
-        llvm::Value* bPtr =
-            tb.CreateLoad(ptrTy(), &*std::next(fn->arg_begin()));
-        // §13 itable dispatch: vptr = a[0]; itmap = vptr[1];
-        // itab = bz_itable_lookup(itmap, td$I); fnPtr = itab[k].
-        llvm::Value* vptr = tb.CreateLoad(ptrTy(), aPtr);
-        llvm::Value* itmap = tb.CreateLoad(
-            ptrTy(), tb.CreateGEP(ptrTy(), vptr, {tb.getInt32(1)}));
-        auto* lookupFn =
-            declareC("bz_itable_lookup", ptrTy(), {ptrTy(), ptrTy()});
-        llvm::Value* itab = tb.CreateCall(
-            llvm::FunctionType::get(ptrTy(), {ptrTy(), ptrTy()}, false),
-            lookupFn, {itmap, descIt->second}, "itab");
-        llvm::Value* fnPtr = tb.CreateLoad(
-            ptrTy(),
-            tb.CreateGEP(ptrTy(), itab, {tb.getInt32(idxIt->second)}), "ifn");
-        auto* cmpToTy =
-            llvm::FunctionType::get(i32(), {ptrTy(), ptrTy()}, false);
-        tb.CreateRet(tb.CreateCall(cmpToTy, fnPtr, {aPtr, bPtr}));
-        return fn;
-    }
+                                        sema::MethodSymbol* cmpMs);
 
     // #481 / §13 / §23: the (non-static, non-indexer) PropertySymbol named
     // `name` declared on `cls` or an inherited base — the concrete property an
@@ -14707,7 +13255,7 @@ private:
                     if (mod == "static") { isStatic = true; break; }
                 if (!isStatic) return ps;
             }
-            t = baseClassOf(t);
+            t = symbol_queries::baseClassOf(t);
         }
         return nullptr;
     }
@@ -15164,7 +13712,7 @@ private:
                 if (!indexerCandidateWireable(ps)) continue;  // keep searching up
                 return ps;
             }
-            t = baseClassOf(t);
+            t = symbol_queries::baseClassOf(t);
         }
         return nullptr;
     }
@@ -15186,7 +13734,7 @@ private:
                     if (mod == "static") { isStatic = true; break; }
                 if (!isStatic) return fs;
             }
-            t = baseClassOf(t);
+            t = symbol_queries::baseClassOf(t);
         }
         return nullptr;
     }
@@ -15209,7 +13757,7 @@ private:
                     fieldIndex_.count(es))
                     return es;
             }
-            t = baseClassOf(t);
+            t = symbol_queries::baseClassOf(t);
         }
         return nullptr;
     }
@@ -15344,6 +13892,10 @@ private:
         const sema::PropertySymbol* impl, llvm::Function* fn,
         bool allowNullableResult = false);
 
+    // CG17/CG19: build each class's vtable global, laid out as
+    //   [0] type descriptor, [1] Dispose, [2+] virtual-method slots.
+    // Also builds a runtime type descriptor for every class and interface
+    // (CG19). Runs after declareFunctions so the function pointers exist.
     void declareVtables();
 
     // CG19: `ts` and all its transitive base types (classes + interfaces),
@@ -18983,10 +17535,10 @@ private:
     // `new` site (specializedVtableFor patches vtable slot 0) and the type-test
     // site (perInstDescriptorForTarget) both resolve to this same global.
     std::unordered_map<std::string, llvm::GlobalVariable*> instanceDesc_;
-    // Arena of substituted TypeRefs synthesized while building a base chain
-    // (`Ok<T>: Result<T>` at Ok<int> needs a Result<int> TypeRef); owned by the
-    // Emitter so they outlive descriptor construction.
-    std::vector<std::unique_ptr<sema::TypeRef>> descArena_;
+    // Applies type arguments, and owns the TypeRefs that makes, so they outlive
+    // descriptor construction. `witnesses_` borrows it: declare it first.
+    std::unique_ptr<TypeInstantiator> types_;
+    std::unique_ptr<WitnessResolver> witnesses_;
     // Per-monomorphization vtable, keyed by the instance descriptor global so a
     // generic instantiation whose only per-instantiation need is its descriptor
     // (slot 0) still gets a distinct vtable. Finer than the layout key above
@@ -19019,54 +17571,7 @@ private:
     // Called at the four type-test surfaces only, NEVER at a new/box-mint site.
     bool rejectCollapsedTypeTestTarget(const sema::TypeRef* rt, SourceLocation loc,
                                        bool targetFromTypeVar = false);
-    // #1843: substitute `map` (param-name → concrete TypeRef) through `t`,
-    // allocating into descArena_ where substitution changes structure.
-    const sema::TypeRef* substituteTypeRefLocal(
-        const sema::TypeRef* t,
-        const std::unordered_map<std::string_view, const sema::TypeRef*>& map);
-    // #1843: a structural, pointer-based cache key + a readable LLVM global-name
-    // fragment for a constructed generic type. The key disambiguates distinct
-    // declarations that share a name; the name is only cosmetic (LLVM
-    // uniquifies). Both recurse through the argument list.
-    std::string descIdentityKey(const sema::TypeSymbol* ts,
-                                const std::vector<const sema::TypeRef*>& args);
-    // #1947: the structural, RECURSIVE identity key of a single (concrete)
-    // constructed type — the per-argument counterpart of descIdentityKey. Encodes
-    // the top-level declaration AND every nested type argument, so a self-nested
-    // instantiation (`Wrap<int>` vs `Wrap<Wrap<int>>`) yields DISTINCT keys. Used
-    // by buildSpecializedMethodFn's monomorphization cache, where the old
-    // per-declaration `typeRefIdentityToken` collapsed them onto one specialized
-    // body (first-seen-wins mis-dispatch). Delegates to appendDescKey.
-    std::string typeRefIdentityKey(const sema::TypeRef* t);
     std::string descReadableMangle(const sema::TypeRef* t);
-    // #1843: are all of `args` concrete (fully-resolved) types — i.e. carry a
-    // real identity token, not an unbound generic parameter placeholder?
-    bool descArgsConcrete(const std::vector<const sema::TypeRef*>& args);
-    // fix #10561 (§11.1 / §11.2, v0.361): the ITAB-level concreteness
-    // predicate — the weaker one the PER-INSTANTIATION itab mechanism reads.
-    // A FUNCTION-typed argument names a STATIC type (`(string) -> int` and
-    // `(int) -> int` are two instantiations, each with its own witness
-    // overload), so it is concrete for the itab even though the runtime
-    // erases it for TYPE IDENTITY (§12.7) and `descTypeArgConcrete` refuses
-    // it. The rule: the argument must name no type PARAMETER — a bare
-    // declaration-less placeholder anywhere inside it (a function type's
-    // parameters and return type included) leaves the itab key ambiguous.
-    bool ifaceInstArgsConcrete(const std::vector<const sema::TypeRef*>& args);
-    // fix #10561 (§11.1 / §11.2, v0.361): the ITAB KEY of a generic
-    // interface's instantiation — the pointer `bz_itable_lookup_inst`
-    // compares. A DEDICATED global per (interface, instantiation): its
-    // ADDRESS is the identity (its contents are never read), it is
-    // LinkOnceODR under a deterministic name (so an importer and an exporter
-    // agree on one address — the device the `td$` descriptors and
-    // `asyncDisposableItabKey` use), and its NAME spells the
-    // instantiation's arguments STRUCTURALLY, so two function-typed
-    // arguments are two keys.
-    // fix #10833 (§11.1 / §11.2, §2.8.3 rule 3): the injective spelling of one
-    // type argument inside a linkonce_odr symbol name (box vtable, itab key).
-    static std::string typeIdentitySpelling(const sema::TypeRef* t);
-    std::string ifaceInstItabKeyName(
-        const sema::TypeSymbol* iface,
-        const std::vector<const sema::TypeRef*>& args);
     llvm::GlobalVariable* ifaceInstItabKey(
         const sema::TypeSymbol* iface,
         const std::vector<const sema::TypeRef*>& args);
@@ -19082,25 +17587,6 @@ private:
     // (boxVtableFor) and registered in allVtables_ (bz_obj_is_string).
     std::unordered_map<std::string, llvm::GlobalVariable*> specBoxVtable_;
     llvm::GlobalVariable* specializedBoxVtableFor(const sema::TypeRef* rt);
-    // #1939 leg 3 (§12.7/§31.2.1): every CONCRETE constructed generic ancestor
-    // instantiation of `ts` — (base symbol, transitively-substituted concrete
-    // args) pairs reached through baseTypeRefs. Used to enrich a SHARED
-    // descriptor chain with the per-instantiation base descriptors so a
-    // non-generic type deriving/implementing `K<string>` matches the precise
-    // `is K<string>` / catch-arm target. Mints nothing (usable for sizing).
-    std::vector<std::pair<const sema::TypeSymbol*,
-                          std::vector<const sema::TypeRef*>>>
-    collectConcreteGenericBaseInsts(
-        const sema::TypeSymbol* ts,
-        const std::unordered_map<std::string_view, const sema::TypeRef*>*
-            initialSubst = nullptr,
-        // fix #10561 (§11.1 / §11.2, v0.361): the ITAB path reads the
-        // instantiations with the ITAB-level predicate (a function-typed
-        // argument names an instantiation of its own), and dedups them with
-        // the itab key — the strict key collapses every function-typed
-        // argument onto one. Every other reader keeps the strict predicate
-        // and the strict key.
-        bool itabRelaxed = false);
 
     // fix #10523 (§14.1 / §28.9, v0.361): the cache key of the per-instantiation
     // BASE core disposer. `layout` is the substituted instance-storage TYPE
@@ -20853,30 +19339,6 @@ private:
         return it != genericSubstSemaTy_.end() ? it->second : nullptr;
     }
 
-    // per §14.2: a stable identity token for a resolved concrete type, used to
-    // make the generic-specialization cache key TYPE-AWARE. Two concrete types
-    // that erase to the same LLVM type (every class/interface erases to `ptr`)
-    // must still map to DIFFERENT tokens so their specializations don't collide.
-    //  * Named (class/interface/record/enum): the TypeSymbol* declaration — a
-    //    stable per-type pointer; nullable variants share a token (the LLVM type
-    //    is identical and class-typed bodies don't branch on a subst's
-    //    nullability).
-    //  * Primitive: a small tagged integer cast to a pointer, distinct from any
-    //    real heap pointer (low values are never valid TypeSymbol addresses).
-    //  * anything else (Unit/Function/InlineArray/Error or an unresolved param):
-    //    nullptr — these are already distinguished by the LLVM type vector that
-    //    sits alongside this token in the key.
-    static const void* typeRefIdentityToken(const sema::TypeRef* rt) {
-        if (!rt) return nullptr;
-        if (rt->kind == sema::TypeRef::Kind::Named && rt->declaration)
-            return static_cast<const void*>(rt->declaration);
-        if (rt->kind == sema::TypeRef::Kind::Primitive)
-            // Tag primitives into a tiny address range that cannot alias a real
-            // TypeSymbol*; +1 so PrimitiveType::None (0) is still non-null.
-            return reinterpret_cast<const void*>(
-                static_cast<std::uintptr_t>(rt->primitive) + 1);
-        return nullptr;
-    }
 
     // Saved state from `setupReceiverGenericSubst`: both the LLVM-type map
     // (`genericSubst_`) AND the sema-type map (`genericSubstSemaTy_`) must
@@ -26277,11 +24739,6 @@ private:
     // set `isThis`; else null.
     const ast::CallExpr* chainCallOf(const ast::Stmt& s, bool& isThis);
 
-    // CG16: the base class (baseTypes[0] when it is a class), else null.
-    // #2442 (v0.235): marked `const` (pure read of `t->baseTypes`, no
-    // Emitter state touched) so the const `findIndexer` below can call it to
-    // walk a class's base chain.
-    const sema::TypeSymbol* baseClassOf(const sema::TypeSymbol* t) const;
 
     // CG16: a non-static ctor of `cls` taking `n` parameters (excluding
     // `exclude`). Overload resolution is by arity only for now.
@@ -29870,7 +28327,7 @@ private:
             dynamic_cast<sema::MethodSymbol*>(ctx_.exprSymbol(ma)));
     }
     static bool isInterfaceInstanceMethod(sema::MethodSymbol* ms) {
-        return ms && !isStaticMethod(ms) && !isExtensionMethod(ms) &&
+        return ms && !symbol_queries::isStaticMethod(ms) && !isExtensionMethod(ms) &&
                ms->parent && ms->parent->kind == ast::TypeDeclKind::Interface;
     }
     // fix #6057: the env disposer of such a function object —
@@ -35483,34 +33940,7 @@ private:
             const sema::TypeRef* formalTy, const sema::TypeRef* argTy,
             const std::vector<ast::GenericParam>& genericParams,
             std::unordered_map<std::string_view, llvm::Type*>& subst,
-            std::unordered_map<std::string_view, const sema::TypeRef*>& semaTy) {
-        if (!formalTy || !argTy) return false;
-        if (formalTy->kind != sema::TypeRef::Kind::Named ||
-            formalTy->declaration ||
-            builtinTypeName(formalTy) != "IEnumerable")
-            return false;
-        if (formalTy->genericArgs.size() != 1 || !formalTy->genericArgs[0])
-            return false;
-        const sema::TypeRef* tel = formalTy->genericArgs[0];
-        if (!isBareTypeParamRef(tel)) return false;
-        std::string_view tn = tel->headName();
-        bool isParam = false;
-        for (const auto& gp : genericParams)
-            if (gp.name == tn) { isParam = true; break; }
-        if (!isParam) return false;
-        if (subst.count(tn)) return false;
-        if (!isRangeType(argTy)) return false;
-        if (argTy->genericArgs.size() != 1 || !argTy->genericArgs[0])
-            return false;
-        // The element is written in the CALLER's scope: resolve it there,
-        // exactly as the argument-driven inference resolves its argument.
-        const sema::TypeRef* elem = substituteTypeRefLocal(
-            argTy->genericArgs[0], genericSubstSemaTy_);
-        if (!elem) return false;
-        subst[tn] = lowerTypeRef(elem);
-        semaTy[tn] = elem;
-        return true;
-    }
+            std::unordered_map<std::string_view, const sema::TypeRef*>& semaTy);
 
     // fix #5300 / #5301: the bare-type-parameter-RETURN predicate is the free
     // `methodReturnsBareTypeParam(ctx, ms)` above (it must also be readable from
@@ -35821,7 +34251,7 @@ private:
     // concrete instantiation of a generic class. `methodFns_[ms]` holds the
     // UNSPECIALIZED TEMPLATE, whose `T`-typed fields sit at the i32-placeholder
     // offsets — calling it from the comparator thunk compared the wrong bytes.
-    // `instArgs` are the caller's `substituteTypeRefLocal`-composed type
+    // `instArgs` are the caller's `TypeInstantiator::substitute`-composed type
     // arguments, the same values that keyed the thunk. Null when the shape is
     // not one the thunk's `i32 (ptr, ptr)` ABI can carry, and for an INHERITED
     // `CompareTo` (issue 3566 — `gpNames` are then the wrong parameter names);
@@ -37240,16 +35670,6 @@ private:
     llvm::Value* emitVirtualGenericDispatch(
         sema::MethodSymbol* ms, std::vector<llvm::Value*>& args,
         const std::vector<const sema::TypeRef*>* ifaceArgs = nullptr);
-    // fix #6307: the instantiations of interface `iface` that `t` implements
-    // through its base clauses (class chain and interface inheritance), each
-    // argument read through `m` (`t`'s own parameters -> their arguments).
-    // `unknown` is set when a base clause on the way records no arguments.
-    void collectIfaceInstantiations(
-        const sema::TypeSymbol* t,
-        const std::unordered_map<std::string_view, const sema::TypeRef*>& m,
-        const sema::TypeSymbol* iface,
-        std::vector<std::vector<const sema::TypeRef*>>& out, bool& unknown,
-        int depth = 0);
     // fix #10079 / #10457 / #10458 (§14.2 / §11.1 / §11.2, v0.361): a member
     // of a GENERIC INTERFACE called on a bare type-parameter receiver
     // (`e.Get(x)`, `where E: IGet<string>`) whose active substitution is
@@ -37290,25 +35710,6 @@ private:
     // the bound does not name `iface`.
     std::vector<const sema::TypeRef*> boundIfaceInstArgs10457(
         const sema::TypeRef* recvDeclared, const sema::TypeSymbol* iface);
-    // fix-forward #10112 (§14.2 / §11.2, v0.361): the §14.2 BOUND
-    // the sema read a call's member at (`sema::ifaceBound`), re-expressed at
-    // the member's DECLARING interface `iface`. A bound may name an interface
-    // that only INHERITS the member (`where E: IX<int>, IX<string>` with
-    // `interface IX<T>: IGet<T>` and `Get` declared in `IGet`), and the
-    // dispatch, the slot signature and the result are all read at `iface`'s
-    // instantiation — `IGet<string>` for the bound `IX<string>`. The bound's
-    // arguments are carried down the base clauses positionally (§11.2), never
-    // by name. Returns the bound itself when it already names `iface`, and
-    // null when the chain reaches `iface` at no instantiation or at two
-    // different ones.
-    const sema::TypeRef* ifaceBoundAtDeclaringIface10112(
-        const sema::TypeRef* bound, const sema::TypeSymbol* iface);
-    // fix-forward #10112 (§14.2 / §7.5 / §11.1 / §11.2, v0.361): the ONE
-    // selection both member-call spellings (`.` and `?.`) hand to the itable
-    // dispatch — the chosen bound at the member's declaring interface, when
-    // its arguments are concrete; null otherwise.
-    const sema::TypeRef* ifaceBoundForDispatch10112(
-        const ast::CallExpr& call, const sema::MethodSymbol* ms);
 
     // CG-generic: emit a method body inline with the current genericSubst_
     // active, binding `this` and the parameters to the actual arguments.

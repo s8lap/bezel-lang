@@ -1,5 +1,6 @@
 #include <llvm/ADT/ScopeExit.h>
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/TypeIdentity.hpp"
 
 #include <set>
 
@@ -1558,7 +1559,7 @@ void Emitter::emitAsyncMethod(sema::MethodSymbol* ms, llvm::Function* fn,
     // wiring (enumTypeOf): without it `int(this)` read an unsigned-backed
     // value as signed and `case this` arms could not resolve.
     const sema::TypeSymbol* savedEnumRecv_ = currentEnumMethod_;
-    if (!isStaticMethod(ms)) {
+    if (!symbol_queries::isStaticMethod(ms)) {
         if (ms->parent && ms->parent->kind == ast::TypeDeclKind::Enum) {
             currentEnumMethod_ = ms->parent;
         } else if (isExtensionMethod(ms) && ms->extensionDecl &&
@@ -1760,7 +1761,7 @@ void Emitter::emitAsyncMethod(sema::MethodSymbol* ms, llvm::Function* fn,
     // this function.
     asyncOwnedParamFrame_ = &frame;
 
-    bool isInstance = !isStaticMethod(ms);
+    bool isInstance = !symbol_queries::isStaticMethod(ms);
     // fix #3536: qualify with the owning class — see the identical rationale
     // at the sync-iterator mint (LlvmBackend_Iterators.cpp, `emitIteratorMethod`).
     std::string prefix = std::string("bz$async$") +
@@ -1780,13 +1781,13 @@ void Emitter::emitAsyncMethod(sema::MethodSymbol* ms, llvm::Function* fn,
                                  if (ed && ed->targetType) {
                                      if (const sema::TypeRef* rt = ctx_.resolvedType(*ed->targetType);
                                          rt && rt->declaration)
-                                         return mangledTypeName(rt->declaration);
+                                         return type_identity::mangledTypeName(rt->declaration);
                                      if (ed->targetType->name && !ed->targetType->name->parts.empty())
                                          return std::string(ed->targetType->name->parts.back());
                                  }
                                  return "";
                              }
-                             return mangledTypeName(ms->parent);
+                             return type_identity::mangledTypeName(ms->parent);
                          }() +
                          "$" + std::string(ms->name) + "$";
 
@@ -2098,7 +2099,7 @@ void Emitter::emitAsyncMethod(sema::MethodSymbol* ms, llvm::Function* fn,
         // The fallback (no pending per-instantiation guard — a NON-generic
         // class, or an instantiation whose type arguments are not concrete)
         // keeps the per-TYPE guard: the base's behaviour, unchanged.
-        if (isStaticMethod(ms) && ms->parent) {
+        if (symbol_queries::isStaticMethod(ms) && ms->parent) {
             if (pendingGenericInstInit_ &&
                 pendingGenericInstInit_->first == ms->parent) {
                 emitEnsureGenericInstStaticInit(*pendingGenericInstInit_);
@@ -3891,7 +3892,7 @@ void Emitter::emitAsyncIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn
     // wiring (enumTypeOf): without it `int(this)` read an unsigned-backed
     // value as signed and `case this` arms could not resolve.
     const sema::TypeSymbol* savedEnumRecv_ = currentEnumMethod_;
-    if (!isStaticMethod(ms)) {
+    if (!symbol_queries::isStaticMethod(ms)) {
         if (ms->parent && ms->parent->kind == ast::TypeDeclKind::Enum) {
             currentEnumMethod_ = ms->parent;
         } else if (isExtensionMethod(ms) && ms->extensionDecl &&
@@ -4109,7 +4110,7 @@ void Emitter::emitAsyncIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn
     asyncPendingTaskField_ = PENDING_TASK_FIELD;
     asyncSpillPtrField_ = SPILL_PTR_FIELD;
 
-    bool isInstance = !isStaticMethod(ms);
+    bool isInstance = !symbol_queries::isStaticMethod(ms);
     // fix #3536: qualify with the owning class — see the identical rationale
     // at the sync-iterator mint (LlvmBackend_Iterators.cpp, `emitIteratorMethod`).
     std::string prefix = std::string("bz$asynciter$") +
@@ -4124,13 +4125,13 @@ void Emitter::emitAsyncIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn
                                  if (ed && ed->targetType) {
                                      if (const sema::TypeRef* rt = ctx_.resolvedType(*ed->targetType);
                                          rt && rt->declaration)
-                                         return mangledTypeName(rt->declaration);
+                                         return type_identity::mangledTypeName(rt->declaration);
                                      if (ed->targetType->name && !ed->targetType->name->parts.empty())
                                          return std::string(ed->targetType->name->parts.back());
                                  }
                                  return "";
                              }
-                             return mangledTypeName(ms->parent);
+                             return type_identity::mangledTypeName(ms->parent);
                          }() +
                          "$" + std::string(ms->name) + "$";
 

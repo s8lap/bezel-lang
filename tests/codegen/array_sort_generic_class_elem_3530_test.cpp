@@ -235,14 +235,14 @@ BEZEL_TEST(array_sort_generic_class_elem_3530, enclosing_generic_binds_the_eleme
 // #3530 / spec §14.1 + §2.8.3 rule 3 (v0.283): the same shape with a
 // CONSTRUCTED type argument — `Array<Box<Pair<T>>>` for a generic RECORD
 // `Pair<T>`, so the argument that must be composed is `Pair<T>`, not a bare
-// parameter.  This row is why the composition is `substituteTypeRefLocal` and
-// not a shallow resolve: a shallow one returns its argument unchanged as soon
-// as the argument has a `declaration`, so `Pair<T>` keys identically at every
-// binding of `T` while `Pair<long>` (16 bytes) and `Pair<int>` (8 bytes) put
-// `V` at different offsets.  MEASURED: pre-#3530 `long=312 int=312` (both wrong,
-// the placeholder template); with a shallow resolve `long=312 int=123` (ONE
-// thunk `bz$classcmp$M.Box$Pair_T`, so one instantiation silently inherits the
-// other's body — the collapse class #2192/#3020 record); composed,
+// parameter.  This row is why the composition is `TypeInstantiator::substitute`
+// and not a shallow resolve: a shallow one returns its argument unchanged as
+// soon as the argument has a `declaration`, so `Pair<T>` keys identically at
+// every binding of `T` while `Pair<long>` (16 bytes) and `Pair<int>` (8 bytes)
+// put `V` at different offsets.  MEASURED: pre-#3530 `long=312 int=312` (both
+// wrong, the placeholder template); with a shallow resolve `long=312 int=123`
+// (ONE thunk `bz$classcmp$M.Box$Pair_T`, so one instantiation silently inherits
+// the other's body — the collapse class #2192/#3020 record); composed,
 // `long=123 int=123` with three thunks `$Pair_long`, `$Pair_int`, `$Pair_T`.
 // The record element is a §14.1 declaration form ("record Pair<TFirst,
 // TSecond>(First: TFirst, Second: TSecond)" is the section's own example).

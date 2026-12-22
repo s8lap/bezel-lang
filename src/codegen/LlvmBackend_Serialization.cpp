@@ -13,6 +13,8 @@
 // Issue #550, tiers 1+2.
 
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/TypeIdentity.hpp"
+#include "codegen/WitnessResolver.hpp"
 
 #include "ast/Node.hpp"
 #include "codegen/LlvmBackend_Serialization.hpp"  // fix #10193: the ONE built-in deserializer string-read classifier (lowering + consumer-side classification)
@@ -5529,13 +5531,13 @@ bool Emitter::agentSurfaceMemberMatch(const sema::TypeSymbol* ts,
     // that bind that class's own type parameters to the arguments written in
     // the base clause below it.  `slotChainLevels` is the compiler's own
     // chain machinery (the same one the vtable-slot machinery reads).
-    const std::vector<SlotChainLevel> levels = slotChainLevels(ts);
+    const std::vector<WitnessResolver::SlotChainLevel> levels = witnesses_->slotChainLevels(ts);
     for (int widen = 0; widen < 2; ++widen) {
-        for (const SlotChainLevel& lv : levels) {
+        for (const WitnessResolver::SlotChainLevel& lv : levels) {
             const sema::TypeSymbol* t = lv.type;
             for (sema::Symbol* sym : t->members) {
                 auto* ms = dynamic_cast<sema::MethodSymbol*>(sym);
-                if (!ms || isStaticMethod(ms) || ms->name != m.name) continue;
+                if (!ms || symbol_queries::isStaticMethod(ms) || ms->name != m.name) continue;
                 // §11.2: "by declaring matching PUBLIC members" — a member that is
                 // not public does not implement the interface, so it is not a
                 // candidate (§13.3: every class member declares its visibility
@@ -5565,7 +5567,7 @@ bool Emitter::agentSurfaceMemberMatch(const sema::TypeSymbol* ts,
                 // dispatch must reach).  Without this the exact-match pass took
                 // the base's declaration and the widened pass never ran, so the
                 // override's body never executed.
-                if (memberSupersededByOverride(levels, ms)) continue;
+                if (witnesses_->supersededByOverride(levels, ms)) continue;
                 const sema::TypeRef* paramTy = nullptr;
                 std::string_view paramMod;
                 const sema::TypeRef* retTy = nullptr;
@@ -5828,7 +5830,7 @@ llvm::GlobalVariable* Emitter::buildAgentSurfaceItab(
                         ? llvm::Type::getVoidTy(llvm_)
                         : lowerTypeRef(ctx_.primitiveTypeRef(m.ret));
                 const std::string tname = "bz$agentnw$" +
-                                          mangledTypeName(ts) + "$" +
+                                          type_identity::mangledTypeName(ts) + "$" +
                                           std::string(m.name);
                 llvm::Function* thunk = module_->getFunction(tname);
                 if (!thunk && wantParam && wantRet) {
@@ -5868,7 +5870,7 @@ llvm::GlobalVariable* Emitter::buildAgentSurfaceItab(
         *module_, arrTy, /*isConstant=*/true,
         llvm::GlobalValue::InternalLinkage,
         llvm::ConstantArray::get(arrTy, elems),
-        "itab$" + mangledTypeName(ts) + "$bz$" + iname);
+        "itab$" + type_identity::mangledTypeName(ts) + "$bz$" + iname);
 }
 
 // fix #10244 (§5.1, stdlib §2.14, v0.361): can the argument's STATIC type

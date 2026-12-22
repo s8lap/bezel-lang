@@ -1,5 +1,6 @@
 #include <llvm/ADT/ScopeExit.h>
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/TypeIdentity.hpp"
 
 #include <set>
 
@@ -1170,7 +1171,7 @@ Emitter::StateMachineFrame Emitter::buildStateMachineFrame(
     StateMachineFrame frame;
 
     // Collect all parameters to capture: `this` (instance methods) then params.
-    bool isInstance = !isStaticMethod(ms);
+    bool isInstance = !symbol_queries::isStaticMethod(ms);
     if (isInstance) {
         // fix #6837 (§9.4, §30.1, v0.340): "An async or iterator member holds
         // the fixed receiver value in its frame". An enum / primitive-extension
@@ -1840,7 +1841,7 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
     // wiring (enumTypeOf): without it `int(this)` read an unsigned-backed
     // value as signed and `case this` arms could not resolve.
     const sema::TypeSymbol* savedEnumRecv_ = currentEnumMethod_;
-    if (!isStaticMethod(ms)) {
+    if (!symbol_queries::isStaticMethod(ms)) {
         if (ms->parent && ms->parent->kind == ast::TypeDeclKind::Enum) {
             currentEnumMethod_ = ms->parent;
         } else if (isExtensionMethod(ms) && ms->extensionDecl &&
@@ -2242,7 +2243,7 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
         return pt && pt->kind == sema::TypeRef::Kind::Function;
     };
 
-    bool isInstance = !isStaticMethod(ms);
+    bool isInstance = !symbol_queries::isStaticMethod(ms);
     // fix #3536: qualify with the owning class (the same `mangledTypeName`
     // convention as the ordinary per-class member spellings, e.g.
     // LlvmBackend_Setup.cpp's `"bz$" + mangledTypeName(ts) + "$Dispose"`).
@@ -2284,13 +2285,13 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
                                  if (ed && ed->targetType) {
                                      if (const sema::TypeRef* rt = ctx_.resolvedType(*ed->targetType);
                                          rt && rt->declaration)
-                                         return mangledTypeName(rt->declaration);
+                                         return type_identity::mangledTypeName(rt->declaration);
                                      if (ed->targetType->name && !ed->targetType->name->parts.empty())
                                          return std::string(ed->targetType->name->parts.back());
                                  }
                                  return "";
                              }
-                             return mangledTypeName(ms->parent);
+                             return type_identity::mangledTypeName(ms->parent);
                          }() +
                          "$" + std::string(ms->name) + "$";
 

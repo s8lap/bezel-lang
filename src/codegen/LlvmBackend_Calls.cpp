@@ -1,4 +1,6 @@
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/TypeIdentity.hpp"
+#include "codegen/WitnessResolver.hpp"
 #include "codegen/LlvmBackend_Console.hpp"  // fix #9255: the ONE SYNTACTIC console-writer
                                     // receiver classifier (`Console.Out` / `Console.Error`),
                                     // shared with the NULL-CONDITIONAL spelling
@@ -1675,8 +1677,8 @@ Emitter::setupReceiverGenericSubst(const ast::Expr* target,
             std::unordered_map<std::string_view, llvm::Type*> addSubst;
             std::unordered_map<std::string_view, const sema::TypeRef*>
                 addSema;
-            for (const sema::TypeSymbol* anc = baseClassOf(recvTy->declaration);
-                 anc; anc = baseClassOf(anc)) {
+            for (const sema::TypeSymbol* anc = symbol_queries::baseClassOf(recvTy->declaration);
+                 anc; anc = symbol_queries::baseClassOf(anc)) {
                 if (anc->genericParams.empty()) continue;
                 std::unordered_map<std::string_view, llvm::Type*> aSubst;
                 std::unordered_map<std::string_view, const sema::TypeRef*>
@@ -1908,8 +1910,8 @@ llvm::Function* Emitter::emitImportedIndexerGetterInheritedWrapper(
     std::string wrapperName =
         "bz$" + std::string(ps->parent->name) + "$idxget$" +
         std::to_string(ps->indexerParams.size()) + "$inh$" +
-        mangledTypeName(ps->parent) + "$" + std::string(ps->name) + "_" +
-        mangleTypeRefForSymbol(recvTy);
+        type_identity::mangledTypeName(ps->parent) + "$" + std::string(ps->name) + "_" +
+        type_identity::mangleTypeRefForSymbol(recvTy);
     auto* fn = llvm::Function::Create(
         fnTy, llvm::Function::InternalLinkage, wrapperName, module_.get());
     importedIndexerGetterInheritedWrappers_[cacheKey] = fn;
@@ -2062,8 +2064,8 @@ llvm::Function* Emitter::emitImportedVirtualIndexerSubstWrapper(
     // compiler on the same source. The `set` suffix keeps get/set distinct, which
     // the slot index alone would not.
     std::string wrapperName =
-        "bz$" + mangledTypeName(ps->parent) + "$vt$idx" + (isSet ? "set$" : "get$") +
-        mangleTypeRefForSymbol(recvTy) + "$" +
+        "bz$" + type_identity::mangledTypeName(ps->parent) + "$vt$idx" + (isSet ? "set$" : "get$") +
+        type_identity::mangleTypeRefForSymbol(recvTy) + "$" +
         std::to_string(slotIt->second) + "$subst";
     auto* fn = llvm::Function::Create(
         fnTy, llvm::GlobalValue::InternalLinkage, wrapperName, module_.get());
@@ -2181,8 +2183,8 @@ llvm::Function* Emitter::emitImportedIndexerSetterInheritedWrapper(
     std::string wrapperName =
         "bz$" + std::string(ps->parent->name) + "$idxset$" +
         std::to_string(ps->indexerParams.size()) + "$inh$" +
-        mangledTypeName(ps->parent) + "$" + std::string(ps->name) + "_" +
-        mangleTypeRefForSymbol(recvTy);
+        type_identity::mangledTypeName(ps->parent) + "$" + std::string(ps->name) + "_" +
+        type_identity::mangleTypeRefForSymbol(recvTy);
     auto* fn = llvm::Function::Create(
         fnTy, llvm::Function::InternalLinkage, wrapperName, module_.get());
     importedIndexerSetterInheritedWrappers_[cacheKey] = fn;
@@ -2277,8 +2279,8 @@ llvm::Function* Emitter::emitImportedPropGetterInheritedWrapper(
     std::string wrapperName =
         "bz$" + std::string(ps->parent->name) + "$" +
         std::string(ps->name) + "$propget$inh$" +
-        mangledTypeName(ps->parent) + "$" + std::string(ps->name) + "_" +
-        mangleTypeRefForSymbol(recvTy);
+        type_identity::mangledTypeName(ps->parent) + "$" + std::string(ps->name) + "_" +
+        type_identity::mangleTypeRefForSymbol(recvTy);
     auto* fn = llvm::Function::Create(
         fnTy, llvm::Function::InternalLinkage, wrapperName, module_.get());
     importedPropGetterInheritedWrappers_[cacheKey] = fn;
@@ -2366,8 +2368,8 @@ llvm::Function* Emitter::emitImportedPropSetterInheritedWrapper(
     std::string wrapperName =
         "bz$" + std::string(ps->parent->name) + "$" +
         std::string(ps->name) + "$propset$inh$" +
-        mangledTypeName(ps->parent) + "$" + std::string(ps->name) + "_" +
-        mangleTypeRefForSymbol(recvTy);
+        type_identity::mangledTypeName(ps->parent) + "$" + std::string(ps->name) + "_" +
+        type_identity::mangleTypeRefForSymbol(recvTy);
     auto* fn = llvm::Function::Create(
         fnTy, llvm::Function::InternalLinkage, wrapperName, module_.get());
     importedPropSetterInheritedWrappers_[cacheKey] = fn;
@@ -2446,7 +2448,7 @@ sema::MethodSymbol* Emitter::classEqualsOverride(const sema::TypeSymbol* cls) {
         for (auto* sym : cur->members) {
             auto* ms = dynamic_cast<sema::MethodSymbol*>(sym);
             if (!(ms && !ms->isOperator && ms->name == "Equals" &&
-                  ms->params.size() == 1 && !isStaticMethod(ms)))
+                  ms->params.size() == 1 && !symbol_queries::isStaticMethod(ms)))
                 continue;
             // #1115/#1151: only a REFERENCE-parameter `Equals` (compiled
             // param[1] is a pointer, e.g. `Equals(Object?)`) is the §8.4
@@ -3463,9 +3465,9 @@ llvm::Value* Emitter::makeBuiltinListMemberThunk(const ast::MemberAccessExpr& ma
     // words, so a fresh thunk per evaluation would make two references over
     // the same array UNEQUAL). The cell + env are still fresh per evaluation.
     std::string key = std::string(ma.member) + "|" +
-                      typeRefIdentityKey(fnTy->funcReturn);
+                      type_identity::typeRefIdentityKey(fnTy->funcReturn);
     for (const auto& fp : fnTy->funcParams)
-        key += "|" + typeRefIdentityKey(fp.type);
+        key += "|" + type_identity::typeRefIdentityKey(fp.type);
     auto cit = builtinListMemberThunks_.find(key);
     if (cit != builtinListMemberThunks_.end())
         return buildMethodClosureCell(cit->second, /*instMethod=*/true,
@@ -4558,7 +4560,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             ctx_, d,
             [&](sema::MethodSymbol* m) { return methodFns_.count(m) != 0; },
             [&](const sema::TypeSymbol* dd) {
-                return findMethodByName(dd, "CompareTo");
+                return witnesses_->findMethodByName(dd, "CompareTo");
             });
     };
 
@@ -14580,14 +14582,14 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // Counter declares NO entry form (stdlib §4.20 — sema refuses
             // any other entry operand, #10083), so an entry that is not its
             // K stays shaped-but-not-the-form and is refused loudly below.
-            if (typeRefIdentityKey(dictEntryArgTy) ==
-                typeRefIdentityKey(recvTy->genericArgs[0]))
+            if (type_identity::typeRefIdentityKey(dictEntryArgTy) ==
+                type_identity::typeRefIdentityKey(recvTy->genericArgs[0]))
                 dictEntryShaped = false;
             else if (!recvTy->counterView &&
-                typeRefIdentityKey(dictEntryArgTy->genericArgs[0]) ==
-                    typeRefIdentityKey(recvTy->genericArgs[0]) &&
-                typeRefIdentityKey(dictEntryArgTy->genericArgs[1]) ==
-                    typeRefIdentityKey(recvTy->genericArgs[1]))
+                type_identity::typeRefIdentityKey(dictEntryArgTy->genericArgs[0]) ==
+                    type_identity::typeRefIdentityKey(recvTy->genericArgs[0]) &&
+                type_identity::typeRefIdentityKey(dictEntryArgTy->genericArgs[1]) ==
+                    type_identity::typeRefIdentityKey(recvTy->genericArgs[1]))
                 dictEntryForm = true;
         }
         // fix #10045 (spec §17.5 / §5.1, stdlib §4.8, v0.361): the entry's
@@ -21044,7 +21046,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                             work.push_back(b);
                     };
                     for (const sema::TypeSymbol* c = t->declaration; c;
-                         c = baseClassOf(c)) {
+                         c = symbol_queries::baseClassOf(c)) {
                         chain.push_back(c);
                         for (const sema::TypeSymbol* b : c->baseTypes)
                             addByRef(b);
@@ -25454,7 +25456,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             for (const sema::TypeSymbol* cur = t; cur && guard < 256u; ++guard) {
                 for (sema::Symbol* m : cur->members) {
                     auto* ms = dynamic_cast<sema::MethodSymbol*>(m);
-                    if (ms && ms->name == name && !isStaticMethod(ms) &&
+                    if (ms && ms->name == name && !symbol_queries::isStaticMethod(ms) &&
                         sema::formalParamCount(*ms) == 3)
                         return ms;
                 }

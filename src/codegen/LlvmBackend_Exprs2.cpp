@@ -1,4 +1,5 @@
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/TypeInstantiator.hpp"
 #include "codegen/LlvmBackend_EnumMembers.hpp"  // fix #3862 (§10.4, v0.357): the ONE enum-member gate (lowering + ownership walk)
 #include "codegen/LlvmBackend_IdentityCall.hpp"  // fix #10764: the ONE identity-call rule (the escape walk + the `with` store)
 #include "sema/GenericParams.hpp"  // fix #3143: the ONE both-sources generic-param walk (§14.1/§12.9/§2.5)
@@ -1978,7 +1979,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             }
         if (isCalleeFormal)
             expectedRetSema =
-                substituteTypeRefLocal(expectedRetSema, genericSubstSemaTy_);
+                types_->substitute(expectedRetSema, genericSubstSemaTy_);
     }
     if (expectedRetSema && isNullableValueTy(expectedRetSema)) {
         llvm::Type* expected = lowerTypeRef(expectedRetSema);
@@ -2490,7 +2491,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             // fix #8946 / §14.1 / §28.9: inside a generic instantiation a
             // parameter declared `T` classifies at its CONCRETE substitution.
             if (ce.semaTy && !genericSubstSemaTy_.empty())
-                ce.semaTy = substituteTypeRefLocal(ce.semaTy, genericSubstSemaTy_);
+                ce.semaTy = types_->substitute(ce.semaTy, genericSubstSemaTy_);
         }
         // fix #9613 (§27.6 / §27.5 / §28.9, v0.360): a captured PARAMETER is
         // always TYPED (its declared type is the parameter's), so the closure
@@ -4340,7 +4341,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                             static_cast<const void*>(decl)) &&
                         stringLocalCandidates_.count(
                             static_cast<const void*>(decl))) {
-                        const sema::TypeRef* sub = substituteTypeRefLocal(
+                        const sema::TypeRef* sub = types_->substitute(
                             ce.semaTy, genericSubstSemaTy_);
                         if (sub && sub->kind == sema::TypeRef::Kind::Primitive &&
                             sub->primitive == sema::PrimitiveType::String)
@@ -9981,7 +9982,7 @@ void Emitter::prePopulateBasePositionalFields(
     if (!t || !obj) return;
 
     // Find the first base class that has positional (primary-ctor) param fields.
-    const sema::TypeSymbol* baseTs = baseClassOf(t);
+    const sema::TypeSymbol* baseTs = symbol_queries::baseClassOf(t);
     if (!baseTs) return;  // no base class, nothing to do
 
     // Check if the base class has any positional-param fields to populate.

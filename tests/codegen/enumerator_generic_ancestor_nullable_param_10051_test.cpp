@@ -36,8 +36,9 @@
 // diagnostic at all.
 //
 // THE FIX: the walk substitutes the level's binding THROUGH the argument
-// (`substituteTypeRefLocal`), which preserves the `T?` nullability exactly as
-// it preserves the composition of a CONSTRUCTED wrapper (#10042's arm).
+// (`TypeInstantiator::substitute`), which preserves the `T?` nullability
+// exactly as it preserves the composition of a CONSTRUCTED wrapper (#10042's
+// arm).
 //
 // Every row is RED on the base (r30-c1 @ 1ed27d46c): the compiler CRASHES
 // (exit 139) on rows 1 and 3, and on row 2.

@@ -1,4 +1,7 @@
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/TypeIdentity.hpp"
+#include "codegen/TypeInstantiator.hpp"
+#include "codegen/WitnessResolver.hpp"
 #include "codegen/LlvmBackend_IndexerParams.hpp"  // fix #9102: the ONE indexer index-parameter shape (lowering + escape walk)
 #include "codegen/LlvmBackend_ValueShapedMRef.hpp"  // fix #9442: the ONE §27.6 value-shaped method-reference predicate (capture ownership + escape walk)
 #include "llvm/ADT/STLFunctionalExtras.h"  // llvm::function_ref (fix #4901)
@@ -440,11 +443,11 @@ const sema::PropertySymbol* Emitter::findIndexer(
     // implementing class chain gives it (`G<T>: IG<T>`, `D: G<int>`), and each
     // candidate's through its own ancestor substitution, so `[i: Array<T>]` on
     // the interface meets `[i: Array<int>]` on the override.
-    const std::vector<SlotChainLevel> levels = slotChainLevels(ts);
+    const std::vector<WitnessResolver::SlotChainLevel> levels = witnesses_->slotChainLevels(ts);
     SlotSubst ifaceSubst;
-    for (const SlotChainLevel& lv : levels) {
+    for (const WitnessResolver::SlotChainLevel& lv : levels) {
         const sema::TypeSymbol* ifc = ifaceIdx->parent;
-        const sema::TypeRef* ref = ifc ? baseTypeRefOf(lv.type, ifc) : nullptr;
+        const sema::TypeRef* ref = ifc ? symbol_queries::baseTypeRefOf(lv.type, ifc) : nullptr;
         if (!ref) continue;
         SlotSubst::Frame f;
         f.names = sema::genericParamNames(ifc);
@@ -966,7 +969,7 @@ llvm::Function* Emitter::coOwnLeafVisitThunk(const sema::TypeRef* et) {
     if (!et || isDictEntryStringKeyTypeRef(et)) return nullptr;
     if (!isRecordWithStringFieldsTypeRef(et) || !typeRefIsRuntimeConcrete(et))
         return nullptr;
-    std::string name = std::string("bz$coownVisit$") + mangleTypeRefForSymbol(et);
+    std::string name = std::string("bz$coownVisit$") + type_identity::mangleTypeRefForSymbol(et);
     if (llvm::Function* have = module_->getFunction(name)) return have;
     auto* fnTy = llvm::FunctionType::get(llvm::Type::getVoidTy(llvm_),
                                          {ptrTy()}, /*isVarArg=*/false);
@@ -4181,7 +4184,7 @@ llvm::Value* Emitter::lowerIndexerGet(const ast::IndexExpr& ix) {
         // runs the witness of the one the receiver names.
         llvm::GlobalVariable* declInstTd = nullptr;
         if (!declIface->genericParams.empty() && !declArgs.empty() &&
-            descArgsConcrete(declArgs))
+            type_identity::descArgsConcrete(declArgs))
             declInstTd = instanceDescriptorFor(declIface, declArgs);
         if (declInstTd && declInstTd != descIt->second) {
             auto* instLookupFn = declareC("bz_itable_lookup_inst", ptrTy(),
@@ -5171,7 +5174,7 @@ bool Emitter::lowerIndexerSet(const ast::IndexExpr& ix, llvm::Value* val,
         // interface's INSTANTIATION itab (the getter twin's rationale).
         llvm::GlobalVariable* declInstTd = nullptr;
         if (!declIface->genericParams.empty() && !declArgs.empty() &&
-            descArgsConcrete(declArgs))
+            type_identity::descArgsConcrete(declArgs))
             declInstTd = instanceDescriptorFor(declIface, declArgs);
         if (declInstTd && declInstTd != descIt->second) {
             auto* instLookupFn = declareC("bz_itable_lookup_inst", ptrTy(),
@@ -6225,7 +6228,7 @@ bool Emitter::lowerIndexerCompoundCore(const ast::Expr& targetExpr,
         // interface's INSTANTIATION itab (the getter/setter twins' rationale).
         llvm::GlobalVariable* declInstTd = nullptr;
         if (!declIface->genericParams.empty() && !declArgs.empty() &&
-            descArgsConcrete(declArgs))
+            type_identity::descArgsConcrete(declArgs))
             declInstTd = instanceDescriptorFor(declIface, declArgs);
         if (declInstTd && declInstTd != descIt->second) {
             auto* instLookupFn = declareC("bz_itable_lookup_inst", ptrTy(),
@@ -10617,10 +10620,10 @@ llvm::Function* Emitter::importedVirtualAccessorSlotFn(
     // never share a slot), so the module itself is the memo — no twelfth side
     // table.
     std::string name =
-        "bz$" + mangledTypeName(owner) + "$vtfwd$" + std::to_string(slot);
+        "bz$" + type_identity::mangledTypeName(owner) + "$vtfwd$" + std::to_string(slot);
     if (auto* existing = module_->getFunction(name)) return existing;
 
-    std::string vtName = "vt$" + mangledTypeName(owner);
+    std::string vtName = "vt$" + type_identity::mangledTypeName(owner);
     llvm::GlobalVariable* vt = module_->getNamedGlobal(vtName);
     if (!vt) {
         // Same zero-length-array declaration shape declareVtables uses for an
@@ -10695,8 +10698,8 @@ bool Emitter::accessorAncestorGenericSubst(
     sema::TypeRef synth;
     synth.kind = sema::TypeRef::Kind::Named;
     synth.declaration = const_cast<sema::TypeSymbol*>(t);
-    for (const sema::TypeSymbol* anc = baseClassOf(t); anc;
-         anc = baseClassOf(anc)) {
+    for (const sema::TypeSymbol* anc = symbol_queries::baseClassOf(t); anc;
+         anc = symbol_queries::baseClassOf(anc)) {
         if (anc->genericParams.empty()) continue;
         // fix #10058 (§14.1, §14.2, v0.361): the bindings are keyed by
         // parameter NAME, so merging every ancestor level lets a middle
@@ -18777,7 +18780,7 @@ std::vector<const sema::TypeSymbol*> Emitter::possibleEnumeratorClasses(
     // class stays out, exactly as before).
     auto currentTy = [&](const sema::TypeSymbol* c,
                          bool slotMemberClosed = true) -> llvm::Type* {
-        if (sema::MethodSymbol* ms = findMethodByName(c, "Current")) {
+        if (sema::MethodSymbol* ms = witnesses_->findMethodByName(c, "Current")) {
             // fix #10005 (spec §14.1, §14.2, §29.2, v0.361): the METHOD
             // spelling of a `Current` DECLARED ON A GENERIC ANCESTOR
             // (`AbsG<T>` declares `Current(): T`) is read at the bindings THIS
@@ -18880,7 +18883,7 @@ std::vector<const sema::TypeSymbol*> Emitter::possibleEnumeratorClasses(
     auto qualifies = [&](const sema::TypeSymbol* c) {
         return c && c->kind == ast::TypeDeclKind::Class &&
                !sema::typeIsAbstractOrClosed(c) &&
-               findMethodByName(c, "MoveNext") && currentTy(c) == elemTy;
+               witnesses_->findMethodByName(c, "MoveNext") && currentTy(c) == elemTy;
     };
     std::vector<const sema::TypeSymbol*> classes;
     for (const auto& sym : ctx_.symbols())
@@ -18892,7 +18895,7 @@ std::vector<const sema::TypeSymbol*> Emitter::possibleEnumeratorClasses(
     auto derivesFrom = [&](const sema::TypeSymbol* c, const sema::TypeSymbol* r) {
         std::set<const sema::TypeSymbol*> seen;
         for (const sema::TypeSymbol* t = c; t && seen.insert(t).second;
-             t = baseClassOf(t))
+             t = symbol_queries::baseClassOf(t))
             if (t == r) return true;
         return false;
     };
@@ -18903,14 +18906,14 @@ std::vector<const sema::TypeSymbol*> Emitter::possibleEnumeratorClasses(
         excludedGeneric = true;
         for (const EnumGenericArm& g : genericArms)
             if (g.cls == c && (g.ty == t || (g.ty && t &&
-                    typeRefIdentityKey(g.ty) == typeRefIdentityKey(t))))
+                    type_identity::typeRefIdentityKey(g.ty) == type_identity::typeRefIdentityKey(t))))
                 return;
         genericArms.push_back({c, t});
     };
     auto genericChain = [&](const sema::TypeSymbol* c) {
         std::set<const sema::TypeSymbol*> s2;
         for (const sema::TypeSymbol* t = c; t && s2.insert(t).second;
-             t = baseClassOf(t))
+             t = symbol_queries::baseClassOf(t))
             if (!t->genericParams.empty()) return true;
         return false;
     };
@@ -19028,7 +19031,7 @@ std::vector<const sema::TypeSymbol*> Emitter::possibleEnumeratorClasses(
         // keeps the exclusion (its instances carry a PER-INSTANTIATION
         // descriptor, §14.2, which the erased source never produces).
         bool importedGenericArm = importedGenericArmClass(c);
-        if (open && !c->genericParams.empty() && findMethodByName(c, "MoveNext") &&
+        if (open && !c->genericParams.empty() && witnesses_->findMethodByName(c, "MoveNext") &&
             !importedGenericArm) {
             if (!info) return {};
             excludedGeneric = true;
@@ -19099,7 +19102,7 @@ std::vector<const sema::TypeSymbol*> Emitter::possibleEnumeratorClasses(
             // class (one descriptor per instantiation) stays out.
             if (c == srcTs || !descArray_.count(c) || !c->genericParams.empty())
                 continue;
-            if (!findMethodByName(c, "MoveNext") ||
+            if (!witnesses_->findMethodByName(c, "MoveNext") ||
                 currentTy(c, /*slotMemberClosed=*/false) != elemTy)
                 continue;
             if (std::find(rootCands.begin(), rootCands.end(), c) == rootCands.end())
@@ -19162,8 +19165,8 @@ bool Emitter::enumeratorRootCallees(const sema::TypeSymbol* root,
         out.fn = it->second;
         return true;
     };
-    if (!method(findMethodByName(root, "MoveNext"), mn)) return false;
-    if (sema::MethodSymbol* cm = findMethodByName(root, "Current"))
+    if (!method(witnesses_->findMethodByName(root, "MoveNext"), mn)) return false;
+    if (sema::MethodSymbol* cm = witnesses_->findMethodByName(root, "Current"))
         return method(cm, cur);
     sema::PropertySymbol* ps = classPropertyByName(root, "Current");
     if (!ps) return false;
@@ -19261,7 +19264,7 @@ std::vector<Emitter::EnumGenericArm> Emitter::genericSourceEnumeratorArms(
             if (a.cls == c) dup = true;
         if (dup) continue;
         // The class at the instantiation the source's bindings give it.
-        const sema::TypeRef* inst = substituteTypeRefLocal(t, srcInst.sm);
+        const sema::TypeRef* inst = types_->substitute(t, srcInst.sm);
         if (!inst) continue;
         arms.push_back({c, inst});
     }
@@ -19309,7 +19312,7 @@ Emitter::EnumInstSubst Emitter::enumSourceInstSubst(
                 sema::genericParamNames(srcTs);
             if (names.size() == srcTy->genericArgs.size()) {
                 for (std::size_t gi = 0; gi < names.size() && ok; ++gi) {
-                    const sema::TypeRef* a = substituteTypeRefLocal(
+                    const sema::TypeRef* a = types_->substitute(
                         srcTy->genericArgs[gi], genericSubstSemaTy_);
                     // An argument still naming an open type parameter is not
                     // an instantiation this wrapper can prove.
@@ -19322,7 +19325,7 @@ Emitter::EnumInstSubst Emitter::enumSourceInstSubst(
                     if (ok) {
                         is.ll[names[gi]] = lt;
                         is.sm[names[gi]] = a;
-                        is.key += typeRefIdentityKey(a) + ",";
+                        is.key += type_identity::typeRefIdentityKey(a) + ",";
                     }
                 }
             } else {
@@ -19336,7 +19339,7 @@ Emitter::EnumInstSubst Emitter::enumSourceInstSubst(
                 std::vector<std::string_view> names;
                 for (auto& [n, t] : is.sm) names.push_back(n);
                 std::sort(names.begin(), names.end());
-                for (auto n : names) is.key += typeRefIdentityKey(is.sm[n]) + ",";
+                for (auto n : names) is.key += type_identity::typeRefIdentityKey(is.sm[n]) + ",";
             }
         }
         if (ok && is.active()) srcInst = std::move(is);
@@ -19368,12 +19371,12 @@ Emitter::EnumInstSubst Emitter::enumEnumeratorInstSubst(
                 sema::namedTypeSimpleName(x) != names[0])
                 continue;
             const sema::TypeRef* a =
-                substituteTypeRefLocal(elemArg, genericSubstSemaTy_);
+                types_->substitute(elemArg, genericSubstSemaTy_);
             llvm::Type* lt = a ? lowerTypeRef(a) : nullptr;
             if (!lt) break;
             is.ll[names[0]] = lt;
             is.sm[names[0]] = a;
-            is.key = typeRefIdentityKey(a) + ",";
+            is.key = type_identity::typeRefIdentityKey(a) + ",";
             break;
         }
     }
@@ -19409,7 +19412,7 @@ bool Emitter::enumeratorGenericArmFns(const EnumGenericArm& arm,
         std::vector<const sema::TypeRef*> args;
         for (std::size_t i = 0; i < names.size(); ++i) {
             const sema::TypeRef* a =
-                substituteTypeRefLocal(arm.ty->genericArgs[i], genericSubstSemaTy_);
+                types_->substitute(arm.ty->genericArgs[i], genericSubstSemaTy_);
             // An argument still naming an open type parameter is not an
             // instantiation this arm can prove.
             if (!a || (a->kind == sema::TypeRef::Kind::Named && !a->declaration &&
@@ -19466,9 +19469,9 @@ bool Emitter::enumeratorGenericArmFns(const EnumGenericArm& arm,
         underSubst(ll, sm, [&] { f = buildSpecializedMethodFn(ms, ci, {ptrTy()}); });
         return f;
     };
-    moveNext = methodFn(findMethodByName(cls, "MoveNext"));
+    moveNext = methodFn(witnesses_->findMethodByName(cls, "MoveNext"));
     if (!moveNext) return false;
-    if (sema::MethodSymbol* cm = findMethodByName(cls, "Current")) {
+    if (sema::MethodSymbol* cm = witnesses_->findMethodByName(cls, "Current")) {
         current = methodFn(cm);
     } else if (sema::PropertySymbol* ps = classPropertyByName(cls, "Current")) {
         if (!ps->parent || ps->parent->genericParams.empty()) {
@@ -19528,7 +19531,7 @@ llvm::Function* Emitter::autoPropertyGetterFn(const sema::PropertySymbol* ps) {
 // same three spellings `wrapUserClassAsIEnumerable` resolves for its single
 // class (method, local property accessor, imported `$propget` stub).
 llvm::Function* Emitter::enumeratorCurrentFn(const sema::TypeSymbol* cls) {
-    if (sema::MethodSymbol* ms = findMethodByName(cls, "Current")) {
+    if (sema::MethodSymbol* ms = witnesses_->findMethodByName(cls, "Current")) {
         auto it = methodFns_.find(ms);
         return it != methodFns_.end() ? it->second : nullptr;
     }
@@ -19575,7 +19578,7 @@ bool Emitter::enumeratorCurrentMintsPlusOne(const sema::TypeSymbol* cls) {
     // The method form: a user method's `string` return is a +1 mint
     // (#429 / #2196), and the caller only asks about a `string`-element
     // enumerator.
-    if (findMethodByName(cls, "Current")) return true;
+    if (witnesses_->findMethodByName(cls, "Current")) return true;
     sema::PropertySymbol* ps = classPropertyByName(cls, "Current");
     if (!ps) return false;
     const ast::PropertyDecl* pd = propertyDeclOf(ps);
@@ -20090,7 +20093,7 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
     sema::MethodSymbol* currentMethodSym = nullptr;
     sema::PropertySymbol* currentPropSym = nullptr;
     if (enumTs) {
-        sema::MethodSymbol* moveNextSym = findMethodByName(enumTs, "MoveNext");
+        sema::MethodSymbol* moveNextSym = witnesses_->findMethodByName(enumTs, "MoveNext");
         if (!moveNextSym) return src;
         auto mnIt = methodFns_.find(moveNextSym);
         // fix #9908: a checked set's representative may be an abstract root.
@@ -20112,7 +20115,7 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
             }
         }
 
-        currentMethodSym = findMethodByName(enumTs, "Current");
+        currentMethodSym = witnesses_->findMethodByName(enumTs, "Current");
         if (!currentMethodSym)
             currentPropSym = classPropertyByName(enumTs, "Current");
     }
@@ -20146,7 +20149,7 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
         // No specialized `Current`: the layouts would disagree, so fall back
         // to the template pair as a whole.
         if (!currentFn) {
-            auto mnIt = methodFns_.find(findMethodByName(enumTs, "MoveNext"));
+            auto mnIt = methodFns_.find(witnesses_->findMethodByName(enumTs, "MoveNext"));
             if (mnIt != methodFns_.end()) moveNextFn = mnIt->second;
             enumSpecUsed = false;
         }
@@ -20283,7 +20286,7 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
     std::vector<const sema::TypeSymbol*> mcCallable;
     for (const sema::TypeSymbol* arm : mcArms) {
         llvm::Function* mn = nullptr;
-        if (sema::MethodSymbol* ms = findMethodByName(arm, "MoveNext")) {
+        if (sema::MethodSymbol* ms = witnesses_->findMethodByName(arm, "MoveNext")) {
             auto it = methodFns_.find(ms);
             if (it != methodFns_.end()) mn = it->second;
         }
@@ -20364,7 +20367,7 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
         for (const EnumGenericArm& ga : mcGenLive) {
             bool mints = false;
             if (strElem) {
-                mints = findMethodByName(ga.cls, "Current") != nullptr;
+                mints = witnesses_->findMethodByName(ga.cls, "Current") != nullptr;
                 sema::PropertySymbol* gps =
                     mints ? nullptr : classPropertyByName(ga.cls, "Current");
                 if (gps && blockGetterOf(gps)) mints = true;
@@ -22718,7 +22721,7 @@ bool Emitter::fillOmittedParamDefaults(
                 // argument arm below applies.
                 if (formalTy && calleeFormalSubstParams_ == &params &&
                     !calleeFormalSemaSubst_.empty())
-                    formalTy = substituteTypeRefLocal(formalTy,
+                    formalTy = types_->substitute(formalTy,
                                                       calleeFormalSemaSubst_);
                 if (!formalTy) return false;
                 // The HEAP-collection targets (Array/LinkedList/Set/Stack/Queue/
@@ -23690,7 +23693,7 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
             // bindings, computed from the same call by lowerCallDispatch.
             if (pt && calleeFormalSubstParams_ == &params &&
                 !calleeFormalSemaSubst_.empty())
-                pt = substituteTypeRefLocal(pt, calleeFormalSemaSubst_);
+                pt = types_->substitute(pt, calleeFormalSemaSubst_);
             // fix #1382 / §15.4: an INLINE-ARRAY parameter `[N]T` receiving a
             // collection literal `[e1, …, eN]`. materializeCollectionLiteralForArg
             // only handles heap collections; for a value-type inline array it
@@ -27568,7 +27571,7 @@ bool Emitter::valueReceiverWalk(
         for (const auto& [pname, ptype] : *subst) {
             substKey.append(pname);
             substKey.push_back('=');
-            substKey.append(typeRefIdentityKey(ptype));
+            substKey.append(type_identity::typeRefIdentityKey(ptype));
             substKey.push_back(';');
         }
         auto it = calleeValueReceiverEscapeInst_.find({ms, substKey});

@@ -1,4 +1,7 @@
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/TypeIdentity.hpp"
+#include "codegen/TypeInstantiator.hpp"
+#include "codegen/WitnessResolver.hpp"
 #include "codegen/LlvmBackend_CompareTo.hpp"  // fix #9444 / #9976: the ONE `CompareTo`
                                     // overload lookup — "the overload whose parameter IS
                                     // the declaring type" (§14.2 rule 2 / §22.6)
@@ -266,7 +269,7 @@ bool Emitter::userValueEqualityPair(const sema::TypeSymbol* ts,
     bool eqPlain = false;
     for (sema::Symbol* sym : ts->members) {
         auto* ms = dynamic_cast<sema::MethodSymbol*>(sym);
-        if (!ms || ms->isOperator || isStaticMethod(ms)) continue;
+        if (!ms || ms->isOperator || symbol_queries::isStaticMethod(ms)) continue;
         if (ms->name == "Equals" && ms->params.size() == 1) {
             // Only the own-type form `Equals(other: T)` is the §3.6 pair; an
             // `Equals(other: int)` (IEquatable<int>-style) is not.
@@ -1124,7 +1127,7 @@ llvm::Function* Emitter::buildObjectCompareToThunk(const sema::TypeRef* ty) {
         ctx_, ty->declaration,
         [&](sema::MethodSymbol* m) { return methodFns_.count(m) != 0; },
         [&](const sema::TypeSymbol* d) {
-            return findMethodByName(d, "CompareTo");
+            return witnesses_->findMethodByName(d, "CompareTo");
         });
     if (!cmpMs || cmpMs->params.size() != 1) return nullptr;
 
@@ -1171,15 +1174,16 @@ llvm::Function* Emitter::buildObjectCompareToThunk(const sema::TypeRef* ty) {
         !gpNames.empty() && gpNames.size() == ty->genericArgs.size();
 
     // Each argument is composed through the ACTIVE OUTER substitution FIRST,
-    // via `substituteTypeRefLocal` — the SAME call the sibling generic-receiver
-    // site makes (LlvmBackend_Calls2.cpp, the #2192/#3020 arm), deliberately
-    // rather than a second spelling of it. Inside a specialization of an OUTER
-    // generic, `Array<Box<T>>`'s argument is still the bare parameter `T`, a
-    // TypeRef whose structural key ("UT<>;") is identical for EVERY binding, so
-    // keying on the raw argument would rebuild one level down exactly the
-    // collapse this fix removes — and in the REGRESSION direction, because
-    // pre-#3530 every binding ran the placeholder template while post-#3530 the
-    // first would mint a correct specialization that the rest silently inherit.
+    // via `TypeInstantiator::substitute` — the SAME call the sibling
+    // generic-receiver site makes (LlvmBackend_Calls2.cpp, the #2192/#3020
+    // arm), deliberately rather than a second spelling of it. Inside a
+    // specialization of an OUTER generic, `Array<Box<T>>`'s argument is still
+    // the bare parameter `T`, a TypeRef whose structural key ("UT<>;") is
+    // identical for EVERY binding, so keying on the raw argument would rebuild
+    // one level down exactly the collapse this fix removes — and in the
+    // REGRESSION direction, because pre-#3530 every binding ran the placeholder
+    // template while post-#3530 the first would mint a correct specialization
+    // that the rest silently inherit.
     //
     // ⚠ A SHALLOW resolution is not enough, which is why this is not
     // `resolveTypeParamRef`: that helper returns its argument unchanged the
@@ -1187,9 +1191,9 @@ llvm::Function* Emitter::buildObjectCompareToThunk(const sema::TypeRef* ty) {
     // `Box<Pair<T>>` at every binding of `T` (no recursion into a CONSTRUCTED
     // argument's own arguments), and it drops the `?` that `appendDescKey`
     // deliberately encodes, collapsing `Box<T?>` onto `Box<T>`.
-    // `substituteTypeRefLocal` does both — see its #2057 recursion arm and its
-    // "Preserve `T?` nullability of the placeholder occurrence" copy — and
-    // #2192/#3020 record that this exact collapse class ("collapsed every
+    // `TypeInstantiator::substitute` does both — see its #2057 recursion arm
+    // and its "Preserve `T?` nullability of the placeholder occurrence" copy —
+    // and #2192/#3020 record that this exact collapse class ("collapsed every
     // `A<U>` onto ONE shared (erased) descriptor") already shipped once.
     //
     // An EMPTY outer environment (the ordinary top-level case) makes this the
@@ -1199,11 +1203,11 @@ llvm::Function* Emitter::buildObjectCompareToThunk(const sema::TypeRef* ty) {
         instArgs.reserve(ty->genericArgs.size());
         for (const sema::TypeRef* a : ty->genericArgs)
             instArgs.push_back(
-                substituteTypeRefLocal(a, genericSubstSemaTy_));
+                types_->substitute(a, genericSubstSemaTy_));
     }
 
     std::string thunkName =
-        std::string("bz$classcmp$") + mangledTypeName(ty->declaration);
+        std::string("bz$classcmp$") + type_identity::mangledTypeName(ty->declaration);
     for (const sema::TypeRef* a : instArgs)
         thunkName += "$" + descReadableMangle(a);
 
@@ -1218,7 +1222,7 @@ llvm::Function* Emitter::buildObjectCompareToThunk(const sema::TypeRef* ty) {
     // For a non-generic class `instArgs` is empty, so the key is that class's
     // declaration alone and the pre-#3530 sharing (one thunk per type across
     // Sort/Sorted/SortedDictionary) is preserved exactly.
-    const std::string thunkKey = descIdentityKey(ty->declaration, instArgs);
+    const std::string thunkKey = type_identity::descIdentityKey(ty->declaration, instArgs);
     if (auto cit = classCmpThunks_.find(thunkKey); cit != classCmpThunks_.end())
         return cit->second;
 
@@ -1313,12 +1317,12 @@ llvm::Function* Emitter::buildObjectCompareToThunk(const sema::TypeRef* ty) {
 // The substitution install is the same param<->arg binding RecordSubstGuard and
 // the generic-class RECEIVER path (LlvmBackend_Layout.cpp's computed-accessor
 // prolog, #3143) perform, and it consumes the caller's ALREADY-COMPOSED
-// `instArgs` — the `substituteTypeRefLocal` results that also keyed the thunk's
-// name and cache entry — so the name, the cache key and the emitted body cannot
-// disagree about which instantiation this is. RecordSubstGuard itself is not
-// reused: it deliberately admits only Record and Choice declarations, and
-// widening its kind filter would change every one of its dozen existing call
-// sites that can be handed a class TypeRef.
+// `instArgs` — the `TypeInstantiator::substitute` results that also keyed the
+// thunk's name and cache entry — so the name, the cache key and the emitted
+// body cannot disagree about which instantiation this is. RecordSubstGuard
+// itself is not reused: it deliberately admits only Record and Choice
+// declarations, and widening its kind filter would change every one of its
+// dozen existing call sites that can be handed a class TypeRef.
 llvm::Function* Emitter::specializedClassCompareToFn(
         const sema::TypeRef* ty, sema::MethodSymbol* ms,
         const std::vector<std::string_view>& gpNames,
@@ -1393,7 +1397,7 @@ llvm::Function* Emitter::specializedClassCompareToFn(
     if (!templateTakesPointer &&
         (!inheritedCompareTo || sema::genericParamCount(ms->parent) == 0))
         return nullptr;
-    if (isStaticMethod(ms)) return nullptr;  // `this` is the thunk's first arg
+    if (symbol_queries::isStaticMethod(ms)) return nullptr;  // `this` is the thunk's first arg
 
     CallableInfo ci;
     if (!callableInfo(ms, ci)) return nullptr;  // abstract / no AST body
@@ -1597,7 +1601,7 @@ llvm::Function* Emitter::buildRecordCompareToThunk(const sema::TypeRef* ty) {
     // well-formed rather than trusting that (mirrors buildObjectCompareToThunk).
     if (fnIt == methodFns_.end()) return nullptr;
 
-    std::string thunkName = std::string("bz$reccmp$") + mangledTypeName(rec);
+    std::string thunkName = std::string("bz$reccmp$") + type_identity::mangledTypeName(rec);
     if (auto* existing = module_->getFunction(thunkName)) return existing;
 
     llvm::StructType* st = recordStruct(rec);
@@ -1690,7 +1694,7 @@ llvm::Function* Emitter::buildEnumCompareToThunk(const sema::TypeRef* ty) {
     if (!et || cft->getNumParams() != 2 || cft->getParamType(0) != et ||
         cft->getParamType(1) != et || !cft->getReturnType()->isIntegerTy(32))
         return nullptr;
-    std::string name = std::string("bz$enumcmp$") + mangledTypeName(en);
+    std::string name = std::string("bz$enumcmp$") + type_identity::mangledTypeName(en);
     if (llvm::Function* existing = module_->getFunction(name))
         return existing;
     auto* fnTy = llvm::FunctionType::get(i32(), {ptrTy(), ptrTy()}, false);
@@ -1781,7 +1785,7 @@ llvm::Function* Emitter::buildGenericRecordCompareToThunk(
         ctx_, rec,
         [&](sema::MethodSymbol* m) { return methodFns_.count(m) != 0; });
     if (!cmpMs) return nullptr;
-    if (isStaticMethod(cmpMs)) return nullptr;  // `this` is the thunk's first arg
+    if (symbol_queries::isStaticMethod(cmpMs)) return nullptr;  // `this` is the thunk's first arg
     // The §2.8 `IComparable<T>` shape: the single parameter must BE the record
     // (`CompareTo(other: W<T>)`), because the thunk's second operand is the
     // record's own bytes, passed BY VALUE (§9.4/CG29). A `CompareTo` whose
@@ -1804,20 +1808,20 @@ llvm::Function* Emitter::buildGenericRecordCompareToThunk(
     if (!callableInfo(cmpMs, ci)) return nullptr;  // abstract / no AST body
 
     // The type arguments, composed through the ACTIVE OUTER substitution
-    // FIRST — the same `substituteTypeRefLocal` the sibling class thunk uses
-    // (#2192/#3020): inside a specialization of an OUTER generic, `W<T>`'s
+    // FIRST — the same `TypeInstantiator::substitute` the sibling class thunk
+    // uses (#2192/#3020): inside a specialization of an OUTER generic, `W<T>`'s
     // argument is still the bare parameter `T`, whose structural key is
     // identical for EVERY binding.
     std::vector<const sema::TypeRef*> instArgs;
     instArgs.reserve(ty->genericArgs.size());
     for (const sema::TypeRef* a : ty->genericArgs)
-        instArgs.push_back(substituteTypeRefLocal(a, genericSubstSemaTy_));
+        instArgs.push_back(types_->substitute(a, genericSubstSemaTy_));
 
     // The cache key is the STRUCTURAL identity (`descIdentityKey`), not the
     // emitted name: `descReadableMangle` is cosmetic, so two distinct
     // instantiations can mangle alike and a name-keyed lookup would hand the
     // second the first's thunk.
-    const std::string thunkKey = descIdentityKey(rec, instArgs);
+    const std::string thunkKey = type_identity::descIdentityKey(rec, instArgs);
     auto kit = genericRecCmpThunks_.find(thunkKey);
     if (kit != genericRecCmpThunks_.end()) return kit->second;
 
@@ -1853,7 +1857,7 @@ llvm::Function* Emitter::buildGenericRecordCompareToThunk(
     // `buildRecordCompareToThunk` above (a record's stored bytes ARE its own
     // inline struct value, so `a`/`b` are DIRECT pointers to the record: no
     // vtable dispatch applies — records are not polymorphic (CG29)).
-    std::string thunkName = std::string("bz$reccmp$") + mangledTypeName(rec);
+    std::string thunkName = std::string("bz$reccmp$") + type_identity::mangledTypeName(rec);
     for (const sema::TypeRef* a : instArgs)
         thunkName += "$" + descReadableMangle(a);
     auto* fty = llvm::FunctionType::get(i32(), {ptrTy(), ptrTy()}, false);
@@ -3452,7 +3456,7 @@ bool Emitter::isOrderedBorrowCallResult(const ast::Expr& e) {
         ctx_.exprSymbol(*call->callee));
     // A STATIC callee has no receiver to source a borrow from (row 4 rejects it
     // at the declaration), so its result keeps the caller-disposed treatment.
-    if (!ms || isStaticMethod(ms) || sema::methodReturnsOwned(*ms, ctx_))
+    if (!ms || symbol_queries::isStaticMethod(ms) || sema::methodReturnsOwned(*ms, ctx_))
         return false;
     return isNamedOrderedEnumerableType(sema::methodReturnResolvedType(*ms, ctx_));
 }
@@ -3570,7 +3574,7 @@ sema::MethodSymbol* Emitter::uniqueEnumerableImplementer(
         bool implementsIface = false;
         for (auto* s : supers) if (s == iface) { implementsIface = true; break; }
         if (!implementsIface) return;
-        sema::MethodSymbol* ge = findMethodByName(cand, "GetEnumerator");
+        sema::MethodSymbol* ge = witnesses_->findMethodByName(cand, "GetEnumerator");
         if (!ge) return;  // abstract implementer with no compiled body
         if (!uniqueGetEnum) uniqueGetEnum = ge;
         else if (uniqueGetEnum != ge) { ambiguous = true; }
@@ -3674,7 +3678,7 @@ sema::MethodSymbol* Emitter::closedEnumerableImplementer(
                       " and is `public` in a library build (§13.7)";
             return;
         }
-        if (sema::MethodSymbol* ge = findMethodByName(cand, "GetEnumerator"))
+        if (sema::MethodSymbol* ge = witnesses_->findMethodByName(cand, "GetEnumerator"))
             if (ge->parent && !ge->parent->genericParams.empty())
                 openWhy = cName + " implements " + ifName +
                           " through the `GetEnumerator` of the generic class `" +
@@ -6834,7 +6838,7 @@ llvm::Value* Emitter::tryLowerLazyLinqCall(const ast::CallExpr& call) {
                 (kt && !kt->nullable && kt->kind == sema::TypeRef::Kind::Named)
                     ? kt->declaration : nullptr;
             sema::MethodSymbol* ownCmp =
-                keyDecl ? findMethodByName(keyDecl, "CompareTo") : nullptr;
+                keyDecl ? witnesses_->findMethodByName(keyDecl, "CompareTo") : nullptr;
             const std::string op = "`." + std::string(m) + "` (stdlib \xC2\xA7""5)";
             if (!keyRef) {
                 // No key type recovered from the key function at all.

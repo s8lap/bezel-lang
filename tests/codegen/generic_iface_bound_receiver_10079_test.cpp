@@ -13,8 +13,9 @@
 // argument is spelled `A`, or whose RECEIVER parameter is named `T`, broke.
 //
 // THE FIX binds the interface's parameters from the instantiation the
-// RECEIVER's substituted type implements (`collectIfaceInstantiations`),
-// never by matching names against the caller's map.
+// RECEIVER's substituted type implements
+// (`TypeInstantiator::interfaceInstantiations`), never by matching names
+// against the caller's map.
 //
 // Spellings: `a_spelled` = `where E: IGet<A>` with `A` a method type
 // parameter; `t_spelled_receiver` = `BT<T>(e: T, ...) where T: IGet<X>`;

@@ -1,4 +1,7 @@
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/TypeIdentity.hpp"
+#include "codegen/TypeInstantiator.hpp"
+#include "codegen/WitnessResolver.hpp"
 #include "codegen/LlvmBackend_ExtHeadThis.hpp"  // fix #10151: the ONE `this`-in-extension-body receiver type (§26.4 positional head binding)
 #include "codegen/LlvmBackend_Console.hpp"  // fix #10608: the ONE built-in console-stream property-read classifier (the `Object` view)
 #include "sema/GenericParams.hpp"  // fix #3143: the ONE both-sources generic-param walk (§14.1/§12.9/§2.5)
@@ -2173,8 +2176,8 @@ bool Emitter::ancestorGenericSubstAdditions(
     sema::TypeRef synth;
     synth.kind = sema::TypeRef::Kind::Named;
     synth.declaration = const_cast<sema::TypeSymbol*>(t);
-    for (const sema::TypeSymbol* anc = baseClassOf(t); anc;
-         anc = baseClassOf(anc)) {
+    for (const sema::TypeSymbol* anc = symbol_queries::baseClassOf(t); anc;
+         anc = symbol_queries::baseClassOf(anc)) {
         if (anc->genericParams.empty()) continue;
         std::unordered_map<std::string_view, llvm::Type*> ancSubst;
         std::unordered_map<std::string_view, const sema::TypeRef*> ancSema;
@@ -2201,7 +2204,7 @@ std::vector<const sema::TypeSymbol*> Emitter::instanceStorageOwners(
     // resolved exactly as today rather than under some ancestor's map.
     std::vector<const sema::TypeSymbol*> owners(n, t);
     std::vector<const sema::TypeSymbol*> chain;
-    for (const sema::TypeSymbol* c = t; c; c = baseClassOf(c))
+    for (const sema::TypeSymbol* c = t; c; c = symbol_queries::baseClassOf(c))
         chain.push_back(c);
     // Root-first: `collectInstanceStorage(L)` is L's ancestors' storage followed
     // by L's own (§ prefix layout), so the slots it adds beyond the level above
@@ -2412,10 +2415,10 @@ void Emitter::patchConcreteDerivedGenericBaseItables() {
         unsigned mi = 0;
         for (sema::Symbol* m : iface->members) {
             auto* im = dynamic_cast<sema::MethodSymbol*>(m);
-            if (!im || isStaticMethod(im)) continue;
+            if (!im || symbol_queries::isStaticMethod(im)) continue;
             unsigned slot = mi++;
             if (slot >= numSlots) break;
-            sema::MethodSymbol* impl = findInterfaceImpl(ts, im);
+            sema::MethodSymbol* impl = witnesses_->findInterfaceImpl(ts, im);
             if (!impl || !impl->parent) continue;
             auto mit = methodFns_.find(impl);
             if (mit == methodFns_.end() ||
@@ -2826,7 +2829,7 @@ llvm::StructType* Emitter::classStruct(const sema::TypeSymbol* t) {
         // own args through it (composition).
         std::unordered_map<std::string_view, const sema::TypeRef*> curArgs;
         for (const sema::TypeSymbol* cur = t; cur;) {
-            const sema::TypeSymbol* base = baseClassOf(cur);
+            const sema::TypeSymbol* base = symbol_queries::baseClassOf(cur);
             if (!base) break;
             const sema::TypeRef* baseRef = nullptr;
             for (std::size_t bi = 0; bi < cur->baseTypes.size(); ++bi) {
@@ -3396,8 +3399,8 @@ const sema::TypeRef* Emitter::extensionReceiverHead() {
         currentSpecMethodSymbol_, !genericSubstSemaTy_.empty(), ctx_);
     if (!head) return nullptr;
     // Does `t` name a type parameter no binding has closed? Recurses exactly
-    // where `substituteTypeRefLocal` does (constructed arguments, an inline
-    // array's element), so it answers for every position a substitution
+    // where `TypeInstantiator::substitute` does (constructed arguments, an
+    // inline array's element), so it answers for every position a substitution
     // through `t` could reach.
     std::function<bool(const sema::TypeRef*)> mentionsOpenParam =
         [&](const sema::TypeRef* t) -> bool {
@@ -3415,7 +3418,7 @@ const sema::TypeRef* Emitter::extensionReceiverHead() {
     std::unordered_map<std::string_view, const sema::TypeRef*> closed;
     for (const auto& [name, ty] : genericSubstSemaTy_)
         if (ty && !mentionsOpenParam(ty)) closed[name] = ty;
-    return substituteTypeRefLocal(head, closed);
+    return types_->substitute(head, closed);
 }
 
 
@@ -3522,7 +3525,7 @@ const sema::TypeRef* Emitter::extensionReceiverChainType(const ast::Expr* e) {
             binding[gpNames[gi]] = recvTy->genericArgs[gi];
         }
     }
-    return lifted(substituteTypeRefLocal(declTy, binding));
+    return lifted(types_->substitute(declTy, binding));
 }
 
 
@@ -3581,8 +3584,7 @@ const sema::TypeRef* Emitter::thisCaptureCopyType() {
     } else if (ts->kind != ast::TypeDeclKind::Record) {
         return nullptr;
     }
-    descArena_.push_back(std::move(ref));
-    return descArena_.back().get();
+    return types_->adopt(std::move(ref));
 }
 
 
@@ -4710,7 +4712,7 @@ llvm::Value* Emitter::lowerTypeTest(const ast::TypeTestExpr& te) {
         rt->genericArgs.empty() &&
         !genericSubstSemaTy_.empty()) {
         if (const sema::TypeRef* sub =
-                substituteTypeRefLocal(rt, genericSubstSemaTy_);
+                types_->substitute(rt, genericSubstSemaTy_);
             sub != rt) {
             rt = const_cast<sema::TypeRef*>(sub);
         }
@@ -5346,8 +5348,8 @@ llvm::Value* Emitter::lowerTypeTest(const ast::TypeTestExpr& te) {
                     sameInstantiation = true;
                 } else if (rt->headName() == operandTy->headName()) {
                     sameInstantiation =
-                        typeRefIdentityKey(rt->genericArgs[0]) ==
-                        typeRefIdentityKey(operandTy->genericArgs[0]);
+                        type_identity::typeRefIdentityKey(rt->genericArgs[0]) ==
+                        type_identity::typeRefIdentityKey(operandTy->genericArgs[0]);
                 }
                 llvm::Value* nonNull = builder_.CreateICmpNE(
                     obj, llvm::ConstantPointerNull::get(ptrTy()),
@@ -6167,7 +6169,7 @@ llvm::GlobalVariable* Emitter::builtinInstanceDescriptorFor(
         (rt->declaration->decl || !rt->declaration->moduleName.empty()))
         return nullptr;
     if (!genericSubstSemaTy_.empty())
-        rt = substituteTypeRefLocal(rt, genericSubstSemaTy_);
+        rt = types_->substitute(rt, genericSubstSemaTy_);
     if (!rt) return nullptr;
     std::string_view bn = builtinTypeName(rt);
     if (bn.empty() || !common::isArrayBackedCollectionName(bn)) return nullptr;
@@ -6230,7 +6232,7 @@ llvm::Function* Emitter::arrayEmbeddedStringThunk(const sema::TypeRef* et,
                                                   bool retain) {
     std::string name =
         std::string(retain ? "bz$arrEmbRetain$" : "bz$arrEmbRelease$") +
-        mangleTypeRefForSymbol(et);
+        type_identity::mangleTypeRefForSymbol(et);
     if (llvm::Function* have = module_->getFunction(name)) return have;
     auto* fnTy = llvm::FunctionType::get(llvm::Type::getVoidTy(llvm_),
                                          {ptrTy()}, /*isVarArg=*/false);
@@ -6368,7 +6370,7 @@ void Emitter::stampErasedDisposalRecord(llvm::Value* h,
     if (!rt || rt->kind != sema::TypeRef::Kind::Named || rt->declaration)
         return;
     if (!genericSubstSemaTy_.empty())
-        rt = substituteTypeRefLocal(rt, genericSubstSemaTy_);
+        rt = types_->substitute(rt, genericSubstSemaTy_);
     if (!rt || rt->kind != sema::TypeRef::Kind::Named || rt->declaration)
         return;
     const std::string_view bn = builtinTypeName(rt);
@@ -7036,7 +7038,7 @@ llvm::GlobalVariable* Emitter::importedCalleeBoxVtable(
         !ts->genericParams.empty())
         return ownVt;
     llvm::GlobalVariable* exported =
-        module_->getNamedGlobal("bvt$box$" + mangledTypeName(ts));
+        module_->getNamedGlobal("bvt$box$" + type_identity::mangledTypeName(ts));
     return exported && exported->isDeclaration() ? exported : nullptr;
 }
 
@@ -7137,7 +7139,7 @@ void Emitter::boxValueArgsForImportedCallee(
         const std::vector<const ast::Expr*>* argExprs) {
     if (!ms || !argExprs || !ctx_.hasImports() || !ctx_.isImported(ms))
         return;
-    const std::size_t off = isStaticMethod(ms) ? 0u : 1u;
+    const std::size_t off = symbol_queries::isStaticMethod(ms) ? 0u : 1u;
     if (args.size() != off + ms->params.size()) return;
     // Where the callee's own declaration is at hand (a direct call), ITS
     // parameter type decides: only a pointer parameter handed a non-pointer
@@ -9344,10 +9346,10 @@ llvm::Value* Emitter::makeGenericMethodThunk(sema::MethodSymbol* ms,
         // the call `b.Head()` (#714).
         for (const auto& [nm, ty] : *extBnd) {
             const sema::TypeRef* inCaller =
-                substituteTypeRefLocal(ty, genericSubstSemaTy_);
+                types_->substitute(ty, genericSubstSemaTy_);
             newSubst[nm] = lowerTypeRef(ty);
             newSema[nm] = inCaller;
-            idKeys.push_back(nm + "=" + typeRefIdentityKey(inCaller));
+            idKeys.push_back(nm + "=" + type_identity::typeRefIdentityKey(inCaller));
         }
         // ... plus the receiver CLASS's own free variables, which the body
         // reads through `this` (lowerCall's #4293 composition): names the
@@ -9360,7 +9362,7 @@ llvm::Value* Emitter::makeGenericMethodThunk(sema::MethodSymbol* ms,
         if (extUnbound && ms->extensionDecl->targetType)
             if (const sema::TypeRef* tt =
                     ctx_.resolvedType(*ms->extensionDecl->targetType))
-                recvTy = substituteTypeRefLocal(tt, newSema);
+                recvTy = types_->substitute(tt, newSema);
         if (recvTy && recvTy->kind == sema::TypeRef::Kind::Named &&
             recvTy->declaration && !recvTy->genericArgs.empty()) {
             const std::vector<std::string_view> clsParams =
@@ -9371,7 +9373,7 @@ llvm::Value* Emitter::makeGenericMethodThunk(sema::MethodSymbol* ms,
                     const sema::TypeRef* arg = recvTy->genericArgs[gi];
                     if (pn.empty() || !arg || newSubst.count(pn)) continue;
                     newSubst[pn] = lowerTypeRef(arg);
-                    newSema[pn] = substituteTypeRefLocal(arg, genericSubstSemaTy_);
+                    newSema[pn] = types_->substitute(arg, genericSubstSemaTy_);
                 }
         }
         // The bound and the unbound spelling form different signatures.
@@ -9383,15 +9385,15 @@ llvm::Value* Emitter::makeGenericMethodThunk(sema::MethodSymbol* ms,
                                      : nullptr;
             if (!arg) return unsupported("a type argument did not resolve");
             const sema::TypeRef* inCaller =
-                substituteTypeRefLocal(arg, genericSubstSemaTy_);
+                types_->substitute(arg, genericSubstSemaTy_);
             const std::string_view gpName = ms->genericParams[i]->name;
             newSubst[gpName] = lowerTypeRef(arg);
             newSema[gpName] = inCaller;
-            idKeys.push_back(typeRefIdentityKey(inCaller));
+            idKeys.push_back(type_identity::typeRefIdentityKey(inCaller));
         }
     }
 
-    const bool instMethod = !isStaticMethod(ms) && !extUnbound;
+    const bool instMethod = !symbol_queries::isStaticMethod(ms) && !extUnbound;
     // per §27.6 (v0.338): the instance is captured by reference for a class
     // receiver and BY COPY for a value-shaped one. A record receiver's env
     // holds the struct bytes (as makeMethodThunk's #5237 path); an enum,
@@ -9408,7 +9410,7 @@ llvm::Value* Emitter::makeGenericMethodThunk(sema::MethodSymbol* ms,
             ms->extensionDecl->targetType
                 ? ctx_.resolvedType(*ms->extensionDecl->targetType)
                 : nullptr;
-        const sema::TypeRef* recvSema = tt ? substituteTypeRefLocal(tt, newSema)
+        const sema::TypeRef* recvSema = tt ? types_->substitute(tt, newSema)
                                            : nullptr;
         if (recvSema && recvSema->kind == sema::TypeRef::Kind::Named &&
             recvSema->declaration &&
@@ -9449,7 +9451,7 @@ llvm::Value* Emitter::makeGenericMethodThunk(sema::MethodSymbol* ms,
         if (extUnbound) {
             const sema::TypeRef* tt =
                 ctx_.resolvedType(*ms->extensionDecl->targetType);
-            slots.push_back({{}, substituteTypeRefLocal(tt, newSema)});
+            slots.push_back({{}, types_->substitute(tt, newSema)});
         }
         for (auto* psym : ms->params) {
             auto* par = dynamic_cast<sema::ParameterSymbol*>(psym);
@@ -9458,10 +9460,10 @@ llvm::Value* Emitter::makeGenericMethodThunk(sema::MethodSymbol* ms,
                 par->declType ? ctx_.resolvedType(*par->declType) : nullptr;
             if (!pt) pt = par->resolvedDeclType;
             if (!pt) return unsupported("a parameter type did not resolve");
-            slots.push_back({par->modifier, substituteTypeRefLocal(pt, newSema)});
+            slots.push_back({par->modifier, types_->substitute(pt, newSema)});
         }
         if (const sema::TypeRef* rt = sema::methodReturnResolvedType(*ms, ctx_))
-            retSema = substituteTypeRefLocal(rt, newSema);
+            retSema = types_->substitute(rt, newSema);
     } else {
         for (const auto& fp : fnTy->funcParams)
             slots.push_back({fp.modifier, fp.type});
@@ -9768,7 +9770,7 @@ llvm::Value* Emitter::makeGenericReceiverMRefThunk(
 
     // The instantiation's identity — the cache key's second element.
     std::vector<std::string> idKeys;
-    idKeys.push_back("recv:" + typeRefIdentityKey(recvStaticTy));
+    idKeys.push_back("recv:" + type_identity::typeRefIdentityKey(recvStaticTy));
 
     const FnValKind kind = closureKindForMethod(ms, /*extRef=*/false);
 
@@ -10007,7 +10009,7 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
     // DYNAMICALLY through the receiver's vtable/itable when invoked (not the
     // statically-resolved origFn). An INTERFACE method has no concrete body /
     // methodFns_ entry, so derive its LLVM signature from methodFnType.
-    bool instMethod = !isStaticMethod(ms);
+    bool instMethod = !symbol_queries::isStaticMethod(ms);
     // §27.6 (#1306): an UNBOUND extension-method reference (`Vec.Scaled`) has
     // the receiver as the function value's FIRST PARAMETER (supplied by the
     // caller at the call site), never captured in the env. A BOUND extension-
@@ -10126,10 +10128,10 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
         // receiver's arguments are spelled in the CALLER's scope (`IA<U>`
         // inside `D<U>`), and the itab key names the CONCRETE instantiation
         // (`IA<string>`) — the CALL path's own reading (`emitMethodCall`'s
-        // `substituteTypeRefLocal(rt, genericSubstSemaTy_)`).
+        // `TypeInstantiator::substitute(rt, genericSubstSemaTy_)`).
         const sema::TypeRef* selTy = recvStaticTy;
         if (!genericSubstSemaTy_.empty())
-            selTy = substituteTypeRefLocal(selTy, genericSubstSemaTy_);
+            selTy = types_->substitute(selTy, genericSubstSemaTy_);
         if (selTy && selTy->kind == sema::TypeRef::Kind::Named &&
             selTy->declaration == ms->parent &&
             selTy->genericArgs.size() == ms->parent->genericParams.size())
@@ -10145,7 +10147,7 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
             for (const sema::TypeRef* a :
                  boundIfaceInstArgs10457(recvStaticTy, ms->parent))
                 mrefIfaceArgs.push_back(
-                    substituteTypeRefLocal(a, genericSubstSemaTy_));
+                    types_->substitute(a, genericSubstSemaTy_));
         }
     }
     llvm::FunctionType* methTy =
@@ -10623,8 +10625,8 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
     // itab key's name — the SAME name the class's itmap is keyed by
     // (`ifaceInstItabKeyName`).
     const std::string thunkIfaceInst =
-        (!mrefIfaceArgs.empty() && ifaceInstArgsConcrete(mrefIfaceArgs))
-            ? ifaceInstItabKeyName(ms->parent, mrefIfaceArgs)
+        (!mrefIfaceArgs.empty() && type_identity::ifaceInstArgsConcrete(mrefIfaceArgs))
+            ? type_identity::ifaceInstItabKeyName(ms->parent, mrefIfaceArgs)
             : std::string();
     if (auto cit = methodThunks_.find(
             {ms, extRef, thunkSig, thunkRecvPrim, thunkRecvVb, thunkIfaceInst});
@@ -11096,7 +11098,7 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
                 // instantiation, so a receiver that does not is unaffected.
                 llvm::GlobalVariable* instTd = nullptr;
                 if (!mrefIfaceArgs.empty() &&
-                    ifaceInstArgsConcrete(mrefIfaceArgs))
+                    type_identity::ifaceInstArgsConcrete(mrefIfaceArgs))
                     instTd = ifaceInstItabKey(ms->parent, mrefIfaceArgs);
                 llvm::Value* itab = nullptr;
                 if (instTd) {
@@ -11720,15 +11722,15 @@ llvm::Value* Emitter::makePrimIntrinsicThunk(const ast::MemberAccessExpr& ma,
     if (isClassValueStaticRef)
         key.second = std::string(id->name) + "$" + std::string(ma.member);
     if (isMath && !fnTy->funcParams.empty())
-        key.second += "|" + typeRefIdentityKey(resolvedParamTy(0));
+        key.second += "|" + type_identity::typeRefIdentityKey(resolvedParamTy(0));
     // fix #10607: a BRIDGED thunk is not the unbridged one — the target's
     // signature is part of the key, exactly as the user-method path keys its
     // thunk on the bridged signature (makeMethodThunk's `thunkSig`).
     if (formationTgt) {
         key.second += "|t:";
         for (const auto& p : formationTgt->funcParams)
-            key.second += typeRefIdentityKey(p.type) + ",";
-        key.second += "->" + typeRefIdentityKey(formationTgt->funcReturn);
+            key.second += type_identity::typeRefIdentityKey(p.type) + ",";
+        key.second += "->" + type_identity::typeRefIdentityKey(formationTgt->funcReturn);
     }
     if (auto cit = primIntrinsicThunks_.find(key);
         cit != primIntrinsicThunks_.end())
@@ -12003,7 +12005,7 @@ Emitter::FnValKind Emitter::closureKindForMethod(sema::MethodSymbol* ms,
                                                  bool extRef) {
     // Static, or an UNBOUND extension reference (receiver is the function's
     // first parameter, never captured in env): no receiver to match — same fn.
-    if (isStaticMethod(ms) || extRef) return FVK_FN_ONLY;
+    if (symbol_queries::isStaticMethod(ms) || extRef) return FVK_FN_ONLY;
     // Bound extension reference: classify by the extension's TARGET type kind.
     if (isExtensionMethod(ms)) {
         if (ms->extensionDecl && ms->extensionDecl->targetType) {
@@ -12188,7 +12190,7 @@ llvm::Value* Emitter::makePropertyThunk(sema::PropertySymbol* ps,
                         // formed there never equalled `hi.v` formed in `Main`
                         // (§27.7.1). The LLVM half already composed, since
                         // lowerTypeRef reads the outer `genericSubst_`.
-                        newSema[gpNames[gi]] = substituteTypeRefLocal(
+                        newSema[gpNames[gi]] = types_->substitute(
                             recvTy->genericArgs[gi], genericSubstSemaTy_);
                     }
                     genericSubst_ = std::move(newSubst);
@@ -12286,7 +12288,7 @@ llvm::Value* Emitter::makePropertyThunk(sema::PropertySymbol* ps,
     if (pkind != FVK_REF_IDENTITY && ps->parent && !ps->isIndexer &&
         sema::genericParamCount(ps->parent) == 0) {
         std::string shared = escapedSymbol(
-            "bz$pref$", mangledTypeName(ps->parent) + "." +
+            "bz$pref$", type_identity::mangledTypeName(ps->parent) + "." +
                             std::string(ps->name) +
                             (receiverVal ? "|bound" : "|static"));
         if (!module_->getFunction(shared)) {
@@ -12675,7 +12677,7 @@ void Emitter::propertyThunkSubstKey(const sema::PropertySymbol* ps,
         llvmKey.push_back(ty);
         auto sit = genericSubstSemaTy_.find(name);
         idKey.push_back(sit != genericSubstSemaTy_.end() && sit->second
-                            ? typeRefIdentityKey(sit->second)
+                            ? type_identity::typeRefIdentityKey(sit->second)
                             : std::string());
     };
     // The owner's instantiation, in declaration order.
@@ -13478,14 +13480,14 @@ sema::TypeRef Emitter::choicePayloadTypeResolved(const ast::Param& pf,
                               instTy->genericArgs[i]);
     }
     if (subst.empty()) subst = genericSubstSemaTy_;
-    // `substituteTypeRefLocal` walks Named genericArgs recursively and
+    // `TypeInstantiator::substitute` walks Named genericArgs recursively and
     // preserves a bare parameter's `?` across the substitution (`T? -> Col?`,
     // #6169's requirement), so it covers the bare-parameter case #4278 added
     // AND the buried-parameter case #6459 adds in one step. An identity
     // substitution returns its argument unchanged (no allocation), which keeps
     // this a no-op for a non-generic choice.
-    const sema::TypeRef* resolved = substituteTypeRefLocal(rawTy, subst);
-    // `substituteTypeRefLocal` reads the bare-parameter head through
+    const sema::TypeRef* resolved = types_->substitute(rawTy, subst);
+    // `TypeInstantiator::substitute` reads the bare-parameter head through
     // `TypeRef::headName()`. A payload type whose OWN nullability was declared
     // at the payload site (`Ok(v: T?)` resolving to a bare `T` that carries
     // `?` on the ref) keeps it, but a resolution that dropped it — e.g. the

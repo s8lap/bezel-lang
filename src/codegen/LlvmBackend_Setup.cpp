@@ -1,4 +1,7 @@
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/TypeIdentity.hpp"
+#include "codegen/TypeInstantiator.hpp"
+#include "codegen/WitnessResolver.hpp"
 #include "codegen/LlvmBackend_Console.hpp"  // fix #9213: the ONE built-in `Console.ReadLine()` classifier (lowering + consumer-side classification)
 #include "codegen/LlvmBackend_IdentityCall.hpp"  // fix #10764: the ONE identity-call rule (the escape walk + the `with` store)
 #include "codegen/LlvmBackend_CallBoundedDecl.hpp"  // fix #9150 / #9151: the ONE §28.14 call-bounded declaration proof (no-body + imported callee)
@@ -183,7 +186,7 @@ std::string Emitter::functionName(sema::MethodSymbol* ms) {
             std::string s;
             if (t->kind == sema::TypeRef::Kind::Named) {
                 if (t->declaration) {
-                    s = mangledTypeName(t->declaration);
+                    s = type_identity::mangledTypeName(t->declaration);
                 } else {
                     std::string_view h = t->aliasResolvedHead;
                     if (h.empty() && t->astNode && t->astNode->name &&
@@ -205,7 +208,7 @@ std::string Emitter::functionName(sema::MethodSymbol* ms) {
             } else {
                 sema::TypeRef bare = *t;
                 bare.nullable = false;
-                s = mangleTypeRefForSymbol(&bare);
+                s = type_identity::mangleTypeRefForSymbol(&bare);
             }
             if (t->nullable) s += "?";
             return s;
@@ -244,7 +247,7 @@ std::string Emitter::functionName(sema::MethodSymbol* ms) {
                 std::string pre;
                 if (!extMod.empty() && extMod != rt->declaration->moduleName)
                     pre = extMod + "@";
-                return "bz$ext$" + pre + mangledTypeName(rt->declaration) +
+                return "bz$ext$" + pre + type_identity::mangledTypeName(rt->declaration) +
                        args + "$" + std::string(ms->name) + keySuffix;
             }
             if (tt->name && !tt->name->parts.empty())
@@ -259,7 +262,7 @@ std::string Emitter::functionName(sema::MethodSymbol* ms) {
         if (!extMod.empty()) tgt = extMod + "." + tgt;
         return "bz$ext$" + tgt + args + "$" + std::string(ms->name) + keySuffix;
     }
-    std::string cls = ms->parent ? mangledTypeName(ms->parent) : "";
+    std::string cls = ms->parent ? type_identity::mangledTypeName(ms->parent) : "";
     // fix #10630 (§22.6 / §2.8.3 rule 4, v0.361): the SIGNATURE KEY suffix.
     //
     // The name alone cannot identify an OVERLOAD: two methods of one class may
@@ -1261,7 +1264,7 @@ void Emitter::declareStatics() {
         // (using ctx_.importedMemberType) handles the cross-module case. #3152
         auto* fd = dynamic_cast<const ast::FieldDecl*>(fs->decl);
         llvm::Type* ty = fd ? lowerType(fd->type.get()) : i32();
-        std::string cls = fs->parent ? mangledTypeName(fs->parent) : "";
+        std::string cls = fs->parent ? type_identity::mangledTypeName(fs->parent) : "";
         // §2.5 / §2.6 step 4 (issue #328 FINDING [3] BUG B): a static field's
         // storage global is part of the module's exported, externally-linkable
         // surface — an importer references it by its mangled name. Emit it with
@@ -1326,7 +1329,7 @@ void Emitter::declareStatics() {
         // imported one. #3152
         auto* pd = dynamic_cast<const ast::PropertyDecl*>(ps->decl);
         llvm::Type* ty = (pd && pd->type) ? lowerType(pd->type.get()) : i32();
-        std::string cls = ps->parent ? mangledTypeName(ps->parent) : "";
+        std::string cls = ps->parent ? type_identity::mangledTypeName(ps->parent) : "";
         // §23.1 (#1146): a static auto-property may carry an inline initializer
         // (`static readonly property Total: int := 42`). Encode a CONSTANT
         // initializer as the global's LLVM initializer (mirroring a static
@@ -1402,7 +1405,7 @@ void Emitter::declareStatics() {
         if (!fs || !isStaticField(fs) || staticGlobals_.count(fs)) continue;
         sema::TypeRef* tr = ctx_.importedMemberType(fs);
         llvm::Type* ty = tr ? lowerTypeRef(tr) : i32();
-        std::string cls = fs->parent ? mangledTypeName(fs->parent) : "";
+        std::string cls = fs->parent ? type_identity::mangledTypeName(fs->parent) : "";
         auto* gv = new llvm::GlobalVariable(
             *module_, ty, /*isConstant=*/false,
             llvm::GlobalValue::ExternalLinkage,
@@ -1650,7 +1653,7 @@ std::string Emitter::registerGenericInstSubst(const sema::TypeSymbol* ts) {
         // Path (A)'s own choice — the per-instantiation key scheme is built on
         // it, and a different llvm type would key a DIFFERENT cell.
         substTypes.push_back(sit->second);
-        substIds.push_back(typeRefIdentityToken(semaTy));
+        substIds.push_back(type_identity::typeRefIdentityToken(semaTy));
         substSemaTys.push_back(semaTy);
         if (!mangle.empty()) mangle += "_";
         mangle += mangleTypeArgName(semaTy);
@@ -1733,7 +1736,7 @@ llvm::GlobalVariable* Emitter::staticFieldGlobal(const ast::Expr& e) {
         auto appendTypeArg = [&](const sema::TypeRef* semaTy) {
             llvm::Type* llTy = semaTy ? lowerTypeRef(semaTy) : i32();
             substTypes.push_back(llTy);
-            substIds.push_back(typeRefIdentityToken(semaTy));
+            substIds.push_back(type_identity::typeRefIdentityToken(semaTy));
             substSemaTys.push_back(semaTy);  // #1116: track sema type for instTy
             if (!typeArgMangle.empty()) typeArgMangle += "_";
             typeArgMangle += mangleTy(semaTy);
@@ -1869,7 +1872,7 @@ llvm::GlobalVariable* Emitter::staticFieldGlobal(const ast::Expr& e) {
                 // Override llvmType from genericSubst_ (not lowerTypeRef) to
                 // match the original per-instantiation key scheme.
                 substTypes.push_back(sit->second);
-                substIds.push_back(typeRefIdentityToken(semaTy));
+                substIds.push_back(type_identity::typeRefIdentityToken(semaTy));
                 substSemaTys.push_back(semaTy);  // #1116: track sema type for instTy
                 if (!typeArgMangle.empty()) typeArgMangle += "_";
                 typeArgMangle += mangleTy(semaTy);  // #738: recursive
@@ -1961,7 +1964,7 @@ llvm::GlobalVariable* Emitter::getOrCreateGenericInstStaticGlobal(
     // #1488 already qualifies.)
     // Name: bz$GBase.Reg$int$Hits — insert the type-arg mangle between the
     // module-qualified class name and the field name.
-    std::string cls = mangledTypeName(fs->parent);
+    std::string cls = type_identity::mangledTypeName(fs->parent);
     std::string fname = std::string(fs->name);
     std::string gname = "bz$" + cls + "$" + typeArgMangle + "$" + fname;
 
@@ -2111,7 +2114,7 @@ llvm::Function* Emitter::genericInstSfinitFn(const sema::TypeSymbol* ts,
 
     // #1513: matches getOrCreateGenericInstStaticGlobal's naming choice above
     // — module-qualified via #1488's mangledTypeName.
-    std::string base = mangledTypeName(ts) + "$" + typeArgMangle;
+    std::string base = type_identity::mangledTypeName(ts) + "$" + typeArgMangle;
     auto* voidFnTy = llvm::FunctionType::get(
         llvm::Type::getVoidTy(llvm_), {}, /*isVarArg=*/false);
     auto* fn = llvm::Function::Create(
@@ -2488,7 +2491,7 @@ llvm::Function* Emitter::genericInstEnsureInitFn(
 
     // #1513: matches getOrCreateGenericInstStaticGlobal's naming choice above
     // — module-qualified via #1488's mangledTypeName.
-    std::string base = mangledTypeName(ts) + "$" + typeArgMangle;
+    std::string base = type_identity::mangledTypeName(ts) + "$" + typeArgMangle;
     auto* i8Ty = llvm::Type::getInt8Ty(llvm_);
 
     auto* stateGV = new llvm::GlobalVariable(
@@ -2770,7 +2773,7 @@ void Emitter::declareFunctions() {
         llvm::Type* retTy = isMain(ms) ? i32()
                                        : lowerType(ci.returnType);
         std::vector<llvm::Type*> paramTys;
-        if (!isStaticMethod(ms)) {
+        if (!symbol_queries::isStaticMethod(ms)) {
             // §26.1 (#433): an extension method's `this` is the EXTENDED type
             // — by value for a primitive/value receiver (i32 for `extension
             // int`, fixing the malformed-IR crash), by pointer for a class
@@ -2850,7 +2853,7 @@ void Emitter::declareFunctions() {
         }
         auto* fnType = llvm::FunctionType::get(
             llvm::Type::getVoidTy(llvm_), paramTys, /*isVarArg=*/false);
-        std::string cls = cs->parent ? mangledTypeName(cs->parent) : "";
+        std::string cls = cs->parent ? type_identity::mangledTypeName(cs->parent) : "";
         auto* fn = llvm::Function::Create(
             fnType, llvm::Function::ExternalLinkage, ctorLinkageName(cls, cs->params, ctx_),
             module_.get());
@@ -2958,7 +2961,7 @@ void Emitter::declareFunctions() {
             // this symbol is always local and its `decl` is never null for an
             // imported one. #3152
             if (!dynamic_cast<const ast::ConstructorDecl*>(cs->decl)) continue;
-            std::string cls = cs->parent ? mangledTypeName(cs->parent) : "";
+            std::string cls = cs->parent ? type_identity::mangledTypeName(cs->parent) : "";
             auto* fn = llvm::Function::Create(
                 voidFnType, llvm::Function::ExternalLinkage,
                 "bz$" + cls + "$cctor", module_.get());
@@ -3001,7 +3004,7 @@ void Emitter::declareFunctions() {
             fnType,
             synthesizedBuiltin ? llvm::Function::InternalLinkage
                                : llvm::Function::ExternalLinkage,
-            "bz$" + mangledTypeName(ts) + "$Dispose", module_.get());
+            "bz$" + type_identity::mangledTypeName(ts) + "$Dispose", module_.get());
         disposerFns_[ts] = fn;
         // §2.5 / §2.6 / §28.4 step 3 (issue #328 / #103): the DisposeCore (the
         // unguarded destructor + owned-field disposal + base-core chain) is
@@ -3018,7 +3021,7 @@ void Emitter::declareFunctions() {
             fnType,
             exportedCore ? llvm::Function::ExternalLinkage
                          : llvm::Function::InternalLinkage,
-            "bz$" + mangledTypeName(ts) + "$DisposeCore", module_.get());
+            "bz$" + type_identity::mangledTypeName(ts) + "$DisposeCore", module_.get());
         disposerCoreFns_[ts] = coreFn;
 
         // fix #3470 / §28.12 step 2 (v0.283): a class that implements
@@ -3047,7 +3050,7 @@ void Emitter::declareFunctions() {
         if (ts->genericParams.empty() && asyncDisposableDisposeAsyncOf(ts)) {
             auto* reclaimFn = llvm::Function::Create(
                 fnType, llvm::Function::InternalLinkage,
-                "bz$" + mangledTypeName(ts) + "$DisposeReclaim", module_.get());
+                "bz$" + type_identity::mangledTypeName(ts) + "$DisposeReclaim", module_.get());
             disposerReclaimFns_[ts] = reclaimFn;
         }
 
@@ -3064,7 +3067,7 @@ void Emitter::declareFunctions() {
             ts->genericParams.empty()) {
             auto* initFn = llvm::Function::Create(
                 fnType, llvm::Function::ExternalLinkage,
-                "bz$" + mangledTypeName(ts) + "$init", module_.get());
+                "bz$" + type_identity::mangledTypeName(ts) + "$init", module_.get());
             initFns_[ts] = initFn;
         }
     }
@@ -3104,7 +3107,7 @@ void Emitter::declareFunctions() {
                 llvm::Type::getVoidTy(llvm_), {ptrTy()}, /*isVarArg=*/false);
             auto* fn = llvm::Function::Create(
                 fnType, llvm::Function::ExternalLinkage,
-                "bz$" + mangledTypeName(ts) + "$Dispose", module_.get());
+                "bz$" + type_identity::mangledTypeName(ts) + "$Dispose", module_.get());
             disposerFns_[ts] = fn;
             // §2.5 / §2.6 / §28.4 step 3 (issue #328 / #103): also declare the
             // imported class's external DisposeCore, so a LOCAL class deriving
@@ -3119,7 +3122,7 @@ void Emitter::declareFunctions() {
                 ts->genericParams.empty()) {
                 auto* coreFn = llvm::Function::Create(
                     fnType, llvm::Function::ExternalLinkage,
-                    "bz$" + mangledTypeName(ts) + "$DisposeCore",
+                    "bz$" + type_identity::mangledTypeName(ts) + "$DisposeCore",
                     module_.get());
                 disposerCoreFns_[ts] = coreFn;
             }
@@ -3274,7 +3277,7 @@ void Emitter::declareImportedFunctions() {
         // CG30 lowering — NOT a pointer. Declaring it as ptr made the importer's
         // call pass a ptr where the exported `bz$Enum$M(i32)` expects an i32, so
         // the receiver was read as garbage. Mirror enumTypeOf/CG30.
-        if (!isStaticMethod(ms)) {
+        if (!symbol_queries::isStaticMethod(ms)) {
             // §26.1 (#735 part B1): an imported EXTENSION method's `this` is the
             // EXTENDED type, shaped exactly as the exporter shaped it in
             // declareFunctions — by value for a primitive/enum receiver, by
@@ -3370,7 +3373,7 @@ void Emitter::declareImportedFunctions() {
         }
         auto* fnType = llvm::FunctionType::get(
             llvm::Type::getVoidTy(llvm_), paramTys, /*isVarArg=*/false);
-        std::string cls = cs->parent ? mangledTypeName(cs->parent) : "";
+        std::string cls = cs->parent ? type_identity::mangledTypeName(cs->parent) : "";
         auto* fn = llvm::Function::Create(
             fnType, llvm::Function::ExternalLinkage,
             ctorLinkageName(cls, cs->params, ctx_), module_.get());
@@ -3495,7 +3498,7 @@ void Emitter::emitExportedPropertyGetters() {
             // Derive the return type.
             llvm::Type* valTy = lowerType(pd->type.get());
             if (!valTy) valTy = i32();
-            std::string clsName = mangledTypeName(ts);
+            std::string clsName = type_identity::mangledTypeName(ts);
             std::string propName = std::string(ps->name);
             std::string mangled = "bz$" + clsName + "$" + propName + "$propget";
             // Avoid double-declaration if the function was already created
@@ -3696,7 +3699,7 @@ void Emitter::emitExportedPropertySetters() {
             // declared type — §23: get/set share one declared type).
             llvm::Type* valTy = lowerType(pd->type.get());
             if (!valTy) valTy = i32();
-            std::string clsName = mangledTypeName(ts);
+            std::string clsName = type_identity::mangledTypeName(ts);
             std::string propName = std::string(ps->name);
             std::string mangled = "bz$" + clsName + "$" + propName + "$propset";
             // Avoid double-declaration if the function was already created
@@ -3951,7 +3954,7 @@ void Emitter::emitExportedStaticPropertyAccessors() {
             if (!pd) continue;
             llvm::Type* valTy = lowerType(pd->type.get());
             if (!valTy) valTy = i32();
-            std::string clsName = mangledTypeName(ts);
+            std::string clsName = type_identity::mangledTypeName(ts);
             std::string propName = std::string(ps->name);
             for (bool isSet : {false, true}) {
                 std::string mangled = "bz$" + clsName + "$" + propName +
@@ -4083,7 +4086,7 @@ void Emitter::emitExportedIndexerGetters() {
                 llvm::Type* pt = p.type ? lowerType(p.type.get()) : nullptr;
                 paramTys.push_back(pt ? pt : i32());
             }
-            std::string clsName = mangledTypeName(ts);
+            std::string clsName = type_identity::mangledTypeName(ts);
             std::string mangled = "bz$" + clsName + "$idxget$" +
                                   std::to_string(pd->indexerParams.size());
             if (module_->getNamedValue(mangled)) continue;
@@ -4173,7 +4176,7 @@ void Emitter::emitExportedIndexerSetters() {
                 paramTys.push_back(pt ? pt : i32());
             }
             paramTys.push_back(valTy);  // implicit `value`
-            std::string clsName = mangledTypeName(ts);
+            std::string clsName = type_identity::mangledTypeName(ts);
             std::string mangled = "bz$" + clsName + "$idxset$" +
                                   std::to_string(pd->indexerParams.size());
             if (module_->getNamedValue(mangled)) continue;
@@ -4277,7 +4280,7 @@ void Emitter::declareImportedPropertyGetters() {
                 sema::TypeRef* retRef = ctx_.importedMemberType(ps);
                 llvm::Type* retTy = retRef ? lowerTypeRef(retRef) : i32();
                 std::string clsName =
-                    ps->parent ? mangledTypeName(ps->parent) : "";
+                    ps->parent ? type_identity::mangledTypeName(ps->parent) : "";
                 std::string mangled =
                     "bz$" + clsName + "$" + std::string(ps->name) + "$propget";
                 // Re-use an existing module declaration (a double-import from
@@ -4300,7 +4303,7 @@ void Emitter::declareImportedPropertyGetters() {
         // Derive the return type from the side table.
         sema::TypeRef* retRef = ctx_.importedMemberType(ps);
         llvm::Type* retTy = retRef ? lowerTypeRef(retRef) : i32();
-        std::string clsName = ps->parent ? mangledTypeName(ps->parent) : "";
+        std::string clsName = ps->parent ? type_identity::mangledTypeName(ps->parent) : "";
         std::string mangled =
             "bz$" + clsName + "$" + std::string(ps->name) + "$propget";
         // Re-use an existing module declaration if present (e.g. a double-
@@ -4402,7 +4405,7 @@ void Emitter::declareImportedPropertySetters() {
                 sema::TypeRef* retRef = ctx_.importedMemberType(ps);
                 llvm::Type* valTy = retRef ? lowerTypeRef(retRef) : i32();
                 std::string clsName =
-                    ps->parent ? mangledTypeName(ps->parent) : "";
+                    ps->parent ? type_identity::mangledTypeName(ps->parent) : "";
                 std::string mangled =
                     "bz$" + clsName + "$" + std::string(ps->name) + "$propset";
                 llvm::Function* fn = module_->getFunction(mangled);
@@ -4425,7 +4428,7 @@ void Emitter::declareImportedPropertySetters() {
         // getter twin uses — §23: get/set share one declared type).
         sema::TypeRef* retRef = ctx_.importedMemberType(ps);
         llvm::Type* valTy = retRef ? lowerTypeRef(retRef) : i32();
-        std::string clsName = ps->parent ? mangledTypeName(ps->parent) : "";
+        std::string clsName = ps->parent ? type_identity::mangledTypeName(ps->parent) : "";
         std::string mangled =
             "bz$" + clsName + "$" + std::string(ps->name) + "$propset";
         // Re-use an existing module declaration if present (e.g. a double-
@@ -4472,7 +4475,7 @@ void Emitter::declareImportedStaticPropertyAccessors() {
         if (ps->parent->visibility != ast::Visibility::Public) continue;
         sema::TypeRef* valRef = ctx_.importedMemberType(ps);
         llvm::Type* valTy = valRef ? lowerTypeRef(valRef) : i32();
-        std::string clsName = mangledTypeName(ps->parent);
+        std::string clsName = type_identity::mangledTypeName(ps->parent);
         std::string propName = std::string(ps->name);
         for (bool isSet : {false, true}) {
             if (isSet ? !ctx_.importedPropertyHasSetter(ps)
@@ -4550,7 +4553,7 @@ void Emitter::declareImportedIndexerGetters() {
         // by two different importers into the same module).
         if (auto slotIt = propGetSlot_.find(ps);
             slotIt != propGetSlot_.end()) {
-            std::string clsName = ps->parent ? mangledTypeName(ps->parent)
+            std::string clsName = ps->parent ? type_identity::mangledTypeName(ps->parent)
                                              : "";
             std::string wrapperName = "bz$" + clsName + "$vt$idxget$" +
                                        std::to_string(ps->indexerParams.size()) +
@@ -4599,7 +4602,7 @@ void Emitter::declareImportedIndexerGetters() {
             // arms — correct §12.5 behaviour.)
             if (!importedIndexerGetterDirectFns_.count(ps)) {
                 std::string clsName =
-                    ps->parent ? mangledTypeName(ps->parent) : "";
+                    ps->parent ? type_identity::mangledTypeName(ps->parent) : "";
                 std::string mangled = "bz$" + clsName + "$idxget$" +
                                       std::to_string(ps->indexerParams.size());
                 llvm::Function* fn = module_->getFunction(mangled);
@@ -4614,7 +4617,7 @@ void Emitter::declareImportedIndexerGetters() {
             }
             continue;
         }
-        std::string clsName = ps->parent ? mangledTypeName(ps->parent) : "";
+        std::string clsName = ps->parent ? type_identity::mangledTypeName(ps->parent) : "";
         std::string mangled = "bz$" + clsName + "$idxget$" +
                               std::to_string(ps->indexerParams.size());
         // Re-use an existing module declaration if present (e.g. a double-
@@ -4664,7 +4667,7 @@ void Emitter::declareImportedIndexerSetters() {
         // fix #2545: same vtable-dispatch wrapper as the getter side above.
         if (auto slotIt = propSetSlot_.find(ps);
             slotIt != propSetSlot_.end()) {
-            std::string clsName = ps->parent ? mangledTypeName(ps->parent)
+            std::string clsName = ps->parent ? type_identity::mangledTypeName(ps->parent)
                                              : "";
             std::string wrapperName = "bz$" + clsName + "$vt$idxset$" +
                                        std::to_string(ps->indexerParams.size()) +
@@ -4706,7 +4709,7 @@ void Emitter::declareImportedIndexerSetters() {
             // for VIRTUAL members too; declare the matching external here.
             if (!importedIndexerSetterDirectFns_.count(ps)) {
                 std::string clsName =
-                    ps->parent ? mangledTypeName(ps->parent) : "";
+                    ps->parent ? type_identity::mangledTypeName(ps->parent) : "";
                 std::string mangled = "bz$" + clsName + "$idxset$" +
                                       std::to_string(ps->indexerParams.size());
                 llvm::Function* fn = module_->getFunction(mangled);
@@ -4721,7 +4724,7 @@ void Emitter::declareImportedIndexerSetters() {
             }
             continue;
         }
-        std::string clsName = ps->parent ? mangledTypeName(ps->parent) : "";
+        std::string clsName = ps->parent ? type_identity::mangledTypeName(ps->parent) : "";
         std::string mangled = "bz$" + clsName + "$idxset$" +
                               std::to_string(ps->indexerParams.size());
         if (auto* existing = module_->getFunction(mangled)) {
@@ -4762,7 +4765,7 @@ llvm::Function* Emitter::declareImportedCtor(const sema::ConstructorSymbol* cs) 
     }
     auto* fnType = llvm::FunctionType::get(llvm::Type::getVoidTy(llvm_),
                                            paramTys, /*isVarArg=*/false);
-    std::string cls = cs->parent ? mangledTypeName(cs->parent) : "";
+    std::string cls = cs->parent ? type_identity::mangledTypeName(cs->parent) : "";
     auto* fn = llvm::Function::Create(fnType, llvm::Function::ExternalLinkage,
                                       ctorLinkageName(cls, cs->params, ctx_),
                                       module_.get());
@@ -4775,7 +4778,7 @@ void Emitter::buildVtable(const sema::TypeSymbol* t) {
     if (vtableMethods_.count(t)) return;
     std::vector<VSlot> slots;
     std::unordered_map<std::string, unsigned> nameSlot;
-    if (const sema::TypeSymbol* base = baseClassOf(t)) {
+    if (const sema::TypeSymbol* base = symbol_queries::baseClassOf(t)) {
         buildVtable(base);
         slots = vtableMethods_[base];
         nameSlot = vtableNameSlot_[base];
@@ -4790,7 +4793,7 @@ void Emitter::buildVtable(const sema::TypeSymbol* t) {
     // parameter type, through a multi-level chain), and alias that key to the
     // member's own slot, so the override reuses it.
     {
-        const std::vector<SlotChainLevel> levels = slotChainLevels(t);
+        const std::vector<WitnessResolver::SlotChainLevel> levels = witnesses_->slotChainLevels(t);
         for (std::size_t k = 1; k < levels.size(); ++k) {
             const sema::TypeSymbol* anc = levels[k].type;
             const SlotSubst& subst = levels[k].subst;
@@ -4799,7 +4802,7 @@ void Emitter::buildVtable(const sema::TypeSymbol* t) {
             if (!anyNames) continue;
             for (sema::Symbol* m : anc->members) {
                 if (auto* ms = dynamic_cast<sema::MethodSymbol*>(m)) {
-                    if (isStaticMethod(ms) || !isVirtual(ms)) continue;
+                    if (symbol_queries::isStaticMethod(ms) || !isVirtual(ms)) continue;
                     const std::string plain = methodSlotKey(ms);
                     const std::string sub = methodSlotKey(ms, &subst);
                     if (sub == plain) continue;
@@ -4847,7 +4850,7 @@ void Emitter::buildVtable(const sema::TypeSymbol* t) {
     };
     for (sema::Symbol* m : t->members) {
         if (auto* ms = dynamic_cast<sema::MethodSymbol*>(m)) {
-            if (isStaticMethod(ms) || !isVirtual(ms)) continue;
+            if (symbol_queries::isStaticMethod(ms) || !isVirtual(ms)) continue;
             // #1085 / #5122: key the vtable slot by name + arity + the
             // parameter-type spellings, not the bare name. Two virtual
             // OVERLOADS sharing a name (`F(x)` / `F(x, y)`) were keyed
@@ -4998,7 +5001,7 @@ llvm::Function* Emitter::ensureNullableWideningThunk(
                                             iref->genericArgs.end());
                 break;
             }
-        for (const auto& inst : collectConcreteGenericBaseInsts(implCls))
+        for (const auto& inst : types_->concreteGenericBases(implCls))
             if (inst.first == ifaceMs->parent &&
                 ifaceParams.size() == inst.second.size())
                 candidates.push_back(inst.second);
@@ -5395,7 +5398,7 @@ const sema::MethodSymbol* Emitter::introducingVirtualMethod(
     unsigned idx = slotIt->second - kVirtualMethodsBase;
     const sema::TypeSymbol* introClass = ms->parent;
     for (const sema::TypeSymbol* cur = ms->parent; cur; ) {
-        const sema::TypeSymbol* base = baseClassOf(cur);
+        const sema::TypeSymbol* base = symbol_queries::baseClassOf(cur);
         if (!base) break;
         auto vmIt = vtableMethods_.find(base);
         if (vmIt == vtableMethods_.end() || idx >= vmIt->second.size() ||
@@ -5431,7 +5434,7 @@ const std::vector<bool>& Emitter::widenedParamPositions(
 
     auto isSubclassOf = [&](const sema::TypeSymbol* c,
                             const sema::TypeSymbol* anc) {
-        for (const sema::TypeSymbol* t = c; t; t = baseClassOf(t))
+        for (const sema::TypeSymbol* t = c; t; t = symbol_queries::baseClassOf(t))
             if (t == anc) return true;
         return false;
     };
@@ -5860,7 +5863,7 @@ llvm::GlobalVariable* Emitter::asyncDisposableItabKey() {
 // body, `importedReturnType` for an imported one (there is no `MethodDecl`).
 bool Emitter::isAsyncDisposableDisposeAsyncSignature(
         sema::MethodSymbol* ms) const {
-    if (!ms || ms->name != "DisposeAsync" || isStaticMethod(ms)) return false;
+    if (!ms || ms->name != "DisposeAsync" || symbol_queries::isStaticMethod(ms)) return false;
     if (!ms->params.empty() || !ms->genericParams.empty()) return false;
     const sema::TypeRef* rt = nullptr;
     if (ctx_.isImported(ms)) {
@@ -5898,7 +5901,7 @@ sema::MethodSymbol* Emitter::asyncDisposableDisposeAsyncOf(
     // The most-derived level first, so an `override` wins over the member it
     // overrides (the static arm then reads `vtableSlot_` for the dispatch).
     // `methodFns_` membership: the member has a body this module can call.
-    for (const sema::TypeSymbol* t = cls; t; t = baseClassOf(t)) {
+    for (const sema::TypeSymbol* t = cls; t; t = symbol_queries::baseClassOf(t)) {
         for (sema::Symbol* m : t->members) {
             auto* ms = dynamic_cast<sema::MethodSymbol*>(m);
             if (!ms || !isAsyncDisposableDisposeAsyncSignature(ms)) continue;
@@ -5962,7 +5965,7 @@ void Emitter::declareVtables() {
         unsigned idx = 0;
         for (sema::Symbol* m : ts->members) {
             auto* ms = dynamic_cast<sema::MethodSymbol*>(m);
-            if (ms && !isStaticMethod(ms))
+            if (ms && !symbol_queries::isStaticMethod(ms))
                 ifaceMethodIndex_[ms] = idx++;
         }
         // §24 (#477 B7): interface events follow the methods in the itab,
@@ -6044,7 +6047,7 @@ void Emitter::declareVtables() {
             unsigned idx = 0;
             for (sema::Symbol* m : ts->members) {
                 auto* ms = dynamic_cast<sema::MethodSymbol*>(m);
-                if (ms && !isStaticMethod(ms))
+                if (ms && !symbol_queries::isStaticMethod(ms))
                     ifaceMethodIndex_[ms] = idx++;
             }
             // fix #2401: mirror ifaceEventIndex_ for imported interfaces, exactly
@@ -6154,7 +6157,7 @@ void Emitter::declareVtables() {
             if (!ts || ts->kind != ast::TypeDeclKind::Class) continue;
             if (ts->visibility != ast::Visibility::Public) continue;
             if (!ts->genericParams.empty()) continue;
-            std::string vtName = "vt$" + mangledTypeName(ts);
+            std::string vtName = "vt$" + type_identity::mangledTypeName(ts);
             llvm::GlobalVariable* gv = module_->getNamedGlobal(vtName);
             if (!gv) {
                 // The element count is unknown here (it is the exporter's
@@ -6205,7 +6208,7 @@ void Emitter::declareVtables() {
                 continue;
             if (ts->visibility != ast::Visibility::Public) continue;
             if (!ts->genericParams.empty()) continue;
-            std::string boxVtName = "bvt$box$" + mangledTypeName(ts);
+            std::string boxVtName = "bvt$box$" + type_identity::mangledTypeName(ts);
             llvm::GlobalVariable* gv = module_->getNamedGlobal(boxVtName);
             if (!gv) {
                 // Element count is unknown here (it is the exporter's slot
@@ -6382,7 +6385,7 @@ void Emitter::declareVtables() {
         builtinChainOf[ts] = builtinChain;
         // fix #8256: the compiler-known I/O class ancestors (§7.1 / §7.4).
         builtinIoChainOf[ts] = builtinIoAncestorsOf(ts);
-        extraInstOf[ts] = collectConcreteGenericBaseInsts(ts);
+        extraInstOf[ts] = types_->concreteGenericBases(ts);
         // fix #3302 (§31.4, v0.357): the descriptor carries the type's OWN
         // QUALIFIED NAME one past its null terminator — the layout the box
         // instantiation descriptor already uses (`btd$builtin$<name>` =
@@ -6495,7 +6498,7 @@ void Emitter::declareVtables() {
                 ? llvm::GlobalValue::LinkOnceODRLinkage
                 : (exportedDesc ? llvm::GlobalValue::ExternalLinkage
                                 : llvm::GlobalValue::InternalLinkage),
-            nullptr, "td$" + mangledTypeName(ts));
+            nullptr, "td$" + type_identity::mangledTypeName(ts));
         // fix #10055 (spec §14.2 / §29.2 / §2.8.3 rule 4, v0.363): a PUBLIC
         // GENERIC CLASS publishes its PER-CLASS identity, so an importer can
         // tell an instance of it from an instance of another class at RUN
@@ -6526,7 +6529,7 @@ void Emitter::declareVtables() {
             auto* idGV = new llvm::GlobalVariable(
                 *module_, ptrTy(), /*isConstant=*/true,
                 llvm::GlobalValue::ExternalLinkage, nullptr,
-                "bz$enumid$" + mangledTypeName(ts));
+                "bz$enumid$" + type_identity::mangledTypeName(ts));
             idGV->setInitializer(llvm::ConstantExpr::getPointerCast(
                 descArray_[ts], ptrTy()));
         }
@@ -6572,7 +6575,7 @@ void Emitter::declareVtables() {
             descArray_[ts] = new llvm::GlobalVariable(
                 *module_, arrTy, /*isConstant=*/true,
                 llvm::GlobalValue::ExternalLinkage, /*init=*/nullptr,
-                "td$" + mangledTypeName(ts));
+                "td$" + type_identity::mangledTypeName(ts));
         }
     }
     // fix #10055 (spec §14.2 / §29.2 / §2.8.3 rule 4, v0.363): the DECLARATION
@@ -6768,7 +6771,7 @@ void Emitter::declareVtables() {
             std::vector<sema::MethodSymbol*> ifaceMethods;
             for (sema::Symbol* m : iface->members) {
                 auto* ms = dynamic_cast<sema::MethodSymbol*>(m);
-                if (ms && !isStaticMethod(ms)) ifaceMethods.push_back(ms);
+                if (ms && !symbol_queries::isStaticMethod(ms)) ifaceMethods.push_back(ms);
             }
             // §24 (#477 B7): collect iface's sync events in declaration order
             // (after the methods, matching ifaceEventIndex_'s numbering).
@@ -6813,7 +6816,7 @@ void Emitter::declareVtables() {
             std::vector<llvm::Constant*> itabElems;
             for (sema::MethodSymbol* im : ifaceMethods) {
                 llvm::Constant* fp = llvm::ConstantPointerNull::get(ptrTy());
-                if (sema::MethodSymbol* impl = findInterfaceImpl(ts, im)) {
+                if (sema::MethodSymbol* impl = witnesses_->findInterfaceImpl(ts, im)) {
                     auto mit = methodFns_.find(impl);
                     if (mit != methodFns_.end()) {
                         // fix #1139 / §11.2: if the impl widens a parameter
@@ -6926,8 +6929,8 @@ void Emitter::declareVtables() {
                 *module_, itabArrTy, /*isConstant=*/true,
                 llvm::GlobalValue::InternalLinkage,
                 llvm::ConstantArray::get(itabArrTy, itabElems),
-                "itab$" + mangledTypeName(ts) + "$" +
-                    mangledTypeName(iface));
+                "itab$" + type_identity::mangledTypeName(ts) + "$" +
+                    type_identity::mangledTypeName(iface));
             itables_[{ts, iface}] = itabGV;
 
             // fix #5115 (§11.1 / §11.2, v0.313): a class listing a generic
@@ -6960,7 +6963,7 @@ void Emitter::declareVtables() {
                                       std::vector<const sema::TypeRef*>>>
                     insts;
                 std::unordered_set<llvm::GlobalVariable*> seenInst;
-                for (auto& [bsym, bargs] : collectConcreteGenericBaseInsts(
+                for (auto& [bsym, bargs] : types_->concreteGenericBases(
                          ts, nullptr, /*itabRelaxed=*/true)) {
                     if (bsym != iface) continue;
                     llvm::GlobalVariable* instKey =
@@ -6976,7 +6979,7 @@ void Emitter::declareVtables() {
                         for (std::size_t mi = 0; mi < ifaceMethods.size(); ++mi) {
                             sema::MethodSymbol* im = ifaceMethods[mi];
                             sema::MethodSymbol* impl =
-                                findInterfaceImplAt(ts, im, bargs);
+                                witnesses_->findInterfaceImplAt(ts, im, bargs);
                             if (!impl) continue;  // keep the shared pick
                             auto mit = methodFns_.find(impl);
                             if (mit == methodFns_.end()) continue;
@@ -7004,8 +7007,8 @@ void Emitter::declareVtables() {
                             *module_, itabArrTy, /*isConstant=*/true,
                             llvm::GlobalValue::InternalLinkage,
                             llvm::ConstantArray::get(itabArrTy, instElems),
-                            "itab$" + mangledTypeName(ts) + "$" +
-                                mangledTypeName(iface) + "$inst" +
+                            "itab$" + type_identity::mangledTypeName(ts) + "$" +
+                                type_identity::mangledTypeName(iface) + "$inst" +
                                 std::to_string(instIdx++));
                         itmapElems.push_back(instKey);
                         itmapElems.push_back(
@@ -7068,7 +7071,7 @@ void Emitter::declareVtables() {
                     *module_, adTy, /*isConstant=*/true,
                     llvm::GlobalValue::InternalLinkage,
                     llvm::ConstantArray::get(adTy, adElems),
-                    "itab$" + mangledTypeName(ts) + "$bz$IAsyncDisposable");
+                    "itab$" + type_identity::mangledTypeName(ts) + "$bz$IAsyncDisposable");
                 itmapElems.push_back(asyncDisposableItabKey());
                 itmapElems.push_back(
                     llvm::ConstantExpr::getPointerCast(adGV, ptrTy()));
@@ -7116,7 +7119,7 @@ void Emitter::declareVtables() {
             *module_, itmapArrTy, /*isConstant=*/true,
             llvm::GlobalValue::InternalLinkage,
             llvm::ConstantArray::get(itmapArrTy, itmapElems),
-            "itmap$" + mangledTypeName(ts));
+            "itmap$" + type_identity::mangledTypeName(ts));
         itmaps_[ts] = itmapGV;
 
         // Build vtable (CG35-itable + §8.6/§8.5 #417 + §9.6 #946): [0]=td$C,
@@ -7227,7 +7230,7 @@ void Emitter::declareVtables() {
             *module_, arrTy, /*isConstant=*/true,
             exported ? llvm::GlobalValue::ExternalLinkage
                      : llvm::GlobalValue::InternalLinkage,
-            init, "vt$" + mangledTypeName(ts));
+            init, "vt$" + type_identity::mangledTypeName(ts));
         allVtables_.push_back(vtables_[ts]);  // §8.6 #417: string discriminator
     }
     // fix #3358 (§2.8.3 rule 4, §8.6, v0.240): the SPAN analogue of the
@@ -7381,7 +7384,7 @@ llvm::GlobalVariable* Emitter::importedGenericIdFor(const sema::TypeSymbol* ts) 
     auto* gv = new llvm::GlobalVariable(
         *module_, ptrTy(), /*isConstant=*/true,
         llvm::GlobalValue::ExternalLinkage, /*init=*/nullptr,
-        "bz$enumid$" + mangledTypeName(ts));
+        "bz$enumid$" + type_identity::mangledTypeName(ts));
     importedGenericIds_[ts] = gv;
     return gv;
 }
@@ -9202,7 +9205,7 @@ void Emitter::collectInvariantChain(
     // order within each class.
     struct Inv { const sema::TypeSymbol* cls; const ast::Expr* expr; };
     std::vector<std::vector<Inv>> groups;
-    for (const sema::TypeSymbol* c = classType; c; c = baseClassOf(c)) {
+    for (const sema::TypeSymbol* c = classType; c; c = symbol_queries::baseClassOf(c)) {
         std::vector<Inv> group;
         const auto* td = dynamic_cast<const ast::TypeDecl*>(c->decl);
         if (td) {
@@ -9372,8 +9375,8 @@ Emitter::dynamicInvariantArms(const sema::TypeSymbol* classType) const {
             unsigned depth = 0;
             bool derives = false;
             bool genericBetween = false;
-            for (const sema::TypeSymbol* c = baseClassOf(ts); c;
-                 c = baseClassOf(c)) {
+            for (const sema::TypeSymbol* c = symbol_queries::baseClassOf(ts); c;
+                 c = symbol_queries::baseClassOf(c)) {
                 ++depth;
                 if (c == classType) { derives = true; break; }
                 if (!c->genericParams.empty()) genericBetween = true;
@@ -9463,7 +9466,7 @@ llvm::Function* Emitter::uncheckedFaceFor(sema::MethodSymbol* ms) {
     // (§22.16 "Entry and normal exit of every `public` instance method";
     // static members, destructors and `Dispose` are on the never-instrumented
     // list).
-    if (isStaticMethod(ms) || ms->visibility != ast::Visibility::Public ||
+    if (symbol_queries::isStaticMethod(ms) || ms->visibility != ast::Visibility::Public ||
         !ms->parent || ms->parent->kind != ast::TypeDeclKind::Class ||
         ms->name == std::string_view("Dispose"))
         return nullptr;
@@ -9561,7 +9564,7 @@ llvm::Function* Emitter::uncheckedFaceFor(sema::MethodSymbol* ms) {
 llvm::Value* Emitter::uncheckedFacePtrForThisVirtualCall(
     sema::MethodSymbol* ms, llvm::Value* checkedFnPtr) {
     if (!checkedContracts_ || !ms || !checkedFnPtr) return nullptr;
-    if (isStaticMethod(ms) || !ms->parent ||
+    if (symbol_queries::isStaticMethod(ms) || !ms->parent ||
         ms->parent->kind != ast::TypeDeclKind::Class)
         return nullptr;
     // The same gate `uncheckedFaceFor` applies, asked once up front so a
@@ -9581,7 +9584,7 @@ llvm::Value* Emitter::uncheckedFacePtrForThisVirtualCall(
     for (const auto& [ts, slots] : vtableMethods_) {
         if (!ts || idx >= slots.size()) continue;
         bool derives = false;
-        for (const sema::TypeSymbol* c = ts; c; c = baseClassOf(c))
+        for (const sema::TypeSymbol* c = ts; c; c = symbol_queries::baseClassOf(c))
             if (c == ms->parent) { derives = true; break; }
         if (!derives) continue;
         sema::MethodSymbol* impl = slots[idx].method;
@@ -10147,7 +10150,7 @@ llvm::GlobalVariable* Emitter::buildImportedGenericVtable(
     // NAME LOOKUP below (and its counterpart in `emitSpecializedDisposer`)
     // resolves one type's core by NAME, so the second type's lookup finds the
     // FIRST type's function and disposes an object with the wrong layout.
-    std::string tsMangled = mangledTypeName(ts);
+    std::string tsMangled = type_identity::mangledTypeName(ts);
 
     // fix #2943 (§2.8.3 rule 4 / §12.1 / §13 / §14.1 / §2.5, v0.240): CREATE AND
     // REGISTER THE GLOBAL BEFORE EMITTING ANY BODY, which is #2906's change to
@@ -10346,11 +10349,11 @@ llvm::GlobalVariable* Emitter::buildImportedGenericVtable(
                 nSlots + 1, llvm::ConstantPointerNull::get(ptrTy()));
             for (sema::Symbol* m : iface->members) {
                 auto* im = dynamic_cast<sema::MethodSymbol*>(m);
-                if (!im || isStaticMethod(im)) continue;
+                if (!im || symbol_queries::isStaticMethod(im)) continue;
                 auto xi = ifaceMethodIndex_.find(im);
                 if (xi == ifaceMethodIndex_.end() || xi->second >= nSlots)
                     continue;
-                sema::MethodSymbol* impl = findInterfaceImpl(ts, im);
+                sema::MethodSymbol* impl = witnesses_->findInterfaceImpl(ts, im);
                 if (!impl) continue;
                 auto mit = methodFns_.find(impl);
                 if (mit == methodFns_.end()) continue;
@@ -10409,7 +10412,7 @@ llvm::GlobalVariable* Emitter::buildImportedGenericVtable(
                             if (llvm::Function* bridge = buildItableSlotAbiBridge(
                                     llvm_, *module_, builder_, currentFn_,
                                     slotTy, specFn,
-                                    "bz$nw$impspec$" + mangledTypeName(ts) +
+                                    "bz$nw$impspec$" + type_identity::mangledTypeName(ts) +
                                         "$" + std::string(im->name) + "$" +
                                         std::to_string(xi->second),
                                     itableImplDeclaresNullable(
@@ -10541,7 +10544,7 @@ llvm::GlobalVariable* Emitter::buildImportedGenericVtable(
                     if (llvm::Function* bridge = buildItableSlotAbiBridge(
                             llvm_, *module_, builder_, currentFn_, slotTy,
                             slotFn,
-                            "bz$nw$imp$" + mangledTypeName(ts) + "$" +
+                            "bz$nw$imp$" + type_identity::mangledTypeName(ts) + "$" +
                                 std::string(im->name) + "$" +
                                 std::to_string(xi->second),
                             itableImplDeclaresNullable(
@@ -10744,8 +10747,8 @@ llvm::GlobalVariable* Emitter::buildImportedGenericVtable(
                 *module_, itabArrTy, /*isConstant=*/true,
                 llvm::GlobalValue::InternalLinkage,
                 llvm::ConstantArray::get(itabArrTy, itabElems),
-                "itab$" + mangledTypeName(ts) + "$" +
-                    mangledTypeName(iface) + suffix);
+                "itab$" + type_identity::mangledTypeName(ts) + "$" +
+                    type_identity::mangledTypeName(iface) + suffix);
             itmapElems.push_back(
                 llvm::cast<llvm::Constant>(descIt->second));
             itmapElems.push_back(
@@ -10760,7 +10763,7 @@ llvm::GlobalVariable* Emitter::buildImportedGenericVtable(
         *module_, itmapArrTy, /*isConstant=*/true,
         llvm::GlobalValue::InternalLinkage,
         llvm::ConstantArray::get(itmapArrTy, itmapElems),
-        "itmap$" + mangledTypeName(ts) + suffix);
+        "itmap$" + type_identity::mangledTypeName(ts) + suffix);
 
     // --- (c) Specialized disposer ---
     // emitSpecializedDisposer builds BOTH the public Dispose (run-once flag
@@ -10902,7 +10905,7 @@ llvm::GlobalVariable* Emitter::buildImportedGenericVtable(
         // shape is otherwise identical to #3536's `bz$iter$` family fix.
         auto* thunk = llvm::Function::Create(
             llvm::FunctionType::get(ptrTy(), {ptrTy()}, /*isVarArg=*/false),
-            llvm::Function::InternalLinkage, "bz$tostr$" + mangledTypeName(ts) + suffix,
+            llvm::Function::InternalLinkage, "bz$tostr$" + type_identity::mangledTypeName(ts) + suffix,
             module_.get());
         emitClassToStringThunkBody(ts, thunk, t3);
         elems[kToStringSlot] = llvm::cast<llvm::Constant>(thunk);
@@ -10917,7 +10920,7 @@ llvm::GlobalVariable* Emitter::buildImportedGenericVtable(
         auto* thunk = llvm::Function::Create(
             llvm::FunctionType::get(i1(), {ptrTy(), ptrTy()},
                                     /*isVarArg=*/false),
-            llvm::Function::InternalLinkage, "bz$eq$" + mangledTypeName(ts) + suffix,
+            llvm::Function::InternalLinkage, "bz$eq$" + type_identity::mangledTypeName(ts) + suffix,
             module_.get());
         // fix #10818 (§8.3, v0.363): the member the thunk forwards to, so the
         // thunk can make §8.3's "an argument that is not a `C` ... compares
@@ -10932,7 +10935,7 @@ llvm::GlobalVariable* Emitter::buildImportedGenericVtable(
         // fix #3543: see the bz$tostr$ sibling above.
         auto* thunk = llvm::Function::Create(
             llvm::FunctionType::get(i32(), {ptrTy()}, /*isVarArg=*/false),
-            llvm::Function::InternalLinkage, "bz$hash$" + mangledTypeName(ts) + suffix,
+            llvm::Function::InternalLinkage, "bz$hash$" + type_identity::mangledTypeName(ts) + suffix,
             module_.get());
         emitClassHashCodeThunkBody(thunk, t5);
         elems[kGetHashCodeSlot] = llvm::cast<llvm::Constant>(thunk);
@@ -11009,7 +11012,7 @@ unsigned Emitter::accessorSpecTagFor(const sema::TypeSymbol* ts) {
         substKey.push_back(genericSubst_.find(name)->second);
         auto sit = genericSubstSemaTy_.find(name);
         idKey.push_back(sit != genericSubstSemaTy_.end()
-                            ? typeRefIdentityKey(sit->second)
+                            ? type_identity::typeRefIdentityKey(sit->second)
                             : std::string());
     }
     auto key = std::make_tuple(ts, substKey, idKey);
@@ -11212,8 +11215,8 @@ llvm::GlobalVariable* Emitter::specializedVtableFor(const sema::TypeSymbol* ts) 
             if (layoutDiffers) { needsSpecItable = true; break; }
             for (sema::Symbol* m : iface->members) {
                 auto* im = dynamic_cast<sema::MethodSymbol*>(m);
-                if (!im || isStaticMethod(im)) continue;
-                sema::MethodSymbol* impl = findInterfaceImpl(ts, im);
+                if (!im || symbol_queries::isStaticMethod(im)) continue;
+                sema::MethodSymbol* impl = witnesses_->findInterfaceImpl(ts, im);
                 if (!impl) continue;
                 auto mit = methodFns_.find(impl);
                 if (mit == methodFns_.end()) continue;
@@ -11341,7 +11344,7 @@ llvm::GlobalVariable* Emitter::specializedVtableFor(const sema::TypeSymbol* ts) 
                 {
                     bool genericChain = false;
                     for (const sema::TypeSymbol* t = impl->parent; t;
-                         t = baseClassOf(t))
+                         t = symbol_queries::baseClassOf(t))
                         if (!t->genericParams.empty()) {
                             genericChain = true;
                             break;
@@ -11648,7 +11651,7 @@ llvm::GlobalVariable* Emitter::specializedVtableFor(const sema::TypeSymbol* ts) 
         *module_, arrTy, /*isConstant=*/true,
         llvm::GlobalValue::InternalLinkage,
         llvm::ConstantArray::get(arrTy, elems),
-        "vt$" + mangledTypeName(ts) + suffix);
+        "vt$" + type_identity::mangledTypeName(ts) + suffix);
     // §8.6 #417: a specialized vtable is a word-0 vtable an object can carry, so
     // register it in the string discriminator's whitelist (bz$vtable$table) —
     // otherwise bz_obj_is_string misreads such an instance as a string and
@@ -11692,7 +11695,7 @@ llvm::GlobalVariable* Emitter::specializedVtableFor(const sema::TypeSymbol* ts) 
             std::vector<sema::MethodSymbol*> ifaceMethods;
             for (sema::Symbol* m : iface->members) {
                 auto* ms = dynamic_cast<sema::MethodSymbol*>(m);
-                if (ms && !isStaticMethod(ms)) ifaceMethods.push_back(ms);
+                if (ms && !symbol_queries::isStaticMethod(ms)) ifaceMethods.push_back(ms);
             }
             auto itabIt = itables_.find({ts, iface});
             if (itabIt == itables_.end()) continue;
@@ -11711,7 +11714,7 @@ llvm::GlobalVariable* Emitter::specializedVtableFor(const sema::TypeSymbol* ts) 
             for (unsigned i = 0; i < numSlots; ++i)
                 newItabElems.push_back(existingInit->getAggregateElement(i));
             for (unsigned mi = 0; mi < ifaceMethods.size() && mi < numSlots; ++mi) {
-                sema::MethodSymbol* impl = findInterfaceImpl(ts, ifaceMethods[mi]);
+                sema::MethodSymbol* impl = witnesses_->findInterfaceImpl(ts, ifaceMethods[mi]);
                 if (!impl) continue;
                 auto mit = methodFns_.find(impl);
                 if (mit == methodFns_.end()) continue;
@@ -11767,7 +11770,7 @@ llvm::GlobalVariable* Emitter::specializedVtableFor(const sema::TypeSymbol* ts) 
                     if (llvm::Function* bridge = buildItableSlotAbiBridge(
                             llvm_, *module_, builder_, currentFn_,
                             slotTy, specFn,
-                            "bz$nw$spec$" + mangledTypeName(ts) + "$" +
+                            "bz$nw$spec$" + type_identity::mangledTypeName(ts) + "$" +
                                 std::string(ifaceMethods[mi]->name) +
                                 "$" + std::to_string(mi),
                             implDeclaresNullableParams(impl)))
@@ -11853,8 +11856,8 @@ llvm::GlobalVariable* Emitter::specializedVtableFor(const sema::TypeSymbol* ts) 
                 *module_, newItabArrTy, /*isConstant=*/true,
                 llvm::GlobalValue::InternalLinkage,
                 llvm::ConstantArray::get(newItabArrTy, newItabElems),
-                "itab$" + mangledTypeName(ts) + "$" +
-                    mangledTypeName(iface) + suffix);
+                "itab$" + type_identity::mangledTypeName(ts) + "$" +
+                    type_identity::mangledTypeName(iface) + suffix);
             // fix #10501 (§14.2 / §11.1 / §11.2, v0.361): the per-
             // INSTANTIATION itables of a generic class whose bases, read
             // under THIS instantiation, reach one generic interface at two or
@@ -11885,7 +11888,7 @@ llvm::GlobalVariable* Emitter::specializedVtableFor(const sema::TypeSymbol* ts) 
                 if (!ownSubst.empty() &&
                     ownSubst.size() == ts->genericParams.size())
                     for (auto& [bsym, bargs] :
-                         collectConcreteGenericBaseInsts(
+                         types_->concreteGenericBases(
                              ts, &ownSubst, /*itabRelaxed=*/true)) {
                         if (bsym != iface) continue;
                         // fix #10561 (§11.1 / §11.2, v0.361): the DEDICATED
@@ -11906,7 +11909,7 @@ llvm::GlobalVariable* Emitter::specializedVtableFor(const sema::TypeSymbol* ts) 
                         std::vector<llvm::Constant*> instElems = newItabElems;
                         for (unsigned mi = 0;
                              mi < ifaceMethods.size() && mi < numSlots; ++mi) {
-                            sema::MethodSymbol* impl = findInterfaceImplAt(
+                            sema::MethodSymbol* impl = witnesses_->findInterfaceImplAt(
                                 ts, ifaceMethods[mi], bargs, &ownSubst);
                             if (!impl) continue;  // keep the shared pick
                             auto mit = methodFns_.find(impl);
@@ -11980,7 +11983,7 @@ llvm::GlobalVariable* Emitter::specializedVtableFor(const sema::TypeSymbol* ts) 
                                                     currentFn_,
                                                     slotTy, specFn,
                                                     "bz$nw$spec$" +
-                                                        mangledTypeName(ts) + "$" +
+                                                        type_identity::mangledTypeName(ts) + "$" +
                                                         std::string(
                                                             ifaceMethods[mi]->name) +
                                                         "$inst" +
@@ -11998,8 +12001,8 @@ llvm::GlobalVariable* Emitter::specializedVtableFor(const sema::TypeSymbol* ts) 
                             *module_, newItabArrTy, /*isConstant=*/true,
                             llvm::GlobalValue::InternalLinkage,
                             llvm::ConstantArray::get(newItabArrTy, instElems),
-                            "itab$" + mangledTypeName(ts) + "$" +
-                                mangledTypeName(iface) + suffix + "$inst" +
+                            "itab$" + type_identity::mangledTypeName(ts) + "$" +
+                                type_identity::mangledTypeName(iface) + suffix + "$inst" +
                                 std::to_string(instIdx++));
                         newItmapElems.push_back(instKey);
                         newItmapElems.push_back(
@@ -12024,7 +12027,7 @@ llvm::GlobalVariable* Emitter::specializedVtableFor(const sema::TypeSymbol* ts) 
             *module_, newItmapArrTy, /*isConstant=*/true,
             llvm::GlobalValue::InternalLinkage,
             llvm::ConstantArray::get(newItmapArrTy, newItmapElems),
-            "itmap$" + mangledTypeName(ts) + suffix);
+            "itmap$" + type_identity::mangledTypeName(ts) + suffix);
     }
 
     // (c) fix #2906: the VIRTUAL METHOD slots proved above to hold a body
@@ -12168,7 +12171,7 @@ llvm::GlobalVariable* Emitter::specializedVtableFor(const sema::TypeSymbol* ts) 
             thunk = llvm::Function::Create(
                 llvm::FunctionType::get(ptrTy(), {ptrTy()}, /*isVarArg=*/false),
                 llvm::Function::InternalLinkage,
-                "bz$tostr$" + mangledTypeName(ts) + suffix, module_.get());
+                "bz$tostr$" + type_identity::mangledTypeName(ts) + suffix, module_.get());
             emitClassToStringThunkBody(ts, thunk, specTarget);
         } else if (os.slot == kEqualsSlot) {
             // fix #3543: see the kToStringSlot twin above.
@@ -12176,7 +12179,7 @@ llvm::GlobalVariable* Emitter::specializedVtableFor(const sema::TypeSymbol* ts) 
                 llvm::FunctionType::get(i1(), {ptrTy(), ptrTy()},
                                         /*isVarArg=*/false),
                 llvm::Function::InternalLinkage,
-                "bz$eq$" + mangledTypeName(ts) + suffix, module_.get());
+                "bz$eq$" + type_identity::mangledTypeName(ts) + suffix, module_.get());
             // fix #10818 (§8.3, v0.363): the member the thunk forwards to, so
             // the thunk can make §8.3's "an argument that is not a `C` ...
             // compares unequal without the body running" test itself. The
@@ -12189,7 +12192,7 @@ llvm::GlobalVariable* Emitter::specializedVtableFor(const sema::TypeSymbol* ts) 
             thunk = llvm::Function::Create(
                 llvm::FunctionType::get(i32(), {ptrTy()}, /*isVarArg=*/false),
                 llvm::Function::InternalLinkage,
-                "bz$hash$" + mangledTypeName(ts) + suffix, module_.get());
+                "bz$hash$" + type_identity::mangledTypeName(ts) + suffix, module_.get());
             emitClassHashCodeThunkBody(thunk, specTarget);
         }
         if (thunk) elems[os.slot] = llvm::cast<llvm::Constant>(thunk);
@@ -12207,9 +12210,9 @@ llvm::GlobalVariable* Emitter::specializedVtableFor(const sema::TypeSymbol* ts) 
 
 
 // #1843 (§12.7/§12.9/§19.6): per-monomorphization runtime descriptors. See the
-// declaration comment in LlvmBackend_impl.hpp for the rationale; the three
-// helpers below (descReadableMangle, descIdentityKey, descArgsConcrete,
-// substituteTypeRefLocal) support the instanceDescriptorFor factory.
+// declaration comment in LlvmBackend_impl.hpp for the rationale.
+// instanceDescriptorFor is the factory; descReadableMangle below names its
+// globals, and TypeIdentity and TypeInstantiator give it keys and arguments.
 
 // A readable name fragment for a resolved type — used only for the LLVM global
 // name (`td$Box$int`); LLVM uniquifies on collision, so this is cosmetic. It
@@ -12258,370 +12261,17 @@ std::string Emitter::descReadableMangle(const sema::TypeRef* t) {
 }
 
 
-// A structural, pointer-based cache key for a constructed generic type. Unlike
-// the readable name, this disambiguates distinct declarations sharing a name
-// (declaration pointer) and primitives by enum value, and recurses through the
-// argument list — so two type-arg lists produce the same key iff they denote the
-// same type (pointer identity + nullability), which is exactly the runtime
-// identity `is`/`as` must honor.
-static void appendDescKey(const sema::TypeRef* t, std::string& out) {
-    if (!t) { out += "0;"; return; }
-    switch (t->kind) {
-        case sema::TypeRef::Kind::Named:
-            if (t->declaration) {
-                out += 'C';
-                out += std::to_string(reinterpret_cast<std::uintptr_t>(
-                    static_cast<const void*>(t->declaration)));
-                out += '<';
-                for (const sema::TypeRef* a : t->genericArgs) appendDescKey(a, out);
-                out += '>';
-            } else {
-                // #2013 (§12.7 type-test invariance, §2.8.3 rule 4 monomorphization,
-                // §17.4): a null-DECLARATION builtin generic type (Array<T>,
-                // Dictionary<K,V>, Task<T>, … — declaration intentionally null, per
-                // TypeResolution_Names §2.5/§29.3) MUST recurse into its generic
-                // arguments, exactly as the resolved-Named branch above does.
-                // Emitting only "U"+headName made `Array<int>` and
-                // `Array<string>` share ONE key ("UArray") — collapsing them
-                // onto one runtime descriptor (descIdentityKey) and one
-                // method-specialization body (typeRefIdentityKey /
-                // buildSpecializedMethodFn), so the second instantiation reused
-                // the first's — the descriptor-identity / monomorphization
-                // collision this key must honor (the null-decl-NO-arg case,
-                // e.g. IOException vs ArgumentException, was already fixed by
-                // #1944 via headName; this is its generic-ARG counterpart). The
-                // '<' '>' delimit the arg keys so they cannot bleed into a
-                // following sibling key, mirroring the declaration branch.
-                out += "U";
-                out += std::string(t->headName());
-                out += '<';
-                for (const sema::TypeRef* a : t->genericArgs) appendDescKey(a, out);
-                out += '>';
-            }
-            break;
-        case sema::TypeRef::Kind::Primitive:
-            out += "P";
-            out += std::to_string(static_cast<int>(t->primitive));
-            break;
-        case sema::TypeRef::Kind::InlineArray:
-            // #2001 (§2.8.3 rule 4 value/inline-array type args, §12.7 type-test
-            // invariance): the key MUST encode the inline-array size N (and
-            // ownedness) — otherwise `C<Box<[3]int>>` and `C<Box<[4]int>>`
-            // produce the SAME key, collapse onto ONE runtime descriptor, and a
-            // runtime `is`/`as` cannot tell them apart (a memory-unsafe type
-            // confusion: the object has the small layout, the cast admits the
-            // large layout → OOB heap access). arraySizeValue is the folded
-            // compile-time size (TypeRef.hpp; -1 when unfolded, which keeps the
-            // conservative collapse for a not-statically-known size). The ':'
-            // terminates the size digits so they cannot bleed into the element
-            // key that follows.
-            out += "A";
-            out += (t->arrayOwned ? "o" : "");
-            out += std::to_string(t->arraySizeValue);
-            out += ':';
-            appendDescKey(t->arrayElement, out);
-            break;
-        case sema::TypeRef::Kind::Function:
-            out += "F";
-            break;
-        default:
-            out += "X";
-            break;
-    }
-    if (t->nullable) out += "?";
-    out += ';';
-}
-
-std::string Emitter::descIdentityKey(
-    const sema::TypeSymbol* ts,
-    const std::vector<const sema::TypeRef*>& args) {
-    std::string key = "C";
-    key += std::to_string(
-        reinterpret_cast<std::uintptr_t>(static_cast<const void*>(ts)));
-    key += '<';
-    for (const sema::TypeRef* a : args) appendDescKey(a, key);
-    key += '>';
-    return key;
-}
-
-// #1947: recursive structural key of one constructed type argument. Mirrors the
-// per-argument encoding descIdentityKey applies to a type's arg list, so it
-// distinguishes a self-nested instantiation (Wrap<int> vs Wrap<Wrap<int>>) —
-// exactly the discrimination the runtime `is`/`as` descriptor honors and the
-// monomorphization cache must too.
-std::string Emitter::typeRefIdentityKey(const sema::TypeRef* t) {
-    std::string key;
-    appendDescKey(t, key);
-    return key;
-}
-
-// Is ONE type argument concrete enough to key a per-monomorphization descriptor?
-// Mirrors typeRefIdentityToken's non-null set (a resolved Named declaration or a
-// primitive tag; an unbound generic-parameter placeholder is Named with
-// declaration == nullptr → not concrete). #2001 (§2.8.3 rule 4 / §12.7): a FOLDED-size
-// inline array (`[N]T`, N known) whose element is itself concrete is ALSO
-// distinguishable — appendDescKey now encodes its N (and ownedness), so
-// `Box<[3]int>` and `Box<[4]int>` mint DISTINCT descriptors. An UNFOLDED size
-// (< 0) stays conservatively non-concrete (its key still collapses). (Inlined
-// rather than calling typeRefIdentityToken, which is a private Emitter member.)
-// #2022 (§12.7 type-test invariance, §2.8.3 rule 4 monomorphization, §17.4 is/as): a
-// null-DECLARATION builtin generic (Array<T>, Dictionary<K,V>, Task<T>, … —
-// declaration intentionally null per §2.5/§29.3) with NON-EMPTY genericArgs
-// that are recursively concrete is ALSO distinguishable: appendDescKey recurses
-// into its args (#2013, "U"+headName+"<argkeys>"), so the descriptor keys
-// (descIdentityKey) for Wrap<Array<int>> and Wrap<Array<string>> are distinct
-// → a per-monomorphization descriptor can be soundly minted. A bare parameter
-// placeholder (null-decl + no args) stays non-concrete — it has no arg key and
-// would collapse onto a single erased key. The empty-args split mirrors
-// refMentionsTypeVariable / typeTestTargetMentionsTypeVariable, which already
-// treat a null-decl-no-args Named as a type-variable mention.
-static bool descTypeArgConcrete(const sema::TypeRef* a) {
-    if (!a) return false;
-    if (a->kind == sema::TypeRef::Kind::InlineArray)
-        return a->arraySizeValue >= 0 && descTypeArgConcrete(a->arrayElement);
-    if (a->kind == sema::TypeRef::Kind::Named) {
-        // #2184 (§12.7/§2.8.3 rule 4/§17.4/#2069 ruling): a DECLARED-Named head is
-        // not, by itself, "concrete" for descriptor-key purposes — the inner
-        // genericArgs might still collapse (a function-typed arg, an erased
-        // builtin, an unfolded inline-array size). Recurse into the args,
-        // matching sema::typeArgRuntimeReified (the strict oracle the #2012
-        // collapse guard uses), so the lax oracle here stops admitting
-        // `Wrap<Inner<(int)->int>>` / `Wrap<Inner<(string)->string>>` as
-        // distinct-concrete when the INNER (int)->int vs (string)->string
-        // arg is erased — those two instantiate to a colliding descriptor key
-        // and would route a runtime type-test to the wrong class (#2001
-        // memory-unsafety class; nested-erased-arg collapse, the issue #2184
-        // repro shape). The recursion is the safe direction (falls back to
-        // the shared descriptor, no false-positive admission). Per the
-        // sema-side split (the strict oracle's #2022 null-decl-with-args
-        // rule), a DECLARED head with non-empty genericArgs recurses; a
-        // null-decl head with no args (a bare parameter placeholder) stays
-        // non-concrete.
-        if (a->declaration) {
-            for (const sema::TypeRef* g : a->genericArgs)
-                if (!descTypeArgConcrete(g)) return false;
-            return true;
-        }
-        if (a->genericArgs.empty()) return false;  // bare param placeholder
-        for (const sema::TypeRef* g : a->genericArgs)
-            if (!descTypeArgConcrete(g)) return false;
-        return true;
-    }
-    // fix #3714 (§3.2/§8.6, v0.294): the unit type `()` has no generic-argument
-    // ambiguity — it is a single concrete type, exactly like a Primitive tag —
-    // so it belongs alongside Kind::Primitive here. Without this arm a
-    // unit-typed element (e.g. `[3]()`) read as "not concrete", which made
-    // `Emitter::inlineArrayBoxable` (the sole caller reachable from a runtime
-    // boxing site) refuse to mint a box vtable for `[3]()`; the resulting
-    // `Object`-boxed value was never validly vtabled, so any later virtual
-    // dispatch on it (`.ToString()`) silently failed to lower and fell into
-    // the pre-existing #3079 "argument failed to lower" degrade guard — a
-    // loud-by-design warning, but for the wrong reason (a missing arm, not a
-    // genuine non-concrete type argument).
-    return a->kind == sema::TypeRef::Kind::Primitive ||
-           a->kind == sema::TypeRef::Kind::Unit;
-}
-
-bool Emitter::descArgsConcrete(const std::vector<const sema::TypeRef*>& args) {
-    for (const sema::TypeRef* a : args)
-        if (!descTypeArgConcrete(a)) return false;
-    return true;
-}
 
 
-// fix #10561 (§11.1 / §11.2, v0.361): the ITAB-level concreteness predicate.
-//
-// The runtime erases a FUNCTION type for TYPE IDENTITY (§12.7: a function
-// value carries no runtime type test), so `descTypeArgConcrete` — the oracle
-// that decides whether a per-monomorphization DESCRIPTOR can be minted —
-// refuses a function-typed argument, and `appendDescKey` collapses every
-// function-typed argument onto the single key "F;". The PER-INSTANTIATION
-// ITAB mechanism needs less: it must tell two instantiations of one generic
-// interface APART, and a function type is a STATIC type — `(string) -> int`
-// and `(int) -> int` are two instantiations, each met by its own witness
-// overload (§11.1 / §11.2).
-//
-// The rule is therefore the weaker one: the argument must name no type
-// PARAMETER. A bare declaration-less placeholder anywhere inside it — a
-// function type's parameters and return type included — leaves the itab key
-// ambiguous; a concrete type, function-typed or not, does not.
-//
-// (Mirrors `descTypeArgConcrete`'s shape, but INDEPENDENT of it: the runtime
-// type-identity rules — §12.7 / §12.9 / §17.4 and the #2184 alignment with
-// `sema::typeArgRuntimeReified` — keep refusing a function-typed argument,
-// so no per-monomorphization DESCRIPTOR is minted for one and no `is`/`as`
-// target may name one. The itab key is not a type descriptor: it is the
-// address the runtime compares to pick an itab.)
-static bool itabTypeArgConcrete(const sema::TypeRef* a) {
-    if (!a) return false;
-    switch (a->kind) {
-        case sema::TypeRef::Kind::Named: {
-            // A bare parameter placeholder (no declaration, no arguments)
-            // names no type — the one shape that cannot be keyed.
-            if (!a->declaration && a->genericArgs.empty()) return false;
-            for (const sema::TypeRef* g : a->genericArgs)
-                if (!itabTypeArgConcrete(g)) return false;
-            return true;
-        }
-        case sema::TypeRef::Kind::Function:
-            // §12.7: a function type's identity is its slot types,
-            // modifiers and return type — so its parameters and its return
-            // type are read, and a type PARAMETER inside one leaves the key
-            // ambiguous.
-            for (const auto& p : a->funcParams)
-                if (!itabTypeArgConcrete(p.type)) return false;
-            return itabTypeArgConcrete(a->funcReturn);
-        case sema::TypeRef::Kind::InlineArray:
-            // The folded size is part of the key (mangleTypeRefForSymbol
-            // spells it), so an UNFOLDED size stays ambiguous.
-            return a->arraySizeValue >= 0 &&
-                   itabTypeArgConcrete(a->arrayElement);
-        default:
-            // Primitive / Unit: a single concrete type, exactly as for
-            // `descTypeArgConcrete`.
-            return true;
-    }
-}
 
 
-bool Emitter::ifaceInstArgsConcrete(
-        const std::vector<const sema::TypeRef*>& args) {
-    for (const sema::TypeRef* a : args)
-        if (!itabTypeArgConcrete(a)) return false;
-    return true;
-}
 
 
-// fix #10833 (§11.1 / §11.2, §2.8.3 rule 3 and 4, v0.363): the ONE injective
-// spelling of a type argument inside a program-wide linkonce_odr symbol name
-// — the box vtable of a generic record (#10782) and the ITAB KEY of a generic
-// interface instantiation (#10561) both name their arguments with it, so two
-// distinct instantiations never merge onto one global and every module spells
-// the one type the one way.
-//
-    // The argument identity must be INJECTIVE over the type grammar — two
-    // different types must never spell the same name, or the linker merges
-    // their box vtables (the round-1/round-2 SIGSEGV). `mangleTypeRefForSymbol`
-    // is NOT injective: it marks a nullable type by appending `n` and joins
-    // arguments with `_`, so `Q?` and a record named `Qn` both spell
-    // `MA.Qn`, and `Q2<int>?` and `Q2<int?>` both spell `MA.Q2.1_intn`
-    // (MEASURED, three real modules: SIGSEGV, or `True` for two unrelated
-    // types). So the box vtable spells its arguments with its OWN encoding, a
-    // serialization of the TypeRef tree in which every delimiter is a
-    // character no identifier, module name or arity can contain:
-    //
-    //   T      := Node ['?']                    '?' = nullable, postfix
-    //   Node   := Decl ['<' T {',' T} '>']      a declared Named type
-    //           | '%' Ident ['<' T {',' T} '>'] a declaration-less builtin head
-    //           | '%p.' Ident ['.' Arity] ['<' … '>']   a synthesized PRELUDE type
-    //           | '%' PrimKeyword | '%unit' | '%err' | '%v'
-    //           | '[' Size ['o'] ']' T          an inline array (o = owned)
-    //           | '(' [Param {',' Param}] ')=' ['owned:'] '{' T '}'   a function type
-    //   Param  := [Modifier ':'] T
-    //
-    // `Decl` is `mangledTypeName` — the declaring module, the enclosing-type
-    // path and the arity, the rule-3 key the descriptors and class vtables
-    // already use — and consists only of identifier characters, `.`, `+`
-    // and digits. None of `% [ ] ( ) < > , ? = :` can occur in it, and the
-    // first character of every Node decides its production, so for the
-    // argument shapes that reach the box vtable (declared and builtin Named
-    // types with their arguments, primitives, unit, inline arrays, at any
-    // depth) the string parses back to exactly one tree (an LL(1) grammar):
-    // two distinct TypeRefs have two distinct spellings. A FUNCTION type
-    // brackets its return type (`(A)={B?}` is a function returning `B?`,
-    // `(A)={B}?` a nullable function returning `B`) so the trailing `?`
-    // cannot read both ways; the function spelling reaches the itab key
-    // (#10833: `IA<(A)=B?>` beside `IA<((A)=B)?>`). A synthesized PRELUDE type
-    // (`DayOfWeek`, …) is injected into EVERY module with that module's
-    // `moduleName`, so it is spelled module-independently (`%p.DayOfWeek`,
-    // `descriptorGlobalName`'s convention, #10783 round 1) — ONE name for
-    // the one type, distinct from every user type (`%` never starts a Decl).
-std::string Emitter::typeIdentitySpelling(const sema::TypeRef* t) {
-    using TK = sema::TypeRef::Kind;
-    if (!t) return "%v";
-    auto argList = [&](const sema::TypeRef* n) {
-        std::string l;
-        if (n->genericArgs.empty()) return l;
-        l += "<";
-        for (std::size_t i = 0; i < n->genericArgs.size(); ++i) {
-            if (i) l += ",";
-            l += typeIdentitySpelling(n->genericArgs[i]);
-        }
-        l += ">";
-        return l;
-    };
-    std::string s;
-    switch (t->kind) {
-        case TK::Named:
-            if (t->declaration && t->declaration->isSynthesizedPrelude) {
-                const sema::TypeSymbol* d = t->declaration;
-                s = "%p." + std::string(d->name);
-                if (!d->genericParams.empty())
-                    s += "." + std::to_string(d->genericParams.size());
-            } else if (t->declaration) {
-                s = mangledTypeName(t->declaration);
-            } else {
-                s = "%" + std::string(t->headName());
-            }
-            s += argList(t);
-            break;
-        case TK::Primitive: {
-            sema::TypeRef bare = *t;
-            bare.nullable = false;
-            s = "%" + mangleTypeRefForSymbol(&bare);
-            break;
-        }
-        case TK::Unit:
-            s = "%unit";
-            break;
-        case TK::InlineArray:
-            s = "[" + std::to_string(t->arraySizeValue) +
-                (t->arrayOwned ? "o" : "") + "]" +
-                typeIdentitySpelling(t->arrayElement);
-            break;
-        case TK::Function:
-            s = "(";
-            for (std::size_t i = 0; i < t->funcParams.size(); ++i) {
-                if (i) s += ",";
-                if (!t->funcParams[i].modifier.empty())
-                    s += std::string(t->funcParams[i].modifier) + ":";
-                s += typeIdentitySpelling(t->funcParams[i].type);
-            }
-            s += ")=";
-            if (t->funcReturnOwned) s += "owned:";
-            s += "{" + typeIdentitySpelling(t->funcReturn) + "}";
-            break;
-        case TK::Error:
-        default:
-            s = "%err";
-            break;
-    }
-    if (t->nullable) s += "?";
-    return s;
-}
 
-// fix #10561 (§11.1 / §11.2, v0.361): the NAME of an instantiation's itab
-// key — the deterministic, linker-safe spelling of (interface, arguments).
-//
-// The interface is named by `mangledTypeName` (module-qualified, §2.8.2
-// clause 3) and each argument by `typeIdentitySpelling` — an INJECTIVE
-// structural spelling (fix #10833: `mangleTypeRefForSymbol` is not — it
-// writes a nullable `Q?` and a record `Qn` the same, so `IGet<Q?>` and
-// `IGet<Qn>` shared ONE key and the second itab overwrote the first), which
-// spells a function type's PARAMETERS and RETURN TYPE. So `IA<(string) -> int>` and
-// `IA<(int) -> int>` are two names, and `IA<int>` and `IA<string>` are two
-// names.
-std::string Emitter::ifaceInstItabKeyName(
-        const sema::TypeSymbol* iface,
-        const std::vector<const sema::TypeRef*>& args) {
-    std::string name = "itabkey$";
-    name += mangledTypeName(iface);
-    for (const sema::TypeRef* a : args) {
-        name += "$";
-        name += typeIdentitySpelling(a);
-    }
-    return name;
-}
+
+
+
+
 
 
 // fix #10561 (§11.1 / §11.2, v0.361): the itab key itself.
@@ -12642,9 +12292,9 @@ llvm::GlobalVariable* Emitter::ifaceInstItabKey(
         const std::vector<const sema::TypeRef*>& args) {
     if (!iface || iface->genericParams.empty() ||
         args.size() != iface->genericParams.size() ||
-        !ifaceInstArgsConcrete(args))
+        !type_identity::ifaceInstArgsConcrete(args))
         return nullptr;
-    std::string name = ifaceInstItabKeyName(iface, args);
+    std::string name = type_identity::ifaceInstItabKeyName(iface, args);
     auto it = itabInstKeys_.find(name);
     if (it != itabInstKeys_.end()) return it->second;
     if (llvm::GlobalVariable* gv = module_->getNamedGlobal(name)) {
@@ -12663,77 +12313,6 @@ llvm::GlobalVariable* Emitter::ifaceInstItabKey(
 }
 
 
-// Substitute the param-name → concrete-TypeRef `map` through `t`. A bare
-// generic-parameter reference (Named, declaration == nullptr, single-part name)
-// is replaced by its bound argument; a constructed type recurses through its
-// arguments, allocating a fresh TypeRef into descArena_ only when substitution
-// actually changes something (so the common identity case allocates nothing).
-const sema::TypeRef* Emitter::substituteTypeRefLocal(
-    const sema::TypeRef* t,
-    const std::unordered_map<std::string_view, const sema::TypeRef*>& map) {
-    if (!t || map.empty()) return t;
-    if (t->kind == sema::TypeRef::Kind::Named) {
-        if (!t->declaration) {
-            // A bare parameter placeholder — resolve by head name.
-            std::string_view head = t->headName();
-            if (!head.empty()) {
-                auto it = map.find(head);
-                if (it != map.end() && it->second) {
-                    // Preserve `T?` nullability of the placeholder occurrence.
-                    if (t->nullable && !it->second->nullable) {
-                        auto copy = std::make_unique<sema::TypeRef>(*it->second);
-                        copy->nullable = true;
-                        const sema::TypeRef* raw = copy.get();
-                        descArena_.push_back(std::move(copy));
-                        return raw;
-                    }
-                    return it->second;
-                }
-            }
-            // #2057 (§14 substitution, v0.201): a null-decl builtin generic
-            // (`Array<T>`, `Dictionary<K,V>`, `Task<T>`, … — declaration
-            // intentionally null per §2.5/§29.3) WITH generic args still recurses
-            // into its args on the failed-head-name path. A bare parameter
-            // placeholder (null decl + empty genericArgs, e.g. the W in
-            // `Array<W>`) has no arg key to substitute and falls through
-            // unchanged; mirroring appendDescKey (#2013) and descTypeArgConcrete
-            // (#2022) which already split null-decl-no-args from null-decl-with-
-            // args. Without the recursion, `instanceDescriptorFor`'s super-chain
-            // walk records the unsubstituted base arg (e.g. `Array<W>` under
-            // `{W: int}`), the inner W stays unbound, and the base falls back
-            // to the shared descriptor — a sound false-negative on `is
-            // Base<Array<int>>` against a `class C<W>: Base<Array<W>>` object
-            // monomorphized at W=int.
-            if (t->genericArgs.empty()) return t;
-        }
-        // A constructed type (or a null-decl builtin with generic args, #2057):
-        // substitute inside its arguments.
-        bool changed = false;
-        std::vector<sema::TypeRef*> newArgs;
-        newArgs.reserve(t->genericArgs.size());
-        for (const sema::TypeRef* a : t->genericArgs) {
-            const sema::TypeRef* sub = substituteTypeRefLocal(a, map);
-            if (sub != a) changed = true;
-            newArgs.push_back(const_cast<sema::TypeRef*>(sub));
-        }
-        if (!changed) return t;
-        auto copy = std::make_unique<sema::TypeRef>(*t);
-        copy->genericArgs = std::move(newArgs);
-        const sema::TypeRef* raw = copy.get();
-        descArena_.push_back(std::move(copy));
-        return raw;
-    }
-    if (t->kind == sema::TypeRef::Kind::InlineArray && t->arrayElement) {
-        const sema::TypeRef* sub = substituteTypeRefLocal(t->arrayElement, map);
-        if (sub == t->arrayElement) return t;
-        auto copy = std::make_unique<sema::TypeRef>(*t);
-        copy->arrayElement = const_cast<sema::TypeRef*>(sub);
-        const sema::TypeRef* raw = copy.get();
-        descArena_.push_back(std::move(copy));
-        return raw;
-    }
-    return t;
-}
 
 
 // fix #10783 round 1 (the review's F1, §2.8.3 rule 3 / rule 4, v0.363): the
@@ -12794,10 +12373,10 @@ llvm::GlobalVariable* Emitter::instanceDescriptorFor(
         return it != descArray_.end() ? it->second : nullptr;
     };
     if (!ts || ts->genericParams.empty() ||
-        args.size() != ts->genericParams.size() || !descArgsConcrete(args))
+        args.size() != ts->genericParams.size() || !type_identity::descArgsConcrete(args))
         return sharedOf(ts);
 
-    std::string key = descIdentityKey(ts, args);
+    std::string key = type_identity::descIdentityKey(ts, args);
     auto cached = instanceDesc_.find(key);
     if (cached != instanceDesc_.end()) return cached->second;
 
@@ -12843,7 +12422,7 @@ llvm::GlobalVariable* Emitter::instanceDescriptorFor(
             // per-instantiation global → the super-chain scan missed it (a SAFE
             // false-negative: #2001's memory-unsafe `is B<[4]int>` cases stay
             // FALSE because the descriptor keys still differ by N).
-            if (!descTypeArgConcrete(a)) symConcrete = false;
+            if (!type_identity::descTypeArgConcrete(a)) symConcrete = false;
         }
         nodes.push_back(Node{sym, std::move(symArgs), symConcrete});
         for (std::size_t bi = 0; bi < sym->baseTypes.size(); ++bi) {
@@ -12855,7 +12434,7 @@ llvm::GlobalVariable* Emitter::instanceDescriptorFor(
             if (bref && b->genericParams.size() == bref->genericArgs.size()) {
                 for (std::size_t gi = 0; gi < b->genericParams.size(); ++gi)
                     bm[b->genericParams[gi]->name] =
-                        substituteTypeRefLocal(bref->genericArgs[gi], subst);
+                        types_->substitute(bref->genericArgs[gi], subst);
             }
             frontier.push_back(Pending{b, std::move(bm)});
         }
@@ -12932,8 +12511,8 @@ llvm::GlobalVariable* Emitter::instanceDescriptorFor(
         for (const sema::TypeRef* a : args)
             tmp->genericArgs.push_back(const_cast<sema::TypeRef*>(a));
         readable = descReadableMangle(tmp.get());
-        identityMangle = typeIdentitySpelling(tmp.get());
-        descArena_.push_back(std::move(tmp));
+        identityMangle = type_identity::typeIdentitySpelling(tmp.get());
+        types_->adopt(std::move(tmp));
     }
     // fix #3359 (§2.8.3 rule 4, §14.1, §2.8.2 clause 2, v0.278): the
     // per-instantiation descriptor minted by `instanceDescriptorFor` carries
@@ -12998,7 +12577,7 @@ llvm::GlobalVariable* Emitter::instanceDescriptorFor(
             lowerStringLiteral(
                 std::string("\"") + spec85TypeRefQualifiedName(tmp.get()) + "\"",
                 false)));
-        descArena_.push_back(std::move(tmp));
+        types_->adopt(std::move(tmp));
     }
     gv->setInitializer(llvm::ConstantArray::get(arrTy, elems));
     return gv;
@@ -13035,17 +12614,17 @@ llvm::GlobalVariable* Emitter::perInstDescriptorForTarget(
     // `Box<Box<T>>` kept its inner `T` unbound — the resulting descriptor was
     // keyed on the placeholder and never equalled the object's fully-resolved
     // `td$Box$Box_int`, making the test constant-false (a correct→wrong
-    // regression on a legal program). substituteTypeRefLocal rewrites the bare
-    // top-level param AND recurses into constructed-type arguments, arena-ing
-    // the rewritten TypeRef into descArena_ (Emitter-lifetime), so `Box<Box<T>>`
+    // regression on a legal program). TypeInstantiator::substitute rewrites the
+    // bare top-level param AND recurses into constructed-type arguments,
+    // arena-ing the rewritten TypeRef (Emitter-lifetime), so `Box<Box<T>>`
     // with T=int resolves to the same per-instantiation global the `new` site
     // minted. Outside a generic body genericSubstSemaTy_ is empty and this is a
     // no-op, so a concrete literal target (`is Box<int>`) is unaffected.
     std::vector<const sema::TypeRef*> args;
     args.reserve(rt->genericArgs.size());
     for (const sema::TypeRef* a : rt->genericArgs)
-        args.push_back(substituteTypeRefLocal(a, genericSubstSemaTy_));
-    if (!descArgsConcrete(args)) return nullptr;
+        args.push_back(types_->substitute(a, genericSubstSemaTy_));
+    if (!type_identity::descArgsConcrete(args)) return nullptr;
     llvm::GlobalVariable* pid = instanceDescriptorFor(ts, args);
     auto dit = descArray_.find(ts);
     llvm::GlobalVariable* sharedDesc =
@@ -13121,7 +12700,7 @@ static bool typeTestArgStillOpen(const sema::TypeRef* t) {
 // came from a type-variable mention, so every argument counts as mentioned even
 // though a further substitution is a no-op. The other three surfaces pass the
 // target AS WRITTEN (`Wrap<T>`) and detect the mention per-argument via the
-// substituteTypeRefLocal pointer-change signal.
+// TypeInstantiator::substitute pointer-change signal.
 //
 // Returns true iff it reported an error (the caller then bails with a well-formed
 // placeholder; the reported Error makes Emitter::run() return nullptr, #628
@@ -13136,13 +12715,13 @@ bool Emitter::rejectCollapsedTypeTestTarget(const sema::TypeRef* rt,
     for (std::size_t i = 0; i < rt->genericArgs.size(); ++i) {
         const sema::TypeRef* arg = rt->genericArgs[i];
         // Resolve through the active monomorphization, exactly as
-        // perInstDescriptorForTarget does. substituteTypeRefLocal allocates a
-        // FRESH TypeRef only when substitution changed something, so a pointer
-        // change is the exact "this argument mentioned a bound type variable"
-        // signal — a per-node identity compare, NOT any pointer-keyed iteration
-        // (no #2116-class nondeterminism).
+        // perInstDescriptorForTarget does. TypeInstantiator::substitute
+        // allocates a FRESH TypeRef only when substitution changed something,
+        // so a pointer change is the exact "this argument mentioned a bound
+        // type variable" signal — a per-node identity compare, NOT any
+        // pointer-keyed iteration (no #2116-class nondeterminism).
         const sema::TypeRef* subst =
-            substituteTypeRefLocal(arg, genericSubstSemaTy_);
+            types_->substitute(arg, genericSubstSemaTy_);
         bool mentionedVar =
             targetFromTypeVar || (subst != arg) || typeTestArgStillOpen(arg);
         if (!mentionedVar)
@@ -13178,94 +12757,6 @@ bool Emitter::rejectCollapsedTypeTestTarget(const sema::TypeRef* rt,
     return false;
 }
 
-// #1939 leg 3 (§12.7/§12.9/§31.2.1): the CONCRETE constructed generic ancestor
-// instantiations of `ts`. A NON-generic type with a concrete generic base
-// (`class SubExc : MyExc<string>`, `class C2 : IM<int>`, `record R : IM<int>`)
-// keeps the SHARED descriptor chain, which lists only the SHARED (erased) base
-// descriptors — while a precise target (`is MyExc<string>`, a catch arm, `is
-// IM<int>`) resolves the PER-instantiation global (#1843). The chain walk then
-// silently never matches: a FALSE NEGATIVE (§12.7 — the value IS an instance).
-// This walk yields each (base symbol, transitively-substituted concrete args)
-// pair so the chain builders can append the per-instantiation descriptors.
-// Edge-recorded (a diamond reaching one interface at TWO instantiations —
-// `D : K<string>, IM<int>` with `K<T> : IM<T>` — records both), deduped by the
-// structural descIdentityKey, cycle-capped (error-recovery base cycles survive
-// into codegen — the #1624 lesson). Mints nothing, so it is usable for sizing
-// a descriptor global before Pass C fills it.
-std::vector<std::pair<const sema::TypeSymbol*,
-                      std::vector<const sema::TypeRef*>>>
-Emitter::collectConcreteGenericBaseInsts(
-        const sema::TypeSymbol* ts,
-        const std::unordered_map<std::string_view, const sema::TypeRef*>*
-            initialSubst,
-        bool itabRelaxed) {
-    std::vector<std::pair<const sema::TypeSymbol*,
-                          std::vector<const sema::TypeRef*>>> out;
-    if (!ts) return out;
-    struct Pending {
-        const sema::TypeSymbol* sym;
-        std::unordered_map<std::string_view, const sema::TypeRef*> subst;
-    };
-    std::vector<Pending> frontier;
-    // fix #10501: a specialized instantiation of a generic `ts` reads its own
-    // bases under its own arguments (`G2<X>: IGet<X>, IGet<int>` at
-    // `X = string` reaches `IGet<string>` AND `IGet<int>`).
-    frontier.push_back(Pending{
-        ts, initialSubst
-                ? *initialSubst
-                : std::unordered_map<std::string_view,
-                                     const sema::TypeRef*>{}});
-    std::unordered_set<const sema::TypeSymbol*> seenPlain{ts};
-    std::unordered_set<std::string> seenInst;  // structural (sym, args) key
-    const std::size_t kMaxWalk = 4096;         // defensive bound (#1624 class)
-    for (std::size_t i = 0; i < frontier.size() && i < kMaxWalk; ++i) {
-        const sema::TypeSymbol* sym = frontier[i].sym;
-        auto subst = frontier[i].subst;  // copy — frontier reallocates below
-        for (std::size_t bi = 0; bi < sym->baseTypes.size(); ++bi) {
-            const sema::TypeSymbol* b = sym->baseTypes[bi];
-            if (!b) continue;
-            const sema::TypeRef* bref =
-                bi < sym->baseTypeRefs.size() ? sym->baseTypeRefs[bi] : nullptr;
-            std::unordered_map<std::string_view, const sema::TypeRef*> bm;
-            if (bref && b->genericParams.size() == bref->genericArgs.size())
-                for (std::size_t gi = 0; gi < b->genericParams.size(); ++gi)
-                    bm[b->genericParams[gi]->name] =
-                        substituteTypeRefLocal(bref->genericArgs[gi], subst);
-            bool fullConcrete = !b->genericParams.empty() &&
-                                bm.size() == b->genericParams.size();
-            std::vector<const sema::TypeRef*> args;
-            if (fullConcrete) {
-                args.reserve(b->genericParams.size());
-                for (const sema::Symbol* gp : b->genericParams) {
-                    auto ai = bm.find(gp->name);
-                    const sema::TypeRef* a =
-                        ai != bm.end() ? ai->second : nullptr;
-                    args.push_back(a);
-                    if (!a) fullConcrete = false;
-                }
-                if (fullConcrete &&
-                    !(itabRelaxed ? ifaceInstArgsConcrete(args)
-                                  : descArgsConcrete(args)))
-                    fullConcrete = false;
-            }
-            if (fullConcrete) {
-                // fix #10561 (§11.1 / §11.2, v0.361): the ITAB path dedups
-                // with the ITAB KEY — the strict key collapses every
-                // function-typed argument onto one, so `IA<(string) -> int>`
-                // and `IA<(int) -> int>` would be ONE instantiation there.
-                std::string key = itabRelaxed ? ifaceInstItabKeyName(b, args)
-                                              : descIdentityKey(b, args);
-                if (seenInst.insert(std::move(key)).second) {
-                    out.emplace_back(b, args);
-                    frontier.push_back(Pending{b, std::move(bm)});
-                }
-            } else if (seenPlain.insert(b).second) {
-                frontier.push_back(Pending{b, std::move(bm)});
-            }
-        }
-    }
-    return out;
-}
 
 
 bool Emitter::isFreshOwnedClassProducer(const ast::Expr* e) const {
@@ -13455,7 +12946,7 @@ void Emitter::emitFunctionBody(sema::MethodSymbol* ms, llvm::Function* fn) {
         ~ErasedRefParamsGuard() { e.popErasedRefScope(); }
     } erasedRefGuard(*this, ms);
     // #4602: a record/enum/choice method's `this` is a value receiver.
-    if (ms && !isStaticMethod(ms)) noteCdNonClassThisFn(ms->parent, fn);
+    if (ms && !symbol_queries::isStaticMethod(ms)) noteCdNonClassThisFn(ms->parent, fn);
     // §2.5 / §14.1 / #783: an IMPORTED method's `methodFns_` entry is an EXTERNAL
     // declaration (the exporter holds the compiled body); never emit a body for
     // it here — doing so would multiply-define `bz$<Class>$<M>` at link time.
@@ -13992,12 +13483,12 @@ void Emitter::emitFunctionBody(sema::MethodSymbol* ms, llvm::Function* fn) {
         pendingArgsDisposal_->collection = true;
         pendingArgsDisposal_->collectionElemDisposer = stringElementReleaseThunk();
     } else {
-        bindParameters(fn, /*hasThis=*/!isStaticMethod(ms), &ms->params);
+        bindParameters(fn, /*hasThis=*/!symbol_queries::isStaticMethod(ms), &ms->params);
         // fix #10481 (§28.9 / §15.1, v0.361): a `[N]string`-returning
         // callable records its by-value string parameters, so each `return`
         // can give a slot that IS one of them a reference of its own.
         armResultIdentityParams(fn, sema::methodReturnResolvedType(*ms, ctx_),
-                                &ms->params, isStaticMethod(ms) ? 0u : 1u,
+                                &ms->params, symbol_queries::isStaticMethod(ms) ? 0u : 1u,
                                 &ms->genericParams);
     }
     // fix #2696 / §28.1 / §28.9: an ASSIGNED-TO `string` parameter's slot must
@@ -14148,7 +13639,7 @@ void Emitter::emitFunctionBody(sema::MethodSymbol* ms, llvm::Function* fn) {
             // ("every normal-completion path") — only the two invariant
             // instrumentation points stand down.
             const bool isPublicInstanceMethod =
-                !isStaticMethod(ms) &&
+                !symbol_queries::isStaticMethod(ms) &&
                 ms->visibility == ast::Visibility::Public &&
                 ms->parent &&
                 ms->parent->kind == ast::TypeDeclKind::Class &&
@@ -14192,7 +13683,7 @@ void Emitter::emitFunctionBody(sema::MethodSymbol* ms, llvm::Function* fn) {
             // armEnsuresEpilogue (so the ensures epilogue is wired before the
             // guard can throw). The requires prologue and invariant check are
             // already done, so throwing here is correct.
-            if (checkedDisposal_ && !isStaticMethod(ms) && !isMain(ms) &&
+            if (checkedDisposal_ && !symbol_queries::isStaticMethod(ms) && !isMain(ms) &&
                 ms->parent && ms->parent->kind == ast::TypeDeclKind::Class) {
                 llvm::StructType* st = classStruct(ms->parent);
                 unsigned fi = disposedFlagIndex(ms->parent);
@@ -14229,7 +13720,7 @@ void Emitter::emitFunctionBody(sema::MethodSymbol* ms, llvm::Function* fn) {
     // CG30: for enum instance methods, record the enum type so that
     // `case this` arms can resolve enum constant patterns.
     const sema::TypeSymbol* savedEnumMethod = currentEnumMethod_;
-    if (!isStaticMethod(ms) && ms->parent &&
+    if (!symbol_queries::isStaticMethod(ms) && ms->parent &&
         ms->parent->kind == ast::TypeDeclKind::Enum)
         currentEnumMethod_ = ms->parent;
     // R36: an extension method ON an enum (`extension Color ... method ToInt()`)
@@ -14263,7 +13754,7 @@ void Emitter::emitFunctionBody(sema::MethodSymbol* ms, llvm::Function* fn) {
     // outcome for an unhandled static-init failure at the entry point. (The
     // prior "skip Main so its body can catch its own init failure" behaviour
     // itself violated §22.13, since init must complete before the body runs.)
-    if (isStaticMethod(ms))
+    if (symbol_queries::isStaticMethod(ms))
         emitEnsureStaticInit(ms->parent);
 
     bool terminated = false;
@@ -15294,7 +14785,7 @@ void Emitter::emitEnsureInitFns() {
         std::vector<std::pair<std::string, const sema::TypeSymbol*>> keyed;
         keyed.reserve(withInit.size());
         for (const sema::TypeSymbol* t : withInit)
-            if (t) keyed.emplace_back(mangledTypeName(t), t);
+            if (t) keyed.emplace_back(type_identity::mangledTypeName(t), t);
         std::stable_sort(keyed.begin(), keyed.end(),
                          [](const auto& a, const auto& b) {
                              return a.first < b.first;
@@ -15364,7 +14855,7 @@ void Emitter::emitEnsureInitFns() {
         // when exported); the state/exc/owner/progress globals that also use
         // `cls` stay InternalLinkage regardless, so the longer name is inert
         // for them — kept as one shared `cls` for the whole per-type block.
-        std::string cls = mangledTypeName(t);
+        std::string cls = type_identity::mangledTypeName(t);
         // Per-type state guard + saved-exception globals.
         auto* stateGV = new llvm::GlobalVariable(
             *module_, i8Ty, /*isConstant=*/false,
@@ -15760,7 +15251,7 @@ void Emitter::emitEnsureStaticInit(const sema::TypeSymbol* owner) {
     // at link. Generic imported types are excluded (cross-module generic static
     // init is the #428 family).
     if (ctx_.isImported(owner) && owner->genericParams.empty()) {
-        std::string name = "bz$" + mangledTypeName(owner) + "$ensureinit";
+        std::string name = "bz$" + type_identity::mangledTypeName(owner) + "$ensureinit";
         llvm::Function* fn = module_->getFunction(name);
         if (!fn) {
             auto* voidFnTy = llvm::FunctionType::get(
@@ -16434,7 +15925,7 @@ void Emitter::emitConstructorBody(sema::ConstructorSymbol* cs, llvm::Function* f
     // statically-resolved core, scoped to exactly this class and its own real
     // base chain, is safe at every chain depth (mirrors emitBaseDisposeChain's
     // own use of the base's core for the identical reason).
-    if (hasOwnedToClean || hasManagedToClean || baseClassOf(cs->parent) ||
+    if (hasOwnedToClean || hasManagedToClean || symbol_queries::baseClassOf(cs->parent) ||
         (isThis && findDestructor(cs->parent))) {
         auto* savedInsert = builder_.GetInsertBlock();
         auto* cleanupBB =
@@ -17371,7 +16862,7 @@ llvm::Function* Emitter::ownFieldInitFnFor(const sema::TypeSymbol* t,
     // The name mirrors the `bz$<Type>$…` convention of the other per-type
     // entry points (`bz$<Type>$init`, `bz$<Type>$ctor`, …); the instantiation
     // signature disambiguates a generic class's instantiations.
-    std::string name = "bz$" + mangledTypeName(t) + "$ownfields";
+    std::string name = "bz$" + type_identity::mangledTypeName(t) + "$ownfields";
     if (!sig.empty()) name += "$" + sig;
     auto* fn = llvm::Function::Create(fnType, llvm::GlobalValue::InternalLinkage,
                                       name, module_.get());
@@ -17486,7 +16977,7 @@ std::string Emitter::ownFieldInitSubstSig(const sema::TypeSymbol* t) {
     std::string sig;
     for (const sema::Symbol* p : t->genericParams) {
         if (!p) continue;
-        sig += "_" + mangleTypeRefForSymbol(
+        sig += "_" + type_identity::mangleTypeRefForSymbol(
                             genericSubstSemaTy_.count(p->name)
                                 ? genericSubstSemaTy_.at(p->name)
                                 : nullptr);
@@ -17660,7 +17151,7 @@ llvm::Function* Emitter::declareImportedInit(const sema::TypeSymbol* ts) {
     auto* fnType = llvm::FunctionType::get(llvm::Type::getVoidTy(llvm_),
                                            {ptrTy()}, /*isVarArg=*/false);
     auto* fn = llvm::Function::Create(fnType, llvm::Function::ExternalLinkage,
-                                      "bz$" + mangledTypeName(ts) + "$init",
+                                      "bz$" + type_identity::mangledTypeName(ts) + "$init",
                                       module_.get());
     initFns_[ts] = fn;
     return fn;
@@ -17677,7 +17168,7 @@ llvm::Function* Emitter::declareImportedInit(const sema::TypeSymbol* ts) {
 // is already the identity this symbol has, and an eleventh loader-adjacent side
 // table is exactly what this codebase's dedup rules forbid.
 llvm::Function* Emitter::primaryInitFn(const sema::TypeSymbol* ts) {
-    const std::string name = "bz$" + mangledTypeName(ts) + "$initprimary";
+    const std::string name = "bz$" + type_identity::mangledTypeName(ts) + "$initprimary";
     if (llvm::Function* existing = module_->getFunction(name)) return existing;
     auto* fnType = llvm::FunctionType::get(llvm::Type::getVoidTy(llvm_),
                                            {ptrTy()}, /*isVarArg=*/false);
@@ -17693,12 +17184,6 @@ const ast::CallExpr* Emitter::chainCallOf(const ast::Stmt& s, bool& isThis) {
 }
 
 
-const sema::TypeSymbol* Emitter::baseClassOf(const sema::TypeSymbol* t) const {
-    for (const sema::TypeSymbol* b : t->baseTypes) {
-        if (b && b->kind == ast::TypeDeclKind::Class) return b;
-    }
-    return nullptr;
-}
 
 
 bool Emitter::hasAnyConstructor(const sema::TypeSymbol* t) {
@@ -17962,7 +17447,7 @@ void Emitter::emitBuiltinExceptionBaseArgs(
 void Emitter::emitChainCall(const ast::CallExpr* call, bool isThis,
                    sema::ConstructorSymbol* cs) {
     const sema::TypeSymbol* targetCls =
-        isThis ? cs->parent : baseClassOf(cs->parent);
+        isThis ? cs->parent : symbol_queries::baseClassOf(cs->parent);
     if (!targetCls) {
         // #595 / §12 / §31: base() at the root — OR — the AST-declared base is a
         // built-in exception type (which has no TypeSymbol in baseTypes, so
@@ -19268,7 +18753,7 @@ llvm::Function* Emitter::instCtorFnFor(sema::ConstructorSymbol* cs,
     // whose name the importer must reproduce). The marker sits where the
     // cross-module name has a SEPARATOR, so the two names differ in SHAPE,
     // not only in their tails.
-    std::string name = "bz$" + mangledTypeName(cs->parent) + "$ctorI";
+    std::string name = "bz$" + type_identity::mangledTypeName(cs->parent) + "$ctorI";
     if (!sig.empty()) name += "$" + sig;
     auto* fn = llvm::Function::Create(fnType, llvm::GlobalValue::InternalLinkage,
                                       name, module_.get());
@@ -19910,7 +19395,7 @@ bool ctorChainsViaThisExported(const sema::ConstructorSymbol* cs);
 void Emitter::emitImplicitBase(const sema::TypeSymbol* cls, llvm::Value* obj,
                                const sema::TypeSymbol* root) {
                                    LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
-    const sema::TypeSymbol* b = baseClassOf(cls);
+    const sema::TypeSymbol* b = symbol_queries::baseClassOf(cls);
     if (!b) {
         // fix #6704 (§22.10 / §22.8 step 1, v0.339): a built-in exception base
         // has no TypeSymbol; the inheritance clause's base call still owes its
@@ -20518,8 +20003,8 @@ void Emitter::emitImplicitBase(const sema::TypeSymbol* cls, llvm::Value* obj,
     // predicate lands with it.
     bool entryWalkFilledBase = (cls == mostDerived);
     if (!entryWalkFilledBase) {
-        for (const sema::TypeSymbol* y = baseClassOf(mostDerived); y;
-             y = baseClassOf(y)) {
+        for (const sema::TypeSymbol* y = symbol_queries::baseClassOf(mostDerived); y;
+             y = symbol_queries::baseClassOf(y)) {
             if (!y->hasPositionalFields) break;
             if (y == cls) { entryWalkFilledBase = true; break; }
         }
@@ -30595,8 +30080,8 @@ bool Emitter::plainMoveOnlyCalleeShapeAdmits(sema::MethodSymbol* cms) {
     // (1a) A DYNAMICALLY REACHABLE member: the call site dispatches through a
     //      vtable or itable slot and does not mark at the call site.
     if (vtableSlot_.count(cms) != 0) return false;
-    if (!isStaticMethod(cms) && cms->parent) {
-        for (const sema::TypeSymbol* t = cms->parent; t; t = baseClassOf(t))
+    if (!symbol_queries::isStaticMethod(cms) && cms->parent) {
+        for (const sema::TypeSymbol* t = cms->parent; t; t = symbol_queries::baseClassOf(t))
             for (const sema::TypeSymbol* b : t->baseTypes)
                 if (b && b->kind == ast::TypeDeclKind::Interface) return false;
     }
@@ -30622,7 +30107,7 @@ bool Emitter::plainMoveOnlyCalleeShapeAdmits(sema::MethodSymbol* cms) {
     if (isAsyncMethod(cms)) return false;
     // (1f) The checked-disposal receiver guard and the checked-contracts entry
     //      invariant are emitted ahead of the body of an instance member.
-    if (!isStaticMethod(cms)) {
+    if (!symbol_queries::isStaticMethod(cms)) {
         if (checkedDisposal_) return false;
         if (checkedContracts_ && cms->parent &&
             cms->parent->kind == ast::TypeDeclKind::Class &&
@@ -36367,7 +35852,7 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
                             dynamicSlot = false;
                             sema::PropertySymbol* recordImpl = nullptr;
                             for (const sema::TypeSymbol* t = concrete->declaration;
-                                 t && !recordImpl; t = baseClassOf(t)) {
+                                 t && !recordImpl; t = symbol_queries::baseClassOf(t)) {
                                 for (sema::Symbol* m : t->members) {
                                     auto* mps =
                                         dynamic_cast<sema::PropertySymbol*>(m);
@@ -37556,7 +37041,7 @@ bool Emitter::isBaseExceptionToStringCall(const ast::Expr* e) const {
     for (const sema::TypeSymbol* cur = startBase; cur;) {
         for (sema::Symbol* sym : cur->members) {
             auto* m = dynamic_cast<sema::MethodSymbol*>(sym);
-            if (m && !isStaticMethod(m) && m->name == "ToString" &&
+            if (m && !symbol_queries::isStaticMethod(m) && m->name == "ToString" &&
                 m->params.empty()) {
                 // A user ancestor override: the arm calls it directly when it
                 // has a compiled body, which isUserMethodStringReturnCall
@@ -38563,8 +38048,8 @@ bool Emitter::closureRefParamDynamicallyDispatched(
             if (!iface || iface->kind != ast::TypeDeclKind::Interface) continue;
             for (sema::Symbol* mem : iface->members) {
                 auto* im = dynamic_cast<sema::MethodSymbol*>(mem);
-                if (!im || isStaticMethod(im)) continue;
-                if (findInterfaceImpl(m->parent, im) == m) {
+                if (!im || symbol_queries::isStaticMethod(im)) continue;
+                if (witnesses_->findInterfaceImpl(m->parent, im) == m) {
                     dyn = true;
                     break;
                 }
@@ -50007,7 +49492,7 @@ bool Emitter::isPlusOneClosureProducer(const ast::Expr* init) const {
             // predicate the `ncmref` arm reads
             // (`nullCondMethodRefReceiverOk`, LlvmBackend_NullCondMRef.hpp),
             // so the admission and the formation cannot drift.
-            if (isStaticMethod(emit) || isExtensionMethod(emit))
+            if (symbol_queries::isStaticMethod(emit) || isExtensionMethod(emit))
                 return false;
             return nullCondMethodRefReceiverOk(emit, resolveTypeParamRef(rt));
         }
@@ -52231,7 +51716,7 @@ bool Emitter::isExternallyWritableBoxField(const sema::Symbol* m) const {
 
 std::string Emitter::boxFieldStoreThunkName(const sema::TypeSymbol* ts,
                                             const sema::Symbol* field) {
-    return "bz$" + mangledTypeName(ts) + "$" + std::string(field->name) +
+    return "bz$" + type_identity::mangledTypeName(ts) + "$" + std::string(field->name) +
            "$boxfieldset";
 }
 
@@ -62346,7 +61831,7 @@ void Emitter::collectStringReleaseEligible(
                         // is a string copy too — nullability is irrelevant
                         // here (a `string?` borrow local is admitted, #5245).
                         const sema::TypeRef* sub =
-                            substituteTypeRefLocal(lt, genericSubstSemaTy_);
+                            types_->substitute(lt, genericSubstSemaTy_);
                         if (sub && sub->kind == sema::TypeRef::Kind::Primitive &&
                             sub->primitive == sema::PrimitiveType::String)
                             lt = sub;
@@ -76529,7 +76014,7 @@ void Emitter::collectBoxReturnMethods() {
         // fix #6320: an instance method of a record or choice, whose `this`
         // is a value boxed at the return.
         const bool valueThis =
-            !isStaticMethod(sym) && sym->parent &&
+            !symbol_queries::isStaticMethod(sym) && sym->parent &&
             (sym->parent->kind == ast::TypeDeclKind::Record ||
              sym->parent->kind == ast::TypeDeclKind::Choice);
 
@@ -76712,7 +76197,7 @@ bool Emitter::isUserMethodObjectStringReturnCall(const ast::Expr* init) const {
         // objectStringReturnMethods_ — the producer classification is per-
         // concrete-method, not per-interface-method, so the (E) OVER-RELEASE
         // ORACLE (a method returning a stored field) is naturally excluded.
-        if (auto* concrete = findMethodByName(recvTy->declaration, ms->name))
+        if (auto* concrete = witnesses_->findMethodByName(recvTy->declaration, ms->name))
             return objectStringReturnMethods_.count(concrete) != 0;
         return false;
     }
@@ -76742,7 +76227,7 @@ bool Emitter::isUserMethodObjectStringReturnCall(const ast::Expr* init) const {
                 if (s2 == recvTy->declaration) { implIface = true; break; }
             if (!implIface) continue;
             total++;
-            if (auto* concrete = findMethodByName(c, ms->name))
+            if (auto* concrete = witnesses_->findMethodByName(c, ms->name))
                 if (objectStringReturnMethods_.count(concrete)) admit = concrete;
         }
         return total == 1 && admit != nullptr;
@@ -81716,7 +81201,7 @@ llvm::Value* Emitter::materializeUserTypeCollectionLiteral(
             sema::genericParamNames(targetType);
         if (!gpNames.empty() && gpNames.size() == collTy->genericArgs.size()) {
             for (std::size_t i = 0; i < gpNames.size(); ++i) {
-                const sema::TypeRef* a = substituteTypeRefLocal(
+                const sema::TypeRef* a = types_->substitute(
                     collTy->genericArgs[i], genericSubstSemaTy_);
                 if (!a || isBareTypeParamRef(a)) continue;
                 targetSubstLl[gpNames[i]] = lowerTypeRef(a);
@@ -81725,7 +81210,7 @@ llvm::Value* Emitter::materializeUserTypeCollectionLiteral(
         }
     }
     if (!targetSubstSema.empty())
-        paramTy = substituteTypeRefLocal(paramTy, targetSubstSema);
+        paramTy = types_->substitute(paramTy, targetSubstSema);
     const sema::TypeRef* elemTy = (!paramTy->genericArgs.empty())
                                       ? paramTy->genericArgs[0]
                                       : nullptr;
@@ -83711,7 +83196,8 @@ void Emitter::setupBoxDescriptors() {
                        std::vector<const sema::TypeSymbol*>> supersOf;
     // #1939 (§12.7/§12.9): per-instantiation descriptors of CONCRETE generic
     // interfaces a record implements (`record R : IM<int>`) — the shared-chain
-    // enrichment mirroring declareVtables' (see collectConcreteGenericBaseInsts).
+    // enrichment mirroring declareVtables' (see
+    // TypeInstantiator::concreteGenericBases).
     std::unordered_map<
         const sema::TypeSymbol*,
         std::vector<std::pair<const sema::TypeSymbol*,
@@ -83777,7 +83263,7 @@ void Emitter::setupBoxDescriptors() {
         std::vector<const sema::TypeSymbol*> supers;
         collectTypeAndBases(ts, supers);
         supersOf[ts] = supers;
-        extraInstOf[ts] = collectConcreteGenericBaseInsts(ts);
+        extraInstOf[ts] = types_->concreteGenericBases(ts);
         // fix #3302 (§31.4, v0.357): the descriptor carries the type's OWN
         // QUALIFIED NAME one past its null terminator — the layout the class
         // descriptor and the box instantiation descriptor already use. It
@@ -83877,7 +83363,7 @@ void Emitter::setupBoxDescriptors() {
             // `False` where §2.8.3 rule 4 requires `True`). A USER type keeps
             // the module-qualified rule-3 identity, so two modules' same-named
             // records/enums stay apart.
-            descriptorGlobalName(ts, "btd$", mangledTypeName(ts),
+            descriptorGlobalName(ts, "btd$", type_identity::mangledTypeName(ts),
                                  std::string(ts->name)));
     }
     // Pass B: fill each descriptor with [self + transitive bases, null]. A base
@@ -84151,7 +83637,7 @@ void Emitter::setupBoxDescriptors() {
         // itab even though the runtime descriptor collapses it (§12.7).
         std::vector<std::pair<const sema::TypeSymbol*,
                               std::vector<const sema::TypeRef*>>>
-            boxInsts = collectConcreteGenericBaseInsts(
+            boxInsts = types_->concreteGenericBases(
                 ts, nullptr, /*itabRelaxed=*/true);
         for (const sema::TypeSymbol* iface : supers) {
             if (iface->kind != ast::TypeDeclKind::Interface) continue;
@@ -84160,7 +83646,7 @@ void Emitter::setupBoxDescriptors() {
             std::vector<sema::MethodSymbol*> ifaceMethods;
             for (sema::Symbol* m : iface->members) {
                 auto* ms = dynamic_cast<sema::MethodSymbol*>(m);
-                if (ms && !isStaticMethod(ms)) ifaceMethods.push_back(ms);
+                if (ms && !symbol_queries::isStaticMethod(ms)) ifaceMethods.push_back(ms);
             }
             // §24 (#477 B7): collect iface's sync events in declaration order
             // (after the methods, matching ifaceEventIndex_'s numbering). Even
@@ -84270,7 +83756,7 @@ void Emitter::setupBoxDescriptors() {
                         impl = nullptr;
                         for (sema::Symbol* m : ts->members) {
                             auto* ms = dynamic_cast<sema::MethodSymbol*>(m);
-                            if (ms && !isStaticMethod(ms) &&
+                            if (ms && !symbol_queries::isStaticMethod(ms) &&
                                 ms->name == "Equals" && takesOneObject(ms) &&
                                 methodFns_.count(ms)) {
                                 impl = ms;
@@ -84379,7 +83865,7 @@ void Emitter::setupBoxDescriptors() {
             // it keeps where an instantiation has no witness of its own).
             std::vector<sema::MethodSymbol*> sharedImpls;
             for (sema::MethodSymbol* im : ifaceMethods) {
-                sema::MethodSymbol* impl = findInterfaceImpl(ts, im);
+                sema::MethodSymbol* impl = witnesses_->findInterfaceImpl(ts, im);
                 sharedImpls.push_back(impl);
                 itabElems.push_back(boxMethodSlot(im, impl, ""));
             }
@@ -84574,7 +84060,7 @@ void Emitter::setupBoxDescriptors() {
                             // the instantiation's — the shared slot stands.
                             if (objectSlotSpelling(im)) continue;
                             sema::MethodSymbol* impl =
-                                findInterfaceImplAt(ts, im, bargs);
+                                witnesses_->findInterfaceImplAt(ts, im, bargs);
                             if (!impl) continue;   // keep the shared pick
                             if (impl == sharedImpls[mi]) continue;  // same one
                             instElems[mi] = boxMethodSlot(
@@ -84714,7 +84200,7 @@ void Emitter::setupBoxDescriptors() {
             ts->visibility == ast::Visibility::Public &&
             ts->genericParams.empty()) {
             boxLinkage = llvm::GlobalValue::ExternalLinkage;
-            boxVtName = "bvt$box$" + mangledTypeName(ts);
+            boxVtName = "bvt$box$" + type_identity::mangledTypeName(ts);
         }
         boxVtable_[ts] = new llvm::GlobalVariable(
             *module_, arrTy, /*isConstant=*/true,
@@ -85380,7 +84866,7 @@ sema::MethodSymbol* Emitter::classSlotToStringImpl(
     for (const sema::TypeSymbol* cur = ts; cur;) {
         for (sema::Symbol* sym : cur->members) {
             auto* ms = dynamic_cast<sema::MethodSymbol*>(sym);
-            if (ms && !isStaticMethod(ms) && ms->name == "ToString" &&
+            if (ms && !symbol_queries::isStaticMethod(ms) && ms->name == "ToString" &&
                 ms->params.empty())
                 return ms;
         }
@@ -85466,7 +84952,7 @@ llvm::Constant* Emitter::classToStringThunk(const sema::TypeSymbol* ts) {
     // crash makes the bug harder to diagnose — see the bz$iter$ precedent.
     auto* thunk = llvm::Function::Create(
         fnTy, llvm::Function::InternalLinkage,
-        "bz$tostr$" + mangledTypeName(ts), module_.get());
+        "bz$tostr$" + type_identity::mangledTypeName(ts), module_.get());
     classToStringFns_[ts] = thunk;
     llvm::Function* target = nullptr;
     if (userToStr)
@@ -85488,7 +84974,7 @@ sema::MethodSymbol* Emitter::classSlotEqualsImpl(
     for (const sema::TypeSymbol* cur = ts; cur;) {
         for (sema::Symbol* sym : cur->members) {
             auto* ms = dynamic_cast<sema::MethodSymbol*>(sym);
-            if (!(ms && !ms->isOperator && !isStaticMethod(ms) &&
+            if (!(ms && !ms->isOperator && !symbol_queries::isStaticMethod(ms) &&
                   ms->name == "Equals" && ms->params.size() == 1))
                 continue;
             // #1115/#1151: only an `Equals` whose parameter is a REFERENCE —
@@ -85599,7 +85085,7 @@ llvm::GlobalVariable* Emitter::classEqualsArgumentDescriptor(
     // genuinely needs the substitution (the declaring class IS the receiver's
     // own class, whose arguments are the ACTIVE ones).
     for (const auto& [bsym, bargs] :
-            collectConcreteGenericBaseInsts(recvClass, &genericSubstSemaTy_))
+            types_->concreteGenericBases(recvClass, &genericSubstSemaTy_))
         if (bsym == declCls)
             return instanceDescriptorFor(declCls, bargs);
     return nullptr;
@@ -85695,7 +85181,7 @@ llvm::Constant* Emitter::classEqualsThunk(const sema::TypeSymbol* ts) {
     // fix #3543: see the bz$tostr$ twin comment above for the rationale.
     auto* thunk = llvm::Function::Create(
         fnTy, llvm::Function::InternalLinkage,
-        "bz$eq$" + mangledTypeName(ts), module_.get());
+        "bz$eq$" + type_identity::mangledTypeName(ts), module_.get());
     classEqualsFns_[ts] = thunk;
     llvm::Function* target = nullptr;
     if (userEq)
@@ -85717,7 +85203,7 @@ sema::MethodSymbol* Emitter::classSlotHashCodeImpl(
     for (const sema::TypeSymbol* cur = ts; cur;) {
         for (sema::Symbol* sym : cur->members) {
             auto* ms = dynamic_cast<sema::MethodSymbol*>(sym);
-            if (ms && !ms->isOperator && !isStaticMethod(ms) &&
+            if (ms && !ms->isOperator && !symbol_queries::isStaticMethod(ms) &&
                 ms->name == "GetHashCode" && ms->params.empty())
                 return ms;
         }
@@ -85769,7 +85255,7 @@ llvm::Constant* Emitter::classHashCodeThunk(const sema::TypeSymbol* ts) {
     // fix #3543: see the bz$tostr$ twin comment above for the rationale.
     auto* thunk = llvm::Function::Create(
         fnTy, llvm::Function::InternalLinkage,
-        "bz$hash$" + mangledTypeName(ts), module_.get());
+        "bz$hash$" + type_identity::mangledTypeName(ts), module_.get());
     classHashCodeFns_[ts] = thunk;
     llvm::Function* target = nullptr;
     if (userHash)
@@ -86463,7 +85949,7 @@ sema::MethodSymbol* Emitter::enumUserMember(const sema::TypeSymbol* ts,
     if (!ts || ts->kind != ast::TypeDeclKind::Enum) return nullptr;
     for (sema::Symbol* sym : ts->members) {
         auto* ms = dynamic_cast<sema::MethodSymbol*>(sym);
-        if (ms && !isStaticMethod(ms) && ms->name == name &&
+        if (ms && !symbol_queries::isStaticMethod(ms) && ms->name == name &&
             ms->params.size() == nParams)
             return ms;
     }
@@ -86505,7 +85991,7 @@ llvm::Value* Emitter::emitEnumEquals(llvm::Value* a, llvm::Value* b,
     sema::MethodSymbol* user = nullptr;
     for (sema::Symbol* sym : ts->members) {
         auto* ms = dynamic_cast<sema::MethodSymbol*>(sym);
-        if (!ms || ms->isOperator || isStaticMethod(ms) ||
+        if (!ms || ms->isOperator || symbol_queries::isStaticMethod(ms) ||
             ms->name != "Equals" || ms->params.size() != 1)
             continue;
         auto* ps = dynamic_cast<sema::ParameterSymbol*>(ms->params[0]);
@@ -86649,7 +86135,7 @@ llvm::Constant* Emitter::boxToStringThunk(const sema::TypeSymbol* ts) {
             sema::MethodSymbol* userToStr = nullptr;
             for (sema::Symbol* sym : ts->members) {
                 auto* ms = dynamic_cast<sema::MethodSymbol*>(sym);
-                if (ms && !isStaticMethod(ms) && ms->name == "ToString" &&
+                if (ms && !symbol_queries::isStaticMethod(ms) && ms->name == "ToString" &&
                     ms->params.empty()) { userToStr = ms; break; }
             }
             if (userToStr) {
@@ -86698,7 +86184,7 @@ llvm::Constant* Emitter::boxToStringThunk(const sema::TypeSymbol* ts) {
             sema::MethodSymbol* userToStr = nullptr;
             for (sema::Symbol* sym : ts->members) {
                 auto* ms = dynamic_cast<sema::MethodSymbol*>(sym);
-                if (ms && !isStaticMethod(ms) && ms->name == "ToString" &&
+                if (ms && !symbol_queries::isStaticMethod(ms) && ms->name == "ToString" &&
                     ms->params.empty()) { userToStr = ms; break; }
             }
             if (userToStr) {
@@ -87547,7 +87033,7 @@ bool Emitter::inlineArrayBoxable(const sema::TypeRef* rt) {
     // descriptor factory already applies to a type argument: a `[3]T` under an
     // unsubstituted type parameter, or an element of runtime-erased function
     // type (#2012), is not distinguishable from its siblings.
-    if (!descTypeArgConcrete(rt->arrayElement)) return false;
+    if (!type_identity::descTypeArgConcrete(rt->arrayElement)) return false;
     // Finally the type must actually LOWER to `[N x elem]`: lowerTypeRef needs
     // the AST size node, so a metadata-reconstructed ref carrying a folded size
     // but no `arraySize` lowers to a bare i32 and has no array payload to box.
@@ -87646,7 +87132,7 @@ std::string Emitter::inlineArrayTypeSpelling(const sema::TypeRef* rt) {
 llvm::GlobalVariable* Emitter::ensureInlineArrayBoxVtable(
         const sema::TypeRef* rt) {
     if (!inlineArrayBoxable(rt)) return nullptr;
-    const std::string key = typeRefIdentityKey(rt);
+    const std::string key = type_identity::typeRefIdentityKey(rt);
     auto cached = inlineArrayBoxVtable_.find(key);
     if (cached != inlineArrayBoxVtable_.end()) return cached->second;
 
@@ -87810,7 +87296,7 @@ llvm::GlobalVariable* Emitter::ensureInlineArrayBoxVtable(
 llvm::GlobalVariable* Emitter::inlineArrayBoxDescriptor(
         const sema::TypeRef* rt) {
     if (!ensureInlineArrayBoxVtable(rt)) return nullptr;
-    auto it = inlineArrayBoxDesc_.find(typeRefIdentityKey(rt));
+    auto it = inlineArrayBoxDesc_.find(type_identity::typeRefIdentityKey(rt));
     return it != inlineArrayBoxDesc_.end() ? it->second : nullptr;
 }
 
@@ -88211,7 +87697,7 @@ bool Emitter::rangeBoxable(const sema::TypeRef* rt) {
 // vtable's slot 0 is the merged descriptor.
 llvm::GlobalVariable* Emitter::ensureRangeBoxVtable(const sema::TypeRef* rt) {
     if (!rangeBoxable(rt)) return nullptr;
-    const std::string key = typeRefIdentityKey(rt);
+    const std::string key = type_identity::typeRefIdentityKey(rt);
     auto cached = rangeBoxVtable_.find(key);
     if (cached != rangeBoxVtable_.end()) return cached->second;
 
@@ -88442,7 +87928,7 @@ llvm::GlobalVariable* Emitter::ensureRangeBoxVtable(const sema::TypeRef* rt) {
 // compares against IS the same global boxValue stores at vtable[0].
 llvm::GlobalVariable* Emitter::rangeBoxDescriptor(const sema::TypeRef* rt) {
     ensureRangeBoxVtable(rt);
-    auto it = rangeBoxDesc_.find(typeRefIdentityKey(rt));
+    auto it = rangeBoxDesc_.find(type_identity::typeRefIdentityKey(rt));
     return it != rangeBoxDesc_.end() ? it->second : nullptr;
 }
 
@@ -88793,9 +88279,9 @@ llvm::GlobalVariable* Emitter::specializedBoxVtableFor(const sema::TypeRef* rt) 
     std::vector<const sema::TypeRef*> args;
     args.reserve(rt->genericArgs.size());
     for (const sema::TypeRef* a : rt->genericArgs)
-        args.push_back(substituteTypeRefLocal(a, genericSubstSemaTy_));
-    if (!descArgsConcrete(args)) return nullptr;
-    std::string key = descIdentityKey(ts, args);
+        args.push_back(types_->substitute(a, genericSubstSemaTy_));
+    if (!type_identity::descArgsConcrete(args)) return nullptr;
+    std::string key = type_identity::descIdentityKey(ts, args);
     auto cached = specBoxVtable_.find(key);
     if (cached != specBoxVtable_.end()) return cached->second;
 
@@ -88818,7 +88304,7 @@ llvm::GlobalVariable* Emitter::specializedBoxVtableFor(const sema::TypeRef* rt) 
         for (const sema::TypeRef* a : args)
             tmp->genericArgs.push_back(const_cast<sema::TypeRef*>(a));
         readable = descReadableMangle(tmp.get());
-        descArena_.push_back(std::move(tmp));
+        types_->adopt(std::move(tmp));
     }
 
     // The box chain: per-inst elements first, then the shared elements, then
@@ -88927,10 +88413,10 @@ llvm::GlobalVariable* Emitter::specializedBoxVtableFor(const sema::TypeRef* rt) 
     //
     // fix #10833: each argument is spelled by `typeIdentitySpelling` — the
     // injective encoding documented there (shared with the itab key).
-    std::string vtName = "bvt$box$" + mangledTypeName(ts);
+    std::string vtName = "bvt$box$" + type_identity::mangledTypeName(ts);
     for (const sema::TypeRef* a : args) {
         vtName += "$";
-        vtName += typeIdentitySpelling(a);
+        vtName += type_identity::typeIdentitySpelling(a);
     }
     auto* vtGV = new llvm::GlobalVariable(
         *module_, vtTy, /*isConstant=*/true,
@@ -88996,5 +88482,246 @@ llvm::GlobalVariable* Emitter::boxVtableFor(const sema::TypeRef* rt) {
     return nullptr;
 }
 
+
+Emitter::Emitter(sema::SemaContext& ctx, llvm::LLVMContext& llvmCtx,
+                 const CodegenOptions& opts)
+    : ctx_(ctx), llvm_(llvmCtx),
+      module_(std::make_unique<llvm::Module>("bezel", llvmCtx)),
+      builder_(llvmCtx),
+      checkedDisposal_(opts.checkedDisposal),
+      checkedContracts_(opts.checkedContracts),
+      isMainModule_(opts.isMainModule) {
+    // fix #4593 (spec §7.2, stdlib §2.6 / §4.4 / §9.8, v0.306): stamp the host
+    // DataLayout BEFORE a single type is lowered. A fresh llvm::Module
+    // carries the EMPTY DataLayout, in which `i64` has a 4-byte ABI
+    // alignment; x86-64 gives it 8. Every `module_->getDataLayout()
+    // .getTypeAllocSize(T)` below — `collectionElemSize`, `lazyElemSize`,
+    // the dictionary entry stride, the async/iterator frame size, the box
+    // payload size — is handed to the runtime as a memcpy byte count for
+    // storage the BACKEND lays out with the host layout, so any aggregate
+    // whose padding depends on an i64 member was measured short. See
+    // setHostTargetLayout's comment in LlvmBackend.hpp for the full story.
+    setHostTargetLayout(*module_);
+    types_ = std::make_unique<TypeInstantiator>();
+    witnesses_ = std::make_unique<WitnessResolver>(
+        ctx_, *types_, [this](sema::MethodSymbol* m) { return methodFns_.count(m) != 0; });
+}
+
+Emitter::~Emitter() = default;
+
+
+std::string Emitter::methodRefIdentityKey(sema::MethodSymbol* ms) {
+    std::string key = functionName(ms) + "(";
+    for (sema::Symbol* p : ms->params) {
+        auto* ps = dynamic_cast<sema::ParameterSymbol*>(p);
+        if (ps && !ps->modifier.empty()) {
+            key += std::string(ps->modifier);
+            key += ' ';
+        }
+        key += type_identity::mangleTypeRefForSymbol(paramTypeOf(p));
+        key += ',';
+    }
+    key += ')';
+    return key;
+}
+
+
+std::string Emitter::fnSigIdentityKey(const sema::TypeRef* t, bool top) {
+    if (!t) return "v";
+    using K = sema::TypeRef::Kind;
+    std::string s;
+    switch (t->kind) {
+        case K::Function:
+            s = "(";
+            for (std::size_t i = 0; i < t->funcParams.size(); ++i) {
+                if (i) s += ",";
+                if (!t->funcParams[i].modifier.empty())
+                    s += std::string(t->funcParams[i].modifier) + " ";
+                s += fnSigIdentityKey(t->funcParams[i].type, false);
+            }
+            s += ")->";
+            if (t->funcReturnOwned) s += "owned ";
+            s += fnSigIdentityKey(t->funcReturn, false);
+            break;
+        case K::Named:
+            if (t->declaration) {
+                s = type_identity::mangledTypeName(t->declaration);
+            } else {
+                s = std::string(!t->aliasResolvedHead.empty()
+                                    ? t->aliasResolvedHead
+                                : !t->importedName.empty()
+                                    ? t->importedName
+                                    : t->headName());
+            }
+            if (!t->genericArgs.empty()) {
+                s += "<";
+                for (std::size_t i = 0; i < t->genericArgs.size(); ++i) {
+                    if (i) s += ",";
+                    s += fnSigIdentityKey(t->genericArgs[i], false);
+                }
+                s += ">";
+            }
+            break;
+        case K::InlineArray:
+            s = "[" + std::to_string(t->arraySizeValue) +
+                (t->arrayOwned ? " owned" : "") + "]" +
+                fnSigIdentityKey(t->arrayElement, false);
+            break;
+        default: {
+            // Primitive / Unit: the linker spelling is already injective;
+            // spell the nullability below, uniformly.
+            sema::TypeRef bare = *t;
+            bare.nullable = false;
+            s = type_identity::mangleTypeRefForSymbol(&bare);
+            break;
+        }
+    }
+    if (t->nullable && !(top && t->kind == K::Function)) s += "?";
+    return s;
+}
+
+
+llvm::Constant* Emitter::fnSigDescriptorFor(const sema::TypeRef* fnTy) {
+    std::string key = "?";
+    std::string rendered = "System.Object";
+    if (fnTy && fnTy->kind == sema::TypeRef::Kind::Function) {
+        if (!genericSubstSemaTy_.empty())
+            fnTy = types_->substitute(fnTy, genericSubstSemaTy_);
+        key = fnSigIdentityKey(fnTy, /*top=*/true);
+        sema::TypeRef bare = *fnTy;
+        bare.nullable = false;
+        rendered = spec85TypeRefQualifiedName(&bare);
+    }
+    auto it = fnSigDescs_.find(key);
+    if (it != fnSigDescs_.end()) return it->second;
+    // An injective, linker-safe spelling of the key.
+    std::string sym = "bz$fnsig$";
+    static const char* hex = "0123456789abcdef";
+    for (unsigned char c : key) {
+        if (std::isalnum(c) || c == '_' || c == '.') {
+            sym += static_cast<char>(c);
+        } else {
+            sym += '$';
+            sym += hex[c >> 4];
+            sym += hex[c & 15];
+        }
+    }
+    std::string lexeme = "\"";
+    for (char c : rendered) {
+        if (c == '"' || c == '\\') lexeme += '\\';
+        lexeme += c;
+    }
+    lexeme += "\"";
+    llvm::Constant* nameStr =
+        llvm::cast<llvm::Constant>(lowerStringLiteral(lexeme, false));
+    auto* arrTy = llvm::ArrayType::get(ptrTy(), 1);
+    auto* gv = new llvm::GlobalVariable(
+        *module_, arrTy, /*isConstant=*/true,
+        llvm::GlobalValue::LinkOnceODRLinkage,
+        llvm::ConstantArray::get(arrTy, {nameStr}), sym);
+    fnSigDescs_[key] = gv;
+    return gv;
+}
+
+
+bool Emitter::isSynthesizedIEquatableEquals(const sema::MethodSymbol* ms,
+                                            const sema::TypeSymbol* rec) {
+    if (!ms || !rec || ms->name != "Equals" || ms->params.size() != 1)
+        return false;
+    const sema::TypeSymbol* ieq =
+        ctx_.builtinInterfaceSymIfCached("IEquatable");
+    if (!ieq || ms->parent != ieq) return false;
+    return recordIsAutoBearing(rec) && !witnesses_->findInterfaceImpl(rec, ms);
+}
+
+
+sema::MethodSymbol* Emitter::findDispatchableMethodByName(
+    const sema::TypeSymbol* cls, std::string_view name) const {
+    if (sema::MethodSymbol* ms = witnesses_->findMethodByName(cls, name)) return ms;
+    for (const sema::TypeSymbol* t = cls; t; t = symbol_queries::baseClassOf(t))
+        for (sema::Symbol* m : t->members) {
+            auto* ms = dynamic_cast<sema::MethodSymbol*>(m);
+            if (ms && !symbol_queries::isStaticMethod(ms) && ms->name == name &&
+                vtableSlot_.count(ms))
+                return ms;
+        }
+    return nullptr;
+}
+
+
+llvm::Function* Emitter::ensureIfaceCmpThunk(const sema::TypeSymbol* elemIface,
+                                             sema::MethodSymbol* cmpMs) {
+    if (!elemIface || !cmpMs) return nullptr;
+    auto descIt = descArray_.find(cmpMs->parent);
+    auto idxIt = ifaceMethodIndex_.find(cmpMs);
+    if (descIt == descArray_.end() || idxIt == ifaceMethodIndex_.end())
+        return nullptr;
+    std::string thunkName =
+        std::string("bz$ifacecmp$") + type_identity::mangledTypeName(elemIface);
+    if (llvm::Function* existing = module_->getFunction(thunkName))
+        return existing;
+    auto* thunkTy =
+        llvm::FunctionType::get(i32(), {ptrTy(), ptrTy()}, false);
+    auto* fn = llvm::Function::Create(
+        thunkTy, llvm::Function::InternalLinkage, thunkName, module_.get());
+    auto* bb = llvm::BasicBlock::Create(llvm_, "entry", fn);
+    llvm::IRBuilder<> tb(bb);
+    // Each argument is a ptr* — a pointer to the element slot in the array
+    // buffer (the bz_array_sort comparator ABI the other thunks use).
+    llvm::Value* aPtr = tb.CreateLoad(ptrTy(), &*fn->arg_begin());
+    llvm::Value* bPtr =
+        tb.CreateLoad(ptrTy(), &*std::next(fn->arg_begin()));
+    // §13 itable dispatch: vptr = a[0]; itmap = vptr[1];
+    // itab = bz_itable_lookup(itmap, td$I); fnPtr = itab[k].
+    llvm::Value* vptr = tb.CreateLoad(ptrTy(), aPtr);
+    llvm::Value* itmap = tb.CreateLoad(
+        ptrTy(), tb.CreateGEP(ptrTy(), vptr, {tb.getInt32(1)}));
+    auto* lookupFn =
+        declareC("bz_itable_lookup", ptrTy(), {ptrTy(), ptrTy()});
+    llvm::Value* itab = tb.CreateCall(
+        llvm::FunctionType::get(ptrTy(), {ptrTy(), ptrTy()}, false),
+        lookupFn, {itmap, descIt->second}, "itab");
+    llvm::Value* fnPtr = tb.CreateLoad(
+        ptrTy(),
+        tb.CreateGEP(ptrTy(), itab, {tb.getInt32(idxIt->second)}), "ifn");
+    auto* cmpToTy =
+        llvm::FunctionType::get(i32(), {ptrTy(), ptrTy()}, false);
+    tb.CreateRet(tb.CreateCall(cmpToTy, fnPtr, {aPtr, bPtr}));
+    return fn;
+}
+
+
+bool Emitter::bindRangeElemToEnumerableParam(
+        const sema::TypeRef* formalTy, const sema::TypeRef* argTy,
+        const std::vector<ast::GenericParam>& genericParams,
+        std::unordered_map<std::string_view, llvm::Type*>& subst,
+        std::unordered_map<std::string_view, const sema::TypeRef*>& semaTy) {
+    if (!formalTy || !argTy) return false;
+    if (formalTy->kind != sema::TypeRef::Kind::Named ||
+        formalTy->declaration ||
+        builtinTypeName(formalTy) != "IEnumerable")
+        return false;
+    if (formalTy->genericArgs.size() != 1 || !formalTy->genericArgs[0])
+        return false;
+    const sema::TypeRef* tel = formalTy->genericArgs[0];
+    if (!isBareTypeParamRef(tel)) return false;
+    std::string_view tn = tel->headName();
+    bool isParam = false;
+    for (const auto& gp : genericParams)
+        if (gp.name == tn) { isParam = true; break; }
+    if (!isParam) return false;
+    if (subst.count(tn)) return false;
+    if (!isRangeType(argTy)) return false;
+    if (argTy->genericArgs.size() != 1 || !argTy->genericArgs[0])
+        return false;
+    // The element is written in the CALLER's scope: resolve it there,
+    // exactly as the argument-driven inference resolves its argument.
+    const sema::TypeRef* elem = types_->substitute(
+        argTy->genericArgs[0], genericSubstSemaTy_);
+    if (!elem) return false;
+    subst[tn] = lowerTypeRef(elem);
+    semaTy[tn] = elem;
+    return true;
+}
 
 }  // namespace bezel::codegen

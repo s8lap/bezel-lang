@@ -3,7 +3,7 @@
 // (`Q<U>(e: U, f: (T) -> U)` overridden as `Q<V>(e: V, f: (int) -> V)`) made the
 // override-by-signature comparison fail, so a base-typed receiver ran the base body.
 //
-// Pre-fix (src/codegen/LlvmBackend_impl.hpp, Emitter::methodSigParamsMatchUnder) a
+// Pre-fix (src/codegen/WitnessResolver.cpp, signatureParamsMatchUnder) a
 // function type was compared with no substitution through its parameter and return
 // types. It is now compared structurally through the chain frames.
 // Each row's observable is captured stdout. The rows use runAot, not runAotChecked:

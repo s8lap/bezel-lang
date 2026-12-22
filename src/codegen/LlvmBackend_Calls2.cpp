@@ -1,4 +1,7 @@
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/TypeIdentity.hpp"
+#include "codegen/TypeInstantiator.hpp"
+#include "codegen/WitnessResolver.hpp"
 #include "codegen/LlvmBackend_ExtHeadThis.hpp"  // fix #10151: the ONE `this`-in-extension-body receiver type (§26.4 positional head binding)
 #include "codegen/LlvmBackend_Console.hpp"  // fix #9213: the ONE built-in `Console.ReadLine()` classifier (lowering + consumer-side classification)
 #include "codegen/LlvmBackend_CallBoundedDecl.hpp"  // fix #9150 / #9151: the ONE §28.14 call-bounded declaration proof (no-body + imported callee)
@@ -4485,7 +4488,7 @@ void Emitter::ensureOutVarSlots(const ast::CallExpr& call) {
         llvm::Type* slotTy = i32();
         if (ms && ms->parent &&
             ms->parent->kind == ast::TypeDeclKind::Interface &&
-            isStaticMethod(ms) && loc && loc->declType) {
+            symbol_queries::isStaticMethod(ms) && loc && loc->declType) {
             // §11.8 (v0.176, #807): `T.TryParse(s, out var v)` — a static
             // interface member through a constrained type parameter. Sema
             // typed the LOCAL from the call site (interface `T?` substituted
@@ -6928,7 +6931,7 @@ llvm::Value* Emitter::lowerValueSemMethodOn(const sema::TypeRef* recvTy,
         const ast::Expr& argE = *call.args[0].value;
         const sema::TypeRef* at = resolveTypeParamRef(ctx_.exprType(argE));
         bool argIsOwnRange = at && !at->nullable && isRangeType(at) &&
-            typeRefIdentityKey(at) == typeRefIdentityKey(recvTy);
+            type_identity::typeRefIdentityKey(at) == type_identity::typeRefIdentityKey(recvTy);
         // A `Range<T>?` argument of the receiver's own instantiation lowers to
         // the `{hasValue, %bz.range}` tagged value, which has no `Object` box
         // of its own to dispatch through: null is unequal (§8.3), a present
@@ -6938,7 +6941,7 @@ llvm::Value* Emitter::lowerValueSemMethodOn(const sema::TypeRef* recvTy,
             sema::TypeRef inner = *at;
             inner.nullable = false;
             argIsOwnNullableRange =
-                typeRefIdentityKey(&inner) == typeRefIdentityKey(recvTy);
+                type_identity::typeRefIdentityKey(&inner) == type_identity::typeRefIdentityKey(recvTy);
         }
         if (!argIsOwnRange && !argIsOwnNullableRange)
             return lowerValueSemUniversalEquals(recvTy, recv, call);
@@ -7446,10 +7449,10 @@ llvm::Value* Emitter::lowerValueSemMethodOn(const sema::TypeRef* recvTy,
         // byte for byte.
         sema::MethodSymbol* declared = nullptr;
         for (const sema::TypeSymbol* cur = ts; cur && !declared;
-             cur = baseClassOf(cur)) {
+             cur = symbol_queries::baseClassOf(cur)) {
             for (sema::Symbol* sym : cur->members) {
                 auto* ms = dynamic_cast<sema::MethodSymbol*>(sym);
-                if (ms && !isStaticMethod(ms) && ms->name == "ToString" &&
+                if (ms && !symbol_queries::isStaticMethod(ms) && ms->name == "ToString" &&
                     ms->params.empty()) { declared = ms; break; }
             }
         }
@@ -10853,7 +10856,7 @@ void Emitter::markMoveOnlyChoiceArgsMovedFrom(const ast::CallExpr& call,
         // entry as throwing (the caller then keeps its value).
         const bool specializedTarget =
             !genericSubst_.empty() && sema::genericParamCount(ms->parent) != 0;
-        if (isStaticMethod(ms) && ms->parent && !specializedTarget &&
+        if (symbol_queries::isStaticMethod(ms) && ms->parent && !specializedTarget &&
             ensureInitFns_.count(ms->parent)) {
             bool initMayRaise = cctorFnOf_.count(ms->parent) != 0;
             if (!initMayRaise && sfinitFnOf_.count(ms->parent)) {
@@ -10894,7 +10897,7 @@ void Emitter::markMoveOnlyChoiceArgsMovedFrom(const ast::CallExpr& call,
                 hoistStaticInit = true;
             }
         }
-        if (!isStaticMethod(ms)) {
+        if (!symbol_queries::isStaticMethod(ms)) {
             // The checked-disposal guard fires on any instance entry. The
             // checked-contracts entry invariant (§22.16) is evaluated by
             // `emitInvariantCheck(this, ms->parent)` in emitFunctionBody: the
@@ -12369,7 +12372,7 @@ std::vector<llvm::Value*> Emitter::prepareCallArgProducerRelease(
         std::find(argExprs.begin(), argExprs.end(),
                   resultIdentityArgCaptureAnchor_) != argExprs.end() &&
         (identityDeclaredP || identityClassP)) {
-        const std::size_t off = isStaticMethod(ms) ? 0 : 1;
+        const std::size_t off = symbol_queries::isStaticMethod(ms) ? 0 : 1;
         for (std::size_t ai = 0;
              ai < ms->params.size() && ai + off < args.size(); ++ai) {
             auto* fp = dynamic_cast<const sema::ParameterSymbol*>(
@@ -12433,7 +12436,7 @@ std::vector<llvm::Value*> Emitter::prepareCallArgProducerRelease(
     // `args[0]` is the closure ENV pointer (not an argument) and the user
     // arguments start at index 1 — exactly as an instance method's do. A
     // STATIC method's arguments start at index 0 (no receiver).
-    const std::size_t argOffset = (ms && isStaticMethod(ms)) ? 0 : 1;
+    const std::size_t argOffset = (ms && symbol_queries::isStaticMethod(ms)) ? 0 : 1;
     // fix #10262 (§7.6, §28.9, v0.361): the ALIAS question (#4322) for a
     // FUNCTION-VALUE callee. A method callee answers it with
     // `calleeReturnMayAliasStringArgUnretained`, which reads the callee's
@@ -12751,14 +12754,14 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                 continue;
             bool derives = false;
             for (const sema::TypeSymbol* t = c; t && !derives;
-                 t = baseClassOf(t))
+                 t = symbol_queries::baseClassOf(t))
                 for (const sema::TypeRef* r : sema::nonSymbolBaseRefsOf(t))
                     if (r && r->kind == sema::TypeRef::Kind::Named &&
                         !r->declaration && r->headName() == "TextReader")
                         derives = true;
             if (!derives) continue;
             llvm::GlobalVariable* vt = vtableOf(c);
-            sema::MethodSymbol* impl = findMethodByName(c, member);
+            sema::MethodSymbol* impl = witnesses_->findMethodByName(c, member);
             if (!vt || !impl || !impl->params.empty() ||
                 (impl->parent && !impl->parent->genericParams.empty()))
                 continue;
@@ -15764,7 +15767,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                          cur && !baseToStr;) {
                         for (sema::Symbol* sym : cur->members) {
                             auto* m = dynamic_cast<sema::MethodSymbol*>(sym);
-                            if (m && !isStaticMethod(m) &&
+                            if (m && !symbol_queries::isStaticMethod(m) &&
                                 m->name == "ToString" && m->params.empty()) {
                                 baseToStr = m; break;
                             }
@@ -16081,7 +16084,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                              ast::TypeDeclKind::Class ||
                          sit->second->declaration->kind ==
                              ast::TypeDeclKind::Choice)) {
-                        if (sema::MethodSymbol* impl = findMethodByName(
+                        if (sema::MethodSymbol* impl = witnesses_->findMethodByName(
                                 sit->second->declaration, cma->member))
                             // The single-parameter CompareTo(T)/Equals(T) contract
                             // shape (not an unrelated overload).
@@ -16132,7 +16135,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                         auto* cand = dynamic_cast<sema::MethodSymbol*>(m);
                         if (!cand || cand->isOperator ||
                             cand->name != cma->member ||
-                            cand->params.size() != 1 || isStaticMethod(cand))
+                            cand->params.size() != 1 || symbol_queries::isStaticMethod(cand))
                             continue;
                         calleeSym = cand;
                         break;
@@ -16720,7 +16723,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                                         auto* m =
                                             dynamic_cast<sema::MethodSymbol*>(
                                                 sym);
-                                        if (!(m && !isStaticMethod(m) &&
+                                        if (!(m && !symbol_queries::isStaticMethod(m) &&
                                               m->name == "Equals" &&
                                               m->params.size() == 1))
                                             continue;
@@ -16771,7 +16774,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                                         auto* m =
                                             dynamic_cast<sema::MethodSymbol*>(
                                                 sym);
-                                        if (m && !isStaticMethod(m) &&
+                                        if (m && !symbol_queries::isStaticMethod(m) &&
                                             m->name == "GetHashCode" &&
                                             m->params.empty()) {
                                             beh_hash = m; break;
@@ -19301,7 +19304,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
     // reaching here with one means an unbridged member — emit the placeholder
     // default so the (dead) generic template body still IR-verifies.
     if (ms->parent && ms->parent->kind == ast::TypeDeclKind::Interface &&
-        !ms->isOperator && isStaticMethod(ms)) {
+        !ms->isOperator && symbol_queries::isStaticMethod(ms)) {
         if (auto* cma = dynamic_cast<const ast::MemberAccessExpr*>(
                 call.callee.get())) {
             auto* tid = cma->target
@@ -19322,7 +19325,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                         auto* cand = dynamic_cast<sema::MethodSymbol*>(m);
                         if (!cand || cand->isOperator) continue;
                         if (cand->name != ms->name) continue;
-                        if (!isStaticMethod(cand)) continue;
+                        if (!symbol_queries::isStaticMethod(cand)) continue;
                         if (cand->params.size() != ms->params.size()) continue;
                         impl = cand;
                         break;
@@ -19387,7 +19390,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
     // outside any instance member (a static body, a module function) is never
     // mistaken for one.
     bool thisReceiver = false;
-    if (!isStaticMethod(ms)) {
+    if (!symbol_queries::isStaticMethod(ms)) {
         // Receiver: the member-access target, else the current `this`.
         llvm::Value* recv = nullptr;
         if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(
@@ -20160,7 +20163,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                                 // non-lambda arg loop below for the
                                 // rationale).
                                 preSubst[pname] = lt;
-                                preSema[pname] = substituteTypeRefLocal(
+                                preSema[pname] = types_->substitute(
                                     concreteArg, genericSubstSemaTy_);
                             } else {
                                 // fix #4896: same substitute-then-gate as
@@ -20170,7 +20173,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                                 // reference (e.g. `Map<T>(v, lambda(y) =>
                                 // …)` inside `Go<T>`'s body).
                                 const sema::TypeRef* concreteArgSub =
-                                    substituteTypeRefLocal(
+                                    types_->substitute(
                                         concreteArg, genericSubstSemaTy_);
                                 if (!isBareTypeParamRef(concreteArgSub)) {
                                     preSema[pname] = concreteArgSub;
@@ -20297,7 +20300,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                                 // through the active context; it must not
                                 // be gated on bareness.
                                 preSubst[gp.name] = lt;
-                                preSema[gp.name] = substituteTypeRefLocal(
+                                preSema[gp.name] = types_->substitute(
                                     at, genericSubstSemaTy_);
                             } else {
                                 // fix #4896 (§14.5 phase 2, §18.5
@@ -20319,7 +20322,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                                 // preSubst would be indistinguishable from
                                 // no entry.
                                 const sema::TypeRef* atSub =
-                                    substituteTypeRefLocal(
+                                    types_->substitute(
                                         at, genericSubstSemaTy_);
                                 if (!isBareTypeParamRef(atSub)) {
                                     preSema[gp.name] = atSub;
@@ -20457,7 +20460,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                             if (!concreteArg) continue;
                             llvm::Type* lt = lowerTypeRef(concreteArg);
                             preSubst[pname] = lt;
-                            preSema[pname] = substituteTypeRefLocal(
+                            preSema[pname] = types_->substitute(
                                 concreteArg, genericSubstSemaTy_);
                         }
                         if (preSubst != genericSubst_) {
@@ -20511,7 +20514,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
         // #5024's binding unchanged; a subclass receiver instead asks the
         // shared #585/#2840 `computeAncestorGenericSubst` walk to compose the
         // base-chain substitution up to `ms->parent`.
-        if (!isStaticMethod(ms) && ms->parent &&
+        if (!symbol_queries::isStaticMethod(ms) && ms->parent &&
             !ms->parent->genericParams.empty()) {
             bool hasLambdaArgForRecv = false;
             for (const auto& a : call.args) {
@@ -20548,7 +20551,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                                     std::string_view pname = ownerGpNames[gi];
                                     if (recvSubst.count(pname)) continue;
                                     const sema::TypeRef* argSema =
-                                        substituteTypeRefLocal(
+                                        types_->substitute(
                                             recvTy->genericArgs[gi],
                                             genericSubstSemaTy_);
                                     if (!argSema || isBareTypeParamRef(argSema))
@@ -21304,7 +21307,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
     // still resolvable) and handed to emitMethodCall as
     // `pendingIfaceDeclArgs_`.
     std::vector<const sema::TypeRef*> declInstArgs;
-    if (!isStaticMethod(ms) && ms->parent && !args.empty()) {
+    if (!symbol_queries::isStaticMethod(ms) && ms->parent && !args.empty()) {
         // Find the receiver expression to get its type.
         const ast::Expr* recvExpr = nullptr;
         if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(
@@ -21388,13 +21391,14 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     // (genericSubstSemaTy_ == savedSemaTy here — the callee env
                     // is not installed until after this loop) so the callee's
                     // descriptor env is the fully-monomorphized `T→(int)->int`.
-                    // substituteTypeRefLocal recurses (nested `A<Wrap<U>>`) and
-                    // is a per-node structural op — no pointer-keyed iteration
-                    // (#2116 determinism). An empty outer env (the direct case
-                    // `new A<(int)->int>()`) → identity, so behavior there is
-                    // unchanged: the reified-precise answer (#1843/#1939 box
-                    // vtables) and the collapsed-target reject (#2012 guard) are
-                    // exactly as before; only the transitive path is repaired.
+                    // TypeInstantiator::substitute recurses (nested
+                    // `A<Wrap<U>>`) and is a per-node structural op — no
+                    // pointer-keyed iteration (#2116 determinism). An empty
+                    // outer env (the direct case `new A<(int)->int>()`) →
+                    // identity, so behavior there is unchanged: the
+                    // reified-precise answer (#1843/#1939 box vtables) and the
+                    // collapsed-target reject (#2012 guard) are exactly as
+                    // before; only the transitive path is repaired.
                     std::unordered_map<std::string_view, llvm::Type*> newSubst;
                     std::unordered_map<std::string_view, const sema::TypeRef*> newSema;
                     // fix #10136 (§11.1 / §11.2 / §7.5, v0.361): the
@@ -21412,7 +21416,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     for (std::size_t gi = 0;
                          gi < gpNames.size(); ++gi) {
                         const sema::TypeRef* argSema =
-                            substituteTypeRefLocal(
+                            types_->substitute(
                                 gi < recvArgs.size() ? recvArgs[gi]
                                                      : recvTy->genericArgs[gi],
                                 genericSubstSemaTy_);
@@ -21525,7 +21529,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                         sema::genericParamNames(recvTy->declaration);
                     if (recvParams.size() == recvTy->genericArgs.size())
                         for (const sema::TypeRef* a : recvTy->genericArgs)
-                            recvArgs.push_back(substituteTypeRefLocal(
+                            recvArgs.push_back(types_->substitute(
                                 a, genericSubstSemaTy_));
                     if (ancestorIfaceInstArgs(recvTy, recvArgs, ms->parent,
                                               declArgs)) {
@@ -21750,7 +21754,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
     // binding has not already set, so a same-name both-spellings case keeps
     // the extension's value (the receiver's actual concrete type for that
     // exactly-once substitution).
-    if (!isStaticMethod(ms) && !ms->parent && ms->extensionDecl) {
+    if (!symbol_queries::isStaticMethod(ms) && !ms->parent && ms->extensionDecl) {
         if (auto* callMa = dynamic_cast<const ast::MemberAccessExpr*>(
                 call.callee.get())) {
             std::unordered_map<std::string_view, llvm::Type*> newSubst;
@@ -21772,7 +21776,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     // `string`?" against `U` while the caller judged the
                     // same call against `string`: one side transferred a +1
                     // the other never minted.
-                    newSema[nm] = substituteTypeRefLocal(ty, genericSubstSemaTy_);
+                    newSema[nm] = types_->substitute(ty, genericSubstSemaTy_);
                 }
             }
             // fix #4293 (cont.): bind the receiver CLASS's free variables from
@@ -21813,7 +21817,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                                 if (!arg) continue;
                                 newSubst[pn] = lowerTypeRef(arg);
                                 // fix #10459: composed, as the binding above.
-                                newSema[pn] = substituteTypeRefLocal(
+                                newSema[pn] = types_->substitute(
                                     arg, genericSubstSemaTy_);
                             }
                         }
@@ -21832,7 +21836,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
     // guard above skips it.  Instead, recover the concrete type args from the
     // callee's MemberAccessExpr target, whose exprType is of kind Named whose
     // genericArgs were populated by sema.
-    if (isStaticMethod(ms) && ms->parent) {
+    if (symbol_queries::isStaticMethod(ms) && ms->parent) {
         if (auto* callMa = dynamic_cast<const ast::MemberAccessExpr*>(
                 call.callee.get())) {
             // fix #10625 (§2.7 rule 2, §14.1, v0.361): the receiver of a
@@ -21916,7 +21920,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                             // — malformed IR, caught by `verifyModule` as
                             // "Function return type does not match operand
                             // type of return inst!" on a legal program.
-                            // `substituteTypeRefLocal` is the RECURSIVE
+                            // `TypeInstantiator::substitute` is the RECURSIVE
                             // superset of `resolveTypeParamRef`, needed here
                             // because a nested `Inner<Wrap<U>>` argument is
                             // not a top-level bare parameter. An empty outer
@@ -21924,7 +21928,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                             // `Inner<long>.Head()` path is unchanged.
                             for (std::size_t gi = 0; gi < nGP; ++gi) {
                                 const sema::TypeRef* argSema =
-                                    substituteTypeRefLocal(
+                                    types_->substitute(
                                         recvTy->genericArgs[gi],
                                         genericSubstSemaTy_);
                                 // Local generic: name comes from ast::TypeDecl;
@@ -22210,7 +22214,8 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
     // It travels in its OWN slot, not in `pendingIfaceRecvTy_`: that slot
     // also feeds the #6307 generic-method dispatch shape, whose reading of the
     // receiver's type is the CONCRETE receiver's, and this bound is not one.
-    pendingIfaceBoundTy_ = ifaceBoundForDispatch10112(call, ms);
+    pendingIfaceBoundTy_ =
+        types_->boundForDispatch(sema::ifaceBound(&call), ms);
     // fix #6779: and the call itself, for the #1943 gate's type arguments.
     pendingMethodCallExpr_ = &call;
     // fix #5244 / #5262 (§4.6 / §28.9, v0.313): CALLER-SIDE PIN for a
@@ -22228,7 +22233,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
     // 74e4c24b added is no longer describing live behaviour).
     const std::vector<llvm::Value*> stringPinArgs =
         emitBorrowedStringArgPins(args, &argExprs, ms->params,
-                                  isStaticMethod(ms) ? 0 : 1);
+                                  symbol_queries::isStaticMethod(ms) ? 0 : 1);
     // fix-forward #5262-ff (§4.6 / §28.3 "Exception-path discharge" / §28.9,
     // v0.313): the EXCEPTION-edge release for these pins. #5262 dropped the
     // vector on the normal-return edge only, so a callee that THREW leaked one
@@ -22475,7 +22480,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
     // call returns. The caller-side classifier reads the same predicate
     // (`bareTypeParamResultIsCopiedString`), so the two halves agree.
     if (!diverged_ && !args.empty()) {
-        std::size_t argOffset = isStaticMethod(ms) ? 0 : 1;
+        std::size_t argOffset = symbol_queries::isStaticMethod(ms) ? 0 : 1;
         // fix #9992 (§28.3 *Exception-path discharge*, §28.9, v0.361): the
         // #429 argument-producer release. The SET was computed BEFORE the
         // call — `prepareCallArgProducerRelease` above carries #429's own
@@ -22683,7 +22688,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
     // post-call disposal is sound — §15.3). An explicit `.Dispose()` never
     // reaches here — it is handled by the dedicated `obj.Dispose()` path above,
     // which reclaims a fresh unbound producer itself (#1053-case-1).
-    if (!diverged_ && !isStaticMethod(ms) && !args.empty() &&
+    if (!diverged_ && !symbol_queries::isStaticMethod(ms) && !args.empty() &&
         ms->name != "Dispose") {
         const ast::Expr* recvExpr = nullptr;
         if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(
@@ -22897,7 +22902,7 @@ Emitter::CallClosureArgRelease Emitter::prepareCallClosureArgRelease(
                                   returnsAsyncIteratorType(ms))
                                : containsYield(mdIt->stmts));
         if (isIterCallee) {
-            std::size_t clOffset = isStaticMethod(ms) ? 0 : 1;
+            std::size_t clOffset = symbol_queries::isStaticMethod(ms) ? 0 : 1;
             // fix #5231 (§28.9 / §28.14, v0.313): when the callee is a sync
             // iterator and a method-own-U formal IS referenced in the body in a
             // non-invocation way (e.g. stored in a collection via l.Add(x)),
@@ -24278,7 +24283,7 @@ void Emitter::applyMethodGenericSubst(
     std::unordered_map<std::string_view, const sema::TypeRef*> cSema =
         callerSema ? *callerSema : genericSubstSemaTy_;
     auto inCallerScope = [&](const sema::TypeRef* t) {
-        return substituteTypeRefLocal(t, cSema);
+        return types_->substitute(t, cSema);
     };
     auto underCallerSubst = [&](auto&& fn) {
         std::swap(genericSubst_, cSubst);
@@ -24693,8 +24698,8 @@ bool Emitter::computeAncestorGenericSubst(
     if (recvTy->genericArgs.empty() && !cur->genericParams.empty()) {
         if (const sema::TypeSymbol* own = selfSubstOwner()) {
             bool below = false;  // `cur` strictly derives from `own`
-            for (const sema::TypeSymbol* c = baseClassOf(cur); c;
-                 c = baseClassOf(c))
+            for (const sema::TypeSymbol* c = symbol_queries::baseClassOf(cur); c;
+                 c = symbol_queries::baseClassOf(c))
                 if (c == own) { below = true; break; }
             if (below) {
                 if (ancestor == own) {
@@ -24816,13 +24821,13 @@ bool Emitter::computeAncestorGenericSubst(
         // step already resolves through curArgs.  With no active outer map the
         // substitution is identity, preserving the #585/#902/#747/#1101-C
         // direct, concrete-derived, synthesized-receiver, and layout paths.
-        curArgs[curParams[gi]] = substituteTypeRefLocal(
+        curArgs[curParams[gi]] = types_->substitute(
             recvTy->genericArgs[gi], genericSubstSemaTy_);
     }
 
     // Walk up the class base chain until we reach `ancestor`.
     while (cur && cur != ancestor) {
-        const sema::TypeSymbol* base = baseClassOf(cur);
+        const sema::TypeSymbol* base = symbol_queries::baseClassOf(cur);
         if (!base) return false;  // ancestor not on the chain
         // Find the base TypeRef (carries the base's generic args expressed in
         // terms of `cur`'s generic params, e.g. Container<T_cur>).
@@ -24928,14 +24933,14 @@ bool Emitter::computeAncestorGenericSubst(
                     // `setName` dereferenced it: bezelc SIGSEGVed (exit 139)
                     // with NO diagnostic (#10051).
                     //
-                    // `substituteTypeRefLocal` is the one helper that
+                    // `TypeInstantiator::substitute` is the one helper that
                     // preserves the nullability ("Preserve `T?` nullability
                     // of the placeholder occurrence") — the same one the
                     // wrapped-argument arm below uses. A parameter this level
                     // never pinned stays the BARE ref and flows on, exactly as
                     // before (the #6530 fix-forward above).
                     if (it != curArgs.end())
-                        arg = substituteTypeRefLocal(arg, curArgs);
+                        arg = types_->substitute(arg, curArgs);
                 } else {
                     // fix #10042 (§14.1 / §14.2, v0.361): a base-clause
                     // argument that WRAPS this level's parameter is COMPOSED,
@@ -24961,14 +24966,14 @@ bool Emitter::computeAncestorGenericSubst(
                     // ancestor, so the ancestor's argument is the
                     // instantiation's argument -- and the instantiation's
                     // argument is the wrapper with the level's parameter
-                    // substituted through it. `substituteTypeRefLocal`
+                    // substituted through it. `TypeInstantiator::substitute`
                     // recurses through a CONSTRUCTED type's arguments (the
                     // same helper the seed above uses), and the map it is
                     // given holds exactly this level's DECLARED parameter
                     // names -- the same set `levelParams` names -- so a
                     // built-in spelled like a parameter is untouched.
                     if (const sema::TypeRef* sub =
-                            substituteTypeRefLocal(arg, curArgs))
+                            types_->substitute(arg, curArgs))
                         arg = sub;
                 }
                 nextArgs[baseParams[gi]] = arg;
@@ -25104,9 +25109,9 @@ bool Emitter::ancestorIfaceInstArgs(
                     if (isLevelParamRef(arg, levelParams)) {
                         auto it = argsAt.find(arg->headName());
                         if (it != argsAt.end())
-                            arg = substituteTypeRefLocal(arg, argsAt);
+                            arg = types_->substitute(arg, argsAt);
                     } else if (const sema::TypeRef* sub =
-                                   substituteTypeRefLocal(arg, argsAt)) {
+                                   types_->substitute(arg, argsAt)) {
                         // a CONSTRUCTED argument that wraps this level's
                         // parameter is COMPOSED, not merely matched (§14.1):
                         // `Mid<U>: AbsG<Pair<U>>` binds `AbsG`'s argument to
@@ -25169,7 +25174,7 @@ int Emitter::unifyBaseArg(
     if (isBareTypeParamRef(pattern)) {
         auto prevIt = bound.find(pattern->headName());
         if (prevIt != bound.end() && prevIt->second != known &&
-            typeRefIdentityKey(prevIt->second) != typeRefIdentityKey(known))
+            type_identity::typeRefIdentityKey(prevIt->second) != type_identity::typeRefIdentityKey(known))
             return 1;
         bound[pattern->headName()] = known;
         return 0;
@@ -25220,7 +25225,7 @@ bool Emitter::deriveDescendantGenericSubst(
     // next).
     std::vector<const sema::TypeSymbol*> chain;
     const sema::TypeSymbol* t = descendant;
-    for (; t && t != ancestor; t = baseClassOf(t)) chain.push_back(t);
+    for (; t && t != ancestor; t = symbol_queries::baseClassOf(t)) chain.push_back(t);
     if (t != ancestor) return false;  // not on the class base chain
     std::reverse(chain.begin(), chain.end());
 
@@ -25288,8 +25293,8 @@ bool Emitter::deriveDescendantGenericSubst(
                     if (kit2 != known.end() && kit2->second && arg &&
                         isConcreteTypeArgument(arg) &&
                         isConcreteTypeArgument(kit2->second) &&
-                        typeRefIdentityKey(arg) !=
-                            typeRefIdentityKey(kit2->second)) {
+                        type_identity::typeRefIdentityKey(arg) !=
+                            type_identity::typeRefIdentityKey(kit2->second)) {
                         if (impossible) *impossible = true;
                         return false;
                     }
@@ -25320,8 +25325,8 @@ bool Emitter::deriveDescendantGenericSubst(
                 // than keep whichever assignment came last.
                 auto prevIt = bound.find(arg->headName());
                 if (prevIt != bound.end() && prevIt->second != kit->second &&
-                    typeRefIdentityKey(prevIt->second) !=
-                        typeRefIdentityKey(kit->second))
+                    type_identity::typeRefIdentityKey(prevIt->second) !=
+                        type_identity::typeRefIdentityKey(kit->second))
                     return false;
                 bound[arg->headName()] = kit->second;
             }
@@ -28201,7 +28206,7 @@ bool Emitter::rejectNonIntPlaceholderTypeArg6779(
             for (const auto& ta : *tas) {
                 const sema::TypeRef* t = ta ? ctx_.resolvedType(*ta) : nullptr;
                 if (t && !genericSubstSemaTy_.empty())
-                    t = substituteTypeRefLocal(t, genericSubstSemaTy_);
+                    t = types_->substitute(t, genericSubstSemaTy_);
                 explicitTs.push_back(t);
                 explicitLocs.push_back(ta->span.begin.line ? ta->span.begin
                                                            : callLoc);
@@ -28227,7 +28232,7 @@ bool Emitter::rejectNonIntPlaceholderTypeArg6779(
     if (!argExprs) return false;
     const bool bound5009 = importedGenericLacksConstraintBody5009(ctx_, ms);
     const std::size_t off =
-        isStaticMethod(const_cast<sema::MethodSymbol*>(ms)) ? 0u : 1u;
+        symbol_queries::isStaticMethod(const_cast<sema::MethodSymbol*>(ms)) ? 0u : 1u;
     auto ownParamIndex = [&](const sema::TypeRef* f) -> std::size_t {
         // The CALLEE's own formal: a type-parameter reference, matched by
         // NAME against the callee's parameter list. The raw shape test
@@ -28458,7 +28463,7 @@ bool Emitter::rejectNonIntPlaceholderTypeArg6779(
                     !sema::isUserDeclaredTypeSym(a->declaration))
                     return;
                 for (auto& [base, baseArgs] :
-                     collectConcreteGenericBaseInsts(a->declaration)) {
+                     types_->concreteGenericBases(a->declaration)) {
                     if (base != f->declaration) continue;
                     std::vector<sema::TypeRef*> args;
                     args.reserve(baseArgs.size());
@@ -28550,7 +28555,7 @@ bool Emitter::rejectNonIntPlaceholderTypeArg6779(
 // an extension, a `base.` call) calls `ms`'s own body directly.
 bool Emitter::methodCallDispatchesDynamically(sema::MethodSymbol* ms,
                                               bool baseQualified) const {
-    if (!ms || baseQualified || isStaticMethod(ms)) return false;
+    if (!ms || baseQualified || symbol_queries::isStaticMethod(ms)) return false;
     if (ms->parent && ms->parent->kind == ast::TypeDeclKind::Interface)
         return ifaceMethodIndex_.count(ms) != 0;
     return vtableSlot_.count(ms) != 0;
@@ -28977,7 +28982,7 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
     // the callee's own names and binds them from THIS call site, so
     // genericSubst_ already resolves the callee's `T` to `long`.
     if (!genericSubst_.empty() && ms) {
-        const std::size_t liftOff = isStaticMethod(ms) ? 0u : 1u;
+        const std::size_t liftOff = symbol_queries::isStaticMethod(ms) ? 0u : 1u;
         if (args.size() == liftOff + ms->params.size()) {
             for (std::size_t ai = liftOff; ai < args.size(); ++ai) {
                 llvm::Value* a = args[ai];
@@ -29039,7 +29044,7 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
     // instance layout is not what its compiled body reads. (A static body that
     // touches a §22.12 per-instantiation static field is an independent hazard
     // — filed, not widened into here.)
-    if (!isStaticMethod(ms) && ms->parent &&
+    if (!symbol_queries::isStaticMethod(ms) && ms->parent &&
         ms->parent->kind == ast::TypeDeclKind::Class &&
         !ms->parent->genericParams.empty() && ctx_.isImported(ms->parent) &&
         !dynamic_cast<const ast::MethodDecl*>(ms->decl)) {
@@ -29160,7 +29165,7 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
     // (staticFieldGlobal's own comment says so), and a body reaching a SIBLING
     // generic type's statics diverges on that sibling's cells rather than this
     // class's. Both are filed, not widened into here.
-    if (isStaticMethod(ms) && ms->parent &&
+    if (symbol_queries::isStaticMethod(ms) && ms->parent &&
         ms->parent->kind == ast::TypeDeclKind::Class &&
         !ms->parent->genericParams.empty() && ctx_.isImported(ms->parent) &&
         !dynamic_cast<const ast::MethodDecl*>(ms->decl)) {
@@ -29369,11 +29374,11 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
                                         m[rn[k]] = rt->genericArgs[k];
                                 bool unk = false;
                                 if (rn.size() == rt->genericArgs.size())
-                                    collectIfaceInstantiations(rd, m, iface,
+                                    types_->interfaceInstantiations(rd, m, iface,
                                                                got, unk);
                                 if (unk) got.clear();
                             }
-                            if (got.size() == 1 && descArgsConcrete(got[0])) {
+                            if (got.size() == 1 && type_identity::descArgsConcrete(got[0])) {
                                 ifaceArgs = std::move(got[0]);
                                 haveIfaceArgs = true;
                             }
@@ -29393,7 +29398,7 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
                             }
                             if (env.size() ==
                                     sema::genericParamNames(iface).size() &&
-                                descArgsConcrete(env)) {
+                                type_identity::descArgsConcrete(env)) {
                                 ifaceArgs = std::move(env);
                                 haveIfaceArgs = true;
                             }
@@ -29496,7 +29501,7 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
                 for (sema::Symbol* sym : ctx_.importedSymbols()) {
                     auto* ts = dynamic_cast<sema::TypeSymbol*>(sym);
                     if (!ts || ts->kind != ast::TypeDeclKind::Class) continue;
-                    for (const sema::TypeSymbol* t = ts; t; t = baseClassOf(t))
+                    for (const sema::TypeSymbol* t = ts; t; t = symbol_queries::baseClassOf(t))
                         if (t == rootMs->parent) { familyLocal = false; break; }
                     if (!familyLocal) break;
                 }
@@ -29788,7 +29793,7 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
                                 bm[bn[k]] = boundRef->genericArgs[k];
                             std::vector<std::vector<const sema::TypeRef*>> got;
                             bool unk = false;
-                            collectIfaceInstantiations(boundRef->declaration,
+                            types_->interfaceInstantiations(boundRef->declaration,
                                                        bm, ms->parent, got,
                                                        unk);
                             if (!unk && got.size() == 1) inst = got[0];
@@ -29800,7 +29805,7 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
                         for (std::size_t k = 0; k < mpNames.size(); ++k)
                             if (inst[k]) im[mpNames[k]] = inst[k];
                         if (im.size() == mpNames.size())
-                            boundRet = substituteTypeRefLocal(boundRet, im);
+                            boundRet = types_->substitute(boundRet, im);
                     }
                 }
                 // A UNIT result has no value to lower to — the call's value is
@@ -30019,7 +30024,7 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
             if (ifaceSelTy && !iface->genericParams.empty()) {
                 const sema::TypeRef* rt = ifaceSelTy;
                 if (!genericSubstSemaTy_.empty())
-                    rt = substituteTypeRefLocal(rt, genericSubstSemaTy_);
+                    rt = types_->substitute(rt, genericSubstSemaTy_);
                 std::vector<const sema::TypeRef*> ra;
                 if (rt && rt->kind == sema::TypeRef::Kind::Named &&
                     rt->declaration == iface && !rt->genericArgs.empty()) {
@@ -30050,7 +30055,7 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
                     // the instantiation this call means.
                     if (!ifaceBoundTy && !ifaceInstArgs.empty() &&
                         ifaceInstArgs.size() == ra.size() &&
-                        ifaceInstArgsConcrete(ifaceInstArgs))
+                        type_identity::ifaceInstArgsConcrete(ifaceInstArgs))
                         ra = ifaceInstArgs;
                     // fix #6224 (§11.1 / §22.6, v0.339): inside a generic
                     // body the receiver `IL<X>` names the CALLER's parameter,
@@ -30065,7 +30070,7 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
                     // ITAB-level predicate — a FUNCTION-typed instantiation is
                     // concrete for the itab (a function type is a STATIC
                     // type), so the environment must NOT displace it.
-                    if (!ifaceInstArgsConcrete(ra)) {
+                    if (!type_identity::ifaceInstArgsConcrete(ra)) {
                         std::vector<const sema::TypeRef*> env;
                         for (std::string_view n : sema::genericParamNames(iface)) {
                             auto it = genericSubstSemaTy_.find(n);
@@ -30073,11 +30078,11 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
                             env.push_back(it->second);
                         }
                         if (env.size() == sema::genericParamNames(iface).size() &&
-                            ifaceInstArgsConcrete(env))
+                            type_identity::ifaceInstArgsConcrete(env))
                             ra = std::move(env);
                     }
                 } else if (!ifaceInstArgs.empty() &&
-                           ifaceInstArgsConcrete(ifaceInstArgs)) {
+                           type_identity::ifaceInstArgsConcrete(ifaceInstArgs)) {
                     // fix #10457 (§14.2 / §11.1, v0.361): a BOUND receiver
                     // (`e.Get(x)` where `where E: IGet<string>`) is a CLASS
                     // implementing the interface, so the shared td$I entry
@@ -30086,7 +30091,7 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
                     // and its itab is the one to select (§11.1 / §11.2).
                     ra = ifaceInstArgs;
                 } else if (!ifaceDeclArgs.empty() &&
-                           descArgsConcrete(ifaceDeclArgs)) {
+                           type_identity::descArgsConcrete(ifaceDeclArgs)) {
                     // fix #10512 (§11.1 / §11.2 / §14.1, v0.361): the member is
                     // INHERITED from a generic interface (`IChild<T>: IGet<T>`)
                     // and the receiver is typed at the DERIVED interface
@@ -30110,7 +30115,7 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
                 // and fell back to the SHARED itab — the class's FIRST
                 // instantiation's witness (issue #10561: a garbage value /
                 // SEGV).
-                if (ifaceInstArgsConcrete(ra))
+                if (type_identity::ifaceInstArgsConcrete(ra))
                     instTd = ifaceInstItabKey(iface, ra);
             }
             llvm::Value* itab = nullptr;
@@ -30172,7 +30177,7 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
             // `i32` register: layout-dependent garbage. Shape each argument
             // for its interface formal under the active substitution (the
             // receiver's `IId<int?>` binds the interface's `T`) first.
-            std::size_t ifThisOff = isStaticMethod(ms) ? 0u : 1u;
+            std::size_t ifThisOff = symbol_queries::isStaticMethod(ms) ? 0u : 1u;
             for (std::size_t ai = ifThisOff; ai < args.size(); ++ai) {
                 std::size_t pi = ai - ifThisOff;
                 if (pi >= ms->params.size()) break;
@@ -30380,7 +30385,7 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
     // The specialized invocation (emitInlineGenericMethod / emitGenericSpec
     // with a concrete `ptr` receiver) reaches this code correctly and is
     // unaffected, because its receiver arg IS a pointer.
-    if (!isStaticMethod(ms) && !args.empty()) {
+    if (!symbol_queries::isStaticMethod(ms) && !args.empty()) {
         llvm::FunctionType* calleeTy = callee->getFunctionType();
         if (!args[0]->getType()->isPointerTy() &&
             calleeTy->getNumParams() > 0 &&
@@ -30682,7 +30687,7 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
              ai < args.size() && ai < cftc->getNumParams(); ++ai) {
             if (args[ai]->getType() == cftc->getParamType(ai)) continue;
             SourceLocation loc = callLoc;
-            const std::size_t thisOff = isStaticMethod(ms) ? 0u : 1u;
+            const std::size_t thisOff = symbol_queries::isStaticMethod(ms) ? 0u : 1u;
             if (ai >= thisOff && argExprs && ai - thisOff < argExprs->size() &&
                 (*argExprs)[ai - thisOff])
                 loc = (*argExprs)[ai - thisOff]->span.begin;
@@ -30895,7 +30900,7 @@ llvm::Value* Emitter::emitGenericSpecialization(
     // `args` is [this?, params...]; map back to ms->params with the `this`
     // offset. (#568/#604 resolve the same `T?` shape at the `!` / return sites.)
     std::vector<llvm::Type*> paramTys;
-    std::size_t thisOff = isStaticMethod(ms) ? 0u : 1u;
+    std::size_t thisOff = symbol_queries::isStaticMethod(ms) ? 0u : 1u;
     for (std::size_t i = 0; i < args.size(); ++i) {
         if (i >= thisOff && (i - thisOff) < ms->params.size()) {
             if (auto* ps = dynamic_cast<sema::ParameterSymbol*>(
@@ -31034,7 +31039,7 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
         auto sit = genericSubstSemaTy_.find(name);
         idKey.push_back(
             sit != genericSubstSemaTy_.end()
-                ? typeRefIdentityKey(sit->second)
+                ? type_identity::typeRefIdentityKey(sit->second)
                 : std::string());
     }
 
@@ -31423,7 +31428,7 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
     // scope for #10743.  The CONDITION lives in this one lambda so the sites
     // that DO arm it cannot drift.
     auto armGenericInstInit = [&]() {
-        if (isStaticMethod(ms) && ms->parent &&
+        if (symbol_queries::isStaticMethod(ms) && ms->parent &&
             sema::genericParamCount(ms->parent) != 0 &&
             sfinitFnOf_.count(ms->parent)) {
             const std::string mangle = registerGenericInstSubst(ms->parent);
@@ -31527,14 +31532,14 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
     // unwind. currentThis_ mirrors the manual loop's static-method reset;
     // bindParameters sets it from arg 0 when hasThis is true.
     currentThis_ = nullptr;
-    bindParameters(specFn, /*hasThis=*/!isStaticMethod(ms), &ms->params);
+    bindParameters(specFn, /*hasThis=*/!symbol_queries::isStaticMethod(ms), &ms->params);
     // fix #10481 (§28.9 / §15.1, v0.361): the specialisation face of
     // emitMethodBody's call. A generic method is armed on its DECLARED
     // signature — `Mk<T>(s: string, x: T): [2]string` for `s`, and
     // `Mk<T>(x: T): [2]T` not at all — exactly as its caller reads it
     // (armResultIdentityParams, `ownTypeParams`).
     armResultIdentityParams(specFn, sema::methodReturnResolvedType(*ms, ctx_),
-                            &ms->params, isStaticMethod(ms) ? 0u : 1u,
+                            &ms->params, symbol_queries::isStaticMethod(ms) ? 0u : 1u,
                             &ms->genericParams);
 
     // fix #2807 / #429 / §4.6 / §28.9 / §28.3 (v0.240): populate the `var`
@@ -32035,58 +32040,6 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
 }
 
 
-// fix #580 / §14.1 / §14.2 / §12 / §13: dispatch a VIRTUAL generic method by the
-// receiver's dynamic type, calling a per-(class, type-arg) monomorphized body.
-//
-// A virtual generic method cannot be dispatched through the ordinary vtable (or
-// interface itable) slot: every override/implementation is compiled ONCE as a
-// template with each type parameter erased to the i32 placeholder, so the slot's
-// function signature is fixed to that placeholder. Calling it with a concrete
-// non-int type argument (string=ptr, double=f64) passes the argument at the wrong
-// width/representation through the slot — a silent miscompile (issue #580). And
-// the template body itself formats `x:T` as an int (T→i32), so even a
-// width-correct call would be wrong.
-//
-// The dynamic type is statically known to be one of a finite set:
-//   * class parent     — the static class (= ms->parent) and its subclasses;
-//   * interface parent — every class that implements the interface.
-// We load the receiver's runtime descriptor (vtable[0] = td$C), compare it
-// against each candidate class's descriptor global, and call the monomorphized
-// specialization of the override/implementation that candidate runs.
-void Emitter::collectIfaceInstantiations(
-    const sema::TypeSymbol* t,
-    const std::unordered_map<std::string_view, const sema::TypeRef*>& m,
-    const sema::TypeSymbol* iface,
-    std::vector<std::vector<const sema::TypeRef*>>& out, bool& unknown,
-    int depth) {
-    if (!t || depth > 64) return;
-    for (std::size_t bi = 0; bi < t->baseTypes.size(); ++bi) {
-        const sema::TypeSymbol* b = t->baseTypes[bi];
-        if (!b) continue;
-        const sema::TypeRef* ref =
-            bi < t->baseTypeRefs.size() ? t->baseTypeRefs[bi] : nullptr;
-        const std::vector<std::string_view> names = sema::genericParamNames(b);
-        std::vector<const sema::TypeRef*> a;
-        std::unordered_map<std::string_view, const sema::TypeRef*> bm;
-        if (!names.empty()) {
-            if (!ref || ref->genericArgs.size() != names.size()) {
-                unknown = true;
-                continue;
-            }
-            for (std::size_t i = 0; i < names.size(); ++i) {
-                const sema::TypeRef* x = substituteTypeRefLocal(
-                    ref->genericArgs[i], m);
-                a.push_back(x);
-                bm[names[i]] = x;
-            }
-        }
-        if (b == iface) {
-            out.push_back(std::move(a));
-            continue;
-        }
-        collectIfaceInstantiations(b, bm, iface, out, unknown, depth + 1);
-    }
-}
 
 // fix #10079 (§14.2 / §11.2, v0.361): the bound receiver's interface
 // instantiation. §14.2: "Inside the generic body, T's surface includes IFoo's
@@ -32102,15 +32055,15 @@ void Emitter::collectIfaceInstantiations(
 //
 // The arguments come from the RECEIVER, never from a name lookup in the
 // enclosing method's map: the substituted receiver `S` (`E := R`) implements
-// the interface at one instantiation, which `collectIfaceInstantiations`
-// reads off its base clauses (through the class chain and interface
-// inheritance, each level's arguments composed), positionally. That is the
-// instantiation whose witness the itab slot holds (§11.2 *Generic members*:
-// "The interface's substitution maps each of the interface's type parameters
-// to the implementing type's argument"), and `S` conforms to the bound, so
-// it is the bound's instantiation as well. `S` was resolved in the CALLER's
-// scope (it is the active substitution's value), so nothing it names is
-// captured by the callee environment installed here.
+// the interface at one instantiation, which
+// `TypeInstantiator::interfaceInstantiations` reads off its base clauses
+// (through the class chain and interface inheritance, each level's arguments
+// composed), positionally. That is the instantiation whose witness the itab
+// slot holds (§11.2 *Generic members*: "The interface's substitution maps each
+// of the interface's type parameters to the implementing type's argument"), and
+// `S` conforms to the bound, so it is the bound's instantiation as well. `S`
+// was resolved in the CALLER's scope (it is the active substitution's value),
+// so nothing it names is captured by the callee environment installed here.
 //
 // fix #10457 (§14.2 / §11.1, v0.361): the receiver's base clauses cannot
 // always name the instantiation the call runs — a class may list the
@@ -32150,7 +32103,7 @@ bool Emitter::bindBoundReceiverIfaceInst10079(
         sm[sn[k]] = recvSubst->genericArgs[k];
     std::vector<std::vector<const sema::TypeRef*>> got;
     bool unknown = false;
-    collectIfaceInstantiations(sd, sm, iface, got, unknown);
+    types_->interfaceInstantiations(sd, sm, iface, got, unknown);
     if (unknown) return false;
 
     // fix #10457 (§14.2 / §11.1, v0.361): the BOUND's instantiation. The
@@ -32185,7 +32138,7 @@ bool Emitter::bindBoundReceiverIfaceInst10079(
     // fix-forward #10112 (§14.2 / §11.2, v0.361): a bound that names an
     // interface INHERITING the member is read at the member's declaring
     // interface (`IX<string>` -> `IGet<string>`).
-    chosenBound = ifaceBoundAtDeclaringIface10112(chosenBound, iface);
+    chosenBound = types_->boundAtDeclaringInterface(chosenBound, iface);
     if (chosenBound && chosenBound->declaration == iface &&
         chosenBound->genericArgs.size() == gpNames.size())
         boundRaw.assign(chosenBound->genericArgs.begin(),
@@ -32194,11 +32147,11 @@ bool Emitter::bindBoundReceiverIfaceInst10079(
         boundRaw = boundIfaceInstArgs10457(recvDeclared, iface);
     std::vector<const sema::TypeRef*> boundArgs;
     for (const sema::TypeRef* a : boundRaw)
-        boundArgs.push_back(substituteTypeRefLocal(a, genericSubstSemaTy_));
+        boundArgs.push_back(types_->substitute(a, genericSubstSemaTy_));
     const bool haveBound = boundRaw.size() == gpNames.size();
-    const bool boundConcrete = haveBound && descArgsConcrete(boundArgs);
+    const bool boundConcrete = haveBound && type_identity::descArgsConcrete(boundArgs);
     const bool haveRecv = got.size() == 1 && got[0].size() == gpNames.size();
-    const bool recvConcrete = haveRecv && descArgsConcrete(got[0]);
+    const bool recvConcrete = haveRecv && type_identity::descArgsConcrete(got[0]);
 
     std::vector<const sema::TypeRef*> args;
     std::vector<llvm::Type*> argTys;
@@ -32237,77 +32190,7 @@ bool Emitter::bindBoundReceiverIfaceInst10079(
     return true;
 }
 
-// fix-forward #10112 (§14.2 *Type-parameter bounds* / §11.2, v0.361):
-// the chosen bound at the member's DECLARING interface.
-//
-// §14.2 puts a bound's members on the parameter's surface, and an interface's
-// members include the ones it inherits (§11.2: "`Add`, `Clear`, `Remove`, and
-// the rest of the mutating surface in the example above are inherited from
-// `ICollection<T>`"), so a bound `IX<string>` with
-// `interface IX<T>: IGet<T>` supplies `IGet<T>.Get` at `T := string`. Every
-// consumer of the bound — the itab selection, the slot signature, the result —
-// reads it at the interface that DECLARES the member, so the bound is carried
-// down the base clauses: each level's written base reference (`IGet<T>` in
-// `IX`'s clause) is substituted with that level's arguments, positionally.
-// Without this the bound named a declaration other than the member's, every
-// consumer skipped it, and the dispatch fell back to the class's FIRST
-// instantiation of `IGet` — `IGet<int>`'s witness run with a `string`
-// argument (MEASURED: a garbage `int`, a SEGV in the reversed bound order, and
-// an `i32` result typed as a `string` that failed IR verification).
-const sema::TypeRef* Emitter::ifaceBoundAtDeclaringIface10112(
-        const sema::TypeRef* bound, const sema::TypeSymbol* iface) {
-    if (!bound || !iface || !bound->declaration) return nullptr;
-    if (bound->declaration == iface) return bound;
-    std::vector<const sema::TypeRef*> found;
-    std::vector<std::pair<const sema::TypeRef*, int>> work{{bound, 0}};
-    while (!work.empty()) {
-        auto [ref, depth] = work.back();
-        work.pop_back();
-        const sema::TypeSymbol* t = ref->declaration;
-        if (!t || depth > 64) return nullptr;
-        const std::vector<std::string_view> names = sema::genericParamNames(t);
-        if (names.size() != ref->genericArgs.size()) return nullptr;
-        std::unordered_map<std::string_view, const sema::TypeRef*> m;
-        for (std::size_t k = 0; k < names.size(); ++k)
-            m[names[k]] = ref->genericArgs[k];
-        for (std::size_t bi = 0; bi < t->baseTypes.size(); ++bi) {
-            const sema::TypeSymbol* b = t->baseTypes[bi];
-            if (!b) continue;
-            const sema::TypeRef* bref =
-                bi < t->baseTypeRefs.size() ? t->baseTypeRefs[bi] : nullptr;
-            if (!bref || bref->declaration != b) {
-                // A generic base reached without its written arguments cannot
-                // be instantiated; a non-generic one needs none.
-                if (!sema::genericParamNames(b).empty()) return nullptr;
-                continue;
-            }
-            const sema::TypeRef* sub = substituteTypeRefLocal(bref, m);
-            if (b == iface)
-                found.push_back(sub);
-            else
-                work.push_back({sub, depth + 1});
-        }
-    }
-    if (found.empty()) return nullptr;
-    // §11.2: a member reached through two inheritance paths is one member
-    // when "both paths substitute to the same" declaration; paths that reach
-    // `iface` at DIFFERENT instantiations name no single one, so nothing is
-    // selected and the call lowers as before.
-    for (const sema::TypeRef* f : found)
-        if (!sema::typeRefEqual(f, found.front())) return nullptr;
-    return found.front();
-}
 
-const sema::TypeRef* Emitter::ifaceBoundForDispatch10112(
-        const ast::CallExpr& call, const sema::MethodSymbol* ms) {
-    if (!ms || !ms->parent) return nullptr;
-    const sema::TypeRef* bound =
-        ifaceBoundAtDeclaringIface10112(sema::ifaceBound(&call), ms->parent);
-    if (!bound || bound->genericArgs.empty()) return nullptr;
-    const std::vector<const sema::TypeRef*> bargs(bound->genericArgs.begin(),
-                                                  bound->genericArgs.end());
-    return descArgsConcrete(bargs) ? bound : nullptr;
-}
 
 // fix #10612 (§11.1 / §11.2 / §14.2, v0.361): the witness of an interface
 // member over a VALUE receiver, at the INSTANTIATION the member is read at.
@@ -32345,8 +32228,8 @@ sema::MethodSymbol* Emitter::boundInterfaceWitness(
                 ctx_.exprSymbol(*ifaceBoundCall_->callee.get()));
         if (callMs == ms) {
             // The call site's bound — the instantiation the member was read at.
-            if (const sema::TypeRef* bound =
-                        ifaceBoundForDispatch10112(*ifaceBoundCall_, ms))
+            if (const sema::TypeRef* bound = types_->boundForDispatch(
+                    sema::ifaceBound(ifaceBoundCall_), ms))
                 args.assign(bound->genericArgs.begin(),
                             bound->genericArgs.end());
         }
@@ -32382,7 +32265,7 @@ sema::MethodSymbol* Emitter::boundInterfaceWitness(
     // The witness of THAT instantiation (§11.2's matching rule under that
     // instantiation's substitution). Null when the receiver declares no
     // witness for it — the caller then keeps `findInterfaceImpl`'s pick.
-    return findInterfaceImplAt(recvDecl, ms, args);
+    return witnesses_->findInterfaceImplAt(recvDecl, ms, args);
 }
 
 // fix #10457 (§14.2 / §11.1, v0.361): the interface instantiation the
@@ -32477,7 +32360,7 @@ std::vector<const sema::TypeRef*> Emitter::boundIfaceInstArgs10457(
                 bm[bn[k]] = b->genericArgs[k];
             std::vector<std::vector<const sema::TypeRef*>> got;
             bool unk = false;
-            collectIfaceInstantiations(b->declaration, bm, iface, got, unk);
+            types_->interfaceInstantiations(b->declaration, bm, iface, got, unk);
             if (unk || got.size() != 1) continue;
             out = got[0];
             return out;
@@ -32486,6 +32369,24 @@ std::vector<const sema::TypeRef*> Emitter::boundIfaceInstArgs10457(
     return out;
 }
 
+// fix #580 / §14.1 / §14.2 / §12 / §13: dispatch a VIRTUAL generic method by the
+// receiver's dynamic type, calling a per-(class, type-arg) monomorphized body.
+//
+// A virtual generic method cannot be dispatched through the ordinary vtable (or
+// interface itable) slot: every override/implementation is compiled ONCE as a
+// template with each type parameter erased to the i32 placeholder, so the slot's
+// function signature is fixed to that placeholder. Calling it with a concrete
+// non-int type argument (string=ptr, double=f64) passes the argument at the wrong
+// width/representation through the slot — a silent miscompile (issue #580). And
+// the template body itself formats `x:T` as an int (T→i32), so even a
+// width-correct call would be wrong.
+//
+// The dynamic type is statically known to be one of a finite set:
+//   * class parent     — the static class (= ms->parent) and its subclasses;
+//   * interface parent — every class that implements the interface.
+// We load the receiver's runtime descriptor (vtable[0] = td$C), compare it
+// against each candidate class's descriptor global, and call the monomorphized
+// specialization of the override/implementation that candidate runs.
 llvm::Value* Emitter::emitVirtualGenericDispatch(
         sema::MethodSymbol* ms, std::vector<llvm::Value*>& args,
         const std::vector<const sema::TypeRef*>* ifaceArgs) {
@@ -32501,11 +32402,11 @@ llvm::Value* Emitter::emitVirtualGenericDispatch(
     // signature (name + arity + param types) — see findMethodBySignature
     // (§22.6 / §14.2 / §12, v0.307, fix #5113).
     auto mostDerived = [&](const sema::TypeSymbol* c) -> sema::MethodSymbol* {
-        return findMethodBySignature(c, ms);
+        return witnesses_->findMethodBySignature(c, ms);
     };
     auto isSubclassOf = [&](const sema::TypeSymbol* c,
                             const sema::TypeSymbol* anc) -> bool {
-        for (const sema::TypeSymbol* t = c; t; t = baseClassOf(t))
+        for (const sema::TypeSymbol* t = c; t; t = symbol_queries::baseClassOf(t))
             if (t == anc) return true;
         return false;
     };
@@ -32609,7 +32510,7 @@ llvm::Value* Emitter::emitVirtualGenericDispatch(
         // makes the family's slot hold the UNIFORM (wide) ABI.
         {
             bool defWidened = false;
-            findMethodBySignature(staticType, ms, &defWidened);
+            witnesses_->findMethodBySignature(staticType, ms, &defWidened);
             if (defWidened) anyVisibleWidening = true;
         }
         // fix #10811 (§12.1 / §2.8.3 rule 4 / §14.1, v0.363): set when a
@@ -32641,7 +32542,7 @@ llvm::Value* Emitter::emitVirtualGenericDispatch(
                 // below and is matched by its descriptor.
                 bool skippedWidened = false;
                 sema::MethodSymbol* skippedImpl =
-                    findMethodBySignature(c, ms, &skippedWidened);
+                    witnesses_->findMethodBySignature(c, ms, &skippedWidened);
                 if (skippedWidened) anyVisibleWidening = true;
                 else if (skippedImpl && skippedImpl != defaultImpl)
                     skippedExactOverride = true;
@@ -32649,7 +32550,7 @@ llvm::Value* Emitter::emitVirtualGenericDispatch(
             }
             bool implWidened = false;
             sema::MethodSymbol* impl =
-                findMethodBySignature(c, ms, &implWidened);
+                witnesses_->findMethodBySignature(c, ms, &implWidened);
             if (implWidened) anyVisibleWidening = true;
             if (!impl || impl == defaultImpl) {  // inherits the default
                 // fix #5124: remember it for the unknown-class guard. A
@@ -32657,7 +32558,7 @@ llvm::Value* Emitter::emitVirtualGenericDispatch(
                 // per-instantiation descriptors (#1843), which this list
                 // cannot enumerate.
                 for (const sema::TypeSymbol* t2 = c; t2 && t2 != staticType;
-                     t2 = baseClassOf(t2))
+                     t2 = symbol_queries::baseClassOf(t2))
                     if (!t2->genericParams.empty()) defaultGeneric = true;
                 defaultDescs.push_back(descArray_.find(c)->second);
                 continue;
@@ -32669,7 +32570,7 @@ llvm::Value* Emitter::emitVirtualGenericDispatch(
             // ancestor-keyed active substitution without inverting the chain.
             bool genericBelow = false;
             for (const sema::TypeSymbol* t2 = c; t2 && t2 != staticType;
-                 t2 = baseClassOf(t2))
+                 t2 = symbol_queries::baseClassOf(t2))
                 if (!t2->genericParams.empty()) { genericBelow = true; break; }
             if (genericBelow) {
                 std::vector<DescendantLevelSubst> levels;
@@ -32730,8 +32631,8 @@ llvm::Value* Emitter::emitVirtualGenericDispatch(
                             continue;
                         std::vector<const sema::TypeRef*> a(
                             tr->genericArgs.begin(), tr->genericArgs.end());
-                        if (!descArgsConcrete(a)) continue;
-                        insts.emplace(descIdentityKey(c, a), std::move(a));
+                        if (!type_identity::descArgsConcrete(a)) continue;
+                        insts.emplace(type_identity::descIdentityKey(c, a), std::move(a));
                     }
                     for (auto& [key, a] : insts) {
                         llvm::GlobalVariable* pid = instanceDescriptorFor(c, a);
@@ -32853,7 +32754,7 @@ llvm::Value* Emitter::emitVirtualGenericDispatch(
         const std::vector<std::string_view> ifNames =
             sema::genericParamNames(staticType);
         if (ifNames.size() == ifaceArgs->size()) {
-            const std::string wantKey = descIdentityKey(staticType, *ifaceArgs);
+            const std::string wantKey = type_identity::descIdentityKey(staticType, *ifaceArgs);
             using CMap =
                 std::unordered_map<std::string_view, const sema::TypeRef*>;
             SlotSubst ifSubst;
@@ -32879,8 +32780,8 @@ llvm::Value* Emitter::emitVirtualGenericDispatch(
                             bind[gp] = x;
                             return true;
                         }
-                        return typeRefIdentityKey(it->second) ==
-                               typeRefIdentityKey(x);
+                        return type_identity::typeRefIdentityKey(it->second) ==
+                               type_identity::typeRefIdentityKey(x);
                     }
                 }
                 if (p->kind != x->kind || p->nullable != x->nullable)
@@ -32897,7 +32798,7 @@ llvm::Value* Emitter::emitVirtualGenericDispatch(
                             return false;
                     return true;
                 }
-                return typeRefIdentityKey(p) == typeRefIdentityKey(x);
+                return type_identity::typeRefIdentityKey(p) == type_identity::typeRefIdentityKey(x);
             };
             // The witness of `I<A>.ms` on `c` at the class-parameter binding
             // `own` (empty for a non-generic `c`): the most-derived member
@@ -32927,31 +32828,31 @@ llvm::Value* Emitter::emitVirtualGenericDispatch(
                     if (bound)
                         for (sema::Symbol* sym : t->members) {
                             auto* cand = dynamic_cast<sema::MethodSymbol*>(sym);
-                            if (!cand || isStaticMethod(cand) ||
+                            if (!cand || symbol_queries::isStaticMethod(cand) ||
                                 cand->name != ms->name ||
                                 cand->genericParams.size() !=
                                     ms->genericParams.size() ||
                                 cand->params.size() != ms->params.size() ||
                                 !methodFns_.count(cand))
                                 continue;
-                            if (methodSigParamsMatchUnder(cand, &cs, ms,
+                            if (witnesses_->signatureParamsMatchUnder(cand, &cs, ms,
                                                           &ifSubst)) {
                                 declMap = m;
                                 return cand;
                             }
                         }
-                    const sema::TypeSymbol* base = baseClassOf(t);
+                    const sema::TypeSymbol* base = symbol_queries::baseClassOf(t);
                     if (!base) break;
                     CMap bm;
                     const std::vector<std::string_view> bn =
                         sema::genericParamNames(base);
                     if (!bn.empty()) {
-                        const sema::TypeRef* ref = baseTypeRefOf(t, base);
+                        const sema::TypeRef* ref = symbol_queries::baseTypeRefOf(t, base);
                         if (!ref || ref->genericArgs.size() != bn.size())
                             return nullptr;
                         for (std::size_t i = 0; i < bn.size(); ++i)
                             bm[bn[i]] =
-                                substituteTypeRefLocal(ref->genericArgs[i], m);
+                                types_->substitute(ref->genericArgs[i], m);
                     }
                     m = std::move(bm);
                     t = base;
@@ -32968,18 +32869,18 @@ llvm::Value* Emitter::emitVirtualGenericDispatch(
                         out = m;
                         return true;
                     }
-                    const sema::TypeSymbol* base = baseClassOf(t);
+                    const sema::TypeSymbol* base = symbol_queries::baseClassOf(t);
                     if (!base) break;
                     CMap bm;
                     const std::vector<std::string_view> bn =
                         sema::genericParamNames(base);
                     if (!bn.empty()) {
-                        const sema::TypeRef* ref = baseTypeRefOf(t, base);
+                        const sema::TypeRef* ref = symbol_queries::baseTypeRefOf(t, base);
                         if (!ref || ref->genericArgs.size() != bn.size())
                             return false;
                         for (std::size_t i = 0; i < bn.size(); ++i)
                             bm[bn[i]] =
-                                substituteTypeRefLocal(ref->genericArgs[i], m);
+                                types_->substitute(ref->genericArgs[i], m);
                     }
                     m = std::move(bm);
                     t = base;
@@ -33000,7 +32901,7 @@ llvm::Value* Emitter::emitVirtualGenericDispatch(
                 } else {
                     std::vector<std::vector<const sema::TypeRef*>> pats;
                     bool unk = false;
-                    collectIfaceInstantiations(c, {}, staticType, pats, unk);
+                    types_->interfaceInstantiations(c, {}, staticType, pats, unk);
                     bool mayMatch = unk;
                     for (const auto& pat : pats) {
                         if (pat.size() != ifaceArgs->size()) continue;
@@ -33016,8 +32917,8 @@ llvm::Value* Emitter::emitVirtualGenericDispatch(
                             if (it == bind.end()) { ok = false; break; }
                             a.push_back(it->second);
                         }
-                        if (ok && descArgsConcrete(a))
-                            insts.emplace(descIdentityKey(c, a), std::move(a));
+                        if (ok && type_identity::descArgsConcrete(a))
+                            insts.emplace(type_identity::descIdentityKey(c, a), std::move(a));
                     }
                     if (mayMatch) ifaceOpenFamilies.push_back(c);
                     for (const auto& [node, tr] : ctx_.allResolvedTypes()) {
@@ -33027,8 +32928,8 @@ llvm::Value* Emitter::emitVirtualGenericDispatch(
                             continue;
                         std::vector<const sema::TypeRef*> a(
                             tr->genericArgs.begin(), tr->genericArgs.end());
-                        if (!descArgsConcrete(a)) continue;
-                        insts.emplace(descIdentityKey(c, a), std::move(a));
+                        if (!type_identity::descArgsConcrete(a)) continue;
+                        insts.emplace(type_identity::descIdentityKey(c, a), std::move(a));
                     }
                 }
                 for (auto& [key, a] : insts) {
@@ -33036,11 +32937,11 @@ llvm::Value* Emitter::emitVirtualGenericDispatch(
                     for (std::size_t k = 0; k < cn.size(); ++k) own[cn[k]] = a[k];
                     std::vector<std::vector<const sema::TypeRef*>> got;
                     bool unk = false;
-                    collectIfaceInstantiations(c, own, staticType, got, unk);
+                    types_->interfaceInstantiations(c, own, staticType, got, unk);
                     bool match = false;
                     for (const auto& g : got)
                         if (g.size() == ifaceArgs->size() &&
-                            descIdentityKey(staticType, g) == wantKey)
+                            type_identity::descIdentityKey(staticType, g) == wantKey)
                             match = true;
                     Branch b{c, nullptr};
                     CMap declMap;
@@ -33154,7 +33055,7 @@ llvm::Value* Emitter::emitVirtualGenericDispatch(
     unsigned guardSlot = 0;
     llvm::Constant* guardDefaultFn = nullptr;
     auto chainNonGeneric = [&](const sema::TypeSymbol* c) {
-        for (const sema::TypeSymbol* t = c; t; t = baseClassOf(t))
+        for (const sema::TypeSymbol* t = c; t; t = symbol_queries::baseClassOf(t))
             if (!t->genericParams.empty()) return false;
         return true;
     };
@@ -33434,7 +33335,7 @@ llvm::Value* Emitter::emitVirtualGenericDispatch(
             if (!nvTy) return nullptr;
             return nullableValueStructTy(nvTy);
         };
-        std::size_t ifThisOff = isStaticMethod(impl) ? 0u : 1u;
+        std::size_t ifThisOff = symbol_queries::isStaticMethod(impl) ? 0u : 1u;
         for (std::size_t ai = ifThisOff; ai < args.size(); ++ai) {
             std::size_t pi = ai - ifThisOff;
             if (pi >= impl->params.size()) break;
@@ -33703,7 +33604,7 @@ llvm::Value* Emitter::emitVirtualGenericDispatch(
             bool defChainGeneric = false;
             for (const sema::TypeSymbol* t =
                      defaultImpl ? defaultImpl->parent : nullptr;
-                 t; t = baseClassOf(t))
+                 t; t = symbol_queries::baseClassOf(t))
                 if (!t->genericParams.empty()) defChainGeneric = true;
             auto dfit = defaultImpl ? methodFns_.find(defaultImpl)
                                     : methodFns_.end();
@@ -33733,7 +33634,7 @@ llvm::Value* Emitter::emitVirtualGenericDispatch(
                     continue;
                 bool genericChain = false;
                 for (const sema::TypeSymbol* t = b.impl->parent; t;
-                     t = baseClassOf(t))
+                     t = symbol_queries::baseClassOf(t))
                     if (!t->genericParams.empty()) genericChain = true;
                 auto fit = methodFns_.find(b.impl);
                 if (genericChain || fit == methodFns_.end() || !fit->second)
@@ -33884,7 +33785,7 @@ llvm::Value* Emitter::emitInlineGenericMethod(
     PendingLambdaCellsScope pendingLambdaCells(*this);
 
     // Bind this and params.
-    currentThis_ = (!args.empty() && !isStaticMethod(ms))
+    currentThis_ = (!args.empty() && !symbol_queries::isStaticMethod(ms))
                     ? args[0] : nullptr;
     // fix-forward #8127 (§8.5 / §18.5, v0.355): the body is lowered into the
     // CALLER's function, so record the method's owner as `this`'s type for
@@ -33943,7 +33844,7 @@ llvm::Value* Emitter::emitInlineGenericMethod(
     unwindScopeDepth_ = savedUnwindDepth;
     diverged_ = false;
     // Bind user params (skip leading `this`).
-    std::size_t paramStart = isStaticMethod(ms) ? 0 : 1;
+    std::size_t paramStart = symbol_queries::isStaticMethod(ms) ? 0 : 1;
     // fix #2588 / §22.3: a `ref`/`out` param's arg is the caller's storage
     // ADDRESS (alias path via lvalueAddr) or the §22.3 copy-in slot (bracket
     // path) — register it in refParams_ so the inlined expression body's
@@ -35994,7 +35895,7 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
     // AsSpan is still excluded: its return type (ReadOnlyStringSpan struct)
     // differs from Split/ToCharArray (owned Array<string>) and needs separate
     // nullable-handling that is not yet implemented.
-    if ((!ms || isStaticMethod(ms) || !nm.target) &&
+    if ((!ms || symbol_queries::isStaticMethod(ms) || !nm.target) &&
         (nm.member == "Split" || nm.member == "ToCharArray")) {
         if (llvm::Value* r = lowerNullCondBuiltinCall(call, nm)) return r;
         return nullptr;
@@ -36335,7 +36236,7 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
         }
         return nullptr;
     }
-    if (!ms || isStaticMethod(ms) || !nm.target) return nullptr;
+    if (!ms || symbol_queries::isStaticMethod(ms) || !nm.target) return nullptr;
     llvm::FunctionType* fnTy = methodFnType(ms);
     if (!fnTy) return nullptr;
     llvm::Type* retTy = fnTy->getReturnType();
@@ -36357,7 +36258,7 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
     // (#10200); installed here (the result shape below AND the call) so the
     // block's `E` does not lower at the i32 placeholder.
     const auto* ncExtBnd = (!ms->parent && ms->extensionDecl &&
-                            !isStaticMethod(ms))
+                            !symbol_queries::isStaticMethod(ms))
         ? ctx_.exprExtBinding(nm) : nullptr;
     auto installNcExtBinding = [&]() {
         if (!ncExtBnd) return;
@@ -36368,7 +36269,7 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
             extSubst[bn] = lowerTypeRef(bty);
             // fix #10459: composed through the caller's substitution, as the
             // `.` spelling's extension arm in `lowerCallDispatch` does.
-            extSema[bn] = substituteTypeRefLocal(bty, genericSubstSemaTy_);
+            extSema[bn] = types_->substitute(bty, genericSubstSemaTy_);
         }
         if (!extSubst.empty()) {
             genericSubst_ = std::move(extSubst);
@@ -36495,7 +36396,7 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
         if (!gpNames.empty() &&
             gpNames.size() == ncValueRcvTy->genericArgs.size()) {
             for (std::size_t gi = 0; gi < gpNames.size(); ++gi) {
-                const sema::TypeRef* argSema = substituteTypeRefLocal(
+                const sema::TypeRef* argSema = types_->substitute(
                     ncValueRcvTy->genericArgs[gi], genericSubstSemaTy_);
                 ncValueSubst[gpNames[gi]] = lowerTypeRef(argSema);
                 ncValueSema[gpNames[gi]] = argSema;
@@ -37413,7 +37314,7 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
     std::vector<const sema::TypeRef*> ncInstArgs;
     for (const sema::TypeRef* ga : ifaceReceiverInstArgs(ncRecvTy, ms))
         ncInstArgs.push_back(
-            substituteTypeRefLocal(ga, genericSubstSemaTy_));
+            types_->substitute(ga, genericSubstSemaTy_));
     // per §14.1/§14.2 + §7.5 (issue #1278): install the method-level generic
     // substitution BEFORE calling emitMethodCall, exactly as lowerCall does
     // for the `.` form — otherwise a generic method reached only via `?.`
@@ -37562,9 +37463,9 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
     // fix #10112 (§14.2 *Type-parameter bounds* / §7.5 / §11.1 / §11.2,
     // v0.361): the §7.5 twin — "`x?.M` returns null if `x` is null; otherwise
     // it performs the access" — of the ordinary path's bound hand-off; both
-    // spellings take the selection from `ifaceBoundForDispatch10112`. This
-    // path calls `emitMethodCall` WITHOUT the `.` path's receiver hand-off,
-    // so the itable dispatch had no
+    // spellings take the selection from `TypeInstantiator::boundForDispatch`.
+    // This path calls `emitMethodCall` WITHOUT the `.` path's receiver
+    // hand-off, so the itable dispatch had no
     // instantiation to select and fell back to the SHARED interface
     // descriptor — the class's FIRST instantiation of that interface. For a
     // receiver that is a BARE TYPE PARAMETER the instantiation is the §14.2
@@ -37578,7 +37479,8 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
     // instantiation (the `ncBoundRecv` arm) is the FIRST instantiation the
     // substitution map holds, and would select the wrong witness when the
     // parameter is bounded by one generic interface at TWO arguments.
-    const sema::TypeRef* ncBoundTy = ifaceBoundForDispatch10112(call, ms);
+    const sema::TypeRef* ncBoundTy =
+        types_->boundForDispatch(sema::ifaceBound(&call), ms);
     pendingIfaceBoundTy_ = ncBoundTy;
     if (ncBoundTy) {
         pendingIfaceRecvTy_ = nullptr;
@@ -37854,7 +37756,7 @@ llvm::FunctionType* Emitter::methodFnType(const sema::MethodSymbol* ms) {
         std::vector<llvm::Type*> paramTys;
         // #735 / §10.3 (#740): an ENUM instance method's `this` is the underlying
         // integer by value (default i32), matching the exporter (CG30) — not a ptr.
-        if (!isStaticMethod(const_cast<sema::MethodSymbol*>(ms))) {
+        if (!symbol_queries::isStaticMethod(const_cast<sema::MethodSymbol*>(ms))) {
             // §26.1 (#735 part B1): an imported EXTENSION method's receiver is
             // the extended type (by value for a primitive/enum head), exactly as
             // declareImportedFunctions declares it — the two must agree or the
@@ -37884,7 +37786,7 @@ llvm::FunctionType* Emitter::methodFnType(const sema::MethodSymbol* ms) {
     }
     llvm::Type* retTy = lowerType(md->returnType.get());
     std::vector<llvm::Type*> paramTys;
-    if (!isStaticMethod(const_cast<sema::MethodSymbol*>(ms)))
+    if (!symbol_queries::isStaticMethod(const_cast<sema::MethodSymbol*>(ms)))
         paramTys.push_back(ptrTy());
     for (const auto& p : md->params)
         paramTys.push_back(isByRefMod(p.modifier)
@@ -38563,6 +38465,33 @@ void Emitter::registerImportedBorrowedFreshClassTempArg(
     Disposal d{tslot, nullptr};
     d.dynamicDispose = true;
     disposeStack_.back().push_back(d);
+}
+
+sema::MethodSymbol* Emitter::valueReceiverWitness(
+    sema::MethodSymbol* ms, const sema::TypeRef* recvTy) {
+    if (!ms || !ms->parent ||
+        ms->parent->kind != ast::TypeDeclKind::Interface)
+        return nullptr;
+    const sema::TypeRef* concrete = concreteReceiverType(recvTy);
+    if (!concrete || concrete->kind != sema::TypeRef::Kind::Named ||
+        !concrete->declaration)
+        return nullptr;
+    const auto k = concrete->declaration->kind;
+    if (k != ast::TypeDeclKind::Record &&
+        k != ast::TypeDeclKind::Choice &&
+        k != ast::TypeDeclKind::Enum)
+        return nullptr;
+    // fix #10612 (§11.1 / §11.2 / §14.2, v0.361): §14.2 reads a type
+    // parameter's member at the BOUND that establishes it, and §11.1 /
+    // §11.2 give each instantiation of a generic interface its own
+    // obligation and its own witness — so a record reaching the interface
+    // at TWO instantiations must run the SECOND instantiation's witness
+    // for a call read at the second one (the shared pick reads the
+    // interface's parameters through the FIRST instantiation).
+    if (sema::MethodSymbol* at =
+            boundInterfaceWitness(ms, recvTy, concrete->declaration))
+        return at;
+    return witnesses_->findInterfaceImpl(concrete->declaration, ms);
 }
 
 }  // namespace bezel::codegen

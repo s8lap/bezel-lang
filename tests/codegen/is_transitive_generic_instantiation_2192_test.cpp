@@ -31,8 +31,8 @@
 //
 // The FIX (LlvmBackend_Calls2.cpp, the method-call substitution setup) composes
 // the SEMA argument through the active outer substitution
-// (substituteTypeRefLocal over genericSubstSemaTy_) so the callee's descriptor
-// env is the fully-monomorphized argument. Then:
+// (TypeInstantiator::substitute over genericSubstSemaTy_) so the callee's
+// descriptor env is the fully-monomorphized argument. Then:
 //   * the false-FALSE direction becomes the PRECISE per-instantiation answer
 //     (#1843/#1939): a reified `Wrap<int>` matches `is Wrap<T=int>` and a sibling
 //     `Wrap<string>` does not; AND
@@ -367,8 +367,8 @@ BEZEL_TEST(is_transitive_generic_2192, catch_transitive_function_typearg_collaps
 }
 
 // ==================== NON-REGRESSION: the DIRECT path is untouched ===========
-// (empty outer substitution -> substituteTypeRefLocal is identity, so behavior
-// is exactly as #2012 / #1843 produced it)
+// (empty outer substitution -> TypeInstantiator::substitute is identity, so
+// behavior is exactly as #2012 / #1843 produced it)
 
 // (13) is / DIRECT / function type (§14.2, #2012). `new A<(int)->int>()` written
 // directly in Main (no enclosing generic): the collapsed target is still

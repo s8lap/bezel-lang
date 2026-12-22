@@ -41,10 +41,10 @@
 //     bezelc: codegen error: IR verification failed
 //
 // THE FIX composes the sema argument through the still-active outer
-// substitution before storing it — `substituteTypeRefLocal(recvTy->
+// substitution before storing it — `TypeInstantiator::substitute(recvTy->
 // genericArgs[gi], genericSubstSemaTy_)` — exactly as the INSTANCE arm of the
-// same function already does. `substituteTypeRefLocal` is the RECURSIVE superset
-// of `resolveTypeParamRef`, which matters for a nested argument
+// same function already does. `TypeInstantiator::substitute` is the RECURSIVE
+// superset of `resolveTypeParamRef`, which matters for a nested argument
 // (`Inner<Wrap<U>>`) that is not a top-level bare parameter. An empty outer map
 // makes it the identity, so the direct `Inner<long>.Head()` path is untouched —
 // pinned by the accept controls at the bottom.
@@ -171,9 +171,10 @@ BEZEL_TEST(static_access_generic_subst_2755, two_instantiations_do_not_collide_s
 
 // ===========================================================================
 // The NESTED type argument — the reason the fix must use the RECURSIVE
-// `substituteTypeRefLocal` and not the top-level-only `resolveTypeParamRef`.
-// `Inner3<Wrap2755<U>>` is a constructed type whose OWN argument is the open
-// `U`; a top-level-only substitution leaves `U` unbound one level down.
+// `TypeInstantiator::substitute` and not the top-level-only
+// `resolveTypeParamRef`. `Inner3<Wrap2755<U>>` is a constructed type whose OWN
+// argument is the open `U`; a top-level-only substitution leaves `U` unbound
+// one level down.
 // ===========================================================================
 BEZEL_TEST(static_access_generic_subst_2755, nested_type_argument_spec_14_1) {
     auto r = runAot(
@@ -208,8 +209,8 @@ BEZEL_TEST(static_access_generic_subst_2755, nested_type_argument_spec_14_1) {
 // ===========================================================================
 // ACCEPT CONTROLS. These pass with the fix patched out too; they pin that
 // composing through the outer map does not disturb the path where there IS no
-// outer map (`genericSubstSemaTy_` empty → `substituteTypeRefLocal` is the
-// identity).
+// outer map (`genericSubstSemaTy_` empty → `TypeInstantiator::substitute` is
+// the identity).
 // ===========================================================================
 
 // A static-access call at a CONCRETE type argument, made from a non-generic

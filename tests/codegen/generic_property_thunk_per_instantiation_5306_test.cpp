@@ -898,7 +898,7 @@ BEZEL_TEST(generic_property_thunk_per_instantiation_5306,
 // (`resolveTypeParamRef`: a bare `U` only), so the key carried `Box<U>` — a
 // name bound in the ENCLOSING method — instead of the owner's instantiation
 // `Box<int>`. The argument is now composed through the outer map
-// (`substituteTypeRefLocal`, as the method-call path does, #2192).
+// (`TypeInstantiator::substitute`, as the method-call path does, #2192).
 // FAIL-WITHOUT (MEASURED on 818e3ac5): `5`, `q`, `False` — values right,
 // equality wrong.
 // x4_nested_through_generic.bzl

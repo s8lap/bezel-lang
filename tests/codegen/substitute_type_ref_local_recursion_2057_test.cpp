@@ -1,15 +1,15 @@
-// #2057 (§14 type-resolution + substitution, v0.201) — `substituteTypeRefLocal`
-// does NOT recurse into a null-declaration `Named` arg on the failed-head-name
-// lookup path, so the args of a null-decl BUILTIN generic (`Array<T>`,
-// `Dictionary<K,V>`, `Task<T>`, … — declaration intentionally null per
-// §2.5/§29.3) are never substituted when the head name itself is NOT in the
-// substitution map.
+// #2057 (§14 type-resolution + substitution, v0.201) —
+// `TypeInstantiator::substitute` does NOT recurse into a null-declaration
+// `Named` arg on the failed-head-name lookup path, so the args of a null-decl
+// BUILTIN generic (`Array<T>`, `Dictionary<K,V>`, `Task<T>`, … — declaration
+// intentionally null per §2.5/§29.3) are never substituted when the head name
+// itself is NOT in the substitution map.
 //
 // THE DEFECT. `instanceDescriptorFor` (#1843) walks the super chain under the
 // active substitution (`subst`), recording each base's concrete args via
-// `substituteTypeRefLocal(bref->genericArgs[gi], subst)`. For a derived class
-// `class C<W>: Base<Array<W>>`, the base arg `Array<W>` has declaration=null and
-// genericArgs=[W]. When substituting under `{W: int}`:
+// `TypeInstantiator::substitute(bref->genericArgs[gi], subst)`. For a derived
+// class `class C<W>: Base<Array<W>>`, the base arg `Array<W>` has
+// declaration=null and genericArgs=[W]. When substituting under `{W: int}`:
 //   - head = "Array"; map only has "W" → head lookup FAILS
 //   - the function returns `Array<W>` UNCHANGED instead of recursing into args
 //     to substitute W→int
@@ -57,7 +57,7 @@ int run(const std::string& program) {
 // Shared preamble: a generic `Base<T>` and a derived generic `C<W>` whose base
 // arg is a null-decl builtin generic (`Array<W>`) holding the derived's
 // parameter W. Instantiating `C<int>` triggers the substitution path under
-// `{W: int}` and walks Base's args through `substituteTypeRefLocal`.
+// `{W: int}` and walks Base's args through `TypeInstantiator::substitute`.
 const char* kBaseCArray =
     "module M; "
     "class Base<T> public tag: int; "
@@ -181,8 +181,8 @@ BEZEL_TEST(codegen_2057, control_bare_placeholder_substitution_unaffected) {
 
 // `class C<W>: Base<List<W>>` — `List` is a user-declared class (NOT a
 // null-decl builtin), so the head-declaration branch in
-// `substituteTypeRefLocal` already substitutes inside the args. The fix must
-// not disturb this path. The `is Base<List<int>>` test exercises both
+// `TypeInstantiator::substitute` already substitutes inside the args. The fix
+// must not disturb this path. The `is Base<List<int>>` test exercises both
 // directions: matching (TRUE) and mismatching arg (FALSE) for the same
 // runtime-typed substitution.
 BEZEL_TEST(codegen_2057, control_declared_generic_base_arg_unaffected) {

@@ -20,7 +20,7 @@
 //
 // THE FIX (per §12.9 / §8.6, v0.254): substitute the bare parameter through
 // the active monomorphization and re-resolve. The substitute is a fresh
-// TypeRef arena-allocated into descArena_ only when the substitution actually
+// TypeRef arena-allocated by TypeInstantiator only when the substitution actually
 // changes something (pointer-change is the safe signal), so the common
 // non-parameter target allocates nothing and the existing fast paths stay
 // exact. The four instantiations this test covers exercise the four

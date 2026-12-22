@@ -512,6 +512,10 @@ add_library(bezel_core STATIC
     src/ownership/TerminalAccessorProvenance.cpp
     src/codegen/CodeGen.cpp
     src/codegen/LlvmBackend.cpp
+    src/codegen/SymbolQueries.cpp
+    src/codegen/TypeIdentity.cpp
+    src/codegen/TypeInstantiator.cpp
+    src/codegen/WitnessResolver.cpp
     src/codegen/LlvmBackend_Setup.cpp
     src/codegen/LlvmBackend_Disposal.cpp
     src/codegen/LlvmBackend_ElementPolicy.cpp

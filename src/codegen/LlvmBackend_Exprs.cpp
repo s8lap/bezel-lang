@@ -1,4 +1,6 @@
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/TypeIdentity.hpp"
+#include "codegen/TypeInstantiator.hpp"
 #include "codegen/LlvmBackend_ExtHeadThis.hpp"  // fix #10169: the ONE `this`-in-extension-body receiver type (§26.4 positional head binding)
 #include "codegen/LlvmBackend_DictEntry.hpp"  // fix #10023: the ONE §4.8 entry-shaped
                                     // `Dictionary<K, V>` probe — the OPERATOR
@@ -1509,8 +1511,7 @@ const sema::TypeRef* Emitter::thisReceiverTypeRef(const ast::Expr* e) {
         if (it == genericSubstSemaTy_.end() || !it->second) break;
         ref->genericArgs.push_back(const_cast<sema::TypeRef*>(it->second));
     }
-    descArena_.push_back(std::move(ref));
-    return descArena_.back().get();
+    return types_->adopt(std::move(ref));
 }
 
 // fix #7518 (§27.6 / §28.9, v0.355): the env disposer of a bound method
@@ -2013,15 +2014,15 @@ void Emitter::canonicalizeTypeQualifiedGetter(const ast::MemberAccessExpr& ma,
     if (!fnStore || fnStore->getParent() == nullptr) return;
     std::string idKey;
     if (byMember) {
-        idKey = mangledTypeName(member->parent) + "." +
+        idKey = type_identity::mangledTypeName(member->parent) + "." +
                 std::string(member->name);
-        if (declInst) idKey += "@" + mangleTypeRefForSymbol(declInst);
+        if (declInst) idKey += "@" + type_identity::mangleTypeRefForSymbol(declInst);
         idKey += formed->funcReturnOwned ? "|owned->" : "|->";
-        idKey += mangleTypeRefForSymbol(formed->funcReturn);
+        idKey += type_identity::mangleTypeRefForSymbol(formed->funcReturn);
     } else {
         idKey = std::string(ma.member) + "|";
         if (formed->funcReturnOwned) idKey += "owned:";
-        idKey += mangleTypeRefForSymbol(formed);
+        idKey += type_identity::mangleTypeRefForSymbol(formed);
     }
     const std::string sym = escapedSymbol("bz$qref$", idKey);
     auto* target = llvm::dyn_cast<llvm::Function>(fnStore->getValueOperand());
@@ -3011,7 +3012,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                                     positional[gpNames[gi]] =
                                         head->genericArgs[gi];
                                 const sema::TypeRef* positionalTy =
-                                    substituteTypeRefLocal(holeTy, positional);
+                                    types_->substitute(holeTy, positional);
                                 if (positionalTy) holeTy = positionalTy;
                             }
                         }
@@ -8479,7 +8480,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 return nullCondMethodRefReceiverOk(ncMrefEmit,
                                                    ncMrefConcreteTy);
             };
-            if (!isStaticMethod(ncMrefEmit) && !isExtensionMethod(ncMrefEmit) &&
+            if (!symbol_queries::isStaticMethod(ncMrefEmit) && !isExtensionMethod(ncMrefEmit) &&
                 ncMrefKindOk()) {
                 llvm::Value* ncMrefRecv = lowerExpr(*nm->target);
                 // fix #10431: the CARRIER's type is the NULLABLE CONCRETE
@@ -9240,7 +9241,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                                          k < ncVNames.size(); ++k)
                                         ncVMap[ncVNames[k]] = ncVArgs[k];
                                     const sema::TypeRef* ncVSubTy =
-                                        substituteTypeRefLocal(ncVDeclTy,
+                                        types_->substitute(ncVDeclTy,
                                                                ncVMap);
                                     // The bound's arguments are written in the
                                     // ENCLOSING declaration's scope (§14.2), so
@@ -9248,7 +9249,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                                     // own type parameter is resolved through
                                     // the ACTIVE substitution too.
                                     if (ncVSubTy && ncVSubTy != ncVDeclTy)
-                                        ncVSubTy = substituteTypeRefLocal(
+                                        ncVSubTy = types_->substitute(
                                             ncVSubTy, genericSubstSemaTy_);
                                     if (ncVSubTy && ncVSubTy != ncVDeclTy)
                                         if (llvm::Type* ncVBoundTy =
@@ -14849,7 +14850,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             // there is no static interface type to instantiate from; the #2766
             // substitution simply does not apply and the erased signature is
             // used, exactly as before.
-            if (isStaticMethod(emitMs))
+            if (symbol_queries::isStaticMethod(emitMs))
                 return ownedResult(makeMethodThunk(emitMs, nullptr, nullptr, &e),
                                    RcKind::Closure);  // #9543 F1
             else if (currentThis_) {
@@ -14980,7 +14981,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             // uses the null-vs-value distinction to route the two cases:
             // extRef = isExtensionMethod && !receiverVal. So lower the target
             // uniformly for every non-static method ref.
-            if (!isStaticMethod(emitMs) && ma->target)
+            if (!symbol_queries::isStaticMethod(emitMs) && ma->target)
                 recv = lowerExpr(*ma->target);
             // fix #2766: hand the RECEIVER's static type to makeMethodThunk. For
             // `eq.Equals` with `eq: IEquatable<string>` that is the only place
@@ -14988,7 +14989,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             // reference's own function-type parameters null — and the thunk's
             // ABI has to match it, not the interface's erased `T`.
             const sema::TypeRef* recvTy =
-                (!isStaticMethod(emitMs) && ma->target) ? ctx_.exprType(*ma->target)
+                (!symbol_queries::isStaticMethod(emitMs) && ma->target) ? ctx_.exprType(*ma->target)
                                                     : nullptr;
             // fix #9492 (§27.6 / §28.9, v0.360): `this` / `base` carry NO sema
             // exprType — the receiver's static type is recovered from the
@@ -15343,7 +15344,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             auto sameTy = [this](const sema::TypeRef* a,
                                  const sema::TypeRef* b) {
                 if (!a || !b) return a == b;
-                return typeRefIdentityKey(a) == typeRefIdentityKey(b);
+                return type_identity::typeRefIdentityKey(a) == type_identity::typeRefIdentityKey(b);
             };
             if (ls && ls->declType) {
                 // An ANNOTATED local (`var f: (int) -> bool := il.Contains;`).
@@ -17298,14 +17299,14 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
                     !inLt->declaration && inLt->headName() == "DictionaryEntry" &&
                     inLt->genericArgs.size() >= 2 &&
                     rTy->genericArgs.size() >= 2 &&
-                    typeRefIdentityKey(inLt) !=
-                        typeRefIdentityKey(rTy->genericArgs[0]);
+                    type_identity::typeRefIdentityKey(inLt) !=
+                        type_identity::typeRefIdentityKey(rTy->genericArgs[0]);
                 if (rTy->headName() == "Dictionary" && inLeftIsEntry &&
                     !rTy->counterView &&
-                    typeRefIdentityKey(inLt->genericArgs[0]) ==
-                        typeRefIdentityKey(rTy->genericArgs[0]) &&
-                    typeRefIdentityKey(inLt->genericArgs[1]) ==
-                        typeRefIdentityKey(rTy->genericArgs[1])) {
+                    type_identity::typeRefIdentityKey(inLt->genericArgs[0]) ==
+                        type_identity::typeRefIdentityKey(rTy->genericArgs[0]) &&
+                    type_identity::typeRefIdentityKey(inLt->genericArgs[1]) ==
+                        type_identity::typeRefIdentityKey(rTy->genericArgs[1])) {
                     llvm::Value* dict = lowerExpr(*bin.right);
                     if (!dict) return nullptr;
                     llvm::Value* ek = nullptr;   // the entry's Key

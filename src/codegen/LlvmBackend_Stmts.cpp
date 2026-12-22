@@ -1,4 +1,6 @@
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/TypeInstantiator.hpp"
+#include "codegen/WitnessResolver.hpp"
 #include "common/AwaitScan.hpp"  // #7867: forEachSyncSubExpr — the returned-frame provenance walk (§28.3)
 #include "sema/EnumerableElem.hpp"  // fix #9934: sema::userEnumerableElemType — the source element's signedness for an annotated for variable
 #include "sema/ForElem.hpp"  // fix #10017: sema::forInElementType — the ONE `for` element-type recognizer, shared with the sema loop-variable typing
@@ -11190,7 +11192,7 @@ bool Emitter::lowerForBody(const ast::ForStmt& fs) {
             // inside a specialised generic body. The type-parameter case is
             // resolved through the ACTIVE substitution, as every other
             // expression type read in a generic body is.
-            const sema::TypeRef* srcElem = substituteTypeRefLocal(
+            const sema::TypeRef* srcElem = types_->substitute(
                 sema::forInElementType(ctx_, &fs), genericSubstSemaTy_);
             bool uns = srcElem && typeRefIsUnsigned(srcElem);
             llvm::Value* v =
@@ -11329,7 +11331,7 @@ bool Emitter::lowerForBody(const ast::ForStmt& fs) {
                     protoUniformFn() &&
                     protoFnType(fs.varType
                                     ? ctx_.resolvedType(*fs.varType)
-                                    : substituteTypeRefLocal(
+                                    : types_->substitute(
                                           sema::forInElementType(ctx_, &fs),
                                           genericSubstSemaTy_));
                 if (fnVar) cellSeedRetainSlots_[slot] = CellSeedKind::Closure;
@@ -16024,7 +16026,7 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
     // the NYI (a compile error, never a miscompile); that truly-polymorphic
     // case needs itable dispatch over a builtin IEnumerable descriptor (#1776).
     if (ts->kind == ast::TypeDeclKind::Interface &&
-        !findMethodByName(ts, "GetEnumerator")) {
+        !witnesses_->findMethodByName(ts, "GetEnumerator")) {
         bool ambiguous = false;
         // fix #9565 (spec §26.5 step 2, v0.360): the unique-implementer scan
         // is shared with the §5 operators over a user interface receiver
@@ -16121,7 +16123,7 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
             ts, iterTy, getEnumSym, /*allowDispatched=*/true);
         if (srcInst.active()) {
             const sema::TypeRef* sub =
-                substituteTypeRefLocal(enumElemRef, srcInst.sm);
+                types_->substitute(enumElemRef, srcInst.sm);
             if (sub) enumElemRef = const_cast<sema::TypeRef*>(sub);
         }
     }
@@ -16258,11 +16260,11 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
     if (!enumTs) return false;  // couldn't find concrete enumerator class
 
     // Find MoveNext on the enumerator type.
-    sema::MethodSymbol* moveNextSym = findMethodByName(enumTs, "MoveNext");
+    sema::MethodSymbol* moveNextSym = witnesses_->findMethodByName(enumTs, "MoveNext");
     if (!moveNextSym) return false;
 
     // Find Current — may be a PropertySymbol (readonly property) or MethodSymbol.
-    sema::MethodSymbol* currentSym = findMethodByName(enumTs, "Current");
+    sema::MethodSymbol* currentSym = witnesses_->findMethodByName(enumTs, "Current");
     sema::PropertySymbol* currentPropSym = nullptr;
     if (!currentSym) {
         for (auto* m : enumTs->members) {
@@ -16282,8 +16284,8 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
     std::vector<McArm> mcArmSyms;
     for (const sema::TypeSymbol* arm : mcArms) {
         McArm a{const_cast<sema::TypeSymbol*>(arm),
-                findMethodByName(arm, "MoveNext"),
-                findMethodByName(arm, "Current"), nullptr};
+                witnesses_->findMethodByName(arm, "MoveNext"),
+                witnesses_->findMethodByName(arm, "Current"), nullptr};
         if (!a.current) a.currentProp = classPropertyByName(arm, "Current");
         if (!a.moveNext || (!a.current && !a.currentProp)) {
             // fix #9908: a candidate this loop cannot call traps rather than
@@ -16309,8 +16311,8 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
     std::vector<McRoot> mcRootSyms;
     for (const sema::TypeSymbol* root : mcRoots) {
         McRoot r{const_cast<sema::TypeSymbol*>(root),
-                 findMethodByName(root, "MoveNext"),
-                 findMethodByName(root, "Current"), nullptr, {}, {}};
+                 witnesses_->findMethodByName(root, "MoveNext"),
+                 witnesses_->findMethodByName(root, "Current"), nullptr, {}, {}};
         if (!r.current) r.currentProp = classPropertyByName(root, "Current");
         if (!r.moveNext || (!r.current && !r.currentProp)) continue;
         // fix #9937 (spec §14.2, §29.2, v0.360): a root with a generic
@@ -16319,8 +16321,8 @@ bool Emitter::lowerIEnumerableFor(const ast::ForStmt& fs) {
         // ancestor's member built at the root's bindings), not the erased
         // template `emitMethodCall` would name.
         bool rootGenericChain = false;
-        for (const sema::TypeSymbol* t = baseClassOf(root); t;
-             t = baseClassOf(t))
+        for (const sema::TypeSymbol* t = symbol_queries::baseClassOf(root); t;
+             t = symbol_queries::baseClassOf(t))
             if (!t->genericParams.empty()) rootGenericChain = true;
         if (rootGenericChain) {
             llvm::Type* rootElemTy2 = enumElemRef ? lowerTypeRef(enumElemRef)
