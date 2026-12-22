@@ -4050,8 +4050,13 @@ void Emitter::emitAsyncIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn
                     AsyncLocalKeyedDisposal info;
                     info.establishedAtState = pr.first;
                     info.transferredAtState = pr.second;
+                    // A captured local's own value is in its pre-boxing field
+                    // (mapSuspendLocalSlot).
+                    auto own = frame.localPreBoxFields.find(ld);
                     auto fit = frame.localFields.find(ld);
-                    if (fit != frame.localFields.end())
+                    if (own != frame.localPreBoxFields.end())
+                        info.frameField = own->second;
+                    else if (fit != frame.localFields.end())
                         info.frameField = fit->second;
                     asyncOwnedLocalDisposals[ld] = info;
                 }
@@ -6088,6 +6093,9 @@ llvm::Value* Emitter::emitAwaitSuspend(llvm::Value* task, llvm::Type* resultTy,
             builder_.CreateLoad(allocaSlot->getAllocatedType(), fptr);
         builder_.CreateStore(savedVal, allocaSlot);
     }
+    // §29.7: only an async iterator's frame is torn down before its body ends.
+    if (smKind_ == SuspendKind::AsyncYield)
+        frameRefs_.emitTakeBack(builder_, smSelf_, openFrameFunctions());
     // Reload the awaited task from the pending slot.
     llvm::Value* awaitedTask =
         builder_.CreateLoad(ptrTy(), builder_.CreateStructGEP(

@@ -26,6 +26,19 @@ void FrameReferences::emitReleaseParameterHolds(llvm::IRBuilder<>& b,
     }
 }
 
+void FrameReferences::emitTakeBack(llvm::IRBuilder<>& b, llvm::Value* frame,
+                                   const std::vector<Local>& locals) const {
+    auto null = [&](const Place& p) {
+        if (p.field)  // a slot in the spill area IS the body's slot
+            b.CreateStore(llvm::ConstantPointerNull::get(b.getPtrTy()),
+                          b.CreateStructGEP(frameTy_, frame, p.field));
+    };
+    for (const Local& l : locals) {
+        null(l.place);
+        if (l.own) null(*l.own);
+    }
+}
+
 void FrameReferences::emitFreeCells(llvm::IRBuilder<>& b,
                                     llvm::Function* freeFn,
                                     llvm::Value* frame) const {

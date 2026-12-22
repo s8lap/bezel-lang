@@ -6691,6 +6691,11 @@ private:
     void protoAdoptFnCell(const void* key, llvm::AllocaInst* holder,
                           llvm::Value* cell,
                           std::size_t ownerIdx = static_cast<std::size_t>(-1));
+    // {the variable's own slot, or null when it holds no reference; whether it
+    // holds one beside the cell's, or only while the cell does not exist}.
+    std::pair<llvm::AllocaInst*, bool> fnCellOwnSlot(
+        llvm::AllocaInst* holder) const;
+    std::vector<FrameReferences::Local> openFrameFunctions() const;
     // The normal-edge end of a full-expression scope: release and null every
     // cleanup pushed since `mark`.
     void emitFullExprCleanups(std::size_t mark);

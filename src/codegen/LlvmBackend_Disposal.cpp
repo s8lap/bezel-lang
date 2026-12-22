@@ -13616,40 +13616,20 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             if (protoUniformFn() && protoFnCellSlots_.count(it->slot)) {
                 llvm::Value* cell =
                     loadCaptureCellHolder(it->slot, "proto.cell.rel");
-                // A path that never ran the capture site has no cell: the
-                // variable's reference is still in its pre-boxing slot.
-                // (Not a `while`-condition `out var` recipient whose
-                // reference the capture MOVES into the pass's cell, #9691:
-                // that slot is null, or holds the value a `break` copied
-                // back for the code after the loop, #9732; the introducing
-                // call's next store, or the release at the end of the block
-                // around the loop, gives its value back.)
-                auto pre = cellVarSyncSlot_.find(it->slot);
-                if (pre != cellVarSyncSlot_.end() && pre->second &&
-                    cellSeedRetainSlots_.count(pre->second) &&
-                    inlineOutVarSlots_.count(pre->second) &&
-                    pre->second->getAllocatedType()->isPointerTy()) {
-                    // An `out var` recipient whose cells each took their
-                    // own reference: the slot gives back the one it kept.
-                    refs_->emitClosureRelease(builder_.CreateLoad(
-                        ptrTy(), pre->second, "fn.preslot"));
-                    builder_.CreateStore(
-                        llvm::ConstantPointerNull::get(ptrTy()), pre->second);
-                } else if (pre != cellVarSyncSlot_.end() && pre->second &&
-                           !cellSeedRetainSlots_.count(pre->second) &&
-                           !whileCondMovedOutVars_.count(pre->second) &&
-                           pre->second->getAllocatedType()->isPointerTy()) {
-                    llvm::Value* nullp =
-                        llvm::ConstantPointerNull::get(ptrTy());
+                if (auto [own, counted] = fnCellOwnSlot(it->slot); own) {
+                    auto* nullp = llvm::ConstantPointerNull::get(ptrTy());
                     llvm::Value* unset =
-                        builder_.CreateICmpEQ(cell, nullp, "fn.cell.unset");
-                    llvm::Value* inSlot = builder_.CreateLoad(
-                        ptrTy(), pre->second, "fn.preslot");
+                        counted ? nullptr
+                                : builder_.CreateICmpEQ(cell, nullp,
+                                                        "fn.cell.unset");
+                    llvm::Value* inSlot =
+                        builder_.CreateLoad(ptrTy(), own, "fn.preslot");
                     refs_->emitClosureRelease(
-                        builder_.CreateSelect(unset, inSlot, nullp));
+                        unset ? builder_.CreateSelect(unset, inSlot, nullp)
+                              : inSlot);
                     // Either way the slot no longer holds a reference: a
                     // callee `out` store on the next pass must not see one.
-                    builder_.CreateStore(nullp, pre->second);
+                    builder_.CreateStore(nullp, own);
                 }
                 emitCellReleaseClosure(cell);
                 builder_.CreateStore(
@@ -13661,8 +13641,10 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             // fix #9551 (§22.4 / §28.9, v0.360): an inline `out var`
             // recipient's slot is read back after this release — the next
             // loop iteration's callee store loads it to release what it
-            // displaces — so null it (the string twin above, #2641).
-            if (it->nullSlotAfterRelease)
+            // displaces — so null it (the string twin above, #2641). In a
+            // state-machine body the next suspension copies every slot into
+            // the frame, where a teardown reads it (§29.7).
+            if (it->nullSlotAfterRelease || smStateStruct_)
                 builder_.CreateStore(
                     llvm::ConstantPointerNull::get(ptrTy()), it->slot);
             continue;
@@ -17824,6 +17806,61 @@ bool Emitter::RootCleanupScope::close(const ManagedValue& keep) {
     e.disposeStack_.pop_back();
     if (e.protoFnTemps_.size() > fnTempMark) e.protoFnTemps_.resize(fnTempMark);
     return kept;
+}
+
+// The reference a captured function variable's own (pre-boxing) slot can still
+// hold beside its cell (§27.5 / §28.9).
+std::pair<llvm::AllocaInst*, bool> Emitter::fnCellOwnSlot(
+    llvm::AllocaInst* holder) const {
+    auto it = cellVarSyncSlot_.find(holder);
+    if (it == cellVarSyncSlot_.end() || !it->second ||
+        !it->second->getAllocatedType()->isPointerTy())
+        return {};
+    llvm::AllocaInst* own = it->second;
+    // Cells that each took their own reference: an `out var` recipient's slot
+    // keeps the one the callee stored; any other such slot is a borrow.
+    if (cellSeedRetainSlots_.count(own))
+        return {inlineOutVarSlots_.count(own) ? own : nullptr, true};
+    // A `while`-condition `out var` recipient whose reference the capture MOVES
+    // into the pass's cell (#9691): the slot is null, or holds the value a
+    // `break` copied back for the code after the loop (#9732); the introducing
+    // call's next store, or the release at the end of the block around the
+    // loop, gives that value back.
+    if (whileCondMovedOutVars_.count(own)) return {};
+    // Otherwise the capture site hands the slot's reference to the cell, and a
+    // path that never ran the site still has it in the slot.
+    return {own, false};
+}
+
+// The function values that the open scopes of a state-machine body release and
+// that the frame keeps across a suspension here (§28.9 / §29.7).
+std::vector<FrameReferences::Local> Emitter::openFrameFunctions() const {
+    auto placeOf = [&](llvm::AllocaInst* slot)
+        -> std::optional<FrameReferences::Place> {
+        auto field = smAllocaToField_.find(slot);
+        if (field != smAllocaToField_.end())
+            return FrameReferences::Place{slot, field->second};
+        if (llvm::is_contained(asyncHandlerSpillSlots_, slot))
+            return FrameReferences::Place{slot, 0};
+        return std::nullopt;
+    };
+    std::vector<FrameReferences::Local> out;
+    for (const auto& scope : disposeStack_)
+        for (const Disposal& d : scope) {
+            if (!d.closureRelease) continue;
+            auto place = placeOf(d.slot);
+            if (!place) continue;
+            FrameReferences::Local local;
+            local.place = *place;
+            local.cell = protoFnCellSlots_.count(d.slot) != 0;
+            if (local.cell)
+                if (auto [own, counted] = fnCellOwnSlot(d.slot); own) {
+                    local.own = placeOf(own);
+                    local.ownCounted = counted;
+                }
+            out.push_back(local);
+        }
+    return out;
 }
 
 // The first capture of a function-typed variable adopts its cell: from here

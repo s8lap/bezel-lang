@@ -1803,7 +1803,7 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
             // For now: use entryAlloca but track it for save/restore.
             slot = entryAlloca(slotTy);
             // Record this slot → field mapping for yield save/restore.
-            smAllocaToField_[slot] = fit->second;
+            mapSuspendLocalSlot(declNode, slot);
             locals_[declNode] = slot;
             // Restore from struct at this point (in case we're in state > 0).
             llvm::Value* fptr = builder_.CreateStructGEP(

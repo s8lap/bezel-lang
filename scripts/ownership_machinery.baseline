@@ -34,7 +34,7 @@
 predicates = 70
 walkers = 11
 raw_sites = 35
-wrapper_sites = 498
+wrapper_sites = 497
 disposal_rc_registrations = 85
 eligible_sets = 26
 legacy_guards = 90
@@ -175,7 +175,7 @@ src/codegen/LlvmBackend_Calls.cpp = 89
 src/codegen/LlvmBackend_Calls2.cpp = 49
 src/codegen/LlvmBackend_Calls3.cpp = 16
 src/codegen/LlvmBackend_DispatchTables.cpp = 1
-src/codegen/LlvmBackend_Disposal.cpp = 42
+src/codegen/LlvmBackend_Disposal.cpp = 41
 src/codegen/LlvmBackend_EscapeAnalysis.cpp = 5
 src/codegen/LlvmBackend_Exprs.cpp = 42
 src/codegen/LlvmBackend_Exprs2.cpp = 49

@@ -3867,28 +3867,16 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         if (newSlot != slot) {
             auto smit = smAllocaToField_.find(slot);
             if (smit != smAllocaToField_.end()) {
-                // The holder takes the local's own field. A slot that
-                // mapSuspendLocalSlot mapped is already at the pre-boxing one.
-                auto own = smLocalFields_.find(decl);
-                unsigned fieldIdx =
-                    own != smLocalFields_.end() ? own->second : smit->second;
-                smAllocaToField_.erase(smit);
-                smAllocaToField_[newSlot] = fieldIdx;
-                // fix #3484 follow-up (§27.5 / §30.1, v0.283): that MOVE leaves
-                // the PRE-BOXING alloca with no frame field, so it is not
-                // restored on a resume — it is a fresh-stack alloca holding
-                // whatever the new activation left there. Harmless while nothing
-                // read it after a suspend; not harmless once #3484 made it the
-                // fall-back address for a NULL holder, which is exactly the
-                // state a conditionally-executed capture site leaves behind. The
-                // shape then returned a plausible WRONG NUMBER (0 for every odd
-                // `n` where §27.5 requires 2n) in place of the old SIGSEGV —
-                // strictly worse, and invisible to every test in the tree.
+                // fix #3484 follow-up (§27.5 / §30.1, v0.283): the
+                // pre-boxing alloca must survive a suspension too, because it
+                // is the fall-back address for a NULL holder (a conditional
+                // capture site that did not run): without a field of its own
+                // the shape returned a plausible wrong number.
                 //
                 // buildStateMachineFrame reserves a second field, of the local's
-                // pre-boxing type, for exactly this. Give the original slot that
-                // field so BOTH halves round-trip: the holder through the moved
-                // ptr field, the pre-boxing alloca through its own.
+                // pre-boxing type, for exactly this, and mapSuspendLocalSlot
+                // gave it to the slot at the declaration (#9543 step F2). The
+                // holder takes the local's own ptr field.
                 //
                 // This is the LOCAL half of the same "one slot, two meanings"
                 // problem the captured-PARAMETER branch above solves by giving
@@ -3897,11 +3885,18 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                 // already restored (by the resume prologue's unconditional copy
                 // from its capture field) — which is precisely why every #3466
                 // row passed while this one did not.
-                if (currentFn_ == smCellFrameFn_) {
-                    auto pit = smLocalPreBoxField_.find(decl);
-                    if (pit != smLocalPreBoxField_.end())
-                        smAllocaToField_[slot] = pit->second;
+                unsigned cellField = smit->second;
+                auto own = currentFn_ == smCellFrameFn_
+                               ? smLocalPreBoxField_.find(decl)
+                               : smLocalPreBoxField_.end();
+                if (own != smLocalPreBoxField_.end()) {
+                    auto main = smLocalFields_.find(decl);
+                    if (main != smLocalFields_.end()) cellField = main->second;
+                    smit->second = own->second;
+                } else {
+                    smAllocaToField_.erase(smit);
                 }
+                smAllocaToField_[newSlot] = cellField;
             }
         }
         ce.sym = nullptr;

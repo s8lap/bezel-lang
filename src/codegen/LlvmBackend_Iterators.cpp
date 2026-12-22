@@ -2277,8 +2277,13 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
                     LocalKeyedDisposal info;
                     info.establishedAtState = pr.first;
                     info.transferredAtState = pr.second;
+                    // A captured local's own value is in its pre-boxing field
+                    // (mapSuspendLocalSlot).
+                    auto own = frame.localPreBoxFields.find(ld);
                     auto fit = frame.localFields.find(ld);
-                    if (fit != frame.localFields.end())
+                    if (own != frame.localPreBoxFields.end())
+                        info.frameField = own->second;
+                    else if (fit != frame.localFields.end())
                         info.frameField = fit->second;
                     ownedLocalYieldStates[ld] = info;
                 }

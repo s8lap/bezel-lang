@@ -3,10 +3,12 @@
 #include "llvm/IR/IRBuilder.h"
 
 #include <algorithm>
+#include <optional>
 #include <set>
 #include <vector>
 
 namespace llvm {
+class AllocaInst;
 class Function;
 class StructType;
 class Value;
@@ -26,6 +28,25 @@ class RefCounting;
 // restores it with the rest of the frame (BEZEL_SM_FRAME_MEMBERS).
 class FrameReferences {
 public:
+    // Where the frame keeps `slot`, a slot of the body: in a field (never
+    // field 0, the vtable), or in its spill area (`field` is 0).
+    struct Place {
+        llvm::AllocaInst* slot = nullptr;
+        unsigned field = 0;
+    };
+    // A function value that the scope end of the body's variable (or temporary)
+    // releases. A variable that no lambda captures has it in `place`. A
+    // captured one has its capture cell there (§27.5), once the capture site has
+    // run, and `own` is the variable's own slot.
+    struct Local {
+        Place place;
+        bool cell = false;
+        std::optional<Place> own;
+        // The own slot holds a reference beside the cell's. Otherwise it holds
+        // the value only while there is no cell, and is stale after that.
+        bool ownCounted = false;
+    };
+
     FrameReferences() = default;
     explicit FrameReferences(llvm::StructType* frameTy) : frameTy_(frameTy) {}
 
@@ -43,6 +64,14 @@ public:
     // Release each parameter and null its field.
     void emitReleaseParameterHolds(llvm::IRBuilder<>& b, RefCounting& refs,
                                    llvm::Value* frame) const;
+
+    // LOCALS. A suspension copies the body's slots into the fields, and from then
+    // on the frame owns the references; a resume copies them back, and this
+    // moves the ownership back with them. So a field is non-null only while the
+    // frame owns what it holds. A slot in the spill area needs nothing: it IS
+    // the body's slot, and a release nulls it.
+    void emitTakeBack(llvm::IRBuilder<>& b, llvm::Value* frame,
+                      const std::vector<Local>& locals) const;
 
     // CAPTURE CELLS that the scope end of the captured variable FREES (#10451).
     // That scope end nulls the field, so a field still set at the teardown is

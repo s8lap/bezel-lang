@@ -112,4 +112,176 @@ end Program;
 )", "20100\n");
 }
 
+// ---------------------------------------------------------------------------
+// The two fields of a captured local, one for its value and one for its capture
+// cell (§27.5), and what a suspension puts in them.
+// ---------------------------------------------------------------------------
+
+// The enumeration stops before the capture site has run, and the `finally` reads
+// the captured local (§29.7). Base: SEGV in CloneDispose, which read the local's
+// value as a cell address.
+BEZEL_TEST(frame_function_references_9543,
+           iterator_abandoned_before_the_capture_site_spec_29_7) {
+    expectClean(R"(
+module P;
+import System;
+import System.Collections.Generic;
+import System.Threading.Tasks;
+public class Holder
+  public F: (() -> int)?;
+  public constructor() end constructor;
+  destructor Program.Total := Program.Total + F!(); end destructor;
+end Holder;
+public class Program
+  static method Mk(i: int): () -> int
+    return lambda() => i + 1;
+  end Mk;
+  static method Fill(out g: () -> int, i: int)
+    g := lambda() => i + 7;
+  end Fill;
+  public static Total: int := 0;
+  static method Gen(n: int): IEnumerable<int>
+    var x := n;
+    try
+      yield return 1;
+      var g := lambda() => x + 1;
+      yield return g();
+    finally
+      Total := Total + x;
+    end;
+  end Gen;
+  static method Run(n: int): int
+    var t := 0;
+    for var v in Gen(n) do t := t + v; break; end for;
+    return t;
+  end Run;
+  public static method Main(): int
+    var sum := 0;
+    for var i in 0..<200 do sum := sum + Run(i); end for;
+    Console.WriteLine(sum); Console.WriteLine(Total);
+    return 0;
+  end Main;
+end Program;
+)", "200\n19900\n");
+}
+
+// The async twin. Base: SEGV in Dispose.
+BEZEL_TEST(frame_function_references_9543,
+           async_iterator_abandoned_before_the_capture_site_spec_29_7) {
+    expectClean(R"(
+module P;
+import System;
+import System.Collections.Generic;
+import System.Threading.Tasks;
+public class Holder
+  public F: (() -> int)?;
+  public constructor() end constructor;
+  destructor Program.Total := Program.Total + F!(); end destructor;
+end Holder;
+public class Program
+  static method Mk(i: int): () -> int
+    return lambda() => i + 1;
+  end Mk;
+  static method Fill(out g: () -> int, i: int)
+    g := lambda() => i + 7;
+  end Fill;
+  public static Total: int := 0;
+  static async method Gen(n: int): IAsyncEnumerable<int>
+    var x := n;
+    try
+      yield return 1;
+      var g := lambda() => x + 1;
+      yield return g();
+    finally
+      Total := Total + x;
+    end;
+  end Gen;
+  static async method Run(n: int): Task<int>
+    var t := 0;
+    await for var v in Gen(n) do t := t + v; break; end for;
+    return t;
+  end Run;
+  public static async method Main(): Task<int>
+    var sum := 0;
+    for var i in 0..<200 do sum := sum + await Run(i); end for;
+    Console.WriteLine(sum); Console.WriteLine(Total);
+    return 0;
+  end Main;
+end Program;
+)", "200\n19900\n");
+}
+
+// The same for a `using var` that the teardown disposes. Base: SEGV.
+BEZEL_TEST(frame_function_references_9543,
+           using_var_abandoned_before_the_capture_site_spec_29_7) {
+    expectClean(R"(
+module P;
+import System;
+import System.Collections.Generic;
+public class Cell
+  public static Dead: int := 0;
+  public V: int;
+  public constructor(v: int) V := v; end constructor;
+  destructor Cell.Dead := Cell.Dead + 1; end destructor;
+end Cell;
+public class Program
+  static method Gen(n: int): IEnumerable<int>
+    using var c := new Cell(n);
+    yield return 1;
+    var f: () -> int := lambda() => c.V;
+    yield return f();
+    yield return f() + c.V;
+  end Gen;
+  public static method Main(): int
+    var t := 0;
+    for var i in 0..<200 do
+      for var v in Gen(i) do t := t + v; break; end for;
+    end for;
+    Console.WriteLine(t); Console.WriteLine(Cell.Dead);
+    return 0;
+  end Main;
+end Program;
+)", "200\n200\n");
+}
+
+// The operand of the `yield return` replaces the local through a `ref` (§22.3),
+// and the body calls it after the resume. Base: heap-use-after-free, the frame
+// kept the value from before the operand.
+BEZEL_TEST(frame_function_references_9543,
+           yield_operand_assigns_a_function_local_spec_29_3) {
+    expectClean(R"(
+module P;
+import System;
+import System.Collections.Generic;
+import System.Threading.Tasks;
+public class Program
+  static method Mk(i: int): () -> int
+    return lambda() => i + 1;
+  end Mk;
+  static method Fill(out g: () -> int, i: int)
+    g := lambda() => i + 7;
+  end Fill;
+  static method Sw(ref g: () -> int, n: int): int
+    g := Mk(n + 5); return g();
+  end Sw;
+  static method Gen(n: int): IEnumerable<int>
+    var f := Mk(n);
+    yield return Sw(ref f, n);
+    yield return f();
+  end Gen;
+  static method Run(n: int): int
+    var t := 0;
+    for var v in Gen(n) do t := t + v; end for;
+    return t;
+  end Run;
+  public static method Main(): int
+    var sum := 0;
+    for var i in 0..<200 do sum := sum + Run(i); end for;
+    Console.WriteLine(sum);
+    return 0;
+  end Main;
+end Program;
+)", "42200\n");
+}
+
 }  // namespace

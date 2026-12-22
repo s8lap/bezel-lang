@@ -14855,9 +14855,24 @@ void Emitter::mapSuspendLocalSlot(const ast::Node* declNode,
     if (!smStateStruct_ || !smSelf_ || !slot) return;
     auto fit = smLocalFields_.find(declNode);
     if (fit == smLocalFields_.end()) return;
+    // §27.5 / §29.7 (#9543 step F2): from the declaration on, not from the
+    // capture site on: a suspension lowered before that site must not leave the
+    // VALUE where the teardown reads a cell.
     auto preBox = smLocalPreBoxField_.find(declNode);
-    smAllocaToField_[slot] =
+    unsigned field =
         preBox != smLocalPreBoxField_.end() ? preBox->second : fit->second;
+    // The frame reserved the field for this declaration, so it holds the slot. A
+    // narrower one would overwrite its neighbours at every suspension.
+    const llvm::DataLayout& dl = module_->getDataLayout();
+    if (dl.getTypeAllocSize(slot->getAllocatedType()) >
+        dl.getTypeAllocSize(smStateStruct_->getElementType(field))) {
+        ctx_.diagnostics().report(
+            Severity::Error, declNode->span.begin,
+            "internal: the frame field of a suspended local is narrower than "
+            "the local (#9543)");
+        return;
+    }
+    smAllocaToField_[slot] = field;
 }
 
 // fix #2935 (stdlib closed surfaces; language spec §3/#605, v0.240) — see the
