@@ -160,7 +160,7 @@ public class GzipStream: Stream, IAsyncDisposable
   //              Read/ReadAsync raise InvalidOperationException.
   //   Decompress: CanRead = true,  CanWrite = false; the reverse gating.
   //   CanSeek = false in both directions; Seek/Length/Position raise
-  //   InvalidOperationException (0007 owner ruling — no NotSupportedException).
+  //   InvalidOperationException (0007 ruling — no NotSupportedException).
   //   ReadAsync/WriteAsync are genuine async overrides (Q7).
   //   Flush = deflate sync point, member stays open (Q4); no-op when decompressing.
 
@@ -256,7 +256,7 @@ Exception (spec §31.4)
 
   reused as-is:
    InvalidOperationException (spec §31.4) — wrong-direction Read/Write; Seek/Length/Position
-                                            (non-seekable, 0007 owner ruling); Write after
+                                            (non-seekable, 0007 ruling); Write after
                                             Finish; any I/O member after TakeStream
    ArgumentOutOfRangeException (stdlib §2.5 home) — maxOutputBytes < 0 (§1 convention)
    OperationCanceledException (spec §31.4) — token fired during an async form (§30.8)

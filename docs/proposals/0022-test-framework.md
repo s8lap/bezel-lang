@@ -143,7 +143,7 @@ Everything from here (§5–§8) is part 1: no language change, no ruling. It is
 public static class Assert
   // T hashable: the ordinary §14.2 derived-property constraint (v0.214; Counter<K>'s spelling,
   // stdlib §4.20) — a non-hashable type argument is rejected at the instantiation site naming
-  // the constraint, the offending type, and the structural reason (delegated ruling 2026-08-12).
+  // the constraint, the offending type, and the structural reason (ruling 2026-08-12).
   public static method Equal<T>(expected: T, actual: T) where T: hashable;
   public static method NotEqual<T>(expected: T, actual: T) where T: hashable;
   // ... (True/False/Null/NotNull/Throws/Fail below)

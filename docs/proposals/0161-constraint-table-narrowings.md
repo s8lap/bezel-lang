@@ -129,7 +129,7 @@ Migration reach (measured, §6): zero sites for A3 and B2; for C2 the one gtest 
 
 ## 4. Decision
 
-**A3, B2 and C2.** These are accepted on 2026-10-08, with the 2026-10-09 simplification approval, and graduate in v0.334.
+**A3, B2 and C2.** Accepted 2026-10-08; graduate in v0.334.
 
 - A3. A type bound naming `Object` (§8.1) is a compile error at the declaration; the remedies are an unconstrained parameter and `where T: notnull`. §14.2's "`class` is guaranteed … by a class bound" and §22.6's guard are true as written.
 - B2. A function type is not hashable (§3.6 clause (e)): its `GetHashCode` is `Object`'s identity hash and need not agree with §27.7.1's equality. A hash container, stdlib §5's hashable block and `where T: hashable` at a function type are rejected at the instantiation site. `f.GetHashCode()` as a direct call is unchanged (§28.3's receiver sentence), and so is §27.7.1's equality.

@@ -261,7 +261,7 @@ Rule corpus (`tests/conformance/rules/`, spec-change-process §5 item 3c). `s28_
 
 Lit. `tests/lit/sema/owned_iter_var_discharge_834__using_var_on_entry_then_break_accepted.bzl` writes `using var _ := owned x;` — the retired marker (§6 item 7); it is rewritten to `move x` whether or not this proposal lands.
 
-### 5.6 `DECLINED.md` rows (not indexed until A-or-B is ruled: DECLINED.md scope rule (2) says a draft's recommended declines are not indexed and the `recommended — awaiting owner ruling` class stays empty. On the ruling, the losing option, C and D enter as `declined-at-proposal`. Under B, the `retired` row enters at graduation.)
+### 5.6 `DECLINED.md` rows (not indexed until A-or-B is ruled: DECLINED.md scope rule (2) says a draft's recommended declines are not indexed and the `recommended — awaiting a ruling` class stays empty. On the ruling, the losing option, C and D enter as `declined-at-proposal`. Under B, the `retired` row enters at graduation.)
 
 | Topic | Verdict class | Authoritative record | Reopening bar |
 |---|---|---|---|
@@ -326,7 +326,7 @@ An adversarial critic ran against the draft at `86f899e`, with the baseline re-v
 | N2 | Open question 2 is already answered by A.6 line 11626. | non-blocking | Closed in §6. |
 | N3 | The #3418/#3461 typed-view tests would lose their subject under the `const` rewrite. | non-blocking | §5.5 re-pins them on a surviving typed pin. The lane checks the `var`/`const` coercion-frame path. |
 | N4 | Citation slips: the "§15.3, line 3048" quote is actually at §28.10 line 7839; "All 240 in `tests/`"; the 3437 matches are comments only; the stale baseline. | non-blocking | Fixed. |
-| N5 | §5.6's `recommended — awaiting owner ruling` parenthetical misread DECLINED.md scope rule (2). | non-blocking | §5.6 heading reworded: nothing is indexed until a ruling. |
+| N5 | §5.6's `recommended — awaiting a ruling` parenthetical misread DECLINED.md scope rule (2). | non-blocking | §5.6 heading reworded: nothing is indexed until a ruling. |
 | N6 | The #3253/#3035/#4268 carve-outs are narrowed, not removed. | non-blocking | §5.4 item 5. |
 | N7 | Under A, `pin` marks only one of the five pin shapes. | non-blocking | Stated in §5.1 as a consideration in B's favour. |
 

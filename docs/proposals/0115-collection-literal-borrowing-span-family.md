@@ -407,13 +407,13 @@ R3 — `ToArray()` is lost at value `T` (D5). Zero in-tree uses, zero external u
 
 ## 8. Reopening bars, collected
 
-Three declines, each with its bar stated where it is made. `DECLINED.md`'s decline index needs one row per decline, per process §9, at graduation (this proposal is a `draft`; nothing here is settled, and per `DECLINED.md`'s own vocabulary these are `recommended — awaiting owner ruling`, which "no reader may cite as settled").
+Three declines, each with its bar stated where it is made. `DECLINED.md`'s decline index needs one row per decline, per process §9, at graduation (this proposal is a `draft`; nothing here is settled, and per `DECLINED.md`'s own vocabulary these are `recommended — awaiting a ruling`, which "no reader may cite as settled").
 
 | Topic | Verdict class | Record | Reopening bar |
 |---|---|---|---|
-| Restricting §15.4.1's borrowing form at class-typed `T` | `recommended — awaiting owner ruling` → `declined-at-proposal` | this proposal D6 / §1.4 | Evidence that §28.11's element-slot-policy table is wrong to place borrow slots only in the class/interface row. Ergonomic re-argument does not reopen it. |
-| Changing `ReadOnlySpan<T>`'s class-`T` indexer to non-nullable `T` | `recommended — awaiting owner ruling` → `declined-at-proposal` | this proposal D7 / §1.4 | A class-`T` `OwningBuffer` slot discipline with no null state that satisfies stdlib §4.14's construction and the §28.8.1 restoration rule, plus an account of `#1157`'s accept-trap under the new typing. |
-| A new fixed-extent borrowing span type for the protocol | `recommended — awaiting owner ruling` → `declined-at-proposal` | this proposal §3.2 | A second consumer outside the collection-literal protocol, together with a design discharging §28.11's stated deferral of a user-expressible borrow-storing primitive. |
+| Restricting §15.4.1's borrowing form at class-typed `T` | `recommended — awaiting a ruling` → `declined-at-proposal` | this proposal D6 / §1.4 | Evidence that §28.11's element-slot-policy table is wrong to place borrow slots only in the class/interface row. Ergonomic re-argument does not reopen it. |
+| Changing `ReadOnlySpan<T>`'s class-`T` indexer to non-nullable `T` | `recommended — awaiting a ruling` → `declined-at-proposal` | this proposal D7 / §1.4 | A class-`T` `OwningBuffer` slot discipline with no null state that satisfies stdlib §4.14's construction and the §28.8.1 restoration rule, plus an account of `#1157`'s accept-trap under the new typing. |
+| A new fixed-extent borrowing span type for the protocol | `recommended — awaiting a ruling` → `declined-at-proposal` | this proposal §3.2 | A second consumer outside the collection-literal protocol, together with a design discharging §28.11's stated deferral of a user-expressible borrow-storing primitive. |
 
 Options C and D are declined inside their own subsections with their bars (§3.3, §3.4); they are variants of the same question rather than separately citable declines, and are indexed under the third row above if one row per option is preferred.
 

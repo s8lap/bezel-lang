@@ -90,7 +90,7 @@ Migration reach (measured, §6): zero sites flip verdict in `tests/`, `docs/` or
 
 ## 4. Decision
 
-**Option B.** This is accepted on 2026-10-08, with the 2026-10-09 simplification approval, and graduates in v0.334.
+**Option B.** Accepted 2026-10-08; graduates in v0.334.
 
 1. On a class, an `Equals` whose one parameter is the declaring class's own type, `C` or `C?` (`C` with its own type parameters), is the `Object` slot's implementation: one virtual member with `override Equals(other: Object?)` as its other spelling. A class writes one spelling (the own-typed one with or without `override`); a second declaration in the other spelling is a compile error. A deriving class overrides the slot in either spelling (`override Equals(other: D)` or `override Equals(other: Object?)`), matching it under §12.1 (visibility, return type and parameter modifiers still match exactly, and §22.15/§22.16's override rules apply). To §22.6 the slot is one candidate, applicable at every argument and an exact match at the parameter type of its nearest declaration in the receiver's static type's chain (`Object?` where that declaration is `Object`'s or spelled at `Object?`) — so at a class that also declares `Equals(other: I)` its own operands are exact and a subclass's are not, and the residual (d) is computed, not listed.
 2. Every path reaches that member virtually: `=`/`<>`, comparer-less `Set<C>`/`Dictionary<C, V>`, a use through a type parameter at `C` or at a class deriving from `C`, `IEquatable<C>`, and an `Object`- or interface-typed receiver. Through the slot an argument that is not a `C`, `null` included, compares unequal without the body running.
