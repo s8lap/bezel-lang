@@ -198,6 +198,28 @@ class TestFixtureMeasuresWhatItContains(unittest.TestCase):
             self.assertEqual(1, counts['predicates'])
 
 
+class TestOutOfClassDefinitions(unittest.TestCase):
+    """A wrapper defined outside its class is a definition, not a call."""
+
+    def test_an_out_of_class_definition_is_not_a_call_site(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = _fixture(pathlib.Path(td))
+            _mk(root, 'src/codegen/Bodies.cpp',
+                'void RefCounting::emitStringRetain(llvm::Value* s) {\n'
+                '    emitCall("x", s);\n'
+                '}\n'
+                'llvm::Value* bezel::codegen::Emitter::emitBoxRetainIf(bool b) {\n'
+                '    if (b) refs_->emitBoxRetain(v);\n'
+                '    RefCounting::emitBoxRelease(v);\n'
+                '    return v;\n'
+                '}\n')
+            _counts, _names, per_file = com.measure(root)
+            # The two calls in the body count, the qualified one included;
+            # neither definition line does.
+            self.assertEqual(per_file['wrapper_sites']['src/codegen/Bodies.cpp'],
+                             2)
+
+
 class TestRiseIsRed(unittest.TestCase):
     """A RISE is a RED, and the diagnostic says WHAT caused it."""
     def test_adding_a_predicate_REDS_and_names_it(self):

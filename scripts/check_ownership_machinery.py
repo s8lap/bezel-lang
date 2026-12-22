@@ -260,6 +260,12 @@ RE_RAW = re.compile(r'\bbz_(?:string|closure|box)_(?:retain|release)\b')
 RE_WRAPPER = re.compile(
     r'\bemit(?:String|Closure|Box)(?:Retain|Release)[A-Za-z]*\s*\(')
 
+# What precedes the name in an out-of-class member definition: a return type
+# starting at column 0, then one or more `Class::` qualifiers.  A call sits in a
+# body, so it is indented.
+RE_OUT_OF_CLASS_PREFIX = re.compile(
+    r'[A-Za-z_][^=]*[\s*&](?:[A-Za-z_]\w*::)+$')
+
 # The `Disposal` rc flags - the second way a release is requested.  The
 # seventeen are the rc flags of the `Disposal` struct; the non-rc flags
 # (subscription, collection, dict, task, ...) are not ownership machinery.
@@ -386,10 +392,13 @@ def code_text(text):
 
 
 def _is_wrapper_definition(text, match):
-    """True when `match` is a wrapper's own DECLARATION, not a call.
+    """True when `match` is a wrapper's own DECLARATION or definition, not a
+    call.
 
     A declaration reads `    void emitStringRelease(llvm::Value* s) {` - the
-    name is preceded on its line by a return type and nothing else.  A call
+    name is preceded on its line by a return type and nothing else.  An
+    out-of-class definition reads `void RefCounting::emitStringRelease(` -
+    at column 0, a return type and then the class qualifier.  A call
     is preceded by an expression (`if (x) emitStringRelease(y);`,
     `return emitStringRelease(z);`), so the line prefix contains a bracket or
     a semicolon and the rule below rejects it.
@@ -404,6 +413,8 @@ def _is_wrapper_definition(text, match):
     prefix = text[line_start:match.start()]
     if '(' in prefix or ')' in prefix or ';' in prefix:
         return False
+    if RE_OUT_OF_CLASS_PREFIX.match(prefix):
+        return True
     return re.search(r'\bvoid\s+$', prefix) is not None
 
 
