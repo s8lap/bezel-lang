@@ -6,7 +6,6 @@
 //!   `scoped` field of an object the callee constructs and returns are not read through
 //! expect: reject
 //! diagnostic: scoped
-//! issue: 9275
 module Conf;
 import System;
 public class Holder

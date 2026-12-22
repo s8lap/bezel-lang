@@ -1,4 +1,4 @@
-//! case: s28_14_9988
+//! case: s28_14_9994
 //! doc: spec
 //! section: 28.14
 //! title: an owned-return extension member may not keep its scoped callback in the extended value
@@ -6,7 +6,6 @@
 //!   returned object
 //! expect: reject
 //! diagnostic: scoped
-//! issue: 9275
 module Conf;
 import System;
 public class Holder

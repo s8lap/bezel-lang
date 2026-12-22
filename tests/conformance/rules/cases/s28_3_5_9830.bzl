@@ -6,7 +6,6 @@
 //! cites: 28.3.5, 28.8, 28.6, 31.4
 //! expect: reject
 //! diagnostic: borrow
-//! issue: 10901
 //! notes: The caller would dispose a value the exception still owns.
 module Conf;
 

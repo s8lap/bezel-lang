@@ -7,7 +7,6 @@
 //! cites: 28.3.1, 28.8, 31.4
 //! expect: reject
 //! diagnostic: borrow
-//! issue: 10901
 module Conf;
 
 public class Sink

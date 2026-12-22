@@ -1,4 +1,4 @@
-//! case: s28_14_9989
+//! case: s28_14_9995
 //! doc: spec
 //! section: 28.14
 //! title: an iterator method that returns owned may not store its scoped callback in a field of this
@@ -7,7 +7,6 @@
 //! cites: 29.11
 //! expect: reject
 //! diagnostic: scoped
-//! issue: 9275
 module Conf;
 import System;
 import System.Collections;

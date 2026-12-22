@@ -7,7 +7,6 @@
 //! cites: 14.2, 26.4
 //! expect: run
 //! output: a
-//! issue: 9981
 //! notes: Harvested from the rv-9982 review (probe c10).
 module Conf;
 public record P(Name: string, Age: int);

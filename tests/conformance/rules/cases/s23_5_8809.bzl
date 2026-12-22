@@ -7,7 +7,6 @@
 //! cites: 23.5, 28.8
 //! expect: reject
 //! diagnostic: property
-//! issue: 10902
 module Conf;
 
 public class Res

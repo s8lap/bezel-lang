@@ -7,7 +7,6 @@
 //! cites: 23.5, 31.4
 //! expect: reject
 //! diagnostic: property
-//! issue: 10901
 module Conf;
 
 public class Program
