@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | accepted — accepted (2026-11-26, owner: all recommended answers); critiqued (pc-0217, SOUND-WITH-FIXES), revised |
+| **Status** | accepted — accepted (2026-11-26, all recommended answers); critiqued (pc-0217, SOUND-WITH-FIXES), revised |
 | **Tracking issue** | [#8401](https://github.com/s8lap/bezel-lang/issues/8401) (spec-question: `DomainFaultedException` drops the original exception's type name). Related: [#8669](https://github.com/s8lap/bezel-lang/issues/8669) (a cancelled child joining as cancellation; independent, §4.4), [#8402](https://github.com/s8lap/bezel-lang/issues/8402) (obsolete, §1.3) |
 | **Target documents** | spec — §30.14 *Faults* (two sentences), §30.14 *Data-parallel combinators* (one clause of the *Results and faults* bullet), §31.4 (one sentence added to *Cause chaining is by snapshot*, one clause of the supersession paragraph). stdlib — §6.8 (one comment line in the listing, one sentence of prose), §6.12 (one clause). rationale — §12.6 (one clause, one declined item). Guide 4 §5 (one sentence), Guide 2 §4 (one clause). code-generation reference — §5.6 (one comment line in the `Domain` listing). proposals — `README.md` (this row), `DECLINED.md` (the rows of §5, at acceptance), proposal 0110's status note (Q2). No grammar change, no new member, no new type, no new diagnostic. |
 | **Written against** | spec, stdlib and rationale v0.360 (`origin/main` `bd12fe038`). v0.361 (branch `spec/v0361-2026-11`, `c85ce271c`, landing in parallel) does not touch the sections this proposal edits: every `Old` text of §6 occurs exactly once in both trees (checked by script, §11). v0.361's new §31.2 sentence on per-raise `SupersededChain` clearing does bear on Q3, and is cited there. Probes on compiler release r42 (`bezelc 0.0.0-8ccf7ff0`). |
@@ -36,7 +36,7 @@ Declined: a dedicated name property (proposal 0110's `FaultTypeName` rider, whic
 ### 1.2 What v0.356–v0.359 answered
 
 - The band. Proposal 0211 (v0.356) carried one bit across the seam: the join raises `DomainFailedException`, a subclass of `DomainFaultedException` that implements `IFailure`, when the original's class implements the marker (its §6.3). Proposal 0214 (v0.358) narrowed the marker's meaning to origin ("the outside world disagreed", spec §31.4) and kept `DomainFailedException` (its §3.5). So the first half of the issue, telling an `IFailure`-marked exception from one whose class makes no statement, is answered.
-- The type. 0211 §6.3 says one fact about the original crosses "with the two strings"; the maintainer's comment on #8401 (2026-11-10) reads it as "one bit across the seam … and nothing else". 0211 §6.6 declined a kind field on `ExceptionInfo`, saying the entry's `TypeName` "identifies it in a log". The same comment records that the type half "remains this issue's open question, for its own ruling".
+- The type. 0211 §6.3 says one fact about the original crosses "with the two strings"; a comment on #8401 (2026-11-10) reads it as "one bit across the seam … and nothing else". 0211 §6.6 declined a kind field on `ExceptionInfo`, saying the entry's `TypeName` "identifies it in a log". The same comment records that the type half "remains this issue's open question, for its own ruling".
 - The story. v0.359 ("one story, one voice") restated the domain case without changing it: "A domain join raises `DomainFaultedException`, or `DomainFailedException` for an `IFailure`-marked class" (QUOTED, v0.359 changelog). Its R3 made explicit that a cancelled child joins as plain `DomainFaultedException`, and filed #8669 for crossing as cancellation instead.
 
 ### 1.3 #8402 is obsolete and does not bear on this
@@ -206,7 +206,7 @@ The join's `Message` becomes, for example, `"IndexOutOfRangeException: "` follow
 - Content. The join exception's `CauseChain` is the chain the `(message, cause)` constructor would build with the original as `cause`: first the original's type name, message and stack-trace text, then each entry of the original's own `CauseChain`, in that chain's order. The type name is the one the cause snapshot copies (§31.4 "its type name"); whether to pin its form is split out as a separate clarification (§10).
 - Which joins. Every exception that ends an entry and is raised at the join: `DomainFaultedException` and `DomainFailedException` alike, cancellation included, and the exception `Parallel.*` raises for its first body fault.
 - When. In the spawned domain, while the original is still alive, before its handling ends and it is disposed. Only the snapshot's strings cross, as the `Message` copy does.
-- What it does not carry. The original's `SupersededChain` stays behind; the `(message, cause)` constructor's snapshot also copies a cause's "own `CauseChain`" and nothing more (§31.4). This loss is in tension with rationale §11.8, and Q3 puts it to the owner.
+- What it does not carry. The original's `SupersededChain` stays behind; the `(message, cause)` constructor's snapshot also copies a cause's "own `CauseChain`" and nothing more (§31.4). This loss is in tension with rationale §11.8, and Q3 raises it.
 - `Message` and `FaultStackTrace` are unchanged. For a `Domain.Spawn` join, the first entry's `Message` and `StackTrace` are the same text as the join's `Message` and `FaultStackTrace`. For `Parallel.*`, `Message` may carry the element index (stdlib §6.12), and the first entry keeps the original's message.
 - Allocation. The array is allocated like the join exception and its message string: under §17.7's ordinary rule, not the best-effort rule §31.2 gives the supersession append. The join must raise an exception in any case, and an allocation the join cannot make terminates the process as the exception's own allocation would.
 
@@ -237,7 +237,7 @@ Row text for `DECLINED.md` (`declined-at-proposal`), added at acceptance (2026-1
 | Writing the original's type name into the join exception's `Message` | `declined-at-proposal` | [proposal 0217 §3.5](0217-domain-join-cause-snapshot.md) | —(none stated). `Message` is the original's message text (stdlib §6.8); a prefix changes every handler's printed output and makes the message a string to parse. |
 | Carrying the original's `SupersededChain` across a domain join (if Q3 confirms the loss) | `declined-at-proposal` | [proposal 0217 §4.2, §10 Q3](0217-domain-join-cause-snapshot.md); spec §31.2, §31.4; rationale §11.8 | Field evidence of a child's cleanup failure hiding the fault that mattered, at a join. `SupersededChain` records what this exception superseded (§31.2), and v0.361's per-raise clearing would drop carried entries at a second awaiter's re-raise. The loss is the one place rationale §11.8's "the buried failure survives" does not hold, recorded as such. |
 
-If the owner chooses A instead, the row is:
+If A is chosen instead, the row is:
 
 | Topic | Verdict class | Authoritative record | Reopening bar |
 |---|---|---|---|
@@ -576,9 +576,9 @@ The probe programs are those of §2.2 (`q1`–`q4`) and §7.3 (`c1`–`c7`, and 
 - `Parallel` (#3557): when built, its first-fault path uses the same helper.
 - Trackers to file at landing (`spec-tracking`): one for the runtime change, citing this proposal and the rule cases of §7.3. #8401 closes with the landing.
 
-## 10. Owner decisions (2026-11-26)
+## 10. Decisions (2026-11-26)
 
-On 2026-11-26 the owner accepted this proposal with every recommended answer ("I accept all"). The decisions are recorded below; the questions follow as they were put, with their reasoning.
+On 2026-11-26 this proposal was accepted with every recommended answer. The decisions are recorded below; the questions follow as they were put, with their reasoning.
 
 - Q1 — B. The original's snapshot goes into the join exception's `CauseChain` (§4).
 - Q2 — yes. Proposal 0110's stage-1 rider drops `FaultTypeName` and keeps `ExitKind`; a note recording that is added to [0110 §2.6](0110-partial-failure-toolkit.md).
@@ -603,4 +603,4 @@ On 2026-11-26 the owner accepted this proposal with every recommended answer ("I
 - Anchor check (MEASURED): a script checked that each of the thirteen `Old` texts of §6 (S1–S5, L1–L3, R1–R2, G1–G2, C1) occurs exactly once in its document at `bd12fe038` (v0.360) and at `c85ce271c` (the v0.361 branch).
 - Absence check: `git grep` for `FaultTypeName`, `FaultType` and `ExitKind` in `src/` and `tests/` finds nothing (MEASURED), so no implementation-ahead-of-spec delta arises from the declined surfaces.
 - Composition: one train. It shares §30.14 *Faults* with #8669 (independent, §4.4) and `DomainFaultedException`'s listing with proposal 0110 (Q2). Its Q3 bears on v0.361's §31.2 per-raise rule, which lands in parallel.
-- Critique: non-author critique pc-0217 (SOUND-WITH-FIXES) at `b58f441be`; findings F1–F14 applied in this revision, with F3 and F4 changing what the owner is asked (Q1's wording, Q3), and the qualified-`TypeName` question split out.
+- Critique: non-author critique pc-0217 (SOUND-WITH-FIXES) at `b58f441be`; findings F1–F14 applied in this revision, with F3 and F4 changing what is asked (Q1's wording, Q3), and the qualified-`TypeName` question split out.

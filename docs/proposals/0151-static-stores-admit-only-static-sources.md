@@ -2,11 +2,11 @@
 
 | | |
 |---|---|
-| **Status** | graduated-v0.331 — superseded — graduated v0.331 (accepted 2026-10-08 as a delegated ruling under the owner's direction "resolve and decide all known spec related issues": option C, a class- or interface-typed borrow reaches a static only from static storage; critique round 1 applied, 4 blocking and 9 non-blocking findings resolved, shared with the #5681, #5682 and #5683 rulings; that round restated the rule as a borrow-side restriction, defined a static-storage source as a bare read, and replaced two remedies that were terminal field moves; landed with the v0.331 changelog entry) |
+| **Status** | graduated-v0.331 — superseded — graduated v0.331 (accepted 2026-10-08: option C, a class- or interface-typed borrow reaches a static only from static storage; critique round 1 applied, 4 blocking and 9 non-blocking findings resolved, shared with the #5681, #5682 and #5683 rulings; that round restated the rule as a borrow-side restriction, defined a static-storage source as a bare read, and replaced two remedies that were terminal field moves; landed with the v0.331 changelog entry) |
 | **Tracking issue** | [#5676](https://github.com/s8lap/bezel-lang/issues/5676) (`spec-defect`, `soundness`; the v0.330 borrow-flow matrix's root cause B3, cell R2/C2); one `spec-tracking` compiler tracker is filed at landing (§6) |
 | **Target module(s)** | spec — §28.3 (*Property stores of a borrow-carrying value*, its static clause; a new Static stores bullet after it), §22.12 (rule 2's Ownership store-semantics bullet, one sentence), K4.3 (one sentence), Appendix C.3 (one row); rationale — §12.15 (one paragraph); code-generation reference — §7.6 (one *Looks right, is rejected* pair); `DECLINED.md` — four `declined-at-proposal` rows |
 | **Written against** | spec/stdlib v0.330 (HEAD `1ec0886`). Section numbers are v0.330's. |
-| **Origin** | The v0.330 borrow-flow matrix audit (`scratch/matrix/`, lane M1, cross-checked by X1 as CONFIRMED): a class-typed borrow stored into an admitted mutable static is admitted by §28.3's field-store residual, but a static is reachable from every domain and the residual's flag backstop assumes a same-domain disposal. The owner directed on 2026-10-08: "Please resolve and decide all known spec related issues. Do proposals for issues that need them." This one needs a proposal because it removes a stated admission. |
+| **Origin** | The v0.330 borrow-flow matrix audit (`scratch/matrix/`, lane M1, cross-checked by X1 as CONFIRMED): a class-typed borrow stored into an admitted mutable static is admitted by §28.3's field-store residual, but a static is reachable from every domain and the residual's flag backstop assumes a same-domain disposal. This one needs a proposal because it removes a stated admission. |
 
 Reference convention: unprefixed §-references are language-spec references at v0.330; "stdlib §" references are to the standard library companion. Quotations are verbatim. ▲ marks proposed text. Every program below uses only members the stdlib companion declares; none invents an API.
 
@@ -75,7 +75,7 @@ Simplicity prefers C over B and E once soundness is required: the source check i
 
 ## 4. Decision
 
-Option C, as a delegated ruling. The rule is stated once, as a new §28.3 bullet (*Static stores of a class- or interface-typed value*) right after the property-store bullet, which now points at it; §22.12's Ownership store-semantics bullet, K4.3 and Appendix C.3 carry one sentence or row each; rationale §12.15 records the grounds and the declines.
+Option C. The rule is stated once, as a new §28.3 bullet (*Static stores of a class- or interface-typed value*) right after the property-store bullet, which now points at it; §22.12's Ownership store-semantics bullet, K4.3 and Appendix C.3 carry one sentence or row each; rationale §12.15 records the grounds and the declines.
 
 Four readings the critic should check, decided here:
 

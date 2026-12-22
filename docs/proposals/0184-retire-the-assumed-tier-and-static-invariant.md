@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | graduated-v0.338 — superseded — graduated v0.338 (accepted 2026-10-13 as a delegated ruling under the owner's 2026-10-13 direction for the diet train ("Make a judgement on what should be retired based on how useful the feature is and how easy it is to write code differently to work around the absence of the feature") and the coordinator's retire/keep table, rows D-C and D-G′, one proposal — the reserved, never-populated `assumed` tier is deleted (a contract clause is proven or checked) and the `static` qualifier on an invariant member is deleted: `static invariant(E);` is a compile error at the member; contract clauses on `extern` declarations stay a deferred design; critique round 1 applied (the workaround stated as deleting the inert member, `invariant(E);` starting enforcement rather than keeping it); landed with the v0.338 changelog entry) |
+| **Status** | graduated-v0.338 — superseded — graduated v0.338 (accepted 2026-10-13 under the coordinator's retire/keep table, rows D-C and D-G′, one proposal — the reserved, never-populated `assumed` tier is deleted (a contract clause is proven or checked) and the `static` qualifier on an invariant member is deleted: `static invariant(E);` is a compile error at the member; contract clauses on `extern` declarations stay a deferred design; critique round 1 applied (the workaround stated as deleting the inert member, `invariant(E);` starting enforcement rather than keeping it); landed with the v0.338 changelog entry) |
 | **Tracking issue** | the 2026-10 subtraction review (scratch/diet/D2.md, candidates D-C and D-G; scratch/v0338/JUDGEMENT.md); compiler tracker filed at the v0.338 landing (the parser's #4449 warning becomes the rejection; `MetaContractTier::Assumed` deleted; six gtest files) |
 | **Target module(s)** | spec: §22.16 (the lead paragraph's tier sentence; *The tier system* heading and paragraph; *Discharge sites*; *Class invariants*' lead paragraph and *Out of scope in this revision*; *Scope*'s `extern` sentence), §2.8.2 (*Contract records*' tier sentence), Appendix E (the "any tier → assumed" row, in the relocated §2.8.6 table), A.4 (`InvariantDecl`), C.15 (two bullets). rationale: §9.8 (one dated paragraph). Guide 6 §4 (one sentence). `DECLINED.md`: two `retired` rows, one `declined-at-proposal` row, one `deferred` row respelled (Contract clauses on `extern` declarations). No stdlib or code-generation-reference change (neither names either form; the reference's §3.3 lists `invariant(E);` without a `static` form). |
 | **Written against** | spec/stdlib v0.337 at `e1a20aa44` (main). Section numbers are v0.337's; "Appendix E" is lane W3's relocation of §2.8.6 in the same train. |
@@ -52,7 +52,7 @@ Both are deleted under the §10 bar. The tier system becomes the two tiers a cla
 | migration | — | 0 `assumed` sites; `static invariant`: 0 programs outside the six gtest files that pin the warning and the parse (§4) | — | — | — |
 | reversibility | — | both widen back: the prover fragment (Appendix D.2) re-admits `static invariant`; a designed `extern` clause brings its tier | — | — | — |
 
-B is chosen: C and D each keep one of two reservations with no inhabitant, and the owner's judgement names both. E is recorded as declined (it is the one reading that would keep the spelling at a cost).
+B is chosen: C and D each keep one of two reservations with no inhabitant, and the retirement judgement names both. E is recorded as declined (it is the one reading that would keep the spelling at a cost).
 
 ---
 

@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | graduated-v0.362 — graduated v0.362 (2026-12-17); accepted 2026-11-26 (owner: all recommended answers); critiqued (pc-0216, SOUND-WITH-FIXES), revised; §6.1–§6.10 landed as written, §6.11 applied to Guide 01 §3's rewritten (2026-12-08) wording; §6.5's sentence and §6.7(b)'s clause carried over by proposal 0212's stage 3 (0212 §8.15); landed with the v0.362 changelog entry |
+| **Status** | graduated-v0.362 — graduated v0.362 (2026-12-17); accepted 2026-11-26 (all recommended answers); critiqued (pc-0216, SOUND-WITH-FIXES), revised; §6.1–§6.10 landed as written, §6.11 applied to Guide 01 §3's rewritten (2026-12-08) wording; §6.5's sentence and §6.7(b)'s clause carried over by proposal 0212's stage 3 (0212 §8.15); landed with the v0.362 changelog entry |
 | **Tracking issue** | [#9219](https://github.com/s8lap/bezel-lang/issues/9219) (found while fixing [#9206](https://github.com/s8lap/bezel-lang/issues/9206)) |
 | **Target documents** | spec — §28.3.1 K1.6 (one sentence) and K4.1 (one sentence), §28.2 (one clause), §28.3.4 (the runtime-managed producers row, one clause), §28.3.8 field-store bullet clause 3 (one sentence), §28.9 (the boxes bullet, one clause; a new paragraph Held while referenced), §28.11 (one paragraph after the operations table; one clause in *Storing a borrow*), §30.14 (two words in an implementation note). rationale — §4 (one paragraph). Guide 01 — §3 (one sentence). stdlib, code-generation reference, Appendix C — no edit (§6.9). No grammar change, no new name. |
 | **Written against** | spec, stdlib, rationale and guides v0.361 (`origin/main` `cdd2022c7`). Every old string in §6 was re-verified there (MEASURED, `grep -c -F`: each occurs exactly once). `src/` and test anchors were read at `bd12fe038` and re-checked at `cdd2022c7`. |
@@ -31,7 +31,7 @@ The reasons, in short:
 
 The cost is a run-time occupant test at stores into and releases of `Object` and interface locations, in every build, borne by class instances at those locations too (§2.1, Q4). Cycles among runtime-managed values can form through a function value's capture cell, as recursive closures already form them, and under counting they leak. The guarantee is about safety only (Q3, Q6).
 
-Declined: a released flag on boxes with a checked-mode fault (option B); narrowing the sentences, with a box residual recorded with no backstop (option C); rejecting the store (option D); leaving the text as is (option E). Six owner questions are in §10.
+Declined: a released flag on boxes with a checked-mode fault (option B); narrowing the sentences, with a box residual recorded with no backstop (option C); rejecting the store (option D); leaving the text as is (option E). Six questions are in §10.
 
 ## 1. The problem
 
@@ -137,7 +137,7 @@ But it states the guarantee only at runtime-managed declared types (§26.7 v0.36
 - Option B makes the repro fault in checked mode. It needs a release point for a value K1.6 gives none.
 - Option C makes the repro undefined in both modes.
 
-The choice edits a kernel clause and sets a cost model, so it is a design change (process §2). The v0.361 changelog lists #9219 under Not ruled (owner decisions, each needing a proposal).
+The choice edits a kernel clause and sets a cost model, so it is a design change (process §2). The v0.361 changelog lists #9219 under Not ruled (decisions, each needing a proposal).
 
 ## 2. The options
 
@@ -263,7 +263,7 @@ The generalization to strings, `Type` and function values is free. `string` impl
 A change is a design change the moment it contradicts a recorded decision (process §2). This one contradicts none:
 
 - Rationale §5.4's declines — implicit handle duplication, reference counting arbitrary classes through an annotation, compiler-inferred sharing by escape analysis, and "sharing as a third reference kind beside owned and borrowed". These are declines for class instances and `Shared<T>` handles. A keeps no class instance alive and adds no K1 kind: runtime-managed values are already outside K1 (K1.6), and their reclamation is "the runtime's business rather than the program's" (rationale §4).
-- Rationale §5.28.1, the owner's structural objection to "a full reference-counting implementation — cycle policy, atomic counts at domain crossings, … — … a hidden per-type runtime" for trivial-dispose classes. A counts no class instance. Its run-time cost is an occupant test at `Object` and interface locations, which class instances at those locations bear too (§2.1). Its cycles are runtime-managed only (§2.1), and it adds cross-domain box sharing to the bookkeeping §30.14 already asks to tolerate for strings (§6.8). These are the costs §5.28.1 names. A buys them for a safety guarantee over values the language mints implicitly, not for ceremony, but the posture is the owner's to weigh: Q4 asks for that judgement explicitly.
+- Rationale §5.28.1, the structural objection to "a full reference-counting implementation — cycle policy, atomic counts at domain crossings, … — … a hidden per-type runtime" for trivial-dispose classes. A counts no class instance. Its run-time cost is an occupant test at `Object` and interface locations, which class instances at those locations bear too (§2.1). Its cycles are runtime-managed only (§2.1), and it adds cross-domain box sharing to the bookkeeping §30.14 already asks to tolerate for strings (§6.8). These are the costs §5.28.1 names. A buys them for a safety guarantee over values the language mints implicitly, not for ceremony, but the posture is a judgement to make: Q4 asks for it explicitly.
 - `DECLINED.md`, the K4.3 clause for a boxed value that holds borrows, and the borrow-erasing-position rows (#5645). Untouched: a value that holds borrows still reaches no `Object` or interface position but a call receiver, so no such box is ever stored.
 - `DECLINED.md`, the callee-side no-store rule, and the owning-inline-array slot row (#5554). The first is reversed for members that are not constructors at 0212's stage 3, which then rejects the repro's storing lambda. The second stands. Option D's grounds stand for the caller-side shapes of §1.3, which no stage of 0212 rejects (§2.4).
 - #8113 (v0.361). Kept, keyed on the declared head as triage required. A does not relax §26.7 for an `Object` or interface head.
@@ -429,14 +429,14 @@ The steps are ordered. Step 4 is safe only after steps 1–3, and that ordering 
 4. Release at scope end. Once steps 1–3 hold, a boxing local releases at its scope end unconditionally. Retire `BoxEscapeWalker`'s escape-keeps-it-alive path, or keep it only as an optimization. #9206's leaks go with it.
 5. Tests. Strengthen the 9206 rows (§2.1), rewrite the four `src/` comments, and add an ASan leg over the §8 shapes looped 200×, per CLAUDE.md's allocation rule.
 
-## 10. Owner decisions (2026-11-26)
+## 10. Decisions (2026-11-26)
 
-On 2026-11-26 the owner accepted this proposal with every recommended answer ("I accept all"). The decisions are recorded below; the questions follow as they were put, with their reasoning.
+On 2026-11-26 this proposal was accepted with every recommended answer. The decisions are recorded below; the questions follow as they were put, with their reasoning.
 
 - Q1 — A. A live location keeps the runtime-managed value it refers to (§2.1, §3). B, C and D are declined (the `DECLINED.md` rows below, now indexed).
 - Q2 — every runtime-managed value at an `Object` or interface location: a box, and a `string`, `Type` or function value converted to `Object` or to an interface type it implements.
 - Q3 — safety only. Held while referenced states no reclamation obligation; the leaks stay quality defects.
-- Q4 — yes. The cost is accepted in every build, unchecked included, with the representation (a header bit, a tagged pointer, the flag) left to the implementation. This is the owner's answer against rationale §5.28.1.
+- Q4 — yes. The cost is accepted in every build, unchecked included, with the representation (a header bit, a tagged pointer, the flag) left to the implementation. This is the answer to the objection in rationale §5.28.1.
 - Q5 — yes. (a)–(c) are recorded in proposal 0212's stage-3 edits ([0212 §8.15](0212-borrow-bearing-classes.md)).
 - Q6 — the cycle leak is accepted as outside the guarantee; no cycle rule is required.
 
@@ -450,7 +450,7 @@ On 2026-11-26 the owner accepted this proposal with every recommended answer ("I
   - a conditional retain where a local or argument is bound from a read of such a field;
   - a per-element walk at `Clear()` and `Dispose()` of a borrowing collection at such an element type, unless a per-collection "never stored a runtime-managed occupant" flag lets it skip the walk.
 
-  §5.28.1 records the owner's objection to "a hidden per-type runtime" with "cycle policy, atomic counts at domain crossings". A counts no class, but it does carry a hidden test on class-instance paths through interfaces, a cycle hazard (Q6) and cross-domain box bookkeeping (§6.8). Accept that price for the guarantee? Recommended: yes, with the representation (a header bit, a tagged pointer, the flag) left to the implementation.
+  §5.28.1 records the objection to "a hidden per-type runtime" with "cycle policy, atomic counts at domain crossings". A counts no class, but it does carry a hidden test on class-instance paths through interfaces, a cycle hazard (Q6) and cross-domain box bookkeeping (§6.8). Accept that price for the guarantee? Recommended: yes, with the representation (a header bit, a tagged pointer, the flag) left to the implementation.
 - Q5. Proposal 0212's stage 3. Record the following in 0212's stage-3 edit list? Recommended: yes.
   - (a) A box contributes no source because its storing location keeps it (§5).
   - (b) `s28_9_2161` and `s28_11_2163` flip to `reject` then.
@@ -461,7 +461,7 @@ On 2026-11-26 the owner accepted this proposal with every recommended answer ("I
 
 | Item | Class | Where recorded | Reason / reopening bar |
 |---|---|---|---|
-| A released flag on boxed values with a checked-mode `DisposedAccessException` for an access through a reference to a released box (#9219 reading 3) | `declined-at-proposal` | proposal 0216 §2.2; rationale §4 | It needs a release point for a value K1.6 gives none. Under any release model short of a hold by every live location, `a.Add(i)` at `Array<Object>` faults on its first read, and under B2 the `Array<Object>` literal does too. It also quarantines boxes in every default build. Reopening bar: a measured unchecked-build cost of the occupant test that the owner judges excessive, with a release model under which `a.Add(i)` at `Array<Object>` does not fault. |
+| A released flag on boxed values with a checked-mode `DisposedAccessException` for an access through a reference to a released box (#9219 reading 3) | `declined-at-proposal` | proposal 0216 §2.2; rationale §4 | It needs a release point for a value K1.6 gives none. Under any release model short of a hold by every live location, `a.Add(i)` at `Array<Object>` faults on its first read, and under B2 the `Array<Object>` literal does too. It also quarantines boxes in every default build. Reopening bar: a measured unchecked-build cost of the occupant test that is judged excessive, with a release model under which `a.Add(i)` at `Array<Object>` does not fault. |
 | Narrowing §28.3.8 clause 3 and §28.11's residual to class instances and recording a box residual with no backstop, as the domain clause is recorded | `declined-at-proposal` | proposal 0216 §2.3; rationale §4 | A use-after-free in the default build in programs that read as value code, most of them outside any trust admission (a box is no borrow), against K4.3's "no new admission … without recording its clause or its backstop". Reopening bar: —(none stated). |
 | Rejecting the store of a box into a field or a borrowing-collection slot (#9219 reading 2) | `declined-at-proposal` | proposal 0216 §2.4 | Which value a location holds is a per-slot run-time fact no static rule sees (the v0.327 inline-array-slot row). The callee-side form is the no-store rule, which 0212's stage 3 adopts for members that are not constructors but which reaches none of the caller-side shapes. Reopening bar: the inline-array-slot row's. |
 

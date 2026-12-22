@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | graduated-v0.334 — superseded — graduated v0.334 (accepted 2026-10-08 as a delegated ruling under the owner's direction "resolve and decide all known spec related issues" and the 2026-10-09 direction "resolve all findings autonomously": SIMPLIFY C8's keep-and-fix merge — disposing any `Task`-family value before it settles attaches `OwningTask<T>`'s continuation, which performs at the terminal state every disposal the teardown would have performed, the task's block staying live until then; a task faulted by an instance an awaited task owns carries it as a borrow and retains the operand task (#5787 option 2); critique round 1 applied, which covered a `Result` re-raise through a synchronous helper and stated the block's deferred reclamation for composition with proposal 0162; landed with the v0.334 changelog entry) |
+| **Status** | graduated-v0.334 — superseded — graduated v0.334 (accepted 2026-10-08: SIMPLIFY C8's keep-and-fix merge — disposing any `Task`-family value before it settles attaches `OwningTask<T>`'s continuation, which performs at the terminal state every disposal the teardown would have performed, the task's block staying live until then; a task faulted by an instance an awaited task owns carries it as a borrow and retains the operand task (#5787 option 2); critique round 1 applied, which covered a `Result` re-raise through a synchronous helper and stated the block's deferred reclamation for composition with proposal 0162; landed with the v0.334 changelog entry) |
 | **Tracking issue** | [#5788](https://github.com/s8lap/bezel-lang/issues/5788) (`spec-defect`: a `Task` or class-typed `Task<T>` disposed before settlement has no stated discharger for what its frame produces afterwards), [#5787](https://github.com/s8lap/bezel-lang/issues/5787) (`spec-defect`: a task-owned fault instance that propagates uncaught out of an `async` body faults the enclosing task, which §30.9 also makes its owner); one `spec-tracking` compiler tracker is filed at landing (§7) |
 | **Target module(s)** | spec: §30.5 (the Disposing an unconsumed `OwningTask<T>` subsection retitled *Disposing an unsettled or unconsumed task*, with a new anchor; the continuation paragraph; the faulted-task sentence), §30.1 (one clause on the `owned`-parameters paragraph's last sentence), §30.9 (*Fault ownership*: the opening sentence; the disposal moment; a new retention paragraph replacing the "one exception" lead), §30.10 (the borrowing aggregators' obligation extends through retention). stdlib: none (§6.6/§6.7's fault-path comments stay true). rationale: §12.10 (one dated paragraph). code-generation reference: none (no compile-time rule changes; §4.3's awaiting table stays true). `DECLINED.md`: four `declined-at-proposal` rows (§9) |
 | **Written against** | spec/stdlib v0.333 at `429fd72` (main). Section numbers are v0.333's. |
@@ -109,7 +109,7 @@ end Demo;
 | E2 | one owner per link; the retained chain is disposed transitively, exactly once | reuses kind-2's move, A12's deferral and the borrowing aggregators' obligation | the `WhenAll` precedent generalized | 0 |
 | E3 | sound | one sentence | changes exception identity across `await`; against §30.9's preserved-stack-trace re-raise | 0 (semantic) |
 
-## 5. Decision (delegated ruling, 2026-10-08)
+## 5. Decision (2026-10-08)
 
 **D + E2.** Normatively:
 

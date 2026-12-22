@@ -2,16 +2,16 @@
 
 | | |
 |---|---|
-| **Status** | graduated-v0.356 — superseded — graduated v0.356 (owner-delegated rulings 2026-11-10; Q1–Q14 ruled in §16, Q11 deferred to proposal 0213; trackers #8414–#8418); its taxonomy narrowed by [proposal 0214](0214-narrowed-failure-marker.md) at v0.358 (owner decision 2026-11-11: the marker on the environment and peer classes only, as origin and a default; `FormatException` and `SerializationException` unmarked; `ParseRangeException` retired; no defect kind; the conformance restriction reduced to cancellation; rulings Q1, Q5, Q6, Q7, Q8 (a), Q9, Q10 and Q12 reopened or restated, 0214 §5), and the `(try E)` atom of §7 withdrawn as a direction (0214 §6) |
+| **Status** | graduated-v0.356 — superseded — graduated v0.356 (rulings 2026-11-10; Q1–Q14 ruled in §16, Q11 deferred to proposal 0213; trackers #8414–#8418); its taxonomy narrowed by [proposal 0214](0214-narrowed-failure-marker.md) at v0.358 (decision 2026-11-11: the marker on the environment and peer classes only, as origin and a default; `FormatException` and `SerializationException` unmarked; `ParseRangeException` retired; no defect kind; the conformance restriction reduced to cancellation; rulings Q1, Q5, Q6, Q7, Q8 (a), Q9, Q10 and Q12 reopened or restated, 0214 §5), and the `(try E)` atom of §7 withdrawn as a direction (0214 §6) |
 | **Tracking issue** | [#8407](https://github.com/s8lap/bezel-lang/issues/8407) |
 | **Target documents** | spec — §2.3 (one table row), §31.1 (one sentence), §31.2.1 (the catch-binding rule), §31.2.4 (one example arm), §31.2.5 (one sentence), §31.4 (the marker; one tree line), §30.14 (*Faults*; the combinators' fault sentence), Appendix C.7 (two bullets), Appendix E (one row). stdlib — §1 (the failure-signal rule: bands 1 and 4, one new paragraph; the two glosses of the throwing tier), §2.1, §2.3, §2.5, §2.14, §2.15, §2.17, §2.18, §3.2, §6.1, §6.8, §6.9, §6.12, §7.5, §9.1–§9.3. rationale — a new §11.12; one sentence each in §11.4 and §12.6. Guide 2, Guide 4 (two sentences), Guide 6 (four edits), the Tour (one sentence). code-generation reference — §5.1, §5.2, §5.6, §5.9, §6. proposals — `README.md` (this row), `DECLINED.md` (the rows of §9.7, at graduation). No grammar change, no new keyword, no new diagnostic other than two rejections at a declaration. |
 | **Written against** | spec, stdlib and rationale v0.355 (tree `a77e4718a`); probes on compiler release r40 (`bezelc 0.0.0-a30bb11d`) |
-| **Origin** | The research note [`docs/research/error-model/README.md`](../research/error-model/README.md) ("the note"), stages 0–1 of its §8.5. Owner direction, 2026-11-10: "Proceed with Fable research and proposals for fault/failure markers." |
+| **Origin** | The research note [`docs/research/error-model/README.md`](../research/error-model/README.md) ("the note"), stages 0–1 of its §8.5. |
 | **Change class** | Design change ([`spec-change-process.md`](spec-change-process.md) §2). §9.5 gives the class of each part. Nothing here is a ratchet. |
 
 Conventions. An unprefixed § is a language-spec section at v0.355; stdlib, rationale, guide and note sections are marked. Quotations are verbatim, with link markup dropped. ▲ marks a name this proposal introduces. Evidence labels: MEASURED — produced by a script or probe under [`docs/research/error-model/probes-0211/`](../research/error-model/probes-0211/) and re-runnable (§13); QUOTED — text of a repository document, cited; HYPOTHESIS — a judgement or prediction. Probe results describe r40, which implements an older revision than the spec by design; they are informational.
 
-Revision 2, against revision 1 (`fdb7e52a0`). (1) The kind of a condition is fixed by where the condition comes from, not by the tier that raises it; the three glosses that call a throwing form "a bug at this call site" are rewritten, and `dict[key]` and `First()` are defects because the program owns the state tested, not because a query exists (§4.1). (2) §10 is complete against a scripted audit of every affected sentence in the documents: 71 sites, each edited or left with a stated reason (§9.2). (3) A class under `OperationCanceledException`, or under any defect class of the documents, may not list the marker (§3.3). (4) The remedy for reaching an interface's own members is `as` inside the arm; the guard form loses the `Exception` surface (§5.2). (5) The catch-binding rule is stated as a difference from `case` (§5.2), and the v0.292 band label of the `DateTime` range fault is stated as reversed, not reworded (§8). (6) The catch-all warning is no longer proposed: it is designed, corrected and deferred to its own proposal (§5.4, §12). (7) The cost of leaving a misfit is stated (§4.4). Four owner questions are added (§15). Revision 2 was re-critiqued and accepted with notes; the four notes are applied (a conformance citation; bands 2 and 3 in the kinds paragraph; two origin calls stated in it; the cost of the base-chain rule and how to migrate). The proposal amends no normative document.
+Revision 2, against revision 1 (`fdb7e52a0`). (1) The kind of a condition is fixed by where the condition comes from, not by the tier that raises it; the three glosses that call a throwing form "a bug at this call site" are rewritten, and `dict[key]` and `First()` are defects because the program owns the state tested, not because a query exists (§4.1). (2) §10 is complete against a scripted audit of every affected sentence in the documents: 71 sites, each edited or left with a stated reason (§9.2). (3) A class under `OperationCanceledException`, or under any defect class of the documents, may not list the marker (§3.3). (4) The remedy for reaching an interface's own members is `as` inside the arm; the guard form loses the `Exception` surface (§5.2). (5) The catch-binding rule is stated as a difference from `case` (§5.2), and the v0.292 band label of the `DateTime` range fault is stated as reversed, not reworded (§8). (6) The catch-all warning is no longer proposed: it is designed, corrected and deferred to its own proposal (§5.4, §12). (7) The cost of leaving a misfit is stated (§4.4). Four questions are added (§15). Revision 2 was re-critiqued and accepted with notes; the four notes are applied (a conformance citation; bands 2 and 3 in the kinds paragraph; two origin calls stated in it; the cost of the base-chain rule and how to migrate). The proposal amends no normative document.
 
 ## 0. Summary
 
@@ -34,12 +34,12 @@ In scope: the marker, the catch-arm rule it needs, the classification of every s
 
 ### 1.2 Words
 
-The owner's direction and the note say fault for a bug and *failure* for an expected problem. The proposed normative text says defect for the first, for one reason.
+The note says fault for a bug and *failure* for an expected problem. The proposed normative text says defect for the first, for one reason.
 
 - MEASURED: the spec uses a fault word (fault, faults, faulted, faulting) 213 times and the stdlib 117 times, and in nearly all of them it means "an exception was raised", whatever the cause: "the task faults with", `IsFaulted`, `DomainFaultedException`, "a defined fault", "the strict-fault model". The failure-signal rule opens "Every fault condition a member of this library declares" and calls the band this proposal marks "Boundary-consumed fault" (QUOTED, stdlib §1).
 - QUOTED: the same rule already calls the bug band's exceptions "the residual defect exceptions" and says "A defect surface is never a recovery surface". Guide 2 says "defect exception".
 
-So fault keeps its existing meaning (any raised exception; a task fault can be of either kind), defect is the bug band, and *failure* is the marked band. Reusing fault for the bug band would make the two meanings collide in about 330 places. Q1 asks the owner to confirm, or to order the sweep instead. In this document "bug" and "defect" mean the same thing.
+So fault keeps its existing meaning (any raised exception; a task fault can be of either kind), defect is the bug band, and *failure* is the marked band. Reusing fault for the bug band would make the two meanings collide in about 330 places. Q1 asks to confirm this, or to order the sweep instead. In this document "bug" and "defect" mean the same thing.
 
 ## 2. The text today, and what it costs
 
@@ -246,7 +246,7 @@ An `Exception` arm stays the catch-all, with the meaning §31.2.3 gives it, and 
 - it is non-breaking to add later, and once the marker exists, whether programs keep writing the undivided arm becomes observable;
 - its first design had a hole (it exempted `Exception => ()`, the widest swallow, while warning on an arm that logs), which says the rule needs its own review.
 
-§12 records the corrected design, its measured reach and the trigger for proposing it. Q11 puts the choice to the owner.
+§12 records the corrected design, its measured reach and the trigger for proposing it. Q11 asks which.
 
 ### 5.5 Idioms
 
@@ -290,7 +290,7 @@ Kernel classification ([`spec-change-process.md`](spec-change-process.md) §9): 
 A task's fault is the exception instance; its class, and so its kind, rides it. MEASURED (f11): `await` in a `try` whose arm is the marker takes a failure and passes a bug; two awaiters of one faulted task both see the marker; the frame's `using var` is disposed on both edges.
 
 - `IsFaulted` means "completed with an exception", of either kind. No member is added to tell them apart; the task's exception is reachable only by awaiting (§30.9), and the arm does the telling.
-- `Task.WhenAll` "re-raises the exception of the first non-successful input in input order" (QUOTED, §30.10). So a failure in the first input is re-raised while a bug in the second stays observable only on that task (MEASURED, f11 case 4). This is today's behaviour and is not changed; §14 records it and Q13 asks whether the owner wants more.
+- `Task.WhenAll` "re-raises the exception of the first non-successful input in input order" (QUOTED, §30.10). So a failure in the first input is re-raised while a bug in the second stays observable only on that task (MEASURED, f11 case 4). This is today's behaviour and is not changed; §14 records it and Q13 asks whether more is wanted.
 - `TaskScope`, `WhenEach`, `FromException`, `SetException`: the kind is the class of the exception they carry. No text changes.
 
 ### 6.3 Domains
@@ -334,7 +334,7 @@ The atom's own gate (note §8.5) is untouched: this proposal provides none of it
 
 ## 8. Recorded declines and gates
 
-**No declined alternative is re-proposed.** But the proposal is not free of contact with the record. It changes two recorded positions and diverges from one recorded statement, and each needs the owner's ruling:
+**No declined alternative is re-proposed.** But the proposal is not free of contact with the record. It changes two recorded positions and diverges from one recorded statement, and each needs a ruling:
 
 1. It reverses a recorded classification. v0.292 classified the `DateTime` range fault as band 4 ("a band-4 catchable fault, not a band-1 argument defect", stdlib §2.5; the decline index row `ArgumentOutOfRangeException` as the `DateTime` … range fault records it as "re-classified … to band 4's catchable fault", QUOTED). L4 makes it band 1. The declined alternative of that row (`ArgumentOutOfRangeException`) stays declined, and the class raised stays `OverflowException`. §4.1 argues the reversal; Q7.
 2. It rewrites a recorded gloss. The throwing tier as "a bug at this call site" (stdlib §1 twice, stdlib §2.1; taught in Guide 6 §2) becomes "the call site handles nothing", with the kind left to the condition (§4.1). Q6.
@@ -1580,7 +1580,7 @@ docs/research/error-model/probes-0211/run_all.sh
 ## 14. Limits and self-critique
 
 - The critique record. Revision 1 was rejected as written, with the design judged sound. Revision 2 was re-critiqued and accepted with notes (2026-11-10), and the notes are applied. A landing still passes [`spec-change-process.md`](spec-change-process.md) §4's meaning gate on the edit set as it then stands, with every anchor re-verified against HEAD.
-- The origin test has judgement calls. `ChannelFullException` could be read as the program's choice of the wrong `Send`; `ToDictionary` on a duplicate key and `Guid.FromByteArray` on a wrong length depend on data and are ruled the program's; arithmetic on external data is argued in §4.1 and is the weakest ruling; `TypeInitializationException` hides a failure behind a defect. Each has a row and an origin in §11, and Q7 and Q8 put them to the owner.
+- The origin test has judgement calls. `ChannelFullException` could be read as the program's choice of the wrong `Send`; `ToDictionary` on a duplicate key and `Guid.FromByteArray` on a wrong length depend on data and are ruled the program's; arithmetic on external data is argued in §4.1 and is the weakest ruling; `TypeInitializationException` hides a failure behind a defect. Each has a row and an origin in §11, and Q7 and Q8 ask about them.
 - The gloss rewrite changes what Guide 6 teaches. After it, `int.Parse(untrusted)` handled at a boundary is correct code. That is a consequence of one class having one kind, not a goal, and Q6 asks for it to be ruled on its own.
 - The second conformance restriction is new in revision 2 and has no probe beyond f23, which shows the shape it rejects. It forbids a user class under `ArgumentException` or `InvalidOperationException` from being a failure, so a hierarchy rooted there must be re-based onto `Exception`, and its own arms on the old base stop taking it (§3.3). Q5 gives the narrower alternative.
 - The table covers what the standard library names. A condition a section leaves unstated is not in it. Exception types declared by proposals that have not landed are not classified here: a grep of proposals 0001–0139 finds 24 such classes, 14 of which derive from the `IOException` family or from `FormatException` and would be failures by inheritance; the other ten (`JsonException` and its three subclasses, `HttpResponseException`, `CryptographicException`, the two time-zone classes, `AssertionException`, `VerificationException`) state their kind when their proposal graduates (MEASURED, by grep).
@@ -1592,7 +1592,7 @@ docs/research/error-model/probes-0211/run_all.sh
 - Conformance level. §31 is Core and §30.14 is in the Asynchronous-programming feature (Appendix D), so the marker and the arm rule are Core and ▲`DomainFailedException` is Extended. No Appendix D text changes.
 - Proposal 0110 (under review) touches `DomainFaultedException`; §6.3 states how the two compose, and whichever lands second re-reads the other.
 
-## 15. Owner questions
+## 15. Questions to resolve
 
 **Q1 — The word for the bug band.** Normative text says defect and *failure*, and fault keeps meaning "an exception was raised" (330 uses in the spec and stdlib). The alternative is to adopt fault for the bug band and sweep those uses. Recommendation: defect.
 
@@ -1612,7 +1612,7 @@ docs/research/error-model/probes-0211/run_all.sh
 
 **Q9 — The two bridging classes.** ▲`ParseRangeException: OverflowException, IFailure` and ▲`DomainFailedException: DomainFaultedException, IFailure`, each a failure class under a defect class so that existing arms keep matching. The alternative is a clean cut: out-of-range input under `FormatException` (26 arms in 13 files flip) and a sibling join class (the arms on `DomainFaultedException` stop taking failures). Recommendation: the bridges, with these names.
 
-**Q10 — The six misfits.** A bad format specifier (stdlib §2.18, §2.6, §3.1), the write-side serialization conditions (stdlib §2.14, §2.15) and the unrepresentable code point at `GetBytes` (stdlib §3.2) are defects raised with a failure class. A kind cannot be shed, so fixing one means a class outside the failure class's subtree and broken arms, now or later, and later costs more. The choice is therefore: re-type in this landing (for the specifier, at least 36 arms in 9 test files; the others unmeasured), or keep the misfits, in practice for good. Recommendation: keep them, flagged. Each fails on a first test run of its line, and each re-typing is a stdlib design question of its own (which defect class); but if the owner wants none in the library, this landing is the cheapest moment there will be.
+**Q10 — The six misfits.** A bad format specifier (stdlib §2.18, §2.6, §3.1), the write-side serialization conditions (stdlib §2.14, §2.15) and the unrepresentable code point at `GetBytes` (stdlib §3.2) are defects raised with a failure class. A kind cannot be shed, so fixing one means a class outside the failure class's subtree and broken arms, now or later, and later costs more. The choice is therefore: re-type in this landing (for the specifier, at least 36 arms in 9 test files; the others unmeasured), or keep the misfits, in practice for good. Recommendation: keep them, flagged. Each fails on a first test run of its line, and each re-typing is a stdlib design question of its own (which defect class); but if none is wanted in the library, this landing is the cheapest moment there will be.
 
 **Q11 — The catch-all warning.** Defer it to its own proposal, with §12 as its starting design and evidence from programs written with the marker as its trigger; or adopt §12's rule in this landing, warn-only. Recommendation: defer. The evidence is test oracles and the documents' own examples, the 40 everyday programs have no catch-all, nothing else depends on it, and it is non-breaking to add later.
 
@@ -1622,9 +1622,9 @@ docs/research/error-model/probes-0211/run_all.sh
 
 **Q14 — One landing.** The marker, the taxonomy, the two classes and the binding rule in one revision, with the five trackers of §9.6; or the marker and taxonomy first and the domain join second, as the note's stage 1b had it. Recommendation: one revision.
 
-## 16. Rulings (owner-delegated, 2026-11-10)
+## 16. Rulings (2026-11-10)
 
-On 2026-11-10 the owner directed: "Please resolve all open questions in these proposals, then adjust any proposal or write any new ones as needed. Then, graduate the two proposals." The rulings below are made under that delegation. Each adopts §15's recommendation as written; where the critique recorded a view, it is folded in. The proposal graduated as v0.356; the changelog entry carries the same rulings.
+The rulings below were made on 2026-11-10. Each adopts §15's recommendation as written; where the critique recorded a view, it is folded in. The proposal graduated as v0.356; the changelog entry carries the same rulings.
 
 | Q | Ruling | Declined, and why |
 |---|---|---|
