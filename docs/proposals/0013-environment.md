@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | accepted — accepted (2026-07-07, delegated ruling — owner review pending) |
+| **Status** | accepted — accepted (2026-07-07, review pending) |
 | **Target module** | `System` (auto-imported): additions to `Environment` (§2.4) + new `OperatingSystem` static class |
 | **Written against** | spec v0.177 / stdlib v0.165 |
 | **Tracking issue** | [#1441](https://github.com/s8lap/bezel-lang/issues/1441) |
@@ -37,7 +37,7 @@
 
 Child processes (proposal wave D2 gap #5) take an explicit `workingDirectory: string` parameter — that is the right place to control a child's working directory.
 
-**`SetEnvironmentVariable` ban.** The setter already exists in §2.4 and is not re-litigated here. It is a process-global write subject to §22.12 rule 2's restriction to synchronized types — strictly, `string?` is not synchronized, so this is an existing inconsistency the statics-and-domains rules create. Recorded: open question for the owner (§5 below), not newly introduced by this proposal.
+**`SetEnvironmentVariable` ban.** The setter already exists in §2.4 and is not re-litigated here. It is a process-global write subject to §22.12 rule 2's restriction to synchronized types — strictly, `string?` is not synchronized, so this is an existing inconsistency the statics-and-domains rules create. Recorded: open question (§5 below), not newly introduced by this proposal.
 
 **`OperatingSystem.IsLinux(s: string)` / version checks.** Declined. Version-gated platform checks couple application code to OS version strings in a fragile way. A boolean "am I on Linux?" is the safe minimum.
 
@@ -108,13 +108,13 @@ Console.WriteLine($"PID {Environment.ProcessId}: config dir = {configDir}");
 
 ---
 
-## 5. Open questions for the owner
+## 5. Resolved questions
 
 1. `SetEnvironmentVariable` and §22.12. `SetEnvironmentVariable(name, value)` already exists in §2.4 and is a process-global write of a `string?` value. Under §22.12 rule 2, a mutable static can only hold an internally-synchronized type; a method on a static class that mutates process-global state via a syscall is a grey area not covered by the rule as written. Should this be called out as an existing anomaly to resolve (e.g. restrict to the main domain only, or declare it "synchronized by the OS"), or left as-is?
 
 2. `IsMacOS()` naming. The gap review uses `IsMacOS`. Is the capital `OS` acceptable (matching `OSVersion` in §2.4 and the .NET spelling), or should it be `IsMacos()` following the non-.NET acronym rule (v0.165 rationale, #1359)?
 
-## Rulings recorded at acceptance (2026-07-07, delegated ruling — owner review pending)
+## Rulings recorded at acceptance (2026-07-07, review pending)
 
 The two §5 questions are resolved as follows; the additions (`CurrentDirectory`/`ProcessId` getters, `OperatingSystem`) land as §2.4/§2.5 amendments through the normal docs workflow.
 

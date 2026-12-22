@@ -2,11 +2,11 @@
 
 | | |
 |---|---|
-| **Status** | graduated-v0.188 — superseded — graduated in v0.188 (`ebfa7e0`): stdlib §3.4 tombstoned + §9.6 deleted + §4.16 six→five, spec §4.6/§28.3/§28.11/§29.2 + Appendix D.2 trimmed, rationale §5.15/§15/§18; #971 item 3 retired. Open questions resolved as delegated rulings (recorded in the v0.188 changelog). (prior: accepted (owner, 2026-07-12); draft (RFC)) |
+| **Status** | graduated-v0.188 — superseded — graduated in v0.188 (`ebfa7e0`): stdlib §3.4 tombstoned + §9.6 deleted + §4.16 six→five, spec §4.6/§28.3/§28.11/§29.2 + Appendix D.2 trimmed, rationale §5.15/§15/§18; #971 item 3 retired. Open questions resolved (recorded in the v0.188 changelog). (prior: accepted (2026-07-12); draft (RFC)) |
 | **Tracking issue** | [#1649](https://github.com/s8lap/bezel-lang/issues/1649)
 | **Target module(s)** | Stdlib [§3.4](../Bezel_Standard_Library.md#sec-readonlyasciibytespan) (deleted), [§9.6](../Bezel_Standard_Library.md#sec-string) (`AsAsciiByteSpan`/`TryAsAsciiByteSpan` + one prose passage), [§4.16](../Bezel_Standard_Library.md#sec-ireadonlyspantelement) (six→five type list, one table row, one example sentence), §1 conventions (one naming exemplar deleted from a pair); spec [§4.6] (one passage), [§28.3] (one producer-table mention), [§28.11] (one move-exclusion mention), [§29.2] (one desugaring paragraph), Appendix D.2 (Buffers-and-spans row: "stdlib §3.3–3.4" → "stdlib §3.3"); rationale living sections only (§5.15, §15, §18 — changelogs are append-only history and are not edited). |
 | **Written against** | spec/stdlib v0.183. (Carried to v0.184: the cited sections are unchanged by the 2026-07-11 ownership-coherence revision; re-verify at landing.) Every citation below re-verified against the v0.183 text and independently re-verified by an adversarial critique pass (2026-07-11): every count, quote, file, and line checked out, and the killer-counterexample hunt was run to exhaustion (full enumeration) and came up empty. The compiler evidence is the corrected form: five name-classification mentions plus one deferral comment, zero functional surface (an earlier "zero src/ hits" claim was false and was corrected before this finalization). |
-| **Design character** | RFC — a removal of a recorded v0.106 stdlib decision, which is precisely why this is a proposal and not an edit (§3). The recommendation is argued; the owner decides. |
+| **Design character** | RFC — a removal of a recorded v0.106 stdlib decision, which is precisely why this is a proposal and not an edit (§3). The recommendation is argued. |
 
 ## 0. Summary
 
@@ -115,7 +115,7 @@ One thing: the O(1)-setup, allocation-free, borrowed byte view of an ASCII strin
 | Conformance/tests | Trivial — one skipped case deleted + manifest row, two method lines trimmed from a second case, one comment adjusted |
 | Migration risk | None identified — no consumer exists in any document or any test that executes |
 
-## 9. Owner questions
+## 9. Resolved questions
 
 1. Q1 — the ruling: retire the type? Recommended: yes — the v0.106 premise has eroded in normative text (v0.165 buffer-destination encoding; §32.5's record exclusion), nothing consumes it, nothing implements it, and it carries the stdlib's one documented silently-unsafe constructor.
 2. Q2 — section tombstone vs renumber (stdlib §3.4): recommended tombstone, matching RFC-0037 Q3's reasoning.

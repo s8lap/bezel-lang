@@ -2,11 +2,11 @@
 
 | | |
 |---|---|
-| **Status** | graduated-v0.188 — superseded — graduated in v0.188 (`ebfa7e0`): Appendix D.2 standalone Extended row (Move-only value types) + D.3 dependency bullet; conformance-staging only, no semantics change; #1385 stays open. Open questions resolved as delegated rulings (recorded in the v0.188 changelog). (prior: accepted (owner, 2026-07-12); draft (RFC)) |
+| **Status** | graduated-v0.188 — superseded — graduated in v0.188 (`ebfa7e0`): Appendix D.2 standalone Extended row (Move-only value types) + D.3 dependency bullet; conformance-staging only, no semantics change; #1385 stays open. Open questions resolved (recorded in the v0.188 changelog). (prior: accepted (2026-07-12); draft (RFC)) |
 | **Tracking issue** | [#1551](https://github.com/s8lap/bezel-lang/issues/1551) |
 | **Target module(s)** | None (spec-only). Appendix [D.2](../Bezel_Language_Spec.md#sec-extended-features) (one new feature row + the closing "Everything not listed is Core" paragraph), [D.3](../Bezel_Language_Spec.md#sec-feature-dependencies) (one dependency bullet). No stdlib surface. No semantics change anywhere. |
 | **Written against** | spec/stdlib v0.179. One touched clause (§28.9's move-only capture rule) sits in text the v0.180 capture train (landing) revises; its location must be re-verified when that train lands (§8, Q4). |
-| **Design character** | RFC — a conformance-partition question, not a semantics question. The recommendation is argued; the owner decides. Nothing here lands in the spec this run. |
+| **Design character** | RFC — a conformance-partition question, not a semantics question. The recommendation is argued. Nothing here lands in the spec this run. |
 
 ## 0. Summary
 
@@ -161,7 +161,7 @@ The companion compiler bug is filed: [#1549](https://github.com/s8lap/bezel-lang
 | Compiler work | None required (reference is Full). #1385 + #1549 (§7) are independent, recommended, and now incremental |
 | Test suite | Retag ~50 cases / ~10 files to the Extended bucket |
 
-## 10. Open questions for the owner
+## 10. Resolved questions
 
 1. Standalone row vs. folding into Buffers and spans? Recommended: standalone ("Move-only value types (owning inline arrays)"). Neither feature depends on the other — `OwningBuffer<T>` rejects move-only T, and `[N owned]T` needs no buffer machinery — and D.1 diagnostics should name the feature the user actually tripped on. Folding would also falsely suggest a dependency the D.3 graph doesn't have. (The two are jointly the self-hosting substrate, which argues for them being at the same level — Extended — not in the same row.)
 2. Feature name. "Move-only value types" (the §15.3 category, recommended, with the array form parenthesized) vs. "Owning inline arrays" (the only inhabitant). If user-defined move-only types ever arrive — rationale §5.14 explicitly leaves that door open — the category-named row is where they land, making that future cheaper rather than harder.

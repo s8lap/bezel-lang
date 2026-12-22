@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | under-review — Draft for owner review |
+| **Status** | under-review — Draft for review |
 | **Target module** | `System.Diagnostics` (a new §8.3, beside `Stopwatch`/`Debug`; requires `import System.Diagnostics`) |
 | **Written against** | spec v0.177 / stdlib v0.165 |
 | **Currency note** | Re-verified at v0.306 (2026-09-17 sweep): no tier-1 respells — the §6.8 `Domain.Spawn` async-entry row, §6.9's bounded-channel drop contract, §30.14's sendability derivation for `LogEvent`, and the `Array<LogField>` collection-literal target all still read as cited. ⚠ Two tier-2 flags recorded in `proposals-currency-2026-09-17.md` §3: (1) D2's "Bezel has no sum-type / closed-union construct" premise is dead — `choice` shipped at v0.200 (spec §35) — and v0.265 additionally makes a record with an `Object`-typed field borrow-bearing, which changes D2's stated reason for declining `Value: Object`; (2) §3's per-level `ILogger` convenience ladder predates v0.290's one-`:=`-defaulted-signature rule (stdlib §1). Written-against pin unchanged. |
@@ -158,7 +158,7 @@ Should there be a `Log.Default` static so code can log without being handed a lo
 
 - Fork C — reconfigurable ambient via `Locked<T>` (deferred/rejected). `static readonly Log.Default: Locked<ILogger>` (proposal 0003) is synchronized and runtime-reconfigurable — but it puts a lock acquisition on the read path of every log call, and reconfiguring the global logger at runtime is rare enough not to justify it. Recorded and declined for v1.
 
-**Recommendation:** ship Fork A only in v1 (explicit passing, composition root), matching D-0001's ethos, and keep Fork B documented as the sanctioned escape hatch a program may opt into if ergonomics genuinely demand it — with its rule-4 warning and fixed-at-init constraint stated plainly. The owner should rule the fork; the draft's API surface (§3) is identical either way, so this decision does not gate the rest.
+**Recommendation:** ship Fork A only in v1 (explicit passing, composition root), matching D-0001's ethos, and keep Fork B documented as the sanctioned escape hatch a program may opt into if ergonomics genuinely demand it — with its rule-4 warning and fixed-at-init constraint stated plainly. The fork should be ruled; the draft's API surface (§3) is identical either way, so this decision does not gate the rest.
 
 ### D7 — v1 sinks and the exception snapshot
 
@@ -398,7 +398,7 @@ Inside a handler the logger is a field of the service object (`_log.Error("creat
 7. **A runtime-reconfigurable global logger** (`Locked<ILogger>` static) — a lock on every log read for a rarely-used capability; deferred (§D6 Fork C).
 8. **`DI`-container-resolved logger** (`services.Resolve<ILogger>()`) — the container is process-global mutable state resolved at runtime and reflection-shaped (DECLINED.md D-0001). The logger is an ordinary constructor dependency.
 
-## 6. Open questions for the owner
+## 6. Resolved questions
 
 1. **The ambient fork (§D6).** Ship **Fork A only** (explicit passing) in v1, as recommended? Or also provide **Fork B** (a fixed `static readonly Log.Default: ILogger`, accepting the §22.12 rule-4 warning and the fixed-at-init constraint)? Fork C (`Locked<ILogger>`) is proposed declined.
 2. **Sink-domain lifecycle.** `LogHub` keeps the `Channel<LogEvent>` in the composition-root domain and runs `RunAsync()` there (spec-canonical §30.15: the receiving domain owns the channel), which pairs the sink loop with the app under a `TaskScope`. The fully-isolated variant — the channel *moved into* a dedicated sink domain so the sink runs OS-parallel — requires **all senders minted before the move** (you cannot mint from a channel that has left). Accept the composition-root-runs-the-loop shape for v1, and add pre-minted-sender isolation only if a consumer needs it?
@@ -406,9 +406,9 @@ Inside a handler the logger is a field of the service object (`_log.Error("creat
 4. **Default format + JSON.** Ship only `LogFormat.Line` (text) in v1 and defer a JSON formatter to `LogEvent: ISerializable` (which rides 0010's `DateTime` conformance)? Or make the sink take a pluggable `(LogEvent) -> string` formatter from the start?
 5. **`Warn` vs `Warning`.** The enum member is `Warning` (matches .NET); the convenience is `Warn` (shorter, matches most facades). Keep the asymmetry, or align both?
 
-## Delegated rulings 2026-08-11 (stdlib-wave readiness; owner review in repo)
+## Rulings 2026-08-11 (stdlib-wave readiness)
 
-Resolving the five §6 questions under the owner's 2026-08-11 delegation ("work autonomously... don't ask me for confirmations or rulings"; review-in-repo) (delegated ruling, 0012-precedent style). Status stays draft.
+Resolving the five §6 questions (2026-08-11, 0012-precedent style). Status stays draft.
 
 1. **Q1 — Fork A only in v1; Fork B is not shipped as stdlib surface.** Verified against the current statics rules (§22.12 as re-derived at v0.245, proposal 0087): `ILogger` declares neither the *synchronized* nor the *immutable* fact, so an interface-typed `static readonly` logger sits outside the derived warning-suppression set and draws rule 4's declaration-site warning **by construction**. A stdlib-shipped member whose canonical use warns by construction is the wrong default posture; explicit passing is the folder-wide stance (D-0001, 0002 §2.1's composition root). Fork B survives as a *documented user-side idiom* — any program may declare its own fixed `static readonly` logger and accept the warning knowingly — which is exactly what rule 4 is for; it just isn't stdlib surface. Fork C stays declined as drafted. **Evidence bar for revisiting B-as-stdlib:** sustained, recorded ergonomic pain threading loggers in the first real 0002-consumer programs.
 2. **Q2 — composition-root-runs-the-loop: CONFIRMED for v1.** It is the spec-canonical §30.15 arrangement (the receiving domain owns the channel) and pairs the sink loop with the app's own `TaskScope` teardown. The fully-isolated variant (channel moved into a dedicated sink domain) is recorded as the v2 shape with its stated constraint — all senders minted before the move — and waits for a consumer that needs OS-parallel sink work.

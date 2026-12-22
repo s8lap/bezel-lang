@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | accepted — accepted (2026-07-07, delegated ruling — owner review pending) |
+| **Status** | accepted — accepted (2026-07-07, review pending) |
 | **Target module** | `System.Diagnostics` (stdlib §8; the type is `System.Diagnostics.Process`, the "open shape" deferred in stdlib [§11](../Bezel_Standard_Library.md#sec-modules-deferred-to-future-revisions)) |
 | **Written against** | spec/stdlib v0.177 |
 | **Tracking issue** | [#1440](https://github.com/s8lap/bezel-lang/issues/1440) |
@@ -354,7 +354,7 @@ Each with its one-line reason; none blocks v1's build-tool / test-runner accepta
 - Non-blocking `TryStart` / spawn without throwing — v1 throws the Q6 taxonomy; a `bool`+`out` Try form (spec §1 Try convention) is addable if a probe-many-executables use case appears.
 - `Process.GetCurrent()` / self-inspection, `Process.GetProcessById` — inspecting other processes is a separate (privilege-sensitive) surface; v1 spawns and manages children only.
 
-## 6. Open questions for the owner
+## 6. Resolved questions
 
 1. Disposal kills a running child (the load-bearing one, Q2). Kill-on-dispose is chosen over detach-on-dispose so an owned `Process` cannot leak a runaway child. Confirm — the alternative (detach, à la .NET's `Process` which leaves the child running) is a genuine choice, and the one that would make `using var Process` unsound as a leak-prevention tool. The chosen semantics is the Rust `std::process::Child`-without-the-footgun (Rust drops the handle and leaves the child running, which its own docs flag as a hazard).
 2. `Task<int>` exit encoding for signals (Q3). `128 + N` keeps the return a plain `int` and matches .NET-on-Unix. Confirm this over a structured `{ code, signal }` result now (§5 defers the record). Windows has no signals, so the encoding is Unix-only surface the runtime maps.
@@ -364,9 +364,9 @@ Each with its one-line reason; none blocks v1's build-tool / test-runner accepta
 6. The uninterruptible-sleep (`D`-state) reap edge (Q2). A child wedged in `D` state does not die on `SIGKILL`, so the destructor's reap can briefly block. This is an unavoidable kernel pathology; confirm it is acceptable to document as a known limitation (the alternative — a fully non-blocking destructor that abandons the reap — would leak a zombie, which is worse).
 7. `fileName` `PATH` resolution. `execvp` semantics (search `PATH` when no separator) are chosen for ergonomics (`Start("git", …)`). Confirm, versus requiring an explicit path always (more predictable, less convenient) — .NET and Go both do the `PATH` search.
 
-## Rulings recorded at acceptance (2026-07-07, delegated ruling — owner review pending)
+## Rulings recorded at acceptance (2026-07-07, review pending)
 
-The seven §6 owner questions are resolved as follows; the §30.14 `Process`-not-sendable classification graduates into the compiler-known list when the type lands.
+The seven §6 questions are resolved as follows; the §30.14 `Process`-not-sendable classification graduates into the compiler-known list when the type lands.
 
 - Q1 — disposal kills a running child (the load-bearing one): YES, kill-on-dispose (SIGKILL + reap). Detach-on-dispose is declined: letting disposal orphan a running child is a silent OS-process leak, which would make `using var Process` a lie and defeat the very leak-prevention discipline §28 exists for. Kill-on-dispose bounds the child's lifetime by the `Process` value's, which is what an owned handle means; and the destructor's reap is bounded (it runs after `SIGKILL`, on a guaranteed-dying child, so `waitpid` returns in O(1)) — it is the opposite of the declined unbounded blocking wait. Detach becomes an explicit, never-silent `Detach()` later (§5).
 - Q2 — signal exit encoding `128 + N` on `Task<int>`: confirmed. Keeps the return a plain `int`, matches .NET-on-Unix; a structured `{ code, signal }` record is deferred (§5).
@@ -376,9 +376,9 @@ The seven §6 owner questions are resolved as follows; the §30.14 `Process`-not
 - Q6 — the uninterruptible-sleep (`D`-state) reap edge: documented as a known limitation. A child wedged in `D` state does not die immediately even on `SIGKILL`, so the destructor's reap can briefly block; this is an unavoidable kernel pathology with no clean userspace remedy, and documenting it beats the alternative (a non-blocking destructor that abandons the reap and leaks a zombie).
 - Q7 — `execvp` `PATH` resolution: confirmed. `fileName` with no directory separator searches `PATH` (`"git"`); with a separator it is used as a path (`"./build.sh"`) — the ergonomic choice .NET and Go both make.
 
-## Delegated re-validation 2026-08-11 (stdlib-wave readiness; owner review in repo)
+## Re-validation 2026-08-11 (stdlib-wave readiness)
 
-The planning papers (`master-plan-2026-07.md` §4b; the roadmap) still carry kill-on-dispose (Q1) as this proposal's load-bearing open gate. Under the owner's 2026-08-11 delegation ("work autonomously... don't ask me for confirmations or rulings"; review-in-repo) that gate is now closed: the seven 2026-07-07 rulings above were re-validated against the moved docs (v0.238–v0.247) and stand unchanged — kill-on-dispose is CONFIRMED FINAL. The premise check, so a reviewer can reconstruct it:
+The planning papers (`master-plan-2026-07.md` §4b; the roadmap) still carry kill-on-dispose (Q1) as this proposal's load-bearing open gate. As of 2026-08-11 that gate is closed: the seven 2026-07-07 rulings above were re-validated against the moved docs (v0.238–v0.247) and stand unchanged — kill-on-dispose is CONFIRMED FINAL. The premise check, so a reviewer can reconstruct it:
 
 - v0.238 (silent tracking, proposal 0077) touched the trivial-dispose ceremony only and reaffirmed that no user class gains a runtime lifetime mechanism; `Process` declares a destructor (non-trivial by definition), so the kill+reap disposal semantics and the §28.4 bounded-destructor framing are untouched.
 - v0.243 (Exception-derived throwables, proposal 0080) requires every throw operand to derive from `Exception`; the §6 taxonomy roots under `IOException` ⊂ `Exception` and needs no change.

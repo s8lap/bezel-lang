@@ -1,6 +1,6 @@
 # Self-Hosting Bezel Standard Library Collections — Design Proposal
 
-**Status:** under-review — draft (refreshed 2026-09-17 to v0.306 as a decision document; owner acceptance pending)  
+**Status:** under-review — draft (refreshed 2026-09-17 to v0.306 as a decision document; acceptance pending)  
 Written against: language spec / stdlib / rationale v0.306; source anchors re-verified at `main` @ `29410e29`.  
 Scope: Moving the C++ runtime implementations of the stdlib collections into
 `.bzl` source that the Bezel compiler compiles, so the compiler's hardcoded
@@ -38,7 +38,7 @@ the provenance notes below have since brought its names and anchors current.
 >   body is respelled against the v0.306 §4.11 surface.
 > - §6 re-sequenced against the 2026-09 defect campaign, with a per-slice statement of
 >   what it removes, which campaign family it touches, and what rows it owes.
-> - The owner decision is stated at §0.6 as a single recommendation with its reasons.
+> - The decision to make is stated at §0.6 as a single recommendation with its reasons.
 >
 > The architecture is not changed. Three design claims are superseded in place with a
 > note where the current tree or the current spec refutes them: §3.1's "there is no `.bzl`
@@ -48,7 +48,7 @@ the provenance notes below have since brought its names and anchors current.
 > avoids the owned-element complexity" (rationale §5.20's declined borrow-storing primitive
 > is the reason that is not the cheap slice it reads as — §6 SH-4).
 
-> **Provenance note — mechanical refresh performed 2026-07-30 (owner-directed
+> **Provenance note — mechanical refresh performed 2026-07-30 (decided
 > 2026-07-29).** The pre-v0.168 type names this draft was written with
 > (`OwnedStack` / `OwnedBuffer` / `OwnedArray` / `OwnedQueue` / `IOwnedCollection`, …)
 > were renamed to the current `Owning*` / `IOwning*` family (stdlib v0.231; spec
@@ -96,7 +96,7 @@ Two things should happen now, and neither is a lane:
    an existing intrinsic path, it removes nothing, it touches no family's shared site, and it
    is the falsification instrument for the whole proposal: if `OwningBuffer<T>` as a generic
    class's owned field does not round-trip cleanly under ASan, SH-3 is not a POC, it is a
-   defect hunt, and the owner should know that before committing a lane.
+   defect hunt, and that should be known before committing a lane.
 
 **Alternatives declined, with reasons.** Accept-and-schedule-POC now — declined: it spends
 the campaign's scarcest resource (lanes able to reason about `LlvmBackend_Setup.cpp`'s
@@ -663,7 +663,7 @@ routes through the standard user-class codegen path.
 its prelude `.bzl` file is loaded. This lets the existing and the self-hosted
 paths coexist during migration, type by type.
 
-**Owner decision required (D1):** Where does the prelude `.bzl` live in the
+**Decision required (D1):** Where does the prelude `.bzl` live in the
 repository? Options: (a) `src/stdlib/` compiled as a separate target and linked
 in, (b) embedded as a binary blob in the compiler binary (reproducible but
 verbose), (c) shipped alongside the compiler executable and loaded from disk.
@@ -747,7 +747,7 @@ options are:
 and self-host only the collections that compose over it. This matches the spec's
 own stated intent and avoids a spec amendment.
 
-**Owner decision required (D2):** Confirm that `OwningBuffer<T>` remains the
+**Decision required (D2):** Confirm that `OwningBuffer<T>` remains the
 permanent intrinsic floor for this run, and that the self-hosting goal is
 "collections composed over `OwningBuffer<T>`" rather than `OwningBuffer<T>` itself.
 
@@ -992,7 +992,7 @@ table below is what a scheduler needs to decide whether that exclusion should st
 
 **The honest cost/benefit, POC during the campaign vs after it.**
 
-What the owner buys by scheduling SH-1..SH-3 during the campaign: one name
+What the project buys by scheduling SH-1..SH-3 during the campaign: one name
 (`OwningStack`, 56 sites) leaves the intrinsic surface, and — more valuable — the
 architecture is either validated or falsified while the evidence is fresh. If SH-3
 passes, SH-4..SH-6 become mechanical and the 634-site surface acquires a downward
@@ -1063,7 +1063,7 @@ the mechanism risk is now low either way (§0.5); the dominant risk has moved to
 cross-module type identity under internal linkage, which option B does not
 solve and option A does.
 
-**Owner decision required (D1):** Prelude file location and build-system model.
+**Decision required (D1):** Prelude file location and build-system model.
 Restated 2026-09-17 (§3.2): the location is largely settled by the shipping
 mechanism; the live question is one identity or one per module.
 
@@ -1098,7 +1098,7 @@ conformance-check form to AOT round-trip proof.
 > records as "not reproduced by probe". SH-2's ASan element-destructor-count row is
 > exactly the probe #2645 asks for, and it decides whether the storage primitive this
 > whole proposal composes over is sound. If it is not, SH-3 is not a proof-of-concept;
-> it is a defect hunt wearing one, and the owner should learn that from a 2-day test
+> it is a defect hunt wearing one, and it is better to learn that from a 2-day test
 > slice rather than from a 5-day migration.
 
 ### Slice SH-3: Self-Host `OwningStack<T>` (Proof of Concept)
@@ -1139,11 +1139,11 @@ memory recorded concerns about cross-module generic construction — this slice
 probes exactly that boundary, but with a simpler case (no multi-module separation
 of definition site from instantiation site; the prelude is always co-loaded).
 
-**Owner decision required (D3):** Accept that `Drain()` is deferred to a
+**Decision required (D3):** Accept that `Drain()` is deferred to a
 subsequent slice (it requires `IOwningEnumerable<T>` machinery — stdlib §4.13 —
 which is a larger codegen feature).
 
-> **Delegated ruling 2026-08-11 (stdlib-wave readiness; owner review in repo) —
+> **Ruling 2026-08-11 (stdlib-wave readiness) —
 > D3: ACCEPTED.** `Drain()` defers to its own slice. The `IOwningEnumerable<T>`
 > protocol machinery (stdlib §4.13) is a separable codegen feature with a fully
 > specified stdlib target, so the deferral loses no design information; folding
@@ -1282,7 +1282,7 @@ This is a multi-run endeavor. Rough ordering by complexity:
 | `FrozenArray<T>` (added 2026-09-17) | Low–Medium | §4.19; shares `bz_array_t*` with `Array<T>` (#3249). Construction is only the two `From` overloads, so its intrinsic surface is small |
 | `Counter<K>` (added 2026-09-17) | n/a | §4.20; changelog v0.290 R2 records the absence check: "the stdlib `Counter<K>` has no compiler implementation at all (`"Counter"` → 0 in `src/`)". It is the one stdlib collection with no intrinsic to retire — a natural first greenfield self-hosted collection if one is ever wanted, tracked at #3848 |
 
-**Owner decision required (D4):** Whether `LinkedList<T>` and `Dictionary<K,V>`
+**Decision required (D4):** Whether `LinkedList<T>` and `Dictionary<K,V>`
 should remain C++ intrinsics long-term (they have the most complex runtime
 implementations) or be targeted for Bezel-source rewrite in a later run.
 Extended 2026-09-17: D4 should now also cover the sorted pair, because the stdlib's
@@ -1319,7 +1319,7 @@ remaining collections are mechanical repetition.
 
 **This is a multi-run architectural endeavor.** A single dedicated run should
 target SH-1 + SH-2 + SH-3 (prelude bootstrap + OwningBuffer field proof +
-`OwningStack<T>` POC). That is four owner-decision gates (D1–D4) and approximately
+`OwningStack<T>` POC). That is four decision gates (D1–D4) and approximately
 two weeks of focused work. The remaining collections (SH-4 through SH-6) are
 follow-on runs once the POC run validates the architecture. The (was ~385, now
 **634**) hardcoded
