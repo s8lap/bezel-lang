@@ -250,6 +250,8 @@ method Rotate()
 end Rotate;                                                  // old disposed here
 ```
 
+A borrow you read from the field earlier follows the value to its new holder. It stays usable while the taker keeps the value, and the compiler rejects handing the value on, as an `owned` argument or to another domain, while the borrow is still used (spec §28.3.9). Read the field again after the `move` to get a borrow of the replacement.
+
 If you forget the replacement on a non-nullable field, you get a compile error that names the fix (`move _log with fresh`, or a `Logfile?` declaration), not a runtime surprise. There is also no "restore before exit" discipline to remember. Nothing is ever empty, so calls, `await`s and early returns after the `move` need no care.
 
 The same form works on an owned field of any object you hold, such as a parameter or a local (`move h.item with fresh`), and `return move h.item with fresh;` is fine whatever `h` is. It also works on owning-collection slots (`move buffer[i]`, spec §28.11). A nullable buffer slot takes a bare `move`, while an `OwningArray<T>` slot needs `with`, or you can use `PopAt`. As the transfer marker, `move` also consumes named bindings (`move x`; §1, §8).

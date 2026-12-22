@@ -2,7 +2,7 @@
 
 The model half is `docs/research/soundness/bzcore-l1/bzcore.py` with the switch `K5_paths` (off by default: the
 self-test and the recorded fields sweep are unchanged) and `examples/read_paths.py`, whose outputs are
-`out/read_paths_*.txt` there. `python3 -I examples/read_paths.py shapes` checks the 55 worked shapes.
+`out/read_paths_*.txt` there. `python3 -I examples/read_paths.py shapes` checks the 61 worked shapes.
 
 The probes here were compiled with the r48 prerelease (25714df8) under `--checked-disposal
 --report-trust-admissions` and run 12 times each. They use a nullable field and the bare `move a.f`, because

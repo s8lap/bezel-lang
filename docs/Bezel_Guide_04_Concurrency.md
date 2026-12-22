@@ -368,6 +368,16 @@ using var sub := App.Exiting.Subscribe(OnExit);   // handler MUST be capture-fre
 
 Handlers run on whichever domain raises — which is exactly why every subscribe position on the shared pair admits only capture-free handlers, the same admission as spawn entries. (Instance `EventSource<T>` fields are the ordinary, unsynchronized, capture-admitting kind — domain-serial per §1.)
 
+An asynchronous handler can still be suspended when its subscription ends. Ending the subscription stops later invocations and does not wait for that one, so whatever the handler captured may be gone when it resumes. Read what you need from the captures before the first `await`, and use only the handler's own locals after it (spec §28.14):
+
+```bezel
+using var sub := orders.Subscribe(async lambda(id: int) => do
+  var name := settings.Name;             // read the capture first
+  await Task.Delay(40);
+  Console.WriteLine($"{name}: {id}");    // a local of the handler
+end);
+```
+
 ---
 
 ## 9. Cancellation is cooperative

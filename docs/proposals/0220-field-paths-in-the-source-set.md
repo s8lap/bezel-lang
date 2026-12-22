@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | accepted — 2026-12-22, the field-path form with the decisions in §8; an earlier form's acceptance was withdrawn the same day (§9); awaiting graduation |
+| **Status** | accepted — staged: stage A and the report graduated v0.369 (2026-12-22, spec §28.3.9 *Field paths* and §28.3.12 clause 5); stage B waits for the tree count (§6). The field-path form with the decisions in §8; an earlier form's acceptance was withdrawn the same day (§9) |
 | **Tracking issue** | [#7434](https://github.com/s8lap/bezel-lang/issues/7434) (its option 2); related: [#7432](https://github.com/s8lap/bezel-lang/issues/7432) (the model extension this uses), [#7479](https://github.com/s8lap/bezel-lang/issues/7479) (the report entry this replaces in part), [#5923](https://github.com/s8lap/bezel-lang/issues/5923) (the replacing `move`) |
 | **Target documents** | spec §28.3.1 (K2, K4.3, K5's opening, K5.5, K5.6, K9.1), §28.3.9 (*Scope* clause 1), §28.3.12 (clause 3 and the zero-report exclusions), §28.7 (*Use after a dominating field write*), §28.8.1 (one sentence). rationale §5.31 (one paragraph). code-generation reference §4.6 and §7.2 (one entry each). Guide 01 (one sentence). proposal 0047 (T3's condition). No grammar change. |
 | **Written against** | spec v0.368, `origin/main` at `3e1645878` |
@@ -44,7 +44,7 @@ MEASURED on the r48 prerelease, with a nullable field and the bare `move a.f`: t
 4. A read of a plain (non-`owned`) field gives an unknown place, since the holder does not own the value. K2.3's bound by the holder stays.
 5. Paths go wherever sources go today: into re-borrows, captures, borrow-bearing values, frames and `ref` locations, and through joins as a union. The holder bound (K2.3) is computed as today.
 6. When an owned value moves from a path to a new place, every source that begins with the old path begins with the new place instead. The new place is a binding (`var c := move a.f`, `var d := move c`) or a field (`a.f := move c`, `node.next := move head`). For a store through a borrow `h`, the new places are those a read of `h.f` gives, the "inside" sources of `h` included. This holds with or without `with`, and through `!`, a cast, parentheses, `??`, and the arms of an `if` or `case` expression. An owned value that is never bound counts as bound to a hidden local.
-7. Where `r` has several sources, `r.f` names several places. A move out of it adds the new source beside the old ones, and a write to it adds an unknown place, because neither is certain. Neither changes the sources of `r` itself: ownership is a tree, so the value at `r.f` is not `r` and does not own `r`.
+7. Where `r` has several sources, `r.f` names several places; a place known only to be inside a cut path (item 8) is uncertain in the same way. A move out of it adds the new source beside the old ones, and a write to it adds an unknown place, because neither is certain. Neither changes the sources of `r` itself: ownership is a tree, so the value at `r.f` is not `r` and does not own `r`.
 8. Otherwise a source whose place is overwritten, disposed, reassigned or out of scope becomes an unknown place. A path longer than eight fields is somewhere inside its first eight.
 
 Everything is computed within one body, with the fixpoint K7 already requires. The bound in item 8 keeps the sets finite in a class that owns a value of its own type. More sources never remove a rejection, and the checks of §2.2 and §2.4 read the solved sets, so the result does not depend on the order of solving.
@@ -69,12 +69,12 @@ Under `--report-trust-admissions`, a transfer that is not frozen is reported whi
 
 Unseen code is the list §28.7 gives for its window, with lazy static initialization added: calls, constructors included, accessors, user-defined operators, function-value invocations, `await`, `yield return` and the disposal of another value.
 
-An owned local is exposed once unseen code can have reached its value: it was a receiver or an argument, a borrow of it was stored in a field, a collection or a closure, a call returned it, an exposed value was stored in one of its fields, or it was taken out of an exposed local or out of a place not rooted at an owned local. A new object is exposed when its constructor was given an argument that can hold a reference. An `owned` parameter is exposed from the start. Exposure passes on with a move and does not end. A borrow is reachable unless every source it has is rooted at an owned local that is not exposed.
+An owned local is exposed once unseen code can have reached its value: it, or a borrow rooted at it, was a receiver or an argument or was stored in a field, a collection or a closure, a call returned it, an exposed value was stored in one of its fields, or it was taken out of an exposed local or out of a place not rooted at an owned local. A new object is exposed when its constructor was given an argument that can hold a reference. An `owned` parameter is exposed from the start. Exposure passes on with a move and does not end. A borrow is reachable unless every source it has is rooted at an owned local that is not exposed.
 
 The check keeps a set of pairs, a borrow and an owned local that may be one object or one inside the other. A transfer is reported when a live borrow is paired with the transferred local. A pair is added in these cases:
 
 - unseen code runs: every reachable borrow with every exposed owned local, those the code returned included. An `out owned` result, an awaited value and an iterator's element count as returned.
-- `c` is moved out of a field, for each borrow `b` with a source outside that field, when a source of `b` or the root of the field is not an owned local, or `b` was reachable when unseen code ran since it was read, or `b` is somewhere inside a value that owned the field, or `b` is already paired with that field's root.
+- `c` is moved out of a field, for each borrow `b` with a source outside that field, when the root of a source of `b`, or the root of the field, is not an owned local, or `b` was reachable when unseen code ran since it was read, or `b` is somewhere inside a value that owned the field, or `b` is already paired with that field's root.
 
 A borrow is never paired with a value taken out of its own field. A pair passes to a re-borrow of the borrow, to the local a value moves to, and to the root of the field it is stored in. After a store through a borrow `h`, what follows the value also takes the pairs of `h`. The types must allow the pair: the static type of `b` can be that of the transferred value, or of something a value of that type can hold, its subclasses' fields included. Two unrelated classes cannot be one object. `Object`, an interface and a type parameter allow everything.
 
@@ -206,3 +206,10 @@ The same critic rechecked the revision. Stage B and most of the earlier findings
 - Cutting a list at the node a loop had walked to was rejected. The model had no list and now has one.
 - A store under a lock or into static storage would have published the value unseen.
 - A path cut at eight fields lost its root.
+
+A fifth critic reviewed the spec text of v0.369 and returned NOT READY: the design held, the wording did not yet say it. What changed in the rule itself:
+
+- A write or a `move` at a path of exactly eight fields treated the cut place as certain, so another borrow of the same node lost its root and raced unreported. Such a place is now uncertain (item 7), in the model too, with worked shapes at seven, eight and nine fields.
+- A callee that exchanged a value through a borrow from inside a local was covered by the model and not by §2.4's words. They now say so.
+
+The rest was wording: the spec had to say that paths only add to today's freeze, that at the two excepted positions only the holder source counts, and that a value taken out of a collection slot is reported.

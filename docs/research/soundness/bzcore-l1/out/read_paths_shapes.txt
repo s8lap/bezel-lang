@@ -44,6 +44,12 @@ OK  new a / fbrw b a / if [disp a] [fst a] / use b             FAULT | FAULT | F
 OK  new a / fbrw b a / fmove c a / disp c / use b              FAULT | FAULT | reject
 OK  new a / fbrw b a / block [fmove c a] / use b               FAULT | FAULT | reject
 OK  new a / ret h a / fmove c a / fst h / use c                ok | ok | ok
+OK  list y / fbrw h1 y / fbrw h2 h1 / fbrw h3 h2 / fbrw h4 h3 / fbrw h5 h4 / fbrw h6 h5 / fbrw h7 h6 / brw k h7 / fmove z y / list a / fstm a z / fst h7 / send a / use k RACE | reject | reject
+OK  list y / fbrw h1 y / fbrw h2 h1 / fbrw h3 h2 / fbrw h4 h3 / fbrw h5 h4 / fbrw h6 h5 / fbrw h7 h6 / brw k h7 / fmove z y / list a / fstm a z / fmove c h7 / send a / use k RACE | reject | reject
+OK  list y / fbrw h1 y / fbrw h2 h1 / fbrw h3 h2 / fbrw h4 h3 / fbrw h5 h4 / fbrw h6 h5 / fbrw h7 h6 / fbrw h8 h7 / brw k h8 / fmove z y / list a / fstm a z / fst h8 / send a / use k RACE | reject | reject
+OK  list y / fbrw h1 y / fbrw h2 h1 / fbrw h3 h2 / fbrw h4 h3 / fbrw h5 h4 / fbrw h6 h5 / fbrw h7 h6 / fbrw h8 h7 / brw k h8 / fmove z y / list a / fstm a z / fmove c h8 / send a / use k RACE | reject | reject
+OK  list y / fbrw h1 y / fbrw h2 h1 / fbrw h3 h2 / fbrw h4 h3 / fbrw h5 h4 / fbrw h6 h5 / fbrw h7 h6 / fbrw h8 h7 / fbrw h9 h8 / brw k h9 / fmove z y / list a / fstm a z / fst h9 / send a / use k RACE | reject | reject
+OK  list y / fbrw h1 y / fbrw h2 h1 / fbrw h3 h2 / fbrw h4 h3 / fbrw h5 h4 / fbrw h6 h5 / fbrw h7 h6 / fbrw h8 h7 / fbrw h9 h8 / brw k h9 / fmove z y / list a / fstm a z / fmove c h9 / send a / use k RACE | reject | reject
 OK  walk a list, cut it there, send the rest                   ok | ok | ok
 OK  the same, using the first removed node after               RACE | reject | reject
 OK  the same, using a copy of the walking borrow               ok | reject | reject

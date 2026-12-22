@@ -167,9 +167,15 @@ LOOPS = [
      [('new', 'x'), ('while', [('block', [('fmove', 'o', 'x')]), ('fbrw', 'b', 'x'), ('use', 'b')])], 'ok', 'ok', 'ok'),
 ]
 
+def depth(n, w):
+    """`k` and `h_n` borrow the node at a path of `n` fields; the list then moves under `a`, so `k` names `a` by its path only."""
+    walk = ''.join(f' / fbrw h{i + 1} ' + ('y' if i == 0 else f'h{i}') for i in range(n))
+    return f'list y{walk} / brw k h{n} / fmove z y / list a / fstm a z / {w} h{n} / send a / use k'
+DEEP = [(depth(n, w), 'RACE', 'reject', 'reject') for n in (7, 8, 9) for w in ('fst', 'fmove c')]      # the path limit is eight
+
 def shapes():
     wrong = 0
-    for text, *want in SHAPES + [(n, prog, *w) for n, prog, *w in LOOPS]:
+    for text, *want in SHAPES + DEEP + [(n, prog, *w) for n, prog, *w in LOOPS]:
         prog = parse(text) if isinstance(want[0], str) else want.pop(0)
         got = []
         for name in ('today', 'freeze', 'full'):

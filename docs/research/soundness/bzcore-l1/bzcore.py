@@ -313,7 +313,7 @@ def under(e, place): return e[0] == place[0] and e[1][:len(place[1])] == place[1
 
 def displace(places, G, dead, holder=None):
     """The value at one of `places` was disposed (dead) or otherwise left it unseen: borrows read through it lose their path."""
-    sure = len(places) == 1
+    sure = len(places) == 1 and not any(p[2] for p in places)      # a cut path is only somewhere inside its first eight
     for b in borrows(G):
         if b == holder: continue                        # a write to `x.f` does not touch `x`
         es = set()
@@ -329,7 +329,7 @@ def end_owned(x, G):
 
 def taken(c, places, G, holder=None):
     """`c` takes the value at one of `places`, a field of `holder`, which the taken value neither is nor owns. Called once `c` is declared and before the place is refilled."""
-    sure = len(places) == 1
+    sure = len(places) == 1 and not any(p[2] for p in places)      # a cut path is only somewhere inside its first eight
     if any(not is_own(p[0], G) or p[0] in G['__exp'] for p in places): G['__exp'] |= {c}
     for b in borrows(G):
         if b == holder: continue

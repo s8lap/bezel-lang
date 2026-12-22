@@ -247,10 +247,10 @@ spec	28.3.5	The announcement table	10	0	44	2	0	11	0	31	covered
 spec	28.3.6	Factory methods and sourceless returns	22	0	14	0	0	5	0	9	covered
 spec	28.3.7	Move semantics for owned locals	4	0	54	0	0	34	0	20	covered
 spec	28.3.8	Borrow lifetime rules	32	0	189	13	0	80	0	96	covered
-spec	28.3.9	The consume-site freeze	8	0	47	0	0	24	0	23	covered
+spec	28.3.9	The consume-site freeze	9	1	73	0	2	37	4	30	covered
 spec	28.3.10	Owned-local discharge requirement	1	0	50	0	0	2	0	48	covered
 spec	28.3.11	Unbound owned temporaries	9	0	86	0	0	6	0	80	covered
-spec	28.3.12	Diagnostics	2	0	0	0	0	0	0	0	UNCOVERED
+spec	28.3.12	Diagnostics	3	0	0	0	0	0	0	0	UNCOVERED
 spec	28.3.13	Choosing a disposal form (recap)	2	0	0	0	0	0	0	0	UNCOVERED
 spec	28.4	The destructor	1	1	9	0	0	2	0	7	covered
 spec	28.5	Owned fields	9	1	28	8	0	10	0	10	covered
@@ -263,7 +263,7 @@ spec	28.10	using var	8	4	88	4	1	28	0	55	covered
 spec	28.11	Collection element ownership	0	4	148	10	3	45	9	81	covered
 spec	28.12	Asynchronous disposal	1	7	81	0	1	5	2	73	covered
 spec	28.13	Shared ownership: Shared<T> and Weak<T>	2	1	11	0	0	3	0	8	covered
-spec	28.14	Scoped callback parameters: storage-bounded capture	26	11	201	2	1	100	1	97	covered
+spec	28.14	Scoped callback parameters: storage-bounded capture	26	11	203	2	1	100	1	99	covered
 spec	28.15	Borrow-bearing classes	17	0	16	0	8	0	8	0	covered
 spec	29	Iteration	0	0	0	0	0	0	0	0	n/a
 spec	29.1	The protocol	1	1	12	0	0	1	1	10	covered

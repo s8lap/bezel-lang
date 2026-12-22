@@ -1,6 +1,6 @@
 # Bezel: Revision Changelog
 
-**Companion to the Bezel Language Specification, v0.368 — December 2026**
+**Companion to the Bezel Language Specification, v0.369 — December 2026**
 
 This document is the single narrative history of the normative Bezel documents — the language specification, the standard library specification, and the design rationale. One entry per revision, oldest first. Entries are normative for migration (each records what a revision made newly rejected, newly defined, newly warned, or doc-only) but are not part of the language definition: the current rule on any point is always the latest text of the specification itself, never an old entry here.
 
@@ -16956,3 +16956,31 @@ Guide pins stay at v0.359: a caveat line is not an idiom change (spec-change pro
   Rule corpus: `s9_2_9011` keeps its expectation and its banked verdict, and drops its open question; `s9_2_9004` is reworded to the member without an initializer. New, unclassified: `s7_4_1202`–`1204`, `s9_2_0035`–`0038`, `s9_8_0053`–`0058`, `s14_2_1902`–`1905`, `s27_1_1_0009`–`0010`, `s27_5_0016`–`0017`, `s27_6_1409`–`1411`, `s28_2_0029`–`0031`, `s29_11_0036`, `s30_14_0027`, `l6_5_0022`–`0025` and `l6_10_0014`–`0015`. The coverage matrix is regenerated.
 
   Doc-example corpus: not regenerated (#1380). Spec §9.2 gains a block.
+
+### v0.369 changelog (v0.368 → v0.369)
+
+**A borrow follows a value that is moved out of its field (2026-12-22).** [Proposal 0220](proposals/0220-field-paths-in-the-source-set.md), stage A and its report. ([#7434](https://github.com/s8lap/bezel-lang/issues/7434).) Until now a borrow read from a field named only the object holding the field. After `var b := a.F; var c := move a.F with new Q();` the compiler did not see that `b` and `c` were one object, and `Domain.Spawn(W, move c); b.M();` compiled into a race.
+
+- **Field paths** (spec §28.3.9, new paragraphs; §28.3.1 K2.1, K4.3, K5.1, K5.6; §28.8.1; §30.14's list of what is not checked; Appendix C). A source is a root and the owned fields read from it, and a `move` rewrites it to the new place. A transfer of a value is frozen while a borrow of it, or of something it owns, is live. A `move` into a local and a store into an owned field stay admitted, since the borrow follows the value there. Everything frozen before stays frozen: a borrow keeps its holder as a source beside its path.
+- **The report** (spec §28.3.12 clause 5, replacing clause 3's slot-displaced entry; proposal 0210). A transfer the body cannot decide is reported under `--report-trust-admissions`: two parameters that may be one object, a getter's result, an `owned` result, a call that may have exchanged two fields, a value taken out of a collection slot. Two residuals carry no line, and §28.3.9 *Scope* clause 1 states them.
+- **Kernel.** The freeze is a derivation from K5.1 with K2.1's field-path source, not a new rule. K5.6 changes in one respect: a `move` out of a field directly into a transfer's position is one site with that transfer and is frozen, where the clause left it to trust. Body locality: local, for the freeze and for the report.
+- **Not in this revision:** the proposal's stage B, a compile error for a use of a borrow whose value is certainly disposed. It waits for a count over the tree, which needs the check in the compiler.
+- **Declined with the proposal:** naming every owned value and following the names through calls; freezing the `move` itself; exclusive access before a `move`; rejecting what is only reported.
+
+**An `async` handler that is still suspended when its subscription ends.** (#10873; spec §28.14 *Quiescence*, §28.3.12; stdlib §6.5; Guide 04 §8.) §28.14's bound covers invocations. An invocation that has begun is a pending frame, and its captures are under §30.1's obligation. A handler that may outlive its captures reads what it needs before its first `await`. The library text told the subscriber to await the raise, which a subscriber often cannot do. Declined: limiting captures to sources that outlive the event source; making the end of a subscription wait for its handlers.
+
+**Documents touched.** Spec, standard library and Guide 04 as listed. Rationale §5.31. Code-generation reference §4.6, §7.2 and its pins (v0.369). Guide 01 §7. The guides' pins are unchanged: the edits were checked against this revision, and the rest of each guide was not re-traced. Proposal 0047: T3's condition names the report and the two residuals.
+
+**Migration.**
+
+  Newly rejected: a transfer (an `owned` argument, a `return`, a `yield return`, a property setter, a collection store, a store into a field another domain may reach) of a value taken out of a field, or of a value that owns it, while a borrow read from that field is used later. Use the borrow before the transfer, or read the field again after the `move`. Some correct code is rejected with it: an `owned` argument whose callee keeps the value in the same domain; a method's result that the moved value never owned; two holders assigned together in one `if`; a second borrow of a list node whose tail is cut off after a walk.
+
+  Newly warned, under `--report-trust-admissions` only: the transfers of clause 5.
+
+  Behaviour: none. The checks change no generated code.
+
+  Spec-ahead-of-impl: #7434 (the freeze and the report; #7479's narrower entry is replaced) and #10873 (a late read through a disposed subscription's capture crashes where checked mode owes `DisposedAccessException`).
+
+  Rule corpus: no case stated the old rule. New, unclassified: `s28_3_9_0101`–`0127` and `s28_14_9988`–`9989`. The coverage matrix is regenerated.
+
+  Doc-example corpus: not regenerated (#1380). Spec §28.3.9, stdlib §6.5 and Guide 04 §8 each gain a block.
