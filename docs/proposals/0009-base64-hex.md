@@ -35,7 +35,7 @@ Decode is strict: any character outside the class's alphabet, or invalid padding
 
 ### D4 — Hex casing
 
-**Decision.** `Convert.ToHexString` produces **lowercase** hex digits (`a–f`). `FromHexString` / `TryFromHexString` accept both cases (`a–f` and `A–F`) on input.
+**Decision.** `Convert.ToHexString` produces lowercase hex digits (`a–f`). `FromHexString` / `TryFromHexString` accept both cases (`a–f` and `A–F`) on input.
 
 **Rationale.** Lowercase hex is the dominant convention in HTTP headers, JWT `kid` fingerprints, CSS color codes, and hash-digest display. Callers needing uppercase output can call `.ToUpper()` on the result; the `$"{value:X}"` IFormattable specifier (§2.18) already covers uppercase integers. Mixed-case tolerance on decode is universal convention and costs nothing.
 
@@ -173,4 +173,4 @@ No open questions block this proposal. The design is fully specified above. If a
 
 ## Rulings recorded at acceptance (2026-07-07, delegated ruling — owner review pending)
 
-There are **no open owner questions** (§4): the design is fully settled — `Base64`/`Base64Url` in `System.Text` and hex on `Convert`; three-method Encode/Decode/TryDecode pairing (Try shape (a), `out owned result: Array<byte>?`); RFC 4648 §4 vs §5 alphabets with strict decode; lowercase hex output, mixed-case decode; `IReadOnlySpan<byte>` input, `owned Array<byte>` output; streaming deferred to v2. Acceptance carries the whole design as written. Docs-editor note at landing: fold in alongside the existing §2.3 `Convert` cleanup (the duplicated-members finding).
+There are no open owner questions (§4): the design is fully settled — `Base64`/`Base64Url` in `System.Text` and hex on `Convert`; three-method Encode/Decode/TryDecode pairing (Try shape (a), `out owned result: Array<byte>?`); RFC 4648 §4 vs §5 alphabets with strict decode; lowercase hex output, mixed-case decode; `IReadOnlySpan<byte>` input, `owned Array<byte>` output; streaming deferred to v2. Acceptance carries the whole design as written. Docs-editor note at landing: fold in alongside the existing §2.3 `Convert` cleanup (the duplicated-members finding).

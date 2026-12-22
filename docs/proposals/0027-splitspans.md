@@ -28,15 +28,15 @@ Zero-allocation string tokenization for hot paths where materializing a `string[
 
 Two cursor shapes were weighed:
 
-**Option A: cursor emitting `ReadOnlyStringSpan`** — `Current` returns a `ReadOnlyStringSpan` directly. The cursor would be a class holding the source `string` plus a current-token span. `ReadOnlyStringSpan` is described as a borrow-bearing record in stdlib §3.3; a cursor class returning it from `Current` would propagate the borrow, making the cursor itself borrow-bearing in effect. Storing such a cursor in a collection, returning it from a method, or composing it with other APIs would require the borrow-lifetime rules to flow through the cursor — the same coupling that blocks `IEnumerable<ReadOnlyStringSpan>`, just delayed one layer.
+Option A: cursor emitting `ReadOnlyStringSpan` — `Current` returns a `ReadOnlyStringSpan` directly. The cursor would be a class holding the source `string` plus a current-token span. `ReadOnlyStringSpan` is described as a borrow-bearing record in stdlib §3.3; a cursor class returning it from `Current` would propagate the borrow, making the cursor itself borrow-bearing in effect. Storing such a cursor in a collection, returning it from a method, or composing it with other APIs would require the borrow-lifetime rules to flow through the cursor — the same coupling that blocks `IEnumerable<ReadOnlyStringSpan>`, just delayed one layer.
 
-**Option B: cursor emitting `Range<int>`** — `Current` returns a `Range<int>` (a compiler-intrinsic value record, start inclusive and end exclusive, with no borrow coupling whatsoever). The caller converts to a `ReadOnlyStringSpan` on demand via the existing `string.AsSpan(r: Range<int>): ReadOnlyStringSpan` (stdlib §9.6). The cursor itself holds only a `string` reference (runtime-managed, unbounded lifetime per spec §9.7) and primitive position state; it is **not** borrow-bearing under the strict §9.7 definition.
+Option B: cursor emitting `Range<int>` — `Current` returns a `Range<int>` (a compiler-intrinsic value record, start inclusive and end exclusive, with no borrow coupling whatsoever). The caller converts to a `ReadOnlyStringSpan` on demand via the existing `string.AsSpan(r: Range<int>): ReadOnlyStringSpan` (stdlib §9.6). The cursor itself holds only a `string` reference (runtime-managed, unbounded lifetime per spec §9.7) and primitive position state; it is not borrow-bearing under the strict §9.7 definition.
 
 **Decision: Option B.** The Range-emitting form decouples cursor lifetime from span lifetime entirely. The cursor can be stored, passed across method boundaries, and used as a value without borrow restrictions. The span is constructed only when the caller asks for it, and its lifetime is governed by the enclosing scope, not by the cursor's state.
 
 ### D2 — Cursor type: class, not record
 
-Iteration state (current scan position, separator, exhaustion flag) must be mutated on each `MoveNext()` call. Records in Bezel are value types; for a mutable cursor the natural home is a **class**. The class holds the source `string` and integer scan state. `Dispose()` clears the string reference (a no-op in terms of resource release, since strings are runtime-managed; included for consistency with the class-disposal contract).
+Iteration state (current scan position, separator, exhaustion flag) must be mutated on each `MoveNext()` call. Records in Bezel are value types; for a mutable cursor the natural home is a class. The class holds the source `string` and integer scan state. `Dispose()` clears the string reference (a no-op in terms of resource release, since strings are runtime-managed; included for consistency with the class-disposal contract).
 
 ### D3 — Separator forms
 
@@ -56,7 +56,7 @@ Include empty tokens (consecutive separators yield a `Range<int>` where `Start =
 
 ### D5 — Relationship to `string.Split`
 
-`SplitSpans` is the **allocation-free complement** of `string.Split`, not a replacement. `Split` returns `owned Array<string>` — fully materialized, each token a separate heap string — and is the right choice when individual tokens need to be stored, passed, or compared against non-literal strings. `SplitSpans` allocates only the `StringSplitCursor` object; each `ReadOnlyStringSpan` from `AsSpan(range)` is a stack-allocated value record pointing into the source string. Use `SplitSpans` in hot tokenization loops (HTTP header parsing, CSV ingestion, log line splitting) and `Split` everywhere else.
+`SplitSpans` is the allocation-free complement of `string.Split`, not a replacement. `Split` returns `owned Array<string>` — fully materialized, each token a separate heap string — and is the right choice when individual tokens need to be stored, passed, or compared against non-literal strings. `SplitSpans` allocates only the `StringSplitCursor` object; each `ReadOnlyStringSpan` from `AsSpan(range)` is a stack-allocated value record pointing into the source string. Use `SplitSpans` in hot tokenization loops (HTTP header parsing, CSV ingestion, log line splitting) and `Split` everywhere else.
 
 ---
 
@@ -100,7 +100,7 @@ while cursor.MoveNext() do
 end;
 ```
 
-**`Range<int>.IsEmpty`** is the idiomatic test for a zero-length token: `range.IsEmpty` is `true` when `Start = End` (spec §16.3, stdlib §9.8).
+`Range<int>.IsEmpty` is the idiomatic test for a zero-length token: `range.IsEmpty` is `true` when `Start = End` (spec §16.3, stdlib §9.8).
 
 ---
 
@@ -128,7 +128,7 @@ No open owner questions; promoted as-is. The design is fully settled and spec-ve
 
 ## 4. Declined alternatives
 
-- **`IEnumerable<ReadOnlyStringSpan>`** — blocked by spec §29.2: an enumerator class cannot safely hold a span borrow across its unbounded lifetime; see §1 above.
-- **`ReadOnlyStringSpan`-emitting cursor** — rejected in favor of the Range form; see D1.  The span form would propagate borrow-bearing character through the cursor, reintroducing the lifetime coupling that §29.2 is designed to prevent.
-- **Value-record cursor with functional `MoveNext`** — a record cursor returning `(bool, StringSplitCursor)` from `MoveNext` would be allocation-free but requires the loop pattern `var (ok, cursor) := cursor.MoveNext()`, which is less idiomatic than `while cursor.MoveNext() do`. The class form matches the `IEnumerator<T>` usage pattern that Bezel programmers already know.
-- **Compiler `for`-loop desugaring for `StringSplitCursor`** — would need a spec amendment; deferred as a possible ergonomic follow-on once the API stabilizes.
+- `IEnumerable<ReadOnlyStringSpan>` — blocked by spec §29.2: an enumerator class cannot safely hold a span borrow across its unbounded lifetime; see §1 above.
+- `ReadOnlyStringSpan`-emitting cursor — rejected in favor of the Range form; see D1.  The span form would propagate borrow-bearing character through the cursor, reintroducing the lifetime coupling that §29.2 is designed to prevent.
+- Value-record cursor with functional `MoveNext` — a record cursor returning `(bool, StringSplitCursor)` from `MoveNext` would be allocation-free but requires the loop pattern `var (ok, cursor) := cursor.MoveNext()`, which is less idiomatic than `while cursor.MoveNext() do`. The class form matches the `IEnumerator<T>` usage pattern that Bezel programmers already know.
+- Compiler `for`-loop desugaring for `StringSplitCursor` — would need a spec amendment; deferred as a possible ergonomic follow-on once the API stabilizes.

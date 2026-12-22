@@ -4,9 +4,9 @@
 
 ## What it asks
 
-Every cell asks one question: **can a value of a given kind reach a given position, and if it does, can a borrow it carries outlive its source?** There are 9 kinds of value (rows) and 13 positions (columns). A cell counts as *decided* only when current normative text (spec plus stdlib) settles both the verdict and the bound on the borrow, **and** the auditor could not write a program that escapes. Otherwise the cell is *missing*, *conflict* or *ambiguous*, comes with a counterexample, and is filed as an issue.
+Every cell asks one question: can a value of a given kind reach a given position, and if it does, can a borrow it carries outlive its source? There are 9 kinds of value (rows) and 13 positions (columns). A cell counts as *decided* only when current normative text (spec plus stdlib) settles both the verdict and the bound on the borrow, and the auditor could not write a program that escapes. Otherwise the cell is *missing*, *conflict* or *ambiguous*, comes with a counterexample, and is filed as an issue.
 
-Some escapes are specific routes inside a cell (a stdlib copy member, a span over a field slot, and so on). Each of those is tracked as a separate *route cell* next to the 117 base cells.
+Some escapes are specific routes inside a cell (a stdlib copy member, a span over a field slot, and so on). Each of those is tracked as a separate route cell next to the 117 base cells.
 
 ## Runs
 
@@ -49,31 +49,31 @@ Then merge the lanes' output into a new `runs/v0.NNN.json` with `prev_status`, f
 
 ## Rows (value kinds)
 
-- **R1**: owned class/interface value (named owned binding, `owned` param, fresh producer)
-- **R2**: borrowed class/interface reference (plain param, borrow local, field read, element read, `this`)
-- **R3**: borrow-bearing record (record with a class/interface/borrow-bearing component)
-- **R4**: borrow-bearing (non-owning) inline array `[N]C`, `[N]Pair`
-- **R5**: choice that holds borrows
-- **R6**: span: `Span<T>`, `ReadOnlySpan<T>`, `IReadOnlySpan<TElement>` values (and string spans)
-- **R7**: capture-bearing function value (lambda/closure/bound method reference with a non-empty source set)
-- **R8**: bare type parameter value `T` in a generic body (substitution unknown)
-- **R9**: control: runtime-managed (`string`, `Type`, boxed primitive) — expected "no borrow, unrestricted"
+- R1: owned class/interface value (named owned binding, `owned` param, fresh producer)
+- R2: borrowed class/interface reference (plain param, borrow local, field read, element read, `this`)
+- R3: borrow-bearing record (record with a class/interface/borrow-bearing component)
+- R4: borrow-bearing (non-owning) inline array `[N]C`, `[N]Pair`
+- R5: choice that holds borrows
+- R6: span: `Span<T>`, `ReadOnlySpan<T>`, `IReadOnlySpan<TElement>` values (and string spans)
+- R7: capture-bearing function value (lambda/closure/bound method reference with a non-empty source set)
+- R8: bare type parameter value `T` in a generic body (substitution unknown)
+- R9: control: runtime-managed (`string`, `Type`, boxed primitive) — expected "no borrow, unrestricted"
 
 ## Columns (positions)
 
-- **C1**: instance field store (class), incl. property/indexer setter backing store, `this`-rooted
-- **C2**: static field / static property store
-- **C3**: collection slot store (Add/indexer set/collection literal element/GetOrAdd) — borrowing and owning collections
-- **C4**: implicit/explicit conversion to `Object` or an interface (boxing), incl. as argument, local, `as`, upcast
-- **C5**: `ref`/`out` argument location (callee writes into caller's location)
-- **C6**: return from a method / getter / lambda (incl. expression body), and bare-T returns
-- **C7**: closure capture (lambda/local function captures it; then the closure flows elsewhere)
-- **C8**: type-argument substitution: value stored at a generic `T` position (generic field, `Box<T>`, generic method param)
-- **C9**: async frame: live across `await`, async method parameter, `Task<T>` result
-- **C10**: iterator frame: live across `yield return`, iterator parameter, yielded value
-- **C11**: pattern / `as` / `is` binding, and choice-payload / record-component construction (aggregation into a value)
-- **C12**: cross-domain: `Domain.Spawn` argument/result, `Channel<T>` element, `Locked<T>` interior (sendability)
-- **C13**: `scoped` parameter / call-bounded storage (`scoped` field, §28.14)
+- C1: instance field store (class), incl. property/indexer setter backing store, `this`-rooted
+- C2: static field / static property store
+- C3: collection slot store (Add/indexer set/collection literal element/GetOrAdd) — borrowing and owning collections
+- C4: implicit/explicit conversion to `Object` or an interface (boxing), incl. as argument, local, `as`, upcast
+- C5: `ref`/`out` argument location (callee writes into caller's location)
+- C6: return from a method / getter / lambda (incl. expression body), and bare-T returns
+- C7: closure capture (lambda/local function captures it; then the closure flows elsewhere)
+- C8: type-argument substitution: value stored at a generic `T` position (generic field, `Box<T>`, generic method param)
+- C9: async frame: live across `await`, async method parameter, `Task<T>` result
+- C10: iterator frame: live across `yield return`, iterator parameter, yielded value
+- C11: pattern / `as` / `is` binding, and choice-payload / record-component construction (aggregation into a value)
+- C12: cross-domain: `Domain.Spawn` argument/result, `Channel<T>` element, `Locked<T>` interior (sendability)
+- C13: `scoped` parameter / call-bounded storage (`scoped` field, §28.14)
 
 ## Cell contract (one JSON object per cell)
 
@@ -86,11 +86,11 @@ Then merge the lanes' output into a new `runs/v0.NNN.json` with `prev_status`, f
                    two readings; else empty"}
 ```
 
-- **decided**: exactly one rule (or a consistent set) decides the verdict AND the borrow's lifetime bound.
-- **missing**: no text decides whether the value may reach the position, or reaches it with no stated bound.
-- **conflict**: two passages give different verdicts.
-- **ambiguous**: one passage, two defensible readings with different verdicts.
-- **n/a**: the kind cannot reach the position by construction (cite why).
+- decided: exactly one rule (or a consistent set) decides the verdict AND the borrow's lifetime bound.
+- missing: no text decides whether the value may reach the position, or reaches it with no stated bound.
+- conflict: two passages give different verdicts.
+- ambiguous: one passage, two defensible readings with different verdicts.
+- n/a: the kind cannot reach the position by construction (cite why).
 
 Quote verbatim (grep to confirm). Re-locate every citation; never cite from memory. Check Appendix C rows, the kernel
 (K-rules, axioms), DECLINED.md (a declined alternative tells you the intended verdict), and the v0.316–v0.330 changelog

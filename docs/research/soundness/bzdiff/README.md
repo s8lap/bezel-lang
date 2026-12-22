@@ -52,7 +52,7 @@ gaps switched off.
 
 **Level 2.** For every path the model enumerates (`run_all`), the checked build is run with the
 path's choice vector as its argument; the `N:`/`D:`/`U:` lines are the trace (allocation, first
-disposal, member access) and are compared **in order** with the model's `new`/`disp`/`use`
+disposal, member access) and are compared in order with the model's `new`/`disp`/`use`
 events. Outcomes: `ok` (prints `END`, exit 0), `FAULT` (`DisposedAccessException`, exit 70),
 `uncaught` (the thrown `R` reaches `Main`, exit 70), `RACE` (a `U:` of an object the model's
 path sent to the foreign sink), `crash(sigN)`. On a model `FAULT` the model trace must be a prefix

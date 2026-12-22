@@ -49,7 +49,7 @@ public record EventRecord(
 
 Adding five write-tokens and five read-tokens to the vocabulary interfaces would let each concrete format choose its own binary encoding — `BinarySerializer.WriteGuid` could write 16 raw bytes instead of a 36-character string.
 
-**Declined.** §2.14 states: "[a] type that serializes itself against `ISerializer` is automatically serializable to every format, present and future, without change" — this property depends on a narrow, stable interface. Adding tokens is a **breaking change** to all `ISerializer`/`IDeserializer` implementations. The binary compactness rationale is noted explicitly in the gap-review brief for item #4: "binary compactness deferred — the binary format is already version-local." A format-internal fast path (the concrete `BinarySerializer` detects it is receiving a string that is a Guid/DateTime encoding and writes a compact representation) requires no interface change. That optimization is out of scope for v1 and does not require new tokens.
+**Declined.** §2.14 states: "[a] type that serializes itself against `ISerializer` is automatically serializable to every format, present and future, without change" — this property depends on a narrow, stable interface. Adding tokens is a breaking change to all `ISerializer`/`IDeserializer` implementations. The binary compactness rationale is noted explicitly in the gap-review brief for item #4: "binary compactness deferred — the binary format is already version-local." A format-internal fast path (the concrete `BinarySerializer` detects it is receiving a string that is a Guid/DateTime encoding and writes a compact representation) requires no interface change. That optimization is out of scope for v1 and does not require new tokens.
 
 ### Decision
 
@@ -65,8 +65,8 @@ All five conformances route through `WriteString`/`ReadString`. The format is pi
 
 `Guid.ToString()` is documented as "canonical form" (§2.6); §2.18 specifies: "no-format = `D`" — the hyphenated lowercase form `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`, 36 characters. Round-trip via `Guid.Parse(s)` (§2.6).
 
-- **Text and binary v1:** `D` format. Example: `"550e8400-e29b-41d4-a716-446655440000"`.
-- **Serialization sketch (compiler-generated):**
+- Text and binary v1: `D` format. Example: `"550e8400-e29b-41d4-a716-446655440000"`.
+- Serialization sketch (compiler-generated):
   ```bezel
   // Serialize:
   s.WriteString(this.ToString());          // ToString() = "D" format (§2.6, §2.18)
@@ -78,11 +78,11 @@ All five conformances route through `WriteString`/`ReadString`. The format is pi
 
 §2.5 declares `DateTime` as a civil-time record with a `Kind: DateTimeKind` annotation (`Unspecified`, `Utc`, `Local`) — "CompareTo = tick order, Kind not normalized, matching .NET." It is not a fixed-point instant. `DateTime.ToString()` produces `yyyy-MM-ddTHH:mm:ss` (§2.5, §2.18 "no-format `ToString()` is ISO 8601") — this drops `Millisecond`.
 
-**Wire format decision (RESOLVED, owner-accepted 2026-07-04): the conditional `Z` suffix.** Write `"yyyy-MM-ddTHH:mm:ss.fffZ"` when `Kind == DateTimeKind.Utc`, and `"yyyy-MM-ddTHH:mm:ss.fff"` (no suffix) when `Kind` is `Unspecified` or `Local`. Both forms preserve the finest constructor-accepted granularity (`millisecond: int`, §2.5). The parse side is a **strict two-case grammar**: a 24-character string ending in `Z` → `Kind.Utc`; a 23-character string with no suffix → `Kind.Unspecified`; any other form (e.g. an explicit `+00:00`/`+05:30` offset from a foreign producer) raises `FormatException`, propagated as `SerializationException`. No offset forms are ever written, so none need to be parsed. This preserves **exact** round-trip for `Kind.Utc` — the wire-protocol case (`DateTime.UtcNow` carries `Kind.Utc`, and under a bare-only format `dt.Kind == DateTimeKind.Utc` would silently become `false` after a round-trip). Full time-zone-*offset* round-trip (a `Kind.Local` machine offset, or a foreign `±HH:mm`) still requires `DateTimeOffset` (gap-review item #10, deferred); this proposal does **not** block on it.
+**Wire format decision (RESOLVED, owner-accepted 2026-07-04): the conditional `Z` suffix.** Write `"yyyy-MM-ddTHH:mm:ss.fffZ"` when `Kind == DateTimeKind.Utc`, and `"yyyy-MM-ddTHH:mm:ss.fff"` (no suffix) when `Kind` is `Unspecified` or `Local`. Both forms preserve the finest constructor-accepted granularity (`millisecond: int`, §2.5). The parse side is a strict two-case grammar: a 24-character string ending in `Z` → `Kind.Utc`; a 23-character string with no suffix → `Kind.Unspecified`; any other form (e.g. an explicit `+00:00`/`+05:30` offset from a foreign producer) raises `FormatException`, propagated as `SerializationException`. No offset forms are ever written, so none need to be parsed. This preserves exact round-trip for `Kind.Utc` — the wire-protocol case (`DateTime.UtcNow` carries `Kind.Utc`, and under a bare-only format `dt.Kind == DateTimeKind.Utc` would silently become `false` after a round-trip). Full time-zone-offset round-trip (a `Kind.Local` machine offset, or a foreign `±HH:mm`) still requires `DateTimeOffset` (gap-review item #10, deferred); this proposal does not block on it.
 
-- **Text and binary v1:** `yyyy-MM-ddTHH:mm:ss.fff` with a trailing `Z` iff `Kind.Utc`. Examples: `"2024-03-15T14:30:00.000Z"` (Utc), `"2024-03-15T14:30:00.000"` (Unspecified/Local).
-- **v1 limitation:** `Kind.Utc` round-trips **exactly** (via the `Z` suffix); `Kind.Unspecified` round-trips exactly (no suffix, no information to lose). `Kind.Local` round-trips as `Kind.Unspecified` — the one, honest, documented loss: a local offset has no encodable representation in Bezel (no tzdata or culture machinery, §2.18), so civil-time-with-no-marker is the correct wire form (exactly as Java's `LocalDateTime`). Applications needing a machine-local offset preserved should use `DateTimeOffset` (pending).
-- **Serialization sketch:**
+- Text and binary v1: `yyyy-MM-ddTHH:mm:ss.fff` with a trailing `Z` iff `Kind.Utc`. Examples: `"2024-03-15T14:30:00.000Z"` (Utc), `"2024-03-15T14:30:00.000"` (Unspecified/Local).
+- v1 limitation: `Kind.Utc` round-trips exactly (via the `Z` suffix); `Kind.Unspecified` round-trips exactly (no suffix, no information to lose). `Kind.Local` round-trips as `Kind.Unspecified` — the one, honest, documented loss: a local offset has no encodable representation in Bezel (no tzdata or culture machinery, §2.18), so civil-time-with-no-marker is the correct wire form (exactly as Java's `LocalDateTime`). Applications needing a machine-local offset preserved should use `DateTimeOffset` (pending).
+- Serialization sketch:
   ```bezel
   // Serialize: Z iff Kind.Utc, bare otherwise.
   s.WriteString(this.Kind == DateTimeKind.Utc
@@ -100,9 +100,9 @@ All five conformances route through `WriteString`/`ReadString`. The format is pi
 
 **Prerequisite addition to §2.5:** `TimeSpan` currently lacks `ToString()`, `ToString(format: string)`, `Parse`, and `TryParse` in the stdlib surface, though §2.18 specifies its format behavior. These are a gap parallel to `DateTime`'s surface and are required for the conformance's `Deserialize`. This proposal adds them as part of the §2.5 delta (see below).
 
-- **Text and binary v1:** `c` format. Example: `"1.02:03:04.5678900"` (1 day 2h 3m 4.567890s).
-- **Tick-count alternative (declined):** routing through `WriteInt(this.Ticks)` avoids needing `TimeSpan.Parse`, but changes the token type from string to int, encodes no semantic tag distinguishing this integer from a count of anything else, and produces a non-human-readable JSON number. The `c` format via `WriteString` is unambiguously self-describing.
-- **Serialization sketch:**
+- Text and binary v1: `c` format. Example: `"1.02:03:04.5678900"` (1 day 2h 3m 4.567890s).
+- Tick-count alternative (declined): routing through `WriteInt(this.Ticks)` avoids needing `TimeSpan.Parse`, but changes the token type from string to int, encodes no semantic tag distinguishing this integer from a count of anything else, and produces a non-human-readable JSON number. The `c` format via `WriteString` is unambiguously self-describing.
+- Serialization sketch:
   ```bezel
   s.WriteString(this.ToString());          // c format by default (§2.18)
   return TimeSpan.Parse(d.ReadString());   // parses c-format; FormatException → SerializationException
@@ -112,8 +112,8 @@ All five conformances route through `WriteString`/`ReadString`. The format is pi
 
 `DateOnly.ToString()` = `"yyyy-MM-dd"` (§2.5). The constructor takes `(year, month, day)` with no sub-day components — round-trip exact.
 
-- **Text and binary v1:** `"yyyy-MM-dd"`. Example: `"2024-03-15"`.
-- **Serialization sketch:**
+- Text and binary v1: `"yyyy-MM-dd"`. Example: `"2024-03-15"`.
+- Serialization sketch:
   ```bezel
   s.WriteString(this.ToString());
   return DateOnly.Parse(d.ReadString());
@@ -123,8 +123,8 @@ All five conformances route through `WriteString`/`ReadString`. The format is pi
 
 `TimeOnly.ToString()` = `"HH:mm:ss"` (§2.5). The constructor accepts `millisecond: int` (§2.5) — the no-arg form drops it. Use `"HH:mm:ss.fff"` (§2.18 includes `fff` for `TimeOnly`) for round-trip fidelity to millisecond precision.
 
-- **Text and binary v1:** `"HH:mm:ss.fff"`. Example: `"14:30:00.500"`.
-- **Serialization sketch:**
+- Text and binary v1: `"HH:mm:ss.fff"`. Example: `"14:30:00.500"`.
+- Serialization sketch:
   ```bezel
   s.WriteString(this.ToString("HH:mm:ss.fff"));
   return TimeOnly.Parse(d.ReadString());
@@ -236,8 +236,8 @@ end IDeserializer;
 
 ## Open questions (owner ruling required before landing)
 
-1. **`DateTime.Kind` loss in v1 — RESOLVED (owner, 2026-07-04).** Do **not** sequence after gap-review item #10 (`DateTimeOffset`). The **conditional `Z` suffix** (Design Q1) preserves round-trip fidelity for the `Kind.Utc` case — which *is* the wire-protocol case — so the most common UTC-instant path is exact today. `Kind.Local`'s loss to `Kind.Unspecified` is the one honest, documented residue (no encodable offset without tzdata); offset-bearing foreign strings stay rejected and belong to `DateTimeOffset`'s future conformance. Blocking on #10 would deny synthesis to every DateTime-bearing record — disproportionate to the residual loss.
-2. **`WriteBytes` interface breakage / vocabulary freeze — RESOLVED (owner, 2026-07-04).** `WriteBytes` completes the primitive-kind vocabulary — scalars, strings, bytes, structure — and with it the token set is treated as **frozen**: any future token addition is a **breaking, rationale-recorded major event**, not a routine extension. This gives implementations a stable target (the §2.14 "serialize once, serialize to every format" guarantee depends on exactly this stability). The current breakage is manageable (no external users; the stdlib's own four serializers/deserializers are all extended here).
+1. `DateTime.Kind` loss in v1 — RESOLVED (owner, 2026-07-04). Do not sequence after gap-review item #10 (`DateTimeOffset`). The conditional `Z` suffix (Design Q1) preserves round-trip fidelity for the `Kind.Utc` case — which is the wire-protocol case — so the most common UTC-instant path is exact today. `Kind.Local`'s loss to `Kind.Unspecified` is the one honest, documented residue (no encodable offset without tzdata); offset-bearing foreign strings stay rejected and belong to `DateTimeOffset`'s future conformance. Blocking on #10 would deny synthesis to every DateTime-bearing record — disproportionate to the residual loss.
+2. `WriteBytes` interface breakage / vocabulary freeze — RESOLVED (owner, 2026-07-04). `WriteBytes` completes the primitive-kind vocabulary — scalars, strings, bytes, structure — and with it the token set is treated as frozen: any future token addition is a breaking, rationale-recorded major event, not a routine extension. This gives implementations a stable target (the §2.14 "serialize once, serialize to every format" guarantee depends on exactly this stability). The current breakage is manageable (no external users; the stdlib's own four serializers/deserializers are all extended here).
 
 ---
 
@@ -247,5 +247,5 @@ end IDeserializer;
 |---|---|
 | New tokens `WriteGuid` / `WriteDateTime` / ... per type | Breaking change to `ISerializer`; binary compactness is version-local (gap-review #4 brief); format-internal fast-path optimization does not require new tokens |
 | `TimeSpan` as raw tick count via `WriteInt` | Changes token type from string to int; no semantic tag in the stream; JSON output is a bare number with no self-describing shape |
-| ~~`DateTime` UTC offset (`yyyy-MM-ddTHH:mm:ssZ` for `Kind.Utc`)~~ **— RE-ADOPTED as the conditional `Z` suffix, 2026-07-04** | Originally declined as "partial UTC annotation inconsistent for `Kind.Local`/`Kind.Unspecified`." **That reasoning is reversed:** the three `Kind` values are *not* semantically identical, so applying `Z` only to `Utc` is **precision, not inconsistency** — `Utc` has a globally encodable meaning; `Local`/`Unspecified` have no encodable offset in Bezel (no tzdata or culture machinery, §2.18). Encoding what you know and not what you don't is principled (matches JSON.NET, and Java's `Instant`-vs-`LocalDateTime` split). Re-adopted as the wire format (Design Q1 above). Offset-bearing foreign strings (`±HH:mm`) stay rejected — they belong to `DateTimeOffset`'s future conformance (gap #10), whose zero-offset form must be `+00:00`, never bare `Z`, so the two types' wire grammars never overlap. |
+| ~~`DateTime` UTC offset (`yyyy-MM-ddTHH:mm:ssZ` for `Kind.Utc`)~~ — RE-ADOPTED as the conditional `Z` suffix, 2026-07-04 | Originally declined as "partial UTC annotation inconsistent for `Kind.Local`/`Kind.Unspecified`." That reasoning is reversed: the three `Kind` values are not semantically identical, so applying `Z` only to `Utc` is precision, not inconsistency — `Utc` has a globally encodable meaning; `Local`/`Unspecified` have no encodable offset in Bezel (no tzdata or culture machinery, §2.18). Encoding what you know and not what you don't is principled (matches JSON.NET, and Java's `Instant`-vs-`LocalDateTime` split). Re-adopted as the wire format (Design Q1 above). Offset-bearing foreign strings (`±HH:mm`) stay rejected — they belong to `DateTimeOffset`'s future conformance (gap #10), whose zero-offset form must be `+00:00`, never bare `Z`, so the two types' wire grammars never overlap. |
 | `TimeOnly` using no-arg `ToString()` (`HH:mm:ss`) | Drops `Millisecond`; two `TimeOnly` values differing only in milliseconds serialize identically — not round-trip exact |

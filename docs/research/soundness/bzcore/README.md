@@ -1,10 +1,10 @@
 # bzcore — a toy executable model of the ownership kernel (research prototype)
 
 A ~450-line Python rendering of proposal 0047's Layer-1 calculus, limited to class-typed
-**locals**: the K1 states, the K3 consumes with their post-states (K3.3 `send`, K3.4 `move`,
+locals: the K1 states, the K3 consumes with their post-states (K3.3 `send`, K3.4 `move`,
 K3.9 `disp`, K3.11 drop-on-overwrite), K4.2 site-announced kills, K5's freeze over a backward
 liveness pass (K5.1–K5.3, K5.5), K7's join, K3.14 affine scope-end disposal, §28.2's
-use-after-dispose warning and K4.1's flagged heap. **Not modelled:** fields (K9), frames (K6),
+use-after-dispose warning and K4.1's flagged heap. Not modelled: fields (K9), frames (K6),
 full-expression temporaries (K8), exceptions (K3.15), `using var` (A5), collections, generics.
 It is not a reference model and it proves nothing; it shows the shape of three tools the report
 recommends, on real numbers.
@@ -25,15 +25,15 @@ Outputs of the runs recorded for the report are in `out/`.
 
 For every accepted program and every branch path:
 
-- **T1 exactly-once disposal** — every allocation that stays in this domain has exactly one
+- T1 exactly-once disposal — every allocation that stays in this domain has exactly one
   `disp` event; none is disposed and then sent; the scope-end machinery never re-disposes.
-- **T2 no silent use-after-kill** — a read through any alias of a disposed object takes the
+- T2 no silent use-after-kill — a read through any alias of a disposed object takes the
   checked-mode `FAULT` (K4.1); a read of a moved binding never executes (`STUCK` is a defect).
-- **T3 isolation (the one-sink form)** — `send x` moves the object to another domain where no
+- T3 isolation (the one-sink form) — `send x` moves the object to another domain where no
   flag is ever set (K4.3's domain clause); any later read through a surviving borrow is a
   `RACE`. This is the v0.180 counterexample's shape (rationale §5.1).
 
-Scope-end disposal is driven by the **static** classification the checker computed, as a
+Scope-end disposal is driven by the static classification the checker computed, as a
 compiler's emission would be, with the per-path runtime tag consulted only for
 *maybe-consumed*. That is what lets a join mutation show its leak.
 
@@ -42,17 +42,17 @@ compiler's emission would be, with the per-path runtime tag consulted only for
 | mutation | verdicts changed | newly accepted / unsound | witness |
 |---|---|---|---|
 | K5.1 deleted (transfers unfrozen) | 78 | 78 / 36 | `new a; brw b a; send a; use b` → RACE |
-| K5.2 deleted (drop-on-overwrite unfrozen) | 72 | 72 / **0** | every new acceptance is flag-backstopped |
+| K5.2 deleted (drop-on-overwrite unfrozen) | 72 | 72 / 0 | every new acceptance is flag-backstopped |
 | K5.3 flipped (Dispose() frozen too) | 60 | 0 / 0 (60 newly rejected) | pure over-rejection |
 | K7.3 weakened (owned ⊓ borrowed → borrowed) | 144 | 144 / 144 | `new a; decl b; if {asg b} else {asgb b a}` → leak |
 | K7.4 weakened (owned ⊓ moved → owned) | 3,303 | 3,303 / 2,499 (5,139 unsound overall) | `new a; if {} else {disp a}; send a` |
 | K1.3 deleted (moved-from readable) | 7,857 | 7,857 / 7,260 | `decl a; use a` → STUCK |
-| K3.13 flipped (unmarked read consumes) | 2,646 | 1,008 / **0** | a different language, equally sound |
+| K3.13 flipped (unmarked read consumes) | 2,646 | 1,008 / 0 | a different language, equally sound |
 | scope end ignores the explicitly-disposed post-state | 0 | 0 / 0, but 1,521 accepted programs double-dispose | machine-side defect, invisible to verdicts |
 | §28.2 warning dropped | 0 | 0 / 0 | 450 → 177 warned programs |
 
 Two readings matter for the report. First, the harness separates the clauses that carry
-*soundness* (K5.1, K7.3, K7.4, K1.3) from those that carry *ergonomics or readability*
+soundness (K5.1, K7.3, K7.4, K1.3) from those that carry ergonomics or readability
 (K5.2, K5.3, K3.13): deleting K5.2 admits 72 more programs and every one of them is
 backstopped by the disposed flag, exactly as K5.2's own text says ("the flag it does set is
 irrelevant once (i) fails" — a reader's-notice rule). Second, a machine-side rule (the

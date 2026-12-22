@@ -37,13 +37,13 @@ end IPostingRule;
 
 **Constants split by kind.** A class-level `const` and a compile-time `const` local are PascalCase — `const MaxUsers := 1000;` is spec §21.1's own example. A runtime `const` local (§21.1) is an ordinary local that happens not to be reassignable, and takes camelCase: `const openingBalance := account.Balance;`, matching §21.1's `const n := items.Count + 1;`.
 
-**The three access forms have three names** — the throwing form plain (`Parse`), and the two non-throwing forms `XOrNull` (`ParseOrNull`) and `TryX` (`TryParse`) — and stdlib §1 defines what each name promises (taught in [Guide 2](Bezel_Guide_02_Errors_and_Nullability.md) §2). An operation whose `bool` result reports a declined attempt takes the `Try` name as well — `TryAdd`, and `TryPost` below (stdlib §1's bool-only Try shape) — so a reader sees that `false` is an expected outcome to branch on, not an error code. Invent no fourth spelling — `GetSafe`, `MaybeGet`, `Get2` say nothing the form names do not. (Some stdlib members are non-throwing forms under a plain name where no throwing form exists — `Environment.Get(name): string?`, stdlib §2.4, and the collections' `Remove(item): bool` — so read the signature there.) Domain methods borrow the same vocabulary: the tour's store is `Find`/`Add`/`Update`/`Remove`, verbs a reader already knows from the collections.
+The three access forms have three names — the throwing form plain (`Parse`), and the two non-throwing forms `XOrNull` (`ParseOrNull`) and `TryX` (`TryParse`) — and stdlib §1 defines what each name promises (taught in [Guide 2](Bezel_Guide_02_Errors_and_Nullability.md) §2). An operation whose `bool` result reports a declined attempt takes the `Try` name as well — `TryAdd`, and `TryPost` below (stdlib §1's bool-only Try shape) — so a reader sees that `false` is an expected outcome to branch on, not an error code. Invent no fourth spelling — `GetSafe`, `MaybeGet`, `Get2` say nothing the form names do not. (Some stdlib members are non-throwing forms under a plain name where no throwing form exists — `Environment.Get(name): string?`, stdlib §2.4, and the collections' `Remove(item): bool` — so read the signature there.) Domain methods borrow the same vocabulary: the tour's store is `Find`/`Add`/`Update`/`Remove`, verbs a reader already knows from the collections.
 
 **`Async` marks a pair, not a signature.** The rule the stdlib actually follows (stdlib §1) is narrower than the habit: the suffix marks the asynchronous half of a sync/async pair — `Acquire`/`AcquireAsync`, `Send`/`SendAsync`, `ReadAll`/`ReadAllAsync`, `Lock`/`LockAsync`. An operation that exists only asynchronously carries no suffix at all: `Channel<T>.Receive`, `TaskScope.Join`, `Task.Delay`. `Receive` beside `SendAsync` on one endpoint pair is the rule working, not an inconsistency. So an `async method Post` with no synchronous sibling is named `Post`, and adding a synchronous sibling later is what renames it.
 
 **Booleans read as predicates.** `IsEmpty`, `HasEntries`, `CanPost`, `Done` — or a verb the caller can read as a question: `Contains`, `TryAdd`, `Admits`. Never a noun that reads as data (`Status`, `Flag`).
 
-**Lambda parameters are spelled out** unless the lambda is a one-token projection:
+Lambda parameters are spelled out unless the lambda is a one-token projection:
 
 ```bezel
 using var amounts := postings.Select(lambda(p) => p.Amount);      // a projection: a letter is fine
@@ -51,9 +51,9 @@ using var settled := postings.Where(                              // anything mo
     lambda(posting) => Settles(posting, today));                  //   spell the parameter out
 ```
 
-**`_` is only ever the discard** (spec §1.3, §17.13): the statement `_ := ComputeChecksum();`, a lambda slot the body ignores (`lambda(_) => body`), a pattern slot that binds nothing. It is never a name — `var _ := e;`, `out var _`, a parameter or field named `_` are compile errors, each with a diagnostic naming the sanctioned form. An identifier that merely *begins* with an underscore (`_balances`) is an ordinary identifier, and that is what makes `var balance := _balance;` unambiguous in a body.
+`_` is only ever the discard (spec §1.3, §17.13): the statement `_ := ComputeChecksum();`, a lambda slot the body ignores (`lambda(_) => body`), a pattern slot that binds nothing. It is never a name — `var _ := e;`, `out var _`, a parameter or field named `_` are compile errors, each with a diagnostic naming the sanctioned form. An identifier that merely begins with an underscore (`_balances`) is an ordinary identifier, and that is what makes `var balance := _balance;` unambiguous in a body.
 
-**A name is never reused down an inheritance chain**, and here the language agrees: §12.2 forbids hiding, so a derived member whose name a visible inherited member already has is a compile error unless it is an `override`. The one exception is `Object`'s `Equals`, `GetHashCode` and `ToString` at another parameter list (`Equals(a: K, b: K)` for `IEqualityComparer<K>`, `ToString(format: string)` for `IFormattable`), which overload the inherited member rather than hide it; a class's `Equals(other: Point)` for `IEquatable<Point>` is not an overload but the `Object` slot's own-typed spelling, an override written with or without the word (§8.3). The style rule is only ever "pick the different name early".
+A name is never reused down an inheritance chain, and here the language agrees: §12.2 forbids hiding, so a derived member whose name a visible inherited member already has is a compile error unless it is an `override`. The one exception is `Object`'s `Equals`, `GetHashCode` and `ToString` at another parameter list (`Equals(a: K, b: K)` for `IEqualityComparer<K>`, `ToString(format: string)` for `IFormattable`), which overload the inherited member rather than hide it; a class's `Equals(other: Point)` for `IEquatable<Point>` is not an overload but the `Object` slot's own-typed spelling, an override written with or without the word (§8.3). The style rule is only ever "pick the different name early".
 
 **Test names state the behavior asserted.** `CreateReturnsTheStoredTodo`, `GetByIdRejectsANonNumericId`, `TryPostDeclinesAnUnknownAccount` — subject, verb, object, in ordinary member PascalCase. Never a status code (`Test404`), never "works" (`CreateWorks`), never a number (`PostTest3`). A test whose name cannot be written this way is usually asserting more than one thing.
 
@@ -149,15 +149,15 @@ public sealed class Ledger
 end Ledger;
 ```
 
-The worked case is `0002-http-server.md` §4.1: the root service declares `_deps` — whose store the mounted children borrow — and then `_routes`, which *owns* those children. `_routes` is disposed first, the children die while `_deps` is intact, and §28.3's back-reference residual (the programmer's obligation that the source outlive the object) is discharged structurally, by declaration order, with no runtime backstop. Swap the two lines and the borrow outlives its source — a residual §28.3 places on the field order, reported at disposal if at all, never at either declaration. Where the ordering carries this weight, say so in a trailing comment — the reader cannot see it, which is §3's whole test.
+The worked case is `0002-http-server.md` §4.1: the root service declares `_deps` — whose store the mounted children borrow — and then `_routes`, which owns those children. `_routes` is disposed first, the children die while `_deps` is intact, and §28.3's back-reference residual (the programmer's obligation that the source outlive the object) is discharged structurally, by declaration order, with no runtime backstop. Swap the two lines and the borrow outlives its source — a residual §28.3 places on the field order, reported at disposal if at all, never at either declaration. Where the ordering carries this weight, say so in a trailing comment — the reader cannot see it, which is §3's whole test.
 
 ---
 
 ## 5. Files and modules
 
-**One `module` per file** (spec §2.1: it is the first non-comment line, and there is exactly one), named in dotted PascalCase. Name the file for its principal declaration — `Ledger.bzl` — and the module for the area it belongs to.
+One `module` per file (spec §2.1: it is the first non-comment line, and there is exactly one), named in dotted PascalCase. Name the file for its principal declaration — `Ledger.bzl` — and the module for the area it belongs to.
 
-**Then the `import` block**, one per line, no blank lines inside it, with a trailing comment naming what the import is for when the name does not say. Only a non-auto module needs a line at all (spec §2.3).
+Then the `import` block, one per line, no blank lines inside it, with a trailing comment naming what the import is for when the name does not say. Only a non-auto module needs a line at all (spec §2.3).
 
 ```bezel
 module Ledger.Accounts;
@@ -167,7 +167,7 @@ import System.Diagnostics;          // Debug.Assert (stdlib §8.2)
 
 **Then declarations in dependency order**: the value shapes first (records, enums, choices, the interfaces they satisfy), then the stores and services built over them, then the `Program` class last. A reader meets each name after its definition, and the file reads top to bottom exactly once.
 
-**Tests live in a `<Module>.Tests` module** that imports the module under test — `module Ledger.Accounts.Tests;` — one test class per type under test, and test methods named as §1 says.
+Tests live in a `<Module>.Tests` module that imports the module under test — `module Ledger.Accounts.Tests;` — one test class per type under test, and test methods named as §1 says.
 
 ---
 
@@ -213,7 +213,7 @@ public class ledger                                          // 1 — a type is 
 end;
 ```
 
-The same class, written to this guide. Three differences change what the program *does* — the field order (§4), the `requires` clause, and `sealed` — and one adds surface, the `Count` property, placed where §4's order puts properties; every other one changes only what a reader has to reconstruct:
+The same class, written to this guide. Three differences change what the program does — the field order (§4), the `requires` clause, and `sealed` — and one adds surface, the `Count` property, placed where §4's order puts properties; every other one changes only what a reader has to reconstruct:
 
 ```bezel
 public sealed class Ledger

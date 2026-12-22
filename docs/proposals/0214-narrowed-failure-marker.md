@@ -4,46 +4,46 @@
 |---|---|
 | **Status** | graduated-v0.358 — superseded — accepted 2026-11-11 by owner decision ("Narrowed marker"; and, for §6, "Withdraw; OrNull is doctrine"), graduated v0.358 with the edits of §9 unchanged in their anchors; the meaning gate's notes (ACCEPT-W-NOTES) applied before publication and §10's three questions ruled as recommended under the owner's delegation; landed with the v0.358 changelog entry |
 | **Tracking issue** | [#8407](https://github.com/s8lap/bezel-lang/issues/8407) (proposal 0211's, which this revises); trackers [#8414](https://github.com/s8lap/bezel-lang/issues/8414)–[#8418](https://github.com/s8lap/bezel-lang/issues/8418) commented; [#8516](https://github.com/s8lap/bezel-lang/issues/8516) filed |
-| **Target documents** | **spec** — §30.14 *Faults* (one sentence), §31.1 (two sentences), §31.2.4 (one comment), §31.2.5 (one sentence), §31.4 (*The failure marker*, *Who may conform*, the paragraph after it and the one on what reads the marker; the tree's `FormatException` line; the first and last paragraphs), Appendix C.7 (one bullet), Appendix E (one row). **stdlib** — §1 (the access tiers' gloss, bands 1 and 4, *Failures and defects* replaced by *The failure marker*, the no-dual rule's stance sentence), §2.3, §2.5, §2.6, §2.14, §2.15, §2.18, §3.1, §3.2, §6.8, §9.1 (*The range failure* removed), §9.2, §9.3. **rationale** — §11.4 (one sentence), §11.12 (heading and five paragraphs). **Guide 2** §2, §4, §5, §7; **Guide 4** §5, §8 (re-traced in full); **Guide 6** §2; the **Tour** §6; the **code-generation reference** §5.1, §5.2, §5.9, §6. **proposals** — `README.md`, `DECLINED.md`, proposal 0211's status row. No grammar change, no new keyword, no new diagnostic; one rejection narrowed. |
-| **Written against** | spec, stdlib and rationale **v0.357** (tree `e49c32aca`); the research note [`docs/research/failure-kind-by-context/`](../research/failure-kind-by-context/README.md) at `1940edc7a` and its re-rating |
+| **Target documents** | spec — §30.14 *Faults* (one sentence), §31.1 (two sentences), §31.2.4 (one comment), §31.2.5 (one sentence), §31.4 (*The failure marker*, *Who may conform*, the paragraph after it and the one on what reads the marker; the tree's `FormatException` line; the first and last paragraphs), Appendix C.7 (one bullet), Appendix E (one row). stdlib — §1 (the access tiers' gloss, bands 1 and 4, *Failures and defects* replaced by *The failure marker*, the no-dual rule's stance sentence), §2.3, §2.5, §2.6, §2.14, §2.15, §2.18, §3.1, §3.2, §6.8, §9.1 (The range failure removed), §9.2, §9.3. rationale — §11.4 (one sentence), §11.12 (heading and five paragraphs). Guide 2 §2, §4, §5, §7; Guide 4 §5, §8 (re-traced in full); Guide 6 §2; the Tour §6; the code-generation reference §5.1, §5.2, §5.9, §6. proposals — `README.md`, `DECLINED.md`, proposal 0211's status row. No grammar change, no new keyword, no new diagnostic; one rejection narrowed. |
+| **Written against** | spec, stdlib and rationale v0.357 (tree `e49c32aca`); the research note [`docs/research/failure-kind-by-context/`](../research/failure-kind-by-context/README.md) at `1940edc7a` and its re-rating |
 | **Origin** | The owner's objection to proposal 0211 (2026-11-10): whether a condition is expected depends on the use — a file the user chose against the database file a service cannot run without — so the library should not prescribe it. The research note measured the objection; the owner decided on 2026-11-11. |
 | **Change class** | Design change ([`spec-change-process.md`](spec-change-process.md) §2): it reopens recorded rulings of proposal 0211 §16 and recorded `DECLINED.md` rows, each with the new evidence of §2 and §5 below. Nothing here is a ratchet. |
 
-*Conventions. An unprefixed § is a language-spec section at v0.357; stdlib, rationale, guide and note sections are marked. "The note" is the research note above. Evidence labels are the note's: **MEASURED** (a script or a re-runnable count), **QUOTED** (repository text), **HYPOTHESIS** (a judgement). ▲ marks nothing: this proposal adds no name.*
+Conventions. An unprefixed § is a language-spec section at v0.357; stdlib, rationale, guide and note sections are marked. "The note" is the research note above. Evidence labels are the note's: MEASURED (a script or a re-runnable count), QUOTED (repository text), HYPOTHESIS (a judgement). ▲ marks nothing: this proposal adds no name.
 
 ## 0. Summary
 
-Proposal 0211 (v0.356) gave every standard-library exception class a *kind*: a **failure** (implements `IFailure`; "a condition a correct program can meet") or a **defect** ("the program is wrong"). The note measured that against 47 tasks and 272 task–operation pairs, and an independent blind re-rating of 100 of them reproduced every headline. Three findings decide this proposal:
+Proposal 0211 (v0.356) gave every standard-library exception class a kind: a failure (implements `IFailure`; "a condition a correct program can meet") or a defect ("the program is wrong"). The note measured that against 47 tasks and 272 task–operation pairs, and an independent blind re-rating of 100 of them reproduced every headline. Three findings decide this proposal:
 
-- **The environment and peer classes state origin correctly.** The I/O family, network, end of stream, time-out and the channel exceptions are a bug in 3 of 106 rows. What a program *does* about them still varies with the call — a missing file is handled at the call in 14 rows and fatal in 8 — so the class may state origin and nothing else.
-- **The data classes do not.** `FormatException` and `SerializationException` are a bug in 8 of their 66 rows, and those are most of the bugs v0.356 raised with a failure class. Whether the text was a user's or the program's own constant decides, and the library cannot see it.
-- **The defect side is refuted.** The classes v0.356 called defects are a bug in 37 of 89 rows: an unmarked class cannot say "the program is wrong".
+- The environment and peer classes state origin correctly. The I/O family, network, end of stream, time-out and the channel exceptions are a bug in 3 of 106 rows. What a program does about them still varies with the call — a missing file is handled at the call in 14 rows and fatal in 8 — so the class may state origin and nothing else.
+- The data classes do not. `FormatException` and `SerializationException` are a bug in 8 of their 66 rows, and those are most of the bugs v0.356 raised with a failure class. Whether the text was a user's or the program's own constant decides, and the library cannot see it.
+- The defect side is refuted. The classes v0.356 called defects are a bug in 37 of 89 rows: an unmarked class cannot say "the program is wrong".
 
 So, by the owner's decision of 2026-11-11 ("Narrowed marker"):
 
-1. **`IFailure` stays only on the environment and peer classes** — the `IOException` family, `TimeoutException`, `ChannelClosedException`, `ChannelFullException`, and `DomainFailedException`, which carries such a failure across a domain join. Its meaning is **origin and a default**: "the outside world disagreed". What to do about a failure is always the handler's decision.
-2. **`FormatException` and `SerializationException` lose the marker**, and **`ParseRangeException` is retired**: out-of-range `Parse` input raises `OverflowException` again (§3.4). The six recorded misfits disappear with it.
-3. **An unmarked class makes no statement.** The word *defect* leaves the normative text (§3.7).
-4. **Who may conform is relaxed** to the cancellation exclusion alone: a user class may list `IFailure` under any base but `OperationCanceledException` (§3.6).
-5. **The inconsistency v0.356 left** between spec §31.2.2's example and Guide 2 §4 (which handle `ArgumentException` and `InvalidOperationException` as expected input) and stdlib §1's "a defect surface is never a recovery surface" is removed, with the other over-claims (§4).
-6. **Deferred:** the caller-side "this failure is a bug here" conversion (§7.1). **A follow-up, not written here:** checked arithmetic (§7.2).
-7. **The call-site `(try E)` form is withdrawn as a direction** (owner, 2026-11-11, "Withdraw; OrNull is doctrine"): the `*OrNull`/`Try` tiers are the doctrine for value-shaped results, and a missing dual is a library gap, filed as [#8516](https://github.com/s8lap/bezel-lang/issues/8516) (§6).
+1. `IFailure` stays only on the environment and peer classes — the `IOException` family, `TimeoutException`, `ChannelClosedException`, `ChannelFullException`, and `DomainFailedException`, which carries such a failure across a domain join. Its meaning is origin and a default: "the outside world disagreed". What to do about a failure is always the handler's decision.
+2. `FormatException` and `SerializationException` lose the marker, and `ParseRangeException` is retired: out-of-range `Parse` input raises `OverflowException` again (§3.4). The six recorded misfits disappear with it.
+3. An unmarked class makes no statement. The word defect leaves the normative text (§3.7).
+4. Who may conform is relaxed to the cancellation exclusion alone: a user class may list `IFailure` under any base but `OperationCanceledException` (§3.6).
+5. The inconsistency v0.356 left between spec §31.2.2's example and Guide 2 §4 (which handle `ArgumentException` and `InvalidOperationException` as expected input) and stdlib §1's "a defect surface is never a recovery surface" is removed, with the other over-claims (§4).
+6. Deferred: the caller-side "this failure is a bug here" conversion (§7.1). A follow-up, not written here: checked arithmetic (§7.2).
+7. The call-site `(try E)` form is withdrawn as a direction (owner, 2026-11-11, "Withdraw; OrNull is doctrine"): the `*OrNull`/`Try` tiers are the doctrine for value-shaped results, and a missing dual is a library gap, filed as [#8516](https://github.com/s8lap/bezel-lang/issues/8516) (§6).
 
 Reach: no compiler names the marker (MEASURED: `git grep IFailure -- src tests` outside the rule corpus finds nothing), no program outside the rule corpus names it, 8 rule-corpus cases change verdict and 8 are added (§8).
 
 ## 1. The decision, as recorded
 
-**Owner decision, 2026-11-11, "Narrowed marker"** (relayed by the coordinator; QUOTED from the brief):
+Owner decision, 2026-11-11, "Narrowed marker" (relayed by the coordinator; QUOTED from the brief):
 
-> 1. `IFailure` stays only on the environment and peer classes — I/O (the IOException family incl. FileNotFound/DirectoryNotFound/permission as they exist in the stdlib), network, end-of-stream, timeout, channel (closed/full) — and its meaning is restated as **origin and a default**: "the outside world disagreed". What to do about it is always the handler's decision; catching a missing database file and stopping is just a handler.
+> 1. `IFailure` stays only on the environment and peer classes — I/O (the IOException family incl. FileNotFound/DirectoryNotFound/permission as they exist in the stdlib), network, end-of-stream, timeout, channel (closed/full) — and its meaning is restated as origin and a default: "the outside world disagreed". What to do about it is always the handler's decision; catching a missing database file and stopping is just a handler.
 > 2. Remove it from `FormatException`, `SerializationException` and `ParseRangeException` …
-> 3. An unmarked class makes **no statement**. The word *defect* leaves normative text … Relax the v0.356 rule forbidding `IFailure` under a library "defect" class … Keep the cancellation exclusion …
+> 3. An unmarked class makes no statement. The word defect leaves normative text … Relax the v0.356 rule forbidding `IFailure` under a library "defect" class … Keep the cancellation exclusion …
 > 4. Fix the §31.2.2 / Guide 2 §4 inconsistency and any other text v0.356 made over-claim …
 > 5. Defer the caller-side "this failure is a bug here" conversion (record it with its reopening trigger: evidence from real programs). Checked arithmetic is a separate small proposal — do NOT write it now; record it as a follow-up.
 
-**Owner decision, 2026-11-11, "Withdraw; OrNull is doctrine"** (QUOTED from the coordinator's relay): the owner observed that a type-naming `(try E on X)` is longer and less precise than the `*OrNull` method it was meant to replace — "It's a lot easier to type a method with *OrNull than it is to remember which exact exception type or types you want to swallow." §6 records it.
+Owner decision, 2026-11-11, "Withdraw; OrNull is doctrine" (QUOTED from the coordinator's relay): the owner observed that a type-naming `(try E on X)` is longer and less precise than the `*OrNull` method it was meant to replace — "It's a lot easier to type a method with *OrNull than it is to remember which exact exception type or types you want to swallow." §6 records it.
 
-The decisions leave three things open: what becomes of `ParseRangeException` and `DomainFailedException`, whether the word *defect* survives anywhere, and whether the cancellation exclusion should stay. §3.4–§3.7 decide them, with reasons; §10 lists what is left for the owner.
+The decisions leave three things open: what becomes of `ParseRangeException` and `DomainFailedException`, whether the word defect survives anywhere, and whether the cancellation exclusion should stay. §3.4–§3.7 decide them, with reasons; §10 lists what is left for the owner.
 
 ## 2. The evidence
 
@@ -53,15 +53,15 @@ MEASURED (the note's `data/contextuality.py` over `data/scenarios.tsv`; groups b
 
 | Group | Rows | A bug | Handled at the call | Fatal here, code right |
 |---|---|---|---|---|
-| environment and peer classes (I/O, network by origin, end of stream, time-out, channel) | 106 | **3** | 51 | 22 |
-| `FormatException`, `SerializationException`, `ParseRangeException` | 66 | **8** | 32 | 12 |
-| the classes v0.357 called defects | 89 | **37** | 35 | 6 |
+| environment and peer classes (I/O, network by origin, end of stream, time-out, channel) | 106 | 3 | 51 | 22 |
+| `FormatException`, `SerializationException`, `ParseRangeException` | 66 | 8 | 32 | 12 |
+| the classes v0.357 called defects | 89 | 37 | 35 | 6 |
 
 Three readings of the table matter here:
 
-- **Origin is stable for the environment and peer classes, and only for them.** 3 of 106 rows is a statement a library can make. The data classes' 8 of 66 is the majority of the 11 bugs v0.357 raised with a failure class (the note's §3.4, first row: a literal parsed, a shipped document, a migration's own assumption).
-- **Disposition is not stable for any class.** No rule keyed on the exception type predicts more than 53% of the three-band dispositions; who supplied the operand predicts 70% (the note's §3.1). `FileNotFoundException` alone: 14 rows handled at the call, 4 reported, 8 fatal, 1 a bug (the note's §3.3). The owner's database file is one of the 8 fatal rows, and the class is right in every one of them; only the handler knows the file is required.
-- **"Unmarked means the program is wrong" is false for 52 of the 89 rows** (37 are bugs), and stable only for `InvalidOperationException` (9 of 10). The note's §5.3 adds that 79% of the corpus arms naming a classified library class name a class v0.357 called a defect, and 99% of those complete handling.
+- Origin is stable for the environment and peer classes, and only for them. 3 of 106 rows is a statement a library can make. The data classes' 8 of 66 is the majority of the 11 bugs v0.357 raised with a failure class (the note's §3.4, first row: a literal parsed, a shipped document, a migration's own assumption).
+- Disposition is not stable for any class. No rule keyed on the exception type predicts more than 53% of the three-band dispositions; who supplied the operand predicts 70% (the note's §3.1). `FileNotFoundException` alone: 14 rows handled at the call, 4 reported, 8 fatal, 1 a bug (the note's §3.3). The owner's database file is one of the 8 fatal rows, and the class is right in every one of them; only the handler knows the file is required.
+- "Unmarked means the program is wrong" is false for 52 of the 89 rows (37 are bugs), and stable only for `InvalidOperationException` (9 of 10). The note's §5.3 adds that 79% of the corpus arms naming a classified library class name a class v0.357 called a defect, and 99% of those complete handling.
 
 ### 2.2 The independent re-rating
 
@@ -70,8 +70,8 @@ The note's §2 asked for an independent relabelling before a proposal cites its 
 | | |
 |---|---|
 | pairs (seed `20261111`, 30% per condition) | 100 |
-| three-band κ | **0.66** (77% agreement) |
-| bug-or-not κ | **0.89** (96% agreement) |
+| three-band κ | 0.66 (77% agreement) |
+| bug-or-not κ | 0.89 (96% agreement) |
 | confusion, rows the re-rater, columns the note (a, b, c) | a [20, 2, 1] · b [13, 22, 6] · c [1, 0, 35] |
 | bugs in the sample's environment and peer rows | 0 of 29 (note: 1) |
 | bugs in the sample's data-class rows | 5 of 22 (note: 7) |
@@ -94,31 +94,31 @@ and Guide 2 §4's first example does the same (`var e: InvalidOperationException
 
 ### 3.1 What the marker means
 
-A class that implements `IFailure` states that **the outside world disagreed**: the environment produced the condition (a file system, a device, an input stream, the operating system), or a peer did (the other end of a channel, a connection, another domain), or the outside did not answer in time. That is a fact its author knows. It is also a **default for handlers** — a boundary that wants "what the outside did to me" names the marker. It is **never a disposition**: a missing database file is a failure, and the program that cannot run without it stops; catching it and stopping is a handler like any other.
+A class that implements `IFailure` states that the outside world disagreed: the environment produced the condition (a file system, a device, an input stream, the operating system), or a peer did (the other end of a channel, a connection, another domain), or the outside did not answer in time. That is a fact its author knows. It is also a default for handlers — a boundary that wants "what the outside did to me" names the marker. It is never a disposition: a missing database file is a failure, and the program that cannot run without it stops; catching it and stopping is a handler like any other.
 
-A class that does not implement `IFailure` makes **no statement**. Its condition may be the program's, a user's, or anyone's; only the code that handles it knows which.
+A class that does not implement `IFailure` makes no statement. Its condition may be the program's, a user's, or anyone's; only the code that handles it knows which.
 
 The rule the user learns is the note's, now true of the text:
 
 > The class says who could have caused it. The call says whether you expected it. The handler says what happens next.
 
-*Declined:* **no library class marked** (the note's option B: only the application marks). The environment and peer classes are the part of 0211 the data supports (3 of 106 rows a bug; 0 of 29 in the re-rating), a tool's top-level arm would otherwise have to list `IOException | TimeoutException | ChannelClosedException | …` by name, and a third-party library would face the same choice one level out. The owner kept the marker on these classes.
+*Declined:* no library class marked (the note's option B: only the application marks). The environment and peer classes are the part of 0211 the data supports (3 of 106 rows a bug; 0 of 29 in the re-rating), a tool's top-level arm would otherwise have to list `IOException | TimeoutException | ChannelClosedException | …` by name, and a third-party library would face the same choice one level out. The owner kept the marker on these classes.
 
 ### 3.2 The taxonomy after v0.358
 
 | | Classes |
 |---|---|
-| **implement `IFailure`** | `IOException`, `FileNotFoundException`, `DirectoryNotFoundException`, `EndOfStreamException`, `PathTooLongException` (stdlib §7.5); `TimeoutException` (§6.1); `ChannelClosedException`, `ChannelFullException` (§6.9); `DomainFailedException` (§6.8) |
-| **make no statement** | every built-in class (`Exception`, `FormatException`, `ArgumentException`, `ArgumentNullException`, `ArithmeticException`, `OverflowException`, `DivideByZeroException`, `InvalidOperationException`, `DisposedAccessException`, `NotImplementedException`, `NullReferenceException`, `IndexOutOfRangeException`, `MatchFailureException`, `TypeInitializationException`, `ContractViolationException`); stdlib `SerializationException`, `ArgumentOutOfRangeException`, `KeyNotFoundException`, `DomainFaultedException` |
-| **cancellation** | `OperationCanceledException` and every class under it |
-| **fatal** | `StackOverflowException` (no arm matches it) |
+| implement `IFailure` | `IOException`, `FileNotFoundException`, `DirectoryNotFoundException`, `EndOfStreamException`, `PathTooLongException` (stdlib §7.5); `TimeoutException` (§6.1); `ChannelClosedException`, `ChannelFullException` (§6.9); `DomainFailedException` (§6.8) |
+| make no statement | every built-in class (`Exception`, `FormatException`, `ArgumentException`, `ArgumentNullException`, `ArithmeticException`, `OverflowException`, `DivideByZeroException`, `InvalidOperationException`, `DisposedAccessException`, `NotImplementedException`, `NullReferenceException`, `IndexOutOfRangeException`, `MatchFailureException`, `TypeInitializationException`, `ContractViolationException`); stdlib `SerializationException`, `ArgumentOutOfRangeException`, `KeyNotFoundException`, `DomainFaultedException` |
+| cancellation | `OperationCanceledException` and every class under it |
+| fatal | `StackOverflowException` (no arm matches it) |
 
-Network: no landed class exists. Proposal 0007's `SocketException` derives from `IOException` and so is a failure by inheritance when it lands; the stdlib's text says a later class states its marker by the same test. *Permission*: a refused permission raises `IOException` (stdlib §7.2: "every other OS-level open failure"), so it is marked; there is no separate class.
+Network: no landed class exists. Proposal 0007's `SocketException` derives from `IOException` and so is a failure by inheritance when it lands; the stdlib's text says a later class states its marker by the same test. Permission: a refused permission raises `IOException` (stdlib §7.2: "every other OS-level open failure"), so it is marked; there is no separate class.
 
 Two judgement calls inside the narrowed set, kept as the owner's decision states them:
 
-- **`ChannelClosedException` when the same code closed the channel** (the note's T33c, a bug). The other end of a channel is a peer even within one domain (0211 Q8 (b), kept), and the class is the normal end of a stream in T33a. The class cannot see who closed it; origin is still the peer's end.
-- **`TimeoutException` for the program's own loop budget** (T38g, a bug). The class has no landed producer (stdlib §6.1, QUOTED: "provided for user libraries and future modules"); its producers raise it for a deadline outside the code that waits.
+- `ChannelClosedException` when the same code closed the channel (the note's T33c, a bug). The other end of a channel is a peer even within one domain (0211 Q8 (b), kept), and the class is the normal end of a stream in T33a. The class cannot see who closed it; origin is still the peer's end.
+- `TimeoutException` for the program's own loop budget (T38g, a bug). The class has no landed producer (stdlib §6.1, QUOTED: "provided for user libraries and future modules"); its producers raise it for a deadline outside the code that waits.
 
 Unlanded proposals: of the classes 0211 §14 counted, `RegexParseException: FormatException` (proposal 0020) is no longer a failure by inheritance, which the data supports (a pattern is usually the program's literal); `InvalidDataException` and `DecompressionLimitException` (proposal 0069) derive from `IOException` and are, though their condition is the input data's. §10 Q3 puts that to the owner for 0069's graduation.
 
@@ -128,7 +128,7 @@ Both lose the marker. Their condition is data in an external form, and the origi
 
 A boundary that expects bad input names the class: `var e: FormatException => Respond(400, e.Message)`. That is one arm, and it is the boundary's statement, which is where the note's sample puts the decision.
 
-*Declined:* **keeping the two classes marked** (v0.356's taxonomy, the note's option C part 1 alone, restating the words only). It keeps the majority of the bugs raised with a marked class (§2.1) and asks the restated text to call `FormatException` "the outside world's" when the outside is unknown.
+*Declined:* keeping the two classes marked (v0.356's taxonomy, the note's option C part 1 alone, restating the words only). It keeps the majority of the bugs raised with a marked class (§2.1) and asks the restated text to call `FormatException` "the outside world's" when the outside is unknown.
 
 ### 3.4 `ParseRangeException`: retired
 
@@ -136,9 +136,9 @@ A boundary that expects bad input names the class: `var e: FormatException => Re
 
 Reasons, in order of weight:
 
-1. **The class existed only to carry the marker.** 0211 §4.4 item 1 and Q9 give its whole reason: out-of-range input was to be a failure without breaking the `OverflowException` arms around `Parse`. With the marker off `FormatException`, a marked `ParseRangeException` would put the two halves of one `Parse` contract on opposite sides of the marker: an `IFailure` arm would take `"99999999999"` and pass `"12x"`. The two conditions have one origin — whoever supplied the digits — so they take one answer.
-2. **Kept as a plain `OverflowException` subclass, no handler would select on it.** The decline row *Checked enum conversion — a dedicated fault subclass rather than `OverflowException`* sets the bar ("no plausible handler branches enum-cast-vs-overflow"), and 0211 met it only through the boundary arm (QUOTED, 0211 §8: "a handler that branches on it exists, the boundary arm"). Without the marker that handler is gone, and the taxonomy "stays deliberately small" (the `NotSupportedException` decline row).
-3. **Nothing depends on it.** No compiler source names it (MEASURED: `git grep ParseRangeException -- src tests` outside the rule corpus finds nothing); r40 raises `OverflowException`, so the retirement brings the spec back to what the compiler does; the 26 `OverflowException` arms over `Parse` in 13 test files (0211 §9.1) keep matching; tracker #8417's requirement disappears.
+1. The class existed only to carry the marker. 0211 §4.4 item 1 and Q9 give its whole reason: out-of-range input was to be a failure without breaking the `OverflowException` arms around `Parse`. With the marker off `FormatException`, a marked `ParseRangeException` would put the two halves of one `Parse` contract on opposite sides of the marker: an `IFailure` arm would take `"99999999999"` and pass `"12x"`. The two conditions have one origin — whoever supplied the digits — so they take one answer.
+2. Kept as a plain `OverflowException` subclass, no handler would select on it. The decline row Checked enum conversion — a dedicated fault subclass rather than `OverflowException` sets the bar ("no plausible handler branches enum-cast-vs-overflow"), and 0211 met it only through the boundary arm (QUOTED, 0211 §8: "a handler that branches on it exists, the boundary arm"). Without the marker that handler is gone, and the taxonomy "stays deliberately small" (the `NotSupportedException` decline row).
+3. Nothing depends on it. No compiler source names it (MEASURED: `git grep ParseRangeException -- src tests` outside the rule corpus finds nothing); r40 raises `OverflowException`, so the retirement brings the spec back to what the compiler does; the 26 `OverflowException` arms over `Parse` in 13 test files (0211 §9.1) keep matching; tracker #8417's requirement disappears.
 
 The note's 8 `ParseRangeException` rows hold no bug, which on its own would argue for keeping the marker; the sample is small and the condition is `FormatException`'s, so reason 1 decides. *Declined:* keeping the class as a plain subclass (reason 2), and keeping it marked (reason 1). Recorded as a `retired` row in `DECLINED.md`.
 
@@ -148,7 +148,7 @@ The note's 8 `ParseRangeException` rows hold no bug, which on its own would argu
 
 With the base-chain rule gone (§3.6), `DomainFailedException` is no longer "a recorded exception" to a rule; it is an ordinary library class whose base is chosen so that every existing `DomainFaultedException` arm keeps matching every fault a join raises.
 
-*Declined:* **marking `DomainFaultedException` itself** for every child fault, on the ground that the other domain is a peer. A child's bug is the same program's bug, and the original's own marker is the better statement; marking every join would make an `IFailure` arm take a child's `NullReferenceException`.
+*Declined:* marking `DomainFaultedException` itself for every child fault, on the ground that the other domain is a peer. A child's bug is the same program's bug, and the original's own marker is the better statement; marking every join would make an `IFailure` arm take a child's `NullReferenceException`.
 
 ### 3.6 Who may conform, and the cancellation exclusion
 
@@ -157,9 +157,9 @@ With the base-chain rule gone (§3.6), `DomainFailedException` is no longer "a r
 1. Only an `Exception`-derived class may implement `IFailure` (unchanged; the dead-shape ground).
 2. A class with `OperationCanceledException` in its base chain may not implement it, directly or through an interface extending it (kept).
 
-The v0.356 rule that forbade the marker under every built-in or standard-library class that was not itself a failure is **removed**. A user class may be marked under `InvalidOperationException`, `ArgumentException`, `FormatException` or a class of its own, as suits its application: `class StaleOrder(message: string): InvalidOperationException(message), IFailure` is taken by an `IFailure` arm and by an arm on `InvalidOperationException`.
+The v0.356 rule that forbade the marker under every built-in or standard-library class that was not itself a failure is removed. A user class may be marked under `InvalidOperationException`, `ArgumentException`, `FormatException` or a class of its own, as suits its application: `class StaleOrder(message: string): InvalidOperationException(message), IFailure` is taken by an `IFailure` arm and by an arm on `InvalidOperationException`.
 
-Why the removal: 0211 §3.3 gave two grounds. "A class may not contradict the kind of a class the documents declare" — under v0.358 an unmarked class declares nothing, so there is nothing to contradict. "It recreates the swallowing stdlib §4.8 keeps `KeyNotFoundException` clear of" — §4.8 is about the library choosing a base for its own class so that an arm takes it *unasked*; a user who derives `StaleOrder` from `InvalidOperationException` asks for exactly that. The cost 0211 accepted (31 of 1,187 corpus exception declarations rooted in such a class would have to be re-based to be marked, 0211 §3.3) is gone. 0211's own record anticipated this: "the strict direction can be relaxed later without breaking a program".
+Why the removal: 0211 §3.3 gave two grounds. "A class may not contradict the kind of a class the documents declare" — under v0.358 an unmarked class declares nothing, so there is nothing to contradict. "It recreates the swallowing stdlib §4.8 keeps `KeyNotFoundException` clear of" — §4.8 is about the library choosing a base for its own class so that an arm takes it unasked; a user who derives `StaleOrder` from `InvalidOperationException` asks for exactly that. The cost 0211 accepted (31 of 1,187 corpus exception declarations rooted in such a class would have to be re-based to be marked, 0211 §3.3) is gone. 0211's own record anticipated this: "the strict direction can be relaxed later without breaking a program".
 
 **Why the cancellation exclusion stays.** It was reconsidered, and no reason against it was found. Cancellation is the answer to a request the program itself made (§30.8): its propagation is how a cancelled task becomes `Canceled` and how `TaskScope` drains. A failure arm is typically a retry loop or `IFailure => ()`, and a marked cancellation would be retried or swallowed — the program's own request to stop would be defeated by its own handler. That is a correctness hazard that does not depend on what any class "means", which is why it survives a change that removes every statement about meaning. The one argument for lifting it — a user wanting a cancellation subclass taken at a boundary — is served by naming `OperationCanceledException` in that arm. *Declined:* lifting the exclusion.
 
@@ -167,13 +167,13 @@ Why the removal: 0211 §3.3 gave two grounds. "A class may not contradict the ki
 
 **Decided: it leaves the normative text, and is not kept as guide vocabulary either.** The spec, the stdlib and the rationale no longer name a kind for unmarked classes; the guides, the Tour and the code-generation reference say "bug" where they mean a bug in a specific situation, and "makes no statement" where they mean an unmarked class.
 
-Reasons: a category word for unmarked classes invites exactly the reading §2.1 refutes — that the absence of the marker says something. *Unclassified* (the note's alternative) would be accurate but is a word for nothing. Guide vocabulary is copied by readers and models (the code-generation reference is written to be copied from), so a word kept "only in the guides" would be re-imported into code comments and handlers as a class property. The other uses of *defect* in the documents ("a defect in this specification", "the two-owners defect", "a defect in the *contract*") are ordinary English and are untouched. *Declined:* *unclassified*, and keeping *defect* as informal guide vocabulary.
+Reasons: a category word for unmarked classes invites exactly the reading §2.1 refutes — that the absence of the marker says something. *Unclassified* (the note's alternative) would be accurate but is a word for nothing. Guide vocabulary is copied by readers and models (the code-generation reference is written to be copied from), so a word kept "only in the guides" would be re-imported into code comments and handlers as a class property. The other uses of defect in the documents ("a defect in this specification", "the two-owners defect", "a defect in the contract") are ordinary English and are untouched. *Declined:* *unclassified*, and keeping defect as informal guide vocabulary.
 
-*Fault* keeps meaning "an exception was raised" (0211 Q1's decline of *fault* for the bug band stands, now moot).
+Fault keeps meaning "an exception was raised" (0211 Q1's decline of fault for the bug band stands, now moot).
 
 ### 3.8 What does not change
 
-The marker's shape (a member-less interface, 0211 Q2); the catch-binding rule (Q3) and the recorded difference from `case` (Q4); the domain join's mechanism; the unreachable-arm rule over interfaces; Appendix E's row (adding the marker is breaking; removing it is breaking by the row above — §8.1 says why the removal here breaks no program); ownership, cleanup, supersession, async faults, purity and the FFI abort, for every exception alike; the failure-signal rule's five bands and the no-dual rule; the throwing tier's stance gloss ("this call site handles nothing: it asserts the operation succeeds"). The v0.355 glosses ("failure is a bug at this call site") are **not** restored: they state a disposition, which v0.358 leaves to the handler. Stdlib §2.5's band label for the `DateTime` range fault stays band 1 ("a band-1 condition of the arithmetic domain"); its reconsideration goes with the checked-arithmetic follow-up (§7.2), whose query would change the "no query" premise 0211 Q7 recorded.
+The marker's shape (a member-less interface, 0211 Q2); the catch-binding rule (Q3) and the recorded difference from `case` (Q4); the domain join's mechanism; the unreachable-arm rule over interfaces; Appendix E's row (adding the marker is breaking; removing it is breaking by the row above — §8.1 says why the removal here breaks no program); ownership, cleanup, supersession, async faults, purity and the FFI abort, for every exception alike; the failure-signal rule's five bands and the no-dual rule; the throwing tier's stance gloss ("this call site handles nothing: it asserts the operation succeeds"). The v0.355 glosses ("failure is a bug at this call site") are not restored: they state a disposition, which v0.358 leaves to the handler. Stdlib §2.5's band label for the `DateTime` range fault stays band 1 ("a band-1 condition of the arithmetic domain"); its reconsideration goes with the checked-arithmetic follow-up (§7.2), whose query would change the "no query" premise 0211 Q7 recorded.
 
 ## 4. The over-claims removed
 
@@ -181,8 +181,8 @@ Each found by the grep the brief names ("defect", "never a recovery surface", "t
 
 | Text (v0.357) | Why it over-claims | Edit |
 |---|---|---|
-| spec §31.4: "An exception is of one of two kinds, and the kind is a property of its class … Every other exception is a **defect** report: the program is wrong" | false for 37 of 89 rows (§2.1) | S7 |
-| spec §31.1: "every other is a **defect** report" | the same | S2 |
+| spec §31.4: "An exception is of one of two kinds, and the kind is a property of its class … Every other exception is a defect report: the program is wrong" | false for 37 of 89 rows (§2.1) | S7 |
+| spec §31.1: "every other is a defect report" | the same | S2 |
 | spec §31.4: "a class that does not list the marker declares a defect report" | the same | S10 |
 | spec §31.2.4–§31.2.5, Appendix C.7: "defects pass", "every defect class" | the same | S3, S4, S14 |
 | stdlib §1 band 1: "A defect surface is never a recovery surface: its exception exists to report a bug, not to be branched on" | contradicted by spec §31.2.2's and Guide 2 §4's examples (§2.3) and by the corpora | L2 |
@@ -194,41 +194,41 @@ Each found by the grep the brief names ("defect", "never a recovery surface", "t
 | rationale §11.12: "Unmarked means defect"; "a kind is the condition's" with `Parse` a failure | §2.1, §3.3 | R2–R8 |
 | Guide 2 §4: "Every exception is one of two kinds"; the arm comment "expected: answered"; "Wrap a failure in a failure and never wrap a defect" | states a disposition; teaches the refuted halves | G2-2 to G2-9 |
 | Guide 6 §2: "What it raises is a failure either way … a boundary's `IFailure` arm takes both"; "a defect report that a boundary's `IFailure` arm lets pass" | `FormatException` is unmarked; the defect gloss | G6-1 to G6-5 |
-| the Tour §6: "of two kinds … a *defect* report, which is a bug" | the same | T1 |
-| the code-generation reference §5.1, §5.2, §6: "a *failure* where … the outside's — `Parse` … a *defect* where …", the *Kinds* line, "an unmarked class is a defect report" | the same | C1–C6 |
+| the Tour §6: "of two kinds … a defect report, which is a bug" | the same | T1 |
+| the code-generation reference §5.1, §5.2, §6: "a *failure* where … the outside's — `Parse` … a defect where …", the Kinds line, "an unmarked class is a defect report" | the same | C1–C6 |
 
 The first row of the table answers the brief's item 4: spec §31.2.2's example and Guide 2 §4's `InvalidOperationException => Log(…)` arm are now consistent with every normative sentence, because no sentence any longer says an unmarked class may not be handled. The examples are kept as written.
 
 ## 5. Recorded decisions reopened
 
-Process §2: "A change is a design change the moment it contradicts a recorded decision … reopened only with *new evidence against the stated reasons*". Each row names the decision, the stated reason, and the new evidence.
+Process §2: "A change is a design change the moment it contradicts a recorded decision … reopened only with new evidence against the stated reasons". Each row names the decision, the stated reason, and the new evidence.
 
 | Decision | Stated reason (QUOTED) | New evidence | v0.358 |
 |---|---|---|---|
-| **0211 §16 Q1** — *defect* as the word for the bug band | "*Fault* keeps meaning 'an exception was raised'… *defect* names the bug band" | there is no bug band to name: unmarked classes are a bug in 42% of rows (§2.1), 49% in the re-rating (§2.2) | **Overtaken.** No word names unmarked classes (§3.7); *fault*'s meaning is kept |
-| **0211 §16 Q5 (b)**; `DECLINED.md` *A user exception class listing `IFailure` under a built-in or standard-library class that is not a failure … including the narrower rule that forbids only cancellation subclasses* | "it recreates the swallowing stdlib §4.8 keeps `KeyNotFoundException` clear of"; "keeps the documents' own classification true" | the classification it protected is withdrawn — an unmarked class states nothing to contradict (§2.1); §4.8's hazard is a library choosing a base unasked, not a user asking | **Reversed in part.** The defect-class leg is removed; the cancellation leg — the narrower rule the row declined as *insufficient* — is now the whole rule (§3.6) |
-| **0211 §16 Q6**; `DECLINED.md` *The exception kind following the tier* | "One class has one kind: `FormatException` is both what `int.Parse` raises and the input failure Guide 6's `Listen` throws. The kind is the condition's origin" | the conclusion (the tier does not decide the marker) stands; its example does not: text is not "the outside's" when its supplier is unseen (8 of 66 bugs; 26 of 27 everyday sites assert-stance, the note's §5.2) | **Ground restated.** The marker is the condition's, not the tier's; `Parse` raises the unmarked `FormatException` whatever the stance |
-| **0211 §16 Q7**; `DECLINED.md` *Arithmetic over external data … as a failure* | "the operands are typed values the program already holds" | the classification needs no defence now — arithmetic is neither the environment's nor a peer's — but the note finds 10 of 13 overflow rows are expected results of the data | **Ground restated; outcome kept.** `OverflowException` is unmarked; the reopening bar's second leg ("a standard-library checked-arithmetic query surface") becomes the recorded follow-up (§7.2) |
-| **0211 §16 Q8 (a)** — a missing key, an empty collection and an index out of range "are defects" | "the program owns the state tested" | 21 such rows are the user's, a peer's or a host guest's key, index or data (the note's §5.5) | **Restated.** The classes are unmarked and make no statement; the query forms remain the expected-absence path |
-| **0211 §16 Q8 (c)** — `TypeInitializationException` "a defect whatever its inner exception" | "nothing a handler does recovers it" | none against the reason | **Kept in effect**: unmarked whatever its inner exception |
-| **0211 §16 Q9**; `DECLINED.md` *A clean cut in place of the two bridging classes* | "26 `OverflowException` arms … would stop matching; the two bridges keep every arm taking what it took" | `ParseRangeException`'s only selector, the marker, is gone (§3.4 reason 2); retiring it raises `OverflowException`, so every arm still matches | **`ParseRangeException` retired; `DomainFailedException` kept.** The row is moot in its first half: no arm flips |
-| **0211 §16 Q10**; `DECLINED.md` *Re-typing the six recorded failure-class misfits* (`deferred`) | "a kind cannot be shed … this landing was the cheapest moment there will be" | the misfits were defect conditions raised with `FormatException`/`SerializationException`; both classes are unmarked | **Moot.** No misfit remains, and no arm changes |
-| **0211 §16 Q12**; `DECLINED.md` *"Unmarked means failure"* | "A boundary arm would swallow whatever a library author forgot to classify" | none against the reason; the row's phrasing ("the default kind") assumes a kind | **Kept**, reworded: unmarked makes no statement, and an `IFailure` arm takes only marked classes |
-| `DECLINED.md` *A base class `Failure: Exception` as the failure marker* | "the out-of-range `Parse` input and the domain join could not join the band without leaving the classes existing arms name" | one bridge remains; v0.358 lets a user class be marked under any base, which a base class cannot express at all | **Ground restated and strengthened**; the decline stands |
-| `DECLINED.md` *D-0005, value-form try expression*; the error-model note's §8.5 stage 2 | "it makes exception-based *expected* failure ergonomic" | the owner's ruling of 2026-11-11 (§6): a caller-named type list is longer and less precise than the dual; a default set swallows what the caller did not mean | **Not reopened; the direction is withdrawn**, with a recorded bar (§6) |
+| 0211 §16 Q1 — defect as the word for the bug band | "Fault keeps meaning 'an exception was raised'… defect names the bug band" | there is no bug band to name: unmarked classes are a bug in 42% of rows (§2.1), 49% in the re-rating (§2.2) | Overtaken. No word names unmarked classes (§3.7); fault's meaning is kept |
+| 0211 §16 Q5 (b); `DECLINED.md` A user exception class listing `IFailure` under a built-in or standard-library class that is not a failure … including the narrower rule that forbids only cancellation subclasses | "it recreates the swallowing stdlib §4.8 keeps `KeyNotFoundException` clear of"; "keeps the documents' own classification true" | the classification it protected is withdrawn — an unmarked class states nothing to contradict (§2.1); §4.8's hazard is a library choosing a base unasked, not a user asking | Reversed in part. The defect-class leg is removed; the cancellation leg — the narrower rule the row declined as insufficient — is now the whole rule (§3.6) |
+| 0211 §16 Q6; `DECLINED.md` The exception kind following the tier | "One class has one kind: `FormatException` is both what `int.Parse` raises and the input failure Guide 6's `Listen` throws. The kind is the condition's origin" | the conclusion (the tier does not decide the marker) stands; its example does not: text is not "the outside's" when its supplier is unseen (8 of 66 bugs; 26 of 27 everyday sites assert-stance, the note's §5.2) | Ground restated. The marker is the condition's, not the tier's; `Parse` raises the unmarked `FormatException` whatever the stance |
+| 0211 §16 Q7; `DECLINED.md` Arithmetic over external data … as a failure | "the operands are typed values the program already holds" | the classification needs no defence now — arithmetic is neither the environment's nor a peer's — but the note finds 10 of 13 overflow rows are expected results of the data | Ground restated; outcome kept. `OverflowException` is unmarked; the reopening bar's second leg ("a standard-library checked-arithmetic query surface") becomes the recorded follow-up (§7.2) |
+| 0211 §16 Q8 (a) — a missing key, an empty collection and an index out of range "are defects" | "the program owns the state tested" | 21 such rows are the user's, a peer's or a host guest's key, index or data (the note's §5.5) | Restated. The classes are unmarked and make no statement; the query forms remain the expected-absence path |
+| 0211 §16 Q8 (c) — `TypeInitializationException` "a defect whatever its inner exception" | "nothing a handler does recovers it" | none against the reason | Kept in effect: unmarked whatever its inner exception |
+| 0211 §16 Q9; `DECLINED.md` A clean cut in place of the two bridging classes | "26 `OverflowException` arms … would stop matching; the two bridges keep every arm taking what it took" | `ParseRangeException`'s only selector, the marker, is gone (§3.4 reason 2); retiring it raises `OverflowException`, so every arm still matches | `ParseRangeException` retired; `DomainFailedException` kept. The row is moot in its first half: no arm flips |
+| 0211 §16 Q10; `DECLINED.md` Re-typing the six recorded failure-class misfits (`deferred`) | "a kind cannot be shed … this landing was the cheapest moment there will be" | the misfits were defect conditions raised with `FormatException`/`SerializationException`; both classes are unmarked | Moot. No misfit remains, and no arm changes |
+| 0211 §16 Q12; `DECLINED.md` "Unmarked means failure" | "A boundary arm would swallow whatever a library author forgot to classify" | none against the reason; the row's phrasing ("the default kind") assumes a kind | Kept, reworded: unmarked makes no statement, and an `IFailure` arm takes only marked classes |
+| `DECLINED.md` A base class `Failure: Exception` as the failure marker | "the out-of-range `Parse` input and the domain join could not join the band without leaving the classes existing arms name" | one bridge remains; v0.358 lets a user class be marked under any base, which a base class cannot express at all | Ground restated and strengthened; the decline stands |
+| `DECLINED.md` D-0005, value-form try expression; the error-model note's §8.5 stage 2 | "it makes exception-based expected failure ergonomic" | the owner's ruling of 2026-11-11 (§6): a caller-named type list is longer and less precise than the dual; a default set swallows what the caller did not mean | Not reopened; the direction is withdrawn, with a recorded bar (§6) |
 
-Untouched: 0211 Q2, Q3, Q4, Q11 (proposal 0213), Q13, Q14, and the rows *Reporting members on `IFailure`*, *The kind as a virtual property*, *Keeping the binding at the interface type*, *A kind field on `ExceptionInfo`*, *Re-raising a defect ahead of a failure*, *Abandoning the process or the domain on a defect*, *Staging the marker before the join*. Proposal 0213's design exempts an `Exception` arm after an `IFailure` arm; under v0.358 that arm takes less, so 0213 re-reads its exemption at its own graduation (its trigger is unchanged).
+Untouched: 0211 Q2, Q3, Q4, Q11 (proposal 0213), Q13, Q14, and the rows Reporting members on `IFailure`, The kind as a virtual property, Keeping the binding at the interface type, A kind field on `ExceptionInfo`, Re-raising a defect ahead of a failure, Abandoning the process or the domain on a defect, Staging the marker before the join. Proposal 0213's design exempts an `Exception` arm after an `IFailure` arm; under v0.358 that arm takes less, so 0213 re-reads its exemption at its own graduation (its trigger is unchanged).
 
 ## 6. The call-site `(try E)` form: withdrawn
 
 The error-model note's §8.5 stage 2 (an atom that evaluates `E` and yields `null` for some exceptions) was gated, and 0211 §7 kept the marker compatible with it. The owner withdrew the direction on 2026-11-11 ("Withdraw; OrNull is doctrine"). It is recorded here because 0211 described the marker as the atom's predicate, and the narrowing changes that predicate.
 
-**Decided.** The `(try E)` form is **withdrawn as a direction**, not deferred. The `*OrNull` and `Try` tiers (stdlib §1's Try convention and no-dual rule) are the doctrine for value-shaped results: the author of a member, who knows its expected-absence condition, states it once by providing the dual. That is more precise than either alternative:
+**Decided.** The `(try E)` form is withdrawn as a direction, not deferred. The `*OrNull` and `Try` tiers (stdlib §1's Try convention and no-dual rule) are the doctrine for value-shaped results: the author of a member, who knows its expected-absence condition, states it once by providing the dual. That is more precise than either alternative:
 
-- **Declined: `(try E)` over a default set** — every `IFailure`, or any fixed set. It swallows conditions the caller never meant to tolerate (a `try` around a call that reads a file and parses it would turn a disk error into `null` beside the parse failure the caller meant), and after the narrowing it would not even cover `FormatException`, the case it was for. Swift's `try?` and Kotlin's `runCatching` are the cautionary precedents: each converts every error, and `runCatching` is widely criticised for catching `CancellationException` and breaking structured cancellation (HYPOTHESIS: prior art from memory, no source consulted).
-- **Declined: `(try E on X)`**, naming the types at the call. It is longer than the dual (`(try int.Parse(s) on FormatException | OverflowException)` against `int.ParseOrNull(s)`), and less precise: the caller must remember which exception types each member raises for its expected condition, and a list that is right today is wrong when a member gains a condition. The owner, QUOTED: "It's a lot easier to type a method with *OrNull than it is to remember which exact exception type or types you want to swallow." Python's `contextlib.suppress(FileNotFoundError)` is this shape (HYPOTHESIS: from memory), and is a statement-level helper, not an expression that produces a value.
+- Declined: `(try E)` over a default set — every `IFailure`, or any fixed set. It swallows conditions the caller never meant to tolerate (a `try` around a call that reads a file and parses it would turn a disk error into `null` beside the parse failure the caller meant), and after the narrowing it would not even cover `FormatException`, the case it was for. Swift's `try?` and Kotlin's `runCatching` are the cautionary precedents: each converts every error, and `runCatching` is widely criticised for catching `CancellationException` and breaking structured cancellation (HYPOTHESIS: prior art from memory, no source consulted).
+- Declined: `(try E on X)`, naming the types at the call. It is longer than the dual (`(try int.Parse(s) on FormatException | OverflowException)` against `int.ParseOrNull(s)`), and less precise: the caller must remember which exception types each member raises for its expected condition, and a list that is right today is wrong when a member gains a condition. The owner, QUOTED: "It's a lot easier to type a method with *OrNull than it is to remember which exact exception type or types you want to swallow." Python's `contextlib.suppress(FileNotFoundError)` is this shape (HYPOTHESIS: from memory), and is a statement-level helper, not an expression that produces a value.
 
-**Reopening bar** (recorded in `DECLINED.md`): the only shape a future proposal may bring is a **declared-absence form** — each throwing member declares, once, which of its exceptions means "no result", and a call-site form reads that declaration, so that it is exactly as precise as the `*OrNull` dual it replaces. Such a proposal must answer §31.3's *No `throws` clause* decision, since a per-member exception declaration is that clause's neighbour, and must show that it removes enough duals to pay for new declaration syntax (the error-model note counted about 31 `Parse`-family duals, §8.5 stage 3).
+**Reopening bar** (recorded in `DECLINED.md`): the only shape a future proposal may bring is a declared-absence form — each throwing member declares, once, which of its exceptions means "no result", and a call-site form reads that declaration, so that it is exactly as precise as the `*OrNull` dual it replaces. Such a proposal must answer §31.3's *No `throws` clause* decision, since a per-member exception declaration is that clause's neighbour, and must show that it removes enough duals to pay for new declaration syntax (the error-model note counted about 31 `Parse`-family duals, §8.5 stage 3).
 
 **A missing dual is a library gap.** Where a member documents an expected failure and offers no value-shaped form, the remedy is the dual, not a language form. The error-model note's scan found 33 of 82 stdlib sections naming an expected failure, 15 of them with no value-shaped form — all of `System.IO`, serialization and `Encoding` among them (MEASURED, `docs/research/error-model/data/stdlib_stance_gap.json`, stdlib v0.355). That is filed as [#8516](https://github.com/s8lap/bezel-lang/issues/8516) (`stdlib`, `parking-lot`), one issue listing the sections, with the scan's false positives named.
 
@@ -238,24 +238,24 @@ The error-model note's §8.5 stage 2 (an atom that evaluates `E` and yields `nul
 
 ### 7.1 The caller-side conversion: deferred
 
-The note's §7 part 2 — a one-token way for a caller to say "a failure at this call is a bug" (a shipped schema file, a required database file opened beneath a request boundary) — is **deferred**. Today's idiom is a catch-and-wrap of a few lines:
+The note's §7 part 2 — a one-token way for a caller to say "a failure at this call is a bug" (a shipped schema file, a required database file opened beneath a request boundary) — is deferred. Today's idiom is a catch-and-wrap of a few lines:
 
 ```bezel
 public class ShippedFileMissing(message: string, cause: Exception): Exception(message, cause)
 end ShippedFileMissing;
 ```
 
-thrown from an `IFailure` arm around the open. Under v0.358 the need is smaller than the note measured: `FormatException` and `SerializationException` no longer carry the marker, so of the note's 11 bugs raised with a failure class only the environment and peer rows remain (3 of 106), and 4 of the 9 at-risk rows of the note's §3.6 left the marked set. **Reopening trigger:** evidence from real programs written against a compiler that implements the marker — boundaries whose `IFailure` arm answers a required resource's absence, or another bug, as routine, often enough that the hand-written wrap is a measurable cost (the same programs proposal 0213's trigger names). Recorded as a `deferred` row.
+thrown from an `IFailure` arm around the open. Under v0.358 the need is smaller than the note measured: `FormatException` and `SerializationException` no longer carry the marker, so of the note's 11 bugs raised with a failure class only the environment and peer rows remain (3 of 106), and 4 of the 9 at-risk rows of the note's §3.6 left the marked set. Reopening trigger: evidence from real programs written against a compiler that implements the marker — boundaries whose `IFailure` arm answers a required resource's absence, or another bug, as routine, often enough that the hand-written wrap is a measurable cost (the same programs proposal 0213's trigger names). Recorded as a `deferred` row.
 
 ### 7.2 Checked arithmetic: a separate follow-up
 
-Not written here. The note finds 10 of 13 overflow rows are expected results of the data being computed (an attacker chooses the magnitudes in two), and the library offers no query: no checked add that returns `null`. A small standard-library proposal should add nullable-returning checked-arithmetic members on the integer types (the stdlib §1 `*OrNull` tier) and a validity query for date components, and with them reconsider stdlib §2.5's band label (§3.8). Proposal 0008 (*Integer toolkit*, accepted) already designs `Checked*` named methods; the follow-up starts there. Recorded as a `deferred` row whose bar is that proposal.
+Not written here. The note finds 10 of 13 overflow rows are expected results of the data being computed (an attacker chooses the magnitudes in two), and the library offers no query: no checked add that returns `null`. A small standard-library proposal should add nullable-returning checked-arithmetic members on the integer types (the stdlib §1 `*OrNull` tier) and a validity query for date components, and with them reconsider stdlib §2.5's band label (§3.8). Proposal 0008 (Integer toolkit, accepted) already designs `Checked*` named methods; the follow-up starts there. Recorded as a `deferred` row whose bar is that proposal.
 
 ### 7.3 Other follow-ups
 
-- **#8516**: the value-shaped forms the stdlib lacks (§6).
-- **#8426** (the `Weak` never-strongly-reached condition): dissolved. The question was whether a read-side `SerializationException` condition is a misfit; with the class unmarked there is no misfit to count. Commented on the issue.
-- **Guide 4** (#8427): re-traced in full against v0.358, which found one stale passage outside this proposal's subject — §8 still listed §22.12's mutable-static form (iv), retired at v0.334 — and fixed it (G4-2, G4-3). Its pin moves from v0.331.
+- #8516: the value-shaped forms the stdlib lacks (§6).
+- #8426 (the `Weak` never-strongly-reached condition): dissolved. The question was whether a read-side `SerializationException` condition is a misfit; with the class unmarked there is no misfit to count. Commented on the issue.
+- Guide 4 (#8427): re-traced in full against v0.358, which found one stale passage outside this proposal's subject — §8 still listed §22.12's mutable-static form (iv), retired at v0.334 — and fixed it (G4-2, G4-3). Its pin moves from v0.331.
 
 ## 8. Migration and conformance
 
@@ -263,11 +263,11 @@ Not written here. The note finds 10 of 13 overflow rows are expected results of 
 
 No compiler implements `IFailure`, `ParseRangeException` or `DomainFailedException` (MEASURED: `git grep -e IFailure -e ParseRangeException -e DomainFailedException -- src tests ':!tests/conformance/rules'` finds nothing; r40 rejects each name as unresolved, tracker #8417). No program outside the rule corpus names the marker (0211 §9.1). So:
 
-- *No longer rejected:* a class that lists `IFailure` under a built-in or standard-library exception class other than `OperationCanceledException` (`class StaleOrder: InvalidOperationException, IFailure`).
-- *No longer defined:* `ParseRangeException`; `IFailure` on `FormatException` and `SerializationException`.
-- *Behaviour changes, every class-named arm still matching:* out-of-range `Parse`/`Convert.To*` input raises `OverflowException` (an `OverflowException` arm took `ParseRangeException` and takes this). An `IFailure` arm no longer takes `FormatException`, `SerializationException` or out-of-range input: those arms stop matching them, which is the change. Appendix E classifies removing the marker as breaking; nothing outside the rule corpus observes it, since no implementation has shipped it.
-- *Newly warned:* nothing. An arm on `FormatException` after an `IFailure` arm, which v0.356 made unreachable, is reachable again (no warning).
-- *Doc-only:* every restatement of §4; the misfit flags removed; the guides, the Tour and the reference.
+- No longer rejected: a class that lists `IFailure` under a built-in or standard-library exception class other than `OperationCanceledException` (`class StaleOrder: InvalidOperationException, IFailure`).
+- No longer defined: `ParseRangeException`; `IFailure` on `FormatException` and `SerializationException`.
+- Behaviour changes, every class-named arm still matching: out-of-range `Parse`/`Convert.To*` input raises `OverflowException` (an `OverflowException` arm took `ParseRangeException` and takes this). An `IFailure` arm no longer takes `FormatException`, `SerializationException` or out-of-range input: those arms stop matching them, which is the change. Appendix E classifies removing the marker as breaking; nothing outside the rule corpus observes it, since no implementation has shipped it.
+- Newly warned: nothing. An arm on `FormatException` after an `IFailure` arm, which v0.356 made unreachable, is reachable again (no warning).
+- Doc-only: every restatement of §4; the misfit flags removed; the guides, the Tour and the reference.
 
 ### 8.2 Rule corpus (process §5 item 3c)
 
@@ -275,11 +275,11 @@ Swept by text and construct (`manifest.tsv` grepped for `IFailure`, failure, def
 
 | Change | Cases |
 |---|---|
-| **verdict changes** (8) | `s31_4_0021`, `s31_4_0023` (reject → accept: a marker under `InvalidOperationException`, and under a user base deriving from `ArgumentException`); `s31_4_0012`, `l2_15_0039`, `l2_3_0033`, `l9_1_0030`, `l9_2_0020`, `l9_3_0022` (an `IFailure` arm took the exception; it now passes, and the class's own arm takes it) |
-| **program rewritten, verdict kept** (4) | `s31_2_3_0022` (warn) and its twin `s31_2_3_0023` (quiet): the unreachable-arm pair moves from `FormatException` to `EndOfStreamException`, a marked class; `l2_5_0061`, `l9_1_0031`: the outer arm no longer tests `is ParseRangeException` |
-| **rule quote or title refreshed, verdict kept** (24) | `l1_0007`, `l1_0008`, `l2_3_0002`, `l2_3_0023`, `l6_9_0014`, `l6_9_0015`, `l9_1_0007`, `l9_2_0007`, `l9_2_0008`, `l9_3_0020`, `s22_16_0032`, `s30_9_0010`, `s30_14_0018`, `s31_2_0014`, `s31_2_5_0002`, `s31_4_0009`, `s31_4_0010`, `s31_4_0011`, `s31_4_0013`, `s31_4_0019`, `s31_4_0020`, `s31_4_0022`, `s31_4_0024`, `s31_4_0025` (in seven of them the program's printed word "defect" is also replaced) |
-| **new** (8) | `s31_2_3_0024` (quiet: a `FormatException` arm after an `IFailure` arm is reachable — `FormatException` is not marked; twin of `s31_2_3_0022`); `s31_4_0026` (run: a marked subclass of `InvalidOperationException` is taken by an `IFailure` arm and by its base's arm; a plain `InvalidOperationException` passes); `s31_4_0027`/`s31_4_0028` (reject/accept twins: the marker under a user base deriving from `OperationCanceledException`); `s31_4_0029`/`s31_4_0030` (reject/accept twins: an interface extending `IFailure` under `OperationCanceledException`, and under `InvalidOperationException`); `l6_1_0011` (run: `TimeoutException` is taken by an `IFailure` arm — an environment class still is); `s30_14_0020` (run: a marked subclass of `InvalidOperationException` raised in a child is joined as `DomainFailedException`) |
-| **unchanged, re-read** | `l1_0001`, `l6_12_0001`, `l6_12_0006`, `l7_5_0003`, `s30_14_0017`, `s30_14_0019`, `s31_2_1_0010`–`0012`, `s31_2_1_0017`, `s31_2_1_0018`, `s31_4_0014`–`0018`, `l5_0010` and `s28_6_0040` (whose "defective"/"unmarked" are ordinary words) |
+| verdict changes (8) | `s31_4_0021`, `s31_4_0023` (reject → accept: a marker under `InvalidOperationException`, and under a user base deriving from `ArgumentException`); `s31_4_0012`, `l2_15_0039`, `l2_3_0033`, `l9_1_0030`, `l9_2_0020`, `l9_3_0022` (an `IFailure` arm took the exception; it now passes, and the class's own arm takes it) |
+| program rewritten, verdict kept (4) | `s31_2_3_0022` (warn) and its twin `s31_2_3_0023` (quiet): the unreachable-arm pair moves from `FormatException` to `EndOfStreamException`, a marked class; `l2_5_0061`, `l9_1_0031`: the outer arm no longer tests `is ParseRangeException` |
+| rule quote or title refreshed, verdict kept (24) | `l1_0007`, `l1_0008`, `l2_3_0002`, `l2_3_0023`, `l6_9_0014`, `l6_9_0015`, `l9_1_0007`, `l9_2_0007`, `l9_2_0008`, `l9_3_0020`, `s22_16_0032`, `s30_9_0010`, `s30_14_0018`, `s31_2_0014`, `s31_2_5_0002`, `s31_4_0009`, `s31_4_0010`, `s31_4_0011`, `s31_4_0013`, `s31_4_0019`, `s31_4_0020`, `s31_4_0022`, `s31_4_0024`, `s31_4_0025` (in seven of them the program's printed word "defect" is also replaced) |
+| new (8) | `s31_2_3_0024` (quiet: a `FormatException` arm after an `IFailure` arm is reachable — `FormatException` is not marked; twin of `s31_2_3_0022`); `s31_4_0026` (run: a marked subclass of `InvalidOperationException` is taken by an `IFailure` arm and by its base's arm; a plain `InvalidOperationException` passes); `s31_4_0027`/`s31_4_0028` (reject/accept twins: the marker under a user base deriving from `OperationCanceledException`); `s31_4_0029`/`s31_4_0030` (reject/accept twins: an interface extending `IFailure` under `OperationCanceledException`, and under `InvalidOperationException`); `l6_1_0011` (run: `TimeoutException` is taken by an `IFailure` arm — an environment class still is); `s30_14_0020` (run: a marked subclass of `InvalidOperationException` raised in a child is joined as `DomainFailedException`) |
+| unchanged, re-read | `l1_0001`, `l6_12_0001`, `l6_12_0006`, `l7_5_0003`, `s30_14_0017`, `s30_14_0019`, `s31_2_1_0010`–`0012`, `s31_2_1_0017`, `s31_2_1_0018`, `s31_4_0014`–`0018`, `l5_0010` and `s28_6_0040` (whose "defective"/"unmarked" are ordinary words) |
 | deleted | none: every rule v0.358 changes still has an isolable program |
 
 No banked case changes verdict: the eight flips were unbanked v0.356 cases; `l2_3_0002` and `l9_1_0007` (banked `pass`) keep their verdicts. `baseline.tsv` is not touched.
@@ -304,7 +304,7 @@ Filed: [#8516](https://github.com/s8lap/bezel-lang/issues/8516) (§6). Commented
 
 Machine-checkable twin: [`docs/research/failure-kind-by-context/data/edits_0214.py`](../research/failure-kind-by-context/data/edits_0214.py) (`check` against v0.357: 79 edits over 9 documents, 0 anchor failures; `apply` reproduces the landed documents byte for byte; `landed` checks every new text is present). The changelog entry and the proposals records are not in the edit set. Each `Old` occurs exactly once in its document as the edits before it leave it.
 
-**S1** — `Bezel_Language_Spec.md`, §30.14 *Faults*.
+S1 — `Bezel_Language_Spec.md`, §30.14 *Faults*.
 
 Old:
 
@@ -318,7 +318,7 @@ New:
 The failure marker crosses with them: where the original exception's class implements `IFailure`
 ````
 
-**S2** — `Bezel_Language_Spec.md`, §31.1 *The throw operand*, the last two sentences.
+S2 — `Bezel_Language_Spec.md`, §31.1 *The throw operand*, the last two sentences.
 
 Old:
 
@@ -332,7 +332,7 @@ New:
 A throwable whose class implements `IFailure` is a **failure**: the environment or a peer produced it ([§31.4](#sec-the-failure-marker)). A class that does not implement it makes no statement about where its condition came from. Dispatch reads the marker only where an arm names it.
 ````
 
-**S3** — `Bezel_Language_Spec.md`, §31.2.4, the last example's comment.
+S3 — `Bezel_Language_Spec.md`, §31.2.4, the last example's comment.
 
 Old:
 
@@ -346,7 +346,7 @@ New:
   var f: IFailure => Log(f)                 // what the environment or a peer raised; `f` is an `Exception` (§31.2.1); the rest propagates
 ````
 
-**S4** — `Bezel_Language_Spec.md`, §31.2.5, the last sentence.
+S4 — `Bezel_Language_Spec.md`, §31.2.5, the last sentence.
 
 Old:
 
@@ -360,7 +360,7 @@ New:
 To suppress only what the environment or a peer raised, name the marker — `IFailure => ()` — and every other exception, cancellation included, still propagates ([§31.4](#sec-the-failure-marker)).
 ````
 
-**S5** — `Bezel_Language_Spec.md`, §31.4, the first paragraph.
+S5 — `Bezel_Language_Spec.md`, §31.4, the first paragraph.
 
 Old:
 
@@ -374,7 +374,7 @@ New:
 (and `ArgumentException`/`ArgumentOutOfRangeException`'s `(message, paramName)` forms) are **`pure`**
 ````
 
-**S6** — `Bezel_Language_Spec.md`, §31.4, the tree's `FormatException` line.
+S6 — `Bezel_Language_Spec.md`, §31.4, the tree's `FormatException` line.
 
 Old:
 
@@ -388,7 +388,7 @@ New:
 ├─ FormatException                  — string does not conform to an expected format.
 ````
 
-**S7** — `Bezel_Language_Spec.md`, §31.4 *The failure marker*, the first paragraph.
+S7 — `Bezel_Language_Spec.md`, §31.4 *The failure marker*, the first paragraph.
 
 Old:
 
@@ -402,7 +402,7 @@ New:
 **The failure marker.** An exception whose class implements the built-in interface `IFailure` is a **failure**: the outside world disagreed. The environment produced the condition (a file system, a device, an input stream, the operating system), or a peer did (the other end of a channel, a connection, another domain), or the outside did not answer in time (a deadline). That is a statement of origin, which the class's author can make, and a default for handlers. It is not a disposition: whether a program carries on, reports, retries or stops when a failure reaches it is the decision of the handler that takes it, and a failure the program cannot do without — a file it was installed with, the server it exists to call — is still a failure, and the program may answer it by stopping. A class that does not implement `IFailure` makes **no statement**: its condition may come from the program, from data the program was given, or from anywhere else, and only the code that handles it knows which. One class is named apart: `OperationCanceledException` reports **cancellation**, the answer to a request the program itself made; no class in its tree implements `IFailure`, and a handler of failures never takes it.
 ````
 
-**S8** — `Bezel_Language_Spec.md`, §31.4 *The failure marker*, the second paragraph.
+S8 — `Bezel_Language_Spec.md`, §31.4 *The failure marker*, the second paragraph.
 
 Old:
 
@@ -416,7 +416,7 @@ New:
 so the marker is inherited and cannot be shed.
 ````
 
-**S9** — `Bezel_Language_Spec.md`, §31.4 *Who may conform*, after the first restriction.
+S9 — `Bezel_Language_Spec.md`, §31.4 *Who may conform*, after the first restriction.
 
 Old:
 
@@ -430,7 +430,7 @@ New:
 And a class with `OperationCanceledException` in its base chain may not implement it: listing `IFailure`, or an interface extending it, on such a class is a compile error at the declaration, so cancellation is cancellation in every subclass. Every other `Exception`-derived class may list it, whatever its base: a class deriving from `InvalidOperationException`, from `FormatException` or from a class of the program's own is a failure where its author says so, and an arm naming its base still takes it. An interface may extend `IFailure`; both restrictions then bind its implementers.
 ````
 
-**S10** — `Bezel_Language_Spec.md`, §31.4, the paragraph after *Who may conform*.
+S10 — `Bezel_Language_Spec.md`, §31.4, the paragraph after *Who may conform*.
 
 Old:
 
@@ -444,7 +444,7 @@ New:
 No built-in type implements `IFailure`. The standard library's failure types, and the rule by which the library marks a class, are stated in stdlib [§1](Bezel_Standard_Library.md#sec-failure-signal-rule). Whether a class this specification or the standard library declares implements the marker changes only by recorded ruling. User code chooses per class: `class ConfigError(message: string): Exception(message), IFailure` declares a failure, and a class that does not list the marker makes no statement.
 ````
 
-**S11** — `Bezel_Language_Spec.md`, §31.4, the paragraph on what reads the marker.
+S11 — `Bezel_Language_Spec.md`, §31.4, the paragraph on what reads the marker.
 
 Old:
 
@@ -458,7 +458,7 @@ New:
 The marker is read in two places. A catch arm that names it selects on it: an `IFailure` arm takes every failure and lets every other exception, cancellation included, pass ([§31.2.3](#sec-catch-ordering-and-exhaustiveness)).
 ````
 
-**S12** — `Bezel_Language_Spec.md`, §31.4, the same paragraph, its last sentence.
+S12 — `Bezel_Language_Spec.md`, §31.4, the same paragraph, its last sentence.
 
 Old:
 
@@ -472,7 +472,7 @@ New:
 and the reports of [§32.8](#sec-callbacks) and [§33.3](#sec-exit-code) are the same for a failure, for an exception whose class makes no statement, and for cancellation.
 ````
 
-**S13** — `Bezel_Language_Spec.md`, §31.4, the last paragraph (the stdlib exception types).
+S13 — `Bezel_Language_Spec.md`, §31.4, the last paragraph (the stdlib exception types).
 
 Old:
 
@@ -480,9 +480,9 @@ Old:
 `ParseRangeException` (deriving from `OverflowException` and implementing `IFailure`; raised by the `Parse` family for a value outside the type's range; declared in the auto-imported `System`, stdlib §9.1), 
 ````
 
-New: *(deleted)*
+New: (deleted)
 
-**S14** — `Bezel_Language_Spec.md`, Appendix C.7, the `IFailure` bullet.
+S14 — `Bezel_Language_Spec.md`, Appendix C.7, the `IFailure` bullet.
 
 Old:
 
@@ -496,7 +496,7 @@ New:
 and so is a class with `OperationCanceledException` in its base chain ([§31.4](#sec-the-failure-marker)).
 ````
 
-**S15** — `Bezel_Language_Spec.md`, Appendix E, the `IFailure` row.
+S15 — `Bezel_Language_Spec.md`, Appendix E, the `IFailure` row.
 
 Old:
 
@@ -510,7 +510,7 @@ New:
 The marker is what a consumer's `IFailure` arm selects on ([§31.4](#sec-the-failure-marker)): adding it makes every such arm take the class.
 ````
 
-**L1** — `Bezel_Standard_Library.md`, §1, the three access tiers.
+L1 — `Bezel_Standard_Library.md`, §1, the three access tiers.
 
 Old:
 
@@ -524,7 +524,7 @@ New:
 asserts the value is there and raises where it is not (the class raised is the condition's, whatever the caller's stance — *The failure marker*, below)
 ````
 
-**L2** — `Bezel_Standard_Library.md`, §1, band 1.
+L2 — `Bezel_Standard_Library.md`, §1, band 1.
 
 Old:
 
@@ -538,7 +538,7 @@ New:
 the residual exceptions (such as `Argument*` and `InvalidOperationException`) at pre-contract boundaries, and the arithmetic classes of language spec [§31.4](Bezel_Language_Spec.md#sec-standard-exception-types) (`OverflowException`, `DivideByZeroException`) where a member surfaces an arithmetic fault. The band fixes what the library offers, not what a handler does: a caller that expects the condition at its call tests first, with the query or tester form beside the operation where one exists, and a handler that catches one of these exceptions decides what it means, as for every exception. None of these classes implements `IFailure` (*The failure marker*, below).
 ````
 
-**L3** — `Bezel_Standard_Library.md`, §1, band 4.
+L3 — `Bezel_Standard_Library.md`, §1, band 4.
 
 Old:
 
@@ -552,7 +552,7 @@ New:
 → a typed exception, producer-local per language spec [§31.4](Bezel_Language_Spec.md#sec-standard-exception-types), **regardless of how much information it carries**, with the classification and its reason recorded beside the surface; its class implements `IFailure` where the environment or a peer produces the condition (*The failure marker*, below). The typical inhabitant is the environmental fault (I/O, network, OS state); environmental origin describes the band, it is not a conjunct of the test.
 ````
 
-**L4** — `Bezel_Standard_Library.md`, §1, *Failures and defects*, replaced by *The failure marker*.
+L4 — `Bezel_Standard_Library.md`, §1, *Failures and defects*, replaced by *The failure marker*.
 
 Old:
 
@@ -566,7 +566,7 @@ New:
 **The failure marker.** The exceptions this library raises carry the marker of language spec [§31.4](Bezel_Language_Spec.md#sec-the-failure-marker) by **origin**. A class implements `IFailure` exactly when its condition is the outside world disagreeing: the **environment** produced it (a missing file, a refused permission, a failed write, the end of an input stream), or a **peer** did (the other end of a channel closed it or let its buffer fill; a computation in another domain failed — `ChannelClosedException` is marked by this default even where the program's own code closed the channel, since the class cannot tell which party did, even within one domain), or the outside did not answer in time (a deadline). A class whose condition can come from the program itself, or from data whose supplier the library cannot see, is not marked, and makes no statement: text that does not parse and a document that does not deserialize may be a user's typing or the program's own constant (`FormatException`, `SerializationException`); a condition about an argument, the state of an object the program holds or the program's arithmetic can be the program's (`ArgumentException`, `InvalidOperationException`, `KeyNotFoundException`, `OverflowException`). The marker is a default for handlers and never a disposition. Whether a program carries on, reports, retries or stops when a failure reaches it is the handler's decision — a missing file the user chose and a missing database file the program was installed with raise the same class, and only the program knows which one it can do without — and an unmarked exception that a handler expects, a `FormatException` from text a user typed among them, is handled by naming its class. The failure types this document declares are `IOException` and the classes deriving from it ([§7.5](#sec-io-exception-types)), `TimeoutException` ([§6.1](#sec-cancellationtoken-and-cancellationtokensource)), `ChannelClosedException` and `ChannelFullException` ([§6.9](#sec-channel)), and `DomainFailedException` ([§6.8](#sec-domain)), which carries a failure raised in another domain across the join; no built-in class is one. Bands 2 and 3 have value shapes as their mechanism; where a member also offers a throwing tier (the no-dual rule, below), that tier's class takes the marker its origin gives: end of input at `Console.ReadKey` is the environment's, and `EndOfStreamException` is a failure. Whether a class this document declares implements the marker changes only by recorded ruling, as the taxonomy grows only by one (language spec [§31.4](Bezel_Language_Spec.md#sec-standard-exception-types)); a class a later revision adds states its marker by the same test, the network family among them.
 ````
 
-**L5** — `Bezel_Standard_Library.md`, §1, the no-dual rule.
+L5 — `Bezel_Standard_Library.md`, §1, the no-dual rule.
 
 Old:
 
@@ -580,7 +580,7 @@ New:
 A stance is the caller's. It does not mark the exception, and the marker does not choose the stance (*The failure marker*, above): the throwing `Parse` raises `FormatException` whoever supplied the text.
 ````
 
-**L6** — `Bezel_Standard_Library.md`, §2.3, the `To*` contract.
+L6 — `Bezel_Standard_Library.md`, §2.3, the `To*` contract.
 
 Old:
 
@@ -594,7 +594,7 @@ New:
 and `OverflowException` when the value does not fit
 ````
 
-**L7** — `Bezel_Standard_Library.md`, §2.5 *Parse and range contracts*.
+L7 — `Bezel_Standard_Library.md`, §2.5 *Parse and range contracts*.
 
 Old:
 
@@ -608,7 +608,7 @@ New:
 a band-1 condition of the arithmetic domain ([§1](#sec-failure-signal-rule))
 ````
 
-**L8** — `Bezel_Standard_Library.md`, §2.6, the `ToString(format)` sentence.
+L8 — `Bezel_Standard_Library.md`, §2.6, the `ToString(format)` sentence.
 
 Old:
 
@@ -622,7 +622,7 @@ New:
 `ToString(format)` raises `FormatException` for a specifier outside its vocabulary ([§2.18](#sec-iformattable)).
 ````
 
-**L9** — `Bezel_Standard_Library.md`, §2.14, the registry paragraph.
+L9 — `Bezel_Standard_Library.md`, §2.14, the registry paragraph.
 
 Old:
 
@@ -630,9 +630,9 @@ Old:
  (The write-side half is a band-1 defect raised with a failure class, a recorded misfit under [§1](#sec-failure-signal-rule)'s rule, as a `Weak` reference to a target never strongly reached is.)
 ````
 
-New: *(deleted)*
+New: (deleted)
 
-**L10** — `Bezel_Standard_Library.md`, §2.15, the `SerializationException` declaration.
+L10 — `Bezel_Standard_Library.md`, §2.15, the `SerializationException` declaration.
 
 Old:
 
@@ -646,7 +646,7 @@ New:
 public class SerializationException: Exception
 ````
 
-**L11** — `Bezel_Standard_Library.md`, §2.18, the specifier vocabulary.
+L11 — `Bezel_Standard_Library.md`, §2.18, the specifier vocabulary.
 
 Old:
 
@@ -654,9 +654,9 @@ Old:
  The condition is a band-1 defect raised with a failure class: a recorded misfit under [§1](#sec-failure-signal-rule)'s rule, shared by `Guid.ToString(format)` ([§2.6](#sec-guid)) and `StringBuilder.AppendFormat` ([§3.1](#sec-stringbuilder)), which stands until its own ruling.
 ````
 
-New: *(deleted)*
+New: (deleted)
 
-**L12** — `Bezel_Standard_Library.md`, §3.1, *Contracts*.
+L12 — `Bezel_Standard_Library.md`, §3.1, *Contracts*.
 
 Old:
 
@@ -664,9 +664,9 @@ Old:
  The format string is the program's argument, so each of these conditions is a band-1 defect raised with a failure class. They are recorded misfits under [§1](#sec-failure-signal-rule)'s rule, with the specifier of [§2.18](#sec-iformattable), and they stand until their own ruling.
 ````
 
-New: *(deleted)*
+New: (deleted)
 
-**L13** — `Bezel_Standard_Library.md`, §3.2, *Semantics of the standard encodings*.
+L13 — `Bezel_Standard_Library.md`, §3.2, *Semantics of the standard encodings*.
 
 Old:
 
@@ -674,9 +674,9 @@ Old:
  (The `GetBytes` half is a band-1 defect raised with a failure class, a recorded misfit under [§1](#sec-failure-signal-rule)'s rule: the program chose an encoding that cannot represent its own text.)
 ````
 
-New: *(deleted)*
+New: (deleted)
 
-**L14** — `Bezel_Standard_Library.md`, §6.8, after the declarations.
+L14 — `Bezel_Standard_Library.md`, §6.8, after the declarations.
 
 Old:
 
@@ -690,7 +690,7 @@ New:
 The failure marker crosses with them (language spec [§30.14](Bezel_Language_Spec.md#sec-multiple-domains)): the join raises `DomainFailedException` where the original exception's class implements `IFailure`, and `DomainFaultedException` itself for every other exception, cancellation included.
 ````
 
-**L15** — `Bezel_Standard_Library.md`, §9.1, *The radix alphabet*.
+L15 — `Bezel_Standard_Library.md`, §9.1, *The radix alphabet*.
 
 Old:
 
@@ -704,7 +704,7 @@ New:
 a value outside the type's range raising `OverflowException`
 ````
 
-**L16** — `Bezel_Standard_Library.md`, §9.1, *The range failure* (removed with its declaration).
+L16 — `Bezel_Standard_Library.md`, §9.1, The range failure (removed with its declaration).
 
 Old:
 
@@ -724,9 +724,9 @@ end ParseRangeException;
 Input from outside the program is a condition a correct program can meet, so the class implements `IFailure` ([§1](#sec-failure-signal-rule)). It derives from `OverflowException` so that an `OverflowException` arm around a `Parse` call matches as it always has; the arithmetic `OverflowException` of language spec [§6.1](Bezel_Language_Spec.md#sec-integer-arithmetic) is a defect, and no arm on `IFailure` takes it. Wherever this document writes *the `FormatException`/`OverflowException` contract* of a `Parse` family, the second class raised is this one. It lives in the auto-imported `System`, beside its producers, and a user type implementing `IParsable<T>` ([§2.19](#sec-static-abstractions)) raises the same two classes.
 ````
 
-New: *(deleted)*
+New: (deleted)
 
-**L17** — `Bezel_Standard_Library.md`, §9.2, *Input grammar*.
+L17 — `Bezel_Standard_Library.md`, §9.2, *Input grammar*.
 
 Old:
 
@@ -740,7 +740,7 @@ New:
 not the `OverflowException` below
 ````
 
-**L18** — `Bezel_Standard_Library.md`, §9.2, *Parsing and range*.
+L18 — `Bezel_Standard_Library.md`, §9.2, *Parsing and range*.
 
 Old:
 
@@ -754,7 +754,7 @@ New:
 raises `OverflowException`: the type cannot represent the number the input spells
 ````
 
-**L19** — `Bezel_Standard_Library.md`, §9.3, the range sentence.
+L19 — `Bezel_Standard_Library.md`, §9.3, the range sentence.
 
 Old:
 
@@ -768,7 +768,7 @@ New:
 raises — raises `OverflowException`.
 ````
 
-**L20** — `Bezel_Standard_Library.md`, §6.1, `TimeoutException` (the meaning-gate note: aligned with the marker's deadline).
+L20 — `Bezel_Standard_Library.md`, §6.1, `TimeoutException` (the meaning-gate note: aligned with the marker's deadline).
 
 Old:
 
@@ -782,7 +782,7 @@ New:
 `TimeoutException` is for a deadline the outside did not meet — the operation waited on did not answer in time — where no token is involved.
 ````
 
-**R1** — `Bezel_Design_Rationale.md`, §11.4, the closing sentence.
+R1 — `Bezel_Design_Rationale.md`, §11.4, the closing sentence.
 
 Old:
 
@@ -796,7 +796,7 @@ New:
 Where a band-4 condition comes from the environment or a peer, the exception's class says so ([§11.12](#sec-failures-and-defects)); no class says what a handler does with it.
 ````
 
-**R2** — `Bezel_Design_Rationale.md`, §11.12, the heading and the first paragraph.
+R2 — `Bezel_Design_Rationale.md`, §11.12, the heading and the first paragraph.
 
 Old:
 
@@ -816,7 +816,7 @@ New:
 **Origin, not disposition.** The class states one thing its raiser knows: whether the environment or a peer produced the condition. It does not state whether the condition is expected, and a class without the marker does not state that the program is wrong. A reading that named the unmarked side *defect* and the marked side "a condition a correct program can meet" was declined (proposal 0214), because a measured sample of 272 task–operation pairs (`docs/research/failure-kind-by-context/`, re-rated blind on 100 of them) refutes both halves of it. The environment and peer classes were a bug in 3 of 106 rows. The classes it called defects were a bug in fewer than half of theirs (37 of 89). And what a program does about a condition varies with the call far more than with the class: the best rule keyed on the type predicts 53% of the dispositions, who supplied the operand 70%. Text that does not parse and a document that does not deserialize sit between: whether the input was a user's or the program's own constant decides, and the library cannot see it (bugs in 8 of their 66 rows, most of the bugs raised with a marked class in that reading). So `FormatException` and `SerializationException` carry no marker, and a handler that expects bad input names them. The disposition — carry on, report, retry, stop — is always the handler's: catching a missing database file and stopping is a handler.
 ````
 
-**R3** — `Bezel_Design_Rationale.md`, §11.12 *An interface, not a base class*, the first ground.
+R3 — `Bezel_Design_Rationale.md`, §11.12 *An interface, not a base class*, the first ground.
 
 Old:
 
@@ -830,7 +830,7 @@ New:
 A class has one base, so a band drawn as a subtree cannot hold a class that must also stay under another: the fault a domain join raises for a failure, which existing `DomainFaultedException` arms take, and a user's class marked under a base of the documents (`class StaleOrder: InvalidOperationException, IFailure`), which the user's arms on that base take. Each would have had to leave its base, and the arms written against that base would have stopped matching.
 ````
 
-**R4** — `Bezel_Design_Rationale.md`, §11.12 *An interface, not a base class*, the third ground.
+R4 — `Bezel_Design_Rationale.md`, §11.12 *An interface, not a base class*, the third ground.
 
 Old:
 
@@ -844,7 +844,7 @@ New:
 Third, the precedent is against the subtree: Java drew its checked/unchecked line by base class, and its own library added `UncheckedIOException` to carry I/O errors across it where a use needed them on the other side. A marker that cuts across the is-a tree needs a mechanism that can.
 ````
 
-**R5** — `Bezel_Design_Rationale.md`, §11.12 *Why the marker has no members, and who may carry it*, the second restriction.
+R5 — `Bezel_Design_Rationale.md`, §11.12 *Why the marker has no members, and who may carry it*, the second restriction.
 
 Old:
 
@@ -858,7 +858,7 @@ New:
 A second restriction keeps cancellation apart: a class under `OperationCanceledException` may not list the marker. Cancellation answers a request the program itself made, and a failure arm — a retry loop, `IFailure => ()` — that took it would retry or swallow the request to stop. The broader restriction, no marker under any unmarked class of the documents, was declined (proposal 0214): an unmarked class makes no statement, so a user class `StaleOrder: InvalidOperationException, IFailure` contradicts nothing, and an arm on the base taking it is what the user's own derivation asked for. The swallowing stdlib §4.8 guards against is the library choosing a base for its own classes, which the library still controls.
 ````
 
-**R6** — `Bezel_Design_Rationale.md`, §11.12 *Unmarked means defect*.
+R6 — `Bezel_Design_Rationale.md`, §11.12 Unmarked means defect.
 
 Old:
 
@@ -872,7 +872,7 @@ New:
 **Unmarked makes no statement.** A class that does not list the marker says nothing about where its condition came from. Reading it as a bug report was declined (proposal 0214): fewer than half of the sample's rows raised with such a class were bugs (42%; 49% in the blind re-rating). Reading it as a failure was declined too (proposal 0211): an `IFailure` arm would then take whatever a library author forgot to classify, which is what the marker exists to keep out. The cost of the chosen default is one interface name on each class meant to be taken by an `IFailure` arm.
 ````
 
-**R7** — `Bezel_Design_Rationale.md`, §11.12 *What the marker does not do*.
+R7 — `Bezel_Design_Rationale.md`, §11.12 *What the marker does not do*.
 
 Old:
 
@@ -886,7 +886,7 @@ New:
 Abandoning the process or the domain on a bug was weighed and declined: it would skip the cleanup the exception edge guarantees, and it would make a contract violation uncatchable, where spec §22.16 makes it a catchable exception and the test oracle and the supervisor both depend on catching one. It leaves the query/assert tiers alone: a throwing form raises its condition's class whatever the caller's stance — the missing key and the empty collection their unmarked classes, `Parse` its unmarked `FormatException`, `Console.ReadKey` its marked `EndOfStreamException` (stdlib §1, *The failure marker*). The marker is the condition's, not the tier's. And it does not convert: a caller for whom a failure at one call means a bug — a schema file shipped with the service — has no one-token form to say so. That conversion is deferred (proposal 0214) until programs written against the marker show it is needed.
 ````
 
-**R8** — `Bezel_Design_Rationale.md`, §11.12 *Reopening bars*.
+R8 — `Bezel_Design_Rationale.md`, §11.12 *Reopening bars*.
 
 Old:
 
@@ -900,7 +900,7 @@ New:
 For the base class: evidence that the catch-arm binding rule misleads readers, together with a migration for the domain join's bridging class and for user classes marked under a base of the documents. For marking a data class (`FormatException`, `SerializationException`) again: programs written against the marker whose boundaries answer bad input through an `IFailure` arm far more often than they name the class, with the bugs such an arm would then answer as routine counted.
 ````
 
-**G2-1** — `Bezel_Guide_02_Errors_and_Nullability.md`, the pin.
+G2-1 — `Bezel_Guide_02_Errors_and_Nullability.md`, the pin.
 
 Old:
 
@@ -914,7 +914,7 @@ New:
 re-validated against v0.358.*
 ````
 
-**G2-2** — `Bezel_Guide_02_Errors_and_Nullability.md`, the opening list.
+G2-2 — `Bezel_Guide_02_Errors_and_Nullability.md`, the opening list.
 
 Old:
 
@@ -930,7 +930,7 @@ New:
 - A **failure consumed at a boundary** — logged, retried or reported rather than branched on — is a typed exception. When the environment or a peer produced it (I/O, a closed channel, a deadline), its class implements `IFailure` (§4).
 ````
 
-**G2-3** — `Bezel_Guide_02_Errors_and_Nullability.md`, after the opening list.
+G2-3 — `Bezel_Guide_02_Errors_and_Nullability.md`, after the opening list.
 
 Old:
 
@@ -944,7 +944,7 @@ New:
 exceptions are the boundary tool, not the default.
 ````
 
-**G2-3b** — `Bezel_Guide_02_Errors_and_Nullability.md`, §2, the first sentence.
+G2-3b — `Bezel_Guide_02_Errors_and_Nullability.md`, §2, the first sentence.
 
 Old:
 
@@ -958,7 +958,7 @@ New:
 Expected failure is a value, not a throw — exceptions are the boundary tool (§4).
 ````
 
-**G2-4** — `Bezel_Guide_02_Errors_and_Nullability.md`, §4, the first sentence.
+G2-4 — `Bezel_Guide_02_Errors_and_Nullability.md`, §4, the first sentence.
 
 Old:
 
@@ -972,7 +972,7 @@ New:
 the failure consumed at a boundary, and the bug a `requires` contract (§7) cannot state
 ````
 
-**G2-5** — `Bezel_Guide_02_Errors_and_Nullability.md`, §4, *Failures and defects* through the class-of-your-own paragraph.
+G2-5 — `Bezel_Guide_02_Errors_and_Nullability.md`, §4, *Failures and defects* through the class-of-your-own paragraph.
 
 Old:
 
@@ -1053,7 +1053,7 @@ A class may list `IFailure` under any base except `OperationCanceledException` (
 Two habits keep the marker honest. When you wrap, the wrapper's class is what the handler above will read: wrap a failure in a failure, and re-raise an exception you cannot vouch for rather than wrapping it in a class that lists `IFailure`. And where bad text is expected, name what `int.Parse` raises — `FormatException` for a malformed numeral, `OverflowException` for an out-of-range one — or, better, take `ParseOrNull` and decide at the call (§2).
 ````
 
-**G2-6** — `Bezel_Guide_02_Errors_and_Nullability.md`, §5, the `Handle` example's comment.
+G2-6 — `Bezel_Guide_02_Errors_and_Nullability.md`, §5, the `Handle` example's comment.
 
 Old:
 
@@ -1067,7 +1067,7 @@ New:
     var ex: IFailure => RecordError(ex)   // ex is an Exception here; anything else propagates
 ````
 
-**G2-7** — `Bezel_Guide_02_Errors_and_Nullability.md`, §7, the boundary-consumed row.
+G2-7 — `Bezel_Guide_02_Errors_and_Nullability.md`, §7, the boundary-consumed row.
 
 Old:
 
@@ -1081,7 +1081,7 @@ New:
 | a typed exception, producer-local (spec §31.4), listing `IFailure` when the environment or a peer produced it; catch it at the boundary — by name, or with an `IFailure` arm — and copy out what you keep (§4, §5) |
 ````
 
-**G2-8** — `Bezel_Guide_02_Errors_and_Nullability.md`, §7, the boundary row.
+G2-8 — `Bezel_Guide_02_Errors_and_Nullability.md`, §7, the boundary row.
 
 Old:
 
@@ -1095,7 +1095,7 @@ New:
 | Handling what goes wrong at a boundary | an arm for each class this boundary expects (`FormatException` for bad client input) and an `IFailure` arm for what the environment and peers do; a separate `Exception` arm only in a supervisor that reports the rest, never one arm for everything (§4) |
 ````
 
-**G2-9** — `Bezel_Guide_02_Errors_and_Nullability.md`, §7, the closing paragraph.
+G2-9 — `Bezel_Guide_02_Errors_and_Nullability.md`, §7, the closing paragraph.
 
 Old:
 
@@ -1109,7 +1109,7 @@ New:
 And at the boundary an arm names what the boundary expects — the classes it can answer, and `IFailure` for the outside world's — where an arm on bare `Exception` takes the bugs too.
 ````
 
-**G4-1** — `Bezel_Guide_04_Concurrency.md`, §5, the join.
+G4-1 — `Bezel_Guide_04_Concurrency.md`, §5, the join.
 
 Old:
 
@@ -1123,7 +1123,7 @@ New:
 The failure marker does cross: a failure in the child is joined as `DomainFailedException`, a `DomainFaultedException` that an `IFailure` arm also takes, and any other fault in the child is joined as the plain class, which that arm lets pass (Guide 2 §4).
 ````
 
-**G4-2** — `Bezel_Guide_04_Concurrency.md`, §8, the mutable-static bullet (re-trace: §22.12 form (iv) was retired at v0.334).
+G4-2 — `Bezel_Guide_04_Concurrency.md`, §8, the mutable-static bullet (re-trace: §22.12 form (iv) was retired at v0.334).
 
 Old:
 
@@ -1137,7 +1137,7 @@ New:
 - **A mutable static** is a compile error unless it is one of three admitted forms:
 ````
 
-**G4-3** — `Bezel_Guide_04_Concurrency.md`, §8, the same bullet, form (iii) and the retired form (iv).
+G4-3 — `Bezel_Guide_04_Concurrency.md`, §8, the same bullet, form (iii) and the retired form (iv).
 
 Old:
 
@@ -1151,7 +1151,7 @@ New:
 admitted *with a warning* and no cross-domain promises. (An owning-inline-array slot pool is a `static readonly` field instead: warned, its slots fixed, disposed at exit.)
 ````
 
-**G6-1** — `Bezel_Guide_06_Contracts_and_Purity.md`, §2, the first paragraph.
+G6-1 — `Bezel_Guide_06_Contracts_and_Purity.md`, §2, the first paragraph.
 
 Old:
 
@@ -1165,7 +1165,7 @@ New:
 with residual exceptions like `ArgumentException` at a pre-contract boundary
 ````
 
-**G6-2** — `Bezel_Guide_06_Contracts_and_Purity.md`, §2, the supervision-boundary paragraph.
+G6-2 — `Bezel_Guide_06_Contracts_and_Purity.md`, §2, the supervision-boundary paragraph.
 
 Old:
 
@@ -1179,7 +1179,7 @@ New:
 the sanctioned signal is a typed exception (Guide 2 §4; the failure-signal rule's band 4, stdlib §1).
 ````
 
-**G6-3** — `Bezel_Guide_06_Contracts_and_Purity.md`, §2, the `Listen` rewrite's comment.
+G6-3 — `Bezel_Guide_06_Contracts_and_Purity.md`, §2, the `Listen` rewrite's comment.
 
 Old:
 
@@ -1194,7 +1194,7 @@ New:
     // a requires. FormatException is the built-in format fault (spec §31.4).
 ````
 
-**G6-4** — `Bezel_Guide_06_Contracts_and_Purity.md`, §2, why not the throwing `int.Parse`.
+G6-4 — `Bezel_Guide_06_Contracts_and_Purity.md`, §2, why not the throwing `int.Parse`.
 
 Old:
 
@@ -1208,7 +1208,7 @@ New:
 You may, and the boundary sees an exception either way. But `int.Parse` splits the condition: it raises `FormatException` for a malformed numeral and `OverflowException` for an out-of-range one (stdlib §9.1, §2.3), while `Listen`'s condition is single — *not a port*. The explicit throw keeps one condition on one signal, in the domain's own words, so a boundary that expects bad ports names one class. What rules out `ArgumentException` is what it says: the `Argument*` family is band 1's pre-contract residual (stdlib §1) — the exception that blames the *calling code* — and no caller is at fault here. Throwing it would plant a report in the boundary's log telling whoever triages it that the calling code needs fixing, when it does not; `FormatException` blames the input's shape, which is what actually failed. Neither class implements `IFailure`: whether bad text is expected depends on who supplied it, which only the boundary knows (spec §31.4), so the boundary that expects it names `FormatException`.
 ````
 
-**G6-5** — `Bezel_Guide_06_Contracts_and_Purity.md`, §2, the two-question test.
+G6-5 — `Bezel_Guide_06_Contracts_and_Purity.md`, §2, the two-question test.
 
 Old:
 
@@ -1222,7 +1222,7 @@ New:
 The exceptions follow the answer: a broken `requires` raises `ContractViolationException`, which reports the calling code, and the typed exception for bad input blames the input; the boundary names the one it expects (Guide 2 §4).
 ````
 
-**T1** — `Bezel_Tour.md`, §6, exceptions.
+T1 — `Bezel_Tour.md`, §6, exceptions.
 
 Old:
 
@@ -1236,7 +1236,7 @@ New:
 **Exceptions** are for what the caller does not branch on. A class that implements `IFailure` is a *failure*: the outside world disagreed (a missing file, a closed channel), and `IFailure => …` is the arm that takes all of them. What to do about one is the handler's call.
 ````
 
-**C1** — `Bezel_For_Code_Generation.md`, §5.1, the three access tiers.
+C1 — `Bezel_For_Code_Generation.md`, §5.1, the three access tiers.
 
 Old:
 
@@ -1250,7 +1250,7 @@ New:
 (the call asserts the value is there and raises otherwise — `Parse`, `Console.ReadKey`, `dict[key]`, `First()`, `PopAt`, `Pop`, `Dequeue`; of these only `Console.ReadKey`'s `EndOfStreamException` implements `IFailure`)
 ````
 
-**C2** — `Bezel_For_Code_Generation.md`, §5.2, the `Convert` comment.
+C2 — `Bezel_For_Code_Generation.md`, §5.2, the `Convert` comment.
 
 Old:
 
@@ -1264,7 +1264,7 @@ New:
 end                                                    // raises FormatException, OverflowException
 ````
 
-**C3** — `Bezel_For_Code_Generation.md`, §5.2, the exception hierarchy.
+C3 — `Bezel_For_Code_Generation.md`, §5.2, the exception hierarchy.
 
 Old:
 
@@ -1278,7 +1278,7 @@ New:
 **The failure marker (§31.4):** a class that implements the member-less interface `IFailure` is a *failure* — the environment or a peer produced it: the `IOException` family, `TimeoutException`, `ChannelClosedException`, `ChannelFullException` and `DomainFailedException` (a `DomainFaultedException`: a failure joined from another domain). No built-in class is one, and every other class makes no statement (`FormatException`, `SerializationException` and `OverflowException` included); `OperationCanceledException` is apart. Only an `Exception`-derived class may list `IFailure`, and none under `OperationCanceledException`.
 ````
 
-**C4** — `Bezel_For_Code_Generation.md`, §5.9, `double.Parse` out of range.
+C4 — `Bezel_For_Code_Generation.md`, §5.9, `double.Parse` out of range.
 
 Old:
 
@@ -1292,7 +1292,7 @@ New:
 it rounds to nearest-even like a literal and raises `OverflowException` exactly where
 ````
 
-**C4b** — `Bezel_For_Code_Generation.md`, §5.9, the integer input grammar.
+C4b — `Bezel_For_Code_Generation.md`, §5.9, the integer input grammar.
 
 Old:
 
@@ -1306,7 +1306,7 @@ New:
 out of range `OverflowException`
 ````
 
-**C5** — `Bezel_For_Code_Generation.md`, §6, declaring an exception type.
+C5 — `Bezel_For_Code_Generation.md`, §6, declaring an exception type.
 
 Old:
 
@@ -1320,7 +1320,7 @@ New:
 list `IFailure` when the environment or a peer produces the condition, or when the application's boundary should take it as one — under any base but `OperationCanceledException`, and a class deriving from a failure type such as `IOException` needs no listing; an unmarked class makes no statement (§31.4);
 ````
 
-**C6** — `Bezel_For_Code_Generation.md`, §6, catching at a boundary.
+C6 — `Bezel_For_Code_Generation.md`, §6, catching at a boundary.
 
 Old:
 
@@ -1357,7 +1357,7 @@ end;
 Leave the last arm out unless the code is a supervisor: a bug should propagate. `IFailure => ()` suppresses failures only; `FormatException` and `SerializationException` are not failures, so a boundary that expects bad input names them.
 ````
 
-**P1** — `Bezel_Language_Spec.md`, the version header.
+P1 — `Bezel_Language_Spec.md`, the version header.
 
 Old:
 
@@ -1371,7 +1371,7 @@ New:
 **Version 0.358 — November 2026**
 ````
 
-**P2** — `Bezel_Standard_Library.md`, the companion header.
+P2 — `Bezel_Standard_Library.md`, the companion header.
 
 Old:
 
@@ -1385,7 +1385,7 @@ New:
 **Companion to the Bezel Language Specification, v0.358 — November 2026**
 ````
 
-**P3** — `Bezel_Design_Rationale.md`, the companion header.
+P3 — `Bezel_Design_Rationale.md`, the companion header.
 
 Old:
 
@@ -1399,7 +1399,7 @@ New:
 **Companion to the Bezel Language Specification, v0.358 — November 2026**
 ````
 
-**P4** — `Bezel_Changelog.md`, the companion header.
+P4 — `Bezel_Changelog.md`, the companion header.
 
 Old:
 
@@ -1413,7 +1413,7 @@ New:
 **Companion to the Bezel Language Specification, v0.358 — November 2026**
 ````
 
-**P5** — `Bezel_For_Code_Generation.md`, the pin.
+P5 — `Bezel_For_Code_Generation.md`, the pin.
 
 Old:
 
@@ -1427,7 +1427,7 @@ New:
 *Validated against v0.358.
 ````
 
-**P6** — `Bezel_For_Code_Generation.md`, the citation pin.
+P6 — `Bezel_For_Code_Generation.md`, the citation pin.
 
 Old:
 
@@ -1441,7 +1441,7 @@ New:
 are to spec v0.358 and `Bezel_Standard_Library.md` v0.358
 ````
 
-**P7** — `Bezel_For_Code_Generation.md`, the stdlib transcription pin.
+P7 — `Bezel_For_Code_Generation.md`, the stdlib transcription pin.
 
 Old:
 
@@ -1455,7 +1455,7 @@ New:
 transcribed from `Bezel_Standard_Library.md` v0.358
 ````
 
-**P8** — `Bezel_Guide_06_Contracts_and_Purity.md`, the pin.
+P8 — `Bezel_Guide_06_Contracts_and_Purity.md`, the pin.
 
 Old:
 
@@ -1469,7 +1469,7 @@ New:
 re-validated against v0.358.*
 ````
 
-**P9** — `Bezel_Tour.md`, the pin.
+P9 — `Bezel_Tour.md`, the pin.
 
 Old:
 
@@ -1483,7 +1483,7 @@ New:
 *Validated against v0.358.
 ````
 
-**P10** — `Bezel_Guide_04_Concurrency.md`, the pin.
+P10 — `Bezel_Guide_04_Concurrency.md`, the pin.
 
 Old:
 
@@ -1499,22 +1499,22 @@ re-validated against v0.358.*
 
 ## 10. Owner questions, ruled
 
-The decision of 2026-11-11 settles the design. It left three points open; each was put with a recommendation and is **ruled as recommended under the owner's delegation** (coordinator, relaying the meaning-gate verdict, 2026-11-11). None changes an edit of §9 beyond the wording the meaning gate asked for.
+The decision of 2026-11-11 settles the design. It left three points open; each was put with a recommendation and is ruled as recommended under the owner's delegation (coordinator, relaying the meaning-gate verdict, 2026-11-11). None changes an edit of §9 beyond the wording the meaning gate asked for.
 
-**Q1 — Stdlib §2.5's band label for the `DateTime` range fault.** v0.356 moved it from band 4 to band 1 so that it would not be marked. Under v0.358 band 4 no longer implies the marker, so the move's reason is gone, but moving it back is a ruling about arithmetic over data, which is the checked-arithmetic follow-up's subject. **Ruled:** keep band 1 now (only the word *defect* changes), and decide it in the checked-arithmetic proposal (§7.2).
+**Q1 — Stdlib §2.5's band label for the `DateTime` range fault.** v0.356 moved it from band 4 to band 1 so that it would not be marked. Under v0.358 band 4 no longer implies the marker, so the move's reason is gone, but moving it back is a ruling about arithmetic over data, which is the checked-arithmetic follow-up's subject. Ruled: keep band 1 now (only the word defect changes), and decide it in the checked-arithmetic proposal (§7.2).
 
-**Q2 — `ChannelClosedException` raised for a channel the same code closed** (the note's T33c, a bug). The decision keeps the channel classes marked, and the class cannot see who closed the channel. **Ruled:** keep it marked, and say why in the text. Stdlib §1 *The failure marker* states that `ChannelClosedException` is marked by the environment-or-peer default even where the program's own code closed the channel, since the class cannot tell which party did, even within one domain. The sender that closes its own channel and then sends is the bug, and an `IFailure` arm around that send is the program's to remove. Revisit only with the §7.1 conversion's evidence.
+Q2 — `ChannelClosedException` raised for a channel the same code closed (the note's T33c, a bug). The decision keeps the channel classes marked, and the class cannot see who closed the channel. Ruled: keep it marked, and say why in the text. Stdlib §1 *The failure marker* states that `ChannelClosedException` is marked by the environment-or-peer default even where the program's own code closed the channel, since the class cannot tell which party did, even within one domain. The sender that closes its own channel and then sends is the bug, and an `IFailure` arm around that send is the program's to remove. Revisit only with the §7.1 conversion's evidence.
 
-**Q3 — Data classes under `IOException` in unlanded proposals.** Proposal 0069's `InvalidDataException` (corrupt compressed data) and `DecompressionLimitException` (a decompression bomb, stopped by the caller's `maxOutputBytes` cap) derive from `IOException`, so they would be marked by inheritance. v0.358's test is the environment, a peer, or a deadline, and neither condition is any of them. Corrupt data and an oversized expansion both come from the data being read, whose supplier the library cannot see — often an attacker's, in the bomb's case. That is the reason `SerializationException` lost the marker, so both classes are likely unmarked, which means re-basing them under `Exception` or a data class of their own. **Ruled:** decide it at 0069's graduation, under that test; nothing changes here.
+**Q3 — Data classes under `IOException` in unlanded proposals.** Proposal 0069's `InvalidDataException` (corrupt compressed data) and `DecompressionLimitException` (a decompression bomb, stopped by the caller's `maxOutputBytes` cap) derive from `IOException`, so they would be marked by inheritance. v0.358's test is the environment, a peer, or a deadline, and neither condition is any of them. Corrupt data and an oversized expansion both come from the data being read, whose supplier the library cannot see — often an attacker's, in the bomb's case. That is the reason `SerializationException` lost the marker, so both classes are likely unmarked, which means re-basing them under `Exception` or a data class of their own. Ruled: decide it at 0069's graduation, under that test; nothing changes here.
 
 ## 11. Classifications (process §9)
 
-- **Change class:** design change; it reopens recorded rulings (§5) and is landed under the owner's acceptance of 2026-11-11.
-- **Kernel classification (§28/§30.5):** none touched. No K rule, axiom or register row changes; §30.14's join mechanism is unchanged.
-- **Body-locality (proposal 0105 §1):** the one remaining conformance restriction is **local** — it reads the declaration's own base chain. No rule is added.
-- **Absence check (process §5 item 3b):** before retiring `ParseRangeException` and removing two conformances, `src/` and `tests/` outside the rule corpus were grepped for the three names: nothing names them, and r40 raises `OverflowException` for out-of-range `Parse` input (tracker #8417's probe). No impl-ahead-of-spec delta arises.
-- **Composition:** one train. The edits were dry-run as one sequence against v0.357 (§9) and against each other; the composition with any sibling train of the run is the coordinator's gate.
+- Change class: design change; it reopens recorded rulings (§5) and is landed under the owner's acceptance of 2026-11-11.
+- Kernel classification (§28/§30.5): none touched. No K rule, axiom or register row changes; §30.14's join mechanism is unchanged.
+- Body-locality (proposal 0105 §1): the one remaining conformance restriction is local — it reads the declaration's own base chain. No rule is added.
+- Absence check (process §5 item 3b): before retiring `ParseRangeException` and removing two conformances, `src/` and `tests/` outside the rule corpus were grepped for the three names: nothing names them, and r40 raises `OverflowException` for out-of-range `Parse` input (tracker #8417's probe). No impl-ahead-of-spec delta arises.
+- Composition: one train. The edits were dry-run as one sequence against v0.357 (§9) and against each other; the composition with any sibling train of the run is the coordinator's gate.
 
 ## 12. Graduation record
 
-Graduated as **v0.358** on branch `spec/narrow-failure-2026-11` (from `origin/main` `e49c32aca`, with the research note merged), pending the meaning gate. The edits of §9 applied unchanged in their anchors. Proposal 0211's status row records that its taxonomy was narrowed here. `DECLINED.md` gains ten rows — seven `declined-at-proposal`, two `deferred` (the caller-side conversion; checked arithmetic), one `retired` (`ParseRangeException`) — and eleven rows are annotated in place (§5's reopened and restated rows, D-0005 and proposal 0213's row). The meaning-gate critique (ACCEPT-W-NOTES) asked for wording fixes in stdlib §1, §6.1, spec §31.4 and rationale §11.12, a restated §10 Q3, the class-named-arm wording of §8.1, a comment on #8415, `DECLINED.md` citation fixes, three corpus quotes and a v0.358 pointer in proposal 0213. All are applied: the stdlib §6.1 gloss is a new edit, L20, which brings §9 to 79 edits. §10's questions are ruled as recommended under the owner's delegation. The guides re-traced: Guide 2 (v0.356 → v0.358), Guide 4 (v0.331 → v0.358, in full, #8427), Guide 6 and the Tour (v0.357 → v0.358); the code-generation reference's three pins move to v0.358.
+Graduated as v0.358 on branch `spec/narrow-failure-2026-11` (from `origin/main` `e49c32aca`, with the research note merged), pending the meaning gate. The edits of §9 applied unchanged in their anchors. Proposal 0211's status row records that its taxonomy was narrowed here. `DECLINED.md` gains ten rows — seven `declined-at-proposal`, two `deferred` (the caller-side conversion; checked arithmetic), one `retired` (`ParseRangeException`) — and eleven rows are annotated in place (§5's reopened and restated rows, D-0005 and proposal 0213's row). The meaning-gate critique (ACCEPT-W-NOTES) asked for wording fixes in stdlib §1, §6.1, spec §31.4 and rationale §11.12, a restated §10 Q3, the class-named-arm wording of §8.1, a comment on #8415, `DECLINED.md` citation fixes, three corpus quotes and a v0.358 pointer in proposal 0213. All are applied: the stdlib §6.1 gloss is a new edit, L20, which brings §9 to 79 edits. §10's questions are ruled as recommended under the owner's delegation. The guides re-traced: Guide 2 (v0.356 → v0.358), Guide 4 (v0.331 → v0.358, in full, #8427), Guide 6 and the Tour (v0.357 → v0.358); the code-generation reference's three pins move to v0.358.

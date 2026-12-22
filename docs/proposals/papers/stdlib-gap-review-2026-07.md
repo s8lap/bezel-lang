@@ -11,12 +11,12 @@ Synthesized from 9 per-domain surveys (io-fs, text, time, collections, async-con
 
 ## Dedup notes
 
-- **PeriodicTimer** appeared in *time* and *async-concurrency* (identical .NET-6 shape recommended in both) → merged, counts as 2×P1.
-- **Format-string semantics** appeared in *text* (numeric/date invariant-culture vocabulary) and *numerics-random* (double round-trip guarantee) → merged with **IFormattable** into one formatting cluster (#812, #1339).
-- **Base64** (P0) and **Hex** (P1) merged into one binary-text encodings item; **ISerializer.WriteBytes** kept separate but depends on it.
-- **Debug.Fail/Unreachable** merged into the **Verify** assertions item; **stack-trace capture** folded alongside (all small Debug/Verify additions).
-- **Instant**, **Stopwatch.ElapsedTicks/Frequency**, and **TimeSpan.FromNanoseconds** merged into one monotonic-time cluster (one shared decision: specify tick resolution as nanoseconds).
-- Streams are referenced as a dependency by *process-os* (Process stdio), *serialization* (JSON from stream), and the Http proposal (#1376) — the stream family ranks first on dependency order.
+- PeriodicTimer appeared in time and async-concurrency (identical .NET-6 shape recommended in both) → merged, counts as 2×P1.
+- Format-string semantics appeared in text (numeric/date invariant-culture vocabulary) and numerics-random (double round-trip guarantee) → merged with IFormattable into one formatting cluster (#812, #1339).
+- Base64 (P0) and Hex (P1) merged into one binary-text encodings item; ISerializer.WriteBytes kept separate but depends on it.
+- Debug.Fail/Unreachable merged into the Verify assertions item; stack-trace capture folded alongside (all small Debug/Verify additions).
+- Instant, Stopwatch.ElapsedTicks/Frequency, and TimeSpan.FromNanoseconds merged into one monotonic-time cluster (one shared decision: specify tick resolution as nanoseconds).
+- Streams are referenced as a dependency by process-os (Process stdio), serialization (JSON from stream), and the Http proposal (#1376) — the stream family ranks first on dependency order.
 
 ## Ranked list (all gaps, deduped)
 
@@ -53,7 +53,7 @@ Synthesized from 9 per-domain surveys (io-fs, text, time, collections, async-con
 | 29 | LINQ over IOwningEnumerable<T> | collections | P1 | naming ruling (rationale §18) |
 | 30 | Random: NextFloat, NextInt64(min,max), Shuffle | numerics | P2 | — |
 | 31 | Unicode normalization (NFC/NFD/NFKC/NFKD) | text | P2 | Unicode-table size decision |
-| 32 | String→enum parse: compiler-known `Enum.Parse<E>`/`TryParse`/`ParseOrNull` where `E: enum` (name-table lookup, not reflection; the §18 boundary to be stated) | numerics, text | P1 | [#2244](https://github.com/s8lap/bezel-lang/issues/2244); own small proposal when picked up (owner-accepted 2026-07-29); **proposal [0124](../0124-enum-name-parse.md), landed v0.293** as per-enum `E.FromNameOrNull`/`E.NameOf` over the declared-identifier table — the matching rule this row sketched, but not its generic `Enum.Parse<E>` shape (§14.2 has no `enum` constraint) |
+| 32 | String→enum parse: compiler-known `Enum.Parse<E>`/`TryParse`/`ParseOrNull` where `E: enum` (name-table lookup, not reflection; the §18 boundary to be stated) | numerics, text | P1 | [#2244](https://github.com/s8lap/bezel-lang/issues/2244); own small proposal when picked up (owner-accepted 2026-07-29); proposal [0124](../0124-enum-name-parse.md), landed v0.293 as per-enum `E.FromNameOrNull`/`E.NameOf` over the declared-identifier table — the matching rule this row sketched, but not its generic `Enum.Parse<E>` shape (§14.2 has no `enum` constraint) |
 | 33 | LINQ `AverageOrNull`: the `*OrNull` dual `Average` lacks — `MinOrNull`/`MaxOrNull` ship (stdlib §5), `Average` on an empty source still only raises | collections | P2 | 0076 §5 band-2 residue ("`AverageOrNull` flagged to the next ergonomics batch", ruled 2026-07-29) — next ergonomics batch, the 0062/0067/0074 lane; [#2338](https://github.com/s8lap/bezel-lang/issues/2338) |
 
 **Blocked (do not design yet):** OwningSortedDictionary/OwningSortedSet — genuinely blocked on self-hosted collections (#545, tree-rotation ownership); OwningPriorityQueue — rides the #1334 two-axis review; RingBuffer (fault-on-full form) — buildable on OwningBuffer<T>, P2 backlog.
@@ -115,7 +115,7 @@ public async method SendAsync(owned item: T, token: CancellationToken := Cancell
 ```
 
 ### 7. Sendable cancellation handle
-CancellationToken is a borrow-bearing record and cannot cross Domain.Spawn, so graceful shutdown of a domain tree has no interrupt path (a cancel channel cannot abort an in-flight await). Recommend a v1 that is a flag-only sealed sendable class backed by AtomicInteger — pollable plus awaitable (`WaitForCancellationAsync`), with *no* cross-domain Register callbacks in v1 (executing a captured closure on a foreign domain is the unsolved race; awaiting locally sidesteps it). Bridge into the existing model per-domain: a local CancellationTokenSource linked to the handle. Co-design with #810; rationale §12.6 explicitly left this slot open. Hardest design item in the set — needs an RFC, not a direct PR.
+CancellationToken is a borrow-bearing record and cannot cross Domain.Spawn, so graceful shutdown of a domain tree has no interrupt path (a cancel channel cannot abort an in-flight await). Recommend a v1 that is a flag-only sealed sendable class backed by AtomicInteger — pollable plus awaitable (`WaitForCancellationAsync`), with no cross-domain Register callbacks in v1 (executing a captured closure on a foreign domain is the unsolved race; awaiting locally sidesteps it). Bridge into the existing model per-domain: a local CancellationTokenSource linked to the handle. Co-design with #810; rationale §12.6 explicitly left this slot open. Hardest design item in the set — needs an RFC, not a direct PR.
 
 ### 8. Structured logging (ILogger)
 Debug.WriteLine is release-elided and Console.WriteLine has no levels/categories/sinks, so no service can ship. Borrowable interface + LogLevel enum (Trace<Debug<Info<Warning<Error<Critical); concrete ConsoleLogger (Mutex-guarded TextWriter, stdlib §6.2) and NullLogger; cross-domain sink via a logging domain fed by ChannelSender<LogEntry> — both shapes work with today's primitives. Exception data enters as a copied cause-chain snapshot, never a live Exception borrow (§31.1). Structured key-value params wait on variadics; interpolation covers v1.
@@ -128,18 +128,18 @@ public interface ILogger {
 ```
 
 ### 9. Integer toolkit: wrapping/saturating arithmetic + BitOperations + HashCode
-Checked-overflow-everywhere (§6.1) with no escape hatch means a 64-bit wrapping multiply — the core of xxHash64, MurmurHash3, FNV-1a — is *unwritable* in Bezel; and every custom IEqualityComparer needs a hash combiner better than XOR. Static methods on the wrapper records (`UInt64.WrappingMul(a, b): ulong`, `Int32.SaturatingAdd`), a `BitOperations` static class (PopCount, LeadingZeroCount, TrailingZeroCount, RotateLeft/Right, IsPow2, Log2), and a `HashCode` accumulator record (`Add<T>(value)` / `ToHashCode(): int`) with a per-process randomized seed (hash-flood defense). All pure value-in/value-out, no ownership or domain questions; directly unblocks #27 (CRC/xxHash).
+Checked-overflow-everywhere (§6.1) with no escape hatch means a 64-bit wrapping multiply — the core of xxHash64, MurmurHash3, FNV-1a — is unwritable in Bezel; and every custom IEqualityComparer needs a hash combiner better than XOR. Static methods on the wrapper records (`UInt64.WrappingMul(a, b): ulong`, `Int32.SaturatingAdd`), a `BitOperations` static class (PopCount, LeadingZeroCount, TrailingZeroCount, RotateLeft/Right, IsPow2, Log2), and a `HashCode` accumulator record (`Add<T>(value)` / `ToHashCode(): int`) with a per-process randomized seed (hash-flood defense). All pure value-in/value-out, no ownership or domain questions; directly unblocks #27 (CRC/xxHash).
 
 ## Declined-with-reasons
 
-1. **String.Format (runtime positional format)** — interpolation covers compile-time patterns and StringBuilder.AppendFormat covers accumulation; a third entry point adds a second format-string convention (`{0}` vs `{name}`) for a narrow template-from-config use case. Revisit only with evidence.
-2. **BigInteger (now)** — no in-tree consumer until System.Security.Cryptography lands; designing it standalone risks a shape crypto can't use. Ride the crypto milestone; record the dependency so crypto is not built on intrinsics.
-3. **Metrics API (Counter/Histogram/Gauge, now)** — cross-domain mutable counters are exactly the #1363 static-mutable-state side door; no sound design exists until that ruling lands, and the OTel-shaped surface belongs in an ecosystem package once ILogger + channels exist. Revisit after #1363.
-4. **Environment.CurrentDirectory setter** — process-global mutable state visible to all domains fights domain isolation (§22.12 hazard). Ship the getter; child processes take an explicit `workingDirectory` argument (see #5).
-5. **Blocking Process.WaitForExit / any sync process wait** — blocks the calling domain in violation of the §30 deadlock discipline; async-only surface.
-6. **Compile-time platform branching (cfg/#ifdef)** — a language change, not a stdlib addition; runtime `OperatingSystem.IsLinux()` queries cover the stdlib-scoped need. A conditional-compilation proposal, if ever, goes through the spec workflow.
-7. **Overwrite-on-full ring-buffer mode** — silently disposing an element the caller just handed over inverts the ownership contract's legibility; the fault-on-full + TryEnqueue form (P2 backlog) matches the defined-fault philosophy.
-8. **Implicit Unicode normalization in string equality** — equality stays ordinal (§9.6 contract); normalization ships only as an explicit transform (`Normalize(form)`, item 31).
+1. String.Format (runtime positional format) — interpolation covers compile-time patterns and StringBuilder.AppendFormat covers accumulation; a third entry point adds a second format-string convention (`{0}` vs `{name}`) for a narrow template-from-config use case. Revisit only with evidence.
+2. BigInteger (now) — no in-tree consumer until System.Security.Cryptography lands; designing it standalone risks a shape crypto can't use. Ride the crypto milestone; record the dependency so crypto is not built on intrinsics.
+3. Metrics API (Counter/Histogram/Gauge, now) — cross-domain mutable counters are exactly the #1363 static-mutable-state side door; no sound design exists until that ruling lands, and the OTel-shaped surface belongs in an ecosystem package once ILogger + channels exist. Revisit after #1363.
+4. Environment.CurrentDirectory setter — process-global mutable state visible to all domains fights domain isolation (§22.12 hazard). Ship the getter; child processes take an explicit `workingDirectory` argument (see #5).
+5. Blocking Process.WaitForExit / any sync process wait — blocks the calling domain in violation of the §30 deadlock discipline; async-only surface.
+6. Compile-time platform branching (cfg/#ifdef) — a language change, not a stdlib addition; runtime `OperatingSystem.IsLinux()` queries cover the stdlib-scoped need. A conditional-compilation proposal, if ever, goes through the spec workflow.
+7. Overwrite-on-full ring-buffer mode — silently disposing an element the caller just handed over inverts the ownership contract's legibility; the fault-on-full + TryEnqueue form (P2 backlog) matches the defined-fault philosophy.
+8. Implicit Unicode normalization in string equality — equality stays ordinal (§9.6 contract); normalization ships only as an explicit transform (`Normalize(form)`, item 31).
 
 ## Suggested sequencing
 

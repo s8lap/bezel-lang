@@ -60,8 +60,8 @@ The naming follows the Bezel type name (`float`, not `single`). The existing `Ne
 | `int` form (existing) | `long` form (existing / proposed) |
 |---|---|
 | `Next(): int` — `[0, int.MaxValue]` | `NextInt64(): long` — full range (existing) |
-| `Next(maxValue: int): int` — `[0, maxValue)` | **`NextInt64(maxValue: long): long`** — proposed |
-| `Next(minValue: int, maxValue: int): int` — `[minValue, maxValue)` | **`NextInt64(minValue: long, maxValue: long): long`** — proposed |
+| `Next(maxValue: int): int` — `[0, maxValue)` | `NextInt64(maxValue: long): long` — proposed |
+| `Next(minValue: int, maxValue: int): int` — `[minValue, maxValue)` | `NextInt64(minValue: long, maxValue: long): long` — proposed |
 
 Both new overloads use half-open ranges `[min, max)`, consistent with the existing `Next(maxValue)` and `Next(minValue, maxValue)`. Fault conditions:
 
@@ -125,7 +125,7 @@ end Random;
 
 ## 4. Seeding and determinism
 
-The seeding contract is **unchanged** by this proposal. Quoting §2.7:
+The seeding contract is unchanged by this proposal. Quoting §2.7:
 
 > "Pseudorandom number generation. Seeded; a default-constructed `Random` uses a system-time-based seed."
 > `public constructor(seed: long);`
@@ -138,11 +138,11 @@ For cryptographic randomness, §2.7 already defers to `System.Security.Cryptogra
 
 ## Rulings recorded at acceptance (2026-07-07, delegated ruling — owner review pending)
 
-No open owner questions; promoted as-is. The four additions are verified against stdlib §2.7 and carry as drafted: `NextFloat(): float` in `[0.0f, 1.0f)` (the float-width complement of `NextDouble`); the two `NextInt64` range overloads completing the three-form family (half-open `[min, max)`, `ArgumentException` on bad bounds); `NextBytes(Span<byte>)` — sound because `NextBytes` is *synchronous*, so the borrow-bearing span (§4.14) is bounded by the call frame and the #1438 async-span concern does not apply; and the Fisher-Yates `Shuffle<T>(Array<T>)` instance method on `Random` (RNG as the actor). The seeding/determinism contract is unchanged. `NextFloat` range overloads, `Shuffle<T>(OwningArray<T>)`, and `NextUInt64` are well-declined for v1. Lands in the d3-small-utilities batch as §2.7 additions through the normal docs workflow.
+No open owner questions; promoted as-is. The four additions are verified against stdlib §2.7 and carry as drafted: `NextFloat(): float` in `[0.0f, 1.0f)` (the float-width complement of `NextDouble`); the two `NextInt64` range overloads completing the three-form family (half-open `[min, max)`, `ArgumentException` on bad bounds); `NextBytes(Span<byte>)` — sound because `NextBytes` is synchronous, so the borrow-bearing span (§4.14) is bounded by the call frame and the #1438 async-span concern does not apply; and the Fisher-Yates `Shuffle<T>(Array<T>)` instance method on `Random` (RNG as the actor). The seeding/determinism contract is unchanged. `NextFloat` range overloads, `Shuffle<T>(OwningArray<T>)`, and `NextUInt64` are well-declined for v1. Lands in the d3-small-utilities batch as §2.7 additions through the normal docs workflow.
 
 ## 5. Declined alternatives
 
-- **`NextFloat(max)` / `NextFloat(min, max)` range overloads** — not included in v1; floating-point range arithmetic requires rounding-mode discussion that goes beyond the gap item; the cast pattern is sufficient.
-- **`Shuffle<T>(array: OwningArray<T>)`** — deferred (see D4); requires a separate overload, and no consumer is blocked today.
-- **`Shuffle<T>` as an `Array<T>` extension method** — rejected in favor of the `Random` instance method; see D4.
-- **`NextUInt64` / `NextUInt64(max)` / `NextUInt64(min, max)`** — not in gap item #30; `uint64` random generation is addressable today via `ulong(rng.NextInt64())` with bit reinterpretation for most use cases, and the gap review does not flag it.
+- `NextFloat(max)` / `NextFloat(min, max)` range overloads — not included in v1; floating-point range arithmetic requires rounding-mode discussion that goes beyond the gap item; the cast pattern is sufficient.
+- `Shuffle<T>(array: OwningArray<T>)` — deferred (see D4); requires a separate overload, and no consumer is blocked today.
+- `Shuffle<T>` as an `Array<T>` extension method — rejected in favor of the `Random` instance method; see D4.
+- `NextUInt64` / `NextUInt64(max)` / `NextUInt64(min, max)` — not in gap item #30; `uint64` random generation is addressable today via `ulong(rng.NextInt64())` with bit reinterpretation for most use cases, and the gap review does not flag it.

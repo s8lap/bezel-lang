@@ -2,8 +2,8 @@
 
 `bzcore.py` grows `docs/research/soundness/bzcore/` (the locals-only prototype, kept beside it
 as `bzcore_locals_v0344.py`) to proposal 0047's full Layer 1 and turns it into a tool for use
-case 1 of the soundness report: *before amending §28, re-run the model on the proposed rule
-and read what changes.* Spec pin: **v0.345**. No dependencies; Python 3.11; one file.
+case 1 of the soundness report: before amending §28, re-run the model on the proposed rule
+and read what changes. Spec pin: v0.345. No dependencies; Python 3.11; one file.
 
 Everything below was produced by the commands in `run_all.sh`; their outputs are in `out/`.
 
@@ -24,12 +24,12 @@ leaf `Q`):
 | exceptions (K3.8, K3.15, §31.1) | `throw`, `tthrow`, `try … catch e` | `throw` is a keyword-announced, unfrozen consume; the exception is disposed after the arm (or at termination); `e` is a borrow scoped to the arm; every scope on the unwind edge runs the same cleanup as the normal edge; the handler's entry state is the K7 meet of every throw site; K7.5 absorption |
 | loops | `while *` with one back edge | K7 at the back edge (fixpoint over the meet); K7.4's "no flow around a back edge into a use" |
 | borrow escape | `asgb` into a wider scope | K2.3 for statically comparable scopes (locals and the catch binding) |
-| the dominance the §28.2 warning reads | `Γ['__killed']` | K4.2 + K7.4: the explicitly-killed values on *every* path (intersected at joins) — the input of K5.3-a/b |
+| the dominance the §28.2 warning reads | `Γ['__killed']` | K4.2 + K7.4: the explicitly-killed values on every path (intersected at joins) — the input of K5.3-a/b |
 
 The machine's heap carries K4.1's flag (`live | disposed | foreign`, plus `freed` in the
 #4602 variant); `send` moves an object (transitively through its slot) to a domain where no
 flag is ever set (K4.3's domain clause). Scope-end and unwind disposal are driven by the
-**static** classification the checker computed, as a compiler's emission would be, with the
+static classification the checker computed, as a compiler's emission would be, with the
 per-path runtime tag consulted only for *maybe-consumed* — which is what lets a join mutation
 show its leak and what makes the #4602 "release site reads the flag" question answerable.
 
@@ -38,11 +38,11 @@ Verdicts are three-valued (accept / accept-with-warnings / reject:rule). Runs en
 of an object another domain owns), `STUCK` (a read of a moved-from binding), or `UAF`
 (free-in-full variant only). The oracles:
 
-- **T1 exactly-once** — every allocation that stays in this domain (the `Q` inside every `R`
+- T1 exactly-once — every allocation that stays in this domain (the `Q` inside every `R`
   included) has exactly one `disp` event on every complete path, and the machinery never
   disposes what another holder owns (`static-mismatch`).
-- **T2 / T3** — no `STUCK`, no `RACE`.
-- **Trace oracle** — the full disposal trace, order included (allocation, first disposal,
+- T2 / T3 — no `STUCK`, no `RACE`.
+- Trace oracle — the full disposal trace, order included (allocation, first disposal,
   idempotent no-op reads of a set flag by site kind, release-without-call, free). Two mutations
   in the table change no verdict and are visible only here.
 
@@ -80,7 +80,7 @@ K7 cell) — `examples/mutation_k52_unfrozen_when_dead.py` shows the shape.
 ## 3. Program representation, and the printer interface the next lane needs
 
 A program is a Python list of tuples (the docstring of `bzcore.py` is the table); nested
-bodies are lists; a statement's **site** is its position path (e.g. `(2, 's', 0)` = the first
+bodies are lists; a statement's site is its position path (e.g. `(2, 's', 0)` = the first
 statement of the try body of the third statement), which also names the value a producer at
 that site mints. The printer lane needs, per program: `show(prog)` (one line per statement,
 the key the sweeps use), the statement table, and the following decisions the model makes
@@ -90,7 +90,7 @@ that a `.bzl` rendering must match:
   `owned q: Q` (`new x` prints as `new R(new Q())`), and `Q` with no fields; both with a
   `destructor` printing `disp <id>` (0047 §5.3's instrumentation); the id is the allocation
   order the machine assigns (`Q` before its `R`, so `new a` is `Q#1, R#2`).
-- The body is a static method **of class `R`** (so `x.f` and `move x.f with …` are read by the
+- The body is a static method of class `R` (so `x.f` and `move x.f with …` are read by the
   declaring type: §28.6 and K9.3 admit the field forms there, and the model admits them on any
   readable holder, owned or borrowed).
 - `*`-branches are specialised per path at generation time (0047 §5.3): one module per path,
@@ -111,35 +111,35 @@ that a `.bzl` rendering must match:
 
 ## 4. Modelling decisions that are readings of the spec (not findings)
 
-- **§28.2's letter on consumes.** "Under a dominating kill every use in the list above draws
+- §28.2's letter on consumes. "Under a dominating kill every use in the list above draws
   this warning — a consume exactly as a read does, `move x` and an `owned` argument position
   included." The prototype rejected `disp a; move b a` as a consume of a non-owned binding; the
   model now warns and admits it, the new holder owning a logically disposed object whose
   release is a no-op (this is where 50,529 → 54,195 accepted programs on the prototype's
   grammar comes from). A repeated `Dispose()` is the §28.2 no-op at run time and the warning
   at compile time; the prototype faulted on it.
-- **`using var` and explicit `Dispose()`.** §28.6 lists a `using var` among the receivers an
+- `using var` and explicit `Dispose()`. §28.6 lists a `using var` among the receivers an
   explicit call may dispose; the pin's scope end then emits nothing (K1's explicitly-disposed
   post-state). Unmarked `using var y := x` over an explicitly-disposed `x` is rejected like the
   owned case (an owned-state LHS family, §28.3.3 rule 3).
-- **The replacing `move` through a borrowed holder** is admitted (§28.8.1 states no receiver
+- The replacing `move` through a borrowed holder is admitted (§28.8.1 states no receiver
   classification); its result is tainted for the retention oracle when a borrow of the holder is
   live at the exchange (§28.8.1: "a borrow of the displaced value taken before the exchange is
   bounded afterwards by the taker, under the posture every field or slot overwrite already has").
-- **An overwrite of an explicitly-disposed binding under a live borrow** is admitted (K5
+- An overwrite of an explicitly-disposed binding under a live borrow is admitted (K5
   freezes a consume of an *owned* binding; the displaced value is already flagged, so the
   surviving borrow faults deterministically — probe A in the adversarial pass).
-- **The catch binding** is a borrow of the in-flight exception scoped to the arm (§31.1); the
+- The catch binding is a borrow of the in-flight exception scoped to the arm (§31.1); the
   handler's entry state is the meet of the states at every throw site inside the protected body
   (bindings the body declared are gone, unwound). A handler without a throw site is dead code
   and is not checked. `DisposedAccessException` is not caught by `catch e: R` (it is not an
   `R`), so a FAULT always ends the run.
-- **Allocation-site value identity.** The checker names values by the site that produced them
+- Allocation-site value identity. The checker names values by the site that produced them
   (so loop fixpoints converge); `Γ['__killed']` and borrow sources are sets of sites. This
   over-approximates a kill inside a loop as a kill of every value the binding may hold at that
-  point, which is the direction that makes K5.3-b *reject more*, never accept more; the fault
+  point, which is the direction that makes K5.3-b reject more, never accept more; the fault
   profile in §6 measures how much.
-- **Condition 2 of #4602** ("no later release of the same binding reads the flag") is read as:
+- Condition 2 of #4602 ("no later release of the same binding reads the flag") is read as:
   no release site of the binding that is textually later, or inside the same enclosing loop, is
   in the *maybe-consumed* static state (where the compiler must run the idempotent disposer).
   Statically explicitly-disposed release sites — scope end, an overwrite, a dominated repeat
@@ -171,9 +171,9 @@ that a `.bzl` rendering must match:
 |---|---|---|---|---|---|---|
 | locals, vars 3, len 5 (the prototype's grammar) | 308,526 | 54,195 | 9,426 | 2,886 / 0 / 51,309 | 3,489 | 5 s |
 | locals, vars 3, len 4, `--if` | 67,002 | 12,657 | 780 | 132 / 132 / 12,393 | 2,157 | 1.4 s |
-| **all, vars 3, len 4** | 340,036 | 71,152 | 3,804 | 2,142 / 0 / 69,010 | 1,083 | 6 s |
-| **all, vars 3, len 4, `--if`** | 1,912,456 | 287,254 | 11,526 | 3,015 / 4,002 / 280,237 | 28,182 | 65 s |
-| **all, vars 2, len 3, `--try --while --body 2`** | 1,254,922 | 347,088 | 23,616 | | 7,028 | 34 s |
+| all, vars 3, len 4 | 340,036 | 71,152 | 3,804 | 2,142 / 0 / 69,010 | 1,083 | 6 s |
+| all, vars 3, len 4, `--if` | 1,912,456 | 287,254 | 11,526 | 3,015 / 4,002 / 280,237 | 28,182 | 65 s |
+| all, vars 2, len 3, `--try --while --body 2` | 1,254,922 | 347,088 | 23,616 | | 7,028 | 34 s |
 | all, vars 2, len 3, `--if --try --while` | 1,263,466 | 350,174 | 23,668 | 13,136 / 24 / 338,014 | 7,286 | 64 s |
 | locals+fields, vars 3, len 5 | 832,158 | 169,632 | 27,918 | | | 6 K4.3 trust residuals (F1), 0 violations |
 
@@ -191,21 +191,21 @@ state-match, 6,210 consume-of-non-owned, 1,788 §28.6, 294 K5.1, 126 K5.2; with 
 | mutation | verdicts changed | newly accepted | of which unsound | newly rejected (every/some/never fault) | unsound among all accepted | warnings / trace only | witness |
 |---|---|---|---|---|---|---|---|
 | K5.1 deleted (transfers unfrozen) — the pre-v0.180 language | 90 | 90 | 54 | 0 | 54 | | `new a / brw b a / send a / brw c b` → RACE |
-| K5.2 deleted (drop-on-overwrite unfrozen) | 54 | 54 | **0** | 0 | 0 | | `new a / brw b a / asg a / brw c b` (flag-backstopped) |
+| K5.2 deleted (drop-on-overwrite unfrozen) | 54 | 54 | 0 | 0 | 0 | | `new a / brw b a / asg a / brw c b` (flag-backstopped) |
 | K5.3-c: explicit Dispose() frozen under any live borrow | 108 | 0 | 0 | 108 (60/0/48) | 0 | | `new a / brw b a / disp a / brw c b` |
 | K5.3-a (warning only) | 0 | 0 | 0 | 0 | 0 | warned +108 | |
-| **K5.3-b (both halves)** | 3,597 | 0 | 0 | 3,597 (2,130/0/1,467) | 0 | | `new a / disp a / brw b a` |
+| K5.3-b (both halves) | 3,597 | 0 | 0 | 3,597 (2,130/0/1,467) | 0 | | `new a / disp a / brw b a` |
 | K5.3-b, borrow half only | 108 | 0 | 0 | 108 (60/0/48) | 0 | | `new a / brw b a / disp a / fbrw c b` |
 | K5.3-b, same-variable half only | 3,489 | 0 | 0 | 3,489 (2,070/0/1,419) | 0 | | `new a / disp a / brw b a` |
 | K7.3 weakened (owned ⊓ borrowed → borrowed) | 0 | 0 | 0 | 0 | 0 | | (needs a branch: 144 / 144 unsound with `--if`, locals) |
 | K7.4 weakened (owned ⊓ moved → owned) | 0 | 0 | 0 | 0 | 0 | | (needs a branch: 3,324 / 3,729 unsound with `--if`, locals) |
 | K1.3 deleted (moved-from readable) | 68,211 | 68,211 | 68,211 | 0 | 68,211 | | `decl a / brw b a` → STUCK |
-| K3.13 flipped (an unmarked read consumes) | 8,220 | 3,204 | **0** | 5,016 (96/0/4,920) | 0 | trace changed in 1,158 | a different language, equally sound |
-| release sites of an explicitly-disposed binding run the disposer again (K3.9 post-state ignored) | 0 | 0 | 0 | 0 | 0 | **trace changed in 8,412** | `new a / disp a` |
+| K3.13 flipped (an unmarked read consumes) | 8,220 | 3,204 | 0 | 5,016 (96/0/4,920) | 0 | trace changed in 1,158 | a different language, equally sound |
+| release sites of an explicitly-disposed binding run the disposer again (K3.9 post-state ignored) | 0 | 0 | 0 | 0 | 0 | trace changed in 8,412 | `new a / disp a` |
 | §28.2 warning dropped | 0 | 0 | 0 | 0 | 0 | warned −3,804 | |
-| K8.4 deleted (a borrow of a temporary may escape) | 26,853 | 26,853 | **0** | 0 | 0 | | `tbrw a` (flag-backstopped: K8.4 is K2.3's *statically comparable → reject* posture, not a soundness clause) |
-| A5 deleted (a using var reassignable / movable) | 26,667 | 26,667 | **0** | 0 | 0 | | `using a / asg a` (A5 is declared intent, as the register says) |
-| K3.15 deleted (no disposal on the exception edge) | 0 | 0 | — | 0 | **4,368** | trace changed in 4,590 | `new a / tthrow` → T1-leak (every verdict unchanged: only the trace oracle sees it) |
+| K8.4 deleted (a borrow of a temporary may escape) | 26,853 | 26,853 | 0 | 0 | 0 | | `tbrw a` (flag-backstopped: K8.4 is K2.3's statically comparable → reject posture, not a soundness clause) |
+| A5 deleted (a using var reassignable / movable) | 26,667 | 26,667 | 0 | 0 | 0 | | `using a / asg a` (A5 is declared intent, as the register says) |
+| K3.15 deleted (no disposal on the exception edge) | 0 | 0 | — | 0 | 4,368 | trace changed in 4,590 | `new a / tthrow` → T1-leak (every verdict unchanged: only the trace oracle sees it) |
 | K9.5 flipped (dispose the displaced value before the RHS) | 0 | 0 | 0 | 0 | 0 | trace changed in 17,232 | `new a / asg a` (order only; the throwing-RHS edge is outside the fragment) |
 
 The locals-only re-run (`out/mutate_locals_v3l4_if.txt`, 67,002 programs) reproduces the
@@ -299,48 +299,48 @@ moves of a disposed value that are never read through.
 ### 6.4 The #4602 trace oracle: free-in-full
 
 For every accepted program with an explicit `Dispose()` site, the machine was re-run with a
-heap that reclaims the object **in full** at the sites a given rule admits, after which any read
+heap that reclaims the object in full at the sites a given rule admits, after which any read
 of its flag (a member access through any alias, a release site running the idempotent disposer,
 a cascade, a repeated call) is a use-after-free. Rows are variants of the ruling's conditions;
-the column is the number of *accepted* programs that read freed memory.
+the column is the number of accepted programs that read freed memory.
 
 | free-in-full rule | all, v3 l4 (24,403 programs with a Dispose site) | locals+fields, v3 l4 `--if` (8,796) | all, v2 l3 `--if --try --while` (139,199) | locals+fields, v3 l5 (`out/retention_fields_v3l5.txt`) | all, v3 l4 `--if` (117,403) | witness |
 |---|---|---|---|---|---|---|
 | free at every explicit Dispose() | 2,835 | 5,460 | 17,352 | 20,634 | 33,012 | `new a / disp a / fbrw b a` |
 | condition 1 as worded (no live borrow of the value) | 2,775 | 5,202 | 17,352 | 19,260 | 31,962 | `new a / disp a / fbrw b a` |
 | condition 2 only (no later maybe-consumed release) | 2,835 | 1,200 | 17,076 | 20,634 | 8,562 | |
-| **the ruling: conditions 1 and 2 as worded** | **2,775** | **1,170** | **17,076** | **19,260** | **8,412** | `new a / disp a / fbrw b a`; `new a / disp a / move b a` |
-| 1 + 2 + the disposed binding itself is dead after the call | **0** | **0** | **0** | **6** | **0** | `new a / fbrw b a / fmove c a / disp c / use b` |
-| 1 + 2 + binding dead + slot-displaced values retained | 0 | 0 | 0 | **0** | 0 | |
+| the ruling: conditions 1 and 2 as worded | 2,775 | 1,170 | 17,076 | 19,260 | 8,412 | `new a / disp a / fbrw b a`; `new a / disp a / move b a` |
+| 1 + 2 + the disposed binding itself is dead after the call | 0 | 0 | 0 | 6 | 0 | `new a / fbrw b a / fmove c a / disp c / use b` |
+| 1 + 2 + binding dead + slot-displaced values retained | 0 | 0 | 0 | 0 | 0 | |
 | all but condition 1 | 60 | 30 | 0 | 948 | 150 | `new a / brw b a / disp a / fbrw c b` |
 | all but condition 2 | 0 | 3,906 | 276 | 0 | 23,190 | `new a / if {} else { disp a }` (scope end, overwrite and unwind read the flag) |
 
 What the rows say:
 
-1. **Condition 1 as worded is not sufficient.** "Where it proves no borrow is live, the object
+1. Condition 1 as worded is not sufficient. "Where it proves no borrow is live, the object
    is reclaimed in full" frees the object under every §28.2-warned same-variable use —
    `a.Dispose(); a.M()`, `a.Dispose(); var b := a.f;`, `a.Dispose(); var b := move a;` (b's scope
    end then reads a freed flag), `a.Dispose(); throw a` (the catch arm and the catch-done
    disposal read it). These programs compile today with a warning and fault deterministically in
    checked mode; under the ruling as worded they read freed memory. The fix is one clause: the
-   disposed **binding** itself must be dead after the call (no later use of it on any path) — the
+   disposed binding itself must be dead after the call (no later use of it on any path) — the
    same liveness, applied to the binding rather than to borrows of it — or K5.3-b, which makes
    every such use an error except the repeated `Dispose()`, which the ruling already elides.
    With that clause the count is 0 at every bound tried.
-2. **Condition 2 is necessary and, read as "no later release site in the maybe-consumed
-   state", sufficient** in the fragment: dropping it leaves 3,906 / 276 programs whose scope end,
-   overwrite or **unwind** (a throw after a conditional kill — `new a; if * then … else
+2. Condition 2 is necessary and, read as "no later release site in the maybe-consumed
+   state", sufficient in the fragment: dropping it leaves 3,906 / 276 programs whose scope end,
+   overwrite or unwind (a throw after a conditional kill — `new a; if * then … else
    a.Dispose() end; throw new R()`) runs the idempotent disposer on the freed block. The unwind
    edge is a release point the ruling's list of three readers does not name; it is K3.15's edge
    parity applied to the same site.
-3. **The slot-displaced alias** (§28.8.1: "a borrow of the displaced value taken before the
+3. The slot-displaced alias (§28.8.1: "a borrow of the displaced value taken before the
    exchange is bounded afterwards by the taker, under the posture every field or slot overwrite
    already has") is invisible to the K5 liveness condition 1 names: in `var b := a.f; var q :=
    move a.f with new Q(); q.Dispose(); b.M();` no live borrow has `q` as a source, yet `b` reads
    `q`'s object. The retention comment's `slot-borrowed` bit (its case 2) is the needed fallback;
    the model's "slot-displaced values retained" row is that bit. At ≤4 statements the shape does
    not fit (the rows coincide); at vars 3 / len 5 on the fields fragment, conditions 1 + 2 + the
-   dead-binding clause still leave **6** programs reading freed memory (the witness above), and
+   dead-binding clause still leave 6 programs reading freed memory (the witness above), and
    the slot bit brings them to 0.
 4. The retained-heap baseline shows how many accepted programs force retention at all: 1,083
    of 71,152 (all, v3 l4) read a set flag at a release site, by site kind
@@ -360,14 +360,14 @@ b.M();                                 // a read of an object another domain own
 ```
 
 is accepted by the kernel as written and is a T3 violation (RACE) in the machine. The spec
-knows this shape and admits it as **recorded trust**, not as a checked rule: §28.3.9 *Scope*
-clause 1 — "A slot kill *by move* … into a transfer, a spawn argument, or one of the
+knows this shape and admits it as recorded trust, not as a checked rule: §28.3.9 *Scope*
+clause 1 — "A slot kill by move … into a transfer, a spawn argument, or one of the
 domain-reachable constructions of the domain clause — disposes nothing and sets no flag, and is
 governed by the borrow lifetime rules' domain clause above (K4.3), a recorded obligation, not by
 this exemption" — and §28.8.1 ("bounded afterwards by the taker … the domain clause, K4.3").
-So this is not a defect of the text; it is a defect of **proposal 0047 §2.3's reduction
-argument**, which excludes borrow-holding storage from v1 on the ground that "excluding them
-makes v1+L2's T3 *unconditional on its fragment*": with owned fields, the replacing `move` and a
+So this is not a defect of the text; it is a defect of proposal 0047 §2.3's reduction
+argument, which excludes borrow-holding storage from v1 on the ground that "excluding them
+makes v1+L2's T3 unconditional on its fragment": with owned fields, the replacing `move` and a
 local borrow of the slot's value, T3 is already conditional on the K4.3 clause inside Layer 1.
 The model classifies these programs as `K4.3-trust-residual` (counted separately from
 violations): 6 of 169,632 accepted programs at locals+fields / vars 3 / len 5, none at ≤4 statements. Recommendation for 0047: state T3
@@ -376,17 +376,17 @@ source tracing (then the `move c` above is frozen — the model's `slot` taint i
 over-approximates: it also freezes when the live borrow is of the holder itself rather than of
 the slot).
 
-**F2 — the #4602 ruling's condition 1 as worded** (§6.4 item 1): "no borrow survives" must be
-read as "no borrow *and no later use of the binding itself* survives", or be paired with
+F2 — the #4602 ruling's condition 1 as worded (§6.4 item 1): "no borrow survives" must be
+read as "no borrow and no later use of the binding itself survives", or be paired with
 K5.3-b's same-variable error; otherwise every §28.2-warned program reads freed memory in checked
 mode, and the deterministic-fault promise of §28.2 is lost exactly where the warning says the
 fault will happen.
 
-**F3 — the unwind edge is a flag reader** (§6.4 item 2): the ruling lists scope end, overwrite
+F3 — the unwind edge is a flag reader (§6.4 item 2): the ruling lists scope end, overwrite
 and repeated `Dispose()` as the later sites that read the flag; a `throw` after a conditional
 kill is a fourth (K3.15: the same cleanup on the exception edge).
 
-**F4 (model-level, for the prototype's successor)** — the prototype rejected `a.Dispose();
+F4 (model-level, for the prototype's successor) — the prototype rejected `a.Dispose();
 var b := move a;` as a consume of a non-owned binding and faulted on a repeated `Dispose()`;
 §28.2's text makes both a warning and the repeat a run-time no-op. The prototype also lacked
 K2.3's local-scope rule, so `var c: Q; do var b := new Q(); c := b; end do; c.M();` was an
@@ -398,16 +398,16 @@ K4.3-admitted shape of F1.
 
 ## 7. Adversarial pass
 
-- **Clause-by-clause:** each branch of `check_body` cites the K id; the selftest's 42 shapes
+- Clause-by-clause: each branch of `check_body` cites the K id; the selftest's 42 shapes
   pin one clause each with the expected verdict, per-path outcomes and (for the disposal-order
   rules) the exact trace. Sixteen further hand-written probes (`out/probes.txt`) cover the
   interactions the enumerator's bounds do not reach: overwrite of a disposed binding under a live
   borrow, slot-displaced aliases, disposed-then-thrown, nested try with a fresh throw from the
   arm, a loop-carried borrow, pins, catch-binding escape (which exposed the missing K2.3 and is
   now rejected), F1.
-- **Bounds are stated** on every output line (`bounds:`), and the enumerator prunes only
+- Bounds are stated on every output line (`bounds:`), and the enumerator prunes only
   ill-formedness.
-- **Stability across bounds:** the K5.3 rows keep their shape — 0 newly accepted, 0 unsound,
+- Stability across bounds: the K5.3 rows keep their shape — 0 newly accepted, 0 unsound,
   every newly rejected program either faults on every execution or never reaches a member
   access — at every bound tried (vars 2–3, len 3–4, with and without `--if`, `--try`,
   `--while`); the absolute counts scale with the program count, and the borrow half needs ≥4

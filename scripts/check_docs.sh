@@ -370,12 +370,30 @@ else:
 # divergence is a gate failure.
 bad = []
 facts = {}
-for m in re.finditer(r'^\*\*Facts\*\*[^:]*:\s*(.+)$', text['stdlib'], re.M):
+FACT_WORDS = {'synchronized', 'immutable', 'displacement-unbounded', 'self-distributing'}
+def fact_names(s):
+    # The fact list is the text before the first full stop, each fact followed
+    # by an optional parenthetical reason; drop the (possibly nested) reasons
+    # and split. The document carries no emphasis on the words.
+    out, depth = [], 0
+    for c in s:
+        if c == '(':
+            depth += 1
+        elif c == ')':
+            depth -= 1
+        elif depth == 0:
+            if c == '.':
+                break
+            out.append(c)
+    return {w.strip() for w in ''.join(out).split(',') if w.strip()}
+for m in re.finditer(r'^Facts \([^:]*:\s*(.+)$', text['stdlib'], re.M):
     payload = m.group(1)
     if ' — ' not in payload:
         continue
     types_part, facts_part = payload.split(' — ', 1)
-    fs = set() if re.match(r'\s*none\b', facts_part) else set(re.findall(r'\*\*([a-z-]+)\*\*', facts_part))
+    fs = set() if re.match(r'\s*none\b', facts_part) else fact_names(facts_part)
+    if fs - FACT_WORDS:
+        bad.append(f"  Facts line for {types_part.strip()}: not a fact name: {sorted(fs - FACT_WORDS)}")
     for n in re.findall(r'`([^`]+)`', types_part):
         facts[n] = fs
 # Prose 'declares no facts' clauses are roster entries too: capture the run of
@@ -405,9 +423,9 @@ derived = {
     'shared':      {t for t, f in facts.items() if ('synchronized' in f or 'immutable' in f) and 'self-distributing' not in f},
 }
 # (a) stdlib §1's symbolic formulas, literal and equal to the triple.
-for key, pat in (('form-(i)',    r'\*\*form-\(i\)\*\* set = ([^;.]+)'),
-                 ('suppression', r'\*\*warning-suppression set\*\* = ([^;.]+)'),
-                 ('shared',      r'\*\*`Shared`-payload synchronized set\*\* = ([^;.]+)')):
+for key, pat in (('form-(i)',    r'\bform-\(i\) set = ([^;.]+)'),
+                 ('suppression', r'\bwarning-suppression set = ([^;.]+)'),
+                 ('shared',      r'`Shared`-payload synchronized set = ([^;.]+)')):
     fm = re.search(pat, text['stdlib'])
     got = fm.group(1).strip() if fm else None
     if got != FORMULAS[key]:
@@ -416,11 +434,11 @@ for key, pat in (('form-(i)',    r'\*\*form-\(i\)\*\* set = ([^;.]+)'),
 # sites (each anchored to its own surrounding wording, so a flip at one site is
 # never masked by another carrier) plus Appendix C.11's two restating rows.
 SPEC_PHRASES = {
-    'form-(i) (rule 2(i))':   'declares the **synchronized** fact and not the **displacement-unbounded** fact',
-    'suppression (rule 4)':   'derived, not curated: every type declaring the **synchronized** or the **immutable** fact (stdlib',
-    'shared (§28.13)':        'declaring the **synchronized** or the **immutable** fact and not the **self-distributing** fact',
-    'form-(i) (C.11)':        'declaring the **synchronized** and not the **displacement-unbounded** fact (stdlib §1)',
-    'suppression (C.11)':     'the types declaring the **synchronized** or the **immutable** fact (stdlib §1)',
+    'form-(i) (rule 2(i))':   'declares the synchronized fact and not the displacement-unbounded fact',
+    'suppression (rule 4)':   'derived, not curated: every type declaring the synchronized or the immutable fact (stdlib',
+    'shared (§28.13)':        'declaring the synchronized or the immutable fact and not the self-distributing fact',
+    'form-(i) (C.11)':        'declaring the synchronized and not the displacement-unbounded fact (stdlib §1)',
+    'suppression (C.11)':     'the types declaring the synchronized or the immutable fact (stdlib §1)',
 }
 for key, phrase in SPEC_PHRASES.items():
     if phrase not in text['spec']:
@@ -434,7 +452,7 @@ n_dm = len(re.findall(r'derived membership', text['spec']))
 if n_dm != 3:
     bad.append(f"  expected exactly 3 tagged 'derived membership' parentheticals in the spec, found {n_dm} mention(s)")
 if not facts:
-    bad.append('  no **Facts** lines found in the stdlib (stdlib §1 expects them)')
+    bad.append('  no Facts lines found in the stdlib (stdlib §1 expects them)')
 if set(stated) != set(derived):
     bad.append(f"  expected one tagged spec parenthetical per derived set {sorted(derived)}, found {sorted(stated)}")
 for k in sorted(set(stated) & set(derived)):
@@ -637,7 +655,7 @@ REG_TERM = re.compile(r'conditionall?y[-\s/]+admitted\s+member', re.I)  # [-\s/]
 # v0.338 (proposal 0186): the register moved from a spec table to stdlib §1's
 # *Conditional members* conventions row; each member family is one
 # semicolon-separated clause of that row, read as a "row" below.
-_regsec = re.search(r'\n\| \*\*Conditional members\*\* \|([^\n]*)\|[^|\n]*\|\n',
+_regsec = re.search(r'\n\| Conditional members \|([^\n]*)\|[^|\n]*\|\n',
                     text['stdlib'])
 if not _regsec:
     print('REGISTER: cannot find the stdlib §1 "Conditional members" row '

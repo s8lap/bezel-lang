@@ -4,11 +4,11 @@
 |---|---|
 | **Status** | accepted — accepted (2026-07-07, delegated ruling — owner review pending) |
 | **Target module** | `System.IO` (extends stdlib §7.3 `File`) |
-| **Written against** | spec/stdlib **v0.177** |
+| **Written against** | spec/stdlib v0.177 |
 | **Currency note** | Re-verified clean at v0.306 (2026-09-17 sweep): §1's transcribed §7.3 `File` surface still matches the landed text member-for-member (including the `:=`-defaulted `token` parameters, so the v0.290 overload-pair rule takes no edit here); `ReadOnlySpan<byte>` is a live type and the #1438 exclusion stands. No tier-1 respells, no tier-2 flags. Written-against pin unchanged. |
 | **Tracking issue** | [#1447](https://github.com/s8lap/bezel-lang/issues/1447) |
 | **Gap-review item** | #22 (2026-07 ranking, wave D2) |
-| **Design character** | Mechanical — the value of this proposal is **exactness**, not creativity |
+| **Design character** | Mechanical — the value of this proposal is exactness, not creativity |
 
 The gap review verdict: "Full async File family (bytes/lines) — P1, mechanical after D1 streams." This proposal mirrors the existing §7.3 sync surface with async duals, applying the Bezel async rules (§30) uniformly.
 
@@ -42,9 +42,9 @@ public static class File
 end File;
 ```
 
-**Already async:** `ReadAllTextAsync` and `WriteAllTextAsync`. **Missing async duals:** bytes, lines, and append-text.
+**Already async:** `ReadAllTextAsync` and `WriteAllTextAsync`. Missing async duals: bytes, lines, and append-text.
 
-**IO exceptions** (stdlib §7.5): `FileNotFoundException`, `IOException`, etc. — raised on failure, same as the sync forms.
+IO exceptions (stdlib §7.5): `FileNotFoundException`, `IOException`, etc. — raised on failure, same as the sync forms.
 
 ---
 
@@ -53,7 +53,7 @@ end File;
 The key rule from spec [§30.5](../Bezel_Language_Spec.md#sec-result-lifetime-and-task-disposal):
 
 - `Task<string>`: string is runtime-managed → a plain `Task<string>` is correct (no disposal obligation on the string itself; the awaiter owns nothing that needs `using var`).
-- `OwningTask<T>` where T is a class: **Pattern B** — the task is single-consumer; `await` transfers ownership of the result to the awaiter. The result is a freshly-allocated class instance.
+- `OwningTask<T>` where T is a class: Pattern B — the task is single-consumer; `await` transfers ownership of the result to the awaiter. The result is a freshly-allocated class instance.
 
 `Array<byte>` is a class (heap-allocated, non-trivial destructor). `ReadAllBytesAsync` therefore returns `OwningTask<Array<byte>>` — Pattern B. This matches the precedent established by `Stream.ReadAllAsync(): OwningTask<Array<byte>>` (stdlib [§7.1](../Bezel_Standard_Library.md#sec-stream)).
 
@@ -75,7 +75,7 @@ This restriction is recorded as issue [#1438](https://github.com/s8lap/bezel-lan
 
 ## 4. Proposed API surface
 
-All items below are **proposed** (not in the current stdlib). They extend the existing `File` class in §7.3.
+All items below are proposed (not in the current stdlib). They extend the existing `File` class in §7.3.
 
 ```bezel
 // Extensions to File (System.IO, §7.3):
@@ -164,13 +164,13 @@ await File.AppendAllTextAsync(logPath, $"[{DateTime.UtcNow}] done\n", token);
 |---|---|---|
 | `ReadAllText` | `ReadAllTextAsync` | Exists (§7.3) |
 | `WriteAllText` | `WriteAllTextAsync` | Exists (§7.3) |
-| `ReadAllBytes` | `ReadAllBytesAsync` | **Proposed** |
-| `WriteAllBytes(Array<byte>)` | `WriteAllBytesAsync(Array<byte>)` | **Proposed** |
-| `WriteAllBytes(ReadOnlySpan<byte>)` | *(no async form — #1438)* | Declined |
-| `ReadAllLines` | `ReadAllLinesAsync` | **Proposed** |
-| `WriteAllLines` | `WriteAllLinesAsync` | **Proposed** |
-| `AppendAllText` *(absent in §7.3)* | `AppendAllTextAsync` | **Proposed**; sync companion also absent (see §5) |
-| `Exists`, `Delete`, `Copy`, `Move` | *(no async dual)* | Not applicable — no meaningful async-only form for these |
+| `ReadAllBytes` | `ReadAllBytesAsync` | Proposed |
+| `WriteAllBytes(Array<byte>)` | `WriteAllBytesAsync(Array<byte>)` | Proposed |
+| `WriteAllBytes(ReadOnlySpan<byte>)` | (no async form — #1438) | Declined |
+| `ReadAllLines` | `ReadAllLinesAsync` | Proposed |
+| `WriteAllLines` | `WriteAllLinesAsync` | Proposed |
+| `AppendAllText` (absent in §7.3) | `AppendAllTextAsync` | Proposed; sync companion also absent (see §5) |
+| `Exists`, `Delete`, `Copy`, `Move` | (no async dual) | Not applicable — no meaningful async-only form for these |
 
 `Exists`, `Delete`, `Copy`, `Move` have no async dual because they are metadata or rename operations that do not involve streaming a large buffer; their syscall overhead is trivial and the added complexity of a `Task` return type is not justified.
 
@@ -180,7 +180,7 @@ await File.AppendAllTextAsync(logPath, $"[{DateTime.UtcNow}] done\n", token);
 
 ### Q1 — `OwningTask<Array<byte>>` vs `Task<Array<byte>>` for the bytes result
 
-The result of `ReadAllBytesAsync` is a freshly-allocated `Array<byte>`. The awaiter is the sole owner and must eventually dispose it. `Task<T>` (Pattern A) for a class result means the *task* owns the result and disposes it when the task is disposed — the awaiter only borrows it. For file bytes that the caller wants to hold beyond the task's lifetime, Pattern A is wrong. `OwningTask<Array<byte>>` (Pattern B) is the correct form: the `await` transfers ownership to the awaiter's binding location, and the caller disposes via `using var`.
+The result of `ReadAllBytesAsync` is a freshly-allocated `Array<byte>`. The awaiter is the sole owner and must eventually dispose it. `Task<T>` (Pattern A) for a class result means the task owns the result and disposes it when the task is disposed — the awaiter only borrows it. For file bytes that the caller wants to hold beyond the task's lifetime, Pattern A is wrong. `OwningTask<Array<byte>>` (Pattern B) is the correct form: the `await` transfers ownership to the awaiter's binding location, and the caller disposes via `using var`.
 
 The same reasoning applies to `ReadAllLinesAsync`: `Array<string>` is a class.
 
@@ -198,7 +198,7 @@ Matches the sync `WriteAllLines(path, lines: IEnumerable<string>)` exactly. `IOw
 
 This is a mechanical async-dual mirror of the §7.3 `File` surface; it was verified exact against v0.177. The §8 design decisions carry as drafted — Q1: `ReadAllBytesAsync`/`ReadAllLinesAsync` return `OwningTask<Array<byte>>`/`OwningTask<Array<string>>` (Pattern B, §30.5; `Array<T>` is a class), matching `Stream.ReadAllAsync`; Q2: no `encoding` parameter in v1 (mirrors sync `ReadAllText`; the composable non-UTF-8 path is `new StreamReader(FileStream, encoding).ReadToEndAsync()` once 0006 lands); Q3: `WriteAllLinesAsync` takes `IEnumerable<string>` (string is runtime-managed, no owning form needed). The `WriteAllBytes(ReadOnlySpan<byte>)` async form is correctly omitted per #1438 (borrow-bearing async parameters).
 
-- **Sync `AppendAllText` rides along (§5): confirmed.** `File.AppendAllText(path, contents)` is absent from §7.3 today and is tightly coupled to `AppendAllTextAsync`; land the sync companion in the same revision, tracked under **#1447** (no separate issue).
+- Sync `AppendAllText` rides along (§5): confirmed. `File.AppendAllText(path, contents)` is absent from §7.3 today and is tightly coupled to `AppendAllTextAsync`; land the sync companion in the same revision, tracked under #1447 (no separate issue).
 
 ## 9. Relationship to existing issues and proposals
 

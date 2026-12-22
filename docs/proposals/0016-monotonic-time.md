@@ -4,7 +4,7 @@
 |---|---|
 | **Status** | under-review — draft |
 | **Target module** | `System` (auto-imported — `Instant`, `TimeSpan` additions); `System.Diagnostics` (§8.1 `Stopwatch` extensions) |
-| **Written against** | spec/stdlib **v0.177** |
+| **Written against** | spec/stdlib v0.177 |
 | **Tracking issue** | [#1444](https://github.com/s8lap/bezel-lang/issues/1444) |
 | **Gap-review item** | #26 (2026-07 ranking, wave D2) |
 | **Currency note** | Re-verified clean at v0.306 (2026-09-17 sweep): no tier-1 respell — stdlib §2.5 and §8.1 (anchors `sec-system-auto-imported`, `sec-stopwatch`) still resolve, and §1's enumeration of `Stopwatch`'s existing members matches the landed block exactly (`Restart()` never existed and was retired as a claim at v0.290; §8.1 now states `Reset()` stops and zeroes `Elapsed`, and `sw.Reset(); sw.Start();` — the §5 Pattern-2 spelling — is the documented restart form). One tier-2 flag recorded in `proposals-currency-2026-09-17.md` §3 (§4.1/§6 Q5's "`IComparable` gives the `<`/`>`/`<=`/`>=` operator group"). Written-against pin unchanged. |
@@ -17,9 +17,9 @@ Gap-review verdict: "One decision: ns resolution vs TimeSpan's tick." This propo
 
 All items below are in the current stdlib; nothing is invented here.
 
-- **`TimeSpan`** (stdlib [§2.5](../Bezel_Standard_Library.md#sec-system-auto-imported)) — stores duration as a count of **100-nanosecond ticks** (`Ticks: long`); factory `FromTicks(ticks: long)`, `FromMilliseconds`, `FromSeconds`, `FromMinutes`, `FromHours`, `FromDays`; component accessors `TotalMilliseconds: double`, etc.  No `FromNanoseconds` or `TotalNanoseconds` exist.
-- **`DateTime`** (stdlib §2.5) — wall-clock calendar value. `DateTime.Now` / `DateTime.UtcNow` read the system clock.  Not monotonic — advancing the system clock or daylight-saving transitions can make `DateTime.Now` jump or repeat.
-- **`Stopwatch`** (stdlib [§8.1](../Bezel_Standard_Library.md#sec-stopwatch)) — wraps the OS high-resolution timer; exposes `Elapsed: TimeSpan`, `ElapsedMilliseconds: long`, `IsRunning: bool`, `Start()`/`Stop()`/`Reset()`, and the static factory `StartNew(): owned Stopwatch`. Missing: `ElapsedTicks: long` (raw hardware ticks) and `Frequency: long` (hardware ticks per second, the denominator that converts `ElapsedTicks` to wall time).
+- `TimeSpan` (stdlib [§2.5](../Bezel_Standard_Library.md#sec-system-auto-imported)) — stores duration as a count of 100-nanosecond ticks (`Ticks: long`); factory `FromTicks(ticks: long)`, `FromMilliseconds`, `FromSeconds`, `FromMinutes`, `FromHours`, `FromDays`; component accessors `TotalMilliseconds: double`, etc.  No `FromNanoseconds` or `TotalNanoseconds` exist.
+- `DateTime` (stdlib §2.5) — wall-clock calendar value. `DateTime.Now` / `DateTime.UtcNow` read the system clock.  Not monotonic — advancing the system clock or daylight-saving transitions can make `DateTime.Now` jump or repeat.
+- `Stopwatch` (stdlib [§8.1](../Bezel_Standard_Library.md#sec-stopwatch)) — wraps the OS high-resolution timer; exposes `Elapsed: TimeSpan`, `ElapsedMilliseconds: long`, `IsRunning: bool`, `Start()`/`Stop()`/`Reset()`, and the static factory `StartNew(): owned Stopwatch`. Missing: `ElapsedTicks: long` (raw hardware ticks) and `Frequency: long` (hardware ticks per second, the denominator that converts `ElapsedTicks` to wall time).
 
 **What is missing:** a standalone monotonic timestamp value (no Stopwatch instance required), sub-millisecond `Stopwatch` introspection, and nanosecond entry/exit points on `TimeSpan`.
 
@@ -27,13 +27,13 @@ All items below are in the current stdlib; nothing is invented here.
 
 ## 2. Core design decision: resolution
 
-**Decision (settled by this proposal):** `Instant` stores its value in **nanoseconds** internally. The difference of two `Instant` values is returned as a `TimeSpan` — the normal stdlib duration type, which counts whole **100 ns ticks** (§2.5). The ns-resolution internal difference is therefore **truncated toward zero to the nearest tick** on the way into the `TimeSpan` (exactly as `FromNanoseconds` does below); a `TimeSpan` never carries a sub-tick component. A `TotalNanoseconds: double` view is added to `TimeSpan` — it is exactly `Ticks * 100.0`, so a duration can be read in nanoseconds without a manual multiply. Callers who need finer-than-tick platform resolution read `Stopwatch.ElapsedTicks`/`Frequency`, not `TimeSpan`. `TimeSpan.FromNanoseconds(ns: long): TimeSpan` completes the round-trip; it **truncates** to the nearest tick (floors toward zero, discarding the sub-100 ns remainder).
+**Decision (settled by this proposal):** `Instant` stores its value in nanoseconds internally. The difference of two `Instant` values is returned as a `TimeSpan` — the normal stdlib duration type, which counts whole 100 ns ticks (§2.5). The ns-resolution internal difference is therefore truncated toward zero to the nearest tick on the way into the `TimeSpan` (exactly as `FromNanoseconds` does below); a `TimeSpan` never carries a sub-tick component. A `TotalNanoseconds: double` view is added to `TimeSpan` — it is exactly `Ticks * 100.0`, so a duration can be read in nanoseconds without a manual multiply. Callers who need finer-than-tick platform resolution read `Stopwatch.ElapsedTicks`/`Frequency`, not `TimeSpan`. `TimeSpan.FromNanoseconds(ns: long): TimeSpan` completes the round-trip; it truncates to the nearest tick (floors toward zero, discarding the sub-100 ns remainder).
 
 Rationale for this layering:
 
-1. **`TimeSpan` remains the duration currency.** Arithmetic, delays, timeouts, and the rest of the stdlib all traffic in `TimeSpan`. Introducing a parallel `Duration` type would fragment every API that accepts a duration.
-2. **The Instant–TimeSpan gap is explicit, not silent.** Callers who need nanoseconds read `TotalNanoseconds`; callers who compute durations with arithmetic get 100 ns resolution automatically. The truncation that happens in `FromNanoseconds` is stated here and in the API doc — no silent precision loss.
-3. **Hardware counters are ns-resolution or finer.** Exposing `ElapsedTicks` + `Frequency` on `Stopwatch` gives callers full platform resolution when they need it; the `TimeSpan`-based path silently absorbs the last sub-tick, which is fine for the 99 % case.
+1. `TimeSpan` remains the duration currency. Arithmetic, delays, timeouts, and the rest of the stdlib all traffic in `TimeSpan`. Introducing a parallel `Duration` type would fragment every API that accepts a duration.
+2. The Instant–TimeSpan gap is explicit, not silent. Callers who need nanoseconds read `TotalNanoseconds`; callers who compute durations with arithmetic get 100 ns resolution automatically. The truncation that happens in `FromNanoseconds` is stated here and in the API doc — no silent precision loss.
+3. Hardware counters are ns-resolution or finer. Exposing `ElapsedTicks` + `Frequency` on `Stopwatch` gives callers full platform resolution when they need it; the `TimeSpan`-based path silently absorbs the last sub-tick, which is fine for the 99 % case.
 
 **Truncation rule for `TimeSpan.FromNanoseconds`:** result is `TimeSpan.FromTicks(ns / 100)` — integer division, round-toward-zero, sub-100 ns remainder discarded. Negative inputs: `FromNanoseconds(-150)` → `TimeSpan.FromTicks(-1)` (−100 ns, discard the −50 ns remainder toward zero). The truncation direction is always toward zero, matching the existing `FromMilliseconds(double)` floor-toward-zero behavior.
 
@@ -41,10 +41,10 @@ Rationale for this layering:
 
 ## 3. `Instant` — what it is and what it is not
 
-`Instant` is a **monotonic timestamp**: a value that increases with platform time and never goes backward. It answers "how much time has elapsed between two points" without claiming to know what the wall-clock time was at either point. Specifically:
+`Instant` is a monotonic timestamp: a value that increases with platform time and never goes backward. It answers "how much time has elapsed between two points" without claiming to know what the wall-clock time was at either point. Specifically:
 
-- `Instant` **has no conversion to `DateTime`**. That conversion requires knowing the epoch, which is OS-specific and can change (timezone, NTP steps). The absence is by design — a function that needs a `DateTime` reads `DateTime.UtcNow`; a function that needs elapsed time uses `Instant`.
-- `Instant` **has no `ToString()`** that renders a human-readable clock time. The only useful rendition of an `Instant` is its difference from another `Instant`, which is a `TimeSpan`.
+- `Instant` has no conversion to `DateTime`. That conversion requires knowing the epoch, which is OS-specific and can change (timezone, NTP steps). The absence is by design — a function that needs a `DateTime` reads `DateTime.UtcNow`; a function that needs elapsed time uses `Instant`.
+- `Instant` has no `ToString()` that renders a human-readable clock time. The only useful rendition of an `Instant` is its difference from another `Instant`, which is a `TimeSpan`.
 - `Instant.Now` reads the monotonic clock on every access (like `DateTime.Now`), not a cached value.
 
 ### Why not just use `Stopwatch`?
@@ -57,7 +57,7 @@ Rationale for this layering:
 
 ## 4. Proposed API surface
 
-All items below are **proposed** (not in the current stdlib).
+All items below are proposed (not in the current stdlib).
 
 ### 4.1 `Instant` (new record, `System`, auto-imported)
 
@@ -188,9 +188,9 @@ A `double` has 53 bits of mantissa, which covers ~9 × 10^15 nanoseconds (about 
 
 ## 7. What is explicitly deferred
 
-- **`TimeSpan.TotalMicroseconds`** — a natural companion; deferred because it is trivially computable as `TotalMilliseconds * 1000` and no current API uses it in a parameter position. Track under this issue.
-- **Monotonic clock epoch** — the raw nanosecond count from which `Instant` ticks are measured is intentionally unspecified. Callers that need an epoch (e.g., log timestamps with POSIX monotonic offsets) must bridge to `DateTime.UtcNow` themselves; the bridge is not provided because it is OS-specific.
-- **`TimeSpan.FromMicroseconds`** — same reasoning as `TotalMicroseconds`; trivially computable, no current API parameter needs it. Track alongside.
+- `TimeSpan.TotalMicroseconds` — a natural companion; deferred because it is trivially computable as `TotalMilliseconds * 1000` and no current API uses it in a parameter position. Track under this issue.
+- Monotonic clock epoch — the raw nanosecond count from which `Instant` ticks are measured is intentionally unspecified. Callers that need an epoch (e.g., log timestamps with POSIX monotonic offsets) must bridge to `DateTime.UtcNow` themselves; the bridge is not provided because it is OS-specific.
+- `TimeSpan.FromMicroseconds` — same reasoning as `TotalMicroseconds`; trivially computable, no current API parameter needs it. Track alongside.
 
 ---
 

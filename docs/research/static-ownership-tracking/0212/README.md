@@ -1,6 +1,6 @@
 # Supporting research for proposal 0212 (borrow-bearing classes)
 
-Research lane, 2026-11-10. Base: `a77e4718a` (spec **v0.355**; the twelve documents, `src/` and `tests/` are identical to `a30bb11df`, the base of the note in the parent directory). Compiler for probes: the r40 prerelease `bezelc 0.0.0-a30bb11d`. Nothing under `src/`, `tests/` or the normative documents was edited.
+Research lane, 2026-11-10. Base: `a77e4718a` (spec v0.355; the twelve documents, `src/` and `tests/` are identical to `a30bb11df`, the base of the note in the parent directory). Compiler for probes: the r40 prerelease `bezelc 0.0.0-a30bb11d`. Nothing under `src/`, `tests/` or the normative documents was edited.
 
 The proposal is [`docs/proposals/0212-borrow-bearing-classes.md`](../../../proposals/0212-borrow-bearing-classes.md). It states the conclusions; this directory holds what they were measured with.
 
@@ -8,7 +8,7 @@ The proposal is [`docs/proposals/0212-borrow-bearing-classes.md`](../../../propo
 
 **Critique round 2.** A second critic accepted revision 2 (`4dfa0e331`) with three notes. Its probe is kept as `probes/e01`; `e02`–`e04`, `c13` and `c14` are this lane's. The model gained two statements and a comparison (`compare --reach`) for the refinement the critic suggested for the taken-out rule, which the proposal records as open (its §4.7): sound only where every class involved is `sealed`, and unsound as worded.
 
-Labels are the note's: **MEASURED** (a script or probe here produced it), **QUOTED** (from the tree), **HYPOTHESIS**.
+Labels are the note's: MEASURED (a script or probe here produced it), QUOTED (from the tree), HYPOTHESIS.
 
 ## What is here
 
@@ -30,24 +30,24 @@ The doc-example corpus the scanner reads is extracted from an exported copy of t
 
 Compiler findings, all MEASURED on r40 against the v0.355 text.
 
-- **F1. §28.12's live-instance rule (#7506) is not implemented.** The disposed flag is set when `Dispose()` begins. A destructor body's call of its own instance method faults (d01; the rule-corpus case `s28_12_0014` states the spec's verdict), and so does a child's read of its owner in the cascade (d03, d11) or in the owner's destructor body (d02). This is the note's S2: an implementation divergence, not an open spec question.
-- **F2. An explicit `Dispose()` of a non-nullable owned field inside a destructor is rejected** as a double free (d02's first form), against §28.8.1 ("A destructor that wants the value of a field its class declares released before the rest of its body runs disposes it in place"). The `?.` spelling over a nullable field compiles.
-- **F3. The replacing `move` (`move f with e`) is not implemented** (g08's first form; the diagnostic says so).
-- **F4. A member access through a class-typed `scoped` parameter is rejected** with the callback rule's message, "it may not be read as a value" (q05). §28.14's scoped construction bars returning it and storing it elsewhere, and calls passing it on "an ordinary borrow argument".
-- **F4b. `scoped` is not admitted at a parameter declared at a type parameter, and a `scoped` parameter may only be forwarded to another `scoped` parameter** (q06): it cannot be passed to a standard collection's `Add`, which §28.14 calls an ordinary borrow argument. An identifier in an extension head's type-argument list is a type parameter (§26.4), so `extension Array<Item>` declares a generic extension.
-- **F4c. The `IEqualityComparer` constructors of `Dictionary`, `Set` and their owning forms are not implemented** (c06, c07: the compiler says so), so no program can depend on a retained comparer today.
-- **F4d. A read through a stored borrow of a disposed exception is not caught in checked mode** (c11): an exception that stores its cause as a borrow, thrown from the catch arm of the cause, prints an empty line with exit 0 in all three modes, and the report names no store.
-- **F4e. The report is silent on a method that stores its parameter into an owned collection field** (c09, the note's k2a): `Bus.Subscribe(o) => _seen.Add(o)` draws no line, faults in checked mode and segfaults unchecked.
-- **F4f. `return b.M();` on a local `b` is rejected whatever `M` returns** (e01, e04): "borrow returned from `b` would outlive its source", for an `owned` result of a class that stores no borrow as well. The same result bound to a local first and then returned is accepted and runs clean (e03). Whether v0.355 requires the direct form's rejection was not established.
-- **F4g. A `static readonly` field of a user comparer class draws §22.12 rule 4's warning** (c07, c14), as the spec says; it is the only spelling of a comparer that proposal 0212 admits at a sendable instantiation. A key record with its own equality needs no comparer and draws none (c13).
-- **F5. Reads of freed memory return normally in an unchecked build**: g01–g08, a03, a04 and a07 exit 0 and print an empty line where the checked build raises `DisposedAccessException`; d04, d07, d08 and d10 segfault.
-- **F6. `Shared<T>` requires a proper class type** (g05's first form), so it never erases a borrow-bearing instance to an interface. `OwningArray<IShow>` does.
+- F1. §28.12's live-instance rule (#7506) is not implemented. The disposed flag is set when `Dispose()` begins. A destructor body's call of its own instance method faults (d01; the rule-corpus case `s28_12_0014` states the spec's verdict), and so does a child's read of its owner in the cascade (d03, d11) or in the owner's destructor body (d02). This is the note's S2: an implementation divergence, not an open spec question.
+- F2. An explicit `Dispose()` of a non-nullable owned field inside a destructor is rejected as a double free (d02's first form), against §28.8.1 ("A destructor that wants the value of a field its class declares released before the rest of its body runs disposes it in place"). The `?.` spelling over a nullable field compiles.
+- F3. The replacing `move` (`move f with e`) is not implemented (g08's first form; the diagnostic says so).
+- F4. A member access through a class-typed `scoped` parameter is rejected with the callback rule's message, "it may not be read as a value" (q05). §28.14's scoped construction bars returning it and storing it elsewhere, and calls passing it on "an ordinary borrow argument".
+- F4b. `scoped` is not admitted at a parameter declared at a type parameter, and a `scoped` parameter may only be forwarded to another `scoped` parameter (q06): it cannot be passed to a standard collection's `Add`, which §28.14 calls an ordinary borrow argument. An identifier in an extension head's type-argument list is a type parameter (§26.4), so `extension Array<Item>` declares a generic extension.
+- F4c. The `IEqualityComparer` constructors of `Dictionary`, `Set` and their owning forms are not implemented (c06, c07: the compiler says so), so no program can depend on a retained comparer today.
+- F4d. A read through a stored borrow of a disposed exception is not caught in checked mode (c11): an exception that stores its cause as a borrow, thrown from the catch arm of the cause, prints an empty line with exit 0 in all three modes, and the report names no store.
+- F4e. The report is silent on a method that stores its parameter into an owned collection field (c09, the note's k2a): `Bus.Subscribe(o) => _seen.Add(o)` draws no line, faults in checked mode and segfaults unchecked.
+- F4f. `return b.M();` on a local `b` is rejected whatever `M` returns (e01, e04): "borrow returned from `b` would outlive its source", for an `owned` result of a class that stores no borrow as well. The same result bound to a local first and then returned is accepted and runs clean (e03). Whether v0.355 requires the direct form's rejection was not established.
+- F4g. A `static readonly` field of a user comparer class draws §22.12 rule 4's warning (c07, c14), as the spec says; it is the only spelling of a comparer that proposal 0212 admits at a sendable instantiation. A key record with its own equality needs no comparer and draws none (c13).
+- F5. Reads of freed memory return normally in an unchecked build: g01–g08, a03, a04 and a07 exit 0 and print an empty line where the checked build raises `DisposedAccessException`; d04, d07, d08 and d10 segfault.
+- F6. `Shared<T>` requires a proper class type (g05's first form), so it never erases a borrow-bearing instance to an interface. `OwningArray<IShow>` does.
 
 Spec observations.
 
-- **O1.** §28.12's sentence on an already-disposed owned field names the one read in the teardown window that is not sound. It is reachable with no stored borrow (d08). The proposal names it as a K5.6-class residual (§3.2).
-- **O2.** §28.9 keys the trivial-dispose ceremony exemption on the declared type where no producer is known. That key is right for a lint and would be unsound as "the release runs no user code"; the proposal's release rule uses the produced type, or a `sealed` declared class.
-- **O3.** With a mint that carries every argument, §28.2's dominated-use rule ("every value in the holder's source set") does not fire when the stored one of two sources is disposed. MEASURED in the model: 18 programs at 3 variables and 4 statements, 588 at 5, with both destructors. The proposal's Q11.
+- O1. §28.12's sentence on an already-disposed owned field names the one read in the teardown window that is not sound. It is reachable with no stored borrow (d08). The proposal names it as a K5.6-class residual (§3.2).
+- O2. §28.9 keys the trivial-dispose ceremony exemption on the declared type where no producer is known. That key is right for a lint and would be unsound as "the release runs no user code"; the proposal's release rule uses the produced type, or a `sealed` declared class.
+- O3. With a mint that carries every argument, §28.2's dominated-use rule ("every value in the holder's source set") does not fire when the stored one of two sources is disposed. MEASURED in the model: 18 programs at 3 variables and 4 statements, 588 at 5, with both destructors. The proposal's Q11.
 
 ## What could not be done
 

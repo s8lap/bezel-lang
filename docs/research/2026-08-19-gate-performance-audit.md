@@ -2,33 +2,33 @@
 
 ## Summary
 
-A user-visible landing (`scripts/gate_and_push.sh`) costs **~67 min cold with
-zero retries, ~78 min expected** (with retry probability priced in), and
-**~29 min warm — but the warm path rarely obtains** (three separate defects
+A user-visible landing (`scripts/gate_and_push.sh`) costs ~67 min cold with
+zero retries, ~78 min expected (with retry probability priced in), and
+~29 min warm — but the warm path rarely obtains (three separate defects
 push warm-eligible gates back to cold, see F10–F12). The two sharded AOT
-passes are **~75–80% of the wall**; everything else is minutes, not tens of
+passes are ~75–80% of the wall; everything else is minutes, not tens of
 minutes.
 
 Three headline results, each of which contradicts something the tree's own
 comments currently say:
 
-1. **The ASan pass's ~2x wall is a concurrency artifact, not instrumentation
-   cost.** Plain: 1018.30s at conc=16. ASan: ~2016s (untruncated) at conc=8.
+1. The ASan pass's ~2x wall is a concurrency artifact, not instrumentation
+   cost. Plain: 1018.30s at conc=16. ASan: ~2016s (untruncated) at conc=8.
    Worker-seconds are nearly equal. The conc=8 cap is correctly calibrated —
-   but for the **12G** `dev_heavy.sh` suite cage the run is actually in, not
+   but for the 12G `dev_heavy.sh` suite cage the run is actually in, not
    the "~24–28G slice" the comment at `gate.sh:285-291` sizes it against.
    Raising the cage (not the box) to 15–16G supports conc=10 and saves
    ~400s/cycle. This is the cheapest large lever.
-2. **The gate cannot see its own dominant cost.** AOT-cache hit/miss stats
+2. The gate cannot see its own dominant cost. AOT-cache hit/miss stats
    have never been collected (the `#3012` stderr race disabled them; the
    `#3014` file sink that fixes it exists and is unit-tested but is wired
    nowhere). Consequently the single most decisive number — the per-test
    split between front-end, LLVM codegen, clang link, and harness overhead —
-   has **never been measured**, and it decides which of the big levers (K0
+   has never been measured, and it decides which of the big levers (K0
    bitcode cache, `-fuse-ld`, harness surgery) is worth building. Measure
    before building anything large (Tier 0 below).
-3. **Verified small fixes stack to ~1.4x on cold-cycle wall. 5x is only
-   reachable per *validated change*** — by repairing the warm path for
+3. Verified small fixes stack to ~1.4x on cold-cycle wall. 5x is only
+   reachable per validated change — by repairing the warm path for
    test-only batches and by making batch size an explicit policy — and the
    honest multiplier depends on the current effective batch size, which
    should be measured from `gate-timings.jsonl` before quoting any factor
@@ -53,19 +53,19 @@ stale in-tree citations of the same kind (F16).
 | Anchor | Value | Source |
 |---|---|---|
 | plain shard phase, cold, conc=16 | 1018.30s, rc=0 | `gate.sh` #3222 block |
-| ASan shard phase, cold, conc=8 | 1915.61s, killed at the 1800s ceiling at ~95% ⇒ **~2016s untruncated** | same |
+| ASan shard phase, cold, conc=8 | 1915.61s, killed at the 1800s ceiling at ~95% ⇒ ~2016s untruncated | same |
 | warm whole-suite plain wall | 358s | `scripts/gate/cold.py` |
-| per-test wall | plain 0.12–0.26s; ASan 0.25–0.26s (ratio 1.37x, **not** 2x) | `docs/research/2026-08-10-dual-oracle-gate-investigation.md` |
+| per-test wall | plain 0.12–0.26s; ASan 0.25–0.26s (ratio 1.37x, not 2x) | `docs/research/2026-08-10-dual-oracle-gate-investigation.md` |
 | shard phase share of a cycle | 73% (plain) / 70% (ASan) | same |
 | suite | ~15.3k gtests, 6 per-area binaries; codegen ≈ 12k macros (~80%) | counted |
 | lit corpus | 2,174 `.bzl`, 3,233 `RUN:` lines | counted |
-| conformance | 571 manifest rows, **177 runnable** / 394 skip, strictly sequential, one `systemd-run --scope` per invocation | counted; `conformance.py` |
+| conformance | 571 manifest rows, 177 runnable / 394 skip, strictly sequential, one `systemd-run --scope` per invocation | counted; `conformance.py` |
 
 ### Cold — a compiler-source change (the common case for bug-fixing)
 
 Any `src/` edit rebuilds `libbezel_core.a` ⇒ the KE and K1 cache keys (which
-hash the archive) miss for **100%** of both oracle populations; only K2
-(link key, over object *content*) can survive. Model, with the adversarial
+hash the archive) miss for 100% of both oracle populations; only K2
+(link key, over object content) can survive. Model, with the adversarial
 corrections applied:
 
 | Segment | Cold s (central) | Notes |
@@ -73,18 +73,18 @@ corrections applied:
 | cycle preflight (lock, staleness, vacuous, seam) | ~27 | |
 | plain gate.sh: configure + build + cold-eval | ~140 | build = 1 core TU + `ar` + 6 test-binary relinks (~600 MB) |
 | plain gate.sh: lit | ~20–35 | corrected down from 60s (est) |
-| plain gate.sh: tidy | ~130–165 | est; **not** ~0 — an earlier "analyzes zero files" reading was wrong |
-| **plain shard block (canary + authoritative)** | **1018 (measured)** | |
+| plain gate.sh: tidy | ~130–165 | est; not ~0 — an earlier "analyzes zero files" reading was wrong |
+| plain shard block (canary + authoritative) | 1018 (measured) | |
 | ASan gate.sh: configure + build (no-op) + duplicated lit/tidy/cold-eval/enumerate | ~170–220 | all oracle-independent, paid twice today (F7) |
-| **ASan shard block** | **~2100** | 2016 derived + fan-out overhead |
+| ASan shard block | ~2100 | 2016 derived + fan-out overhead |
 | conformance (once/cycle) | ~60–270 | est; sequential + per-case systemd-run D-Bus round trip |
 | trend + push + post-push GC | ~35 | |
-| **TOTAL, zero retries** | **~4,000–4,100s ≈ 67 min** | |
-| retry expected value | **+~640s** | p(retry)≈0.12 plain / 0.20 ASan; a retry re-enters gate.sh at phase 1 |
-| **Expected cold landing** | **~4,700s ≈ 78 min** | |
+| TOTAL, zero retries | ~4,000–4,100s ≈ 67 min | |
+| retry expected value | +~640s | p(retry)≈0.12 plain / 0.20 ASan; a retry re-enters gate.sh at phase 1 |
+| Expected cold landing | ~4,700s ≈ 78 min | |
 
-The two shard blocks are ~3,120s = **~77%** of the zero-retry total. The
-**cold-vs-warm delta alone is ~1,700–1,960s per cycle** — the price of the
+The two shard blocks are ~3,120s = ~77% of the zero-retry total. The
+cold-vs-warm delta alone is ~1,700–1,960s per cycle — the price of the
 compiler-identity cache key, paid on every compiler change by design.
 
 A retry is cheaper than it looks but still heavy: the failed attempt's
@@ -96,7 +96,7 @@ This is also why "resume across attempts" was refuted (Tier 3).
 
 ~1,715s ≈ 29 min, of which plain 358s (measured) + ASan ~716s (derived,
 358 × 16/8) + the same fixed segments. A warm test is SHA-256 → cache
-lookup → **byte copy (not hardlink — F4)** → exec, ~23ms/test.
+lookup → byte copy (not hardlink — F4) → exec, ~23ms/test.
 
 **The warm path is fragile; F10–F12 each independently degrade it to cold:**
 a ceiling-killed 95%-complete pass leaves the store populated but the
@@ -111,8 +111,8 @@ actually cheap (~4.3x for that traffic class).
 suite` op — plain and ASan alike — runs under `MemoryMax=12G,
 MemorySwapMax=0` (`dev_heavy.sh:70-80`), not the 24–28G slice budget the
 `gate.sh:285-291` comment cites. Plain fits conc=16 in that same 12G cage,
-which pins the ASan *mean* at ~1.5G/shard (the 2.5–3G figure is a transient
-peak) and makes conc=8 correct **for a 12G cage**. Lever: make the cage a
+which pins the ASan mean at ~1.5G/shard (the 2.5–3G figure is a transient
+peak) and makes conc=8 correct for a 12G cage. Lever: make the cage a
 variable (`mem="${BEZEL_SUITE_MEM:-12G}"`), raise to 15–16G, set
 `GATE_SHARDS=10` for ASan. Verified estimate: ASan shard 2016 → ~1600–1650s
 (−350–450s/cycle). Do NOT raise the link-token pool with it (the pool is a
@@ -126,7 +126,7 @@ in both the KE and K1 key composers, yet AddressSanitizer is a post-IR
 module pass (`src/codegen/LlvmBackend.cpp:87-113`): lex/parse/sema/
 ownership/DA/IR-construction are bit-identical across oracles. A K0
 pre-sanitizer bitcode level keyed without `sa=` would let the ASan pass
-reuse the plain pass's front-end. **Corrected value: only ~75–215s/cycle**
+reuse the plain pass's front-end. Corrected value: only ~75–215s/cycle
 (front-end is an estimated 5–12% of an ASan test, not 25–45%) — and it adds
 compiler-code surface (bitcode serialization is new API; the static-LLVM
 CMake fallback lacks `bitwriter` entirely), so per CLAUDE.md's simplicity
@@ -137,9 +137,9 @@ front-end share is ≥20%. Otherwise decline.
 `[aot-cache] hits=` from a log the stats never reach; `BEZEL_AOT_CACHE_STATS`
 is deliberately unset (#3012 stderr race); the `aot` telemetry field is
 permanently null and trend rule R4 is dead code. The #3014 file sink
-(`aot_support.hpp` ~:1507-1520) exists and is unit-tested. **One config line
+(`aot_support.hpp` ~:1507-1520) exists and is unit-tested. One config line
 (`BEZEL_AOT_CACHE_STATS_FILE` in `run_parallel`'s SHARD_ENV) + a merge in
-the harvest phase turns the dominant cost from an inference into telemetry.**
+the harvest phase turns the dominant cost from an inference into telemetry.
 
 **F4 — the hardlink fast path is dead (EXDEV) on the dev box.**
 `installFromCache`/`storeToCache` assume cache and workdir share `/var/tmp`
@@ -156,7 +156,7 @@ gc_scratch's reapers key on `/var/tmp` paths.
 **F5 — every executable is stored twice and GC counts it twice.** The miss
 path stores the same exe under the link key and the exe key as two
 independent copies; `maybeGcCache` sums per-entry sizes with no inode
-dedupe. The store's apparent size is up to 2x real ⇒ **premature eviction**
+dedupe. The store's apparent size is up to 2x real ⇒ premature eviction
 — plausibly the recorded 2026-07-23 "cold-by-eviction" incident, and one of
 the three warm-path killers. Fix: inode-aware size accounting in the GC
 walk + credit `total -=` only when the unlink dropped the last link. (The
@@ -165,14 +165,14 @@ value.)
 
 **F6 — a ceiling-killed shard BAILS the cycle instead of retrying.** A
 killed shard writes no JSON summary; the run exits via the
-`check_agreement` short-circuit **before** #3222's `timed_out`
+`check_agreement` short-circuit before #3222's `timed_out`
 classification can speak; `gate_arbitrate` finds no markers and returns 2;
-`gate.sh` fails; `gate_full_cycle` treats rc=1 as a **real failure and
-bails** — a human then re-runs a whole cycle for what was an infra timeout
+`gate.sh` fails; `gate_full_cycle` treats rc=1 as a real failure and
+bails — a human then re-runs a whole cycle for what was an infra timeout
 at 95% complete. Two fixes, in order: (a) run the account/classification
 before the agreement short-circuit so a ceiling kill classifies as
 retryable; (b) have `test_main.cpp` catch SIGTERM (the `timeout -k 10`
-grace) via a **flag checked in the test loop** — not allocation in the
+grace) via a flag checked in the test loop — not allocation in the
 handler — and write the summary with `truncated:true`, plus the legacy line
 (the #3012 dual-read pairs them; writing only the JSON trips the same
 mismatch banner). Crediting truncated counts toward acceptance is a
@@ -184,18 +184,18 @@ lit (~20–35s), tidy (~130–165s), coverage-enumerate run identically in both
 gate.sh passes; `gate_full_cycle.sh:474-483` already states the
 once-per-cycle argument and applies it only to conformance. Fix in place:
 on the second (ASan) pass, `rec_skip` lit/tidy when `BEZEL_GATE_CYCLE=1`
-— do **not** move lit to the cycle's tail (that trades ~10s for a ~3,800s
+— do not move lit to the cycle's tail (that trades ~10s for a ~3,800s
 regression in time-to-red on a lit failure), and mark the skipped phases'
 telemetry fields null, never 0, and guard the `COV_LITTESTS` harvest of the
 stale `gate_lit.log` (#3010 class). Verified saving: ~130–260s/cycle.
-**Do not overlap these phases with the shard pass**: ninja takes no
+Do not overlap these phases with the shard pass: ninja takes no
 build-dir lock, conformance's 4G cages sit outside the slice budget, and
 the orchestration state is exactly the #3158 trap-class. Overlap was
 adversarially refuted; dedup was confirmed.
 
 **F8 — conformance is sequential with per-case systemd-run overhead.** 177
 runnable cases, each invocation a D-Bus round-trip-caged scope. A bounded
-worker pool (4–6) in its **current position** is sound and verified-safe —
+worker pool (4–6) in its current position is sound and verified-safe —
 but the sequential caging is documented as deliberate, so it needs a
 recorded decision, and the pool must keep per-case cages inside a bounded
 total claim.
@@ -209,7 +209,7 @@ workload that every cache lever silently excludes. Port the single-module
 cases to `runAot`, or give `driver_run_support` a K1/K2-keyed cache using
 the existing key composers.
 
-**F10 — the identity marker is only written on a fully-green pass** (rc==0
+F10 — the identity marker is only written on a fully-green pass (rc==0
 and COV>0), so the #3222 shape (killed at 95%) leaves a ~95%-populated
 store unmarked and the next cycle predicts COLD on the ASan oracle even for
 a test-only change (29 min → ~52 min). Write the marker whenever the store
@@ -222,7 +222,7 @@ in clang/ld/libLLVM (#3006). After a `dnf` toolchain update the gate
 predicts WARM (900s ceilings) while every harness key misses ⇒ ceiling
 kills. Align `identity.py` with the harness's #3006 composition.
 
-**F12 — GC eviction pressure** (see F5) is the third warm-path killer:
+F12 — GC eviction pressure (see F5) is the third warm-path killer:
 ~30 GiB stored per full-suite ASan pass against a 64 GiB cap, double-counted.
 
 **F13 — dev_heavy misclassifies gate phases to background priority.** The
@@ -237,11 +237,11 @@ worst ratio on the canary's near-empty 96-process fan-out). Memoize via a
 (path,mtime,size)-keyed file with the same fail-closed rules, or compute
 once in `run_parallel` and export.
 
-**F15 — the per-test link runs bare `clang` with no `-fuse-ld`**
+F15 — the per-test link runs bare `clang` with no `-fuse-ld`
 (`src/driver/Driver.cpp:274-298`), i.e. whatever `/usr/bin/ld` is — on
 stock Fedora, bfd. If `ld --version` on the dev box says bfd, a
 `-fuse-ld=lld` (or mold) line in `linkCommandLine` is worth an estimated
-~100–300ms on **every K2-missing link** (all of a truly-cold ASan pass) —
+~100–300ms on every K2-missing link (all of a truly-cold ASan pass) —
 potentially the largest per-test win after F1. It is shipping-compiler
 behavior and changes `linkRecipeSignature` (one-time full K2 cold), so:
 issue-first, recorded decision, priced against measured K2 miss rates
@@ -272,30 +272,30 @@ only at the per-change division. Baseline: expected cold landing ~4,685s.
 | 1 | F1 cage+conc (ASan 2016→~1600s) | −416s |
 | 2 | F7 dedup + F8 conformance pool | −250s |
 | 3 | F6 + F10 + F11 + F5 (retry EV 640→~150s, variance collapse) | −490s |
-| 4 | F2 K0, **only if** Tier-0 measurement shows front-end ≥20% | −~150s |
-| | **Stacked cold cycle** | **~3,350s ≈ 56 min ⇒ ~1.4x** |
+| 4 | F2 K0, only if Tier-0 measurement shows front-end ≥20% | −~150s |
+| | Stacked cold cycle | ~3,350s ≈ 56 min ⇒ ~1.4x |
 
 That is the ceiling for cold-cycle wall with verified changes: the shard
 blocks contain real per-test compile work against ~10 physical cores, a
-scheduling-perfect floor on the order of ~2,000s. **No verified stack
-reaches 5x on cold-cycle wall; a claim that one does is double-counting.**
+scheduling-perfect floor on the order of ~2,000s. No verified stack
+reaches 5x on cold-cycle wall; a claim that one does is double-counting.
 
 The 5x lives in wall-per-validated-change:
 
-- **Batching**: cycle cost is nearly batch-size-independent (verified), so
+- Batching: cycle cost is nearly batch-size-independent (verified), so
   per-change wall = cycle/B. The canary caps B — selection must stay under
   `GATE_CANARY_MAX_PCT=50` (measured on this tree: B=5 → 38.9%, B=10 →
   56.8%, so B≈8 is the ceiling). At B=8: 3,350/8 ≈ 419s/change. Whether
-  that is 1.3x or 5x depends entirely on today's *actual* B: at the
+  that is 1.3x or 5x depends entirely on today's actual B: at the
   measured recent equilibrium (B≈4–6) batching adds little; against a
   literal "a few changes" (B=2–3) baseline of 1,560–2,340s/change, the
-  stack yields **3.7–5.6x**. Measure B first (records per pushed sha in
+  stack yields 3.7–5.6x. Measure B first (records per pushed sha in
   gate-timings) before quoting a factor. Land the guardrail regardless:
   `python3 scripts/select_tests.py --base $(git merge-base HEAD
   origin/main)` before gating; land when selection <40%.
-- **Warm-path repair** (F5+F10+F11): test-only batches drop toward
-  ~1,100s ⇒ **~4.3x for that traffic class even at B=1**.
-- A genuine 5x on *cold* cycle wall would need more physical cores or a
+- Warm-path repair (F5+F10+F11): test-only batches drop toward
+  ~1,100s ⇒ ~4.3x for that traffic class even at B=1.
+- A genuine 5x on cold cycle wall would need more physical cores or a
   second machine for one oracle (Tier 3), or cutting per-test compile work
   itself — decidable only after the Tier-0 per-test decomposition exists.
 
@@ -337,32 +337,32 @@ then costs 1/32 of codegen instead of 1/8: a variance lever).
 
 ### Tier 3 — considered and declined (recorded so it isn't re-litigated blind)
 
-- **Resume/union across gate attempts** — REFUTED. The motivating event
+- Resume/union across gate attempts — REFUTED. The motivating event
   actually bails (F6), a retry is only ~2x a shard phase thanks to inline
   cache stores, and a cross-attempt union weakens the #3002/#3011 coverage
   floor and #2100's "one authoritative pass" — it could even launder canary
   logs into acceptance evidence.
-- **Overlapping the two oracles (or lit/conformance) with the shard pass on
-  one box** — refuted on build-dir races (ninja has no lock), slice-budget
+- Overlapping the two oracles (or lit/conformance) with the shard pass on
+  one box — refuted on build-dir races (ninja has no lock), slice-budget
   OOM (the exact spurious-undercount shape gate.sh:285-295 records), and
   #3158-class orchestration fragility. Two-runner dual-oracle (one machine
   per oracle) is the legitimate version — large, unverified here, worth its
   own study only after Tier 1 lands.
-- **Push on plain + async ASan with auto-revert** — contract change the
+- Push on plain + async ASan with auto-revert — contract change the
   dual-oracle history (#2633, one real divergence in each direction)
   argues against; its own proposing lens recommended against it. The
   2026-08-10 note's conclusion (keep dual-oracle at current scale) stands.
-- **ASan-on-subset per landing** — same contract change in smaller print;
+- ASan-on-subset per landing — same contract change in smaller print;
   the 2026-08-10 note already priced Strategy B and declined it below ~30k
   tests.
-- **Raising the AOT link-token pool alongside F1** — breaks the
+- Raising the AOT link-token pool alongside F1 — breaks the
   machine-wide flock contract unless every participant agrees on N (#1780).
-- **tmpfs workdirs** — unpriced alternative to F4; CLAUDE.md's /tmp warning
+- tmpfs workdirs — unpriced alternative to F4; CLAUDE.md's /tmp warning
   is about parking, not transient files, but nobody has measured it. Open.
 
 ## Have we enough information? (the user's question)
 
-**Structurally yes — numerically, four measurements short**, all one
+Structurally yes — numerically, four measurements short, all one
 command away on the dev box:
 
 ```sh

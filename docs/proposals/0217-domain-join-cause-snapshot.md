@@ -4,12 +4,12 @@
 |---|---|
 | **Status** | accepted — accepted (2026-11-26, owner: all recommended answers); critiqued (pc-0217, SOUND-WITH-FIXES), revised |
 | **Tracking issue** | [#8401](https://github.com/s8lap/bezel-lang/issues/8401) (spec-question: `DomainFaultedException` drops the original exception's type name). Related: [#8669](https://github.com/s8lap/bezel-lang/issues/8669) (a cancelled child joining as cancellation; independent, §4.4), [#8402](https://github.com/s8lap/bezel-lang/issues/8402) (obsolete, §1.3) |
-| **Target documents** | **spec** — §30.14 *Faults* (two sentences), §30.14 *Data-parallel combinators* (one clause of the *Results and faults* bullet), §31.4 (one sentence added to *Cause chaining is by snapshot*, one clause of the supersession paragraph). **stdlib** — §6.8 (one comment line in the listing, one sentence of prose), §6.12 (one clause). **rationale** — §12.6 (one clause, one declined item). **Guide 4** §5 (one sentence), **Guide 2** §4 (one clause). **code-generation reference** — §5.6 (one comment line in the `Domain` listing). **proposals** — `README.md` (this row), `DECLINED.md` (the rows of §5, at acceptance), proposal 0110's status note (Q2). No grammar change, no new member, no new type, no new diagnostic. |
-| **Written against** | spec, stdlib and rationale **v0.360** (`origin/main` `bd12fe038`). v0.361 (branch `spec/v0361-2026-11`, `c85ce271c`, landing in parallel) does not touch the sections this proposal edits: every `Old` text of §6 occurs exactly once in both trees (checked by script, §11). v0.361's new §31.2 sentence on per-raise `SupersededChain` clearing does bear on Q3, and is cited there. Probes on compiler release **r42** (`bezelc 0.0.0-8ccf7ff0`). |
+| **Target documents** | spec — §30.14 *Faults* (two sentences), §30.14 *Data-parallel combinators* (one clause of the *Results and faults* bullet), §31.4 (one sentence added to *Cause chaining is by snapshot*, one clause of the supersession paragraph). stdlib — §6.8 (one comment line in the listing, one sentence of prose), §6.12 (one clause). rationale — §12.6 (one clause, one declined item). Guide 4 §5 (one sentence), Guide 2 §4 (one clause). code-generation reference — §5.6 (one comment line in the `Domain` listing). proposals — `README.md` (this row), `DECLINED.md` (the rows of §5, at acceptance), proposal 0110's status note (Q2). No grammar change, no new member, no new type, no new diagnostic. |
+| **Written against** | spec, stdlib and rationale v0.360 (`origin/main` `bd12fe038`). v0.361 (branch `spec/v0361-2026-11`, `c85ce271c`, landing in parallel) does not touch the sections this proposal edits: every `Old` text of §6 occurs exactly once in both trees (checked by script, §11). v0.361's new §31.2 sentence on per-raise `SupersededChain` clearing does bear on Q3, and is cited there. Probes on compiler release r42 (`bezelc 0.0.0-8ccf7ff0`). |
 | **Origin** | Issue #8401, filed from the error-model research note ([`docs/research/error-model/README.md`](../research/error-model/README.md) §10 item 1, probe `p04_domain_fault.bzl`) for proposal 0211 to answer. Proposal 0211 (v0.356) answered the band half and left the type half open ([its §6.3](0211-failure-marker-and-boundary-arm.md)); the triage of the v0.361 run classified the rest as a design change. |
 | **Change class** | Design change ([`spec-change-process.md`](spec-change-process.md) §2): it adds to what crosses a domain boundary, which proposal 0211 §6.3 recorded as one fact and nothing else, and it changes observable runtime content (a join exception's `CauseChain`, its `ToString()` rendering and the §33.3 report). It reopens no `DECLINED.md` row (§2.4). After acceptance it lands as a ruling-class revision. |
 
-*Conventions. An unprefixed § is a language-spec section at v0.360; stdlib, rationale, guide and reference sections are marked. Quotations are verbatim, with link markup dropped. ▲ marks a name or text this proposal introduces. Evidence labels as in proposals 0211 and 0214: **MEASURED** (a probe or a script, re-runnable; the probe programs are reproduced in §2.2 and §8), **QUOTED** (repository text), **HYPOTHESIS** (a judgement or prediction). Probe results describe r42, which implements an older revision than the spec by design; they are informational.*
+Conventions. An unprefixed § is a language-spec section at v0.360; stdlib, rationale, guide and reference sections are marked. Quotations are verbatim, with link markup dropped. ▲ marks a name or text this proposal introduces. Evidence labels as in proposals 0211 and 0214: MEASURED (a probe or a script, re-runnable; the probe programs are reproduced in §2.2 and §8), QUOTED (repository text), HYPOTHESIS (a judgement or prediction). Probe results describe r42, which implements an older revision than the spec by design; they are informational.
 
 ## 0. Summary
 
@@ -35,9 +35,9 @@ Declined: a dedicated name property (proposal 0110's `FaultTypeName` rider, whic
 
 ### 1.2 What v0.356–v0.359 answered
 
-- **The band.** Proposal 0211 (v0.356) carried one bit across the seam: the join raises `DomainFailedException`, a subclass of `DomainFaultedException` that implements `IFailure`, when the original's class implements the marker (its §6.3). Proposal 0214 (v0.358) narrowed the marker's meaning to origin ("the outside world disagreed", spec §31.4) and kept `DomainFailedException` (its §3.5). So the first half of the issue, telling an `IFailure`-marked exception from one whose class makes no statement, is answered.
-- **The type.** 0211 §6.3 says one fact about the original crosses "with the two strings"; the maintainer's comment on #8401 (2026-11-10) reads it as "one bit across the seam … and nothing else". 0211 §6.6 declined a kind field on `ExceptionInfo`, saying the entry's `TypeName` "identifies it in a log". The same comment records that the type half "remains this issue's open question, for its own ruling".
-- **The story.** v0.359 ("one story, one voice") restated the domain case without changing it: "A domain join raises `DomainFaultedException`, or `DomainFailedException` for an `IFailure`-marked class" (QUOTED, v0.359 changelog). Its R3 made explicit that a cancelled child joins as plain `DomainFaultedException`, and filed #8669 for crossing as cancellation instead.
+- The band. Proposal 0211 (v0.356) carried one bit across the seam: the join raises `DomainFailedException`, a subclass of `DomainFaultedException` that implements `IFailure`, when the original's class implements the marker (its §6.3). Proposal 0214 (v0.358) narrowed the marker's meaning to origin ("the outside world disagreed", spec §31.4) and kept `DomainFailedException` (its §3.5). So the first half of the issue, telling an `IFailure`-marked exception from one whose class makes no statement, is answered.
+- The type. 0211 §6.3 says one fact about the original crosses "with the two strings"; the maintainer's comment on #8401 (2026-11-10) reads it as "one bit across the seam … and nothing else". 0211 §6.6 declined a kind field on `ExceptionInfo`, saying the entry's `TypeName` "identifies it in a log". The same comment records that the type half "remains this issue's open question, for its own ruling".
+- The story. v0.359 ("one story, one voice") restated the domain case without changing it: "A domain join raises `DomainFaultedException`, or `DomainFailedException` for an `IFailure`-marked class" (QUOTED, v0.359 changelog). Its R3 made explicit that a cancelled child joins as plain `DomainFaultedException`, and filed #8669 for crossing as cancellation instead.
 
 ### 1.3 #8402 is obsolete and does not bear on this
 
@@ -81,12 +81,12 @@ public class Program
 end Program;
 ```
 
-1. **Handled at the join.** `xs[5]` raises `IndexOutOfRangeException` (§31.4's tree; the indexer is its producer). The spec does not fix the indexer's message; on r42 it is empty (MEASURED, `q1`). It propagates out of the entry. Its class does not implement `IFailure`, so the join raises plain `DomainFaultedException` with `Message = ""` and `FaultStackTrace` the original's trace text (`""` where traces are unavailable, §31.4). The arm takes it. `ToString()` renders the qualified type name `System.Threading.DomainFaultedException`, no message (empty), and no chain entries (both chains empty). Nothing printed names the original.
-2. **Uncaught.** Without the `try`, the join's exception escapes `Main`. §33.3 prints its type, an empty message, the trace text and two empty chains, and exits 70. The report says `DomainFaultedException` and nothing else.
-3. **An `IFailure`-marked original.** With `throw new FileNotFoundException("app.toml")` in the entry, the join raises `DomainFailedException`; an `IFailure` arm or a `DomainFaultedException` arm takes it, and `Message` is `"app.toml"`. The handler learns the origin (the marker) and the message, not that it was a missing file rather than a permission error or a dropped channel.
-4. **Cancellation.** An entry ending in `OperationCanceledException` joins as plain `DomainFaultedException` (§30.14, v0.359 R3; rule case `s30_14_0021`). Its message is whatever the raiser wrote, often empty. A log of the join cannot show that the child was cancelled rather than broken; Guide 4 §9 tells a supervisor to check its own source's `IsCancellationRequested` for the decision, which still works, but the log line has nothing.
-5. **`Parallel.*`.** The first body fault surfaces as the same vocabulary (§30.14, *Results and faults*; stdlib §6.12), and stdlib §6.12 lets the implementation put the failing element's index into `Message`. The original type is lost the same way.
-6. **The spec's own examples.** §30.14's spawn examples (`Bump`, `TickAsync`) have no fault path. The channel example's `await worker;` comment says a fault "surfaces here as DomainFaultedException (§30.14)", which is path 1.
+1. Handled at the join. `xs[5]` raises `IndexOutOfRangeException` (§31.4's tree; the indexer is its producer). The spec does not fix the indexer's message; on r42 it is empty (MEASURED, `q1`). It propagates out of the entry. Its class does not implement `IFailure`, so the join raises plain `DomainFaultedException` with `Message = ""` and `FaultStackTrace` the original's trace text (`""` where traces are unavailable, §31.4). The arm takes it. `ToString()` renders the qualified type name `System.Threading.DomainFaultedException`, no message (empty), and no chain entries (both chains empty). Nothing printed names the original.
+2. Uncaught. Without the `try`, the join's exception escapes `Main`. §33.3 prints its type, an empty message, the trace text and two empty chains, and exits 70. The report says `DomainFaultedException` and nothing else.
+3. An `IFailure`-marked original. With `throw new FileNotFoundException("app.toml")` in the entry, the join raises `DomainFailedException`; an `IFailure` arm or a `DomainFaultedException` arm takes it, and `Message` is `"app.toml"`. The handler learns the origin (the marker) and the message, not that it was a missing file rather than a permission error or a dropped channel.
+4. Cancellation. An entry ending in `OperationCanceledException` joins as plain `DomainFaultedException` (§30.14, v0.359 R3; rule case `s30_14_0021`). Its message is whatever the raiser wrote, often empty. A log of the join cannot show that the child was cancelled rather than broken; Guide 4 §9 tells a supervisor to check its own source's `IsCancellationRequested` for the decision, which still works, but the log line has nothing.
+5. `Parallel.*`. The first body fault surfaces as the same vocabulary (§30.14, *Results and faults*; stdlib §6.12), and stdlib §6.12 lets the implementation put the failing element's index into `Message`. The original type is lost the same way.
+6. The spec's own examples. §30.14's spawn examples (`Bump`, `TickAsync`) have no fault path. The channel example's `await worker;` comment says a fault "surfaces here as DomainFaultedException (§30.14)", which is path 1.
 
 MEASURED (r42; probe files under `/var/tmp/bezel-scratch/v361/p-0217/`):
 
@@ -120,7 +120,7 @@ The wrap works, at a cost. Every entry needs it. The program must declare a mark
 
 ### 2.4 Why this is design-level
 
-The text is not unclear. §30.14 lists what crosses, `CauseChain` is "empty when no cause", and 0211 §6.3 recorded the one-bit decision. Carrying more is a decision about the domain boundary, with a choice of surface (§3) that changes observable output and that proposal 0110 (under review) also touches with a different surface (its §2.6). So it is not a clarification. It reopens no `DECLINED.md` row: the sendability decline and deferral (rationale §12.6; `DECLINED.md`, *Sendability requirement on throwable types* and *Stating `Exception`'s inherited state transfer-compatible*) concern the exception object, which still does not cross; the *kind field on `ExceptionInfo`* row concerns the record's shape, which does not change.
+The text is not unclear. §30.14 lists what crosses, `CauseChain` is "empty when no cause", and 0211 §6.3 recorded the one-bit decision. Carrying more is a decision about the domain boundary, with a choice of surface (§3) that changes observable output and that proposal 0110 (under review) also touches with a different surface (its §2.6). So it is not a clarification. It reopens no `DECLINED.md` row: the sendability decline and deferral (rationale §12.6; `DECLINED.md`, Sendability requirement on throwable types and Stating `Exception`'s inherited state transfer-compatible) concern the exception object, which still does not cross; the kind field on `ExceptionInfo` row concerns the record's shape, which does not change.
 
 ## 3. The options
 
@@ -203,12 +203,12 @@ The join's `Message` becomes, for example, `"IndexOutOfRangeException: "` follow
 
 ### 4.2 The rule, precisely
 
-- **Content.** The join exception's `CauseChain` is the chain the `(message, cause)` constructor would build with the original as `cause`: first the original's type name, message and stack-trace text, then each entry of the original's own `CauseChain`, in that chain's order. The type name is the one the cause snapshot copies (§31.4 "its type name"); whether to pin its form is split out as a separate clarification (§10).
-- **Which joins.** Every exception that ends an entry and is raised at the join: `DomainFaultedException` and `DomainFailedException` alike, cancellation included, and the exception `Parallel.*` raises for its first body fault.
-- **When.** In the spawned domain, while the original is still alive, before its handling ends and it is disposed. Only the snapshot's strings cross, as the `Message` copy does.
-- **What it does not carry.** The original's `SupersededChain` stays behind; the `(message, cause)` constructor's snapshot also copies a cause's "own `CauseChain`" and nothing more (§31.4). This loss is in tension with rationale §11.8, and Q3 puts it to the owner.
-- **`Message` and `FaultStackTrace`** are unchanged. For a `Domain.Spawn` join, the first entry's `Message` and `StackTrace` are the same text as the join's `Message` and `FaultStackTrace`. For `Parallel.*`, `Message` may carry the element index (stdlib §6.12), and the first entry keeps the original's message.
-- **Allocation.** The array is allocated like the join exception and its message string: under §17.7's ordinary rule, not the best-effort rule §31.2 gives the supersession append. The join must raise an exception in any case, and an allocation the join cannot make terminates the process as the exception's own allocation would.
+- Content. The join exception's `CauseChain` is the chain the `(message, cause)` constructor would build with the original as `cause`: first the original's type name, message and stack-trace text, then each entry of the original's own `CauseChain`, in that chain's order. The type name is the one the cause snapshot copies (§31.4 "its type name"); whether to pin its form is split out as a separate clarification (§10).
+- Which joins. Every exception that ends an entry and is raised at the join: `DomainFaultedException` and `DomainFailedException` alike, cancellation included, and the exception `Parallel.*` raises for its first body fault.
+- When. In the spawned domain, while the original is still alive, before its handling ends and it is disposed. Only the snapshot's strings cross, as the `Message` copy does.
+- What it does not carry. The original's `SupersededChain` stays behind; the `(message, cause)` constructor's snapshot also copies a cause's "own `CauseChain`" and nothing more (§31.4). This loss is in tension with rationale §11.8, and Q3 puts it to the owner.
+- `Message` and `FaultStackTrace` are unchanged. For a `Domain.Spawn` join, the first entry's `Message` and `StackTrace` are the same text as the join's `Message` and `FaultStackTrace`. For `Parallel.*`, `Message` may carry the element index (stdlib §6.12), and the first entry keeps the original's message.
+- Allocation. The array is allocated like the join exception and its message string: under §17.7's ordinary rule, not the best-effort rule §31.2 gives the supersession append. The join must raise an exception in any case, and an allocation the join cannot make terminates the process as the exception's own allocation would.
 
 ### 4.3 What does not change
 
@@ -448,31 +448,31 @@ MEASURED (`git grep` at `bd12fe038`):
 ### 7.2 Changelog sketch
 
 > **The original's type name crosses a domain join (#8401; proposal 0217).**
-> - *Decided.* The exception a domain join raises, `DomainFaultedException` or `DomainFailedException`, carries in its inherited `CauseChain` the snapshot the `(message, cause)` constructor would take of the original: its type name, message and stack-trace text, then its own `CauseChain` (spec §30.14 *Faults*, §31.4; stdlib §6.8). The same holds for the first body fault `Parallel.*` raises (spec §30.14; stdlib §6.12). The snapshot is taken in the spawned domain before the original is disposed, and only strings cross.
+> - Decided. The exception a domain join raises, `DomainFaultedException` or `DomainFailedException`, carries in its inherited `CauseChain` the snapshot the `(message, cause)` constructor would take of the original: its type name, message and stack-trace text, then its own `CauseChain` (spec §30.14 *Faults*, §31.4; stdlib §6.8). The same holds for the first body fault `Parallel.*` raises (spec §30.14; stdlib §6.12). The snapshot is taken in the spawned domain before the original is disposed, and only strings cross.
 > - *Declined.* A dedicated property (`FaultTypeName`, proposal 0110's rider) or a `Type`-valued one; the name in `Message`; carrying the original's `SupersededChain` (`DECLINED.md`, four rows, indexed at acceptance).
-> - *Why.* A child's fault reached its handler and the crash report with no type, and a fault with an empty message with nothing at all. The rules that print exceptions already render `CauseChain`.
+> - Why. A child's fault reached its handler and the crash report with no type, and a fault with an empty message with nothing at all. The rules that print exceptions already render `CauseChain`.
 >
-> **Migration.**
+> Migration.
 >
-> *Newly defined:* a join exception's `CauseChain` is non-empty (it was empty), so its `ToString()` rendering and the §33.3 uncaught report name the original. No compile-time verdict changes, and no catch arm takes a different exception.
+> Newly defined: a join exception's `CauseChain` is non-empty (it was empty), so its `ToString()` rendering and the §33.3 uncaught report name the original. No compile-time verdict changes, and no catch arm takes a different exception.
 >
-> *Spec-ahead-of-impl:* the runtime builds the join exception with an empty chain; tracker to file (`spec-tracking`), naming `bz_domain_spawn`, sequenced after #8634 (whose type-name source it uses). Spec-rule tier, with no stdlib `⚠` marker: `CauseChain` is implemented on `DomainFaultedException`, and the content rule is spec §30.14's; it is recorded by the tracker and by the banked `fail` rows of the new cases. `Parallel` (#3557) and async entries (#1523) are unimplemented; their fault paths take the rule when built.
+> Spec-ahead-of-impl: the runtime builds the join exception with an empty chain; tracker to file (`spec-tracking`), naming `bz_domain_spawn`, sequenced after #8634 (whose type-name source it uses). Spec-rule tier, with no stdlib `⚠` marker: `CauseChain` is implemented on `DomainFaultedException`, and the content rule is spec §30.14's; it is recorded by the tracker and by the banked `fail` rows of the new cases. `Parallel` (#3557) and async entries (#1523) are unimplemented; their fault paths take the rule when built.
 >
-> *Rule corpus:* seven new cases (§7.3); no verdict changes; `baseline.tsv` untouched.
+> Rule corpus: seven new cases (§7.3); no verdict changes; `baseline.tsv` untouched.
 >
-> *Doc-example corpus:* `stdlib_0125` (the §6.8 listing) changes by one comment line, listed on #4505.
+> Doc-example corpus: `stdlib_0125` (the §6.8 listing) changes by one comment line, listed on #4505.
 
 ### 7.3 Proposed rule-corpus cases
 
 All `run`, all expected to fail on r42 until the tracker lands (MEASURED for the first four: r42 prints the empty-chain results shown). The type-name checks use `EndsWith`, because §31.4 does not pin the name's form (the split-out clarification, §10). Cases 1–3 guard each `CauseChain[0]` read with a `Count` test, so that on a compiler without the rule the banked failure is a stdout mismatch, not a crash; the expected outputs are unchanged.
 
-1. **`s30_14_0022`** — the issue's repro. Rule: S1's new sentence. Program: §2.2's `BadIndex` entry; the `DomainFaultedException` arm prints `ex.CauseChain.Count` and `ex.CauseChain[0].TypeName.EndsWith("IndexOutOfRangeException")`. `stdout: 1` / `True`. r42: `0` / `no snapshot` (MEASURED, guarded form).
-2. **`s30_14_0023`** — the original's own causes follow. Entry: `int.Parse("x")` inside a `try` whose `FormatException` arm throws `new InvalidOperationException("bad config", e)`. Arm prints `Count`, `CauseChain[0].Message`, `CauseChain[1].TypeName.EndsWith("FormatException")`. `stdout: 2` / `bad config` / `True`. r42: `0`, then the guard's `no snapshot`.
-3. **`s30_14_0024`** — cancellation is snapshotted too. Entry throws `new OperationCanceledException("stop")`; the `DomainFaultedException` arm prints `ex.CauseChain[0].TypeName.EndsWith("OperationCanceledException")`. `stdout: True`. r42: the guard's `no snapshot`.
-4. **`s30_14_0025`** — an `IFailure`-marked original. Entry throws `new FileNotFoundException("app.toml")` (with `import System.IO;`); a `var f: IFailure` arm prints `f.CauseChain[0].TypeName.EndsWith("FileNotFoundException")` and `f.CauseChain[0].Message`. `stdout: True` / `app.toml`. r42: rejected (`IFailure` unresolved, #8414).
-5. **`s30_14_0026`** — nested spawns. An `async` entry `Outer(): Task<int>` spawns `Inner` (which throws `FileNotFoundException("app.toml")`) and returns `await` of that join. The outer join's arm prints `Count` and whether entries 0 and 1 end with `DomainFailedException` and `FileNotFoundException`. `stdout: 2` / `True` / `True`. r42: rejected at the outer spawn — async entries are unimplemented (#1523; banked `s30_14_0016 fail #1523`); §30.14's own `TickAsync` example is rejected the same way (MEASURED by the critic, `a1_tick.bzl`). Once #1523 lands, the case also needs `DomainFailedException` and `IFailure` (#8442, #8414).
-6. **`l6_8_0006`** — the first entry agrees with the copied strings. Entry throws `new InvalidOperationException("boom")`; the arm prints `ex.CauseChain.Count = 1 and ex.CauseChain[0].StackTrace = ex.FaultStackTrace and ex.CauseChain[0].Message = ex.Message`. `stdout: True`. Rule: L2. r42: prints `False`.
-7. **`l6_12_0007`** — `Parallel.Map`. `Parallel.Map(new Array<int>(4, 3), Program.Fail)` where `Fail` throws `new InvalidOperationException("bad item")`; the arm prints `ex.CauseChain[0].TypeName.EndsWith("InvalidOperationException")` and `ex.CauseChain[0].Message`. `stdout: True` / `bad item`. Rule: L3. r42: rejected (`Parallel` unresolved, #3557).
+1. `s30_14_0022` — the issue's repro. Rule: S1's new sentence. Program: §2.2's `BadIndex` entry; the `DomainFaultedException` arm prints `ex.CauseChain.Count` and `ex.CauseChain[0].TypeName.EndsWith("IndexOutOfRangeException")`. `stdout: 1` / `True`. r42: `0` / `no snapshot` (MEASURED, guarded form).
+2. `s30_14_0023` — the original's own causes follow. Entry: `int.Parse("x")` inside a `try` whose `FormatException` arm throws `new InvalidOperationException("bad config", e)`. Arm prints `Count`, `CauseChain[0].Message`, `CauseChain[1].TypeName.EndsWith("FormatException")`. `stdout: 2` / `bad config` / `True`. r42: `0`, then the guard's `no snapshot`.
+3. `s30_14_0024` — cancellation is snapshotted too. Entry throws `new OperationCanceledException("stop")`; the `DomainFaultedException` arm prints `ex.CauseChain[0].TypeName.EndsWith("OperationCanceledException")`. `stdout: True`. r42: the guard's `no snapshot`.
+4. `s30_14_0025` — an `IFailure`-marked original. Entry throws `new FileNotFoundException("app.toml")` (with `import System.IO;`); a `var f: IFailure` arm prints `f.CauseChain[0].TypeName.EndsWith("FileNotFoundException")` and `f.CauseChain[0].Message`. `stdout: True` / `app.toml`. r42: rejected (`IFailure` unresolved, #8414).
+5. `s30_14_0026` — nested spawns. An `async` entry `Outer(): Task<int>` spawns `Inner` (which throws `FileNotFoundException("app.toml")`) and returns `await` of that join. The outer join's arm prints `Count` and whether entries 0 and 1 end with `DomainFailedException` and `FileNotFoundException`. `stdout: 2` / `True` / `True`. r42: rejected at the outer spawn — async entries are unimplemented (#1523; banked `s30_14_0016 fail #1523`); §30.14's own `TickAsync` example is rejected the same way (MEASURED by the critic, `a1_tick.bzl`). Once #1523 lands, the case also needs `DomainFailedException` and `IFailure` (#8442, #8414).
+6. `l6_8_0006` — the first entry agrees with the copied strings. Entry throws `new InvalidOperationException("boom")`; the arm prints `ex.CauseChain.Count = 1 and ex.CauseChain[0].StackTrace = ex.FaultStackTrace and ex.CauseChain[0].Message = ex.Message`. `stdout: True`. Rule: L2. r42: prints `False`.
+7. `l6_12_0007` — `Parallel.Map`. `Parallel.Map(new Array<int>(4, 3), Program.Fail)` where `Fail` throws `new InvalidOperationException("bad item")`; the arm prints `ex.CauseChain[0].TypeName.EndsWith("InvalidOperationException")` and `ex.CauseChain[0].Message`. `stdout: True` / `bad item`. Rule: L3. r42: rejected (`Parallel` unresolved, #3557).
 
 The full text of cases 1 and 6, in the corpus's form:
 
@@ -580,10 +580,10 @@ The probe programs are those of §2.2 (`q1`–`q4`) and §7.3 (`c1`–`c7`, and 
 
 On 2026-11-26 the owner accepted this proposal with every recommended answer ("I accept all"). The decisions are recorded below; the questions follow as they were put, with their reasoning.
 
-- **Q1 — B.** The original's snapshot goes into the join exception's `CauseChain` (§4).
-- **Q2 — yes.** Proposal 0110's stage-1 rider drops `FaultTypeName` and keeps `ExitKind`; a note recording that is added to [0110 §2.6](0110-partial-failure-toolkit.md).
-- **Q3 — (a).** The loss of the original's `SupersededChain` at a join is confirmed for now; the reopening bar is field evidence (§5's fourth row, now indexed).
-- **Split out:** the form of `ExceptionInfo.TypeName` (the qualified-name clarification) is [#9427](https://github.com/s8lap/bezel-lang/issues/9427).
+- Q1 — B. The original's snapshot goes into the join exception's `CauseChain` (§4).
+- Q2 — yes. Proposal 0110's stage-1 rider drops `FaultTypeName` and keeps `ExitKind`; a note recording that is added to [0110 §2.6](0110-partial-failure-toolkit.md).
+- Q3 — (a). The loss of the original's `SupersededChain` at a join is confirmed for now; the reopening bar is field evidence (§5's fourth row, now indexed).
+- Split out: the form of `ExceptionInfo.TypeName` (the qualified-name clarification) is [#9427](https://github.com/s8lap/bezel-lang/issues/9427).
 
 **The questions, as asked.**
 
@@ -597,10 +597,10 @@ On 2026-11-26 the owner accepted this proposal with every recommended answer ("I
 
 ## 11. Classifications and checks
 
-- **Change class:** design change (§2.4). Landing: ruling class, after acceptance.
-- **Kernel (§28, §30.5):** untouched. No K rule, no register row, no ownership fact changes. The join mechanism is unchanged apart from the content of the exception it raises.
-- **Sendability (§30.14):** untouched. Only strings cross, and no type's verdict changes.
-- **Anchor check (MEASURED):** a script checked that each of the thirteen `Old` texts of §6 (S1–S5, L1–L3, R1–R2, G1–G2, C1) occurs exactly once in its document at `bd12fe038` (v0.360) and at `c85ce271c` (the v0.361 branch).
-- **Absence check:** `git grep` for `FaultTypeName`, `FaultType` and `ExitKind` in `src/` and `tests/` finds nothing (MEASURED), so no implementation-ahead-of-spec delta arises from the declined surfaces.
-- **Composition:** one train. It shares §30.14 *Faults* with #8669 (independent, §4.4) and `DomainFaultedException`'s listing with proposal 0110 (Q2). Its Q3 bears on v0.361's §31.2 per-raise rule, which lands in parallel.
-- **Critique:** non-author critique pc-0217 (SOUND-WITH-FIXES) at `b58f441be`; findings F1–F14 applied in this revision, with F3 and F4 changing what the owner is asked (Q1's wording, Q3), and the qualified-`TypeName` question split out.
+- Change class: design change (§2.4). Landing: ruling class, after acceptance.
+- Kernel (§28, §30.5): untouched. No K rule, no register row, no ownership fact changes. The join mechanism is unchanged apart from the content of the exception it raises.
+- Sendability (§30.14): untouched. Only strings cross, and no type's verdict changes.
+- Anchor check (MEASURED): a script checked that each of the thirteen `Old` texts of §6 (S1–S5, L1–L3, R1–R2, G1–G2, C1) occurs exactly once in its document at `bd12fe038` (v0.360) and at `c85ce271c` (the v0.361 branch).
+- Absence check: `git grep` for `FaultTypeName`, `FaultType` and `ExitKind` in `src/` and `tests/` finds nothing (MEASURED), so no implementation-ahead-of-spec delta arises from the declined surfaces.
+- Composition: one train. It shares §30.14 *Faults* with #8669 (independent, §4.4) and `DomainFaultedException`'s listing with proposal 0110 (Q2). Its Q3 bears on v0.361's §31.2 per-raise rule, which lands in parallel.
+- Critique: non-author critique pc-0217 (SOUND-WITH-FIXES) at `b58f441be`; findings F1–F14 applied in this revision, with F3 and F4 changing what the owner is asked (Q1's wording, Q3), and the qualified-`TypeName` question split out.

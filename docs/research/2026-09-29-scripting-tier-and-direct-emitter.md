@@ -16,8 +16,8 @@ source, no garbage collector — and can its compiler drop LLVM for a direct cod
 emitter? Six findings, each of which the tree supports rather than merely
 permits, and one of which is a warning rather than an encouragement:
 
-1. **The ownership *rules* are checked in the front end; the disposal
-   *placement* is re-derived in the backend.** The pipeline is lex → parse →
+1. The ownership *rules* are checked in the front end; the disposal
+   *placement* is re-derived in the backend. The pipeline is lex → parse →
    type-check → ownership-check → codegen (`src/driver/Driver.hpp:3-6`), but
    the ownership pass is a verifier that annotates the AST with a dozen
    flags (`src/ast/Node.hpp:137-192`: `autoDropAtScopeEnd`,
@@ -26,28 +26,28 @@ permits, and one of which is a warning rather than an encouragement:
    owned-field cascade — "stays in codegen and is NOT moved" out of it
    (`src/common/OwnershipFacts.hpp:23-26`). `src/codegen/` contains no
    reference to the ownership pass at all (recipe in §4). So a second backend
-   does **not** inherit "disposed exactly once" for free: it must
+   does not inherit "disposed exactly once" for free: it must
    re-implement what `LlvmBackend_Disposal.cpp` and `LlvmBackend_Assign.cpp`
    do today (23,589 lines between them), consuming the same AST flags and the
    shared expression-shape core. The right move is to hoist that placement
-   into a backend-independent pass *before* writing any second backend — §6
+   into a backend-independent pass before writing any second backend — §6
    makes it the enabling stage, and it is worth doing even if no scripting
    tier follows, because the tree already records the drift class that two
    copies of one decision produce (`OwnershipFacts.hpp:5-11`, #1388/#1415).
 
-2. **The spec already draws the inner boundary.** Appendix D defines a
-   **Core** conformance level that excludes async, domains, channels, events,
-   serialization synthesis, FFI, buffers/spans, contract *proving*, LINQ,
+2. The spec already draws the inner boundary. Appendix D defines a
+   Core conformance level that excludes async, domains, channels, events,
+   serialization synthesis, FFI, buffers/spans, contract proving, LINQ,
    `Shared<T>`/`Weak<T>` and move-only value types, and states that a Core
    implementation "satisfies the domain guarantees by construction" (D.4).
    A scripting tier is Core minus a short list (§2), plus one syntax addition
    (top-level statements), plus three v0.307 tools that make stored borrows
-   cheap to get right. Those three tools are **spec-ahead-of-implementation**
+   cheap to get right. Those three tools are spec-ahead-of-implementation
    today (#4601, #4604, #4605) — the tier depends on compiler work already
    tracked, not on new design.
 
-3. **The backend is where the weight is, and LLVM's reach is wider than the
-   backend.** `src/codegen/` is 184,321 lines — 49% of the 374,472 under
+3. The backend is where the weight is, and LLVM's reach is wider than the
+   backend. `src/codegen/` is 184,321 lines — 49% of the 374,472 under
    `src/` — against 94k for sema, 42k for ownership, 8k for the parser and
    0.9k for the lexer (§4). LLVM is also used at the driver's codegen seam
    (`Driver.cpp:34-35`, `:611`), and by `src/module/` for the `.bezel.meta`
@@ -57,7 +57,7 @@ permits, and one of which is a warning rather than an encouragement:
    but "zero LLVM" for the whole toolchain is a larger claim than "a
    non-LLVM backend", and this note makes only the second.
 
-4. **Bezel's codegen conventions are the ones a naive emitter wants.**
+4. Bezel's codegen conventions are the ones a naive emitter wants.
    Exceptions do not use landing pads or a personality routine: a throw
    stores the exception in a thread-local slot `bz_exc`
    (`bezel_runtime_concurrency.cpp:2722`) and returns, and codegen emits the
@@ -77,7 +77,7 @@ permits, and one of which is a warning rather than an encouragement:
    methods are the one Core feature this note recommends deferring from the
    tier's first version.
 
-5. **The runtime is reusable as-is.** It is 23,589 lines of C++ behind a C ABI
+5. The runtime is reusable as-is. It is 23,589 lines of C++ behind a C ABI
    (471 lines of `bezel_runtime.h` declare a `bz_*` function; recipe in
    §4). The files a scripting tier needs — strings, refcounting,
    collections, file I/O, encoding, time, decimal/guid, itable, and
@@ -86,7 +86,7 @@ permits, and one of which is a warning rather than an encouragement:
    Appendix D's Extended features. Whether the first set links without the
    second is probe 5 in §7.
 
-6. **The existing suite is a differential oracle for a second backend.**
+6. The existing suite is a differential oracle for a second backend.
    There are 24,972 `BEZEL_TEST(` sites under `tests/` and 2,184 rule-corpus
    cases at v0.307. A second backend selected by a driver option can be run
    against both, with the LLVM backend's outputs as expected values and the
@@ -96,7 +96,7 @@ permits, and one of which is a warning rather than an encouragement:
    no oracle.
 
 The recommendation (§6) is a staged path: hoist disposal placement out of the
-backend first, gate the subset, then add a **C-emitting backend** consumed two
+backend first, gate the subset, then add a C-emitting backend consumed two
 ways — in-process by a small C compiler for run-from-source, and by
 `clang -O2` for release builds — with a direct machine-code emitter as a later
 specialization only if the C step proves to be the bottleneck. The reasons,
@@ -108,7 +108,7 @@ and the honest costs of each option, are in §5.
 
 Three properties, in the order a user notices them:
 
-- **Run from source in one command, fast.** `bzs script.bzl args` should
+- Run from source in one command, fast. `bzs script.bzl args` should
   compile and start in well under a second for a thousand-line script,
   cold. The only per-program figure the tree records is 0.12–0.26 s per
   test program (`docs/research/2026-08-10-dual-oracle-gate-investigation.md`,
@@ -116,15 +116,15 @@ Three properties, in the order a user notices them:
   pass pipeline and an external `clang` link with the system linker; the
   audit's F15 estimates that a faster linker alone would save ~100–300 ms
   per cold link. The link step is the first thing a scripting path removes.
-- **Small programs need no ceremony.** Bezel already delivers this for the
+- Small programs need no ceremony. Bezel already delivers this for the
   common case: a class with no destructor, no owned non-trivial field and no
   owning inline array is trivial-dispose and is freed silently at its owner's
   release point (spec §28.9). `var sb := new StringBuilder();` needs nothing.
-  What stays announced is disposal *with an effect* — a file closing — and
+  What stays announced is disposal with an effect — a file closing — and
   rationale §5.28 item 5 records why: the ceremony is not load-bearing for
   correctness, it is the announcement of an observable effect, and a class
   whose disposal has none sheds it.
-- **Deterministic memory without a collector.** Kept unchanged: K1–K9 of
+- Deterministic memory without a collector. Kept unchanged: K1–K9 of
   §28.3, checked disposal mode (the spec's default since v0.307; the
   compiler's default is still unchecked until #4602 lands —
   `LlvmBackend.hpp:37`), and the runtime-managed tier (string, function
@@ -133,7 +133,7 @@ Three properties, in the order a user notices them:
   tree of single owners with borrows, exactly as a service's is; the
   difference is only which features are reachable.
 
-What a scripting language does **not** have to mean: dynamic typing. The
+What a scripting language does not have to mean: dynamic typing. The
 ownership classification of every expression is computed from its static type
 (§28.3's producers table); a dynamically typed variant would have nothing to
 classify. The tier is statically typed with inferred locals (`var`, spec
@@ -147,21 +147,21 @@ Appendix D's Core is the starting point. The tier removes from Core:
 |---|---|---|
 | User-declared destructors (§28.4) | Every user class becomes trivial-dispose, so silence is honest by §28.9's own criterion. Resources stay stdlib classes with destructors, bound by `using var`. | `using var f := new FileStream(path, FileMode.Open, FileAccess.Read);`; a user class holding a resource marks the field `owned`, becomes non-trivial by structure, and draws the must-use warning — the derived-ceremony rule unchanged |
 | Iterator methods (`yield`, §29.3–§29.8) | The only Core lowering that needs a state machine (finding 4). `for` over collections, ranges and strings stays. | Collections, `Drain()`, ranges; a later version adds `yield` once the emitter is stable |
-| Extension blocks (§26), operator overloading (§25), user-declared generics (§14) | Each is a sema surface a script rarely needs and an emitter must specialise for. Stdlib generic *instantiations* (`Array<int>`, `Dictionary<string, T>`) stay — §5.4 on monomorphization. | Plain methods; the stdlib collections |
+| Extension blocks (§26), operator overloading (§25), user-declared generics (§14) | Each is a sema surface a script rarely needs and an emitter must specialise for. Stdlib generic instantiations (`Array<int>`, `Dictionary<string, T>`) stay — §5.4 on monomorphization. | Plain methods; the stdlib collections |
 | Contract clauses (§22.16) and `pure` (§22.15) | Runtime-checked contracts are Core and proving is Extended; a script needs neither, and dropping both removes a checker and a lowering. | — |
 | Multi-module programs (§2.8 artifacts) | A script is one compilation unit plus the stdlib prelude. | `import` of stdlib modules only, in version 1 |
 
 Everything else in Core stays: nullability, records, enums, choices with `case`,
 classes, single inheritance and interfaces, properties and indexers, lambdas,
 exceptions, ranges, string interpolation, and the whole of §28 minus the
-carve-outs above. From the Extended list the tier *adds back* exactly one
-feature: **Shared ownership** (`Shared<T>`/`Weak<T>`, §28.13), because it is
+carve-outs above. From the Extended list the tier adds back exactly one
+feature: Shared ownership (`Shared<T>`/`Weak<T>`, §28.13), because it is
 the recorded escape hatch for the residue single ownership cannot express
 (two long-lived owners; observer graphs), and rationale §5.21 declined every
 implicit alternative. With `OwningSlotMap<T>` (stdlib §4.21) for graphs with
 deletion and `scoped` on primary-constructor parameters (§22.10) for the
 checked back-reference, the three tools proposals 0127, 0130 and 0131 named
-are all present in the tier's *specification*; their implementation is
+are all present in the tier's specification; their implementation is
 #4601, #4604 and #4605.
 
 **The one addition: top-level statements.** §33 requires a `Main` method on a
@@ -177,7 +177,7 @@ user expects. This is a design change under spec-change-process §2 and would
 be its own proposal; nothing else in this note changes the language.
 
 **Feature gating is Appendix D's rejection discipline, not a fork.** D.1
-requires an implementation that omits a feature to *reject* its use "with a
+requires an implementation that omits a feature to reject its use "with a
 diagnostic naming the construct and the feature". A `--tier script` driver
 option that rejects the constructs in the table above, by name, keeps one
 grammar, one sema, one ownership checker and one spec. The tier is a
@@ -188,15 +188,15 @@ the second thing a proposal would have to say.
 ## 3. What survives of the memory model, precisely
 
 Every rule of §28 that is Core survives unchanged; this section lists what the
-tier's removals *simplify*, so the reader can see that nothing load-bearing is
+tier's removals simplify, so the reader can see that nothing load-bearing is
 lost.
 
-- **Teardown order becomes unobservable.** With no user destructors, the
+- Teardown order becomes unobservable. With no user destructors, the
   cascade over `owned` fields runs no user code, so sibling borrows under one
   owner cannot observe a half-torn-down parent. The rules stay (the stdlib's
   destructor-bearing classes still exist), but the class of bugs they guard
   against cannot arise in user code.
-- **The residual-trust admissions stay, and stay backstopped.** A parameter-
+- The residual-trust admissions stay, and stay backstopped. A parameter-
   sourced borrow stored in a plain field is still §28.3's trust clause with
   checked mode as its backstop. For scripts checked mode is simply always
   on: the retention cost recorded in rationale §5.30 (the reference
@@ -204,10 +204,10 @@ lost.
   and `--unchecked-disposal` (#4602) exists for the program that outgrows the
   tier. The trust-admission report (`--report-trust-admissions`, #4605) is
   the tool that lists what a script is trusting.
-- **Domains vanish.** D.4 already states it: no `async`, one continuation,
+- Domains vanish. D.4 already states it: no `async`, one continuation,
   one domain, and the domain clause of K4.3 — the one admission with no
   runtime backstop at all — cannot arise.
-- **The K8 boundary and the store lint stay.** `groups.Add("odds", [1, 3, 5])`
+- The K8 boundary and the store lint stay. `groups.Add("odds", [1, 3, 5])`
   still dies at statement end and still warns (§15.4). Scripts hit this
   shape often; the warning's remedy (bind the value first, or use the owning
   family) is one line.
@@ -235,13 +235,13 @@ for d in src/*/; do printf "%-18s %7s\n" "$d" \
 | `src/flow/`, `src/ast/`, `src/common/`, `src/support/` | 9,853 | reuse | `OwnershipFacts` is the shared expression-shape core both consumers query |
 | `src/module/` | 13,000 | mostly bypassed | the prelude is 23 source lines injected by the driver (`Driver.cpp:62-101`), not loaded through this code; artifacts use LLVM bitstream |
 | `src/driver/` | 1,247 | extend | there is no backend seam today: the driver calls `codegen::emitModule` and receives an `llvm::Module` (`Driver.cpp:611`, `LlvmBackend.hpp:102`) |
-| `src/codegen/` (LLVM) | 184,321 | **replaced for the tier** | kept for release builds and as the differential oracle |
+| `src/codegen/` (LLVM) | 184,321 | replaced for the tier | kept for release builds and as the differential oracle |
 | `src/runtime/` | 23,589 | reuse 9,558 / drop 8,940 | finding 5; the C ABI is the contract |
 
 Two observations follow. First, the reused front end is roughly 165k lines
 that already exist and are tested; the tier writes none of it. Second, the
 replaced backend is the single largest component, and — after finding 1 — a
-material part of it is *not* replaceable by a printer: the disposal placement
+material part of it is not replaceable by a printer: the disposal placement
 (`LlvmBackend_Disposal.cpp`, 9,022 lines; the drop-on-overwrite and field
 paths in `LlvmBackend_Assign.cpp`, 14,567) encodes §28's discharge rules a
 second time. Hoisting that into a backend-independent "release plan" pass
@@ -278,17 +278,17 @@ pending-exception check and `goto` after each call, and calls into the
 existing `bz_*` runtime for strings, collections, itable lookup and disposal.
 Two consumers:
 
-- **Run-from-source:** an in-process C compiler that compiles to memory and
+- Run-from-source: an in-process C compiler that compiles to memory and
   relocates, then the runner calls the emitted `main`. The obvious candidate
   is a Tiny-C-Compiler-class library; such compilers translate C at speeds an
   order of magnitude or more above `clang -O0` and need no linker (estimate
   from general knowledge; not measured here — §7 probe 3). The runtime
   archive is linked into the runner binary once, so the per-script cost is
   parse + check + C emission + in-memory C compile.
-- **Release:** the same C file through `clang -O2` and the existing link,
+- Release: the same C file through `clang -O2` and the existing link,
   which is today's pipeline with the LLVM backend swapped for a text printer.
 
-Costs, honestly: an in-process C compiler is a **new dependency**, which
+Costs, honestly: an in-process C compiler is a new dependency, which
 `CLAUDE.md` classes as a project-level decision, and the well-known candidate
 is LGPL, which a distributed runner must respect. C output puts a textual
 seam in the middle of the compiler that must encode Bezel's overflow
@@ -335,19 +335,19 @@ premise argues against.
 
 ### 5.4 Cross-cutting decisions any option must make
 
-- **Generics.** The backend monomorphizes every instantiation
+- Generics. The backend monomorphizes every instantiation
   (`LlvmBackend_impl.hpp:2820`); the rationale's stated intent of sharing
   code for reference-type substitutions (rationale §10, line 1305) is not
   what ships. A tier with no user generics needs only the stdlib's
   instantiations, so a second backend can monomorphize too and lose nothing
   relative to today. Probe 4 in §7 bounds the set.
-- **Exceptions.** Keep the thread-local-slot convention. It costs one compare
+- Exceptions. Keep the thread-local-slot convention. It costs one compare
   and branch per call and needs nothing from the backend beyond a label per
   call site — precisely why it suits every option above.
-- **Checked disposal.** Emit the member-entry flag test unconditionally in
+- Checked disposal. Emit the member-entry flag test unconditionally in
   the tier (the spec's default since v0.307). The quarantine question (#4602)
   is the same for every backend, because the free is a runtime call.
-- **Object layout.** The class layout exists and the runtime's itable lookup
+- Object layout. The class layout exists and the runtime's itable lookup
   depends on it (vtable pointer at slot 0, no separate header word —
   `LlvmBackend_Layout.cpp:2050`); the array and dictionary headers are
   runtime-private (`bezel_runtime_internal.hpp:182`,
@@ -363,7 +363,7 @@ release build from one backend, reuses the runtime unchanged, gets debug
 information for free, and can be validated line-for-line against the LLVM
 backend on the whole suite. Its one real cost is the dependency decision,
 which is the owner's, and which §7's probe 3 prices before it is made. Option
-B is the right *second* step if the in-memory C compile turns out to dominate
+B is the right second step if the in-memory C compile turns out to dominate
 script start-up, at which point the C emitter's lowering decisions transfer
 one-to-one into a native emitter and the C backend remains the oracle for it.
 Option C is not recommended.
@@ -372,14 +372,14 @@ Option C is not recommended.
 
 Each stage is independently useful and stops cleanly.
 
-0. **Measure the current pipeline** per phase for a representative
+0. Measure the current pipeline per phase for a representative
    1,000-line program: parse, sema, ownership, codegen, link, exec (§7,
    probes 1–2). Nothing below should be scheduled until this table exists.
-1. **The backend seam.** Replace the direct `emitModule → llvm::Module` call
+1. The backend seam. Replace the direct `emitModule → llvm::Module` call
    in `Driver.cpp:611` with a backend interface selected by a driver option,
    with the LLVM backend as its first implementation. Pure refactor, no
    behaviour change, verified by the suite.
-2. **Hoist the release plan.** Move the §28 discharge decisions that
+2. Hoist the release plan. Move the §28 discharge decisions that
    `LlvmBackend_Disposal.cpp` and `LlvmBackend_Assign.cpp` make into a
    backend-independent pass that annotates the AST (extending the twelve
    flags the ownership pass already sets, on the `OwnershipFacts` core), and
@@ -388,17 +388,17 @@ Each stage is independently useful and stops cleanly.
    readings of §28 — which is a reason to do it, not a reason to skip it.
    Spec-derived tests first; the differential oracle is the pre-refactor
    backend.
-3. **The subset gate.** A `--tier script` driver option that rejects the §2
+3. The subset gate. A `--tier script` driver option that rejects the §2
    table's constructs with feature-naming diagnostics (D.1), plus the
    top-level-statement wrapper. Front end only; the LLVM backend still emits
    the code. This alone gives "Bezel scripts" that build.
-4. **The C backend behind the seam**, run against the gtest suite and the
+4. The C backend behind the seam, run against the gtest suite and the
    rule corpus with the LLVM backend as the expected-value oracle.
-5. **The runner.** A `bzs` entry that links the runtime, emits C to memory,
+5. The runner. A `bzs` entry that links the runtime, emits C to memory,
    compiles in-process and calls `main`; cache the compiled program keyed on
    source hash and compiler identity, on the model of the AOT bincache the
    test harness already uses.
-6. **Optional native emitter** for one target, validated against the C
+6. Optional native emitter for one target, validated against the C
    backend the same way the C backend was validated against LLVM.
 
 Stages 1–2 and 4–6 are implementation work of the kind `CLAUDE.md` describes

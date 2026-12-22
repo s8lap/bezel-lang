@@ -89,7 +89,7 @@ end Leak;
 
 There are two fixes: return an owned value instead (§6), or let the caller, who owns the source, take the borrow itself. A method whose return type is a plain class type like `View` can hand out a borrow only of a source that every caller can re-establish. That means its receiver, or for an extension method the receiver parameter. So it cannot return a view of a borrowed parameter either (spec §28.3, Borrow lifetime rules).
 
-Dispose a source after the last use of its borrows. Disposing a source early while a borrow of it exists is allowed: the `Dispose()` call is visible where it stands, and the disposed flag guards every later use. But if the disposal *always* precedes a use of the borrow, the compiler rejects that use (spec §28.2):
+Dispose a source after the last use of its borrows. Disposing a source early while a borrow of it exists is allowed: the `Dispose()` call is visible where it stands, and the disposed flag guards every later use. But if the disposal always precedes a use of the borrow, the compiler rejects that use (spec §28.2):
 
 ```bezel
 var c := new Connection("...");

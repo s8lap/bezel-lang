@@ -5,7 +5,7 @@
 | **Status** | accepted — accepted (2026-07-07, delegated ruling — owner review pending) |
 | **Tracking issue** | [#1455](https://github.com/s8lap/bezel-lang/issues/1455) |
 | **Target module(s)** | `System.Text` (auto-imported, §3 of stdlib); adds two methods to `String` (§9.6) and a new `NormalizationForm` enum |
-| **Written against** | Language spec **v0.177**; stdlib companion v0.165 |
+| **Written against** | Language spec v0.177; stdlib companion v0.165 |
 | **Currency note** | Syntax refreshed to v0.228 spellings (2026-07-28 sweep); re-verified clean at v0.306 (2026-09-17 sweep) — §19.6's enum-exhaustiveness argument, `NotImplementedException` (§31.4), the ordinal-equality contract (§9.6/§4.6) and the `:=`-defaulted `form` parameters (already the v0.290 one-signature shape) all still hold. No tier-1 respells, no tier-2 flags. Written-against pin unchanged. |
 | **Origin** | Gap review [#1403](https://github.com/s8lap/bezel-lang/issues/1403) item #31 (P2) |
 
@@ -17,7 +17,7 @@ The same visible text can be encoded as different Unicode byte sequences. "é" c
 
 Normalization converts a string to a canonical or compatibility form, collapsing equivalent encodings to a single representation. After normalization, ordinal equality works correctly for all strings in the same form. Applications that need to compare user-visible text (URL canonicalization, identifier matching in IDN hostnames, database key normalization, text search) require this transform.
 
-This proposal adds the explicit `Normalize` and `IsNormalized` surface to `String`. It is the **sanctioned explicit counterpart** to gap-review declined item #8 (implicit normalization in equality) — that decline is unchanged, and its reasoning remains: equality stays ordinal (§9.6), normalization is an explicit caller choice, and the two are designed to compose (`s.Normalize(NFC) = t.Normalize(NFC)` is the idiom for Unicode-equivalent comparison).
+This proposal adds the explicit `Normalize` and `IsNormalized` surface to `String`. It is the sanctioned explicit counterpart to gap-review declined item #8 (implicit normalization in equality) — that decline is unchanged, and its reasoning remains: equality stays ordinal (§9.6), normalization is an explicit caller choice, and the two are designed to compose (`s.Normalize(NFC) = t.Normalize(NFC)` is the idiom for Unicode-equivalent comparison).
 
 ---
 
@@ -25,12 +25,12 @@ This proposal adds the explicit `Normalize` and `IsNormalized` surface to `Strin
 
 A potential objection to `Normalize` is: what happens when given an invalid or malformed string? The spec answers this:
 
-- **spec §4.6 (v0.177):** "`char` is a single Unicode scalar value, 32 bits wide. Surrogate code points (U+D800 to U+DFFF) are not valid `char` values."
-- **spec §4.6:** "string — An immutable sequence of `char` (Unicode scalar values)."
+- spec §4.6 (v0.177): "`char` is a single Unicode scalar value, 32 bits wide. Surrogate code points (U+D800 to U+DFFF) are not valid `char` values."
+- spec §4.6: "string — An immutable sequence of `char` (Unicode scalar values)."
 
 Every Bezel `string` is a sequence of Unicode scalar values (code points 0x0000–0xD7FF and 0xE000–0x10FFFF). Lone surrogates, overlong encodings, and code points above U+10FFFF cannot exist in a valid `string`. NFC and NFD normalization are total functions on sequences of Unicode scalar values — every such sequence has a canonical form. Therefore:
 
-- `s.Normalize(form)` **never faults** for any valid `string` value.
+- `s.Normalize(form)` never faults for any valid `string` value.
 - There is no need for a `TryNormalize` form; the throwing pattern would be dead code.
 - This is a specific instance of the general benefit of Bezel's well-typed `char` — the same guarantee that makes `string` iteration always produce valid chars.
 
@@ -67,8 +67,8 @@ Bundle the canonical forms (NFC and NFD) in the runtime from the start. Defer th
 **Justification for the deferral of NFKC/NFKD:**
 - NFC/NFD handle the primary use cases: text comparison, URL normalization, IDN hostname processing, and identifier canonicalization all use canonical forms.
 - NFKC/NFKD additionally collapse compatibility variants: ligatures (`ﬁ` → `fi`), width variants (fullwidth `Ａ` → `A`), and legacy compatibility characters. These are needed for legacy text migration, font engineering, and some IDN processing, but are niche compared to canonical normalization.
-- The compatibility mappings are roughly twice the size of the canonical decomposition data — deferring them saves ~50 KB of static data in v1. (These mappings are **not** a separate UCD file: they live in field 5 of `UnicodeData.txt`, prefixed with a compatibility tag such as `<compat>`/`<wide>`/`<fraction>`; the canonical decompositions are the *untagged* entries of the same field. There is no `CompatibilityDecomposition.txt`.)
-- The `NormalizationForm` enum ships **all four values from the start** — and this is *forced, not merely convenient*. Enum members are a public surface, and adding one later is a breaking change to exhaustive `case` matching: a `case form of` over `{NFC, NFD, NFKC, NFKD}` with no `_` arm is statically exhaustive (§19.6) *today*; had v1 shipped only `{NFC, NFD}`, every such match written against v1 would become non-exhaustive when the compatibility members land — silently faulting with `MatchFailureException` on the new value in expression position (§19.6, the enum-cast/out-of-range path). Shipping the members up front and staging only the *implementation* (NFKC/NFKD raise `NotImplementedException`, §31.4, until the tables are bundled) is the only sequence that avoids breaking downstream exhaustive matches — this is the strongest argument for surface-complete-implementation-staged, and it applies to any enum the stdlib exposes.
+- The compatibility mappings are roughly twice the size of the canonical decomposition data — deferring them saves ~50 KB of static data in v1. (These mappings are not a separate UCD file: they live in field 5 of `UnicodeData.txt`, prefixed with a compatibility tag such as `<compat>`/`<wide>`/`<fraction>`; the canonical decompositions are the untagged entries of the same field. There is no `CompatibilityDecomposition.txt`.)
+- The `NormalizationForm` enum ships all four values from the start — and this is forced, not merely convenient. Enum members are a public surface, and adding one later is a breaking change to exhaustive `case` matching: a `case form of` over `{NFC, NFD, NFKC, NFKD}` with no `_` arm is statically exhaustive (§19.6) today; had v1 shipped only `{NFC, NFD}`, every such match written against v1 would become non-exhaustive when the compatibility members land — silently faulting with `MatchFailureException` on the new value in expression position (§19.6, the enum-cast/out-of-range path). Shipping the members up front and staging only the *implementation* (NFKC/NFKD raise `NotImplementedException`, §31.4, until the tables are bundled) is the only sequence that avoids breaking downstream exhaustive matches — this is the strongest argument for surface-complete-implementation-staged, and it applies to any enum the stdlib exposes.
 
 **This proposal recommends option C.**
 
@@ -160,16 +160,16 @@ The `=` operator never normalizes implicitly. Any code that needs Unicode-equiva
 
 ## Rulings recorded at acceptance (2026-07-07, delegated ruling — owner review pending)
 
-The load-bearing design question (§3, data-table sourcing) is resolved as **Option C: bundle canonical NFC/NFD in the runtime now, defer compatibility NFKC/NFKD** to a later revision. The ICU-FFI route (Option B) is declined — dependency debt (~30 MB library, a §32 trusted surface, build/run version skew, unavailable in static/container-minimal deployments) is disproportionate to a data-table lookup, consistent with the project's dependency-debt posture. Two strengthening edits were applied at acceptance: (1) the §3 justification now states the *forcing* reason the enum ships all four members up front — later enum additions break statically-exhaustive `case` matches (§19.6), so surface-complete-implementation-staged is required, not merely convenient (NFKC/NFKD raise `NotImplementedException`, §31.4, until the tables land); (2) the erroneous `CompatibilityDecomposition.txt` reference is corrected — compatibility mappings live in field 5 of `UnicodeData.txt` (tagged), not a separate UCD file. The equality contract stays ordinal (§9.6/§4.6); `Normalize`/`IsNormalized` are the explicit counterpart to declined item #8, and never fault for NFC/NFD because every Bezel `string` is a valid Unicode scalar-value sequence (§4.6). Lands in the d3-small-utilities batch (self-contained Unicode-table packaging) as `System.Text` `NormalizationForm` + two §9.6 `String` methods.
+The load-bearing design question (§3, data-table sourcing) is resolved as Option C: bundle canonical NFC/NFD in the runtime now, defer compatibility NFKC/NFKD to a later revision. The ICU-FFI route (Option B) is declined — dependency debt (~30 MB library, a §32 trusted surface, build/run version skew, unavailable in static/container-minimal deployments) is disproportionate to a data-table lookup, consistent with the project's dependency-debt posture. Two strengthening edits were applied at acceptance: (1) the §3 justification now states the forcing reason the enum ships all four members up front — later enum additions break statically-exhaustive `case` matches (§19.6), so surface-complete-implementation-staged is required, not merely convenient (NFKC/NFKD raise `NotImplementedException`, §31.4, until the tables land); (2) the erroneous `CompatibilityDecomposition.txt` reference is corrected — compatibility mappings live in field 5 of `UnicodeData.txt` (tagged), not a separate UCD file. The equality contract stays ordinal (§9.6/§4.6); `Normalize`/`IsNormalized` are the explicit counterpart to declined item #8, and never fault for NFC/NFD because every Bezel `string` is a valid Unicode scalar-value sequence (§4.6). Lands in the d3-small-utilities batch (self-contained Unicode-table packaging) as `System.Text` `NormalizationForm` + two §9.6 `String` methods.
 
 ## 8. Declined alternatives (register)
 
-1. **Implicit normalization in `=`** — the standing decline #8 from the gap review; unchanged. Ordinal equality is the contract of §9.6 and §4.6.
-2. **System ICU via FFI (option B)** — declined; dependency and portability cost outweigh the benefit (§3).
-3. **Bundle all four forms including NFKC/NFKD immediately** — declined for v1; the compatibility tables double the data size for use cases that are niche in Bezel's target domain (§3, option C reasoning).
-4. **Raising `FormatException` instead of `NotImplementedException` for NFKC/NFKD** — declined; `FormatException` signals bad input data (§31.4); `NotImplementedException` signals an unimplemented operation, which is the correct signal for "this form is not yet supported."
-5. **A separate `StringComparer.Unicode(NFC)` comparison class** — deferred; a `StringComparer` or `IComparer<string>` surface could compose normalization with case-folding for richer text comparison. Out of scope for this proposal; the explicit `Normalize` + ordinal `=` composition is the v1 idiom.
-6. **Accepting `string?` overloads** — declined; `null` strings are handled by the caller; a null-safe `IsNormalized` would silently accept a `null` input, masking a likely caller bug. Use `(if s = null then false else s.IsNormalized())` explicitly.
+1. Implicit normalization in `=` — the standing decline #8 from the gap review; unchanged. Ordinal equality is the contract of §9.6 and §4.6.
+2. System ICU via FFI (option B) — declined; dependency and portability cost outweigh the benefit (§3).
+3. Bundle all four forms including NFKC/NFKD immediately — declined for v1; the compatibility tables double the data size for use cases that are niche in Bezel's target domain (§3, option C reasoning).
+4. Raising `FormatException` instead of `NotImplementedException` for NFKC/NFKD — declined; `FormatException` signals bad input data (§31.4); `NotImplementedException` signals an unimplemented operation, which is the correct signal for "this form is not yet supported."
+5. A separate `StringComparer.Unicode(NFC)` comparison class — deferred; a `StringComparer` or `IComparer<string>` surface could compose normalization with case-folding for richer text comparison. Out of scope for this proposal; the explicit `Normalize` + ordinal `=` composition is the v1 idiom.
+6. Accepting `string?` overloads — declined; `null` strings are handled by the caller; a null-safe `IsNormalized` would silently accept a `null` input, masking a likely caller bug. Use `(if s = null then false else s.IsNormalized())` explicitly.
 
 ---
 

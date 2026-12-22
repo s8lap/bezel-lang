@@ -91,7 +91,7 @@ var grade := (case score of
 
 ## 3. Types that are values
 
-Classes are reference types. Records, enums and choices are **value types**: they are copied, compared by value, and never need disposing.
+Classes are reference types. Records, enums and choices are value types: they are copied, compared by value, and never need disposing.
 
 ```bezel
 record Point(X: int, Y: int);
@@ -114,7 +114,7 @@ var q := p with(X := 5);           // Point(5, 2); p is unchanged
 Console.WriteLine(p = q);          // False
 ```
 
-A **choice** is a sum type: a value is exactly one of its cases, each with its own fields. A `case` over a choice must cover every case — the compiler checks — so adding a case later finds every place that has to handle it:
+A choice is a sum type: a value is exactly one of its cases, each with its own fields. A `case` over a choice must cover every case — the compiler checks — so adding a case later finds every place that has to handle it:
 
 ```bezel
 public static method Area(s: Shape): double
@@ -144,12 +144,12 @@ This is the part of Bezel that is new. Read it slowly once; after that it is mos
 
 ### Owned and borrowed
 
-Every class-typed value is either **owned** or **borrowed** at every point in the program:
+Every class-typed value is either owned or borrowed at every point in the program:
 
 - an owned value is yours to dispose — exactly once, on every path;
 - a borrowed value is someone else's; you may use it while its owner keeps it alive, and you may not dispose it.
 
-You almost never dispose anything by hand. An owned value that reaches the end of its scope is disposed there automatically — on the normal path *and* when an exception passes through. The one question to ask of every object is: *am I responsible for this one?*
+You almost never dispose anything by hand. An owned value that reaches the end of its scope is disposed there automatically — on the normal path and when an exception passes through. The one question to ask of every object is: am I responsible for this one?
 
 ```bezel
 module Pool;
@@ -193,7 +193,7 @@ public static method Main()
 end Main;
 ```
 
-The rules are deliberately symmetric. The *declaration* says who owns a slot (`owned` on a parameter, a return type or a field); the *use site* says when a transfer happens (`move`). Where the target already makes the transfer obvious — `return x;` from an `owned` method, `throw x;`, storing into an `owned` field — no `move` is written, and writing one is an error.
+The rules are deliberately symmetric. The *declaration* says who owns a slot (`owned` on a parameter, a return type or a field); the use site says when a transfer happens (`move`). Where the target already makes the transfer obvious — `return x;` from an `owned` method, `throw x;`, storing into an `owned` field — no `move` is written, and writing one is an error.
 
 ### Signatures carry the facts
 
@@ -304,7 +304,7 @@ end Greet;
 
 Choose the form by how the caller consumes the outcome. When the caller branches on it — a missing key, text that may not parse — the standard library offers a non-throwing form instead of an exception — an `…OrNull` method that composes with `??` (`int.ParseOrNull(text) ?? 8080`) or a `Try…` method — and an error that carries a value comes back as a `Result<T, E>` (§3). A guarantee the caller must provide is a contract (§8).
 
-**Exceptions** are for everything else. Most code does not catch them: an exception propagates to where the program can do something about it, usually a boundary — a request loop, a job runner, `Main` or a supervisor — and owned values on the way are disposed (§4), so there is no cleanup to write. A `catch` has comma-separated arms, matched in order; it names the classes it can answer, and anything unmatched keeps propagating. A class that implements `IFailure` says the outside world disagreed (a missing file, a closed channel), and an `IFailure` arm takes all of them; what to do about one is the handler's call.
+Exceptions are for everything else. Most code does not catch them: an exception propagates to where the program can do something about it, usually a boundary — a request loop, a job runner, `Main` or a supervisor — and owned values on the way are disposed (§4), so there is no cleanup to write. A `catch` has comma-separated arms, matched in order; it names the classes it can answer, and anything unmatched keeps propagating. A class that implements `IFailure` says the outside world disagreed (a missing file, a closed channel), and an `IFailure` arm takes all of them; what to do about one is the handler's call.
 
 ```bezel
 import System.IO;
@@ -361,7 +361,7 @@ public class Refresher
 end Refresher;
 ```
 
-Code runs on domains. A domain runs one piece of work at a time; different domains run in parallel on different threads. Values cross between domains — as spawn arguments, results or channel messages — only if their type is *sendable*, which the compiler checks, so mutable state is never reachable from two domains at once. The guide [Concurrency](Bezel_Guide_04_Concurrency.md) covers domains, channels and cancellation.
+Code runs on domains. A domain runs one piece of work at a time; different domains run in parallel on different threads. Values cross between domains — as spawn arguments, results or channel messages — only if their type is sendable, which the compiler checks, so mutable state is never reachable from two domains at once. The guide [Concurrency](Bezel_Guide_04_Concurrency.md) covers domains, channels and cancellation.
 
 ## 8. Contracts
 
@@ -385,8 +385,8 @@ end Account;
 
 ## 9. Where to go next
 
-- **Guides** — short and example-first: [Memory and Ownership](Bezel_Guide_01_Memory_and_Ownership.md), [Errors and Nullability](Bezel_Guide_02_Errors_and_Nullability.md), [Modeling Data](Bezel_Guide_03_Modeling_Data.md), [Concurrency](Bezel_Guide_04_Concurrency.md), [Collections and Iteration](Bezel_Guide_05_Collections_and_Iteration.md), [Contracts and Purity](Bezel_Guide_06_Contracts_and_Purity.md), [Style](Bezel_Guide_07_Style.md).
-- **[Writing reference](Bezel_For_Code_Generation.md)** — the whole syntax, the ownership rules as a checklist, every standard-library name with its exact signature, and a long list of shapes that look right and are rejected. Keep it open while you write.
-- **[Standard library](Bezel_Standard_Library.md)** — every type and member. If a name is not there, it does not exist.
-- **[Language specification](Bezel_Language_Spec.md)** — the normative reference, with the full grammar (Appendix A) and the compiler-enforced invariants (Appendix C).
-- **[Design rationale](Bezel_Design_Rationale.md)** — why each decision was made, and which alternatives were declined.
+- Guides — short and example-first: [Memory and Ownership](Bezel_Guide_01_Memory_and_Ownership.md), [Errors and Nullability](Bezel_Guide_02_Errors_and_Nullability.md), [Modeling Data](Bezel_Guide_03_Modeling_Data.md), [Concurrency](Bezel_Guide_04_Concurrency.md), [Collections and Iteration](Bezel_Guide_05_Collections_and_Iteration.md), [Contracts and Purity](Bezel_Guide_06_Contracts_and_Purity.md), [Style](Bezel_Guide_07_Style.md).
+- [Writing reference](Bezel_For_Code_Generation.md) — the whole syntax, the ownership rules as a checklist, every standard-library name with its exact signature, and a long list of shapes that look right and are rejected. Keep it open while you write.
+- [Standard library](Bezel_Standard_Library.md) — every type and member. If a name is not there, it does not exist.
+- [Language specification](Bezel_Language_Spec.md) — the normative reference, with the full grammar (Appendix A) and the compiler-enforced invariants (Appendix C).
+- [Design rationale](Bezel_Design_Rationale.md) — why each decision was made, and which alternatives were declined.

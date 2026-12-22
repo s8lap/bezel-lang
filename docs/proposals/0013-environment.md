@@ -6,7 +6,7 @@
 | **Target module** | `System` (auto-imported): additions to `Environment` (§2.4) + new `OperatingSystem` static class |
 | **Written against** | spec v0.177 / stdlib v0.165 |
 | **Tracking issue** | [#1441](https://github.com/s8lap/bezel-lang/issues/1441) |
-| **Currency note** | Syntax refreshed to v0.228 spellings (2026-07-28 sweep); re-verified at v0.306 (2026-09-17 sweep) with no tier-1 respell applied. **Pinned-spelling record (v0.231, the changelog's own instruction for this file):** stdlib §2.4 renamed `GetEnvironmentVariable`→`Get`, `SetEnvironmentVariable`→`Set`, `GetEnvironmentVariables`→`Variables`, and the v0.231 migration entry directs that proposals 0011, 0013 and 0045 "keep their pinned long-name spellings and take a currency note at their next revalidation, not a retro-edit" — this is that note; read every `Get*EnvironmentVariable*` below as the v0.177 spelling of the current member. §2.4 has also since gained `GetInt`/`GetBool` and `Exit`, so §1's "already exists" enumeration is a pinned, not a current, list. `CurrentDirectory`, `ProcessId` and `OperatingSystem` are still absent from the landed stdlib, so the gap this proposal fills is open. Written-against pin unchanged. |
+| **Currency note** | Syntax refreshed to v0.228 spellings (2026-07-28 sweep); re-verified at v0.306 (2026-09-17 sweep) with no tier-1 respell applied. Pinned-spelling record (v0.231, the changelog's own instruction for this file): stdlib §2.4 renamed `GetEnvironmentVariable`→`Get`, `SetEnvironmentVariable`→`Set`, `GetEnvironmentVariables`→`Variables`, and the v0.231 migration entry directs that proposals 0011, 0013 and 0045 "keep their pinned long-name spellings and take a currency note at their next revalidation, not a retro-edit" — this is that note; read every `Get*EnvironmentVariable*` below as the v0.177 spelling of the current member. §2.4 has also since gained `GetInt`/`GetBool` and `Exit`, so §1's "already exists" enumeration is a pinned, not a current, list. `CurrentDirectory`, `ProcessId` and `OperatingSystem` are still absent from the landed stdlib, so the gap this proposal fills is open. Written-against pin unchanged. |
 | **Gap-review item** | #12 (P0+2×P1) in [stdlib-gap-review-2026-07.md](papers/stdlib-gap-review-2026-07.md) |
 
 ---
@@ -26,7 +26,7 @@
 2. `Environment.ProcessId` — needed for PID files, log correlation, spawning diagnostics. One-liner addition.
 3. `OperatingSystem.IsLinux() / IsWindows() / IsMacOS()` — runtime platform checks for conditional logic (opening the right config path, choosing a socket type, etc.).
 
-`OperatingSystem` does not exist in the stdlib today. The gap review (item 6) records that **compile-time platform branching (`#ifdef`-style)** is declined as a language change; runtime methods are the approved mechanism.
+`OperatingSystem` does not exist in the stdlib today. The gap review (item 6) records that compile-time platform branching (`#ifdef`-style) is declined as a language change; runtime methods are the approved mechanism.
 
 ---
 
@@ -37,7 +37,7 @@
 
 Child processes (proposal wave D2 gap #5) take an explicit `workingDirectory: string` parameter — that is the right place to control a child's working directory.
 
-**`SetEnvironmentVariable` ban.** The setter already exists in §2.4 and is not re-litigated here. It is a process-global write subject to §22.12 rule 2's restriction to synchronized types — strictly, `string?` is not synchronized, so this is an existing inconsistency the statics-and-domains rules create. Recorded: **open question** for the owner (§5 below), not newly introduced by this proposal.
+**`SetEnvironmentVariable` ban.** The setter already exists in §2.4 and is not re-litigated here. It is a process-global write subject to §22.12 rule 2's restriction to synchronized types — strictly, `string?` is not synchronized, so this is an existing inconsistency the statics-and-domains rules create. Recorded: open question for the owner (§5 below), not newly introduced by this proposal.
 
 **`OperatingSystem.IsLinux(s: string)` / version checks.** Declined. Version-gated platform checks couple application code to OS version strings in a fragile way. A boolean "am I on Linux?" is the safe minimum.
 
@@ -67,13 +67,13 @@ The following two properties are added to `Environment`:
   public static readonly property ProcessId: int;
 ```
 
-**`CurrentDirectory`** reflects the OS-level cwd at the time of the read (matches `getcwd` / `GetCurrentDirectory`). On platforms where the cwd can be changed by native code via FFI, subsequent reads may return a different path; this is expected.
+`CurrentDirectory` reflects the OS-level cwd at the time of the read (matches `getcwd` / `GetCurrentDirectory`). On platforms where the cwd can be changed by native code via FFI, subsequent reads may return a different path; this is expected.
 
-**`ProcessId`** is stable after process startup. On POSIX this is `getpid()`. On Windows it is the Windows Process ID (not a handle).
+`ProcessId` is stable after process startup. On POSIX this is `getpid()`. On Windows it is the Windows Process ID (not a handle).
 
 ### Proposed new §2.5 — `OperatingSystem`
 
-*(Existing §§2.5–2.19 shift one number; docs editor adjusts at integration time.)*
+(Existing §§2.5–2.19 shift one number; docs editor adjusts at integration time.)
 
 ```bezel
 public static class OperatingSystem
@@ -110,15 +110,15 @@ Console.WriteLine($"PID {Environment.ProcessId}: config dir = {configDir}");
 
 ## 5. Open questions for the owner
 
-1. **`SetEnvironmentVariable` and §22.12.** `SetEnvironmentVariable(name, value)` already exists in §2.4 and is a process-global write of a `string?` value. Under §22.12 rule 2, a mutable static can only hold an internally-synchronized type; a method on a static class that *mutates* process-global state via a syscall is a grey area not covered by the rule as written. Should this be called out as an existing anomaly to resolve (e.g. restrict to the main domain only, or declare it "synchronized by the OS"), or left as-is?
+1. `SetEnvironmentVariable` and §22.12. `SetEnvironmentVariable(name, value)` already exists in §2.4 and is a process-global write of a `string?` value. Under §22.12 rule 2, a mutable static can only hold an internally-synchronized type; a method on a static class that mutates process-global state via a syscall is a grey area not covered by the rule as written. Should this be called out as an existing anomaly to resolve (e.g. restrict to the main domain only, or declare it "synchronized by the OS"), or left as-is?
 
-2. **`IsMacOS()` naming.** The gap review uses `IsMacOS`. Is the capital `OS` acceptable (matching `OSVersion` in §2.4 and the .NET spelling), or should it be `IsMacos()` following the non-.NET acronym rule (v0.165 rationale, #1359)?
+2. `IsMacOS()` naming. The gap review uses `IsMacOS`. Is the capital `OS` acceptable (matching `OSVersion` in §2.4 and the .NET spelling), or should it be `IsMacos()` following the non-.NET acronym rule (v0.165 rationale, #1359)?
 
 ## Rulings recorded at acceptance (2026-07-07, delegated ruling — owner review pending)
 
 The two §5 questions are resolved as follows; the additions (`CurrentDirectory`/`ProcessId` getters, `OperatingSystem`) land as §2.4/§2.5 amendments through the normal docs workflow.
 
-- **Q2 — spelling is `IsMacOS()`.** Capital `OS` matches `OSVersion` in §2.4 (an existing acronym-cased member) and the gap-review spelling; the non-.NET acronym rule (#1359) does not override an already-established local convention for `OS`.
-- **Q1 — `SetEnvironmentVariable` × §22.12: do not block this proposal; fold into the statics-×-domains ruling context (#1363).** The observation is genuine — a static method that mutates process-global `string?` state via a syscall is a grey area the §22.12 rule-2 wording (mutable-static admission restricted to internally-synchronized *types*) does not cleanly cover — but it concerns a *pre-existing* §2.4 member, not anything this proposal introduces. It is folded into the #1363 statics-×-domain-isolation work rather than opened as a new issue, with the likely resolution being to document `SetEnvironmentVariable` as **OS-synchronized** with an explanatory §22.12 note. This proposal's getters (`CurrentDirectory`, `ProcessId`) are race-free reads and are unaffected.
+- Q2 — spelling is `IsMacOS()`. Capital `OS` matches `OSVersion` in §2.4 (an existing acronym-cased member) and the gap-review spelling; the non-.NET acronym rule (#1359) does not override an already-established local convention for `OS`.
+- Q1 — `SetEnvironmentVariable` × §22.12: do not block this proposal; fold into the statics-×-domains ruling context (#1363). The observation is genuine — a static method that mutates process-global `string?` state via a syscall is a grey area the §22.12 rule-2 wording (mutable-static admission restricted to internally-synchronized types) does not cleanly cover — but it concerns a pre-existing §2.4 member, not anything this proposal introduces. It is folded into the #1363 statics-×-domain-isolation work rather than opened as a new issue, with the likely resolution being to document `SetEnvironmentVariable` as OS-synchronized with an explanatory §22.12 note. This proposal's getters (`CurrentDirectory`, `ProcessId`) are race-free reads and are unaffected.
 
 Coordination note carried forward: the proposed `new §2.5` renumbering collides with 0012's insertions into the §2.5 cluster — the docs editor resolves the numbering at integration, as both proposals already state.

@@ -4,12 +4,12 @@
 |---|---|
 | **Status** | accepted — accepted (2026-11-26, owner: all recommended answers); critiqued (pc-0215, SOUND-WITH-FIXES), revised |
 | **Tracking issue** | [#9275](https://github.com/s8lap/bezel-lang/issues/9275); related: [#8397](https://github.com/s8lap/bezel-lang/issues/8397) (ruled v0.361, the registration-lifetime residual and form 1 composing with form 3), [#9311](https://github.com/s8lap/bezel-lang/issues/9311) (ruled v0.361, bound 6 stays deferred) |
-| **Target documents** | spec §28.14 (*The `scoped` modifier*, the callee bullet's first sentence; *The registration-lifetime residual*, one sentence; a new paragraph *The callee's bound* before *Quiescence*; *Class- and interface-typed `scoped` parameters*, the callee-side bullet, one sentence), §28.3 axiom register (row A11), Appendix C.3 (one bullet). stdlib §6.1 (`Register`, one sentence), §6.5 (*Subscribing*, one sentence). rationale §5.26 (the A11 entry of *The axioms' reasons*, one paragraph). Guide 1 §9 (one sentence). Code-generation reference §4 (*`scoped`*, one sentence) and §7.2 (one entry). No grammar change, no new keyword, no interface-artifact (§2.8.2) change. |
-| **Written against** | spec, stdlib and rationale **v0.361**, `origin/main` at `cdd2022c7` (v0.361 landed). Every `old` anchor in §7 was re-verified there: each occurs exactly once. The first draft was written against the v0.361 branch at `c85ce271c`; the documents differ from `cdd2022c7` in none of the anchored passages. Section numbers are v0.361's. |
+| **Target documents** | spec §28.14 (*The `scoped` modifier*, the callee bullet's first sentence; The registration-lifetime residual, one sentence; a new paragraph *The callee's bound* before *Quiescence*; *Class- and interface-typed `scoped` parameters*, the callee-side bullet, one sentence), §28.3 axiom register (row A11), Appendix C.3 (one bullet). stdlib §6.1 (`Register`, one sentence), §6.5 (*Subscribing*, one sentence). rationale §5.26 (the A11 entry of *The axioms' reasons*, one paragraph). Guide 1 §9 (one sentence). Code-generation reference §4 (*`scoped`*, one sentence) and §7.2 (one entry). No grammar change, no new keyword, no interface-artifact (§2.8.2) change. |
+| **Written against** | spec, stdlib and rationale v0.361, `origin/main` at `cdd2022c7` (v0.361 landed). Every `old` anchor in §7 was re-verified there: each occurs exactly once. The first draft was written against the v0.361 branch at `c85ce271c`; the documents differ from `cdd2022c7` in none of the anchored passages. Section numbers are v0.361's. |
 | **Origin** | The v0.361 L2 lane (`/var/tmp/bezel-scratch/v361/lanes/l2.md`, the #9275 section) classified #9275 as a design question, not a ruling, and recommended a callee-side rule; critic A confirmed nothing of it slipped into v0.361 (`critic-a.md`, L2). The non-author critique pc-0215 (`/var/tmp/bezel-scratch/v361/pc-0215.md`) found two blocking defects in the first draft, both fixed here. |
 | **Change class** | Design change ([`spec-change-process.md`](spec-change-process.md) §2): it newly rejects callee bodies the text and the compiler admit, and it decides what "the bounding object" means at a callee, which no text states. It is an extension of axiom A11, not a ratchet. |
 
-*Conventions. An unprefixed § is a language-spec section at v0.361; stdlib, rationale and guide sections are marked. Evidence labels: MEASURED (a probe run or a scripted count, reproducible from §11), QUOTED (repository text at the cited place), HYPOTHESIS (reasoning nothing here measures). ▲ marks proposed normative text. "The forms" are §28.14's bounding-object forms 1–5. "Severed by X" means: after X's teardown completes, the stored callback is never invoked again (for a class-typed borrow: the storing object is disposed no later than X). "Mint-announcing" is §28.3.5's term: a `Task`-family or iterable-family declared return type.*
+Conventions. An unprefixed § is a language-spec section at v0.361; stdlib, rationale and guide sections are marked. Evidence labels: MEASURED (a probe run or a scripted count, reproducible from §11), QUOTED (repository text at the cited place), HYPOTHESIS (reasoning nothing here measures). ▲ marks proposed normative text. "The forms" are §28.14's bounding-object forms 1–5. "Severed by X" means: after X's teardown completes, the stored callback is never invoked again (for a class-typed borrow: the storing object is disposed no later than X). "Mint-announcing" is §28.3.5's term: a `Task`-family or iterable-family declared return type.
 
 ## 0. Summary
 
@@ -99,7 +99,7 @@ Each of these was probed with the r42 build (§11) unless marked. The verdict co
 
 r42 (`8ccf7ff06`, 2026-11-19) predates the #9201 fix that walks expression bodies, which is why `p2` and `p9` compile there. On HEAD the live holes are the stores (`p1`, `p3`, `p5`, `m2`), the `+=`/`.Add` forwards, and possibly the `async` returned forward. The forwards `p2`/`p9` are rejected on HEAD only because the checker reads the callee's bound as `this`, and the text does not say that either.
 
-The interface variant (`p3`) is the decisive one. Stdlib §6.5 makes the observer pattern normative: "Storing a `Subscription` in an `owned` field of `this` resolves spec §28.14's bounding object to `this` (form 3), so a handler capturing `this` … is admitted *regardless of how the publisher was reached* — a parameter, a field, an interface face" (QUOTED). With `ticks: IEvent<TickEvent>` a parameter, the caller sees only the interface. If a user implementation may keep the handler on itself, that sentence is false, and no caller-side rule can repair it, because the body is not visible at the call.
+The interface variant (`p3`) is the decisive one. Stdlib §6.5 makes the observer pattern normative: "Storing a `Subscription` in an `owned` field of `this` resolves spec §28.14's bounding object to `this` (form 3), so a handler capturing `this` … is admitted regardless of how the publisher was reached — a parameter, a field, an interface face" (QUOTED). With `ticks: IEvent<TickEvent>` a parameter, the caller sees only the interface. If a user implementation may keep the handler on itself, that sentence is false, and no caller-side rule can repair it, because the body is not visible at the call.
 
 ### 1.4 Why this is design-level
 
@@ -217,8 +217,8 @@ The callee's bound is the §0 table, read at the member's own declaration and at
 
 Every store and every forward of a `scoped` parameter must be severed by each object of the bound, under §3.4's severance facts. The v1 shape is purely syntactic:
 
-- "the value the callee returns" means the forward's call is the whole expression body, or the whole operand of a `return` statement, of a callee whose declared return is not mint-announcing. At an `async` or iterator callee nothing is severed by the returned object. That callee kind is *liftable* for a `Task<T>` result, which the task disposes.
-- A binding of the call returned later (`var s := _changed.Subscribe(h); return s;`) and a conditional over two such calls are not read through. Both are recorded *liftable*.
+- "the value the callee returns" means the forward's call is the whole expression body, or the whole operand of a `return` statement, of a callee whose declared return is not mint-announcing. At an `async` or iterator callee nothing is severed by the returned object. That callee kind is liftable for a `Task<T>` result, which the task disposes.
+- A binding of the call returned later (`var s := _changed.Subscribe(h); return s;`) and a conditional over two such calls are not read through. Both are recorded liftable.
 - A `return` inside a nested closure returns that closure's value, not the callee's, so a forward there is never severed by the callee's returned object. *v1 admission bounds* item 6 rejects every callee-side use inside a nested closure in any case (v0.361, #9311). The normative text also states the constraint on a future lift: a revision lifting item 6 admits a closure-body use only where it is severed by every object of the callee's bound. So bound 6 stays deferred and composes.
 - A store into a `scoped` field of a local the callee constructs and returns (`s28_14_0017`'s static shape) is not a v1 shape (Q3, after Q2). Under D2 the remedy is to forward to a `scoped` constructor parameter (`=> new Registry(cb)`).
 
@@ -273,7 +273,7 @@ The residuals are the ones §28.14 already records, now named once (Interaction 
 - Form 3, and the callee-side result route, is the handle-holding `owned` field moved out of `this`.
 - Forms 4/5 are "a storing owned child" moved out of the callee: `_changed` moved out of the hub. This needs a `move` of an `owned` field, and the event pattern's field is `readonly`.
 
-All three are *The registration-lifetime residual*. The proposal adds one sentence there so that the form-2 case is stated.
+All three are The registration-lifetime residual. The proposal adds one sentence there so that the form-2 case is stated.
 
 ## 5. Measurement, migration and implementation
 
@@ -309,7 +309,7 @@ It scans every tracked `.bzl` file (12,084: the rule corpus, `tests/conformance/
 | `tests/ownership/expr_body_scoped_param_9201_test.cpp` `static_expression_body_forwards_scoped_param_off_object_rejected_spec_28_14` | reject (`kScopedForward`) | reject | accept: the row is rewritten as the admitted D2 shape, and a reject twin over an instance method is added | — |
 | `tests/conformance/rules/cases/s28_14_0017.bzl` | `run` (baseline `fail divergence`) | unchanged | unchanged | `reject`, after the repair below |
 
-`s28_14_0017` is defective as written (MEASURED, pc-0215 `c17.bzl`). Its first diagnostic is `constructor does not initialize non-nullable field _cb` (§7.9), and the §28.14 store rejection only follows it. So its `fail divergence` is partly a case bug, and a `reject` re-head would pass vacuously on the §7.9 error. Repair it first: `private scoped _cb: (() -> ())?;`, and `_cb?();` in `Fire`. Its v0.361 verdict is then `run`. The v0.361 text admits the shape: a static method's bounding object is the returned object, and `r` is that object. So Q3 (ii) narrows a text-admitted shape to a *liftable* v1 bound. It is re-headed `reject` with `diagnostic:` on the new §28.14 text, and its remedy twin `=> new Registry(cb)` (D2 only) is a `run` case.
+`s28_14_0017` is defective as written (MEASURED, pc-0215 `c17.bzl`). Its first diagnostic is `constructor does not initialize non-nullable field _cb` (§7.9), and the §28.14 store rejection only follows it. So its `fail divergence` is partly a case bug, and a `reject` re-head would pass vacuously on the §7.9 error. Repair it first: `private scoped _cb: (() -> ())?;`, and `_cb?();` in `Fire`. Its v0.361 verdict is then `run`. The v0.361 text admits the shape: a static method's bounding object is the returned object, and `r` is that object. So Q3 (ii) narrows a text-admitted shape to a liftable v1 bound. It is re-headed `reject` with `diagnostic:` on the new §28.14 text, and its remedy twin `=> new Registry(cb)` (D2 only) is a `run` case.
 
 No other gtest, lit or corpus verdict flips. The existing reject rows keep their diagnostics: the new text fires only for shapes that are admitted today, so no existing needle loses its text. A landing must still run `scripts/pregate_stale_needles.py` over any text it renames.
 
@@ -344,12 +344,12 @@ Side observations and spin-off issues, not this proposal's question:
 
 Per `DECLINED.md`'s scope rule (2), the rows are indexed only once this proposal is accepted; they were indexed at its acceptance (2026-11-26). The proposed text, class `declined-at-proposal`, record "proposal 0215 §3":
 
-1. *A caller-side co-bound at bounding forms 2/3 on a call of a user-authored instance method whose return is `owned` (captures tested against the receiver as well as the returned object; #9275 interpretation (a)).* It rejects the stdlib §6.5 observer pattern wherever the publisher is a parameter, a getter-faced property or an interface face, rejects the hub idiom's short-lived-capture form at form 2, and cannot reach interface dispatch. Reopening bar: a caller-visible retention announcement, which does not exist today.
-2. *Reading the bound of an owned-return instance method as the returned object alone (#9275 interpretation (b)).* Unsound at forms 4/5: a returned forward over a non-`this` receiver (`=> tok.Register(cb)`) or a returned constructed holder (`=> new Button(on)`) dangles when the caller bounds by the receiver. Reopening bar: none while forms 4/5 resolve the receiver at an owned-return call.
-3. *A per-parameter "severed by the returned value" summary computed from the callee's body and exported in the artifact interface, keying a caller-side co-bound (the v0.361 triage carve).* The same grounds as the `rejected` row on a callee-body retention summary at the call. The caller's verdict would depend on another declaration's body, it is unavailable at interface dispatch, and it adds nothing the callee-side rule does not already give. Reopening bar: —(none stated), as that row.
-4. *The stdlib §6.5 subscription contract as a recorded K4.3 trust clause on implementations of owned-return `scoped` interface methods.* F would admit a user source with its own subscriber storage under a trust clause. D rejects that shape instead, because the wrap-an-`EventSource<T>` spelling needs no trust, and §28.14 compiler-verifies user-authored callees where a structural check exists. Reopening bar: a measured need for user subscriber storage that an owned `EventSource<T>` cannot serve.
+1. A caller-side co-bound at bounding forms 2/3 on a call of a user-authored instance method whose return is `owned` (captures tested against the receiver as well as the returned object; #9275 interpretation (a)). It rejects the stdlib §6.5 observer pattern wherever the publisher is a parameter, a getter-faced property or an interface face, rejects the hub idiom's short-lived-capture form at form 2, and cannot reach interface dispatch. Reopening bar: a caller-visible retention announcement, which does not exist today.
+2. Reading the bound of an owned-return instance method as the returned object alone (#9275 interpretation (b)). Unsound at forms 4/5: a returned forward over a non-`this` receiver (`=> tok.Register(cb)`) or a returned constructed holder (`=> new Button(on)`) dangles when the caller bounds by the receiver. Reopening bar: none while forms 4/5 resolve the receiver at an owned-return call.
+3. A per-parameter "severed by the returned value" summary computed from the callee's body and exported in the artifact interface, keying a caller-side co-bound (the v0.361 triage carve). The same grounds as the `rejected` row on a callee-body retention summary at the call. The caller's verdict would depend on another declaration's body, it is unavailable at interface dispatch, and it adds nothing the callee-side rule does not already give. Reopening bar: —(none stated), as that row.
+4. The stdlib §6.5 subscription contract as a recorded K4.3 trust clause on implementations of owned-return `scoped` interface methods. F would admit a user source with its own subscriber storage under a trust clause. D rejects that shape instead, because the wrap-an-`EventSource<T>` spelling needs no trust, and §28.14 compiler-verifies user-authored callees where a structural check exists. Reopening bar: a measured need for user subscriber storage that an owned `EventSource<T>` cannot serve.
 
-And one `deferred` row, record "spec §28.14 *The callee's bound* (v1 bounds), proposal 0215 §4.1": *The returned forward read through a binding returned on every path, or through a conditional over returned forwards; a returned forward at an `async` callee whose result is a `Task<T>` (which the task disposes); a store into a `scoped` field of an object the callee constructs and returns.* Bar: more analysis, as for the other *liftable* bounds.
+And one `deferred` row, record "spec §28.14 *The callee's bound* (v1 bounds), proposal 0215 §4.1": The returned forward read through a binding returned on every path, or through a conditional over returned forwards; a returned forward at an `async` callee whose result is a `Task<T>` (which the task disposes); a store into a `scoped` field of an object the callee constructs and returns. Bar: more analysis, as for the other liftable bounds.
 
 ## 7. Normative text
 
@@ -359,11 +359,11 @@ Every `old` anchor below occurs once in the v0.361 text at `origin/main` `cdd202
 
 old:
 
-> - **The callee may store the callback**, but only in `scoped` fields **of the bounding object itself** (below), or forward it to another `scoped` parameter whose bounding object is the same object; it may invoke it.
+> - The callee may store the callback, but only in `scoped` fields of the bounding object itself (below), or forward it to another `scoped` parameter whose bounding object is the same object; it may invoke it.
 
 ▲ new:
 
-> - **The callee may store the callback**, but only in `scoped` fields **of the bounding object itself** (below), or forward it to another `scoped` parameter whose bounding object is the same object — at the callee, the bounding object is the callee's **bound** (*The callee's bound* below), every object its call sites can resolve; it may invoke it.
+> - The callee may store the callback, but only in `scoped` fields of the bounding object itself (below), or forward it to another `scoped` parameter whose bounding object is the same object — at the callee, the bounding object is the callee's bound (*The callee's bound* below), every object its call sites can resolve; it may invoke it.
 
 ### 7.2 Spec §28.14, *The registration-lifetime residual*, one sentence appended
 
@@ -383,16 +383,16 @@ old:
 
 ▲ new (the new paragraph, then the old text unchanged):
 
-> **The callee's bound** (axiom [A11](#sec-axiom-register)). A callee cannot see which form its call sites resolve, so its obligations above are checked against its **bound**, the objects a call site's resolution can name, and every store and every forward must be **severed by** each of them (after the object's teardown completes, the stored callback is never invoked again):
+> The callee's bound (axiom [A11](#sec-axiom-register)). A callee cannot see which form its call sites resolve, so its obligations above are checked against its bound, the objects a call site's resolution can name, and every store and every forward must be severed by each of them (after the object's teardown completes, the stored callback is never invoked again):
 >
 > 1. a constructor: the constructed object, `this` (form 1);
 > 2. an instance or extension method whose return is not `owned`: the receiver, `this` (forms 4/5; for an extension member, the extended value);
 > 3. a static method, whose return is `owned` (above), and a lambda: the returned object (forms 2/3; a function-value invocation names no receiver);
-> 4. an instance or extension method whose return is `owned`: **both** the receiver and the returned object — a caller's `using var t := k.M(…)` resolves the returned object (form 2) and a caller's `x := k.M(…)` the receiver (forms 4/5), so storage severed by only one of them outlives the other's bound.
+> 4. an instance or extension method whose return is `owned`: both the receiver and the returned object — a caller's `using var t := k.M(…)` resolves the returned object (form 2) and a caller's `x := k.M(…)` the receiver (forms 4/5), so storage severed by only one of them outlives the other's bound.
 >
-> The bound is read, like the [announcement table](#sec-announcement-table)'s rows, at **the declaration a member implements or overrides** as well as at its own: a body is in item 4 when its own declaration or any declaration it implements or overrides has an `owned` return (for a mint-announcing return, where [§11.2](#sec-interface-declaration) lets either spelling match, the `owned` spelling of either puts it there). So every user-authored body of such a method — an `override`, and an implementation of an interface method whose return is `owned` (stdlib [§6.5](Bezel_Standard_Library.md#sec-events-ievent-eventsource)'s `IEvent<T>.Subscribe`) included — meets both, and a call through an interface face resolves either object against a body that has met both.
+> The bound is read, like the [announcement table](#sec-announcement-table)'s rows, at the declaration a member implements or overrides as well as at its own: a body is in item 4 when its own declaration or any declaration it implements or overrides has an `owned` return (for a mint-announcing return, where [§11.2](#sec-interface-declaration) lets either spelling match, the `owned` spelling of either puts it there). So every user-authored body of such a method — an `override`, and an implementation of an interface method whose return is `owned` (stdlib [§6.5](Bezel_Standard_Library.md#sec-events-ievent-eventsource)'s `IEvent<T>.Subscribe`) included — meets both, and a call through an interface face resolves either object against a body that has met both.
 >
-> A store into a `scoped` field of `this`, and a forward whose bounding object, resolved in the callee's body by the forms above, is `this` — a call on `this` or on a member chain rooted at `this` through `owned` fields (form 4, the `+=` spelling included), or a call whose result is directly assigned to an `owned` field of `this` (form 3, or form 1 composed with its placement) — are severed by `this`. A forward whose call is the value the callee returns — the whole expression body, or the whole operand of a `return` — and whose result is `owned` is severed by the returned object, which the forwarded callee's own bound contains (items 1, 3 and 4). A callee whose declared return type is mint-announcing ([§28.3.5](#sec-announcement-table)) — an `async` or iterator callee — returns a frame, not the forwarded call's result (an `OwningTask<T>`'s result leaves it at `await`, [§30.5](#sec-result-lifetime-and-task-disposal)), so no forward in its body is severed by the returned object: such a callee whose return is `owned` keeps no callback (*liftable*: a `Task<T>` result, which the task disposes). So an instance method whose return is `owned` keeps the callback only by a forward that is both — the returned call, on `this` or on a member chain rooted at `this` through `owned` fields — and a static method only by a returned forward:
+> A store into a `scoped` field of `this`, and a forward whose bounding object, resolved in the callee's body by the forms above, is `this` — a call on `this` or on a member chain rooted at `this` through `owned` fields (form 4, the `+=` spelling included), or a call whose result is directly assigned to an `owned` field of `this` (form 3, or form 1 composed with its placement) — are severed by `this`. A forward whose call is the value the callee returns — the whole expression body, or the whole operand of a `return` — and whose result is `owned` is severed by the returned object, which the forwarded callee's own bound contains (items 1, 3 and 4). A callee whose declared return type is mint-announcing ([§28.3.5](#sec-announcement-table)) — an `async` or iterator callee — returns a frame, not the forwarded call's result (an `OwningTask<T>`'s result leaves it at `await`, [§30.5](#sec-result-lifetime-and-task-disposal)), so no forward in its body is severed by the returned object: such a callee whose return is `owned` keeps no callback (liftable: a `Task<T>` result, which the task disposes). So an instance method whose return is `owned` keeps the callback only by a forward that is both — the returned call, on `this` or on a member chain rooted at `this` through `owned` fields — and a static method only by a returned forward:
 >
 > ```bezel
 > class Token
@@ -423,7 +423,7 @@ old:
 > end Keeper;
 > ```
 >
-> The returned forward is read only as the returned call itself: a binding of it returned later, a conditional over two such calls, and a store into a `scoped` field of an object the callee constructs and returns are not read through (*liftable*); a `return` inside a nested closure returns that closure's value, not the callee's (*v1 admission bounds* item 6 rejects such a use in any case, and a revision lifting item 6 admits a closure-body use only where it is severed by every object of the callee's bound). A standard-library callee's bound is the one its section states: a forward to such a callee whose bound omits the receiver is not severed by `this` (stdlib [§6.1](Bezel_Standard_Library.md#sec-cancellationtoken-and-cancellationtokensource)'s `Register`, reached on `this` from an extension member); every standard-library callee whose return is `owned` states a bound that contains its returned object; and one whose bound omits the receiver is a callee whose receiver no form 4/5 resolution admits, a register obligation its section records.
+> The returned forward is read only as the returned call itself: a binding of it returned later, a conditional over two such calls, and a store into a `scoped` field of an object the callee constructs and returns are not read through (liftable); a `return` inside a nested closure returns that closure's value, not the callee's (*v1 admission bounds* item 6 rejects such a use in any case, and a revision lifting item 6 admits a closure-body use only where it is severed by every object of the callee's bound). A standard-library callee's bound is the one its section states: a forward to such a callee whose bound omits the receiver is not severed by `this` (stdlib [§6.1](Bezel_Standard_Library.md#sec-cancellationtoken-and-cancellationtokensource)'s `Register`, reached on `this` from an extension member); every standard-library callee whose return is `owned` states a bound that contains its returned object; and one whose bound omits the receiver is a callee whose receiver no form 4/5 resolution admits, a register obligation its section records.
 
 If the owner declines D2 (Q2), drop the closing clause "and a static method only by a returned forward" and the `Watching` line (item 3, lambda included, keeps the returned object as its bound), the static factory in ▲§7.4's parenthesis, the static spelling in ▲§7.7 and in ▲§7.11, and §8's static remedies. The remedy everywhere is then "return no `owned` value: store the handle in an `owned` field of `this` (form 3), or the callback in a `scoped` field of `this`". Q3's remedy exists only under D2. With D2 declined, Q3 is (ii) without a remedy, or deferred. If Q3 goes (i), drop "and a store into a `scoped` field of an object the callee constructs and returns" from the liftable list. If Q8 is declined, drop "or form 1 composed with its placement" and add the form-1 composition to the liftable list.
 
@@ -471,11 +471,11 @@ old:
 
 old:
 
-> so a handler capturing `this` (or state reached through it) is admitted *regardless of how the publisher was reached* — a parameter, a field, an interface face.
+> so a handler capturing `this` (or state reached through it) is admitted regardless of how the publisher was reached — a parameter, a field, an interface face.
 
 ▲ new:
 
-> so a handler capturing `this` (or state reached through it) is admitted *regardless of how the publisher was reached* — a parameter, a field, an interface face. A user implementation of `IEvent<T>` or `IAsyncEvent<T>` keeps that true: its `Subscribe` implements a method whose return is `owned`, so spec [§28.14](Bezel_Language_Spec.md#sec-scoped-callback-parameters) (*The callee's bound*) lets it keep the handler only by returning a forward on a source it owns — `public method Subscribe(scoped handler: (T) -> ()): owned Subscription => _source.Subscribe(handler);` over a `private owned readonly _source: EventSource<T>` — never in storage of its own, even behind a handle that severs it.
+> so a handler capturing `this` (or state reached through it) is admitted regardless of how the publisher was reached — a parameter, a field, an interface face. A user implementation of `IEvent<T>` or `IAsyncEvent<T>` keeps that true: its `Subscribe` implements a method whose return is `owned`, so spec [§28.14](Bezel_Language_Spec.md#sec-scoped-callback-parameters) (*The callee's bound*) lets it keep the handler only by returning a forward on a source it owns — `public method Subscribe(scoped handler: (T) -> ()): owned Subscription => _source.Subscribe(handler);` over a `private owned readonly _source: EventSource<T>` — never in storage of its own, even behind a handle that severs it.
 
 ### 7.9 Rationale §5.26, *The axioms' reasons*, the A11 entry, one paragraph appended
 
@@ -546,9 +546,9 @@ The header pin moves to the landing revision, which `check_docs.sh`'s PIN check 
 >
 > The rule binds overrides, extension members and interface implementations, so stdlib §6.5's observer pattern holds through a user `IEvent<T>`. Stdlib §6.1 states that `Register`'s bound is its `Subscription` alone. The form-3 forward inside a callee (`_reg := tok.Register(cb)`, and form 1 composed with it) is severed by `this`.
 >
-> Declined (proposal 0215 §3): a caller co-bound by the receiver; a returned-object-only bound; a body-derived severed-by-return summary in the artifact interface; a trust clause on implementations, whose cost is that a user event source keeps its subscribers in an owned `EventSource<T>`. Recorded *liftable*: a returned binding, a conditional of returned forwards, a `Task<T>` result at an `async` callee, and a store into a constructed, returned local.
+> Declined (proposal 0215 §3): a caller co-bound by the receiver; a returned-object-only bound; a body-derived severed-by-return summary in the artifact interface; a trust clause on implementations, whose cost is that a user event source keeps its subscribers in an owned `EventSource<T>`. Recorded liftable: a returned binding, a conditional of returned forwards, a `Task<T>` result at an `async` callee, and a store into a constructed, returned local.
 >
-> **Migration.** A method declared `…(scoped h: F): owned H` that stored `h` in a field of `this`, or forwarded it with `+=` or `.Add` before returning something else, is now rejected. Either return no `owned` value (callers then bound by the receiver), or return the forward whose handle severs the registration. Rewrite a method that returned a forward over a token or a publisher it does not own (`=> tok.Register(cb)`) in one of two ways: store the returned `Subscription` in an `owned` field of `this` in a member that returns no `owned` value (`_reg := tok.Register(cb);`), or make it a `static` method returning the call. A method that returned a constructed holder (`=> new Button(on)`) becomes a `static` factory. A class- or interface-typed `scoped` parameter of such a method is no longer stored: use a static factory, or a method without an `owned` return. An `async` or iterator method with an `owned` return keeps no `scoped` callback. No caller's verdict changes. The tree held no rejected shape at the revision (proposal 0215 §5.1).
+> Migration. A method declared `…(scoped h: F): owned H` that stored `h` in a field of `this`, or forwarded it with `+=` or `.Add` before returning something else, is now rejected. Either return no `owned` value (callers then bound by the receiver), or return the forward whose handle severs the registration. Rewrite a method that returned a forward over a token or a publisher it does not own (`=> tok.Register(cb)`) in one of two ways: store the returned `Subscription` in an `owned` field of `this` in a member that returns no `owned` value (`_reg := tok.Register(cb);`), or make it a `static` method returning the call. A method that returned a constructed holder (`=> new Button(on)`) becomes a `static` factory. A class- or interface-typed `scoped` parameter of such a method is no longer stored: use a static factory, or a method without an `owned` return. An `async` or iterator method with an `owned` return keeps no `scoped` callback. No caller's verdict changes. The tree held no rejected shape at the revision (proposal 0215 §5.1).
 >
 > Flipped:
 > - gtest `expr_body_scoped_param_9201` `static_expression_body_forwards_scoped_param_off_object_rejected_spec_28_14`: reject → accept, rewritten as the static shape, with an instance-method reject twin added;
@@ -573,7 +573,7 @@ IDs are assigned in the landing revision's band. Each fixture declares `Counter2
 | I | `reject` | item 4 | instance `Make(scoped on): owned Button => new Button(on)` (`p9`) |
 | J | `run` | item 3 + the returned forward (D2) | `p11`'s static `Open(scoped c) => new Account(scoped c)` |
 | K | `reject` | ▲ §7.4 | `Hold(scoped src: Item): owned Token2` storing `_src := src` (`p5`) |
-| L | `reject` | "a binding of it returned later … not read through (*liftable*)" | `var s := _changed.Subscribe(h); return s;` |
+| L | `reject` | "a binding of it returned later … not read through (liftable)" | `var s := _changed.Subscribe(h); return s;` |
 | M | `reject` | ▲ §7.7 | a `Register` call whose bounding object is a token-typed receiver at form 5, capture-bearing |
 | N | `reject` | "the `+=` spelling included … severed by `this`" + item 4 | `Keep(scoped h): owned Token  _changed += h; return new Token(); end` |
 | O | `reject` | the same | `Keep(scoped h): owned Token  _changed.Add(h); return new Token(); end` |
@@ -586,35 +586,35 @@ IDs are assigned in the landing revision's band. Each fixture declares `Counter2
 
 On 2026-11-26 the owner accepted this proposal with every recommended answer ("I accept all"). The decisions are recorded below; the questions follow as they were put, with their reasoning.
 
-- **Q1 — yes.** D is adopted as the answer to #9275: the callee's bound, with "both" at an owned-return instance method, read at the implemented or overridden declaration, and with no returned-object severance at an `async` or iterator callee.
-- **Q2 — yes.** The static half (D2) lands with Q1: the returned-forward severance at static methods, with the returned constructor forward it needs.
-- **Q3 — (ii).** `s28_14_0017` is narrowed to a *liftable* v1 bound, after its §7.9 initialization error is repaired (§5.2): it is re-headed `reject` with a `diagnostic:`, and its remedy twin `=> new Registry(cb)` is `run`.
-- **Q4 — yes.** The class-typed half (§7.4) lands in the same revision.
-- **Q5 — yes.** The rule is an error from the start, with no warning stage.
-- **Q6 — yes.** §7.7's sentence is confirmed as a standard-library register obligation on `Register`, not a new caller rule.
-- **Q7 — no.** Form 2's "a call whose return is `owned`" keeps the marker reading for this revision. Aligning form 2 with the announcement table is [#9435](https://github.com/s8lap/bezel-lang/issues/9435).
-- **Q8 — yes.** `_child := new Child(h)` (form 1 composed with form 3's placement) is admitted as a forward severed by `this` at a constructor or an item-2 method.
+- Q1 — yes. D is adopted as the answer to #9275: the callee's bound, with "both" at an owned-return instance method, read at the implemented or overridden declaration, and with no returned-object severance at an `async` or iterator callee.
+- Q2 — yes. The static half (D2) lands with Q1: the returned-forward severance at static methods, with the returned constructor forward it needs.
+- Q3 — (ii). `s28_14_0017` is narrowed to a liftable v1 bound, after its §7.9 initialization error is repaired (§5.2): it is re-headed `reject` with a `diagnostic:`, and its remedy twin `=> new Registry(cb)` is `run`.
+- Q4 — yes. The class-typed half (§7.4) lands in the same revision.
+- Q5 — yes. The rule is an error from the start, with no warning stage.
+- Q6 — yes. §7.7's sentence is confirmed as a standard-library register obligation on `Register`, not a new caller rule.
+- Q7 — no. Form 2's "a call whose return is `owned`" keeps the marker reading for this revision. Aligning form 2 with the announcement table is [#9435](https://github.com/s8lap/bezel-lang/issues/9435).
+- Q8 — yes. `_child := new Child(h)` (form 1 composed with form 3's placement) is admitted as a forward severed by `this` at a constructor or an item-2 method.
 
 **The questions, as asked.**
 
-1. **Q1, the rule.** Adopt D, the callee's bound with "both" at owned-return instance methods, read at the implemented or overridden declaration, with no returned-object severance at an `async` or iterator callee, as the answer to #9275? Recommended. It is the only option that closes `p1` (with its `+=` and `.Add` spellings), `p3`, `p5`, `m2`, `p2`, `p9` and the `async` shape without changing a caller's verdict or adding an interface fact. The cost: a user type can no longer implement `IEvent<T>` with its own subscriber storage, even behind a handle that severs it. It must wrap an owned `EventSource<T>`. The measured tree has no such implementation.
-2. **Q2, the static half (D2).** Land the returned-forward severance at static methods, and the returned constructor forward it needs, together with Q1? Recommended.
+1. Q1, the rule. Adopt D, the callee's bound with "both" at owned-return instance methods, read at the implemented or overridden declaration, with no returned-object severance at an `async` or iterator callee, as the answer to #9275? Recommended. It is the only option that closes `p1` (with its `+=` and `.Add` spellings), `p3`, `p5`, `m2`, `p2`, `p9` and the `async` shape without changing a caller's verdict or adding an interface fact. The cost: a user type can no longer implement `IEvent<T>` with its own subscriber storage, even behind a handle that severs it. It must wrap an owned `EventSource<T>`. The measured tree has no such implementation.
+2. Q2, the static half (D2). Land the returned-forward severance at static methods, and the returned constructor forward it needs, together with Q1? Recommended.
    - It is the same fact the instance rule needs.
    - It settles the reading on which the 9201 gtest and the `p11`/`s28_14_0017` readers disagree.
    - Several remedies depend on it: §7.4's static factory, §7.7's and §7.11's static spelling, §8's "becomes `static`", and Q3's `=> new Registry(cb)`. Without D2 the remedy everywhere is form 3 or "return no `owned` value" (§7.3's trailer).
    - Cost: one gtest row flips from reject to accept.
-3. **Q3, `s28_14_0017` (decide after Q2).** A static `Create` that constructs `r`, stores `r._cb := cb` and returns `r`. The case first needs its §7.9 initialization error repaired (§5.2). Its v0.361 verdict is then `run`: the text admits the shape.
+3. Q3, `s28_14_0017` (decide after Q2). A static `Create` that constructs `r`, stores `r._cb := cb` and returns `r`. The case first needs its §7.9 initialization error repaired (§5.2). Its v0.361 verdict is then `run`: the text admits the shape.
    - (i) Admit it as a v1 shape. That needs flow facts: `r` is returned on every path and not otherwise transferred.
-   - (ii) Narrow it to a *liftable* v1 bound, re-headed `reject` with a `diagnostic:`, with the remedy twin `=> new Registry(cb)` as `run` (D2 only). This narrows a text-admitted shape. No program's compiled verdict changes, because the compiler already rejects it.
+   - (ii) Narrow it to a liftable v1 bound, re-headed `reject` with a `diagnostic:`, with the remedy twin `=> new Registry(cb)` as `run` (D2 only). This narrows a text-admitted shape. No program's compiled verdict changes, because the compiler already rejects it.
    - Recommended: (ii) if Q2 is yes. If Q2 is no, defer the case, since (ii) would leave the shape with no remedy.
-4. **Q4, the class-typed half.** Land §7.4 in the same revision? Recommended. The scoped-construction bullet uses the same term, and `p5` is the same hole. Declining leaves it open with a stated gap.
-5. **Q5, the ramp.** Go straight to an error, with no warn-first stage? Recommended. The rejected shapes are use-after-frees, and the measured tree holds none of them (§5.1). A ramp would be a Ratchet with nothing to ramp.
-6. **Q6, `Register`.** Confirm §7.7's sentence as a standard-library register obligation. It records that no form 4/5 resolution of a token receiver admits a capture-bearing callback, which §4.4 and pc-0215 believe holds today (HYPOTHESIS). It is not a new caller rule.
-7. **Q7, form 2's "a call whose return is `owned`".** Does it include an unmarked mint-announcing return, which the announcement table classifies as "Owned frame" (row 2) and §11.2 lets match an `owned` spelling? The checker reads the marker: `m3_unmarked` binds by the receiver, `m2_marked` by the returned frame. The bound follows the same reading.
+4. Q4, the class-typed half. Land §7.4 in the same revision? Recommended. The scoped-construction bullet uses the same term, and `p5` is the same hole. Declining leaves it open with a stated gap.
+5. Q5, the ramp. Go straight to an error, with no warn-first stage? Recommended. The rejected shapes are use-after-frees, and the measured tree holds none of them (§5.1). A ramp would be a Ratchet with nothing to ramp.
+6. Q6, `Register`. Confirm §7.7's sentence as a standard-library register obligation. It records that no form 4/5 resolution of a token receiver admits a capture-bearing callback, which §4.4 and pc-0215 believe holds today (HYPOTHESIS). It is not a new caller rule.
+7. Q7, form 2's "a call whose return is `owned`". Does it include an unmarked mint-announcing return, which the announcement table classifies as "Owned frame" (row 2) and §11.2 lets match an `owned` spelling? The checker reads the marker: `m3_unmarked` binds by the receiver, `m2_marked` by the returned frame. The bound follows the same reading.
    - If yes, every instance callee with a mint-announcing return is in item 4, and by the F1 sentence keeps no callback.
    - If no, an unmarked one is in item 2 unless a declaration it implements or overrides is marked.
    - Recommended: no (the marker), for this revision, since it is what call sites read today. The question of aligning form 2 with the announcement table goes to a separate issue. The measured tree has two unmarked mint-announcing callees with a `scoped` parameter, and both only invoke, so neither reading flips anything.
-8. **Q8, the form-3 forward inside a callee.** Admit `_child := new Child(h)` (form 1 composed with form 3's placement, v0.361's #8397 composition) as a forward severed by `this` at a constructor or an item-2 method? Recommended: yes. It is sound by §4.5's result route, and v0.361 already states the composition for the admission arm. HEAD rejects every constructor forward, so this widens the checker. The `Register` and `Subscribe` form-3 forwards are already admitted and pinned.
+8. Q8, the form-3 forward inside a callee. Admit `_child := new Child(h)` (form 1 composed with form 3's placement, v0.361's #8397 composition) as a forward severed by `this` at a constructor or an item-2 method? Recommended: yes. It is sound by §4.5's result route, and v0.361 already states the composition for the admission arm. HEAD rejects every constructor forward, so this widens the checker. The `Register` and `Subscribe` form-3 forwards are already admitted and pinned.
 
 ## 11. Files and probes
 
@@ -646,18 +646,18 @@ Scans: `/var/tmp/bezel-scratch/v361/pc-0215/tools/scan3.py` (output `pc-0215/sca
 
 Verdict: SOUND-WITH-FIXES. Every finding is applied in this revision:
 
-- **F1 (blocking).** The returned-forward severance was unsound at an `async` callee, whose returned object is the task. The mint-announcing sentence is in ▲§7.3, §3.4, §4.1, ▲C.3, §8, and case Q.
-- **F2 (blocking).** The first draft relied on §11.2 keeping `owned` identical across implementations, which §11.2 does not do for mint-announcing returns. The bound is now read at the implemented or overridden declaration (▲§7.3, §4.1, §5.3 item 1, case R, Q7).
-- **F3.** The induction now covers the form-3 forward and the #8397 composition (§4.5, Q8). Its base is narrowed for standard-library callees whose bound omits the receiver. Lambdas and extension members are added to the table.
-- **F4.** The #9274 `+=` arm is item 2b of §5.3. Cases N, O and P are added.
-- **F5.** The D2-decline fallback in §7.3's trailer is complete. The `NewExpr` arm is in §5.3 item 3. Q3 is conditional on Q2.
-- **F6.** ▲§7.7, ▲§7.11 and §8 name both spellings: the pinned form-3 spelling and the static one.
-- **F7.** `s28_14_0017`'s §7.9 defect is stated and repaired first. Q3 (ii) is labelled a narrowing of a text-admitted shape.
-- **F8.** The counts are 37 instance methods and 11 static (§0, §5.1), with the four rows the first scan missed listed.
-- **F9.** The `IEvent<T>` cost is stated in §0, §3.6, ▲§7.8, ▲§7.9 and Q1. F's decline reason is softened.
-- **F10.** The caller-side sentence is now a standard-library register obligation (▲§7.3, ▲§7.7, Q6).
-- **F11.** The bound-6 constraint is in ▲§7.3's normative text.
-- **F12.** The Status prose is updated.
+- F1 (blocking). The returned-forward severance was unsound at an `async` callee, whose returned object is the task. The mint-announcing sentence is in ▲§7.3, §3.4, §4.1, ▲C.3, §8, and case Q.
+- F2 (blocking). The first draft relied on §11.2 keeping `owned` identical across implementations, which §11.2 does not do for mint-announcing returns. The bound is now read at the implemented or overridden declaration (▲§7.3, §4.1, §5.3 item 1, case R, Q7).
+- F3. The induction now covers the form-3 forward and the #8397 composition (§4.5, Q8). Its base is narrowed for standard-library callees whose bound omits the receiver. Lambdas and extension members are added to the table.
+- F4. The #9274 `+=` arm is item 2b of §5.3. Cases N, O and P are added.
+- F5. The D2-decline fallback in §7.3's trailer is complete. The `NewExpr` arm is in §5.3 item 3. Q3 is conditional on Q2.
+- F6. ▲§7.7, ▲§7.11 and §8 name both spellings: the pinned form-3 spelling and the static one.
+- F7. `s28_14_0017`'s §7.9 defect is stated and repaired first. Q3 (ii) is labelled a narrowing of a text-admitted shape.
+- F8. The counts are 37 instance methods and 11 static (§0, §5.1), with the four rows the first scan missed listed.
+- F9. The `IEvent<T>` cost is stated in §0, §3.6, ▲§7.8, ▲§7.9 and Q1. F's decline reason is softened.
+- F10. The caller-side sentence is now a standard-library register obligation (▲§7.3, ▲§7.7, Q6).
+- F11. The bound-6 constraint is in ▲§7.3's normative text.
+- F12. The Status prose is updated.
 
 ### 12.2 What a further critic should attack first
 

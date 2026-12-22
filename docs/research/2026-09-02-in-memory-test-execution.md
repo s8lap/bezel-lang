@@ -5,16 +5,16 @@ Companion to `2026-08-19-gate-performance-audit.md` and
 in a read-only remote session with no LLVM and no build tree: every figure below
 is either quoted from an in-tree comment, from the two earlier notes, or derived
 from them, and is marked as such. Nothing was built or run. The question it
-answers is the operator's: *the suite is slow and needs a fast SSD or its
+answers is the operator's: the suite is slow and needs a fast SSD or its
 artifacts cannot be written fast enough — can we build and execute the tests in
-memory, or execute each test program as it is built and discard it?*
+memory, or execute each test program as it is built and discard it?
 
-**Headline.** The suite does not need a fast SSD to *run* tests. It needs a fast
-SSD to *store* them: the per-test executable is written once, then hardlinked
+**Headline.** The suite does not need a fast SSD to run tests. It needs a fast
+SSD to store them: the per-test executable is written once, then hardlinked
 into the AOT bincache under two or three keys with two `fsync`s and a `rename`
 per store, and that durability dance is what a 7200 RPM disk cannot keep up with
 (~5 durable creates/s, `CLAUDE.md`; "each cold-test cache store pays 4 fsyncs
-≈260ms", `scripts/lane_setup.sh:87-88`). Meanwhile **91% of gates are cold**
+≈260ms", `scripts/lane_setup.sh:87-88`). Meanwhile 91% of gates are cold
 (`measured.md §1`) because the cache key includes the compiler's own identity,
 so on the traffic that dominates, the store is paid and the hits never come. The
 runner already contains the "execute as built then discard" mode the operator is
@@ -22,7 +22,7 @@ asking for — `BEZEL_AOT_CACHE=0` — and it has twice been measured or observe
 faster than a cold gate with the cache on (`measured.md §3`: 634s vs 1465s ASan;
 `scripts/gate.sh:599-601`: the operator-remembered `BEZEL_AOT_CACHE=0` pair
 "bought 4 attempt-1 greens out of 6 oracles versus roughly 0 of 8"). The
-per-test *transient* footprint, by contrast, is a few megabytes and is an
+per-test transient footprint, by contrast, is a few megabytes and is an
 excellent fit for RAM. The build tree and the bincache are not.
 
 Nothing here changes what a green gate proves.
@@ -42,12 +42,12 @@ line numbers at HEAD 09c1803):
 | object hash | full read-back of `prog.o` for the K2 key | `:1862` |
 | link child | second `fork()`, `std::system("clang … -o exe … libbezel_runtime.a")` → `sh` → `clang` → system `ld` | `:808-819`, `Driver.cpp:283-344` |
 | run child | `fork()`, stdout → `out.txt`, stderr → `run.err`/`san.txt` (files, not pipes), `execv(exe)` | `:243-285`, `:1971-1973` |
-| **store ×3** | per store: `create_hard_link` (fallback `copy_file`), `chmod`, `open`+**`fsync`**, `rename`, `open(dir)`+**`fsync`** | `:1591-1639`, `:1461-1479` |
+| store ×3 | per store: `create_hard_link` (fallback `copy_file`), `chmod`, `open`+`fsync`, `rename`, `open(dir)`+`fsync` | `:1591-1639`, `:1461-1479` |
 | cleanup | `remove_all(workdir)` | `:301-312` |
 
 So a cold miss is six processes, three files of substance (`prog.o`, `exe`, and
-the source), four capture files, three hardlinks, three renames and **six
-`fsync`s**. A warm KE hit is one hardlink, one `chmod`, one `utimensat` (the
+the source), four capture files, three hardlinks, three renames and six
+`fsync`s. A warm KE hit is one hardlink, one `chmod`, one `utimensat` (the
 LRU touch, `:1800-1804`) and one exec. Nothing in the hot path needs durability
 except the store.
 
@@ -55,18 +55,18 @@ Sizes (derived in `measured.md §3` and `scratch_dir.hpp:102-106`, not
 re-measured): ASan executable ≈ 2.0–2.3 MB, plain ≈ 0.64 MB, object ≈ 0.1–0.2
 MB. A full ASan pass stores ~30 GiB (`aot_support.hpp:1659-1667`); the store's
 cap is 64 GiB with no eviction below the cap (`:1669-1673`). The live transient
-set is one workdir per shard: **16 shards × ~3 MB ≈ 50 MB**.
+set is one workdir per shard: 16 shards × ~3 MB ≈ 50 MB.
 
 Two further facts shape any plan:
 
-- **The workdir and the store are welded together by construction.**
+- The workdir and the store are welded together by construction.
   `scratchBase()` defaults to the cache root's sibling (`scratch_dir.hpp:112-123`)
   so that the hardlink store is free. Put the workdir on a different filesystem
   and every store and hit silently becomes a byte copy — the shape that cost
   34–57% of the shard phase when the workdir sat on the spinning disk
   (`measured.md §3`). On tmpfs the copy is a few hundred microseconds of
   memcpy, not a disk round-trip, but the fsyncs still land on the store's disk.
-- **Roughly 171 `tests/module` files bypass the harness** (`measured.md §5`):
+- Roughly 171 `tests/module` files bypass the harness (`measured.md §5`):
   they compile in-process without a fork, `std::system("clang++ …")`, and run
   via `system()` from `wtScratchDir()` (e.g.
   `tests/codegen/json_options_687_test.cpp:92-140`). Across the tree, 372 test
@@ -93,7 +93,7 @@ Two further facts shape any plan:
 - The cache's value is real but narrow: retries within a cycle (a killed
   95%-complete attempt leaves the store ~95% warm, so a retry is ~310/500s
   instead of a full re-run, `audit.md`), the ~9% of gates that are test-only
-  changes, and lane iteration on tests. It does **not** help plain → ASan
+  changes, and lane iteration on tests. It does not help plain → ASan
   within a cycle (the `sa=` bit is in every key, `aot_support.hpp:1195`).
 
 ### 2a. Is the ~30 GiB a record of results? No.
@@ -102,22 +102,22 @@ Pass/fail is recorded elsewhere and is tiny: each shard writes one JSON summary
 (`tests/test_main.cpp:327-371`), the runner accounts them per binary, and the
 gate keeps one `gate_run_summary.json` plus a `gate-timings.jsonl` record per
 cycle. Kilobytes. The ~30 GiB is the executables themselves, kept so that a
-*later* run with a byte-identical compiler, runtime and toolchain can skip
+later run with a byte-identical compiler, runtime and toolchain can skip
 compile and link. It is a speculative cache, and the traffic numbers say the
 speculation pays on ~9% of gates plus retries.
 
 What stopping the store would cost, in decreasing order of value:
 
-- **Retries within a cycle.** A shard killed at the ceiling leaves the store
+- Retries within a cycle. A shard killed at the ceiling leaves the store
   ~95% warm; the retry costs ~310s plain / ~500s ASan instead of a full cold
   pass (`audit.md`). Without a store a retry is a full re-run — so F6
   (classify a ceiling kill as retryable, truncate the summary on SIGTERM
   rather than losing 95% of a pass) matters more, not less.
-- **Test-only landings**, ~9% of gates: warm plain pass 358s vs 555s cold.
-- **Lane iteration on tests**: a lane runs a handful of tests at ~0.1–0.25s
+- Test-only landings, ~9% of gates: warm plain pass 358s vs 555s cold.
+- Lane iteration on tests: a lane runs a handful of tests at ~0.1–0.25s
   each; the cache is noise there.
 
-Why not cache the *verdict* instead of the executable: a result cache keyed on
+Why not cache the verdict instead of the executable: a result cache keyed on
 the same hash, storing exit code and captured stdout, would be ~100 MB instead
 of 30 GiB. But it changes what a green gate proves. The program run is always
 live today; the harness does not `chdir`, so the program sees the test
@@ -139,10 +139,10 @@ caused an incident since the leak fix; it is simply unpriced.
 
 ## 4. The tmpfs incidents, re-read
 
-Every recorded RAM incident is a *parking* or *leak* failure, not a transient-use
+Every recorded RAM incident is a parking or leak failure, not a transient-use
 failure:
 
-- 2026-07-29: per-shard AOT **caches** rooted under `${TMPDIR:-/tmp}` filled the
+- 2026-07-29: per-shard AOT caches rooted under `${TMPDIR:-/tmp}` filled the
   16 GB tmpfs (`scripts/dev_heavy.sh:20-33`). A cache is durable state; it does
   not belong in RAM.
 - 2026-08-24: 2,643 leaked `wt-*` dirs / 12 GB under `/tmp` from four files that
@@ -163,7 +163,7 @@ files, but nobody has measured it. Open." This note prices it structurally;
 ### O1 — Per-test workdir on a dedicated, size-capped tmpfs (zero harness code)
 
 What: mount a tmpfs sized for the transient set, e.g. 2–4 GB, at a path of its
-own (`/mnt/ram/bezel-aot-harness`, *not* `/tmp` and not `/dev/shm` — both are
+own (`/mnt/ram/bezel-aot-harness`, not `/tmp` and not `/dev/shm` — both are
 shared with other tenants and carry the 12,774 MB per-user quota that wedged the
 2026-08-24 sessions), and point `BEZEL_AOT_SCRATCH_DIR` at it. The link-token
 directory stays where it is (it is a machine-wide flock contract,
@@ -173,7 +173,7 @@ has the mountpoint-guard idiom (#3008) to refuse when the mount is absent.
 Cost/benefit: removes every workdir create/write/unlink from the SSD (per cold
 ASan test ≈ 2.5 MB written and deleted, ~11 files; ~19k tests × 2 oracles) and
 makes the 265 `temp_directory_path` sites and the 171 bypass tests uniform. What
-it does *not* remove is the store's fsyncs, and it re-introduces the copy
+it does not remove is the store's fsyncs, and it re-introduces the copy
 fallback for stores and hits — cheap on tmpfs→NVMe (memcpy of 2 MB plus the
 NVMe write it would have done anyway), but the "half the bytes" saving of
 2026-08-21 (two keys sharing one inode) is lost unless the store links
@@ -190,21 +190,21 @@ its own it is the smaller half of the win.
 
 This is the lever. Three shapes, in increasing invasiveness:
 
-1. **Gate-level: do not store on a predicted-cold gate.** `gate.cold`
+1. Gate-level: do not store on a predicted-cold gate. `gate.cold`
    (`scripts/gate/cold.py:66-80`) already predicts cold from "core.a rebuilt" /
    entry count / identity marker. Export `BEZEL_AOT_CACHE=0` for the shard phase
    when it says cold, keep the cache on when it says warm. Zero harness code;
    the operators' remembered workaround made structural (the `gate.sh:599-603`
    lesson). What is lost: the ~95%-warm retry after a ceiling kill, and warm
-   ASan on the *next* cycle if the compiler is unchanged. F6 (retryable
+   ASan on the next cycle if the compiler is unchanged. F6 (retryable
    classification) matters more once retries are always cold, so land F6a first.
    Also loses `[aot-cache]` telemetry on cold gates, which the trend rule R4
    reads — set the field to an explicit `disabled` rather than null.
-2. **Harness-level: keep the hardlinks, drop the fsyncs.** With colocation the
+2. Harness-level: keep the hardlinks, drop the fsyncs. With colocation the
    store is three links, three renames and six fsyncs; the links and renames are
    metadata ops the NVMe absorbs, the fsyncs are the only I/O that waits on the
-   device. #3009 added them against a torn entry after a crash *between the byte
-   copy and the rename* — a hazard that existed only on the copy path, which
+   device. #3009 added them against a torn entry after a crash between the byte
+   copy and the rename — a hazard that existed only on the copy path, which
    colocation removed: a hardlink has no bytes to tear, and `ld` has closed the
    file before `rename` runs. What remains is a power-loss torn write, which is
    a verify-on-read problem (record the executable's size in the entry name or
@@ -213,7 +213,7 @@ This is the lever. Three shapes, in increasing invasiveness:
    `tests/support/aot_cache_durability_test.cpp`) and so needs an issue and a
    recorded ruling before code; the test's `storeFsyncs` assertion would flip
    to `== 0`.
-3. **Harness-level: store asynchronously.** Hand the hardlinked entry to a
+3. Harness-level: store asynchronously. Hand the hardlinked entry to a
    background thread for fsync+rename after the test has already returned its
    verdict. Overlaps the durability with the next test's compile instead of
    removing it; more code, and the process-exit path must drain the queue.
@@ -235,7 +235,7 @@ total`, per-shard JSON summaries), but the payoff is bounded:
   executable. Both are orchestration, not design.
 - The real blocker is the PCH: `codegen` (1,357 of 2,094 TUs) is the
   `BEZEL_TEST_PCH_OWNER` and every other group `REUSE_FROM`s it, which makes
-  their *compiles* wait on the owner *target* (#3172). Moving the PCH to a
+  their compiles wait on the owner target (#3172). Moving the PCH to a
   one-TU object library that all six groups reuse decouples them (and fixes the
   `--area` compile-narrowing defect as a side effect).
 - Even decoupled, codegen is ~70% of the tests and its compile+link is the
@@ -265,9 +265,9 @@ an issue, not a PR.
 
 ### Declined
 
-- **Bincache in RAM.** ~30 GiB per ASan pass, 64 GiB cap, on a box with ~25 GiB
+- Bincache in RAM. ~30 GiB per ASan pass, 64 GiB cap, on a box with ~25 GiB
   available. Also low value at a 91% cold rate; O2 makes the point moot.
-- **memfd / `fexecve` surgery in the harness.** The three external tools
+- memfd / `fexecve` surgery in the harness. The three external tools
   (`clang`, `ld`, `execv`) each need a path, and `/proc/self/fd/N` paths would
   work, but a size-capped tmpfs gives the same RAM residency with zero code
   and no new failure modes. Revisit only if O1's A/B shows tmpfs create/unlink
@@ -308,7 +308,7 @@ derivation; §6 item 1 replaces it with the record.
 | plain shard phase | 555s | ~350s |
 | ASan shard phase | 1465s | ~825s |
 | everything else (2× configure+build, 2× lit, ratchets, self-test, canary, conformance) | ~530s | ~530s |
-| **cycle** | **~2550s (43 min)** | **~1700s (28 min)** |
+| cycle | ~2550s (43 min) | ~1700s (28 min) |
 
 Cross-check on the ASan row: the pre-fix cache-off run (compile everything,
 store nothing, workdir still on the spinning disk) was 634s. The post-fix
@@ -320,14 +320,14 @@ Savings per lever, on that ~1700s cold cycle:
 
 | Lever | Cold-cycle saving | Notes |
 |---|---|---|
-| O2(1) no store on predicted-cold attempt 1 | ~150–190s ASan + ~80–100s plain ≈ **230–290s** | offset by ~70s expected extra retry cost (retries become cold: 0.12×350 + 0.20×825 vs the warm 310/500s) until F6 lands; net ≈ 160–220s |
-| dynamic ASan runtime (§8) | ≈ **150–170s** | ASan link measured 190 ms vs plain 98 ms; the static `libclang_rt.asan` archive is the difference |
-| O1 workdir on tmpfs | ≤ **40s** | ~11 creates + ~2.5 MB + unlinks per test on the NVMe; measure before crediting |
-| O4 `-g0` on test TUs + PCH decoupling | ~**20–30s** per cycle | two builds per cycle at ~91s + ~28s; larger effect on lane cold builds |
+| O2(1) no store on predicted-cold attempt 1 | ~150–190s ASan + ~80–100s plain ≈ 230–290s | offset by ~70s expected extra retry cost (retries become cold: 0.12×350 + 0.20×825 vs the warm 310/500s) until F6 lands; net ≈ 160–220s |
+| dynamic ASan runtime (§8) | ≈ 150–170s | ASan link measured 190 ms vs plain 98 ms; the static `libclang_rt.asan` archive is the difference |
+| O1 workdir on tmpfs | ≤ 40s | ~11 creates + ~2.5 MB + unlinks per test on the NVMe; measure before crediting |
+| O4 `-g0` on test TUs + PCH decoupling | ~20–30s per cycle | two builds per cycle at ~91s + ~28s; larger effect on lane cold builds |
 | O3 run-as-built | ≤ ~60s | bounded by codegen's own compile+link |
 
-Stacked, the cold cycle goes from ~1700s to roughly **1250–1350s (21–22
-min)**: about 25% off the post-fix cycle and about half of the 43 min recorded
+Stacked, the cold cycle goes from ~1700s to roughly 1250–1350s (21–22
+min): about 25% off the post-fix cycle and about half of the 43 min recorded
 in August. Averaged over traffic (91% cold) the store lever alone is worth
 ~13–15% of a cycle; the ASan-runtime and build levers apply to warm cycles
 too. None of these changes what a green gate proves. Anything larger than
@@ -337,7 +337,7 @@ this is a contract change (§8, last item) or hardware.
 
 In value order after O2(1):
 
-- **Link the ASan oracle against the shared sanitizer runtime**
+- Link the ASan oracle against the shared sanitizer runtime
   (`-shared-libasan` in `Driver::linkCommandLine`, `src/driver/Driver.cpp:293-299`).
   The link is the largest single per-test cost on record (bfd: 98 ms plain,
   190 ms ASan, `measured.md §6`), and the ASan delta is the static
@@ -348,31 +348,31 @@ In value order after O2(1):
   program must find the `.so` at run time (`clang -print-file-name` gives the
   directory; set `LD_LIBRARY_PATH` in the run child, `aot_support.hpp:243-285`).
   Leak reports symbolise the same way. Measure it on the same 5,484-test slice.
-- **Land F6** so a ceiling-killed 95%-complete pass is a retry, not a bail,
+- Land F6 so a ceiling-killed 95%-complete pass is a retry, not a bail,
   and a SIGTERMed shard writes a truncated summary. With the store off on
   cold gates this is what keeps the expected retry cost from eating O2(1).
-- **Drop `sh` and the `clang` driver from the per-test link.** Today every
+- Drop `sh` and the `clang` driver from the per-test link. Today every
   link is `std::system` → `sh` → `clang` → `ld` (`Driver.cpp:341`), so a cold
   test is six processes. `posix_spawn` of `clang` directly saves one spawn;
   invoking `ld` directly saves two but re-implements the driver's runtime
   path resolution, which is why lld/mold were measured through shims. Worth
   ~10–20 ms per test, ~20–40s per cycle; do it only alongside the linker
   change so the recipe is invalidated once.
-- **Re-size the link-token pool after the link gets cheaper.** `min(physical
+- Re-size the link-token pool after the link gets cheaper. `min(physical
   cores, MemAvailable / 1.5 GiB)` = 10 (`aot_support.hpp:451-462`) is the
   binding constraint the F1 refutation found ("memory is not the constraint").
   A cheaper, smaller link changes both terms of that formula; re-measure
   conc=8 vs 16 once it has.
-- **Not a lever: the optimisation level.** `LlvmBackend.cpp` runs no
+- Not a lever: the optimisation level. `LlvmBackend.cpp` runs no
   optimisation pipeline at all (only the ASan module pass under the sanitizer
   oracle, `:87-113`), so there is no `-O2` to turn down.
-- **Not a lever without a policy change: running fewer tests.** The
+- Not a lever without a policy change: running fewer tests. The
   authoritative pass is the whole suite by ruling (#2100, "one authoritative
   pass"; the diff-selected subset is fail-fast only). A test-impact-selected
   authoritative pass is the only order-of-magnitude lever left on this
   hardware, and it is a contract change that the audit's Tier 3 already
   declined to take silently. Recorded here so it is not re-litigated blind.
-- **Hardware.** Ten physical cores bound the link pool and thus both shard
+- Hardware. Ten physical cores bound the link pool and thus both shard
   phases; the 32 GB box bounds lane concurrency. A second machine per oracle
   (the audit's "two-runner dual-oracle") halves the cycle outright and needs
   no change to what a gate proves.

@@ -4,7 +4,7 @@
 |---|---|
 | **Status** | under-review — draft |
 | **Target module** | `System.IO` (stdlib §7 — new §7.3a `TempFile`; §7.4 `Path` and `Directory` extensions) |
-| **Written against** | spec/stdlib **v0.177** |
+| **Written against** | spec/stdlib v0.177 |
 | **Currency note** | Refreshed 2026-09-17 to v0.306: §1's transcribed `Directory` surface conformed to the v0.290 overload-pair rule (stdlib §1; the `Delete(path)` / `Delete(path, recursive)` pair is one `:=`-defaulted signature, stdlib §7.4). `TempFile.Take(owned TempFile)` re-verified as a declaration-position signature sketch (unchanged). No tier-2 flags. Written-against pin unchanged. |
 | **Tracking issue** | [#1446](https://github.com/s8lap/bezel-lang/issues/1446) |
 | **Gap-review item** | #25 (2026-07 ranking, wave D2); also closes the discharge-by-move ruling the review requested |
@@ -15,7 +15,7 @@
 
 All items below are in the current stdlib; nothing is invented here.
 
-**`Path`** (stdlib [§7.4](../Bezel_Standard_Library.md#sec-textreader-textwriter-directory-path)):
+`Path` (stdlib [§7.4](../Bezel_Standard_Library.md#sec-textreader-textwriter-directory-path)):
 
 ```
 Combine(a: string, b: string): string
@@ -26,7 +26,7 @@ GetDirectoryName(path: string): string
 GetFullPath(path: string): string
 ```
 
-**`Directory`** (stdlib §7.4):
+`Directory` (stdlib §7.4):
 
 ```
 Exists(path: string): bool
@@ -36,9 +36,9 @@ GetFiles(path: string): owned Array<string>
 GetDirectories(path: string): owned Array<string>
 ```
 
-**`File`** (stdlib [§7.3](../Bezel_Standard_Library.md#sec-file)) — `Exists`, `Delete`, `Move`, `Copy`, and the read/write family.
+`File` (stdlib [§7.3](../Bezel_Standard_Library.md#sec-file)) — `Exists`, `Delete`, `Move`, `Copy`, and the read/write family.
 
-**IO exceptions** (stdlib §7.5) — `IOException`, `FileNotFoundException`, `DirectoryNotFoundException`. Raised on failure.
+IO exceptions (stdlib §7.5) — `IOException`, `FileNotFoundException`, `DirectoryNotFoundException`. Raised on failure.
 
 **What is missing:** a temporary file abstraction with automatic cleanup; `Path.ChangeExtension`, `Path.GetTempPath`, variadic `Path.Combine`; `Directory.GetFiles` with a pattern (glob), `Directory.CreateTempSubdirectory`, `Directory.Move`.
 
@@ -85,11 +85,11 @@ end TempFile;
 
 ### 2.2 Disposal posture: swallow, not fault, on missing file
 
-The destructor is **best-effort and never throws.** When it fires it attempts the deletion (unless `Persist()` or an explicit `Delete()` already ran), and it **swallows and logs every deletion failure** — the already-gone file (`FileNotFoundException`), a permission error, a path-too-long — rather than propagating any of them. Rationale: spec [§28.4](../Bezel_Language_Spec.md#sec-the-destructor) states that disposers are **expected not to throw**; a destructor that raised `IOException` would violate that no-throw discipline, and would make `using var` fragile in pipelines where the file might have been consumed (moved into place by an external tool, deleted by another process). This is the same best-effort posture 0006's `StreamWriter` takes on its sync-on-dispose path. §28.2 idempotency still holds — a deletion already performed (by `Delete()`, `Persist()`+external move, or another process) makes the destructor's attempt a no-op. A caller who **needs** a deletion failure surfaced calls the explicit `Delete()` method (§2.1), which raises `IOException` at a named point.
+The destructor is best-effort and never throws. When it fires it attempts the deletion (unless `Persist()` or an explicit `Delete()` already ran), and it swallows and logs every deletion failure — the already-gone file (`FileNotFoundException`), a permission error, a path-too-long — rather than propagating any of them. Rationale: spec [§28.4](../Bezel_Language_Spec.md#sec-the-destructor) states that disposers are expected not to throw; a destructor that raised `IOException` would violate that no-throw discipline, and would make `using var` fragile in pipelines where the file might have been consumed (moved into place by an external tool, deleted by another process). This is the same best-effort posture 0006's `StreamWriter` takes on its sync-on-dispose path. §28.2 idempotency still holds — a deletion already performed (by `Delete()`, `Persist()`+external move, or another process) makes the destructor's attempt a no-op. A caller who needs a deletion failure surfaced calls the explicit `Delete()` method (§2.1), which raises `IOException` at a named point.
 
 ### 2.3 The "discharge by move" ruling — `Persist()`
 
-The gap review explicitly called for a "discharge-by-move ruling": a way to escape the auto-deletion without a raw `Dispose` call, analogous to how `move` transfers ownership in spec [§28.8](../Bezel_Language_Spec.md#sec-ownership-transfer). In Bezel, class instances do not support `move` in the inline-array sense; the ownership model is single-owner via the `using var`/`owned` annotations. The solution is a **consumer method** — `Persist()` — that disarms the destructor's deletion behavior in place, then returns the path.
+The gap review explicitly called for a "discharge-by-move ruling": a way to escape the auto-deletion without a raw `Dispose` call, analogous to how `move` transfers ownership in spec [§28.8](../Bezel_Language_Spec.md#sec-ownership-transfer). In Bezel, class instances do not support `move` in the inline-array sense; the ownership model is single-owner via the `using var`/`owned` annotations. The solution is a consumer method — `Persist()` — that disarms the destructor's deletion behavior in place, then returns the path.
 
 ```bezel
 // Usage: keep the temp file after scope end
@@ -132,7 +132,7 @@ using var tmp := TempFile.Create(workDir);
 
 ## 3. `Path` utility completions
 
-Read the existing §7.4 surface first (listed in §1 above). The following members are **absent** and are proposed:
+Read the existing §7.4 surface first (listed in §1 above). The following members are absent and are proposed:
 
 ```bezel
 // Extensions to Path (System.IO, auto-imported with System.IO import):
@@ -162,7 +162,7 @@ end Path;
 
 **What is NOT proposed:** `GetRandomFileName()` (requires a random number source — propose separately if needed), `IsPathRooted()` (trivially expressible as `path.Length > 0 and (path[0] = '/' or ...)`).
 
-**`GetExtension`, `GetFileNameWithoutExtension` already exist** (verified in §7.4). Not duplicated here.
+`GetExtension`, `GetFileNameWithoutExtension` already exist (verified in §7.4). Not duplicated here.
 
 ---
 
@@ -205,7 +205,7 @@ end Directory;
 
 ## 5. Placement of `TempFile` in the stdlib
 
-`TempFile` is proposed as a new subsection **§7.3a** immediately after `File` (§7.3), before `TextReader`/`TextWriter` (§7.4). It lives in `System.IO` and is available when that module is imported. It is not auto-imported (a filesystem-side-effect type should require an explicit import).
+`TempFile` is proposed as a new subsection §7.3a immediately after `File` (§7.3), before `TextReader`/`TextWriter` (§7.4). It lives in `System.IO` and is available when that module is imported. It is not auto-imported (a filesystem-side-effect type should require an explicit import).
 
 `Path.GetTempPath()` returns the platform temp directory — this is where `TempFile.Create()` places its files by default, and it is the idiomatic entry point for "give me somewhere temporary to write."
 
@@ -219,7 +219,7 @@ Records cannot have a `destructor`, `owned` fields, or implement `IDisposable` (
 
 ### Q2 — Swallow vs fault on a deletion failure in the destructor
 
-Chosen: the destructor is **best-effort and never throws** — it swallows and logs *every* deletion failure (`FileNotFoundException`, permission errors, path-too-long). Rationale in §2.2 above. The earlier draft's "swallow FileNotFound, propagate other `IOException`" is rejected: propagating *any* exception from a destructor conflicts with §28.4 ("disposers are expected not to throw"), and it would make `TempFile` fragile in "create, write, hand path to tool, scope exit" patterns where the tool might consume the file (e.g., an installer that moves the temp file into place). Using `Persist()` is the correct signal for "I intend to keep this"; swallowing the deletion error is the fallback for "someone else cleaned it up" — a common, benign outcome. Callers who must observe a deletion failure at a named point call the explicit `Delete()` method (§2.1), which *does* raise `IOException`.
+Chosen: the destructor is best-effort and never throws — it swallows and logs every deletion failure (`FileNotFoundException`, permission errors, path-too-long). Rationale in §2.2 above. The earlier draft's "swallow FileNotFound, propagate other `IOException`" is rejected: propagating any exception from a destructor conflicts with §28.4 ("disposers are expected not to throw"), and it would make `TempFile` fragile in "create, write, hand path to tool, scope exit" patterns where the tool might consume the file (e.g., an installer that moves the temp file into place). Using `Persist()` is the correct signal for "I intend to keep this"; swallowing the deletion error is the fallback for "someone else cleaned it up" — a common, benign outcome. Callers who must observe a deletion failure at a named point call the explicit `Delete()` method (§2.1), which does raise `IOException`.
 
 ### Q3 — `ChangeExtension` with an empty `extension`
 
@@ -233,15 +233,15 @@ Pattern-based `GetFiles` with `**` requires careful semantics around symlink fol
 
 ## 7. Open questions for the owner
 
-1. **`TempFile.Create()` on failure**: if the OS fails to create the temp file (disk full, permissions), `Create()` raises `IOException`. The object is not returned. This is straightforward — is there a concern about the error model here?
-2. **`CreateTempSubdirectory` name**: `.NET 6` uses `Directory.CreateTempSubdirectory`; Go uses `os.MkdirTemp`. The .NET name is proposed for consistency; object if preferred otherwise.
+1. `TempFile.Create()` on failure: if the OS fails to create the temp file (disk full, permissions), `Create()` raises `IOException`. The object is not returned. This is straightforward — is there a concern about the error model here?
+2. `CreateTempSubdirectory` name: `.NET 6` uses `Directory.CreateTempSubdirectory`; Go uses `os.MkdirTemp`. The .NET name is proposed for consistency; object if preferred otherwise.
 
 ## Delegated rulings 2026-08-11 (stdlib-wave readiness; owner review in repo)
 
 Resolving the two §7 questions under the owner's 2026-08-11 delegation ("work autonomously... don't ask me for confirmations or rulings"; review-in-repo) (delegated ruling, 0012-precedent style). Status stays draft.
 
-1. **Q1 — `Create()` raising `IOException` on OS failure: CONFIRMED, no error-model concern.** This is exactly `FileStream`'s throwing-constructor shape (stdlib §7.2), and under the v0.229 failure-signal rule an environmental fault (disk full, permissions) is a raising band, not a branch tier — a temp file that cannot be created is not an expected-absence the caller probes for. A `TryCreate` dual is not added until a probing consumer appears (the §1 Try-convention then applies); declined now as speculative surface.
-2. **Q2 — `Directory.CreateTempSubdirectory`: CONFIRMED.** Consistency with the .NET-shaped `Directory`/`Path` surface (§7.3) outweighs brevity; Go's `MkdirTemp` has no local naming precedent to anchor to ("Mkdir" appears nowhere in the stdlib). Declined: `CreateTempDirectory` (reads as creating *the* temp directory, which `Path.GetTempPath` already locates — the .NET name's "Subdirectory" states the actual contract: a fresh directory *under* the temp root).
+1. Q1 — `Create()` raising `IOException` on OS failure: CONFIRMED, no error-model concern. This is exactly `FileStream`'s throwing-constructor shape (stdlib §7.2), and under the v0.229 failure-signal rule an environmental fault (disk full, permissions) is a raising band, not a branch tier — a temp file that cannot be created is not an expected-absence the caller probes for. A `TryCreate` dual is not added until a probing consumer appears (the §1 Try-convention then applies); declined now as speculative surface.
+2. Q2 — `Directory.CreateTempSubdirectory`: CONFIRMED. Consistency with the .NET-shaped `Directory`/`Path` surface (§7.3) outweighs brevity; Go's `MkdirTemp` has no local naming precedent to anchor to ("Mkdir" appears nowhere in the stdlib). Declined: `CreateTempDirectory` (reads as creating the temp directory, which `Path.GetTempPath` already locates — the .NET name's "Subdirectory" states the actual contract: a fresh directory under the temp root).
 
 With these, this proposal carries no open design question; the remaining path is the ordinary acceptance/graduation workflow.
 

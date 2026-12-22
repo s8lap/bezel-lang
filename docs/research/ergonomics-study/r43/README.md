@@ -9,7 +9,7 @@
 | | finals | drafts | repros |
 |---|---|---|---|
 | r42 | 62/63 | 79/138 | 24/42 |
-| **r43** | **62/63** | **93/138** | **38/42** |
+| r43 | 62/63 | 93/138 | 38/42 |
 
 No item regressed. t40 is still half done, because its mutex half cannot be written (`Locked<T>`, #1721). Four repros still fail:
 
@@ -24,28 +24,28 @@ No item regressed. t40 is still half done, because its mutex half cannot be writ
 
 | r43_status | first-study rows (63) | r42 new rows (40) | total |
 |---|---|---|---|
-| resolved | 8 | 15 | **23** |
-| still | 25 | 10 | **35** |
-| changed | 0 | 2 | **2** |
-| n/a (language rule or user error, re-confirmed at v0.361) | 29 | 12 | **41** |
-| known-gap (reflection, #3819) | 1 | 1 | **2** |
+| resolved | 8 | 15 | 23 |
+| still | 25 | 10 | 35 |
+| changed | 0 | 2 | 2 |
+| n/a (language rule or user error, re-confirmed at v0.361) | 29 | 12 | 41 |
+| known-gap (reflection, #3819) | 1 | 1 | 2 |
 
 **Resolved on r43.** All 23 were fixed in the compiler. None needed a document change.
 
-- **Stdlib items that are now implemented:**
+- Stdlib items that are now implemented:
   - `Counter<K>`: F005, F036 and N036.
   - The `Json` facade: F054.
   - A stored `GroupBy` result: F011.
   - `string.IsEmpty`: N002.
   - `IFailure` as a marker: N001 and N008.
-- **Inference residuals:**
+- Inference residuals:
   - B1/NB16: F003 and F004.
   - B3/NB17: F012 and F031.
-- **Generic code:** NB6, NB7, NB9 and NB10 (N017, N018, N022 and N023), and NB15 (N040).
-- **Ownership:** collection-literal locals (#8498, still open): N015.
-- **Serialization:** an array of choices now deserializes: N016.
-- **Exceptions:** `Exception.ToString()` now includes the message: N006.
-- **Concurrency:**
+- Generic code: NB6, NB7, NB9 and NB10 (N017, N018, N022 and N023), and NB15 (N040).
+- Ownership: collection-literal locals (#8498, still open): N015.
+- Serialization: an array of choices now deserializes: N016.
+- Exceptions: `Exception.ToString()` now includes the message: N006.
+- Concurrency:
   - The bounded channel (N026): 25/25 runs correct at capacity 1, and 25/25 at capacity 4, where the sum is 165.
   - The `AcquireAsync` stall (N028): 25/25.
   - The scoped-handler over-release (N031): 25/25.
@@ -63,28 +63,28 @@ r43 implements all of them. Remove the markers through the spec-change process.
 
 | Theme | Rows | Open issue |
 |---|---|---|
-| **Narrowed local typed nullable in an `if`-expression or `case` arm (B8).** The error is reported at the later use. | F017, F018, N035 | #6698 |
-| **`Select` with an interpolated projection rejected as a leak (B17)** | F071, F082 | #7170, #7215 |
-| **`IFailure` arm binding typed `IFailure`, so `f.Message` is rejected** | N004, N024 (changed) | #8415 |
-| **Spurious `internal:` short-circuit warning in a generic body** | N020 | #9051 |
-| **A missing file reads as empty (no `FileNotFoundException`)** | N003 | #7057 |
-| **Trust report silent on a primary-constructor parameter stored by a field initializer** | N032 | #7467 |
-| **`Locked<T>` not implemented, and its cascade** | F094, F095 | #1721 |
-| **Diagnostic cascades and misplaced errors.** These are: nested `case` (215 lines); unknown `"""` literal (17 lines); `out` as a name (5 to 8 lines); t28's 8 conversion errors before the call-bounded cause; t09's typeof plus `Equals` errors; the JSON end-of-object run-time messages; and `return` as an arm body, where the error is reported at the following `end` line. | F027, F060, F066, F077, F085, N011, N039 | #9957, #9959, #9956, #9955, #9953, #9954, #9958 |
-| **Query surface: no `MaxBy`/`MinBy`** | F024, F068 | #1457 (proposal 0026) |
-| **Text stdlib** | | |
+| Narrowed local typed nullable in an `if`-expression or `case` arm (B8). The error is reported at the later use. | F017, F018, N035 | #6698 |
+| `Select` with an interpolated projection rejected as a leak (B17) | F071, F082 | #7170, #7215 |
+| `IFailure` arm binding typed `IFailure`, so `f.Message` is rejected | N004, N024 (changed) | #8415 |
+| Spurious `internal:` short-circuit warning in a generic body | N020 | #9051 |
+| A missing file reads as empty (no `FileNotFoundException`) | N003 | #7057 |
+| Trust report silent on a primary-constructor parameter stored by a field initializer | N032 | #7467 |
+| `Locked<T>` not implemented, and its cascade | F094, F095 | #1721 |
+| Diagnostic cascades and misplaced errors. These are: nested `case` (215 lines); unknown `"""` literal (17 lines); `out` as a name (5 to 8 lines); t28's 8 conversion errors before the call-bounded cause; t09's typeof plus `Equals` errors; the JSON end-of-object run-time messages; and `return` as an arm body, where the error is reported at the following `end` line. | F027, F060, F066, F077, F085, N011, N039 | #9957, #9959, #9956, #9955, #9953, #9954, #9958 |
+| Query surface: no `MaxBy`/`MinBy` | F024, F068 | #1457 (proposal 0026) |
+| Text stdlib | | |
 | — no regex | F006, N037 | #1449 (proposal 0020) |
 | — no whitespace split | F001 | #9960 |
 | — no CSV reader | F016 | #9961 |
-| **Serialization shape** | | |
+| Serialization shape | | |
 | — `JsonOptions` is five positional components with no defaults | F057, N012 | #9962 |
 | — no naming policy | F061, N013 | #9963 |
 | — no end-of-object probe in `IDeserializer` | F059 | #9964 |
 | — no default for `serialized optional` | N014 | #9965 |
-| **IO and dates** | | |
+| IO and dates | | |
 | — no file-size API | F051 | none (proposal 0071 not in stdlib) |
 | — `DateOnly` has no arithmetic | F091 | #9966 |
-| **Design gaps, by design today** | | |
+| Design gaps, by design today | | |
 | — no tuples | F034, F070 | none (DECLINED.md: deferred, D-0002) |
 | — no choice case-name string | F025 | #9967 |
 | — no single-lookup upsert | F039 | #9968 |
@@ -120,8 +120,8 @@ Known gaps, not probed further: reflection (F029 `typeof(E).EnumValues`, N005 `G
 
 ## Method
 
-- **Where the runner decides a row, its result is used.** These are the B/NB repro verdicts and the per-draft results. For a compile-time row, each study draft was also compiled with both compilers, and the diagnostics were diffed with the paths stripped. In every row marked `still`, the diagnostic is identical to r42's.
-- **Where it does not decide a row, a minimal probe was written.** These are `Counter`, `Json`, the stored `GroupBy`, `MaxBy`, `Split()`, NB11 at capacity 4, and the trust report on n17. The concurrency repros were looped 25 times.
-- **Scratch** is in `/var/tmp/bezel-scratch/r43/frictions/`.
-- **Spec check.** Each `n/a` row's rule was checked in spec, stdlib or Appendix B at v0.361. The v0.360 and v0.361 changelog entries change none of these rules.
-- **Issue numbers** come from the GitHub REST search and issue endpoints.
+- Where the runner decides a row, its result is used. These are the B/NB repro verdicts and the per-draft results. For a compile-time row, each study draft was also compiled with both compilers, and the diagnostics were diffed with the paths stripped. In every row marked `still`, the diagnostic is identical to r42's.
+- Where it does not decide a row, a minimal probe was written. These are `Counter`, `Json`, the stored `GroupBy`, `MaxBy`, `Split()`, NB11 at capacity 4, and the trust report on n17. The concurrency repros were looped 25 times.
+- Scratch is in `/var/tmp/bezel-scratch/r43/frictions/`.
+- Spec check. Each `n/a` row's rule was checked in spec, stdlib or Appendix B at v0.361. The v0.360 and v0.361 changelog entries change none of these rules.
+- Issue numbers come from the GitHub REST search and issue endpoints.

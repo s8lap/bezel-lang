@@ -1,96 +1,96 @@
 # Pin map — spec v0.344
 
-Build-free join of the spec's §28 / §30.5 blocks, their kernel derivation tags, the rule corpus, the latest matrix runs and the gtest/lit sources. Numbers are counts of *things that would notice* if the clause or block changed meaning; "direct" means the case's own `rule:` quote holds verbatim inside a block that derives from the clause, "by section" means the case merely cites the section.
+Build-free join of the spec's §28 / §30.5 blocks, their kernel derivation tags, the rule corpus, the latest matrix runs and the gtest/lit sources. Numbers are counts of things that would notice if the clause or block changed meaning; "direct" means the case's own `rule:` quote holds verbatim inside a block that derives from the clause, "by section" means the case merely cites the section.
 
-- Blocks parsed in §28 and §30.5: **113** (56 carry a `derives:`/`axiom` tag)
-- Kernel clauses and axioms indexed: **80**
-- Rule-corpus cases in §28/§30.5: **435** of 3343; matrix cells+routes (latest runs): **464**; test sources scanned: 6323
+- Blocks parsed in §28 and §30.5: 113 (56 carry a `derives:`/`axiom` tag)
+- Kernel clauses and axioms indexed: 80
+- Rule-corpus cases in §28/§30.5: 435 of 3343; matrix cells+routes (latest runs): 464; test sources scanned: 6323
 - Quote drift, §28/§30.5 cases: 193 of 435 `rule:` quotes hold verbatim (242 paraphrase, 0 too short to test). Whole corpus: 1099 of 3336.
 
 ## A. Kernel clauses and axioms: what pins each
 
 | clause | tagged blocks | mentioning blocks | corpus direct (banked fail) | corpus by section | matrix cells (open) |
 |---|---|---|---|---|---|
-| **A1** | A1 | Retired. The prior axiom and its decision record are  | 0 | 2 | 0 (0) | 0 | 0 (0) |
-| **A2** | A2 | Retired. The prior axiom and its decision record are  | 0 | 1 | 0 (0) | 0 | 0 (0) |
-| **A3** | A3 | The two-container async design: Task<T> (class T) = s | 2 | 3 | 5 (0) | 14 | 2 (0) |
-| **A4** | A4 | Accessor read faces are lend-only: property and index | 2 | 4 | 3 (0) | 191 | 0 (0) |
-| **A5** | A5 | using var is a scope pin: non-reassignable, never mov | 5 | 6 | 9 (0) | 191 | 12 (0) |
-| **A6** | A6 | A Task-family value -- Task, Task<T>, OwningTask<T>,  | 2 | 3 | 0 (0) | 14 | 4 (0) |
-| **A7** | A7 | The transfer marker is not admitted in ??-operand or  | 4 | 5 | 8 (0) | 192 | 1 (0) |
-| **A8** | A8 | Retired. The prior axiom and its decision record are  | 0 | 2 | 0 (0) | 0 | 0 (0) |
-| **A9** | A9 | The two collection families: borrowing by default, ow | 2 | 3 | 24 (0) | 13 | 0 (0) |
-| **A10** | A10 | Stdlib certification grants: CancellationToken's sou | 4 | 5 | 11 (1) | 194 | 1 (0) |
-| **A11** | A11 | The §28.14 bounding-object resolution forms (1-5) an | 4 | 6 | 2 (0) | 184 | 0 (0) |
-| **A12** | A12 | Pattern A chaining's disposal-timing dispensation fo | 2 | 3 | 5 (0) | 14 | 4 (0) |
-| **A13** | A13 | Retired. The prior axiom and its decision record are | 0 | 1 | 0 (0) | 0 | 0 (0) |
-| **A14** | A14 | No owned generic type arguments; owning semantics li | 1 | 2 | 5 (0) | 17 | 1 (0) |
-| **A15** | A15 | The self-returning enumerator: a class implementing  | 3 | 5 | 0 (0) | 156 | 4 (0) |
-| **K1** Value classification | 7 | 22 | 12 (0) | 200 | 7 (1) |
-| **K1.1** 1. owned -- the holder carries the disposal obligation: disp | 0 | 0 | 0 (0) | 0 | 1 (0) |
-| **K1.2** 2. borrowed -- no obligation; validity is bounded by the bor | 0 | 0 | 0 (0) | 0 | 0 (0) |
-| **K1.3** 3. moved-from -- the obligation has transferred out; the bin | 0 | 0 | 1 (0) | 0 | 0 (0) |
-| **K1.4** 4. maybe-consumed -- the K7 join of owned with moved-from or | 0 | 0 | 0 (0) | 0 | 0 (0) |
-| **K1.5** 5. Atoms. Fresh productions are owned: new, reference-typed  | 1 | 6 | 3 (0) | 35 | 1 (0) |
-| **K1.6** 6. The runtime-managed exemption; the trivial-dispose ceremo | 5 | 12 | 14 (0) | 184 | 20 (0) |
-| **K1.7** 7. One holder. An obligation has exactly one holder at a tim | 5 | 6 | 10 (0) | 206 | 0 (0) |
-| **K2** The source algebra | 4 | 13 | 2 (0) | 187 | 9 (0) |
-| **K2.1** 1. Weakest source bounds. A borrow is valid only where every | 2 | 7 | 5 (0) | 170 | 1 (0) |
-| **K2.2** 2. Union under composition. Joins, ?? and arm meets, transit | 3 | 7 | 9 (1) | 147 | 0 (0) |
-| **K2.3** 3. Escape must be bounded. A borrow may not reach a holder - | 7 | 13 | 46 (3) | 215 | 5 (0) |
-| **K2.4** 4. Signature-level re-establishment. A callee's declared sig | 13 | 20 | 51 (3) | 135 | 2 (0) |
-| **K3** Discharge and consumption | 2 | 5 | 3 (0) | 46 | 1 (0) |
-| **K3.1** store into an owned field or owning-collection slot, includi | 0 | 7 | 0 (0) | 0 | 11 (0) |
-| **K3.2** return under an owned return type, or under an unmarked mint | 1 | 6 | 4 (0) | 152 | 10 (0) |
-| **K3.3** an owned argument (§22.3) | move x at the call site | moved- | 0 | 3 | 0 (0) | 0 | 4 (0) |
-| **K3.4** a marked binding or assignment transfer -- var y := move x;, | 1 | 10 | 0 (0) | 14 | 3 (0) |
-| **K3.5** the operand of a Pattern B await (§30.5) | none -- the keywo | 1 | 3 | 3 (0) | 16 | 7 (0) |
-| **K3.6** the owned parameter-or-plain-local source of a Pattern A cha | 0 | 4 | 0 (0) | 0 | 0 (0) |
-| **K3.7** the operand of yield return in an owning iterator (§29.2) |  | 0 | 3 | 0 (0) | 0 | 4 (0) |
-| **K3.8** the operand of throw (§31.1) | none -- the keyword announces | 0 | 2 | 0 (0) | 0 | 6 (0) |
-| **K3.9** explicit disposal of an owned binding -- the marker-free dis | 1 | 8 | 3 (0) | 35 | 11 (0) |
-| **K3.11** reassignment of an owned location -- a consume of the displa | 4 | 11 | 5 (0) | 162 | 10 (1) |
-| **K3.12** for move-only values (§15.3), any store into an owning locat | 0 | 6 | 0 (0) | 0 | 6 (0) |
-| **K3.13** 13. Marker economy. A consume is spelled by the transfer mar | 0 | 11 | 0 (0) | 0 | 5 (0) |
-| **K3.14** 14. Affinity. An owned value that reaches its scope's end un | 1 | 8 | 0 (0) | 156 | 4 (0) |
-| **K3.15** 15. Edge parity. The exception edge performs the same implic | 3 | 6 | 5 (0) | 151 | 19 (0) |
-| **K4** Kills, site-announcement, and the backstop posture | 0 | 3 | 0 (0) | 0 | 0 (0) |
-| **K4.1** 1. The backstop. Disposal is idempotent and flag-setting; in | 2 | 16 | 3 (0) | 191 | 33 (1) |
-| **K4.2** 2. Site-announced kills. A kill that is both keyword-visible | 2 | 9 | 4 (0) | 27 | 10 (0) |
-| **K4.3** 3. Recorded trust, or nothing. Where an admission's temporal | 4 | 12 | 31 (2) | 219 | 28 (0) |
-| **K5** The freeze | 0 | 10 | 0 (0) | 0 | 21 (0) |
-| **K5.1** 1. the family-1 transfers and owning-iterator yield return ( | 0 | 1 | 0 (0) | 0 | 3 (0) |
-| **K5.2** 2. drop-on-overwrite of a binding (row K3.11) is frozen alth | 0 | 3 | 0 (0) | 0 | 2 (0) |
-| **K5.3** 3. the K4.2 site-announced kills (rows K3.5, K3.8, K3.9) are | 1 | 4 | 0 (0) | 156 | 4 (0) |
-| **K5.4** 4. a Pattern A chaining return await x (row K3.6) is unfroze | 0 | 2 | 0 (0) | 0 | 0 (0) |
-| **K5.5** 5. the freeze is body-local by construction -- the clause bo | 2 | 4 | 5 (0) | 151 | 13 (0) |
-| **K5.6** 6. fields and collection slots are not frozen -- the clause  | 0 | 7 | 0 (0) | 0 | 21 (0) |
-| **K5.7** 7. a §28.14 storage admission freezes the admitted captures  | 2 | 5 | 2 (0) | 28 | 3 (0) |
-| **K5.8** 8. a §30.12 guard's site-announced kills are frozen while bo | 0 | 2 | 0 (0) | 0 | 0 (0) |
-| **K6** Frames are values | 2 | 8 | 2 (0) | 173 | 4 (0) |
-| **K6.1** 1. The bound. Carried sources must outlive the frame's bound | 1 | 4 | 0 (0) | 30 | 8 (0) |
-| **K6.2** 2. Announcement by declared type. Frame-carrying classificat | 5 | 9 | 3 (0) | 183 | 0 (0) |
-| **K6.3** 3. Containers: calls mint, storage lends. A call whose decla | 6 | 8 | 9 (0) | 177 | 5 (0) |
-| **K6.4** 4. Frames versus the freeze. Frame-held borrows live in the  | 0 | 1 | 0 (0) | 0 | 8 (0) |
-| **K6.5** 5. Interaction with K8. A frame sourced by an unbound tempor | 0 | 1 | 0 (0) | 0 | 1 (0) |
-| **K7** The join rule | 0 | 5 | 0 (0) | 0 | 7 (0) |
-| **K7.1** 1. owned ⊓ owned = owned, obligation carried forward (for ex | 0 | 3 | 0 (0) | 0 | 1 (0) |
-| **K7.2** 2. borrowed ⊓ borrowed = borrowed, carrying the union of the | 0 | 1 | 0 (0) | 0 | 1 (0) |
-| **K7.3** 3. owned ⊓ borrowed = rejected -- no single state is correct | 0 | 3 | 0 (0) | 0 | 1 (0) |
-| **K7.4** 4. owned ⊓ moved-from and owned ⊓ explicitly-disposed = mayb | 1 | 6 | 1 (0) | 11 | 10 (0) |
-| **K7.5** 5. null-literal and bottom-typed (throw) arms absorb to the  | 0 | 2 | 0 (0) | 0 | 3 (0) |
-| **K8** The full-expression boundary | 1 | 10 | 0 (0) | 156 | 6 (0) |
-| **K8.1** 1. Unbound owned temporaries are disposed at their full expr | 1 | 3 | 22 (2) | 134 | 13 (0) |
-| **K8.2** 2. Conditions and guards are per-evaluation boundaries: temp | 0 | 1 | 0 (0) | 0 | 2 (0) |
-| **K8.3** 3. A case scrutinee's boundary is the whole construct -- pat | 0 | 2 | 0 (0) | 0 | 8 (0) |
-| **K8.4** 4. A temporary is an admissible borrow source only within it | 0 | 5 | 0 (0) | 0 | 6 (0) |
-| **K8.5** 5. A binding atom (§17.15) is the boundary for its own bindi | 0 | 3 | 0 (0) | 0 | 4 (0) |
-| **K9** Fields are object state, not scope state | 0 | 3 | 0 (0) | 0 | 13 (0) |
-| **K9.1** 1. every plain read of an owned field lends (K1.5); the only | 1 | 3 | 3 (0) | 35 | 7 (0) |
-| **K9.2** 2. an owned location never holds a hole: a non-nullable owne | 0 | 5 | 0 (0) | 0 | 20 (2) |
-| **K9.3** 3. a constructor's move is governed by definite assignment b | 0 | 2 | 0 (0) | 0 | 7 (1) |
-| **K9.4** 4. static owned storage -- a static owned field, and the slo | 0 | 4 | 0 (0) | 0 | 16 (0) |
-| **K9.5** 5. drop-on-overwrite (K3.11) is RHS-first, so a throwing RHS | 0 | 3 | 0 (0) | 0 | 9 (1) |
+| A1 | A1 | Retired. The prior axiom and its decision record are  | 0 | 2 | 0 (0) | 0 | 0 (0) |
+| A2 | A2 | Retired. The prior axiom and its decision record are  | 0 | 1 | 0 (0) | 0 | 0 (0) |
+| A3 | A3 | The two-container async design: Task<T> (class T) = s | 2 | 3 | 5 (0) | 14 | 2 (0) |
+| A4 | A4 | Accessor read faces are lend-only: property and index | 2 | 4 | 3 (0) | 191 | 0 (0) |
+| A5 | A5 | using var is a scope pin: non-reassignable, never mov | 5 | 6 | 9 (0) | 191 | 12 (0) |
+| A6 | A6 | A Task-family value -- Task, Task<T>, OwningTask<T>,  | 2 | 3 | 0 (0) | 14 | 4 (0) |
+| A7 | A7 | The transfer marker is not admitted in ??-operand or  | 4 | 5 | 8 (0) | 192 | 1 (0) |
+| A8 | A8 | Retired. The prior axiom and its decision record are  | 0 | 2 | 0 (0) | 0 | 0 (0) |
+| A9 | A9 | The two collection families: borrowing by default, ow | 2 | 3 | 24 (0) | 13 | 0 (0) |
+| A10 | A10 | Stdlib certification grants: CancellationToken's sou | 4 | 5 | 11 (1) | 194 | 1 (0) |
+| A11 | A11 | The §28.14 bounding-object resolution forms (1-5) an | 4 | 6 | 2 (0) | 184 | 0 (0) |
+| A12 | A12 | Pattern A chaining's disposal-timing dispensation fo | 2 | 3 | 5 (0) | 14 | 4 (0) |
+| A13 | A13 | Retired. The prior axiom and its decision record are | 0 | 1 | 0 (0) | 0 | 0 (0) |
+| A14 | A14 | No owned generic type arguments; owning semantics li | 1 | 2 | 5 (0) | 17 | 1 (0) |
+| A15 | A15 | The self-returning enumerator: a class implementing  | 3 | 5 | 0 (0) | 156 | 4 (0) |
+| K1 Value classification | 7 | 22 | 12 (0) | 200 | 7 (1) |
+| K1.1 1. owned -- the holder carries the disposal obligation: disp | 0 | 0 | 0 (0) | 0 | 1 (0) |
+| K1.2 2. borrowed -- no obligation; validity is bounded by the bor | 0 | 0 | 0 (0) | 0 | 0 (0) |
+| K1.3 3. moved-from -- the obligation has transferred out; the bin | 0 | 0 | 1 (0) | 0 | 0 (0) |
+| K1.4 4. maybe-consumed -- the K7 join of owned with moved-from or | 0 | 0 | 0 (0) | 0 | 0 (0) |
+| K1.5 5. Atoms. Fresh productions are owned: new, reference-typed  | 1 | 6 | 3 (0) | 35 | 1 (0) |
+| K1.6 6. The runtime-managed exemption; the trivial-dispose ceremo | 5 | 12 | 14 (0) | 184 | 20 (0) |
+| K1.7 7. One holder. An obligation has exactly one holder at a tim | 5 | 6 | 10 (0) | 206 | 0 (0) |
+| K2 The source algebra | 4 | 13 | 2 (0) | 187 | 9 (0) |
+| K2.1 1. Weakest source bounds. A borrow is valid only where every | 2 | 7 | 5 (0) | 170 | 1 (0) |
+| K2.2 2. Union under composition. Joins, ?? and arm meets, transit | 3 | 7 | 9 (1) | 147 | 0 (0) |
+| K2.3 3. Escape must be bounded. A borrow may not reach a holder - | 7 | 13 | 46 (3) | 215 | 5 (0) |
+| K2.4 4. Signature-level re-establishment. A callee's declared sig | 13 | 20 | 51 (3) | 135 | 2 (0) |
+| K3 Discharge and consumption | 2 | 5 | 3 (0) | 46 | 1 (0) |
+| K3.1 store into an owned field or owning-collection slot, includi | 0 | 7 | 0 (0) | 0 | 11 (0) |
+| K3.2 return under an owned return type, or under an unmarked mint | 1 | 6 | 4 (0) | 152 | 10 (0) |
+| K3.3 an owned argument (§22.3) | move x at the call site | moved- | 0 | 3 | 0 (0) | 0 | 4 (0) |
+| K3.4 a marked binding or assignment transfer -- var y := move x;, | 1 | 10 | 0 (0) | 14 | 3 (0) |
+| K3.5 the operand of a Pattern B await (§30.5) | none -- the keywo | 1 | 3 | 3 (0) | 16 | 7 (0) |
+| K3.6 the owned parameter-or-plain-local source of a Pattern A cha | 0 | 4 | 0 (0) | 0 | 0 (0) |
+| K3.7 the operand of yield return in an owning iterator (§29.2) |  | 0 | 3 | 0 (0) | 0 | 4 (0) |
+| K3.8 the operand of throw (§31.1) | none -- the keyword announces | 0 | 2 | 0 (0) | 0 | 6 (0) |
+| K3.9 explicit disposal of an owned binding -- the marker-free dis | 1 | 8 | 3 (0) | 35 | 11 (0) |
+| K3.11 reassignment of an owned location -- a consume of the displa | 4 | 11 | 5 (0) | 162 | 10 (1) |
+| K3.12 for move-only values (§15.3), any store into an owning locat | 0 | 6 | 0 (0) | 0 | 6 (0) |
+| K3.13 13. Marker economy. A consume is spelled by the transfer mar | 0 | 11 | 0 (0) | 0 | 5 (0) |
+| K3.14 14. Affinity. An owned value that reaches its scope's end un | 1 | 8 | 0 (0) | 156 | 4 (0) |
+| K3.15 15. Edge parity. The exception edge performs the same implic | 3 | 6 | 5 (0) | 151 | 19 (0) |
+| K4 Kills, site-announcement, and the backstop posture | 0 | 3 | 0 (0) | 0 | 0 (0) |
+| K4.1 1. The backstop. Disposal is idempotent and flag-setting; in | 2 | 16 | 3 (0) | 191 | 33 (1) |
+| K4.2 2. Site-announced kills. A kill that is both keyword-visible | 2 | 9 | 4 (0) | 27 | 10 (0) |
+| K4.3 3. Recorded trust, or nothing. Where an admission's temporal | 4 | 12 | 31 (2) | 219 | 28 (0) |
+| K5 The freeze | 0 | 10 | 0 (0) | 0 | 21 (0) |
+| K5.1 1. the family-1 transfers and owning-iterator yield return ( | 0 | 1 | 0 (0) | 0 | 3 (0) |
+| K5.2 2. drop-on-overwrite of a binding (row K3.11) is frozen alth | 0 | 3 | 0 (0) | 0 | 2 (0) |
+| K5.3 3. the K4.2 site-announced kills (rows K3.5, K3.8, K3.9) are | 1 | 4 | 0 (0) | 156 | 4 (0) |
+| K5.4 4. a Pattern A chaining return await x (row K3.6) is unfroze | 0 | 2 | 0 (0) | 0 | 0 (0) |
+| K5.5 5. the freeze is body-local by construction -- the clause bo | 2 | 4 | 5 (0) | 151 | 13 (0) |
+| K5.6 6. fields and collection slots are not frozen -- the clause  | 0 | 7 | 0 (0) | 0 | 21 (0) |
+| K5.7 7. a §28.14 storage admission freezes the admitted captures  | 2 | 5 | 2 (0) | 28 | 3 (0) |
+| K5.8 8. a §30.12 guard's site-announced kills are frozen while bo | 0 | 2 | 0 (0) | 0 | 0 (0) |
+| K6 Frames are values | 2 | 8 | 2 (0) | 173 | 4 (0) |
+| K6.1 1. The bound. Carried sources must outlive the frame's bound | 1 | 4 | 0 (0) | 30 | 8 (0) |
+| K6.2 2. Announcement by declared type. Frame-carrying classificat | 5 | 9 | 3 (0) | 183 | 0 (0) |
+| K6.3 3. Containers: calls mint, storage lends. A call whose decla | 6 | 8 | 9 (0) | 177 | 5 (0) |
+| K6.4 4. Frames versus the freeze. Frame-held borrows live in the  | 0 | 1 | 0 (0) | 0 | 8 (0) |
+| K6.5 5. Interaction with K8. A frame sourced by an unbound tempor | 0 | 1 | 0 (0) | 0 | 1 (0) |
+| K7 The join rule | 0 | 5 | 0 (0) | 0 | 7 (0) |
+| K7.1 1. owned ⊓ owned = owned, obligation carried forward (for ex | 0 | 3 | 0 (0) | 0 | 1 (0) |
+| K7.2 2. borrowed ⊓ borrowed = borrowed, carrying the union of the | 0 | 1 | 0 (0) | 0 | 1 (0) |
+| K7.3 3. owned ⊓ borrowed = rejected -- no single state is correct | 0 | 3 | 0 (0) | 0 | 1 (0) |
+| K7.4 4. owned ⊓ moved-from and owned ⊓ explicitly-disposed = mayb | 1 | 6 | 1 (0) | 11 | 10 (0) |
+| K7.5 5. null-literal and bottom-typed (throw) arms absorb to the  | 0 | 2 | 0 (0) | 0 | 3 (0) |
+| K8 The full-expression boundary | 1 | 10 | 0 (0) | 156 | 6 (0) |
+| K8.1 1. Unbound owned temporaries are disposed at their full expr | 1 | 3 | 22 (2) | 134 | 13 (0) |
+| K8.2 2. Conditions and guards are per-evaluation boundaries: temp | 0 | 1 | 0 (0) | 0 | 2 (0) |
+| K8.3 3. A case scrutinee's boundary is the whole construct -- pat | 0 | 2 | 0 (0) | 0 | 8 (0) |
+| K8.4 4. A temporary is an admissible borrow source only within it | 0 | 5 | 0 (0) | 0 | 6 (0) |
+| K8.5 5. A binding atom (§17.15) is the boundary for its own bindi | 0 | 3 | 0 (0) | 0 | 4 (0) |
+| K9 Fields are object state, not scope state | 0 | 3 | 0 (0) | 0 | 13 (0) |
+| K9.1 1. every plain read of an owned field lends (K1.5); the only | 1 | 3 | 3 (0) | 35 | 7 (0) |
+| K9.2 2. an owned location never holds a hole: a non-nullable owne | 0 | 5 | 0 (0) | 0 | 20 (2) |
+| K9.3 3. a constructor's move is governed by definite assignment b | 0 | 2 | 0 (0) | 0 | 7 (1) |
+| K9.4 4. static owned storage -- a static owned field, and the slo | 0 | 4 | 0 (0) | 0 | 16 (0) |
+| K9.5 5. drop-on-overwrite (K3.11) is RHS-first, so a throwing RHS | 0 | 3 | 0 (0) | 0 | 9 (1) |
 
 **Clauses with no direct corpus case and no matrix cell:** A1, A2, A8, A13, K1.2, K1.4, K3.6, K4, K5.4, K5.8
 

@@ -4,12 +4,12 @@
 |---|---|
 | **Status** | graduated-v0.362 — graduated v0.362 (2026-12-17); accepted 2026-11-26 (owner: all recommended answers); critiqued (pc-0216, SOUND-WITH-FIXES), revised; §6.1–§6.10 landed as written, §6.11 applied to Guide 01 §3's rewritten (2026-12-08) wording; §6.5's sentence and §6.7(b)'s clause carried over by proposal 0212's stage 3 (0212 §8.15); landed with the v0.362 changelog entry |
 | **Tracking issue** | [#9219](https://github.com/s8lap/bezel-lang/issues/9219) (found while fixing [#9206](https://github.com/s8lap/bezel-lang/issues/9206)) |
-| **Target documents** | **spec** — §28.3.1 K1.6 (one sentence) and K4.1 (one sentence), §28.2 (one clause), §28.3.4 (the runtime-managed producers row, one clause), §28.3.8 field-store bullet clause 3 (one sentence), §28.9 (the boxes bullet, one clause; a new paragraph *Held while referenced*), §28.11 (one paragraph after the operations table; one clause in *Storing a borrow*), §30.14 (two words in an implementation note). **rationale** — §4 (one paragraph). **Guide 01** — §3 (one sentence). **stdlib, code-generation reference, Appendix C** — no edit (§6.9). No grammar change, no new name. |
-| **Written against** | spec, stdlib, rationale and guides **v0.361** (`origin/main` `cdd2022c7`). Every *old* string in §6 was re-verified there (MEASURED, `grep -c -F`: each occurs exactly once). `src/` and test anchors were read at `bd12fe038` and re-checked at `cdd2022c7`. |
+| **Target documents** | spec — §28.3.1 K1.6 (one sentence) and K4.1 (one sentence), §28.2 (one clause), §28.3.4 (the runtime-managed producers row, one clause), §28.3.8 field-store bullet clause 3 (one sentence), §28.9 (the boxes bullet, one clause; a new paragraph Held while referenced), §28.11 (one paragraph after the operations table; one clause in *Storing a borrow*), §30.14 (two words in an implementation note). rationale — §4 (one paragraph). Guide 01 — §3 (one sentence). stdlib, code-generation reference, Appendix C — no edit (§6.9). No grammar change, no new name. |
+| **Written against** | spec, stdlib, rationale and guides v0.361 (`origin/main` `cdd2022c7`). Every old string in §6 was re-verified there (MEASURED, `grep -c -F`: each occurs exactly once). `src/` and test anchors were read at `bd12fe038` and re-checked at `cdd2022c7`. |
 | **Origin** | #9219, a `spec-question` filed by lane `r43-m103-9206`. Triage classed it DESIGN. Its note on #8113 records that #8113's reasoning ("runtime-managed values have unbounded lifetime") is the argument for the issue's reading 1. |
 | **Change class** | Design change ([`spec-change-process.md`](spec-change-process.md) §2): it states a lifetime guarantee the text does not state at `Object` and interface locations, edits a kernel clause (K1.6), and commits every implementation to a run-time cost in unchecked builds. No recorded decline is reopened (§4). |
 
-*Conventions. An unprefixed § is a language-spec section at v0.361. Evidence labels: **MEASURED** (a probe run in this lane or by the critic, or a count re-runnable from the repository), **QUOTED** (repository text), **HYPOTHESIS** (a judgement). Probes ran on `bezelc` 0.0.0-8ccf7ff06 (2026-11-19), which predates both #9206 commits, linked with `--link=system` and run under valgrind. The lane's probes are in `/var/tmp/bezel-scratch/v361/p-0216/probes/`; the critic's are in `/var/tmp/bezel-scratch/v361/pc-0216/probes/`.*
+Conventions. An unprefixed § is a language-spec section at v0.361. Evidence labels: MEASURED (a probe run in this lane or by the critic, or a count re-runnable from the repository), QUOTED (repository text), HYPOTHESIS (a judgement). Probes ran on `bezelc` 0.0.0-8ccf7ff06 (2026-11-19), which predates both #9206 commits, linked with `--link=system` and run under valgrind. The lane's probes are in `/var/tmp/bezel-scratch/v361/p-0216/probes/`; the critic's are in `/var/tmp/bezel-scratch/v361/pc-0216/probes/`.
 
 ## 0. Summary
 
@@ -40,7 +40,7 @@ Declined: a released flag on boxes with a checked-mode fault (option B); narrowi
 - §28.3.8, field-store bullet, clause 3 (*The residual*): "with K4.1's backstop as the named safety net — live in the default build (a member access through the stored borrow after the source's disposal raises `DisposedAccessException`, §28.2) … Neither source is lifetime-extended: the temporary is disposed at its K8 boundary and the local at its scope's end, and a member access through the stored borrow after that point is the backstop's fault".
 - §28.11, *Storing a borrow*: "The residual is a K4.3-recorded trust clause: whether each admitted element's source actually outlives the collection's use of it is the programmer's obligation, with K4.1's backstop as the named safety net".
 - §28.11, the slot-policy table:
-  - An element type is "runtime-managed reference (`string`, function types, `Type`; … no *declared* element type is a boxed value type, §9.7, so an `Object` or interface element type is classified by the row below)". The row below is "class / interface type | borrows", and the borrow column's store cell reads "stores the borrow; the element's source must outlive the collection's use of it".
+  - An element type is "runtime-managed reference (`string`, function types, `Type`; … no declared element type is a boxed value type, §9.7, so an `Object` or interface element type is classified by the row below)". The row below is "class / interface type | borrows", and the borrow column's store cell reads "stores the borrow; the element's source must outlive the collection's use of it".
   - The copy-out cell says that "a runtime-managed reference the copy holds — a `DictionaryEntry<string, V>`'s `Key` — keeps §28.9's unbounded lifetime through every later mutation or disposal of the collection".
 - §28.3.4, the runtime-managed producers row: a boxing conversion is "Not applicable — the value is runtime-managed (K1.6): no classification, no obligation, no source, and a read of it is no borrow … A parameter, field, capture, getter or indexer result whose static type is `Object` or an interface is classified by its form — a borrow — whatever it holds at run time."
 - The kernel:
@@ -48,7 +48,7 @@ Declined: a released flag on boxes with a checked-mode fault (option B); narrowi
   - K4.1: "in checked disposal mode any later use through any alias faults deterministically as `DisposedAccessException` … This is the runtime backstop every trust admission names."
   - K4.3: "no new admission may be made without recording its clause or its backstop".
 - §28.9 says "the type's lifetime is managed by the runtime without user involvement. How the runtime manages their lifecycle (reference counting, region allocation, or other) is not part of this specification", and, of boxes, "so a boxed value is an immutable shared reference".
-- The two places where the holder rule is stated, both at runtime-managed **declared** types:
+- The two places where the holder rule is stated, both at runtime-managed declared types:
   - §9.7, of `string`, `Type` and function types: "runtime-managed values have unbounded lifetime by construction".
   - §26.7 (v0.361, #8113), of `this` in an extension over `string` or `Type`: storing it "is the store of a runtime-managed value … the stored value living as long as its holder (runtime-managed values have unbounded lifetime by construction, §9.7)". The v0.361 changelog adds: "The issue's use-after-free is a codegen obligation".
 - §8.7: boxed values have no `Dispose()`. §15.1.1, of an owning inline array's interface slot: "a released box behind such a binding has no flag of its own, and the array's state is the flag". §8.6: "releasing the last reference to the box during the call does not end the borrow".
@@ -86,7 +86,7 @@ end Program;
 Each iteration, against the text:
 
 1. `var r := new Rx();` is a record value with no classification (K1.6).
-2. `var ih: IHx := r;` boxes (§8.6). The producers row makes the initializer runtime-managed and `ih` **unclassified** (K1): "no obligation, no source", and "a read of it is no borrow".
+2. `var ih: IHx := r;` boxes (§8.6). The producers row makes the initializer runtime-managed and `ih` unclassified (K1): "no obligation, no source", and "a read of it is no borrow".
 3. The lambda captures `a`, a local declared before the loop. Its scope encloses `f`'s, so the closure bullet admits `f`.
 4. `f(ih)`: the argument is a read of an unclassified local, so it contributes no source to the invocation.
 5. In the lambda, `x` is a plain interface-typed parameter, "classified by its form — a borrow". `a.Add(x)` stores a parameter-sourced borrow into a borrow slot. §28.11's store rule clause 1 admits it, and the residual paragraph makes it a K4.3 trust admission whose safety net is K4.1.
@@ -133,11 +133,11 @@ The text leans one way:
 
 But it states the guarantee only at runtime-managed declared types (§26.7 v0.361: "the stored value living as long as its holder"; §28.11's copy-out cell), never at an `Object` or interface location. Three choices remain open, and each changes what the repro means:
 
-- **Option A** makes the repro print `200` / `1`. It requires every implementation to keep a runtime-managed occupant of a live `Object` or interface location, at a run-time cost in unchecked builds that no current sentence states (§28.9 leaves the mechanism "not part of this specification").
-- **Option B** makes the repro fault in checked mode. It needs a release point for a value K1.6 gives none.
-- **Option C** makes the repro undefined in both modes.
+- Option A makes the repro print `200` / `1`. It requires every implementation to keep a runtime-managed occupant of a live `Object` or interface location, at a run-time cost in unchecked builds that no current sentence states (§28.9 leaves the mechanism "not part of this specification").
+- Option B makes the repro fault in checked mode. It needs a release point for a value K1.6 gives none.
+- Option C makes the repro undefined in both modes.
 
-The choice edits a kernel clause and sets a cost model, so it is a design change (process §2). The v0.361 changelog lists #9219 under *Not ruled (owner decisions, each needing a proposal)*.
+The choice edits a kernel clause and sets a cost model, so it is a design change (process §2). The v0.361 changelog lists #9219 under Not ruled (owner decisions, each needing a proposal).
 
 ## 2. The options
 
@@ -145,7 +145,7 @@ Each option is traced through the repro (§1.2), the §1.3 shapes and the statem
 
 ### 2.1 Option A — a live location keeps the runtime-managed value it refers to (recommended)
 
-**Rule.** Whatever the mechanism, a runtime-managed value is not reclaimed while any **live** location refers to it, whatever that location's declared type. A location is live while its holder is:
+**Rule.** Whatever the mechanism, a runtime-managed value is not reclaimed while any live location refers to it, whatever that location's declared type. A location is live while its holder is:
 
 - a local in scope;
 - a parameter of a running activation;
@@ -178,11 +178,11 @@ MEASURED by the critic (`cyc.bzl`, `cyc2.bzl`): a box can reach itself. A functi
 
 **Implementation cost.** Read from `src/`, read-only; counts MEASURED by `git grep` at `cdd2022c7`.
 
-- **Class fields hold boxes only where the per-module pre-pass sees a box written into them.** The pre-pass is `collectBoxStorageFields`. Box-only fields retain unconditionally (#2500). Mixed fields test the occupant at run time (#8215/#8118, `emitObjectSlotBoxOp`, 14 call sites). Function values at `Object` fields are handled by #9061. Some fields take no hold today: a field written only from an `Object` or interface parameter, from a source of unknown type, or with an `Object`-typed initializer; an `owned` field; a field of an imported class. The pre-pass comment says these "keep the old (excluded, leaking) verdict". Their boxes survive only because the caller's `BoxEscapeWalker` treats the call as an escape and leaks the box. This covers the lane's `field.bzl` (`Keep(x: IHx) this.o := x`) and s17_4_0901's `s.saved`.
-- **Locals and arguments bound from such reads pin the box** (`box_borrow_pin_8444`; corpus s28_9_4609).
-- **The borrowing collections at an `Object` or interface element or key type take no hold** (this is the repro). The element-slot factory `elementPolicyFor` is one central function; 129 lines in `src/codegen` contain `elementPolicyFor(`. It needs a dynamic hold arm: the store retains a runtime-managed occupant, and every removing member releases it or hands it to its result (§6.7(a)). The runtime's free routines already take an element thunk for the owning family, and the discriminator needs a C-callable form for them.
-- **The escape walk becomes an optimization.** `BoxEscapeWalker` has 22 references and `boxReleaseEligible_` 27. Once every keeping location holds its own reference, the boxing local can release at its scope end, and the escape-means-leak path stops being a safety device. That retires #9206's leaks. This step is safe only after the previous three are complete (§9's ordering).
-- **Run-time cost, in every build:**
+- Class fields hold boxes only where the per-module pre-pass sees a box written into them. The pre-pass is `collectBoxStorageFields`. Box-only fields retain unconditionally (#2500). Mixed fields test the occupant at run time (#8215/#8118, `emitObjectSlotBoxOp`, 14 call sites). Function values at `Object` fields are handled by #9061. Some fields take no hold today: a field written only from an `Object` or interface parameter, from a source of unknown type, or with an `Object`-typed initializer; an `owned` field; a field of an imported class. The pre-pass comment says these "keep the old (excluded, leaking) verdict". Their boxes survive only because the caller's `BoxEscapeWalker` treats the call as an escape and leaks the box. This covers the lane's `field.bzl` (`Keep(x: IHx) this.o := x`) and s17_4_0901's `s.saved`.
+- Locals and arguments bound from such reads pin the box (`box_borrow_pin_8444`; corpus s28_9_4609).
+- The borrowing collections at an `Object` or interface element or key type take no hold (this is the repro). The element-slot factory `elementPolicyFor` is one central function; 129 lines in `src/codegen` contain `elementPolicyFor(`. It needs a dynamic hold arm: the store retains a runtime-managed occupant, and every removing member releases it or hands it to its result (§6.7(a)). The runtime's free routines already take an element thunk for the owning family, and the discriminator needs a C-callable form for them.
+- The escape walk becomes an optimization. `BoxEscapeWalker` has 22 references and `boxReleaseEligible_` 27. Once every keeping location holds its own reference, the boxing local can release at its scope end, and the escape-means-leak path stops being a safety device. That retires #9206's leaks. This step is safe only after the previous three are complete (§9's ordering).
+- Run-time cost, in every build:
   - one occupant test per store into and release of an `Object` or interface location whose producer is not statically known, which class instances at those locations pay too;
   - a conditional retain where a local or argument is bound from a read of such a field (the 8444 family);
   - for `Clear()` and `Dispose()` of a borrowing collection at an `Object` or interface element type, a per-element walk, unless a per-collection flag records that no runtime-managed occupant was ever stored.
@@ -193,9 +193,9 @@ Estimate: three implementation lanes — fields made universal, collections, the
 
 **Migration.** No verdict changes; the corpus already expects this (§8).
 
-- **The 9206 test file.** Its two `expectMemorySafe` rows, `spec_28_11_box_a_function_value_stores_in_a_collection_stays_alive` and `spec_28_3_8_box_a_function_value_stores_in_a_field_stays_alive`, run leak-lenient "while #9219 is open". They strengthen to `expectClean` with the implementation, and the comments that cite #9219 as open are rewritten.
-- **Four `src/` comments cite #9219 as open:** `LlvmBackend_Assign.cpp` near lines 22219 and 22243, and `LlvmBackend_Setup.cpp` near 54885 and 54912. They are rewritten with the implementation.
-- **The leak-floor rows** `set_object_element_4642`'s `tryadd_contains_box_residual_floor_spec_8_6` and `dict_object_bare_value_key_indexer_set_4640`'s `dict_object_bare_int_key_indexer_set_leak_floor_spec_8_6` pin representation residuals the guarantee does not address: a safety rule forbids no leak. They flip only if the implementation retires those residuals, and the fix lane re-points them then.
+- The 9206 test file. Its two `expectMemorySafe` rows, `spec_28_11_box_a_function_value_stores_in_a_collection_stays_alive` and `spec_28_3_8_box_a_function_value_stores_in_a_field_stays_alive`, run leak-lenient "while #9219 is open". They strengthen to `expectClean` with the implementation, and the comments that cite #9219 as open are rewritten.
+- Four `src/` comments cite #9219 as open: `LlvmBackend_Assign.cpp` near lines 22219 and 22243, and `LlvmBackend_Setup.cpp` near 54885 and 54912. They are rewritten with the implementation.
+- The leak-floor rows `set_object_element_4642`'s `tryadd_contains_box_residual_floor_spec_8_6` and `dict_object_bare_value_key_indexer_set_4640`'s `dict_object_bare_int_key_indexer_set_leak_floor_spec_8_6` pin representation residuals the guarantee does not address: a safety rule forbids no leak. They flip only if the implementation retires those residuals, and the fix lane re-points them then.
 
 ### 2.2 Option B — a checked-mode backstop for boxes (the issue's reading 3)
 
@@ -203,8 +203,8 @@ Estimate: three implementation lanes — fields made universal, collections, the
 
 **What it needs first.** A flag faults only after a *release*, so B must say when a box is released. The text gives a box "no classification, no obligation, no source" (§28.3.4), so B has to add a lifetime model. There are two candidates:
 
-- **B1:** only the location the boxing conversion initialized (plus an owned slot, per §15.1.1) keeps the box.
-- **B2:** every location keeps it except a borrow slot and a parameter.
+- B1: only the location the boxing conversion initialized (plus an owned slot, per §15.1.1) keeps the box.
+- B2: every location keeps it except a borrow slot and a parameter.
 
 **Repro.** Under B1 and B2 the box dies at `ih`'s scope end. `a[0].P(a[0])` raises `DisposedAccessException` in checked mode and is undefined behaviour unchecked.
 
@@ -250,11 +250,11 @@ The two sentences stay false for boxes, and the §1.3 shapes stay without a stat
 
 Adopt option A, scoped to every runtime-managed value at an `Object` or interface location: a box, and a `string`, `Type` or function value converted to `Object` or to an interface type it implements. The reasons:
 
-1. **It is the only option under which every shape the text already admits has a meaning** (§1.3). B and C turn `a.Add(i)` at `Array<Object>` into a fault or undefined behaviour.
-2. **It is what the text already leans on, and states at runtime-managed declared types** (§1.4: §9.7, §26.7, §28.11's copy-out cell). The corpus already expects it: s17_4_0901–0904 pass, and s28_9_4609 is written to it. B1 and C would flip or delete those cases.
-3. **It is partly implemented.** Some class fields, the locals and the pins hold boxes today. The missing pieces are the borrowing collections and every `Object` or interface field the pre-pass excludes.
-4. **Its cost is the one strings already pay, at the locations where a box can appear.** It adds no ownership kind, because K1.6 keeps runtime-managed values outside the classification, and it counts no class instance (§4, Q4).
-5. **It composes with proposal 0212's stage 3** (§5).
+1. It is the only option under which every shape the text already admits has a meaning (§1.3). B and C turn `a.Add(i)` at `Array<Object>` into a fault or undefined behaviour.
+2. It is what the text already leans on, and states at runtime-managed declared types (§1.4: §9.7, §26.7, §28.11's copy-out cell). The corpus already expects it: s17_4_0901–0904 pass, and s28_9_4609 is written to it. B1 and C would flip or delete those cases.
+3. It is partly implemented. Some class fields, the locals and the pins hold boxes today. The missing pieces are the borrowing collections and every `Object` or interface field the pre-pass excludes.
+4. Its cost is the one strings already pay, at the locations where a box can appear. It adds no ownership kind, because K1.6 keeps runtime-managed values outside the classification, and it counts no class instance (§4, Q4).
+5. It composes with proposal 0212's stage 3 (§5).
 
 The generalization to strings, `Type` and function values is free. `string` implements `IEnumerable<char>`, `IComparable<string>` and `IEquatable<string>` (stdlib §9.6; spec §4.6), so an `Array<IComparable<string>>` holds strings at interface-typed borrow slots. The #8118 discriminator already tells those occupants apart at `Object` slots (#9061 is the function-value fix). A rule for boxes alone would leave a string at an `Object` or interface field under the same false sentence (Q2). The implementation must confirm that the discriminator recognizes strings at interface-typed slots too.
 
@@ -262,24 +262,24 @@ The generalization to strings, `Type` and function values is free. `string` impl
 
 A change is a design change the moment it contradicts a recorded decision (process §2). This one contradicts none:
 
-- **Rationale §5.4's declines** — implicit handle duplication, reference counting arbitrary classes through an annotation, compiler-inferred sharing by escape analysis, and "sharing as a third reference kind beside owned and borrowed". These are declines for class instances and `Shared<T>` handles. A keeps no class instance alive and adds no K1 kind: runtime-managed values are already outside K1 (K1.6), and their reclamation is "the runtime's business rather than the program's" (rationale §4).
-- **Rationale §5.28.1**, the owner's structural objection to "a full reference-counting implementation — cycle policy, atomic counts at domain crossings, … — … a hidden per-type runtime" for trivial-dispose classes. A counts no class instance. Its run-time cost is an occupant test at `Object` and interface locations, which class instances at those locations bear too (§2.1). Its cycles are runtime-managed only (§2.1), and it adds cross-domain box sharing to the bookkeeping §30.14 already asks to tolerate for strings (§6.8). These are the costs §5.28.1 names. A buys them for a safety guarantee over values the language mints implicitly, not for ceremony, but the posture is the owner's to weigh: Q4 asks for that judgement explicitly.
-- **`DECLINED.md`, the K4.3 clause for a boxed value that holds borrows, and the borrow-erasing-position rows (#5645).** Untouched: a value that holds borrows still reaches no `Object` or interface position but a call receiver, so no such box is ever stored.
-- **`DECLINED.md`, the callee-side no-store rule, and the owning-inline-array slot row (#5554).** The first is reversed for members that are not constructors at 0212's stage 3, which then rejects the repro's storing lambda. The second stands. Option D's grounds stand for the caller-side shapes of §1.3, which no stage of 0212 rejects (§2.4).
-- **#8113 (v0.361).** Kept, keyed on the declared head as triage required. A does not relax §26.7 for an `Object` or interface head.
-- **#5559 (§28.14, a box at a `scoped` parameter).** A is the reading under which that ruling is sound.
+- Rationale §5.4's declines — implicit handle duplication, reference counting arbitrary classes through an annotation, compiler-inferred sharing by escape analysis, and "sharing as a third reference kind beside owned and borrowed". These are declines for class instances and `Shared<T>` handles. A keeps no class instance alive and adds no K1 kind: runtime-managed values are already outside K1 (K1.6), and their reclamation is "the runtime's business rather than the program's" (rationale §4).
+- Rationale §5.28.1, the owner's structural objection to "a full reference-counting implementation — cycle policy, atomic counts at domain crossings, … — … a hidden per-type runtime" for trivial-dispose classes. A counts no class instance. Its run-time cost is an occupant test at `Object` and interface locations, which class instances at those locations bear too (§2.1). Its cycles are runtime-managed only (§2.1), and it adds cross-domain box sharing to the bookkeeping §30.14 already asks to tolerate for strings (§6.8). These are the costs §5.28.1 names. A buys them for a safety guarantee over values the language mints implicitly, not for ceremony, but the posture is the owner's to weigh: Q4 asks for that judgement explicitly.
+- `DECLINED.md`, the K4.3 clause for a boxed value that holds borrows, and the borrow-erasing-position rows (#5645). Untouched: a value that holds borrows still reaches no `Object` or interface position but a call receiver, so no such box is ever stored.
+- `DECLINED.md`, the callee-side no-store rule, and the owning-inline-array slot row (#5554). The first is reversed for members that are not constructors at 0212's stage 3, which then rejects the repro's storing lambda. The second stands. Option D's grounds stand for the caller-side shapes of §1.3, which no stage of 0212 rejects (§2.4).
+- #8113 (v0.361). Kept, keyed on the declared head as triage required. A does not relax §26.7 for an `Object` or interface head.
+- #5559 (§28.14, a box at a `scoped` parameter). A is the reading under which that ruling is sound.
 
 ## 5. Interaction with proposal 0212
 
 Proposal 0212 is accepted; stage 1 landed at v0.357, and stages 2–3 are scheduled. Stage 3 replaces the field-store bullet and *Storing a borrow* wholesale (0212 §8.5, §8.6, "No residual"). It also makes a plain parameter call-bounded for an object borrow, so that only a constructor or a `scoped` parameter may keep one. Three consequences:
 
-- **The repro's shape becomes a compile error at stage 3.** A lambda keeping its plain parameter falls under §28.15's callee-side rule, whatever the argument. Corpus cases `s28_9_2161` and its class control `s28_11_2163` (§8) flip then; the other cases do not use that shape.
-- **0212 relies on A.** It reads what an argument contributes from the argument, and a box contributes no source. Its mint, `scoped` and later-store rules therefore admit a box into a constructor-built field, a `scoped` field or a collection with nothing bounding it. That is sound only under option A. Under B or C, stage 3 would keep a box hole outside every model 0212 measured (0212's model has no runtime-managed values). A is therefore a prerequisite of 0212's stage-3 claim at `Object` and interface positions (Q5).
-- **Which of 0216's edits survive stage 3.** The edits in §6 land before stage 3. They survive it, except §6.5's sentence and §6.7(b)'s clause, which live in the clauses stage 3 replaces. 0212's stage-3 train should restate §6.5's runtime-managed sentence in its replacement field-store bullet (clause 3, "No residual") or cite §28.9 *Held while referenced* there (Q5).
+- The repro's shape becomes a compile error at stage 3. A lambda keeping its plain parameter falls under §28.15's callee-side rule, whatever the argument. Corpus cases `s28_9_2161` and its class control `s28_11_2163` (§8) flip then; the other cases do not use that shape.
+- 0212 relies on A. It reads what an argument contributes from the argument, and a box contributes no source. Its mint, `scoped` and later-store rules therefore admit a box into a constructor-built field, a `scoped` field or a collection with nothing bounding it. That is sound only under option A. Under B or C, stage 3 would keep a box hole outside every model 0212 measured (0212's model has no runtime-managed values). A is therefore a prerequisite of 0212's stage-3 claim at `Object` and interface positions (Q5).
+- Which of 0216's edits survive stage 3. The edits in §6 land before stage 3. They survive it, except §6.5's sentence and §6.7(b)'s clause, which live in the clauses stage 3 replaces. 0212's stage-3 train should restate §6.5's runtime-managed sentence in its replacement field-store bullet (clause 3, "No residual") or cite §28.9 Held while referenced there (Q5).
 
 ## 6. The normative edits
 
-Every *old* string below occurs exactly once in the v0.361 text at `origin/main` `cdd2022c7` (MEASURED, `grep -c -F`).
+Every old string below occurs exactly once in the v0.361 text at `origin/main` `cdd2022c7` (MEASURED, `grep -c -F`).
 
 ### 6.1 Spec §28.3.1, K1.6
 
@@ -289,7 +289,7 @@ Old:
 
 New:
 
-> Values of runtime-managed type (`string`, `Type`, boxed value types, function values) and of ordinary value type carry no classification and no obligation; `owned` markers over them are inadmissible or erased per instantiation ([§28.1](#sec-where-the-owned-modifier-can-appear)). A runtime-managed value is not reclaimed while any live location refers to it, whatever that location's declared type and classification ([§28.9](#sec-runtime-managed-types) *Held while referenced*): no source bounds it, and no rule of this chapter needs to.
+> Values of runtime-managed type (`string`, `Type`, boxed value types, function values) and of ordinary value type carry no classification and no obligation; `owned` markers over them are inadmissible or erased per instantiation ([§28.1](#sec-where-the-owned-modifier-can-appear)). A runtime-managed value is not reclaimed while any live location refers to it, whatever that location's declared type and classification ([§28.9](#sec-runtime-managed-types) Held while referenced): no source bounds it, and no rule of this chapter needs to.
 
 ### 6.2 Spec §28.3.1, K4.1
 
@@ -309,7 +309,7 @@ Old:
 
 New:
 
-> no class in the language dangles without this backstop, and no runtime-managed value is reclaimed while a live location refers to it ([§28.9](#sec-runtime-managed-types) *Held while referenced*).
+> no class in the language dangles without this backstop, and no runtime-managed value is reclaimed while a live location refers to it ([§28.9](#sec-runtime-managed-types) Held while referenced).
 
 ### 6.4 Spec §28.3.4, the runtime-managed producers row
 
@@ -321,7 +321,7 @@ Old:
 
 New:
 
-> A parameter, field, capture, getter or indexer result whose static type is `Object` or an interface is classified by its form — a borrow — whatever it holds at run time: the classification bounds the class instances such a position may hold, and a runtime-managed value it refers to is not reclaimed while the position is live ([§28.9](#sec-runtime-managed-types) *Held while referenced*).
+> A parameter, field, capture, getter or indexer result whose static type is `Object` or an interface is classified by its form — a borrow — whatever it holds at run time: the classification bounds the class instances such a position may hold, and a runtime-managed value it refers to is not reclaimed while the position is live ([§28.9](#sec-runtime-managed-types) Held while referenced).
 
 ### 6.5 Spec §28.3.8, field-store bullet, clause 3
 
@@ -331,7 +331,7 @@ Old:
 
 New:
 
-> Neither source is lifetime-extended: the temporary is disposed at its [K8](#sec-kernel-k8) boundary and the local at its scope's end, and a member access through the stored borrow after that point is the backstop's fault; a temporary meets the obligation only when the object dies within the same full expression. A runtime-managed argument — a box ([§8.6](#sec-boxing)), or a `string`, `Type` or function value converted to `Object` or to an interface type it implements — is neither: it carries no classification ([K1](#sec-kernel-k1), K1.6), the location the callee stores it in keeps it from reclamation ([§28.9](#sec-runtime-managed-types) *Held while referenced*), and no access through that location, while the location itself is live, meets a reclaimed value, in either disposal mode.
+> Neither source is lifetime-extended: the temporary is disposed at its [K8](#sec-kernel-k8) boundary and the local at its scope's end, and a member access through the stored borrow after that point is the backstop's fault; a temporary meets the obligation only when the object dies within the same full expression. A runtime-managed argument — a box ([§8.6](#sec-boxing)), or a `string`, `Type` or function value converted to `Object` or to an interface type it implements — is neither: it carries no classification ([K1](#sec-kernel-k1), K1.6), the location the callee stores it in keeps it from reclamation ([§28.9](#sec-runtime-managed-types) Held while referenced), and no access through that location, while the location itself is live, meets a reclaimed value, in either disposal mode.
 
 ### 6.6 Spec §28.9
 
@@ -341,17 +341,17 @@ New:
 
 New:
 
-> so a boxed value is an immutable shared reference, not reclaimed while any live location refers to it (*Held while referenced*, below).
+> so a boxed value is an immutable shared reference, not reclaimed while any live location refers to it (Held while referenced, below).
 
 (b) A new paragraph, inserted immediately before the paragraph that begins "This tier is exhaustive: no runtime lifetime mechanism exists for user-defined classes at all":
 
-> <a id="sec-held-while-referenced"></a>**Held while referenced.** Whatever the mechanism, a runtime-managed value is not reclaimed while any live location refers to it — a local in scope, a parameter of a running activation, a field of an instance not yet disposed, a slot of a collection of either family or of an inline array whose holder has not released it, a capture, a frame-resident binding, a temporary before its [K8](#sec-kernel-k8) boundary, or a static — whatever that location's declared type. Where the declared type is itself runtime-managed this is the type's own contract ([§9.7](#sec-records-and-disposal): such values "have unbounded lifetime by construction"; [§26.7](#sec-ownership-in-extensions): "the stored value living as long as its holder"). Where it is `Object` or an interface type — a box ([§8.6](#sec-boxing)), or a `string`, `Type` or function value converted to `Object` or to an interface type it implements — the location is classified by its form, a borrow ([§28.3](#sec-producers)'s runtime-managed row), and that classification bounds the class instances the location may hold instead, never the runtime-managed value it refers to: a box stored through a plain parameter into a field or a borrowing-collection slot ([§28.3](#sec-borrow-lifetime-rules)'s field-store bullet, [§28.11](#sec-borrowing-collections)'s store rule) lives while that field or slot is live and refers to it, a local bound from a read of such a location keeps what it read, and no read through a live location meets a reclaimed value, in either disposal mode. A read through a location that has itself ended — a field of a disposed instance, a slot of an owning inline array its holder's pass has released ([§15.1.1](#sec-owning-inline-arrays)) — is that holder's case: [K4.1](#sec-kernel-k4)'s flag or the array's disposed state in checked mode, undefined behaviour in unchecked mode ([§28.2](#sec-checked-disposal)). A runtime-managed value is therefore never the subject of a trust admission's residual, and K4.1's disposed flag, which it does not have ([§8.7](#sec-dispose-is-not-on-object)), is not needed for it. The guarantee is about safety only: whether and when an implementation reclaims a value no live location refers to is the mechanism this section leaves open, and the members of a reference cycle among runtime-managed values — a box whose payload's function value captures a variable that refers to the box ([§27.5](#sec-closures)) — may never be reclaimed. *Implementation note (non-normative): a location declared `Object` or an interface type cannot tell a box from a class instance statically, so an implementation that counts references tests the occupant at run time at each store into and release of such a location, and may omit the test where the stored value's producer is statically known, and a collection that has never stored a runtime-managed occupant need walk no slot at its release; unchecked builds pay that test, the price of the guarantee.*
+> <a id="sec-held-while-referenced"></a>Held while referenced. Whatever the mechanism, a runtime-managed value is not reclaimed while any live location refers to it — a local in scope, a parameter of a running activation, a field of an instance not yet disposed, a slot of a collection of either family or of an inline array whose holder has not released it, a capture, a frame-resident binding, a temporary before its [K8](#sec-kernel-k8) boundary, or a static — whatever that location's declared type. Where the declared type is itself runtime-managed this is the type's own contract ([§9.7](#sec-records-and-disposal): such values "have unbounded lifetime by construction"; [§26.7](#sec-ownership-in-extensions): "the stored value living as long as its holder"). Where it is `Object` or an interface type — a box ([§8.6](#sec-boxing)), or a `string`, `Type` or function value converted to `Object` or to an interface type it implements — the location is classified by its form, a borrow ([§28.3](#sec-producers)'s runtime-managed row), and that classification bounds the class instances the location may hold instead, never the runtime-managed value it refers to: a box stored through a plain parameter into a field or a borrowing-collection slot ([§28.3](#sec-borrow-lifetime-rules)'s field-store bullet, [§28.11](#sec-borrowing-collections)'s store rule) lives while that field or slot is live and refers to it, a local bound from a read of such a location keeps what it read, and no read through a live location meets a reclaimed value, in either disposal mode. A read through a location that has itself ended — a field of a disposed instance, a slot of an owning inline array its holder's pass has released ([§15.1.1](#sec-owning-inline-arrays)) — is that holder's case: [K4.1](#sec-kernel-k4)'s flag or the array's disposed state in checked mode, undefined behaviour in unchecked mode ([§28.2](#sec-checked-disposal)). A runtime-managed value is therefore never the subject of a trust admission's residual, and K4.1's disposed flag, which it does not have ([§8.7](#sec-dispose-is-not-on-object)), is not needed for it. The guarantee is about safety only: whether and when an implementation reclaims a value no live location refers to is the mechanism this section leaves open, and the members of a reference cycle among runtime-managed values — a box whose payload's function value captures a variable that refers to the box ([§27.5](#sec-closures)) — may never be reclaimed. Implementation note (non-normative): a location declared `Object` or an interface type cannot tell a box from a class instance statically, so an implementation that counts references tests the occupant at run time at each store into and release of such a location, and may omit the test where the stored value's producer is statically known, and a collection that has never stored a runtime-managed occupant need walk no slot at its release; unchecked builds pay that test, the price of the guarantee.
 
 ### 6.7 Spec §28.11
 
 (a) A new paragraph, inserted immediately after the operations table (before "The per-collection clauses in the remainder of this section"):
 
-> A borrow slot whose occupant is **runtime-managed** — a box ([§8.6](#sec-boxing)), or a `string`, `Type` or function value at an `Object` or interface element type; which kind of value a slot holds is a per-slot run-time fact, as [§15.1.1](#sec-owning-inline-arrays)'s slot pass reads it — holds that occupant as a shared-reference slot does: the store holds it; every member that removes the occupant without returning it — `Remove`/`RemoveAt`, `RemoveFirst`/`RemoveLast`, `Clear()`, an overwriting store and the collection's `Dispose()` among them — releases that hold, and a member that removes the occupant and returns it — `Pop`, `Dequeue` and their `Try*` forms — hands the hold to its result or `out` location; none of this is user-visible work ([§28.9](#sec-runtime-managed-types) *Held while referenced*). A class instance in the same slot is a borrow, as the table states.
+> A borrow slot whose occupant is runtime-managed — a box ([§8.6](#sec-boxing)), or a `string`, `Type` or function value at an `Object` or interface element type; which kind of value a slot holds is a per-slot run-time fact, as [§15.1.1](#sec-owning-inline-arrays)'s slot pass reads it — holds that occupant as a shared-reference slot does: the store holds it; every member that removes the occupant without returning it — `Remove`/`RemoveAt`, `RemoveFirst`/`RemoveLast`, `Clear()`, an overwriting store and the collection's `Dispose()` among them — releases that hold, and a member that removes the occupant and returns it — `Pop`, `Dequeue` and their `Try*` forms — hands the hold to its result or `out` location; none of this is user-visible work ([§28.9](#sec-runtime-managed-types) Held while referenced). A class instance in the same slot is a borrow, as the table states.
 
 (b) *Storing a borrow*, the residual. Old:
 
@@ -373,16 +373,16 @@ New:
 
 ### 6.9 Not edited, with reasons
 
-- **Stdlib.** Its collection clauses are presentations of §28.11's table ("a per-collection statement that diverges from the table is a defect"), so §6.7 covers them, `Stack<T>.Pop`, `Queue<T>.Dequeue` and `LinkedList<T>.RemoveFirst`/`RemoveLast` among them. No signature changes.
-- **Code-generation reference.** Its §4 rules state the class-instance obligations and impose none on boxes; the guarantee removes a hazard rather than adding a rule a writer must follow. Its maintenance rule admits a new clause only as a table row or a *looks right, is rejected* pair, and A has no rejected shape. Its pin moves with the revision as usual.
-- **Appendix C.** The guarantee is a run-time property, not a compile-time invariant. C.3's `scoped` bullet stays true.
-- **§8.6, §9.7, §15.1.1, §26.7, §28.14.** Each is consistent with A as written (§2.1).
+- Stdlib. Its collection clauses are presentations of §28.11's table ("a per-collection statement that diverges from the table is a defect"), so §6.7 covers them, `Stack<T>.Pop`, `Queue<T>.Dequeue` and `LinkedList<T>.RemoveFirst`/`RemoveLast` among them. No signature changes.
+- Code-generation reference. Its §4 rules state the class-instance obligations and impose none on boxes; the guarantee removes a hazard rather than adding a rule a writer must follow. Its maintenance rule admits a new clause only as a table row or a *looks right, is rejected* pair, and A has no rejected shape. Its pin moves with the revision as usual.
+- Appendix C. The guarantee is a run-time property, not a compile-time invariant. C.3's `scoped` bullet stays true.
+- §8.6, §9.7, §15.1.1, §26.7, §28.14. Each is consistent with A as written (§2.1).
 
 ### 6.10 Rationale §4
 
 Insert after the paragraph "Boxed values and `Type` tokens are runtime-managed on the same footing: …":
 
-> **A runtime-managed value is not reclaimed while any live location refers to it, whatever that location's declared type ([#9219](https://github.com/s8lap/bezel-lang/issues/9219); proposal [0216](proposals/0216-runtime-managed-values-held-where-stored.md)).** A box reaches storage through a location declared `Object` or an interface type, which the ownership rules classify as a borrow because it may hold a class instance. Until v0.36N (the landing revision) the spec stated the holder rule only at runtime-managed declared types (§9.7, §26.7), and two sentences named K4.1's disposed flag as the safety net for a store through an `Object` or interface location, a flag a box does not have. The plainest shapes — `a.Add(ih)` for an interface-typed local holding a box, `a.Add(i)` into an `Array<Object>`, a collection literal of `Object` elements, a box at a `scoped` parameter — are admitted with no trust clause at all, because a box carries no source. Only a hold by the storing location makes those admissions sound. It is the posture §4.1 already states for strings: reference counting reclaims such a value when its last reference goes. The price is a run-time occupant test at stores into and releases of `Object`- and interface-typed locations, in unchecked builds too, borne by class instances at those locations as well, which an implementation omits where the producer is known. No class instance is ever kept alive this way and no ownership kind is added (K1.6 keeps runtime-managed values outside the classification), so [§5.4](#sec-no-shared-ownership)'s declines of implicit sharing stand. A box can reach itself through a function value's capture cell, as a recursive closure does; under counting such a cycle leaks, which the safety-only guarantee permits, as [§5.21](#sec-shared-t) accepts for `Shared<T>`. Declined: a released flag on boxes with a checked-mode fault (it needs a release point for a value the kernel gives none, faults `a.Add(i)` at `Array<Object>` on its first read, and quarantines boxes in every default build); narrowing the two sentences and recording a box residual with no backstop (a use-after-free in the default build in programs that read as value code); rejecting the store (which value a location holds is a run-time fact no static rule sees, the ground of the v0.327 inline-array-slot decline).
+> A runtime-managed value is not reclaimed while any live location refers to it, whatever that location's declared type ([#9219](https://github.com/s8lap/bezel-lang/issues/9219); proposal [0216](proposals/0216-runtime-managed-values-held-where-stored.md)). A box reaches storage through a location declared `Object` or an interface type, which the ownership rules classify as a borrow because it may hold a class instance. Until v0.36N (the landing revision) the spec stated the holder rule only at runtime-managed declared types (§9.7, §26.7), and two sentences named K4.1's disposed flag as the safety net for a store through an `Object` or interface location, a flag a box does not have. The plainest shapes — `a.Add(ih)` for an interface-typed local holding a box, `a.Add(i)` into an `Array<Object>`, a collection literal of `Object` elements, a box at a `scoped` parameter — are admitted with no trust clause at all, because a box carries no source. Only a hold by the storing location makes those admissions sound. It is the posture §4.1 already states for strings: reference counting reclaims such a value when its last reference goes. The price is a run-time occupant test at stores into and releases of `Object`- and interface-typed locations, in unchecked builds too, borne by class instances at those locations as well, which an implementation omits where the producer is known. No class instance is ever kept alive this way and no ownership kind is added (K1.6 keeps runtime-managed values outside the classification), so [§5.4](#sec-no-shared-ownership)'s declines of implicit sharing stand. A box can reach itself through a function value's capture cell, as a recursive closure does; under counting such a cycle leaks, which the safety-only guarantee permits, as [§5.21](#sec-shared-t) accepts for `Shared<T>`. Declined: a released flag on boxes with a checked-mode fault (it needs a release point for a value the kernel gives none, faults `a.Add(i)` at `Array<Object>` on its first read, and quarantines boxes in every default build); narrowing the two sentences and recording a box residual with no backstop (a use-after-free in the default build in programs that read as value code); rejecting the store (which value a location holds is a run-time fact no static rule sees, the ground of the v0.327 inline-array-slot decline).
 
 ### 6.11 Guide 01, §3 (the *stashed reference* paragraph)
 
@@ -392,10 +392,10 @@ After "… as a `DisposedAccessException` in the default build." insert:
 
 ## 7. Changelog sketch
 
-> **#9219, a runtime-managed value is not reclaimed while a live location refers to it** (design change; proposal [0216](proposals/0216-runtime-managed-values-held-where-stored.md); spec K1.6, K4.1, §28.2, §28.3.4, §28.3.8 clause 3, §28.9 *Held while referenced* (new), §28.11 (one paragraph, one clause), §30.14 (note); rationale §4; Guide 01 §3).
-> - *Decided.* A runtime-managed value is not reclaimed while any live location refers to it, whatever the location's declared type. This covers a box, and a `string`, `Type` or function value converted to `Object` or to an interface type it implements. The borrow classification of an `Object` or interface location bounds the class instances it may hold. A read through a location that has itself ended stays that holder's case. The two sentences that named K4.1's flag as the safety net for a trust-admitted store now say so for a class instance; a box needs none. The guarantee is safety only: cycles among runtime-managed values may leak.
+> #9219, a runtime-managed value is not reclaimed while a live location refers to it (design change; proposal [0216](proposals/0216-runtime-managed-values-held-where-stored.md); spec K1.6, K4.1, §28.2, §28.3.4, §28.3.8 clause 3, §28.9 Held while referenced (new), §28.11 (one paragraph, one clause), §30.14 (note); rationale §4; Guide 01 §3).
+> - Decided. A runtime-managed value is not reclaimed while any live location refers to it, whatever the location's declared type. This covers a box, and a `string`, `Type` or function value converted to `Object` or to an interface type it implements. The borrow classification of an `Object` or interface location bounds the class instances it may hold. A read through a location that has itself ended stays that holder's case. The two sentences that named K4.1's flag as the safety net for a trust-admitted store now say so for a class instance; a box needs none. The guarantee is safety only: cycles among runtime-managed values may leak.
 > - *Declined.* A checked-mode released flag on boxes: it needs a box release point and faults `a.Add(i)` at `Array<Object>`. Narrowing the sentences with a box residual recorded with no backstop: undefined behaviour in the default build. Rejecting the store: a per-slot run-time fact, as the v0.327 inline-array-slot decline records.
-> - **Migration.**
+> - Migration.
 >   - No program changes verdict. A program that reads a box back through a live field, a borrowing-collection slot or a local after the box's first holder is gone had no stated meaning; it now has the one it reads as having.
 >   - Implementations: every `Object` or interface field holds its runtime-managed occupant, imported classes' fields and generic fields at such a substitution included. A borrowing collection at an `Object` or interface element or key type holds its runtime-managed occupants: it releases them at every removing member and hands them to `Pop`/`Dequeue`'s result. Only then may a boxing local release its own reference at its scope end whatever the callee.
 >   - Tests: the 9206 file's two stays-alive rows strengthen to `expectClean` with that implementation, and the four `src/` comments that cite #9219 as open are rewritten.
@@ -421,41 +421,41 @@ The 9206 lane's parked candidate `9206-opaque-callee.bzl` is #9206's `ih.P(ih)` 
 
 ## 9. Implementation sketch (non-normative)
 
-The steps are ordered. Step 4 is safe only after steps 1–3, and that ordering is the acceptance condition for retiring the #9206 leak: **no release at a boxing local's scope end until every `Object` or interface holder holds.**
+The steps are ordered. Step 4 is safe only after steps 1–3, and that ordering is the acceptance condition for retiring the #9206 leak: no release at a boxing local's scope end until every `Object` or interface holder holds.
 
-1. **Every `Object` or interface field.** Give the dynamic hold arm (the #8118 discriminator, `emitObjectSlotBoxOp`) to every such field unconditionally, not only to fields where `collectBoxStorageFields` sees a box written. That includes fields written from parameters or sources of unknown type, fields with an `Object`-typed initializer, imported classes' fields, generic fields at an `Object` or interface substitution, and statics. No holder may depend on the caller's leak.
-2. **The borrowing collections at `Object` or interface element or key types.** Add a dynamic hold arm to `elementPolicyFor`'s class/interface × borrowing case. The store retains a runtime-managed occupant. Every removing member releases it, and `Pop`/`Dequeue`/`TryPop`/`TryDequeue` hand it to the result or `out` location (§6.7(a)). Use the discriminator in a C-callable form so the runtime's free routines can call it as they call owned-element thunks. Optionally keep a per-collection "may hold a runtime-managed occupant" flag, so that `Clear()` and `Dispose()` skip the walk for a collection that never stored one. This covers `Array`, `Dictionary` keys and values, `Set`, `LinkedList`, `Stack` and `Queue`. Confirm that the discriminator recognizes strings at interface-typed slots (`IEnumerable<char>`, `IComparable<string>`, `IEquatable<string>`).
-3. **Audit the remaining holders:** capture cells (the runtime header already describes +1-retained box captures), async and iterator frames, and locals and arguments bound from `Object` or interface reads (the 8444 pins).
-4. **Release at scope end.** Once steps 1–3 hold, a boxing local releases at its scope end unconditionally. Retire `BoxEscapeWalker`'s escape-keeps-it-alive path, or keep it only as an optimization. #9206's leaks go with it.
-5. **Tests.** Strengthen the 9206 rows (§2.1), rewrite the four `src/` comments, and add an ASan leg over the §8 shapes looped 200×, per CLAUDE.md's allocation rule.
+1. Every `Object` or interface field. Give the dynamic hold arm (the #8118 discriminator, `emitObjectSlotBoxOp`) to every such field unconditionally, not only to fields where `collectBoxStorageFields` sees a box written. That includes fields written from parameters or sources of unknown type, fields with an `Object`-typed initializer, imported classes' fields, generic fields at an `Object` or interface substitution, and statics. No holder may depend on the caller's leak.
+2. The borrowing collections at `Object` or interface element or key types. Add a dynamic hold arm to `elementPolicyFor`'s class/interface × borrowing case. The store retains a runtime-managed occupant. Every removing member releases it, and `Pop`/`Dequeue`/`TryPop`/`TryDequeue` hand it to the result or `out` location (§6.7(a)). Use the discriminator in a C-callable form so the runtime's free routines can call it as they call owned-element thunks. Optionally keep a per-collection "may hold a runtime-managed occupant" flag, so that `Clear()` and `Dispose()` skip the walk for a collection that never stored one. This covers `Array`, `Dictionary` keys and values, `Set`, `LinkedList`, `Stack` and `Queue`. Confirm that the discriminator recognizes strings at interface-typed slots (`IEnumerable<char>`, `IComparable<string>`, `IEquatable<string>`).
+3. Audit the remaining holders: capture cells (the runtime header already describes +1-retained box captures), async and iterator frames, and locals and arguments bound from `Object` or interface reads (the 8444 pins).
+4. Release at scope end. Once steps 1–3 hold, a boxing local releases at its scope end unconditionally. Retire `BoxEscapeWalker`'s escape-keeps-it-alive path, or keep it only as an optimization. #9206's leaks go with it.
+5. Tests. Strengthen the 9206 rows (§2.1), rewrite the four `src/` comments, and add an ASan leg over the §8 shapes looped 200×, per CLAUDE.md's allocation rule.
 
 ## 10. Owner decisions (2026-11-26)
 
 On 2026-11-26 the owner accepted this proposal with every recommended answer ("I accept all"). The decisions are recorded below; the questions follow as they were put, with their reasoning.
 
-- **Q1 — A.** A live location keeps the runtime-managed value it refers to (§2.1, §3). B, C and D are declined (the `DECLINED.md` rows below, now indexed).
-- **Q2 — every runtime-managed value** at an `Object` or interface location: a box, and a `string`, `Type` or function value converted to `Object` or to an interface type it implements.
-- **Q3 — safety only.** *Held while referenced* states no reclamation obligation; the leaks stay quality defects.
-- **Q4 — yes.** The cost is accepted in every build, unchecked included, with the representation (a header bit, a tagged pointer, the flag) left to the implementation. This is the owner's answer against rationale §5.28.1.
-- **Q5 — yes.** (a)–(c) are recorded in proposal 0212's stage-3 edits ([0212 §8.15](0212-borrow-bearing-classes.md)).
-- **Q6 — the cycle leak is accepted** as outside the guarantee; no cycle rule is required.
+- Q1 — A. A live location keeps the runtime-managed value it refers to (§2.1, §3). B, C and D are declined (the `DECLINED.md` rows below, now indexed).
+- Q2 — every runtime-managed value at an `Object` or interface location: a box, and a `string`, `Type` or function value converted to `Object` or to an interface type it implements.
+- Q3 — safety only. Held while referenced states no reclamation obligation; the leaks stay quality defects.
+- Q4 — yes. The cost is accepted in every build, unchecked included, with the representation (a header bit, a tagged pointer, the flag) left to the implementation. This is the owner's answer against rationale §5.28.1.
+- Q5 — yes. (a)–(c) are recorded in proposal 0212's stage-3 edits ([0212 §8.15](0212-borrow-bearing-classes.md)).
+- Q6 — the cycle leak is accepted as outside the guarantee; no cycle rule is required.
 
 **The questions, as asked.**
 
-- **Q1. Which option?** Recommended: A (§3). B and C are recorded as declined (§6.10's rationale text; the `DECLINED.md` rows below, indexed only on acceptance under the 2026-08-20 scope rule).
-- **Q2. Scope.** Boxes only, or every runtime-managed value at an `Object` or interface location: boxes, and `string`, `Type` and function values converted to `Object` or to an interface type they implement (`string` at `IEnumerable<char>`, `IComparable<string>`, `IEquatable<string>`)? Recommended: every one. It is the same discriminator (#8118, #9061), and boxes alone would leave a string at an `Object` or interface field under the same false sentence.
-- **Q3. Safety only, or reclamation too?** Should *Held while referenced* also say that a value no live location refers to is reclaimed? That would make today's escape-walk leak, and any cycle (Q6), nonconforming. Recommended: safety only. §28.9 keeps the mechanism open, and the leaks are quality defects to file, as #9206 already is.
-- **Q4. The cost, against rationale §5.28.1.** In every build, unchecked included, A costs:
+- Q1. Which option? Recommended: A (§3). B and C are recorded as declined (§6.10's rationale text; the `DECLINED.md` rows below, indexed only on acceptance under the 2026-08-20 scope rule).
+- Q2. Scope. Boxes only, or every runtime-managed value at an `Object` or interface location: boxes, and `string`, `Type` and function values converted to `Object` or to an interface type they implement (`string` at `IEnumerable<char>`, `IComparable<string>`, `IEquatable<string>`)? Recommended: every one. It is the same discriminator (#8118, #9061), and boxes alone would leave a string at an `Object` or interface field under the same false sentence.
+- Q3. Safety only, or reclamation too? Should Held while referenced also say that a value no live location refers to is reclaimed? That would make today's escape-walk leak, and any cycle (Q6), nonconforming. Recommended: safety only. §28.9 keeps the mechanism open, and the leaks are quality defects to file, as #9206 already is.
+- Q4. The cost, against rationale §5.28.1. In every build, unchecked included, A costs:
   - an occupant test at each store into and release of an `Object` or interface location, borne by class instances there too;
   - a conditional retain where a local or argument is bound from a read of such a field;
   - a per-element walk at `Clear()` and `Dispose()` of a borrowing collection at such an element type, unless a per-collection "never stored a runtime-managed occupant" flag lets it skip the walk.
 
   §5.28.1 records the owner's objection to "a hidden per-type runtime" with "cycle policy, atomic counts at domain crossings". A counts no class, but it does carry a hidden test on class-instance paths through interfaces, a cycle hazard (Q6) and cross-domain box bookkeeping (§6.8). Accept that price for the guarantee? Recommended: yes, with the representation (a header bit, a tagged pointer, the flag) left to the implementation.
-- **Q5. Proposal 0212's stage 3.** Record the following in 0212's stage-3 edit list? Recommended: yes.
+- Q5. Proposal 0212's stage 3. Record the following in 0212's stage-3 edit list? Recommended: yes.
   - (a) A box contributes no source because its storing location keeps it (§5).
   - (b) `s28_9_2161` and `s28_11_2163` flip to `reject` then.
-  - (c) The replacement field-store bullet (clause 3, "No residual") and the replacement *Storing a borrow* restate §6.5's runtime-managed sentence and §6.7(b)'s clause, or cite §28.9 *Held while referenced*, since stage 3 deletes the clauses that carry them.
-- **Q6. Cycles.** A box can reach itself through a function value's capture cell (MEASURED, §2.1: `cyc.bzl`, `cyc2.bzl`). Under counting the cycle leaks, as a recursive closure's does today (§27.5). Should that leak be accepted as outside the guarantee (recommended), or should the spec require a cycle rule? A cycle rule would need the "small collector" that rationale §4 permits and rationale §1's "nothing runs in the background" resists.
+  - (c) The replacement field-store bullet (clause 3, "No residual") and the replacement *Storing a borrow* restate §6.5's runtime-managed sentence and §6.7(b)'s clause, or cite §28.9 Held while referenced, since stage 3 deletes the clauses that carry them.
+- Q6. Cycles. A box can reach itself through a function value's capture cell (MEASURED, §2.1: `cyc.bzl`, `cyc2.bzl`). Under counting the cycle leaks, as a recursive closure's does today (§27.5). Should that leak be accepted as outside the guarantee (recommended), or should the spec require a cycle rule? A cycle rule would need the "small collector" that rationale §4 permits and rationale §1's "nothing runs in the background" resists.
 
 **`DECLINED.md` rows (indexed at acceptance, 2026-11-26):**
 
@@ -469,15 +469,15 @@ On 2026-11-26 the owner accepted this proposal with every recommended answer ("I
 
 Critique round 1 (pc-0216, independent non-author, 2026-11-26) returned SOUND-WITH-FIXES with twelve findings, and all are folded in:
 
-- **F1.** The guarantee is scoped to live locations (§2.1, §6.3, §6.5, §6.6(b)).
-- **F2.** The false no-cycle argument is replaced by the measured cycles and the leak posture (§2.1, Q6).
-- **F3.** The removing and returning members are added (§6.7(a)).
-- **F4.** Strings at interface types are added (§3, §6, Q2).
-- **F5.** The account of `1300d04de`, the parked candidate and the issue's measurement is corrected (§0, §1.2, §8).
-- **F6.** The field pre-pass gap and the implementation ordering are added (§2.1, §3, §9).
-- **F7.** The full cost and the rationale §5.28.1 answer are added (§2.1, §4, §6.6(b), Q4).
-- **F8.** The stage-3 composition is corrected: `s28_11_2163`, the wholesale replacement, and the reversed `DECLINED.md` row (§2.4, §4, §5, Q5).
-- **F9.** The v0.361 §26.7, #8113-changelog and §28.11 copy-out support is cited (§1.1, §1.4, §6.6(b)).
-- **F10.** `s28_11_2163` gets its flags header, the c6 default-build SEGV is recorded, s28_9_9601 is marked neutral, and the B1 literal trace is corrected (§1.2, §2.2, §3, §8).
-- **F11.** Row 1's reopening bar is rewritten.
-- **F12.** The editorial fixes are applied: the K1.6 wording, "v0.36N", the method behind the counts, the `src/` comments, and the status.
+- F1. The guarantee is scoped to live locations (§2.1, §6.3, §6.5, §6.6(b)).
+- F2. The false no-cycle argument is replaced by the measured cycles and the leak posture (§2.1, Q6).
+- F3. The removing and returning members are added (§6.7(a)).
+- F4. Strings at interface types are added (§3, §6, Q2).
+- F5. The account of `1300d04de`, the parked candidate and the issue's measurement is corrected (§0, §1.2, §8).
+- F6. The field pre-pass gap and the implementation ordering are added (§2.1, §3, §9).
+- F7. The full cost and the rationale §5.28.1 answer are added (§2.1, §4, §6.6(b), Q4).
+- F8. The stage-3 composition is corrected: `s28_11_2163`, the wholesale replacement, and the reversed `DECLINED.md` row (§2.4, §4, §5, Q5).
+- F9. The v0.361 §26.7, #8113-changelog and §28.11 copy-out support is cited (§1.1, §1.4, §6.6(b)).
+- F10. `s28_11_2163` gets its flags header, the c6 default-build SEGV is recorded, s28_9_9601 is marked neutral, and the B1 literal trace is corrected (§1.2, §2.2, §3, §8).
+- F11. Row 1's reopening bar is rewritten.
+- F12. The editorial fixes are applied: the K1.6 wording, "v0.36N", the method behind the counts, the `src/` comments, and the status.
