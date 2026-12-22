@@ -1,6 +1,6 @@
 # Bezel for Code Generation
 
-*Validated against v0.367. Companion to the Bezel Language Specification — a writing reference, not a normative document.*
+*Validated against v0.368. Companion to the Bezel Language Specification — a writing reference, not a normative document.*
 
 A dense reference for writing correct Bezel without reading the spec. It covers the syntax surface, the ownership rules, the standard-library name index, the idioms that work, and the shapes that look right and are rejected.
 
@@ -12,7 +12,7 @@ A dense reference for writing correct Bezel without reading the spec. It covers 
 
 **What this is.** Everything needed to emit compiling Bezel: the whole statement and expression grammar, the ownership discipline the compiler enforces, and an index of every standard-library name you are allowed to spell.
 
-**What this is not.** Normative. Where this document and `Bezel_Language_Spec.md` disagree, the spec wins and this document has a defect. Citations (`§17.2`, `stdlib §4.5`) are to spec v0.367 and `Bezel_Standard_Library.md` v0.367 so any claim here can be re-checked at its source.
+**What this is not.** Normative. Where this document and `Bezel_Language_Spec.md` disagree, the spec wins and this document has a defect. Citations (`§17.2`, `stdlib §4.5`) are to spec v0.368 and `Bezel_Standard_Library.md` v0.368 so any claim here can be re-checked at its source.
 
 **The one rule that matters most.** If a type or member does not appear in section 5 of this document, look it up in `Bezel_Standard_Library.md` — and if it is not there, it does not exist. Never guess an API. Inventing a plausible standard-library name is the single most common failure mode when writing Bezel: `MemoryStream`, `File.Open(path)`, `List<T>`, `string.Format`, `.ToList()`, `Task.Run`, `Option<T>`, `x.Dispose()` on a borrow — all plausible, all absent. Bezel's library is small and deliberately shaped; the shape is not .NET's.
 
@@ -154,7 +154,7 @@ visibility  static  (async|pure)  (abstract|virtual|override|sealed override)  (
 | Block property | `public property Balance: decimal` / `get => _b;` / `set => do … end;` / `end Balance;` | §23.3 |
 | Setter parameter spec | `set(owned);` takes the value owned — the parameter is always `value`, and its type is the property's, never repeated; `set(x)`, `set(owned x)` and `set()` do not parse | §23.3 |
 | Indexer | `public property [i: int]: string => _items[i];` — the block form closes with a bare `end;` | §23.4 |
-| Constructor | `public constructor(a: int)` + optional `base(a);`/`this(a);` chain + body + `end constructor;`. A chain argument may read only the constructor's own parameters, constants and statics — never a field of `this` or a primary-constructor parameter. A `this(...)` chain must end at a constructor with no `this(...)`; a cycle is rejected. A class that declares no instance constructor has an implicit `public` parameterless one, so `new C()` compiles; declaring any instance constructor (a primary parameter list included) removes it, and a body record has no such implicit constructor | §22.7, §12.8 |
+| Constructor | `public constructor(a: int)` + optional `base(a);`/`this(a);` chain + body + `end constructor;`. A chain argument may read only the constructor's own parameters, constants and statics — never a field of `this` or a primary-constructor parameter. A `this(...)` chain must end at a constructor with no `this(...)`; a cycle is rejected. A class that declares no instance constructor has an implicit `public` parameterless one, so `new C()` compiles; declaring any instance constructor (a primary parameter list included) removes it. A body record has none: `new R()` compiles on a record that declares no constructor only when every field and auto-property has an initializer (or there are none), and runs them | §22.7, §12.8 |
 | Destructor | `destructor` … `end destructor;` — no visibility, no name, no parameters | §28.4 |
 | Operator | `public static pure method operator +(a: V, b: V): V => …;` closes `end operator +;` | §25.1 |
 | Equality operator | Overloading `=`/`<>` with both operands the declaring type obliges `Equals(T)` and `GetHashCode` beside them (`override` or plain, on a record, enum, or choice alike — v0.288), and by itself strips the record or value-like choice of auto-`=`/`Equals`/`GetHashCode`/`ToString` — write all four or none. Declaring `Equals` or `GetHashCode` (either spelling) strips the same package on a record or value-like choice; the type is then hashable on the declared pair, and `=`/`<>` are rejected until the overloads are written (§3.6, §9.2, §35.7). A heterogeneous `=` (`T = U`) obliges nothing and strips nothing. On a move-only choice, `=`/`<>` operands and the `Equals(T)` parameter bind BORROWS — both operands stay live (v0.286). An enum declaring its own-typed `Equals` likewise has no `=`/`<>` until it overloads them, every other consumer reaching the declared pair (§10.5); inside the body compare `int(this) = int(other)`. Declaring the `Object`-slot `Equals` — the own-typed one on a record, enum or choice, in either spelling; `Equals(Object?)` or the own-typed one on a class — obliges the zero-parameter `GetHashCode` beside it, except on a choice owning at every instantiation (v0.317; records v0.336); an `Equals` at any other parameter list, an `override` of a user base's `Equals(a: K, b: K)` included, obliges nothing (§8.3). | §25.2, §9.2, §8.3 |
@@ -698,7 +698,7 @@ Section 7 lists each with its remedy. In frequency order they are: the must-use 
 
 ## 5. The standard-library index
 
-Everything below is transcribed from `Bezel_Standard_Library.md` v0.367 with its markers intact. A signature with its markers stripped is worse than no signature: `owned`, `pure`, `ref`, `out`, `scoped`, nullability and constraints are load-bearing. If a name is not here, look it up in the stdlib document; if it is not there either, it does not exist.
+Everything below is transcribed from `Bezel_Standard_Library.md` v0.368 with its markers intact. A signature with its markers stripped is worse than no signature: `owned`, `pure`, `ref`, `out`, `scoped`, nullability and constraints are load-bearing. If a name is not here, look it up in the stdlib document; if it is not there either, it does not exist.
 
 ### 5.0 Modules and imports
 
@@ -1299,6 +1299,7 @@ end
 //   method Subscribe(scoped handler: (T) -> () | (T) -> Task): owned Subscription;
 // implemented by EventSource<T> / AsyncEventSource<T> (RaiseAsync) / SharedEventSource<T> (capture-free
 // handlers only); each source adds Raise(payload: T), Add(scoped handler), Remove(handler), destructor.
+// During a raise: a new subscriber waits for the next raise; one whose subscription has ended is skipped.
 // AsyncEventSource<T>: no T that holds borrows (a span; a borrow-bearing record, inline array or choice; CancellationToken
 //   excepted) — the raise frame holds the payload until settlement; raise a CLASS payload or borrow-free data instead.
 public class TaskCompletionSource<T>                   // NON-class T; class T is a compile error; no T that holds borrows
@@ -1330,7 +1331,8 @@ public class TaskScope: IAsyncDisposable                 // `await using` ONLY, 
   readonly property Token: CancellationToken;
   method CancelAfter(delay: TimeSpan);   method Cancel();
   method Spawn(scoped body: () -> Task);                 // InvalidOperationException once closed
-  async method Join(): Task;                             // MANDATORY on the normal path; first-fault re-raise
+  async method Join(): Task;                             // MANDATORY on the normal path; first-fault re-raise.
+                                                         // Cancel is no fault: normal if every child returned normally
 end
 public class Channel<T> where T: sendable                // the RECEIVING end; single-consumer, MPSC
   constructor();                     // unbounded
@@ -2853,7 +2855,7 @@ if _field <> null then
 end;
 ```
 
-> §7.4: narrowing applies to locals, parameters other than `ref` parameters, and `readonly` fields only — a mutable field can be rewritten between check and use by a call, a closure, or another continuation at an `await`. A local that is mutably captured by any lambda in the method is re-widened at the next call, function-value invocation, or `await`.
+> §7.4: narrowing applies to locals, parameters other than `ref` parameters, and `readonly` fields only — a mutable field can be rewritten between check and use by a call, a closure, or another continuation at an `await`. A local that is mutably captured by any lambda in the method is re-widened at the next call, function-value invocation, implicit disposal (a discard, a scope end, an overwritten `owned` field), `yield return`, or `await`.
 
 ```bezel
 var local := _field;

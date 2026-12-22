@@ -1,6 +1,6 @@
 # Bezel: Revision Changelog
 
-**Companion to the Bezel Language Specification, v0.367 — December 2026**
+**Companion to the Bezel Language Specification, v0.368 — December 2026**
 
 This document is the single narrative history of the normative Bezel documents — the language specification, the standard library specification, and the design rationale. One entry per revision, oldest first. Entries are normative for migration (each records what a revision made newly rejected, newly defined, newly warned, or doc-only) but are not part of the language definition: the current rule on any point is always the latest text of the specification itself, never an old entry here.
 
@@ -16912,3 +16912,47 @@ Guide pins stay at v0.359: a caveat line is not an idiom change (spec-change pro
   Rule corpus: no banked case changes its expectation; `s30_10_0009` quotes the revised sentence. New: `s15_4_0025`–`0034`, `s28_11_0055`–`0057`, `s28_14_0033`–`0035` and `s30_10_0014`–`0025`, unclassified. The coverage matrix is regenerated.
 
   Doc-example corpus: not regenerated (#1380). `stdlib_0120`, the withdrawn sketch, retires at the next extraction; `stdlib_0128` changes its join; stdlib §6.7 and Guide 04 §4 each gain a block.
+
+### v0.368 changelog (v0.367 → v0.368)
+
+**Fourteen open spec questions ruled (2026-12-22).** Six are clarifications: the text already decided them and now says so where the question arose. Eight decide something the text left open or got wrong. Kernel: untouched.
+
+**Clarifications.**
+
+- A class conforms implicitly to `IDisposable` and to no interface that extends it. (#10726; spec §14.2 rule 1; stdlib §2.10.) Stdlib §2.10's list names interface types substituted for `T`, and never said that classes conform to them.
+- The members a conformance rule asks for are those of the interface the constraint names. (#10711; spec §14.2.) A member missing from an extending interface that the type also lists is an error at the declaration (§11.2), never a failed constraint on the base interface.
+- A member with a `ref` or `out` parameter forms a method reference like any other: `int.TryParse` is `(string, out int) -> bool`. (#10688; spec §27.6.) The call passes the caller's location, so nothing is unreachable, and §27.1 already gave function types an `out` slot.
+- `DateTime`, `TimeSpan`, `DateOnly`, `TimeOnly`, `Guid` and `Range<T>` are sendable. (#10002; spec §30.14; stdlib §1.) The rule that a type without a statement is not sendable is about class types; value types are classified by the value-type rule.
+- A pin or an alias of a captured variable takes the variable's whole union of sources. (#7654; spec §27.5.) Proposal [0152](proposals/0152-captured-binding-union-over-assignments.md) decided that every reader reads that set and declined a flow-sensitive cut.
+- Proposal [0047](proposals/0047-mechanized-core-semantics.md)'s theorem T3 is conditional on one clause already on the v1+L2 fragment. (#7434; 0047 §2.3, §4.1, stage S2, Q5.) A replacing `move` displaces a value that a local still borrows, and spec §28.3.9 *Scope* clause 1 records its transfer as trust. The compile-error form stays with #7479.
+
+**Decisions.**
+
+- An implicit disposal ends the narrowing of a mutably captured local. (#7433; spec §7.4.) The list named calls and `await` only, while a discard, a scope end or an overwritten `owned` field runs a destructor that may invoke a stored closure. A `yield return` was missing too: the consumer runs there. §28.7 already lists both for the same reason.
+- A slot whose type is a type parameter is not contravariant, whatever its constraints. (#10650; spec §27.1.1.) An annotation naming the bound is rejected; annotate `T` or leave it off. Declined: reading the slot at its class bound, which would make the verdict depend on the form of the constraint.
+- `new R()` constructs a body record that declares no constructor exactly when every stored member has an initializer. A record with positional fields has its primary constructor instead. (#10300; spec §9.2, §22.7; rationale §9.3.) Declined: refusing the form everywhere, which would leave the initializers with nothing that runs them; admitting it with some member uninitialized, which fills that member with a zero silently.
+- The provenance warning follows a stored `GroupBy` to its initializer. (#9464; spec §29.11.) Declined: silence for the stored form of a line that warns inline.
+- Passing a closure over a disposed variable to a call-bounded parameter is a use of the variable. (#8709; spec §28.2.) Declined: extending the error to a return, a store, a `scoped` parameter, or an `async` or frame-minting call, where a later reassignment can still precede the invocation.
+- Cancelling a `TaskScope` is not itself a fault: `Join` reports what the children did. (#8668; stdlib §6.10; spec §30.10; rationale §12.12; Guide 04 §4.) Declined: `OperationCanceledException` from every cancelled scope, the issue's recommendation. `Join` is mandatory on the normal path, so a deliberate early stop could then never finish normally.
+- A collection component of a serializable class is an `owned` field whose slots own or copy what the reader produces; an inline array, a value, needs no marker. (#8510; spec §9.8.) A nested collection needs the owning family, `OwningArray<Array<int>>`. `string?` is admitted where `string` is (§3.6 *Nullable forms*). Declined: an `owned` slot on `PropertyDecl`.
+- A raise skips a subscription that has ended when its turn comes. (#10872; stdlib §6.5.) The text said that an unsubscription never affects the raise in progress, which contradicted §28.14's quiescence: the handler's captures may be gone. A handler subscribed during the raise still waits for the next one. A suspended asynchronous handler is not recalled when its subscription ends, and its captures must outlive its task; the text now names that residual.
+
+**Documents touched.** Spec, standard library, rationale and Guide 04 as listed. Code-generation reference: the constructor row, the narrowing note, the event and `TaskScope` listings, and its pins (v0.368). Guide 04's pin stays at v0.359: its one edit was checked against this revision, and the rest of the guide was not re-traced. Proposal 0047.
+
+**Migration.**
+
+  Newly rejected, against the previous text:
+  - A read of a narrowed, mutably captured local after an implicit disposal or a `yield return` in the same block. Re-test it, or copy it to an uncaptured local first.
+  - A closure over a disposed variable, passed to a call-bounded parameter.
+
+  Newly rejected, against the compiler only: a conversion or constraint that takes a class to `IAsyncDisposable` or `IEnumerator<T>` unlisted; `var b: bool := int.TryParse;`; `new R()` with a member that has no initializer; a transfer of any source of a captured variable while an alias or pin of it is live.
+
+  Newly warned: a class-element terminal accessor on a grouping reached through a stored `GroupBy`.
+
+  Behaviour: a handler whose subscription an earlier handler of the same raise ended is no longer promised its call. The compiler never made it.
+
+  Spec-ahead-of-impl: #7433, #7654, #8510 (`string?` elements), #8709, #9464, #10002, #10300 (the member with no initializer; and `new T()` in a generic body, which runs the initializers where §14.2 makes it `default(T)`), #10688 and #10726.
+
+  Rule corpus: `s9_2_9011` keeps its expectation and its banked verdict, and drops its open question; `s9_2_9004` is reworded to the member without an initializer. New, unclassified: `s7_4_1202`–`1204`, `s9_2_0035`–`0038`, `s9_8_0053`–`0058`, `s14_2_1902`–`1905`, `s27_1_1_0009`–`0010`, `s27_5_0016`–`0017`, `s27_6_1409`–`1411`, `s28_2_0029`–`0031`, `s29_11_0036`, `s30_14_0027`, `l6_5_0022`–`0025` and `l6_10_0014`–`0015`. The coverage matrix is regenerated.
+
+  Doc-example corpus: not regenerated (#1380). Spec §9.2 gains a block.
