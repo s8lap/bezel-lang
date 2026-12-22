@@ -7320,6 +7320,12 @@ private:
     // standard library (`sema::readsBuiltinProperty`). A `!` is not looked
     // through.
     bool isPropertyRead(const ast::Expr& e) const;
+    // fix #5236 / #10901 (§28.8, v0.366): for a property read, true when the
+    // value it lends is one an `owned` sink would dispose, so the read may not
+    // reach one: a class or interface value (a copy of a value type has no
+    // owner to conflict with), or a task the property lends rather than mints
+    // (§30.11 — `propertyReadIsRecognizedBorrow` separates the two).
+    bool propertyReadLendsClassValue(const ast::Expr& read) const;
     // fix #4683 / #10902 (§28.8.1, §23.5, axiom A4, v0.366): `move` transfers
     // a named place, and a property read is not one. Reports and returns true
     // when `moveExpr`'s operand (looked through `!`) is a property read. The

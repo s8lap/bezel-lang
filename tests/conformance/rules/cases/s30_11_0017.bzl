@@ -1,11 +1,11 @@
 //! case: s30_11_0017
 //! doc: spec
 //! section: 30.11
-//! title: returning a parameter source's Task is a borrow that outlives the call and compiles
-//! rule: A read of the property is a borrow of the task, sourced at the source object's location
+//! title: returning a parameter source's Task from a Task-returning method is a borrow return and is rejected
+//! rule: Returning a borrow — a bare field or property read, a plain parameter, a captured binding — is a compile error
 //! cites: 30.11, 28.3
-//! expect: run
-//! output: ok
+//! expect: reject
+//! diagnostic: a borrow may not be returned through
 //! issue: 8616
 module Conf;
 

@@ -17877,6 +17877,24 @@ bool MethodOwnership::isPropertyRead(const ast::Expr& e) const {
     return sema::readsBuiltinProperty(ctx_, e);
 }
 
+// fix #5236 / #10901 (§28.8, §28.3 *Producers*, v0.366): see the header.
+bool MethodOwnership::propertyReadLendsClassValue(
+        const ast::Expr& read) const {
+    const sema::TypeRef* type = ctx_.exprType(read);
+    if (!type) {
+        const auto* row = sema::builtinPropertyRow(ctx_, read);
+        if (!row) return false;
+        const std::string_view head =
+            row->type.substr(0, row->type.find_first_of("<?"));
+        return common::isBorrowBearingBuiltinClassHead(head) ||
+               common::isBuiltinExceptionName(head);
+    }
+    if (isBorrowableOwnedSinkType(type)) return true;
+    return type->kind == sema::TypeRef::Kind::Named &&
+           common::isTaskFamilyHead(type->headName()) &&
+           propertyReadIsRecognizedBorrow(read);
+}
+
 // fix #4683 / #10902 (§28.8.1, §23.5, axiom A4, v0.366): see the header.
 bool MethodOwnership::rejectMoveOfPropertyRead(const ast::UnaryExpr& moveExpr) {
     const ast::Expr* place = moveExpr.operand
@@ -26238,6 +26256,14 @@ bool MethodOwnership::ownedArgSourceIsBorrow(const ast::Expr& argValue) {
             unwrappedMove = true;
         }
     }
+    // fix #5236 / #10901 (§28.3 *Producers*, §23.5, axiom A4, v0.366): a
+    // property read is a borrow whoever declares the property, in the `.`, the
+    // `?.` and the bare spelling, with or without a `!` (§17.8). Under `move`
+    // the operand is refused as such (`rejectMoveOfPropertyRead`), so a second
+    // report here would only repeat it.
+    if (const ast::Expr* read = lookThroughForceUnwrap(e);
+        read && isPropertyRead(*read))
+        return !unwrappedMove && propertyReadLendsClassValue(*read);
     // §17.8 / §28.3 (v0.309, #5144, #4993): a *bare* postfix null-forgiving
     // `x!` over a named owned binding is classified by its position EXACTLY as
     // the bare read `x` is — the `!` is a type-system assertion only (with a
@@ -26393,11 +26419,6 @@ bool MethodOwnership::ownedArgSourceIsBorrow(const ast::Expr& argValue) {
         if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(e)) {
             if (sema::Symbol* msym = ctx_.exprSymbol(*ma)) {
                 if (dynamic_cast<sema::FieldSymbol*>(msym))
-                    return isBorrowableOwnedSinkType(ctx_.exprType(*e));
-                // fix #5236 (A4, §28.8, v0.313): "Accessor read faces are
-                // lend-only ... every accessor read classifies as a borrow" —
-                // a property read `obj.P` is a borrow, never an owned producer.
-                if (dynamic_cast<sema::PropertySymbol*>(msym))
                     return isBorrowableOwnedSinkType(ctx_.exprType(*e));
             }
         }
@@ -26580,11 +26601,6 @@ bool MethodOwnership::ownedArgSourceIsBorrow(const ast::Expr& argValue) {
     // unwrapped to the bare `ex` above is no more an owned value than the bare
     // binding — the runtime, not this scope, owns it.) // per §31.1, §28.8
     if (isCatchBorrow(sym)) return true;
-    // fix #5236 (A4, §28.8, v0.313): a bare identifier resolving to a property
-    // (implicit-`this` accessor read) is a borrow — accessor read faces are
-    // lend-only. The type gate excludes value-typed properties.
-    if (!unwrappedMove && dynamic_cast<sema::PropertySymbol*>(sym))
-        return isBorrowableOwnedSinkType(ctx_.exprType(*id));
     // A bare identifier resolving to a non-`owned` parameter is a borrowed
     // parameter (source: the caller's frame, §28.3 producers "Parameter `p`
     // (no modifier) | Borrowed (source: caller)") — handing it to an `owned`
@@ -27176,6 +27192,7 @@ bool MethodOwnership::checkOwnedArgOtherBorrow(const ast::Expr& argValue) {
     }
     if (!dynamic_cast<const ast::IndexExpr*>(e) &&
         !dynamic_cast<const ast::MemberAccessExpr*>(e) &&
+        !dynamic_cast<const ast::NullCondMemberExpr*>(e) &&
         !dynamic_cast<const ast::PostfixBangExpr*>(e))
         return false;
     return checkOwnedArgSource(argValue, argValue.span.begin);

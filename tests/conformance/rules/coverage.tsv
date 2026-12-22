@@ -290,7 +290,7 @@ spec	30.7	Async iterators	0	1	13	4	0	5	0	4	covered
 spec	30.8	Cancellation	2	0	7	1	0	0	0	6	covered
 spec	30.9	Exception handling in async methods	8	0	15	1	0	1	0	13	covered
 spec	30.10	Standard library task helpers	11	0	25	1	0	7	0	17	covered
-spec	30.11	TaskCompletionSource<T> and OwningTaskCompletionSource<T>	1	0	26	0	0	12	0	14	covered
+spec	30.11	TaskCompletionSource<T> and OwningTaskCompletionSource<T>	1	0	26	0	0	14	0	12	covered
 spec	30.12	Thread synchronization	1	1	14	3	0	6	0	5	covered
 spec	30.13	Runtime model	0	0	7	0	0	0	0	7	covered
 spec	30.14	Multiple domains and sendable types	0	1	40	10	0	12	0	18	covered
