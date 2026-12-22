@@ -79,10 +79,11 @@
 //     answer and the same-module answer must be the same VALUE.
 //   * spec §12.1 (v0.363): a `virtual` member is dispatched through the
 //     vtable, and §12.1's override-matching rule requires an override to
-//     repeat the base member's VISIBILITY — so a `private override` in a
-//     derived class is legal and DISPATCHES (MEASURED: the derived body runs).
-//     The hidden virtual therefore holds a REAL slot; dropping it would trade
-//     a wrong body for a null call.
+//     repeat the base member's VISIBILITY. A hidden virtual is overridden only
+//     where §11.6 / the module make it visible (v0.365, #10839), and then the
+//     override DISPATCHES; an importer's class cannot see it. The hidden
+//     virtual still holds a REAL slot; dropping it would trade a wrong body for
+//     a null call.
 //   * spec §13.1 (v0.363): a `private`/`internal` member is not part of the
 //     exported surface — it must stay uncallable from the consumer's source.
 //

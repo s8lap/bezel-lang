@@ -100,13 +100,14 @@ end Program;
 
 // THE ISSUE'S OWN SHAPE (rev-m129 §8): FIVE subclasses of one generic base in
 // one module — Box<int>, Box<long>, Box<double>, Box<string>, Box<Pt> — each
-// with a private override (§13.1). Every one must run its own body.
+// with a protected override (§12.1, v0.365: a `private` base member is no
+// override target). Every one must run its own body.
 //
 // FAIL-WITHOUT: the same IR verification failure ("GEP base pointer is not a
 // vector ... %record.Pt").
 // PASS-WITH: int, long, double, string:x, rec.
 BEZEL_TEST(generic_base_sibling_instantiation_subclasses_10840,
-           five_instantiations_five_private_overrides_12_1_14_1_13_1) {
+           five_instantiations_five_protected_overrides_12_1_14_1_13_1) {
     ranAndPrinted(runAotChecked(R"(
 module M;
 import System;
@@ -115,7 +116,7 @@ public record Pt(X: int, Y: int)
 end Pt;
 
 public class Box<T>
-  private virtual method Take(v: T): string
+  protected virtual method Take(v: T): string
     return "base";
   end Take;
   public method Run(v: T): string
@@ -124,31 +125,31 @@ public class Box<T>
 end Box;
 
 public class BoxI: Box<int>
-  private override method Take(v: int): string
+  protected override method Take(v: int): string
     return "int";
   end Take;
 end BoxI;
 
 public class BoxL: Box<long>
-  private override method Take(v: long): string
+  protected override method Take(v: long): string
     return "long";
   end Take;
 end BoxL;
 
 public class BoxD: Box<double>
-  private override method Take(v: double): string
+  protected override method Take(v: double): string
     return "double";
   end Take;
 end BoxD;
 
 public class BoxS: Box<string>
-  private override method Take(v: string): string
+  protected override method Take(v: string): string
     return "string:" + v;
   end Take;
 end BoxS;
 
 public class BoxR: Box<Pt>
-  private override method Take(v: Pt): string
+  protected override method Take(v: Pt): string
     return "rec";
   end Take;
 end BoxR;

@@ -1,17 +1,8 @@
-// #10817 (§12.1, v0.363): an `override` that matches no virtual/abstract/
-// override base member is a compile error, WHATEVER the base member's
-// access. The `private` spelling used to skip the match check entirely: the
-// base class's `private` member does not BLOCK the derived class's name
-// (§12.2's blocked-name set), so it was never collected as an override
-// candidate, and the "no user ancestor declares this name" path that followed
-// has no `override` check for a general name. The result was a `private
-// override` whose parameter list matched no base member being ACCEPTED and
-// never binding to the base slot — a call through the base ran the BASE body.
-//
-// The public spelling of the same shape is refused by the same rule
-// ("override of `F` does not match the base member's parameter types
-// (§12.1)"), and this row pins that the `private` spelling now reaches the
-// SAME check and reports the SAME diagnostic.
+// #10817 (§12.1): a `private override` that matches no base member is a compile
+// error. Under v0.363 this row's `private virtual F(string)` was an override
+// candidate and the parameter-type check refused it; v0.365 (#10839) rules a
+// `private` base member invisible, so it is no override target at all and the
+// diagnostic says so.
 #include <string>
 
 #include "support/aot_result_asserts.hpp"
@@ -65,8 +56,9 @@ public class Program
 end Program;
 )");
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
-    BEZEL_EXPECT_TRUE(
-        hasErrorContaining(r, "does not match the base member's parameter types"));
+    BEZEL_EXPECT_TRUE(hasErrorContaining(
+        r, "`A`'s `F` is `private`, so it is not visible here and is no "
+           "override target"));
     BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
     BEZEL_EXPECT_FALSE(r.ran);
 }

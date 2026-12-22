@@ -9052,6 +9052,37 @@ static bool memberBlocksHiding(SemaContext& ctx, TypeSymbol* derived,
     return true;
 }
 
+// §12.1 / §11.6 (v0.365, #10839): is `baseMember` visible at `derived`'s
+// declaration site? An `override` there targets only a visible member, and a
+// class that inherits an abstract member it cannot see cannot implement it
+// (§12.5). This is the §12.2 blocked-name set plus the other direction of
+// §11.6's lexical grant: an enclosing class sees the `private` members of the
+// types nested in it, so it may derive from one and override them.
+static bool baseMemberVisibleAt(SemaContext& ctx, TypeSymbol* derived,
+                                TypeSymbol* declaringBase,
+                                MemberSymbol* baseMember) {
+    return memberBlocksHiding(ctx, derived, declaringBase, baseMember) ||
+           (baseMember->visibility == ast::Visibility::Private &&
+            isNestedWithin(declaringBase, derived));
+}
+
+// The name a diagnostic prints for `member`; an indexer's `.this` is not one
+// the program spells (§23.4).
+static std::string diagnosticMemberName(const MemberSymbol* member) {
+    const auto* ps = dynamic_cast<const PropertySymbol*>(member);
+    return ps && ps->isIndexer ? std::string("indexer")
+                               : std::string(member->name);
+}
+
+// How a diagnostic names why `member` is out of sight (§13.1).
+static std::string hiddenMemberPhrase(const MemberSymbol* member) {
+    std::string cls(member->parent ? member->parent->name : "the base class");
+    return "`" + cls + "`'s `" + diagnosticMemberName(member) + "` is " +
+           (member->visibility == ast::Visibility::Internal
+                ? "`internal` to another module"
+                : "`private`");
+}
+
 // fix #10838 (§11.2, v0.363): the member NAMES an ancestor INTERFACE
 // declares. §11.2's matching rule is satisfied by a `public` member of the
 // implementing class, and the `override` spelling of that member is
@@ -9228,28 +9259,13 @@ void Resolver::checkHidingAndOverride() {
         // incidental name==token coincidence. This is what keeps §25.2's
         // inherited-operator candidate set duplicate-free within one chain.
         std::unordered_map<std::string_view, MethodSymbol*> baseOperators;
-        // fix #10817 (§12.1 / §12.2, v0.363): the base members that do NOT
-        // block the derived class's name (§12.2's blocked-name set: a
-        // `private` base member never blocks), kept SEPARATELY because
-        // §12.1's override-matching rule is a DIFFERENT rule and must reach
-        // the base member whatever its access: "an `override` that matches no
-        // virtual member is a compile error". The `private` spelling used to
-        // skip the match check entirely — the `baseMembers` lookup below
-        // missed, and the "no user ancestor declares this name" path has no
-        // `override` check for a general name — so a `private override` whose
-        // parameter list matched no base member was ACCEPTED and never bound
-        // to the base slot (calls through the base ran the base body). The
-        // public spelling reached the check because a `public` base member
-        // DOES block; these candidates are matched by the SAME check and the
-        // SAME diagnostic as the public spelling.
-        //
-        // SAME-MODULE ONLY: an imported base's members are not collected
-        // here. The cross-module case is the #10785 machinery (a non-exported
-        // virtual of an imported class keeps its vtable slot, filled with the
-        // exporter's body), whose consumer-side rows this change must not
-        // disturb.
+        // §12.1 / §12.2 (v0.365, #10839): the base members that do not block
+        // the name. A `private` member of a type nested in `t` is still
+        // visible here (§11.6), so it is an override candidate; any other is
+        // no override target, and is kept only for the diagnostic to name.
         std::unordered_map<std::string_view, std::vector<MemberSymbol*>>
-            invisibleBaseMembers;
+            nestedBaseMembers;
+        std::unordered_map<std::string_view, MemberSymbol*> hiddenBaseMembers;
         // fix #2984 (§12.2 / §31.4 / §12.1, v0.240): the frontier below is
         // seeded from `t->baseTypes`, and a BUILT-IN exception base is never in
         // that collection — it has no `TypeSymbol` at all. So the inherited-
@@ -9330,29 +9346,13 @@ void Resolver::checkHidingAndOverride() {
                 }
                 if (auto* ms = dynamic_cast<MemberSymbol*>(m)) {
                     // §12.2 (v0.184): only a base member VISIBLE at `t`'s
-                    // declaration site can block its name — an invisible
-                    // member (typically `private`, not reachable via
-                    // nesting) is not collected at all, so it neither
-                    // diagnoses a hiding conflict nor stands in as an
-                    // override target.
-                    //
-                    // fix #10817 (§12.1 / §12.2, v0.363): the LAST clause of
-                    // that sentence was the DEFECT — §12.1's override-matching
-                    // rule is a different rule, and it reaches the base member
-                    // whatever its access. An invisible base member is kept as
-                    // an override CANDIDATE here (invisibleBaseMembers), so
-                    // that a derived `override` reaches the same check and
-                    // the same diagnostic as the public spelling. It still
-                    // does not BLOCK the name: §12.2's blocked-name set is
-                    // unchanged, so a derived declaration that is NOT an
-                    // `override` remains admitted beside an invisible base
-                    // member of the same name.
+                    // declaration site can block its name, and only a visible
+                    // one is an `override` target (§12.1, v0.365).
                     if (!memberBlocksHiding(ctx_, t, cur, ms)) {
-                        // Same-module only: an imported base's members are
-                        // not override targets here (#10785's cross-module
-                        // virtual-slot machinery owns that case).
-                        if (!ctx_.isImported(ms))
-                            invisibleBaseMembers[ms->name].push_back(ms);
+                        if (baseMemberVisibleAt(ctx_, t, cur, ms))
+                            nestedBaseMembers[ms->name].push_back(ms);
+                        else
+                            hiddenBaseMembers.emplace(ms->name, ms);
                         continue;
                     }
                     // Collect every same-name base member (most-derived first);
@@ -9507,19 +9507,36 @@ void Resolver::checkHidingAndOverride() {
                 }
             }
             auto it = baseMembers.find(ms->name);
-            // fix #10817 (§12.1 / §12.2, v0.363): the base members that do
-            // NOT block the name (a `private` base member, §12.2) are
-            // override CANDIDATES all the same — §12.1's matching rule
-            // reaches the base member whatever its access, and an `override`
-            // that matches no virtual member is a compile error. When no
-            // blocking base member carries this name, the invisible ones are
-            // the only candidates, and the SAME check and the SAME
-            // diagnostic below apply to them as to the public spelling.
-            std::vector<MemberSymbol*> invisibleBases;
+            const std::vector<MemberSymbol*>* nestedBases = nullptr;
             if (it == baseMembers.end() && hasMod(ms, "override")) {
-                auto inv = invisibleBaseMembers.find(ms->name);
-                if (inv != invisibleBaseMembers.end())
-                    invisibleBases = inv->second;
+                if (auto n = nestedBaseMembers.find(ms->name);
+                    n != nestedBaseMembers.end())
+                    nestedBases = &n->second;
+                // §12.1 (v0.365, #10839): "An `override` that matches no
+                // visible virtual member is a compile error, a `private
+                // override` whose only counterpart is a base class's
+                // `private` member included." An override at one of
+                // `Object`'s own signatures reaches `Object`'s slot instead,
+                // which is visible everywhere (§8.1).
+                auto hidden = hiddenBaseMembers.find(ms->name);
+                const auto* om = dynamic_cast<const MethodSymbol*>(ms);
+                const bool fillsObjectSlot =
+                    om && (!objectOwnSignatureMemberOf(om, ctx_).empty() ||
+                           ((om->name == "Equals") &&
+                            isClassOwnTypeEquals(t, om, ctx_)));
+                if (!nestedBases && hidden != hiddenBaseMembers.end() &&
+                    !fillsObjectSlot && !ctx_.isImportedReparse()) {
+                    ctx_.diagnostics().report(
+                        Severity::Error, ms->declLoc,
+                        "`override " + diagnosticMemberName(ms) +
+                        "` matches no virtual member: " +
+                        hiddenMemberPhrase(hidden->second) +
+                        ", so it is not visible here and is no override "
+                        "target; a member for derived classes to override is "
+                        "declared `protected virtual` (\xC2\xA7""12.1, "
+                        "\xC2\xA7""12.2)");
+                    continue;
+                }
             }
             // fix #10838 (§12.1, v0.363): an `override` must override an
             // INHERITED member — "An `override` matches exactly one virtual
@@ -9552,7 +9569,7 @@ void Resolver::checkHidingAndOverride() {
             // about the class it reconstructs.
             if (hasMod(ms, "override") && it == baseMembers.end() &&
                 overrideRuleApplies &&
-                invisibleBases.empty() && !hasUnseenBaseMembers &&
+                !nestedBases && !hasUnseenBaseMembers &&
                 !interfaceMemberNames.count(ms->name) &&
                 !isObjectInheritedMemberName(ms->name) &&
                 (builtinExcBase.empty() ||
@@ -9566,7 +9583,7 @@ void Resolver::checkHidingAndOverride() {
                     "`, and `override` requires one (\xC2\xA7""12.1)");
                 continue;
             }
-            if (it == baseMembers.end() && invisibleBases.empty()) {
+            if (it == baseMembers.end() && !nestedBases) {
                 // fix #2984 (§12.2 / §31.4, v0.240): no USER ancestor declares
                 // this name — but a BUILT-IN exception ancestor may, and it
                 // contributed nothing to `baseMembers` above. §31.4 declares
@@ -9748,13 +9765,10 @@ void Resolver::checkHidingAndOverride() {
                 }
                 continue;
             }
-            // fix #10817 (§12.1, v0.363): the candidates are the blocking
-            // base members of this name, or — when there are none and the
-            // declaration is an `override` — the invisible (private) base
-            // members of this name, which §12.1's matching rule reaches
-            // whatever their access.
+            // The candidates are the blocking base members of this name, or
+            // the visible non-blocking ones of a nested base (§11.6).
             const std::vector<MemberSymbol*>& bases =
-                it == baseMembers.end() ? invisibleBases : it->second;
+                it == baseMembers.end() ? *nestedBases : it->second;
             // Pick the base overload this member matches. For an overloaded
             // method, match by SIGNATURE so a derived override of one overload
             // is validated against the right base overload (not whichever was
@@ -10881,6 +10895,52 @@ void Resolver::checkAbstractImplementations() {
         // the concrete subclass is checked on its own.
         const bool witnessOnly = isAbstract;
 
+        // §12.5 (v0.365, #10839): "A class that inherits an abstract member it
+        // cannot see (§12.1) cannot override it, so it must itself be
+        // `abstract`". True when `ms`, abstract on the ancestor class `cur`, is
+        // one: no name in `t`'s chain can then discharge it, so it is reported
+        // here and kept out of the name-matched obligations below.
+        auto unreachableAbstract = [&](TypeSymbol* cur, MemberSymbol* ms) {
+            if (baseMemberVisibleAt(ctx_, t, cur, ms)) return false;
+            // A class between the two that does see it (one nested in `cur`,
+            // or one in `cur`'s own module) may override it; `t` then inherits
+            // the implementation. An imported class's `override` was checked
+            // by its exporter.
+            const auto* am = dynamic_cast<const MethodSymbol*>(ms);
+            std::unordered_set<TypeSymbol*> seen;
+            for (TypeSymbol* c = t; c && c != cur && seen.insert(c).second;) {
+                if (ctx_.isImported(c) ||
+                    baseMemberVisibleAt(ctx_, c, cur, ms)) {
+                    for (Symbol* sym : c->members) {
+                        auto* m = dynamic_cast<MemberSymbol*>(sym);
+                        if (!m || m->name != ms->name || !hasMod(m, "override"))
+                            continue;
+                        const auto* cm = dynamic_cast<const MethodSymbol*>(m);
+                        if (!am ||
+                            (cm && cm->params.size() == am->params.size()))
+                            return false;
+                    }
+                }
+                TypeSymbol* next = nullptr;
+                for (TypeSymbol* b : c->baseTypes)
+                    if (b && b->kind == ast::TypeDeclKind::Class) next = b;
+                c = next;
+            }
+            if (!witnessOnly) {
+                ctx_.diagnostics().report(
+                    Severity::Error, t->declLoc,
+                    std::string("concrete ") + kindWord + " `" +
+                    std::string(t->name) +
+                    "` does not implement inherited abstract member `" +
+                    diagnosticMemberName(ms) + "`"
+                    " (\xC2\xA7""12.5): " + hiddenMemberPhrase(ms) + ", so `" +
+                    std::string(t->name) + "` cannot see it or override it and "
+                    "must be `abstract`; a member every subclass overrides is "
+                    "declared `protected abstract` (\xC2\xA7""12.1)");
+            }
+            return true;
+        };
+
         // fix #10792 (§22.15 rule 1 "Checking and dispatch", v0.363): the
         // shared check for the INTERFACE-IMPLEMENTATION half of "Purity is
         // never dropped" — "a class member implementing a pure interface
@@ -11378,6 +11438,8 @@ void Resolver::checkAbstractImplementations() {
                     if (ms->isOperator) continue;
                     if (curIsIface && hasMod(ms, "static")) continue;
                     if (methodIsAbstract(ms)) {
+                        if (!curIsIface && unreachableAbstract(cur, ms))
+                            continue;
                         abstractNames.insert(ms->name);
                         abstractArities[ms->name].insert(ms->params.size());
                         // fix #5095: see `equalsNeedsRealWitness` above.
@@ -11430,6 +11492,7 @@ void Resolver::checkAbstractImplementations() {
                             ifaceIndexerObligations.push_back({ps, cur, curSubst});
                         } else if (!curIsIface && !isStaticIdx &&
                                    hasMod(ps, "abstract")) {
+                            if (unreachableAbstract(cur, ps)) continue;
                             // fix #3641 / §12.5: "`abstract` on a member ...
                             // every concrete subclass must override it" — the
                             // abstractNames set above only tracks MethodSymbol
@@ -11482,7 +11545,8 @@ void Resolver::checkAbstractImplementations() {
                         // Name: string; }` compiled clean because `Base`'s
                         // own abstract property was accepted as proof `Base`
                         // implements `Base`).
-                        abstractPropertyNames.insert(ps->name);
+                        if (!unreachableAbstract(cur, ps))
+                            abstractPropertyNames.insert(ps->name);
                     } else {
                         // fix #9398 (§11.2, v0.360): only a `public` member
                         // MATCHES an interface member, so for an ENUM a
