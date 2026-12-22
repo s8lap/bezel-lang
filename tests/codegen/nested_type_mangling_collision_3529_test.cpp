@@ -37,8 +37,8 @@
 // THE FIX carries the missing half on the symbol — `TypeSymbol::enclosingTypePath`,
 // populated at symbol-creation time by SymbolCollection for a local declaration
 // and by ModuleLoader for an imported one, exactly as #1488's `moduleName` is —
-// and joins it in ONE place, `Emitter::mangledTypeName`. A top-level type's path
-// is empty, so its mangled name is byte-identical to the pre-fix spelling; the
+// and joins it in ONE place, `type_identity::mangledTypeName`. A top-level type's
+// path is empty, so its mangled name is byte-identical to the pre-fix spelling; the
 // controls at the bottom of this file are what pin that.
 //
 // The mangled nesting separator is `+`, not `.` — `bz$M.Outer1+Ord$ctor`. Rule

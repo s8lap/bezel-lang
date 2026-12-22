@@ -22,10 +22,11 @@ from a 420 B leak to a use-after-free: #2802, #3375, #3402, #3416, #3417,
 Emitter::collectBorrowingArrayFreeEligible (the #2802 fix comment) - widen the candidate
 vector from `const ast::LocalDecl*` to `const ast::Node*`; the consumers
 compare by `const void*` pointer identity, so the widening is safe by
-construction. A second site (:23682-23689) self-counts as "the FIFTH instance
-of that LocalDecl-only pattern" - the pattern is well understood and
-repeatedly REDISCOVERED, which is exactly what a ratchet is for: nothing
-currently stops a SEVENTH, EIGHTH, ... instance from being written tomorrow.
+construction. A second site, in Emitter::collectStringReleaseEligible,
+self-counts as "the FIFTH instance of that LocalDecl-only pattern" - the
+pattern is well understood and repeatedly REDISCOVERED, which is exactly what a
+ratchet is for: nothing currently stops a SEVENTH, EIGHTH, ... instance from
+being written tomorrow.
 
 WHAT THIS SCRIPT IS FOR. Unlike its three siblings (each retiring one family
 of duplicate call sites onto a shared authority), this family has no single
@@ -44,9 +45,10 @@ CLASSIFICATION: SCOPE-BASED, NOT A LINE WINDOW. The census's own recipe (grep
 defect count - a bare site can be perfectly correct if the enclosing function
 handles `const` locals elsewhere, arbitrarily far away in the same function
 body, or if the enclosing WALKER (often a `scan`/`visit` recursive lambda, the
-dominant shape in this codebase - see LlvmBackend_Setup.cpp's `scan` lambdas)
-is a small, self-contained scope where a `const` local structurally cannot
-reach at all. A fixed line window both over- and under-counts: it can bleed
+dominant shape in this codebase - see the `scan` lambdas of
+LlvmBackend_EscapeAnalysis.cpp) is a small, self-contained scope where a
+`const` local structurally cannot reach at all.
+A fixed line window both over- and under-counts: it can bleed
 into an unrelated ADJACENT function, and it can miss a sibling arm that is
 correct but more than 12 lines away in a long function.
 
@@ -169,10 +171,11 @@ def strip_comments(text):
     """Blank out // and /* */ comments, preserving length and newlines.
 
     A prose MENTION of the cast (or of `LocalConstDecl`) is not a cast or a
-    handling arm. LlvmBackend_Setup.cpp:23682-89's own "FIFTH instance" note
-    and this file's docstring both quote the pattern verbatim; counting those
-    would make the ratchet fire on documentation, which trains readers to
-    route around it. It is also why `LOCALDECL-ONLY`/`LOCALDECL-DEBT` markers
+    handling arm. The "FIFTH instance" note in
+    Emitter::collectStringReleaseEligible and this file's docstring both
+    quote the pattern verbatim; counting those would make the ratchet fire on
+    documentation, which trains readers to route around it. It is also why
+    `LOCALDECL-ONLY`/`LOCALDECL-DEBT` markers
     are read from the RAW text (exempt_lines / debt_lines below), not this
     stripped copy - a marker IS a comment, deliberately.
     """

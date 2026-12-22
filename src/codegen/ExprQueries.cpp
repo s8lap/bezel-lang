@@ -132,7 +132,6 @@ const ast::Expr* peelPostfixBang(const ast::Expr* e) {
     return e;
 }
 
-
 // fix #10035 (§8.6 / §28.9, v0.361): is this source expression the `null`
 // LITERAL? A null literal is the ABSENCE of a value: it holds neither a §8.6
 // box nor a value of unknown provenance, so every "what kind of thing does
@@ -150,7 +149,6 @@ const ast::Expr* peelPostfixBang(const ast::Expr* e) {
 bool isNullLiteral(const ast::Expr* e) {
     return e && dynamic_cast<const ast::NullLiteralExpr*>(e) != nullptr;
 }
-
 
 // fix #4653 (§28.3 K1.5 "Calls lend by default", §21.1 *Runtime `const` locals*
 // "Ownership", v0.307): the four materializer recognizers

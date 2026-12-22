@@ -3421,7 +3421,6 @@ const sema::TypeRef* Emitter::extensionReceiverHead() {
     return types_->substitute(head, closed);
 }
 
-
 // fix #10243 / #10233 / #10211 / #10242 (§26.4 *Type-parameter binding*, §12,
 // §14.1, v0.361): the static type of a member-access chain rooted at `this` or
 // `base` inside a GENERIC extension body, as a concrete type: the head
@@ -3528,7 +3527,6 @@ const sema::TypeRef* Emitter::extensionReceiverChainType(const ast::Expr* e) {
     return lifted(types_->substitute(declTy, binding));
 }
 
-
 // §9 / §9.1 (#1759): recover the record TypeSymbol of the instance method
 // currently being emitted, or null when the receiver is not a record / choice
 // (class / enum / extension), the method is static, or none is in flight.
@@ -3586,7 +3584,6 @@ const sema::TypeRef* Emitter::thisCaptureCopyType() {
     }
     return types_->adopt(std::move(ref));
 }
-
 
 // fix #6320 (§9.4, v0.338): an address position over `this` (a member-access
 // target, a method-call receiver, a `with` source) keeps the receiver ADDRESS

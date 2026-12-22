@@ -987,7 +987,7 @@ CalleeFormals MethodOwnership::resolveChainCtorParams(
         return resolveCtorFormals(owner, args, /*exclude=*/enclosingCtor_,
                                   CtorSelect::ChainSite);
     if (id->name == "base") {
-        // Codegen's `Emitter::baseClassOf`: the first CLASS entry of
+        // Codegen's `symbol_queries::baseClassOf`: the first CLASS entry of
         // `baseTypes` (interfaces sit in the same list and are not chain
         // targets).
         for (const sema::TypeSymbol* b : owner->baseTypes)

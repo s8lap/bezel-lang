@@ -32039,8 +32039,6 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
     return specFn;
 }
 
-
-
 // fix #10079 (§14.2 / §11.2, v0.361): the bound receiver's interface
 // instantiation. §14.2: "Inside the generic body, T's surface includes IFoo's
 // members", so `e.Get(x)` under `where E: IGet<string>` is `IGet<string>`'s
@@ -32189,8 +32187,6 @@ bool Emitter::bindBoundReceiverIfaceInst10079(
     genericSubstSemaTy_ = std::move(newSema);
     return true;
 }
-
-
 
 // fix #10612 (§11.1 / §11.2 / §14.2, v0.361): the witness of an interface
 // member over a VALUE receiver, at the INSTANTIATION the member is read at.

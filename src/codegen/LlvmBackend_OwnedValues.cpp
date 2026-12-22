@@ -4345,7 +4345,6 @@ bool Emitter::lowerClosureRefParamStore(const ast::Expr& target,
     return true;
 }
 
-
 // #429 / §4.6 / §28.9: emit the reference-count bookkeeping for a `var` STRING
 // local at bind time and arm its scope-end release. The slot store itself is
 // performed by the caller (lowerLocalDecl). The model gives EVERY string local
@@ -4837,7 +4836,6 @@ bool Emitter::lowerValueLikeChoiceFieldStore(const ast::Expr& target,
     builder_.CreateStore(newVal, fieldAddr);
     return true;
 }
-
 
 // #422 / §27.5 / §28.9: is `init` a codegen-internal +1 closure producer?
 // A LambdaExpr, or a method reference used as a VALUE (a bare IdentifierExpr or
@@ -7802,7 +7800,6 @@ bool Emitter::computeIsBoxReturnProperty(const sema::PropertySymbol* ps) {
     return false;
 }
 
-
 // #429 (box RETURN + FIELD-STORE) / §8.6 / §28.9: see the declaration in
 // LlvmBackend_impl.hpp. A target expression is a box-storage-eligible
 // Object/interface-typed class instance field / auto-property lvalue iff:
@@ -9582,7 +9579,6 @@ llvm::AllocaInst* Emitter::pinBoxBorrowArgument(llvm::Value* v) {
     return pin;
 }
 
-
 // #429 (box RETURN category) / §8.6 / §28.9: see the declaration in
 // LlvmBackend_impl.hpp. Scan all locally-compiled method bodies in methodFns_.
 // A MethodSymbol is added to boxReturnMethods_ iff its declared return type is
@@ -10013,7 +10009,6 @@ void Emitter::mintObjectReturnStringRef(llvm::Value* v, const ast::Expr* value,
     emitStringRetain(v);
 }
 
-
 // fix #8214 (§28.9 / §4.6 / §8.6, v0.355): store `newVal` (a string) into the
 // class Object/interface field at `fieldAddr`, giving the field an INDEPENDENT
 // +1. A +1 producer is TRANSFERRED (no retain — its single reference becomes the
@@ -10072,7 +10067,6 @@ bool Emitter::lowerObjectStringFieldStore(const ast::Expr& target,
     // leak, never a use-after-free.
     return true;
 }
-
 
 // fix-forward #9061 (§28.9, v0.359): the RETURN of a minting method (see
 // collectDynFnvalReadSides) gives its caller a reference of its own: a kept
@@ -10152,7 +10146,6 @@ bool Emitter::armObjectFnvalLocalPin(const ast::LocalDecl* ld,
     return true;
 }
 
-
 // fix-forward #9061 (§28.9, v0.359): the MINT PIN. `var g := h.Get()` over a
 // minting method binds a value that carries its own reference
 // (mintDynFnvalReturnRef); the pin holds that reference in a hidden entry-
@@ -10180,7 +10173,6 @@ void Emitter::armDynFnvalMintPin(const ast::LocalDecl* ld,
     d.objectFnvalRelease = true;
     disposeStack_.back().push_back(d);
 }
-
 
 // fix #10254 (§28.9 / §8.1, v0.361): arm the pin the read side admitted
 // (fieldReadPinLocals_, by objectFieldReadPinSafeIn) -- retain the bound value
@@ -10210,7 +10202,6 @@ bool Emitter::armObjectFieldReadPin(const ast::LocalDecl* ld,
     disposeStack_.back().push_back(d);
     return true;
 }
-
 
 // #10546 (§28.9 / §28.11, v0.361): a local bound from a READ of a paired
 // collection's `Object`-typed element slot (`var o := st.Pop();`,

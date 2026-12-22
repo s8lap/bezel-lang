@@ -1436,7 +1436,6 @@ bool isBuiltinEventRemoveHandlerArg(const ast::Expr* callee, std::size_t i,
                                     std::size_t argc,
                                     const sema::SemaContext& ctx);
 
-
 // fix #10244 (spec §11.2, stdlib §2.14, v0.361): the §2.14 AGENT SURFACE —
 // the built-in `ISerializer` write surface (§2.14) and the mirror
 // `IDeserializer` read surface (§2.14) — is stated ONCE, in
@@ -6662,7 +6661,6 @@ private:
         return m == "ref" || m == "out" || m == "out var" ||
                m == "out owned" || m == "out owned var" || m == "out using var";
     }
-
 
     // §25: the callable's parameters / return / body, abstracting over a
     // MethodDecl vs an OperatorDecl (an operator overload's symbol points at
@@ -12226,8 +12224,6 @@ private:
     // other static method gets a mangled, collision-free name.
     std::string functionName(sema::MethodSymbol* ms);
 
-
-
     // fix #3119 (spec §8.5, v0.252; stdlib §2.13 rule 1 + rule 2): the module
     // path component of §8.5's qualified-name default for a reserved BUILT-IN
     // CLASS — `ts->moduleName` is empty for a synthetic builtin (built by
@@ -13044,7 +13040,6 @@ private:
     // a statically-resolved call can index the runtime object's vtable.
     void buildVtable(const sema::TypeSymbol* t);
 
-
     // fix #9868 (spec §12.1, §29.11, v0.360): `findMethodByName`, extended to
     // an `abstract` member. An abstract method has no body, so no
     // `methodFns_` entry, and `findMethodByName` skips it; it does own a
@@ -13053,9 +13048,6 @@ private:
     // source whose static class declares `abstract method GetEnumerator()`.
     sema::MethodSymbol* findDispatchableMethodByName(
         const sema::TypeSymbol* cls, std::string_view name) const;
-
-
-
 
     // fix #10052-ff1 (§14.2 / §14.1, v0.361): the receiver's CONCRETE type at
     // the active instantiation — a bare type parameter `T` resolved through
@@ -13119,12 +13111,6 @@ private:
     sema::MethodSymbol* boundInterfaceWitness(sema::MethodSymbol* ms,
                                                const sema::TypeRef* recvTy,
                                                const sema::TypeSymbol* recvDecl);
-
-
-
-
-
-
 
     // fix #2768 (stdlib §4.4 / §2.8, spec §14.2, v0.240): the `CompareTo` that
     // `Array<T>.Sort()` / `.Sorted()` must dispatch to when T is an INTERFACE,
@@ -19339,7 +19325,6 @@ private:
         return it != genericSubstSemaTy_.end() ? it->second : nullptr;
     }
 
-
     // Saved state from `setupReceiverGenericSubst`: both the LLVM-type map
     // (`genericSubst_`) AND the sema-type map (`genericSubstSemaTy_`) must
     // be returned so the caller can restore them after the inlined body
@@ -24738,7 +24723,6 @@ private:
     // `this(...)` as an ExpressionStmt-of-CallExpr), return the call and
     // set `isThis`; else null.
     const ast::CallExpr* chainCallOf(const ast::Stmt& s, bool& isThis);
-
 
     // CG16: a non-static ctor of `cls` taking `n` parameters (excluding
     // `exclude`). Overload resolution is by arity only for now.

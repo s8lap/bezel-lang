@@ -21,7 +21,7 @@
 // second same-named extern as "bz$Tx$Hello.1", a symbol that exists nowhere,
 // making cross-module `is`/`catch` on the second type equally unreachable).
 //
-// The fix (see Emitter::mangledTypeName, LlvmBackend_impl.hpp) qualifies
+// The fix (see type_identity::mangledTypeName, TypeIdentity.cpp) qualifies
 // every "bz$"/"vt$"/"td$"-family symbol built from a sema::TypeSymbol with its
 // DECLARING MODULE's full dotted name (`bz$LibA.Tx$Hello` vs
 // `bz$LibD.Tx$Hello`), carried on TypeSymbol::moduleName and populated

@@ -36746,7 +36746,8 @@ void ExprTC::publishBaseChainPrimaryBinding(const ast::CallExpr& chain) {
     // returns on), and it must settle accessibility and `abstract`. Filed
     // with those three points rather than folded in.
     //
-    // Codegen's `Emitter::baseClassOf`: the first CLASS entry of `baseTypes`.
+    // Codegen's `symbol_queries::baseClassOf`: the first CLASS entry of
+    // `baseTypes`.
     TypeSymbol* base = nullptr;
     for (TypeSymbol* b : currentType_->baseTypes) {
         if (b && b->kind == ast::TypeDeclKind::Class) { base = b; break; }

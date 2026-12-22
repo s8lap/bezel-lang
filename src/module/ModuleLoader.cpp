@@ -6899,7 +6899,7 @@ static bool parseAndAttachInvariants(const MetaTypeDecl& td,
     if (td.ownInvariantText.empty()) return false;
 
     // fix #4599 residual 1: the first CLASS entry of `importedType.baseTypes`
-    // — mirrors `Emitter::baseClassOf`'s exact filter (LlvmBackend_Setup.cpp)
+    // — mirrors `symbol_queries::baseClassOf`'s exact filter (SymbolQueries.cpp)
     // so this function and codegen's own base-chain walk agree on which base
     // is "the" class base when an interface base sits ahead of it in the
     // list (`reconstructTypeSymbol` pushes every resolved Named base,

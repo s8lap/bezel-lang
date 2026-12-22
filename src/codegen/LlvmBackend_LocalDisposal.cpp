@@ -9899,7 +9899,6 @@ void Emitter::registerUnwindOwnedParam(sema::Symbol* psym,
     disposeStack_.front().push_back(d);
 }
 
-
 // #383 / §28: a reference TypeRef carrying a vtable — a user class or
 // interface (Named, with a class/interface declaration). Such objects are
 // disposed dynamically through their own vtable slot 2 (CG35-itable).

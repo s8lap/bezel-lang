@@ -12,7 +12,7 @@
 //      qualification)."
 //
 // That is the rule #1488 implemented for every emitted symbol by qualifying it
-// through `Emitter::mangledTypeName` — and the rule the class comparator thunk
+// through `type_identity::mangledTypeName` — and the rule the class comparator thunk
 // did not follow. `buildObjectCompareToThunk` (LlvmBackend_Calls3.cpp) named its
 // thunk `bz$classcmp$` + `ty->declaration->name`, the BARE name, while its own
 // interface arm (`ensureIfaceCmpThunk`) had used `mangledTypeName` since #2768.

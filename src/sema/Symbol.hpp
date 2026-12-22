@@ -265,7 +265,7 @@ struct TypeSymbol : Symbol {
     // time for BOTH local types (SymbolCollection::collectTypeDecl, from the
     // enclosing ModuleDecl) and imported types (ModuleLoader, from the
     // dependency's ModuleMetadata::moduleName) so the two sides always agree.
-    // Codegen (Emitter::mangledTypeName) reads this to qualify every emitted
+    // Codegen (type_identity::mangledTypeName) reads this to qualify every emitted
     // symbol name by module, so two modules exporting a same-named public
     // type no longer collide at link time (`multiple definition of
     // bz$Tx$Hello`) — the bug #1488 describes. Empty only for a synthetic
@@ -305,8 +305,8 @@ struct TypeSymbol : Symbol {
     // definition and every importer's external declaration agree.
     //
     // The separator here is the §11.6 SURFACE one ('.'), because this is the
-    // path as the language spells it. `Emitter::mangledTypeName` deliberately
-    // re-spells it with '+' for the LINKER symbol: a module name is itself
+    // path as the language spells it. `type_identity::mangledTypeName`
+    // deliberately re-spells it with '+' for the LINKER symbol: a module name is itself
     // dotted, so a dotted mangling cannot tell `module M.Outer1;` + `class Ord`
     // apart from `module M;` + `class Outer1` + nested `class Ord` (measured:
     // six `multiple definition` link errors). Read the surface form through
@@ -318,7 +318,7 @@ struct TypeSymbol : Symbol {
     // simple name for a top-level type. Module-independent: the declaring
     // module is the separate `moduleName` component of rule 3's identity, and
     // the two are joined only where a whole identity is wanted (codegen's
-    // `Emitter::mangledTypeName`).
+    // `type_identity::mangledTypeName`).
     std::string qualifiedTypeName() const {
         if (enclosingTypePath.empty()) return std::string(name);
         return enclosingTypePath + "." + std::string(name);

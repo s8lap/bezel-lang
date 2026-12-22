@@ -17,7 +17,6 @@ namespace bezel::codegen {
 // descriptorForPatternName above its definition.
 static const char* valueBuiltinBoxNameStr(std::string_view n);
 
-
 void Emitter::buildVtable(const sema::TypeSymbol* t) {
     if (vtableMethods_.count(t)) return;
     std::vector<VSlot> slots;
@@ -3367,7 +3366,6 @@ llvm::GlobalVariable* Emitter::descriptorForPatternName(
     return genericFallback;
 }
 
-
 // §28.5 / §14.1 / §2.5 (#662 foundation A): build (or return the cached)
 // per-instantiation vtable for an IMPORTED generic class using the currently
 // active genericSubst_.  Unlike specializedVtableFor (which patches an
@@ -4323,7 +4321,6 @@ llvm::GlobalVariable* Emitter::buildImportedGenericVtable(
     gv->setInitializer(llvm::ConstantArray::get(arrTy, elems));
     return gv;
 }
-
 
 // §28.5 / §14 / #1143 / #1240: the per-instantiation vtable to install in a
 // freshly-constructed instance of the active monomorphization of `ts`, in
@@ -5450,7 +5447,6 @@ llvm::GlobalVariable* Emitter::specializedVtableFor(const sema::TypeSymbol* ts) 
     return gv;
 }
 
-
 // #1843 (§12.7/§12.9/§19.6): per-monomorphization runtime descriptors. See the
 // declaration comment in LlvmBackend_impl.hpp for the rationale.
 // instanceDescriptorFor is the factory; descReadableMangle below names its
@@ -5502,20 +5498,6 @@ std::string Emitter::descReadableMangle(const sema::TypeRef* t) {
     return s;
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 // fix #10561 (§11.1 / §11.2, v0.361): the itab key itself.
 //
 // The key is a DEDICATED global, NOT the instantiation's runtime type
@@ -5553,9 +5535,6 @@ llvm::GlobalVariable* Emitter::ifaceInstItabKey(
     itabInstKeys_[name] = gv;
     return gv;
 }
-
-
-
 
 // fix #10783 round 1 (the review's F1, §2.8.3 rule 3 / rule 4, v0.363): the
 // global NAME of a type descriptor.
@@ -5873,7 +5852,6 @@ llvm::GlobalVariable* Emitter::perInstDescriptorForTarget(
         dit != descArray_.end() ? dit->second : nullptr;
     return (pid && pid != sharedDesc) ? pid : nullptr;
 }
-
 
 // §8.6: the ONE table of primitives that get a box descriptor + box vtable, and
 // their stable spellings (the keys of primBoxDesc_/primBoxVtable_ and the names
@@ -7272,7 +7250,6 @@ void Emitter::setupBoxDescriptors() {
 }
 
 namespace {
-
 
 // §8.5 / §8.6 (#417): RAII helper to emit a function body at SETUP time (no
 // active Bezel function). Saves/restores currentFn_ + the builder's insert
@@ -11296,7 +11273,6 @@ llvm::GlobalVariable* Emitter::boxVtableFor(const sema::TypeRef* rt) {
     return nullptr;
 }
 
-
 std::string Emitter::methodRefIdentityKey(sema::MethodSymbol* ms) {
     std::string key = functionName(ms) + "(";
     for (sema::Symbol* p : ms->params) {
@@ -11311,7 +11287,6 @@ std::string Emitter::methodRefIdentityKey(sema::MethodSymbol* ms) {
     key += ')';
     return key;
 }
-
 
 std::string Emitter::fnSigIdentityKey(const sema::TypeRef* t, bool top) {
     if (!t) return "v";
@@ -11367,7 +11342,6 @@ std::string Emitter::fnSigIdentityKey(const sema::TypeRef* t, bool top) {
     return s;
 }
 
-
 llvm::Constant* Emitter::fnSigDescriptorFor(const sema::TypeRef* fnTy) {
     std::string key = "?";
     std::string rendered = "System.Object";
@@ -11410,7 +11384,6 @@ llvm::Constant* Emitter::fnSigDescriptorFor(const sema::TypeRef* fnTy) {
     return gv;
 }
 
-
 bool Emitter::isSynthesizedIEquatableEquals(const sema::MethodSymbol* ms,
                                             const sema::TypeSymbol* rec) {
     if (!ms || !rec || ms->name != "Equals" || ms->params.size() != 1)
@@ -11420,7 +11393,6 @@ bool Emitter::isSynthesizedIEquatableEquals(const sema::MethodSymbol* ms,
     if (!ieq || ms->parent != ieq) return false;
     return recordIsAutoBearing(rec) && !witnesses_->findInterfaceImpl(rec, ms);
 }
-
 
 sema::MethodSymbol* Emitter::findDispatchableMethodByName(
     const sema::TypeSymbol* cls, std::string_view name) const {
@@ -11434,7 +11406,6 @@ sema::MethodSymbol* Emitter::findDispatchableMethodByName(
         }
     return nullptr;
 }
-
 
 llvm::Function* Emitter::ensureIfaceCmpThunk(const sema::TypeSymbol* elemIface,
                                              sema::MethodSymbol* cmpMs) {

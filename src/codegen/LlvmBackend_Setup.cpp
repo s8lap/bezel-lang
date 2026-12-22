@@ -1936,9 +1936,9 @@ llvm::GlobalVariable* Emitter::getOrCreateGenericInstStaticGlobal(
     // collide/merge just because both instantiate `<int>`. (An EARLIER
     // revision of this fix, written before rebasing onto the main that
     // carries #1488, used the bare name here as a documented interim step;
-    // now that #1488's TypeSymbol::moduleName / Emitter::mangledTypeName are
-    // available, use them directly — mirrors every other cross-module symbol
-    // #1488 already qualifies.)
+    // now that #1488's TypeSymbol::moduleName and type_identity::mangledTypeName
+    // are available, use them directly — mirrors every other cross-module
+    // symbol #1488 already qualifies.)
     // Name: bz$GBase.Reg$int$Hits — insert the type-arg mangle between the
     // module-qualified class name and the field name.
     std::string cls = type_identity::mangledTypeName(fs->parent);
@@ -4750,7 +4750,6 @@ llvm::Function* Emitter::declareImportedCtor(const sema::ConstructorSymbol* cs) 
     return fn;
 }
 
-
 // §19 / §A.8 (#957): a NamedPattern whose qualified name resolves to a named
 // CONST (`C.K`, or a bare own-class/module const) is a constant-equality
 // pattern, not a type test. The pattern name carries no resolved-symbol entry
@@ -6652,7 +6651,6 @@ void Emitter::emitEnumCastGuardThrow(llvm::Value* cond,
     builder_.SetInsertPoint(cont);
 }
 
-
 // fix #2928 (§14.1 "Generic declarations" / §12 "Inheritance and Dispatch" /
 // §12.1 / §23 "Properties and Indexers" / §2.8.3 rule 4, v0.240): mint (or
 // return) the ACCESSOR SPECIALIZATION TAG for `ts` under the currently active
@@ -6876,8 +6874,6 @@ bool Emitter::rejectCollapsedTypeTestTarget(const sema::TypeRef* rt,
     }
     return false;
 }
-
-
 
 bool Emitter::isFreshOwnedClassProducer(const ast::Expr* e) const {
     // #1414 stage 4 phase A: the codegen-side consumer of the shared ownership-
@@ -11303,9 +11299,6 @@ const ast::CallExpr* Emitter::chainCallOf(const ast::Stmt& s, bool& isThis) {
     return ast::chainCallOfStmt(s, isThis);
 }
 
-
-
-
 bool Emitter::hasAnyConstructor(const sema::TypeSymbol* t) {
     for (sema::Symbol* m : t->members) {
         auto* cs = dynamic_cast<sema::ConstructorSymbol*>(m);
@@ -11327,7 +11320,6 @@ int Emitter::ctorArityCount(const sema::TypeSymbol* cls, std::size_t n,
 }
 
 namespace {
-
 
 // fix #3777 (§22.5 "Optional parameters and named arguments" / §22.8 step 1 /
 // §12.8 / §22.10, v0.286) — see LlvmBackend_impl.hpp for the contract.
@@ -15163,7 +15155,6 @@ bool Emitter::lowerBody(const std::vector<std::unique_ptr<ast::Stmt>>& body) {
     return false;
 }
 
-
 Emitter::Emitter(sema::SemaContext& ctx, llvm::LLVMContext& llvmCtx,
                  const CodegenOptions& opts)
     : ctx_(ctx), llvm_(llvmCtx),
@@ -15189,7 +15180,6 @@ Emitter::Emitter(sema::SemaContext& ctx, llvm::LLVMContext& llvmCtx,
 }
 
 Emitter::~Emitter() = default;
-
 
 bool Emitter::bindRangeElemToEnumerableParam(
         const sema::TypeRef* formalTy, const sema::TypeRef* argTy,

@@ -341,7 +341,7 @@ inline constexpr std::uint32_t kSchemaVersion = 7;
 // it, and the program SEGFAULTS (exit 139) instead of being rejected.
 // fix #10445 (§2.8.3 rule 3, v0.361) bumped 4 -> 5: the LINKER name of a
 // GENERIC type now carries the type's own generic arity
-// (`Emitter::mangledTypeName`, "M.Box.1" beside "M.Box"), because rule 3 keys
+// (`type_identity::mangledTypeName`, "M.Box.1" beside "M.Box"), because rule 3 keys
 // a type's program-wide identity by "its declaring module name, its qualified
 // type name ... and its generic arity", and a module may declare a non-generic
 // `Box` and a generic `Box<T>` — two DISTINCT types whose symbols were

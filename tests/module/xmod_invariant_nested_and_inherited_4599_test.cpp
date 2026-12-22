@@ -47,7 +47,7 @@
 //
 //   * Residual 1: `parseAndAttachInvariants` now finds the REAL, already-
 //     fully-resolved base `TypeSymbol*` (`importedType.baseTypes`, the same
-//     field `Emitter::baseClassOf` reads), registers it into the fresh
+//     field `symbol_queries::baseClassOf` reads), registers it into the fresh
 //     `SemaContext` under ITS OWN declaring module (which may differ from
 //     the class's own module — a base reached transitively through another
 //     import), and gives the synthetic header a bare ` : Base` clause. Member

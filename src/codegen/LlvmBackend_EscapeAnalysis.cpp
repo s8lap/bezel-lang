@@ -1,7 +1,9 @@
 // Emitter: the questions about where a value goes inside a body.
 // Belongs here: the escape walkers, the collect... passes that fill the per-body
-// sets, and the ...Eligible predicates that read them. New code that emits IR goes
-// to the lowering of its construct instead.
+// sets, and the ...Eligible predicates that read them. An isFresh... predicate is
+// here if it helps decide whether a local may be released; whether an expression
+// hands over an owned value is asked in LlvmBackend_OwnedValues.cpp. New code that
+// emits IR goes to the lowering of its construct instead.
 
 #include "codegen/LlvmBackend_impl.hpp"
 #include "codegen/ExprQueries.hpp"
@@ -26,7 +28,6 @@ namespace bezel::codegen {
 bool importedValueParamNonEscaping(const sema::SemaContext& ctx,
                                    const sema::MethodSymbol* ms,
                                    std::size_t idx);
-
 
 // fix #7722 (§15.3 *Parameter passing*, §28.1 clause 1, §28.3, v0.359): may
 // the callee `cms` discharge a PLAIN move-only (owning-choice) parameter at its
@@ -1209,7 +1210,6 @@ void Emitter::collectPlainMoveOnlyForwardSites() {
 
 namespace {
 
-
 // §28.3: a conservative walk that records every local/parameter consumed in a
 // value (move / owned-arg / assignment / field-store / explicit-dispose)
 // position. Borrow-position reads — a method/property/indexer RECEIVER (other
@@ -2296,7 +2296,6 @@ bool Emitter::adoptedObjectSafeStoreSource(const ast::Expr* e) {
 
 namespace {
 
-
 // §15.3 (#747): a DEFAULT-TRANSFER walk that records every local whose ownership
 // LEAVES the local — used to decide which move-only owning inline-array locals
 // are eligible for scope-end slot disposal. The bias is the inverse of
@@ -2690,7 +2689,6 @@ void Emitter::collectCdFreeEligible(
     }
 }
 
-
 // fix-forward #9457 (§22.3 / §28.3 / §28.9, v0.360): the method that OWNS the
 // `ref` formal `refSym`, and the formal's index in it.
 //
@@ -3008,7 +3006,6 @@ bool Emitter::closureRefParamOwnRulesAllow(const sema::MethodSymbol* m,
 }
 
 namespace {
-
 
 // fix-forward #9457 (second, §22.3 / §28.9, v0.360): every use of ONE
 // function-typed by-reference formal (identified by its declared type node,
@@ -3582,8 +3579,6 @@ std::uint64_t Emitter::closureRefParamStoreMask(const sema::MethodSymbol* m) {
             mask |= (std::uint64_t(1) << i);
     return mask;
 }
-
-
 
 // fix #5275 (§22.3 / §28.9, v0.313): the call-side `ref`-write analysis —
 // refFormalWriteVerdict below plus the callee-admission filter it shares with
@@ -12663,7 +12658,6 @@ struct StringEscapeWalker {
     }
 };
 
-
 // narrow #5129 (§27.5 / §28.3 / §28.9 / §28.14, v0.313): true when argument
 // `ai` of `call` is a plain (no-modifier) argument bound to a formal whose
 // declared type is a bare METHOD-OWN generic parameter `U` of a locally
@@ -16570,7 +16564,6 @@ void Emitter::collectCapturedCellClosureLocals(
 
 namespace {
 
-
 // fix-forward #8847 (§6.1 / §6.4 / §7.6 / §7.8 / §17.2 / §17.8 / §17.12
 // / §18.5 / §19.3 / §22.5 / §23.3 / §25, v0.359): the ORDER-AWARE guard on
 // the kept-state join into an unwind edge — PATH-SENSITIVELY.
@@ -17585,8 +17578,6 @@ bool bareReturnUnderBranchOf(
 }
 
 }  // namespace
-
-
 
 // #9543 lane C (§28.9 / §9.6, v0.361): the argument of `call` its call-site
 // keep covers (see the declaration): the bare, unmodified closure LOCAL the
@@ -22028,9 +22019,8 @@ static bool isProvablyFreshImportedRecordFactoryMethod_(
         sema::SemaContext& ctx) {
     if (!ms || !recTs) return false;
     if (ms->decl) return false;  // locals: let isProvablyFreshRecordFactoryMethod handle.
-    // Guard (a): must be static. mirrors Emitter::isStaticMethod's body
-    // (`resolveSlotParam`) which is private — duplicated locally
-    // rather than reaching into Emitter's privates.
+    // Guard (a): must be static, by the same rule as
+    // symbol_queries::isStaticMethod.
     bool isStatic = ms->isOperator;  // §25: operators are always static
     for (auto mod : ms->modifiers) {
         if (mod == "static") { isStatic = true; break; }
@@ -26177,7 +26167,6 @@ bool Emitter::resultIdentityLocalGivesBack(const void* declNode) {
     return !w.escaped;
 }
 
-
 // fix #6679 (§7.5, stdlib §5, v0.339): the `?.` spelling of the #1028 dictionary
 // materializer local -- `var d := a?.ToDictionary(k)`. On the non-null path
 // lowerNullCondBuiltinCall lowers the `.` twin, so the local solely owns the same
@@ -28689,7 +28678,6 @@ bool Emitter::isLiteralTreeAggregate(const ast::CollectionLiteralExpr* lit,
 
 namespace {
 
-
 // fix #2660 / §15.4 / §28.6: condition (c) of the literal-tree aggregate — can
 // any INTERIOR node read out of the root outlive the root's scope?
 //
@@ -29520,7 +29508,6 @@ bool Emitter::isBoxBorrowPinSource(const ast::Expr* e, bool forArgument) {
     return true;
 }
 
-
 // fix #2900 / §28.9 / §28.3 (v0.240): is `valueExpr` a string the
 // `Object`-slot / string-borrow relaxation admits? A `+1` producer (`"x" + y`
 // / interpolation) is NOT admitted — a producer's `+1` is in its own slot,
@@ -29644,7 +29631,7 @@ int Emitter::isObjectStringSource(const ast::Expr* valueExpr) {
             // fix #8695 (§21.4 / §29.2 / §28.3 / §28.9, v0.360): a FOR-LOOP
             // VARIABLE. Sema anchors the loop variable's symbol on the
             // `ForStmt` (§21.4 / §29.2: `lsym->decl = fs`), so the shared
-            // `localDeclInitView` below yields an all-null view for it — and
+            // `localDeclInitView` yields an all-null view for it — and
             // the old code read that all-null view as "not a string source".
             // The variable's type IS the element type and the ARRAY owns the
             // element (§28.3: a storage read LENDS), so the variable LENTS the
@@ -32828,7 +32815,6 @@ void Emitter::collectDefinitelyEscapingLambdas(
 
 namespace {
 
-
 // fix #9855 (§27.5 / §28.9 / §29.11 / §30.1, v0.360): the walk behind
 // collectFieldStoreUnits9855. It records, for ONE body, what it can do to a
 // field's function value and what other code it can make run.
@@ -35339,7 +35325,6 @@ void Emitter::collectCellFreeEligible(
     }
 }
 
-
 // #429 (box FIELD-STORE / disposal) / §8.6 / §28.9: see the declaration in
 // LlvmBackend_impl.hpp. For every class TypeSymbol, find all Object/interface-
 // typed instance fields and auto-properties. Then scan EVERY body the module
@@ -35938,7 +35923,6 @@ bool Emitter::objectStringSourceIsString(const ast::Expr* valueExpr) {
     return false;
 }
 
-
 void Emitter::collectObjectStringStorageFields() {
     if (objectStringStorageFieldsScanDone_) return;
     objectStringStorageFieldsScanDone_ = true;
@@ -36055,7 +36039,6 @@ bool Emitter::isObjectStringFieldLvalue(const ast::Expr& target,
     }
     return false;
 }
-
 
 // fix #6170 step 3 (§28.9 "Runtime-managed types" / §35.4 / §13.2 / §19.3,
 // v0.338): which class fields of a value-like choice type OWN their value's
@@ -36560,7 +36543,6 @@ void Emitter::collectValueLikeChoiceFieldOwners() {
 }
 
 namespace {
-
 
 // fix-forward #9061 (§28.9 / §8.1 / §27.5, v0.359): the fail-closed USE walk
 // behind collectDynFnvalReadSides (module-wide reads of the dynamic
@@ -37443,7 +37425,6 @@ bool Emitter::isDynFnvalMintCall(const ast::Expr* e) {
     return ms && fnvalMintMethods_.count(ms) != 0;
 }
 
-
 // fix-forward #9061 (§28.9 / §27.5, v0.359): may the minted reference of
 // `var <ld> := <minting call>` be held in a scope-end pin? Only when no use
 // of the local can carry the value past the local's scope: each use is an
@@ -37502,7 +37483,6 @@ bool Emitter::dynFnvalMintPinSafeIn(const ast::MethodDecl* md,
     for (const auto& s : md->stmts) w.stmt(s.get());
     return found && safe && !w.incomplete && !w.sawYield;
 }
-
 
 // fix #10254 (§28.9 / §8.1, v0.361): may `var <ld> := <kept field read>`
 // hold its own reference to the value in a scope-end pin? Only when no use of
@@ -37597,7 +37577,6 @@ bool Emitter::isObjPairedCollElementRead(const ast::Expr* e) const {
     if (m != "Pop" && m != "Dequeue" && m != "Peek") return false;
     return isSeqObjFnSlotPaired(ctx_.exprType(*ma->target));
 }
-
 
 // #9543 lane D (§28.9 / §30.5, v0.361): which `var o := await <task>`
 // declarations of `body` take a SHARING read (`sharedObjectAwaitReadSlot`):

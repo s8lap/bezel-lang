@@ -27,7 +27,7 @@
 // (LANE_RULES §18/§19).
 //
 // THE FIX. Each of the five sites now derives its disambiguating suffix from
-// `Emitter::mangleTypeRefForSymbol` (LlvmBackend_impl.hpp, new), a recursive,
+// `type_identity::mangleTypeRefForSymbol` (TypeIdentity.cpp), a recursive,
 // pointer-free mangling of a `sema::TypeRef*` built on the existing
 // `mangledTypeName(TypeSymbol*)` authority (§2.8.3 rule 3: "a constructed
 // generic type is identified by its generic's identity plus the identities of
