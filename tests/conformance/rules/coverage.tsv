@@ -39,7 +39,7 @@ spec	4.6	string	4	1	53	2	0	8	0	43	covered
 spec	4.7	The unit type	0	0	1	1	0	0	0	0	covered
 spec	4.8	FFI-only primitive types	0	0	1	1	0	0	0	0	covered
 spec	5	Type Conversions	0	0	0	0	0	0	0	0	n/a
-spec	5.1	Implicit conversions	4	5	208	26	0	118	0	64	covered
+spec	5.1	Implicit conversions	4	5	211	26	0	118	0	67	covered
 spec	5.2	Explicit conversions	9	1	14	0	0	4	0	10	covered
 spec	5.3	Nullable casts	3	1	6	0	0	1	0	5	covered
 spec	5.4	Enum casts	4	3	8	0	0	1	0	7	covered
@@ -89,7 +89,7 @@ spec	10.5	Restrictions	7	3	21	5	0	13	0	3	covered
 spec	10.6	Case matching	0	1	1	0	0	0	0	1	covered
 spec	11	Classes and Interfaces	0	0	0	0	0	0	0	0	n/a
 spec	11.1	Class declaration	0	0	11	1	0	2	0	8	covered
-spec	11.2	Interface declaration	7	2	140	16	0	57	0	67	covered
+spec	11.2	Interface declaration	7	2	141	16	0	57	0	68	covered
 spec	11.3	Member body	2	2	11	5	0	6	0	0	covered
 spec	11.4	Block endings	0	0	0	0	0	0	0	0	n/a
 spec	11.5	Modifier order	1	1	8	2	0	6	0	0	covered
@@ -98,14 +98,14 @@ spec	11.7	Static classes	11	2	22	2	0	13	0	7	covered
 spec	11.8	Static interface members	5	1	9	1	0	5	0	3	covered
 spec	12	Inheritance and Dispatch	0	0	0	0	0	0	0	0	n/a
 spec	12.1	Members are non-virtual by default	11	1	76	5	0	23	0	48	covered
-spec	12.2	Hiding is not allowed	3	3	11	2	0	5	0	4	covered
+spec	12.2	Hiding is not allowed	3	3	13	2	0	5	0	6	covered
 spec	12.3	base.Member	0	0	1	0	0	0	0	1	covered
 spec	12.4	Sealing	3	1	9	2	0	4	0	3	covered
 spec	12.5	Abstract classes and members	2	1	29	7	0	12	0	10	covered
 spec	12.6	async and abstract	1	0	1	0	0	1	0	0	covered
-spec	12.7	Type tests: is, is not, as	6	4	47	1	0	8	0	38	covered
+spec	12.7	Type tests: is, is not, as	6	4	48	1	0	8	0	39	covered
 spec	12.8	Constructor chaining	3	2	4	1	0	3	0	0	covered
-spec	12.9	Variance	6	1	32	5	0	21	0	6	covered
+spec	12.9	Variance	6	1	33	5	0	21	0	7	covered
 spec	12.10	Inheritance cycles	2	1	10	0	0	9	0	1	covered
 spec	13	Visibility	0	0	0	0	0	0	0	0	n/a
 spec	13.1	Levels	0	0	7	2	0	4	0	1	covered
@@ -144,7 +144,7 @@ spec	17	Expressions and Operators	0	0	0	0	0	0	0	0	n/a
 spec	17.1	Precedence	0	1	5	0	0	0	0	5	covered
 spec	17.2	Notes on operators	2	1	11	4	0	4	0	3	covered
 spec	17.3	The = and <> operators	2	0	3	1	0	1	0	1	covered
-spec	17.4	The is, is not, and as operators	3	0	20	0	0	4	0	16	covered
+spec	17.4	The is, is not, and as operators	3	0	21	0	0	4	0	17	covered
 spec	17.5	The in operator	5	1	53	0	0	19	0	34	covered
 spec	17.6	The increment and decrement operators	5	3	20	0	0	10	0	10	covered
 spec	17.7	The new operator	3	0	18	1	0	15	1	1	covered
@@ -192,7 +192,7 @@ spec	22.2	Expression-bodied methods	1	0	21	4	1	5	1	10	covered
 spec	22.3	Parameter modifiers	7	4	156	17	0	27	0	112	covered
 spec	22.4	Inline out declarations	6	3	59	2	0	4	0	53	covered
 spec	22.5	Optional parameters and named arguments	3	1	146	0	0	47	0	99	covered
-spec	22.6	Overloading	0	7	145	2	0	60	0	83	covered
+spec	22.6	Overloading	0	7	153	2	0	61	0	90	covered
 spec	22.7	Constructors	4	4	22	2	0	6	0	14	covered
 spec	22.8	Field initializers	10	2	31	6	0	17	0	8	covered
 spec	22.9	Owned fields and exception safety	0	1	7	0	0	0	0	7	covered
