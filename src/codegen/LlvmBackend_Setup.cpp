@@ -14855,12 +14855,22 @@ void Emitter::mapSuspendLocalSlot(const ast::Node* declNode,
     if (!smStateStruct_ || !smSelf_ || !slot) return;
     auto fit = smLocalFields_.find(declNode);
     if (fit == smLocalFields_.end()) return;
-    // §27.5 / §29.7 (#9543 step F2): from the declaration on, not from the
-    // capture site on: a suspension lowered before that site must not leave the
-    // VALUE where the teardown reads a cell.
+    unsigned field = fit->second;
+    // §27.5 / §29.7 (#9543 step F2): a captured local has a second field, and its
+    // value goes there from the declaration on, not from the capture site on: a
+    // suspension lowered before that site must not leave the VALUE where the
+    // teardown reads a cell. The slot keeps that field when the local moves into
+    // a cell (fix #3484): it is the fall-back address while the holder is null,
+    // and a `for` reads its next value there.
     auto preBox = smLocalPreBoxField_.find(declNode);
-    unsigned field =
-        preBox != smLocalPreBoxField_.end() ? preBox->second : fit->second;
+    const bool isCellHolder = cellVars_.count(slot) != 0;
+    if (preBox == smLocalPreBoxField_.end()) {
+        if (isCellHolder)
+            smAllocaToField_.remove_if(
+                [&](const auto& kept) { return kept.second == field; });
+    } else if (!isCellHolder) {
+        field = preBox->second;
+    }
     // The frame reserved the field for this declaration, so it holds the slot. A
     // narrower one would overwrite its neighbours at every suspension.
     const llvm::DataLayout& dl = module_->getDataLayout();

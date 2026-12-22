@@ -3864,41 +3864,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         // correct cell.  Without this update, newSlot is uninitialized on the
         // post-await resume path (the original slot's frame field restores Box*
         // into the stale slot, but newSlot is never filled → null/garbage cell).
-        if (newSlot != slot) {
-            auto smit = smAllocaToField_.find(slot);
-            if (smit != smAllocaToField_.end()) {
-                // fix #3484 follow-up (§27.5 / §30.1, v0.283): the
-                // pre-boxing alloca must survive a suspension too, because it
-                // is the fall-back address for a NULL holder (a conditional
-                // capture site that did not run): without a field of its own
-                // the shape returned a plausible wrong number.
-                //
-                // buildStateMachineFrame reserves a second field, of the local's
-                // pre-boxing type, for exactly this, and mapSuspendLocalSlot
-                // gave it to the slot at the declaration (#9543 step F2). The
-                // holder takes the local's own ptr field.
-                //
-                // This is the LOCAL half of the same "one slot, two meanings"
-                // problem the captured-PARAMETER branch above solves by giving
-                // the HOLDER the new field. The halves are mirrored, not
-                // identical, because only the parameter's pre-boxing alloca is
-                // already restored (by the resume prologue's unconditional copy
-                // from its capture field) — which is precisely why every #3466
-                // row passed while this one did not.
-                unsigned cellField = smit->second;
-                auto own = currentFn_ == smCellFrameFn_
-                               ? smLocalPreBoxField_.find(decl)
-                               : smLocalPreBoxField_.end();
-                if (own != smLocalPreBoxField_.end()) {
-                    auto main = smLocalFields_.find(decl);
-                    if (main != smLocalFields_.end()) cellField = main->second;
-                    smit->second = own->second;
-                } else {
-                    smAllocaToField_.erase(smit);
-                }
-                smAllocaToField_[newSlot] = cellField;
-            }
-        }
+        if (smAllocaToField_.count(slot)) mapSuspendLocalSlot(decl, newSlot);
         ce.sym = nullptr;
         ce.decl = decl;
         // #429: record freshly-boxed, non-for-var local cells that are

@@ -11152,22 +11152,10 @@ bool Emitter::lowerForBody(const ast::ForStmt& fs) {
                               asyncHandlerSpillSlots_.end(),
                               slot) != asyncHandlerSpillSlots_.end())
                     keepSlotInFrame(nb);
-                if (smStateStruct_ && nb != slot) {
-                    auto smit = smAllocaToField_.find(slot);
-                    if (smit != smAllocaToField_.end()) {
-                        unsigned fieldIdx = smit->second;
-                        smAllocaToField_.erase(smit);
-                        smAllocaToField_[nb] = fieldIdx;
-                        // The pre-boxing slot (the loop's own induction /
-                        // element storage, which incBB reads) keeps a field
-                        // of its own so it, too, survives the suspension.
-                        if (currentFn_ == smCellFrameFn_) {
-                            auto pit = smLocalPreBoxField_.find(&fs);
-                            if (pit != smLocalPreBoxField_.end())
-                                smAllocaToField_[slot] = pit->second;
-                        }
-                    }
-                }
+                // The pre-boxing slot (the loop's own induction / element
+                // storage, which incBB reads) keeps its own field, so it, too,
+                // survives the suspension.
+                if (smAllocaToField_.count(slot)) mapSuspendLocalSlot(&fs, nb);
                 // #793: boxLocalSlot(forLoopVar=true) allocates a FRESH cell each
                 // iteration, and those cells were never freed (a per-iteration
                 // leak, O(iterations)). When collectCellFreeEligible proves the
@@ -11803,11 +11791,7 @@ bool Emitter::lowerRangeFor(const ast::ForStmt& fs) {
 
     llvm::AllocaInst* slot = entryAlloca(eTy);
     // §29.3: in an iterator method, map the loop variable to a struct field.
-    if (smStateStruct_ && smSelf_) {
-        auto fit = smLocalFields_.find(&fs);
-        if (fit != smLocalFields_.end())
-            smAllocaToField_[slot] = fit->second;
-    }
+    mapSuspendLocalSlot(&fs, slot);
     builder_.CreateStore(lo, slot);
     // Anchor on the ForStmt node — sema gave `lsym->decl = fs` so that
     // identifier `i` in the body resolves through `locals_[fs]`.
@@ -14064,11 +14048,7 @@ bool Emitter::lowerOwnedSeqDrainFor(const ast::ForStmt& fs) {
     // (freed) task (`pthread_mutex` ESRCH / SEGV in bz$async$*$Resume). Framing
     // it makes the slot hold the current iteration's live task at body-end, so
     // the disposal reclaims it exactly once. // per §30.7, §29.2
-    if (smStateStruct_ && smSelf_) {
-        auto fit = smLocalFields_.find(&fs);
-        if (fit != smLocalFields_.end())
-            smAllocaToField_[varSlot] = fit->second;
-    }
+    mapSuspendLocalSlot(&fs, varSlot);
     locals_[&fs] = varSlot;
 
     // Alloca for the raw element output from the drain function.
@@ -15704,14 +15684,10 @@ bool Emitter::lowerIEnumerableBuiltinFor(const ast::ForStmt& fs) {
         // via `registerForLoopSpillSlots`, but the spill area is heap-freed
         // at Dispose time without restoring its values into `locals_[&fs]` —
         // the frame-field copy is the one the iterator's Dispose reads.)
-        // Idempotent with `smAllocaToField_[varSlot]` being absent — the
+        // Idempotent with the mapping of `varSlot` being absent — the
         // loop-amplified repro goes from 6400 B / 400 alloc to 0 with this
         // line.
-        if (smStateStruct_ && smSelf_) {
-            auto fit = smLocalFields_.find(&fs);
-            if (fit != smLocalFields_.end())
-                smAllocaToField_[varSlot] = fit->second;
-        }
+        mapSuspendLocalSlot(&fs, varSlot);
     }
 
     auto* condBB = llvm::BasicBlock::Create(llvm_, "ib.cond", currentFn_);
@@ -17573,11 +17549,7 @@ bool Emitter::lowerAwaitFor(const ast::ForStmt& fs) {
     auto* varSlot = entryAlloca(elemTy);
     // §30.7: if the loop variable is live across an await in the BODY, it is a
     // suspend-local — frame-back it like range-for does.
-    if (smStateStruct_ && smSelf_) {
-        auto fit = smLocalFields_.find(&fs);
-        if (fit != smLocalFields_.end())
-            smAllocaToField_[varSlot] = fit->second;
-    }
+    mapSuspendLocalSlot(&fs, varSlot);
     locals_[&fs] = varSlot;
 
     // #792 / §29.7 (#623): register the enumerator frame for disposal on ALL exit

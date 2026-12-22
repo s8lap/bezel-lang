@@ -15798,13 +15798,12 @@ private:
     // suspend-live local's alloca must be mapped to its reserved frame field via
     // smAllocaToField_, or the per-suspend spill/restore (emitAwaitSuspend / the
     // yield handler, both iterate smAllocaToField_) never saves it — so on resume
-    // the fresh-stack alloca holds garbage. The general lowerLocalDecl slot path
-    // does this inline; the early-return initializer paths (heap-collection
-    // literal, dict literal, inline-array literal) must call this so a collection
-    // built from a `[...]` LITERAL and held across an await round-trips too.
+    // the fresh-stack alloca holds garbage. Every declaration of a local and of a
+    // `for` variable calls this.
     // A local that a lambda captures has two fields: its own, for the capture
     // cell's holder, and the pre-boxing field, of the local's type (§27.5). Its
-    // slot holds the value, so the slot takes the pre-boxing field.
+    // slot holds the value, so the slot takes the pre-boxing field; the capture
+    // site calls this again for the holder.
     void mapSuspendLocalSlot(const ast::Node* declNode, llvm::AllocaInst* slot);
     // In a state-machine body: is the inline `out` slot used only by the call
     // that declares it, so that a capture may make its cell the only storage
