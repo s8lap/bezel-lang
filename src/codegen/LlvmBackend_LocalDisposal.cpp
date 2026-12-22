@@ -9902,9 +9902,11 @@ void Emitter::registerUnwindOwnedParam(sema::Symbol* psym,
 
 // #383 / §28: a reference TypeRef carrying a vtable — a user class or
 // interface (Named, with a class/interface declaration). Such objects are
-// disposed dynamically through their own vtable slot 2 (CG35-itable).
+// disposed dynamically through their own vtable slot 2 (CG35-itable). A built-in
+// value type's symbol has kind `Class` too, but its value has no vtable (#10002).
 static bool isClassOrInterfaceRef(const sema::TypeRef* rt) {
-    if (!rt || rt->kind != sema::TypeRef::Kind::Named || !rt->declaration)
+    if (!rt || rt->kind != sema::TypeRef::Kind::Named || !rt->declaration ||
+        rt->declaration->isValueBuiltin)
         return false;
     return rt->declaration->kind == ast::TypeDeclKind::Class ||
            rt->declaration->kind == ast::TypeDeclKind::Interface;

@@ -30527,9 +30527,12 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         auto elemIsClassTy = [&](const TypeRef* t) -> bool {
                             if (!t || t->kind != TypeRef::Kind::Named)
                                 return false;
+                            // The symbol of a built-in value type
+                            // (`Range<T>`) has kind `Class` too (#10002).
                             if (t->declaration)
                                 return t->declaration->kind ==
-                                       ast::TypeDeclKind::Class;
+                                           ast::TypeDeclKind::Class &&
+                                       !t->declaration->isValueBuiltin;
                             const std::string_view head = t->headName();
                             return common::isHeapPointerReferenceBuiltin(head) &&
                                    !common::isBuiltinInterfaceHead(head);
@@ -32065,13 +32068,7 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                             // `declaration` read alone let `Mutex`,
                             // `Shared<Mutex>`, `Array<int>`, ... cross on the
                             // plain row as a borrow; the name decides there.
-                            bool paramIsClass =
-                                (paramTy->kind == TypeRef::Kind::Named &&
-                                 paramTy->declaration &&
-                                 paramTy->declaration->kind ==
-                                     ast::TypeDeclKind::Class) ||
-                                sema::isDeclarationlessBuiltinClassType(paramTy);
-                            if (paramIsClass) {
+                            if (sema::crossesDomainAsClass(paramTy)) {
                                 // Check if the entry function type param has "owned".
                                 bool paramOwned = false;
                                 if (entryFnTy && pi < entryFnTy->funcParams.size())
@@ -32139,12 +32136,7 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         if (entryIsLambda && entryFnTy &&
                             entryFnTy->kind == TypeRef::Kind::Function) {
                             const bool entryResultIsClass =
-                                (entryReturnTy->kind == TypeRef::Kind::Named &&
-                                 entryReturnTy->declaration &&
-                                 entryReturnTy->declaration->kind ==
-                                     ast::TypeDeclKind::Class) ||
-                                sema::isDeclarationlessBuiltinClassType(
-                                    entryReturnTy);
+                                sema::crossesDomainAsClass(entryReturnTy);
                             const bool entryResultIsTaskFamily =
                                 entryReturnTy->kind == TypeRef::Kind::Named &&
                                 common::isTaskFamilyHead(

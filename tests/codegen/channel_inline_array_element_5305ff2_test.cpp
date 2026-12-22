@@ -686,13 +686,10 @@ BEZEL_TEST(channel_inline_array_element_5305ff2,
                 "abc\n");
 }
 
-// §30.14: the struct-lowering NON-members. `Span`/`Range`/`Guid`/`DateTime`
-// lower to LLVM structs, which is exactly why the pre-fix encoder's
-// `isAggregateType()` gate was a hazard rather than a shortcut — but sema
-// rejects all of them as not sendable, so the predicate never sees them.
-// These rows pin the rejection by its diagnostic text: if admission ever
-// widened, this is what would notice, and it would notice BEFORE a box/free
-// pair could disagree about them.
+// §30.14: a `Span` lowers to an LLVM struct, which is exactly why the pre-fix
+// encoder's `isAggregateType()` gate was a hazard rather than a shortcut — but
+// sema rejects it as not sendable, so the predicate never sees it. The row pins
+// the rejection by its diagnostic text.
 BEZEL_TEST(channel_inline_array_element_5305ff2,
            control_span_element_rejected_spec_30_14) {
     expectRejected("module M; "
@@ -702,11 +699,10 @@ BEZEL_TEST(channel_inline_array_element_5305ff2,
                    "is not sendable");
 }
 
+// `Range<T>` holds two bounds and is sendable (§30.14, v0.368, #10002). It is
+// wider than the item word, so the encoder boxes it and the receiver frees the
+// box. This row pinned its refusal until that ruling.
 BEZEL_TEST(channel_inline_array_element_5305ff2,
-           control_range_element_rejected_spec_30_14) {
-    expectRejected("module M; "
-                   "class C public static method Main(): int "
-                   "  using var cr := new Channel<Range<int>>(); "
-                   "  return 0; end Main; end C;",
-                   "is not sendable");
+           range_element_round_trips_spec_30_14) {
+    expectClean(ctl("Range<int>", "3..9", "o!.End!"), "9\n");
 }

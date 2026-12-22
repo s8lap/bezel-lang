@@ -3792,8 +3792,9 @@ bool owningTaskResultReadOwnsClassResult(
     const sema::TypeRef* resTy = ctx.exprType(*e);
     if (!resTy) return false;
     if (resolveParam) resTy = resolveParam(resTy);
+    // A built-in value type's symbol has kind `Class` too; its read copies.
     if (!resTy || resTy->kind != sema::TypeRef::Kind::Named ||
-        !resTy->declaration)
+        !resTy->declaration || resTy->declaration->isValueBuiltin)
         return false;
     return resTy->declaration->kind == ast::TypeDeclKind::Class ||
            resTy->declaration->kind == ast::TypeDeclKind::Interface;

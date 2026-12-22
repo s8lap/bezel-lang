@@ -144,9 +144,8 @@ const char* kGenericRecordElementAdmitted =
     "end C;\n";
 
 // CONTROL 2: the stdlib value records (`Range<int>`, `DateTime`, `TimeSpan`,
-// `DateOnly`, `TimeOnly`, `Guid`) are NOT rejected: whether they are sendable
-// is the open owner question #10002 and no spec sentence rejects them, and the
-// compiler admitted every one before #9238.
+// `DateOnly`, `TimeOnly`, `Guid`) are NOT rejected: §30.14 names them as
+// sendable value types (v0.368, #10002).
 const char* kStdlibValueRecordsAdmitted =
     "module M;\n"
     "import System;\n"
@@ -237,8 +236,8 @@ BEZEL_TEST(frozen_array_element_type_restriction_9238,
     BEZEL_EXPECT_EQ(r.stdoutText, std::string("1\n"));
 }
 
-// CONTROL 2: the stdlib value records are not rejected (#10002 is open; no
-// spec sentence rejects them). RED on 1c89e0d9d (which rejected Range<int>,
+// CONTROL 2: the stdlib value records are not rejected (§30.14 names them as
+// sendable, v0.368, #10002). RED on 1c89e0d9d (which rejected Range<int>,
 // DateTime, TimeSpan, DateOnly, TimeOnly and Guid); GREEN on the base and on
 // the fix-forward.
 BEZEL_TEST(frozen_array_element_type_restriction_9238,

@@ -78,9 +78,9 @@ inline bool isSendableType(const TypeRef* rt, SemaContext& ctx) {
 // `{i8 hasValue; T}` struct) are enumerated with their per-member evidence in
 // the definition, Sendability.cpp.
 //
-// Deliberately NOT keyed on the lowered LLVM type (which would also catch the
-// `Span`/`Range`/`Guid` struct builtins): those carry borrows and are not
-// sendable (§30.14), so they are not legal `Channel<T>` elements.
+// The struct-lowering stdlib records (`Guid`, `Range<T>`, …) are members too
+// (#10002). The set is keyed on the type, never on its lowering, so that the
+// two halves of the codec cannot disagree.
 bool isAggregateChannelElement(const TypeRef* rt);
 
 // §14.2 (v0.201 sharpened §3.6 rule 4, #2059): given a type that has just
@@ -114,5 +114,17 @@ std::string sendableFailureComponentPath(const TypeRef* rt, SemaContext& ctx);
 // not a stdlib value record, not a type parameter. `Domain.Spawn`'s plain
 // argument and result rows refuse it (only an `owned` row admits a class).
 bool isDeclarationlessBuiltinClassType(const TypeRef* rt);
+
+// stdlib §6.8: does a value of this type take `Domain.Spawn`'s `owned` rows —
+// is it a class, declared or built in? A record of the standard library is
+// not, though the kind of its compiler-made symbol reads `Class` (#8591).
+bool crossesDomainAsClass(const TypeRef* rt);
+
+// Is `rt` a RECORD the standard library declares (`DateTime`, `Range<T>`,
+// `Ptr<T>`, `DictionaryEntry<K, V>`, a span view, …)? §30.14's value-type rule
+// classifies it; `isSendableType` gives the answer. Wider than
+// `isStdlibValueBuiltinType`, whose other readers still take `Ptr<T>`,
+// `DictionaryEntry<K, V>` and `ExceptionInfo` for classes.
+bool isStdlibValueType(const TypeRef* rt);
 
 }  // namespace bezel::sema

@@ -56,6 +56,68 @@ bool isUserRecord(const TypeRef* rt) {
            rt->declaration->kind == ast::TypeDeclKind::Record;
 }
 
+// The records the standard library declares. §30.14's value-type rule
+// classifies them (v0.368: "this bullet, not the compiler-known bullet below,
+// classifies the standard library's own value types"), so what matters is what
+// their components hold.
+struct StdlibValueType {
+    enum class Holds {
+        Copies,         // primitives, enums and `string` only: sendable
+        TypeArguments,  // its type arguments are its components
+        Borrow,         // a reference to a class: borrow-bearing (§9.7)
+    };
+    std::string_view name;
+    Holds holds;
+    bool lowersToStruct;  // §30.15: a channel item of it needs a cell
+};
+constexpr StdlibValueType kStdlibValueTypes[] = {
+    {"DateTime", StdlibValueType::Holds::Copies, false},   // stdlib §2.5
+    {"TimeSpan", StdlibValueType::Holds::Copies, false},
+    {"DateOnly", StdlibValueType::Holds::Copies, false},
+    {"TimeOnly", StdlibValueType::Holds::Copies, false},
+    {"Guid", StdlibValueType::Holds::Copies, true},        // §2.6
+    {"JsonOptions", StdlibValueType::Holds::Copies, true}, // §2.15
+    {"ReadOnlyStringSpan", StdlibValueType::Holds::Copies, true},  // §3.3
+    {"ExceptionInfo", StdlibValueType::Holds::Copies, true},  // spec §31.4
+    // `T` is an integer type or `char` at every instantiation (§9.8).
+    {"Range", StdlibValueType::Holds::Copies, true},
+    {"IntPtr", StdlibValueType::Holds::Copies, false},     // §10.0
+    {"UIntPtr", StdlibValueType::Holds::Copies, false},
+    // An address, whatever `T` is (§10.5 states it).
+    {"Ptr", StdlibValueType::Holds::Copies, false},
+    {"DictionaryEntry", StdlibValueType::Holds::TypeArguments, true},  // §4.8
+    {"CancellationToken", StdlibValueType::Holds::Borrow, false},  // §6.1
+    {"Span", StdlibValueType::Holds::Borrow, true},        // §4.14, §4.15
+    {"ReadOnlySpan", StdlibValueType::Holds::Borrow, true},
+    {"ArraySpan", StdlibValueType::Holds::Borrow, true},
+    {"ReadOnlyArraySpan", StdlibValueType::Holds::Borrow, true},
+    {"BitReader", StdlibValueType::Holds::Borrow, true},
+    {"BitWriter", StdlibValueType::Holds::Borrow, true},
+    {"ArrayBitReader", StdlibValueType::Holds::Borrow, true},
+    {"ArrayBitWriter", StdlibValueType::Holds::Borrow, true},
+};
+
+// The row for `rt`, or null. A built-in arrives as a declaration-less Named
+// ref or with a compiler-made symbol whose kind reads `Class` (#1463, #8591);
+// both shapes are read here, and a user type of the same name is neither.
+const StdlibValueType* stdlibValueType(const TypeRef* rt) {
+    if (!rt || rt->kind != TypeRef::Kind::Named || rt->isResolvedTypeParam())
+        return nullptr;
+    std::string_view name;
+    if (rt->declaration) {
+        if (isUserDeclaredTypeSym(rt->declaration)) return nullptr;
+        name = rt->declaration->name;
+    } else if (rt->aliasResolvedHead.empty() && rt->astNode &&
+               rt->astNode->name && !rt->astNode->name->parts.empty()) {
+        name = rt->astNode->name->parts.back();  // `System.Guid` is `Guid`
+    } else {
+        name = rt->headName();
+    }
+    for (const StdlibValueType& row : kStdlibValueTypes)
+        if (row.name == name) return &row;
+    return nullptr;
+}
+
 // fix #10040 (§9.7 / §30.14, v0.361): is `rt` a REFERENCE TYPE — a class or
 // an interface — in the DECLARATION-LESS shape a BUILT-IN takes in a TYPE
 // position?
@@ -78,9 +140,8 @@ bool isUserRecord(const TypeRef* rt) {
 //
 // The exemptions are exactly the runtime-managed set (`Type`; `string` is a
 // primitive and a function type is a Function ref, so neither reaches here),
-// the stdlib VALUE builtins (stdlib's own value RECORDS — `DateTime`,
-// `Guid`, `Range<T>`, the span views — `sema::isStdlibValueBuiltinType`),
-// and a TYPE PARAMETER (whose substitution decides, §3.6 rule 2).
+// the standard library's own value types (`isStdlibValueType`), and a TYPE
+// PARAMETER (whose substitution decides, §3.6 rule 2).
 //
 // §9.7 reads the DECLARED field type, so the answer is the same for a
 // declaration-less builtin as for a user class: `record R(A: Array<int>)` is
@@ -94,13 +155,34 @@ bool isDeclarationlessBuiltinReferenceType(const TypeRef* rt) {
     if (rt->declaration) return false;
     // A type PARAMETER: its substitution decides (§3.6 rule 2).
     if (rt->isResolvedTypeParam()) return false;
-    // A stdlib VALUE record (`DateTime`, `Guid`, `Range<T>`, the span views):
-    // a value type, not a reference type.
-    if (isStdlibValueBuiltinType(rt)) return false;
+    // A record of the standard library is a value type, not a reference type.
+    if (isStdlibValueType(rt)) return false;
     // §28.9: `Type` is runtime-managed — a shared reference, never a borrow.
     if (rt->headName() == "Type") return false;
     // Every other declaration-less builtin is a CLASS or an INTERFACE.
     return true;
+}
+
+// §9.7: does a value held BY VALUE in a record field or an inline-array slot
+// of type `rt` hold a borrow because `rt` is itself a reference type — a class
+// or an interface, declared or built in, nullable or not?
+bool isBorrowedReferenceComponent(const TypeRef* rt) {
+    if (!rt || rt->kind != TypeRef::Kind::Named) return false;
+    if (!rt->declaration) return isDeclarationlessBuiltinReferenceType(rt);
+    // A record of the standard library reached through its compiler-made
+    // symbol, whose kind reads `Class` (#8591).
+    if (isStdlibValueType(rt)) return false;
+    return rt->declaration->kind == ast::TypeDeclKind::Class ||
+           rt->declaration->kind == ast::TypeDeclKind::Interface;
+}
+
+// §30.14's value-type rule at ONE component. Its two conditions "are
+// independent and neither implies the other": the component is no borrow of an
+// object the origin domain owns, and its own type is sendable.
+bool valueComponentSendable(const TypeRef* rt, SemaContext& ctx,
+                            std::unordered_set<const TypeSymbol*>& inProgress) {
+    return !isBorrowedReferenceComponent(rt) &&
+           isSendableType(rt, ctx, inProgress);
 }
 
 // fix #10115 (stdlib §4.19 / spec §30.14, v0.361): does the TypeRef name the
@@ -351,6 +433,17 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
 
     // Named types:
     if (rt->kind == TypeRef::Kind::Named) {
+        // #10002: the standard library's own records take the value-type rule
+        // above, not a statement of their stdlib section.
+        if (const StdlibValueType* row = stdlibValueType(rt)) {
+            if (row->holds != StdlibValueType::Holds::TypeArguments)
+                return row->holds == StdlibValueType::Holds::Copies;
+            for (const TypeRef* component : rt->genericArgs)
+                if (!valueComponentSendable(component, ctx, inProgress))
+                    return false;
+            return true;
+        }
+
         // stdlib §4.19 (v0.361): `FrozenArray<T>` is sendable.
         //
         // stdlib §4.19, verbatim: "`FrozenArray<T>` is sendable, and it is a
@@ -377,11 +470,9 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
         //
         // An element whose OWN sendability is still UNDECIDED — a bare type
         // parameter, a generic record (§30.14's record branch reads a generic
-        // record's fields unsubstituted, #9982), a stdlib value record
-        // (#10002) — leaves the buffer's verdict undecided too: the #9238
-        // verdict answers "Undecided" for those, and this arm gives no answer
-        // where the element check gives none. The open owner questions keep
-        // their answers.
+        // record's fields unsubstituted, #9982) — leaves the buffer's verdict
+        // undecided too: the #9238 verdict answers "Undecided" for those, and
+        // this arm gives no answer where the element check gives none.
         //
         // This arm sits BEFORE the stdlib-override block below because the
         // built-in reaches a program in TWO shapes (#1463): the
@@ -414,7 +505,7 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
             //     domain (stdlib §6.2 v0.138 / #647).
             //   SemaphoreToken: held permit guard is domain-local (same reasoning
             //     as Lock; §6.3 v0.140 / #647).
-            //   CancellationTokenSource, CancellationToken: borrow-bearing record.
+            //   CancellationTokenSource: stdlib §6.1 states it.
             // NOTE: Mutex is NOT in this list — sendable per stdlib §6.2 v0.138
             //   / #647: internally synchronized, like Channel<T>.
             // NOTE: Semaphore is NOT in this list — sendable per stdlib §6.3
@@ -426,11 +517,6 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
                 bname == "Lock" ||
                 bname == "CancellationTokenSource")
                 return false;
-            // CancellationToken is a borrow-bearing record per §30.14
-            // ("`CancellationToken`, a borrow-bearing record, is not
-            //  sendable") — the value-type rule classifies it, and the
-            //  stdlib's own section restates but does not override it.
-            if (bname == "CancellationToken") return false;
 
             // §28.13 v0.140 / #689: Shared<T> is sendable iff T is sendable AND
             // internally synchronized (compiler-known set: Mutex, Atomic<T>,
@@ -722,6 +808,9 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
                 if (!ft) return true;
                 // Function-typed fields: never sendable per §30.14.
                 if (ft->kind == TypeRef::Kind::Function) return false;
+                // The kind of a stdlib record's symbol reads `Class` (#8591).
+                if (isStdlibValueType(ft))
+                    return isSendableType(ft, ctx, inProgress);
                 // Class-typed field that is NOT owned: borrow → not sendable.
                 // (Record fields of class type are borrows by default; only
                 // an `owned` field modifier makes it an ownership transfer,
@@ -853,6 +942,10 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
                     if (ft->kind == TypeRef::Kind::Function) return false;
                     if (ft->kind == TypeRef::Kind::Primitive &&
                         ft->primitive == PrimitiveType::Object) return false;
+                    // Rule 2's "a sendable value type" at a stdlib record,
+                    // whose symbol's kind reads `Class` (#8591).
+                    if (isStdlibValueType(ft))
+                        return isSendableType(ft, ctx, inProgress);
                     if (ft->kind == TypeRef::Kind::Named && ft->declaration &&
                         ft->declaration->kind == ast::TypeDeclKind::Interface)
                         return false;
@@ -1008,6 +1101,7 @@ std::string typeDisplayName(const TypeRef* rt) {
 // §30.14.
 bool isStdlibSendabilityOverride(const TypeRef* rt) {
     if (!rt || rt->kind != TypeRef::Kind::Named) return false;
+    if (isStdlibValueType(rt)) return true;  // its fields are not declared
     if (rt->declaration) return false;  // user-declared → walk its fields
     return !rt->headName().empty();     // builtin-name sentinel
 }
@@ -1025,6 +1119,7 @@ std::string recordFailurePath(const TypeRef* rt, SemaContext& ctx, int depth) {
     // record fields), or a non-sendable builtin / nested record.
     auto checkOne = [&](const TypeRef* ft) -> std::string {
         if (!ft) return {};
+        if (isStdlibValueType(ft) && isSendableType(ft, ctx)) return {};
         if (ft->kind == TypeRef::Kind::Function)
             return "has function type (§30.14 value-type rule)";
         if (ft->kind == TypeRef::Kind::Primitive &&
@@ -1097,6 +1192,7 @@ std::string sealedClassFailurePath(const TypeRef* rt, SemaContext& ctx,
     // class-owned-non-sendable / nested-non-sendable.
     auto checkOne = [&](const TypeRef* ft, bool isOwned) -> std::string {
         if (!ft) return {};
+        if (isStdlibValueType(ft) && isSendableType(ft, ctx)) return {};
         if (ft->kind == TypeRef::Kind::Function)
             return "has function type (§30.14 rule 3)";
         if (ft->kind == TypeRef::Kind::Primitive &&
@@ -1352,17 +1448,20 @@ std::string sendableFailureComponentPath(const TypeRef* rt, SemaContext& ctx) {
 //     nullable REFERENCE forms (`string?`, `Object?`, a nullable
 //     class/interface) are not: §8.3 lowers those to a plain `ptr`.
 //
-// NOT members: `Span`/`Range`/`Guid`/`DateTime` and the other struct-lowering
-// BUILTINS. Those lower to a struct or array too, but §30.14 does not admit
-// them as sendable (Guid/Span/Range are borrow-bearing or value-builtins the
-// sendability rules reject; `isSendableType` returns false for each, and
-// `Channel<T>`'s `T: sendable` constraint rejects them at the declaration), so
-// they never reach any of the sites below. That is why this predicate keys on
-// the SEMANTIC type and not on `lowerTypeRef(...)->isAggregateType()`.
+//   - a record of the standard library that lowers to a struct (`Guid`,
+//     `Range<T>`, …), and the nullable form of any of them.
+//
+// NOT members: `DateTime` and the other stdlib records that lower to an
+// integer, which ride the item word themselves, and the span views, which are
+// borrow-bearing and never an element. That is why this predicate keys on the
+// SEMANTIC type and not on `lowerTypeRef(...)->isAggregateType()`.
 bool isAggregateChannelElement(const TypeRef* rt) {
     if (!rt) return false;
     using K = TypeRef::Kind;
     using P = PrimitiveType;
+    if (const StdlibValueType* row = stdlibValueType(rt))
+        // `Ptr<T>?` stays one machine word: its null is the null address.
+        return row->lowersToStruct || (rt->nullable && row->name != "Ptr");
     // A NULLABLE VALUE type (§7.11) is the tagged {i8 hasValue; T} struct —
     // an aggregate. The nullable REFERENCE forms (§8.3) are a plain `ptr`.
     if (rt->nullable) {
@@ -1407,6 +1506,18 @@ bool isAggregateChannelElement(const TypeRef* rt) {
 // primitive, `Type` and the stdlib value records are exempt there.
 bool isDeclarationlessBuiltinClassType(const TypeRef* rt) {
     return isDeclarationlessBuiltinReferenceType(rt);
+}
+
+bool crossesDomainAsClass(const TypeRef* rt) {
+    if (!rt || rt->kind != TypeRef::Kind::Named || isStdlibValueType(rt))
+        return false;
+    return rt->declaration
+               ? rt->declaration->kind == ast::TypeDeclKind::Class
+               : isDeclarationlessBuiltinClassType(rt);
+}
+
+bool isStdlibValueType(const TypeRef* rt) {
+    return stdlibValueType(rt) != nullptr;
 }
 
 }  // namespace bezel::sema

@@ -426,6 +426,8 @@ Emitter::ElementPolicy Emitter::elementPolicyFor(const sema::TypeRef* elemTy,
     if (isSharedWeakElem ||
         (elemTy && elemTy->kind == sema::TypeRef::Kind::Named &&
          elemTy->declaration &&
+         // A built-in value type (`Range<T>`) belongs to row 1 (#10002).
+         !elemTy->declaration->isValueBuiltin &&
          (elemTy->declaration->kind == ast::TypeDeclKind::Class ||
           elemTy->declaration->kind == ast::TypeDeclKind::Interface)) ||
         // fix #7987 (§28.11 / §28.1 / §28.3, v0.357): the DECLARATION-LESS

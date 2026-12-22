@@ -91,18 +91,15 @@ inline FrozenArrayElement frozenArrayElementVerdict(const TypeRef* el,
         // or an interface is NOT a value type, and stdlib §4.19 excludes both
         // ("For class elements, frozen ownership trees are a designed future
         // extension").
-        if (isStdlibValueBuiltinType(el)) {
-            // UNDECIDED, not weighed by `isSendableType` (fix-forward of
-            // #9238's false rejections: `Range<int>`, `DateTime`, `TimeSpan`,
-            // `DateOnly`, `TimeOnly`, `Guid`). Their sendability is an OPEN
-            // owner question (#10002: stdlib states none and
-            // `isSendableType` answers "no"), and §4.19's text
-            // ("sendable value types") does not decide it for them: the
-            // pre-#9238 compiler admitted every one, and a rejection here
-            // would be a rejection no spec sentence requires. The verdict
-            // stays with the pre-#9238 behaviour (admit) until #10002 is
-            // ruled.
-            return FrozenArrayElement::Undecided;
+        if (isStdlibValueType(el)) {
+            // §30.14's value-type rule answers for the library's own records
+            // (#10002). `DictionaryEntry<K, V>` is as open as its arguments.
+            if (isSendableType(el, ctx)) return FrozenArrayElement::Eligible;
+            for (const TypeRef* arg : el->genericArgs)
+                if (frozenArrayElementVerdict(arg, ctx) ==
+                    FrozenArrayElement::Undecided)
+                    return FrozenArrayElement::Undecided;
+            return FrozenArrayElement::Ineligible;
         }
         const TypeSymbol* decl = el->declaration;
         if (decl) {
