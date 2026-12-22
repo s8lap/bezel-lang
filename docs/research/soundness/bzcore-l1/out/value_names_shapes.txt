@@ -1,0 +1,32 @@
+OK  new a / fbrw b a / fmove c a / send c / use b              RACE | reject | reject
+OK  new a / fbrw b a / brw d b / fmove c a / send c / use d    RACE | reject | reject
+OK  new a / brw h a / fbrw b a / fmove c h / send c / use b    RACE | reject | reject
+OK  new a / fbrw b a / call a / fmove c a / send c / use b     FAULT RACE | reject | reject
+OK  big o / fbrw h o / fbrw b h / fmove r o / send r / use b   RACE | reject | reject
+OK  new a / fbrw b a / use b / fmove c a / send c              ok | ok | ok
+OK  new a / brw b a / fmove c a / send c / use b               ok | ok | ok
+OK  new a / fmove c a / fbrw b a / send c / use b              ok | ok | ok
+OK  new a / fbrw b a / fmove c a / use b                       ok | ok | ok
+OK  new a / new d / fbrw b a / fmove c d / send c / use b      ok | ok | ok
+OK  new a / take c a / send c / use a                          ok | ok | ok
+OK  new a / fbrw b a / fmove c a / fstm a c / use b            ok | reject | reject
+OK  par p / par q / fbrw b p / fmove c q / send c / use b      RACE | RACE* | RACE*
+OK  new a / gbrw b a / fmove c a / send c / use b              RACE | RACE* | RACE*
+OK  new a / fbrw b a / take c a / send c / use b               RACE | RACE* | RACE*
+OK  new a / ret h a / fbrw b h / fmove c a / send c / use b    RACE | RACE* | RACE*
+OK  new a / new d / fbrw b a / swap a d / fmove c d / send c / use b RACE | RACE* | RACE*
+OK  big o / fbrw h o / fbrw b h / take r o / send r / use b    RACE | RACE* | RACE*
+OK  new a / call a / fst a / peek b / fmove c a / send c / use b RACE | RACE* | RACE*
+OK  new a / new d / swap a d / fst a / fst d / fbrw b a / mix / fmove c d / send c / use b RACE | RACE* | RACE*
+OK  new a / new d / swap a d / fst a / fbrw b a / mix / fst a / use b FAULT | FAULT | FAULT
+OK  new a / new d / swap a d / fbrw b a / send d / use b       ok | ok* | ok*
+OK  par p / par q / call p / fbrw b p / fmove c q / send c / use b RACE | RACE* | RACE*
+OK  new a / fbrw b a / fst a / use b                           FAULT | FAULT | reject
+OK  par p / par q / fbrw b p / fst p / use b                   FAULT | FAULT | reject
+OK  new a / fbrw b a / brw d b / fst a / use d                 FAULT | FAULT | reject
+OK  new a / fbrw b a / if [disp a] [fst a] / use b             FAULT | FAULT | reject
+OK  new a / fbrw b a / fmove c a / disp c / use b              FAULT | FAULT | reject
+OK  new a / fbrw b a / block [fmove c a] / use b               FAULT | FAULT | reject
+OK  new a / ret h a / fmove c a / fst h / use c                ok | ok | ok
+OK  one site, two objects: k is last round's a                 RACE | reject | reject
+OK  the taker dies each round, the new occupant is live        ok | ok | ok

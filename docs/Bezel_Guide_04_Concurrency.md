@@ -85,7 +85,7 @@ tasks.Add(File.ReadAllTextAsync(path));   // ERROR (spec §15.4): the fresh task
                                           //   statement ends
 ```
 
-The two sanctioned spellings — the ones the diagnostic names: give each task a named holder and build the borrowed array over the names (below, §4), or use the owning family (`OwningArray<OwningTask<T>>` with the owning `Task.WhenAll`/`WhenEach` overloads — the same names, the parameter type distinguishing them and the `move` marker spelling the transfer: `Task.WhenAll(move tasks)`, spec §22.3/stdlib §6.7) for dynamically-sized fan-in. Dynamic fan-in over fresh tasks is an ownership-transfer scenario by construction.
+The two sanctioned spellings — the ones the diagnostic names: give each task a named holder and build the borrowed array over the names (below, §4), or use the owning family for dynamically-sized fan-in: an `OwningArray` of the tasks — `OwningArray<Task>`, `OwningArray<Task<int>>`, `OwningArray<OwningTask<T>>` — handed to the owning `Task.WhenAll` overload (the same name, the parameter type distinguishing it and the `move` marker spelling the transfer: `Task.WhenAll(move tasks)`, spec §22.3/stdlib §6.7). Dynamic fan-in over fresh tasks is an ownership-transfer scenario by construction.
 
 ---
 
@@ -161,7 +161,7 @@ end RefreshBoth;           //   re-raises the FIRST fault (siblings cancelled)
 The mechanics worth knowing:
 
 - Consumption is `await using` only (a plain `using var` is a compile error — the drain must be awaitable), and that binding is the scope's only owner: a `TaskScope` is never stored, passed or returned `owned`, used as a type argument (a generic call inferring `T` from it included), or converted to `Object` or an interface at an owning position. Pass it as a plain (borrowed) parameter of type `TaskScope` instead.
-- `await Join()` is mandatory on the normal path and is the single re-raise site.
+- `await Join()` is mandatory on the normal path and is the single re-raise site. Cancelling the scope is not a fault: if every child returns normally after a `Cancel()` or an expired `CancelAfter`, `Join` completes normally, and `scope.Token.IsCancellationRequested` tells you only that a stop was requested, not that work was lost; a child that stops early must report it itself if you need to know. A child that raises `OperationCanceledException` is a fault like any other.
 - The disposal edge (exception, early return) cancels, drains, and swallows — supervision lives at `Join`.
 
 Captures have their own admission test. Child captures are admitted when their sources are declared before the scope (parameters always qualify) or derive from the scope itself (`scope.Token`). A class- or interface-typed local declared after the scope is rejected at the `Spawn` call, and so is a span or a record holding a borrow whose source is declared after it: such a capture counts by the sources of the borrows it carries. Value-typed captures that carry no borrow are exempt from the declared-before test, so an `int` loop index is fine (spec §28.14). This is the `scoped` admission: `Spawn`'s `body` parameter is declared `scoped`, the scope is the bounding object, and the captured sources stay frozen until it is disposed — the same storage-bounded contract Guide 1 §9 teaches for your own callback-holding classes. For per-element fan-out, declare the source collection before the scope and capture a value-typed index, or reach for `Parallel`.
@@ -186,7 +186,19 @@ await Task.WhenAll(both);                                // settles ALL inputs; 
                                                          //   first non-successful input's fault
 ```
 
-`WhenAll` never abandons laggards (spec §30.10). `WhenAny` yields the index of the first task to settle and never re-raises — you inspect the winner (spec §30.10). For results-bearing named holders, await each after the `WhenAll` — a completed await resumes synchronously. For a dynamically-sized set, use the owning overloads — the same names, the parameter type distinguishing them, the `move` marker spelling the consuming form (spec §22.3): `Task.WhenAll(move tasks)` collects everything, `Task.WhenEach(move tasks)` streams each task as it completes (stdlib §6.7).
+`WhenAll` never abandons laggards (spec §30.10). `WhenAny` yields the index of the first task to settle and never re-raises — you inspect the winner (spec §30.10). For results-bearing named holders, await each after the `WhenAll` — a completed await resumes synchronously. For a dynamically-sized set, use the owning overloads — the same names, the parameter type distinguishing them, the `move` marker spelling the consuming form (spec §22.3). `Task.WhenAll(move tasks)` takes an owning array of any task family, waits for every task, and then re-raises the first failure in input order. `Task.WhenEach(move tasks)` streams each `OwningTask<T>` as it completes (stdlib §6.7).
+
+```bezel
+public async method SaveAll(paths: Array<string>, report: string): Task
+  var pending := new OwningArray<Task>();             // owns every task it holds
+  for var p in paths do
+    pending.Add(File.WriteAllTextAsync(p, report));   // a fresh task moves into an owning slot
+  end;
+  await Task.WhenAll(move pending);                   // settles ALL, then re-raises the first failure
+end SaveAll;
+```
+
+The holder is a plain `var`, because a `using var` cannot be moved out.
 
 ---
 

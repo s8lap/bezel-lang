@@ -1,0 +1,43 @@
+# features=locals,fields,params,calls,kept,deep vars=6 len=9 random=600000
+      265  freeze: accepted, every run FAULTs
+             e.g. par b / fbrw d b / fst b / use d
+     1106  freeze: accepted, may FAULT
+             e.g. par b / fbrw d b / fst b / use d
+        2  freeze: newly rejected, copies a dead borrow
+             e.g. par e / fbrw c e / fmove f e / par a / asg f / fmove b e / brw d c
+        6  freeze: newly rejected, every run bad
+             e.g. par a / fbrw f a / fbrw d a / fmove b a / asg b / use f
+        4  freeze: newly rejected, needless (hands it to another local)
+             e.g. par b / fbrw d b / fmove e b / move f e / use d
+        6  freeze: newly rejected, needless (puts the value back)
+             e.g. mix / par c / fbrw e c / fmove f c / fstm c f / use e / fmove d c
+        9  freeze: newly rejected, some run bad
+             e.g. big b / fbrw c b / while { /   fmove f b /   asg f / } / call c
+       26  freeze: reported transfer, may race
+             e.g. new c / ret b c / peek e / send c / brw f e
+      365  freeze: reported transfer, never races
+             e.g. big e / par c / call e / send e / brw b c
+      177  full: accepted, every run FAULTs
+             e.g. big a / gbrw b a / fst a / fbrw c b
+      991  full: accepted, may FAULT
+             e.g. big a / fbrw f a / call a / fst f
+       69  full: newly rejected, copies a dead borrow
+             e.g. new c / fbrw b c / fst c / brw d b
+       94  full: newly rejected, every run bad
+             e.g. par b / fbrw d b / fst b / use d
+        4  full: newly rejected, needless (hands it to another local)
+             e.g. par b / fbrw d b / fmove e b / move f e / use d
+        6  full: newly rejected, needless (puts the value back)
+             e.g. mix / par c / fbrw e c / fmove f c / fstm c f / use e / fmove d c
+       36  full: newly rejected, some run bad
+             e.g. big e / fbrw c e / fst e / while { /   ret b c / }
+       26  full: reported transfer, may race
+             e.g. new c / ret b c / peek e / send c / brw f e
+      365  full: reported transfer, never races
+             e.g. big e / par c / call e / send e / brw b c
+   600000  programs
+   261092  today: accepted
+     1117  today: accepted, may FAULT
+             e.g. par b / fbrw d b / fst b / use d
+       30  today: accepted, may RACE
+             e.g. new c / ret b c / peek e / send c / brw f e

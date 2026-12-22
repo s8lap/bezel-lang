@@ -327,8 +327,9 @@ BEZEL_TEST(fresh_store_warning_3364, value_and_runtime_managed_elements_are_not_
 }
 
 // `AddRange` is the BULK store: its argument is a COLLECTION whose elements are
-// copied out, so the source collection's own death leaves no dangling element
-// slot. §15.4 names the element store positions only.
+// copied out, so for a borrowing or value-typed source the collection's own
+// death leaves no dangling element slot. A fresh owning source of class
+// elements is §15.4's fresh-store error (proposal 0219).
 BEZEL_TEST(fresh_store_warning_3364, bulk_add_range_is_not_rejected) {
     OwnershipResult r = check(
         "class C public static method M(src: Array<int>): int "

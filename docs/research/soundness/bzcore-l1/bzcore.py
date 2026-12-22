@@ -87,6 +87,12 @@ RULES = dict(
     K5_3b_borrow='off',             # K5.3-a/b: a use of a borrow of a value explicitly killed on every path: 'off' | 'warn' | 'error'
     K5_3b_samevar='off',            # K5.3-b: the §28.2 same-variable dominated use becomes an error: 'off' | 'error'
 )
+# K5_names (value names; #7432 items 1-2, default off): each owned value carries a name that moves with it, a
+# field's current occupant included, and a borrow records the names it may refer to beside its holder.
+#   'freeze'  a transfer or overwrite of a binding is frozen when a live borrow has a name of the value or of
+#             anything the value owns; where only the caller or an unseen body decides, the transfer is reported
+#   'full'    and a use of a borrow whose every name is killed on every path is an error
+RULES['K5_names'] = 'off'
 # Overridable predicates for user-defined mutations (see `check --define`). Each receives the
 # checker's inputs and returns the clause's answer; None means "use the kernel's text".
 HOOKS = dict(
@@ -94,7 +100,8 @@ HOOKS = dict(
     meet=None,       # meet(a, b) -> state | raise Reject      K7's cell for two states (default: the K7 table)
 )
 
-TYPES_R = 'R'; TYPES_Q = 'Q'
+TYPES_R = 'R'; TYPES_Q = 'Q'; TYPES_S = 'S'
+FIELD = {TYPES_S: TYPES_R, TYPES_R: TYPES_Q}      # each class's one owned field: S.g is an R, R.f a Q
 
 # ----------------------------------------------------------------------------- syntax
 # A program is a list of statements; a statement is a tuple:
@@ -106,7 +113,18 @@ TYPES_R = 'R'; TYPES_Q = 'Q'
 # A statement's SITE is its position path in the program (a tuple), which also serves as
 # the allocation-site identity of the value a producer at that site mints.
 
-DECL_KINDS = ('new', 'decl', 'using', 'brw', 'move', 'usingm', 'usingb', 'fbrw', 'fmove', 'tbrw')
+# With features `params` / `calls`:
+#   ('par',x)     a plain parameter: caller-owned, may alias an earlier parameter
+#   ('call',x)    x.M(): the body is unseen and may overwrite x.f
+#   ('gbrw',y,x)  var y := x.F;       a getter lending x.f's value, unseen
+#   ('take',y,x)  var y := x.Take();  an owned result, the displaced occupant or a fresh value, unseen
+#   ('ret',y,x)   var y := x.With();  a borrow of x's own type, unseen: x itself or a value the caller holds
+#   ('swap',x,y)  Swap(x, y);         the unseen body may exchange the two fields
+# With feature `kept` an unseen body may use anything passed to an earlier one:
+#   ('peek',y)    var y := k.Peek();  a borrow of the field of some object unseen code has kept
+#   ('mix',)      k.Mix();            may exchange the fields of two such objects
+# With feature `deep`: ('big',x)  var x := new S(new R(new Q()));  the field statements then apply at both levels
+DECL_KINDS = ('peek', 'big', 'ret', 'par', 'gbrw', 'take', 'new', 'decl', 'using', 'brw', 'move', 'usingm', 'usingb', 'fbrw', 'fmove', 'tbrw')
 PIN_KINDS = ('using', 'usingm', 'usingb')
 
 def show(prog, ind=''):
@@ -140,11 +158,11 @@ def key(prog):
 
 def reads(s):
     k = s[0]
-    if k in ('brw', 'move', 'usingm', 'usingb', 'fbrw', 'fmove', 'asgb', 'asgm'):
+    if k in ('brw', 'move', 'usingm', 'usingb', 'fbrw', 'fmove', 'asgb', 'asgm', 'gbrw', 'take', 'ret'):
         return {s[2]}
-    if k in ('use', 'disp', 'send', 'throw', 'fst'):
+    if k in ('use', 'disp', 'send', 'throw', 'fst', 'call'):
         return {s[1]}
-    if k == 'fstm':
+    if k in ('fstm', 'swap'):
         return {s[1], s[2]}
     return set()
 
@@ -217,6 +235,7 @@ class Ctx:
         self.order = 0
         self.throw_stack = []    # per enclosing try: [(Γ at throw site, thrown ids)]
         self.loop_stack = []     # enclosing loop sites
+        self.reports = set()     # transfers of a value a live borrow may refer to only through an unseen body
 
 def ids_of(st):
     return st[1] if st[0] in ('own', 'brw', 'disposed', 'maybe') else frozenset()
@@ -228,9 +247,115 @@ def frozen(ids, G, live):
         return HOOKS['frozen'](ids, G, live)
     for y in live:
         st = G.get(y)
-        if st and st[0] == 'brw' and (st[1] & ids):
+        if st and st[0] == 'brw' and (st[1] & ids or (RULES['K5_names'] != 'off' and st[4] & owned_by(ids, G))):
             return True
     return False
+
+# ----------------------------------------------------------------------------- value names (K5_names)
+# Γ['__slot']    name -> the names its field's occupant may have
+# Γ['__nkilled'] the names certainly disposed on every path to this point
+# Γ['__op']      opaque name -> the visible names it may in fact be. A name is opaque when a caller or an unseen
+#                body chose the value; two opaque names of one class may be one object.
+# Γ['__seen']    the visible names unseen code has been able to reach
+# A name is a site, extended by ('f',) per field and by ('old',) for the values a site produced in earlier rounds
+# of a loop. An old name stands for several objects: no store through it is certain, and neither is a disposal.
+
+def names_of(st):
+    """The names the object behind a binding may have."""
+    return st[4] if st[0] == 'brw' else ids_of(st)
+
+def old(n): return 'old' in n
+
+def aged(n, site):
+    """The name after `site` produces again."""
+    if n[:len(site)] != site or n[len(site):] not in ((), ('f',), ('f', 'f')): return n
+    return site + ('old',) + n[len(site):]
+
+def mint(G, site, cls, ctx, opaque=False):
+    """A production at `site`: earlier values from it are aged, then the name and its fields' names are fresh."""
+    if RULES['K5_names'] == 'off': return
+    f = lambda ns: frozenset(aged(n, site) for n in ns)
+    for v, st in list(G.items()):
+        if v in ('__slot', '__op'):
+            d = {}
+            for h, ns in st.items(): d[aged(h, site)] = d.get(aged(h, site), frozenset()) | f(ns)
+            G[v] = d
+        elif v == '__seen': G[v] = f(st)
+        elif v in ('__killed', '__nkilled'): G[v] = frozenset(n for n in st if aged(n, site) == n)
+        elif st[0] == 'brw': G[v] = ('brw', f(st[1]), st[2], st[3], f(st[4]))
+        elif len(st) > 1: G[v] = (st[0], f(st[1]))
+    slot = dict(G['__slot']); op = dict(G['__op']); n = site
+    while True:
+        ctx.cls[n] = ctx.cls[aged(n, site)] = cls
+        if opaque: op[n] = G['__seen']
+        if cls not in FIELD: break
+        slot[n] = frozenset({n + ('f',)}); n += ('f',); cls = FIELD[cls]
+    G['__slot'] = slot; G['__op'] = op
+
+def occupants(hs, G):
+    return frozenset().union(*[G['__slot'].get(h, frozenset()) for h in hs])
+
+def owned_by(ns, G):
+    """The names, and those of everything the values own."""
+    out = set(ns); todo = list(ns)
+    while todo:
+        for m in G['__slot'].get(todo.pop(), ()):
+            if m not in out: out.add(m); todo.append(m)
+    return frozenset(out)
+
+def may_be_one(a, b, G, ctx):
+    if a == b: return True
+    if ctx.cls.get(a) != ctx.cls.get(b): return False
+    op = G['__op']
+    return (a in op and b in op) or b in op.get(a, ()) or a in op.get(b, ())
+
+def store(hs, new, G, ctx, site, dispose):
+    """x.f takes a value named `new`. The store is certain only where x has one name and it is not old. A field of
+    an object that may be x takes an opaque name beside its own."""
+    slot = dict(G['__slot']); one = len(hs) == 1 and not old(next(iter(hs)))
+    if one and dispose:
+        kill(slot.get(next(iter(hs)), frozenset()), G)
+    others = [h for h in slot if h not in hs and any(may_be_one(h, x, G, ctx) for x in hs)]
+    if others:
+        G['__seen'] = G['__seen'] | {n for n in owned_by(new, G) if n not in G['__op']}
+        replace_unseen(G, ctx, site + ('w',), others)
+        slot = dict(G['__slot'])
+    for h in hs:
+        slot[h] = new if one else slot.get(h, frozenset()) | new
+    G['__slot'] = slot
+
+def unseen(G, ctx, site, hs):
+    """Code the body does not show ran, with the holders `hs`. It reaches those and whatever any earlier unseen code
+    reached, with what they own now: each such field may hold another value."""
+    G['__seen'] = G['__seen'] | {n for n in owned_by(hs, G) if n not in G['__op']}
+    reach = owned_by(set(hs) | G['__seen'] | set(G['__op']), G)
+    G['__seen'] = G['__seen'] | {n for n in reach if n not in G['__op']}
+    replace_unseen(G, ctx, site, [h for h in G['__slot'] if any(may_be_one(h, x, G, ctx) for x in reach)])
+
+def replace_unseen(G, ctx, site, holders):
+    """Each holder's field gains an opaque occupant of its own beside the names it has."""
+    key = lambda h: site + (('of',) + tuple(x for x in h if x != 'old'),)
+    names = {h: key(h) for h in holders}
+    for n, h in sorted({(names[h], ctx.cls[h]) for h in holders}, key=repr):
+        mint(G, n, FIELD[h], ctx, opaque=True)
+    slot = dict(G['__slot'])
+    for h, n in names.items():
+        for m in names.values(): h = aged(h, m)
+        if h in slot: slot[h] = slot[h] | {n}
+    G['__slot'] = slot
+
+def kill(ids, G):
+    """A disposal: certain only for a value with one name that is not old; its owned field goes with it."""
+    if len(ids) == 1 and not old(next(iter(ids))):
+        G['__nkilled'] = G['__nkilled'] | ids
+        kill(G['__slot'].get(next(iter(ids)), frozenset()), G)
+
+def report_check(ids, G, site, ctx, live):
+    gone = owned_by(ids, G)
+    for y in live:
+        st = G.get(y)
+        if st and st[0] == 'brw' and any(may_be_one(a, b, G, ctx) for a in st[4] for b in gone):
+            ctx.reports.add(site)
 
 def read_check(x, G, site, ctx):
     """A read of binding x (K1.3, §28.2, and the K5.3-a/b additions).
@@ -253,6 +378,8 @@ def read_check(x, G, site, ctx):
             raise Reject('K5.3b-use-of-killed-borrow')
         if RULES['K5_3b_borrow'] == 'warn':
             ctx.warns.add((site, 'K5.3a-use-of-killed-borrow'))
+    if RULES['K5_names'] == 'full' and st[0] == 'brw' and st[4] and st[4] <= G['__nkilled']:
+        raise Reject('K5n-use-of-killed-value')
 
 def consume_check(x, G, site, ctx, live, freeze_rule):
     """A consume of binding x at a transfer row (K3.1, K3.3, K3.4) or at `throw` (K3.8).
@@ -278,6 +405,7 @@ def consume_check(x, G, site, ctx, live, freeze_rule):
     ids = st[1]
     if freeze_rule and RULES['K5_freeze_transfers'] and frozen(ids, G, live):
         raise Reject('K5.1-frozen-transfer')
+    if freeze_rule and RULES['K5_names'] != 'off': report_check(ids, G, site, ctx, live)
     return ids
 
 def borrow_of(x, st, G):
@@ -286,9 +414,9 @@ def borrow_of(x, st, G):
     and bounds; `born_stale` records a borrow taken after a dominating kill of all its sources
     (then K5.3-b's borrow clause, "taken before that kill", does not apply to it)."""
     if st[0] == 'brw':
-        return ('brw', st[1], st[2], st[3])
+        return ('brw', st[1], st[2], st[3], st[4])
     ids = ids_of(st)
-    return ('brw', ids, bool(ids) and ids <= G['__killed'], frozenset({x}))
+    return ('brw', ids, bool(ids) and ids <= G['__killed'], frozenset({x}), ids)
 
 def escape_check(x, st, ctx):
     """K2.3 at a local store: a borrow may not reach a binding of wider scope than one of its
@@ -300,7 +428,7 @@ def escape_check(x, st, ctx):
 def check(prog):
     """Returns (verdict, warnings, ctx). verdict in {'accept', 'reject:<rule>'}."""
     ctx = Ctx()
-    G = {'__killed': frozenset()}
+    G = {'__killed': frozenset(), '__nkilled': frozenset(), '__slot': {}, '__op': {}, '__seen': frozenset()}; ctx.cls = {}
     try:
         check_body(prog, (), G, frozenset(), frozenset(), ctx)
     except Reject as r:
@@ -319,11 +447,11 @@ def check_body(prog, path, G, live_out, exc_live, ctx, pre_declared=(), depth=0)
         ctx.order += 1; order = ctx.order
         k = s[0]
         if k == 'new':                                  # K1.5: a fresh production is owned
-            G[s[1]] = ('own', frozenset({site})); ctx.types[s[1]] = TYPES_R; declared.append(s[1]); ctx.depth[s[1]] = depth
+            mint(G, site, TYPES_R, ctx); G[s[1]] = ('own', frozenset({site})); ctx.types[s[1]] = TYPES_R; declared.append(s[1]); ctx.depth[s[1]] = depth
         elif k == 'decl':                               # §7.9 / §28.3.3: uninitialized, adopts its first assignment
             G[s[1]] = ('uninit',); ctx.types[s[1]] = TYPES_R; declared.append(s[1]); ctx.depth[s[1]] = depth
         elif k == 'using':                              # A5 / §28.10: an owned scope pin
-            G[s[1]] = ('own', frozenset({site})); ctx.types[s[1]] = TYPES_R; ctx.pins.add(s[1]); declared.append(s[1]); ctx.depth[s[1]] = depth
+            mint(G, site, TYPES_R, ctx); G[s[1]] = ('own', frozenset({site})); ctx.types[s[1]] = TYPES_R; ctx.pins.add(s[1]); declared.append(s[1]); ctx.depth[s[1]] = depth
         elif k == 'brw':                                # K3.13: an unmarked read of a class-typed binding never consumes
             y, x = s[1], s[2]
             read_check(x, G, site, ctx)
@@ -361,6 +489,8 @@ def check_body(prog, path, G, live_out, exc_live, ctx, pre_declared=(), depth=0)
             if st[0] == 'own' and RULES['K5_freeze_overwrite'] and frozen(st[1], G, live):
                 raise Reject('K5.2-frozen-overwrite')       # K5.2: fails (i), the reassignment is not keyword-visible
             ctx.asg_static[site] = st[0]; ctx.releases.append((order, x, st[0], loop))
+            if st[0] == 'own': kill(st[1], G)
+            G[x] = ('moved',); mint(G, site, ctx.types[x], ctx)
             G[x] = ('own', frozenset({site}))               # moved/disposed/maybe LHS: owned-state, displaces nothing or per path
         elif k == 'asgb':                               # §28.3.3 state match: a borrow RHS needs a borrowed-state or adopting LHS
             x, y = s[1], s[2]
@@ -383,6 +513,7 @@ def check_body(prog, path, G, live_out, exc_live, ctx, pre_declared=(), depth=0)
             if sx[0] == 'own' and RULES['K5_freeze_overwrite'] and frozen(sx[1], G, live):
                 raise Reject('K5.2-frozen-overwrite')
             ctx.asg_static[site] = sx[0]; ctx.releases.append((order, x, sx[0], loop))
+            if sx[0] == 'own': kill(sx[1], G)
             G[y] = ('moved',); G[x] = ('own', ids)
         elif k == 'disp':                               # K3.9: explicit disposal, site-announced (K4.2), unfrozen (K5.3)
             x = s[1]; st = G[x]
@@ -402,27 +533,63 @@ def check_body(prog, path, G, live_out, exc_live, ctx, pre_declared=(), depth=0)
                                         taint=bool(ids & ctx.taint), order=order, loop=loop)
             if st[0] == 'disposed':
                 ctx.releases.append((order, x, st[0], loop))
-            G['__killed'] = G['__killed'] | ids
+            G['__killed'] = G['__killed'] | ids; kill(ids, G)
             G[x] = ('disposed', ids)
         elif k == 'use':                                # a member access: K1.3 / §28.2 / K5.3-b
             read_check(s[1], G, site, ctx)
         elif k == 'fst':                                # K3.11 at a slot: drop-on-overwrite of the slot's value; K5.6: not frozen
             read_check(s[1], G, site, ctx)
+            if RULES['K5_names'] != 'off':
+                mint(G, site, FIELD[ctx.types[s[1]]], ctx)
+                store(names_of(G[s[1]]), frozenset({site}), G, ctx, site, True)
+        elif k == 'par':                                # a plain parameter: a borrow the caller sources
+            mint(G, site, TYPES_R, ctx, opaque=True)
+            G[s[1]] = ('brw', frozenset({site}), False, frozenset({s[1]}), frozenset({site}))
+            ctx.types[s[1]] = TYPES_R; declared.append(s[1]); ctx.depth[s[1]] = depth
+        elif k == 'call':                               # the unseen body may have replaced the occupant
+            read_check(s[1], G, site, ctx)
+            if RULES['K5_names'] != 'off': unseen(G, ctx, site, names_of(G[s[1]]))
+        elif k == 'swap':
+            read_check(s[1], G, site, ctx); read_check(s[2], G, site, ctx)
+            if RULES['K5_names'] != 'off': unseen(G, ctx, site, names_of(G[s[1]]) | names_of(G[s[2]]))
+        elif k in ('gbrw', 'ret', 'take'):              # a result an unseen body chose; a borrow's source is the receiver
+            y, x = s[1], s[2]
+            read_check(x, G, site, ctx)
+            cls = ctx.types[x] if k == 'ret' else FIELD[ctx.types[x]]
+            if RULES['K5_names'] != 'off':
+                unseen(G, ctx, site, names_of(G[x]))
+                mint(G, site, cls, ctx, opaque=True)
+            G[y] = ('own', frozenset({site})) if k == 'take' else borrow_of(x, G[x], G)[:4] + (frozenset({site}),)
+            ctx.types[y] = cls; declared.append(y); ctx.depth[y] = depth
+        elif k == 'mix':
+            if RULES['K5_names'] != 'off': unseen(G, ctx, site, frozenset())
+        elif k == 'peek':
+            if RULES['K5_names'] != 'off': unseen(G, ctx, site, frozenset()); mint(G, site, TYPES_Q, ctx, opaque=True)
+            G[s[1]] = ('brw', frozenset({site}), False, frozenset(), frozenset({site})); ctx.types[s[1]] = TYPES_Q; declared.append(s[1]); ctx.depth[s[1]] = depth
+        elif k == 'big':
+            mint(G, site, TYPES_S, ctx); G[s[1]] = ('own', frozenset({site})); ctx.types[s[1]] = TYPES_S; declared.append(s[1]); ctx.depth[s[1]] = depth
         elif k == 'fstm':                               # K3.1: store into an owned field, marker-free; frozen (K5.1)
             x, y = s[1], s[2]
             read_check(x, G, site, ctx)
-            consume_check(y, G, site, ctx, live, True)
+            ids = consume_check(y, G, site, ctx, live, True)
+            if RULES['K5_names'] != 'off': store(names_of(G[x]), ids, G, ctx, site, True)
             G[y] = ('moved',)
         elif k == 'fbrw':                               # K1.5 / K9.1: a storage read lends; its source is the holder
             y, x = s[1], s[2]
             read_check(x, G, site, ctx)
-            G[y] = borrow_of(x, G[x], G); ctx.types[y] = TYPES_Q; declared.append(y); ctx.depth[y] = depth
+            G[y] = borrow_of(x, G[x], G)[:4] + (occupants(names_of(G[x]), G),); ctx.types[y] = FIELD[ctx.types[x]]; declared.append(y); ctx.depth[y] = depth
         elif k == 'fmove':                              # K9.1 the replacing move: owned result, no intermediate state (K9.2)
             y, x = s[1], s[2]
             read_check(x, G, site, ctx)
             if frozen(ids_of(G[x]), G, live):           # a live borrow of the holder may alias the displaced value (§28.8.1: runtime-checked)
                 ctx.taint.add(site)
-            G[y] = ('own', frozenset({site})); ctx.types[y] = TYPES_Q; declared.append(y); ctx.depth[y] = depth
+            if RULES['K5_names'] == 'off':
+                ids = frozenset({site})
+            else:                                       # the taker holds the occupant's own name
+                mint(G, site, FIELD[ctx.types[x]], ctx)
+                hs = names_of(G[x]); ids = occupants(hs, G)
+                store(hs, frozenset({site}), G, ctx, site, False)
+            G[y] = ('own', ids); ctx.types[y] = FIELD[ctx.types[x]]; declared.append(y); ctx.depth[y] = depth
         elif k in ('tuse', 'tsend'):                    # K8.1: an unbound temporary dies at the boundary / transfers (K3.3)
             pass
         elif k == 'tdisp':                              # K3.9 on an unbound temporary; the boundary reclaims only (§28.3.11)
@@ -430,19 +597,19 @@ def check_body(prog, path, G, live_out, exc_live, ctx, pre_declared=(), depth=0)
         elif k == 'tbrw':                               # K8.4: a borrow of a temporary escaping its boundary is rejected, never extended
             if RULES['K8_4_reject_escape']:
                 raise Reject('K8.4-temporary-escape')
-            G[s[1]] = ('brw', frozenset({site}), False, frozenset()); ctx.types[s[1]] = TYPES_Q; declared.append(s[1]); ctx.depth[s[1]] = depth
+            G[s[1]] = ('brw', frozenset({site}), False, frozenset(), frozenset({site})); ctx.types[s[1]] = TYPES_Q; declared.append(s[1]); ctx.depth[s[1]] = depth
         elif k == 'throw':                              # K3.8: keyword-announced consume; unfrozen (K5.3); disposed after the catch arm (§31.1)
             x = s[1]
             ids = consume_check(x, G, site, ctx, live, False)
             G[x] = ('moved',)
             ctx.static[site] = dict(G)
-            ctx.releases += [(order, v, G[v][0], loop) for v in G if v != '__killed']   # the unwind is a release point of every in-scope binding (K3.15)
+            ctx.releases += [(order, v, G[v][0], loop) for v in G if not v.startswith('__')]   # the unwind is a release point of every in-scope binding (K3.15)
             if ctx.throw_stack:
                 ctx.throw_stack[-1].append((dict(G), ids))
             G = None; break                             # K7.5: what follows is unreachable
         elif k == 'tthrow':
             ctx.static[site] = dict(G)
-            ctx.releases += [(order, v, G[v][0], loop) for v in G if v != '__killed']
+            ctx.releases += [(order, v, G[v][0], loop) for v in G if not v.startswith('__')]
             if ctx.throw_stack:
                 ctx.throw_stack[-1].append((dict(G), frozenset({site})))
             G = None; break
@@ -466,14 +633,14 @@ def check_body(prog, path, G, live_out, exc_live, ctx, pre_declared=(), depth=0)
                     Gr = {v: Gt[v] for v in G}              # bindings the body declared are out of scope (unwound)
                     Gh = Gr if Gh is None else meet(Gh, Gr)
                     ids |= tids
-                Gh[e] = ('brw', ids, ids <= Gh['__killed'], frozenset({e})); ctx.types[e] = TYPES_R   # §31.1: e borrows the in-flight exception; its scope is the arm
+                Gh[e] = ('brw', ids, ids <= Gh['__killed'], frozenset({e}), ids); ctx.types[e] = TYPES_R   # §31.1: e borrows the in-flight exception; its scope is the arm
                 G2 = check_body(H, site + ('h',), Gh, live, exc_live, ctx, pre_declared=(e,), depth=depth + 1)
                 G = meet(G1, G2)
         elif k == 'while':                              # K7: back edges meet; K7.4 — a maybe at the head rejects any in-loop read
             ctx.loop_stack.append(site)
             head = G
             hl = loop_head_live(s[1], live, exc_live)
-            for _ in range(8):
+            for _ in range(24):
                 Gend = check_body(s[1], site + ('w',), dict(head), hl, exc_live, ctx, depth=depth + 1)
                 new = meet(head, Gend)
                 if new == head:
@@ -492,6 +659,8 @@ def check_body(prog, path, G, live_out, exc_live, ctx, pre_declared=(), depth=0)
         ctx.order += 1                                  # the scope end is a release site after the body's last statement
         for v in declared:
             ctx.releases.append((ctx.order, v, G[v][0], loop))
+        for v in reversed(declared):
+            if G[v][0] == 'own': kill(G[v][1], G)           # the implicit disposal at scope end (K3.14)
         G = {v: st for v, st in G.items() if v not in declared}
     return G
 
@@ -501,7 +670,10 @@ def meet(G1, G2):
     if G2 is None: return G1
     G = {}
     for v in G1:
-        if v == '__killed':
+        if v in ('__slot', '__op'):
+            G[v] = {h: G1[v].get(h, frozenset()) | G2[v].get(h, frozenset()) for h in {**G1[v], **G2[v]}}
+        elif v == '__seen': G[v] = G1[v] | G2[v]
+        elif v in ('__killed', '__nkilled'):
             G[v] = G1[v] & G2[v]                        # a kill dominates only where it is on every path
         else:
             G[v] = meet_cell(G1[v], G2[v])
@@ -516,7 +688,7 @@ def meet_cell(a, b):
     if ka == kb == 'own':
         return ('own', a[1] | b[1])                     # K7.1
     if ka == kb == 'brw':
-        return ('brw', a[1] | b[1], a[2] and b[2], a[3] | b[3])   # K7.2 / K2.2: union of the source sets
+        return ('brw', a[1] | b[1], a[2] and b[2], a[3] | b[3], a[4] | b[4])   # K7.2 / K2.2: union of the source sets
     if ka == kb == 'disposed':
         return ('disposed', a[1] | b[1])
     if {ka, kb} == {'own', 'brw'}:
@@ -551,7 +723,8 @@ class Run:
         self.heap = {}        # loc -> [flag, slot loc|None, cls]   flag: live | disposed | freed | foreign
         self.env = {}         # var -> (loc|None, dtag)   dtag: own | brw | moved | disposed | uninit
         self.events = []      # ('disp', loc) | ('noop', loc, where) | ('release', loc, where) | ('mismatch', loc, what) | ...
-        self.n = 0
+        self.n = 0; self.caller = []   # parameters' objects, which the caller disposes
+        self.kept = []     # objects an unseen body has been given
         self.outcome = 'ok'; self.info = None
 
     # --- nondeterminism
@@ -563,7 +736,7 @@ class Run:
 
     # --- heap
     def alloc(self, cls):
-        slot = self.alloc(TYPES_Q) if cls == TYPES_R else None     # `new R(new Q())`: the argument first
+        slot = self.alloc(FIELD[cls]) if cls in FIELD else None     # `new R(new Q())`: the argument first
         self.n += 1; self.heap[self.n] = ['live', slot, cls]; self.events.append(('new', self.n))
         return self.n
 
@@ -662,8 +835,46 @@ class Run:
 
     def step(self, s, site, declared):
         k = s[0]; env = self.env; heap = self.heap
+        if k in ('call', 'gbrw', 'take', 'ret', 'swap'):
+            for v in s[1:] if k in ('call', 'swap') else s[2:]:
+                if env[v][0] not in self.kept: self.kept.append(env[v][0])
         if k in ('new', 'using'):
             env[s[1]] = (self.alloc(TYPES_R), 'own'); declared.append(s[1])
+        elif k == 'par':
+            rs = [l for l in self.caller if heap[l][2] == TYPES_R]
+            c = self.choose(1 + len(rs)) if rs else 0
+            if c == 0: rs.append(self.alloc(TYPES_R)); self.caller.append(rs[-1])
+            env[s[1]] = (rs[c - 1], 'brw'); declared.append(s[1])
+        elif k == 'call':
+            loc = self.read(s[1])
+            if self.choose(2):
+                new = self.alloc(FIELD[heap[loc][2]]); self.dispose(heap[loc][1], 'slot-overwrite'); heap[loc][1] = new
+        elif k in ('peek', 'mix'):
+            for l in self.caller:
+                if l not in self.kept: self.kept.append(l)
+            ls = [l for l in self.kept if heap[l][0] == 'live' and heap[l][2] == TYPES_R]
+            if k == 'peek':
+                if ls: loc = heap[ls[self.choose(len(ls))]][1]
+                else: self.caller.append(self.alloc(TYPES_Q)); loc = self.caller[-1]
+                env[s[1]] = (loc, 'brw'); declared.append(s[1])
+            elif len(ls) > 1:
+                pairs = [(x, y) for i, x in enumerate(ls) for y in ls[i + 1:]]; c = self.choose(1 + len(pairs))
+                if c: x, y = pairs[c - 1]; heap[x][1], heap[y][1] = heap[y][1], heap[x][1]
+        elif k == 'big':
+            env[s[1]] = (self.alloc(TYPES_S), 'own'); declared.append(s[1])
+        elif k == 'ret':
+            loc = self.read(s[2]); mine = [l for l in self.caller if l != loc and heap[l][2] == heap[loc][2]]
+            env[s[1]] = (([loc] + mine)[self.choose(1 + len(mine)) if mine else 0], 'brw'); declared.append(s[1])
+        elif k == 'swap':
+            l1 = self.read(s[1]); l2 = self.read(s[2])
+            if self.choose(2): heap[l1][1], heap[l2][1] = heap[l2][1], heap[l1][1]
+        elif k == 'gbrw':
+            loc = self.read(s[2]); env[s[1]] = (heap[loc][1], 'brw'); declared.append(s[1])
+        elif k == 'take':
+            loc = self.read(s[2]); new = self.alloc(FIELD[heap[loc][2]])
+            if self.choose(2): env[s[1]] = (heap[loc][1], 'own'); heap[loc][1] = new
+            else: env[s[1]] = (new, 'own')
+            declared.append(s[1])
         elif k == 'decl':
             env[s[1]] = (None, 'uninit'); declared.append(s[1])
         elif k in ('brw', 'usingb'):
@@ -711,9 +922,9 @@ class Run:
         elif k == 'fst':
             loc = self.read(s[1])
             if RULES['K9_5_rhs_first']:
-                new = self.alloc(TYPES_Q); self.dispose(heap[loc][1], 'slot-overwrite')
+                new = self.alloc(FIELD[heap[loc][2]]); self.dispose(heap[loc][1], 'slot-overwrite')
             else:
-                self.dispose(heap[loc][1], 'slot-overwrite'); new = self.alloc(TYPES_Q)
+                self.dispose(heap[loc][1], 'slot-overwrite'); new = self.alloc(FIELD[heap[loc][2]])
             heap[loc][1] = new
         elif k == 'fstm':
             loc = self.read(s[1]); yl = self.binding(s[2])
@@ -722,7 +933,7 @@ class Run:
         elif k == 'fbrw':
             loc = self.read(s[2]); env[s[1]] = (heap[loc][1], 'brw'); declared.append(s[1])
         elif k == 'fmove':
-            loc = self.read(s[2]); new = self.alloc(TYPES_Q)        # the replacement first (K9.5); the exchange disposes nothing
+            loc = self.read(s[2]); new = self.alloc(FIELD[heap[loc][2]])        # the replacement first (K9.5); the exchange disposes nothing
             env[s[1]] = (heap[loc][1], 'own'); heap[loc][1] = new; declared.append(s[1])
         elif k == 'tuse':
             t = self.alloc(TYPES_R); self.dispose(t, 'boundary')
@@ -774,6 +985,9 @@ class Run:
                 self.outcome = h.outcome; self.info = h.info
         except Halt as h:
             self.outcome = h.outcome; self.info = h.info
+        if self.outcome == 'ok':
+            for loc in self.caller:
+                if self.heap[loc][0] == 'live': self.dispose(loc, 'caller')
         return self
 
 def run_all(prog, ctx, cap=256, **kw):
@@ -856,9 +1070,13 @@ FEATURE_SETS = {
 
 def decl_type(decl, s):
     k = s[0]
-    if k in ('new', 'decl', 'using'): return TYPES_R
+    if k in ('new', 'decl', 'using', 'par'): return TYPES_R
     if k in ('brw', 'move', 'usingm', 'usingb'): return decl[s[2]]
-    if k in ('fbrw', 'fmove', 'tbrw'): return TYPES_Q
+    if k == 'big': return TYPES_S
+    if k == 'peek': return TYPES_Q
+    if k == 'ret': return decl[s[2]]
+    if k in ('fbrw', 'fmove', 'gbrw', 'take'): return FIELD[decl[s[2]]]
+    if k == 'tbrw': return TYPES_Q
     return None
 
 def atoms(vs, decl, feats, last, allow_decl=True):
@@ -869,22 +1087,29 @@ def atoms(vs, decl, feats, last, allow_decl=True):
             if not allow_decl: continue
             if 'locals' in feats: yield ('new', x); yield ('decl', x)
             if 'pins' in feats: yield ('using', x)
+            if 'params' in feats: yield ('par', x)
+            if 'deep' in feats: yield ('big', x)
+            if 'kept' in feats: yield ('peek', x)
             if 'temps' in feats: yield ('tbrw', x)
             for y in vs:
                 if y in decl:
                     if 'locals' in feats: yield ('brw', x, y); yield ('move', x, y)
                     if 'pins' in feats: yield ('usingm', x, y); yield ('usingb', x, y)
-                    if 'fields' in feats and decl[y] == TYPES_R: yield ('fbrw', x, y); yield ('fmove', x, y)
+                    if 'fields' in feats and decl[y] in FIELD: yield ('fbrw', x, y); yield ('fmove', x, y)
+                    if 'calls' in feats and decl[y] in FIELD: yield ('gbrw', x, y); yield ('take', x, y); yield ('ret', x, y)
         else:
             if 'locals' in feats:
                 yield ('asg', x); yield ('disp', x); yield ('send', x); yield ('use', x)
-            if 'fields' in feats and decl[x] == TYPES_R: yield ('fst', x)
+            if 'fields' in feats and decl[x] in FIELD: yield ('fst', x)
+            if 'calls' in feats and decl[x] in FIELD: yield ('call', x)
             if 'throw' in feats and last and decl[x] == TYPES_R: yield ('throw', x)
             for y in vs:
                 if y != x and y in decl:
                     if 'locals' in feats and decl[x] == decl[y]: yield ('asgb', x, y)
                     if 'asgm' in feats and decl[x] == decl[y]: yield ('asgm', x, y)
-                    if 'fields' in feats and decl[x] == TYPES_R and decl[y] == TYPES_Q: yield ('fstm', x, y)
+                    if 'fields' in feats and FIELD.get(decl[x]) == decl[y]: yield ('fstm', x, y)
+                    if 'calls' in feats and decl[x] in FIELD and decl[x] == decl[y] and x < y: yield ('swap', x, y)
+    if 'kept' in feats: yield ('mix',)
     if 'temps' in feats:
         yield ('tuse',); yield ('tdisp',); yield ('tsend',)
     if 'throw' in feats and last:
@@ -957,7 +1182,9 @@ def evaluate(prog):
         return Row(prog, v, tuple(w)), ctx
     runs = run_all(prog, ctx)
     bad = sorted(set(judge(runs)))
-    if bad == ['RACE'] and ctx.taint and any(s[0] in ('send',) for s in iter_stmts(prog)):
+    if bad == ['RACE'] and RULES['K5_names'] != 'off':
+        bad = ['reported-residual'] if ctx.reports else bad
+    elif bad == ['RACE'] and ctx.taint and any(s[0] in ('send',) for s in iter_stmts(prog)):
         # K4.3's recorded slot-kill-by-move clause (§28.3.9 Scope, clause 1; §28.8.1): a value the replacing
         # move took out of a slot while a borrow of the holder was live, then transferred to another domain —
         # the spec admits it as a recorded trust obligation, not as a checked rule; T3 holds only under it.
@@ -1057,6 +1284,8 @@ MUTANTS = {
     'A5 deleted (a using var may be reassigned or moved out)': dict(A5_pin=False),
     'K3.15 deleted (no implicit disposal on the exception edge)': dict(K3_15_edge_parity=False),
     'K9.5 flipped (the displaced value is disposed before the RHS is evaluated)': dict(K9_5_rhs_first=False),
+    'K5n-freeze: value names, transfers and overwrites': dict(K5_3b_borrow='error', K5_3b_samevar='error', K5_names='freeze'),
+    'K5n-full: value names, and uses of a killed value': dict(K5_3b_borrow='error', K5_3b_samevar='error', K5_names='full'),
 }
 
 def load_definition(path):

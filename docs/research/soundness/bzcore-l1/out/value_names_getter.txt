@@ -1,0 +1,27 @@
+# features=locals,fields,params,calls vars=3 len=4 after=new a / gbrw b a
+     1089  freeze: accepted, every run FAULTs
+             e.g. new a / gbrw b a / fst a / use b
+     2110  freeze: accepted, may FAULT
+             e.g. new a / gbrw b a / fst a / use b
+       43  freeze: reported transfer, may race
+             e.g. new a / gbrw b a / take c a / send c / use b
+      101  freeze: reported transfer, never races
+             e.g. new a / gbrw b a / par c / send a / fst c
+     1087  full: accepted, every run FAULTs
+             e.g. new a / gbrw b a / fst a / use b
+     2108  full: accepted, may FAULT
+             e.g. new a / gbrw b a / fst a / use b
+        2  full: newly rejected, copies a dead borrow
+             e.g. new a / gbrw b a / asg a / fbrw c a / fst a / asgb b c
+        2  full: newly rejected, every run bad
+             e.g. new a / gbrw b a / asg a / fbrw c a / fst a / use c
+       43  full: reported transfer, may race
+             e.g. new a / gbrw b a / take c a / send c / use b
+      101  full: reported transfer, never races
+             e.g. new a / gbrw b a / par c / send a / fst c
+   210432  programs
+    24984  today: accepted
+     2110  today: accepted, may FAULT
+             e.g. new a / gbrw b a / fst a / use b
+       43  today: accepted, may RACE
+             e.g. new a / gbrw b a / take c a / send c / use b

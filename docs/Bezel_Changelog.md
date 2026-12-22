@@ -1,6 +1,6 @@
 # Bezel: Revision Changelog
 
-**Companion to the Bezel Language Specification, v0.366 — December 2026**
+**Companion to the Bezel Language Specification, v0.368 — December 2026**
 
 This document is the single narrative history of the normative Bezel documents — the language specification, the standard library specification, and the design rationale. One entry per revision, oldest first. Entries are normative for migration (each records what a revision made newly rejected, newly defined, newly warned, or doc-only) but are not part of the language definition: the current rule on any point is always the latest text of the specification itself, never an old entry here.
 
@@ -16866,3 +16866,93 @@ Guide pins stay at v0.359: a caveat line is not an idiom change (spec-change pro
   Rule corpus: `s28_14_0017` flips from `run` to `reject`, after a repair of its uninitialized field. `s28_14_7357` flips from `reject` to `run`: it places a constructor call in an `owned` field of `this`. Both are re-banked in `baseline.tsv`, and the coverage matrix is regenerated for v0.365 and v0.366. New: `s28_14_2701`–`2720`, `s30_14_0022`–`0026`, `l6_8_0006` and `l6_12_0007`, unclassified.
 
   Doc-example corpus: not regenerated (#1380). `stdlib_0125` and the code-generation reference's `Domain` listing gain comment lines, and spec §28.14 and code-generation reference §7.2 each gain a block.
+
+### v0.367 changelog (v0.366 → v0.367)
+
+**Proposals 0218 and 0219 graduate (2026-12-22).** Both were accepted on 2026-11-26 with every recommended answer and land here as written, except for two reasons in proposal 0218's text that v0.365 overtook, both noted below. Nothing else changes.
+
+**An owning `WhenAll` for every task family.** (#7429, #7440; proposal [0218](proposals/0218-owning-whenall-for-every-task-family.md); spec §15.4, §28.14 rule 2, §30.10; stdlib §6.7, §6.9; rationale §12.12; Guide 04 §2, §4.) Design change: two overloads. Kernel: untouched.
+
+- Decided: `Task.WhenAll(owned tasks: OwningArray<Task>): Task` and `Task.WhenAll<T>(owned tasks: OwningArray<Task<T>>): Task<Array<T>>` for a non-class T. At a class or interface T the second is a compile error that names the `OwningTask<T>` overload.
+- Decided: an owning aggregate settles every input before it completes. It then hands over the results, or disposes every result and every fault except that of the first non-successful input in input order, and re-raises that one. §30.10 had stated this and also made contract a stdlib sketch that stopped at the first failure. The sketch is withdrawn.
+- A callee that fans out over a call-bounded callback in a loop holds the tasks in an `OwningArray` and awaits `Task.WhenAll(move pending)`. Awaiting them one at a time is not credited. The proposal called that an escape on the fault path. Since v0.365 rule 2 is checked on normal exits only (#9426), so the reason given is that the check does not count a loop's iterations.
+- `Task.WhenAll([t1, t2])` is ambiguous between the borrowing and the owning no-result overloads. Bind the literal to a typed local first. The reason given is §22.6's ranking of a literal by its elements, which v0.365 added; the proposal had said that the literal matches neither overload exactly.
+- Declined: stopping at the first failure; handing back partial results, or reporting the other faults; an owning `WhenAny`; an owning `WhenEach` for `Task` and value tasks; `IReadOnlyList<…>` parameters; the value-result form at a class T; a collection-literal tie-break; a distinct name. The `DECLINED.md` rows were added at acceptance.
+- Why: the guides told readers to use the owning overloads for a dynamic number of tasks, and two of the three task families had none.
+
+**The fresh-store rule reaches the many-element forms.** (#7426; proposal [0219](proposals/0219-fresh-store-at-the-many-element-forms.md); spec §15.4, §28.3 K8.4, §28.11, Appendix C.3; stdlib §4, §4.4, §4.10, §4.15; rationale §5.28.6.) Design change. Kernel: the exception sentence of K8.4 names more positions. Body-locality: local; the positions are standard-library members, read off their declared signatures.
+
+- Decided: §15.4's store positions are an exhaustive list of the parameters at which a standard store places its argument itself into a borrowing slot. It adds a span view's indexer-set over a borrowing array, `ArraySpan<T>.Fill`'s value and the `fill` argument of `Array<T>(size, fill)`.
+- Decided: `AddRange` and `UnionWith` are the same error when the values they place are sourced at a fresh temporary of the same full expression: an owning collection of class elements, or a query over one.
+- A stated residual: an iterator call whose yields are enumerator-owned (`ws.AddRange(Gen())`) stays at §28.2's backstop.
+- Named beside it, and already rejected: `var a := LoadAll().ToArray()` and `new LinkedList<T>(LoadAll())`.
+- Declined: keeping the rule at the single-element stores; reaching the enumerator-owned yields; a warning in place of the error. The `DECLINED.md` rows were added at acceptance.
+- Why: every slot these forms write holds a borrow of a value that the statement's end disposes. `ws.AddRange(local)` was rejected for a scope-bound local while `ws.AddRange(LoadAll())`, whose source dies sooner, was admitted.
+
+**Documents touched.** Spec, standard library, rationale and Guide 04 as listed. Code-generation reference: §4.5, §5.6, §7.2, and its pins (v0.367). Guide 04's pin stays at v0.359: its two edits were checked against this revision, and the rest of the guide was not re-traced. Proposals: both statuses and index rows. Proposal 0212 §8.6, a stage that has not landed, now names the many-element forms and keeps the residual above, where it had said that no residual remains.
+
+**Migration.**
+
+  Newly rejected (#7429):
+  - `Task.WhenAll(x)` with `x` an `OwningArray<Task>` or `OwningArray<Task<T>>` and no `move`. No overload ever took one; the compiler accepts it. Write `Task.WhenAll(move x)`, and make `x` a plain `var`.
+  - `Task.WhenAll([…])` with a collection literal. Bind it first: `var all: Array<Task> := [t1, t2];`.
+
+  Newly rejected (#7426), at a class or interface element type:
+  - A fresh class value as `ArraySpan<T>.Fill`'s value, as `Array<T>(size, fill)`'s `fill`, or at the indexer-set of a span view over a borrowing array. Bind it to a named holder first.
+  - A fresh owning collection, or a query over one, given to `Array<T>.AddRange` or `Set<T>.UnionWith`. Bind it first (for a `move` argument, drop the `move`), or use the owning family's draining overload.
+
+  No test, banked corpus case or document example writes a shape of the second group.
+
+  Newly admitted: `Task.WhenAll(move x)` at the two new overloads, and the loop fan-out of a call-bounded callback that ends in it.
+
+  Spec-ahead-of-impl:
+  - The owning `WhenAll` dispatch, the `move` requirement, the rule 2 credit (#7429) and the literal ambiguity (#9432). The merged name of the `OwningTask<T>` overload comes first (`s30_10_0003`, `l6_7_0002`). The tests that change with the implementation are `task_combinators_6_7`, `when_all_owned_array_faulted_task_caught_855`, and the collection-literal sites that proposal 0218 §8.1 lists.
+  - The fresh-store positions and bulk copies (#7426).
+
+  Rule corpus: no banked case changes its expectation; `s30_10_0009` quotes the revised sentence. New: `s15_4_0025`–`0034`, `s28_11_0055`–`0057`, `s28_14_0033`–`0035` and `s30_10_0014`–`0025`, unclassified. The coverage matrix is regenerated.
+
+  Doc-example corpus: not regenerated (#1380). `stdlib_0120`, the withdrawn sketch, retires at the next extraction; `stdlib_0128` changes its join; stdlib §6.7 and Guide 04 §4 each gain a block.
+
+### v0.368 changelog (v0.367 → v0.368)
+
+**Fourteen open spec questions ruled (2026-12-22).** Six are clarifications: the text already decided them and now says so where the question arose. Eight decide something the text left open or got wrong. Kernel: untouched.
+
+**Clarifications.**
+
+- A class conforms implicitly to `IDisposable` and to no interface that extends it. (#10726; spec §14.2 rule 1; stdlib §2.10.) Stdlib §2.10's list names interface types substituted for `T`, and never said that classes conform to them.
+- The members a conformance rule asks for are those of the interface the constraint names. (#10711; spec §14.2.) A member missing from an extending interface that the type also lists is an error at the declaration (§11.2), never a failed constraint on the base interface.
+- A member with a `ref` or `out` parameter forms a method reference like any other: `int.TryParse` is `(string, out int) -> bool`. (#10688; spec §27.6.) The call passes the caller's location, so nothing is unreachable, and §27.1 already gave function types an `out` slot.
+- `DateTime`, `TimeSpan`, `DateOnly`, `TimeOnly`, `Guid` and `Range<T>` are sendable. (#10002; spec §30.14; stdlib §1.) The rule that a type without a statement is not sendable is about class types; value types are classified by the value-type rule.
+- A pin or an alias of a captured variable takes the variable's whole union of sources. (#7654; spec §27.5.) Proposal [0152](proposals/0152-captured-binding-union-over-assignments.md) decided that every reader reads that set and declined a flow-sensitive cut.
+- Proposal [0047](proposals/0047-mechanized-core-semantics.md)'s theorem T3 is conditional on one clause already on the v1+L2 fragment. (#7434; 0047 §2.3, §4.1, stage S2, Q5.) A replacing `move` displaces a value that a local still borrows, and spec §28.3.9 *Scope* clause 1 records its transfer as trust. The compile-error form stays with #7479.
+
+**Decisions.**
+
+- An implicit disposal ends the narrowing of a mutably captured local. (#7433; spec §7.4.) The list named calls and `await` only, while a discard, a scope end or an overwritten `owned` field runs a destructor that may invoke a stored closure. A `yield return` was missing too: the consumer runs there. §28.7 already lists both for the same reason.
+- A slot whose type is a type parameter is not contravariant, whatever its constraints. (#10650; spec §27.1.1.) An annotation naming the bound is rejected; annotate `T` or leave it off. Declined: reading the slot at its class bound, which would make the verdict depend on the form of the constraint.
+- `new R()` constructs a body record that declares no constructor exactly when every stored member has an initializer. A record with positional fields has its primary constructor instead. (#10300; spec §9.2, §22.7; rationale §9.3.) Declined: refusing the form everywhere, which would leave the initializers with nothing that runs them; admitting it with some member uninitialized, which fills that member with a zero silently.
+- The provenance warning follows a stored `GroupBy` to its initializer. (#9464; spec §29.11.) Declined: silence for the stored form of a line that warns inline.
+- Passing a closure over a disposed variable to a call-bounded parameter is a use of the variable. (#8709; spec §28.2.) Declined: extending the error to a return, a store, a `scoped` parameter, or an `async` or frame-minting call, where a later reassignment can still precede the invocation.
+- Cancelling a `TaskScope` is not itself a fault: `Join` reports what the children did. (#8668; stdlib §6.10; spec §30.10; rationale §12.12; Guide 04 §4.) Declined: `OperationCanceledException` from every cancelled scope, the issue's recommendation. `Join` is mandatory on the normal path, so a deliberate early stop could then never finish normally.
+- A collection component of a serializable class is an `owned` field whose slots own or copy what the reader produces; an inline array, a value, needs no marker. (#8510; spec §9.8.) A nested collection needs the owning family, `OwningArray<Array<int>>`. `string?` is admitted where `string` is (§3.6 *Nullable forms*). Declined: an `owned` slot on `PropertyDecl`.
+- A raise skips a subscription that has ended when its turn comes. (#10872; stdlib §6.5.) The text said that an unsubscription never affects the raise in progress, which contradicted §28.14's quiescence: the handler's captures may be gone. A handler subscribed during the raise still waits for the next one. A suspended asynchronous handler is not recalled when its subscription ends, and its captures must outlive its task; the text now names that residual.
+
+**Documents touched.** Spec, standard library, rationale and Guide 04 as listed. Code-generation reference: the constructor row, the narrowing note, the event and `TaskScope` listings, and its pins (v0.368). Guide 04's pin stays at v0.359: its one edit was checked against this revision, and the rest of the guide was not re-traced. Proposal 0047.
+
+**Migration.**
+
+  Newly rejected, against the previous text:
+  - A read of a narrowed, mutably captured local after an implicit disposal or a `yield return` in the same block. Re-test it, or copy it to an uncaptured local first.
+  - A closure over a disposed variable, passed to a call-bounded parameter.
+
+  Newly rejected, against the compiler only: a conversion or constraint that takes a class to `IAsyncDisposable` or `IEnumerator<T>` unlisted; `var b: bool := int.TryParse;`; `new R()` with a member that has no initializer; a transfer of any source of a captured variable while an alias or pin of it is live.
+
+  Newly warned: a class-element terminal accessor on a grouping reached through a stored `GroupBy`.
+
+  Behaviour: a handler whose subscription an earlier handler of the same raise ended is no longer promised its call. The compiler never made it.
+
+  Spec-ahead-of-impl: #7433, #7654, #8510 (`string?` elements), #8709, #9464, #10002, #10300 (the member with no initializer; and `new T()` in a generic body, which runs the initializers where §14.2 makes it `default(T)`), #10688 and #10726.
+
+  Rule corpus: `s9_2_9011` keeps its expectation and its banked verdict, and drops its open question; `s9_2_9004` is reworded to the member without an initializer. New, unclassified: `s7_4_1202`–`1204`, `s9_2_0035`–`0038`, `s9_8_0053`–`0058`, `s14_2_1902`–`1905`, `s27_1_1_0009`–`0010`, `s27_5_0016`–`0017`, `s27_6_1409`–`1411`, `s28_2_0029`–`0031`, `s29_11_0036`, `s30_14_0027`, `l6_5_0022`–`0025` and `l6_10_0014`–`0015`. The coverage matrix is regenerated.
+
+  Doc-example corpus: not regenerated (#1380). Spec §9.2 gains a block.

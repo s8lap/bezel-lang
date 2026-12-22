@@ -4,8 +4,8 @@
 //! title: WhenAll re-raises the first non-successful input in input order
 //! rule: Awaiting a non-successful `Task.WhenAll` re-raises the exception of
 //!   the **first non-successful input in input order**, per the
-//!   first-fault-no-aggregation posture; the other inputs' faults remain
-//!   observable on those tasks individually.
+//!   first-fault-no-aggregation posture; for the borrowing forms, the other
+//!   inputs' faults remain observable on those tasks individually.
 //! cites: 30.9
 //! expect: run
 //! output: first
