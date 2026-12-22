@@ -9104,6 +9104,30 @@ bool MethodOwnership::localDropOnOverwriteCovered(const sema::Symbol* sym) {
 // per §28.6, §28.3, §28.10, #2137, #2174
 bool MethodOwnership::propertyReadIsRecognizedBorrow(
         const ast::Expr& read) const {
+    // fix #10013 (§31.4 / §28.3 / §28.6 / §28.10, v0.363): the §31.4
+    // BUILT-IN exception surface's CHAIN properties — `CauseChain` and
+    // `SupersededChain` — are `readonly` PROPERTIES of the built-in
+    // `Exception`, and §28.3's producers table makes a property read a BORROW
+    // ("Property access `obj.P` (instance getter) | Borrowed (source: `obj`)").
+    //
+    // They carry NO PropertySymbol — sema types the §31.4 surface members and
+    // stops (`ExprTC::excCauseChainTypeRef`, #2971) — so the USER-getter arm
+    // below never sees them, and BOTH rules that read this predicate read the
+    // WRONG verdict (false) for them:
+    //   * §28.6's dispose-receiver rule therefore ACCEPTED
+    //     `e.CauseChain.Dispose()` — and the disposal freed the exception's
+    //     OWN snapshot, which the terminal reclaim (`bz_exc_reclaim_causechain`)
+    //     then read freed (an ASan SEGV in `bz_string_release`; issue #10013);
+    //   * §28.10's `using var` borrow-pin therefore treated
+    //     `using var c := e.CauseChain;` as an ADOPTION, and codegen released
+    //     the same array at scope end — the SAME free, reached through the
+    //     second spelling (the issue's second comment).
+    //
+    // The read IS a borrow: the runtime readers (`bz_exc_causechain_borrow`,
+    // `bz_exc_superseded_borrow`) hand out the exception's OWN array with NO
+    // retain, so the scope that reads it owns nothing and the terminal
+    // reclaim is what frees it. // per §31.4, §28.3, §28.6, §28.10
+    if (excSurfaceChainPropertyReadIsBorrow(read)) return true;
     auto* ps = dynamic_cast<sema::PropertySymbol*>(ctx_.exprSymbol(read));
     if (!ps) return false;
     // An indexer read is an IndexExpr, never a MemberAccessExpr — the

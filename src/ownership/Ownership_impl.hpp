@@ -7294,6 +7294,30 @@ private:
     //     guarantee does not bind it) — the pre-#2174 adoption for that
     //     face, unchanged.
     bool propertyReadIsRecognizedBorrow(const ast::Expr& read) const;
+    // fix #10013 (§31.4 / §28.3 / §28.6 / §28.10, v0.363): true when `read`
+    // is a read of one of the §31.4 BUILT-IN exception surface's CHAIN
+    // properties — `CauseChain` / `SupersededChain` — on a built-in exception
+    // receiver (or a class deriving from one).
+    //
+    // §31.4 declares them as `readonly` PROPERTIES of the built-in
+    // `Exception` ("public readonly property CauseChain: Array<ExceptionInfo>;",
+    // and `SupersededChain`, #3261), and §28.3's producers table makes a
+    // property read a BORROW whose source is the receiver ("Property access
+    // `obj.P` (instance getter) | Borrowed (source: `obj`)"). The compiler
+    // honours that in the RUNTIME: the readers (`bz_exc_causechain_borrow`,
+    // `bz_exc_superseded_borrow`) hand out the exception's OWN array with NO
+    // retain, and the terminal reclaim (`bz_exc_reclaim_causechain`) is what
+    // frees it.
+    //
+    // The read carries NO PropertySymbol — sema types the §31.4 surface
+    // members and stops (`ExprTC::excCauseChainTypeRef`, #2971) — so the
+    // USER-getter arm of `propertyReadIsRecognizedBorrow` never sees them,
+    // and §28.6's dispose-receiver rule and §28.10's `using var` borrow-pin
+    // both read the WRONG verdict (false) for them: the `Dispose()` was
+    // accepted (and freed the exception's OWN snapshot — an ASan SEGV in
+    // `bz_exc_reclaim_causechain`), and the `using var` adoption released
+    // the same array at scope end. // per §31.4, §28.3, §28.6, §28.10
+    bool excSurfaceChainPropertyReadIsBorrow(const ast::Expr& read) const;
     // §28.10 / §28.3 / §28.6 / #2137-residual: body-level predicate called
     // from propertyGetterIsRecognizedBorrow ONLY for the Task-family return
     // carve. A Task-family getter's body determines whether it MINTS a fresh
