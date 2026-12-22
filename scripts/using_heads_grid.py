@@ -687,10 +687,11 @@ for _h in list(HEADS):
 # not a KNOWN-RED row at all: the cell is WRONG, and the record carries the
 # attribution. (#7374 and #7357 have no fixing commit yet, so their cells are
 # WRONG and the campaign's U1c lane owns them.)
+#
+# The commit named must also be reachable from HEAD (the self-test checks it):
+# a commit on a discarded branch is an object git can drop.
 KNOWN_RED = {
     # (head, form) -> (issue, needle, fixing commit)
-    ('value_choice', 'copy_local_source'): ('#7316', 'LEAK', 'b6053a68'),
-    ('value_choice', 'copy_const_source'): ('#7316', 'LEAK', 'b6053a68'),
 }
 
 # Cells QUARANTINED from the DONE count. The `task` row hangs RUN-TO-RUN on the

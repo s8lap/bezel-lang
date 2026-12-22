@@ -820,6 +820,9 @@ is red, whoever owns it):
 | `value_choice` / `copy_local_source` | LEAK 2100B/120 | **#7316** — the `using var` copy of a value-like choice local leaks | `b6053a68` (not yet in `origin/main`) |
 | `value_choice` / `copy_const_source` | LEAK 2100B/120 | **#7316** — the same, with a `const` source | `b6053a68` (not yet in `origin/main`) |
 
+**Update (R49):** #7316 is closed and both cells above run clean, so the two
+rows are gone and `KNOWN_RED` is empty.
+
 **The cells that were KNOWN-RED in the grid's first version and are now WRONG.**
 The first version demoted five `value_choice` cells to KNOWN-RED with no fixing
 commit and no tracker consultation; three of them had **no commit that fixes
