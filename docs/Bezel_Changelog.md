@@ -1,6 +1,6 @@
 # Bezel: Revision Changelog
 
-**Companion to the Bezel Language Specification, v0.363 — December 2026**
+**Companion to the Bezel Language Specification, v0.364 — December 2026**
 
 This document is the single narrative history of the normative Bezel documents — the language specification, the standard library specification, and the design rationale. One entry per revision, oldest first. Entries are normative for migration (each records what a revision made newly rejected, newly defined, newly warned, or doc-only) but are not part of the language definition: the current rule on any point is always the latest text of the specification itself, never an old entry here.
 
@@ -16751,3 +16751,13 @@ Guide pins stay at v0.359: a caveat line is not an idiom change (spec-change pro
 
 **Migration.** Doc-only. Newly rejected, newly defined, newly warned: none. Rule-corpus cases whose `rule:` field quotes a sentence with emphasis markers (about 1,480) now differ from the specification in markers only; their verdicts are unchanged, and the quotes are refreshed at the next corpus pass. The companion documents are unchanged apart from their version headers. The code-generation reference's three pins move to v0.363 with no other edit: no section number and no stdlib signature changed.
 
+### v0.364 changelog (v0.363 → v0.364)
+
+**A second editorial pass: emphasis, and references to who made a decision (2026-12-22).** Editorial class (spec-change process §2): no rule and no verdict changes.
+
+- *Decided.* The specification, the standard library, the rationale, the code-generation reference, the Tour and the guides keep two kinds of emphasis only: a bold title that opens a paragraph, and the italic name of such a title or a heading where another passage cites it. Bold at the head of list items and table cells, bold inside sentences, a bold sentence opening a paragraph that no other passage cites, and italics on ordinary words are removed. In the specification bold falls from 1,145 spans to 422 and italics from 497 to 354. §28.1's lists carry no bold. Only asterisks changed there: each document is identical with every `*` removed.
+- *Decided.* The rationale no longer records on whose instruction a decision was made, nor quotes the instruction. Each entry keeps its decision, reasons, date, issue and proposal. The proposals, the papers and the research notes take the same edit without a version.
+- *Tooling.* `scripts/check_docs.sh` read the statics facts (stdlib §1) and the *Conditional members* row by their bold markers. It reads them as plain text now, and rejects a fact name it does not know.
+- *Unchanged.* Earlier entries of this changelog, which are pinned.
+
+**Migration.** Doc-only. Newly rejected, newly defined, newly warned: none. The code-generation reference's pins move to v0.364; no section number and no stdlib signature changed. Rule-corpus quotes that carried emphasis markers differ from the documents in markers only.
