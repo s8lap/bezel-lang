@@ -1,6 +1,6 @@
 # Bezel for Code Generation
 
-*Validated against v0.364. Companion to the Bezel Language Specification — a writing reference, not a normative document.*
+*Validated against v0.365. Companion to the Bezel Language Specification — a writing reference, not a normative document.*
 
 A dense reference for writing correct Bezel without reading the spec. It covers the syntax surface, the ownership rules, the standard-library name index, the idioms that work, and the shapes that look right and are rejected.
 
@@ -12,7 +12,7 @@ A dense reference for writing correct Bezel without reading the spec. It covers 
 
 **What this is.** Everything needed to emit compiling Bezel: the whole statement and expression grammar, the ownership discipline the compiler enforces, and an index of every standard-library name you are allowed to spell.
 
-**What this is not.** Normative. Where this document and `Bezel_Language_Spec.md` disagree, the spec wins and this document has a defect. Citations (`§17.2`, `stdlib §4.5`) are to spec v0.364 and `Bezel_Standard_Library.md` v0.364 so any claim here can be re-checked at its source.
+**What this is not.** Normative. Where this document and `Bezel_Language_Spec.md` disagree, the spec wins and this document has a defect. Citations (`§17.2`, `stdlib §4.5`) are to spec v0.365 and `Bezel_Standard_Library.md` v0.365 so any claim here can be re-checked at its source.
 
 **The one rule that matters most.** If a type or member does not appear in section 5 of this document, look it up in `Bezel_Standard_Library.md` — and if it is not there, it does not exist. Never guess an API. Inventing a plausible standard-library name is the single most common failure mode when writing Bezel: `MemoryStream`, `File.Open(path)`, `List<T>`, `string.Format`, `.ToList()`, `Task.Run`, `Option<T>`, `x.Dispose()` on a borrow — all plausible, all absent. Bezel's library is small and deliberately shaped; the shape is not .NET's.
 
@@ -199,7 +199,7 @@ What a use of `T` in a generic body demands, and where its absence is rejected:
 | naming `C<T>` — or any argument whose fit depends on `T`: `C<T?>`, `C<Pair<T>>` — where `C` declares `where T: new()` (or any constraint); an extension head is such a naming | `T`'s own constraints must guarantee it, so restate it: `class Box<T> where T: new()`, `extension OwningArray<T> where T: class`. A declared `where` constraint is not carried the way the rows above carry a use | the naming | §14.2, §26.4 |
 | a `T`-typed value, or a `Box<T>` / `[2]T` value over one, stored in a field (an `Object?` field included), copied into a field-held or escaping collection, captured by an escaping closure, or returned carrying a plain parameter's or a local's borrow — §9.7's bullets | nothing at the declaration: each bullet is read at the instantiations whose `T` makes the value a value type that holds borrows (a record or inline array with a class component, a span, `CancellationToken`), so write the body for the class case; in a dispatched generic method (the dispatched-generic-method row) it is an error at the body unless the declaring method's constraints exclude such a `T` (a class bound, `where T: class`, or `where T: sendable` for a body over values, which also excludes function types) | the instantiation: `Wrap<Item>` over `static method Wrap<T>(a: T): Box<T> => new Box<T>(a);`, `Keep<Pair>` over a `_last := a` store; `Wrap<int>` and `Keep<Item>` are fine | §9.7, §3.6 rule 2 |
 | `new T()` under `where T: new()` | — | a substitution at a nullable reference type (`Widget?`); a nullable value type is admitted, and there `new T()` is `null` | §14.2 |
-| `default(T)` under an unconstrained `T` | `default(T?)` where absence is meant — `null` of type `T?` at every substitution | the instantiation at a non-defaultable type: a class, interface, `Object`, `string`, function or task type, a choice, a zero-less enum, a constructor-only record, a record or inline array with a non-defaultable component (`default(T)` is that type's zero value, `null` only at a nullable substitution) | §17.11 |
+| `default(T)` under an unconstrained `T` | `default(T?)` where absence is meant — `null` of type `T?` at every substitution | the instantiation at a non-defaultable type: a class, interface, `Object`, `string`, function or task type, a choice, a zero-less enum, a constructor-only record, a `Range<T>`, a record or inline array with a non-defaultable component (`default(T)` is that type's zero value, `null` only at a nullable substitution) | §17.11 |
 | a record component typed `T` (`record Box<T>(V: T)`), `IEnumerable<T>`/`IEnumerator<T>` or their async forms, or `EventSource<T>`/`AsyncEventSource<T>` named at your own `T` | `where T: class` (or a class or interface bound) to exclude the move-only value types; nothing else stops the chain | your type or method at every instantiation substituting an owning choice or an owning inline array — a record copies, an enumerator's `Current` lends, a raise moves to each subscriber | §15.3, §28.11, stdlib §4.12, §6.5 |
 | a copy of a `T`-typed value out of a borrowed binding — the result of `x as T`, a `case` or typed-pattern binding, a capture, a `ref` referent — in a generic body | an owned operand instead: the parameter or local itself (`_f := v;` moves at a move-only `T`) | your type or method at every move-only instantiation (the §7.10 copy demand, read whatever the constraints admit) | §7.10 |
 | `OwningBuffer<T>`, `Span<T>` or `ReadOnlySpan<T>` named at your own `T` | nothing at the declaration; write the body against the members both presentations share | the instantiation at a value `T` for a class-only use (`move buf[i]`, `set(owned)`, a reliance on `IEnumerable<T?>`), and at a non-defaultable value `T` for `new OwningBuffer<T>(n)`; the presentation is read per instantiation | §14.2, stdlib §4.14 |
@@ -471,7 +471,7 @@ An error — the marker is rejected as redundant — at a marker-free position, 
 - Pattern B `await` on an owned `OwningTask<T>` binding: `using var r := await t;` — ✗ `await move t`
 - owning iterator `yield return`: `yield return x;` — ✗ `yield return move x;`
 
-`move` is also an error on a fresh producer (`M(move new T())` — nothing is being invalidated), on a borrow, in a `??` operand (a named owned binding written bare as a `??` arm is a borrow arm), inside a closure over a captured owned binding (captured owned bindings are uniformly in borrow state — move, reassign, dispose and discard of them are all errors), and on a move-only value argument, binding, if-expression branch, expression-`case` arm or `??` operand (§15.3's owning inline arrays and owning choices — the unmarked read already moves, at `(x: V)` and `(owned x: V)` alike; the owning-match scrutinee `case move c of …` is the one marked move-only position), and on a `static` field.
+`move` is also an error on a fresh producer (`M(move new T())` — nothing is being invalidated), on a borrow, in a `??` operand (a named owned binding written bare as a `??` arm is a borrow arm), inside a closure over a captured owned binding (captured owned bindings are uniformly in borrow state — move, reassign, dispose and discard of them are all errors, for a local its declaring body makes owned at any point; and a closure stores no owned value in any captured local, `last := new Item();` included: return it `owned` and store it outside, §28.3), and on a move-only value argument, binding, if-expression branch, expression-`case` arm or `??` operand (§15.3's owning inline arrays and owning choices — the unmarked read already moves, at `(x: V)` and `(owned x: V)` alike; the owning-match scrutinee `case move c of …` is the one marked move-only position), and on a `static` field.
 
 **The no-silent-consume rule.** An unmarked read of a class-typed binding never consumes. `var b := a;` is always a borrow of `a`. This is the single most important spelling fact in the language (§28.3).
 
@@ -698,7 +698,7 @@ Section 7 lists each with its remedy. In frequency order they are: the must-use 
 
 ## 5. The standard-library index
 
-Everything below is transcribed from `Bezel_Standard_Library.md` v0.364 with its markers intact. A signature with its markers stripped is worse than no signature: `owned`, `pure`, `ref`, `out`, `scoped`, nullability and constraints are load-bearing. If a name is not here, look it up in the stdlib document; if it is not there either, it does not exist.
+Everything below is transcribed from `Bezel_Standard_Library.md` v0.365 with its markers intact. A signature with its markers stripped is worse than no signature: `owned`, `pure`, `ref`, `out`, `scoped`, nullability and constraints are load-bearing. If a name is not here, look it up in the stdlib document; if it is not there either, it does not exist.
 
 ### 5.0 Modules and imports
 
@@ -813,7 +813,7 @@ public interface IFormattable      method ToString(format: string): string;   en
 public class Subscription  destructor; end     // no public ctor; returned as `owned Subscription`
 ```
 
-`IComparable<T>`/`IEquatable<T>` are invariant. `BitConverter`: `FloatToInt32Bits`, `Int32BitsToFloat`, `DoubleToInt64Bits`, `Int64BitsToDouble`, `Reinterpret<TTo>(value)`. `Type` (`public sealed class`; sendable, crossing as a shared reference like `string`, so `Array<Type>` and a record with a `Type` field are sendable too; not yet reachable from a running program, #3819): `Name` (the identifier alone), `FullName` (module path + enclosing-type path + identifier, `"M.Outer.Inner"`; an enclosing generic shows `_` per parameter, `"M.Tree<_>.Node<int>"`; the root is `"System.Object"`), `IsClass/IsInterface/IsRecord/IsEnum/IsChoice/IsPrimitive/IsInlineArray/IsFunctionType/IsValueType`, `BaseType: Type?`, `IsAssignableFrom(other)` (interface conformance is `iface.IsAssignableFrom(t)` — there is no `Implements`), `EnumNames`, `EnumValues` — no member reflection at all (declined, not deferred).
+`IComparable<T>`/`IEquatable<T>` are invariant. `BitConverter`: `FloatToInt32Bits`, `Int32BitsToFloat`, `DoubleToInt64Bits`, `Int64BitsToDouble`, `Reinterpret<TTo>(value)`. `Type` (runtime-managed, not a class; sendable, crossing as a shared reference like `string`, so `Array<Type>` and a record with a `Type` field are sendable too; not yet reachable from a running program, #3819): `Name` (the identifier alone), `FullName` (module path + enclosing-type path + identifier, `"M.Outer.Inner"`; an enclosing generic shows `_` per parameter, `"M.Tree<_>.Node<int>"`; the root is `"System.Object"`), `IsClass/IsInterface/IsRecord/IsEnum/IsChoice/IsPrimitive/IsInlineArray/IsFunctionType/IsValueType`, `BaseType: Type?`, `IsAssignableFrom(other)` (interface conformance is `iface.IsAssignableFrom(t)` — there is no `Implements`), `EnumNames`, `EnumValues` — no member reflection at all (declined, not deferred).
 
 Format specifiers (invariant culture only; an unrecognized specifier raises `FormatException`): integers `D`/`Dn`, `X`/`x`/`Xn`, `B` (no grouping separators); `double`/`float` `F`/`Fn` (default 2), `E`/`En`, `G`/`Gn`, `P`/`Pn`, `R`; `decimal` `F`/`Fn`, `E`/`En`, `G`, `P`/`Pn` (midpoints half-to-even); `DateTime`/`DateOnly`/`TimeOnly` patterns of `yyyy MM dd HH mm ss fff` with every other character a literal; `TimeSpan` `c`; `Guid` `D`/`N`; `bool`, `char`, `string` take none — a format spec on those is a compile error. `C` (currency) deliberately does not exist: write `$"{amount:F2} EUR"`.
 
@@ -1798,7 +1798,7 @@ end;
 
 Leave the last two arms out unless the code is a boundary — a request loop, a job runner, `Main` or a supervisor: a bug should propagate, and so does every exception no arm names — an arm that only re-raises is never needed, except the cancellation arm ahead of a catch-all, which keeps the request to stop from being swallowed (§31.2.5, §30.8). `IFailure => ()` suppresses only `IFailure`-marked exceptions; `FormatException` and `SerializationException` are not marked, so a boundary that expects bad input names them. To reach an interface's own members inside an arm, test in the body: `var r := ex as IRetryable;`.
 
-**A class hierarchy.** Members are non-virtual unless marked; an override restates the signature exactly and says `override` (§12.1, §12.5).
+**A class hierarchy.** Members are non-virtual unless marked; an override restates the signature exactly and says `override` (§12.1, §12.5). A hook for derived classes is `protected virtual`: a base class's `private virtual` is no override target outside the classes nested in it.
 
 ```bezel
 public abstract class Shape(name: string)
@@ -2617,6 +2617,7 @@ end RefSlot;
 using var g := new G<string>();  g.Q("s");   // ERROR when `G<T>` declares `Q(x: T)` beside `Q(x: string)`: both exact at `G<string>`, ambiguous (§22.6) — a `G<int>` receiver, or distinct names
 if d <> null then L(d); end;                 // fine: `d: Dog?` narrowed is read as `Dog` — exact at `L(Dog)`, converting at `L(Animal)` and at `L(Dog?)` (§22.6, §7.4)
 G(null);                                     // fine at `G(string)` beside `G(string?)`: the nullable one; ERROR at `H(Dog?)` beside `H(Animal?)`, or `string?` beside `Object?`: ambiguous — `var n: Dog? := null; H(n);`
+h.Sum([5, 6]);                               // `Sum(Array<int>)` over `Sum(Array<double>)`: every element is exact there; beside `Sum(Set<int>)` it is ambiguous — bind the literal to a typed local (§22.6)
 h.Pick(3);                                   // ERROR at `Pick(byte)` beside `Pick(short)`: `3` is an `int`, and §5.1's narrowing makes both applicable and both converting — write `h.Pick(byte(3))`; beside `Pick(int)` the `int` candidate is exact and wins (§22.6)
 ```
 
@@ -2751,7 +2752,7 @@ using var tok := await t;   using var tok2 := await t;   // ERROR over any `t` o
 > - §30.5: an `async` body under `Task<T>` at a class or interface T returns an owned value, `null` or `return await`, never a borrow.
 > - §30.5: `Task<T>` over a value type that holds borrows is rejected wherever the type is formed — a `TaskCompletionSource<Pair>` field, `Task.FromResult(pair)` — `CancellationToken` excepted.
 > - stdlib §6.5: `AsyncEventSource<T>` admits no such T either — `RaiseAsync` holds the payload in its frame until the task settles — `CancellationToken` excepted; raise a class payload (the buffer object, or a class holding it with an offset and a length) or borrow-free data.
-> - stdlib §6.8: `Domain.Spawn`'s plain argument and result rows admit no class but `string` and `Type`; a class crosses through the `owned` row, by `move`.
+> - stdlib §6.8: `Domain.Spawn`'s plain argument and result rows admit `string` and `Type` but no class; a class crosses through the `owned` row, by `move`.
 > - §30.4 / §30.5: a Pattern B task is awarded once. Through a plain owned local the second await is a moved-from read; through a `using var`, a plain parameter or any other local it is the same compile error wherever the first award dominates the second; through a field or a slot, or on a path the first award does not dominate (a loop's second iteration, the point after a `try` whose block awarded), it raises `InvalidOperationException`. Bind a fresh task for a second acquisition.
 > - §22.12 note (j): no static field or auto-property is of type `OwningTask<T>` — process-global storage of a single-award task is awarded once, to whichever domain's await reaches it first; hold a one-shot acquisition in a local or an owned instance field, and share a process-lived result through the `Task<T>?` cache, which every awaiter borrows.
 

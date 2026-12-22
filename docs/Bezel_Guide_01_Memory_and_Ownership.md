@@ -477,7 +477,7 @@ You have already met this shape in the standard library. `IEvent<T>.Subscribe(sc
 
 Three more rules round out the section. First, the discard `_ := x;` disposes `x` now and ends the binding; it is a marker-free consume. Afterward the compiler treats `x` exactly as after an explicit `.Dispose()`. A read that the discard always precedes, of `x` or of a borrow of its value, is a compile error (spec §28.2; §3). A second `_ := x;` does nothing and draws a warning. A read after a conditional discard, where one branch consumed `x` and another still owns it, is a compile error at the merge (Guide 2 §6).
 
-Second, a closure may read a captured owned value but may never dispose it, reassign it or move it out. A callback that must consume a value takes an `owned` parameter, and a callee that must keep a callback declares the parameter `scoped` (above).
+Second, a closure may read a captured owned value but may never dispose it, reassign it or move it out. Nor may it store an owned value in any captured local: return the value instead. A callback that must consume a value takes an `owned` parameter, and a callee that must keep a callback declares the parameter `scoped` (above).
 
 Third, `Dispose()` needs a receiver you own. Disposing a borrowed parameter, `this` or a borrowed element is always a compile error, because the owner disposes it. If a collection's elements are yours to dispose, say so in the type. An owning-family collection disposes its elements when it is disposed, and for selective cleanup you take elements out first (`Drain()`, `Pop*`, `move coll[i]`) into bindings you own.
 

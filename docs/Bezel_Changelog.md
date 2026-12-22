@@ -1,6 +1,6 @@
 # Bezel: Revision Changelog
 
-**Companion to the Bezel Language Specification, v0.364 — December 2026**
+**Companion to the Bezel Language Specification, v0.365 — December 2026**
 
 This document is the single narrative history of the normative Bezel documents — the language specification, the standard library specification, and the design rationale. One entry per revision, oldest first. Entries are normative for migration (each records what a revision made newly rejected, newly defined, newly warned, or doc-only) but are not part of the language definition: the current rule on any point is always the latest text of the specification itself, never an old entry here.
 
@@ -16761,3 +16761,61 @@ Guide pins stay at v0.359: a caveat line is not an idiom change (spec-change pro
 - *Unchanged.* Earlier entries of this changelog, which are pinned.
 
 **Migration.** Doc-only. Newly rejected, newly defined, newly warned: none. The code-generation reference's pins move to v0.364; no section number and no stdlib signature changed. Rule-corpus quotes that carried emphasis markers differ from the documents in markers only.
+
+### v0.365 changelog (v0.364 → v0.365)
+
+**Ten open spec questions and one spec defect ruled (2026-12-22).** Four change or define a verdict (#10753, #10839, #10652, #9582). The rest are clarifications: each states what the text already implied, or removes a contradiction. #10755 and #9816 were answered by the text as it stood and change nothing here.
+
+**#10753, which captured locals a closure may assign** (ruling; spec §28.3 *Captured owned bindings*, Appendix C; rationale §5.1).
+- *Decided.* A captured local is owned for this rule when its declaring body gives it an owned value anywhere, before or after the closure is formed; a closure's assignment to it is a compile error. A closure may not store an owned value in any captured local, whatever the local's state. A `ref` or `out` argument counts as an assignment. Storing a value, a runtime-managed value, `null` or a borrow in a local the declaring body never makes owned stays admitted.
+- *Declined.* Keying on the declared type (every class- or `Object`-typed local): it rejects stores that create no obligation. Keying on the state at the capture: the closure runs later. Admitting the store and tracking the cell at run time: the kill is invisible to the body-local analysis (K5.5), and a cell that may or may not hold an owned value is the mixed state K7.3 rejects.
+- *Why.* The rule named "an owned local" without saying when a local that becomes owned later is one.
+
+**#10839, a member the derived class cannot see is no override target** (ruling; spec §12.1, §12.5; rationale §8.1).
+- *Decided.* An `override` matches a visible base member. A `private` virtual member can be overridden only where §11.6 makes it visible, as in a class nested in the base, and an `internal` one only in the base's module. An `override` with no visible counterpart is a compile error. A class that inherits an abstract member it cannot see must itself be `abstract`.
+- *Declined.* Same-module overriding of a `private` virtual, on §12.1's "visibility must match": §13.1 gives `private` no module-wide reach, and §12.2 already said that no override relationship exists with an invisible member.
+
+**#10652, ranking a collection-literal argument** (ruling; spec §22.6 *Collection-literal arguments*, new).
+- *Decided.* A candidate is exact at a literal when every element is exact at the candidate's element type, and converting otherwise. `F([5, 6])` selects `F(Array<int>)` over `F(Array<double>)`. The collection type is not ranked, and an empty literal is exact everywhere, so those cases stay ambiguous. A nullable parameter ranks as converting. The diagnostic names a typed local as the remedy.
+- *Declined.* Grading every admitting candidate exact, which makes `[5, 6]` ambiguous where `5` alone is not. Declaration order.
+
+**#9582, a range's step stays nonzero through `with` and `default`** (ruling for `with`, clarification for `default`; spec §16.4, §9.5, §17.11, §3.6).
+- *Decided.* A `with` that replaces a range's `Step` makes the range expression's own check: a constant zero is a compile error, a computed zero raises `OverflowException`. `Range<T>` is not defaultable, since its all-zero value has a zero step. A `with` may give an open-ended range any nonzero step; the range stays non-iterable and keeps the step as part of its value.
+- *Declined.* Refusing `with` over a range, or `Step` as its target: replacing an endpoint or a step is useful and has one obvious check.
+
+**#9426, "every path" in a callee that mints tasks through a callback** (clarification; spec §28.14 rule 2, Appendix C).
+- *Decided.* The settlement requirement is checked on paths to a normal exit. When an exception leaves the callee first, its unwind disposes the unsettled tasks without waiting, which is §30.1's recorded abandonment residual with K4.1's flag as its backstop. The callee's remedy is to await the tasks it holds in a `catch` arm; the caller's is a `TaskScope`.
+- *Declined.* Checking fault edges: any call can raise, so every fan-out would be rejected. Waiting for the tasks during the unwind: a hidden suspension, against §30.5's rule that a disposal does not wait.
+
+**#10749, one name at two arities in one module** (clarification; spec §2.2 *Collisions*).
+- *Decided.* `Box` and `Box<T>` may both be declared in one module, as §2.8.3 rule 3's identity and §2.2's comparison of names already had it across modules. The same name at the same arity is a compile error at the second declaration. A nested type's name stays unique in its enclosing type (§11.3).
+- *Declined.* One name per module whatever the arity: a module could then not declare the pair a program may import.
+
+**Smaller clarifications.**
+- #9690 (spec §17.2): the operands of a binary operator are evaluated left to right, the left one to its value first. The compiler does this for the binary operators. A compound assignment reads its target after the right operand, against §6.6 (#10870).
+- #9427 (spec §31.4): `ExceptionInfo.TypeName` is the run-time type's `Type.FullName` in every snapshot, and no snapshot calls `ToString()`. `DomainFaultedException` carries no `ExceptionInfo` of the original exception, so this does not reach it; what it should name is #8401's question.
+- #9428 (spec §3.4): a choice may not take a reserved name either.
+- #9429 (stdlib §2.13; spec §17.10, §3.1, §3.2, §14.2): `Type` is a runtime-managed reference type, not a class. Its declaration uses class syntax to list its members. It still satisfies `where T: class`.
+- #8489 (spec §28.7, defect): the remedy is written `r.f := n;`. The `move` it showed is rejected at an owned field.
+
+**Documents touched.** Spec, standard library and rationale as listed. Code-generation reference: the closure, override, overload and `Type` notes, and its pins (v0.365). Guide 01: the closure rule.
+
+**Migration.**
+
+  *Newly rejected:* a closure that stores an owned value in a captured local the declaring body does not own (`var o: Item? := null; var f := lambda() => do o := new Item(); end;`, #10753), with the remedy of returning the value `owned` or storing it in an `owned` field of a captured object; a `private override` of another class's `private` member in the same module (#10839), which §12.1's "visibility must match" could be read to allow, with the remedy `protected virtual`; `r with(Step := 0)` (#9582). A closure's assignment to a local that is made owned elsewhere in its body, `default(Range<T>)` (and with it a defaulted record or inline array holding a range), a second same-name same-arity declaration and `choice String` were already excluded by the text or by its stated ground.
+
+  *Newly admitted:* a call whose collection-literal argument is exact at one candidate only (#10652); `Box` beside `Box<T>` in one module (#10749), which §2.8.3 already implied and the compiler refuses.
+
+  *Newly defined:* a computed zero step in a `with` raises (#9582); operand order (#9690).
+
+  *Doc-only:* #9426, #9427, #9428, #9429 and #8489.
+
+  *Spec-ahead-of-impl:*
+  - The two halves of the captured-local rule (#10753; the program in #10750 becomes a rejection).
+  - An invisible base member as an override target (#10839).
+  - Ranking a collection-literal argument (#10652).
+  - The zero-step check in `with` (#9582).
+  - Two arities of one name in a module (#10749).
+  - The read order of a compound assignment (#10870).
+
+  No rule-corpus case changes its verdict. The corpus has no case yet for the four rulings; that gap is recorded on the trackers.
