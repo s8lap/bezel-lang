@@ -460,6 +460,7 @@ struct Loader {
                         if (common::builtinTypeHomeModuleOf(bare) ==
                             full.substr(0, dot)) {
                             ref->importedName = ctx.internString(std::string(bare));
+                            nameBuiltinValueHead(*ref);
                             for (const MetaType& ga : mt.genericArgs)
                                 ref->genericArgs.push_back(convert(ga));
                             break;
@@ -531,6 +532,8 @@ struct Loader {
                 // `importedName` stays set, as for the interface twin above.
                 if (ref->declaration == nullptr && mt.namedName == "Range")
                     ref->declaration = ctx.builtinClassSym("Range");
+                // fix #10917: a built-in value type that has no TypeSymbol.
+                if (!namesTypeParam(mt)) nameBuiltinValueHead(*ref);
                 // fix #3540 (§11.6 / §2.8.3 rule 3, v0.285): still unbound.
                 // It may simply be a name this loader can never resolve (a
                 // builtin like `Task` or `Array<T>` has no exported user type,
@@ -699,6 +702,51 @@ struct Loader {
             }
         }
         pendingNamed.clear();
+    }
+
+    // §14.1: the type parameters in scope of the declaration being rebuilt,
+    // the enclosing types' first. The names view the loaded metadata.
+    std::vector<std::string_view> typeParamsInScope;
+
+    struct TypeParamScope {
+        Loader& loader;
+        std::size_t mark;
+        TypeParamScope(Loader& l, const std::vector<MetaGenericParam>& params)
+            : loader(l), mark(l.typeParamsInScope.size()) {
+            for (const MetaGenericParam& p : params)
+                l.typeParamsInScope.push_back(p.name);
+        }
+        ~TypeParamScope() { loader.typeParamsInScope.resize(mark); }
+    };
+
+    // A type parameter takes no type arguments and may be spelled like a
+    // built-in (`class Box<Guid>`).
+    bool namesTypeParam(const MetaType& mt) const {
+        return mt.genericArgs.empty() &&
+               std::find(typeParamsInScope.begin(), typeParamsInScope.end(),
+                         mt.namedName) != typeParamsInScope.end();
+    }
+
+    // fix #10917 (§2.5 / §2.8.2 clause 1): an imported reference to a built-in
+    // VALUE type that has no TypeSymbol (the span views, `JsonOptions`,
+    // `DateTime`, …) takes the shape a LOCAL one has, head node included.
+    // The resolver gives every written `Span<T>` an `astNode` that names it,
+    // and many readers identify a built-in through that node; without it an
+    // imported member's result had no built-in identity, and the statements
+    // that used it were dropped. The node has no source location.
+    // Heap built-ins stay node-less: a number of readers recognize an imported
+    // collection by that shape.
+    void nameBuiltinValueHead(sema::TypeRef& ref) {
+        const std::string_view name = ref.importedName;
+        if (ref.declaration != nullptr ||
+            !common::isNonHeapReservedBuiltin(name))
+            return;
+        auto node = std::make_shared<ast::Type>();
+        node->kind = ast::TypeKind::Named;
+        node->name = std::make_unique<ast::QualifiedName>();
+        node->name->parts.push_back(name);
+        ref.astNode = node.get();
+        ctx.ownImportedAuxiliary(std::move(node));
     }
 
     std::vector<std::string_view> intern(const std::vector<std::string>& in) {
@@ -1043,6 +1091,7 @@ struct Loader {
         // exactly the pre-fix behaviour.
         t->importedNonTrivialDispose = td.nonTrivialDispose;
         t->invariantContracts = toContractRecords(td.invariants);
+        const TypeParamScope typeParams(*this, td.genericParams);
         t->genericParams = convertGenericParams(td.genericParams, t->memberScope);
         // fix #10463 (§2.8.3 rule 3, v0.361): the arity, alongside the
         // parameter symbols — the same count pass 1 took from the metadata.
@@ -1121,6 +1170,7 @@ struct Loader {
     // caller) or null for member kinds not reconstructed in this increment.
     sema::Symbol* convertMember(const MetaMember& mm, sema::TypeSymbol& parent) {
         const sema::ScopeId scope = ctx.newScope();
+        const TypeParamScope typeParams(*this, mm.genericParams);
         auto applyBehavior = [&](sema::MemberSymbol* member) {
             if (!member) return;
             member->isPure = mm.isPure;
@@ -7373,6 +7423,7 @@ static void loadMetadataPass2(
     for (std::size_t i = 0; i < md.types.size(); ++i) {
         const MetaTypeDecl& td = md.types[i];
         sema::TypeSymbol* t = created[i];
+        const Loader::TypeParamScope typeParams(loader, td.genericParams);
         t->genericParams =
             loader.convertGenericParams(td.genericParams, t->memberScope);
         // fix #10463 (§2.8.3 rule 3, v0.361): the arity, alongside the
@@ -8081,6 +8132,8 @@ static void loadMetadataPass2(
                 // rather than dispatched (the exporter's one symbol per
                 // extension member name is compiled against the exporting
                 // module's placeholder layout).
+                const Loader::TypeParamScope typeParams(loader,
+                                                        mm.genericParams);
                 ms->genericParams =
                     loader.convertGenericParams(mm.genericParams, scope);
                 ms->params = loader.convertParams(mm.params, scope);

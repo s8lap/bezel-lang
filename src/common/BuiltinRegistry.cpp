@@ -2405,6 +2405,10 @@ bool isReservedBuiltinTypeName(std::string_view n) {
 // subsets of kNonHeapReservedBuiltins — the value-shaped half codegen's #2974
 // gate exempts — so neither can collide with the pointer-shaped population
 // that gate still rejects.
+bool isNonHeapReservedBuiltin(std::string_view n) {
+    return contains(kNonHeapReservedBuiltins, n);
+}
+
 bool isNoConstructorBuiltin(std::string_view n) {
     return contains(kNoConstructorBuiltins, n);
 }  // per §17.7 / stdlib §2.6 / stdlib §10.0 — `new T(...)` at NO argument list

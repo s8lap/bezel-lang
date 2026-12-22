@@ -375,6 +375,10 @@ bool isHeapPointerReferenceBuiltin(std::string_view n);
 // tests/support/builtin_registry_snapshot_test.cpp.
 bool isReservedBuiltinTypeName(std::string_view n);
 
+// The reserved built-ins that are NOT heap pointers: the built-in value types
+// (`kNonHeapReservedBuiltins`).
+bool isNonHeapReservedBuiltin(std::string_view n);
+
 // fix #2994 (§17.7 "Standard-library builtins have a closed constructor
 // surface", v0.241): the two arms of that rule's REJECTING population, split
 // out of `kNonHeapReservedBuiltins` — the value-shaped half that codegen's
