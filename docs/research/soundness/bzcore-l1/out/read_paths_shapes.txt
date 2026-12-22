@@ -1,0 +1,61 @@
+OK  new a / fbrw b a / fmove c a / send c / use b              RACE | reject | reject
+OK  new a / fbrw b a / brw d b / fmove c a / send c / use d    RACE | reject | reject
+OK  new a / brw h a / fbrw b a / fmove c h / send c / use b    RACE | reject | reject
+OK  new a / fbrw b a / call a / fmove c a / send c / use b     FAULT RACE | reject | reject
+OK  big o / fbrw h o / fbrw b h / fmove r o / send r / use b   RACE | reject | reject
+OK  new a / fbrw b a / use b / fmove c a / send c              ok | ok | ok
+OK  new a / brw b a / fmove c a / send c / use b               ok | ok | ok
+OK  new a / fmove c a / fbrw b a / send c / use b              ok | ok | ok
+OK  new a / fbrw b a / fmove c a / use b                       ok | ok | ok
+OK  new a / new d / fbrw b a / fmove c d / send c / use b      ok | ok | ok
+OK  new a / take c a / send c / use a                          ok | ok | ok
+OK  new a / fbrw b a / fmove c a / fstm a c / use b            ok | ok | ok
+OK  par p / par q / fbrw b p / fmove c q / send c / use b      RACE | RACE* | RACE*
+OK  new a / gbrw b a / fmove c a / send c / use b              RACE | RACE* | RACE*
+OK  new a / fbrw b a / take c a / send c / use b               RACE | RACE* | RACE*
+OK  new a / ret h a / fbrw b h / fmove c a / send c / use b    RACE | RACE* | RACE*
+OK  new a / new d / fbrw b a / swap a d / fmove c d / send c / use b RACE | RACE* | RACE*
+OK  big o / fbrw h o / fbrw b h / take r o / send r / use b    RACE | RACE* | RACE*
+OK  new a / call a / fst a / peek b / fmove c a / send c / use b RACE | RACE* | RACE*
+OK  new a / new d / swap a d / fst a / fst d / fbrw b a / mix / fmove c d / send c / use b RACE | RACE* | RACE*
+OK  new a / new d / swap a d / fst a / fbrw b a / mix / fst a / use b FAULT | FAULT | FAULT
+OK  new a / new d / swap a d / fbrw b a / send d / use b       ok | ok | ok
+OK  par p / par q / call p / fbrw b p / fmove c q / send c / use b RACE | RACE* | RACE*
+OK  new a / fbrw b a / fst a / use b                           FAULT | FAULT | reject
+OK  big d / fbrw h d / gbrw b h / fmove p d / send p / use b   RACE | reject | reject
+OK  big o / call o / fbrw h o / fmove c h / fbrw i o / fbrw b i / send c / use b ok | ok | ok
+OK  new a / if [asg a] [] / fmove c a / fbrw b a / send c / use b ok | ok | ok
+OK  new a / new d / swap a d / fbrw b a / new c / send c / use b ok | ok | ok
+OK  newx a / peek b / fmove c a / send c / use b               RACE | RACE* | RACE*
+OK  new a / new d / fbrw b a / pick b d / fmove c d / send c / use b RACE | RACE* | RACE*
+OK  new a / new d / fbrw b a / pick b d / fmove c a / send c / use b RACE | reject | reject
+OK  new a / new d / fbrw b a / pick b d / new e / send e / use b ok | ok | ok
+OK  new a / fbrw b a / fmove c a / move d c / use b            ok | ok | ok
+OK  new a / fbrw b a / fmove c a / move d c / send d / use b   RACE | reject | reject
+OK  new a / new d / fbrw b a / fmove c a / fstm d c / use b    ok | ok | ok
+OK  new a / new d / fbrw b a / fmove c a / fstm d c / send d / use b RACE | reject | reject
+OK  new a / new d / fbrw b a / fmove c a / fstm d c / fmove e d / send e / use b RACE | reject | reject
+OK  new x / new a / ret h a / fbrw b x / fmove c x / fstm h c / send a / use b RACE | reject | reject
+OK  new x / new a / new d / swap a d / ret h d / fbrw b x / fmove c x / fstm h c / send a / use b ok | ok* | ok*
+OK  list a / fbrw h a / fbrw b h / fmove n h / fstm h n / use b ok | ok | ok
+OK  par p / par q / fbrw b p / fst p / use b                   FAULT | FAULT | reject
+OK  new a / fbrw b a / brw d b / fst a / use d                 FAULT | FAULT | reject
+OK  new a / fbrw b a / if [disp a] [fst a] / use b             FAULT | FAULT | FAULT
+OK  new a / fbrw b a / fmove c a / disp c / use b              FAULT | FAULT | reject
+OK  new a / fbrw b a / block [fmove c a] / use b               FAULT | FAULT | reject
+OK  new a / ret h a / fmove c a / fst h / use c                ok | ok | ok
+OK  list y / fbrw h1 y / fbrw h2 h1 / fbrw h3 h2 / fbrw h4 h3 / fbrw h5 h4 / fbrw h6 h5 / fbrw h7 h6 / brw k h7 / fmove z y / list a / fstm a z / fst h7 / send a / use k RACE | reject | reject
+OK  list y / fbrw h1 y / fbrw h2 h1 / fbrw h3 h2 / fbrw h4 h3 / fbrw h5 h4 / fbrw h6 h5 / fbrw h7 h6 / brw k h7 / fmove z y / list a / fstm a z / fmove c h7 / send a / use k RACE | reject | reject
+OK  list y / fbrw h1 y / fbrw h2 h1 / fbrw h3 h2 / fbrw h4 h3 / fbrw h5 h4 / fbrw h6 h5 / fbrw h7 h6 / fbrw h8 h7 / brw k h8 / fmove z y / list a / fstm a z / fst h8 / send a / use k RACE | reject | reject
+OK  list y / fbrw h1 y / fbrw h2 h1 / fbrw h3 h2 / fbrw h4 h3 / fbrw h5 h4 / fbrw h6 h5 / fbrw h7 h6 / fbrw h8 h7 / brw k h8 / fmove z y / list a / fstm a z / fmove c h8 / send a / use k RACE | reject | reject
+OK  list y / fbrw h1 y / fbrw h2 h1 / fbrw h3 h2 / fbrw h4 h3 / fbrw h5 h4 / fbrw h6 h5 / fbrw h7 h6 / fbrw h8 h7 / fbrw h9 h8 / brw k h9 / fmove z y / list a / fstm a z / fst h9 / send a / use k RACE | reject | reject
+OK  list y / fbrw h1 y / fbrw h2 h1 / fbrw h3 h2 / fbrw h4 h3 / fbrw h5 h4 / fbrw h6 h5 / fbrw h7 h6 / fbrw h8 h7 / fbrw h9 h8 / brw k h9 / fmove z y / list a / fstm a z / fmove c h9 / send a / use k RACE | reject | reject
+OK  walk a list, cut it there, send the rest                   ok | ok | ok
+OK  the same, using the first removed node after               RACE | reject | reject
+OK  the same, using a copy of the walking borrow               ok | reject | reject
+OK  walk a list and send every other node                      ok | ok | ok
+OK  nine wraps, then send the outermost                        RACE | reject | reject
+OK  a holder that changes each round                           RACE | reject | reject
+OK  front and back buffers, chosen together                    ok | reject | reject
+OK  one site, two objects: k is last round's a                 RACE | reject | reject
+OK  the taker dies each round, the new occupant is live        ok | ok | ok

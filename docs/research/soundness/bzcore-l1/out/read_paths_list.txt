@@ -1,0 +1,21 @@
+# features=locals,fields,list vars=3 len=4 after=list a / fbrw b a
+     3513  freeze: accepted, every run FAULTs
+             e.g. list a / fbrw b a / fst a / fst b
+     3513  freeze: accepted, may FAULT
+             e.g. list a / fbrw b a / fst a / fst b
+      184  freeze: newly rejected, every run bad
+             e.g. list a / fbrw b a / fmove c a / asg c / fst b
+       74  full: accepted, every run FAULTs
+             e.g. list a / fbrw b a / fbrw c b / fst a / fst c
+       74  full: accepted, may FAULT
+             e.g. list a / fbrw b a / fbrw c b / fst a / fst c
+      390  full: newly rejected, copies a dead borrow
+             e.g. list a / fbrw b a / fst a / brw c b
+     3623  full: newly rejected, every run bad
+             e.g. list a / fbrw b a / fst a / fst b
+   433276  programs
+    40372  today: accepted
+     3635  today: accepted, may FAULT
+             e.g. list a / fbrw b a / fst a / fst b
+       62  today: accepted, may RACE
+             e.g. list a / fbrw b a / fmove c a / send c / fst b

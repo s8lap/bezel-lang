@@ -5,26 +5,18 @@
              e.g. par a / par b / fbrw c a / fst a / use c
         2  freeze: newly rejected, every run bad
              e.g. par a / par b / fbrw c a / fmove d a / asg d / use c
-        2  freeze: newly rejected, needless (puts the value back)
-             e.g. par a / par b / fbrw c a / fmove d a / fstm a d / use c
         3  freeze: reported transfer, may race
              e.g. par a / par b / fbrw c a / take d a / send d / use c
-        6  freeze: reported transfer, never races
-             e.g. par a / par b / fbrw c a / take d a / fstm a d / use c
-        9  full: accepted, every run FAULTs
-             e.g. par a / par b / fbrw c a / fst b / fst a / use c
-      265  full: accepted, may FAULT
+        8  full: accepted, every run FAULTs
+             e.g. par a / par b / fbrw c a / call a / fst a / use c
+      264  full: accepted, may FAULT
              e.g. par a / par b / fbrw c a / fst b / use c
-       36  full: newly rejected, copies a dead borrow
+       37  full: newly rejected, copies a dead borrow
              e.g. par a / par b / fbrw c a / fst a / brw d c
-       73  full: newly rejected, every run bad
+       74  full: newly rejected, every run bad
              e.g. par a / par b / fbrw c a / fst a / use c
-        2  full: newly rejected, needless (puts the value back)
-             e.g. par a / par b / fbrw c a / fmove d a / fstm a d / use c
         3  full: reported transfer, may race
              e.g. par a / par b / fbrw c a / take d a / send d / use c
-        6  full: reported transfer, never races
-             e.g. par a / par b / fbrw c a / take d a / fstm a d / use c
     50446  programs
     10042  today: accepted
       337  today: accepted, may FAULT
