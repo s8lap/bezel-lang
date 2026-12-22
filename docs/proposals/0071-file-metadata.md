@@ -70,7 +70,7 @@ Equality of two `FileStatus` values is the auto-generated structural equality ov
 The alternatives, each checked against its source:
 
 - 0016's `Instant` (monotonic time; draft) is explicitly not wall-clock — it has "no conversion to `DateTime`" and answers only elapsed-time questions. An mtime is a wall-clock fact recorded by the filesystem; `Instant` is the wrong type by 0016's own charter.
-- 0012's `DateTimeOffset` (accepted 2026-07-07, delegated; not yet landed in the stdlib) is instant + civil offset — but a filesystem timestamp carries no civil offset; the only honest offset would be a constant `+00:00`, adding a field of ceremony and, more decisively, sequencing this proposal behind 0012's landing for zero semantic gain. When 0012 lands, `DateTimeOffset.FromDateTime(st.ModifiedAt)` (well-defined for `Kind = Utc` per 0012 D2) bridges losslessly; a `ModifiedAtOffset` accessor would be a compatible widening.
+- 0012's `DateTimeOffset` (accepted 2026-07-07; not yet landed in the stdlib) is instant + civil offset — but a filesystem timestamp carries no civil offset; the only honest offset would be a constant `+00:00`, adding a field of ceremony and, more decisively, sequencing this proposal behind 0012's landing for zero semantic gain. When 0012 lands, `DateTimeOffset.FromDateTime(st.ModifiedAt)` (well-defined for `Kind = Utc` per 0012 D2) bridges losslessly; a `ModifiedAtOffset` accessor would be a compatible widening.
 - `DateTime` with `Kind = Utc` is the stdlib-current instant idiom: §2.5's own `FromUnixTimeSeconds` produces `Kind = Utc`, and `ToUnixTimeSeconds` round-trips it deterministically ("no hidden machine-zone read"). Comparison is `CompareTo` (tick order) — `DateTime` declares no `<`/`>`/`<=`/`>=` overloads (§2.5, v0.274) — and is correct for two `Utc` values, which is all this API emits.
 
 **Precision pin:** platform timestamps (commonly nanoseconds) are truncated toward negative infinity (floor) to the 100 ns tick, so the order of two distinct platform timestamps is never inverted by conversion. (0016's `FromNanoseconds` truncates toward zero; the divergence is deliberate and stated — a duration's sign symmetry wants toward-zero, a timeline's ordering wants floor — and is invisible for all post-1970 timestamps, where the two rules coincide.)
@@ -235,7 +235,7 @@ var st2 := File.GetStatus(fullPath);              // FileNotFoundException → t
 var etag := $"\"{st2.Size}-{st2.ModifiedAt.Ticks}\"";
 ```
 
-## 10. Open questions for the owner
+## 10. Questions to resolve
 
 1. Naming — `FileStatus`/`GetStatus`/`GetLinkStatus` proposed (D1/D4); `FileMetadata`/`GetMetadata` is the runner-up. Confirm (the .NET name `FileInfo` is argued against in §8#1).
 2. `Size` pinned to 0 for `Directory`/`Other` — proposed for portability (platform `st_size` for directories is filesystem-dependent noise). Alternative: surface the raw platform value and document it as unspecified — which would be the library's first deliberately-unspecified field. Confirm the pin?

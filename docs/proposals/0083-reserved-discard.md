@@ -2,11 +2,11 @@
 
 | | |
 |---|---|
-| **Status** | graduated-v0.244 — superseded — graduated v0.244 (owner-ruled 2026-08-11, all questions as recommended) |
+| **Status** | graduated-v0.244 — superseded — graduated v0.244 (ruled 2026-08-11, all questions as recommended) |
 | **Tracking issue** | [#3049](https://github.com/s8lap/bezel-lang/issues/3049); fresh context: the v0.241 `ref _` ruling ([#2679](https://github.com/s8lap/bezel-lang/issues/2679) part B) |
 | **Target module(s)** | spec — §1.3 (the identifier rule), §17.13 (rewritten shorter; the recap subsection shrinks; the write-once corollary and the `var _ := 5; Console.WriteLine(_)` worked example delete), §21.1/§28.10 (`using var _` as the anonymous binding), §22.4 (`out var _` folds into `out _`), §27.3/§27.4 (lambda-parameter ignore), Appendix A (A.1 identifier note; `LocalDecl`, `ForStmt`, `LambdaParam` alternatives; A.4 `ArgExpression` comment), Appendix B.1 (`_` becomes a reserved token). rationale — §3.2 rewritten (its closing claim becomes true). guides — none (no guide teaches `var _`). |
 | **Written against** | spec/stdlib v0.241 |
-| **Origin** | The 2026-08-11 elegance review (front-half critic, finding 3, confidence high; coordinator Tier 2 item 6), owner-accepted. The window argument is the review's: C# cannot reserve `_` for compatibility reasons; Bezel has no users yet and can. |
+| **Origin** | The 2026-08-11 elegance review (front-half critic, finding 3, confidence high; coordinator Tier 2 item 6), accepted. The window argument is the review's: C# cannot reserve `_` for compatibility reasons; Bezel has no users yet and can. |
 
 Reference convention: unprefixed §-references are language spec references; rationale references are marked.
 
@@ -18,7 +18,7 @@ Today `_` is two things. In three positions it is a discard (§17.13: pattern, `
 
 - `_ := OpenLog();` and `var _ := OpenLog();` are different constructs with different disposal timing (end of statement vs. scope end with a must-use warning) — distinguished by lexical shape alone.
 - A declared `var _` can be read (`var _ := 5; Console.WriteLine(_);` — §17.13's own worked example) but can never be assigned again: any later `_ := e;` is a new discard, not an assignment (§17.13's corollary). A readable, never-assignable binding is a corner no one designed; it fell out of overlapping rules.
-- `ref _` needed a v0.241 owner ruling (#2679 part B) just to decide which thing it was: the parser treated it as a discard, the three-position rule said identifier, and the resolution ("after `ref`, `_` is an ordinary identifier — it must resolve to a binding named `_` in scope") is only expressible because such bindings can exist.
+- `ref _` needed a v0.241 ruling (#2679 part B) just to decide which thing it was: the parser treated it as a discard, the three-position rule said identifier, and the resolution ("after `ref`, `_` is an ordinary identifier — it must resolve to a binding named `_` in scope") is only expressible because such bindings can exist.
 - Rationale §3.2 closes with "`_` is a sink, not a binding. It cannot be read." — a statement the spec's own worked example falsifies. The rationale believes the design this proposal writes down.
 - §17.13 needs a dedicated "Recap of the difference" subsection to re-teach its own rule — the document apologizing for the split.
 
@@ -112,7 +112,7 @@ Counted at v0.241 — occurrence counts by substring grep, shapes as named per r
 - tests: spec-cited regression tests per `tests/README.md` — one per row of §1's table (rejections with diagnostic-text checks in the lit lane; the ignore forms' semantics in the gtest lanes, including owning-iteration `for var _` disposal and `lambda(_, _)` legality); plus the 128-site mechanical migration, landed as its own commit so the behavioral tests diff cleanly. The existing `xmod_ctor_out_discard_2658` U3 case (`imported_ctor_ref_discard_is_declined_loudly`), which pins today's `ref _` decline by the `#2658` "no constructor call could be lowered" diagnostic, is re-pointed at row 7's diagnostic in the same change — the decline verdict does not move.
 - Size: moderate by breadth, small by depth — many small sites, no new analysis.
 
-## 9. Questions for the owner
+## 9. Questions to resolve
 
 - Q1 — adopt the reservation (rows per §1's table)? Recommended; the review's window argument stands — this is cheap now and impossible after users exist.
 - Q2 — method/constructor parameters named `_`: compile error (recommended — names are API surface, §6 alternative 5) or ignore-like-lambdas (uniformity at the cost of named-argument and interface-matching rules)?

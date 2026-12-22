@@ -20,7 +20,7 @@ The stdlib has no cryptographic surface at all. The evidence, per the confirmed 
 
 - Stdlib [§11](../Bezel_Standard_Library.md#11-modules-deferred-to-future-revisions) carries only the shapeless deferred-module line: "`System.Security.Cryptography` — cryptographic primitives." No shape, no scope, no proposal behind it — until this one.
 - Stdlib [§2.7](../Bezel_Standard_Library.md#sec-random) `Random` is explicitly not crypto-safe and says so: "For cryptographic randomness, see `System.Security.Cryptography` (a future module)." Proposal 0028's `NextBytes(Span)` extension inherits §2.7's contract and does not change this.
-- Proposal [0007](0007-system-net-substrate.md) §6 embeds TLS via the owner-ruled OpenSSL sans-IO seam (`bz_tls_*`), but that seam is runtime-internal: no digest, MAC, or entropy surface is exposed to user code.
+- Proposal [0007](0007-system-net-substrate.md) §6 embeds TLS via the ruled OpenSSL sans-IO seam (`bz_tls_*`), but that seam is runtime-internal: no digest, MAC, or entropy surface is exposed to user code.
 - Proposal [0029](0029-checksums.md) (CRC-32, XxHash64) positions itself explicitly as non-cryptographic: its decline #7 refuses the `System.Security.Cryptography` home precisely because "these are non-cryptographic algorithms and that placement would wrongly imply security properties," and its §9 defers "any HMAC or cryptographic hash (SHA-256, SHA-3, BLAKE3) — belong in a future `System.Security.Cryptography` proposal." This is that proposal.
 
 What services and tools cannot do today, with the concrete workloads:
@@ -327,15 +327,15 @@ var digest := Sha256.Hash(payload.AsReadOnlySpan());           // payload: Array
 
 ---
 
-## 10. Implementation substrate — the OpenSSL question (owner-facing)
+## 10. Implementation substrate — the OpenSSL question (needs a decision)
 
-The observable contract above is substrate-independent (deterministic, KAT-tested). The substrate choice is nonetheless load-bearing and is put to the owner (open question Q1):
+The observable contract above is substrate-independent (deterministic, KAT-tested). The substrate choice is nonetheless load-bearing and needs a decision (open question Q1):
 
-Recommended: ride the 0007 owner ruling — OpenSSL 3.x `libcrypto`, behind a narrow runtime-internal `bz_crypto_*` seam parallel to 0007 §6's `bz_tls_*` (roughly: `bz_crypto_digest(alg, bytes) `, `bz_crypto_digest_{new,add,final,free}`, `bz_crypto_hmac(...)` + incremental trio, `bz_crypto_memcmp_ct`). Reasons: the backend choice is already owner-ruled for TLS (2026-07-04) under the CLAUDE.md system-library posture — though the linkage reach is new (every hashing program links `libcrypto`, where 0007 reached only TLS users) and is exactly the dependency decision Q1 puts to the owner; EVP digests/HMAC are the most-audited implementations available, including their constant-time disciplines; and hand-rolled crypto is an audit liability the project has no reason to take on. `FixedTimeEquals` maps to `CRYPTO_memcmp` (or an equivalent runtime-internal fold — trivially auditable either way).
+Recommended: ride the 0007 ruling — OpenSSL 3.x `libcrypto`, behind a narrow runtime-internal `bz_crypto_*` seam parallel to 0007 §6's `bz_tls_*` (roughly: `bz_crypto_digest(alg, bytes) `, `bz_crypto_digest_{new,add,final,free}`, `bz_crypto_hmac(...)` + incremental trio, `bz_crypto_memcmp_ct`). Reasons: the backend choice is already ruled for TLS (2026-07-04) under the CLAUDE.md system-library posture — though the linkage reach is new (every hashing program links `libcrypto`, where 0007 reached only TLS users) and is exactly the dependency decision Q1 raises; EVP digests/HMAC are the most-audited implementations available, including their constant-time disciplines; and hand-rolled crypto is an audit liability the project has no reason to take on. `FixedTimeEquals` maps to `CRYPTO_memcmp` (or an equivalent runtime-internal fold — trivially auditable either way).
 
 **Entropy is deliberately decoupled:** `RandomNumberGenerator` reads `getrandom(2)` directly (not `RAND_bytes`), so the random surface has no libcrypto dependency regardless of Q1's answer — the OS CSPRNG is the ground truth either way, and this keeps the one security-critical unpredictability source independent of the substrate debate.
 
-**The load-bearing linkage question (Q1):** under this recommendation, any program that hashes — including a CLI tool that never touches `System.Net` — links `libcrypto`. 0007's ruling was motivated by TLS; extending its reach to all crypto consumers is a new consequence the owner should rule on explicitly. The alternative is (b): a self-contained runtime implementation of SHA-2/HMAC (a few hundred lines of C++, KAT-gated) with no external linkage — zero dependency cost, nonzero audit cost, and a fork in behavior-provenance between this module and 0007's TLS. Both are compatible with every contract in this proposal; the proposal recommends (a) with (b) recorded as the fallback if the linkage is ruled unacceptable. Per CLAUDE.md, dependency adoption is a project-level decision — nothing here is implemented autonomously.
+**The load-bearing linkage question (Q1):** under this recommendation, any program that hashes — including a CLI tool that never touches `System.Net` — links `libcrypto`. 0007's ruling was motivated by TLS; extending its reach to all crypto consumers is a new consequence that needs an explicit ruling. The alternative is (b): a self-contained runtime implementation of SHA-2/HMAC (a few hundred lines of C++, KAT-gated) with no external linkage — zero dependency cost, nonzero audit cost, and a fork in behavior-provenance between this module and 0007's TLS. Both are compatible with every contract in this proposal; the proposal recommends (a) with (b) recorded as the fallback if the linkage is ruled unacceptable. Per CLAUDE.md, dependency adoption is a project-level decision — nothing here is implemented autonomously.
 
 ---
 
@@ -365,7 +365,7 @@ Recommended: ride the 0007 owner ruling — OpenSSL 3.x `libcrypto`, behind a na
 
 ---
 
-## 13. Open questions for the owner
+## 13. Questions to resolve
 
 1. Substrate linkage (load-bearing). Confirm riding 0007's OpenSSL 3.x ruling via a runtime-internal `bz_crypto_*` seam, accepting that every hashing program links `libcrypto` — or direct the self-contained runtime implementation (no linkage, more audit surface). §10 states both; the recommendation is OpenSSL. Entropy stays `getrandom(2)` either way.
 2. SHA-1 deferral. Confirm the §3 position (defer with the named reopening trigger) — or direct v1 inclusion for interop with documentation warnings. The surface cost is mechanical either way; the question is what the founding module says.
@@ -378,7 +378,7 @@ Recommended: ride the 0007 owner ruling — OpenSSL 3.x `libcrypto`, behind a na
 ## 14. Relationship to existing work
 
 - Stdlib §11 — the deferred `System.Security.Cryptography` line this proposal makes concrete; §2.7 — the explicit non-crypto `Random` whose text forward-references this module; §1 — Try convention, negative-magnitudes, naming, and the v0.204 intercept-point convention (§4 D6 complies).
-- Proposal 0007 (accepted) — the OpenSSL 3.x owner ruling and the sans-IO seam discipline this proposal's recommended substrate parallels (§10); 0007 exposes no user-facing crypto, which is half of this proposal's evidence.
+- Proposal 0007 (accepted) — the OpenSSL 3.x ruling and the sans-IO seam discipline this proposal's recommended substrate parallels (§10); 0007 exposes no user-facing crypto, which is half of this proposal's evidence.
 - Proposals 0008/0029 (accepted/draft) — the immutable-chaining accumulator house pattern adopted here; 0029 additionally fixes the module boundary (non-crypto hashing ≠ crypto) from the other side, and its §9 explicitly defers SHA-256/HMAC to this proposal.
 - Proposal 0009 (accepted) — the `IReadOnlySpan<byte>` in / `owned Array<byte>` out conventions adopted verbatim (D3), and the hex/Base64 encodings every §9 example composes with.
 - Proposal 0028 (accepted) — `Random.NextBytes(Span)` stays firmly on the non-crypto side; no interaction beyond the contract wall.

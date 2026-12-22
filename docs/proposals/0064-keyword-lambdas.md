@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | graduated-v0.217 — superseded — graduated v0.217 (owner-accepted 2026-07-22, same day as drafting; spec §27.3/§27.4, grammar A.7 `LambdaExpr`, Appendix B.1; rationale §3.13). Graduation decided §8's open questions — hard cutover (0057 precedent, zero external users), the widening extension in the same revision, `async lambda` order — recorded in the v0.217 changelog entry. Impl delta tracked by [#2101](https://github.com/s8lap/bezel-lang/issues/2101); the §7 hole-delimitation adjacency filed as [#2102](https://github.com/s8lap/bezel-lang/issues/2102). |
+| **Status** | graduated-v0.217 — superseded — graduated v0.217 (accepted 2026-07-22, same day as drafting; spec §27.3/§27.4, grammar A.7 `LambdaExpr`, Appendix B.1; rationale §3.13). Graduation decided §8's open questions — hard cutover (0057 precedent, zero external users), the widening extension in the same revision, `async lambda` order — recorded in the v0.217 changelog entry. Impl delta tracked by [#2101](https://github.com/s8lap/bezel-lang/issues/2101); the §7 hole-delimitation adjacency filed as [#2102](https://github.com/s8lap/bezel-lang/issues/2102). |
 | **Tracking issue** | — (assign at review) |
 | **Target** | spec §27 (Lambdas and Function Types), §17.1 note, Appendix A.7 `LambdaExpr`, Appendix B.1 (one keyword addition); no stdlib surface |
 | **Written against** | spec v0.216 |
@@ -80,7 +80,7 @@ The design principle: the keyword is the only new obligation; the form is no hea
 
 ## 3. The keyword: why `lambda`
 
-Owner-selected at drafting; the comparison is recorded so the choice is revisitable only against these reasons.
+Selected at drafting; the comparison is recorded so the choice is revisitable only against these reasons.
 
 - `lambda` — the language's own name for the construct: spec §27 is "Lambdas and Function Types", the production is `LambdaExpr`, §27.3 is "Lambda expressions", and existing diagnostics say "lambda". Any other keyword is a permanent keyword≠concept mismatch or a six-document renaming. The term-of-art objection is answered by precedent: `async`, `await`, and `yield` are equally terms of art and already reserved. Unreserved today, used as an identifier nowhere in the corpus, squarely inside Appendix B.3's addition policy. Cost: six characters.
 - `function` (runner-up) — matches the "function types"/"function values" vocabulary and is fully spelled, but is heaviest at exactly the hottest sites, and implies a category (free functions) the language deliberately lacks — Bezel has methods.
@@ -126,14 +126,14 @@ Facts from the 2026-07-22 audit:
 
 - Reserving `lambda` breaks zero corpus code (never used as an identifier in stdlib, docs, or tests; B.3 addition policy explicitly covers it).
 - The respelling itself is wide: `=>` appears ~239× (spec) / 66× (stdlib) / 15× (guides) / 212× (conformance cases, 79 of 444 files), of which lambdas are only ~10–13% — the token is dominated by arms and expression-bodied members, so migration sites are not grep-separable; a rewriter needs a parser. The rewrite itself is minimal (insert one token per lambda; the recommended form changes nothing else).
-- D-0003 is the on-point precedent against spelling-only migrations ("a whole-corpus migration to retire zero rules is the definition of churn"). The counter this proposal must and does make: it is not zero-retirement — it deletes the parser's last unbounded lookahead and the #1256 carve, and it ships one genuine capability (the return slot, §2.3 rule 4) that today's grammar cannot add in place (§1). Whether that clears the bar is precisely the owner decision this proposal exists to pose.
+- D-0003 is the on-point precedent against spelling-only migrations ("a whole-corpus migration to retire zero rules is the definition of churn"). The counter this proposal must and does make: it is not zero-retirement — it deletes the parser's last unbounded lookahead and the #1256 carve, and it ships one genuine capability (the return slot, §2.3 rule 4) that today's grammar cannot add in place (§1). Whether that clears the bar is precisely the decision this proposal exists to pose.
 - Three recorded decisions cite the current lambda spelling and need their citations re-verified (not reopened) at graduation: 0055's contract-clause parens (its lambda-ambiguity ground becomes historical — the parens stand on their other grounds), the `[k => v]` dictionary-form rejection (`=>` remains overloaded by arms; unaffected), and 0061/rationale §3.12's separator-choice note.
 - Staging: a hard cutover (0057-style) or a deprecation window are both viable; note that the parser simplification — half the payoff — arrives only when the old form is removed.
 
 ## 6. What this proposal deliberately does not do
 
 - No shorthand tier (placeholders, implicit parameters, paren-free single params) — each declined in §4 on recorded grounds; `x => e` additionally collides with the arm form (`ready => 1` is `Identifier => Expression` in a `when` arm).
-- No local named methods. Considered as a companion and deferred by owner decision (2026-07-22): C# practice prefers lambdas, and the construct reads as a niche tool; revisit only on concrete evidence of `=> do … end` bodies churning in review.
+- No local named methods. Considered as a companion and deferred (decided 2026-07-22): C# practice prefers lambdas, and the construct reads as a niche tool; revisit only on concrete evidence of `=> do … end` bodies churning in review.
 - No capture-list syntax (C++-style `[borrow pool]`). Bezel's capture rules are compiler-checked (§27.5, §28.9, §28.14); an optional reader-facing capture annotation is a separately recordable direction for an ownership language, noted here so the idea has a home.
 - No change to `->`/`=>` division of labor, to §27.3's no-unification rule, or to §27.4's parameter inference.
 

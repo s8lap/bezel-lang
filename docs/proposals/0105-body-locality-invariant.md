@@ -2,12 +2,12 @@
 
 | | |
 |---|---|
-| **Status** | accepted — accepted (owner, 2026-08-19, answering the strengthened Q7 — mint now) and landed in the same push as the process-§9 checklist line (v0.262 train); no normative-document surface — this proposal's §1 stays the invariant's carrier |
+| **Status** | accepted — accepted (2026-08-19, answering the strengthened Q7 — mint now) and landed in the same push as the process-§9 checklist line (v0.262 train); no normative-document surface — this proposal's §1 stays the invariant's carrier |
 | **Tracking issue** | — |
 | **Target module(s)** | conditional on acceptance: process — `spec-change-process.md` §9, one checklist line (the recommended landing, this proposal's §4); candidate, not recommended now: spec — a new Appendix C meta-entry (worked and declined, this proposal's §4). No normative document is edited by this proposal; the invariant text stays ▲. |
 | **Written against** | spec/stdlib/rationale v0.261 (`git show 39250d8:docs/*.md`; normative docs verified byte-identical to 0103's `4d783b6` snapshot) |
 | **Currency** | v0.261 (HEAD `39250d8`) — written and verified at this revision; delta note at first re-verification against a later docs HEAD. Re-verify before any ruling: §2.6, §2.8.2, §3.6, §7.9, §14.5, §15.1, §17.14, §19.6, §21.10, §22.12–§22.13, §22.15–§22.16, §26.5, §30.14, §31.2.1, §33.5, §35.11, Appendix C's preamble, Appendix D.2's contract-proving row, rationale §5.26, process doc §9 2026-09-17 proposals currency sweep — first re-verification since the v0.261 pin. No tier-1 respell. The §2 absence claim is not re-audited by this sweep; it remains pinned at v0.261 while the documents are at v0.306, and that gap is recorded as a tier-2 flag in `proposals-currency-2026-09-17.md` §3 (the named candidate: §14.6's instantiation-request graph, landed one revision after this pin, whose edges are read out of member bodies). Written-against pin unchanged. |
-| **Origin** | 0103's Q7 ("Is the body-locality invariant worth a separate proposal when the streaming tier opens, or does it stay a recorded observation?"), left open on the owner queue by the acceptance of 0103 (owner, 2026-08-19; commit `39250d8`). This is Q7's "yes"-branch artifact — a real proposal, not a study — minting 0103 §8's out-of-scope seam as a recorded, reviewable obligation on future spec rules, deliberately ahead of Q7's tier-open condition (the recorded reason: this proposal's §6 item 2). |
+| **Origin** | 0103's Q7 ("Is the body-locality invariant worth a separate proposal when the streaming tier opens, or does it stay a recorded observation?"), left open by the acceptance of 0103 (2026-08-19; commit `39250d8`). This is Q7's "yes"-branch artifact — a real proposal, not a study — minting 0103 §8's out-of-scope seam as a recorded, reviewable obligation on future spec rules, deliberately ahead of Q7's tier-open condition (the recorded reason: this proposal's §6 item 2). |
 
 Reference convention (0103 §1's fix, kept): unprefixed §-references are language-spec references; rationale and process-document references are marked; references to this proposal's own sections are always written "this proposal's §N". Every quotation is verbatim from the v0.261 snapshot, re-verified for this proposal; bold and italics inside quotations are the source's own; elisions are "…"-marked and link targets are elided. ▲ marks proposed surface, landed nowhere — here, the candidate invariant sentence (this proposal's §1) and checklist line (its §4). This proposal decides nothing about codegen strategy.
 
@@ -91,7 +91,7 @@ Recommendation: (b) now; escalate to (c) when 0103 §7 item 4's trigger (iii) op
 - `spec-change-process.md` — landing (b)'s carrier; the process-§9 edit needs no revision bump and no `check_docs.sh` surface (the process doc's §2 change classes govern the ten documents; edits to the process file itself sit outside that taxonomy). Its §2 reopening rule is untouched: amending the invariant later is an ordinary recorded decision, not a reopening.
 - The proposals ledger — the Live-queue row and a `scripts/check_proposals.sh` run are the coordinator's landing step; the file alone does not complete registration.
 
-## 8. Questions for the owner
+## 8. Questions to resolve
 
 This proposal is Q7's artifact: the acceptance decision on it answers Q7 — and answers a strengthened Q7: Q7 asked about minting when the streaming tier opens, while this proposal asks to mint now, with this proposal's §6 item 2 as the recorded reason for not waiting. Accept, and Q7 closes "yes — and now"; decline, and it closes "recorded observation only" (0103 §8 then stands as the record; price, this proposal's §6 item 1). Beyond that, two genuine questions:
 

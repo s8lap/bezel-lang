@@ -105,7 +105,7 @@ Diagnostics improve at the rejection sites too: today two unmarked owned arms si
 4. Lifting `??` operands in v1 — declined after critique (§8): requires a new null-evaluated-transfer rule and collided with the binding-slot marker before the §2.1 unification; deferred, not rejected — the door is the recorded §8 question.
 5. Field paths in v1 (`owned x.f` arms) — drags K9 restoration analysis into per-arm paths; deferred with the same recorded posture.
 
-## 7. Open questions for the owner
+## 7. Questions to resolve
 
 - Q1 — the deferred positions. `??` operands need one new rule: the post-state of a marked nullable binding whose value was `null` at evaluation (the natural answer — the read of `null` transfers nothing and leaves the binding in its owned-currently-null state — is coherent but is genuinely new, so it must land as a recorded ruling, not smuggled as a derivation). Operator operands remain unmotivated. Both stay in A7's narrowed row. Lift later, on evidence?
 - Q2 — `case` arm results only, or also statement-position arms? Statement-position arms are statements — the existing K3.4 markers already work there. Recommended: expression-position only.

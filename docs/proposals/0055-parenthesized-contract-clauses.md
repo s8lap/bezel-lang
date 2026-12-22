@@ -6,7 +6,7 @@
 | **Tracking issue** | [#2074](https://github.com/s8lap/bezel-lang/issues/2074) |
 | **Target** | Spec: §22.16 (all clause spellings and the body-less-closure rule), Appendix A.4 (`ContractClause`, `InvariantDecl`, `IfaceMethod`/`IfaceStaticMethod` body slots, the `MethodDecl` comment), Appendix B.2 (clause-region row wording), §22.4/§2.8.2 (the desugared `static ensures` spelling in examples), Appendix C.15; stdlib §2.17 (the one cross-reference row); guides: none (contracts are not yet taught there). Impl: the #2053 slice-1 parser + its tests (mechanical); slices 2+ (typing, lowering, carriage) are surface-independent and untouched. |
 | **Written against** | spec v0.205 |
-| **Origin** | Owner review of the v0.203 contract-clause surface (2026-07-21): the `; ;` body-less redundancy (#2070), the `; =>` expression-body seam, and the clauses-read-as-statements misreading. |
+| **Origin** | Review of the v0.203 contract-clause surface (2026-07-21): the `; ;` body-less redundancy (#2070), the `; =>` expression-body seam, and the clauses-read-as-statements misreading. |
 | **Depends on** | Nothing new. Amends proposal 0043's graduated surface (v0.203); 0043's semantics, tiers, inheritance, and carriage (0044, v0.204) are untouched. |
 | **Design influences** | C++26 contracts (`pre(expr)` / `post(r: expr)`); D (`in(expr)` / `out(r; expr)`, the short forms since 2.081); Bezel's own keyword-paren family (`old(E)`, `nameof(…)`, `typeof(…)` — `old(E)` already lives inside every contract clause). |
 
@@ -19,7 +19,7 @@ Reference convention: unprefixed §-references are language-spec references; "00
 v0.203's clause grammar gives every clause its own terminator: `ContractClause ::= "static"? ("requires" | "ensures") Expression ";"`. Three observed costs, all traceable to that one `;`:
 
 1. The body-less closure special case. A clause-bearing abstract or interface method ends "at its last clause's `;`" — so the lone-`;` MethodBody alternative had to be declared unreachable with clauses (A.4's comment), an extra `;` had to be declared an error (0043 §3.2: "there is exactly one way to spell each form"), and the parser needs statement-starter lookahead to discriminate a body-less member from a block body. The implementation promptly drifted lenient (accepting `requires x > 0; ;`) and a test pinned the divergence — #2070. A rule that needs this much scaffolding to keep one spelling is fighting its own grammar.
-2. The `; =>` seam. An expression-bodied member reads `requires x > 0; => x;` — a terminator immediately followed by an introducer. Well-defined, but the owner review's judgment (shared by this author) is that it reads as a wart, and no formatting rule fully rescues the one-line form.
+2. The `; =>` seam. An expression-bodied member reads `requires x > 0; => x;` — a terminator immediately followed by an introducer. Well-defined, but the review's judgment (shared by this author) is that it reads as a wart, and no formatting rule fully rescues the one-line form.
 3. Clauses read as statements. In a block body, `requires amount > 0m;` is visually identical to the first body statement — which invited the (reasonable, wrong) reading that clauses are statements, a design that would forfeit slot contracts on body-less members (the feature's strongest use case, §22.16's "intended home"). Syntax that misleads readers about the construct's category is a cost even when the grammar is unambiguous.
 
 ## 2. The change
@@ -113,13 +113,13 @@ Everything semantic. Clause typing (§22.16: `bool`, pure, borrow-only), evaluat
 
 ## 8. Alternatives declined
 
-1. Status quo + formatting rule (each clause on its own line). Rescues the block and body-less forms but leaves the `; =>` seam and the closure machinery (#2070's class) in place; the owner review judged the seam a real cost.
+1. Status quo + formatting rule (each clause on its own line). Rescues the block and body-less forms but leaves the `; =>` seam and the closure machinery (#2070's class) in place; the review judged the seam a real cost.
 2. Bare unterminated clauses (`requires E => x;`). Ambiguous — the `(x) => x` lambda collision and the expression/statement boundary (`requires f(x) (foo).Bar();` — `f(x)(foo)` is a valid call) force either maximal-munch heuristics or precedence carve-outs; declined as a grammar with unpredictable seams.
 3. Clauses as body statements. Forfeits contracts on body-less members — the slot's contract written where the slot is declared, the feature's strongest case — or splits contracts across two homes; `ensures` is not sequentially executed and `old`/`result` have no statement semantics; the artifact interface carries declarations, not bodies. Declined in the 2026-07-21 review discussion; recorded here.
 4. Post-body clauses (Eiffel's `ensure` placement). Splits the clause region by kind, reads preconditions after the code they govern, and still leaves `requires` before the body — the seam survives.
 5. Required trailing `;` after the clause list. 0043 §3.2's original decline ("a double-semicolon with no reading") stands — this proposal removes the double-`;` question rather than re-answering it.
 
-## 9. Open questions for the owner
+## 9. Questions to resolve
 
 - Q1 — `invariant` parens. Recommended as specified (`invariant(E);` — family-consistent, and the member `;` is untouched). The alternative (leave `invariant E;` unparenthesized) saves two characters and breaks the family; declined by recommendation.
 - Q2 — landing sequence. Graduate spec-first with an impl tracker, or hold for an atomic spec+impl landing coordinated with the #2053 lane (recommended: atomic, per §6).

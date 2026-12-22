@@ -2,11 +2,11 @@
 
 | | |
 |---|---|
-| **Status** | graduated-v0.242 — superseded — graduated v0.242 (owner-ruled 2026-08-11, all Qs as recommended) |
+| **Status** | graduated-v0.242 — superseded — graduated v0.242 (ruled 2026-08-11, all Qs as recommended) |
 | **Tracking issue** | [#3052](https://github.com/s8lap/bezel-lang/issues/3052) |
 | **Target module(s)** | spec — §16.3/§16.4/§16.6 (item 1), §6.6/§17.1/§17.2 + A.6 `AssignOp` (item 2), §11.7/§12.4 + B.1 (item 3, if taken), §3.6/§14.2/§8.3 (item 4), §2.7 (item 6, presentation only). rationale — new entries for items 5, 7, 8; §9.5 (item 3). stdlib — §1 wording riders for item 4. guides — none. |
 | **Written against** | spec/stdlib v0.241 |
-| **Origin** | The 2026-08-11 elegance review — the front-half critic's minor findings (report §8, plus finding 6) and the coordinator's minors/flagged rows, owner-accepted. Batch shape per proposals 0062/0067/0074: each item independently landable, individually ruled. |
+| **Origin** | The 2026-08-11 elegance review — the front-half critic's minor findings (report §8, plus finding 6) and the coordinator's minors/flagged rows, accepted. Batch shape per proposals 0062/0067/0074: each item independently landable, individually ruled. |
 
 Reference convention: unprefixed §-references are language spec references; rationale and stdlib references are marked.
 
@@ -14,13 +14,13 @@ Reference convention: unprefixed §-references are language spec references; rat
 
 ## 0. Shape of the batch
 
-Eight small items: two rule changes (1, 2), one spelling question (3), one vocabulary alignment (4), one presentation change (6), and three decline-with-reasons records whose entire deliverable is drafted rationale text (5, 7, 8). Items 5, 7, 8 change no behavior at all — they exist because the project's discipline is that decisions get recorded with reasoning, and these three were found made-but-unrecorded. Each item carries its own question; the owner can take any subset.
+Eight small items: two rule changes (1, 2), one spelling question (3), one vocabulary alignment (4), one presentation change (6), and three decline-with-reasons records whose entire deliverable is drafted rationale text (5, 7, 8). Items 5, 7, 8 change no behavior at all — they exist because the project's discipline is that decisions get recorded with reasoning, and these three were found made-but-unrecorded. Each item carries its own question; any subset can be taken.
 
 ---
 
 ## 1. Range step validated at construction (§16.3/§16.4/§16.6)
 
-**Friction.** One value of one property is currently three different things by position: a literal `step 0` is a compile error (§16.4); a computed step of zero constructs fine, is defined for `IsEmpty` and `Contains` ("direction-agreeing" — §16.3's range-operations text spends a parenthetical worked example on it), and raises `ArgumentException` only at `GetEnumerator()` (§16.4). A range value can therefore carry a zero step around indefinitely — stored, passed, compared, membership-tested — and faults only if someone eventually iterates. The zero-step deferral to `GetEnumerator` is recorded nowhere (the #1340/v0.162 owner corrections cover the membership formula and step-independence, not this).
+**Friction.** One value of one property is currently three different things by position: a literal `step 0` is a compile error (§16.4); a computed step of zero constructs fine, is defined for `IsEmpty` and `Contains` ("direction-agreeing" — §16.3's range-operations text spends a parenthetical worked example on it), and raises `ArgumentException` only at `GetEnumerator()` (§16.4). A range value can therefore carry a zero step around indefinitely — stored, passed, compared, membership-tested — and faults only if someone eventually iterates. The zero-step deferral to `GetEnumerator` is recorded nowhere (the #1340/v0.162 corrections cover the membership formula and step-independence, not this).
 
 **Proposal.** Validate at construction: evaluating a range expression whose computed step is zero raises `ArgumentException` at the expression. The constant case stays a compile error (§16.4, unchanged). Since range expressions are the sole producer of `Range<T>` values (the record is compiler-intrinsic and declares no constructor — §16.3; v0.241's §17.7 ruling closes `new` on builtins without declared constructors — the deserialization path §16.3 mentions for `Range<char>` validates identically), no zero-step `Range<T>` value can exist. Deletions follow: §16.3's direction-agreeing zero-step parenthetical (the state it describes is unconstructible), §16.4's at-`GetEnumerator` clause, §16.6's equal-bounds step-0 sentence. `IsEmpty`/`Contains`/`GetEnumerator` lose a case each. One caveat the batch flags rather than hides: a range expression is not a method boundary — proposal 0079 §4 rejects `ArgumentException` for operators on exactly the no-parameter-to-name ground, and 0078 §5 likewise for casts — so the fault type here is a third site of the 0079-Q2/0078-Q1 ruling and folds into it; the `ArgumentException` spelling above is the drafted placeholder, and whatever those proposals land, this site lands the same answer (Q1's rider).
 
@@ -38,7 +38,7 @@ Q1 — validate at construction (recommended)? Rider: the fault type lands consi
 
 **Proposal.** Add `mod=`. Grammar delta: A.6's `AssignOp ::= ":=" | "+=" | "-=" | "*=" | "/=" | "&=" | "|=" | "^=" | "<<=" | ">>=" | "??="` gains `| "mod="` (one token, lexed by longest match — `mod` is a reserved keyword, `mod=` the keyword immediately followed by `=` with no intervening space; `x mod = y` remains the syntax error it is today). §17.1's assignment row gains it. Semantics: §6.6's desugaring verbatim — `x mod= e` is `x := x mod e`, target evaluated once, checked narrow write-back for integer/`char` targets (`b mod= n` on `byte`: the operation runs in `int` per §6.2, the store is the §5.2 checked narrowing — in-range by the nature of `mod`, but the rule needs no special case), `DivideByZeroException` per §6.1, operator overloads per §25.2 (a type overloading `mod` gets `mod=` mechanically, per §25.1's existing sentence). §17.2's defense bullet deletes.
 
-**Honesty note (the corpus cuts the other way).** Grep: zero real `x := x mod c` sites exist in docs or tests — the only match is §17.2's own defense sentence. The recorded reason "uncommon" is true; the critic's charge was that it is "an assertion, not a weighing," and the weighing comes out: cost of adding ≈ one token, one table row, one desugar case that already generalizes; cost of the exception ≈ a permanent asymmetry in a rule users memorize, plus the defense bullet. Uniformity wins on cost, not on demand — stated plainly so the owner can weigh it with the evidence rather than the rhetoric.
+**Honesty note (the corpus cuts the other way).** Grep: zero real `x := x mod c` sites exist in docs or tests — the only match is §17.2's own defense sentence. The recorded reason "uncommon" is true; the critic's charge was that it is "an assertion, not a weighing," and the weighing comes out: cost of adding ≈ one token, one table row, one desugar case that already generalizes; cost of the exception ≈ a permanent asymmetry in a rule users memorize, plus the defense bullet. Uniformity wins on cost, not on demand — stated plainly so it can be weighed with the evidence rather than the rhetoric.
 
 **Alternative (status quo).** Keep the exception and its bullet; cost stays one asymmetry + one apology sentence. Genuinely cheap; declined on rule-shape grounds only.
 
@@ -56,7 +56,7 @@ Q1 — validate at construction (recommended)? Rider: the fault type lands consi
 
 **The do-nothing option, framed fairly (the review's own low confidence).** The pair is learnable in one sentence, is already learned by every document in the tree, and rationale §9.5 exists precisely to teach it; C# users arrive knowing `sealed`, and `abstract` beside it is at least a signal that something non-default is happening — a fresh `closed` keyword is opaque until looked up too. The composition also has one virtue a single word lacks: `sealed` and `abstract` each keep their independent meanings elsewhere, and the §19.6 closed-set rule already covers hierarchies closed without the marker ("an `abstract` class whose only direct subclasses are themselves `sealed`"), so `closed` would name the root-marker idiom, not the concept.
 
-**Recommendation:** adopt `closed` — the batch's lowest-confidence recommendation, carried by the window argument and the delete-the-apology payoff (rationale §9.5 shrinks to one line recording the rename). If the owner declines, the deliverable degrades gracefully to a doc-only touch: §11.7 gains the one-sentence gloss "read `sealed` here as sealing the module boundary" at first use, and §9.5 stands as the record. A dual spelling (both accepted) is not offered — two spellings of one semantics is the kind of duplicate the no-dual discipline (stdlib §1) exists to prevent.
+**Recommendation:** adopt `closed` — the batch's lowest-confidence recommendation, carried by the window argument and the delete-the-apology payoff (rationale §9.5 shrinks to one line recording the rename). If declined, the deliverable degrades gracefully to a doc-only touch: §11.7 gains the one-sentence gloss "read `sealed` here as sealing the module boundary" at first use, and §9.5 stands as the record. A dual spelling (both accepted) is not offered — two spellings of one semantics is the kind of duplicate the no-dual discipline (stdlib §1) exists to prevent.
 
 **Migration (if adopted).** Newly rejected: `sealed abstract` (diagnostic names `closed`); newly admitted: `closed class`. ~112 mechanical sites (scope above); migration script per the `scripts/migrate_*.py` precedents. Q3 — adopt `closed`, or decline and keep the pair (both defensible; recommendation above)?
 
@@ -137,7 +137,7 @@ Deliverable: the rationale entry, drafted (appended to rationale §5.16):
 - Item 4: `equality-bearing` 39 / `hashable` 9 occurrences across spec/stdlib/rationale (the seam's size); `closed` and `equality`-adjacent identifier collisions: 0.
 - Items 5–8: doc-only; no corpus exposure.
 
-## 10. Questions for the owner (collected)
+## 10. Questions to resolve (collected)
 
 - Q1 (item 1): range step validated at construction, fault type folded into the shared 0079-Q2/0078-Q1 ruling (item 1's rider)? Recommended.
 - Q2 (item 2): add `mod=`? Recommended, weakly — the corpus supports "uncommon"; the argument is rule-shape.

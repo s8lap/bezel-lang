@@ -2,11 +2,11 @@
 
 | | |
 |---|---|
-| **Status** | graduated-v0.242 — superseded — graduated v0.242 (owner-ruled 2026-08-11, all Qs as recommended) |
+| **Status** | graduated-v0.242 — superseded — graduated v0.242 (ruled 2026-08-11, all Qs as recommended) |
 | **Tracking issue** | [#3045](https://github.com/s8lap/bezel-lang/issues/3045) |
 | **Target module(s)** | spec — §6.5 (the rule change), §6.6 (`<<=`/`>>=` inherit; one sentence), §17.14 (the constant-evaluation list: "shift-count masking" becomes the shift-count fault), §31.4 (no new type under the Q2 recommendation), Appendix C.1 (invariant row). stdlib — none (no member's contract mentions shift counts; proposal 0008's `BitOperations` contract already says "defined faults" and aligns). rationale — a new decision-record subsection; §14.6 untouched. guides — none (no guide teaches shifting). |
 | **Written against** | spec/stdlib v0.241 |
-| **Origin** | The 2026-08-11 elegance review (front-half critic, finding 2 — high confidence on the inconsistency, medium on remedy details; coordinator Tier 1 item 2), owner-accepted. |
+| **Origin** | The 2026-08-11 elegance review (front-half critic, finding 2 — high confidence on the inconsistency, medium on remedy details; coordinator Tier 1 item 2), accepted. |
 
 Reference convention: unprefixed §-references are language spec references; stdlib and rationale references are marked.
 
@@ -56,7 +56,7 @@ The trend across post-C languages is uniformly away from silent masking; they di
 
 - `OverflowException` — recommended. §6.1's checked-arithmetic family already means "this operation on these operand values is not representable"; a count of 33 on an `int` shift is an operation the type cannot perform, the same species as `int.MaxValue + 1`. It keeps §31.4's built-in list unchanged, folds into §17.14's existing fault list wording, is what an `ArithmeticException` boundary arm already catches, and matches Rust's vocabulary ("shift with overflow").
 - `ArgumentException` — rejected: §31.4 and stdlib §1 band 1 make `Argument*` the defect surface of method boundaries; an operator has no parameter to name (`ParamName` dangles), and no §6 operator uses it.
-- A dedicated `ArithmeticException` subclass — the honest counter-candidate: §6.1's own `DivideByZeroException` is precisely an operand-domain error with its own type. Declined for economy, as in 0078 §5: no handler plausibly branches shift-domain-vs-overflow, and the built-in list (§31.4's principle) grows only for faults with distinct handling. If the owner prefers taxonomy purity here, the same choice should be made consistently with 0078's Q1 — the two proposals should land with one answer.
+- A dedicated `ArithmeticException` subclass — the honest counter-candidate: §6.1's own `DivideByZeroException` is precisely an operand-domain error with its own type. Declined for economy, as in 0078 §5: no handler plausibly branches shift-domain-vs-overflow, and the built-in list (§31.4's principle) grows only for faults with distinct handling. If taxonomy purity is preferred here, the same choice should be made consistently with 0078's Q1 — the two proposals should land with one answer.
 
 ## 5. Codegen cost, honestly
 
@@ -88,7 +88,7 @@ Greps at v0.241:
 - tests (spec-cited per `tests/README.md`): sema/lit — constant `1 << 32`/`1 << 33`/negative-count rejection citing §6.5 vNext, `<<=` inheritance, const-fold rejection citing §17.14; codegen (`runAot`) — runtime fault on computed out-of-domain counts (positive and negative), in-domain boundary counts (`x << 31`, `x << 0`) unchanged, the `k & 31` idiom's round trip; the inverted #1094/#513 pins.
 - Size: small — one fold check, one codegen substitution at an already-centralized site, test conversions.
 
-## 9. Questions for the owner
+## 9. Questions to resolve
 
 - Q1 — adopt the domain rule (constant → compile error, runtime → fault; masking spelled `k & 31`/`k & 63`)? Recommended.
 - Q2 — the runtime fault type: `OverflowException` (recommended; §4), or a dedicated `ArithmeticException` subclass — answered consistently with proposal 0078's Q1 if both land?

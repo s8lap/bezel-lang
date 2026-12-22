@@ -2,11 +2,11 @@
 
 | | |
 |---|---|
-| **Status** | graduated-v0.231 — superseded — graduated v0.231 (owner-accepted 2026-07-29; Q1–Q3/Q5 resolutions recorded in the v0.231 changelog entry; item 4/Q4 landed ahead at v0.230 with the #2243 ruling) |
+| **Status** | graduated-v0.231 — superseded — graduated v0.231 (accepted 2026-07-29; Q1–Q3/Q5 resolutions recorded in the v0.231 changelog entry; item 4/Q4 landed ahead at v0.230 with the #2243 ruling) |
 | **Tracking issue** | [#2348](https://github.com/s8lap/bezel-lang/issues/2348) (implementation) |
 | **Target module(s)** | stdlib only — `System` ([§2.4](../Bezel_Standard_Library.md#sec-environment) `Environment`, [§2.6](../Bezel_Standard_Library.md#sec-guid) `Guid`, [§2.18](../Bezel_Standard_Library.md#sec-iformattable) format specifiers), the [§9.6](../Bezel_Standard_Library.md#sec-string) `String` primitive, plus one [§1](../Bezel_Standard_Library.md#sec-conventions) convention sentence and one [§4.8](../Bezel_Standard_Library.md#sec-dictionaryk-v) disambiguating clause. No spec change, no new types, no new grammar. |
 | **Written against** | stdlib/spec v0.228 |
-| **Origin** | The 2026-07-28 owner-directed API design review ("we copy .NET too often — can the common use cases be clearer/simpler/easier?"), adversarially critiqued; every item below survived the critique, and the candidates it killed are recorded in §7 with the critique's reasons. The review's single recurring design question — the nullable-return tier — is not here; it has its own home (proposal [0072](0072-nullable-return-convenience-tier.md)). |
+| **Origin** | The 2026-07-28 API design review of whether common use cases could be clearer, simpler and easier than the .NET shapes, adversarially critiqued; every item below survived the critique, and the candidates it killed are recorded in §7 with the critique's reasons. The review's single recurring design question — the nullable-return tier — is not here; it has its own home (proposal [0072](0072-nullable-return-convenience-tier.md)). |
 
 Reference convention: unprefixed §-references are stdlib references; spec references are marked.
 
@@ -32,7 +32,7 @@ public static method SetEnvironmentVariable(name: string, value: string?);
 public static method GetEnvironmentVariables(): owned Dictionary<string, string>;
 ```
 
-The family is internally inconsistent: v0.215 coined the short Bezel-idiom tier (`GetInt`, `GetBool`) beside the .NET-inherited long names, so one class now spells the same concept two ways — `Environment.GetInt("PORT")` next to `Environment.GetEnvironmentVariable("PORT")`. The class name already says *Environment*; the member repeating it is .NET's spelling, not information — the review's charge ("we copy .NET too often") lands squarely on this trio, and it is the hottest surface in the batch (config reading appears in essentially every service's startup path).
+The family is internally inconsistent: v0.215 coined the short Bezel-idiom tier (`GetInt`, `GetBool`) beside the .NET-inherited long names, so one class now spells the same concept two ways — `Environment.GetInt("PORT")` next to `Environment.GetEnvironmentVariable("PORT")`. The class name already says *Environment*; the member repeating it is .NET's spelling, not information — the review's charge (not copying .NET by default) lands squarely on this trio, and it is the hottest surface in the batch (config reading appears in essentially every service's startup path).
 
 **Proposed:**
 
@@ -122,9 +122,9 @@ The randomness-source sentence is deliberately relative: it neither promises CSP
 
 ## 4. §2.18 temporal pattern literals — resolve [#2243](https://github.com/s8lap/bezel-lang/issues/2243) with interpretation (a)
 
-> Landed at v0.230 (owner-ruled 2026-07-29; Q4 resolved as interpretation (a) with the growth rider; recorded in the v0.230 changelog entry). This item graduated ahead of its batch; the proposal's remaining items await their own graduation.
+> Landed at v0.230 (ruled 2026-07-29; Q4 resolved as interpretation (a) with the growth rider; recorded in the v0.230 changelog entry). This item graduated ahead of its batch; the proposal's remaining items await their own graduation.
 
-**The defect (issue #2243, filed 2026-07-28 per the CLAUDE.md stop-and-open-an-issue rule).** §2.18's temporal row specifies "pattern strings of `yyyy` `MM` `dd` `HH` `mm` `ss` `fff` plus literal separators", and §2.18's fault rule says "An unrecognized specifier raises `FormatException` (strict-fault, as everywhere)". Whether an alphabetic non-specifier character — the `T` in `yyyy-MM-ddTHH:mm:ss` — is a "literal separator" (pass-through) or an "unrecognized specifier" (fault) is unstated. The surrounding texts presuppose the literal reading: the no-format `DateTime.ToString()` renders `yyyy-MM-ddTHH:mm:ss` (§2.5) — the pattern of the type's own default output is unwritable if `T` faults — and proposal [0010](0010-serialization-value-builtins.md)'s owner-ruled (2026-07-04) conditional-`Z` wire form is sketched in 0010's own text as `ToString("yyyy-MM-ddTHH:mm:ss.fff") + "Z"`. A user today cannot reliably write the very pattern an owner ruling specifies. (Scope note: this is a `ToString(format)` question only — no pattern-driven `Parse` exists; §2.5's `Parse` accepts the pinned rendered forms and nothing else.)
+**The defect (issue #2243, filed 2026-07-28 per the CLAUDE.md stop-and-open-an-issue rule).** §2.18's temporal row specifies "pattern strings of `yyyy` `MM` `dd` `HH` `mm` `ss` `fff` plus literal separators", and §2.18's fault rule says "An unrecognized specifier raises `FormatException` (strict-fault, as everywhere)". Whether an alphabetic non-specifier character — the `T` in `yyyy-MM-ddTHH:mm:ss` — is a "literal separator" (pass-through) or an "unrecognized specifier" (fault) is unstated. The surrounding texts presuppose the literal reading: the no-format `DateTime.ToString()` renders `yyyy-MM-ddTHH:mm:ss` (§2.5) — the pattern of the type's own default output is unwritable if `T` faults — and proposal [0010](0010-serialization-value-builtins.md)'s ruled (2026-07-04) conditional-`Z` wire form is sketched in 0010's own text as `ToString("yyyy-MM-ddTHH:mm:ss.fff") + "Z"`. A user today cannot reliably write the very pattern that ruling specifies. (Scope note: this is a `ToString(format)` question only — no pattern-driven `Parse` exists; §2.5's `Parse` accepts the pinned rendered forms and nothing else.)
 
 **Proposed: interpretation (a), pinned.** One sentence added to §2.18's temporal entry:
 
@@ -134,7 +134,7 @@ with the growth rider, recorded as a rule beside it:
 
 > **Proposed growth rider.** "The temporal specifier vocabulary grows only by recorded ruling, and never in a way that reinterprets a character that passes through as a literal in existing patterns — a new specifier letter is a breaking change for every pattern that used it as a literal, and this section's default answer to such a proposal is no."
 
-**The alternative, presented for the owner: (b) quoting/escaping.** Alphabetic non-specifiers fault; literals must be quoted (`'T'` — the C# mechanism). It reserves the letter space for future vocabulary, at three costs: an escape mechanism §2.18 currently lacks (new syntax inside format strings); a break of the presupposed unquoted spelling (both §2.5's self-describing default and 0010's ruled wire-form sketch would need requoting); and ceremony on every pattern to keep an option nothing currently needs. #2243's option (c) — an ad-hoc allowlist (`T`, `Z`) — is declined by issue and proposal alike. Recommendation: (a); the owner may prefer (b) if reserving the letter space outweighs pattern simplicity (open question Q4).
+**The alternative, presented for decision: (b) quoting/escaping.** Alphabetic non-specifiers fault; literals must be quoted (`'T'` — the C# mechanism). It reserves the letter space for future vocabulary, at three costs: an escape mechanism §2.18 currently lacks (new syntax inside format strings); a break of the presupposed unquoted spelling (both §2.5's self-describing default and 0010's ruled wire-form sketch would need requoting); and ceremony on every pattern to keep an option nothing currently needs. #2243's option (c) — an ad-hoc allowlist (`T`, `Z`) — is declined by issue and proposal alike. Recommendation: (a); (b) may be preferable if reserving the letter space outweighs pattern simplicity (open question Q4).
 
 ---
 
@@ -152,7 +152,7 @@ Doc-only; no member changes anywhere.
 
 - `TakeLast`/`SkipLast` — belong to the §5 LINQ surface and ride proposal [0026](0026-linq-additions.md); a separate addendum to 0026 handles them. Not this batch.
 - `Enum.Parse<E>` (string→enum) — issue [#2244](https://github.com/s8lap/bezel-lang/issues/2244): a compiler-known generic over `E: enum`, not a library member; routed to its own small proposal per the issue's routing note.
-- `DateTime.ToIso8601()` — routes to proposal [0010](0010-serialization-value-builtins.md)'s owner-ruled wire form, and is wrong as a standalone general-purpose member: the ruled rendering is `Kind`-conditional (`Z` iff `Kind.Utc`), and a `Kind = Local` value has no encodable offset in Bezel (no tzdata, §2.18) — a general `ToIso8601()` would lossily render local time as if unzoned. That hazard is manageable at 0010's serializer boundary, where the `Kind` contract is pinned; it is not a §2.5 convenience.
+- `DateTime.ToIso8601()` — routes to proposal [0010](0010-serialization-value-builtins.md)'s ruled wire form, and is wrong as a standalone general-purpose member: the ruled rendering is `Kind`-conditional (`Z` iff `Kind.Utc`), and a `Kind = Local` value has no encodable offset in Bezel (no tzdata, §2.18) — a general `ToIso8601()` would lossily render local time as if unzoned. That hazard is manageable at 0010's serializer boundary, where the `Kind` contract is pinned; it is not a §2.5 convenience.
 
 ## 7. Considered and declined (the review's other candidates, with the critique's reasons)
 
@@ -163,7 +163,7 @@ Doc-only; no member changes anywhere.
 - Fluent `Join` on `IEnumerable<string>` (`items.Join(", ")`) — declined. `String.Join(separator, items)` exists (§9.6); the fluent form is a second spelling of one operation (the §15.x line again: tolerate inherited duplicates, mint no new ones), and it would be the sole aggregation-to-string member on the §5 extension surface, an inconsistency of its own.
 - `StringBuilder.Append(value: Object)` removal — declined. The overload matches `Console.Write(value: Object)` (§2.1) and `TextWriter.Write(value: Object)` (§7.4) — one convention across the three sinks — and the v0.165 per-type overloads already keep boxing off the hot paths (the declared `bool`/numeric family, §3.1); the `Object` form is the cold-path catch-all, not a performance trap.
 
-## 8. Open questions for the owner
+## 8. Questions to resolve
 
 - Q1 (item 1): accept the `Get`/`Set` renames (recommended — the no-users window argument), or decline and record the two-register family as an accepted §15.x-style cost?
 - Q2 (item 1): the enumeration member — rename to `Variables()` (recommended), keep `GetEnvironmentVariables` while renaming only `Get`/`Set` (a smaller break, a residual long name), or another spelling? (`GetAll` was considered and reads thinly.)

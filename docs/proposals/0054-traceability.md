@@ -1,6 +1,6 @@
 # 0054 — Traceability conventions: contract-to-code citations
 
-**Status:** accepted — accepted (phase 1; 2026-07-24, delegated ruling #2041 — S0–S2 accepted, phase 2/S3 deferred; the five §8 open questions ruled and the `guide3` id-scheme currency fix recorded in #2041's record)
+**Status:** accepted — accepted (phase 1; 2026-07-24, ruling #2041 — S0–S2 accepted, phase 2/S3 deferred; the five §8 open questions ruled and the `guide3` id-scheme currency fix recorded in #2041's record)
 Tracking issue: [#2041](https://github.com/s8lap/bezel-lang/issues/2041)
 Target: tooling + convention (phase 1: zero normative change — rides spec §34's preserved-verbatim rule; phase 2, optional: a one-sentence addition to §34's recognized-tag list). Phase 1 spans implementation stages S0–S2 (§6); phase 2 is S3.
 Written against: spec v0.197 (stdlib/rationale at the same revision)
@@ -119,7 +119,7 @@ Nothing migrates. Phase 1 adds a convention and a tool; every existing citation 
 - S0 — the id scheme + resolver: the §2.2 grammar, resolution against docs anchors/sections (reusing `check_docs.sh` logic), the dangling/stale classification. Deliverable: a script; CI report wired.
 - S1 — the three-surface indexer + coverage: §2.3 scanners, both-direction coverage report, `--json`. Deliverable: `bezel trace-coverage` (or standalone until 0040).
 - S2 — contract ids: `contract:` resolution from source (0043) and from artifact interfaces (0044) when present.
-- S3 — optional §34 recognized-tag row and doc-generator rendering; CI option A (fail on dangling) if the owner adopts it.
+- S3 — optional §34 recognized-tag row and doc-generator rendering; CI option A (fail on dangling) if adopted.
 
 ## 7. Alternatives considered and declined
 
@@ -128,7 +128,7 @@ Nothing migrates. Phase 1 adds a convention and a tool; every existing citation 
 - A sidecar registry file (central `traceability.toml` mapping ids to code locations). Declined: the citation belongs next to the thing it describes or it rots faster, not slower — the sidecar decouples the two edits every rename. (The `req:` registry is not a counterexample: requirements have no code location to sit next to.)
 - Compiler-checked citations (make `bezelc` resolve `ref`s). Declined on §34's own invariant — documentation content never affects compilation — and on layering: the docs are not an input of the compiler, and making them one couples every build to the docs tree. Checking is the tool's job, in CI, where the docs are present.
 
-## 8. Open questions / owner decisions
+## 8. Questions to resolve
 
 1. Adopt the element name `satisfies`? Alternatives: `implements` (collides conceptually with interface implementation), `derives` (test-flavored), `cites` (weakest claim). `satisfies` states the intended direction of obligation; recommended.
 2. Clause addressing: positional (`ensures[1]`) forever, or reserve labeled clauses? Positional is fragile under clause insertion (§2.2). If 0043 ever grows clause labels (`ensures @nonneg …` — a language change, not proposed), `contract:` gains a label form. Decide only that positional is acceptable now; recommended yes.

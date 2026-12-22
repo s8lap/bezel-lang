@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | graduated-v0.260 — superseded — graduated v0.260 (charter ruling C12, the owner's own mid-turn 2026-08-18 direction — bare-open kept; the blank-line separator landed as §22.16's recommended-style sentence, non-normative, with the docs restyled at the re-measured 10 sites and `check_docs.sh` gaining the style check (landed as check 3d, not the drafted "check 5" — v0.257's TABLE check took the interim slot; scope landed as the nine non-changelog docs, the 0095-Q4 deviation shape); the floor landed (`requires`/`ensures`/`invariant` unconditionally reserved, two B.2 rows deleted, the one corpus site confirmed and recorded for the compiler-lane flip); the 0055 §3 diagnostic obligation restated live, re-scoped; rationale §3.1's third-category note added; this document standing as the permanent decline record. One train with 0101 and 0102) |
+| **Status** | graduated-v0.260 — superseded — graduated v0.260 (charter ruling C12, 2026-08-18 — bare-open kept; the blank-line separator landed as §22.16's recommended-style sentence, non-normative, with the docs restyled at the re-measured 10 sites and `check_docs.sh` gaining the style check (landed as check 3d, not the drafted "check 5" — v0.257's TABLE check took the interim slot; scope landed as the nine non-changelog docs, the 0095-Q4 deviation shape); the floor landed (`requires`/`ensures`/`invariant` unconditionally reserved, two B.2 rows deleted, the one corpus site confirmed and recorded for the compiler-lane flip); the 0055 §3 diagnostic obligation restated live, re-scoped; rationale §3.1's third-category note added; this document standing as the permanent decline record. One train with 0101 and 0102) |
 | **Tracking issue** | coordinator files |
 | **Target module(s)** | spec — §22.16 (one sentence appended to the existing *Recommended style, non-normative* note), Appendix B.1 (`requires`, `ensures`, `invariant` become unconditionally reserved — three edits in that one subsection, §4.1), Appendix B.2 (two rows delete — `requires`/`ensures` share one; `old` and `result` stay contextual), Appendix A.4 commentary (the clause-region comment's "keyword reading always wins there (the B.2 env rule)" conforms — after reservation the winning reading is unconditional, not contextual). rationale — §3.1 (*Always semicolons*) gains the third-category note. tests — `tests/parser/contract_clauses_2053_test.cpp` :: `requires_as_parameter_name_not_a_marker_spec_22_16` flips from an accept to a reject (one site). scripts — `scripts/check_docs.sh` gains check 5 (docs-only style conformance). guides — Guide 06's clause-bearing examples restyle. |
 | **Written against** | spec/stdlib v0.255 (`git show 5fa5a95b:docs/*.md`) |
@@ -37,7 +37,7 @@ So the region ends at the first token that opens no clause — but the reader ha
 - (a) The reading half. Nothing marks where the promise stops and the doing starts.
 - (b) The stealing half. Because `requires`/`ensures` are *contextual* keywords (Appendix B.2), a body's first statement could in principle be a call to something named `requires` — and the clause region would swallow it. Proposal 0055 §3 analysed this precisely and named the failure modes.
 
-The owner's ruling answers (a) with a style convention and (b) with a floor, and declines every token-adding design.
+The ruling answers (a) with a style convention and (b) with a floor, and declines every token-adding design.
 
 ## 2. The ruling on the main question: bare-open is kept
 
@@ -63,7 +63,7 @@ The note's last sentence is extended to read:
 
 Three properties of that wording are deliberate and should survive editing:
 
-1. It is one sentence continuing an existing recommendation, not a new normative paragraph — the register the owner named.
+1. It is one sentence continuing an existing recommendation, not a new normative paragraph — the intended register.
 2. It states the reading rule it serves (the promises above the gap, the doing below it), because a convention whose purpose is unstated is a convention nobody follows.
 3. It disclaims parse-significance explicitly in its own second half, rather than leaving the disclaimer to §1's whitespace rules. §3.4 explains why that sentence is load-bearing rather than defensive.
 
@@ -171,7 +171,7 @@ Each candidate is recorded with the exact ground on which it lost. This is the s
 
 Two variants: `do` admitted everywhere but never required; or `do` required exactly when the member carries clauses and forbidden otherwise.
 
-- Optional-everywhere creates two legal spellings for every member body in the language, forever. The documents must then either pick one (a de-facto migration, i.e. §5.1's cost paid slowly) or stay neutral (the reader's burden grows — both spellings must be learned, and a reader who sees `do` on one member and not the next must decide whether the difference means something). This is the shape proposal 0090 §4 costed as "the worst long-run state; viable only as a never-finish migration", and the v0.246 one-spelling-per-site ruling (Q2, owner-ruled) rejected the analogous both-ways surface for the transfer marker at a cost of three corpus lines. Declining here is consistency with an owner-ruled precedent of this same programme — the precedent proposal 0102 §2 records for the redundant-marker question, and the two records cite each other (§10).
+- Optional-everywhere creates two legal spellings for every member body in the language, forever. The documents must then either pick one (a de-facto migration, i.e. §5.1's cost paid slowly) or stay neutral (the reader's burden grows — both spellings must be learned, and a reader who sees `do` on one member and not the next must decide whether the difference means something). This is the shape proposal 0090 §4 costed as "the worst long-run state; viable only as a never-finish migration", and the v0.246 one-spelling-per-site ruling (Q2) rejected the analogous both-ways surface for the transfer marker at a cost of three corpus lines. Declining here is consistency with a ruled precedent of this same programme — the precedent proposal 0102 §2 records for the redundant-marker question, and the two records cite each other (§10).
 - Conditional-on-clauses is worse in a specific way: it makes a member's body syntax depend on whether it carries contracts, so adding a `requires` clause to an existing method becomes a breaking edit to its body — you must also insert `do`. Contracts are meant to be addable to working code; a rule that makes adding one a two-place edit taxes exactly the practice §22.16 exists to encourage. It also gives the parser a mode (`in a clause-bearing member`) that the grammar does not otherwise have.
 - Verdict: both declined.
 
@@ -203,9 +203,9 @@ Two variants: `do` admitted everywhere but never required; or `do` required exac
 - The general principle the study applied: a symbol should not be spent on a distinction a blank line makes.
 - Verdict: declined.
 
-### 5.7 Do nothing at all — the owner's own question, and what "nothing" actually meant
+### 5.7 Do nothing at all, and what "nothing" actually meant
 
-The owner asked "what if we do nothing?", and the honest answer the study returned is that doing nothing is very nearly right: the grammar is unambiguous, the collision is analysable, the corpus has one identifier-position use of the three words, and the seam bites at ten sites in the entire normative corpus. What "nothing" leaves on the table is (a) the reading cue and (b) the un-closed stealing half. The ruling takes both at their true price — a style sentence and a keyword-list move — and declines everything that costs more.
+What if nothing is done? The honest answer the study returned is that doing nothing is very nearly right: the grammar is unambiguous, the collision is analysable, the corpus has one identifier-position use of the three words, and the seam bites at ten sites in the entire normative corpus. What "nothing" leaves on the table is (a) the reading cue and (b) the un-closed stealing half. The ruling takes both at their true price — a style sentence and a keyword-list move — and declines everything that costs more.
 
 ## 6. The contract-free bare opening: examined and kept
 
@@ -260,7 +260,7 @@ Two clarifications on the bar's scope:
 
 - [#744](https://github.com/s8lap/bezel-lang/issues/744) (closed, completed) — the layout precedent this ruling preserves; §3.5.
 - Proposal 0055 (parenthesized contract clauses) — §3's disambiguation analysis is this proposal's §4.2 input, and §5.4's decline is a defence of 0055's structural-parentheses ruling against re-introducing a terminator.
-- The v0.246 Q2 one-spelling-per-site ruling — the owner-ruled precedent §5.2 leans on for declining an optional token; proposal 0102 §2 records the same precedent for a different question, and the two should cite each other.
+- The v0.246 Q2 one-spelling-per-site ruling — the ruled precedent §5.2 leans on for declining an optional token; proposal 0102 §2 records the same precedent for a different question, and the two should cite each other.
 - Rationale §3.1 — gains the third-category note (§4.3); the note is the only rationale edit this proposal makes.
 - Appendix B.2 — loses two rows (corrected in the graduation round: two rows — `requires`/`ensures` share one, as §4.1 and the landed edit both state); `old` and `result` keep theirs. `equality`, `serialized`, `polymorphic`, `env`, `symbol`, `variadic`, and the constraint words are untouched, and no other contextual keyword is re-examined here.
 - The compiler-side small records (coordinator-filed): the unimplemented 0055 §3 diagnostic, and the two Pascal-`begin` test residues the study surfaced, ride their own bug issues rather than this proposal.

@@ -2,11 +2,11 @@
 
 | | |
 |---|---|
-| **Status** | graduated-v0.232 — superseded — graduated v0.232 (owner-accepted 2026-07-29; Q1–Q5 resolutions recorded in the v0.232 changelog entry) |
+| **Status** | graduated-v0.232 — superseded — graduated v0.232 (accepted 2026-07-29; Q1–Q5 resolutions recorded in the v0.232 changelog entry) |
 | **Tracking issue** | [#2349](https://github.com/s8lap/bezel-lang/issues/2349) (implementation) |
 | **Target module(s)** | `System.Serialization` (existing module, [§2.15](../Bezel_Standard_Library.md#sec-concrete-serialization-formats) — already explicit-import). Additive statics only: no change to the [§2.14](../Bezel_Standard_Library.md#sec-serialization-vocabulary) vocabulary, no agent-surface change, no new fault types. |
 | **Written against** | spec/stdlib v0.228 |
-| **Origin** | The 2026-07-28 owner-directed stdlib API design review, adversarially critiqued; the critique's corrections — the compiler-known admission (§4), the 0019 engagement (§5), the both-formats scope (§3 Q1) — are binding on this draft. |
+| **Origin** | The 2026-07-28 stdlib API design review, adversarially critiqued; the critique's corrections — the compiler-known admission (§4), the 0019 engagement (§5), the both-formats scope (§3 Q1) — are binding on this draft. |
 
 Reference convention: unprefixed §-references are stdlib references; spec references are marked. Every type and member cited as existing is verifiable in stdlib v0.228; everything new is marked PROPOSED and appears in §6.
 
@@ -49,7 +49,7 @@ using var blob  := Binary.ToBytes(state);
 - The wire precedent: 0001 §3.3's `Json<T>(): Task<T>` / `JsonOwned<T>(): OwningTask<T> where T: class` split, with its recorded justification: the recognized factory "is a static factory recognized by name … so a generic body cannot invoke it via any existing constraint. `Json<T>`/`JsonOwned<T>` are therefore compiler-known methods in the same way `Task.FromResult<T>` is (its class-T rejection is compiler-special-cased, stdlib §6.7)". [§6.7](../Bezel_Standard_Library.md#sec-task-static-helpers)'s `FromResult<T>`/`FromOwnedResult<T>` is the naming and mechanism precedent for the value/class split.
 - The facade precedent: [§7.3](../Bezel_Standard_Library.md#sec-file) `File` — "Static convenience methods" over the `FileStream` plumbing (`ReadAllText` beside the stream family), including `WriteAllBytes(path, contents: ReadOnlySpan<byte>)`, whose §7.3 comment names it the "serializer-output path, zero-copy" (v0.165 #1358) — the library already anticipated one-shot serializer output flowing to convenience statics.
 - The recorded counter-posture: proposal 0019 (JSON DOM, draft) declined a `Json` static class — twice. Its Q6a decision: "(a) `Parse` lives on `JsonValue` as a static factory — no separate `Json` static class", with the reasoning "A `Json.Parse` static class was considered and declined: a whole type for one method when the value type is the natural home, and it would fork `TryParse`/`ToJsonString` awkwardly across two types." Its declined-alternatives table repeats the decline. §5 engages this head-on; it is this proposal's central open question.
-- Adjacent live work: proposal 0010 (draft) adds `ISerializable`/`IDeserializable` conformances for `Guid`/`DateTime`/`TimeSpan`/`DateOnly`/`TimeOnly` and the `WriteBytes` token, under the owner-resolved (2026-07-04) ruling that the token vocabulary is thereafter frozen.
+- Adjacent live work: proposal 0010 (draft) adds `ISerializable`/`IDeserializable` conformances for `Guid`/`DateTime`/`TimeSpan`/`DateOnly`/`TimeOnly` and the `WriteBytes` token, under the 2026-07-04 ruling that the token vocabulary is thereafter frozen.
 
 ---
 
@@ -98,7 +98,7 @@ Proposal 0019 declined a `Json` static class twice (§2 quotes it exactly). Its 
 - (b) Name it `Serialization.ToJson`/`Serialization.FromJson` — one static class, format in the method name. Avoids the 0019 word entirely, but scales badly (`ToJson`/`ToJsonBytes`/`FromJson`/`FromJsonOwned`/`ToBinaryBytes`/`FromBinary`/`FromBinaryOwned`… — a grab-bag class), stutters against its own module (`import System.Serialization;` then `Serialization.ToJson`), and loses the per-format grouping that lets the `Binary` family carry binary's same-version caveat (§2.15) on its own doorstep.
 - (c) Put the statics on the agents — `JsonSerializer.ToText(value)`, `JsonDeserializer.Parse<T>(text)`. No new type names at all, but it splits one facade across the exact seam it exists to hide: the caller must again know which agent class writes and which reads, and `JsonDeserializer.ParseOwned<Order>(text)` buries the verb under the plumbing noun.
 
-Recommendation: (a), because the facade's whole value is that the call site names the format and the operation and nothing else — which is precisely the two-word spelling `Json.Parse` — and because 0019 is still a draft: amending a draft's register at graduation is the ordinary currency discipline, not a reversal of a shipped decision. The owner ruling is requested before landing (open question Q1).
+Recommendation: (a), because the facade's whole value is that the call site names the format and the operation and nothing else — which is precisely the two-word spelling `Json.Parse` — and because 0019 is still a draft: amending a draft's register at graduation is the ordinary currency discipline, not a reversal of a shipped decision. A ruling is requested before landing (open question Q1).
 
 ### Q6 — Faults: exactly §2.15's surface, nothing new
 
@@ -257,12 +257,12 @@ Purely additive. No existing signature changes; no test changes are required (ex
 
 ---
 
-## 11. Open questions for the owner
+## 11. Questions to resolve
 
 1. The 0019 naming collision (load-bearing). Confirm option (a) of §3 Q5 — facade named `Json`, 0019's decline register amended at its graduation with `JsonValue.Parse` unmoved as the DOM entry — or direct (b)/(c). The facade's shape is identical under any of the three; only the spelling moves.
 2. Shared-node roots. Confirm that the `owned Shared<C>` factory shape (§2.14's third form) stays agent-only in v1, with `ParseShared<C>` recorded as the mechanical addition if a workload names it — or include it now for three-shape completeness.
 3. The mirrored `BinaryDeserializer` gap. §2.15 declares no `(ReadOnlyArraySpan<byte>, ignoreUnknownFields)` constructor, so the facade mirrors the hole (§6). Land a piggyback pin completing the agent constructor set (and then the facade form) in the 0067-Q5 style, or leave both sides as-is?
-4. Binary timing against 0010. This proposal recommends not waiting: 0010's scope is the token vocabulary (`WriteBytes`, now frozen) and per-type conformances beneath the agents — and §5 defines the facade by delegation, so 0010's landings flow through with no facade change; the binary format was already version-local before 0010 and remains so after (§2.15). The seam is clean in the other direction too: nothing in this proposal touches the vocabulary 0010 froze. Confirm, or sequence `Binary` after 0010 lands if the owner prefers one binary-surface event per revision.
+4. Binary timing against 0010. This proposal recommends not waiting: 0010's scope is the token vocabulary (`WriteBytes`, now frozen) and per-type conformances beneath the agents — and §5 defines the facade by delegation, so 0010's landings flow through with no facade change; the binary format was already version-local before 0010 and remains so after (§2.15). The seam is clean in the other direction too: nothing in this proposal touches the vocabulary 0010 froze. Confirm, or sequence `Binary` after 0010 lands if one binary-surface event per revision is preferred.
 5. A `TryParse<T>` dual — deferred out of v1 on §2.15's structural-error stance (§3 Q6); confirm the deferral or name the untrusted-input workload that would justify the Try shape now.
 
 ---

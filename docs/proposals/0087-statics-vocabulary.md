@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | graduated-v0.245 — superseded — graduated v0.245 (owner-ruled 2026-08-11, all questions as recommended; doc-structural, no compiler work — the Q3 check_docs check landed with the train) |
+| **Status** | graduated-v0.245 — superseded — graduated v0.245 (ruled 2026-08-11, all questions as recommended; doc-structural, no compiler work — the Q3 check_docs check landed with the train) |
 | **Tracking issue** | [#3053](https://github.com/s8lap/bezel-lang/issues/3053) |
 | **Target module(s)** | spec — §22.12 rules 2(i) and 4 (the enumerations become derived sets), §28.13 (the sendability bullet's set-arithmetic sentence replaced by a derivation). stdlib — §1 (the facts vocabulary defined once), per-type fact lines at §4.19, §6.2, §6.3, §6.4, §6.5, §6.9, §6.11. rationale — a short decision record (the vocabulary and the reproduction proof). guides — Guide 04 §8 simplification at graduation. This is doc-structural: NO behavior changes — every membership, warning, admission, and rejection is reproduced exactly (§3's table is the proof), and any delta the reproduction had surfaced would have been flagged as a finding, not silently fixed. |
 | **Written against** | spec/stdlib v0.241; re-verified at v0.244 before graduation (§22.12/§28.13 byte-identical across v0.242–v0.244; only line anchors moved — rule 2(i) 5029→5088, rule 4 5048→5107, rule 5 5049→5108, §28.13 bullet 7439→7502; the 10×3 reproduction table reproduces with zero delta) |
@@ -122,7 +122,7 @@ stdlib §4.19 FrozenArray<T>      — Facts: immutable; displacement-unbounded (
 
 ## 5. Governance — the no-silent-growth clause, restated not weakened
 
-§28.13 currently states: "A type later joining the form-(i) set still does not join this set without a separate ruling, and vice versa." Under the derivation, one fact grant can flow into two sets — that is the feature — so the clause transforms rather than survives verbatim: sets are grown only by fact rulings, and a fact ruling must state which facts it grants and confront each derived-set consequence in its record. The vice-versa protection the old clause bought (form-(i) membership never implying `Shared`-set membership) is now carried structurally by the `self-distributing` and `displacement-unbounded` facts — the two recorded reasons the sets ever diverged — rather than by a standing warning. Q2 asks the owner to confirm this restatement; the alternative (keep per-set ratification as a second gate on top of the facts) preserves the letter at the cost of re-introducing exactly the parallel-bookkeeping the proposal removes.
+§28.13 currently states: "A type later joining the form-(i) set still does not join this set without a separate ruling, and vice versa." Under the derivation, one fact grant can flow into two sets — that is the feature — so the clause transforms rather than survives verbatim: sets are grown only by fact rulings, and a fact ruling must state which facts it grants and confront each derived-set consequence in its record. The vice-versa protection the old clause bought (form-(i) membership never implying `Shared`-set membership) is now carried structurally by the `self-distributing` and `displacement-unbounded` facts — the two recorded reasons the sets ever diverged — rather than by a standing warning. Q2 asks to confirm this restatement; the alternative (keep per-set ratification as a second gate on top of the facts) preserves the letter at the cost of re-introducing exactly the parallel-bookkeeping the proposal removes.
 
 ## 6. Alternatives considered
 
