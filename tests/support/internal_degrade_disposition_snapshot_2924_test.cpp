@@ -215,7 +215,7 @@ const Entry kWarningDegrades[] = {
      "arrow-body (`=> expr`) face: same `emitReturn(fn, nullptr)` -> "
      "`getNullValue(retTy)` null-pointer return"},
 
-    {"src/codegen/LlvmBackend_Setup.cpp", "#2434",
+    {"src/codegen/LlvmBackend_LocalDisposal.cpp", "#2434",
      Disposition::UnsafePointer,
      "the MEASURED one: #2922 reproduced a null `string` in the degraded slot "
      "and a `.Length` read faulting at address 0x8 (ASan: 'address points to "
@@ -226,7 +226,7 @@ const Entry kWarningDegrades[] = {
      "it still substitutes when it fires is unchanged: a null pointer on the "
      "§3/#605 permissive surface"},
 
-    {"src/codegen/LlvmBackend_Setup.cpp", "#2992",
+    {"src/codegen/LlvmBackend_LocalDisposal.cpp", "#2992",
      Disposition::WrongValue,
      "the end-of-chain guard emits the note and substitutes NOTHING — it falls "
      "through with the local's real value intact (registerUsingDisposal returns "
@@ -239,7 +239,7 @@ const Entry kWarningDegrades[] = {
      "(vtable-less built-in heads) got a word-0-as-vtable read instead. Both "
      "spellings now reach it, and the note names the one it saw"},
 
-    {"src/codegen/LlvmBackend_Setup.cpp", "#3437",
+    {"src/codegen/LlvmBackend_LocalDisposal.cpp", "#3437",
      Disposition::WrongValue,
      "the `await using` representation guard in registerUsingDisposal: when "
      "`iterFormatWrappedDecls_` says the slot holds a §29.2 iterator-format "

@@ -19,7 +19,7 @@ Six prior instances of exactly this shape were found and fixed ONE AT A TIME,
 each its own bug report, each fixing only its own consumer, symptoms ranging
 from a 420 B leak to a use-after-free: #2802, #3375, #3402, #3416, #3417,
 #3427. The canonical fix shape is recorded in-source at
-LlvmBackend_Setup.cpp:24776 (the #2802 fix comment) - widen the candidate
+Emitter::collectBorrowingArrayFreeEligible (the #2802 fix comment) - widen the candidate
 vector from `const ast::LocalDecl*` to `const ast::Node*`; the consumers
 compare by `const void*` pointer identity, so the widening is safe by
 construction. A second site (:23682-23689) self-counts as "the FIFTH instance
@@ -961,7 +961,8 @@ def main():
         print('silently skips every §21.1 `const` local - not a null-deref, a')
         print('silent no-op for a whole binding form. Six prior instances of this')
         print('exact shape ranged from a 420 B leak to a use-after-free (#2802,')
-        print('#3375, #3402, #3416, #3417, #3427). See LlvmBackend_Setup.cpp:24776')
+        print('#3375, #3402, #3416, #3417, #3427). See')
+        print('Emitter::collectBorrowingArrayFreeEligible (LlvmBackend_EscapeAnalysis.cpp)')
         print('for the canonical fix shape (widen the candidate vector from')
         print('`const ast::LocalDecl*` to `const ast::Node*`), or mark the site')
         print('`// LOCALDECL-ONLY: <reason>` if a const local truly cannot reach it.')
