@@ -2,7 +2,7 @@
 
 *November 2026. Compiler r42 (`bezelc 0.0.0-8ccf7ff0`, origin/main 8ccf7ff06), checked disposal mode, compared side by side with r40 (`bezelc-0.0.0-a30bb11d`). Spec, stdlib and guides v0.359. Evidence only: no proposals, no issues filed.*
 
-## One page for the owner
+## One page summary
 
 **What is fixed.** Of the first study's 24 compiler bugs, 19 are fixed and one (B16) is now rejected correctly at compile time. All 9 silent wrong-output bugs except B1 are gone: the OrderBy keys (B4), the `DictionaryEntry` sorts (B5), the string use-after-free (B6), the untyped comparer (B7), decimal `Sum` (B13) and the checked-mode false fault on sets (B11) all behave as the spec says. `ParseOrNull`, `NameOf`/`FromNameOrNull`, the stream span overloads on `FileStream` (not yet on a `Stream`-typed receiver, #1394) and `DateOnly.ToString(format)` now exist. Every must-use false positive the study met (B2, B12, B20, B23) is gone.
 

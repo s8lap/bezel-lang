@@ -16,7 +16,7 @@ Evidence labels. MEASURED: produced by a script in `data/`, a program in `probes
 `model/`, re-runnable. QUOTED: text of a repository document or source file, cited.
 HYPOTHESIS: a judgement or a prediction; not evidence.
 
-## 1. One page for the owner
+## 1. One page summary
 
 **The question.** Bezel signals failure in three tiers (exceptions, the `Try…(out x): bool`
 shapes, the `…OrNull` forms) plus `Result<T, E>` in some clusters. Can it have one coherent way
@@ -719,7 +719,7 @@ Why option 1:
 
 Why not stop at option 1 forever: without the atom a caller still writes four lines to get a
 `null`, so "state each operation once" is not livable and the pressure for per-member duals
-stays. Option 1 is a first step with a stated next one, not the whole answer to the owner's
+stays. Option 1 is a first step with a stated next one, not the whole answer to the
 question.
 
 ### 8.3 Why not more
@@ -744,9 +744,9 @@ stand (decline-index rows Sendability requirement on throwable types and Stating
 
 ### 8.5 Order of work, and the gate
 
-> Withdrawn (2026-11-11, owner decision "Withdraw; OrNull is doctrine"; proposal
+> Withdrawn (2026-11-11, decision: withdraw, `OrNull` is doctrine; proposal
 > [0214](../../proposals/0214-narrowed-failure-marker.md) §6, v0.358). Stages 2 and 3 below
-> are withdrawn as a direction, not deferred. The owner observed that a call-site form naming
+> are withdrawn as a direction, not deferred. The observation was that a call-site form naming
 > the exception types it turns into `null` (`(try int.Parse(s) on FormatException)`) is longer
 > and less precise than the `*OrNull` member it was meant to replace, and a form over a default
 > set (every `IFailure`) swallows conditions the caller never meant to tolerate — after v0.358's
@@ -761,7 +761,7 @@ stand (decline-index rows Sendability requirement on throwable types and Stating
 | Stage | Content | Class (spec-change-process §2) | Depends on |
 |---|---|---|---|
 | 0 | Compiler catch-up the probes exposed: numeric `ParseOrNull`, `SupersededChain`, `Exception.ToString()` message, `FaultStackTrace`, the p08 crash, the undisposed nullable temporary of p19 | implementation | — |
-| 1 | The failure marker; the band governance sentence; the 48 straddler rulings and the Parse-range class; Guide 2 and stdlib §1 restated around three kinds; `IFailure => …` taught as the boundary arm | design change (proposal) | owner |
+| 1 | The failure marker; the band governance sentence; the 48 straddler rulings and the Parse-range class; Guide 2 and stdlib §1 restated around three kinds; `IFailure => …` taught as the boundary arm | design change (proposal) | decision |
 | 1b | `DomainFaultedException` keeps the band (§8.4) | ruling | 1 |
 | gate | see below | | 1 |
 | 2 | The `(try E)` atom; D-0005 reopened; rationale §11.4 rewritten; no new duals over non-nullable results | design change (proposal) | the gate |
@@ -779,7 +779,7 @@ stand (decline-index rows Sendability requirement on throwable types and Stating
    covers a failing call, the null result, the band filter and an owned argument, with no
    violation.
 3. The temporary positions work. The p19 gap is closed.
-4. An owner ruling that the atom's use is an accepted exception to "catch at boundaries",
+4. A ruling that the atom's use is an accepted exception to "catch at boundaries",
    with the evidence of §9.1 laid against D-0005's grounds.
 
 ### 8.6 Proposal outline (not filed)
@@ -857,7 +857,7 @@ be said for it, and what cannot:
 - The honest limit. Points (a)–(c) are a cost argument and a design difference. They are
   not evidence about how programs consume failures, which is what "new evidence against these
   reasons" asks for, and proposal 0061's admission test 3 ("does not make a doctrine-declined
-  path more ergonomic") is still failed. The atom can land only if the owner changes the
+  path more ergonomic") is still failed. The atom can land only if a decision changes the
   doctrine from "expected failure is a value in the API" to "expected failure is a value at
   the call", on the evidence the gate of §8.5 collects.
 

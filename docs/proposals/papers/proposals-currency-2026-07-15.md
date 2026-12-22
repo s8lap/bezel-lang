@@ -22,33 +22,33 @@ Verdicts: CURRENT 13 · NEEDS-NOTE 16 · CONFLICTS 1.
 |---|---|---|---|---|---|
 | 0001 | Http client | v0.179 | draft | NEEDS-NOTE | v0.190 ratifies its task-ownership assumptions; Q6 (span-async) settled by landed prohibition; "static interface members are deferred" premise stale (shipped v0.176) |
 | 0002 | Http server | (none in header) | draft | NEEDS-NOTE | header lacks pin+tracking rows; dep 0003 graduated v0.186 (cite §30.12/§6.11; `static owned readonly` lock statics); `Listen(routes:)` needs a §28.14 capture-free-register entry (v0.187 mechanism) |
-| 0004 | MVU | (none in header) | early draft (owner-gated) | CURRENT | v0.188 `with` retirement is class-source-only; MVU's record `with` unaffected; header lacks pin/tracking rows |
-| 0005 | Self-host collections | pre-v0.168 (banner) | draft (owner-gated) | NEEDS-NOTE | banner incomplete: add v0.188 §2.8 module-identity alignment for the prelude loader; v0.194/PG-08 checks on the POC; #1803 does NOT lift §28.5's field rule |
-| 0006 | Stream family | v0.177 | accepted (owner review pending) | NEEDS-NOTE | LB-03: its "Read returns 0=EOF (§7.1)" premise is a missing stdlib contract; span-async substrate recital stale (v0.179/#1438); #1439 scoped-construction LANDED v0.180 — borrowed-ctor v2 unblocked |
-| 0007 | System.Net substrate | v0.177 | accepted (owner review pending) | NEEDS-NOTE | §5.3/Q3 span-overload tension is now moot (removal landed); TcpListener classification now entails v0.186 §28.13/§22.12 membership rulings; FFI v2 offers a declaration route for `bz_tls_*` |
-| 0008 | Integer toolkit | v0.177 | accepted (owner review pending) | NEEDS-NOTE | the deferred `IBinaryInteger<T>`-style generic surface must be designed under #1803's pending producer-marker/erasure regime (BigInteger-class conformer is #1803's named case); v1 concrete surface unaffected |
-| 0009 | Base64 + hex | v0.177 | accepted (owner review pending) | NEEDS-NOTE | drop the `ReadOnlyAsciiByteSpan` implementor mention (v0.188 pre-registered this exact edit); confirm §3.5/§3.6 slot numbers vs the tombstoned §3.4 |
+| 0004 | MVU | (none in header) | early draft (decision-gated) | CURRENT | v0.188 `with` retirement is class-source-only; MVU's record `with` unaffected; header lacks pin/tracking rows |
+| 0005 | Self-host collections | pre-v0.168 (banner) | draft (decision-gated) | NEEDS-NOTE | banner incomplete: add v0.188 §2.8 module-identity alignment for the prelude loader; v0.194/PG-08 checks on the POC; #1803 does NOT lift §28.5's field rule |
+| 0006 | Stream family | v0.177 | accepted (review pending) | NEEDS-NOTE | LB-03: its "Read returns 0=EOF (§7.1)" premise is a missing stdlib contract; span-async substrate recital stale (v0.179/#1438); #1439 scoped-construction LANDED v0.180 — borrowed-ctor v2 unblocked |
+| 0007 | System.Net substrate | v0.177 | accepted (review pending) | NEEDS-NOTE | §5.3/Q3 span-overload tension is now moot (removal landed); TcpListener classification now entails v0.186 §28.13/§22.12 membership rulings; FFI v2 offers a declaration route for `bz_tls_*` |
+| 0008 | Integer toolkit | v0.177 | accepted (review pending) | NEEDS-NOTE | the deferred `IBinaryInteger<T>`-style generic surface must be designed under #1803's pending producer-marker/erasure regime (BigInteger-class conformer is #1803's named case); v1 concrete surface unaffected |
+| 0009 | Base64 + hex | v0.177 | accepted (review pending) | NEEDS-NOTE | drop the `ReadOnlyAsciiByteSpan` implementor mention (v0.188 pre-registered this exact edit); confirm §3.5/§3.6 slot numbers vs the tombstoned §3.4 |
 | 0010 | Serialization value builtins | v0.177 | draft | NEEDS-NOTE | spec §9.8 rewritten v0.182/v0.184: ONE eligibility list became TWO (general + record-admissible); the five conformances must join both or the acceptance test still fails |
-| 0011 | Process | v0.177 | accepted (owner review pending) | NEEDS-NOTE | v0.190: `WaitForExitAsync` must mint a fresh task per call (never re-expose a stored task); PG-12 (#1799) validates the exit-time kill+reap destructor; FFI v2 unblocks the spawn routing |
-| 0012 | DateTimeOffset + TimeZoneInfo | v0.177 | accepted (owner review pending) | CURRENT | §25.2 record `=`-overload sanction verified intact at v0.194; dep 0010 unchanged |
-| 0013 | Environment | v0.177 | accepted (owner review pending) | CURRENT | Q1's §22.12 grey area reads the same against the v0.186-restructured rule; #1363 routing stands |
+| 0011 | Process | v0.177 | accepted (review pending) | NEEDS-NOTE | v0.190: `WaitForExitAsync` must mint a fresh task per call (never re-expose a stored task); PG-12 (#1799) validates the exit-time kill+reap destructor; FFI v2 unblocks the spawn routing |
+| 0012 | DateTimeOffset + TimeZoneInfo | v0.177 | accepted (review pending) | CURRENT | §25.2 record `=`-overload sanction verified intact at v0.194; dep 0010 unchanged |
+| 0013 | Environment | v0.177 | accepted (review pending) | CURRENT | Q1's §22.12 grey area reads the same against the v0.186-restructured rule; #1363 routing stands |
 | 0014 | Signal hooks | v0.177 | draft | NEEDS-NOTE | drain-thread/foreign-thread reasoning now has normative backing (v0.186 §32.10 pins foreign-thread obligations incl. allocation) — re-cite; FFI v2 gives the sigaction/self-pipe layer an in-language route |
 | 0015 | PeriodicTimer | v0.177 | draft | CURRENT | `Task<bool>` per-call mint fine under v0.190; #1378 dep unchanged |
 | 0016 | Monotonic time | v0.177 | draft | CURRENT | — |
 | 0017 | TempFile + Path | v0.177 | draft | CURRENT | destructor posture consistent with PG-12 shutdown semantics |
-| 0018 | Async File | v0.177 | accepted (owner review pending) | CURRENT | already aligned with the #1438/v0.179 span-async prohibition; v0.190 signature-neutral |
+| 0018 | Async File | v0.177 | accepted (review pending) | CURRENT | already aligned with the #1438/v0.179 span-async prohibition; v0.190 signature-neutral |
 | 0019 | JSON DOM | v0.177 | draft | NEEDS-NOTE | envelope/embedded-field story must be re-derived against the v0.182/v0.184 §9.8 rewrite (class synthesis from field types; record clause forbids JsonValue components in records — aligns with the envelope remedy); OQ1 (value-kind peek) still the IDeserializable gate |
-| 0020 | Regex | v0.177 | accepted (owner review pending) | NEEDS-NOTE | span retirement doesn't touch it (Match is borrow-free by design); re-verify two premises: #1381 flags-enum ops (v0.183 touched enum operators) and the #1363 "no sound cache design" leg (v0.186 `Locked<T>` weakens it; policy leg stands) |
+| 0020 | Regex | v0.177 | accepted (review pending) | NEEDS-NOTE | span retirement doesn't touch it (Match is borrow-free by design); re-verify two premises: #1381 flags-enum ops (v0.183 touched enum operators) and the #1363 "no sound cache design" leg (v0.186 `Locked<T>` weakens it; policy leg stands) |
 | 0021 | Structured logging | v0.177 | draft | NEEDS-NOTE | 0003 graduated — cite §6.11/§30.12; Fork C (`Locked<ILogger>`) is inexpressible under v0.186's interior admission (sendable *class* only, not interface) — decline becomes structural; sink loop can use v0.186 `ReceiveAll()` |
-| 0022 | Test framework | v0.177 | accepted (owner review pending) | NEEDS-NOTE | the `test`-modifier registry's collection scope should be pinned against v0.188 §2.8 (root-compilation/artifact semantics) at spec-amendment time; runner machinery verified stable through v0.187 |
-| 0023 | Task.WhenEach | v0.177 | accepted (owner review pending) | CONFLICTS | v0.190 (#1786) makes the borrowing form's canonical input idiom ill-formed (`tasks.Add(GetXAsync(...))` — owned temporary into a borrowing slot, abandoned at statement end); input-side ownership story needs redesign. PG-13/PG-03 meanwhile ground its await/dispose semantics |
+| 0022 | Test framework | v0.177 | accepted (review pending) | NEEDS-NOTE | the `test`-modifier registry's collection scope should be pinned against v0.188 §2.8 (root-compilation/artifact semantics) at spec-amendment time; runner machinery verified stable through v0.187 |
+| 0023 | Task.WhenEach | v0.177 | accepted (review pending) | CONFLICTS | v0.190 (#1786) makes the borrowing form's canonical input idiom ill-formed (`tasks.Add(GetXAsync(...))` — owned temporary into a borrowing slot, abandoned at statement end); input-side ownership story needs redesign. PG-13/PG-03 meanwhile ground its await/dispose semantics |
 | 0024 | PriorityQueue | v0.177 | draft | CURRENT | v0.194 grounds `Peek`/`Dequeue` as receiver-sourced borrows (no change); proposed §4.19 now taken by `FrozenArray` (v0.186) — renumber at landing (proposal anticipates displacement) |
 | 0025 | BitArray | v0.177 | draft | CURRENT | §4.20 renumbers along with 0024; non-generic `IEnumerable<bool>` reasoning intact |
 | 0026 | LINQ additions | v0.177 | draft | NEEDS-NOTE | MinBy/MaxBy are v0.194 bare-T selectors — graduation text must re-derive their classification against the landed rule; the new callback-taking lazy operators land under the pending #1790 regime (or must join stdlib §5's certified-storing list if they graduate first) |
-| 0027 | SplitSpans | v0.177 | accepted (owner review pending) | CURRENT | Range<int>-cursor design orthogonal to the v0.188 span retirement; §29.2 citations intact |
-| 0028 | Random extensions | v0.177 | accepted (owner review pending) | CURRENT | sync-span reasoning matches the landed prohibition exactly |
+| 0027 | SplitSpans | v0.177 | accepted (review pending) | CURRENT | Range<int>-cursor design orthogonal to the v0.188 span retirement; §29.2 citations intact |
+| 0028 | Random extensions | v0.177 | accepted (review pending) | CURRENT | sync-span reasoning matches the landed prohibition exactly |
 | 0029 | Checksums | v0.177 | draft | NEEDS-NOTE | drop the `ReadOnlyAsciiByteSpan` implementor mention (v0.188 pre-registered); non-owning `[32]byte` tail field unaffected by 0036's owning-inline-array demotion; dep 0008 unchanged |
-| 0030 | Unicode normalize | v0.177 | accepted (owner review pending) | CURRENT | — |
+| 0030 | Unicode normalize | v0.177 | accepted (review pending) | CURRENT | — |
 | 0031 | Verify / Debug | v0.177 | draft | CURRENT | gap-review decline #6 (conditional compilation) it cites is now also normative at §2.8.5 — citation enrichment only |
 
 Header-convention gaps (report, not edits — no wrong values found, only missing rows): 0002,
@@ -213,7 +213,7 @@ NOT anticipate this in its current text (pin predates the whole bare-T arc). Min
   Domain.Spawn special case; the graduation text should say so explicitly.
 - v0.190 is signature-neutral (`(HttpRequest) -> OwningTask<HttpResponse>` handlers unchanged).
 
-### 0005 Self-host collections (owner-gated, XL) — extend the provenance banner
+### 0005 Self-host collections (decision-gated, XL) — extend the provenance banner
 
 The existing banner covers the Owning-rename and stale `src/` anchors. Three post-pin additions:
 

@@ -13,7 +13,7 @@ a published source recalled, not consulted; wording may be inexact. HYPOTHESIS: 
 judgement or a prediction; not evidence. The scenario table of §3 is a set of judgements;
 its counts are MEASURED over those judgements, and §2 says what that is worth.
 
-**Outcome (2026-11-11).** The owner chose a narrower design than this note recommends:
+**Outcome (2026-11-11).** A narrower design than this note recommends was chosen:
 the narrowed marker. `IFailure` stays only on the environment and peer classes (the
 `IOException` family, `TimeoutException`, the channel exceptions, and `DomainFailedException`
 across a join) and means origin and a default — "the outside world disagreed" — never a
@@ -27,11 +27,11 @@ tiers. The independent re-rating this note's §2 asked for is in
 every headline reproduces in direction). The decision is [proposal
 0214](../../proposals/0214-narrowed-failure-marker.md), landed as spec v0.358.
 
-## 1. One page for the owner
+## 1. One page summary
 
 **The question.** Proposal 0211 (v0.356) gives every standard-library exception class a fixed
 kind: *failure* (implements `IFailure`; "a condition a correct program can meet") or defect
-("the program is wrong"). The owner's objection: whether a missing file or a failed network
+("the program is wrong"). The objection: whether a missing file or a failed network
 call is expected or serious depends on the use, so the library should not prescribe it;
 perhaps only user exception classes should carry the distinction.
 
@@ -44,7 +44,7 @@ places.
 | Stance: did this call expect it? | the caller | Yes. The same class is expected at one call and impossible at the next, in the same program |
 | Disposition: carry on, report, or stop? | the handler and the program | Yes. No rule keyed on the class gets more than 53% of the sample right |
 
-So the owner is right about what the words *failure* and defect suggest. What to do about
+So the objection is right about what the words *failure* and defect suggest. What to do about
 a missing file is not a property of `FileNotFoundException`. The landed text does not quite
 say it is: its test is origin. But it names the two sides "failure" and "defect", teaches the
 marker arm as "expected: answered" (QUOTED, Guide 2 §4), states that every unmarked exception
@@ -62,7 +62,7 @@ that an unmarked class is a bug report.
 
 1. *The sample* (MEASURED over judgements: 47 tasks in 13 domains, 272 task–operation pairs,
    `data/scenarios.tsv`). Of the 17 exception types with five or more rows, 12 have no band
-   (handle locally / report at a boundary / stop) holding 60% of their rows. On the owner's
+   (handle locally / report at a boundary / stop) holding 60% of their rows. On the carry-on
    reading, a failure is something the program carries on from; 12 of 16 types sit on both
    sides. `FileNotFoundException` alone: 14 handled locally, 4 reported, 8 fatal, 1 a bug.
    The best possible rule keyed on the type predicts 53% of the rows; "who supplied the
@@ -98,7 +98,7 @@ conformances as a statement of origin and a default, and add what is missing (§
    of 13 overflow rows are expected results of the data being computed, 2 are bugs and 1 is
    a test oracle. This is the reopening bar that the decline row for 0211 Q7 already names.
 
-**The alternative, and when it is the right choice.** If the owner wants the marker to mean
+**The alternative, and when it is the right choice.** If the marker should mean
 "this application expects it", then only the application can say so, and option B (no
 library class is marked) is the coherent design. It is cheap now: nothing is implemented,
 and at most 30 of the 5,970 rule-corpus cases change. Its costs are that a tool's top-level
@@ -125,7 +125,7 @@ label:
 | F | fatal environment or configuration: stop, tell the operator; the code is right | (c) |
 | D | a bug: only a mistake in the program can cause it | (c) |
 
-The brief's band (c) is split because "stop" covers two things: the owner's "major defect if
+The brief's band (c) is split because "stop" covers two things: the objection's "major defect if
 the database file is missing" is F, not D, and v0.357's test separates them.
 
 Each pair also records the condition (35 conditions, `data/conditions.tsv`), mapped to the
@@ -134,7 +134,7 @@ who supplied the operand (user, peer, environment, operator, the program itself,
 code, or unknown to a library), whether the task has a fallback, and whether one unit of
 work or the whole program is affected.
 
-**Two readings are scored.** The owner's reading: a failure is something the program
+**Two readings are scored.** The carry-on reading: a failure is something the program
 carries on from (L, B); a defect is something it stops for (F, D). The letter of v0.357: a
 failure is a condition a correct program can meet (L, B, F); a defect is a bug (D).
 
@@ -177,10 +177,10 @@ with a kind; 11 do not (cancellation 4, allocation failure 5, the domain join 2)
 | B: reported at a boundary | 44 | 11 |
 | F: fatal here, code is right | 34 | 6 |
 | D: a bug | 11 | 37 |
-| fits the owner's reading | 127 (74%) carry on | 43 (48%) stop |
+| fits the carry-on reading | 127 (74%) carry on | 43 (48%) stop |
 | fits the letter | 161 (94%) are not bugs | 37 (42%) are bugs |
 
-Over all 261 rows the kind fits the owner's reading in 170 (65%) and the letter in 198
+Over all 261 rows the kind fits the carry-on reading in 170 (65%) and the letter in 198
 (76%); the second pass gives 171 and 199.
 
 How much of the three-band label does each fact predict? Each figure is the share of rows a
@@ -227,7 +227,7 @@ same by condition). Types with five or more rows.
 
 Both passes give the same verdict for every type.
 
-- Which types flip. On the three bands, 12 of 17. On the owner's reading (carries on
+- Which types flip. On the three bands, 12 of 17. On the carry-on reading (carries on
   against stops), 12 of the 16 types with a kind have at least 15% of their rows on each
   side; the four that do not are `TimeoutException` and `ParseRangeException` (carry on),
   `InvalidOperationException` (stops) and `DivideByZeroException` (carries on, though it is
@@ -242,7 +242,7 @@ Both passes give the same verdict for every type.
   where `NullReferenceException` and `ContractViolationException` flip, and nowhere else.
   v0.357 handles hosts with the catch-all arm, so they do not count against it.
 
-### 3.3 The owner's two examples
+### 3.3 The two examples
 
 MEASURED from `data/scenarios.tsv`.
 
@@ -386,7 +386,7 @@ source.
   as with a hard-coded IP address, `expect` is right.
 - Swift. The Swift Programming Language, "Disabling Error Propagation": `try!` is for
   a call you know cannot throw at run time, and the book's example is loading an image that
-  ships with the application. That is the owner's database-file example, in the vendor's
+  ships with the application. That is the database-file example, in the vendor's
   own book.
 - Go. `regexp.MustCompile` "is like Compile but panics if the expression cannot be
   parsed. It simplifies safe initialization of global variables". Effective Go allows a
@@ -405,8 +405,8 @@ source.
   exception classes that the application or the framework declares (`Http404`,
   `ResponseStatusException`, `RecordNotFound`) to client errors and maps everything else,
   I/O exceptions included, to a 500 logged as an error. At that boundary the expected set
-  is declared by the application, not by the standard library. This supports the owner's
-  suggestion for services.
+  is declared by the application, not by the standard library. This supports the suggested
+  alternative for services.
 
 ### 4.3 The pattern
 
@@ -421,8 +421,8 @@ source.
 3. By handler only: Python; and, at framework boundaries, the exception languages in
    practice.
 
-Two things follow. Only Python among the seven has no library default; the owner's
-proposal would put Bezel with Python, and with what the web frameworks do at their boundary.
+Two things follow. Only Python among the seven has no library default; the suggested
+alternative would put Bezel with Python, and with what the web frameworks do at their boundary.
 And only Java lacks the caller's override; v0.357 lacks half of it. One difference from
 pattern 2
 matters: in Rust, Swift and Go an unconverted library error is not yet expected, it is
@@ -438,7 +438,7 @@ MEASURED (`git show 156fdf9c9:docs/Bezel_Standard_Library.md`, the v0.355 tree):
 called the throwing tier "the assert-shaped throwing access ("failure is a bug at this call
 site")", said the throwing form "treats absence as a bug", and stdlib §2.1 said "end of
 input is a bug at its call sites". Guide 6 §2 called `int.Parse` on boundary input a
-re-assertion of "the same misclassification the bad `requires` made". That is the owner's
+re-assertion of "the same misclassification the bad `requires` made". That is the objection's
 position: the kind is the caller's, chosen by the form it calls.
 
 0211 rewrote these glosses (its Q6), for a stated reason: "one class has one kind", and
@@ -557,7 +557,7 @@ classes the case declares, 8 name the marker without either; 12 cases name
 - Carries. Two bridging classes, six flagged misfits, a kind that cannot be shed, and a
   classification duty for every future library exception (0211 §14 counts 24 classes in
   unlanded proposals, 10 of which must state a kind).
-- The owner's examples. The user's file: an arm on `FileNotFoundException` at the call.
+- The two examples. The user's file: an arm on `FileNotFoundException` at the call.
   The database file at start-up: no arm; the program ends with the uncaught-exception
   report. The same file opened lazily beneath a request boundary: the `IFailure` arm answers
   it as routine. Telemetry: `IFailure => ()` around the send, which is better than a list
@@ -566,7 +566,7 @@ classes the case declares, 8 name the marker without either; 12 cases name
 - Verdict. The mechanism works. The text over-claims (§1), and the 23 rows of the most
   favourable reading have no good answer.
 
-### B. No library kind; `IFailure` for user classes (the owner's suggestion)
+### B. No library kind; `IFailure` for user classes (the suggested alternative)
 
 - Changes. Spec §31.4: `FormatException` loses the marker; the two-kinds sentence
   becomes "a class may be declared a failure by its author". Stdlib §1: band 4 no longer
@@ -587,7 +587,7 @@ classes the case declares, 8 name the marker without either; 12 cases name
 - The rule the user learns. "The library does not say which of its exceptions you
   should expect. Catch them by name where you expect them, or wrap them in a class of your
   own that lists `IFailure`."
-- The owner's examples. The same as under A at both call sites. The difference is the
+- The two examples. The same as under A at both call sites. The difference is the
   boundary arm, which takes neither file error unless the program wrapped it. A tool's
   top-level arm lists `IOException | FormatException | SerializationException`, or a missing
   input file ends the tool with a bug report.
@@ -610,7 +610,7 @@ classes the case declares, 8 name the marker without either; 12 cases name
   the two are the caller's two stances, and Swift's `try?` and `try!` are the precedent.
   Contracts are untouched.
 - The rule the user learns. The three sentences of §1.
-- The owner's examples. The user's file: an arm at the call. The database file: nothing
+- The two examples. The user's file: an arm at the call. The database file: nothing
   at start-up; where a boundary is above the open, the open is written with the conversion
   and passes the boundary as a defect whose cause is the missing file. Telemetry:
   `IFailure => ()`. The primary API: propagates.
@@ -678,7 +678,7 @@ bar names a remedy this note recommends:
 | 0211 Q7 (arithmetic on external data is a defect; no query surface) | The classification stands. Its reopening bar names a query surface as what would change the premise: propose that surface (part 3) |
 | 0211 Q8, Q9, Q10, Q12 and the two bridging classes | Stand |
 
-If the owner prefers B, this is the cheapest moment for it, for the reason 0211 gave for
+If B is preferred, this is the cheapest moment for it, for the reason 0211 gave for
 its own misfits: nothing is implemented and nothing outside the repository depends on the
 marking. The outline below then changes in its section 3 only.
 
@@ -700,14 +700,14 @@ proposed and exists in no document.
 | Target documents | spec §31.4 (*The failure marker*: three sentences), §31.2.5 (one sentence), §31 (the conversion, if it is an expression form), Appendix A (only then). stdlib §1 (Failures and defects: one sentence; band 1: one clause), §9.1 (the checked-arithmetic members, if in scope). rationale §11.12 (one paragraph). Guide 2 §4 and §7; Guide 6 §2; the code-generation reference §5 and §6. proposals `README.md`, `DECLINED.md` at graduation |
 | Written against | spec, stdlib and rationale v0.357 (tree `e49c32aca`) |
 | Change class | Design change (spec-change-process §2). Part 1 is a clarification with a doctrine change; parts 2 and 3 add surface |
-| Origin | this note; the owner's question of 2026-11-10 |
+| Origin | this note; the question of 2026-11-10 |
 
 Sections:
 
 0. Summary. The marker states origin; the caller states stance; the handler decides.
 1. Scope and words. In: the restatement, the failure-to-defect conversion, the query
    surface for arithmetic. Out: any change to which classes are marked, the six misfits,
-   the `(try E)` atom itself, a warning on catch-alls (proposal 0213). One owner question on
+   the `(try E)` atom itself, a warning on catch-alls (proposal 0213). One open question on
    words: keep defect for an unmarked class, or say *unclassified*.
 2. Evidence. §3 to §5 of this note, after an independent relabelling of the table.
 3. Part 1: the restatement. Proposed sense of the amended sentences:
@@ -752,7 +752,7 @@ Sections:
 7. Recorded declines and gates. The table below.
 8. Migration and conformance. No rule case changes or is deleted; the new cases;
    the rule-corpus sweep of spec-change-process §5 item 3c for the amended sentences.
-9. Owner questions. §8 of this note.
+9. Questions to resolve. §8 of this note.
 
 **Recorded decisions touched, and the new evidence for each.**
 
@@ -780,7 +780,7 @@ Limits (beyond §2).
 - The sample has no row for a library that a second library wraps; the layering question
   (who translates what) is argued in §6 B, not measured.
 
-**Open questions for the owner.**
+**Questions to resolve.**
 
 1. What should the marker mean? Origin, which the library can state (C), or "this
    application expects it", which only the application can (B)? The evidence separates the

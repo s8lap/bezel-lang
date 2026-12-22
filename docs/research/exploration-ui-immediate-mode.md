@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | Status | Exploration — not a proposal; a detailed API sketch plus traced usage code for the immediate-mode paradigm against the language's actual rules. Nothing is scheduled; nothing here amends a normative document. |
-| Origin | Owner question 2026-09-18: sketch the API shape and usage code for the immediate-mode approach that exploration-ui.md rated a "strong utility citizen". |
+| Origin | Question of 2026-09-18: sketch the API shape and usage code for the immediate-mode approach that exploration-ui.md rated a "strong utility citizen". |
 | Written against | spec v0.306, stdlib v0.306 (2026-09-18) |
 | Lineage | exploration-ui.md row 2 (immediate mode: "the cheapest sound first library"); proposal 0004 open question 4 (an immediate-mode-style software renderer as the MVU reconciler's first backend); exploration-ui-vcl-retained.md (the retained lane, for contrast — its login form is re-done here in §5.2); exploration-ui-toolkit-binding.md §1 (the flat-C FFI seam, reused for the platform layer). |
 | Design influences | Dear ImGui (ID stack, seed-hashed identity, `bool*`-style write-back), egui (`Ui` sub-allocators, closure-nested layout, `Response`, per-widget `Memory`, headless testing), microui (fixed-vocabulary command list). Not Unity IMGUI's global-state formulation. |

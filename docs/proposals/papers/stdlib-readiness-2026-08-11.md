@@ -1,6 +1,6 @@
 # Stdlib-wave readiness sweep — 2026-08-11
 
-*Supporting record (not a numbered proposal). Post-program item 4 of the docs agenda, executed under the owner's autonomy grant ("work autonomously and address the findings — no confirmations, no rulings; I will review the changes in the repo"; the delegated-ruling precedent of the 2026-07-07/2026-07-24 rounds). Charter: sweep every accepted and draft proposal in the 0001–0031 range (plus the accepted later ones, 0054/0088) for flagged owner questions, deferred decisions, and "owner Q" markers, and resolve them so no stdlib implementation lane stalls on an open design question — recording each ruling decline-with-reasons-style in the proposal itself (a dated "Delegated rulings 2026-08-11" section, the 0012-precedent style). Questions genuinely unresolvable without external facts are recorded as evidence-gated with an exact bar, not forced. The four tier-2 flags of [`proposals-currency-2026-08-11.md`](proposals-currency-2026-08-11.md) §3 are OWNER-QUEUED and were deliberately not resolved (cross-referenced where touched). Docs at v0.247; `README.md` untouched (row updates reported in §4 for the coordinator).*
+*Supporting record (not a numbered proposal). Post-program item 4 of the docs agenda, following the precedent of the 2026-07-07/2026-07-24 rounds. Charter: sweep every accepted and draft proposal in the 0001–0031 range (plus the accepted later ones, 0054/0088) for flagged open questions and deferred decisions, and resolve them so no stdlib implementation lane stalls on an open design question — recording each ruling decline-with-reasons-style in the proposal itself (a dated "Delegated rulings 2026-08-11" section, the 0012-precedent style). Questions genuinely unresolvable without external facts are recorded as evidence-gated with an exact bar, not forced. The four tier-2 flags of [`proposals-currency-2026-08-11.md`](proposals-currency-2026-08-11.md) §3 are QUEUED FOR A DECISION and were deliberately not resolved (cross-referenced where touched). Docs at v0.247; `README.md` untouched (row updates reported in §4 for the coordinator).*
 
 ## 1. The complete open-question inventory (and each item's disposition)
 
@@ -11,14 +11,14 @@ Sweep population: 0001, 0002, 0004, 0005, 0006, 0007, 0008, 0009, 0010, 0011, 00
 | 0001 | §8 Q1–Q7 (all unruled; the client lane's whole surface) | RULED 2026-08-11 — all seven; see §2 |
 | 0002 | §7 Q1–Q4 | already ruled 2026-07-24 (#1402); nothing open |
 | 0004 | Q1 node representation, Q2 effects shape, Q4 first backend | design-gated, not rulable — these need a design pass with prototyping, not a ruling; 0004 is unscheduled (master-plan 1d), so nothing stalls. Q3 was answered by the language (v0.200/§11.7) |
-| 0005 | D3 (`Drain()` deferral needs owner acceptance); standing sweep flag 1 (wholesale staleness) | D3 RULED 2026-08-11: accepted; flag 1 found already discharged by the 2026-07-30 owner-directed refresh (recorded in 0005) |
+| 0005 | D3 (`Drain()` deferral needs acceptance); standing sweep flag 1 (wholesale staleness) | D3 RULED 2026-08-11: accepted; flag 1 found already discharged by the 2026-07-30 refresh (recorded in 0005) |
 | 0006 | §6 Q1–Q5 | all ruled 2026-07-04/07-07; the scoped-construction rule is spec-amendment track (RFC #1439) — a recorded direction, not an open question |
 | 0007 | §9 Q1–Q7 (incl. the TLS seam, listener sendability) | all ruled 2026-07-04/07-07; nothing open |
-| 0008 | §8 Q1–Q4 | all owner-ruled 2026-07-04; the shift-fault reconciliation is owner-queued tier-2 flag 1 — not touched, no 0008 ruling depends on it |
+| 0008 | §8 Q1–Q4 | all ruled 2026-07-04; the shift-fault reconciliation is queued tier-2 flag 1 — not touched, no 0008 ruling depends on it |
 | 0009 | none declared | clean |
-| 0010 | wire formats + vocabulary freeze | both §Open questions owner-ruled 2026-07-04 (conditional-`Z`; freeze). Verified still current: stdlib §2.14 at v0.247 remains the 13+15 token set. No open question; the draft status is a ledger matter |
+| 0010 | wire formats + vocabulary freeze | both §Open questions ruled 2026-07-04 (conditional-`Z`; freeze). Verified still current: stdlib §2.14 at v0.247 remains the 13+15 token set. No open question; the draft status is a ledger matter |
 | 0011 | kill-on-dispose (the planning papers' standing §4b gate) + Q2–Q7 | all ruled 2026-07-07; re-validated 2026-08-11 against v0.238–v0.247 and CONFIRMED FINAL (premise check recorded in 0011) — the §4b gate is discharged |
-| 0012 | Q1–Q3 (equality override, home, v2 scope); lookup-spelling flag | Q1–Q3 ruled (2026-07-07; elevated #1445, 2026-07-24). The `FindSystemTimeZoneById` registry-access spelling is owner-directed (2026-07-29) to settle at 0012's graduation critique — scheduled by owner instruction, deliberately not re-opened here; it does not precede graduation, so no lane stalls |
+| 0012 | Q1–Q3 (equality override, home, v2 scope); lookup-spelling flag | Q1–Q3 ruled (2026-07-07; elevated #1445, 2026-07-24). The `FindSystemTimeZoneById` registry-access spelling is to settle at 0012's graduation critique (decided 2026-07-29) — scheduled, deliberately not re-opened here; it does not precede graduation, so no lane stalls |
 | 0013 | Q1 (`SetEnvironmentVariable`×§22.12), Q2 (naming) | both ruled 2026-07-07 (Q1 folded into #1363); nothing open |
 | 0014 | Q1 Windows posture, Q2 restore policy | RULED 2026-08-11 — loud fault; restore saved disposition; see §2 |
 | 0015 | Q2 `Period` setter | RULED 2026-08-11 — declined for v1, evidence-gated; Q1 ruled 2026-07-07 |
@@ -28,7 +28,7 @@ Sweep population: 0001, 0002, 0004, 0005, 0006, 0007, 0008, 0009, 0010, 0011, 00
 | 0019 | Q1 peek-vs-freeze, Q2 duplicate keys, Q3 `AsInt` strictness; the §6c §9.7/§9.8-contradiction dependency | RULED 2026-08-11 — (c)/fault/strict; dependency found resolved in current docs and discharged; see §2 |
 | 0020 | engine family + Match shape (the RFC's two gates) + Q3–Q7 | all ruled 2026-07-07; engine family FINAL per #1449 (2026-07-24); nothing open |
 | 0021 | §6 Q1–Q5 (ambient fork, sink lifecycle, drop aggregation, formats, naming); sweep flag 3 | RULED 2026-08-11 — all five; flag-3 slip found already gone; see §2 |
-| 0022 | discovery fork (the planning papers' standing gate); §5.4 catch-generic dependency; Q2 mechanism re-cut | fork ruled 2026-07-07 (FINAL; (a) endpoint, evidence-gated); 2026-08-11: the gate is sharpened into an exact bar and the §5.4 spec dependency is discharged (landed in current spec; #1505 impl-only). The Q2 re-cut is owner-queued tier-2 flag 2 — cross-referenced, not resolved |
+| 0022 | discovery fork (the planning papers' standing gate); §5.4 catch-generic dependency; Q2 mechanism re-cut | fork ruled 2026-07-07 (FINAL; (a) endpoint, evidence-gated); 2026-08-11: the gate is sharpened into an exact bar and the §5.4 spec dependency is discharged (landed in current spec; #1505 impl-only). The Q2 re-cut is queued tier-2 flag 2 — cross-referenced, not resolved |
 | 0024 | none declared (owning form deferred to #1334 by scope) | clean |
 | 0025 | none declared (PopCount dependency note only) | clean |
 | 0026 | none declared | clean |
@@ -38,9 +38,9 @@ Sweep population: 0001, 0002, 0004, 0005, 0006, 0007, 0008, 0009, 0010, 0011, 00
 | 0030 | none open | acceptance rulings recorded; clean |
 | 0031 | sweep flag 5 (factory-announcement exemption?), flag 4 (catch spelling), v0.243 fold, CaptureStackTrace deferral | RULED 2026-08-11 — no exemption, `owned` return (§8 conformed); flag 4 verified already current; v0.243 folds clean; deferral stands; see §2 |
 | 0054 | §8 Q1–Q5 | ruled 2026-07-24 (#2041); phase 2/S3 a recorded deferral; clean |
-| 0088 | §7 Q1–Q5 | owner-ruled 2026-08-11 at graduation (stage 2 evidence-gated on the first real selector want); clean |
+| 0088 | §7 Q1–Q5 | ruled 2026-08-11 at graduation (stage 2 evidence-gated on the first real selector want); clean |
 
-**Net effect:** with the 2026-08-11 rulings landed, no proposal in the sweep population carries an unresolved design question that its implementation lane would stall on. The remaining non-ruling items are: two owner-queued tier-2 flags (0008, 0022/0053 — the program's queue, not this lane's), one owner-scheduled graduation-critique item (0012's lookup spelling), and the evidence-gated register of §3.
+**Net effect:** with the 2026-08-11 rulings landed, no proposal in the sweep population carries an unresolved design question that its implementation lane would stall on. The remaining non-ruling items are: two queued tier-2 flags (0008, 0022/0053 — the program's queue, not this lane's), one scheduled graduation-critique item (0012's lookup spelling), and the evidence-gated register of §3.
 
 ## 2. The 2026-08-11 rulings (one paragraph each; full records live in the proposals)
 
@@ -58,7 +58,7 @@ Sweep population: 0001, 0002, 0004, 0005, 0006, 0007, 0008, 0009, 0010, 0011, 00
 - 0015 Q2 (`Period` setter): declined for v1, evidence-gated — the setter must define the outstanding-await interaction (re-arm vs old-schedule vs fault), real concurrency design with no consumer; dispose-and-recreate is the explicit v1 spelling; reopens on a named adaptive-interval consumer.
 - 0017 Q1: confirmed — `Create()` raises `IOException` (the `FileStream` throwing-ctor shape; v0.229 band: environmental fault raises); no `TryCreate` until a probing consumer appears.
 - 0017 Q2: confirmed `Directory.CreateTempSubdirectory` — .NET-shaped `Directory` surface consistency; "Subdirectory" states the actual contract.
-- 0019 Q1 (peek vs freeze): (c) write-only in v1, ruled as recommended with the bar made exact — the freeze (owner 2026-07-04) verified in force at v0.247; (b) declined outright (format-dependent eligibility breaks §2.14's guarantee at exactly one type); (a) reopens only on a named consumer needing embedded-`JsonValue` round-trip through synthesis, taken then as 0010's defined breaking major event.
+- 0019 Q1 (peek vs freeze): (c) write-only in v1, ruled as recommended with the bar made exact — the freeze (2026-07-04) verified in force at v0.247; (b) declined outright (format-dependent eligibility breaks §2.14's guarantee at exactly one type); (a) reopens only on a named consumer needing embedded-`JsonValue` round-trip through synthesis, taken then as 0010's defined breaking major event.
 - 0019 Q2 (duplicate keys): fault (`JsonParseException`), no last-wins mode — the typed path's landed §2.15 contract makes duplicates unconditional errors, and the DOM keeps one duplicate discipline across both readers; a lenient knob is evidence-gated and never the default.
 - 0019 Q3 (`AsInt` on `1.0`): strict `FormatException` — `AsInt` asserts integral syntax; `AsDouble()` + explicit rounding is the intent-stating path; consistent with lexeme-preserving `JsonNumber`.
 - 0019 (dependency): the §6c-cited §9.7/§9.8 contradiction is resolved in the current stdlib (records cannot hold class-typed serialized components; the sealed-class envelope is the named remedy) — discharged, no residue.
@@ -83,19 +83,19 @@ Sweep population: 0001, 0002, 0004, 0005, 0006, 0007, 0008, 0009, 0010, 0011, 00
 | 0017 → `TempFile.TryCreate` | A probing consumer (§1 Try-convention applies then) |
 | 0012 → tzdata bundling (D6, pre-existing) | A named consumer the host DB cannot serve: version-pinned reproducible builds, or a target with no system DB |
 | 0007/0001 → `IPAddress`/`Uri` value types (pre-existing) | The first real programs demonstrating string insufficiency (0070 exists for `Uri`; adoption stays additive) |
-| 0088 → stage 2 `sourced` (owner-ruled, listed for completeness) | The first real concrete-selector want filed by an API surface |
+| 0088 → stage 2 `sourced` (ruled, listed for completeness) | The first real concrete-selector want filed by an API surface |
 
-Owner-scheduled (not evidence-gated, not this lane's): 0012's registry-access lookup spelling settles at its graduation critique (owner direction 2026-07-29). Owner-queued (the program's queue): currency-paper tier-2 flags 1–4 (0008×shift-fault ground; 0022/0053×hashable premise; 0047×Exception-derived printing; 0047×A7 scope).
+Scheduled (not evidence-gated, not this lane's): 0012's registry-access lookup spelling settles at its graduation critique (direction of 2026-07-29). Queued (the program's queue): currency-paper tier-2 flags 1–4 (0008×shift-fault ground; 0022/0053×hashable premise; 0047×Exception-derived printing; 0047×A7 scope).
 
 ## 4. README row updates needed (report only — the coordinator applies)
 
-- 0001 — append: "; §8's seven open questions ruled 2026-08-11 (delegated): split kept per the v0.232 facade precedent, 30s default, ordered header list, `ContentLength: long?` (amended from −1), span bodies closed by the landed v0.179 rule".
+- 0001 — append: "; §8's seven open questions ruled 2026-08-11: split kept per the v0.232 facade precedent, 30s default, ordered header list, `ContentLength: long?` (amended from −1), span bodies closed by the landed v0.179 rule".
 - 0011 — the row's "kill-on-dispose is the load-bearing owner question" is stale: replace with "kill-on-dispose ruled 2026-07-07, re-validated FINAL 2026-08-11 — no open questions". (Master-plan §4b's 0011 row likewise reads discharged; that paper is another lane's re-baseline, reported here only.)
-- 0014 — append: "; the two owner questions ruled 2026-08-11 (loud `InvalidOperationException` on unsupported platforms; save-and-restore disposition)".
+- 0014 — append: "; the two open questions ruled 2026-08-11 (loud `InvalidOperationException` on unsupported platforms; save-and-restore disposition)".
 - 0015 — append: "; `Period` setter declined for v1 (ruled 2026-08-11, evidence-gated)".
-- 0017 — append: "; both owner questions ruled 2026-08-11 (IOException error model confirmed; .NET name confirmed)".
+- 0017 — append: "; both open questions ruled 2026-08-11 (IOException error model confirmed; .NET name confirmed)".
 - 0019 — append: "; the three open questions ruled 2026-08-11 (write-only v1 kept, duplicate keys fault, `AsInt` strict); the §9.7/§9.8 dependency discharged".
-- 0021 — append: "; the five owner questions ruled 2026-08-11 (Fork A only; root-runs-the-loop; `Warn`)".
+- 0021 — append: "; the five open questions ruled 2026-08-11 (Fork A only; root-runs-the-loop; `Warn`)".
 - 0022 — append: "; (a)-promotion gate sharpened + §5.4 catch-generic dependency discharged 2026-08-11 (#1505 impl-only)".
 - 0031 — append: "; ruled 2026-08-11: `Unreachable` returns `owned` (no factory-announcement exemption), v0.243 folded".
 - 0005 — the row may note "D3 (Drain deferral) accepted 2026-08-11; the 2026-07-30 refresh discharged the staleness flag".

@@ -1,8 +1,8 @@
 # Future directions: a prioritized program of language changes — 2026-07-18
 
-**Status:** supporting record (owner-requested review; not a numbered proposal — individual items graduate to numbered proposals on owner acceptance)
+**Status:** supporting record (review; not a numbered proposal — individual items graduate to numbered proposals on acceptance)
 Written against: spec v0.197, stdlib/rationale/guides at the same revision
-Author: Claude (Fable 5), at the owner's request, synthesizing two reviews: a whole-language design critique and a discussion of what a language should be in a future where AI regenerates implementations cheaply and the durable human artifact is the contract the implementation is verified against.
+Author: Claude (Fable 5), synthesizing two reviews: a whole-language design critique and a discussion of what a language should be in a future where AI regenerates implementations cheaply and the durable human artifact is the contract the implementation is verified against.
 What this is: a prioritized list of language changes and additions I believe Bezel should make or seriously consider, each deepened with motivation, existing seeds in the language, a concrete sketch, the key open design questions, and staging. Nothing here is normative; every item that proceeds goes through `spec-change-process.md` as its own proposal with its own critique pass.
 Expansion (2026-07-18, same day): each P-item below has been expanded into a full numbered proposal — P1→0041, P2→0042, P3→0043, P4→0044, P5→0045, P6→0046, P7→0047, P8→0048, P9→0049, P10→0050, P11→0051, P12→0052, P13→0053, P14→0054 (tracking issues #2028–#2041). The numbered proposals are the deep, implementable versions; this document remains the program-level overview and rationale. Where a numbered proposal diverges from its sketch here, the divergence is recorded in that proposal and the proposal governs.
 
@@ -337,7 +337,7 @@ Size: S.
 
 ## 16. Deliberately not proposed (with reasons)
 
-- Syntax relitigations — `:=`/`+=` mixing, the value-first conditional, `when`'s triple duty. All are recorded, re-examined decisions (§3.3/#1373 explicitly). My disagreements are on record in the review conversation; reopening them now buys churn, not capability. The one honest window is a single pre-1.0 syntax-freeze review, if the owner ever wants one — not item-by-item erosion.
+- Syntax relitigations — `:=`/`+=` mixing, the value-first conditional, `when`'s triple duty. All are recorded, re-examined decisions (§3.3/#1373 explicitly). My disagreements are on record in the review conversation; reopening them now buys churn, not capability. The one honest window is a single pre-1.0 syntax-freeze review, if one is ever wanted — not item-by-item erosion.
 - Block expressions — rationale §5.13's decline stands. P1 (sum types shrink multi-statement arm pressure) and P10 (labeled break removes an extraction driver) relieve the two real pain sources without reopening it.
 - Reunifying the `Owning*` family — the doubled type surface is the model's largest visible cost, but the generic-modifier alternative was tried for twenty revisions and abandoned for recorded reasons (rationale §5.11/§5.3, v0.97). No new mechanism in hand — but note the watch item: P1's per-instantiation payload classification is a small, user-visible version of exactly the dispatch v0.97 lacked. Revisit after `choice` ships and its machinery is understood.
 - Macros, member-access reflection, attributes — the standing declines age well in the AI era: each would make program meaning context-dependent or runtime-discovered, which is precisely what cheap verification cannot afford, and the boilerplate they exist to eliminate is now the cheapest thing in the world to generate. The two narrow §18 carve-outs (`obsolete`, inlining hints) remain fine whenever wanted.
@@ -345,7 +345,7 @@ Size: S.
 
 ## 17. Relationship to the current roadmap
 
-Nothing here displaces R0 soundness catch-up or the stdlib waves (implementation-roadmap-2026-07). Sequencing reality: P8/P9/P10 are small spec trains that can ride any docs revision; P12 and P5 have near-term internal payoff (producer lanes; gate determinism) and can start as tooling work; P1–P3 are owner-gated design programs in the `spec-change-process.md` sense — each needs its own numbered proposal, critique pass, and ruling before a line of normative text changes. P6/P7 can begin as working papers in this folder immediately.
+Nothing here displaces R0 soundness catch-up or the stdlib waves (implementation-roadmap-2026-07). Sequencing reality: P8/P9/P10 are small spec trains that can ride any docs revision; P12 and P5 have near-term internal payoff (producer lanes; gate determinism) and can start as tooling work; P1–P3 are decision-gated design programs in the `spec-change-process.md` sense — each needs its own numbered proposal, critique pass, and ruling before a line of normative text changes. P6/P7 can begin as working papers in this folder immediately.
 
 ## 18. Closing
 

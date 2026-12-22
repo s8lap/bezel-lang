@@ -429,7 +429,7 @@ measure permanently.
 ## Status
 
 Research note — not a spec-affecting proposal. Authored 2026-08-19 from a
-read-only remote session at commit `088fb13`, at the repo owner's request,
+read-only remote session at commit `088fb13`,
 for pickup by the next local session. Suggested first actions: run the
 command block above, land Tier 0, then Tier 1 in the listed order; open
 issues for Tier 2 items as their blocking measurements arrive. Nothing in

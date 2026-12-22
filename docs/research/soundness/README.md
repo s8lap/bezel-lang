@@ -4,7 +4,7 @@
 and nothing in the specification, tests or compiler changed with it. Prototypes: `pinmap/` and
 `bzcore/` beside this file; `data/` holds the issue extract §2.5 counts from.*
 
-## 1. One page for the owner
+## 1. One page summary
 
 **The question.** When §28 / §30.5 change, how do we know the rules are still sound and that
 nothing already decided has quietly flipped?
@@ -232,7 +232,7 @@ the K id, so a reviewer reads the checker against §28.3.1 rule for rule.
 
 **Realistic order.** S0 (paper calculus) should be written as the specification of the Python
 model — same grammar, same judgement forms, one file per K principle — so S0 is checked
-against something that runs. Then, if the owner ratifies Lean 4 (Q1), S1 proves T1 and T2 on
+against something that runs. Then, if Lean 4 is ratified (Q1), S1 proves T1 and T2 on
 L1; T3ₓ (freeze necessity — the v0.180 program as a permanently re-checked lemma) is cheap and
 should come before T3 proper; T3 (domain isolation) needs the interleaving machine; T4
 (frames) is a second project. The trust-clause boundary (K4.3) is modelled as 0047 §4.1
@@ -256,7 +256,7 @@ behind a working model whose definitions it will reuse.
 
 ### 3.4 Property-based, metamorphic and mutation testing
 
-- Rule mutation of the model (3.2 use 1) answers the owner's "how much do the corpora pin"
+- Rule mutation of the model (3.2 use 1) answers the question "how much do the corpora pin"
   for the spec: each clause's row says how many programs change verdict and how many of those
   are unsound. Run it per ruling and keep the table in `docs/research/`.
 - Mutation of the compiler's checks answers it for the *implementation*: comment out one
@@ -324,7 +324,7 @@ behind a working model whose definitions it will reuse.
 
 **Stage 2 — the executable model (two to three trains, parallel to stage 1).**
 - Grow `bzcore` to 0047's full L1 under `formal/model-py/` (or `docs/research/` until the
-  owner decides placement): fields and the replacing `move`, temporaries, `throw`/`try` with
+  placement still to be decided): fields and the replacing `move`, temporaries, `throw`/`try` with
   edge parity, `using var`. Keep the clause-tagged docstrings; read the consume table from its
   JSON twin.
 - Ship the mutation table for every clause as a research record; re-run it in any train that
@@ -334,7 +334,7 @@ behind a working model whose definitions it will reuse.
 - Parse the fragment's rule-corpus cases into the calculus and judge them with the model.
 
 **Stage 3 — 0047, staged.**
-- S0 written as the model's specification; S1 (Lean, T1/T2) only after owner ratification of
+- S0 written as the model's specification; S1 (Lean, T1/T2) only after ratification of
   Q1 and once stage 2's bridge is green; T3ₓ before T3; T4 unscheduled.
 
 **Standing.** Each soundness train on the compiler runs one compiler-check mutation sweep and

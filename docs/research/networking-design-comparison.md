@@ -1,6 +1,6 @@
 # Networking design (0001/0002) — recorded pros and cons vs the field
 
-Companion to proposals 0001 (client) and 0002 (server). This records why this shape and not the others', with the costs stated as plainly as the benefits — the cons below are real, deliberate trades, not omissions. Written 2026-07-03 at owner request.
+Companion to proposals 0001 (client) and 0002 (server). This records why this shape and not the others', with the costs stated as plainly as the benefits — the cons below are real, deliberate trades, not omissions. Written 2026-07-03.
 
 ## The two structural bets
 

@@ -8,7 +8,7 @@ issues named below. Nothing in `docs/`, `tests/` or `src/` was touched by the la
 
 The pattern hunted: a program whose failure is certain on every execution that reaches the
 site (or that is certainly meaningless), which the language admits silently or only warns
-about, where the compiler already has — or nearly has — the analysis that sees it. The owner's
+about, where the compiler already has — or nearly has — the analysis that sees it. The
 reference finding (K5.3-b: alias use after an explicit `Dispose()`) is excluded here: its
 proposal lane (proposal 0205, pending in the v0.346 train) covers both the alias half and the
 same-variable half (its bzcore mutation table rows "0205 (b)"), so §28.2's dominating-kill
@@ -66,7 +66,7 @@ backstop is real there". Rule case `s28_7_0005` pins exactly this program as `ac
 
 **Compiler today.** Accepts with no diagnostic in both modes. Checked: exit 70
 `DisposedAccessException`. Unchecked: exit 0, prints an empty line — the silent wrong read
-the owner's K5.3-b finding exhibited with `a := new Widget("second")`.
+the K5.3-b finding exhibited with `a := new Widget("second")`.
 
 **Proposed rule.** Within one body, a store to an owned field path `P` (or an explicit
 `P.Dispose()` / `_ := P`) that is dominated by a local borrow `var b := P` and dominates a later
@@ -78,7 +78,7 @@ stay under the backstop.
 
 **Class.** Design change; it contradicts a recorded decision (K5.6; rationale §5.1's "fields
 are not frozen"; DECLINED rows 45/46/132 cite K5.6 with "Reopening bar: a body-local alias
-analysis for fields (none is contemplated)"). The reopening argument is the owner's own K5.3-b
+analysis for fields (none is contemplated)"). The reopening argument is the K5.3-b
 argument applied one clause over: no alias analysis is needed for the straight-line subset —
 the checker already resolves `var b := _w` to the field as the borrow's source
 (`Ownership.cpp`: "a field read is a borrow", `BorrowSource` population), the overwrite names
@@ -347,7 +347,7 @@ compiler-known borrowing-family member (`Add`/`Insert`/indexer-set, `OwningDicti
 key) — exactly the lint's predicate — is a compile error; user-declared `Add`s stay admitted
 under the signature-level trust the decline named.
 
-**Class.** Design change reopening rationale §5.28's ruled Q1 (owner-ruled 2026-08-04) and its
+**Class.** Design change reopening rationale §5.28's ruled Q1 (ruled 2026-08-04) and its
 v0.243 extension (proposal 0081). Reopening argument (new evidence against the stated reason):
 the stated reason was that rejection "cannot be scoped by signature"; the lint that was adopted
 instead is scoped — to the compiler-known collection members — and has run at that scope
@@ -363,8 +363,8 @@ that the spec's own archetype does not lower. Migration is the remedy the warnin
 first, or the owning family) — one line per site.
 
 **Risks / why not higher.** The fault is certain on any later read of the slot; a collection
-that is filled and never read does not fault (it is merely dead). The owner ruled this exact
-question once with reasons; the ranking reflects that reopening cost. Harm (silent wrong read
+that is filled and never read does not fault (it is merely dead). This exact
+question was ruled once with reasons; the ranking reflects that reopening cost. Harm (silent wrong read
 unchecked) is as high as #1.
 
 **Existing issues.** #3047 (open, proposal 0081's lints), #7141, #3393, #3873 (open:
@@ -394,8 +394,8 @@ use of `w`, with no intervening call on `c`, is a compile error.
 
 **Class.** Design change reopening a very recent retirement. The retirement's grounds were
 "moved no verdict" and "the backstop already faults" — an error moves the verdict, and "the
-backstop faults" is the very ground the owner now weighs the other way for K5.3-b. Still, this
-is the most contentious entry: proposal 0181 is six revisions old and the owner's 2026-10-13
+backstop faults" is the very ground now weighed the other way for K5.3-b. Still, this
+is the most contentious entry: proposal 0181 is six revisions old and the 2026-10-13
 criterion (usefulness vs. ease of workaround) was applied to it explicitly. Recommend folding
 it into #1's proposal as the collection leg rather than reopening 0181 alone.
 
@@ -443,7 +443,7 @@ the spec's own rule.
 | B7 | `p27a` | lint B retired v0.338 | still emitted | #6573 (open) — known |
 | B8 | `p01d` `var y := 5 / 0;` | §17.14 compile error | compiles, faults | #6961 (open) — known |
 
-Also observed, consistent with the owner's finding: every unchecked-mode use-after-dispose
+Also observed, consistent with the K5.3-b finding: every unchecked-mode use-after-dispose
 probe either segfaults (`p00`, `p09a`, `p28`, `p29`) or prints an empty line and exits 0
 (`p07`, `p10`, `p11`, `p27a`, `p27b`) — the silent wrong read.
 
@@ -465,7 +465,7 @@ being programs whose post-kill use is a second `Dispose()` or a non-member read)
   deterministic `InvalidOperationException` in every build mode (no UB), the predicate is
   deliberately "advance reachable from the call, not dominance" so the common conditional
   `if p(x) then xs.Remove(x); end;` is warned although it faults only on runs where the guard
-  holds, and the owner ruled KEEP-as-warning at v0.339 (#5936, DECLINED row 536) three
+  holds, and it was ruled KEEP-as-warning at v0.339 (#5936, DECLINED row 536) three
   revisions ago. Promoting only the unconditional subset would split one lint in two for a rare
   shape with the lowest harm on the table. Not an improvement.
 - Terminal accessor over a minting iterator (§29.11 #3047, `p11`). Not even implemented

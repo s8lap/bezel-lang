@@ -11,7 +11,7 @@ or `src/` was touched.*
 The mutation table in `bzcore/README.md` counted a program as "sound" when every run either
 finished with each object disposed exactly once or stopped with the deterministic checked-mode
 fault (`DisposedAccessException`). That is the spec's own definition of the K4.1 backstop,
-but it blurs the distinction the owner is asking about, so this note uses three grades:
+but it blurs the distinction at issue, so this note uses three grades:
 
 - (a) statically equally sound — no program that the relaxed rule admits can fail at run
   time in any way the current rule prevents;
@@ -173,7 +173,7 @@ every consume site rather than to a transfer subset: positions are not closed un
 composition and the rule had to compose with §28.7. Unfreezing overwrite alone re-opens that
 seam by one row, which is small but not free.
 
-**Recommendation: keep; record the relaxation as an option.** If the owner wants it, the
+**Recommendation: keep; record the relaxation as an option.** If it is wanted, the
 exact edit shape is:
 
 1. K5 clause 2 (§28.3.1): "drop-on-overwrite of a binding (row K3.11) is unfrozen under
@@ -286,7 +286,7 @@ the same soundness. There is no grade here because nothing is being weakened.
 omission of `move` at an `owned` argument when the binding has no later use on any path
 ("implicit move at last use"). It is grade (a) — the compiler already computes liveness for K5 —
 but it is the inference rationale §5.10 reason 2 declines, and the compiler's current diagnostic
-(`this call consumes w; write M(move w)`) is a one-token fix. If the owner wants to weigh it, the
+(`this call consumes w; write M(move w)`) is a one-token fix. If it is to be weighed, the
 evidence is a count of `move`-at-argument sites in the corpus that are last uses (most, probably)
 and a review of how many would become ambiguous after an unrelated edit.
 

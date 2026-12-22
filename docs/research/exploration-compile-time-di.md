@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | Status | Exploration — not a proposal; recorded so the shape is thought through before it is ever needed |
-| Origin | DECLINED.md D-0001 names compile-time generated wiring as the only acceptable future remedy if hand-written composition roots stop scaling; owner asked (2026-07-03) what that remedy would look like |
+| Origin | DECLINED.md D-0001 names compile-time generated wiring as the only acceptable future remedy if hand-written composition roots stop scaling; the question (2026-07-03) is what that remedy would look like |
 | Verdict up front | Feasible, and Bezel's ownership model makes it better-founded than Dagger — but the trigger condition has not occurred, and two of the three delivery mechanisms are blocked on deliberate language declines. Keep in mind; build nothing. |
 
 ## 1. What the problem will actually be (when it occurs)

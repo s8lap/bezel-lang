@@ -1,6 +1,6 @@
 # Subtraction review — 2026-08 (the first scheduled pass; due at v0.283)
 
-*Supporting record (not a numbered proposal). The first pass under [spec-change-process §10](../spec-change-process.md): one pass over the shipped surface whose only question is what is no longer earning its place, with every keep defended, not assumed (spec §2.8.5's "real programs hitting real walls" bar, inverted), producing a proposal or nothing — the pass mints no removal by itself. Run 2026-08-27 at v0.283; owner-directed. Output: [proposal 0121](../0121-subtraction-batch-2026-08.md) (under-review, the owner queue). Next pass due v0.303.*
+*Supporting record (not a numbered proposal). The first pass under [spec-change-process §10](../spec-change-process.md): one pass over the shipped surface whose only question is what is no longer earning its place, with every keep defended, not assumed (spec §2.8.5's "real programs hitting real walls" bar, inverted), producing a proposal or nothing — the pass mints no removal by itself. Run 2026-08-27 at v0.283. Output: [proposal 0121](../0121-subtraction-batch-2026-08.md) (under-review, awaiting a decision). Next pass due v0.303.*
 
 ## Method
 

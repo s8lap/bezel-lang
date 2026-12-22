@@ -127,7 +127,7 @@ Teaching `scripts/extract_doc_examples.py` to wrap fragments and signature listi
 `preamble.bzl` already wraps some cases) would take the executable spec from 137 to ~300+ cases
 checked every gate. That converts unknown-unknowns into a burn-down list, which is what R0 lacks.
 
-Better progress metric than open-issue count (which the owner has already ruled is not a metric):
+Better progress metric than open-issue count (already ruled not to be a metric):
 active conformance cases and defect-generator classes closed.
 
 ---

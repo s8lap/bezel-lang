@@ -2,7 +2,7 @@
 
 *November 2026. Compiler r40 (`bezelc-0.0.0-a30bb11d`, origin/main a30bb11df), checked disposal mode. Spec and stdlib v0.355. Evidence only: no proposals.*
 
-## One page for the owner
+## One page summary
 
 I wrote 40 small programs of the kind a services-and-tools developer writes, the way someone coming from C#, Kotlin, Rust or TypeScript would write them after reading `Bezel_For_Code_Generation.md` §§1–6. Then I compiled and ran each one, and fixed it until the output matched the task. Every draft is kept.
 

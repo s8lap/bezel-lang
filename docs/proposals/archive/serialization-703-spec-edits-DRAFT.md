@@ -195,7 +195,7 @@ NEW: "the graph-identity operations of the synthesis (language spec [§9.8] — 
   serialization-specific exception if borrowing back-edges via ctor-injection are covered by the ordinary
   rule. (Tie-in to #717: the §28.3 borrow-in-field wording is being corrected separately.)
 - Version: land with §5.22 + §5.19-closing-para as ONE revision. Number TBD (PLAN said v0.142; current
-  v0.140; owner-held 0.141 errata separate) — confirm with owner before the header bump + changelog.
+  v0.140; held 0.141 errata separate) — confirm before the header bump + changelog.
 
 ---
 
@@ -243,4 +243,4 @@ SPEC FULLY DONE & VERIFIED CLEAN (Bezel_Language_Spec.md, net -57 lines): §7.9 
 - [ ] §18:1273 "Serialization: complete … only remaining reason … self-contained" → update (self-contained retired; point to §5.22).
 - [ ] §1 glossary :280 "serialization-eligible | records and enums" → broaden (classes + Shared/Weak) [minor, optional].
 
-**Land:** changelog (rationale §19) + version bump v0.140 → v0.141 (3 doc headers; OWNER-CONFIRMED 2026-06-14: the migration is v0.141; the held errata batch stays SEPARATE and lands later as v0.142+) + mechanical validation (grep NO residual `serialized tree/graph/cyclic`/two-phase/self-contained outside changelog history; all anchors resolve) → commit (git add the 3 docs ONLY, NOT -A) → push → mark task #34 done.
+**Land:** changelog (rationale §19) + version bump v0.140 → v0.141 (3 doc headers; CONFIRMED 2026-06-14: the migration is v0.141; the held errata batch stays SEPARATE and lands later as v0.142+) + mechanical validation (grep NO residual `serialized tree/graph/cyclic`/two-phase/self-contained outside changelog history; all anchors resolve) → commit (git add the 3 docs ONLY, NOT -A) → push → mark task #34 done.
