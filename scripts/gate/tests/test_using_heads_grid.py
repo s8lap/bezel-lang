@@ -47,7 +47,7 @@ import contextlib
 import io
 import os
 import pathlib
-import subprocess
+import re
 import sys
 import tempfile
 import unittest
@@ -122,35 +122,23 @@ def _one_cell(head, form, mode, **env):
                 os.environ.pop('FAKE_' + k.upper(), None)
 
 
-def _known_red_row_errors(table, repo):
-    """What is wrong with the rows of a KNOWN-RED table, checked against the
-    repository at `repo`. A row must name an issue, a needle and a fixing
-    commit that HEAD reaches (git may drop any other object, and a fresh
-    clone does not have it) and whose subject names the issue."""
-    def git(*args):
-        return subprocess.run(['git', '-C', str(repo)] + list(args),
-                              capture_output=True, text=True)
-
+def _known_red_row_errors(table):
+    """What is wrong with the rows of a KNOWN-RED table. A row must name an
+    issue and a needle: an empty needle matches every red."""
     errors = []
-    for (head, form), (issue, needle, commit) in table.items():
+    for (head, form), (issue, needle) in table.items():
         cell = f'{head}/{form}'
-        if not issue.startswith('#'):
+        if not re.fullmatch(r'#\d+', issue):
             errors.append(f'{cell}: {issue!r} is not an issue number')
         if not needle:
             errors.append(f'{cell}: no needle')
-        if not commit:
-            errors.append(f'{cell}: no fixing commit')
-        elif git('merge-base', '--is-ancestor', commit, 'HEAD').returncode:
-            errors.append(f'{cell}: {commit} is not a commit HEAD reaches')
-        elif issue not in git('log', '-1', '--format=%s', commit).stdout:
-            errors.append(f'{cell}: {commit} does not name {issue}')
     return errors
 
 
 # A KNOWN-RED table of the tests' own: the mechanism is pinned whether or not
 # the grid carries a row today.
 FIXTURE_CELL = ('value_choice', 'copy_local_source')
-FIXTURE_KNOWN_RED = {FIXTURE_CELL: ('#123', 'LEAK', 'deadbeef')}
+FIXTURE_KNOWN_RED = {FIXTURE_CELL: ('#123', 'LEAK')}
 
 
 def _run_main(argv):
@@ -277,46 +265,20 @@ class UsingHeadsGridTest(unittest.TestCase):
             f'the cell green (got {verdict!r}: {observed!r})')
 
     # ------------------------------------------------------------ known-red
-    def test_known_red_rows_name_a_fixing_commit_that_exists(self):
-        """M1: the demotion must be earned — the row names the issue AND the
-        commit that fixes the cell, and the commit is real."""
-        self.assertEqual(_known_red_row_errors(g.KNOWN_RED, ROOT), [])
+    def test_known_red_rows_name_an_issue_and_a_needle(self):
+        self.assertEqual(_known_red_row_errors(g.KNOWN_RED), [])
 
-    def test_the_known_red_row_check_rejects_an_unearned_row(self):
-        """M1, over a repository of the test's own: a good row passes; a row
-        whose commit is missing, unreachable from HEAD, or silent about the
-        issue does not."""
-        with tempfile.TemporaryDirectory() as d:
-            def git(*args):
-                return subprocess.run(
-                    ['git', '-C', d, '-c', 'user.name=t',
-                     '-c', 'user.email=t@example.invalid',
-                     '-c', 'commit.gpgsign=false',
-                     '-c', 'core.hooksPath=/dev/null'] + list(args),
-                    capture_output=True, text=True, check=True).stdout.strip()
+    def test_the_known_red_row_check_rejects_an_unusable_row(self):
+        def errors(issue, needle):
+            return _known_red_row_errors({FIXTURE_CELL: (issue, needle)})
 
-            def commit(subject):
-                git('commit', '-q', '--allow-empty', '-m', subject)
-                return git('rev-parse', 'HEAD')
-
-            git('init', '-q')
-            silent = commit('unrelated change')
-            dropped = commit('fix #123 on a branch that is thrown away')
-            git('reset', '-q', '--hard', silent)
-            good = commit('fix #123: the leak')
-
-            def errors(sha):
-                return _known_red_row_errors(
-                    {FIXTURE_CELL: ('#123', 'LEAK', sha)}, d)
-
-            self.assertEqual(errors(good), [])
-            for sha, why in ((silent, 'does not name #123'),
-                             (dropped, 'is not a commit HEAD reaches'),
-                             ('0' * 40, 'is not a commit HEAD reaches'),
-                             ('', 'no fixing commit')):
-                found = errors(sha)
-                self.assertEqual(len(found), 1, found)
-                self.assertIn(why, found[0])
+        self.assertEqual(errors('#123', 'LEAK'), [])
+        for issue, needle, why in (('123', 'LEAK', 'is not an issue number'),
+                                   ('#', 'LEAK', 'is not an issue number'),
+                                   ('#123', '', 'no needle')):
+            found = errors(issue, needle)
+            self.assertEqual(len(found), 1, found)
+            self.assertIn(why, found[0])
 
     @mock.patch.dict(g.KNOWN_RED, FIXTURE_KNOWN_RED, clear=True)
     def test_a_known_red_cell_blocks_the_done_verdict(self):

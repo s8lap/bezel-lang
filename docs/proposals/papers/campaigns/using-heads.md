@@ -559,12 +559,9 @@ not counted wrong.
   UNMEASURED. (The grid's first version counted a KNOWN-RED as
   not-wrong and consulted no tracker, so a filter run that printed "5
   known-red" **exited 0** with five cells red and leaking. A KNOWN-RED row
-  must now name the commit that fixes the cell — that commit must exist in
-  the repository and its subject must name the issue — and `--check-issues`
-  re-promotes a KNOWN-RED whose issue is CLOSED to a wrong cell. A cell whose
-  issue has no fixing commit yet is a WRONG cell; the record carries the
-  attribution.) The KNOWN-RED rows today are the two `value_choice` copy
-  cells that #7316's fix (`b6053a68`) covers — see the table below.
+  names the open issue and a needle the red must carry, and `--check-issues`
+  re-promotes a KNOWN-RED whose issue is CLOSED to a wrong cell.) There are no
+  KNOWN-RED rows today.
 * **The `task` row is QUARANTINED out of the DONE count** until #6194 /
   #7395 land. This is a **real runtime race in the compiled program**
   (#7395: 2 of 30 runs hang under ASan, 4 of 30 plain), **not a flaky

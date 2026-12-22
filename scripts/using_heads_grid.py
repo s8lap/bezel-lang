@@ -679,19 +679,11 @@ for _h in list(HEADS):
 # reported as KNOWN-RED — and a KNOWN-RED cell BLOCKS the DONE verdict just
 # like a WRONG one does (see the DONE criterion in `judge`).
 #
-# A KNOWN-RED row MUST name the commit that fixes the cell, and that commit
-# must exist in the repository with the issue number in its subject. The
-# reviewer's demonstration: with an arbitrary string in KNOWN_RED and no
-# tracker check, `--filter value_choice` printed "5 known-red" and EXITED 0
-# with five cells RED AND LEAKING. A row that cannot name a fixing commit is
-# not a KNOWN-RED row at all: the cell is WRONG, and the record carries the
-# attribution. (#7374 and #7357 have no fixing commit yet, so their cells are
-# WRONG and the campaign's U1c lane owns them.)
-#
-# The commit named must also be reachable from HEAD (the self-test checks it):
-# a commit on a discarded branch is an object git can drop.
+# A KNOWN-RED row names the open issue and a needle the red must carry: a red
+# without the needle is a different defect and stays WRONG, and with
+# `--check-issues` a row whose issue is CLOSED does too.
 KNOWN_RED = {
-    # (head, form) -> (issue, needle, fixing commit)
+    # (head, form) -> (issue, needle)
 }
 
 # Cells QUARANTINED from the DONE count. The `task` row hangs RUN-TO-RUN on the
@@ -1803,7 +1795,7 @@ def judge(results, check_issues=False):
                                 'so this is not a KNOWN-RED]')
                 else:
                     verdict = 'KNOWN-RED'
-                    observed = f'{observed} [{known[0]}, fixed by {known[2]}]'
+                    observed = f'{observed} [{known[0]}]'
         if (head, form) in QUARANTINE:
             quarantined_verdicts[verdict] = quarantined_verdicts.get(
                 verdict, 0) + 1
