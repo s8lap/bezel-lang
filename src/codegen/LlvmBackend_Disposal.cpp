@@ -13178,9 +13178,10 @@ void Emitter::emitIterDisposeK8SpillSlot(llvm::Value* self,
         contBB, dispBB);
     builder_.SetInsertPoint(dispBB);
     // #10767 (§19.3 / §28.9 / §29.7, v0.361): a case binding's pin holds a
-    // runtime-managed reference, not an object (pinFnCaseArmBindings).
-    if (d.stringRelease || d.closureRelease)
-        refs_->emitRcRelease(obj, d.stringRelease);
+    // runtime-managed reference, not an object (pinFnCaseArmBindings). A pinned
+    // function value is the frame's to release (openFrameFunctions).
+    if (d.stringRelease)
+        refs_->emitStringRelease(obj);
     else
         emitDisposeAndReclaim(obj);
     builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), fptr);

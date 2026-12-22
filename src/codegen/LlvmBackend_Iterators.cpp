@@ -1757,6 +1757,9 @@ void Emitter::restoreFrameLocalIntoSlot(const StateMachineFrame& frame,
         builder_.CreateStructGEP(frame.structTy, self, fieldIdx);
     llvm::Value* val = builder_.CreateLoad(lty, fptr);
     llvm::AllocaInst* slot = entryAlloca(lty);
+    // The local's own value, where a replayed `finally` may assign it.
+    llvm::AllocaInst* own = slot;
+    unsigned ownField = fieldIdx;
     auto pbIt = frame.localPreBoxFields.find(node);
     if (lty == ptrTy() && pbIt != frame.localPreBoxFields.end()) {
         llvm::Type* origTy = frame.structTy->getElementType(pbIt->second);
@@ -1770,10 +1773,13 @@ void Emitter::restoreFrameLocalIntoSlot(const StateMachineFrame& frame,
         builder_.CreateStore(
             builder_.CreateSelect(isNull, pbSlot, val, "cl.storage"), slot);
         cellVars_[slot] = origTy;
+        own = pbSlot;
+        ownField = pbIt->second;
     } else {
         // A non-captured local's field IS the local's value; unchanged.
         builder_.CreateStore(val, slot);
     }
+    frameRefs_.addTeardownCopy(ownField, own);
     locals_[node] = slot;
 }
 
@@ -3242,6 +3248,7 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
         // the allocas and loads emitted here) varied with the allocation
         // history of the process (object reproducibility). Field indices are
         // unique per local (buildStateMachineFrame), so the order is total.
+        frameRefs_.beginTeardown();
         for (const auto& [node, fieldIdx] : localFieldsInFieldOrder(frame))
             restoreFrameLocalIntoSlot(frame, node, fieldIdx, self);
 
@@ -3470,10 +3477,17 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
             }
         };
 
-        // Give back what the frame holds for its own life: the function-typed
-        // parameters (#9543, rule P3), then the string captures. Owned-class
-        // parameters (disposeOwnedParams) are never of either type.
-        auto releaseFrameHolds = [&]() {
+        // The end of every teardown (#9543, rule 4): the function values and
+        // cells the frame owns (§28.9), the function-typed parameters it holds
+        // (rule P3), the string captures, then the frame. Owned-class parameters
+        // (disposeOwnedParams) are never of these types.
+        auto releaseFrame = [&]() {
+            frameRefs_.emitReleaseLocals(
+                builder_, *refs_,
+                runtime_.declare("bz_cell_release_closure",
+                                 llvm::Type::getVoidTy(llvm_), {ptrTy()}),
+                self,
+                {SPILL_PTR_FIELD, smSpillSlotField_});
             frameRefs_.emitReleaseParameterHolds(builder_, *refs_, self);
             // fix #7798 (§28.9 / §29.4, v0.350): drop THIS frame's +1 on each
             // string capture. The source and a GetEnumerator clone each hold their own
@@ -3493,6 +3507,10 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
                 refs_->emitStringRelease(
                     builder_.CreateLoad(ptrTy(), fptr, "its.str"));
             }
+            frameRefs_.emitFreeCells(builder_, freeFn, self);  // #10451, §27.5
+            emitFreeSpillArea(self);   // #747: free any spilled for-loop frame
+            reclaimFrame(self);         // #7962 §28.2: quarantine in checked mode
+            builder_.CreateRetVoid();
         };
 
         // §29 (#1120): dispose the outstanding yielded owned value stored in the
@@ -3658,11 +3676,7 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
             disposeYieldedVal();       // §29 (#1120): dispose outstanding yield val
             disposeOwnedParams();      // §29.8 (#945)
             disposeOwnedLocals();      // §29.7 (#2306): state-keyed plain-owned locals
-            releaseFrameHolds();       // §28.9: the frame's own parameter references
-            frameRefs_.emitFreeCells(builder_, freeFn, self);  // #10451, §27.5
-            emitFreeSpillArea(self);   // #747: free any spilled for-loop frame
-            reclaimFrame(self);         // #7962 §28.2: quarantine in checked mode
-            builder_.CreateRetVoid();
+            releaseFrame();
         } else {
             // Build a switch on the current state.  State == -1 (MoveNext
             // exhaustion) or 0 (never iterated): nothing suspended inside a
@@ -3685,6 +3699,11 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
             for (auto& kv : smIterCleanupAtState_) states.insert(kv.first);
             auto* sw = builder_.CreateSwitch(curState, doneBB,
                                              (unsigned)states.size());
+            // A replayed `finally` can raise (§29.7). The exception then leaves
+            // the teardown, after the frame has given back what it owns.
+            auto* faultBB =
+                llvm::BasicBlock::Create(llvm_, "dsp.fault", targetFn);
+            unwindTarget_ = faultBB;
 
             for (unsigned stateIdx : states) {
                 auto* chainBB = llvm::BasicBlock::Create(
@@ -3704,6 +3723,8 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
                 if (cit != smIterCleanupAtState_.end()) {
                     for (auto rit = cit->second.rbegin();
                          rit != cit->second.rend(); ++rit) {
+                        // A `finally` that always throws ends the chain.
+                        if (terminatorOrNull(builder_.GetInsertBlock())) break;
                         const IterCleanup& ac = *rit;
                         if (ac.kind == IterCleanup::Kind::Disposal) {
                             // fix #10036 (§8.6 / §28.9 / §29.7, v0.363): the
@@ -3790,16 +3811,13 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
                             // fix #9745 (§27.5 / §28.9 / §29.7, v0.360): the
                             // frame's reference in a captured local's
                             // pre-boxing slot (Disposal::smFrameRefInPreBox),
-                            // read from its frame field; both releases are
+                            // read from its frame field; the release is
                             // null-safe, and nulling keeps it idempotent.
                             llvm::Value* fptr = builder_.CreateStructGEP(
                                 stateStructTy, self, ac.frameField);
                             llvm::Value* held =
                                 builder_.CreateLoad(ptrTy(), fptr, "fref.held");
-                            if (ac.disposal.stringRelease)
-                                refs_->emitStringRelease(held);
-                            else
-                                refs_->emitClosureRelease(held);
+                            refs_->emitStringRelease(held);
                             builder_.CreateStore(
                                 llvm::ConstantPointerNull::get(ptrTy()), fptr);
                         } else if (ac.kind == IterCleanup::Kind::CellRelease) {
@@ -3815,13 +3833,9 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
                             llvm::Value* cell =
                                 builder_.CreateLoad(ptrTy(), fptr, "cell.held");
                             // fix #9848: a cell that owns its written `string`
-                            // content gives it back with the last drop; a
-                            // function local's cell (§28.9, v0.361) releases
-                            // the value it holds.
+                            // content gives it back with the last drop.
                             builder_.CreateCall(
-                                runtime_.declare(ac.disposal.closureRelease
-                                                     ? "bz_cell_release_closure"
-                                                     : ac.disposal.cellReleaseString
+                                runtime_.declare(ac.disposal.cellReleaseString
                                                      ? "bz_cell_release_string"
                                                      : "bz_cell_release",
                                                  llvm::Type::getVoidTy(llvm_),
@@ -3884,48 +3898,49 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
                             // pushes its Disposal onto this frame, and a
                             // bare `pop_back()` would silently drop it.
                             //
-                            // The other scope-end analysis tokens
-                            // (`unwindIneligibleFn_`,
-                            // `closureReleaseEligibleFn_`,
-                            // `borrowingArrayFreeEligibleFn_`) are likewise
-                            // not re-armed for `targetFn`, so any plain owned
-                            // local / closure-local / borrowing-collection
-                            // literal declared in a replayed `finally` is
-                            // NOT registered to this frame (their gates are
-                            // false) — but `registerUsingDisposal` is
-                            // unconditional and WOULD be on this frame if
-                            // such a local were present. Filter to ONLY the
-                            // string-release entries armStringLocalRefcount
-                            // pushed (this issue's scope); emit those. The
-                            // other / broader in-finally-body leak class is
-                            // filed separately and out of #2853's scope.
-                            std::vector<Disposal> stringReleases;
-                            stringReleases.reserve(disposeStack_.back().size());
+                            // The function values it declares are released
+                            // the same way (§28.9, #9543). The other scope-end
+                            // analysis tokens (`unwindIneligibleFn_`,
+                            // `borrowingArrayFreeEligibleFn_`) are not
+                            // re-armed for `targetFn`, so a plain owned local
+                            // or a borrowing-collection literal declared here
+                            // is not registered, but `registerUsingDisposal`
+                            // is unconditional: the filter keeps only the
+                            // counted references. The broader leak class of a
+                            // replayed `finally` body is outside #2853.
+                            std::vector<Disposal> rcReleases;
+                            rcReleases.reserve(disposeStack_.back().size());
                             for (const auto& d : disposeStack_.back()) {
-                                if (d.stringRelease) {
-                                    stringReleases.push_back(d);
+                                if (d.stringRelease || d.closureRelease) {
+                                    rcReleases.push_back(d);
                                 }
                             }
-                            if (!stringReleases.empty()) {
-                                emitDisposals(stringReleases);
+                            // A body that ends in a `throw` has released them.
+                            if (!rcReleases.empty() &&
+                                !terminatorOrNull(builder_.GetInsertBlock())) {
+                                emitDisposals(rcReleases);
                             }
                             disposeStack_.pop_back();
                             stringReleaseEligibleFn_ = savedStringReleaseEligibleFn;
                         }
                     }
                 }
-                builder_.CreateBr(doneBB);
+                if (!terminatorOrNull(builder_.GetInsertBlock()))
+                    builder_.CreateBr(doneBB);
             }
 
+            unwindTarget_ = nullptr;
             builder_.SetInsertPoint(doneBB);
             disposeYieldedVal();       // §29 (#1120): dispose outstanding yield val
             disposeOwnedParams();      // §29.8 (#945): after the finally chains
             disposeOwnedLocals();      // §29.7 (#2306): state-keyed plain-owned locals
-            releaseFrameHolds();       // §28.9: the frame's own parameter references
-            frameRefs_.emitFreeCells(builder_, freeFn, self);  // #10451, §27.5
-            emitFreeSpillArea(self);   // #747: free any spilled for-loop frame
-            reclaimFrame(self);         // #7962 §28.2: quarantine in checked mode
-            builder_.CreateRetVoid();
+            releaseFrame();
+            if (llvm::pred_empty(faultBB)) {
+                faultBB->eraseFromParent();
+            } else {
+                builder_.SetInsertPoint(faultBB);
+                releaseFrame();
+            }
         }
     };
 

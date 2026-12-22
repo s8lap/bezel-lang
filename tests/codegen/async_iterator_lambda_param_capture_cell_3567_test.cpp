@@ -30,33 +30,11 @@
 // preamble and rebuilding, everything else of the current tree in place: both
 // programs leak `800 byte(s) in 200 allocation(s)` — one 4-byte §27.5 capture
 // cell per enumeration, exactly the residue #3567's table predicts — and both
-// are clean with the block restored. Row 3 pins what abandonment still costs,
-// in the ASYNC venue, so the one remaining gap here stays visible and
-// measured.
+// are clean with the block restored. Row 3 is the abandoned enumeration.
 //
-// ── ⚠ ROW 2 IS A KNOWN-GAP PIN, NOT AN ASPIRATION. A consumer that `break`s
-// out of `await for` still leaks the §27.5 closure cell and its env block per
-// round. That is NOT this issue and NOT the async iterator's resume preamble:
-// it is the deliberate three-line filter in `LlvmBackend_Stmts.cpp`'s yield
-// handler
-//
-//     if (d.closureRelease || d.boxedCellFree ||
-//         d.boxedCellFreeDeferred || d.inlineOwnedArrayCell) continue;
-//
-// which keeps the §27.5 reclaims OUT of the §29.7 abandonment snapshot, and it
-// is issue 3541. The SYNC iterator twin of row 2's body leaks identically
-// (measured: the same 10400 B / 600 allocations before fix #10451), which is
-// what says the filter and not the async path is the cause. The sync venue's
-// copy of this pin is the `abandoned_leak_is_only_the_3541_residue` row of
-// tests/codegen/iter_lambda_captured_iter_format_local_unbox_3603_test.cpp;
-// this is the async one. If 3541 lands, row 2 goes LSan-clean and must be
-// rewritten as a clean row — a failure here is the intended signal, not a
-// regression.
-//
-// The THIRD §27.5 allocation (the CAPTURE CELL) used to be in that residue:
-// fix #10451 reclaims the frame's own reference to it when the abandoned
-// frame is disposed, so the pinned count is now TWO per round
-// (`in 400 allocation(s)`) instead of three.
+// ── ROW 3 (abandonment, §29.7) pinned a leak until #9543 step F2: the closure
+// cell and its env, two allocations per round (issue 3541). The frame now
+// releases the function values it owns when it is disposed (§28.9, v0.366).
 // per §27.5, §28.9, §29.7, §30.7 (issue #3567, issue 3541)
 
 #include <iostream>
@@ -151,21 +129,13 @@ BEZEL_TEST(async_iterator_lambda_param_capture_cell_3567,
         "acc=20300\n");
 }
 
-// ── Row 3, the KNOWN-GAP pin (issue 3541 — read the ⚠ note in the file
-// header before touching this). The consumer `break`s after one element, so
-// the iterator is abandoned mid-suspension and the yield handler's §29.7
-// snapshot deliberately carries none of the §27.5 reclaims. What
-// LeakSanitizer reports must be EXACTLY that residue — the closure cell and
-// its env block, one of each per abandoned round — and nothing else.
-//
-// The THIRD §27.5 allocation (the capture cell) used to be in that set:
-// fix #10451 reclaims the frame's own reference to it when the abandoned
-// frame is disposed (the iterator's Dispose, after every disposal the frame
-// owes). acc = sum over j of (j+1) = 20100.
+// ── Row 3. The consumer `break`s after one element, so the iterator is
+// abandoned while its closure and the capture cell are live. acc = sum over j
+// of (j+1) = 20100.
 // per §29.7, §27.5 (issue #3567, issue 3541)
 BEZEL_TEST(async_iterator_lambda_param_capture_cell_3567,
-           abandoned_async_iterator_leak_is_only_the_3541_residue_spec_29_7) {
-    JitResult r = runAotChecked(
+           abandoned_async_iterator_leaks_nothing_spec_29_7) {
+    BEZEL_EXPECT_EQ(checkedOut(
         std::string(kHdr) + kGen +
         "  public static async method Main(): Task<int> "
         "    var acc := 0; "
@@ -175,18 +145,6 @@ BEZEL_TEST(async_iterator_lambda_param_capture_cell_3567,
         "    Console.WriteLine(\"acc=\" + acc.ToString()); "
         "    return 0; "
         "  end Main; "
-        "end C;");
-    BEZEL_EXPECT_EQ(r.stdoutText, "acc=20100\n");
-    BEZEL_EXPECT_FALSE(r.ran);   // LeakSanitizer fired on the 3541 residue
-    std::string report;
-    for (const auto& d : r.diagnostics.diagnostics()) report += d.message;
-    // TWO §27.5 allocations per abandoned round over 200 rounds (the closure
-    // cell and its env). A crash (the over-release this arming could have
-    // become) lands in the same `ran == false` shape but names neither the
-    // value nor an allocation count, so it fails all three assertions rather
-    // than passing this one.
-    const bool onlyResidue =
-        report.find("in 400 allocation(s)") != std::string::npos;
-    if (!onlyResidue) dumpDiagnostics(r);
-    BEZEL_EXPECT_TRUE(onlyResidue);
+        "end C;"),
+        "acc=20100\n");
 }

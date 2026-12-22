@@ -8784,6 +8784,12 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
             // the enclosing scopes' — reverse establishment, matching the
             // exception edge. finallyStack_ is outermost-first (increasing
             // disposeDepthAtEntry) and parallel to finallyBodyStack_.
+            // The function values among them (§28.9) need no place in that order:
+            // the frame releases each one after the whole stack (#9543).
+            const std::vector<FrameReferences::Local> openFunctions =
+                openFrameFunctions();
+            for (const FrameReferences::Local& l : openFunctions)
+                frameRefs_.addLocal(l);
             {
                 std::vector<IterCleanup> actions;
                 std::size_t finIdx = 0;
@@ -8801,6 +8807,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                 for (std::size_t i = 0; i < disposeStack_.size(); ++i) {
                     flushFinallysBefore(i);  // finally@depth i precedes scope i
                     for (const Disposal& d : disposeStack_[i]) {
+                        if (d.closureRelease) continue;  // openFunctions
                         // fix #3604 (§29.7 / §28.3 / §29.2, v0.286): the
                         // `forInAutoDrop` flag on a `for var x in
                         // IOwningEnumerable<T>` loop element is the one
@@ -8827,142 +8834,6 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                         // exactly-once argument.
                         if (d.caughtException ||
                             (d.unwindOnly && !d.forInAutoDrop)) continue;
-                        // fix #3500 (§27.5 / §28.9 / §29.3, v0.283): the §27.5
-                        // CLOSURE-release and CAPTURE-CELL frees are deliberately
-                        // NOT enrolled in this abandonment snapshot.
-                        //
-                        // The snapshot's exclusivity argument is "Dispose stamps
-                        // the DISPOSED sentinel, an exhausted iterator parks at
-                        // -1" — which covers abandonment vs. exhaustion but NOT a
-                        // body that THROWS after a yield. On that edge this stack
-                        // runs in addition to whatever the throw path already
-                        // did, and that is not a hypothesis: on ef339fa, with
-                        // none of this issue's changes present,
-                        //
-                        //     using var r := new R(); yield return r.V;
-                        //     if v > 2 then throw …; end if;
-                        //
-                        // is a heap-use-after-free and the same shape over a
-                        // `string` local is a SEGV. That pre-existing double-run
-                        // is filed separately; what matters here is that arming a
-                        // FREE on it would convert this issue's LEAK into a
-                        // use-after-free — measured, on exactly that shape, with
-                        // an earlier revision of this commit that did not have
-                        // these three lines.
-                        //
-                        // So the new reclaims arm only where the dispose stack is
-                        // run exactly once — MoveNext's own scope exit, i.e. the
-                        // run-to-exhaustion path this issue's repro takes — and
-                        // an ABANDONED or THROWING enumeration keeps the
-                        // pre-existing leak. No pre-existing entry is removed:
-                        // before this commit a sync iterator body could not
-                        // register ANY of these kinds at all (their eligibility
-                        // tokens never named `moveNextFn`), so this filter is a
-                        // no-op for every program that compiled before it.
-                        //
-                        // THE LIST MUST MATCH `consumeLastLambdaCapturedCells`
-                        // EXACTLY, and `inlineOwnedArrayCell` is the one that is
-                        // easy to miss: it is pushed BESIDE the `boxedCellFree`
-                        // that frees the cell (both the pattern-binding and the
-                        // ordinary branch), and it disposes the owned ELEMENTS
-                        // THROUGH that same cell — so replaying it after the
-                        // throw edge already ran it is a use-after-free on the
-                        // very same allocation. A captured move-only
-                        // `[2 owned]Cell` in an iterator that throws after a
-                        // yield was `heap-use-after-free ... in
-                        // bz$iter$Gen$CloneDispose` with a three-kind version of
-                        // this filter, and is clean with the fourth.
-                        //
-                        // THE LIST IS COMPLETE, enumerated from the REGISTRATION
-                        // SITES rather than from the kind list. Exactly three
-                        // places register a Disposal under a token this commit
-                        // re-establishes: `lowerLocalDecl`'s closure arm
-                        // (`closureRelease`); `consumeLastLambdaCapturedCells`
-                        // (`boxedCellFree`, `boxedCellFreeDeferred`,
-                        // `inlineOwnedArrayCell` — `skipCellFreeOnUnwind` is a
-                        // modifier on those same entries, not a kind of its
-                        // own); and #793's for-var cell free (`boxedCellFree`,
-                        // and gated on `!smStateStruct_`, so unreachable in a
-                        // MoveNext at all). The neighbouring plain
-                        // `inlineOwnedArray` is deliberately NOT in the list: it
-                        // is gated on `moveOnlyArrayTransferredFn_`, a token
-                        // this commit does not touch, so it is as inert in an
-                        // iterator body after this change as it was before.
-                        //
-                        // ⚠ UPDATE — fix #3531 (§29.7 / §28.3, v0.283). The
-                        // THROW-EDGE DOUBLE-RUN described above IS NOW FIXED:
-                        // `propagateBB` (LlvmBackend_Disposal.cpp) marks a sync
-                        // iterator done (state = -1) when its body leaves
-                        // MoveNext by an exception, exactly as #623's
-                        // `finUnwindBB` already did for the `try`/`finally`
-                        // edge, so `Dispose` no longer replays this stack on
-                        // that edge at all. That removes THIS FILTER'S STATED
-                        // REASON, and issue 3541 tracks removing it.
-                        //
-                        // IT IS DELIBERATELY STILL HERE. Removing it also arms
-                        // these four frees on the ABANDONMENT path, and that
-                        // path is independently broken: a `using var` CAPTURED
-                        // BY A LAMBDA in a sync iterator, abandoned by `break`
-                        // with no throw anywhere in the program, is a
-                        // `heap-buffer-overflow` in `bz$iter$Gen$CloneDispose`
-                        // — measured identically on b43196a and on the #3531
-                        // tree, filed as issue 3539. Arming four more frees on
-                        // a path that already corrupts memory is the same
-                        // leak-to-use-after-free trade this filter exists to
-                        // avoid. 3539 first, then 3541.
-                        //
-                        // ⚠ UPDATE — fix #3603 / issue 3539 (§29.7 / §27.5,
-                        // v0.286). 3539 IS NOW REPAIRED: the `iterEnumDispose`
-                        // arm of `emitDisposals` reads its slot through
-                        // `boxedStorage`, and this Dispose's restore loop
-                        // registers a captured local's holder in `cellVars_`
-                        // so the same authority unboxes it. "3539 first, then
-                        // 3541" is therefore satisfied — AND 3541 IS STILL NOT
-                        // SAFE. Deleting these three lines on top of that
-                        // repair was MEASURED in this lane:
-                        //
-                        //   using var r := new R(7);
-                        //   var f: () -> int := lambda() => r.V;
-                        //   yield return f();        // consumer `break`s
-                        //
-                        // becomes `AddressSanitizer: SEGV on unknown address
-                        // 0x000000000000 ... in bz$iter$M.Src$Gen$CloneDispose`
-                        // — a NULL dereference, NOT the mis-typed-slot wild
-                        // jump 3539 was — on all three abandonment shapes
-                        // probed, while the full-drain and the
-                        // throw-after-yield shapes stayed clean. So a THIRD
-                        // defect sits behind this filter and 3541 needs its own
-                        // root-cause pass, not an unblocking.
-                        //
-                        // What the filter COSTS is now pinned rather than only
-                        // described: the `abandoned_leak_is_only_the_3541_residue`
-                        // row of tests/codegen/
-                        // iter_lambda_captured_iter_format_local_unbox_3603_test.cpp
-                        // asserts the abandonment residue is EXACTLY the three
-                        // §27.5 allocations per round (closure + env + cell),
-                        // so removing this filter cannot go unnoticed.
-                        // fix #3752 (§27.5 / §28.9, v0.286):
-                        // `capturedCellContentRelease` joins the list for the
-                        // reason the list exists — it is registered by
-                        // `lowerLambda` under `cellFreeEligibleFn_`, one of the
-                        // tokens this venue re-establishes, and it RELEASES A
-                        // VALUE THROUGH THE CELL. Replaying it on the
-                        // abandonment / Dispose edge after the scope exit
-                        // already ran it is an over-release of the same
-                        // reference — the same use-after-free trade
-                        // `inlineOwnedArrayCell` is in the list to avoid. The
-                        // residue is the pre-existing §27.5 leak, unchanged.
-                        // fix #4509 (§27.5 / §28.9, v0.306): `cellRelease`
-                        // joins the list for the same reason as its
-                        // neighbours — it drops a COUNTED reference held by
-                        // the declaring frame, and the scope exit already
-                        // dropped it. Replaying it on the abandonment /
-                        // Dispose edge would be a second drop of one
-                        // reference: an over-release, and with an env still
-                        // holding the cell, a use-after-free.
-                        // fix-forward #9061: `objectFnvalRelease` (a mint
-                        // pin / callee-cast reference) likewise drops a
-                        // counted reference the scope exit already dropped.
                         // fix #9745 (§27.5 / §28.9 / §29.7, v0.360): the
                         // frame's own reference in a captured local's
                         // pre-boxing slot. Nothing has released it while the
@@ -8988,11 +8859,9 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                         }
                         // fix #9822 (§27.5 / §28.9 / §29.7, v0.360): the
                         // frame's counted reference on a capture cell
-                        // (`cellRelease`, #4509) is the one entry of this
-                        // exclusion list the snapshot now replays, read from
-                        // the holder's FRAME FIELD like #9745's. The "second
-                        // drop of one reference" this list guards against
-                        // cannot happen: the scope-end release of THIS scope
+                        // (`cellRelease`, #4509) is read from the holder's
+                        // FRAME FIELD like #9745's. A second drop of one
+                        // reference cannot happen: the scope-end release of THIS scope
                         // has not run while the body is suspended inside it,
                         // a body that left MoveNext by an exception parks
                         // state -1 (#3531) so Dispose replays nothing, and
@@ -9040,31 +8909,16 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                             }
                             continue;
                         }
-                        // §28.9 / §29.7 (v0.361): the frame's reference on
-                        // a function local's capture cell is a counted cell
-                        // reference like the `cellRelease` above, and Dispose
-                        // drops it the same way. (A cell whose capture site
-                        // has not run yet is null there: the value still in
-                        // the local's slot is not given back on that path.)
-                        if (d.closureRelease && protoUniformFn()) {
-                            auto* alloca =
-                                llvm::dyn_cast_or_null<llvm::AllocaInst>(d.slot);
-                            if (alloca && protoFnCellSlots_.count(alloca)) {
-                                auto fit = smAllocaToField_.find(alloca);
-                                if (fit != smAllocaToField_.end()) {
-                                    IterCleanup act;
-                                    act.kind = IterCleanup::Kind::CellRelease;
-                                    act.disposal = d;
-                                    act.frameField = fit->second;
-                                    actions.push_back(act);
-                                }
-                                continue;
-                            }
-                        }
-                        if (d.closureRelease || d.boxedCellFree ||
-                            d.boxedCellFreeDeferred || d.inlineOwnedArrayCell ||
-                            d.capturedCellContentRelease ||
-                            d.objectFnvalRelease)
+                        // Not replayed. The frame frees these cells itself, after
+                        // the whole stack (#10451, FrameReferences).
+                        if (d.boxedCellFree || d.boxedCellFreeDeferred) continue;
+                        // Not replayed, and an abandoned enumeration leaks what
+                        // they release (#3541): the elements of an inline owned
+                        // array and the content of a captured local reach their
+                        // value through the capture cell (§27.5), and the
+                        // `Object` view of a function value has no frame field.
+                        if (d.inlineOwnedArrayCell ||
+                            d.capturedCellContentRelease || d.objectFnvalRelease)
                             continue;
                         if (d.iterEnumDispose) {
                             auto* alloca =
@@ -9187,7 +9041,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                         allocaSlot->getAllocatedType(), fptr);
                     builder_.CreateStore(savedVal, allocaSlot);
                 }
-                frameRefs_.emitTakeBack(builder_, smSelf_, openFrameFunctions());
+                frameRefs_.emitTakeBack(builder_, smSelf_, openFunctions);
             }
             return false;  // not terminated (we continue in next state BB)
         }

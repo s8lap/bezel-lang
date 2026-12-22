@@ -284,4 +284,319 @@ end Program;
 )", "42200\n");
 }
 
+// ---------------------------------------------------------------------------
+// Disposal of a suspended frame (§29.7).
+// ---------------------------------------------------------------------------
+
+// The consumer leaves after the first element (§29.7). Base: the closure and
+// its environment leaked, 14400 bytes in 400 allocations.
+BEZEL_TEST(frame_function_references_9543,
+           abandoned_enumeration_releases_a_function_local_spec_29_7) {
+    expectClean(R"(
+module P;
+import System;
+import System.Collections.Generic;
+import System.Threading.Tasks;
+public class Program
+  static method Gen(n: int): IEnumerable<int>
+    var f := lambda(x: int) => x + n;
+    yield return f(1);
+    yield return f(2);
+  end Gen;
+  static method Run(n: int): int
+    var t := 0;
+    for var v in Gen(n) do t := t + v; break; end for;
+    return t;
+  end Run;
+  public static method Main(): int
+    var sum := 0;
+    for var i in 0..<200 do sum := sum + Run(i); end for;
+    Console.WriteLine(sum);
+    return 0;
+  end Main;
+end Program;
+)", "20100\n");
+}
+
+// Abandoned in the second pass of a loop: the first pass released its own
+// local. Base: 16000 bytes in 400 allocations.
+BEZEL_TEST(frame_function_references_9543,
+           abandoned_in_a_later_loop_pass_releases_one_function_spec_28_9) {
+    expectClean(R"(
+module P;
+import System;
+import System.Collections.Generic;
+import System.Threading.Tasks;
+public class Program
+  static method Gen(n: int): IEnumerable<int>
+    for var i in 0..<3 do
+      var f := lambda(x: int) => x + i + n;
+      yield return f(1);
+      yield return f(2);
+    end;
+  end Gen;
+  static method Run(n: int): int
+    var t := 0;
+    var seen := 0;
+    for var v in Gen(n) do
+      t := t + v; seen := seen + 1;
+      if seen = 3 then break; end;
+    end for;
+    return t;
+  end Run;
+  public static method Main(): int
+    var sum := 0;
+    for var i in 0..<200 do sum := sum + Run(i); end for;
+    Console.WriteLine(sum);
+    return 0;
+  end Main;
+end Program;
+)", "60700\n");
+}
+
+// #9090 (b): the parameter hold, and a closure that captured the parameter.
+// Base: 31200 bytes in 1200 allocations.
+BEZEL_TEST(frame_function_references_9543,
+           abandoned_enumeration_releases_a_captured_parameter_spec_28_14) {
+    expectClean(R"(
+module P;
+import System;
+import System.Collections.Generic;
+import System.Threading.Tasks;
+public class Program
+  static method Mk(i: int): () -> int
+    return lambda() => i + 1;
+  end Mk;
+  static method Gen(p: () -> int): IEnumerable<int>
+    var r := lambda() => p() + 1;
+    yield return r();
+    yield return r();
+  end Gen;
+  static method Run(n: int): int
+    var t := 0;
+    for var v in Gen(Mk(n)) do t := t + v; break; end for;
+    return t;
+  end Run;
+  public static method Main(): int
+    var sum := 0;
+    for var i in 0..<200 do sum := sum + Run(i); end for;
+    Console.WriteLine(sum);
+    return 0;
+  end Main;
+end Program;
+)", "20300\n");
+}
+
+// The `finally` that the disposal runs calls the local directly and through
+// the closure that captured it; the frame lets go of both afterwards. Base:
+// 31200 bytes in 1200 allocations.
+BEZEL_TEST(frame_function_references_9543,
+           replayed_finally_calls_a_captured_function_local_spec_29_7) {
+    expectClean(R"(
+module P;
+import System;
+import System.Collections.Generic;
+import System.Threading.Tasks;
+public class Program
+  static method Mk(i: int): () -> int
+    return lambda() => i + 1;
+  end Mk;
+  public static Total: int := 0;
+  static method Gen(n: int): IEnumerable<int>
+    var f := Mk(n);
+    var g := lambda() => f() + 1;
+    try
+      yield return g();
+      yield return g();
+    finally
+      Total := Total + f() + g();
+    end;
+  end Gen;
+  static method Run(n: int): int
+    var t := 0;
+    for var v in Gen(n) do t := t + v; break; end for;
+    return t;
+  end Run;
+  public static method Main(): int
+    var sum := 0;
+    for var i in 0..<200 do sum := sum + Run(i); end for;
+    Console.WriteLine(sum); Console.WriteLine(Total);
+    return 0;
+  end Main;
+end Program;
+)", "20300\n40400\n");
+}
+
+// The replayed `finally` assigns the frame's local and declares its own.
+// Base: 30400 bytes in 1200 allocations.
+BEZEL_TEST(frame_function_references_9543,
+           replayed_finally_replaces_and_declares_functions_spec_29_7) {
+    expectClean(R"(
+module P;
+import System;
+import System.Collections.Generic;
+import System.Threading.Tasks;
+public class Program
+  static method Mk(i: int): () -> int
+    return lambda() => i + 1;
+  end Mk;
+  public static Total: int := 0;
+  static method Gen(n: int): IEnumerable<int>
+    var f := Mk(n);
+    try
+      yield return f();
+      yield return f();
+    finally
+      var g := Mk(n);
+      f := Mk(n + 1);
+      Total := Total + f() + g() + Mk(3)();
+    end;
+  end Gen;
+  static method Run(n: int): int
+    var t := 0;
+    for var v in Gen(n) do t := t + v; break; end for;
+    return t;
+  end Run;
+  public static method Main(): int
+    var sum := 0;
+    for var i in 0..<200 do sum := sum + Run(i); end for;
+    Console.WriteLine(sum); Console.WriteLine(Total);
+    return 0;
+  end Main;
+end Program;
+)", "20100\n41200\n");
+}
+
+// The replayed `finally` throws: the exception leaves the disposal after the
+// frame gave back what it owns. Base: 26400 bytes in 1000 allocations, the
+// frame itself included.
+BEZEL_TEST(frame_function_references_9543,
+           throwing_finally_still_releases_the_frame_spec_29_7) {
+    expectClean(R"(
+module P;
+import System;
+import System.Collections.Generic;
+import System.Threading.Tasks;
+public class Program
+  static method Mk(i: int): () -> int
+    return lambda() => i + 1;
+  end Mk;
+  public static Total: int := 0;
+  static method Gen(n: int): IEnumerable<int>
+    var f := Mk(n);
+    try
+      yield return f();
+      yield return f();
+    finally
+      Total := Total + 1;
+      if n >= 0 then throw new Exception("fin"); end;
+    end;
+  end Gen;
+  static method Once(n: int): int
+    var t := 0;
+    for var v in Gen(n) do t := t + v; break; end for;
+    return t;
+  end Once;
+  static method Run(n: int): int
+    var t := 0;
+    try
+      t := t + Once(n);
+    catch
+      x: Exception => t := t + 1000;
+    end try;
+    return t;
+  end Run;
+  public static method Main(): int
+    var sum := 0;
+    for var i in 0..<200 do sum := sum + Run(i); end for;
+    Console.WriteLine(sum); Console.WriteLine(Total);
+    return 0;
+  end Main;
+end Program;
+)", "200000\n200\n");
+}
+
+// The replayed `finally` cannot complete normally. Base: the compiler emitted
+// malformed IR (code after the `throw`).
+BEZEL_TEST(frame_function_references_9543,
+           finally_that_always_throws_can_be_replayed_spec_29_7) {
+    expectClean(R"(
+module P;
+import System;
+import System.Collections.Generic;
+import System.Threading.Tasks;
+public class Program
+  static method Mk(i: int): () -> int
+    return lambda() => i + 1;
+  end Mk;
+  public static Total: int := 0;
+  static method Gen(n: int): IEnumerable<int>
+    var f := Mk(n);
+    try
+      yield return f();
+      yield return f();
+    finally
+      Total := Total + 1;
+      var h := Mk(n);
+      throw new Exception("fin" + h().ToString());
+    end;
+  end Gen;
+  static method Once(n: int): int
+    var t := 0;
+    for var v in Gen(n) do t := t + v; break; end for;
+    return t;
+  end Once;
+  static method Run(n: int): int
+    var t := 0;
+    try
+      t := t + Once(n);
+    catch
+      x: Exception => t := t + 1000;
+    end try;
+    return t;
+  end Run;
+  public static method Main(): int
+    var sum := 0;
+    for var i in 0..<200 do sum := sum + Run(i); end for;
+    Console.WriteLine(sum); Console.WriteLine(Total);
+    return 0;
+  end Main;
+end Program;
+)", "200000\n200\n");
+}
+
+// The async iterator, with a captured local written after the capture. Base:
+// 32800 bytes in 1200 allocations.
+BEZEL_TEST(frame_function_references_9543,
+           abandoned_async_enumeration_releases_a_written_capture_spec_30_7) {
+    expectClean(R"(
+module P;
+import System;
+import System.Collections.Generic;
+import System.Threading.Tasks;
+public class Program
+  static method Mk(i: int): () -> int
+    return lambda() => i + 1;
+  end Mk;
+  static async method Gen(n: int): IAsyncEnumerable<int>
+    var f := Mk(n);
+    var g := lambda() => do f := Mk(n + 1); return f(); end;
+    yield return g();
+    yield return g();
+  end Gen;
+  static async method Run(n: int): Task<int>
+    var t := 0;
+    await for var v in Gen(n) do t := t + v; break; end for;
+    return t;
+  end Run;
+  public static async method Main(): Task<int>
+    var sum := 0;
+    for var i in 0..<200 do sum := sum + await Run(i); end for;
+    Console.WriteLine(sum);
+    return 0;
+  end Main;
+end Program;
+)", "20300\n");
+}
+
 }  // namespace

@@ -62,25 +62,12 @@
 //   * The FULL-DRAIN rows must be completely clean. Pre-fix they CRASH (the
 //     drain edge is MoveNext's own scope exit, where the wild jump fires), so
 //     they are the SEGV half's fail-without.
-//   * The ABANDONED rows cannot be clean while #3541's filter stands: an
-//     abandoned enumeration still leaks the §27.5 closure (40 B) and its env
-//     (16 B). Asserting "clean" would be a lie; asserting
-//     nothing would be vacuous, and MEASURED so — an earlier revision of this
-//     file ran them under `runAotCheckedLenient` (LSan off) and three of them
-//     PASSED on the pre-fix compiler, because the pre-fix behaviour of an
-//     abandoned enumeration is a SILENT LEAK (#3468's exclusion dropped the
-//     disposal entirely) and LeakSanitizer is the only oracle that can see it.
-//     So each abandoned row pins the residue EXACTLY: `in 400 allocation(s)`,
-//     two per round (the closure and its env). The §27.5 CELL (8 B) used to be
-//     a THIRD allocation in that set: fix #10451 reclaims the frame's own
-//     reference to it when the abandoned frame is disposed (the iterator's
-//     Dispose, after every disposal the frame owes). Pre-#10451 it is THREE
-//     per round; before this fix it was FOUR per round — the iterator-format
-//     wrapper the §29.7 disposal owes is in the set — so each row is a real
-//     fail-without for the LEAK half too.
-//     ⚠ If #3541 lands, these programs go LSan-CLEAN and every abandoned row
-//     fails on `EXPECT_FALSE(r.ran)`. That is intended: retire the residue
-//     assertion and assert cleanliness instead.
+//   * The ABANDONED rows must be completely clean too. The pre-fix behaviour
+//     of an abandoned enumeration was a SILENT LEAK (#3468's exclusion dropped
+//     the disposal entirely), which only LeakSanitizer sees. Until #9543 step
+//     F2 these rows pinned a residue instead, the §27.5 closure and its env of
+//     each round (#3541): the frame now releases the function values it owns
+//     when it is disposed (§28.9, v0.366).
 //   * WHAT EACH ORACLE ACTUALLY COVERS — stated precisely, because it is easy
 //     to overclaim here. The printed sum is computed inside MoveNext, BEFORE
 //     any Dispose runs, so it cannot witness a wrong Dispose-side unbox. What
@@ -89,8 +76,7 @@
 //     read there changes the number rather than merely crashing. The
 //     Dispose-side half is covered by the other three oracles instead —
 //     generated-code ASan (the wild jump / heap-buffer-overflow faults at the
-//     access), the EXACT residue count (`in 400 allocation(s)`: a dropped or
-//     mis-aimed §29.7 disposal moves it, in either direction), and, in
+//     access), LeakSanitizer (a dropped §29.7 disposal leaks), and, in
 //     #3539's own repro, `Cell.n` — bumped by the constructor and dropped by
 //     the destructor, so its printed `0` is a dispose-exactly-once statement
 //     about the abandonment Dispose itself over all 200 rounds.
@@ -340,29 +326,6 @@ void expectRanCleanly(const JitResult& r, const char* expectOut) {
     expectStdoutExactly(r, expectOut);
 }
 
-// The abandoned-path oracle: the program computes the right answer, and what
-// LeakSanitizer reports is EXACTLY #3541's residue and nothing of this issue's
-// — see the ORACLE note in the file header for why this is an assertion and
-// not a `Lenient` shrug. A pre-fix CRASH (the wild jump, or #3539's
-// heap-buffer-overflow) also lands in this shape, with a report that names
-// neither the value nor an allocation count, so it fails all three ways.
-void expectValueAndOnlyThe3541Residue(const JitResult& r,
-                                      const char* expectOut,
-                                      const char* expectAllocs) {
-    expectStdoutExactly(r, expectOut);
-    BEZEL_EXPECT_FALSE(r.ran);   // LeakSanitizer fired on the #3541 residue
-    std::string report;
-    for (const auto& d : r.diagnostics.diagnostics()) report += d.message;
-    const bool onlyResidue = report.find(expectAllocs) != std::string::npos;
-    if (!onlyResidue) dumpDiagnostics(r);
-    BEZEL_EXPECT_TRUE(onlyResidue);
-}
-
-// Two §27.5 allocations per abandoned round over 200 rounds (the closure and
-// its env). fix #10451 took the capture CELL out of the set: the abandoned
-// frame's Dispose now reclaims the frame's own reference to it.
-const char* kResidue3541 = "in 400 allocation(s)";
-
 }  // namespace
 
 // ── #3603: `var seq: IEnumerable<T>` captured by a lambda ────────────────────
@@ -373,7 +336,7 @@ BEZEL_TEST(iter_lambda_captured_iter_format_local_unbox_3603,
            var_seq_captured_by_lambda_abandoned_29_7) {
     JitResult r = runAotChecked(program(/*useUsingSeq=*/false,
                                         /*abandon=*/true));
-    expectValueAndOnlyThe3541Residue(r, kAbandonedOut, kResidue3541);
+    expectRanCleanly(r, kAbandonedOut);
 }
 
 BEZEL_TEST(iter_lambda_captured_iter_format_local_unbox_3603,
@@ -391,7 +354,7 @@ BEZEL_TEST(iter_lambda_captured_iter_format_local_unbox_3603,
            using_var_seq_captured_by_lambda_abandoned_29_7) {
     JitResult r = runAotChecked(program(/*useUsingSeq=*/true,
                                         /*abandon=*/true));
-    expectValueAndOnlyThe3541Residue(r, kAbandonedOut, kResidue3541);
+    expectRanCleanly(r, kAbandonedOut);
 }
 
 BEZEL_TEST(iter_lambda_captured_iter_format_local_unbox_3603,
@@ -405,7 +368,7 @@ BEZEL_TEST(iter_lambda_captured_iter_format_local_unbox_3603,
 BEZEL_TEST(iter_lambda_captured_iter_format_local_unbox_3603,
            using_var_class_local_captured_by_lambda_abandoned_3539) {
     JitResult r = runAotChecked(usingVarCaptureProgram(/*abandon=*/true));
-    expectValueAndOnlyThe3541Residue(r, kCaptureAbandonedOut, kResidue3541);
+    expectRanCleanly(r, kCaptureAbandonedOut);
 }
 
 BEZEL_TEST(iter_lambda_captured_iter_format_local_unbox_3603,
@@ -420,7 +383,7 @@ BEZEL_TEST(iter_lambda_captured_iter_format_local_unbox_3603,
 BEZEL_TEST(iter_lambda_captured_iter_format_local_unbox_3603,
            async_var_seq_captured_by_lambda_abandoned_29_7) {
     JitResult r = runAotChecked(asyncProgram(/*abandon=*/true));
-    expectValueAndOnlyThe3541Residue(r, kAbandonedOut, kResidue3541);
+    expectRanCleanly(r, kAbandonedOut);
 }
 
 BEZEL_TEST(iter_lambda_captured_iter_format_local_unbox_3603,
@@ -430,37 +393,14 @@ BEZEL_TEST(iter_lambda_captured_iter_format_local_unbox_3603,
 }
 
 // ── issue 3539's own repro, with its dispose-exactly-once oracle ───────────
-// LeakSanitizer is ON here, like every other row: the residue is pinned rather
-// than tolerated (14400 B in the same 400 allocations — a 64 B direct leak and
-// an 8 B indirect one per round; the `Cell` is in the set here and the
-// iterator-format wrapper is not, because this shape has no iterator-format
-// local at all). On top of that, `Cell.n == 0` is a dispose-exactly-once
-// oracle in its own right: it would print 200 if the disposal were dropped,
-// and the program would have crashed if the disposal had run over the cell.
+// `Cell.n == 0` is a dispose-exactly-once oracle beside LeakSanitizer: it
+// would print 200 if the disposal were dropped, and the program would have
+// crashed if the disposal had run over the cell.
 BEZEL_TEST(iter_lambda_captured_iter_format_local_unbox_3603,
            issue_3539_repro_disposes_captured_using_var_exactly_once_27_5) {
     JitResult r = runAotChecked(kIssue3539Repro);
     // "1400" = 200 rounds x the single yielded 7; "0" = every Cell destructed,
     // i.e. the captured `using var` was disposed exactly once on every one of
     // the 200 abandoned rounds. Pre-fix: heap-buffer-overflow in CloneDispose.
-    expectValueAndOnlyThe3541Residue(r, "1400\n0\n", kResidue3541);
+    expectRanCleanly(r, "1400\n0\n");
 }
-
-// ── the #3541 residue, stated once for the reader ───────────────────────────
-// #3500's filter in LlvmBackend_Stmts.cpp deliberately keeps `closureRelease`,
-// `boxedCellFree`, `boxedCellFreeDeferred` and `inlineOwnedArrayCell` OUT of
-// the §29.7 abandonment snapshot, so an abandoned iterator holding a lambda
-// leaks the closure (40 B) and its env (16 B) per round. The §27.5 CELL (8 B)
-// used to be a THIRD allocation in that set; fix #10451 takes it out, by
-// reclaiming the frame's own reference to the cell when the abandoned frame is
-// disposed — the iterator's Dispose, running AFTER every disposal the frame
-// owes (the captured value inside the cell is disposed through the cell, so the
-// cell must not be freed before that). Removing that filter ON TOP OF this fix
-// was MEASURED in the lane that wrote this file and is still an ASan SEGV in
-// `CloneDispose` (a NULL dereference, a third and distinct defect), so #3541 is
-// NOT unblocked by #3539's repair and the filter stays. Every abandoned row
-// above pins that residue at `in 400 allocation(s)`; before #10451 it was 600
-// (three per round), and before this fix it was 800, because the
-// iterator-format wrapper the §29.7 disposal owes was in the set too — 96
-// B/round, which is #3603's own "38400 B in 1600 allocations over 400
-// abandonments" scaled.

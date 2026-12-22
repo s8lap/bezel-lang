@@ -5165,6 +5165,7 @@ void Emitter::emitAsyncIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn
         // the allocas and loads emitted here) varied with the allocation
         // history of the process (object reproducibility). Field indices are
         // unique per local (buildStateMachineFrame), so the order is total.
+        frameRefs_.beginTeardown();
         for (const auto& [node, fieldIdx] : localFieldsInFieldOrder(frame))
             restoreFrameLocalIntoSlot(frame, node, fieldIdx, self);
 
@@ -5177,6 +5178,43 @@ void Emitter::emitAsyncIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn
             "dsp.curstate");
 
         auto* freeFn2 = runtime_.declare("free", llvm::Type::getVoidTy(llvm_), {ptrTy()});
+
+        // The end of every teardown (#9543, rule 4): the function values and
+        // cells the frame owns (§28.9), the function-typed parameters it holds
+        // (#2609: the source and each clone took their own), the string
+        // captures, then the frame.
+        auto releaseFrame = [&]() {
+            frameRefs_.emitReleaseLocals(
+                builder_, *refs_,
+                runtime_.declare("bz_cell_release_closure",
+                                 llvm::Type::getVoidTy(llvm_), {ptrTy()}),
+                self, {SPILL_PTR_FIELD, smSpillSlotField_});
+            frameRefs_.emitReleaseParameterHolds(builder_, *refs_, self);
+            // fix #7798 (§28.9 / §29.4 / §30.7, v0.350): drop THIS frame's +1
+            // on each string capture, paired 1:1 with the
+            // two retains (construction entry, GetAsyncEnumerator clone).
+            for (std::size_t i = frame.captures.size(); i-- > 0;) {
+                if (!isIteratorFrameStringPinCapture(
+                        ms, frame.captures[i].first,
+                        frame.captures[i].second))
+                    continue;
+                unsigned fieldIdx = frame.captureStart + (unsigned)i;
+                llvm::Value* fptr =
+                    builder_.CreateStructGEP(stateStructTy, self, fieldIdx);
+                refs_->emitStringRelease(
+                    builder_.CreateLoad(ptrTy(), fptr, "aits.str"));
+            }
+            // The capture cells of an ABANDONED enumeration (#10451, §27.5),
+            // after every disposal the frame owes.
+            frameRefs_.emitFreeCells(builder_, freeFn2, self);
+            // Free the spill area first (null-safe: free(null) is a no-op).
+            llvm::Value* spillField2 =
+                builder_.CreateStructGEP(stateStructTy, self, SPILL_PTR_FIELD);
+            llvm::Value* spillPtr2 = builder_.CreateLoad(ptrTy(), spillField2);
+            builder_.CreateCall(freeFn2, {spillPtr2});
+            builder_.CreateCall(freeFn2, {self});
+            builder_.CreateRetVoid();
+        };
 
         auto emitFreeAndReturn = [&]() {
             // §29.1 v0.236 / #2591: the async sibling of the sync iterator's
@@ -5395,33 +5433,7 @@ void Emitter::emitAsyncIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn
                     builder_.SetInsertPoint(lcontBB);
                 }
             }
-            // The function-typed parameters this frame holds (#2609, §28.9):
-            // the source and each clone took their own.
-            frameRefs_.emitReleaseParameterHolds(builder_, *refs_, self);
-            // fix #7798 (§28.9 / §29.4 / §30.7, v0.350): drop THIS frame's +1
-            // on each string capture, paired 1:1 with the
-            // two retains (construction entry, GetAsyncEnumerator clone).
-            for (std::size_t i = frame.captures.size(); i-- > 0;) {
-                if (!isIteratorFrameStringPinCapture(
-                        ms, frame.captures[i].first,
-                        frame.captures[i].second))
-                    continue;
-                unsigned fieldIdx = frame.captureStart + (unsigned)i;
-                llvm::Value* fptr =
-                    builder_.CreateStructGEP(stateStructTy, self, fieldIdx);
-                refs_->emitStringRelease(
-                    builder_.CreateLoad(ptrTy(), fptr, "aits.str"));
-            }
-            // The capture cells of an ABANDONED enumeration (#10451, §27.5),
-            // after every disposal the frame owes.
-            frameRefs_.emitFreeCells(builder_, freeFn2, self);
-            // Free the spill area first (null-safe: free(null) is a no-op).
-            llvm::Value* spillField2 =
-                builder_.CreateStructGEP(stateStructTy, self, SPILL_PTR_FIELD);
-            llvm::Value* spillPtr2 = builder_.CreateLoad(ptrTy(), spillField2);
-            builder_.CreateCall(freeFn2, {spillPtr2});
-            builder_.CreateCall(freeFn2, {self});
-            builder_.CreateRetVoid();
+            releaseFrame();
         };
 
         // fix #1598 / §29.7/§28.10 (v0.182): the async iterator Dispose now
@@ -5462,6 +5474,11 @@ void Emitter::emitAsyncIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn
             for (auto& kv : smIterCleanupAtState_) states.insert(kv.first);
             auto* sw = builder_.CreateSwitch(curState, doneBB,
                                              (unsigned)states.size());
+            // A replayed `finally` can raise (§29.7). The exception then leaves
+            // the teardown, after the frame has given back what it owns.
+            auto* faultBB =
+                llvm::BasicBlock::Create(llvm_, "dsp.fault", disposeFn);
+            unwindTarget_ = faultBB;
 
             for (unsigned stateIdx : states) {
                 auto* chainBB = llvm::BasicBlock::Create(
@@ -5475,6 +5492,8 @@ void Emitter::emitAsyncIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn
                 if (cit != smIterCleanupAtState_.end()) {
                     for (auto rit = cit->second.rbegin();
                          rit != cit->second.rend(); ++rit) {
+                        // A `finally` that always throws ends the chain.
+                        if (terminatorOrNull(builder_.GetInsertBlock())) break;
                         const IterCleanup& ac = *rit;
                         if (ac.kind == IterCleanup::Kind::Disposal) {
                             // fix #10036 (§8.6 / §28.9 / §29.7, v0.363): the
@@ -5554,16 +5573,13 @@ void Emitter::emitAsyncIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn
                             // fix #9745 (§27.5 / §28.9 / §29.7, v0.360): the
                             // frame's reference in a captured local's
                             // pre-boxing slot (Disposal::smFrameRefInPreBox),
-                            // read from its frame field; both releases are
+                            // read from its frame field; the release is
                             // null-safe, and nulling keeps it idempotent.
                             llvm::Value* fptr = builder_.CreateStructGEP(
                                 stateStructTy, self, ac.frameField);
                             llvm::Value* held =
                                 builder_.CreateLoad(ptrTy(), fptr, "fref.held");
-                            if (ac.disposal.stringRelease)
-                                refs_->emitStringRelease(held);
-                            else
-                                refs_->emitClosureRelease(held);
+                            refs_->emitStringRelease(held);
                             builder_.CreateStore(
                                 llvm::ConstantPointerNull::get(ptrTy()), fptr);
                         } else if (ac.kind == IterCleanup::Kind::CellRelease) {
@@ -5579,13 +5595,9 @@ void Emitter::emitAsyncIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn
                             llvm::Value* cell =
                                 builder_.CreateLoad(ptrTy(), fptr, "cell.held");
                             // fix #9848: a cell that owns its written `string`
-                            // content gives it back with the last drop; a
-                            // function local's cell (§28.9, v0.361) releases
-                            // the value it holds.
+                            // content gives it back with the last drop.
                             builder_.CreateCall(
-                                runtime_.declare(ac.disposal.closureRelease
-                                                     ? "bz_cell_release_closure"
-                                                     : ac.disposal.cellReleaseString
+                                runtime_.declare(ac.disposal.cellReleaseString
                                                      ? "bz_cell_release_string"
                                                      : "bz_cell_release",
                                                  llvm::Type::getVoidTy(llvm_),
@@ -5615,26 +5627,36 @@ void Emitter::emitAsyncIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn
                             stringReleaseEligibleFn_ = disposeFn;
                             disposeStack_.emplace_back();
                             lowerBody(*ac.finallyBody);
-                            std::vector<Disposal> stringReleases;
-                            stringReleases.reserve(disposeStack_.back().size());
+                            std::vector<Disposal> rcReleases;
+                            rcReleases.reserve(disposeStack_.back().size());
                             for (const auto& d : disposeStack_.back()) {
-                                if (d.stringRelease) {
-                                    stringReleases.push_back(d);
+                                if (d.stringRelease || d.closureRelease) {
+                                    rcReleases.push_back(d);
                                 }
                             }
-                            if (!stringReleases.empty()) {
-                                emitDisposals(stringReleases);
+                            // A body that ends in a `throw` has released them.
+                            if (!rcReleases.empty() &&
+                                !terminatorOrNull(builder_.GetInsertBlock())) {
+                                emitDisposals(rcReleases);
                             }
                             disposeStack_.pop_back();
                             stringReleaseEligibleFn_ = savedStringReleaseEligibleFn;
                         }
                     }
                 }
-                builder_.CreateBr(doneBB);
+                if (!terminatorOrNull(builder_.GetInsertBlock()))
+                    builder_.CreateBr(doneBB);
             }
 
+            unwindTarget_ = nullptr;
             builder_.SetInsertPoint(doneBB);
             emitFreeAndReturn();
+            if (llvm::pred_empty(faultBB)) {
+                faultBB->eraseFromParent();
+            } else {
+                builder_.SetInsertPoint(faultBB);
+                releaseFrame();
+            }
         }
 
         smIterCleanupAtState_.clear();     // fix #1567 §29.7/§28.10 (v0.182)

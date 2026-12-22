@@ -46,33 +46,11 @@
 // MoveNext resume runs once per advance, so a scope's disposals run on the
 // advance that leaves the scope — one bind, one release.
 //
-// ⚠ ABANDONMENT IS **NOT** COVERED, AND THAT IS DELIBERATE — it is the half of
-// this commit that took longest to get right, and it is worth stating because
-// the obvious version of this fix is wrong in the worst direction. The yield
-// handler snapshots every live Disposal that is neither `caughtException` nor
-// `unwindOnly` and whose slot is in `locals_` into `smIterCleanupAtState_`, and
-// `Dispose` runs that stack in reverse. Both newly-registrable kinds qualify on
-// their face — a `closureRelease` is keyed to the closure local's own slot, and
-// a `boxedCellFree` to the cell HOLDER, which `lowerLambda` rebinds into
-// `locals_[decl]` — and an earlier revision of this commit let them in. The
-// snapshot's exclusivity argument ("`Dispose` stamps the DISPOSED sentinel while
-// an exhausted iterator parks at -1") covers abandonment against exhaustion but
-// says NOTHING about a body that THROWS after a yield, where that stack runs IN
-// ADDITION to what the throw edge already did. With the two frees enrolled, the
-// throwing row below went from a leak to a
-// `heap-use-after-free … READ of size 8 … in bz$lam$0$envdtor` — A LEAK
-// CONVERTED INTO A USE-AFTER-FREE, measured, on a shape no test in the tree
-// covered.
-//
-// That double-run is PRE-EXISTING and is not this issue's to fix: on `ef339fa`,
-// with none of this commit present, the same iterator shape over a plain
-// `using var` local is a heap-use-after-free and over a `string` local is a
-// SEGV. It is filed separately. So the reclaim arms only where the dispose stack
-// is run exactly once — MoveNext's own scope exit, which is the run-to-
-// exhaustion path this issue's repro takes and, as it turns out, the throw edge
-// too — and `LlvmBackend_Stmts.cpp`'s snapshot skips the two new kinds. An
-// ABANDONED enumeration therefore keeps the pre-existing leak, unchanged; the
-// parity row below pins exactly that, and the throwing row pins the other side.
+// ABANDONMENT (§29.7) was not covered by this commit: replaying the closure
+// release from the yield handler's snapshot, in addition to what the throw edge
+// had done, was a use-after-free (the throwing row below). Since #9543 step F2
+// the frame releases the function values it owns when it is disposed, and a
+// release nulls the frame's field, so the two edges cannot both release.
 //
 // ── WHAT THIS DOES NOT FIX. #3500 part (b) — a closure produced by an
 // if-EXPRESSION arm rather than bound directly by a `var` — is a DIFFERENT
@@ -95,12 +73,13 @@
 //   a body that THROWS after a yield, x200         10400 B / 600      clean
 //   a captured move-only [2 owned] array in a
 //     body that THROWS after a yield, x50         4800 B / 250       clean
-//   PARITY: abandoned enumeration (break), x200    10400 B / 600      10400 B / 600
+//   abandoned enumeration (break), x200            10400 B / 600      10400 B / 600
+//     (clean since #9543 step F2)
 //
 // ⚠ THESE LEAK ROWS NEED THE ASan/LSan ORACLE SPECIFICALLY (`runAotChecked`, not
 // `runAot`): the effect under test is memory nobody frees, which a plain build
 // reports as a perfectly correct answer. Do not "simplify" a checkedOut row here
-// to plainOut — that silently disarms it. Every leak row is AMPLIFIED except the
+// to a plain run — that silently disarms it. Every leak row is AMPLIFIED except the
 // issue's own one-shot repro, which is kept because 52 B / 3 was the filed
 // measurement and it is a real, non-vacuous LSan report at x1; the x300 twin
 // beside it is what makes the row immune to a one-shot reachability accident.
@@ -109,7 +88,6 @@
 #include "support/aot_support.hpp"   // runAotChecked — ASan/LSan AOT harness
 #include "test_harness.hpp"
 
-using bezel::test::runAot;
 using bezel::test::runAotChecked;
 
 namespace {
@@ -117,11 +95,6 @@ namespace {
 // on, so a non-empty leak report fails the row before the value is compared.
 std::string checkedOut(const std::string& prog) {
     auto r = runAotChecked(prog);
-    return r.ran ? r.stdoutText : std::string("<did-not-run>");
-}
-// Plain runAot for the parity row, whose shape still leaks by design.
-std::string plainOut(const std::string& prog) {
-    auto r = runAot(prog);
     return r.ran ? r.stdoutText : std::string("<did-not-run>");
 }
 }  // namespace
@@ -282,23 +255,15 @@ BEZEL_TEST(iterator_body_closure_cell_reclaim_3500,
         "3400\n");
 }
 
-// ── PARITY row: an ABANDONED enumeration (`break` after the first element), so
-// the state machine exits through `Dispose` rather than through exhaustion. It
-// is a plain VALUE row on purpose: this shape deliberately keeps the
-// PRE-EXISTING leak (10400 B / 600 allocations, IDENTICAL before and after this
-// commit), because arming a free on the Dispose path is exactly what turned the
-// throwing row below into a use-after-free — see the ⚠ block in the header. An
-// LSan row here would enshrine a residue this commit chose not to touch.
-//
-// What it DOES assert is that abandonment still WORKS: `Dispose` runs the
-// snapshotted cleanup stack, which this commit filters, and a filter that
-// removed too much (an owner disposal, an enumerator frame, a `finally`) would
-// show up here as a wrong number or an ASan error rather than as silence.
+// ── An ABANDONED enumeration (`break` after the first element): the state
+// machine exits through `Dispose` rather than through exhaustion. The row
+// asserted only the value until #9543 step F2, because the shape leaked 10400 B
+// in 600 allocations (issue 3541); it now asserts that nothing leaks.
 // Printed total: 200 x 3 (first element only).
 // per §27.5, §28.9, §29.3 (issue #3500)
 BEZEL_TEST(iterator_body_closure_cell_reclaim_3500,
            parity_abandoned_enumeration_disposes_cleanly_spec_27_5_29_3) {
-    BEZEL_EXPECT_EQ(plainOut(
+    BEZEL_EXPECT_EQ(checkedOut(
         "module M; import System; import System.Collections.Generic; "
         "class C "
         "  public static method Gen(v: int): IEnumerable<int> "

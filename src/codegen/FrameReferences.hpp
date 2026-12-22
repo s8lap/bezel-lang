@@ -3,8 +3,11 @@
 #include "llvm/IR/IRBuilder.h"
 
 #include <algorithm>
+#include <map>
 #include <optional>
 #include <set>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace llvm {
@@ -33,6 +36,9 @@ public:
     struct Place {
         llvm::AllocaInst* slot = nullptr;
         unsigned field = 0;
+        bool operator==(const Place& o) const {
+            return field == o.field && (field || slot == o.slot);
+        }
     };
     // A function value that the scope end of the body's variable (or temporary)
     // releases. A variable that no lambda captures has it in `place`. A
@@ -72,6 +78,28 @@ public:
     // the body's slot, and a release nulls it.
     void emitTakeBack(llvm::IRBuilder<>& b, llvm::Value* frame,
                       const std::vector<Local>& locals) const;
+    // `l` is live at a suspension the enumeration can be abandoned at. The
+    // teardown releases every registered local, whichever suspension it finds:
+    // the fields of the others are null. So its slot starts null here, for the
+    // suspensions on paths that never declare it.
+    void addLocal(const Local& l);
+    // The teardown function being emitted works on copies of the fields, which
+    // a `finally` it replays may assign. A local is released from its copy.
+    void beginTeardown() { copies_.clear(); }
+    void addTeardownCopy(unsigned field, llvm::AllocaInst* copy) {
+        copies_[field] = copy;
+    }
+    // The spill area hangs off field `ptrField`; `fields` maps a slot that was
+    // moved there to its type and index.
+    struct SpillArea {
+        unsigned ptrField;
+        const std::unordered_map<llvm::AllocaInst*,
+                                 std::pair<llvm::StructType*, unsigned>>& fields;
+    };
+    // Release every local, the last registered first, and null what held it.
+    void emitReleaseLocals(llvm::IRBuilder<>& b, RefCounting& refs,
+                           llvm::Function* releaseCellFn, llvm::Value* frame,
+                           const SpillArea& spill) const;
 
     // CAPTURE CELLS that the scope end of the captured variable FREES (#10451).
     // That scope end nulls the field, so a field still set at the teardown is
@@ -86,6 +114,9 @@ public:
 private:
     llvm::StructType* frameTy_ = nullptr;
     std::vector<unsigned> holds_;
+    std::vector<Local> locals_;
+    std::set<llvm::AllocaInst*> nullAtEntry_;
+    std::map<unsigned, llvm::AllocaInst*> copies_;
     std::set<unsigned> freedCells_;
 };
 

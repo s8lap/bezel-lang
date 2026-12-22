@@ -205,13 +205,16 @@ BEZEL_TEST(async_call_bounded_closure_leak_8867,
 // FIX-FORWARD of #8867 (the review's B1): the closure-pin publication must
 // not reach a NESTED ASYNC LAMBDA's completion.
 //
+// (Since #9543 step F2 the hold is kept by `FrameReferences`, which is part of
+// the per-frame state, so a nested emission has its own.)
+//
 // §28.14 (v0.359) *Call-bounded × deferred activation*, shape (1) "Frame
 // residence": the async callee holds the plain function-typed formal in its
 // task frame, and "The bound is the frame's life (K6.1): a task's settlement
 // (§30.1)" — so the +1 is dropped by the frame that took it, at that frame's
 // terminal edge, and by no other frame.
 //
-// `emitAsyncMethod` publishes that hold in `asyncClosurePinFrame_` /
+// `emitAsyncMethod` published that hold in `asyncClosurePinFrame_` /
 // `asyncClosurePinFields_` for the WHOLE of its body emission. A nested
 // async lambda in that body is emitted inline by `lowerLambda` ->
 // `emitAsyncLambda`, which swaps `smStateStruct_` / `smSelf_` to the LAMBDA's
