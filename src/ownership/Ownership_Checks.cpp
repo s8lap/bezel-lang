@@ -20,6 +20,7 @@
 #include "common/BuiltinRegistry.hpp"  // #1985: isBuiltinExceptionName
 #include "common/DisposalKind.hpp"     // #7406: isRuntimeManagedValue
 #include "common/OwnershipFacts.hpp"  // #1801: bare-type-parameter source set
+#include "sema/BuiltinPropertyRead.hpp"  // isPropertyRead (#7146)
 #include "sema/TypeInstantiationSites.hpp"  // fix #6767
 #include "sema/ScopedReceiverRequirement.hpp"  // fix #9293 fix-forward 2
 #include "sema/SubstArgs.hpp"  // fix #10181: instantiation substitution
@@ -1586,6 +1587,8 @@ void MethodOwnership::recordMovesIn(const ast::Expr& e) {
     }
     if (auto* un = dynamic_cast<const ast::UnaryExpr*>(&e)) {
         if (un->op == "move") {
+            // §28.8.1 / §23.5 (#4683, #10902): a property read is not a place.
+            if (rejectMoveOfPropertyRead(*un)) return;
             // §28.8.1 (#1125): unwrap a force-unwrap `move x!` to the underlying
             // field/local reference — `move _slot!` is a move of `_slot`.
             const ast::Expr* mop = lookThroughForceUnwrap(un->operand.get());
@@ -1842,24 +1845,6 @@ void MethodOwnership::recordMovesIn(const ast::Expr& e) {
                            "owner still disposes (§28.3 K3.1/K3.6). Read it "
                            "without `move` (it is already a borrow for the "
                            "use site).");
-                    return;
-                }
-            } else if (auto* maOp =
-                           dynamic_cast<const ast::MemberAccessExpr*>(mop)) {
-                if (dynamic_cast<sema::PropertySymbol*>(
-                        ctx_.exprSymbol(*maOp))) {
-                    report(Severity::Error, un->span.begin,
-                           "`move` is not admitted on a property: its "
-                           "getter is lend-only (§23 — a property/indexer "
-                           "declaration admits no `owned` on its type, "
-                           "unlike a method's return type), so the read is "
-                           "always a borrow with no storage to transfer. "
-                           "`move` transfers only a named binding or an "
-                           "`owned` field/collection slot (§28.8.1); moving "
-                           "a property read would give the result a SECOND "
-                           "owner over a value its real owner still "
-                           "disposes (§28.3 K3.1/K3.6). Read the property "
-                           "plainly instead.");
                     return;
                 }
             } else if (auto* ixOp = dynamic_cast<const ast::IndexExpr*>(mop)) {
@@ -3645,6 +3630,11 @@ void MethodOwnership::handleDischarge(const ast::Expr& e) {
             } else if (auto* un = dynamic_cast<const ast::UnaryExpr*>(
                            a.value.get())) {
                 if (un->op == "move") {
+                    // §28.8.1 / §23.5 (#10902): a property read is not a place.
+                    if (rejectMoveOfPropertyRead(*un)) {
+                        ++pos;
+                        continue;
+                    }
                     // fix #4721 / §22.3 (v0.307): a `move`-wrapped fresh producer
                     // (NewExpr / CallExpr) at an owned parameter position is a
                     // redundant marker — the spec says "no live binding is
@@ -4094,6 +4084,8 @@ void MethodOwnership::handleDischarge(const ast::Expr& e) {
     }
     if (auto* un = dynamic_cast<const ast::UnaryExpr*>(&e)) {
         if (un->op == "move") {
+            // §28.8.1 / §23.5 (#4683, #10902): a property read is not a place.
+            if (rejectMoveOfPropertyRead(*un)) return;
             // §28.8.1 (#1125): unwrap a force-unwrap `move x!` to the underlying
             // field/local reference — `move _slot!` is a move of `_slot`.
             const ast::Expr* mop = lookThroughForceUnwrap(un->operand.get());
@@ -4291,6 +4283,11 @@ void MethodOwnership::handleDischarge(const ast::Expr& e) {
                 }
             } else if (auto* un = dynamic_cast<const ast::UnaryExpr*>(a.value.get())) {
                 if (un->op == "move") {
+                    // §28.8.1 / §23.5 (#10902): a property read is not a place.
+                    if (rejectMoveOfPropertyRead(*un)) {
+                        ++pos;
+                        continue;
+                    }
                     // fix #4721 / §22.3 (v0.307): same fresh-producer check as
                     // the CallExpr arm above — a `move`-wrapped NewExpr/CallExpr
                     // at an owned ctor formal is redundant; reject it.
@@ -17871,6 +17868,35 @@ static bool ownershipIsExceptionClassRef(const sema::TypeRef* rt) {
     return !sema::builtinExceptionBaseOf(rt->declaration).empty();
 }
 
+// fix #7146 / #10901 (§28.3 *Producers*, §23.5, axiom A4, v0.366): see the
+// header.
+bool MethodOwnership::isPropertyRead(const ast::Expr& e) const {
+    if (const auto* ps =
+            dynamic_cast<const sema::PropertySymbol*>(ctx_.exprSymbol(e)))
+        return !ps->isIndexer;
+    return sema::readsBuiltinProperty(ctx_, e);
+}
+
+// fix #4683 / #10902 (§28.8.1, §23.5, axiom A4, v0.366): see the header.
+bool MethodOwnership::rejectMoveOfPropertyRead(const ast::UnaryExpr& moveExpr) {
+    const ast::Expr* place = moveExpr.operand
+        ? lookThroughForceUnwrap(moveExpr.operand.get()) : nullptr;
+    if (!place || !isPropertyRead(*place)) return false;
+    reportOnce(Severity::Error, moveExpr.span.begin,
+               "`move` is not admitted on a property: its "
+               "getter is lend-only (§23 — a property/indexer "
+               "declaration admits no `owned` on its type, "
+               "unlike a method's return type), so the read is "
+               "always a borrow with no storage to transfer. "
+               "`move` transfers only a named binding or an "
+               "`owned` field/collection slot (§28.8.1); moving "
+               "a property read would give the result a SECOND "
+               "owner over a value its real owner still "
+               "disposes (§28.3 K3.1/K3.6). Read the property "
+               "plainly instead.");
+    return true;
+}
+
 sema::Symbol* MethodOwnership::catchBorrowAmongNonOwnedCtorArgs(
     const ast::NewExpr& ne) const {
     // Resolve the constructor parameter list to identify owned vs non-owned
@@ -26826,6 +26852,7 @@ bool MethodOwnership::checkOwnedReturnBorrowSource(const ast::Expr& e) {
     // examined here.
     const auto* un = dynamic_cast<const ast::UnaryExpr*>(&e);
     if (!un || un->op != "move" || !un->operand) return false;
+    if (rejectMoveOfPropertyRead(*un)) return true;  // §28.8.1 (#10902)
     // `move this.f` / `move _f` / `move ownedBox.f!` of an OWNED field whose
     // RECEIVER is an owned place is the LEGAL owned-field transfer (§28.8.1), NOT
     // a borrow — peel a single `!` to the underlying place and exclude it.
@@ -27051,6 +27078,7 @@ void MethodOwnership::checkOwnedReturnDirectBorrow(const ast::Expr& e) {
 // (#1995/#2011) owned-source guards. See the header for the full contract.
 bool MethodOwnership::checkOwnedArgMoveSource(const ast::UnaryExpr& moveExpr,
                                               SourceLocation loc) {
+    if (rejectMoveOfPropertyRead(moveExpr)) return true;  // §28.8.1 (#10902)
     const ast::Expr* place =
         moveExpr.operand ? lookThroughForceUnwrap(moveExpr.operand.get()) : nullptr;
     if (place && exprIsOwnedFieldRead(*place)) {

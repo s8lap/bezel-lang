@@ -7314,6 +7314,20 @@ private:
     // read (`BuiltinPropertyDecl::readBuildsCopy`, #9295): the pin would leak
     // the copy, so the scope keeps releasing it.
     bool usingVarPinsPropertyRead(const ast::Expr& read) const;
+    // fix #7146 / #10901 (§28.3 *Producers*, §23.5, axiom A4, v0.366): true
+    // when `e` reads a property, whoever declares it — the program (a
+    // `PropertySymbol`; an indexer is an IndexExpr and is not one) or the
+    // standard library (`sema::readsBuiltinProperty`). A `!` is not looked
+    // through.
+    bool isPropertyRead(const ast::Expr& e) const;
+    // fix #4683 / #10902 (§28.8.1, §23.5, axiom A4, v0.366): `move` transfers
+    // a named place, and a property read is not one. Reports and returns true
+    // when `moveExpr`'s operand (looked through `!`) is a property read. The
+    // walks over initializers, stores, arguments and `owned` returns ask this
+    // first. Two positions do not ask yet and still accept the read: the body
+    // of an expression-bodied lambda (`lambda() => move k.G`) and a
+    // `Dispose()` receiver (`(move k.G).Dispose()`).
+    bool rejectMoveOfPropertyRead(const ast::UnaryExpr& moveExpr);
     // §28.10 / §28.3 / §28.6 / #2137-residual: body-level predicate called
     // from propertyGetterIsRecognizedBorrow ONLY for the Task-family return
     // carve. A Task-family getter's body determines whether it MINTS a fresh
