@@ -194,6 +194,10 @@ SPECIFIC to its assignment.*
     clear a count-based RED. A lane that cannot
     run the sweep (build budget) writes `NO VERDICT` on this step, with the reason — it never
     skips it silently.
+7b. **A new member does not go into class `Emitter` by default.** It goes to the class or helper
+    header that uses it; `Emitter` only when it needs the state of the function body being lowered
+    and no extracted class fits, with the reason in the commit body and the baseline raised
+    explicitly (`scripts/check_emitter_member_count.py --update --force`).
 8. **A test that cannot fail is worse than no test.** Two known traps: `runAot` fills
    `JitResult::diagnostics` only on a *reject*, so asserting the absence of a Warning on a program
    that COMPILES is vacuous (#3138 — run `scripts/check_vacuous_tests.py`); and a hand-rolled

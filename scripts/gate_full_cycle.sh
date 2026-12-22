@@ -1212,6 +1212,32 @@ if ! python3 scripts/check_ownership_machinery.py --strict \
 fi
 say "ownership-machinery phase: GREEN ($(tail -1 "$LOGDIR/${TAG}_ownershipmachinery.log"))"
 
+# ── EMITTER MEMBER-COUNT PHASE (R49) ────────────────────────────────────────
+# Every member of class Emitter is visible to every codegen file, so a new one
+# rebuilds all of them.  A RISE in the number of methods or data members is
+# RED; a new member goes to the class or helper that uses it
+# (docs/ops/lane-contract.md, item 7b).
+#
+# BUILD-FREE SOURCE ratchet: it reads the header as text.
+say "emitter-member-count phase: self-test + member ratchet (R49)"
+if ! python3 scripts/check_emitter_member_count.py --self-test \
+      > "$LOGDIR/${TAG}_emittermembers.log" 2>&1; then
+  say "CYCLE FAILURE: check_emitter_member_count SELF-TEST failed. See"
+  say "  $LOGDIR/${TAG}_emittermembers.log"
+  sed -n '1,20p' "$LOGDIR/${TAG}_emittermembers.log" 2>/dev/null | sed 's/^/  | /' \
+    | tee -a "$CYCLE_LOG" >/dev/null
+  exit 1
+fi
+if ! python3 scripts/check_emitter_member_count.py --strict \
+      >> "$LOGDIR/${TAG}_emittermembers.log" 2>&1; then
+  say "CYCLE FAILURE: class Emitter gained a method or a data member, or the"
+  say "  header could not be counted. See $LOGDIR/${TAG}_emittermembers.log"
+  sed -n '/check_emitter_member_count:/,$p' "$LOGDIR/${TAG}_emittermembers.log" \
+    2>/dev/null | head -40 | sed 's/^/  | /' | tee -a "$CYCLE_LOG" >/dev/null
+  exit 1
+fi
+say "emitter-member-count phase: GREEN ($(tail -1 "$LOGDIR/${TAG}_emittermembers.log"))"
+
 # ── §9.6 STRING-MEMBER TRANSCRIPTION PHASE (R35, the #7144 reviewer's R and S) ─
 # Two tables in the compiler transcribe stdlib §9.6's `String` member list by
 # hand: `kMintMethods` (src/ownership/Ownership_Checks.cpp) and the arity
