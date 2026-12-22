@@ -1,4 +1,5 @@
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/ExprQueries.hpp"
 #include "codegen/TypeIdentity.hpp"
 #include "codegen/TypeInstantiator.hpp"
 #include "codegen/WitnessResolver.hpp"
@@ -17206,6 +17207,8 @@ int Emitter::ctorArityCount(const sema::TypeSymbol* cls, std::size_t n,
     return cnt;
 }
 
+namespace {
+
 
 // fix #3777 (§22.5 "Optional parameters and named arguments" / §22.8 step 1 /
 // §12.8 / §22.10, v0.286) — see LlvmBackend_impl.hpp for the contract.
@@ -17227,7 +17230,6 @@ int Emitter::ctorArityCount(const sema::TypeSymbol* cls, std::size_t n,
 // slot declares no default, or its default failed to lower (the imported arm
 // has already reported in that case) — the caller then abandons the call, which
 // is exactly what it did before #3777 for these shapes.
-namespace {
 // fix #4550 (§22.5 / §22.8 step 1 / §2.5, v0.306; #3152 seam): the ONE place
 // the constructor-default fill asks whether a constructor is LOCAL or
 // IMPORTED.
@@ -17247,6 +17249,7 @@ const ast::ConstructorDecl* localCtorDeclOf(
         const sema::ConstructorSymbol& target) {
     return dynamic_cast<const ast::ConstructorDecl*>(target.decl);
 }
+
 }  // namespace
 
 bool Emitter::fillOmittedCtorArgs(const sema::ConstructorSymbol& target,
@@ -20952,120 +20955,6 @@ llvm::Value* Emitter::lowerCollectionLiteralElementOrUnitNull(
     return nullptr;
 }
 
-// fix #5173 / §28.11 (v0.315): TRUE when every element source of a collection
-// literal is a FRESH producer — a `new` expression, or a nested collection
-// literal. Such a literal's class elements are held by nobody else, so a
-// borrowing array disposing them at scope end is exactly-once and cannot
-// collide with another holder's obligation.
-//
-// A literal element that NAMES an existing binding (`[c]`, `[obj.f]`) is a
-// BORROW of that holder. Per spec §28.11 "Borrowing collections", a
-// borrowing collection "store[s] references whose holders continue to own the
-// elements. Element disposal is the arrangement of whoever owns the elements
-// — owned bindings, owned fields, or an owning-family collection; it never
-// happens through the borrowing collection", and the slot table's borrow
-// column for `Dispose()` of the collection is "no user-visible work; elements
-// untouched". Installing a class-element disposer on such an array therefore
-// makes the array a SECOND disposer of an element it only borrows: the named
-// holder still discharges its own obligation at its own scope end, and the
-// two collide (measured: `using var c := new Connection(); var conns:
-// Array<Connection> := [c];` printed `1`, then SEGV'd in the second dispose
-// — corpus row s15_4_0007, exit 139).
-//
-// This is the same all-fresh test the #5106 flat-dict-value free uses a few
-// hundred lines below; it is the §15.4 "name the source first" shape
-// (s15_4_0007) that is a borrow, and the §15.4 fresh-literal shape
-// (array_class_element_literal_disposal_leak_5414) that is fresh.
-//
-// An EMPTY literal is NOT "all fresh": the loop below has nothing to admit, so
-// the vacuous answer `true` used to reach the caller. That stamped a
-// class-element disposer on a BORROWING `Array<T>` (`var a: Array<C> := [];`),
-// which §28.11 forbids — a borrowing collection's Dispose leaves elements
-// untouched, the holder keeps the obligation. The array then became a SECOND
-// disposer of every element a later `.Add(...)` put in, and since each `Add`
-// argument is a fresh unbound owned temporary the §28.3 K8 boundary already
-// reclaims, the scope-end `bz_array_free(arr, elemDispose)` walked freed
-// pointers. MEASURED (single module, no import): `var arr: Array<Cell> := [];
-// arr.Add(Cell.MakeIt(1));` → heap-use-after-free, READ of size 8 in
-// `bz$elemDispose` <- the runtime's `bz_array_free`);
-// exit 1, no leak traded for it. The same program with `new Array<Cell>()` in
-// place of the `[]` literal is CLEAN (exit 0) — isolating the stamp to the
-// literal path. Elements reach the array only through `.Add`, which stores
-// BORROWS (§28.11), so there is never anything for the header to own.
-//
-// `lit->elements.empty()` is therefore rejected outright. The non-empty
-// all-fresh literal keeps its stamp (#5414's 168 B/3-alloc leak stays closed).
-static bool collectionLiteralElementsAllFresh(const ast::CollectionLiteralExpr* lit) {
-    if (!lit || lit->isDict) return false;
-    // Vacuous truth is not freshness: see the UAF note above.
-    if (lit->elements.empty()) return false;
-    for (const auto& el : lit->elements) {
-        const ast::Expr* x = el.get();
-        if (!x) return false;
-        if (dynamic_cast<const ast::NewExpr*>(x)) continue;
-        if (dynamic_cast<const ast::CollectionLiteralExpr*>(x)) continue;
-        return false;  // names an existing holder — a borrow, not a fresh source
-    }
-    return true;
-}
-
-// fix #10748 (§15.4 / §7.7 / §28.9 / §28.11, v0.361): the COLLECTION LITERAL
-// of a DEGENERATE `??` initializer — `null ?? [1, 2, 3]`.
-//
-// §15.4: a collection literal has no standalone type; §7.7: the DEGENERATE
-// join's result type is the RIGHT operand's type. So the literal inside the
-// degenerate `??` IS the local's initializer's collection literal, and the
-// local solely owns its backing exactly as it does for a DIRECT literal
-// (`var xs: Array<T> := [ ... ]`, #1871) — the scope-end reclaim must fire
-// for BOTH shapes, or the backing (spine + data) leaks.
-//
-// The DEGENERATE join is the shape whose LEFT arm is statically null: the
-// left is never null, so the join has exactly one reachable arm and the
-// result IS the right operand's value (§7.7's typing, #9575's degenerate
-// path). A `??` whose left arm is a VALUE keeps its own target type — the
-// left operand's type `T` (§7.7) — and is NOT this shape.
-//
-// The chain: a degenerate join's right operand may be ANOTHER degenerate join
-// (`null ?? (null ?? [1, 2, 3])`), and §7.7's "the result type is the right
-// operand's type" carries the CONTEXT's target type down the chain to the
-// literal at its end. The walk descends ONLY through degenerate joins: a
-// general join (a typed left arm) has a target type of its own, and the
-// general path materializes its literal against it.
-const ast::CollectionLiteralExpr* degenerateCoalesceCollectionLiteral(
-    const ast::Expr* init) {
-    const ast::Expr* e = init;
-    while (e) {
-        const auto* bin = dynamic_cast<const ast::BinaryExpr*>(e);
-        if (!bin || bin->op != "??") return nullptr;
-        if (!bin->left ||
-            !dynamic_cast<const ast::NullLiteralExpr*>(bin->left.get()))
-            return nullptr;
-        if (auto* lit =
-                dynamic_cast<const ast::CollectionLiteralExpr*>(bin->right.get()))
-            return lit;
-        // descend into the right operand — only if it is itself a `??`
-        e = dynamic_cast<const ast::BinaryExpr*>(bin->right.get())
-                ? bin->right.get()
-                : nullptr;
-    }
-    return nullptr;
-}
-
-// fix #10748 (§15.4 / §7.7, v0.361): the collection literal of a local's
-// initializer — the literal ITSELF, or the literal inside a degenerate `??`
-// (the twin of `degenerateCoalesceCollectionLiteral` above). ONE recognizer
-// for both shapes, so the disposal-eligibility predicates
-// (`isBorrowingArrayLiteralLocal` / `isBorrowingSetLiteralLocal` /
-// `isBorrowingDictLiteralLocal`) and the literal-tree candidates cannot drift
-// on which shapes they admit.
-const ast::CollectionLiteralExpr* localInitCollectionLiteral(
-    const ast::Expr* init) {
-    if (!init) return nullptr;
-    if (auto* lit = dynamic_cast<const ast::CollectionLiteralExpr*>(init))
-        return lit;
-    return degenerateCoalesceCollectionLiteral(init);
-}
-
 // fix #10748 (§15.4 / §7.7, v0.361): supply the CONTEXTUAL target type of a
 // COLLECTION LITERAL that is the RIGHT operand of a DEGENERATE `??` — the
 // `null ?? [1, 2, 3]` shape.
@@ -21093,7 +20982,7 @@ void supplyCoalesceCollectionLiteralTarget(sema::SemaContext& ctx,
                                            const ast::Expr* expr,
                                            sema::TypeRef* targetTy) {
     if (!targetTy) return;
-    auto* cl = degenerateCoalesceCollectionLiteral(expr);
+    auto* cl = expr_queries::degenerateCoalesceCollectionLiteral(expr);
     if (!cl) return;
     ctx.setExprType(cl, targetTy);
 }
@@ -21283,7 +21172,7 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
                             if (elt && elt->kind == sema::TypeRef::Kind::Named &&
                                 elt->declaration &&
                                 (elt->declaration->kind == ast::TypeDeclKind::Class) &&
-                                collectionLiteralElementsAllFresh(cl)) {
+                                expr_queries::collectionLiteralElementsAllFresh(cl)) {
                                 d.collectionElemDisposer =
                                     elementPolicyFor(elt, /*owningFamily=*/true).disposerThunk;
                             }
@@ -21355,7 +21244,7 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
                         // borrow that holder still owns, and consulting the stamped
                         // class disposer here would double-dispose it (s15_4_0007).
                         if (!d.collectionElemDisposer &&
-                            collectionLiteralElementsAllFresh(cl)) {
+                            expr_queries::collectionLiteralElementsAllFresh(cl)) {
                             const sema::TypeRef* el =
                                 (!collTy->genericArgs.empty())
                                     ? collTy->genericArgs[0] : nullptr;
@@ -21383,7 +21272,7 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
                         !disposeStack_.empty()) {
                         auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(init);
                         if (cl && !cl->isDict &&
-                            collectionLiteralElementsAllFresh(cl)) {
+                            expr_queries::collectionLiteralElementsAllFresh(cl)) {
                             if (const sema::TypeRef* ct = ctx_.resolvedType(*declType)) {
                                 std::string_view head =
                                     ct->astNode && ct->astNode->name &&
@@ -32128,8 +32017,9 @@ void Emitter::registerUnwindOwnedParam(sema::Symbol* psym,
     disposeStack_.front().push_back(d);
 }
 
-
 namespace {
+
+
 // §28.3: a conservative walk that records every local/parameter consumed in a
 // value (move / owned-arg / assignment / field-store / explicit-dispose)
 // position. Borrow-position reads — a method/property/indexer RECEIVER (other
@@ -33071,6 +32961,7 @@ struct UnwindIneligibleWalker {
         // BreakStmt / ContinueStmt: no sub-expressions.
     }
 };
+
 }  // namespace
 
 
@@ -33213,8 +33104,9 @@ bool Emitter::adoptedObjectSafeStoreSource(const ast::Expr* e) {
            t->primitive == sema::PrimitiveType::String;
 }
 
-
 namespace {
+
+
 // §15.3 (#747): a DEFAULT-TRANSFER walk that records every local whose ownership
 // LEAVES the local — used to decide which move-only owning inline-array locals
 // are eligible for scope-end slot disposal. The bias is the inverse of
@@ -33555,6 +33447,7 @@ struct MoveOnlyArrayTransferWalker {
         // BreakStmt / ContinueStmt: no sub-expressions.
     }
 };
+
 }  // namespace
 
 
@@ -33606,14 +33499,6 @@ void Emitter::collectCdFreeEligible(
         cdFreeEligibleDecls_.insert(key);
     }
 }
-
-
-// fix #6395 (§21.1, §28.3 K1.5, v0.338): forward declaration. The definition
-// sits far below this file's producer predicates; the `.Aggregate` arm below
-// needs it to exclude a USER method that merely shares the intrinsic's name.
-// Same guard, same reason as the two `#4653` sites (see the definition).
-static bool calleeResolvedBySema(const ast::CallExpr& call,
-                                 const sema::SemaContext& ctx);
 
 // fix #7747 (§7.5, stdlib §9.6, §28.9, v0.355): the §9.6 string INSTANCE
 // methods that transform `self` into a FRESH heap `bz.string` at rc := 1 —
@@ -33873,7 +33758,7 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
             if (auto* ncm = dynamic_cast<const ast::NullCondMemberExpr*>(
                     call->callee.get())) {
                 if (ncm->member == "ToString" && ncm->target &&
-                    ncm->typeArgs.empty() && !calleeResolvedBySema(*call, ctx_)) {
+                    ncm->typeArgs.empty() && !expr_queries::calleeResolvedBySema(*call, ctx_)) {
                     const sema::TypeRef* spelled = ctx_.exprType(*ncm->target);
                     // fix #10033 (§14.1 / §28.9, v0.361): the receiver's
                     // CONCRETE type under the active monomorphization — the
@@ -33947,7 +33832,7 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
             if (auto* ncm = dynamic_cast<const ast::NullCondMemberExpr*>(
                     call->callee.get())) {
                 if (ncm->member == "ToString" && ncm->target &&
-                    ncm->typeArgs.empty() && !calleeResolvedBySema(*call, ctx_)) {
+                    ncm->typeArgs.empty() && !expr_queries::calleeResolvedBySema(*call, ctx_)) {
                     // fix #10492 (§14.1 / §28.9, v0.361): the receiver's
                     // CONCRETE type under the active monomorphization, as the
                     // primitive arms above read it. A receiver spelled `T`
@@ -34063,7 +33948,7 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
                                 // invariant, and it is why the ratchet
                                 // `check_nullable_string_producer_guard` counts
                                 // the receiver-type tests here.
-                                if (!calleeResolvedBySema(*call, ctx_))
+                                if (!expr_queries::calleeResolvedBySema(*call, ctx_))
                                     return true;
                                 break;
                             case P::Object:
@@ -34160,7 +34045,7 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
                                 // r30-c1, 7290 B / 400 allocations on
                                 // 196c5853d).
                                 if (call->args.empty() &&
-                                    !calleeResolvedBySema(*call, ctx_))
+                                    !expr_queries::calleeResolvedBySema(*call, ctx_))
                                     return isPlusOneStringProducer(
                                         ma->target.get());
                                 break;
@@ -34933,7 +34818,7 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
     // resolved to a MethodSymbol) is NOT this builtin.
     if (auto* call = dynamic_cast<const ast::CallExpr*>(init)) {
         if ((call->args.size() == 1 || call->args.size() == 2) && call->callee &&
-            !calleeResolvedBySema(*call, ctx_)) {
+            !expr_queries::calleeResolvedBySema(*call, ctx_)) {
             if (auto* ma =
                     dynamic_cast<const ast::MemberAccessExpr*>(call->callee.get())) {
                 if (ma->member == "ToString" && ma->target &&
@@ -34993,7 +34878,7 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
     // user-declared type), so a USER type that merely spells `Path` — or a
     // user extension of it — is NOT this builtin.
     if (auto* call = dynamic_cast<const ast::CallExpr*>(init)) {
-        if (call->callee && !calleeResolvedBySema(*call, ctx_)) {
+        if (call->callee && !expr_queries::calleeResolvedBySema(*call, ctx_)) {
             if (auto* ma =
                     dynamic_cast<const ast::MemberAccessExpr*>(call->callee.get())) {
                 if (ma->target &&
@@ -35077,7 +34962,7 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
             if (auto* ncm = dynamic_cast<const ast::NullCondMemberExpr*>(
                     call->callee.get())) {
                 if ((ncm->member == "ReadLine" || ncm->member == "ReadToEnd") &&
-                    ncm->target && !calleeResolvedBySema(*call, ctx_)) {
+                    ncm->target && !expr_queries::calleeResolvedBySema(*call, ctx_)) {
                     auto* tt = ctx_.exprType(*ncm->target);
                     if (tt && tt->kind == sema::TypeRef::Kind::Named &&
                         !tt->declaration && tt->headName() == "TextReader")
@@ -35110,7 +34995,7 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
     // so the two decisions stay in lockstep (#7028 / #8126).
     if (auto* call = dynamic_cast<const ast::CallExpr*>(init)) {
         if (call->args.size() == 1 && call->callee &&
-            !calleeResolvedBySema(*call, ctx_)) {
+            !expr_queries::calleeResolvedBySema(*call, ctx_)) {
             const ast::Expr* recv = nullptr;
             if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(
                     call->callee.get())) {
@@ -35240,7 +35125,7 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
     // user-declared type), so a USER type that merely spells `File` — or a
     // user extension of it — is NOT this builtin.
     if (auto* call = dynamic_cast<const ast::CallExpr*>(init)) {
-        if (call->callee && !calleeResolvedBySema(*call, ctx_)) {
+        if (call->callee && !expr_queries::calleeResolvedBySema(*call, ctx_)) {
             if (auto* ma =
                     dynamic_cast<const ast::MemberAccessExpr*>(call->callee.get())) {
                 if (ma->target &&
@@ -35299,7 +35184,7 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
     // type that merely spells `Environment` — or a user extension of it — is
     // NOT this builtin.
     if (auto* call = dynamic_cast<const ast::CallExpr*>(init)) {
-        if (call->callee && !calleeResolvedBySema(*call, ctx_)) {
+        if (call->callee && !expr_queries::calleeResolvedBySema(*call, ctx_)) {
             if (auto* ma =
                     dynamic_cast<const ast::MemberAccessExpr*>(call->callee.get())) {
                 if (ma->target &&
@@ -36342,7 +36227,7 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
         if (call->callee && call->args.size() == 2 && call->args[0].value) {
             if (auto* ma =
                     dynamic_cast<const ast::MemberAccessExpr*>(call->callee.get())) {
-                if (ma->member == "Aggregate" && !calleeResolvedBySema(*call, ctx_)) {
+                if (ma->member == "Aggregate" && !expr_queries::calleeResolvedBySema(*call, ctx_)) {
                     const sema::TypeRef* seedTy =
                         ctx_.exprType(*call->args[0].value);
                     if (seedTy && seedTy->kind == sema::TypeRef::Kind::Primitive &&
@@ -38261,8 +38146,9 @@ bool Emitter::closureRefParamOwnRulesAllow(const sema::MethodSymbol* m,
     return true;
 }
 
-
 namespace {
+
+
 // fix-forward #9457 (second, §22.3 / §28.9, v0.360): every use of ONE
 // function-typed by-reference formal (identified by its declared type node,
 // `ParameterSymbol::declType`, as `refClosureParamStoresOnlyArgFieldBorrows`
@@ -38532,6 +38418,7 @@ struct RefFormalForwardScan {
         // Any other statement is not walked (see `expr`).
     }
 };
+
 }  // namespace
 
 
@@ -39489,6 +39376,8 @@ static RefFormalVerdict refFormalWriteVerdict(const sema::SemaContext& ctx,
                     : RefFormalVerdict::WriteOwned;
 }
 
+namespace {
+
 // fix-forward #9746 / fix #9778 (§22.3 / §27.5 / §28.9, v0.360): may the call
 // whose callee is `callee` overwrite the `ref` formal at `index`, whatever its
 // type? FAIL-CLOSED, the inverse default of refFormalWriteVerdict (whose
@@ -39530,7 +39419,6 @@ static RefFormalVerdict refFormalWriteVerdict(const sema::SemaContext& ctx,
 // (§13.1, §13.4). Otherwise the set is open and the call may write. A
 // `virtual` method whose own body only reads is no longer enough: an
 // override in this compilation may write.
-namespace {
 struct RefFormalMayWriteWalk {
     const sema::SemaContext& ctx;
     bool executableBuild;
@@ -39658,6 +39546,7 @@ struct RefFormalMayWriteWalk {
         return false;
     }
 };
+
 }  // namespace
 
 static bool refFormalMayWrite(const sema::SemaContext& ctx,
@@ -40624,6 +40513,7 @@ bool Emitter::lowerValueLikeChoiceFieldStore(const ast::Expr& target,
 }
 
 namespace {
+
 // #422: a strict, conservative walk that decides whether a SPECIFIC string
 // `var` local (identified by its LocalDecl node) ever escapes its scope. A
 // local is "escaped" if its identifier appears anywhere except a non-consuming
@@ -48404,6 +48294,7 @@ struct StringEscapeWalker {
         // walked by UnwindIneligibleWalker).
     }
 };
+
 }  // namespace
 
 
@@ -48637,22 +48528,6 @@ bool Emitter::propertyReadMintsClosureRef(const ast::Expr* e) const {
     return r;
 }
 
-// fix #9479 (§28.9 / §28.14, v0.360): the null-forgiving `!` is TRANSPARENT
-// (§17.12) — `e!` yields `e`'s own pointer (a null-checked borrow of the same
-// reference) — so every question about the VALUE `e!` names is the question
-// about `e`.
-//
-// ONE helper, so the discharge sites cannot drift apart in the one thing they
-// must agree on: whether the `!` is there at all. The sites that ask
-// "is this a closure producer?" peel it through here; the site that asks
-// "is this a mixed closure conditional?" peels it through here as well (the
-// borrow arm of a mixed merge may itself be `!`-wrapped).
-static const ast::Expr* peelPostfixBang(const ast::Expr* e) {
-    while (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(e))
-        e = pb->operand.get();
-    return e;
-}
-
 bool Emitter::isMixedArmClosureConditional(
         const ast::ConditionalExpr* cond) const {
     if (!cond || !cond->thenValue || !cond->elseValue) return false;
@@ -48703,7 +48578,7 @@ bool Emitter::isMixedArmClosureConditional(
     // helper (`peelPostfixBang`), the same helper the new
     // `isPlusOneClosureProducerPeelingBang` uses — so the discharge sites
     // cannot drift apart in the one thing they must agree on.
-    borrowArm = peelPostfixBang(borrowArm);
+    borrowArm = expr_queries::peelPostfixBang(borrowArm);
     if (!borrowArm) return false;
     if (dynamic_cast<const ast::ThrowExpr*>(borrowArm)) return true;
     if (dynamic_cast<const ast::NullLiteralExpr*>(borrowArm)) return true;
@@ -48748,7 +48623,7 @@ bool Emitter::isMixedArmClosureConditional(
 // `isPlusOneClosureProducerPeelingBang` uses — so the discharge sites cannot
 // drift apart in the one thing they must agree on.
 bool Emitter::isPlusOneClosureConditionalOperand(const ast::Expr* e) const {
-    e = peelPostfixBang(e);
+    e = expr_queries::peelPostfixBang(e);
     // fix #9639 (§19.2 / §28.9, v0.360): a producer `case` join is the same
     // kind of operand (one merged reference the consumer discharges once).
     if (auto* ce = dynamic_cast<const ast::CaseExpr*>(e))
@@ -48779,7 +48654,7 @@ bool Emitter::isPlusOneClosureConditionalOperand(const ast::Expr* e) const {
 // whether the `!` is there at all (the #5672 "sibling trap" the codebase's
 // own notes warn about).
 bool Emitter::isPlusOneClosureProducerPeelingBang(const ast::Expr* e) const {
-    e = peelPostfixBang(e);
+    e = expr_queries::peelPostfixBang(e);
     return isPlusOneClosureProducer(e);
 }
 
@@ -48807,7 +48682,7 @@ bool Emitter::isPlusOneClosureProducerPeelingBang(const ast::Expr* e) const {
 // an IdentifierExpr, never a CallExpr, so a bound closure is not matched here
 // and the local's own scope-end release keeps sole ownership.
 bool Emitter::isClosureArgTemporaryPeelingBang(const ast::Expr* e) const {
-    e = peelPostfixBang(e);
+    e = expr_queries::peelPostfixBang(e);
     return isPlusOneClosureProducer(e) || isUserMethodClosureReturnCall(e) ||
            isLambdaClosureReturnCall(e);
 }
@@ -49001,7 +48876,7 @@ bool Emitter::isPlusOneClosureProducer(const ast::Expr* init) const {
             }
             // A non-producer arm must carry NO reference of its own, so the
             // per-arm retain mints exactly the one +1 the merge needs.
-            const ast::Expr* b = peelPostfixBang(body);
+            const ast::Expr* b = expr_queries::peelPostfixBang(body);
             if (!b) return false;
             if (dynamic_cast<const ast::ThrowExpr*>(b) ||
                 dynamic_cast<const ast::NullLiteralExpr*>(b))
@@ -49111,7 +48986,7 @@ bool Emitter::isPlusOneClosureProducer(const ast::Expr* init) const {
         // null-checked borrow of the same reference), so a producer behind a
         // `!` is the producer it wraps — and a `!`-checked value is never
         // null (it raises instead), so the RIGHT arm never runs after it.
-        const ast::Expr* lhs = peelPostfixBang(bin->left.get());
+        const ast::Expr* lhs = expr_queries::peelPostfixBang(bin->left.get());
         // fix-forward #9531 (§7.7 / §28.3.4 / §28.9, v0.360): "may the LEFT
         // arm evaluate to null?" is a RECURSIVE question, not a
         // `NullCondMemberExpr` test of the direct arm. A +1 producer can be
@@ -51387,26 +51262,6 @@ bool Emitter::computeIsBoxReturnProperty(const sema::PropertySymbol* ps) {
 }
 
 
-// fix #10035 (§8.6 / §28.9, v0.361): is this source expression the `null`
-// LITERAL? A null literal is the ABSENCE of a value: it holds neither a §8.6
-// box nor a value of unknown provenance, so every "what kind of thing does
-// this slot hold now?" question must answer "definitely not a box" for it.
-//
-// The null literal's static type is the polymorphic-null annotation `Object?`
-// (ExprTypecheck_Exprs.cpp), so a source-kind test that asks only about the
-// STATIC TYPE cannot tell it from an `Object`-typed value of unknown
-// provenance — the answer "unknown", which every consumer reads as "cannot be
-// managed" (a leak). That is the whole defect this predicate closes: the null
-// source is the one source whose KIND IS KNOWN.
-//
-// It is a file-local helper (not a member) because both of its users live in
-// this TU: `boxLocalAssignmentSourceKind` (the LOCAL / `for`-variable slot)
-// and `isBoxFieldLvalue` (the FIELD slot).
-static bool isNullLiteralSource(const ast::Expr* e) {
-    return e && dynamic_cast<const ast::NullLiteralExpr*>(e) != nullptr;
-}
-
-
 // #429 (box RETURN + FIELD-STORE) / §8.6 / §28.9: see the declaration in
 // LlvmBackend_impl.hpp. A target expression is a box-storage-eligible
 // Object/interface-typed class instance field / auto-property lvalue iff:
@@ -51451,7 +51306,7 @@ bool Emitter::isBoxFieldLvalue(const ast::Expr& target,
             // FIELD's own kind (box-only / dynamic / neither) and the
             // discipline that follows from it are decided by
             // `collectBoxStorageFields` and by `lowerBoxFieldStore`, NOT here.
-            if (!isNullLiteralSource(valueExpr)) return false;
+            if (!expr_queries::isNullLiteral(valueExpr)) return false;
         }
     }
     // Exclude locals, ref params, and static fields.
@@ -51507,7 +51362,7 @@ bool Emitter::lowerBoxFieldStore(const ast::Expr& target,
     // box-storage field keeps its own run-time discipline
     // (`lowerDynBoxFieldStore`, which already releases the displaced box for a
     // null source), and a field that is neither keeps the plain store.
-    if (isNullLiteralSource(valueExpr) && !(sym && isBoxStorageMember(sym)))
+    if (expr_queries::isNullLiteral(valueExpr) && !(sym && isBoxStorageMember(sym)))
         return false;
     // fix #8344 (§8.6 / §28.9, v0.355): THE DISPLACED VALUE'S KIND MUST BE
     // ESTABLISHED AT THIS STORE SITE.
@@ -53109,8 +52964,9 @@ bool Emitter::lowerOwnedTaskFieldStore(const ast::Expr& target,
     return true;
 }
 
-
 namespace {
+
+
 // narrow #5129 (§27.5 / §28.3 / §28.9 / §28.14, v0.313): true when argument
 // `ai` of `call` is a plain (no-modifier) argument bound to a formal whose
 // declared type is a bare METHOD-OWN generic parameter `U` of a locally
@@ -56866,6 +56722,7 @@ struct ClosureLocalAssignScan {
         // BreakStmt / ContinueStmt / LocalTypeDecl: no sub-expressions.
     }
 };
+
 }  // namespace
 
 
@@ -57014,6 +56871,8 @@ void Emitter::collectCapturedCellClosureLocals(
     for (auto& s : body) scan(s.get());
 }
 
+namespace {
+
 
 // fix-forward #8847 (§6.1 / §6.4 / §7.6 / §7.8 / §17.2 / §17.8 / §17.12
 // / §18.5 / §19.3 / §22.5 / §23.3 / §25, v0.359): the ORDER-AWARE guard on
@@ -57059,7 +56918,6 @@ void Emitter::collectCapturedCellClosureLocals(
 // release still runs on the unwind edge, so a kept closure the collection
 // holds may dangle) and never ADD a leak (a keep the analysis does not join
 // leaks nothing).
-namespace {
 
 // The keep's reach along the path being analysed.
 struct KeepReach {
@@ -58030,6 +57888,7 @@ bool bareReturnUnderBranchOf(
 }
 
 }  // namespace
+
 
 
 // #9543 lane C (§28.9 / §9.6, v0.361): the argument of `call` its call-site
@@ -66622,85 +66481,6 @@ bool Emitter::resultIdentityLocalGivesBack(const void* declNode) {
 }
 
 
-// fix #4653 (§28.3 K1.5 "Calls lend by default", §21.1 *Runtime `const` locals*
-// "Ownership", v0.307): the four materializer recognizers below
-// (`isFreshBorrowingArrayMaterializerLocal`, `isFreshGroupByToArrayLocal`,
-// `isFreshOwnerlessArrayMaterializerExpr`,
-// `isFreshOwnerlessDictMaterializerExpr`) recognize the stdlib
-// intrinsics `ToArray` / `Sorted` / `Reversed` / `Split` / `ToDictionary`
-// STRUCTURALLY, by member NAME, because those builtins have no resolved
-// MethodSymbol. Each of their soundness comments already states that premise —
-// "these are stdlib builtins with no resolved user MethodSymbol", "excluding …
-// any user type with a same-named method" — but nothing enforced it, and the
-// premise is FALSE for a user method that merely shares the name:
-//
-//     class Box
-//       private owned _items: Array<int>;
-//       public method ToArray(): Array<int> return _items; end ToArray;
-//     end Box;
-//     using var b := new Box();
-//     const t := b.ToArray();          // <- recognized as a FRESH materializer
-//
-// `ToArray` here is a user instance method with a PLAIN (non-`owned`) class-
-// typed return, so per K1.5 its result is a **borrow whose source is the
-// receiver** — `b._items`, which `b` still owns and disposes. §21.1's runtime-
-// `const` ownership clause admits the binding for exactly that reason: "the
-// binding never takes a disposal obligation … and **borrows** — the binding is
-// then a borrow carrying the initializer's source-liveness constraints". The
-// recognizers nevertheless emitted a scope-end `bz_array_free` over it, so the
-// field's backing was freed once per such binding AND once by `b`'s disposal:
-// measured on the pre-fix compiler, `free(): invalid pointer` / SIGABRT (134)
-// for the bound form and SIGSEGV (139) for the unbound-receiver form
-// (`b.ToArray().Length`), with ASan reporting the fault inside
-// `__asan::Allocator::Deallocate` <- `free` <- `bz_array_free` <- `main`.
-// Renaming the method to `Grab` made the identical program exit cleanly — the
-// signature of a name-keyed check.
-//
-// This restores the missing half of the premise: a callee that resolves to a
-// `sema::MethodSymbol` is a USER method (declared here or imported — the symbol
-// exists for both, only its `decl` is null for a non-generic imported type, see
-// `common::calleeMethodDecl`), never one of the intrinsics, so the structural
-// name match must not fire. The stdlib LINQ/`Array` materializers stay
-// recognized: they are compiler intrinsics with no `MethodSymbol` at all (sema
-// types them in `ExprTypecheck_Calls.cpp`'s builtin arms; `LinqStdlibOverloads
-// .hpp` is a *diagnostic* name table, not a symbol table), so this predicate is
-// false for them and every existing reclaim is unchanged.
-//
-// A user method that genuinely DOES mint — `method ToArray(): owned Array<int>`
-// — is unaffected in substance: its unbound temporaries are reclaimed by
-// `isUnboundOwnedBorrowingArrayCallExpr` (which reads the `owned` marker through
-// `common::calleeReturnsOwned`, the K1.5-sanctioned authority), and a plain
-// `var` binding of it carries a §28.3 owned-local discharge obligation the
-// ordinary owned-local disposal path discharges. The marker, not the name, is
-// the sound discriminator — exactly the argument `isFreshOwnedClassProducer`
-// records in `common/OwnershipFacts.cpp`.
-//
-// ⚠ THE TEST IS "SEMA RESOLVED *NOTHING*", NOT "NO MethodSymbol", and the
-// difference is a second measured double-free rather than a style preference.
-// `common::isBuiltinOwnedMaterializerCall` (OwnershipFacts.cpp, #2709/#2749)
-// already states and justifies exactly this gate for the SAME member-name set
-// on the sema/ownership channels: "The builtin member-call typing path in sema
-// lives entirely inside `if (!calleeSym)` … so every one of the eight above
-// reaches its declaration-less collection return type with NOTHING attached to
-// the callee. Anything sema DID resolve is therefore, by construction, not one
-// of these builtins." It records why the narrower cast is wrong: "A
-// `MethodSymbol`-only cast … is too weak: it lets a FUNCTION-TYPED FIELD
-// through. `public Split: (string) -> Array<string>;` attaches a `FieldSymbol`
-// — not a MethodSymbol — and the call is typed from the field's `funcReturn`,
-// whose plain `Array<string>` slot is declaration-less, so the result-head gate
-// below passes too." Measured here on a `MethodSymbol`-only build of this fix:
-// a `public Split: (Src) -> Array<string>` field whose lambda returns a borrow
-// of a `Src`'s `owned` field still SEGV'd in `bz_array_free` <- `Src$DisposeCore`.
-// Using the same gate as OwnershipFacts keeps the three channels — sema's
-// §21.1 rejection, the ownership pass, and this codegen reclaim — answering
-// one question the same way, which is the property #2749 was closed to get.
-static bool calleeResolvedBySema(const ast::CallExpr& call,
-                                 const sema::SemaContext& ctx) {
-    if (!call.callee) return false;
-    return ctx.exprSymbol(*call.callee) != nullptr;
-}
-
-
 // fix #6679 (§7.5, stdlib §5, v0.339): the `?.` spelling of the #1028 dictionary
 // materializer local -- `var d := a?.ToDictionary(k)`. On the non-null path
 // lowerNullCondBuiltinCall lowers the `.` twin, so the local solely owns the same
@@ -66718,7 +66498,7 @@ static bool isNullCondToDictionaryInit(const sema::SemaContext& ctx,
     if (rt->headName() != "Dictionary") return false;
     auto* call = dynamic_cast<const ast::CallExpr*>(e);
     if (!call || !call->callee) return false;
-    if (calleeResolvedBySema(*call, ctx)) return false;
+    if (expr_queries::calleeResolvedBySema(*call, ctx)) return false;
     auto* ncm = dynamic_cast<const ast::NullCondMemberExpr*>(call->callee.get());
     return ncm && ncm->member == "ToDictionary" && ncm->typeArgs.empty();
 }
@@ -66786,7 +66566,7 @@ bool Emitter::isFreshBorrowingArrayMaterializerLocal(
         // its plain (non-`owned`) return is a BORROW of the receiver, and
         // freeing it double-frees whatever the receiver owns. See
         // `calleeResolvedBySema` above.
-        if (calleeResolvedBySema(*call, ctx_)) return false;
+        if (expr_queries::calleeResolvedBySema(*call, ctx_)) return false;
         // fix #6529 (§7.5, stdlib §5): the `?.` spelling (`a?.ToArray()`) mints
         // the SAME fresh array on its non-null path (lowerNullCondBuiltinCall
         // lowers the `.` twin) and a bare null on the other, so the local owns
@@ -66936,7 +66716,7 @@ bool Emitter::isFreshGroupByToArrayLocal(const LocalDeclInitView& view) const {
     // See `calleeResolvedBySema` above. The genuine #4308 shape
     // (`xs.GroupBy(sel).ToArray()` over builtins) resolves no symbol on either
     // call, so its reclaim is unchanged.
-    if (calleeResolvedBySema(*call, ctx_)) return false;
+    if (expr_queries::calleeResolvedBySema(*call, ctx_)) return false;
     // fix #6664 (§7.5, stdlib §5): the `?.` spelling `a.GroupBy(f)?.ToArray()`
     // lowers (lowerNullCondBuiltinCall) to the very same bz_groupby_to_array
     // result, so it owns its groupings exactly like the `.` form.
@@ -66952,7 +66732,7 @@ bool Emitter::isFreshGroupByToArrayLocal(const LocalDeclInitView& view) const {
     }
     if (!gbTarget || gbMember != "ToArray") return false;
     if (auto* inner = dynamic_cast<const ast::CallExpr*>(gbTarget))
-        if (calleeResolvedBySema(*inner, ctx_)) return false;
+        if (expr_queries::calleeResolvedBySema(*inner, ctx_)) return false;
     return isGroupByCall(gbTarget);
 }
 
@@ -67400,7 +67180,7 @@ bool Emitter::isFreshOwnerlessArrayMaterializerExpr(const ast::Expr* e) const {
     // `bz_array_free` freed a field the receiver still owns (measured: SIGSEGV
     // on `b.ToArray().Length`). Only the intrinsics, which carry no
     // symbol at all, may match. See `calleeResolvedBySema` above.
-    if (calleeResolvedBySema(*call, ctx_)) return false;
+    if (expr_queries::calleeResolvedBySema(*call, ctx_)) return false;
     // fix #8153 (§7.5, §28.3.11, stdlib §9.6, v0.355): the `?.` spelling —
     // `s?.Split(",")`, `s?.ToCharArray()`, `xs?.ToArray()` — is the same
     // fresh producer on its non-null path (`lowerNullCondBuiltinCall` lowers
@@ -67473,7 +67253,7 @@ bool Emitter::isFreshOwnerlessDictMaterializerExpr(const ast::Expr* e) const {
     // borrowed field dict matched this name-keyed recognizer and had its
     // backing `bz_dict_free`d while the receiver still owned it. See
     // `calleeResolvedBySema` above.
-    if (calleeResolvedBySema(*call, ctx_)) return false;
+    if (expr_queries::calleeResolvedBySema(*call, ctx_)) return false;
     auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(call->callee.get());
     if (!ma) return false;
     return ma->member == "ToDictionary";
@@ -68447,7 +68227,7 @@ void Emitter::collectBorrowingArrayFreeEligible(
                 // — the ONE recognizer, `localInitCollectionLiteral`, so the
                 // literal-tree (#2660) and flat-value (#5106) candidacies see
                 // the same shapes the flat recognizers do.
-                if (auto* lit = localInitCollectionLiteral(v.init)) {
+                if (auto* lit = expr_queries::localInitCollectionLiteral(v.init)) {
                     if (const sema::TypeRef* rt = ctx_.resolvedType(*v.type))
                         if (isLiteralTreeAggregate(lit, rt))
                             aggregateCandidates.push_back(node);
@@ -68695,7 +68475,7 @@ void Emitter::collectBorrowingArrayFreeEligible(
                 ep.cat == ElementPolicy::Category::ClassBorrow ||
                 ep.cat == ElementPolicy::Category::ClassOwned;
             if (!classElement) return true;
-            return collectionLiteralElementsAllFresh(cl);
+            return expr_queries::collectionLiteralElementsAllFresh(cl);
         };
 
     for (const ast::Node* ld : candidates) {
@@ -69048,7 +68828,7 @@ bool Emitter::isBorrowingArrayLiteralLocal(const LocalDeclInitView& view) {
     // backing exactly as it does for a DIRECT literal. Without this the
     // scope-end reclaim never fired for the `??` shape and the backing
     // (spine + data) leaked on every iteration.
-    auto* lit = localInitCollectionLiteral(view.init);
+    auto* lit = expr_queries::localInitCollectionLiteral(view.init);
     if (!lit || lit->isDict) return false;
     // Backing-only element policy gate (same disposer the reclaim block derives):
     // a null per-element disposer AND not a runtime-managed NON-string element
@@ -69105,7 +68885,7 @@ bool Emitter::isBorrowingSetLiteralLocal(const LocalDeclInitView& view) const {
     // fix #10748 (§15.4 / §7.7 / §28.9 / §28.11, v0.361): the literal may be
     // inside a DEGENERATE `??` — see `isBorrowingArrayLiteralLocal`'s twin
     // note (the ONE recognizer, `localInitCollectionLiteral`).
-    auto* lit = localInitCollectionLiteral(view.init);
+    auto* lit = expr_queries::localInitCollectionLiteral(view.init);
     if (!lit || lit->isDict) return false;
     return true;
 }
@@ -69132,7 +68912,7 @@ bool Emitter::isBorrowingDictLiteralLocal(const LocalDeclInitView& view) const {
     // fix #10748 (§15.4 / §7.7 / §28.9 / §28.11, v0.361): the literal may be
     // inside a DEGENERATE `??` — see `isBorrowingArrayLiteralLocal`'s twin
     // note (the ONE recognizer, `localInitCollectionLiteral`).
-    auto* lit = localInitCollectionLiteral(view.init);
+    auto* lit = expr_queries::localInitCollectionLiteral(view.init);
     if (!lit) return false;
     bool emptyLiteral = lit->keys.empty() && lit->elements.empty();
     if (!lit->isDict && !emptyLiteral) return false;
@@ -69210,8 +68990,9 @@ bool Emitter::isLiteralTreeAggregate(const ast::CollectionLiteralExpr* lit,
     return true;
 }
 
-
 namespace {
+
+
 // fix #2660 / §15.4 / §28.6: condition (c) of the literal-tree aggregate — can
 // any INTERIOR node read out of the root outlive the root's scope?
 //
@@ -69674,6 +69455,7 @@ struct InteriorAliasWalker {
         safe = false;  // unknown statement kind — deny
     }
 };
+
 }  // namespace
 
 bool Emitter::literalTreeInteriorAliasSafe(
@@ -69984,7 +69766,7 @@ int Emitter::boxLocalAssignmentSourceKind(const ast::Expr* valueExpr) {
     // records false ("a class/string/null source records false after the
     // store"). The sibling classifier `isBoxBorrowPinSource` already treats a
     // null literal as a non-pin source for the same reason.
-    if (isNullLiteralSource(valueExpr)) return 0;
+    if (expr_queries::isNullLiteral(valueExpr)) return 0;
     const sema::TypeRef* srcTy = ctx_.exprType(*valueExpr);
     if (!srcTy) return -1;
     if (auto* tt = dynamic_cast<const ast::TypeTestExpr*>(valueExpr)) {
@@ -70293,6 +70075,7 @@ bool Emitter::isPlusOneBoxProducer(const ast::Node* ldNode) {
 }
 
 namespace {
+
 // #422: a strict, conservative walk that decides whether a SPECIFIC boxed-value
 // Object/interface `var` local (identified by its LocalDecl node) ever escapes
 // its scope. The box wrapper is a fresh +1 the local uniquely holds; it is safe
@@ -71356,6 +71139,7 @@ struct BoxEscapeWalker {
             unknownNode = true;
     }
 };
+
 }  // namespace
 
 
@@ -73422,6 +73206,8 @@ void Emitter::collectDefinitelyEscapingLambdas(
     }
 }
 
+namespace {
+
 
 // fix #9855 (§27.5 / §28.9 / §29.11 / §30.1, v0.360): the walk behind
 // collectFieldStoreUnits9855. It records, for ONE body, what it can do to a
@@ -73461,7 +73247,6 @@ void Emitter::collectDefinitelyEscapingLambdas(
 // (`pattern()` below): `case` is the only form that carries a pattern, `is` /
 // `as` take a type, and a lambda parameter's destructuring admits only
 // bindings (§27.4).
-namespace {
 // fix #9867 (§23.4, v0.360): the name an indexer's accessor units are keyed
 // by. An indexer has no name (`property [i: int]`), and `x[i]` names none;
 // every IndexExpr notes this one, which no identifier can spell.
@@ -73804,6 +73589,7 @@ struct FieldStoreUnitWalker9855 {
         // unit value) carry no nested expression that runs.
     }
 };
+
 }  // namespace
 
 
@@ -77644,6 +77430,8 @@ void Emitter::collectValueLikeChoiceFieldOwners() {
     }
 }
 
+namespace {
+
 
 // fix-forward #9061 (§28.9 / §8.1 / §27.5, v0.359): the fail-closed USE walk
 // behind collectDynFnvalReadSides (module-wide reads of the dynamic
@@ -77669,7 +77457,6 @@ void Emitter::collectValueLikeChoiceFieldOwners() {
 //                 reported apart (`aux` is the local).
 //   Other      -- anything else.
 // `inLambda` is set for a read inside a lambda body (a capture).
-namespace {
 struct DynFnvalUseWalk {
     // #9543 lane C: Discard (the value of an expression statement or of
     // `_ := e`) and LocalInit (a `var` initializer; `aux` is the LocalDecl)
@@ -77957,6 +77744,7 @@ struct DynFnvalUseWalk {
         incomplete = true;
     }
 };
+
 }  // namespace
 
 // fix-forward #9061 (§28.9 / §8.1 / §27.5, v0.359): the READ side of the
@@ -78555,7 +78343,7 @@ void Emitter::mintDynFnvalReturnRef(const ManagedValue& mv,
     // return carries its formation's +1, which no scope-end release of the
     // callee sees: it transfers. Every other function-typed value retains
     // (a borrow; a +1 the callee kept would leak, never dangle).
-    if (dynamic_cast<const ast::LambdaExpr*>(peelPostfixBang(value))) return;
+    if (dynamic_cast<const ast::LambdaExpr*>(expr_queries::peelPostfixBang(value))) return;
     llvm::BasicBlock* bb = builder_.GetInsertBlock();
     if (!bb || terminatorOrNull(bb)) return;
     emitObjectSlotFnvalOp(v, /*retain=*/true);
@@ -80355,7 +80143,7 @@ llvm::Value* Emitter::materializeHeapCollectionLiteralImpl(
     // family is unaffected: it takes `owned` ingress, so its elements are
     // never borrows.
     stampOwningElemDisposer(arr, elemRef, /*owning=*/common::isOwningPrefixedName(name) ||
-                                              collectionLiteralElementsAllFresh(cl));
+                                              expr_queries::collectionLiteralElementsAllFresh(cl));
     // #9543 lane C (§28.9 / §8.1, v0.361): an `Array<Object>` literal pairs
     // the function values it holds (stamped while still empty).
     emitSeqObjFnStamp(arr, collTy);
@@ -80373,7 +80161,7 @@ llvm::Value* Emitter::materializeHeapCollectionLiteralImpl(
     // fix #5173 / §28.11 (v0.315): same all-fresh gate as the stamp above —
     // a literal element naming an existing holder is a borrow, and this
     // header disposer would be consulted for it at scope end (s15_4_0007).
-    if (collectionLiteralElementsAllFresh(cl)) {
+    if (expr_queries::collectionLiteralElementsAllFresh(cl)) {
         bool isNonOwningArrayBacked =
             !common::isOwningPrefixedName(name) &&
             (name == "Array" || name == "Stack" || name == "Queue");
@@ -84459,13 +84247,14 @@ void Emitter::setupBoxDescriptors() {
         valueBuiltinBoxVtableFor(nm);
 }
 
+namespace {
+
 
 // §8.5 / §8.6 (#417): RAII helper to emit a function body at SETUP time (no
 // active Bezel function). Saves/restores currentFn_ + the builder's insert
 // point, and positions the builder at a fresh "entry" block of `fn`. The body
 // emitters (emitRecordToString, emitPrimitiveToString, …) use the member
 // builder_ and currentFn_ (e.g. via entryAlloca), so a thunk must set them up.
-namespace {
 struct ThunkScope {
     llvm::Function*& curFn;
     llvm::IRBuilder<>& b;
@@ -84486,6 +84275,7 @@ struct ThunkScope {
         else b.ClearInsertionPoint();
     }
 };
+
 }  // namespace
 
 
