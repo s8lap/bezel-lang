@@ -6542,9 +6542,11 @@ private:
     // The copy (Retain) or the release (Release) of the `k` leaves of the
     // aggregate at ADDRESS `addr`, as the plan's reach for `k` says
     // (`stringReach` for String, `closureReach` for Closure). A choice is
-    // walked on its active case. `admitNullableString` (fix #10221): an inline
-    // array of `string?` is released too; asked only by a local's own
-    // scope-end release.
+    // walked on its active case. `reach` widens the walk (see `LeafReach`):
+    // NullableStringSlots (fix #10221) also releases an inline array of
+    // `string?`, asked only by a local's own scope-end release; Every visits
+    // every `string` the value holds, asked by a channel's item cell for both
+    // its copy and its release (fix #10880).
     //
     // Today the COPY is called at these positions (design note 1.6 item 10):
     // a record element of an `Array` (`arrayEmbeddedStringThunk`, and the
@@ -6557,7 +6559,7 @@ private:
     // components, a by-value argument, a return) is a bit copy that does not
     // call it; design note 2.7 gives all of them one rule in a later step.
     void emitPlanLeaves(llvm::Value* addr, const ComponentPlan& plan, RcKind k,
-                        LeafOp op, bool admitNullableString = false);
+                        LeafOp op, LeafReach reach = LeafReach::Positions);
     // Emission-time state, keyed by `CleanupHandle::id` (0 is never used).
     CleanupLedger cleanupLedger_;
     std::unordered_map<const llvm::AllocaInst*, CleanupHandle> cleanupBySlot_;
@@ -16349,21 +16351,12 @@ private:
                                   const std::function<void(llvm::Value*)>&
                                       faultTail = {});
 
-    // #5305 / §30.14 (v0.313) / §30.15 / #5305-ff2: the element TypeRef T of an
-    // `await`-able `Channel<T>.Receive()` whose element T is an AGGREGATE
-    // value type, or nullptr. Defined in LlvmBackend_Async.cpp beside
-    // lowerAwait. The bool-only form is kept for callers that only need the
-    // yes/no.
-    const sema::TypeRef* channelReceiveAggregateElementTy(const ast::Expr* e);
-    bool channelReceiveHasAggregateElement(const ast::Expr* e);
-
-    // #5305 / §30.14 (v0.313) / §30.15 / #5305-ff2: the `await for … in
-    // ch.ReceiveAll()` twin of channelReceiveAggregateElementTy — the drain
-    // yields an AGGREGATE element through the same item WORD, so the loop
-    // variable must be unboxed the same way. See the definition in
-    // LlvmBackend_Async.cpp.
-    const sema::TypeRef* channelDrainAggregateElementTy(const ast::Expr* e);
-    bool channelDrainHasAggregateElement(const ast::Expr* e);
+    // #5305 / §30.14 (v0.313) / §30.15 / #5305-ff2: the element TypeRef T of a
+    // call `ch.<member>(…)` on a `Channel<T>` whose element T is an AGGREGATE
+    // value type, or nullptr; `member` is `Receive` or `ReceiveAll`. Defined
+    // in LlvmBackend_Async.cpp beside lowerAwait.
+    const sema::TypeRef* channelAggregateItemTy(const ast::Expr* e,
+                                                std::string_view member);
 
     // #5305 / §30.14 (v0.313) / §30.15 / #5305-ff2: the channel ITEM-WORD codec
     // — one encode and one decode shared by all three Send sites, the
@@ -16380,6 +16373,10 @@ private:
                                        const sema::TypeRef* elemTy,
                                        llvm::Type* valTy,
                                        const std::string& prefix);
+    // The disposer of one item cell (fix #10880): the channel's
+    // `dispose_elem` for an aggregate element, and what `TryReceive(out _)`
+    // calls. A member because the plan walk it runs is one (`emitPlanLeaves`).
+    llvm::Function* channelCellFreer(const sema::TypeRef* elemTy);
 
     // §28.12 / §30 (`await using` normal-exit path): call DisposeAsync() on `obj`
     // stdlib §6.10 (v0.175, #808): emit the TaskScope disposal for one scope

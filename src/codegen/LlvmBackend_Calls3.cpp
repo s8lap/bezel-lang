@@ -9565,10 +9565,52 @@ llvm::Value* Emitter::tryLowerArraySpanCall(const ast::CallExpr& call) {
 // "A sendable value crosses as a copy".
 // The three Send sites encode through `encodeChannelItemWord` and the
 // decode sites (TryReceive, the `await ch.Receive()` result, and the
-// `ReceiveAll()` drain) decode through `decodeChannelItemWord`; the cell is
-// released by the decoder, and by the channel's `dispose_elem` for an item
-// still buffered when the channel is disposed or the send is refused
-// (§30.15's undelivered-items rule).
+// `ReceiveAll()` drain) decode through `decodeChannelItemWord`.
+//
+// THE CELL'S REFERENCES (fix #10880; §28.9 *Held while referenced*, §30.15,
+// v0.368). This is the one statement of the rule; every site named here
+// follows it.
+//
+//   What the cell holds: one reference to each `string` of the value in it,
+//   for as long as the cell exists. "Each string" is the `LeafReach::Every`
+//   walk of the element type's component plan, the same walk on both sides.
+//
+//   Who takes them: the encoder, always, whatever expression was sent. So
+//   `Send` and `SendAsync` take nothing from their argument: a sent local,
+//   parameter, field or temporary keeps whatever references it held. A
+//   construction is not special: the cell takes its own references, and the
+//   construction's are those of a temporary, as in any other call.
+//
+//   What this fix adds to a program is therefore one reference per string
+//   per send, and a release only of what the cell itself took. It adds no
+//   release of anything else, so it cannot free a string that was live
+//   before it. In particular the escape walk is unchanged: `Send` of an
+//   aggregate local still counts as an escape there, so the local's scope
+//   does not release it. Its scope-end release is not backed by a reference
+//   in every shape yet (`var b := new NS(h.S, 1)` releases a string it never
+//   took, with or without a channel), so letting it run after a send would
+//   turn clean programs into over-releases. The sent local's own references
+//   leak instead, as before, until #9543.
+//
+//   Who gives them up:
+//     * a refused send (a closed channel, a full bounded one), a `SendAsync`
+//       still waiting for room when the channel closes, an item still
+//       buffered when the channel is disposed, and an item that an abandoned
+//       `Receive` gives back to a channel already disposed: the runtime
+//       calls the channel's `dispose_elem`, which is `channelCellFreer`. It
+//       releases by the walk and frees the cell.
+//     * `TryReceive(out _)`: nothing receives the item, so the site calls
+//       `channelCellFreer` itself.
+//     * a delivered item (`TryReceive(out v)`, `await ch.Receive()`, the
+//       `ReceiveAll()` drain): `decodeChannelItemWord` frees the cell only.
+//       The references MOVE to the received value ("`Receive` produces it
+//       owned", §30.15). No receiver releases them yet, so a received item
+//       leaks its strings until every slot owns its references (#9543). It
+//       is never released twice and never read after a release.
+//     * a `Receive` abandoned or cancelled before an item reaches it holds
+//       no cell. One that was handed a cell gives the cell back to the
+//       channel whole (`bz_channel_receive_abandon`), references included.
+//       (The bound task of #10923 is not covered.)
 llvm::Value* Emitter::encodeChannelItemWord(llvm::Value* item,
                                             const sema::TypeRef* elemTy,
                                             const std::string& prefix) {
@@ -9589,6 +9631,13 @@ llvm::Value* Emitter::encodeChannelItemWord(llvm::Value* item,
     // drift" true. `ity` is still used below to SIZE the cell, which is a
     // property of the value actually being sent.
     if (sema::isAggregateChannelElement(elemTy)) {
+        // fix #10924 (§5.1 "Nullable conversions", v0.368): the cell holds the
+        // ELEMENT, so an `SBox` sent to a `Channel<SBox?>` is converted first.
+        // Stored as it was, the receiver read an `SBox?` past the cell's end.
+        if (elemTy->nullable) {
+            item = coerceToNullableSlot(lowerTypeRef(elemTy), item);
+            ity = item->getType();
+        }
         auto* allocFn = runtime_.declare("calloc", ptrTy(), {i64(), i64()});
         // The DataLayout's ALLOC size, not `Type::getPrimitiveSizeInBits()`:
         // for a STRUCT that intrinsic reports the size of the FIRST ELEMENT
@@ -9599,6 +9648,9 @@ llvm::Value* Emitter::encodeChannelItemWord(llvm::Value* item,
             allocFn, {builder_.getInt64(1), builder_.getInt64(cellBytes)},
             prefix + ".cell");
         builder_.CreateStore(item, cell);
+        // fix #10880: the cell takes its references (the rule above).
+        emitPlanLeaves(cell, componentPlanOf(elemTy), RcKind::String,
+                       LeafOp::Retain, LeafReach::Every);
         return cell;
     }
     if (ity->isIntegerTy() && !ity->isIntegerTy(64)) {
@@ -9614,6 +9666,44 @@ llvm::Value* Emitter::encodeChannelItemWord(llvm::Value* item,
         return builder_.CreateIntToPtr(bits, ptrTy(), prefix + ".cast");
     }
     return item;
+}
+
+// The disposer of ONE item cell of a channel whose element is `elemTy`: it
+// gives up the references the cell holds and frees the cell (the rule at
+// `encodeChannelItemWord`). Built at each site that needs one, not found
+// again by name: under an active substitution the element's layout is the
+// instantiation's, and a function of the same name could be another's.
+llvm::Function* Emitter::channelCellFreer(const sema::TypeRef* elemTy) {
+    auto* fn = llvm::Function::Create(
+        llvm::FunctionType::get(llvm::Type::getVoidTy(llvm_), {ptrTy()},
+                                /*isVarArg=*/false),
+        llvm::Function::InternalLinkage, "bz$chanCellFree", module_.get());
+    llvm::Argument* cell = &*fn->args().begin();
+    auto* entry = llvm::BasicBlock::Create(llvm_, "entry", fn);
+    auto* doBB = llvm::BasicBlock::Create(llvm_, "cell.do", fn);
+    auto* retBB = llvm::BasicBlock::Create(llvm_, "cell.ret", fn);
+    llvm::IRBuilder<> b(entry);
+    b.CreateCondBr(
+        b.CreateICmpEQ(cell, llvm::ConstantPointerNull::get(ptrTy())), retBB,
+        doBB);
+    // The walk emits through builder_ / currentFn_ (and may open blocks):
+    // point both at this function, then restore.
+    llvm::Function* savedFn = currentFn_;
+    auto* savedBB = builder_.GetInsertBlock();
+    auto savedIP = savedBB ? builder_.GetInsertPoint()
+                           : decltype(savedBB->begin()){};
+    currentFn_ = fn;
+    builder_.SetInsertPoint(doBB);
+    emitPlanLeaves(cell, componentPlanOf(elemTy), RcKind::String,
+                   LeafOp::Release, LeafReach::Every);
+    b.SetInsertPoint(builder_.GetInsertBlock());
+    b.CreateCall(freeFn(), {cell});
+    b.CreateBr(retBB);
+    b.SetInsertPoint(retBB);
+    b.CreateRetVoid();
+    currentFn_ = savedFn;
+    if (savedBB) builder_.SetInsertPoint(savedBB, savedIP);
+    return fn;
 }
 
 // #5305 / §30.14 (v0.313) / §30.15: the decode twin of encodeChannelItemWord.
@@ -9637,25 +9727,10 @@ llvm::Value* Emitter::decodeChannelItemWord(llvm::Value* rawPtr,
     // and the same TypeRef the encoder and the element disposer use.
     if (sema::isAggregateChannelElement(elemTy)) {
         llvm::Value* v = builder_.CreateLoad(valTy, rawPtr, prefix + ".val");
-        // fix #5413 / §30.14 / §30.15 / §28.11: before freeing the heap cell
-        // that holds an aggregate channel element, release every owned string
-        // field reachable from the element's type — the sender's scope-end
-        // disposal did not run on the transferred value (§30.15: Send consumes the
-        // value in the sending domain), so the receiver is the value's sole
-        // owner and must dispose its string fields. Records and choices may own
-        // string fields; inline arrays may carry string elements; decimal has no
-        // string fields and needs no disposal here.
-        if (elemTy->kind == sema::TypeRef::Kind::Named &&
-            elemTy->declaration) {
-            if (elemTy->declaration->kind == ast::TypeDeclKind::Record) {
-                emitRecordStringFieldReleases(rawPtr, elemTy);
-            } else if (elemTy->declaration->kind == ast::TypeDeclKind::Choice) {
-                emitChoiceStringFieldReleases(rawPtr, elemTy->declaration);
-            }
-        } else if (elemTy->kind == sema::TypeRef::Kind::InlineArray) {
-            emitInlineArrayStringReleases(rawPtr, elemTy);
-        }
-        // else: decimal or nullable non-record/choice — no string fields to release
+        // fix #10880: the cell's references move with the value, so only the
+        // cell's storage is freed (the rule at `encodeChannelItemWord`).
+        // Before, the strings were released here and the value returned
+        // still pointing at them.
         builder_.CreateCall(runtime_.declare("free", llvm::Type::getVoidTy(llvm_),
                                              {ptrTy()}),
                             {rawPtr});
@@ -9882,7 +9957,13 @@ llvm::Value* Emitter::tryLowerChannelAndDomainCall(const ast::CallExpr& call) {
                 // POINTER into the caller's array — valid IR, silently wrong
                 // values, and a leaked cell. Gating on the element type is
                 // what makes this site agree with the encoder by construction.
-                if (sema::isAggregateChannelElement(chElem)) {
+                if (call.args[0].isDiscard &&
+                    sema::isAggregateChannelElement(chElem)) {
+                    // fix #10880 (§30.15 / §22.6, v0.368): nothing receives a
+                    // discarded item, so its cell is released as the channel
+                    // releases an undelivered one.
+                    builder_.CreateCall(channelCellFreer(chElem), {rawItem});
+                } else if (sema::isAggregateChannelElement(chElem)) {
                     // The word is the CELL the Send allocated; the value is
                     // loaded out of it and the cell released here — the
                     // receiver owns the item from this point (§30.15).

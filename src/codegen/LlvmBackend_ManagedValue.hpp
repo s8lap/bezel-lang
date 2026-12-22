@@ -251,6 +251,19 @@ enum class SlotWrite : std::uint8_t { Init, Assign };
 // stores null into its slot.
 enum class LeafOp : std::uint8_t { Retain, Release };
 
+// Which leaves a walk of a component plan visits.
+//  * Positions: the plan's reach for the kind (`stringReach` /
+//    `closureReach`), what every scope-end release and its copy visit today.
+//  * NullableStringSlots: Positions, and the slots of a `[N]string?` at the
+//    walked address itself (fix #10221). Release only.
+//  * Every: every `string` the value holds, whatever holds it: also a slot
+//    of a `[N]string?`, the value of a nullable record or choice (when it
+//    has one), an inline array in a choice's payload, and a generic choice.
+//    It is the walk of a slot that takes its references by this same walk
+//    when the value is stored, so that the two sides cannot disagree: a
+//    channel's item cell (fix #10880). String leaves only.
+enum class LeafReach : std::uint8_t { Positions, NullableStringSlots, Every };
+
 // What a component plan describes: a type with no components, a record (its
 // storage members), a choice (each case's payload, selected by the active
 // case) or an inline array (each slot).
@@ -277,6 +290,8 @@ enum class PlanShape : std::uint8_t { Scalar, Record, Choice, InlineArray };
 //   * `anyLeaf`: a `string` or function-typed leaf through every
 //     non-nullable aggregate component, generic choices included; what
 //     `rcKindOf` reads.
+//   * `everyString`: a `string` leaf anywhere in the value, nullable
+//     components included; what `LeafReach::Every` reads.
 struct ComponentPlan {
     struct Component {
         // Resolved under the enclosing plan's substitution.
@@ -290,10 +305,15 @@ struct ComponentPlan {
         RcKind leaf = RcKind::None;
         // The plan of a non-nullable record, choice or inline-array component.
         std::shared_ptr<const ComponentPlan> nested;
+        // The plan of a NULLABLE record or choice component, whose slot is
+        // `{hasValue, value}`. No reach flag reads it; only
+        // `LeafReach::Every` follows it.
+        std::shared_ptr<const ComponentPlan> optional;
     };
     struct Case {
         bool declared = false;    // the case has a declaration (tag = index)
         bool ownsString = false;  // `stringReach` of this case's payload
+        bool everyString = false; // `everyString` of this case's payload
         std::vector<Component> payload;
     };
     PlanShape shape = PlanShape::Scalar;
@@ -307,6 +327,7 @@ struct ComponentPlan {
     bool stringReach = false;
     bool closureReach = false;
     bool anyLeaf = false;
+    bool everyString = false;
 };
 
 }  // namespace bezel::codegen

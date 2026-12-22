@@ -17884,7 +17884,7 @@ bool Emitter::lowerAwaitFor(const ast::ForStmt& fs) {
     // transfer semantics", so the word is read at its true `void*` type and
     // unboxed. The cell is released here — for the value-T (borrowing)
     // variant `bz_chrecvall_dispose` frees `current_yielded` only when
-    // `is_owning`, and this path is `is_owning == 0`, so the decoder's release
+    // `is_owning`, and this path is `is_owning == 0`, so the decoder's free
     // is the ONLY one and the slot's stale copy is never dereferenced again.
     // Every other async enumerable is untouched: the by-value slot-3 call is
     // exactly what they produce.
@@ -17893,7 +17893,7 @@ bool Emitter::lowerAwaitFor(const ast::ForStmt& fs) {
     // gates on `sema::isAggregateChannelElement(T)` — the same predicate on
     // the same T the encoder boxed for.
     if (const sema::TypeRef* drainElemTy =
-            channelDrainAggregateElementTy(fs.iterable.get())) {
+            channelAggregateItemTy(fs.iterable.get(), "ReceiveAll")) {
         auto* cellTy = llvm::FunctionType::get(ptrTy(), {ptrTy()}, false);
         llvm::Value* cell =
             builder_.CreateCall(cellTy, curFnPtr, {enumObj2}, "afor.boxed.ptr");

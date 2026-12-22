@@ -13129,12 +13129,14 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                 // §30.15's undelivered-items rule ("undelivered items disposed
                 // at the channel's disposal", and the same for a send refused
                 // because the channel is closed or full) therefore has a
-                // disposer for this element type: plain `free` of the cell. The
-                // received-and-decoded cell is released by the decoder instead,
-                // so the two obligations never overlap.
+                // disposer for this element type: `channelCellFreer`, which
+                // gives up the string references the cell holds and frees the
+                // cell (fix #10880; the rule is at `encodeChannelItemWord`).
+                // A received item's cell is freed by the decoder, and its
+                // references move to the receiver, so the two obligations
+                // never overlap.
                 if (sema::isAggregateChannelElement(chElemTy))
-                    dispArg = runtime_.declare("free", llvm::Type::getVoidTy(llvm_),
-                                               {ptrTy()});
+                    dispArg = channelCellFreer(chElemTy);
                 // fix #5304 / stdlib §6.9 / §28.11 / §28.9: a string element's
                 // RuntimeManaged policy (owningFamily=true falls through to Value
                 // with null disposer) means elementDisposerArg returns null, so the

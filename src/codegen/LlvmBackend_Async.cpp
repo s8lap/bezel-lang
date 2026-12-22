@@ -5913,47 +5913,17 @@ void Emitter::emitAsyncIterComplete(bool hasValue) {
 // awaited EXPRESSION rather than of a LocalDecl's initializer. Every other
 // `Task<T>` producer stores the value itself, so the by-value read stays right
 // for all of them.
-const sema::TypeRef* Emitter::channelReceiveAggregateElementTy(
-    const ast::Expr* e) {
-    auto* call = dynamic_cast<const ast::CallExpr*>(e);
-    if (!call || !call->callee || !call->args.empty()) return nullptr;
-    auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(call->callee.get());
-    if (!ma || !ma->target || ma->member != "Receive") return nullptr;
-    auto* recvTy = ctx_.exprType(*ma->target);
-    if (!recvTy || recvTy->kind != sema::TypeRef::Kind::Named ||
-        builtinTypeName(recvTy) != "Channel" || recvTy->genericArgs.empty())
-        return nullptr;
-    return sema::isAggregateChannelElement(recvTy->genericArgs[0])
-               ? recvTy->genericArgs[0]
-               : nullptr;
-}
-
-bool Emitter::channelReceiveHasAggregateElement(const ast::Expr* e) {
-    return channelReceiveAggregateElementTy(e) != nullptr;
-}
-
-
-// #5305 / §30.14 (v0.313) / §30.15 / #5305-ff2: the `ReceiveAll()` twin of
-// channelReceiveAggregateElementTy — the element TypeRef T of a
-// `Channel<T>.ReceiveAll()` call on an AGGREGATE-ELEMENT channel (the
-// `await for` drain form stdlib §6.9 documents, "await for var item in
-// inbox.ReceiveAll() do … end;"), or nullptr.
 //
-// Non-null exactly when the enumerator's yielded element must be unboxed from
-// the cell the Send encoded (see encodeChannelItemWord). §30.15 requires the
-// drain to yield "each item with `Receive`'s transfer semantics" for
-// `IAsyncEnumerable<T>` (the value-typed form), so this is NOT a deferred
-// case: without the unbox the drain stores the cell ADDRESS into the loop
-// variable — valid IR, silently wrong values. The shape test mirrors
-// `channelReceiveAggregateElementTy` above, asked of the `await for`
-// iterable; every other vtable-backed async enumerable produces its element
-// BY VALUE through slot 3 and must keep reading it that way.
-const sema::TypeRef* Emitter::channelDrainAggregateElementTy(
-    const ast::Expr* e) {
+// `member` is `Receive` for that task, `ReceiveAll` for the `await for` drain
+// (stdlib §6.9, "await for var item in inbox.ReceiveAll() do … end;"), whose
+// enumerator yields the same item word. §30.15 gives both one transfer rule,
+// so both unbox the cell.
+const sema::TypeRef* Emitter::channelAggregateItemTy(const ast::Expr* e,
+                                                     std::string_view member) {
     auto* call = dynamic_cast<const ast::CallExpr*>(e);
     if (!call || !call->callee || !call->args.empty()) return nullptr;
     auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(call->callee.get());
-    if (!ma || !ma->target || ma->member != "ReceiveAll") return nullptr;
+    if (!ma || !ma->target || ma->member != member) return nullptr;
     auto* recvTy = ctx_.exprType(*ma->target);
     if (!recvTy || recvTy->kind != sema::TypeRef::Kind::Named ||
         builtinTypeName(recvTy) != "Channel" || recvTy->genericArgs.empty())
@@ -5962,11 +5932,6 @@ const sema::TypeRef* Emitter::channelDrainAggregateElementTy(
                ? recvTy->genericArgs[0]
                : nullptr;
 }
-
-bool Emitter::channelDrainHasAggregateElement(const ast::Expr* e) {
-    return channelDrainAggregateElementTy(e) != nullptr;
-}
-
 
 llvm::Value* Emitter::lowerAwait(const ast::UnaryExpr& un) {
     // Defensive: `await` outside an async state machine is rejected by sema; if
@@ -6183,7 +6148,7 @@ llvm::Value* Emitter::lowerAwait(const ast::UnaryExpr& un) {
     // so the decode below asks `sema::isAggregateChannelElement` about the very
     // same T the encoder boxed for.
     const sema::TypeRef* resultBoxedTy =
-        channelReceiveAggregateElementTy(un.operand.get());
+        channelAggregateItemTy(un.operand.get(), "Receive");
     // fix #8743: an `Object` result may be a function value the task holds a
     // reference to; record its read (see objectAwaitResultReads_).
     pendingObjectAwaitRead_ =

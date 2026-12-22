@@ -6058,7 +6058,9 @@ void Emitter::emitInlineArrayStringReleases_impl(
         return;
     // #9543 step P0.3: the release of the array's component plan, every slot.
     emitPlanLeaves(arrAddr, componentPlanOf(arrayTy), RcKind::String,
-                   LeafOp::Release, admitNullableString);
+                   LeafOp::Release,
+                   admitNullableString ? LeafReach::NullableStringSlots
+                                       : LeafReach::Positions);
 }
 
 
@@ -6154,16 +6156,29 @@ ComponentPlan Emitter::buildComponentPlan(
                       : PlanShape::Scalar;
     else
         p.shape = planShapeOf(ty);
+    // Does the component hold a `string` anywhere (`everyString`)?
+    auto holdsString = [](const ComponentPlan::Component& c) {
+        return c.leaf == RcKind::String ||
+               (c.nested && c.nested->everyString) ||
+               (c.optional && c.optional->everyString);
+    };
     // A non-nullable aggregate component carries its own plan, built here:
-    // under the enclosing record's substitution when there is one.
+    // under the enclosing record's substitution when there is one. A nullable
+    // record or choice component carries the plan of its value apart
+    // (`optional`), so that no reach flag below changes.
     auto expand = [&](ComponentPlan::Component& c) {
-        if (c.type && !c.type->nullable &&
-            planShapeOf(c.type) != PlanShape::Scalar)
-            c.nested = std::make_shared<const ComponentPlan>(
-                buildComponentPlan(c.type, nullptr, path));
+        if (c.type && planShapeOf(c.type) != PlanShape::Scalar) {
+            if (!c.type->nullable)
+                c.nested = std::make_shared<const ComponentPlan>(
+                    buildComponentPlan(c.type, nullptr, path));
+            else if (c.type->kind == sema::TypeRef::Kind::Named)
+                c.optional = std::make_shared<const ComponentPlan>(
+                    buildComponentPlan(c.type, nullptr, path));
+        }
         if (c.leaf == RcKind::String || c.leaf == RcKind::Closure ||
             (c.nested && c.nested->anyLeaf))
             p.anyLeaf = true;
+        if (holdsString(c)) p.everyString = true;
     };
     switch (p.shape) {
     case PlanShape::Scalar:
@@ -6222,6 +6237,7 @@ ComponentPlan Emitter::buildComponentPlan(
                         (n && n->shape != PlanShape::InlineArray &&
                          n->stringReach))
                         cs.ownsString = true;
+                    if (holdsString(c)) cs.everyString = true;
                     cs.payload.push_back(std::move(c));
                 }
             }
@@ -6248,9 +6264,48 @@ ComponentPlan Emitter::buildComponentPlan(
 }
 
 void Emitter::emitPlanLeaves(llvm::Value* addr, const ComponentPlan& p,
-                             RcKind k, LeafOp op, bool admitNullableString) {
+                             RcKind k, LeafOp op, LeafReach reach) {
     if (!addr || (k != RcKind::String && k != RcKind::Closure)) return;
     const bool retain = op == LeafOp::Retain;
+    // `LeafReach::Every` is defined for `string` leaves; a closure walk keeps
+    // the plan's reach.
+    const bool every = reach == LeafReach::Every && k == RcKind::String;
+    if (every && !p.everyString) return;
+    // The component `c` in an Every walk: its own plan, or the plan of the
+    // value of a nullable one.
+    auto everySub = [](const ComponentPlan::Component& c) {
+        const ComponentPlan* n = c.nested ? c.nested.get() : c.optional.get();
+        return n && n->everyString ? n : nullptr;
+    };
+    if (every && p.type && p.type->nullable &&
+        (p.shape == PlanShape::Record || p.shape == PlanShape::Choice)) {
+        // §7.11: a nullable record or choice is `{hasValue, value}`. Its
+        // value is walked when it has one, as the non-nullable type.
+        llvm::StructType* wrapTy = nullableValueStructTy(p.type);
+        if (!wrapTy || wrapTy->getNumElements() != 2) return;
+        const std::string pre = retain ? "optlv.ret" : "optlv";
+        llvm::Value* has = builder_.CreateLoad(
+            wrapTy->getElementType(0),
+            builder_.CreateStructGEP(wrapTy, addr, 0, pre + ".has.addr"),
+            pre + ".has");
+        auto* someBB = llvm::BasicBlock::Create(llvm_, pre + ".some", currentFn_);
+        auto* joinBB = llvm::BasicBlock::Create(llvm_, pre + ".join", currentFn_);
+        builder_.CreateCondBr(
+            builder_.CreateICmpNE(
+                has, llvm::ConstantInt::get(has->getType(), 0), pre + ".is"),
+            someBB, joinBB);
+        builder_.SetInsertPoint(someBB);
+        sema::TypeRef valueTy = *p.type;
+        valueTy.nullable = false;
+        ComponentPlan valuePlan = p;
+        valuePlan.type = &valueTy;
+        emitPlanLeaves(
+            builder_.CreateStructGEP(wrapTy, addr, 1, pre + ".val.addr"),
+            valuePlan, k, op, reach);
+        builder_.CreateBr(joinBB);
+        builder_.SetInsertPoint(joinBB);
+        return;
+    }
     // One leaf at `leafAddr`: the copy loads and retains it; the release
     // loads, releases and nulls it.
     auto leaf = [&](llvm::Value* leafAddr, const sema::TypeRef* t,
@@ -6280,6 +6335,14 @@ void Emitter::emitPlanLeaves(llvm::Value* addr, const ComponentPlan& p,
                 leaf(a, c.type, pre + ".val");
                 continue;
             }
+            if (every) {
+                if (const ComponentPlan* n = everySub(c))
+                    emitPlanLeaves(
+                        builder_.CreateStructGEP(st, addr, idxIt->second,
+                                                 pre + ".every.addr"),
+                        *n, k, op, reach);
+                continue;
+            }
             const ComponentPlan* n = c.nested.get();
             if (!n) continue;
             const char* sub = nullptr;
@@ -6297,10 +6360,18 @@ void Emitter::emitPlanLeaves(llvm::Value* addr, const ComponentPlan& p,
         return;
     }
     case PlanShape::Choice: {
-        if (k != RcKind::String || !p.stringReach || p.cases.empty()) return;
+        if (k != RcKind::String || p.cases.empty()) return;
+        if (!every && !p.stringReach) return;
         const std::string pre = retain ? "chsft" : "chsfr";
-        llvm::StructType* st = choiceStruct(p.decl);
-        if (!st) return;
+        // §35.13: a generic choice's layout is its instantiation's, which
+        // `lowerTypeRef` gives; only an Every walk reaches one.
+        llvm::StructType* st = nullptr;
+        if (!p.generic)
+            st = choiceStruct(p.decl);
+        else if (p.type)
+            st = llvm::dyn_cast_or_null<llvm::StructType>(lowerTypeRef(p.type));
+        if (!st || (p.generic && st->getNumElements() != 1 + p.cases.size()))
+            return;
         llvm::Value* tagAddr =
             builder_.CreateStructGEP(st, addr, 0, pre + ".tag.addr");
         llvm::Value* tag = builder_.CreateLoad(i32(), tagAddr, pre + ".tag");
@@ -6314,7 +6385,8 @@ void Emitter::emitPlanLeaves(llvm::Value* addr, const ComponentPlan& p,
             tag, joinBB, static_cast<unsigned>(p.cases.size()));
         for (std::size_t i = 0; i < p.cases.size(); ++i) {
             const ComponentPlan::Case& cs = p.cases[i];
-            if (!cs.declared || !cs.ownsString) continue;
+            if (!cs.declared || !(every ? cs.everyString : cs.ownsString))
+                continue;
             auto* armBB =
                 llvm::BasicBlock::Create(llvm_, pre + ".arm", currentFn_);
             sw->addCase(
@@ -6331,6 +6403,15 @@ void Emitter::emitPlanLeaves(llvm::Value* addr, const ComponentPlan& p,
                     llvm::Value* fAddr = builder_.CreateStructGEP(
                         payloadStruct, payloadAddr, c.slot, pre + ".str.addr");
                     leaf(fAddr, c.type, pre + ".str.val");
+                    continue;
+                }
+                if (every) {
+                    if (const ComponentPlan* n = everySub(c))
+                        emitPlanLeaves(
+                            builder_.CreateStructGEP(payloadStruct, payloadAddr,
+                                                     c.slot,
+                                                     pre + ".every.addr"),
+                            *n, k, op, reach);
                     continue;
                 }
                 // A payload that is an inline array is not followed.
@@ -6356,23 +6437,32 @@ void Emitter::emitPlanLeaves(llvm::Value* addr, const ComponentPlan& p,
         const sema::TypeRef* elemTy = p.element.type;
         if (!elemTy || p.count < 0) return;
         const bool nullableString =
-            !retain && admitNullableString && elemTy->nullable &&
+            (every ||
+             (!retain && reach == LeafReach::NullableStringSlots)) &&
+            elemTy->nullable &&
             elemTy->kind == sema::TypeRef::Kind::Primitive &&
             elemTy->primitive == sema::PrimitiveType::String;
-        if (elemTy->nullable && !nullableString) return;
-        if (!nullableString && !p.stringReach) return;
+        if (!every) {
+            if (elemTy->nullable && !nullableString) return;
+            if (!nullableString && !p.stringReach) return;
+        }
         const unsigned n = static_cast<unsigned>(p.count);
         llvm::Type* elemLlvmTy = lowerTypeRef(elemTy);
         if (!elemLlvmTy) return;
         auto* arrLlvmTy = llvm::ArrayType::get(elemLlvmTy, n);
         const std::string pre = retain ? "inlarr.ret" : "inlarr";
-        const ComponentPlan* nested = p.element.nested.get();
+        const ComponentPlan* nested =
+            every ? everySub(p.element) : p.element.nested.get();
         for (unsigned i = 0; i < n; ++i) {
             llvm::Value* slotAddr = builder_.CreateConstGEP2_64(
                 arrLlvmTy, addr, 0, i, pre + ".elem.addr");
             if (elemTy->kind == sema::TypeRef::Kind::Primitive &&
                 elemTy->primitive == sema::PrimitiveType::String) {
                 leaf(slotAddr, elemTy, pre + ".str.val");
+                continue;
+            }
+            if (every) {
+                if (nested) emitPlanLeaves(slotAddr, *nested, k, op, reach);
                 continue;
             }
             // an inner inline array decides for itself; a record or choice
