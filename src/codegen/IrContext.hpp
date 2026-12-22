@@ -18,7 +18,7 @@ namespace bezel::codegen {
 //   2    expr_queries, symbol_queries, type_identity, TypeInstantiator,
 //        WitnessResolver
 //   3    ManagedValue, reportManagedValueDefect
-//   4    RefCounting
+//   4    RefCounting, FrameReferences
 //   top  Emitter: everything that has no class of its own yet
 //
 // A new member that one class or one file uses goes to that class or file, not

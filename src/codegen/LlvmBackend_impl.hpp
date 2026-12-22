@@ -30,6 +30,7 @@
 
 #include "ast/Node.hpp"
 #include "codegen/LlvmBackend.hpp"
+#include "codegen/FrameReferences.hpp"
 #include "codegen/RuntimeFunctions.hpp"
 #include "codegen/RuntimeTypes.hpp"
 #include "codegen/SlotSubst.hpp"
@@ -16610,14 +16611,6 @@ private:
     // above — this fold must not silently change its container (and hence its
     // iteration-order properties) as a side effect of protecting it.
     using SmFrameAllocaIndexMap = std::unordered_map<llvm::AllocaInst*, unsigned>;
-    // fix #10451 (§27.5 / §28.9 / §29.7, v0.363): the frame's CAPTURE-CELL
-    // fields — the fields whose §27.5 cell the enclosing scope frees.
-    // A plain set of field indices: the ORDER is irrelevant (the reclaim
-    // emits one free per field, and the fields are independent), and the
-    // iteration order of an unordered_set is not observable in the emitted
-    // IR here — unlike `SmFrameAllocaFieldMap` above, whose order IS the
-    // emitted spill/restore group.
-    using SmFrameFieldSet      = std::unordered_set<unsigned>;
     // fix #7705 (§28.12, v0.350): ONE exception-edge `await DisposeAsync`
     // block per `await using` head per resume function, shared by every
     // unwind pass that reaches the head (emitDisposals' asyncDispose arm).
@@ -16658,17 +16651,7 @@ private:
     X(SmFrameNodeFieldMap,    smLocalPreBoxField_,       {}) /* #3484 f/u */   \
     X(SmFrameAllocaSet,       smRestoredParamSlots_,     {}) /* #3484 f/u */   \
     X(llvm::Function*,        smCellFrameFn_,            nullptr)              \
-    /* fix #10451 (§27.5 / §28.9 / §29.7, v0.363): the frame fields whose   \
-       §27.5 CAPTURE CELL the enclosing scope FREES with a plain `free` (the \
-       `boxedCellFree` arm of `emitDisposals`), recorded by that arm at the  \
-       free. The frame's OWN reference to such a cell is reclaimed by the   \
-       iterator's Dispose when the scope end never ran — the enumeration was \
-       ABANDONED (a `break` in the consumer) — and the frame field is nulled \
-       at the free, so the field is an exact "the cell is live" indicator.   \
-       A COUNTED cell is RELEASED, not freed, and a function-typed cell is   \
-       released through `bz_cell_release_closure`; neither is recorded here, \
-       so neither is reclaimed by a plain free (which would double-free). */ \
-    X(SmFrameFieldSet,        smCellFreeFields_,         {}) /* fix #10451 */ \
+    X(FrameReferences,        frameRefs_,                {}) /* #9543 F2 */    \
     /* fix #4169: sibling of smForInSrcFields_ above (same §29.7 #944 tag,     \
        same "reset per iterator body" contract) -- was not folded in when     \
        #3505 first built this list. */                                        \
@@ -17274,44 +17257,10 @@ private:
     // than for either map: they are two halves of one publication and must never
     // be gated on different keys.
     llvm::Function* smCellFrameFn_ = nullptr;
-    // fix #10451 (§27.5 / §28.9 / §29.7, v0.363): the frame fields whose §27.5
-    // CAPTURE CELL the enclosing scope FREES with a plain `free` — the
-    // `boxedCellFree` arm of `emitDisposals` — recorded by that arm at the
-    // free.
-    //
-    // WHY THE FRAME OWNS A REFERENCE TO THE CELL. §27.5 gives a captured
-    // variable ONE cell per binding, and the cell lives as long as the
-    // DECLARING scope. Inside an iterator body that scope is the loop body's
-    // own scope, whose end frees the cell (the `boxedCellFree` arm). The
-    // frame, however, keeps the cell across the suspensions that the body's
-    // yields cause: the per-suspend spill writes the cell holder into the
-    // frame's field, and the resume restores it from there. So the frame
-    // holds a reference to the cell, and the cell's own reclamation (the
-    // scope end) is the only thing that can end it.
-    //
-    // THE DEFECT THIS RECORDS FOR. When the enumeration is ABANDONED — the
-    // consumer's `break` disposes the enumerator while it is suspended inside
-    // the body — the body's scope end NEVER RUNS, so nothing frees the cell
-    // and it leaks (MEASURED on r30-c1: 800 byte(s) in 200 allocation(s) over
-    // 200 abandoned enumerations — one 4-byte `int` cell per call, allocated
-    // in the iterator's MoveNext).
-    //
-    // HOW THE DISPOSE KNOWS. The `boxedCellFree` arm is EMITTED for the scope
-    // end whatever the runtime does, so the arm is the one place that knows
-    // "this field holds a cell that the scope end reclaims". It records the
-    // field here, and NULLS the field at the free (LlvmBackend_Disposal.cpp),
-    // so the field is an exact "the cell is live" indicator: a non-null field
-    // is a cell nobody has reclaimed (the scope end never ran) and a null
-    // field is one the scope end already reclaimed. The iterator's Dispose
-    // (LlvmBackend_Iterators.cpp) reads the set and frees what is left.
-    //
-    // ONLY THE CELLS THE SCOPE END FREES. A COUNTED cell is RELEASED, not
-    // freed (the `Disposal::cellRelease` entry owns it, and the abandonment
-    // snapshot #9822 replays that release), and a function-typed cell is owned
-    // by the closure release (`bz_cell_release_closure`, #9543): the arm skips
-    // the counted one, so neither is recorded here, and neither is reclaimed by
-    // a plain free.
-    std::unordered_set<unsigned> smCellFreeFields_;
+    // What this frame owns through its fields (#9543 step F2, §28.9, v0.366; the
+    // capture cells: #10451, §27.5). buildStateMachineFrame starts it, so a
+    // frame never sees another's.
+    FrameReferences frameRefs_;
     // fix #3484 follow-up: the PARAMETER pre-boxing allocas a state-machine body
     // restores UNCONDITIONALLY in its prologue (emitFrameCaptureRestores, and
     // emitAsyncLambda's capture restore). They carry no smAllocaToField_ entry
@@ -17685,40 +17634,6 @@ private:
     // edges, which are mutually exclusive (§30.5), so each task drops each
     // parameter exactly once.
     void emitAsyncStringParamRelease(llvm::Value* self);
-
-    // fix #8867 (§28.14 *Call-bounded × deferred activation*, shape (1) "Frame
-    // residence" / §28.9 / §30.1, v0.359): the frame published by
-    // emitAsyncMethod for the PLAIN (call-bounded) function-typed formal.
-    // §28.14: "A callee whose call mints a deferred-activation frame (… an
-    // `async` callee's task; …) holds a plain function-typed parameter in that
-    // frame … The bound is the frame's life (K6.1): a task's settlement
-    // (§30.1)." So the frame takes its OWN +1 on the closure cell at entry and
-    // drops it at the terminal edge — the async twin of the async ITERATOR's
-    // capture-store retain (#2609) and of the borrowed-string-parameter hold
-    // above. The caller's producer +1 is the caller's to drop (the call-bounded
-    // arm of `prepareCallClosureArgRelease`), exactly as the sync/async
-    // ITERATOR arrangement (#1864 / #2609) already does. Null outside
-    // emitAsyncMethod, and inside it only for the duration of the frame's own
-    // emission, so a nested async-lambda or lazy generic-specialization
-    // emission cannot release the OUTER frame's parameters.
-    const StateMachineFrame* asyncClosurePinFrame_ = nullptr;
-
-    // fix #8867: the capture-field indices of the plain function-typed formals
-    // of *asyncClosurePinFrame_, in declaration order. Populated by the same
-    // loop in emitAsyncMethod that takes the entry retains, so the retain set
-    // and the release set cannot drift.
-    std::vector<unsigned> asyncClosurePinFields_;
-
-    // fix #8867: drop the +1 this frame's entry function took on each plain
-    // function-typed parameter, reading each value back through the frame
-    // `self` so the release targets the value that was retained (the body's
-    // own reassignment of the parameter slot is a different quantity — see
-    // retainAssignedClosureParams). Nulls each field after releasing it,
-    // mirroring emitAsyncStringParamRelease, so a second call on the same
-    // frame is a no-op rather than an over-release. Called from BOTH terminal
-    // edges, which are mutually exclusive (§30.5), so each task drops each
-    // parameter exactly once.
-    void emitAsyncClosureParamRelease(llvm::Value* self);
 
     // Pass 2: emit a function's body.
     void emitFunctionBody(sema::MethodSymbol* ms, llvm::Function* fn);

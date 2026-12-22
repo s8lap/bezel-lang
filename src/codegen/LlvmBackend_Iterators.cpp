@@ -1235,6 +1235,22 @@ Emitter::StateMachineFrame Emitter::buildStateMachineFrame(
     frame.stateField = 1;
     frame.captureStart = 2;
 
+    // #9543 step F2 (rule P3; §28.14 *Call-bounded × deferred activation*,
+    // §28.9, v0.366): the frame holds each function-typed parameter for its
+    // own life, because the body runs after the call returns. The type is read
+    // at the current substitution, so a `p: T` at a function `T` is held too
+    // (#9071). In an `async` method only a plain formal is held: a `scoped`
+    // one is storage-bounded, and the callee owns what it is handed (§28.14).
+    frameRefs_ = FrameReferences(frame.structTy);
+    for (std::size_t i = 0; i < frame.captures.size(); ++i) {
+        auto* ps = dynamic_cast<sema::ParameterSymbol*>(frame.captures[i].first);
+        if (!ps || (smKind_ == SuspendKind::Await && !ps->modifier.empty()))
+            continue;
+        const sema::TypeRef* pt = resolveTypeParamRef(paramTypeOf(ps));
+        if (pt && pt->kind == sema::TypeRef::Kind::Function)
+            frameRefs_.addParameterHold(frame.captureStart + (unsigned)i);
+    }
+
     // Build mapping from AST nodes to struct field indices. §29.7 (#944): a
     // for-in iterable node may appear TWICE (enumerator + loop-owned source). The
     // FIRST occurrence fills localFields (the enumerator); a SECOND occurrence of
@@ -1268,7 +1284,11 @@ void Emitter::emitFrameCaptureStores(const StateMachineFrame& frame,
             if (it != paramSlots_.end())
                 val = builder_.CreateLoad(ty, it->second);
         }
-        if (val) builder_.CreateStore(val, capField);
+        if (val && frameRefs_.holdsParameter(idx - 1))
+            retainForSlot(capField, fnValueRef(val), SlotWrite::Init,
+                          paramTypeOf(static_cast<sema::ParameterSymbol*>(sym)));
+        else if (val)
+            builder_.CreateStore(val, capField);
         // #4602 (§28.2, v0.338): an iterator/async frame retains `this` past
         // the call that created it (the iterator object can outlive any
         // marked position), so the receiver's block must stay quarantined.
@@ -2145,30 +2165,6 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
     const unsigned CURRENT_VAL_OWNED_FIELD = CURRENT_VAL_FIELD + 1;  // §29 (#1120)
     const unsigned SPILL_PTR_FIELD = CURRENT_VAL_FIELD + 2;          // #747
 
-    // fix #9071 (§14.1 / §27.5 / §28.9 / §29.3, v0.359): is frame capture
-    // `ps` a FUNCTION-TYPED parameter — a closure capture the frame holds
-    // its OWN +1 on (#1864)? The type is read AT THE CURRENT SUBSTITUTION
-    // (`resolveTypeParamRef`, the SAME read the string twin
-    // `isIteratorFrameStringPinCapture` uses), so a GENERIC method's `p: T`
-    // parameter qualifies at the instantiation whose type argument is a
-    // function type. The DECLARED type alone (`paramTypeOf`) answers "not a
-    // function type" for `T`, and the frame then took no +1: the caller's
-    // argument-pass release dropped the cell to 0 while the frame still held
-    // the pointer, the capture inside the body retained the FREED cell (an
-    // atomic RMW ASan cannot see), and the envdtor released it again — a
-    // double-free (§28.9: a function value is runtime-managed, one reference
-    // per co-owner; §27.5: the capture cell owns the captured value).
-    //
-    // The three sites that read this predicate — the construction retain
-    // (below), the GetEnumerator clone's retain, and the Dispose release —
-    // MUST agree: a retain without its matching release leaks the cell, a
-    // release without its matching retain over-releases it.
-    auto isClosureFrameParam = [&](sema::ParameterSymbol* ps) {
-        if (!ps) return false;
-        const sema::TypeRef* pt = resolveTypeParamRef(paramTypeOf(ps));
-        return pt && pt->kind == sema::TypeRef::Kind::Function;
-    };
-
     bool isInstance = !symbol_queries::isStaticMethod(ms);
     // fix #3536: qualify with the owning class (the same `mangledTypeName`
     // convention as the ordinary per-class member spellings, e.g.
@@ -2402,36 +2398,14 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
         builder_.CreateStore(builder_.getInt32(0), stateField);
         // Store each capture (this + params) into the frame.
         emitFrameCaptureStores(frame, st);
-        // #1864 / §27.5 / §28.9: a closure (function-typed) parameter captured
-        // into the iterator FRAME is a BORROW the frame must be able to invoke
-        // across every MoveNext, i.e. it must outlive the producing call. Give
-        // the frame its OWN +1 on the closure cell here (parallel to a closure
-        // FIELD-STORE retaining a borrow, lowerClosureFieldStore); the SOURCE
-        // Dispose (disposeOwned=true) drops it (releaseClosureCaptures below).
-        // The caller then releases its transient producer reference at the call
-        // site (the sync-iterator ARGUMENT-PASS release in lowerCall). Without
-        // this retain the cell would be freed while the frame still holds it (a
-        // UAF once the caller-side release lands); without both the cell simply
-        // leaked (LSan: 40 bytes). bz_closure_retain is null-safe.
-        for (std::size_t ci = 0; ci < frame.captures.size(); ++ci) {
-            auto* ps = dynamic_cast<sema::ParameterSymbol*>(
-                frame.captures[ci].first);
-            if (!ps) continue;                       // 'this' capture — skip
-            if (!isClosureFrameParam(ps)) continue;
-            unsigned fieldIdx = frame.captureStart + (unsigned)ci;
-            llvm::Value* fptr =
-                builder_.CreateStructGEP(frame.structTy, st, fieldIdx);
-            llvm::Value* cl = builder_.CreateLoad(ptrTy(), fptr, "iter.clcap");
-            refs_->emitClosureRetain(cl);
-        }
         // fix #7798 (§28.9 / §29.3 / §29.4, v0.350): the string twin of the
-        // closure retain above. A plain `string` parameter (or the `this` of
+        // parameter holds emitFrameCaptureStores takes. A plain `string` parameter (or the `this` of
         // an `extension string` member) is read by every MoveNext, after the
         // producing call's full expression has ended and the caller may have
         // released its argument (a +1 temporary's #429 argument-pass release,
         // a local's scope end, or a field read whose receiver is disposed at
         // the K8 boundary). The frame takes its OWN +1 here and its Dispose
-        // drops it (releaseClosureCaptures below); a GetEnumerator clone
+        // drops it (releaseFrameHolds below); a GetEnumerator clone
         // takes and drops its own the same way. So each frame's copy is
         // valid for that frame's whole life. The capture field is
         // written once, here, and never re-spilled (a body assignment lands
@@ -2531,7 +2505,7 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
         }
         // fix #7798 (§28.9 / §29.4 / §29.11, v0.350): the clone holds its own
         // +1 on each string capture the memcpy aliased, released by its own
-        // Dispose (releaseClosureCaptures), so it stays valid after the source
+        // Dispose (releaseFrameHolds), so it stays valid after the source
         // frame is disposed. bz_string_retain is null-safe.
         {
             auto* strRetainFnGE = runtime_.declare("bz_string_retain",
@@ -2548,34 +2522,13 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
                               {gb.CreateLoad(ptrTy(), fptr, "iterge.strcap")});
             }
         }
-        // fix #7988 (§27.5 / §28.9 / §29.11, v0.359): the closure twin of the
-        // string retain above. The memcpy aliased each closure (function-typed)
-        // parameter's cell pointer into the clone, and the construction retain
-        // gave only the SOURCE frame a +1. A clone handed out by an explicit
-        // `return GenF(lambda ...).GetEnumerator();` outlives its source: the
-        // source temporary is disposed at the producing full expression's end,
-        // its Dispose drops the only frame reference, the cell and its env
-        // (with the captured string) are reclaimed, and the clone's next
-        // MoveNext invokes freed memory. So the clone takes its OWN +1 here and
-        // its Dispose (cloneDisposeFn, releaseClosures=true) drops it. A capture
-        // whose ownership the §29.8 claim above MOVED to the clone (the source
-        // slot was nulled) already carries the source's +1, so it is not
-        // retained again. bz_closure_retain is null-safe.
+        // fix #7988 (§27.5 / §28.9 / §29.11, v0.359): and its own +1 on each
+        // function-typed parameter: a clone handed out by an explicit
+        // `return GenF(lambda ...).GetEnumerator();` outlives its source.
         {
-            auto* clRetainFnGE = runtime_.declare("bz_closure_retain",
-                                                  llvm::Type::getVoidTy(llvm_), {ptrTy()});
-            for (std::size_t i = 0; i < frame.captures.size(); ++i) {
-                auto* ps = dynamic_cast<sema::ParameterSymbol*>(
-                    frame.captures[i].first);
-                if (!ps) continue;                   // 'this' capture — skip
-                if (!isClosureFrameParam(ps)) continue;
-                if (cloneDisposesOwnedCaptures && cloneOwnsParam(ps)) continue;
-                unsigned fieldIdx = frame.captureStart + (unsigned)i;
-                llvm::Value* fptr =
-                    gb.CreateStructGEP(stateStructTy, clone, fieldIdx);
-                gb.CreateCall(clRetainFnGE,
-                              {gb.CreateLoad(ptrTy(), fptr, "iterge.clcap")});
-            }
+            llvm::IRBuilder<>::InsertPointGuard guard(builder_);
+            builder_.SetInsertPoint(gb.GetInsertBlock());
+            frameRefs_.emitRetainParameterHolds(builder_, *refs_, clone);
         }
         // Install the clone vtable. In the narrow owned-capture shape its Dispose
         // also runs the state-keyed §29.8 parameter cleanup.
@@ -3184,16 +3137,10 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
     // auto-dispose because the clone borrows the captures from the source). The
     // bodies are otherwise identical (same finally chains, same spill free, same
     // state guard). Parameterised by `targetFn` and `disposeOwned`.
-    // `releaseClosures` is deliberately SEPARATE from `disposeOwned`: each
-    // frame's +1 on a closure parameter must be dropped exactly once by THAT
-    // frame, whereas `disposeOwned` also becomes true for the clone once the
-    // owned-capture claim is armed (#2154, and #973a below). They were the same
-    // flag before, so an armed claim had both the source and the clone release
-    // the same closure cell. Since fix #7988 the clone takes its own +1 in
-    // GetEnumerator, so both the source and the clone pass `true`; the flag
-    // stays so the pairing is stated at each call. // per §27.5 / §28.9 (#1864)
+    // The function-typed parameters are released by BOTH: the source and each
+    // clone hold their own references (§27.5 / §28.9, fix #7988).
     auto emitDisposeBody = [&](llvm::Function* targetFn, bool disposeOwned,
-                               bool stateKeyedOwned, bool releaseClosures) {
+                               bool stateKeyedOwned) {
         currentFn_ = targetFn;
         currentThis_ = nullptr;
         locals_.clear(); paramSlots_.clear(); refParams_.clear();
@@ -3365,72 +3312,6 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
             builder_.CreateCall(freeFn, {frame});
         };
 
-        // fix #10451 (§27.5 / §28.9 / §29.7, v0.363): the frame's own
-        // reference to a §27.5 CAPTURE CELL, reclaimed when the frame is
-        // disposed.
-        //
-        // THE DEFECT. §27.5 gives a captured variable ONE cell per binding, and
-        // the cell lives as long as the DECLARING scope. Inside an iterator
-        // body that scope is the loop body's own scope, whose end frees the
-        // cell (the `boxedCellFree` arm of `emitDisposals`). The frame,
-        // however, holds the cell across the body's suspensions — the
-        // per-suspend spill writes the holder into the frame's field and the
-        // resume restores it from there — so the frame owns a reference to the
-        // cell, and the scope end is the only thing that can end it.
-        //
-        // When the enumeration is ABANDONED — the consumer's `break` disposes
-        // the enumerator while it is suspended inside the body — the body's
-        // scope end NEVER RUNS, so nothing frees the cell and it leaks
-        // (MEASURED on r30-c1: 800 byte(s) in 200 allocation(s) over 200
-        // abandoned enumerations — one 4-byte `int` cell per abandoned call,
-        // allocated in the iterator's MoveNext).
-        //
-        // WHY THE FRAME'S FIELD IS THE RIGHT PLACE TO READ. The frame holds
-        // the cell pointer in two places: the holder alloca (which the scope
-        // end nulls) and the frame's SPILL copy of that holder (the field the
-        // per-suspend spill writes). #10451's companion change
-        // (LlvmBackend_Disposal.cpp) nulls the FRAME'S COPY at the same moment
-        // as the scope end frees the cell, so the frame field is an exact "the
-        // cell is live" indicator: a non-null field is a cell nobody has
-        // reclaimed (the scope end never ran) and a null field is one the
-        // scope end already reclaimed. free(null) is a no-op, so the reclaim is
-        // safe on every path.
-        //
-        // WHICH CELLS. Only the cells the scope end FREES — `smCellFreeFields_`
-        // is the set of frame fields the `boxedCellFree` arm recorded, i.e.
-        // exactly the cells that arm freed. A COUNTED cell is RELEASED, not
-        // freed (its reclaim belongs to the `Disposal::cellRelease` entry,
-        // which the abandonment snapshot #9822 already replays), and a
-        // function-typed cell is owned by the closure release
-        // (`bz_cell_release_closure`, #9543); neither is recorded, so neither
-        // is reclaimed here.
-        //
-        // WHY IT RUNS LAST. The cell holds the captured VALUE, and the frame's
-        // own disposal of that value (the captured `using var`'s class
-        // dispatch) reads it THROUGH the cell. Freeing the cell before that
-        // disposal would be a use-after-free. So the reclaim runs after every
-        // disposal the frame owes — after the finally chains and the
-        // state-keyed cleanups, after `disposeOwnedLocals` and
-        // `releaseClosureCaptures` — and before the frame's own memory goes.
-        auto reclaimFrameCells = [&]() {
-            if (smCellFreeFields_.empty()) return;
-            // The field indices are sorted so the emitted IR is canonical: the
-            // set's own iteration order is a function of its insertion history,
-            // and the order of these frees reaches the emitted module.
-            std::vector<unsigned> fields(smCellFreeFields_.begin(),
-                                         smCellFreeFields_.end());
-            std::sort(fields.begin(), fields.end());
-            for (unsigned fieldIdx : fields) {
-                llvm::Value* fptr = builder_.CreateStructGEP(
-                    stateStructTy, self, fieldIdx, "cell.heldf");
-                llvm::Value* cell =
-                    builder_.CreateLoad(ptrTy(), fptr, "cell.held");
-                builder_.CreateCall(freeFn, {cell});
-                builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()),
-                                     fptr);
-            }
-        };
-
         // §29.8 (#945): dispose each `owned` parameter the body never moved out,
         // in REVERSE declaration order (mirroring §28.4's destructor rule), AFTER
         // the body's `using var` / `finally` cleanups and before the frame is
@@ -3584,34 +3465,13 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
             }
         };
 
-        // #1864 / §27.5 / §28.9: release each closure (function-typed) parameter
-        // the frame RETAINED at construction (emitIteratorMethod's capture-store
-        // retain). The frame held its own +1 so it could invoke the closure
-        // across every MoveNext; that reference is dropped here. It runs on
-        // the SOURCE Dispose AND on a GetEnumerator clone's Dispose: fix #7988
-        // (§27.5 / §29.11, v0.359) gave the clone its own +1 (taken in
-        // GetEnumerator), because a clone handed out by an explicit
-        // `return GenF(lambda ...).GetEnumerator();` outlives its source, and a
-        // clone that borrowed the source's reference invoked a freed closure.
-        // bz_closure_release is null-safe and reclaims the cell +
-        // env block at rc 0. Owned-class params (disposeOwnedParams) and closure
-        // params are disjoint sets, so the two loops never touch the same field.
-        auto releaseClosureCaptures = [&]() {
-            for (std::size_t i = frame.captures.size();
-                 releaseClosures && i-- > 0;) {
-                auto* ps = dynamic_cast<sema::ParameterSymbol*>(
-                    frame.captures[i].first);
-                if (!ps) continue;
-                if (!isClosureFrameParam(ps)) continue;
-                unsigned fieldIdx = frame.captureStart + (unsigned)i;
-                llvm::Value* fptr =
-                    builder_.CreateStructGEP(stateStructTy, self, fieldIdx);
-                llvm::Value* cl = builder_.CreateLoad(ptrTy(), fptr, "itc.cl");
-                refs_->emitClosureRelease(cl);   // null-safe
-            }
+        // Give back what the frame holds for its own life: the function-typed
+        // parameters (#9543, rule P3), then the string captures. Owned-class
+        // parameters (disposeOwnedParams) are never of either type.
+        auto releaseFrameHolds = [&]() {
+            frameRefs_.emitReleaseParameterHolds(builder_, *refs_, self);
             // fix #7798 (§28.9 / §29.4, v0.350): drop THIS frame's +1 on each
-            // string capture. Unlike the closures above this runs for the
-            // source AND for a GetEnumerator clone: each holds its own
+            // string capture. The source and a GetEnumerator clone each hold their own
             // reference (the construction retain / the clone retain in
             // GetEnumerator), because a clone handed out by an explicit
             // `GetEnumerator()` can outlive its source frame
@@ -3793,8 +3653,8 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
             disposeYieldedVal();       // §29 (#1120): dispose outstanding yield val
             disposeOwnedParams();      // §29.8 (#945)
             disposeOwnedLocals();      // §29.7 (#2306): state-keyed plain-owned locals
-            releaseClosureCaptures();  // #1864 §27.5/§28.9: drop frame's +1 on closure captures
-            reclaimFrameCells();       // #10451 §27.5/§28.9: the frame's capture cells
+            releaseFrameHolds();       // §28.9: the frame's own parameter references
+            frameRefs_.emitFreeCells(builder_, freeFn, self);  // #10451, §27.5
             emitFreeSpillArea(self);   // #747: free any spilled for-loop frame
             reclaimFrame(self);         // #7962 §28.2: quarantine in checked mode
             builder_.CreateRetVoid();
@@ -4056,8 +3916,8 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
             disposeYieldedVal();       // §29 (#1120): dispose outstanding yield val
             disposeOwnedParams();      // §29.8 (#945): after the finally chains
             disposeOwnedLocals();      // §29.7 (#2306): state-keyed plain-owned locals
-            releaseClosureCaptures();  // #1864 §27.5/§28.9: drop frame's +1 on closure captures
-            reclaimFrameCells();       // #10451 §27.5/§28.9: the frame's capture cells
+            releaseFrameHolds();       // §28.9: the frame's own parameter references
+            frameRefs_.emitFreeCells(builder_, freeFn, self);  // #10451, §27.5
             emitFreeSpillArea(self);   // #747: free any spilled for-loop frame
             reclaimFrame(self);         // #7962 §28.2: quarantine in checked mode
             builder_.CreateRetVoid();
@@ -4082,14 +3942,13 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
     // source; on the `IEnumerator<T>` path there is no clone, the source IS the
     // driven frame, and the body's own null is what the guard reads.
     emitDisposeBody(disposeFn, /*disposeOwned=*/true,
-                    /*stateKeyedOwned=*/false, /*releaseClosures=*/true);
+                    /*stateKeyedOwned=*/false);
     // fix #7988 (§27.5 / §29.11, v0.359): the clone now holds its own +1 on
     // each closure capture (taken in GetEnumerator), so its Dispose releases
     // it too — each frame drops exactly the reference it holds.
     emitDisposeBody(cloneDisposeFn,
                     /*disposeOwned=*/cloneDisposesOwnedCaptures,
-                    /*stateKeyedOwned=*/cloneDisposesOwnedCaptures,
-                    /*releaseClosures=*/true);
+                    /*stateKeyedOwned=*/cloneDisposesOwnedCaptures);
 
     // Clear the per-iterator finally / disposal tracking.
     smIterCleanupAtState_.clear();     // fix #1567 §29.7/§28.10 (v0.182)

@@ -13435,7 +13435,7 @@ void Emitter::nullFrameCellHolderField(llvm::AllocaInst* holder) {
     llvm::Value* fptr = builder_.CreateStructGEP(
         smStateStruct_, smSelf_, fieldIdx, "cell.framefield");
     builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), fptr);
-    smCellFreeFields_.insert(fieldIdx);
+    frameRefs_.addFreedCell(fieldIdx);
 }
 
 void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {

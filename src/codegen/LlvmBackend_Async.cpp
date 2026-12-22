@@ -1609,40 +1609,20 @@ void Emitter::emitAsyncMethod(sema::MethodSymbol* ms, llvm::Function* fn,
     // for `resumeFn` this commit adds in the pre-scan block below.
     MoveOnlyArrayTransferScope moveOnlyArrayScope(*this);
     smKind_ = SuspendKind::Await;
-    // fix #8867 (§28.14 / §28.9 / §30.1, v0.359): save/restore the closure-pin
+    // fix #8954 (§30.1 / §28.9, v0.359): save/restore the STRING-pin
     // publication around this emission. `emitAsyncMethod` is re-entered by a
     // NESTED emission — a generic async method monomorphized inside this body
-    // (buildSpecializedMethodFn) — and that nested emission publishes ITS
-    // frame's hold in the same two members. Without the save/restore the
-    // nested emission would take this frame's hold away from this frame's
-    // teardown (its terminal edge would then release the OUTER frame's
-    // closure against the NESTED frame's field index — a wild release), or
-    // leave this frame's +1 unreleased (a leak). Restoring at the end keeps
-    // each frame's hold its own.
-    const StateMachineFrame* savedAsyncClosurePinFrame_ = asyncClosurePinFrame_;
-    std::vector<unsigned> savedAsyncClosurePinFields_;
-    savedAsyncClosurePinFields_.swap(asyncClosurePinFields_);
-    // fix #8954 (§30.1 / §28.9, v0.359): the STRING pin needs the SAME
-    // save/restore — it is the same publication, reached through the same
-    // nested emission (a generic async method monomorphized inside this
-    // body), but it had the plain CLEAR at the end of this function instead.
-    //
-    // WHY THE STRING PIN IS THE WORSE HALF. The closure twin's release reads
-    // the field indices through the PUBLISHED frame's own struct type
-    // (`asyncClosurePinFrame_->structTy`), so a stale publication can only
-    // mis-release a closure. The string twin's release GEPs the field indices
-    // through `smStateStruct_` — the CURRENTLY emitting method's struct type —
-    // while the field indices belong to the frame that PUBLISHED them. So a
-    // nested emission that inherits the enclosing method's indices releases
+    // (buildSpecializedMethodFn) — which publishes ITS frame's hold in the
+    // same members. The release GEPs the field indices through
+    // `smStateStruct_`, the CURRENTLY emitting method's struct type, so a
+    // nested emission that inherited the enclosing method's indices released
     // the ENCLOSING frame's word against the NESTED frame's layout: a wild
     // pointer, dereferenced by `bz_string_release` (§28.9) — the SEGV of
-    // #8954.
-    //
-    // Swapping the list out makes the nested emission's own list start EMPTY
-    // (exactly as the closure pin's swap above does), so the indices cannot
-    // mix; and RESTORING the enclosing publication at the end keeps the
-    // enclosing frame's own +1 reachable by the enclosing frame's teardown
-    // (without the restore, the enclosing frame's hold leaks).
+    // #8954. Swapping the list out makes the nested emission's own list start
+    // empty, and restoring the enclosing publication at the end keeps the
+    // enclosing frame's own +1 reachable by its teardown. (The function-typed
+    // twin, `frameRefs_`, is a member of the frame that the nested emission's
+    // save scope covers.)
     const StateMachineFrame* savedAsyncStringPinFrame_ = asyncStringPinFrame_;
     std::vector<unsigned> savedAsyncStringPinFields_;
     savedAsyncStringPinFields_.swap(asyncStringPinFields_);
@@ -1982,52 +1962,6 @@ void Emitter::emitAsyncMethod(sema::MethodSymbol* ms, llvm::Function* fn,
                 break;
             }
         }
-        // fix #8867 (§28.14 *Call-bounded × deferred activation*, shape (1)
-        // "Frame residence" / §28.9 / §30.1, v0.359): the same hold for a
-        // PLAIN (call-bounded) function-typed PARAMETER.
-        //
-        // §28.14 states it: "A callee whose call mints a deferred-activation
-        // frame (the kinds of §28.3 *Deferred-activation callees*: an `async`
-        // callee's task; …) holds a plain function-typed parameter in that
-        // frame, and frame residence is not an escape sink: the
-        // deferred-activation return type is the signature-level announcement
-        // of the retention. The bound is the frame's life (K6.1): a task's
-        // settlement (§30.1)." So the async method's frame takes its OWN +1
-        // on the closure cell here, and the terminal edge drops exactly that
-        // +1 — the async twin of the async ITERATOR's capture-store retain
-        // (#2609, below) and of the borrowed-string-parameter hold above.
-        //
-        // WHY THE FRAME MUST HOLD IT. The callee's body runs after the call
-        // returns its Task (§30.1), possibly after a suspension on another
-        // thread, so the closure must stay alive until the task settles. The
-        // caller's producer +1 is dropped at the call site (the call-bounded
-        // arm of `prepareCallClosureArgRelease`), so without this retain the
-        // frame would hold a raw pointer to a freed cell — a use-after-free
-        // when the resumed body invokes the callback — and the producer's +1
-        // would leak (the defect #8867 reports: 64 B per call, MEASURED).
-        //
-        // bz_closure_retain is null-safe, so a nullable function-typed formal
-        // is safe to hold.
-        for (std::size_t ci = 0; ci < frame.captures.size(); ++ci) {
-            auto* ps = dynamic_cast<sema::ParameterSymbol*>(
-                frame.captures[ci].first);
-            if (!ps) continue;                   // 'this' capture — skip
-            // Only a PLAIN (empty-modifier) formal is call-bounded (§28.14):
-            // a `scoped` formal is storage-bounded (the callee may store the
-            // callback, and owns it), an `owned` formal transfers ownership
-            // in, and a `ref`/`out` formal aliases the caller's location.
-            // Each of those has its own discharge; none of them is this hold.
-            if (!ps->modifier.empty()) continue;
-            sema::TypeRef* pt = paramTypeOf(ps);
-            if (!pt || pt->kind != sema::TypeRef::Kind::Function) continue;
-            unsigned fieldIdx = frame.captureStart + (unsigned)ci;
-            llvm::Value* fptr =
-                builder_.CreateStructGEP(frame.structTy, st, fieldIdx);
-            llvm::Value* cl =
-                builder_.CreateLoad(ptrTy(), fptr, "async.clcap");
-            refs_->emitClosureRetain(cl);
-            asyncClosurePinFields_.push_back(fieldIdx);
-        }
         // fix #7841 (§30.1, §26.7, §28.9, v0.355): the same hold for the
         // `this` of an `extension string` member. §30.1 names "its `this`
         // receiver" beside the plain parameters as a borrow "held ... until
@@ -2058,10 +1992,6 @@ void Emitter::emitAsyncMethod(sema::MethodSymbol* ms, llvm::Function* fn,
         // this function alongside asyncOwnedParamFrame_, so a nested emission
         // that completes its own frame cannot reach this one.
         asyncStringPinFrame_ = asyncStringPinFields_.empty() ? nullptr : &frame;
-        // fix #8867: the same publication for the plain function-typed
-        // formal's hold (the closure twin of the string pin above).
-        asyncClosurePinFrame_ =
-            asyncClosurePinFields_.empty() ? nullptr : &frame;
 
         // §22.7 / §22.13 / §24 (#1502): run the entry-point static-init
         // prologue BEFORE driving the state machine. emitFunctionBody's async
@@ -2613,11 +2543,9 @@ void Emitter::emitAsyncMethod(sema::MethodSymbol* ms, llvm::Function* fn,
             // every faulted task. Success and fault are mutually exclusive
             // terminal states, so the pair is exactly-once.
             emitAsyncStringParamRelease(self);
-            // fix #8867 (§28.14 / §28.9 / §30.1, v0.359): the closure twin
-            // of the string hold above — the fault edge's half of the plain
-            // function-typed formal's frame hold. A fault IS a settlement
-            // (§30.5), so the frame's +1 is dropped here.
-            emitAsyncClosureParamRelease(self);
+            // The function-typed parameters the frame holds (#8867, §28.14): a
+            // fault IS a settlement (§30.5).
+            frameRefs_.emitReleaseParameterHolds(builder_, *refs_, self);
             // §30.5: the frame is dead on this terminal (fault) path — free it.
             // §30.13 (#439-followup): free the cross-suspend spill area first (if
             // any) — it is a side allocation pointed to from the frame.
@@ -2759,14 +2687,6 @@ void Emitter::emitAsyncMethod(sema::MethodSymbol* ms, llvm::Function* fn,
         // own.
         asyncStringPinFrame_ = savedAsyncStringPinFrame_;
         asyncStringPinFields_.swap(savedAsyncStringPinFields_);
-        // fix #8867: the same discipline for the plain function-typed formal's
-        // frame hold — the publication is RESTORED to whatever the enclosing
-        // emission had (null at the top level), so a nested async-lambda or
-        // lazy generic-specialization emission completing its OWN frame cannot
-        // release this frame's parameters, and this frame's own teardown
-        // cannot release a nested frame's parameters either.
-        asyncClosurePinFrame_ = savedAsyncClosurePinFrame_;
-        asyncClosurePinFields_.swap(savedAsyncClosurePinFields_);
     }
 }
 
@@ -4379,34 +4299,15 @@ void Emitter::emitAsyncIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn
             }
             gb.CreateStore(gb.getInt32(-3), sourceStateField);
         }
-        // fix #2609 / §27.5 / §28.9 (v0.236), retain 2-of-2 (the CLONE):
-        // the memcpy above ALIASED every closure-cell pointer into the clone,
-        // and — unlike the sync iterator, which emits a SEPARATE clone vtable
-        // whose Dispose runs with releaseClosures=false — the async iterator has
-        // ONE vtable, so the clone's Dispose is the very same function as the
-        // source's and will run the release loop too. Give the clone its own +1
-        // here so each frame releases exactly the reference it holds; without
-        // this, one `await for` (clone Dispose + source Dispose) would release
-        // the same cell twice — a double-free/UAF, strictly worse than the leak
-        // being fixed. Emitted through `gb` (this vtable body's OWN builder),
-        // never `builder_`, which points at a different function (the same
-        // cross-function-reference hazard the IOE block above documents);
-        // a runtime declaration only touches the module, so it is safe here.
+        // §27.5 / §28.9 (#2609): the memcpy above ALIASED every function-typed
+        // parameter into the clone, and the clone's Dispose is the very same
+        // function as the source's (one vtable), so give the clone its own +1.
         {
-            auto* retainFnGE = runtime_.declare("bz_closure_retain",
-                                                llvm::Type::getVoidTy(llvm_), {ptrTy()});
-            for (std::size_t i = 0; i < frame.captures.size(); ++i) {
-                auto* ps = dynamic_cast<sema::ParameterSymbol*>(
-                    frame.captures[i].first);
-                if (!ps) continue;                   // 'this' capture — skip
-                sema::TypeRef* pt = paramTypeOf(ps);
-                if (!pt || pt->kind != sema::TypeRef::Kind::Function) continue;
-                unsigned fieldIdx = frame.captureStart + (unsigned)i;
-                llvm::Value* fptr =
-                    gb.CreateStructGEP(stateStructTy, clone, fieldIdx);
-                llvm::Value* cl = gb.CreateLoad(ptrTy(), fptr, "gae.clcap");
-                gb.CreateCall(retainFnGE, {cl});     // null-safe
-            }
+            llvm::IRBuilder<>::InsertPointGuard guard(builder_);
+            builder_.SetInsertPoint(gb.GetInsertBlock());
+            frameRefs_.emitRetainParameterHolds(builder_, *refs_, clone);
+        }
+        {
             // fix #7798 (§28.9 / §29.4 / §30.7, v0.350): the string twin, for
             // the same one-vtable reason — the clone's Dispose releases each
             // string capture, so the clone takes its own +1
@@ -4452,32 +4353,8 @@ void Emitter::emitAsyncIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn
             builder_.CreateStructGEP(stateStructTy, st, STATE_FIELD);
         builder_.CreateStore(builder_.getInt32(0), stateField);
         emitFrameCaptureStores(frame, st);
-        // fix #2609 / §27.5 / §28.9 (v0.236), retain 1-of-2 (the SOURCE frame):
-        // the async sibling of the sync iterator's capture-store retain (#1864,
-        // LlvmBackend_Iterators.cpp). A function-typed (`func`) parameter stored
-        // into the frame is a BORROW the frame must be able to invoke across
-        // every MoveNextAsync, i.e. it must outlive the producing call — so the
-        // frame takes its OWN +1 on the closure cell here, and the Dispose tail
-        // (emitFreeAndReturn's release loop) drops exactly that +1. Without the
-        // retain, releasing at Dispose would drop a reference the frame never
-        // owned (a UAF), which is why the call-site ARGUMENT-PASS release in
-        // lowerCall was previously scoped to sync-iterator callees only.
-        // bz_closure_retain is null-safe.
-        for (std::size_t ci = 0; ci < frame.captures.size(); ++ci) {
-            auto* ps = dynamic_cast<sema::ParameterSymbol*>(
-                frame.captures[ci].first);
-            if (!ps) continue;                       // 'this' capture — skip
-            sema::TypeRef* pt = paramTypeOf(ps);
-            if (!pt || pt->kind != sema::TypeRef::Kind::Function) continue;
-            unsigned fieldIdx = frame.captureStart + (unsigned)ci;
-            llvm::Value* fptr =
-                builder_.CreateStructGEP(stateStructTy, st, fieldIdx);
-            llvm::Value* cl =
-                builder_.CreateLoad(ptrTy(), fptr, "asynciter.clcap");
-            refs_->emitClosureRetain(cl);
-        }
         // fix #7798 (§28.9 / §29.4 / §30.7, v0.350): the string twin of the
-        // closure retain above (the sync iterator's construction retain,
+        // parameter holds emitFrameCaptureStores takes (the sync iterator's construction retain,
         // LlvmBackend_Iterators.cpp): every MoveNextAsync reads a plain
         // `string` parameter (or an `extension string` receiver) after the
         // caller may have released its argument, so
@@ -5296,69 +5173,6 @@ void Emitter::emitAsyncIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn
 
         auto* freeFn2 = runtime_.declare("free", llvm::Type::getVoidTy(llvm_), {ptrTy()});
 
-        // fix #10451 (§27.5 / §28.9 / §29.7, v0.363): the frame's own
-        // reference to a §27.5 CAPTURE CELL, reclaimed when the frame is
-        // disposed — the ASYNC twin of the sync iterator's `reclaimFrameCells`
-        // (LlvmBackend_Iterators.cpp).
-        //
-        // THE DEFECT. §27.5 gives a captured variable ONE cell per binding, and
-        // the cell lives as long as the DECLARING scope. Inside an iterator
-        // body that scope is the loop body's own scope, whose end frees the
-        // cell (the `boxedCellFree` arm of `emitDisposals`). The frame,
-        // however, holds the cell across the body's suspensions — the
-        // per-suspend spill writes the holder into the frame's field and the
-        // resume restores it from there — so the frame owns a reference to the
-        // cell, and the scope end is the only thing that can end it.
-        //
-        // When the enumeration is ABANDONED — the consumer disposes the
-        // enumerator while it is suspended inside the body — the body's scope
-        // end NEVER RUNS, so nothing frees the cell and it leaks.
-        //
-        // WHY THE FRAME'S FIELD IS THE RIGHT PLACE TO READ. The frame holds
-        // the cell pointer in two places: the holder alloca (which the scope
-        // end nulls) and the frame's SPILL copy of that holder (the field the
-        // per-suspend spill writes). #10451's companion change
-        // (LlvmBackend_Disposal.cpp) nulls the FRAME'S COPY at the same moment
-        // as the scope end frees the cell, so the frame field is an exact "the
-        // cell is live" indicator: a non-null field is a cell nobody has
-        // reclaimed (the scope end never ran) and a null field is one the
-        // scope end already reclaimed. free(null) is a no-op, so the reclaim is
-        // safe on every path.
-        //
-        // WHICH CELLS. Only the cells the scope end FREES — `smCellFreeFields_`
-        // is the set of frame fields the `boxedCellFree` arm recorded, i.e.
-        // exactly the cells that arm freed. A COUNTED cell is RELEASED, not
-        // freed (its reclaim belongs to the `Disposal::cellRelease` entry,
-        // which the abandonment snapshot #9822 already replays), and a
-        // function-typed cell is owned by the closure release
-        // (`bz_cell_release_closure`, #9543); neither is recorded, so neither
-        // is reclaimed here.
-        //
-        // WHY IT RUNS LAST. The cell holds the captured VALUE, and the frame's
-        // own disposal of that value reads it THROUGH the cell. Freeing the
-        // cell before that disposal would be a use-after-free. So the reclaim
-        // runs after every disposal the frame owes — after the state-keyed
-        // cleanups, the owned-param/local sweeps and the closure/string
-        // releases — and before the frame's own memory goes.
-        auto reclaimFrameCells = [&]() {
-            if (smCellFreeFields_.empty()) return;
-            // The field indices are sorted so the emitted IR is canonical: the
-            // set's own iteration order is a function of its insertion history,
-            // and the order of these frees reaches the emitted module.
-            std::vector<unsigned> fields(smCellFreeFields_.begin(),
-                                         smCellFreeFields_.end());
-            std::sort(fields.begin(), fields.end());
-            for (unsigned fieldIdx : fields) {
-                llvm::Value* fptr = builder_.CreateStructGEP(
-                    stateStructTy, self, fieldIdx, "cell.heldf");
-                llvm::Value* cell =
-                    builder_.CreateLoad(ptrTy(), fptr, "cell.held");
-                builder_.CreateCall(freeFn2, {cell});
-                builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()),
-                                     fptr);
-            }
-        };
-
         auto emitFreeAndReturn = [&]() {
             // §29.1 v0.236 / #2591: the async sibling of the sync iterator's
             // disposeYieldedVal (§29 / #1120, LlvmBackend_Iterators.cpp:1719).
@@ -5576,35 +5390,9 @@ void Emitter::emitAsyncIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn
                     builder_.SetInsertPoint(lcontBB);
                 }
             }
-            // fix #2609 / §27.5 / §28.9 (v0.236): drop THIS frame's +1 on each
-            // function-typed (`func`) parameter capture — the async sibling of
-            // the sync iterator's releaseClosureCaptures (#1864,
-            // LlvmBackend_Iterators.cpp:1715). Paired 1:1 with the two retains
-            // above (construction entry for the source frame, GetAsyncEnumerator
-            // for each clone), so every frame that reaches Dispose releases
-            // exactly the one reference it took. Runs AFTER the owned-param and
-            // owned-local sweeps and BEFORE the spill/frame free, matching the
-            // sync Dispose's ordering. The field is NOT nulled: unlike an owned
-            // object, a released closure cell may still be live (another frame
-            // or the caller can hold a reference) and the slot is dead the
-            // instant the frame is freed on the next two lines. Owned-class
-            // params (the iteratorAutoDispose loop above) and function-typed
-            // params are DISJOINT sets — an `owned` parameter has a Named class
-            // type, never Kind::Function — so the two loops never touch the same
-            // field. bz_closure_release is null-safe, so a capture the frame
-            // never received (null slot) is a no-op.
-            for (std::size_t i = frame.captures.size(); i-- > 0;) {
-                auto* ps = dynamic_cast<sema::ParameterSymbol*>(
-                    frame.captures[i].first);
-                if (!ps) continue;                   // 'this' capture — skip
-                sema::TypeRef* pt = paramTypeOf(ps);
-                if (!pt || pt->kind != sema::TypeRef::Kind::Function) continue;
-                unsigned fieldIdx = frame.captureStart + (unsigned)i;
-                llvm::Value* fptr =
-                    builder_.CreateStructGEP(stateStructTy, self, fieldIdx);
-                llvm::Value* cl = builder_.CreateLoad(ptrTy(), fptr, "aitc.cl");
-                refs_->emitClosureRelease(cl);   // null-safe
-            }
+            // The function-typed parameters this frame holds (#2609, §28.9):
+            // the source and each clone took their own.
+            frameRefs_.emitReleaseParameterHolds(builder_, *refs_, self);
             // fix #7798 (§28.9 / §29.4 / §30.7, v0.350): drop THIS frame's +1
             // on each string capture, paired 1:1 with the
             // two retains (construction entry, GetAsyncEnumerator clone).
@@ -5619,12 +5407,9 @@ void Emitter::emitAsyncIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn
                 refs_->emitStringRelease(
                     builder_.CreateLoad(ptrTy(), fptr, "aits.str"));
             }
-            // fix #10451 (§27.5 / §28.9 / §29.7, v0.363): the frame's own
-            // reference to a CAPTURE CELL whose scope end never ran (the
-            // ABANDONED enumeration), reclaimed after every disposal the frame
-            // owes and before the frame's own memory goes — the ASYNC twin of
-            // the sync iterator's `reclaimFrameCells`.
-            reclaimFrameCells();
+            // The capture cells of an ABANDONED enumeration (#10451, §27.5),
+            // after every disposal the frame owes.
+            frameRefs_.emitFreeCells(builder_, freeFn2, self);
             // Free the spill area first (null-safe: free(null) is a no-op).
             llvm::Value* spillField2 =
                 builder_.CreateStructGEP(stateStructTy, self, SPILL_PTR_FIELD);
@@ -7144,37 +6929,6 @@ void Emitter::emitAsyncStringParamRelease(llvm::Value* self) {
     }
 }
 
-// fix #8867 (§28.14 *Call-bounded × deferred activation*, shape (1) "Frame
-// residence" / §28.9 / §30.1, v0.359): the closure twin of
-// emitAsyncStringParamRelease above — the SUCCESS-and-FAULT half of the
-// async-method frame's hold on a PLAIN (call-bounded) function-typed formal.
-//
-// §28.14: the frame's life is the task's settlement, so the +1 the entry
-// function took on the closure cell is dropped here, on whichever terminal
-// edge fires. The two edges are mutually exclusive (§30.5), so each task
-// drops each parameter exactly once. Each field is nulled after its release
-// (mirroring emitAsyncStringParamRelease), so a repeated call is a no-op
-// rather than an over-release. MUST run before `free(self)`, since it reads
-// through the frame pointer; both call sites satisfy that.
-//
-// The GEP uses the PUBLISHED frame's own struct type (not `smStateStruct_`):
-// the field indices belong to that frame, and a nested async-lambda or lazy
-// generic-specialization emission in between must not be able to make the
-// release read through a different frame's layout.
-void Emitter::emitAsyncClosureParamRelease(llvm::Value* self) {
-    if (!asyncClosurePinFrame_ || !self) return;
-    for (unsigned fieldIdx : asyncClosurePinFields_) {
-        llvm::Value* fptr = builder_.CreateStructGEP(
-            asyncClosurePinFrame_->structTy, self, fieldIdx);
-        llvm::Value* v = builder_.CreateLoad(ptrTy(), fptr, "acpin.arg");
-        // null-safe by construction: §28.9's bz_closure_release is a no-op on
-        // null, which is also what makes a nullable function-typed formal safe
-        // to hold.
-        refs_->emitClosureRelease(v);
-        builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), fptr);
-    }
-}
-
 // §30.1 / §30.9: complete the outer task. `value` is the lowered return value
 // (null for a `Task` with no value, or a fall-off completion). The result is
 // copied by the runtime (bz_task_complete malloc+memcpy's `result_size` bytes),
@@ -7247,13 +7001,10 @@ void Emitter::emitAsyncComplete(llvm::Value* value) {
     // async.fault boundary; the two terminal states are mutually exclusive
     // (§30.5), so each parameter's entry +1 is dropped exactly once per task.
     emitAsyncStringParamRelease(self);
-    // fix #8867 (§28.14 / §28.9 / §30.1, v0.359): the closure twin of the
-    // string hold above — the SUCCESS edge's half of the plain function-typed
-    // formal's frame hold. §28.14's frame residence is bounded by the task's
-    // settlement, which is here; the fault edge's twin is in the async.fault
-    // boundary, and the two terminal states are mutually exclusive (§30.5), so
-    // each parameter's entry +1 is dropped exactly once per task.
-    emitAsyncClosureParamRelease(self);
+    // The function-typed parameters the frame holds: §28.14's frame residence is
+    // bounded by the task's settlement (#8867). This edge and the fault edge are
+    // mutually exclusive (§30.5).
+    frameRefs_.emitReleaseParameterHolds(builder_, *refs_, self);
     // §30.5 (minimal): the frame is dead once the task is completed on a terminal
     // path. In the synchronous / already-done cut the resume runs inline to
     // completion with no pending suspension, so freeing the frame here is safe and
