@@ -39,7 +39,7 @@ spec	4.6	string	4	1	53	2	0	8	0	43	covered
 spec	4.7	The unit type	0	0	1	1	0	0	0	0	covered
 spec	4.8	FFI-only primitive types	0	0	1	1	0	0	0	0	covered
 spec	5	Type Conversions	0	0	0	0	0	0	0	0	n/a
-spec	5.1	Implicit conversions	4	5	203	26	0	115	0	62	covered
+spec	5.1	Implicit conversions	4	5	208	26	0	118	0	64	covered
 spec	5.2	Explicit conversions	9	1	14	0	0	4	0	10	covered
 spec	5.3	Nullable casts	3	1	6	0	0	1	0	5	covered
 spec	5.4	Enum casts	4	3	8	0	0	1	0	7	covered
@@ -54,7 +54,7 @@ spec	7	Nullability	0	0	0	0	0	0	0	0	n/a
 spec	7.1	Non-nullable and nullable types	0	0	21	0	0	14	0	7	covered
 spec	7.2	Nullable value types	0	0	14	0	0	0	0	14	covered
 spec	7.3	Assigning null	1	0	9	0	0	6	0	3	covered
-spec	7.4	Member access on nullable values	8	4	197	0	0	98	0	99	covered
+spec	7.4	Member access on nullable values	8	4	198	0	0	98	0	100	covered
 spec	7.5	Null-conditional access (?.)	0	0	199	0	0	11	0	188	covered
 spec	7.6	Null-conditional call (?(args))	0	0	9	0	0	0	0	9	covered
 spec	7.7	Null-coalescing (?? and ??=)	3	0	74	0	2	12	3	57	covered
@@ -65,7 +65,7 @@ spec	7.11	Operators over nullable operands	4	1	19	0	0	9	0	10	covered
 spec	8	The Object Class	0	0	0	0	0	0	0	0	n/a
 spec	8.1	Definition	1	0	16	2	0	8	0	6	covered
 spec	8.2	GetType	2	1	2	0	0	1	0	1	covered
-spec	8.3	Equals and GetHashCode	5	1	65	1	0	26	0	38	covered
+spec	8.3	Equals and GetHashCode	5	1	66	1	0	26	0	39	covered
 spec	8.4	= and <>	3	1	15	1	0	1	0	13	covered
 spec	8.5	ToString	2	0	48	0	0	1	0	47	covered
 spec	8.6	Boxing	0	4	49	0	0	8	0	41	covered
@@ -97,11 +97,11 @@ spec	11.6	Nested types	3	1	29	6	0	9	0	14	covered
 spec	11.7	Static classes	11	2	22	2	0	13	0	7	covered
 spec	11.8	Static interface members	5	1	9	1	0	5	0	3	covered
 spec	12	Inheritance and Dispatch	0	0	0	0	0	0	0	0	n/a
-spec	12.1	Members are non-virtual by default	11	1	66	5	0	19	0	42	covered
-spec	12.2	Hiding is not allowed	3	3	8	2	0	5	0	1	covered
+spec	12.1	Members are non-virtual by default	11	1	76	5	0	23	0	48	covered
+spec	12.2	Hiding is not allowed	3	3	11	2	0	5	0	4	covered
 spec	12.3	base.Member	0	0	1	0	0	0	0	1	covered
 spec	12.4	Sealing	3	1	9	2	0	4	0	3	covered
-spec	12.5	Abstract classes and members	2	1	21	7	0	9	0	5	covered
+spec	12.5	Abstract classes and members	2	1	29	7	0	12	0	10	covered
 spec	12.6	async and abstract	1	0	1	0	0	1	0	0	covered
 spec	12.7	Type tests: is, is not, as	6	4	47	1	0	8	0	38	covered
 spec	12.8	Constructor chaining	3	2	4	1	0	3	0	0	covered
@@ -117,7 +117,7 @@ spec	13.6	Accessor visibility	2	0	2	1	0	1	0	0	covered
 spec	13.7	Visibility and inheritance	5	0	7	3	0	3	0	1	covered
 spec	14	Generics	0	0	0	0	0	0	0	0	n/a
 spec	14.1	Generic declarations	5	6	94	1	0	19	0	74	covered
-spec	14.2	Constraints	7	15	510	44	0	230	0	236	covered
+spec	14.2	Constraints	7	15	515	44	0	232	0	239	covered
 spec	14.3	Variance	0	0	0	0	0	0	0	0	n/a
 spec	14.4	owned and generic type arguments	0	2	10	4	0	6	0	0	covered
 spec	14.5	Type-argument inference for generic methods	11	2	178	0	0	72	0	106	covered

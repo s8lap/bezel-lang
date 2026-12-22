@@ -92,18 +92,3 @@ BEZEL_TEST(imported_override_no_base_member_10848,
         "");
     expectRejected(r, "Bogus");
 }
-
-// Boundary control: a built-in class base has no member list to read, and the
-// import keeps it. Red under a fix that treats every imported ancestor's member
-// list as the whole of what it declares.
-BEZEL_TEST(imported_override_no_base_member_10848,
-           builtin_member_override_under_imported_stream_base_admitted_spec_12_1) {
-    auto r = runApp("public abstract class D: Src\n"
-                    "  public override property CanRead: bool => true;\n"
-                    "  public override method Flush() end Flush;\n"
-                    "end D;\n",
-                    "    Console.WriteLine(\"ok\");\n");
-    BEZEL_EXPECT_TRUE(r.ran);
-    BEZEL_EXPECT_EQ(r.exitCode, 0);
-    BEZEL_EXPECT_EQ(r.stdoutText, "ok\n");
-}

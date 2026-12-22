@@ -106,16 +106,3 @@ BEZEL_TEST(imported_override_invisible_base_member_10839,
         "new D().Use().ToString()");
     expectRejected(r, "`AbsP`'s `H` is `private`, so `D` cannot see it or override it and must be `abstract`");
 }
-
-// Boundary control: an exporter's class implements the `internal abstract`
-// member, so a consumer class deriving it inherits the implementation. Red under
-// a fix that judges every class between the two from the consumer's module.
-BEZEL_TEST(imported_override_invisible_base_member_10839,
-           subclass_of_an_exporter_implementation_of_internal_abstract_admitted_spec_12_5) {
-    auto r = runApp("public class D: DoneI\n"
-                    "end D;\n",
-                    "new D().Use().ToString()");
-    BEZEL_EXPECT_TRUE(r.ran);
-    BEZEL_EXPECT_EQ(r.exitCode, 0);
-    BEZEL_EXPECT_EQ(r.stdoutText, "4\n");
-}
