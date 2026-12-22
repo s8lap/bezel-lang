@@ -99,7 +99,7 @@ Each chain entry renders its `ExceptionInfo`'s `TypeName` and `Message`.
 3. It makes the common case unusable. A single-line `Log(ex.ToString())` becomes a multi-hundred-line dump; users then stop calling it, and the promise is functionally unfulfilled a second way.
 4. Java is the precedent that matches Bezel's shape. Java's `toString()` is type + message; the stack trace belongs to `printStackTrace`. Bezel's structural equivalent of `printStackTrace` already exists as the runtime reports (§33.3, §32.8, and v0.266's §22.13 exit-time report), all three of which do print the stack trace. The split is already there; D2 makes `ToString` the short half rather than duplicating the long one.
 
-The C# posture (stack trace included) is the recorded alternative and is Q2 for the owner.
+The C# posture (stack trace included) is the recorded alternative and is Q2.
 
 ### D3 — Format posture: content normative, arrangement implementation-defined — and the reports are defined independently
 
@@ -176,7 +176,7 @@ One member. The accompanying normative sentence, ▲, to replace the false half 
 - Kernel (v0.198): no contact. §31.4 and §8.5 are not rules of §28 or §30.5; exception ownership (§31.1) is untouched, and all built-ins remain trivial-dispose (§28.9 keys that on destructors and `owned` fields, not on member count).
 - Body-locality (0105 §1): vacuous — no compile-time rule is added or altered. Were one wanted, override resolution is boundary 1's declaration-signature case and would be local.
 
-## 6. Questions for the owner
+## 6. Questions to resolve
 
 - Q1 — D1: declare, or re-home? This proposal recommends declaring, on the ground that re-homing retracts v0.259's recorded "renders it beside its causes" and leaves `Console.WriteLine(ex)` printing a bare type name forever. Re-homing is smaller in the spec and larger in the guides, and it makes §31.1's hand-copy the only mechanism the language offers.
 - Q2 — D2: is the stack trace in or out? Out, per this proposal, on the promise's own scope, `StackTrace`'s unspecified format, one-line-log usability, and Java's split. C# includes it. This is the fork with the largest day-to-day consequence and the one on which the two obvious precedents disagree.
@@ -190,9 +190,9 @@ One member. The accompanying normative sentence, ▲, to replace the false half 
 | Item | Class | Where | Blocked on |
 |---|---|---|---|
 | #3258 — the whole ruling (S1–S7) | Ruling | spec §22.13 L5254, §28.4 L6853, §33.3 L9900 + new paragraph | nothing — landable in v0.266 |
-| #3258 — S6's exit-code fork | owner fork inside the ruling | one sentence in Edit 1 + Edit 4 | owner word, if they prefer exit 70 |
+| #3258 — S6's exit-code fork | fork inside the ruling | one sentence in Edit 1 + Edit 4 | a decision, if exit 70 is preferred |
 | #3259 — open-boundary flag | Clarification | spec §31.4, new paragraph after L9179 | must land with Edit 1 (cross-reference) |
-| #3259 — the substantive fix | Design change → proposal 0113 | spec §31.4 surface + §33.3/§32.8 clauses | owner ruling on Q1–Q4 |
+| #3259 — the substantive fix | Design change → proposal 0113 | spec §31.4 surface + §33.3/§32.8 clauses | ruling on Q1–Q4 |
 | New issue: shutdown × abandoned-domain init deadlock (R3) | fresh `spec-defect` | — | file at landing |
 | Spec-ahead-of-impl: exit-time report (R1); uncaught-path `_exit(70)` skipping the pass (R2) | tracking issues | — | file at landing |
 

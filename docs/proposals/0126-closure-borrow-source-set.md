@@ -2,11 +2,11 @@
 
 | | |
 |---|---|
-| **Status** | graduated-v0.298 — superseded — graduated v0.298 (ruled under the owner's 2026-09-10 delegation on [#4154](https://github.com/s8lap/bezel-lang/issues/4154): "rule on #4154 without regarding the implementation; the implementation will change to match"; the design decided on its merits, this file written at the landing as the §6 record a design change owes, on the v0.258/proposal-0096 precedent; the storage/return sinks and the provenance clauses refined at the v0.298 gate round without changing the ruling) |
+| **Status** | graduated-v0.298 — superseded — graduated v0.298 (ruled 2026-09-10 on [#4154](https://github.com/s8lap/bezel-lang/issues/4154), without regard to the implementation, which changes to match; the design decided on its merits, this file written at the landing as the §6 record a design change owes, on the v0.258/proposal-0096 precedent; the storage/return sinks and the provenance clauses refined at the v0.298 gate round without changing the ruling) |
 | **Tracking issue** | [#4154](https://github.com/s8lap/bezel-lang/issues/4154) (closes at the landing); [#3569](https://github.com/s8lap/bezel-lang/issues/3569) stays open for the catch-arm pre-pass |
 | **Target module(s)** | spec — §28.3 (*Borrow lifetime rules*: the closure bullet restated as the source-set rule with its provenance clauses and sink rule; the method-reference bullet's source set; the borrow-return bullets' item 5; *Deferred-activation callees*' traced-forms list), §28.9 (the `using var` role on function-typed locals), §28.14 (the lead paragraph), §31.1 (*Which closures may outlive the arm*: the confined forms and the worked example); rationale §4.2 (the dated record); code-generation reference §4.4 (the closure bullet) and its pin; `DECLINED.md` (one `rejected` row; the v0.297 §31.1 row re-pointed); no stdlib contact |
 | **Written against** | spec v0.297 (`bbd37bf`) |
-| **Origin** | The v0.297 gate's own finding: the §31.1 ruling was narrowed to §28.3's closed list because widening the list was a design change, and the impl-ahead-of-spec delta that narrowing exposed was filed as #4154 with two options — enforce the list, or reopen §28.3 by proposal. The owner took the second on design grounds. |
+| **Origin** | The v0.297 gate's own finding: the §31.1 ruling was narrowed to §28.3's closed list because widening the list was a design change, and the impl-ahead-of-spec delta that narrowing exposed was filed as #4154 with two options — enforce the list, or reopen §28.3 by proposal. The second was taken on design grounds. |
 
 Reference convention: unprefixed §-references are language-spec references; K tags are §28.3's kernel ids. Quotations are drawn at v0.297.
 

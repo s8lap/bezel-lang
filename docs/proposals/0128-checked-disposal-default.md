@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | graduated-v0.307 — superseded — graduated v0.307 (owner-directed 2026-09-22; adversarial critique received and every finding resolved 2026-09-22 (`scratch/finalize-A/resolutions.md`); landed with the v0.307 changelog entry) |
+| **Status** | graduated-v0.307 — superseded — graduated v0.307 (decided 2026-09-22; adversarial critique received and every finding resolved 2026-09-22 (`scratch/finalize-A/resolutions.md`); landed with the v0.307 changelog entry) |
 | **Tracking issue** | [#4602](https://github.com/s8lap/bezel-lang/issues/4602) (spec-ahead-of-impl, filed at landing) |
 | **Target module(s)** | spec — §28.2 (*Use after disposal; checked disposal mode*: the two mode bullets and the "release-build relaxation" sentence), §31.4 (the `DisposedAccessException` paragraph's "during development" clause); rationale — a new §5.30 decision record (which also states the default's memory-retention cost); code-generation reference §4.1 (one paragraph) and its pin; compiler (spec-ahead-of-impl, tracked): `src/main.cpp`'s default and a new `--unchecked-disposal` switch; conformance harness: `flags:` allowlist (already carries `--unchecked-disposal`); no stdlib contact (stdlib §6.2's guard text names both modes without a default); no guide contact (Guide 01 §5 and Guide 02 name checked mode and "a release build" without stating a default — unchanged because still true) |
 | **Written against** | spec v0.306 (`cafdfc5`) |

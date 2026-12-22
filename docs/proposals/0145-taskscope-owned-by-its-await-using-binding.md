@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | graduated-v0.328 — superseded — graduated v0.328 (accepted 2026-10-08 as a delegated ruling under the owner's direction "resolve and decide all known spec related issues": option (c); critique round 1 applied, 5 blocking and 5 non-blocking findings resolved, shared with the per-level synchronous-fallback ruling; landed with the v0.328 changelog entry) |
+| **Status** | graduated-v0.328 — superseded — graduated v0.328 (accepted 2026-10-08: option (c); critique round 1 applied, 5 blocking and 5 non-blocking findings resolved, shared with the per-level synchronous-fallback ruling; landed with the v0.328 changelog entry) |
 | **Tracking issue** | none filed before this proposal: the question is proposal 0144 §1 *Scope* and §5's filed question (i), raised by the v0.328 lane L2's second critique (`scratch/v0328/L2.critic2.md`, finding F2); one `spec-tracking` compiler tracker is filed at landing (§6) |
 | **Target module(s)** | stdlib — §6.10 (the *Consumption is `await using` only* bullet, restated by holder); spec — §5.1 (*Reference conversions*, one sentence), Appendix C.6 (one row); code-generation reference — §5.6's `TaskScope` listing comment, §7.6 (one *Looks right, is rejected* pair and its note); Guide 04 §4 (one bullet); rationale — §12.12 (a v0.328 addendum); `DECLINED.md` — three `declined-at-proposal` rows |
 | **Written against** | spec/stdlib/rationale v0.327 (HEAD `478a6de`) plus the v0.328 lane L2 rulings it composes with (§28.12 *The `DisposeAsync` awaited is the run-time object's*; proposal 0144). Section numbers are v0.327's. |

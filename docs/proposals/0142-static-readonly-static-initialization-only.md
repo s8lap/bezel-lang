@@ -2,11 +2,11 @@
 
 | | |
 |---|---|
-| **Status** | graduated-v0.327 — superseded — graduated v0.327 (accepted 2026-10-08 as a delegated ruling under the owner's direction "resolve and decide all known spec related issues": option B; critique round 1 applied, 3 blocking and 9 non-blocking findings resolved, shared with the #5598 and #5603 rulings; landed with the v0.327 changelog entry) |
+| **Status** | graduated-v0.327 — superseded — graduated v0.327 (accepted 2026-10-08: option B; critique round 1 applied, 3 blocking and 9 non-blocking findings resolved, shared with the #5598 and #5603 rulings; landed with the v0.327 changelog entry) |
 | **Tracking issue** | [#5577](https://github.com/s8lap/bezel-lang/issues/5577) (the question); the compiler tracker is filed at the v0.327 landing (see §7) |
 | **Target module(s)** | spec — §22.8 (the placement sentence, the §7.4 cross-reference sentence, the checkable form's last sentence), Appendix C's §22.8 single-assignment row; rationale — §9.16 (one new paragraph); code-generation reference — §4.2's `ref`/`out` paragraph (its `static readonly` clause corrected in place). No change to §7.4's text, §22.12, §22.13 or §23.1, which already state the rule this proposal restores for fields. |
 | **Written against** | spec v0.325 at `b27728a` (main). Line numbers below are at that commit. |
-| **Origin** | Proposal 0136 §2.3 filed §22.8's thrice-stated "not decided here" aside as one question ([#5577](https://github.com/s8lap/bezel-lang/issues/5577), v0.323). The owner's 2026-10-08 direction — "resolve and decide all known spec related issues; do proposals for issues that need them" — delegates the decision. The issue's own recommendation is no; this proposal adopts it. |
+| **Origin** | Proposal 0136 §2.3 filed §22.8's thrice-stated "not decided here" aside as one question ([#5577](https://github.com/s8lap/bezel-lang/issues/5577), v0.323). It was taken up for decision on 2026-10-08. The issue's own recommendation is no; this proposal adopts it. |
 
 Reference convention: unprefixed §-references are language-spec references at `b27728a` (v0.325). Quotations are verbatim. ▲ marks proposed text, landed nowhere. The programs below use only members the stdlib companion declares; none invents an API.
 

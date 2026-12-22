@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | graduated-v0.272 — superseded — graduated v0.272 (ruled under the owner's 2026-08-21 delegation: D1 accepted (`ReadOnlyArraySpan<T>`), D4 accepted as mandatory in the same train, D3 accepted (the unexercisable stack-allocation permission retires), D9 confirmed (sequences before [#3247](https://github.com/s8lap/bezel-lang/issues/3247)), and R3 declined — no `ReadOnlyArraySpan<T>.ToArray()` rides this signature fix); was under-review — draft (2026-08-21), authored against v0.270 for [#3310](https://github.com/s8lap/bezel-lang/issues/3310), which the v0.270 ruling investigation deliberately routed to a proposal rather than ruled (issue comment, 2026-08-21): the fix is a source-breaking signature change to a recognized protocol already scheduled for interface promotion, and the choice of replacement type is a real design question. |
+| **Status** | graduated-v0.272 — superseded — graduated v0.272 (ruled 2026-08-21: D1 accepted (`ReadOnlyArraySpan<T>`), D4 accepted as mandatory in the same train, D3 accepted (the unexercisable stack-allocation permission retires), D9 confirmed (sequences before [#3247](https://github.com/s8lap/bezel-lang/issues/3247)), and R3 declined — no `ReadOnlyArraySpan<T>.ToArray()` rides this signature fix); was under-review — draft (2026-08-21), authored against v0.270 for [#3310](https://github.com/s8lap/bezel-lang/issues/3310), which the v0.270 ruling investigation deliberately routed to a proposal rather than ruled (issue comment, 2026-08-21): the fix is a source-breaking signature change to a recognized protocol already scheduled for interface promotion, and the choice of replacement type is a real design question. |
 | **Tracking issue** | [#3310](https://github.com/s8lap/bezel-lang/issues/3310) |
 | **Target module(s)** | spec — [§15.4.1](../Bezel_Language_Spec.md#sec-the-user-defined-sequence-literal-protocol) (the borrowing form's signature, its *Lowering* clause, its empty-literal clause, and the `RingBuffer<T>` example: four lines), [§15.4](../Bezel_Language_Spec.md#sec-collection-literals) (one parenthetical, D4). rationale — [§5.16](../Bezel_Design_Rationale.md#sec-collection-literals-for-complex-collections), three lines. stdlib — no change: `ReadOnlyArraySpan<T>` is used exactly as [stdlib §4.15](../Bezel_Standard_Library.md#sec-arrayspant-readonlyarrayspant) declares it. `Bezel_For_Code_Generation.md` — no change (it does not document the protocol; verified §5). guides — no change (none teaches the protocol; verified §5). Appendix A — untouched: no syntax, no token. `DECLINED.md` — three decline-index rows (this proposal's §8). |
 | **Written against** | spec/stdlib/rationale/changelog v0.270 (HEAD `fbe22213`). Every quotation was re-verified against that tree; every count in §5 was re-derived at that tree rather than carried from #3310's comment. |
@@ -415,17 +415,17 @@ Three declines, each with its bar stated where it is made. `DECLINED.md`'s decli
 | Changing `ReadOnlySpan<T>`'s class-`T` indexer to non-nullable `T` | `recommended — awaiting owner ruling` → `declined-at-proposal` | this proposal D7 / §1.4 | A class-`T` `OwningBuffer` slot discipline with no null state that satisfies stdlib §4.14's construction and the §28.8.1 restoration rule, plus an account of `#1157`'s accept-trap under the new typing. |
 | A new fixed-extent borrowing span type for the protocol | `recommended — awaiting owner ruling` → `declined-at-proposal` | this proposal §3.2 | A second consumer outside the collection-literal protocol, together with a design discharging §28.11's stated deferral of a user-expressible borrow-storing primitive. |
 
-Options C and D are declined inside their own subsections with their bars (§3.3, §3.4); they are variants of the same question rather than separately citable declines, and are indexed under the third row above if the owner prefers one row per option.
+Options C and D are declined inside their own subsections with their bars (§3.3, §3.4); they are variants of the same question rather than separately citable declines, and are indexed under the third row above if one row per option is preferred.
 
 ---
 
-## 9. Questions for the owner
+## 9. Questions to resolve
 
 - Q1 — D1: is `ReadOnlyArraySpan<T>` the carrier? This proposal recommends yes, on family coherence (stdlib §4.15), a category-uniform indexer, zero new surface, and agreement with the shipped lowering. The honest cost is that its source is a resizable collection, answered by §15.5's own classification and by the backing being compiler-materialized.
 - Q2 — D4: is the fresh-producer rejection extended to user borrowing-form targets in this train? This proposal says it must be, because D1 is what makes the hole reachable. The alternative — land D1 now, file D4 as a follow-on — ships a revision in which `var rb: RingBuffer<Connection> := [new Connection("a")];` compiles and leaks.
 - Q3 — D3: is retiring "the storage for the span may be stack-allocated" acceptable? It is a permission no implementation can exercise once the source is an `Array<U>`, and the shipped compiler already declines it in as many words. Retaining it would be retaining a sentence known to be unimplementable.
 - Q4 — sequencing (D9). Confirm this lands before #3247's promotion. If #3247 is already in flight, that lane needs to know today, not at its landing.
-- Q5 — R3: does the owner want `ReadOnlyArraySpan<T>.ToArray()` added to close the one surface asymmetry the migration exposes? This proposal deliberately does not propose it (a stdlib addition riding a signature fix), but the gap is real and a stdlib pass could take it.
+- Q5 — R3: should `ReadOnlyArraySpan<T>.ToArray()` be added to close the one surface asymmetry the migration exposes? This proposal deliberately does not propose it (a stdlib addition riding a signature fix), but the gap is real and a stdlib pass could take it.
 
 ---
 
@@ -437,7 +437,7 @@ Options C and D are declined inside their own subsections with their bars (§3.3
 
 ---
 
-## 11. Landing record — v0.272 (ruled 2026-08-21 under the owner's delegation)
+## 11. Landing record — v0.272 (ruled 2026-08-21)
 
 **D1 — accepted.** `ReadOnlyArraySpan<T>` is the carrier. The one serious objection — that it views a resizable collection while a literal has fixed extent — is refuted by the spec's own §15.5 table, which lists `ReadOnlyArraySpan<T>` in the fixed-extent buffer/span family by name. What is resizable is the `Array<T>` source; the span's `(Start, Length)` never move, and at a literal site the backing array is compiler-materialized and named by no binding. Decided further by the category-uniform indexer, zero new stdlib surface, agreement with the shipped lowering, and the fact that this type landed at v0.107 — four revisions before v0.111 chose the owning view by analogy to a C# type that, unlike Bezel's, does not own its elements.
 

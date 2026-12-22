@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | graduated-v0.278 — superseded (owner go, 2026-08-22). Landed as §2.3's auto-import entry and its invariant, §26.5 rule 2's cross-reference, §2.8.3 rule 2's statement of its own exception, stdlib §5's retired Not auto-imported paragraph, rationale §2.3, and two `DECLINED.md` rows. Q2 answered as recommended: the no-opt-out cost is accepted now, with the provenance tiebreak and the §2.3 opt-out both routed at R2 behind a bar of one real collision. (prior: `draft` (2026-08-21), authored against v0.277.) Origin is the owner's reading of proposal [0116](0116-conditional-members.md) §5.3.1: a cost recorded there turned out to be a live defect governing the most-used extension surface in the language. |
+| **Status** | graduated-v0.278 — superseded (2026-08-22). Landed as §2.3's auto-import entry and its invariant, §26.5 rule 2's cross-reference, §2.8.3 rule 2's statement of its own exception, stdlib §5's retired Not auto-imported paragraph, rationale §2.3, and two `DECLINED.md` rows. Q2 answered as recommended: the no-opt-out cost is accepted now, with the provenance tiebreak and the §2.3 opt-out both routed at R2 behind a bar of one real collision. (prior: `draft` (2026-08-21), authored against v0.277.) Origin is a reading of proposal [0116](0116-conditional-members.md) §5.3.1: a cost recorded there turned out to be a live defect governing the most-used extension surface in the language. |
 | **Tracking issue** | [#3340](https://github.com/s8lap/bezel-lang/issues/3340). Companions filed with it: [#3341](https://github.com/s8lap/bezel-lang/issues/3341) (the import gate is not applied to the standard library) and [#3342](https://github.com/s8lap/bezel-lang/issues/3342) (`arr.Count(pred)` resolves to the §5 operator against §26.5 rule 1). |
 | **Target module(s)** | spec — [§2.3](../Bezel_Language_Spec.md#sec-always-available-names)'s auto-import list gains one module and one stated invariant; [§26.5](../Bezel_Language_Spec.md#sec-resolution) rule 2 gains a cross-reference; [§2.8.3](../Bezel_Language_Spec.md#sec-module-identity)'s *use without import* rule gains the sentence that names its own exception. stdlib — §5's Not auto-imported paragraph is retired; eight spec fences and one guide example become correct without being edited. rationale — one decision record. `DECLINED.md` — two rows. Appendix A/C — untouched: no grammar, no new token, no new compiler-enforced invariant. |
 | **Written against** | spec/stdlib/rationale/changelog v0.277, HEAD `c7574a8e`. Every quotation re-verified against that tree. Compiler citations were obtained by reading only — this author could not build or run `bezelc`, and every claim needing a build is marked and left unasserted. |
@@ -205,9 +205,9 @@ The recurring lesson is that a per-file opt-in for a library's core surface buys
 
 ### Questions
 
-- Q1 — D1's scope. Auto-import `System.Collections.Linq` (recommended), or state D2's invariant and let it name the module implicitly? The proposal does both, belt and braces; the owner may prefer the list alone, with the invariant left in the rationale.
+- Q1 — D1's scope. Auto-import `System.Collections.Linq` (recommended), or state D2's invariant and let it name the module implicitly? The proposal does both, belt and braces; the list alone may be preferred, with the invariant left in the rationale.
 - Q2 — D3. Accept the no-opt-out cost now (recommended, on zero affected population), or land R2's provenance tiebreak with it?
-- Q3 — the latent 17. D2's invariant binds the standard library's future shape. Is that a commitment the owner wants stated normatively, or a guideline?
+- Q3 — the latent 17. D2's invariant binds the standard library's future shape. Is that a commitment to state normatively, or a guideline?
 
 ### Issues to file
 
