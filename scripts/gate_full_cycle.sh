@@ -1238,6 +1238,30 @@ if ! python3 scripts/check_emitter_member_count.py --strict \
 fi
 say "emitter-member-count phase: GREEN ($(tail -1 "$LOGDIR/${TAG}_emittermembers.log"))"
 
+# ── AOT-SUPPORT INCLUDE PHASE (R49) ─────────────────────────────────────────
+# Nearly every test includes tests/support/aot_support.hpp, so an internal
+# compiler header reached from it makes an edit there recompile the suite.
+#
+# BUILD-FREE SOURCE check: it reads #include lines as text.
+say "aot-support-includes phase: self-test + include check (R49)"
+if ! python3 scripts/check_aot_support_includes.py --self-test \
+      > "$LOGDIR/${TAG}_aotincludes.log" 2>&1; then
+  say "CYCLE FAILURE: check_aot_support_includes SELF-TEST failed. See"
+  say "  $LOGDIR/${TAG}_aotincludes.log"
+  sed -n '1,20p' "$LOGDIR/${TAG}_aotincludes.log" 2>/dev/null | sed 's/^/  | /' \
+    | tee -a "$CYCLE_LOG" >/dev/null
+  exit 1
+fi
+if ! python3 scripts/check_aot_support_includes.py --strict \
+      >> "$LOGDIR/${TAG}_aotincludes.log" 2>&1; then
+  say "CYCLE FAILURE: a shared test header reaches a src/ front-end or codegen"
+  say "  header. See $LOGDIR/${TAG}_aotincludes.log"
+  sed -n '/check_aot_support_includes:/,$p' "$LOGDIR/${TAG}_aotincludes.log" \
+    2>/dev/null | head -40 | sed 's/^/  | /' | tee -a "$CYCLE_LOG" >/dev/null
+  exit 1
+fi
+say "aot-support-includes phase: GREEN ($(tail -1 "$LOGDIR/${TAG}_aotincludes.log"))"
+
 # ── §9.6 STRING-MEMBER TRANSCRIPTION PHASE (R35, the #7144 reviewer's R and S) ─
 # Two tables in the compiler transcribe stdlib §9.6's `String` member list by
 # hand: `kMintMethods` (src/ownership/Ownership_Checks.cpp) and the arity
