@@ -84,50 +84,23 @@ std::string mangleTypeRefForSymbol(const sema::TypeRef* t) {
     return s;
 }
 
-// fix #10833 (§11.1 / §11.2, §2.8.3 rule 3 and 4, v0.363): the ONE injective
-// spelling of a type argument inside a program-wide linkonce_odr symbol name
-// — the box vtable of a generic record (#10782) and the ITAB KEY of a generic
-// interface instantiation (#10561) both name their arguments with it, so two
-// distinct instantiations never merge onto one global and every module spells
-// the one type the one way.
-//
-// The argument identity must be INJECTIVE over the type grammar — two
-// different types must never spell the same name, or the linker merges
-// their box vtables (the round-1/round-2 SIGSEGV). `mangleTypeRefForSymbol`
-// is NOT injective: it marks a nullable type by appending `n` and joins
-// arguments with `_`, so `Q?` and a record named `Qn` both spell
-// `MA.Qn`, and `Q2<int>?` and `Q2<int?>` both spell `MA.Q2.1_intn`
-// (MEASURED, three real modules: SIGSEGV, or `True` for two unrelated
-// types). So the box vtable spells its arguments with its OWN encoding, a
-// serialization of the TypeRef tree in which every delimiter is a
-// character no identifier, module name or arity can contain:
+// Every delimiter is a character that no identifier, module name or arity can
+// contain, and the first character of a node decides its production:
 //
 //   T      := Node ['?']                    '?' = nullable, postfix
 //   Node   := Decl ['<' T {',' T} '>']      a declared Named type
 //           | '%' Ident ['<' T {',' T} '>'] a declaration-less builtin head
-//           | '%p.' Ident ['.' Arity] ['<' … '>']   a synthesized PRELUDE type
+//           | '%p.' Ident ['.' Arity] ['<' … '>']   a synthesized prelude type
 //           | '%' PrimKeyword | '%unit' | '%err' | '%v'
 //           | '[' Size ['o'] ']' T          an inline array (o = owned)
 //           | '(' [Param {',' Param}] ')=' ['owned:'] '{' T '}'   a function type
 //   Param  := [Modifier ':'] T
 //
-// `Decl` is `mangledTypeName` — the declaring module, the enclosing-type
-// path and the arity, the rule-3 key the descriptors and class vtables
-// already use — and consists only of identifier characters, `.`, `+`
-// and digits. None of `% [ ] ( ) < > , ? = :` can occur in it, and the
-// first character of every Node decides its production, so for the
-// argument shapes that reach the box vtable (declared and builtin Named
-// types with their arguments, primitives, unit, inline arrays, at any
-// depth) the string parses back to exactly one tree (an LL(1) grammar):
-// two distinct TypeRefs have two distinct spellings. A FUNCTION type
-// brackets its return type (`(A)={B?}` is a function returning `B?`,
-// `(A)={B}?` a nullable function returning `B`) so the trailing `?`
-// cannot read both ways; the function spelling reaches the itab key
-// (#10833: `IA<(A)=B?>` beside `IA<((A)=B)?>`). A synthesized PRELUDE type
-// (`DayOfWeek`, …) is injected into EVERY module with that module's
-// `moduleName`, so it is spelled module-independently (`%p.DayOfWeek`,
-// `descriptorGlobalName`'s convention, #10783 round 1) — ONE name for
-// the one type, distinct from every user type (`%` never starts a Decl).
+// `Decl` is `mangledTypeName`. The braces around a function's return type keep
+// the postfix '?' unambiguous: `(A)={B?}` returns `B?`, and `(A)={B}?` is a
+// nullable function returning `B`. A synthesized prelude type (`DayOfWeek`) is
+// injected into every module under that module's name, so it is spelled without
+// one.
 std::string typeIdentitySpelling(const sema::TypeRef* t) {
     using TK = sema::TypeRef::Kind;
     if (!t) return "%v";
@@ -192,17 +165,6 @@ std::string typeIdentitySpelling(const sema::TypeRef* t) {
     return s;
 }
 
-// fix #10561 (§11.1 / §11.2, v0.361): the NAME of an instantiation's itab
-// key — the deterministic, linker-safe spelling of (interface, arguments).
-//
-// The interface is named by `mangledTypeName` (module-qualified, §2.8.2
-// clause 3) and each argument by `typeIdentitySpelling` — an INJECTIVE
-// structural spelling (fix #10833: `mangleTypeRefForSymbol` is not — it
-// writes a nullable `Q?` and a record `Qn` the same, so `IGet<Q?>` and
-// `IGet<Qn>` shared ONE key and the second itab overwrote the first), which
-// spells a function type's PARAMETERS and RETURN TYPE. So `IA<(string) -> int>` and
-// `IA<(int) -> int>` are two names, and `IA<int>` and `IA<string>` are two
-// names.
 std::string ifaceInstItabKeyName(
         const sema::TypeSymbol* iface,
         const std::vector<const sema::TypeRef*>& args) {
@@ -215,12 +177,10 @@ std::string ifaceInstItabKeyName(
     return name;
 }
 
-// A structural, pointer-based cache key for a constructed generic type. Unlike
-// the readable name, this disambiguates distinct declarations sharing a name
-// (declaration pointer) and primitives by enum value, and recurses through the
-// argument list — so two type-arg lists produce the same key iff they denote the
-// same type (pointer identity + nullability), which is exactly the runtime
-// identity `is`/`as` must honor.
+// Appends the structural key of `t`. Two types give the same key iff `is` and
+// `as` must treat them as one: same declaration, same arguments, same
+// nullability. Every nested list is bracketed and every node is terminated, so
+// one node's key cannot run into the next.
 static void appendDescKey(const sema::TypeRef* t, std::string& out) {
     if (!t) { out += "0;"; return; }
     switch (t->kind) {
@@ -233,22 +193,8 @@ static void appendDescKey(const sema::TypeRef* t, std::string& out) {
                 for (const sema::TypeRef* a : t->genericArgs) appendDescKey(a, out);
                 out += '>';
             } else {
-                // #2013 (§12.7 type-test invariance, §2.8.3 rule 4 monomorphization,
-                // §17.4): a null-DECLARATION builtin generic type (Array<T>,
-                // Dictionary<K,V>, Task<T>, … — declaration intentionally null, per
-                // TypeResolution_Names §2.5/§29.3) MUST recurse into its generic
-                // arguments, exactly as the resolved-Named branch above does.
-                // Emitting only "U"+headName made `Array<int>` and
-                // `Array<string>` share ONE key ("UArray") — collapsing them
-                // onto one runtime descriptor (descIdentityKey) and one
-                // method-specialization body (typeRefIdentityKey /
-                // buildSpecializedMethodFn), so the second instantiation reused
-                // the first's — the descriptor-identity / monomorphization
-                // collision this key must honor (the null-decl-NO-arg case,
-                // e.g. IOException vs ArgumentException, was already fixed by
-                // #1944 via headName; this is its generic-ARG counterpart). The
-                // '<' '>' delimit the arg keys so they cannot bleed into a
-                // following sibling key, mirroring the declaration branch.
+                // A builtin generic (`Array<T>`, `Task<T>`) has no declaration,
+                // but its arguments are part of its identity all the same.
                 out += "U";
                 out += std::string(t->headName());
                 out += '<';
@@ -261,17 +207,9 @@ static void appendDescKey(const sema::TypeRef* t, std::string& out) {
             out += std::to_string(static_cast<int>(t->primitive));
             break;
         case sema::TypeRef::Kind::InlineArray:
-            // #2001 (§2.8.3 rule 4 value/inline-array type args, §12.7 type-test
-            // invariance): the key MUST encode the inline-array size N (and
-            // ownedness) — otherwise `C<Box<[3]int>>` and `C<Box<[4]int>>`
-            // produce the SAME key, collapse onto ONE runtime descriptor, and a
-            // runtime `is`/`as` cannot tell them apart (a memory-unsafe type
-            // confusion: the object has the small layout, the cast admits the
-            // large layout → OOB heap access). arraySizeValue is the folded
-            // compile-time size (TypeRef.hpp; -1 when unfolded, which keeps the
-            // conservative collapse for a not-statically-known size). The ':'
-            // terminates the size digits so they cannot bleed into the element
-            // key that follows.
+            // The size and ownedness are part of the type (§12.7). Were they
+            // left out, `Box<[3]int>` would pass a cast to `Box<[4]int>` and be
+            // read out of bounds. An unfolded size is -1.
             out += "A";
             out += (t->arrayOwned ? "o" : "");
             out += std::to_string(t->arraySizeValue);
@@ -301,11 +239,6 @@ std::string descIdentityKey(
     return key;
 }
 
-// #1947: recursive structural key of one constructed type argument. Mirrors the
-// per-argument encoding descIdentityKey applies to a type's arg list, so it
-// distinguishes a self-nested instantiation (Wrap<int> vs Wrap<Wrap<int>>) —
-// exactly the discrimination the runtime `is`/`as` descriptor honors and the
-// monomorphization cache must too.
 std::string typeRefIdentityKey(const sema::TypeRef* t) {
     std::string key;
     appendDescKey(t, key);
@@ -324,47 +257,14 @@ const void* typeRefIdentityToken(const sema::TypeRef* rt) {
     return nullptr;
 }
 
-// Is ONE type argument concrete enough to key a per-monomorphization descriptor?
-// Mirrors typeRefIdentityToken's non-null set (a resolved Named declaration or a
-// primitive tag; an unbound generic-parameter placeholder is Named with
-// declaration == nullptr → not concrete). #2001 (§2.8.3 rule 4 / §12.7): a FOLDED-size
-// inline array (`[N]T`, N known) whose element is itself concrete is ALSO
-// distinguishable — appendDescKey now encodes its N (and ownedness), so
-// `Box<[3]int>` and `Box<[4]int>` mint DISTINCT descriptors. An UNFOLDED size
-// (< 0) stays conservatively non-concrete (its key still collapses).
-// #2022 (§12.7 type-test invariance, §2.8.3 rule 4 monomorphization, §17.4 is/as): a
-// null-DECLARATION builtin generic (Array<T>, Dictionary<K,V>, Task<T>, … —
-// declaration intentionally null per §2.5/§29.3) with NON-EMPTY genericArgs
-// that are recursively concrete is ALSO distinguishable: appendDescKey recurses
-// into its args (#2013, "U"+headName+"<argkeys>"), so the descriptor keys
-// (descIdentityKey) for Wrap<Array<int>> and Wrap<Array<string>> are distinct
-// → a per-monomorphization descriptor can be soundly minted. A bare parameter
-// placeholder (null-decl + no args) stays non-concrete — it has no arg key and
-// would collapse onto a single erased key. The empty-args split mirrors
-// refMentionsTypeVariable / typeTestTargetMentionsTypeVariable, which already
-// treat a null-decl-no-args Named as a type-variable mention.
 bool descTypeArgConcrete(const sema::TypeRef* a) {
     if (!a) return false;
     if (a->kind == sema::TypeRef::Kind::InlineArray)
         return a->arraySizeValue >= 0 && descTypeArgConcrete(a->arrayElement);
     if (a->kind == sema::TypeRef::Kind::Named) {
-        // #2184 (§12.7/§2.8.3 rule 4/§17.4/#2069 ruling): a DECLARED-Named head is
-        // not, by itself, "concrete" for descriptor-key purposes — the inner
-        // genericArgs might still collapse (a function-typed arg, an erased
-        // builtin, an unfolded inline-array size). Recurse into the args,
-        // matching sema::typeArgRuntimeReified (the strict oracle the #2012
-        // collapse guard uses), so the lax oracle here stops admitting
-        // `Wrap<Inner<(int)->int>>` / `Wrap<Inner<(string)->string>>` as
-        // distinct-concrete when the INNER (int)->int vs (string)->string
-        // arg is erased — those two instantiate to a colliding descriptor key
-        // and would route a runtime type-test to the wrong class (#2001
-        // memory-unsafety class; nested-erased-arg collapse, the issue #2184
-        // repro shape). The recursion is the safe direction (falls back to
-        // the shared descriptor, no false-positive admission). Per the
-        // sema-side split (the strict oracle's #2022 null-decl-with-args
-        // rule), a DECLARED head with non-empty genericArgs recurses; a
-        // null-decl head with no args (a bare parameter placeholder) stays
-        // non-concrete.
+        // A declared head is not enough: an inner argument may still be erased,
+        // as in `Wrap<Inner<(int) -> int>>`. This must agree with
+        // `sema::typeArgRuntimeReified`.
         if (a->declaration) {
             for (const sema::TypeRef* g : a->genericArgs)
                 if (!descTypeArgConcrete(g)) return false;
@@ -375,17 +275,7 @@ bool descTypeArgConcrete(const sema::TypeRef* a) {
             if (!descTypeArgConcrete(g)) return false;
         return true;
     }
-    // fix #3714 (§3.2/§8.6, v0.294): the unit type `()` has no generic-argument
-    // ambiguity — it is a single concrete type, exactly like a Primitive tag —
-    // so it belongs alongside Kind::Primitive here. Without this arm a
-    // unit-typed element (e.g. `[3]()`) read as "not concrete", which made
-    // `Emitter::inlineArrayBoxable` (the sole caller reachable from a runtime
-    // boxing site) refuse to mint a box vtable for `[3]()`; the resulting
-    // `Object`-boxed value was never validly vtabled, so any later virtual
-    // dispatch on it (`.ToString()`) silently failed to lower and fell into
-    // the pre-existing #3079 "argument failed to lower" degrade guard — a
-    // loud-by-design warning, but for the wrong reason (a missing arm, not a
-    // genuine non-concrete type argument).
+    // The unit type is one concrete type, like a primitive (§3.2, §8.6).
     return a->kind == sema::TypeRef::Kind::Primitive ||
            a->kind == sema::TypeRef::Kind::Unit;
 }
@@ -396,56 +286,31 @@ bool descArgsConcrete(const std::vector<const sema::TypeRef*>& args) {
     return true;
 }
 
-// fix #10561 (§11.1 / §11.2, v0.361): the ITAB-level concreteness predicate.
-//
-// The runtime erases a FUNCTION type for TYPE IDENTITY (§12.7: a function
-// value carries no runtime type test), so `descTypeArgConcrete` — the oracle
-// that decides whether a per-monomorphization DESCRIPTOR can be minted —
-// refuses a function-typed argument, and `appendDescKey` collapses every
-// function-typed argument onto the single key "F;". The PER-INSTANTIATION
-// ITAB mechanism needs less: it must tell two instantiations of one generic
-// interface APART, and a function type is a STATIC type — `(string) -> int`
-// and `(int) -> int` are two instantiations, each met by its own witness
-// overload (§11.1 / §11.2).
-//
-// The rule is therefore the weaker one: the argument must name no type
-// PARAMETER. A bare declaration-less placeholder anywhere inside it — a
-// function type's parameters and return type included — leaves the itab key
-// ambiguous; a concrete type, function-typed or not, does not.
-//
-// (Mirrors `descTypeArgConcrete`'s shape, but INDEPENDENT of it: the runtime
-// type-identity rules — §12.7 / §12.9 / §17.4 and the #2184 alignment with
-// `sema::typeArgRuntimeReified` — keep refusing a function-typed argument,
-// so no per-monomorphization DESCRIPTOR is minted for one and no `is`/`as`
-// target may name one. The itab key is not a type descriptor: it is the
-// address the runtime compares to pick an itab.)
+// The per-argument test of `ifaceInstArgsConcrete`. It has the shape of
+// `descTypeArgConcrete` but must stay separate: a runtime type test keeps
+// refusing a function-typed argument (§12.7, §12.9, §17.4), while an itab key
+// only has to tell two static instantiations apart.
 static bool itabTypeArgConcrete(const sema::TypeRef* a) {
     if (!a) return false;
     switch (a->kind) {
         case sema::TypeRef::Kind::Named: {
-            // A bare parameter placeholder (no declaration, no arguments)
-            // names no type — the one shape that cannot be keyed.
+            // A type parameter names no type.
             if (!a->declaration && a->genericArgs.empty()) return false;
             for (const sema::TypeRef* g : a->genericArgs)
                 if (!itabTypeArgConcrete(g)) return false;
             return true;
         }
         case sema::TypeRef::Kind::Function:
-            // §12.7: a function type's identity is its slot types,
-            // modifiers and return type — so its parameters and its return
-            // type are read, and a type PARAMETER inside one leaves the key
-            // ambiguous.
+            // §12.7: a function type is identified by its slot types, modifiers
+            // and return type.
             for (const auto& p : a->funcParams)
                 if (!itabTypeArgConcrete(p.type)) return false;
             return itabTypeArgConcrete(a->funcReturn);
         case sema::TypeRef::Kind::InlineArray:
-            // The folded size is part of the key (mangleTypeRefForSymbol
-            // spells it), so an UNFOLDED size stays ambiguous.
+            // The size is part of the key, so it must be known.
             return a->arraySizeValue >= 0 &&
                    itabTypeArgConcrete(a->arrayElement);
         default:
-            // Primitive / Unit: a single concrete type, exactly as for
-            // `descTypeArgConcrete`.
             return true;
     }
 }

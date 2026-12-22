@@ -51,27 +51,17 @@ sema::MethodSymbol* WitnessResolver::findMethodBySignature(
     bool* viaWidening) const {
     if (viaWidening) *viaWidening = false;
     if (!cls || !ms) return nullptr;
-    // fix #6298 (§12.1, v0.338): a generic-method override of a GENERIC
-    // base's virtual (`C: B<int>` overriding `Q<U>(e: U, t: T)` as
-    // `Q<V>(e: V, t: int)`) differs from the base only by the base's
-    // type argument, so the unsubstituted comparison never matched it and
-    // the walk reached the base's own method, an exact self-match: the
-    // base body ran for a derived receiver. Both sides are read through
-    // the chain substitution into `cls`'s scope (the one #6075 builds for
-    // findInterfaceImpl), and an own type parameter matches by position.
+    // Both sides are also compared in `cls`'s scope, because an override in
+    // `C: B<int>` spells the base's `T` as `int`.
     const std::vector<SlotChainLevel> levels = slotChainLevels(cls);
     const SlotSubst* msSubst = nullptr;
     for (const SlotChainLevel& lv : levels)
         if (lv.type == ms->parent) { msSubst = &lv.subst; break; }
-    // fix #6301 (§12.1 / §11.2, v0.338): an INTERFACE method is read
-    // through the level that names the interface (`B<T> : I<T>`): the
-    // interface's own frame (its parameters -> the arguments written in
-    // that level's scope), then that level's chain frames.
+    // An interface method is read through the level that names the interface:
+    // the interface's own frame, then that level's frames.
     SlotSubst ifaceSubst;
-    // Only for a NON-generic `cls`: a generic implementer's per-
-    // instantiation descriptors are not enumerated by the interface
-    // dispatch (#1843), so it keeps the unsubstituted comparison (see
-    // the issue filed with #6301).
+    // Only for a non-generic `cls`: interface dispatch does not enumerate the
+    // per-instantiation descriptors of a generic implementer.
     if (!msSubst && ms->parent && cls->genericParams.empty() &&
         ms->parent->kind == ast::TypeDeclKind::Interface) {
         const std::vector<std::string_view> names =
@@ -108,22 +98,8 @@ sema::MethodSymbol* WitnessResolver::findMethodBySignature(
             if (msSubst && candSubst && cand != ms &&
                 signatureParamsMatchUnder(cand, candSubst, ms, msSubst))
                 return cand;
-            // fix #10784 (§12.1, v0.363): "an override may declare a
-            // parameter as `T?` where the overridden member declares
-            // `T`", and "an inherited override and the member it
-            // overrides being one". A WIDENED override matches `ms`
-            // through neither comparison above (both demand equal
-            // nullability), so the walk went on up the chain and reached
-            // `ms` itself, an exact self-match: the base body ran for a
-            // derived receiver. This was latent until narrow #10763 sent
-            // EVERY virtual call of a generic class through this dispatch
-            // (before, only a class whose instance layout moves came here;
-            // the rest used the vtable slot, which holds the override).
-            // `overrideTargetsMember` is #10705's §12.1 authority: it
-            // collapses the chain into members, applies "it overrides the
-            // exact one alone", and otherwise takes the nearest member the
-            // override matches through the widening, so a widened override
-            // beside an exact base twin still leaves that twin's slot alone.
+            // A widened override matches neither way above. Without this the
+            // walk would go on to `ms` itself and return the base's method.
             if (cand != ms && overrideTargetsMember(levels, cand, ms)) {
                 if (viaWidening) *viaWidening = true;
                 return cand;
@@ -139,15 +115,9 @@ sema::MethodSymbol* WitnessResolver::findInterfaceImpl(
     const sema::TypeSymbol* cls, const sema::MethodSymbol* iface) {
     if (!iface) return nullptr;
     sema::MethodSymbol* nameOnly = nullptr;
-    // fix #6158 (§11.2 / §22.6, v0.338): a GENERIC interface's method is
-    // matched under the class's instantiation of it (`Put(x: T)` of
-    // `IL<T>` on `Both: IL<string>` is witnessed by `Put(x: string)`),
-    // which is what `findInterfaceImplAt` compares. With the bare `T`
-    // the passes below match nothing and the arity pick took the
-    // first-declared same-arity overload, so `ib.Put("a")` ran
-    // `Put(x: bool)`. Only when the class reaches the interface at
-    // exactly ONE concrete instantiation: two or more get their own
-    // tables from the caller (#5115).
+    // A generic interface's method is matched under the arguments `cls` gives
+    // it. This applies when `cls` reaches the interface at exactly one
+    // instantiation; the callers build a separate table for each of several.
     if (iface->parent && !iface->parent->genericParams.empty()) {
         const std::vector<const sema::TypeRef*>* only = nullptr;
         std::size_t n = 0;
@@ -157,9 +127,9 @@ sema::MethodSymbol* WitnessResolver::findInterfaceImpl(
                 ++n;
                 only = &inst.second;
             }
-        // A generic class listing the interface at its OWN parameter
-        // (`Gen<U>: IL<U>`) has no concrete instantiation; match under
-        // the arguments as written on the one class that lists it.
+        // A generic class that lists the interface at its own parameter
+        // (`Gen<U>: IL<U>`) has no concrete instantiation; match under the
+        // arguments as the class writes them.
         std::vector<const sema::TypeRef*> written;
         const sema::TypeSymbol* lister = cls;
         if (n == 0) {
@@ -178,24 +148,13 @@ sema::MethodSymbol* WitnessResolver::findInterfaceImpl(
                         only = &written;
                     }
         }
-        // fix #6075 (§12.1 / §14.1, v0.338): arguments written on an
-        // ANCESTOR (`G<T>: IG<T>` reached from `D<U>: G<U>`) name that
-        // ancestor's parameters, which findInterfaceImplAt compares
-        // against each candidate unsubstituted: `D.Foo(x: Array<U>)`
-        // failed against `Array<T>` and the base's `Foo(x: Array<T>)`
-        // became the witness. That case goes to the chain-substituted
-        // match below, which reads both sides into `cls`'s scope.
+        // Arguments written on an ancestor name that ancestor's parameters.
+        // The chain-substituted match below reads both sides in `cls`'s scope.
         if (n == 1 && lister == cls)
             if (sema::MethodSymbol* at =
                     findInterfaceImplAt(cls, iface, *only))
                 return at;
     }
-    // fix #5999 (§22.6 / §11.2, v0.338): among same-name same-arity
-    // overloads the witness is the one whose parameter types equal the
-    // interface method's (an implementation may widen `T` to `T?`), so a
-    // call through the interface reaches the overload sema resolved.
-    // Types that cannot be compared (a generic interface's unsubstituted
-    // `T`) never match here and keep the arity pick below.
     auto paramTy = [&](const sema::Symbol* p) -> const sema::TypeRef* {
         auto* ps = dynamic_cast<const sema::ParameterSymbol*>(p);
         if (!ps) return nullptr;
@@ -203,9 +162,8 @@ sema::MethodSymbol* WitnessResolver::findInterfaceImpl(
         if (!t && ps->declType) t = ctx_.resolvedType(*ps->declType);
         return t;
     };
-    // fix #6075: the interface's parameters read through the arguments the
-    // implementing class chain gives it, each candidate's through its own
-    // ancestor substitution (same construction as findIndexer).
+    // The interface's parameters are read through the arguments the class chain
+    // gives it, and each candidate's through its own level's substitution.
     const std::vector<SlotChainLevel> levels = slotChainLevels(cls);
     SlotSubst ifaceSubst;
     for (const SlotChainLevel& lv : levels) {
@@ -241,15 +199,6 @@ sema::MethodSymbol* WitnessResolver::findInterfaceImpl(
                     ms->name != iface->name || !isLowered_(ms) ||
                     ms->params.size() != iface->params.size())
                     continue;
-                // fix #10705 (§12.1 / §11.2, v0.361): a base declaration
-                // that a more-derived `override` supersedes is NOT the
-                // member the class has (§12.1: "an inherited override and
-                // the member it overrides being one"), so it is not the
-                // witness — §11.2 judges the witness "at the implementing
-                // type's declaration", where the member is the OVERRIDE.
-                // Without this the exact-match pass took the base's
-                // declaration and the widened pass never ran, so the
-                // override's body never executed.
                 if (supersededByOverride(levels, ms)) continue;
                 if (sigMatches(ms, lv.subst, widen != 0)) return ms;
             }
@@ -291,10 +240,7 @@ sema::MethodSymbol* WitnessResolver::findInterfaceImplAt(
         std::string_view head;
         bool nullable = false;
         const sema::TypeRef* rt = p->resolvedDeclType;
-        // fix #6158: a LOCALLY declared interface's parameter carries
-        // only its AST type, so a non-parameter type beside the `T` one
-        // (`Put(x: bool)`, `F(x: Animal, y: T)`) read as null here and
-        // the overload naming it could never be the witness.
+        // A parameter declared in this module may carry only its written type.
         if (!rt && p->declType) rt = ctx_.resolvedType(*p->declType);
         if (rt && rt->kind == sema::TypeRef::Kind::Named &&
             !rt->declaration && rt->genericArgs.empty()) {
@@ -319,20 +265,14 @@ sema::MethodSymbol* WitnessResolver::findInterfaceImplAt(
         }
         return rt ? types_.substitute(rt, subst) : nullptr;
     };
-    // fix #6158 (§11.2 / §22.6, v0.338): two declaration-less Named
-    // types are the same type only under the same name — a built-in
-    // class (`Exception` beside `ArgumentException`) or a type parameter
-    // — where `signatureTypesEqual` alone calls any two equal. And the
-    // EXACT witness is looked for before the `T` -> `T?` widening one:
-    // with `F(x: T?)` declared before `F(x: T)` in the class, a single
-    // pass handed the interface's `F(x: T)` slot to the widened overload.
+    // Two names without a declaration are the same type only under the same
+    // name. The exact witness is looked for before the widening one, so that
+    // `F(x: T?)` declared before `F(x: T)` does not take the slot of `F(x: T)`.
     auto sameTy = [](const sema::TypeRef* ct, const sema::TypeRef* it) {
         if (ct->kind == sema::TypeRef::Kind::Named &&
             it->kind == sema::TypeRef::Kind::Named && !ct->declaration &&
             !it->declaration && ct->headName() != it->headName())
             return false;
-        // fix #6228 (§11.2, v0.338): exact, as #6171's witness test —
-        // `Array<string>` is not `Array<int>`'s witness.
         return signatureTypesEqual(ct, it, true);
     };
     for (int widen = 0; widen < 2; ++widen) {
@@ -370,23 +310,12 @@ sema::MethodSymbol* WitnessResolver::findInterfaceImplAt(
                     match = false;
                 }
                 if (match) {
-                    // fix #10705 (§12.1 / §11.2, v0.361): the
-                    // superseded-candidate skip `findInterfaceImpl`
-                    // applies is DELIBERATELY NOT applied here: this
-                    // matcher reads a GENERIC interface's member at a
-                    // concrete instantiation, and the widened witness it
-                    // would pick needs the itable nullability-widening
-                    // thunk (`ensureNullableWideningThunk`) — whose
-                    // interface-side ABI is the ERASED type parameter, so
-                    // the thunk it emits is malformed for a generic
-                    // interface whose argument is a NON-nullable value
-                    // type (`IG<long>` with `M(x: long?)`: the erased `T`
-                    // lowers to the placeholder, not to `long`). That
-                    // malformed-IR crash is PRE-EXISTING and reachable on
-                    // the base without any override (a class that declares
-                    // the widened member itself), so this path keeps the
-                    // base's declaration as the witness until the thunk's
-                    // generic erasure is fixed.
+                    // Unlike `findInterfaceImpl`, this does not skip a
+                    // superseded declaration. The widened override it would
+                    // then pick needs a nullability-widening thunk, and that
+                    // thunk is malformed for a generic interface at a
+                    // non-null value type (`IG<long>` met by
+                    // `M(x: long?)`).
                     return ms;
                 }
             }
@@ -463,9 +392,8 @@ bool WitnessResolver::signatureParamsMatchUnder(const sema::MethodSymbol* a,
                     return false;
             return true;
         }
-        // fix #6301 (§12.1, v0.338): a function / inline-array type is
-        // compared structurally THROUGH the frames, so a class parameter
-        // inside it (`(T) -> U`) is read as its argument.
+        // A class parameter inside a function or inline-array type is also read
+        // through the frames.
         if (rx->kind == sema::TypeRef::Kind::Function) {
             if (rx->funcParams.size() != ry->funcParams.size() ||
                 rx->funcReturnOwned != ry->funcReturnOwned)
@@ -503,10 +431,8 @@ bool WitnessResolver::overrideTargetsMember(
     const sema::MethodSymbol* b) const {
     if (!d || !b || d == b) return false;
     if (!d->parent) return false;
-    // Only an `override` supersedes a base member: §12.2 forbids a plain
-    // same-name member in a derived class (a hiding error), so a
-    // same-name, same-arity member at a more-derived level is an
-    // override or nothing.
+    // §12.2 forbids hiding, so a member of the same name and arity in a derived
+    // class is an override or an error.
     auto isOverrideDecl = [](const sema::MethodSymbol* m) {
         for (auto mod : m->modifiers)
             if (mod == "override") return true;
@@ -534,9 +460,8 @@ bool WitnessResolver::overrideTargetsMember(
         auto* ps = dynamic_cast<const sema::ParameterSymbol*>(p);
         return ps ? std::string_view(ps->modifier) : std::string_view();
     };
-    // `x`'s parameter against `y`'s, each side read through its OWN chain
-    // substitution. `widen` admits §11.2 rule 1's nullability widening
-    // (the DERIVED side is the nullable one, as §12.1's allowance has it).
+    // Each side is read through its own substitution. With `widen`, `x` is the
+    // derived side and may be nullable where `y` is not.
     auto paramsMatch = [&](const sema::MethodSymbol* x,
                            const SlotSubst* xSubst,
                            const sema::MethodSymbol* y,
@@ -545,10 +470,7 @@ bool WitnessResolver::overrideTargetsMember(
             const sema::TypeRef* xt = paramTy(x->params[i]);
             const sema::TypeRef* yt = paramTy(y->params[i]);
             if (!xt || !yt) return false;
-            // §12.1: "parameter modifiers must match the base member
-            // exactly" — a by-ref parameter and a by-value one are
-            // different overloads (§22.6), so a widened override never
-            // matches a by-ref base member.
+            // §12.1: the modifiers must agree exactly.
             if (paramMod(x->params[i]) != paramMod(y->params[i]))
                 return false;
             if (!witnessParamEqualUnder(xt, xSubst, 0, yt, ySubst, 0, widen))
@@ -556,23 +478,15 @@ bool WitnessResolver::overrideTargetsMember(
         }
         return true;
     };
-    // ONE MEMBER of the chain: §12.1: "an inherited override and the
-    // member it overrides being one".  `rep` is the member's most-derived
-    // declaration — its signature, and the one the next override down the
-    // chain matches; `decls` are the member's declarations, base one
-    // first.
+    // One member of the chain (§12.1): its declarations, base first, and the
+    // most derived of them, whose signature the next override has to match.
     struct ChainMember {
         const sema::MethodSymbol* rep = nullptr;
         long level = 0;
         std::vector<const sema::MethodSymbol*> decls;
     };
-    // THE CHAIN'S MEMBERS.  The scan runs from the FARTHEST level up, so
-    // that each override is compared against the members its ancestors
-    // have already formed.  A declaration that is not an `override` opens
-    // a member of its own; an `override` belongs to the member it
-    // overrides — the EXACT member it matches, else the NEAREST member it
-    // matches through the admitted widening (§12.1's "it overrides the
-    // exact one alone", and its monotone-down-the-chain rule).
+    // Collect the members from the farthest base down, so that each override
+    // meets the members its ancestors have formed.
     std::vector<ChainMember> members;
     for (long i = static_cast<long>(levels.size()) - 1; i > dLevel; --i) {
         for (sema::Symbol* m : levels[static_cast<std::size_t>(i)].type->members) {
@@ -605,7 +519,6 @@ bool WitnessResolver::overrideTargetsMember(
             const std::size_t idx =
                 exactIdx != members.size() ? exactIdx : wideIdx;
             if (idx == members.size()) {
-                // It overrides nothing in this chain: a member of its own.
                 members.push_back(ChainMember{c, i, {c}});
             } else {
                 members[idx].rep = c;
@@ -614,9 +527,7 @@ bool WitnessResolver::overrideTargetsMember(
             }
         }
     }
-    // THE OVERRIDE'S TARGET: the EXACT member it matches, else the
-    // NEAREST member it matches through the admitted widening (§12.1:
-    // "an override matches against the *nearest* overridden declaration").
+    // The target of `d`: an exact match, else the nearest widened one.
     std::size_t exactIdx = members.size();
     std::size_t wideIdx = members.size();
     for (std::size_t k = 0; k < members.size(); ++k) {
@@ -637,8 +548,6 @@ bool WitnessResolver::overrideTargetsMember(
     }
     const std::size_t idx = exactIdx != members.size() ? exactIdx : wideIdx;
     if (idx == members.size()) return false;
-    // `b` belongs to the targeted member iff the override targets the
-    // member `b` is a declaration of.
     for (const sema::MethodSymbol* decl : members[idx].decls)
         if (decl == b) return true;
     return false;
@@ -664,16 +573,10 @@ bool WitnessResolver::signatureParamsMatch(const sema::MethodSymbol* a,
         if (!pa || !pb) return false;
         const sema::TypeRef* ta = pa->resolvedDeclType;
         const sema::TypeRef* tb = pb->resolvedDeclType;
-        // fix #5124 (§11 override semantics / §2.8.3 rule 4, v0.313): a
-        // LOCAL formal may carry only its AST type (resolved through the
-        // side table) while an IMPORTED one carries only the wire-built
-        // `resolvedDeclType`. Comparing the two needs both as TypeRefs;
-        // before, the mixed pair fell to the AST-only fallback, failed,
-        // and an importer's override of an imported virtual generic
-        // method was not recognised as one (MEASURED: its base-typed
-        // receiver ran the base body, 127 where the twin gives 37).
-        // Only the MIXED pair is resolved; two AST-only formals keep the
-        // #5113 T40 structural fallback below unchanged.
+        // An imported parameter carries only its resolved type, and one
+        // declared here may carry only its written type. Resolve the written
+        // one of such a mixed pair; two written types are compared as written
+        // below.
         if (!ta && tb && pa->declType) ta = ctx_.resolvedType(*pa->declType);
         else if (ta && !tb && pb->declType)
             tb = ctx_.resolvedType(*pb->declType);
@@ -681,27 +584,16 @@ bool WitnessResolver::signatureParamsMatch(const sema::MethodSymbol* a,
             if (!signatureTypesEqual(ta, tb)) return false;
             continue;
         }
-        // Fall back to the AST `ast::Type*`. An override's parameter AST is
-        // freshly allocated even when its source text matches the base's
-        // (fix #5113 T40, spec §22.6 / §14.2, v0.307), so pointer equality
-        // alone misses same-text overrides; compare structurally.
+        // The same source text in two declarations gives two syntax trees, so
+        // compare their structure.
         if (pa->declType && pb->declType) {
             if (astTypesEqual(pa->declType, pb->declType)) continue;
-            // fix #6228 (§14.2 / §22.6, v0.338): an own type parameter
-            // nested in a type argument (`S<V>(x: Array<V>)` against an
-            // interface's `S<U>(x: Array<U>)`) is the same kind of thing
-            // at the same position as a top-level one, so the walk
-            // recurses; before, only a top-level own `<T>` matched and
-            // the nested pair fell to the arity pick.
+            // An own type parameter matches the other method's at any depth.
             auto sameOwnShape = [&](auto& self, const ast::Type* x,
                                     const ast::Type* y) -> bool {
                 if (!x || !y) return false;
                 if (isOwnTypeParamRef(a, x) && isOwnTypeParamRef(b, y))
                     return true;
-                // fix #6228 (§22.6 / §14.2, v0.338): a function-typed
-                // formal's parameters and return are walked the same way,
-                // so `(V) -> int` of `T<V>` meets `(U) -> int` of an
-                // interface's `T<U>` position for position.
                 if (x->kind == ast::TypeKind::Function &&
                     y->kind == ast::TypeKind::Function) {
                     if (x->nullable != y->nullable ||
@@ -803,11 +695,8 @@ bool WitnessResolver::signatureTypesEqual(const sema::TypeRef* a,
         case sema::TypeRef::Kind::Primitive:
             return a->primitive == b->primitive;
         case sema::TypeRef::Kind::Named: {
-            // Both are type-parameter references (no declaration): treat
-            // as equivalent. The candidate is in the same method-param
-            // position, so its own `<T>` (or `<U>`) is the same "kind of
-            // thing" — comparing the *name* would be wrong because the
-            // override redeclares the type param under its own scope.
+            // An override may rename the method's type parameters, so the
+            // names of two parameters in the same position need not agree.
             if (!a->declaration && !b->declaration && !exact) return true;
             if (!a->declaration && !b->declaration &&
                 a->headName() != b->headName())
@@ -828,7 +717,7 @@ bool WitnessResolver::signatureTypesEqual(const sema::TypeRef* a,
         case sema::TypeRef::Kind::Error:
             return true;
         case sema::TypeRef::Kind::InlineArray:
-            if (!exact) return false;  // not part of #5113 repro shapes
+            if (!exact) return false;
             if (a->arrayOwned != b->arrayOwned) return false;
             if (a->arraySizeValue >= 0 && b->arraySizeValue >= 0 &&
                 a->arraySizeValue != b->arraySizeValue)
@@ -836,7 +725,7 @@ bool WitnessResolver::signatureTypesEqual(const sema::TypeRef* a,
             return signatureTypesEqual(a->arrayElement, b->arrayElement,
                                        true);
         case sema::TypeRef::Kind::Function:
-            if (!exact) return false;  // not part of #5113 repro shapes
+            if (!exact) return false;
             if (a->funcParams.size() != b->funcParams.size() ||
                 a->funcReturnOwned != b->funcReturnOwned)
                 return false;
@@ -869,7 +758,6 @@ bool WitnessResolver::astTypesEqual(const ast::Type* a, const ast::Type* b) {
                 return false;
         return true;
     }
-    // Unit / InlineArray / Function: not part of the #5113 T40 path.
     return false;
 }
 

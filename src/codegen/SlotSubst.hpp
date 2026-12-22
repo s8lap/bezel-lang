@@ -12,22 +12,12 @@
 
 namespace bezel::codegen {
 
-// fix #6075 (§12.1 / §14.1 / §27.8, v0.338): the type arguments of a generic
-// BASE, bound to the base's type-parameter names. `class G<T>` with a virtual
-// member over `T` (or over a type CONTAINING `T`: `Array<T>`, `Stack<T?>`),
-// overridden in `Dv: G<int>` with the argument spelled out, keyed the base
-// member by the declared `T` and the override by `int`, so the override got a
-// new slot and a base-typed call dispatched the base body. buildVtable adds
-// the base member's key with the arguments substituted, so the override
-// reuses the base slot. The substitution is ONE canonical rendering applied
-// at any depth of the parameter type: slotGenericArgSuffix and the bare-
-// parameter arm of the slot keys both resolve a type-parameter name through
-// the frames before spelling it.
-//
-// `frames[0]` binds the DECLARING class's parameters to arguments written in
-// the scope of its derived class; `frames[1]` binds THAT class's parameters
-// (`D<U>: G<Stack<U>>` -> U) to the arguments of its own derived class, and
-// so on up to the class being built, so a multi-level chain composes.
+// The type arguments of a chain of generic base classes, as seen from one
+// ancestor (§14.1). `frames[0]` binds the ancestor's own parameters to the
+// arguments its derived class writes, `frames[1]` binds the parameters of that
+// derived class, and so on up to the class the chain starts at. A member that
+// an ancestor declares over `T` is compared with an override that spells out
+// the argument by reading `T` through these frames (§12.1).
 struct SlotSubst {
     struct Frame {
         std::vector<std::string_view> names;     // declared type-parameter names
@@ -44,13 +34,8 @@ inline std::string_view slotBareParamName(const sema::TypeRef* tr) {
     if (!tr || tr->kind != sema::TypeRef::Kind::Named || tr->declaration ||
         !tr->genericArgs.empty() || tr->isAliasQualifiedBuiltin())
         return {};
-    // fix #6323 (§27.8, §12.1, v0.338): an alias of a type parameter
-    // (`Id<X>`, `Id2<X>` with `type Id<T> := T`) resolves to that parameter
-    // with the use site as `astNode`; the parameter's name is its
-    // `aliasResolvedHead`. Read it as that parameter, so the base key is
-    // substituted like a bare `X` and an override spelled `Q` (or `Id2<Q>`)
-    // shares the base slot. A built-in head (`type E := Exception`) is not
-    // a parameter.
+    // An alias of a type parameter (`Id<X>` with `type Id<T> := T`) reads as
+    // the parameter it resolves to (§27.8). A built-in head is not a parameter.
     if (!tr->aliasResolvedHead.empty()) {
         if (sema::isBuiltinTypeName(tr->aliasResolvedHead)) return {};
         return tr->aliasResolvedHead;

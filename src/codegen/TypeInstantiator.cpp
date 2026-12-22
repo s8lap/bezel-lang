@@ -16,11 +16,6 @@ const sema::TypeRef* TypeInstantiator::adopt(
     return arena_.back().get();
 }
 
-// Substitute the param-name → concrete-TypeRef `map` through `t`. A bare
-// generic-parameter reference (Named, declaration == nullptr, single-part name)
-// is replaced by its bound argument; a constructed type recurses through its
-// arguments, allocating a fresh TypeRef into the arena only when substitution
-// actually changes something (so the common identity case allocates nothing).
 const sema::TypeRef* TypeInstantiator::substitute(
     const sema::TypeRef* t,
     const std::unordered_map<std::string_view, const sema::TypeRef*>& map) {
@@ -41,24 +36,11 @@ const sema::TypeRef* TypeInstantiator::substitute(
                     return it->second;
                 }
             }
-            // #2057 (§14 substitution, v0.201): a null-decl builtin generic
-            // (`Array<T>`, `Dictionary<K,V>`, `Task<T>`, … — declaration
-            // intentionally null per §2.5/§29.3) WITH generic args still recurses
-            // into its args on the failed-head-name path. A bare parameter
-            // placeholder (null decl + empty genericArgs, e.g. the W in
-            // `Array<W>`) has no arg key to substitute and falls through
-            // unchanged; mirroring appendDescKey (#2013) and descTypeArgConcrete
-            // (#2022) which already split null-decl-no-args from null-decl-with-
-            // args. Without the recursion, `instanceDescriptorFor`'s super-chain
-            // walk records the unsubstituted base arg (e.g. `Array<W>` under
-            // `{W: int}`), the inner W stays unbound, and the base falls back
-            // to the shared descriptor — a sound false-negative on `is
-            // Base<Array<int>>` against a `class C<W>: Base<Array<W>>` object
-            // monomorphized at W=int.
+            // Not mapped. A builtin generic (`Array<T>`) has no declaration
+            // either, but it has arguments to substitute in.
             if (t->genericArgs.empty()) return t;
         }
-        // A constructed type (or a null-decl builtin with generic args, #2057):
-        // substitute inside its arguments.
+        // A constructed type: substitute inside its arguments.
         bool changed = false;
         std::vector<sema::TypeRef*> newArgs;
         newArgs.reserve(t->genericArgs.size());
@@ -82,20 +64,9 @@ const sema::TypeRef* TypeInstantiator::substitute(
     return t;
 }
 
-// #1939 leg 3 (§12.7/§12.9/§31.2.1): the CONCRETE constructed generic ancestor
-// instantiations of `ts`. A NON-generic type with a concrete generic base
-// (`class SubExc : MyExc<string>`, `class C2 : IM<int>`, `record R : IM<int>`)
-// keeps the SHARED descriptor chain, which lists only the SHARED (erased) base
-// descriptors — while a precise target (`is MyExc<string>`, a catch arm, `is
-// IM<int>`) resolves the PER-instantiation global (#1843). The chain walk then
-// silently never matches: a FALSE NEGATIVE (§12.7 — the value IS an instance).
-// This walk yields each (base symbol, transitively-substituted concrete args)
-// pair so the chain builders can append the per-instantiation descriptors.
-// Edge-recorded (a diamond reaching one interface at TWO instantiations —
-// `D : K<string>, IM<int>` with `K<T> : IM<T>` — records both), deduped by the
-// structural descIdentityKey, cycle-capped (error-recovery base cycles survive
-// into codegen — the #1624 lesson). Mints nothing, so it is usable for sizing
-// a descriptor global before Pass C fills it.
+// Mints no descriptor, so it can size a descriptor global before that is
+// filled. The walk is bounded because a cyclic base clause survives error
+// recovery.
 std::vector<std::pair<const sema::TypeSymbol*,
                       std::vector<const sema::TypeRef*>>>
 TypeInstantiator::concreteGenericBases(
@@ -111,17 +82,14 @@ TypeInstantiator::concreteGenericBases(
         std::unordered_map<std::string_view, const sema::TypeRef*> subst;
     };
     std::vector<Pending> frontier;
-    // fix #10501: a specialized instantiation of a generic `ts` reads its own
-    // bases under its own arguments (`G2<X>: IGet<X>, IGet<int>` at
-    // `X = string` reaches `IGet<string>` AND `IGet<int>`).
     frontier.push_back(Pending{
         ts, initialSubst
                 ? *initialSubst
                 : std::unordered_map<std::string_view,
                                      const sema::TypeRef*>{}});
     std::unordered_set<const sema::TypeSymbol*> seenPlain{ts};
-    std::unordered_set<std::string> seenInst;  // structural (sym, args) key
-    const std::size_t kMaxWalk = 4096;         // defensive bound (#1624 class)
+    std::unordered_set<std::string> seenInst;  // (symbol, arguments) keys
+    const std::size_t kMaxWalk = 4096;         // a cyclic base clause ends here
     for (std::size_t i = 0; i < frontier.size() && i < kMaxWalk; ++i) {
         const sema::TypeSymbol* sym = frontier[i].sym;
         auto subst = frontier[i].subst;  // copy — frontier reallocates below
@@ -153,10 +121,8 @@ TypeInstantiator::concreteGenericBases(
                     fullConcrete = false;
             }
             if (fullConcrete) {
-                // fix #10561 (§11.1 / §11.2, v0.361): the ITAB path dedups
-                // with the ITAB KEY — the strict key collapses every
-                // function-typed argument onto one, so `IA<(string) -> int>`
-                // and `IA<(int) -> int>` would be ONE instantiation there.
+                // The descriptor key gives all function-typed arguments one
+                // key.
                 std::string key =
                     itabRelaxed ? type_identity::ifaceInstItabKeyName(b, args)
                                 : type_identity::descIdentityKey(b, args);
@@ -206,23 +172,6 @@ void TypeInstantiator::interfaceInstantiations(
     }
 }
 
-// fix-forward #10112 (§14.2 *Type-parameter bounds* / §11.2, v0.361):
-// the chosen bound at the member's DECLARING interface.
-//
-// §14.2 puts a bound's members on the parameter's surface, and an interface's
-// members include the ones it inherits (§11.2: "`Add`, `Clear`, `Remove`, and
-// the rest of the mutating surface in the example above are inherited from
-// `ICollection<T>`"), so a bound `IX<string>` with
-// `interface IX<T>: IGet<T>` supplies `IGet<T>.Get` at `T := string`. Every
-// consumer of the bound — the itab selection, the slot signature, the result —
-// reads it at the interface that DECLARES the member, so the bound is carried
-// down the base clauses: each level's written base reference (`IGet<T>` in
-// `IX`'s clause) is substituted with that level's arguments, positionally.
-// Without this the bound named a declaration other than the member's, every
-// consumer skipped it, and the dispatch fell back to the class's FIRST
-// instantiation of `IGet` — `IGet<int>`'s witness run with a `string`
-// argument (MEASURED: a garbage `int`, a SEGV in the reversed bound order, and
-// an `i32` result typed as a `string` that failed IR verification).
 const sema::TypeRef* TypeInstantiator::boundAtDeclaringInterface(
         const sema::TypeRef* bound, const sema::TypeSymbol* iface) {
     if (!bound || !iface || !bound->declaration) return nullptr;
@@ -260,8 +209,7 @@ const sema::TypeRef* TypeInstantiator::boundAtDeclaringInterface(
     if (found.empty()) return nullptr;
     // §11.2: a member reached through two inheritance paths is one member
     // when "both paths substitute to the same" declaration; paths that reach
-    // `iface` at DIFFERENT instantiations name no single one, so nothing is
-    // selected and the call lowers as before.
+    // `iface` at different instantiations name no single one.
     for (const sema::TypeRef* f : found)
         if (!sema::typeRefEqual(f, found.front())) return nullptr;
     return found.front();
