@@ -1,0 +1,40 @@
+//! case: s31_1_9818
+//! doc: spec
+//! section: 31.1
+//! title: a runtime exception rethrown and caught inside its arm is still readable when the arm
+//!   resumes
+//! rule: disposes the exception after the matching catch arm completes
+//! cites: 31.1, 31.2, 28.2
+//! expect: run
+//! flags: --checked-disposal
+//! output: 0 inner
+//!   0 still
+//!   0 inner
+//!   0 still
+//! notes: The inner arm borrows the same exception, so its end is not the release point. Harvested
+//!   from the #10003 review (probe nest_rethrow).
+module Conf;
+
+public class Program
+  public static method Nre(): int
+    var s: string? := null;
+    return s!.Length;
+  end Nre;
+  public static method Main(): int
+    for var i in 0..<2 do
+      try
+        Console.WriteLine(Program.Nre());
+      catch
+        var e: Exception => do
+          try
+            throw;
+          catch
+            var e2: Exception => Console.WriteLine($"{e2.CauseChain.Count} inner"),
+          end try;
+          Console.WriteLine($"{e.CauseChain.Count} still");
+        end,
+      end try;
+    end for;
+    return 0;
+  end Main;
+end Program;

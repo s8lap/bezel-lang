@@ -208,7 +208,7 @@ spec	23.1	Auto-properties	0	0	12	1	0	9	0	2	covered
 spec	23.2	Expression-bodied read-only properties	1	0	6	1	0	3	0	2	covered
 spec	23.3	Block-form properties	1	0	19	1	0	0	0	18	covered
 spec	23.4	Indexers	2	0	33	4	0	1	0	28	covered
-spec	23.5	Restrictions	5	0	10	3	0	7	0	0	covered
+spec	23.5	Restrictions	5	0	13	3	0	10	0	0	covered
 spec	24	Events (retired member kind)	0	0	0	0	0	0	0	0	n/a
 spec	25	Operator Overloading	1	0	16	0	0	0	0	16	covered
 spec	25.1	Overloadable operators	2	1	5	1	0	4	0	0	covered
@@ -231,22 +231,22 @@ spec	27.2	Nullable function types	0	0	6	0	0	3	0	3	covered
 spec	27.3	Lambda expressions	7	1	109	3	0	38	0	68	covered
 spec	27.4	Parameter type inference	1	0	6	0	0	3	0	3	covered
 spec	27.5	Closures	5	3	492	2	0	8	0	482	covered
-spec	27.6	Method references	14	6	177	4	0	54	0	119	covered
+spec	27.6	Method references	14	6	179	4	0	54	0	121	covered
 spec	27.7	Calling function values	1	0	6	0	0	0	0	6	covered
 spec	27.7.1	Equality of function values	3	1	53	0	0	0	0	53	covered
 spec	27.8	Type aliases	1	1	37	0	0	7	0	30	covered
 spec	28	Resource Management	2	0	9	0	1	0	0	8	covered
 spec	28.1	Where the owned modifier can appear	1	2	18	9	0	6	0	3	covered
-spec	28.2	The IDisposable contract	0	6	115	8	0	47	0	60	covered
+spec	28.2	The IDisposable contract	0	6	117	8	0	47	0	62	covered
 spec	28.3	Local variables, ownership, and borrows	3	29	705	54	22	246	35	348	covered
-spec	28.3.1	The ownership kernel (K1–K9)	12	0	87	2	0	31	0	54	covered
+spec	28.3.1	The ownership kernel (K1–K9)	12	0	88	2	0	32	0	54	covered
 spec	28.3.2	The axiom register (A1–A15)	5	0	0	0	0	0	0	0	UNCOVERED
 spec	28.3.3	Ownership state of locals	8	0	18	0	0	10	0	8	covered
 spec	28.3.4	Producers	7	0	2	0	0	0	0	2	covered
 spec	28.3.5	The announcement table	10	0	44	2	0	11	0	31	covered
 spec	28.3.6	Factory methods and sourceless returns	22	0	14	0	0	5	0	9	covered
 spec	28.3.7	Move semantics for owned locals	4	0	54	0	0	34	0	20	covered
-spec	28.3.8	Borrow lifetime rules	32	0	189	13	0	80	0	96	covered
+spec	28.3.8	Borrow lifetime rules	32	0	194	13	0	85	0	96	covered
 spec	28.3.9	The consume-site freeze	8	0	47	0	0	24	0	23	covered
 spec	28.3.10	Owned-local discharge requirement	1	0	50	0	0	2	0	48	covered
 spec	28.3.11	Unbound owned temporaries	9	0	86	0	0	6	0	80	covered
@@ -254,12 +254,12 @@ spec	28.3.12	Diagnostics	2	0	0	0	0	0	0	0	UNCOVERED
 spec	28.3.13	Choosing a disposal form (recap)	2	0	0	0	0	0	0	0	UNCOVERED
 spec	28.4	The destructor	1	1	9	0	0	2	0	7	covered
 spec	28.5	Owned fields	9	1	28	8	0	10	0	10	covered
-spec	28.6	Leak prevention	3	5	106	17	0	70	0	19	covered
+spec	28.6	Leak prevention	3	5	111	17	0	75	0	19	covered
 spec	28.7	Reassigning owned fields and locals — drop-on-overwrite	4	4	58	0	0	12	0	46	covered
 spec	28.8	Ownership transfer	1	1	25	1	1	12	0	11	covered
 spec	28.8.1	The move expression	2	2	65	7	0	30	0	28	covered
 spec	28.9	Runtime-managed types	9	6	412	1	11	5	9	386	covered
-spec	28.10	using var	8	4	88	4	1	28	0	55	covered
+spec	28.10	using var	8	4	89	4	1	28	0	56	covered
 spec	28.11	Collection element ownership	0	4	145	10	3	42	9	81	covered
 spec	28.12	Asynchronous disposal	1	7	81	0	1	5	2	73	covered
 spec	28.13	Shared ownership: Shared<T> and Weak<T>	2	1	11	0	0	3	0	8	covered
@@ -296,15 +296,15 @@ spec	30.13	Runtime model	0	0	7	0	0	0	0	7	covered
 spec	30.14	Multiple domains and sendable types	0	1	32	10	0	11	0	11	covered
 spec	30.15	Channels	5	0	15	0	0	1	0	14	covered
 spec	31	Exception Handling	0	0	0	0	0	0	0	0	n/a
-spec	31.1	Throwing	2	1	52	1	0	29	0	22	covered
-spec	31.2	try/catch/finally	5	1	30	0	0	4	0	26	covered
+spec	31.1	Throwing	2	1	58	1	0	33	0	24	covered
+spec	31.2	try/catch/finally	5	1	31	0	0	4	0	27	covered
 spec	31.2.1	Arm patterns	4	3	20	1	0	7	0	12	covered
 spec	31.2.2	Arm bodies	0	0	9	0	0	3	0	6	covered
 spec	31.2.3	Catch ordering and exhaustiveness	1	0	8	0	4	0	2	2	covered
 spec	31.2.4	Bare re-raise	1	0	3	0	0	1	0	2	covered
 spec	31.2.5	Deliberate suppression	1	0	2	0	0	0	0	2	covered
 spec	31.3	No throws clause	0	0	2	0	0	0	0	2	covered
-spec	31.4	Standard exception types	8	1	49	9	0	13	0	27	covered
+spec	31.4	Standard exception types	8	1	50	9	0	13	0	28	covered
 spec	31.5	throw as an expression	0	0	2	0	0	0	0	2	covered
 spec	32	Foreign Function Interface	0	0	0	0	0	0	0	0	n/a
 spec	32.1	The extern block	2	0	5	2	0	3	0	0	covered
@@ -390,13 +390,13 @@ stdlib	4.15	ArraySpan<T>, ReadOnlyArraySpan<T>	0	0	8	0	0	4	0	4	covered
 stdlib	4.16	IReadOnlySpan<TElement> (retired)	0	0	3	0	0	1	0	2	covered
 stdlib	4.17	SortedDictionary<K, V>	4	0	19	0	0	0	0	19	covered
 stdlib	4.18	SortedSet<T>	1	0	15	0	0	0	0	15	covered
-stdlib	4.19	FrozenArray<T>	3	0	38	1	0	11	0	26	covered
+stdlib	4.19	FrozenArray<T>	3	0	47	1	0	18	0	28	covered
 stdlib	4.20	Counter<K>	0	0	11	1	0	1	0	9	covered
 stdlib	4.21	OwningSlotMap<T> and SlotHandle	3	0	11	0	1	2	0	8	covered
 stdlib	5	System.Collections.Linq (auto-imported)	15	0	262	0	0	27	0	235	covered
 stdlib	5.1	No-selector aggregation overloads	0	0	69	0	0	16	0	53	covered
 stdlib	6	System.Threading	0	0	0	0	0	0	0	0	n/a
-stdlib	6.1	CancellationToken and CancellationTokenSource	10	0	12	0	0	0	0	12	covered
+stdlib	6.1	CancellationToken and CancellationTokenSource	10	0	13	0	0	0	0	13	covered
 stdlib	6.2	Mutex and Lock	2	0	3	0	0	0	0	3	covered
 stdlib	6.3	Semaphore	2	0	8	0	0	0	0	8	covered
 stdlib	6.4	Atomic<T> and AtomicInteger<T>	0	0	3	0	0	0	0	3	covered
