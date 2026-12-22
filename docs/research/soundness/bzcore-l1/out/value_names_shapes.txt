@@ -1,0 +1,17 @@
+OK  new a / fbrw b a / fmove c a / send c / use b              RACE | reject | reject
+OK  new a / fbrw b a / brw d b / fmove c a / send c / use d    RACE | reject | reject
+OK  new a / brw h a / fbrw b a / fmove c h / send c / use b    RACE | reject | reject
+OK  par p / par q / fbrw b p / fmove c q / send c / use b      RACE | reject | reject
+OK  new a / fbrw b a / call a / fmove c a / send c / use b     FAULT RACE | reject | reject
+OK  new a / fbrw b a / use b / fmove c a / send c              ok | ok | ok
+OK  new a / brw b a / fmove c a / send c / use b               ok | ok | ok
+OK  new a / fmove c a / fbrw b a / send c / use b              ok | ok | ok
+OK  new a / fbrw b a / fmove c a / use b                       ok | ok | ok
+OK  new a / fbrw b a / fmove c a / fstm a c / use b            ok | reject | reject
+OK  new a / gbrw b a / fmove c a / send c / use b              RACE | RACE* | RACE*
+OK  new a / fbrw b a / take c a / send c / use b               RACE | RACE* | RACE*
+OK  new a / fbrw b a / fst a / use b                           FAULT | FAULT | reject
+OK  new a / fbrw b a / brw d b / fst a / use d                 FAULT | FAULT | reject
+OK  new a / fbrw b a / if [disp a] [fst a] / use b             FAULT | FAULT | reject
+OK  new a / fbrw b a / fmove c a / disp c / use b              FAULT | FAULT | reject
+OK  new a / fbrw b a / block [fmove c a] / use b               FAULT | FAULT | reject

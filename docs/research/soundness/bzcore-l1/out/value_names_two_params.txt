@@ -1,0 +1,35 @@
+# features=locals,fields,params,calls vars=4 len=3 after=par a / par b / fbrw c a
+       72  freeze: accepted, every run FAULTs
+             e.g. par a / par b / fbrw c a / fst a / use c
+      294  freeze: accepted, may FAULT
+             e.g. par a / par b / fbrw c a / fst a / use c
+        2  freeze: newly rejected, every run bad
+             e.g. par a / par b / fbrw c a / fmove d a / asg d / use c
+        3  freeze: newly rejected, needless (puts the value back)
+             e.g. par a / par b / fbrw c a / fmove d a / fstm a d / use c
+        3  freeze: newly rejected, some run bad
+             e.g. par a / par b / fbrw c a / fmove d b / asg d / use c
+        2  freeze: reported transfer, may race
+             e.g. par a / par b / fbrw c a / take d a / send d / use c
+        4  freeze: reported transfer, never races
+             e.g. par a / par b / fbrw c a / take d a / fstm a d / use c
+       72  full: accepted, every run FAULTs
+             e.g. par a / par b / fbrw c a / fst a / use c
+      294  full: accepted, may FAULT
+             e.g. par a / par b / fbrw c a / fst a / use c
+        2  full: newly rejected, every run bad
+             e.g. par a / par b / fbrw c a / fmove d a / asg d / use c
+        3  full: newly rejected, needless (puts the value back)
+             e.g. par a / par b / fbrw c a / fmove d a / fstm a d / use c
+        3  full: newly rejected, some run bad
+             e.g. par a / par b / fbrw c a / fmove d b / asg d / use c
+        2  full: reported transfer, may race
+             e.g. par a / par b / fbrw c a / take d a / send d / use c
+        4  full: reported transfer, never races
+             e.g. par a / par b / fbrw c a / take d a / fstm a d / use c
+    40581  programs
+     6956  today: accepted
+      297  today: accepted, may FAULT
+             e.g. par a / par b / fbrw c a / fst a / use c
+        4  today: accepted, may RACE
+             e.g. par a / par b / fbrw c a / take d a / send d / use c

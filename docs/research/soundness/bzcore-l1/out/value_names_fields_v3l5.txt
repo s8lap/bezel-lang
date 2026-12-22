@@ -1,0 +1,21 @@
+# features=locals,fields vars=3 len=5 
+      294  freeze: accepted, every run FAULTs
+             e.g. new a / fbrw b a / fst a / use b
+      294  freeze: accepted, may FAULT
+             e.g. new a / fbrw b a / fst a / use b
+       12  freeze: newly rejected, every run bad
+             e.g. new a / fbrw b a / fmove c a / asg c / use b
+        6  freeze: newly rejected, needless (puts the value back)
+             e.g. new a / fbrw b a / fmove c a / fstm a c / use b
+      126  full: newly rejected, copies a dead borrow
+             e.g. new a / fbrw b a / fst a / brw c b
+      306  full: newly rejected, every run bad
+             e.g. new a / fbrw b a / fst a / use b
+        6  full: newly rejected, needless (puts the value back)
+             e.g. new a / fbrw b a / fmove c a / fstm a c / use b
+   832158  programs
+   142986  today: accepted
+      300  today: accepted, may FAULT
+             e.g. new a / fbrw b a / fst a / use b
+        6  today: accepted, may RACE
+             e.g. new a / fbrw b a / fmove c a / send c / use b
