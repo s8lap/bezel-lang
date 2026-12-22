@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | under-review — accepted 2026-12-22 as value names, withdrawn the same day (§9), and reworked around field paths; revised after a fourth critique and its recheck |
+| **Status** | accepted — 2026-12-22, the field-path form with the decisions in §8; an earlier form's acceptance was withdrawn the same day (§9); awaiting graduation |
 | **Tracking issue** | [#7434](https://github.com/s8lap/bezel-lang/issues/7434) (its option 2); related: [#7432](https://github.com/s8lap/bezel-lang/issues/7432) (the model extension this uses), [#7479](https://github.com/s8lap/bezel-lang/issues/7479) (the report entry this replaces in part), [#5923](https://github.com/s8lap/bezel-lang/issues/5923) (the replacing `move`) |
 | **Target documents** | spec §28.3.1 (K2, K4.3, K5's opening, K5.5, K5.6, K9.1), §28.3.9 (*Scope* clause 1), §28.3.12 (clause 3 and the zero-report exclusions), §28.7 (*Use after a dominating field write*), §28.8.1 (one sentence). rationale §5.31 (one paragraph). code-generation reference §4.6 and §7.2 (one entry each). Guide 01 (one sentence). proposal 0047 (T3's condition). No grammar change. |
 | **Written against** | spec v0.368, `origin/main` at `3e1645878` |
@@ -173,14 +173,14 @@ Diagnostic for the opening program, at `move c`: "cannot transfer `c`: `b`, read
 
 ## 8. Decisions
 
-Taken on 2026-12-22 for the earlier form, and carried over:
+The rework (§2) was accepted on 2026-12-22, with these decisions:
 
 1. Stage A lands as an error.
 2. Stage B lands as an error, once the tree has been counted (§6). It adds to §28.7's rule and replaces none of it.
 3. The needless rejections of §4 are accepted, and the deferred `DECLINED.md` row's bar of none is relaxed for them. The four shapes accepted then are gone; the kinds in §4 are what remains, the last of which has no counterpart for a local.
 4. What depends on the caller or on an unseen body, two parameters included, is reported and not rejected. A signature marker is considered only after real sites are counted.
 
-The rework itself (§2) still needs to be accepted.
+The fixes made after the last recheck (§9) are reviewed with the spec wording, before stage A graduates.
 
 ## 9. Critique record
 
