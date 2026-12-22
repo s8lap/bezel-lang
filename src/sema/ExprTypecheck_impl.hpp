@@ -4035,6 +4035,13 @@ private:
     TypeParamConstraintKinds inScopeTypeParamConstraintKinds(
         std::string_view name) const;
 
+    // fix #9981 (§14.2 *A type parameter as the type argument* case 1 and
+    // *Type-parameter bounds*, v0.366): do the constraints in scope guarantee
+    // that the type parameter `name` is a non-nullable value type — by its own
+    // `where name: value`, or because it is a subtype of a parameter that has
+    // one (`where T: U where U: value`)?
+    bool typeParamGuaranteesValue(std::string_view name) const;
+
     // fix #4229 (§31.2.1 / §12.7 / §2.8.3 rule 4 / §17.4, §19.3, v0.300): does
     // `t` mention a free/rigid type parameter of the ENCLOSING scope anywhere —
     // the shape (`Named` + no decl + no args + non-empty head) used as a proxy

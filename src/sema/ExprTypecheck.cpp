@@ -8393,6 +8393,31 @@ TypeParamConstraintKinds ExprTC::inScopeTypeParamConstraintKinds(
     return kinds;
 }
 
+// fix #9981: see the declaration in ExprTypecheck_impl.hpp.
+//
+// WHY THE BOUND CARRIES `value`. §14.2 *Type-parameter bounds*: S satisfies
+// `where T: U` when it is "identical to [the substitution for `U`], a class
+// derived from a class substitution (§12), or a type conforming to an interface
+// substitution — and by these three relations only". A `U` constrained to
+// `value` is neither a class nor an interface, so `T` is identical to it. No
+// other constraint kind travels this way: a record conforms to an interface
+// `U` that satisfies `class`.
+//
+// The relation between the two parameters is `typeParamIsSubtypeOfTypeParam`'s,
+// which reads the `where` clauses of this scope and, inside an extension block,
+// the block's own and no others (§26.4).
+bool ExprTC::typeParamGuaranteesValue(std::string_view name) const {
+    auto declaresValue = [this](std::string_view param) {
+        return typeParamGuarantees(inScopeTypeParamConstraintKinds(param),
+                                   "value") == TypeParamGuarantee::Yes;
+    };
+    if (declaresValue(name)) return true;
+    for (std::string_view bound : currentScopeGenericParamNames())
+        if (declaresValue(bound) && typeParamIsSubtypeOfTypeParam(name, bound))
+            return true;
+    return false;
+}
+
 // fix #6295 item 1 (§14.2, §27.6, stdlib §2.2, v0.355), generalised by the
 // #8198 fix-forward (§14.2 *Interface conformance* rules 1, 3 and 6,
 // §26.5.1, v0.355): the helper that decides a TYPE-PARAMETER type argument

@@ -15445,11 +15445,12 @@ void ExprTC::checkGenericMethodConstraints(
                 // `paramGuarantees`); the rule itself is
                 // `sema::typeParamGuarantees` (sema/
                 // GenericParams.hpp), shared by the two.
+                //
+                // fix #9981 (§14.2, v0.366): directly, or
+                // through a `where P: Q` chain.
                 if (linqElemIsInScopeTypeParam(argRef) &&
-                    typeParamGuarantees(
-                        inScopeTypeParamConstraintKinds(
-                            argRef->headName()),
-                        "value") == TypeParamGuarantee::Yes)
+                    typeParamGuaranteesValue(
+                        argRef->headName()))
                     continue;
                 // §14.2: non-nullable value type only.
                 int r = genericConstraintRefKind(argRef);
