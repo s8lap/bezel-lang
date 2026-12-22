@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | accepted — accepted (2026-07-07, delegated ruling — owner review pending) |
+| **Status** | accepted — accepted (2026-07-07, review pending) |
 | **Target modules** | `System.Net` (this proposal). `System.Net.Http` (0001) and the `Http` server (0002) sit on top. |
 | **Written against** | spec/stdlib v0.177 |
 | **Tracking issue** | [#1436](https://github.com/s8lap/bezel-lang/issues/1436) |
@@ -277,7 +277,7 @@ TCP has native flow control: a slow reader shrinks the advertised window and the
 
 ## 6. TLS: the runtime-internal sans-IO seam
 
-Backend: OpenSSL 3.x (owner ruling, 2026-07-04), wrapped runtime-internally behind a narrow sans-IO seam so the backend stays swappable and the Bezel scheduler owns every byte of real socket traffic. The decline-with-reasons table is §6.3.
+Backend: OpenSSL 3.x (ruled 2026-07-04), wrapped runtime-internally behind a narrow sans-IO seam so the backend stays swappable and the Bezel scheduler owns every byte of real socket traffic. The decline-with-reasons table is §6.3.
 
 ### 6.1 The sans-IO shape
 
@@ -312,11 +312,11 @@ A future implementation lane implements this contract (C++ over OpenSSL; no C++ 
 
 That is ten named entries; the load-bearing core the gap plan calls "~8" is `ctx_new/free`, `handshake_step`, `wrap`, `unwrap`, `shutdown`, `peer_cert`, `last_error` — `conn_new`/`conn_free` are the obvious lifecycle bookends. Certificate-chain and hostname verification are OpenSSL's (`SSL_set1_host` + `SSL_VERIFY_PEER` against the default trust store), surfaced as `Error` → `CertificateValidationException`. The seam is symmetric: a future server TLS context (0002 §6's deferred TLS termination) adds a server-side `bz_tls_ctx_new_server` and reuses `handshake_step`/`wrap`/`unwrap` unchanged.
 
-### 6.3 TLS backend — decline-with-reasons (owner ruling recorded)
+### 6.3 TLS backend — decline-with-reasons (ruling recorded)
 
 | Backend | Verdict | Reasons |
 |---|---|---|
-| OpenSSL 3.x | Chosen (owner, 2026-07-04) | Packaged as the system TLS on Fedora (CLAUDE.md's system-library toolchain posture); ubiquitous and battle-tested; clean sans-IO expression via `BIO_s_mem` memory BIOs; system trust store for free via OpenSSL defaults; OpenSSL 3.5 ships QUIC, a forward-compat path for a future HTTP/3 (§8). Stable-enough C ABI for the narrow `bz_tls_*` seam. |
+| OpenSSL 3.x | Chosen (2026-07-04) | Packaged as the system TLS on Fedora (CLAUDE.md's system-library toolchain posture); ubiquitous and battle-tested; clean sans-IO expression via `BIO_s_mem` memory BIOs; system trust store for free via OpenSSL defaults; OpenSSL 3.5 ships QUIC, a forward-compat path for a future HTTP/3 (§8). Stable-enough C ABI for the narrow `bz_tls_*` seam. |
 | rustls | Named second — adopt if TLS-layer memory-safety becomes a priority | Memory-safe TLS core is the attraction. Blocked today: `rustls-ffi` is not packaged on Fedora; pulling it adds Rust-toolchain build debt (against CLAUDE.md's dependency-debt caution); and it needs a separate trust-store verifier (`rustls-native-certs`/webpki) rather than a built-in system store. Revisit when packaged and the toolchain cost is acceptable. |
 | GnuTLS | Runner-up (fallback if OpenSSL entanglement arises) | Packaged on Fedora; sans-IO expressible via `gnutls_transport` push/pull callbacks. Declined as primary only because OpenSSL's ubiquity, QUIC path, and trust-store defaults edge it out; LGPL and the slightly less ergonomic pump keep it second. |
 | s2n-tls | Declined | Not packaged on Fedora — would be a vendored dependency (dependency debt) for no capability OpenSSL lacks here. |
@@ -391,19 +391,19 @@ Composition seams left open on purpose: 0006's concrete stream family (`StreamRe
 ## 9. Open questions
 
 1. Domain-affinity ruling (§3) — proposed: transport domain-local, `TcpListener` sendable. Confirm this over the alternative (make `TcpConnection` sendable with runtime completion re-homing). The proposal argues the affine ruling is safer, weaker on the runtime, and consistent with 0001 §4.4 — but it is a genuine choice and the load-bearing one.
-2. Non-seekable fault (§4.2) — RESOLVED (owner, 2026-07-04): keep `InvalidOperationException`; `NotSupportedException` DECLINED. The §13/§31.4 exception taxonomy stays deliberately small; non-seekable `Seek`/`Length`/`Position` raise `InvalidOperationException` with a message naming the reason (`"NetworkStream is not seekable"`), exactly as §4.2 drafted. No new stdlib type is added.
+2. Non-seekable fault (§4.2) — RESOLVED (2026-07-04): keep `InvalidOperationException`; `NotSupportedException` DECLINED. The §13/§31.4 exception taxonomy stays deliberately small; non-seekable `Seek`/`Length`/`Position` raise `InvalidOperationException` with a message naming the reason (`"NetworkStream is not seekable"`), exactly as §4.2 drafted. No new stdlib type is added.
 3. Span-across-`await` (§5.3) — inherited from `Stream` §7.1's async span overloads and 0001 §8 Q6; the substrate recommends the `Array<byte>` form and does not resolve it. Owned by the Stream/0006 lane — but does the substrate want to hide the inherited span overloads (override them to reject) until the spec rules, or inherit them silently?
 4. Listener sendability mechanism (§3) — "compiler-known sendable + internally synchronized, kernel-serialized `Accept`" is proposed as the `Channel<T>`-analogue addition to §30.14's list. Confirm the runtime can promise kernel-serialized concurrent accept on every target (epoll/kqueue: yes; IOCP `AcceptEx`: needs a small accept-pool shim — acceptable?).
 5. `TlsClientStream` owns its transport (§4.3) — owned-transport chosen over borrowing a `NetworkStream`. Confirm; the borrowing form is not offered in v1.
 6. 0001 taxonomy re-homing (§7) — `NameResolutionException`/`TlsException` move to `System.Net`; `HttpConnectException` wraps `SocketException` via `CauseChain`. Confirm this is how 0001's §3.5 table should read once the substrate lands (an amendment to 0001, tracked separately).
 7. Address strings vs. a type (§4.5) — strings for v1, `IPAddress` deferred. Confirm strings are acceptable through the first real programs (the same evidence-first bar 0001 sets for `Uri`).
 
-## Rulings recorded at acceptance (2026-07-07, delegated ruling — owner review pending)
+## Rulings recorded at acceptance (2026-07-07, review pending)
 
 The §9 open questions are resolved as follows. The §3 domain-affinity classifications graduate into §30.14's compiler-known list when the substrate lands.
 
 - Q1 — transport is domain-affine, `TcpListener` is sendable: confirmed. `TcpConnection`/`NetworkStream`/`TlsClientStream` are domain-local (not sendable, §30.14), matching the live-async-resource family the section already excludes; `TcpListener` is compiler-known sendable and internally synchronized (kernel-serialized concurrent `Accept`, the `Channel<T>`-analogue). This is the weaker runtime contract and coheres with 0001 §4.4's domain-local layer above. The alternative (sendable connection + runtime completion re-homing) is declined — the listener-sendable route dissolves the one cross-domain need (accept here, handle there) with nothing moved.
-- Q2 — non-seekable fault: already RESOLVED (owner, 2026-07-04) — keep `InvalidOperationException`; `NotSupportedException` declined. Recorded in §4.2/§9.
+- Q2 — non-seekable fault: already RESOLVED (2026-07-04) — keep `InvalidOperationException`; `NotSupportedException` declined. Recorded in §4.2/§9.
 - Q3 — span-across-`await`: inherit the `Stream` span overloads silently; do not override-to-reject. The tension is inherited from §7.1, not introduced here, and it is owned by the Stream/0006 lane; v1 recommends the `Array<byte>` windowed form for all async socket I/O and adds no new span-async surface. The question is moot once the #1438 span-overload removal (ruled 2026-07-04) reaches the docs.
 - Q4 — listener-sendability mechanism: acceptable, including the IOCP accept-pool shim. epoll/kqueue give kernel-serialized concurrent accept directly; Windows IOCP `AcceptEx` needs a small runtime accept-pool shim, which is an acceptable implementation cost for the sendable-listener capability.
 - Q5 — `TlsClientStream` owns its transport: confirmed. Owned `TcpConnection` collapses the whole stack into one `using var` and removes the leave-open question; the borrowing form is not offered in v1.
@@ -416,7 +416,7 @@ The §9 open questions are resolved as follows. The §3 domain-affinity classifi
 
 - 0001 §5 — the sketch this proposal fills in; §3/§5/§6/§7 settle the six constraints 0001 deferred (sendability, timeout, buffers, TLS backend, accept surface, taxonomy). 0001's `Http` pool and default client sit above §4.
 - 0002 §4.1 — the worker-domain model is §3's acceptance test; the sendable `TcpListener` is what makes topology (A) handoff-free. 0002 §6's deferred TLS termination reuses the §6 seam.
-- Stdlib gap plan (2026-07), Wave D1 — this is the "System.Net substrate" row; the TLS-backend owner ruling (OpenSSL 3.x behind the sans-IO seam) is recorded here in full per that plan's instruction.
+- Stdlib gap plan (2026-07), Wave D1 — this is the "System.Net substrate" row; the TLS-backend ruling (OpenSSL 3.x behind the sans-IO seam) is recorded here in full per that plan's instruction.
 - 0006 (concrete stream family, gap-plan D1 #1) — composes over the `Stream` base (§7.1) this substrate implements; the seam is designed against §7.1 only, assuming none of 0006's additions.
 - spec §30.13/§30.14/§30.15 — the runtime-model, sendability, and channel rules the whole proposal is built on; §3 proposes additions to §30.14's compiler-known-types list (graduating with the substrate).
 - spec §30.11 (`OwningTaskCompletionSource`) — the completion machinery every async operation here is built on, exactly as 0001 §5.1 and §9 note.

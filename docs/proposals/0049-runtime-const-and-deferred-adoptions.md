@@ -215,7 +215,7 @@ P9 directs: "batch … `Channel<T>.ReceiveAll()` (the `await for` termination sh
 
 1. Annotate the stale §18 entry (the shipped-marker precedent, matching "Static interface members" and "Lambda-parameter destructuring"): prefix the entry's deferral sentence with "Shipped in v0.186 — spec §30.15, stdlib §6.9; landed as sketched here (affine per §29.11, normal completion at drained-and-closed, abandonment deregisters)". Deleting the entry outright is declined: §18's convention keeps shipped entries with markers, preserving the design trail.
 2. Implementation rides the existing spec-ahead-of-impl tracker filed at the v0.186 landing (changelog v0.186 migration notes: "§6.9/§30.15 `ReceiveAll`"); `grep -r ReceiveAll src tests` is empty at v0.197, so the tracker is still open work. No new issue; conformance cases for the §30.15 bullet land with that tracker, not this proposal.
-3. Two clarification-class sentences for spec §30.15 (owner-optional, C-Q2 — both make explicit what the v0.186 text implies, changing no behavior):
+3. Two clarification-class sentences for spec §30.15 (optional, C-Q2 — both make explicit what the v0.186 text implies, changing no behavior):
    - Cancellation names the same no-loss guarantee: a `ReceiveAll` enumeration ended by a cancellation fault (§30.7's token routing) deregisters exactly as an abandoned enumeration — an item mid-handoff at that instant is returned to the channel's head; items already yielded to the body are the consumer's.
    - Consumer-role release: "at most one consumption in progress" releases when an enumeration ends by any edge — normal completion, fault, or enumerator disposal; a subsequent `Receive`, `TryReceive`, or fresh `ReceiveAll()` (a new affine enumerable) is then admissible.
 
@@ -256,7 +256,7 @@ Each train is a self-contained revision-ready unit; recommended order B → A �
 
 1. Train B first (smallest normative surface; unblocks stdlib honesty and gives Train A's generic examples a vocabulary if they ever need it). Spec + stdlib + rationale in one ruling-class landing; impl tracker filed at landing (constraint parsing, satisfaction via the existing sendability computation, diagnostic path).
 2. Train A second (ruling-class; the ownership rule is the piece wanting the adversarial critique pass). Impl tracker: classification, single-assignment enforcement, ownership rejection, §7.4 persistence (deleting invalidation edges for consts is the entire analysis change).
-3. Train C any time, including batched into either landing's editorial pass (clarification/currency class; the two §30.15 sentences are owner-optional).
+3. Train C any time, including batched into either landing's editorial pass (clarification/currency class; the two §30.15 sentences are optional).
 4. If landed together: one composition-gate pass over the combined edit set (§6's seam list is the checklist).
 
 ## 9. Alternatives considered and declined
@@ -285,7 +285,7 @@ Each train is a self-contained revision-ready unit; recommended order B → A �
 
 **C3 — widening Train C to multi-consumer channels.** Declined: out of scope; §18's MPMC entry stands on its recorded remaining blocker (§28.13 domain-locality for the consume capability), which this proposal does not engage.
 
-## 10. Open questions / owner decisions
+## 10. Open questions / decisions
 
 1. A-Q1 (the ruling): ratify the ownership rule — runtime `const` rejects every owned-producing RHS (§2.2)? Recommended: yes; the permissive alternative is priced in §9 A2.
 2. A-Q2: per-instantiation enforcement for substitution-dependent RHS in generic bodies (recommended, §3.6-rule-2 pattern) vs conservative declaration-site rejection?
@@ -301,6 +301,6 @@ Each train is a self-contained revision-ready unit; recommended order B → A �
 
 ## Recommendation
 
-**Adopt A and B as drafted; adopt C as the currency train it turned out to be.** Train A is the highest-leverage small change: one keyword's meaning widened along the path the rationale pre-committed to, buying the language's first airtight narrowing guarantee for two paragraphs of spec text. Train B closes a stated expressiveness concession with machinery that already exists, and settles the decide-once question §18 asked. Train C's lesson is procedural and worth the owner's attention independent of the feature: deferred-list entries that outlive their features mislead the project's own planning documents — C-Q1's checklist rule is the durable fix.
+**Adopt A and B as drafted; adopt C as the currency train it turned out to be.** Train A is the highest-leverage small change: one keyword's meaning widened along the path the rationale pre-committed to, buying the language's first airtight narrowing guarantee for two paragraphs of spec text. Train B closes a stated expressiveness concession with machinery that already exists, and settles the decide-once question §18 asked. Train C's lesson is procedural and worth attention independent of the feature: deferred-list entries that outlive their features mislead the project's own planning documents — C-Q1's checklist rule is the durable fix.
 
 **Confidence:** high on A's split rule and B's constraint semantics (both are re-expressions of existing computations); high on the C audit (every claim carries a v0.197 citation verified for this proposal); medium-high on A's ownership rule — the rejection is argued from the state-change invariant and the `using var` duplicate, but reasonable owners could prefer the permissive form, which is why A-Q1 leads the decision list.

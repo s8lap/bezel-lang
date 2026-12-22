@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | accepted — accepted (2026-07-07, delegated ruling — owner review pending) |
+| **Status** | accepted — accepted (2026-07-07, review pending) |
 | **Tracking issue** | [#1455](https://github.com/s8lap/bezel-lang/issues/1455) |
 | **Target module(s)** | `System.Text` (auto-imported, §3 of stdlib); adds two methods to `String` (§9.6) and a new `NormalizationForm` enum |
 | **Written against** | Language spec v0.177; stdlib companion v0.165 |
@@ -158,7 +158,7 @@ The `=` operator never normalizes implicitly. Any code that needs Unicode-equiva
 
 ---
 
-## Rulings recorded at acceptance (2026-07-07, delegated ruling — owner review pending)
+## Rulings recorded at acceptance (2026-07-07, review pending)
 
 The load-bearing design question (§3, data-table sourcing) is resolved as Option C: bundle canonical NFC/NFD in the runtime now, defer compatibility NFKC/NFKD to a later revision. The ICU-FFI route (Option B) is declined — dependency debt (~30 MB library, a §32 trusted surface, build/run version skew, unavailable in static/container-minimal deployments) is disproportionate to a data-table lookup, consistent with the project's dependency-debt posture. Two strengthening edits were applied at acceptance: (1) the §3 justification now states the forcing reason the enum ships all four members up front — later enum additions break statically-exhaustive `case` matches (§19.6), so surface-complete-implementation-staged is required, not merely convenient (NFKC/NFKD raise `NotImplementedException`, §31.4, until the tables land); (2) the erroneous `CompatibilityDecomposition.txt` reference is corrected — compatibility mappings live in field 5 of `UnicodeData.txt` (tagged), not a separate UCD file. The equality contract stays ordinal (§9.6/§4.6); `Normalize`/`IsNormalized` are the explicit counterpart to declined item #8, and never fault for NFC/NFD because every Bezel `string` is a valid Unicode scalar-value sequence (§4.6). Lands in the d3-small-utilities batch (self-contained Unicode-table packaging) as `System.Text` `NormalizationForm` + two §9.6 `String` methods.
 

@@ -362,7 +362,7 @@ The sweep is itself the audit the P2 sketch promised: performing it produced the
 - Admitting `pure` on auto-properties as an optional redundancy (the `static const` precedent, §22.12). Declined: the redundancy there disambiguates nothing either, but is grandfathered; here it would train authors to believe unmarked auto-properties are impure, which is false.
 - A compiler-known "pure builtin" list instead of stdlib annotations — declined: name-gated special-casing is the pattern the project is retiring (proposal 0005); annotations keep the stdlib self-hosting-honest (a member is annotated only if its body could check, which is how the §13 exclusions were found).
 
-## 17. Open questions / owner decisions
+## 17. Open questions / decisions
 
 1. Q1 — ratify the throw carve-out (§4.5) with both conditions (pure constructor; trivial-dispose class), versus the strict alternative. Recommendation: ratify.
 2. Q2 — v1.5 shape and trigger (§8): Variant B (trivial-dispose admission, recommended) vs Variant A (owned-return flow), and whether v1.5 lands with graduation or one cycle later. Recommendation: B, one cycle later.

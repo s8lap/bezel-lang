@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | accepted — accepted (2026-07-07, delegated ruling — owner review pending) |
+| **Status** | accepted — accepted (2026-07-07, review pending) |
 | **Tracking issue** | [#1445](https://github.com/s8lap/bezel-lang/issues/1445) |
 | **Target module(s)** | `System` (§2.5 cluster, auto-imported) — new `DateTimeOffset` and `TimeZoneInfo` |
 | **Written against** | spec v0.177, stdlib v0.177 |
@@ -12,7 +12,7 @@
 
 ## Rulings recorded at acceptance
 
-The three owner questions below are resolved as follows (delegated ruling, 2026-07-07; owner review pending). See "Open questions" for the full framing of each.
+The three questions below are resolved as follows (ruled 2026-07-07; review pending). See "Resolved questions" for the full framing of each.
 
 1. Q1 — instant-based equality on a value record: ACCEPTED as proposed. `DateTimeOffset` defines `Equals`/hash/`CompareTo` over the instant and provides `EqualsExact` for the offset-sensitive case. This is not a stretch of the equality model: §25.2 explicitly admits that "Records, enums, and choices may overload `=` and `<>`," so a record diverging from structural equality via an `=`/`<>` overload is mechanically sanctioned. Instant order is the only total order consistent with "happened before," and it matches .NET. (Resolves D3.)
 2. Q2 — `TimeZoneInfo` home / auto-import: auto-imported `System`, as proposed. Symmetry with `DateTime` — "convert to local time" should be import-free just as `DateTime.Now` is. A UTC-only program never touches tzdata (`TimeZoneInfo.Utc` and `DateTimeOffset.UtcNow` need no database), so auto-import carries no filesystem-side-effect cost for the common case.
@@ -24,7 +24,7 @@ The stdlib's temporal surface (§2.5) offers `DateTime` — a civil-time record 
 
 Two concrete downstream consequences:
 
-1. Serialization round-trip (proposal 0010). 0010 pins `DateTime`'s wire form to a conditional-`Z` civil string (owner ruling 2026-07-04: bare when `Kind` is `Unspecified`/`Local`, `…Z` when `Kind.Utc`; offset-bearing strings are rejected for `DateTime`). That is correct for a civil-time type but leaves no built-in type that round-trips a specific instant with its offset. This proposal supplies it: `DateTimeOffset` owns the full-offset ISO 8601 wire form (`yyyy-MM-ddTHH:mm:ss.fff+HH:MM`), completing the story 0010 deliberately left open (0010 open question #1).
+1. Serialization round-trip (proposal 0010). 0010 pins `DateTime`'s wire form to a conditional-`Z` civil string (ruling of 2026-07-04: bare when `Kind` is `Unspecified`/`Local`, `…Z` when `Kind.Utc`; offset-bearing strings are rejected for `DateTime`). That is correct for a civil-time type but leaves no built-in type that round-trips a specific instant with its offset. This proposal supplies it: `DateTimeOffset` owns the full-offset ISO 8601 wire form (`yyyy-MM-ddTHH:mm:ss.fff+HH:MM`), completing the story 0010 deliberately left open (0010 open question #1).
 2. Everyday correctness. "What time is it in the user's zone?", "convert this UTC timestamp to `Pacific/Auckland`", "is this local timestamp inside a DST fall-back?" are unanswerable today.
 
 Gap-review item #10 (`TimeZoneInfo` + `DateTimeOffset`, P0+P1, "time" domain) named the single blocking dependency as the tzdata packaging decision (§ Suggested sequencing → RFC-track: "#10 (tzdata packaging)"). This proposal answers that question (D6).
@@ -69,7 +69,7 @@ These subsume the mission's "`ToUtcDateTime`/`ToLocalDateTime`" as properties, c
 
 This is a deliberate divergence from structural record equality, and it is one the language explicitly sanctions: §25.2 states "Records, enums, and choices may overload `=` and `<>`." The default record `Equals` would compare both fields (wall reading and offset) and report the two examples above as unequal; the compiler-provided conformance overrides that with an instant-based `=`/`<>` overload (§25.2), and the hash is taken over the instant so the equality/hash contract holds.
 
-**Rationale.** Instant order is the only total order that agrees with "happened before"; ordering by wall reading would put `13:00+01:00` after `12:00+00:00` despite being the same moment. This is the mission's "instant order, not civil," and matches .NET (`DateTimeOffset.Equals`/`CompareTo` are instant-based; `EqualsExact` is the offset-sensitive escape hatch). The divergence from structural equality is flagged as owner open question Q1 because value records equating on a projection of their fields is unusual in the stdlib.
+**Rationale.** Instant order is the only total order that agrees with "happened before"; ordering by wall reading would put `13:00+01:00` after `12:00+00:00` despite being the same moment. This is the mission's "instant order, not civil," and matches .NET (`DateTimeOffset.Equals`/`CompareTo` are instant-based; `EqualsExact` is the offset-sensitive escape hatch). The divergence from structural equality is flagged as open question Q1 because value records equating on a projection of their fields is unusual in the stdlib.
 
 ### D4 — Arithmetic is always well-defined (the honest hard part, part 1)
 
@@ -98,7 +98,7 @@ Deferred to v2: constructing a `DateTimeOffset` from a bare local `DateTime` + a
 
 **Type shape.** `TimeZoneInfo` is a `sealed class` (like `Type`, §2.13): an immutable, process-interned reference. `FindSystemTimeZoneById` / `Local` / `Utc` return a borrowed reference into a process-lived cache; instances are never `owned` and never disposed — there is no ownership or `IDisposable` question (the `Type` precedent, §2.13, "exactly one instance per distinct type," borrowed for the process lifetime).
 
-> **Owner direction (2026-07-29, recorded for the graduation pass).** The lookup re-shapes to registry access — a static-property/indexer-shaped surface in the §22.13/`Encoding.UTF8` admitted family — rather than a new static-method borrow admission, which the v0.201/v0.223 factory-announcement line declined to widen; the final spelling is settled at this proposal's graduation critique. In the same pass, `TryFindSystemTimeZoneById` re-scopes to the absence axis only — a corrupt or unreadable database propagates as `InvalidTimeZoneException` rather than folding into the `false` return — per the graduation-checklist tracker [#2338](https://github.com/s8lap/bezel-lang/issues/2338).
+> **Direction (2026-07-29, recorded for the graduation pass).** The lookup re-shapes to registry access — a static-property/indexer-shaped surface in the §22.13/`Encoding.UTF8` admitted family — rather than a new static-method borrow admission, which the v0.201/v0.223 factory-announcement line declined to widen; the final spelling is settled at this proposal's graduation critique. In the same pass, `TryFindSystemTimeZoneById` re-scopes to the absence axis only — a corrupt or unreadable database propagates as `InvalidTimeZoneException` rather than folding into the `false` return — per the graduation-checklist tracker [#2338](https://github.com/s8lap/bezel-lang/issues/2338).
 
 ### D6 — tzdata packaging (the question the gap review promised) + IANA-only lookup
 
@@ -126,7 +126,7 @@ Deferred to v2: constructing a `DateTimeOffset` from a bare local `DateTime` + a
 
 (The existing `DateTime`/`DateOnly`/`TimeOnly` row is unchanged; `zzz` is meaningful only where an offset exists, so it is scoped to `DateTimeOffset`.)
 
-**Decision — parse.** `DateTimeOffset.Parse(s)` / `TryParse(s, out result: DateTimeOffset?)` conform to `IParsable<DateTimeOffset>` (§2.19): `Parse` raises `FormatException` on bad input; `TryParse` follows the v0.171 nullable-out shape (§2.19). Accepted input is offset-bearing ISO 8601: a trailing `±HH:MM` offset, or a `Z` designator (parsed as offset `+00:00`). A string without an offset is a `FormatException` — the offset is the whole point of the type. This is the exact complement of proposal 0010's owner ruling that `DateTime.Parse` rejects offset-bearing strings: civil strings belong to `DateTime`, offset strings belong to `DateTimeOffset`. The two parsers partition the ISO 8601 space with no overlap.
+**Decision — parse.** `DateTimeOffset.Parse(s)` / `TryParse(s, out result: DateTimeOffset?)` conform to `IParsable<DateTimeOffset>` (§2.19): `Parse` raises `FormatException` on bad input; `TryParse` follows the v0.171 nullable-out shape (§2.19). Accepted input is offset-bearing ISO 8601: a trailing `±HH:MM` offset, or a `Z` designator (parsed as offset `+00:00`). A string without an offset is a `FormatException` — the offset is the whole point of the type. This is the exact complement of proposal 0010's ruling that `DateTime.Parse` rejects offset-bearing strings: civil strings belong to `DateTime`, offset strings belong to `DateTimeOffset`. The two parsers partition the ISO 8601 space with no overlap.
 
 ### D8 — Ambiguity surface: predicates, not a lossy `TryConvert`
 
@@ -291,7 +291,7 @@ Add one specifier and one table row (the existing rows are unchanged):
 
 `DateTimeOffset`'s `ISerializable`/`IDeserializable` conformance is compiler-provided, via the exact mechanism proposal 0010 established for the value builtins (§2.19 precedent, §9.8 eligibility) — cited, not restated. No new `ISerializer`/`IDeserializer` token is required: the conformance routes through the existing `WriteString`/`ReadString` tokens.
 
-- Wire form (pinned): `yyyy-MM-ddTHH:mm:ss.fffzzz` — full-offset ISO 8601, e.g. `"2024-03-15T14:30:00.000+13:00"`. This is the offset-bearing form 0010's `DateTime` conformance rejects (owner ruling 2026-07-04) and delegates here; `DateTimeOffset` owns it. Millisecond precision (`.fff`) is preserved, matching 0010's treatment of `DateTime` (default `ToString()` drops millis, the wire form keeps them via an explicit pattern).
+- Wire form (pinned): `yyyy-MM-ddTHH:mm:ss.fffzzz` — full-offset ISO 8601, e.g. `"2024-03-15T14:30:00.000+13:00"`. This is the offset-bearing form 0010's `DateTime` conformance rejects (ruling of 2026-07-04) and delegates here; `DateTimeOffset` owns it. Millisecond precision (`.fff`) is preserved, matching 0010's treatment of `DateTime` (default `ToString()` drops millis, the wire form keeps them via an explicit pattern).
 - Serialization sketch (compiler-generated, same shape as 0010):
   ```bezel
   // Serialize:
@@ -306,7 +306,7 @@ Add one specifier and one table row (the existing rows are unchanged):
 
 ---
 
-## Open questions (owner ruling requested before landing)
+## Resolved questions
 
 1. Instant-based equality on a value record (D3). `DateTimeOffset.Equals`/hash/`CompareTo` are defined over the instant, overriding the structural record equality (which would compare both the wall reading and the offset) via the `=`/`<>` overload §25.2 sanctions for records. This is the .NET shape (`Equals` instant-based, `EqualsExact` offset-sensitive) and is the only order consistent with "happened before," but it is the stdlib's first value record whose equality is a projection of its fields rather than structural. Confirm the divergence is acceptable, or prefer structural `Equals` + an `EqualsInstant`/`CompareTo`-only ordering.
 2. `TimeZoneInfo` home / auto-import. This proposal places `TimeZoneInfo` (and its two exceptions) in auto-imported `System`, so "convert to local time" is import-free like `DateTime.Now`. The alternative is a `System.` submodule requiring `import` (keeping the filesystem-touching tz surface behind an explicit import, and its exceptions off the auto-imported surface). Which posture is intended?

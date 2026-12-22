@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | graduated-v0.212 — superseded — graduated v0.212 (owner-accepted 2026-07-21 in-session; D1–D7 as drafted) |
+| **Status** | graduated-v0.212 — superseded — graduated v0.212 (accepted 2026-07-21; D1–D7 as drafted) |
 | **Tracking issue** | [#1450](https://github.com/s8lap/bezel-lang/issues/1450) |
 | **Target module(s)** | `System.Threading` (stdlib §6) — added as new members on the `Task` static class (§6.7) |
 | **Written against** | spec v0.177; stdlib companion v0.165 |
@@ -160,9 +160,9 @@ end;
 
 ---
 
-## Rulings recorded at acceptance (2026-07-07, delegated ruling — owner review pending)
+## Rulings recorded at acceptance (2026-07-07, review pending)
 
-No open owner questions. The D1–D7 design decisions are accepted as drafted: `IAsyncEnumerable<Task<T>>` (not a channel — `Task<T>` is not sendable, §30.14); single-consumption/affine per §29.11 and ruling #1226; observer-not-lifecycle-owner split from `TaskScope`; cancellation stops enumeration but not the tasks; faulted tasks yielded not skipped; the `WhenEachOwned<T>` owning variant over `IOwningAsyncEnumerable`. One editorial fix was applied at acceptance (D3): the borrowed-tasks lifetime obligation is now stated as a compiler-tracked borrow (the returned iterable is a §28.3 deferred-activation frame carrying the task array's borrow, v0.179) rather than a programmer promise. The new members land as §6.7 `Task`-static-helper amendments through the normal docs workflow.
+No open questions. The D1–D7 design decisions are accepted as drafted: `IAsyncEnumerable<Task<T>>` (not a channel — `Task<T>` is not sendable, §30.14); single-consumption/affine per §29.11 and ruling #1226; observer-not-lifecycle-owner split from `TaskScope`; cancellation stops enumeration but not the tasks; faulted tasks yielded not skipped; the `WhenEachOwned<T>` owning variant over `IOwningAsyncEnumerable`. One editorial fix was applied at acceptance (D3): the borrowed-tasks lifetime obligation is now stated as a compiler-tracked borrow (the returned iterable is a §28.3 deferred-activation frame carrying the task array's borrow, v0.179) rather than a programmer promise. The new members land as §6.7 `Task`-static-helper amendments through the normal docs workflow.
 
 ## 5. Declined alternatives (register)
 

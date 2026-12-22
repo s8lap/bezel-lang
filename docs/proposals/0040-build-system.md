@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | under-review — draft (design sketch — owner-requested 2026-07-16; refreshed 2026-09-17 to v0.306 with the Stage 0 implementation brief, §7 — owner acceptance of the staging is the next action; Stage 0a below is schedulable during the bug-fixing campaign because it touches no lowering) |
+| **Status** | under-review — draft (design sketch — 2026-07-16; refreshed 2026-09-17 to v0.306 with the Stage 0 implementation brief, §7 — acceptance of the staging is the next action; Stage 0a below is schedulable during the bug-fixing campaign because it touches no lowering) |
 | **Tracking issue** | [#1908](https://github.com/s8lap/bezel-lang/issues/1908) (ecosystem pillar 1 of [#1904](https://github.com/s8lap/bezel-lang/issues/1904)) |
 | **Target module(s)** | Tooling only — a build driver over the existing compiler surface. No spec changes: this proposal implements spec [§2.8](../Bezel_Language_Spec.md#sec-module-identity) (module identity / artifact interface / program assembly, landed v0.188 from proposal [0034](0034-module-identity.md)) and [§2.5/§2.6](../Bezel_Language_Spec.md#sec-dependency-resolution)'s SCC compilation units (settled v0.164). Stage 0 is exactly compiler tracker [#1398](https://github.com/s8lap/bezel-lang/issues/1398). |
 | **Written against** | spec/stdlib v0.196, compiler @ `974be95`; re-verified 2026-09-17 against v0.306, compiler @ `29410e29` — §2.5, §2.8.1–§2.8.5, §33.1 and §33.5 keep their numbers and anchors (`sec-dependency-resolution`, `sec-module-identity`, `sec-program-assembly`); one section is new since the pin, §2.8.6 *Interface delta classification* (proposal 0044, v0.204), which is exactly the classification the §4 cache's interface-hash cutoff wants and is recorded there |

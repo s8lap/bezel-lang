@@ -20,8 +20,8 @@ The proposal: a `while`, `for`, or `await for` statement may carry an optional l
 
 ### 0.1 Divergences from the P10 sketch
 
-1. `await for` is included. P10 says "optional label on `for`/`while`". `await for` is the second alternative of the same A.6 `ForStmt` production, and `break`/`continue` already operate in its body ([§30.7](../Bezel_Language_Spec.md#sec-asynchronous-programming-async-iterators), [§29.2](../Bezel_Language_Spec.md#sec-desugaring-of-for)); excluding it would be an arbitrary hole with its own carve-out sentence. Owner question Q3.
-2. The `end for;`-on-a-labeled-loop consequence is decided, not glossed. P10's "the closer rule composes as-is" is correct, and composing as-is means the keyword closer no longer applies once the loop has a name (§2.3). The sketch did not surface this; this proposal decides it in the strict direction and prices it. Owner question Q2.
+1. `await for` is included. P10 says "optional label on `for`/`while`". `await for` is the second alternative of the same A.6 `ForStmt` production, and `break`/`continue` already operate in its body ([§30.7](../Bezel_Language_Spec.md#sec-asynchronous-programming-async-iterators), [§29.2](../Bezel_Language_Spec.md#sec-desugaring-of-for)); excluding it would be an arbitrary hole with its own carve-out sentence. Question Q3.
+2. The `end for;`-on-a-labeled-loop consequence is decided, not glossed. P10's "the closer rule composes as-is" is correct, and composing as-is means the keyword closer no longer applies once the loop has a name (§2.3). The sketch did not surface this; this proposal decides it in the strict direction and prices it. Question Q2.
 
 Everything else follows the sketch's direction.
 
@@ -80,7 +80,7 @@ Two notes on that text. The `finally` paragraph is the current v0.182 paragraph 
 
 - `end scan;` — valid on the loop labeled `scan`; mismatch is a compile error (§1.6's existing check).
 - `end;` — always valid (§1.6's existing floor).
-- `end for;` on a loop labeled `scan` — a compile error, with the diagnostic required to name the fix ("this loop is named `scan`; close with `end scan;` or `end;`"). This is the strict reading of §1.6, and it keeps the revision at literally zero new closer rules: one construct, one valid closer label, exactly the shape rationale [§3.11](../Bezel_Design_Rationale.md#sec-uniform-end-closer) adopted in v0.170. The alternative — accepting both — is declined in §7.6 and offered as owner question Q2.
+- `end for;` on a loop labeled `scan` — a compile error, with the diagnostic required to name the fix ("this loop is named `scan`; close with `end scan;` or `end;`"). This is the strict reading of §1.6, and it keeps the revision at literally zero new closer rules: one construct, one valid closer label, exactly the shape rationale [§3.11](../Bezel_Design_Rationale.md#sec-uniform-end-closer) adopted in v0.170. The alternative — accepting both — is declined in §7.6 and offered as question Q2.
 - The editing consequence is priced honestly: adding `scan:` to an existing loop closed `end for;` requires touching the closer too. The error is immediate, local, and self-explanatory; no silent behavior change is possible.
 
 Concrete §1.6 deltas (both bullets; the umbrella sentence is untouched):
@@ -203,10 +203,10 @@ Comment for the closer alternatives, in A.6's house over-admit-and-reject-semant
 3. Labeled block as expression / break-with-value — out of scope, per P10's own framing. It would reopen rationale [§5.13](../Bezel_Design_Rationale.md#sec-no-block-expressions)'s block-expression decline; P1 (`choice` sums) and this proposal together relieve the two real pressures on that decline without touching it.
 4. Label any statement (Java's generality) — declined. `break`/`continue` target only loops, so labels on non-loops are dead weight the compiler must then warn about; Java's own labeled-arbitrary-statement form is a vestige. Narrowest surface that covers the motivation.
 5. Labelable `do … end` blocks with `break label;` as block-exit — declined for this proposal. That is new control flow (early block exit exists nowhere today), not a naming of existing control flow, and it is the first step of alternative 3. Additively revisitable later if evidence arrives; nothing here forecloses it.
-6. Accept both `end scan;` and `end for;` on a labeled loop — declined (owner may override, Q2). It requires amending §1.6's umbrella rule with a two-valid-closers carve-out for exactly one construct family, forfeiting the "zero new closer rules" property, and it weakens the closer as documentation: `end for;` on a 60-line labeled loop tells the reader less than the name the loop already has.
+6. Accept both `end scan;` and `end for;` on a labeled loop — declined (may be overridden, Q2). It requires amending §1.6's umbrella rule with a two-valid-closers carve-out for exactly one construct family, forfeiting the "zero new closer rules" property, and it weakens the closer as documentation: `end for;` on a 60-line labeled loop tells the reader less than the name the loop already has.
 7. A sigil form (Rust's `'scan`) — declined. Bezel's lexicon has no sigil precedent; `name :` is the Ada/Java-family spelling and reads as a declaration, which it is.
 
-## 8. Open questions / owner decisions
+## 8. Open questions / decisions
 
 - Q1 — adopt? Recommended: yes. Size S; the design is mostly composition of v0.170/v0.182 machinery, and §2.5 demonstrates the ownership story needs zero new rules.
 - Q2 — closer strictness on labeled loops (§2.3): confirm that `end for;` is rejected once the loop is labeled (recommended — §1.6's exact text, zero new closer rules), or direct the two-closers carve-out of §7.6.

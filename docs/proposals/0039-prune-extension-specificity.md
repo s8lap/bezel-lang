@@ -2,11 +2,11 @@
 
 | | |
 |---|---|
-| **Status** | graduated-v0.188 — superseded — graduated in v0.188 (`ebfa7e0`): §26.5.1 pruned to rule 1, §26.5 rule-4 diagnostic made normative, rationale §17.10 decline record; #1307 re-routed. Open questions resolved as delegated rulings (recorded in the v0.188 changelog). (prior: accepted (owner, 2026-07-12); draft (RFC)) |
+| **Status** | graduated-v0.188 — superseded — graduated in v0.188 (`ebfa7e0`): §26.5.1 pruned to rule 1, §26.5 rule-4 diagnostic made normative, rationale §17.10 decline record; #1307 re-routed. Open questions resolved (recorded in the v0.188 changelog). (prior: accepted (2026-07-12); draft (RFC)) |
 | **Tracking issue** | [#1650](https://github.com/s8lap/bezel-lang/issues/1650)
 | **Target module(s)** | Spec [§26.5.1](../Bezel_Language_Spec.md#sec-specificity-ordering) (rules 2 and 3 deleted; the v0.183 "What each relation compares" paragraph reduced to its rule-1 half; the worked example replaced), [§26.5](../Bezel_Language_Spec.md#sec-resolution) (step 3's pointer text; step 4's remedies gain the distinct-name remedy), Appendix A (none — no grammar is involved), Appendix C (none — verified, §7). Rationale: one decision record (the decline of auto-ranked generic specialization). No stdlib change (§5 verifies none is needed). No conformance-level change. |
 | **Written against** | spec/stdlib v0.183. (Carried to v0.184: the cited sections are unchanged by the 2026-07-11 ownership-coherence revision; re-verify at landing.) All citations re-verified against the v0.183 text; the stdlib extension-block inventory in §5 was re-derived from the current document, not inherited from the finding — and independently re-derived a second time by the adversarial critique pass (2026-07-11), which confirmed it complete and ran the killer-counterexample hunt to exhaustion: zero stdlib call sites resolve through rules 2–3 today. |
-| **Design character** | RFC — deletes normative resolution rules, so it is a design change even though no implementation and no program has ever run under the deleted rules. The recommendation is argued; the owner decides. |
+| **Design character** | RFC — deletes normative resolution rules, so it is a design change even though no implementation and no program has ever run under the deleted rules. The recommendation is argued. |
 
 ## 0. Summary
 
@@ -128,10 +128,10 @@ Appendix C (Compiler-Enforced Invariants, C.1–C.12) was checked line-by-line f
 | Tests | New spec-derived cases (§5); nothing migrates |
 | Migration risk | None identified — no document, test, or implementation behavior depends on the deleted rules |
 
-## 9. Owner questions
+## 9. Resolved questions
 
 1. Q1 — the ruling: delete rules 2 and 3? Recommended: yes. The alternative — keep-and-specify — requires designing rule 3's entailment semantics (a real piece of type-system design) and implementing rule 2's ordering, all in service of a pattern with zero recorded demand.
-2. Q2 — asymmetric alternative: delete rule 3 only, keep rule 2? Priced: this keeps the declared-heads split and the recursive concreteness ordering (ledger items 2–3) and keeps #1307's current scope, to preserve a pattern nothing uses. Not recommended — but it is the natural fallback if the owner weighs the `IEnumerable<int>`-specialization story more heavily than this RFC does, and it still deletes the entailment judgment (the worst item).
+2. Q2 — asymmetric alternative: delete rule 3 only, keep rule 2? Priced: this keeps the declared-heads split and the recursive concreteness ordering (ledger items 2–3) and keeps #1307's current scope, to preserve a pattern nothing uses. Not recommended — but it is the natural fallback if one weighs the `IEnumerable<int>`-specialization story more heavily than this RFC does, and it still deletes the entailment judgment (the worst item).
 3. Q3 — diagnostic requirements (§3.3): make the candidate-identification content normative, or leave it as quality-of-implementation? Recommended: normative — nameless blocks make an under-specified ambiguity error genuinely hard to act on.
 4. Q4 — record the re-addition condition (§4) in the rationale record? Recommended: yes; it is what makes this a cheap-to-reverse decision rather than a door slammed. The condition covers rule 2 only, deliberately (§4).
 

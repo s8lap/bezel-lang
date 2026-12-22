@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | graduated-v0.188 — superseded — graduated in v0.188 (`ebfa7e0`): new spec §2.8 (+ §2.x/§13.4/§27.8/§33.1 cross-refs, Appendix C.12/C.13); entry-point widening (OQ5) recorded in §33.1. Open questions resolved as delegated rulings (recorded in the v0.188 changelog). (prior: accepted (owner, 2026-07-12); draft (RFC)) |
+| **Status** | graduated-v0.188 — superseded — graduated in v0.188 (`ebfa7e0`): new spec §2.8 (+ §2.x/§13.4/§27.8/§33.1 cross-refs, Appendix C.12/C.13); entry-point widening (OQ5) recorded in §33.1. Open questions resolved (recorded in the v0.188 changelog). (prior: accepted (2026-07-12); draft (RFC)) |
 | **Tracking issue** | [#1517](https://github.com/s8lap/bezel-lang/issues/1517) |
 | **Target module(s)** | None (spec-only). Spec §2 (new §2.8; small edits to [§2.1](../Bezel_Language_Spec.md#sec-module-declarations)/[§2.4](../Bezel_Language_Spec.md#sec-compilation-unit)/[§2.5](../Bezel_Language_Spec.md#sec-dependency-resolution)/[§2.6](../Bezel_Language_Spec.md#sec-build-phases)), [§13.4](../Bezel_Language_Spec.md#sec-modules-and-internal), and cross-references from [§33.1](../Bezel_Language_Spec.md#sec-the-main-method)/[§33.5](../Bezel_Language_Spec.md#sec-program-entry-point-resolution)/[§33.6](../Bezel_Language_Spec.md#sec-example). No stdlib surface. |
 | **Written against** | spec/stdlib v0.178 |
@@ -302,7 +302,7 @@ Revisiting any of these requires new evidence (real programs hitting real walls)
 | 11 | `--import` accepts executables as dependencies (`--help`: "object/exe") | §2.8.4(4) | corrected — dependency artifacts must be library-kind |
 | 12 | `--import` objects statically linked into the executable | §2.8.4(5) | matches — one admitted link mode under the one-copy guarantee (which #1513's fix must complete for instantiations) |
 
-## 9. Open questions for the owner
+## 9. Resolved questions
 
 1. Ratify the four rulings as a package (§1–§4), landing as spec §2.8 + the §6 edits in one docs revision? They are designed to be severable, but rulings 1 and 3 share the identity machinery and land best together. Two additions made at review deserve a named nod inside the package: the implementation-provided-modules carve-out (§2.8.1 rule 5 — without it every real build is ill-formed, and `module System;` stays an open internals-grab) and the runtime half of type identity (§2.8.3 rule 4 — without it the rulings imply but never state the one-static-state guarantee #1513 shows broken). Recommended: ratify both with the package.
 2. Duplicate-module detection point (§2.8.1(3)): recommended — at artifact-set load (metadata time), naming both artifacts; the alternative (let the native linker find it) produces mangled-symbol errors that don't name modules. Confirm the recommended point as the normative diagnostic (with link-time discovery conforming-but-substandard, as for closure omissions).

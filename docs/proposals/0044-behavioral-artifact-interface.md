@@ -260,7 +260,7 @@ No package manager, no registry, no version resolution — which artifact provid
 2. S1 — the diff verb: `bezel interface` + `bezel diff-api` with the full §6.2 table, both output forms, exit codes; §2.8.6 lands with it (the classification precedes real proof consumption, so its rows are testable immediately). The regeneration gate becomes drivable by hand and in CI.
 3. S2 — tier-aware proof-level verdicts, live: with 0043 stage 3 (the prover) and cross-module `static requires`/proven-ensures consumption real, the proof-level column stops being vacuously safe and starts gating actual dependents; `--level proof` becomes the recommended CI default for proof-consuming codebases; the 0040 manifest gate (Q8) ships alongside.
 
-## 15. Open questions / owner decisions
+## 15. Open questions / decisions
 
 1. Q1 — clause identity: ratify canonical-token-text equality with exactly the two canonicalizations (comments/whitespace; parameter and type-parameter positions), everything else literal (§3.2) — versus admitting any semantic normalization (declined, §12).
 2. Q2 — demand-derived tiers: ratify §3.3 (proven = `static`-qualified + §22.4 family only; opportunistic discharges recorded checked) and the matching consumption rule (downstream static consumption requires the recorded proven tier).

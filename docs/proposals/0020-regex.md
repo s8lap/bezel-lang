@@ -2,17 +2,17 @@
 
 | | |
 |---|---|
-| **Status** | accepted — accepted (2026-07-07, delegated ruling — owner review pending) |
+| **Status** | accepted — accepted (2026-07-07, review pending) |
 | **Target module** | `System.Text.RegularExpressions` (new; explicit `import`) |
 | **Written against** | spec v0.177 / stdlib v0.165 |
 | **Currency note** | Syntax refreshed to v0.228 spellings (2026-07-28 sweep); re-verified clean at v0.306 (2026-09-17 sweep) — §28.14's call-bounded parameter default, §29.11's `ToArray()` re-enumeration remedy, `Range<int>`, §10.5's enum restrictions and the `ReadOnlyStringSpan`/`ReadOnlySpan` type names all still read as cited. No tier-1 respells, no tier-2 flags. Written-against pin unchanged. |
 | **Tracking issue** | [#1449](https://github.com/s8lap/bezel-lang/issues/1449) |
 | **Gap-review item** | #19 (2026-07 ranking, wave D3) — "Regex engine — P1; deferred in stdlib §11" |
-| **Design character** | RFC — the load-bearing decision (engine family) is a language-values question, not a mechanical one. This proposal frames the fork and recommends; the fork is now resolved under delegated ruling authority (see "Rulings recorded at acceptance" below). |
+| **Design character** | RFC — the load-bearing decision (engine family) is a language-values question, not a mechanical one. This proposal frames the fork and recommends; the fork is now resolved (see "Rulings recorded at acceptance" below). |
 
 ## Rulings recorded at acceptance
 
-Resolving §11's open questions under delegated ruling authority (2026-07-07; owner review pending). The recommendations were the proposal's own; the reasoning is one line each.
+Resolving §11's open questions (2026-07-07; review pending). The recommendations were the proposal's own; the reasoning is one line each.
 
 1. Engine family (Q1) → Option A, linear-time (RE2 / Thompson-NFA family). It is the only choice consistent with Bezel's paid-for predictable-cost posture (§29.11 loud re-enumeration, §6.1 checked arithmetic, §2.18/§3.2 defined faults): a linear automaton makes ReDoS-immunity structural, not advisory. Backreferences/lookaround are recorded non-goals; any backtracking mode is a separate, explicitly-selected engine, never a silent default change.
 2. Match shape (Q2) → 1a (owned `sealed` class, borrow-free, group-bearing). Borrow-freedom (integer `Range<int>` coordinates only) is the decisive property — no §9.7 lifetime coupling, no #1438/#1448 async hazard, and `sealed` + wholly-owned value state makes it sendable (§30.14 rules 1–2). Groups ship in v1; the pure-value-record 1b is declined as too thin (extraction-with-groups is most of regex's value).
@@ -24,7 +24,7 @@ Resolving §11's open questions under delegated ruling authority (2026-07-07; ow
 
 ---
 
-The stdlib names regex as a future addition (stdlib [§11](../Bezel_Standard_Library.md), "`System.Text.Json` and `System.Text.Regex` — a general JSON DOM/streaming API and regular expressions"). Nothing regex-shaped exists today. This proposal designs the v1 surface, but its centre of gravity is one owner question — which engine family — because that choice commits the language to a cost model, and cost predictability is a stated Bezel value (§29.11 made re-enumeration loud, checked arithmetic §6.1 refuses silent wraparound, stdlib §2.18/§3.2 make bad formats and bad encodings fault rather than paper over them). A regex engine is the first stdlib component where the "obvious" mainstream choice (backtracking) quietly imports a denial-of-service class the rest of the language went out of its way to design away.
+The stdlib names regex as a future addition (stdlib [§11](../Bezel_Standard_Library.md), "`System.Text.Json` and `System.Text.Regex` — a general JSON DOM/streaming API and regular expressions"). Nothing regex-shaped exists today. This proposal designs the v1 surface, but its centre of gravity is one question — which engine family — because that choice commits the language to a cost model, and cost predictability is a stated Bezel value (§29.11 made re-enumeration loud, checked arithmetic §6.1 refuses silent wraparound, stdlib §2.18/§3.2 make bad formats and bad encodings fault rather than paper over them). A regex engine is the first stdlib component where the "obvious" mainstream choice (backtracking) quietly imports a denial-of-service class the rest of the language went out of its way to design away.
 
 ---
 
@@ -58,7 +58,7 @@ The `String` primitive is a sequence of code points: `Length` is the code-point 
 
 ---
 
-## 2. THE OWNER QUESTION — engine family
+## 2. The main question — engine family
 
 This is the decision that must be made before anything else; the v1 surface (§3–§8) is written to be engine-agnostic in its shape but the feature list depends on the ruling.
 
@@ -100,7 +100,7 @@ If a real in-tree consumer later needs backreferences or lookbehind, the answer 
 
 ## 3. Design questions and decisions
 
-The remaining decisions are engine-independent in shape (they hold under either family) and are recommended here for the owner to confirm alongside the engine ruling.
+The remaining decisions are engine-independent in shape (they hold under either family) and are recommended here to confirm alongside the engine ruling.
 
 ### Q2 — the compiled-pattern object, and whether to cache
 
@@ -273,7 +273,7 @@ The task's ideal shape is a pure value record carrying the whole-match range plu
 The resolution keeps the decisive property (borrow-freedom) and relaxes only the incidental one (value-vs-owned):
 
 - Recommended (1a): `Match` is an owned class owning a small `Array<Range<int>>` of group ranges (value elements — no per-element disposal). It is borrow-free (only ints), sendable, and disposed by `using`/auto-drop like any owned value. Groups are always available. The allocation is explicit — consistent with the whole-language posture on visible cost.
-- Alternative (1b): `Match` is a pure value record `(Range: Range<int>)` with no capture groups — allocation-free, but groups deferred entirely. Weaker (extraction-with-groups is most of regex's value), recorded as the lighter option if the owner prefers to ship the barest core first.
+- Alternative (1b): `Match` is a pure value record `(Range: Range<int>)` with no capture groups — allocation-free, but groups deferred entirely. Weaker (extraction-with-groups is most of regex's value), recorded as the lighter option if it is preferable to ship the barest core first.
 
 **Recommend 1a.** It preserves the property that actually matters for Bezel (no borrows → no §9.7 coupling, no #1438/#1448, sendable) and pays only an explicit, ordinary allocation for it.
 
@@ -314,7 +314,7 @@ v1 accepts the following constructs. A pattern using anything outside this set �
 
 **Rejected in v1 (the Option-A non-goals, §2):** backreferences (`\1`, `\k<name>`), lookahead/lookbehind (`(?=)` `(?!)` `(?<=)` `(?<!)`), atomic groups / possessive quantifiers (`(?>…)`, `a++`). A pattern containing one of these is a `RegexParseException` naming the unsupported construct — not a silent mis-parse.
 
-**Named groups: included in v1.** Once the group-range array exists (§5), exposing a name→index map is cheap, and named capture is high-value for extraction (`(?<year>\d{4})-(?<month>\d{2})`). `Match.Group(name)` returns the range. (Deferring named groups is a possible reduction if the owner wants v1 even smaller — recorded, not recommended.)
+**Named groups: included in v1.** Once the group-range array exists (§5), exposing a name→index map is cheap, and named capture is high-value for extraction (`(?<year>\d{4})-(?<month>\d{2})`). `Match.Group(name)` returns the range. (Deferring named groups is a possible reduction if v1 should be even smaller — recorded, not recommended.)
 
 ---
 
@@ -336,7 +336,7 @@ There is a genuine size/behavior decision here, the same one the gap review flag
 - Unicode categories are the explicit path: `\p{L}` (any letter), `\p{N}` (any number), `\p{Nd}` (decimal digit — the workhorse), `\p{Lu}`/`\p{Ll}` (upper/lower letter), `\p{P}` (punctuation), `\p{Z}` (separator) — a subset of the full general-category set, sized to a small table. This keeps the Unicode-data footprint bounded while giving a real Unicode-aware path for callers who need it.
 - A `(?u)` inline flag / a future Unicode-aware constructor bool that makes `\d \w \s` themselves Unicode-aware is a recorded possible addition (§10), gated on the same table-size decision as #31 — not v1.
 
-Recording this as an owner-visible decision (rather than silently choosing) is the point: the ASCII-default keeps v1 small and the `\p{…}` subset is the growth seam.
+Recording this as a visible decision (rather than silently choosing) is the point: the ASCII-default keeps v1 small and the `\p{…}` subset is the growth seam.
 
 ---
 
@@ -401,7 +401,7 @@ Kept explicitly out of v1 so the door is labelled:
 
 ---
 
-## 11. Open questions for the owner
+## 11. Resolved questions
 
 1. Engine family (§2) — confirm Option A (linear-time / RE2) for v1, with backreferences/lookaround as recorded non-goals and any backtracking mode as a separate explicit engine. This is the load-bearing ruling; everything else is downstream.
 2. Match shape (§5) — confirm 1a (owned, borrow-free, group-bearing) over 1b (pure value record, no groups). Both are borrow-free; the choice is whether groups ship in v1.

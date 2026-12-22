@@ -2,9 +2,9 @@
 
 | | |
 |---|---|
-| **Status** | under-review — Early draft — proposal-only by owner decision (2026-07-03): no implementation until a future explicit go; architecture + code shape only, deliberately not a full API surface |
-| **Origin** | exploration-ui.md's "fits like a glove" finding; owner asked for construction/control examples (2026-07-03) |
-| **Written against** | spec v0.216 (owner-directed currency refresh 2026-07-22 — the draft predated `choice` and the v0.208 expression forms; §3's "honest sum-type gap" is now closed by the language and the examples use current syntax. Architecture unchanged.) |
+| **Status** | under-review — Early draft — proposal-only (decided 2026-07-03): no implementation until a future explicit go; architecture + code shape only, deliberately not a full API surface |
+| **Origin** | exploration-ui.md's "fits like a glove" finding; construction/control examples (2026-07-03) |
+| **Written against** | spec v0.216 (currency refresh 2026-07-22 — the draft predated `choice` and the v0.208 expression forms; §3's "honest sum-type gap" is now closed by the language and the examples use current syntax. Architecture unchanged.) |
 | **Design influences** | Elm (the architecture), iced/Rust (MVU without a VM), not SwiftUI's property wrappers, not React hooks (papers/exploration-ui.md records why) |
 | **The one-line pitch** | The Elm runtime's defining constraint — updates are strictly serial — is Bezel's domain model; every piece of MVU maps to an existing language feature, and messages-as-data is exactly what sendability wants |
 | **Currency note** | Syntax refreshed to v0.228 spellings (2026-07-28 sweep); refreshed 2026-08-11 to v0.246: `closed` replaces `sealed abstract` (v0.242), `case move msg of` transfer-marker respell (v0.246); re-verified clean at v0.306 (2026-09-17 sweep) — no retired spelling and no dangling citation: §11.7's `closed`, §19.6, §22.15, §35.4/§35.5/§35.12 and A.6's `CaseStmt` all still resolve, and §35.12's owning-choice admission reads as cited (now keyed on §35.4's *holds-borrows* property, renamed from borrow-carrying census at v0.257 — a phrase this draft never uses). Written-against pin unchanged. |
@@ -152,4 +152,4 @@ No hooks, no property wrappers, no hidden per-component state, no auto-tracked s
 
 ## 8. Sequencing
 
-Behind: streams (#1394 wave), process/OS + event plumbing (gap items 5/12/14), FFI maturation, and — frankly — real programs. This proposal exists to fix the architecture early (so stdlib evolution keeps the path open, per exploration-ui.md §3's keep-in-mind list) and to give the owner something concrete to react to. Nothing is scheduled.
+Behind: streams (#1394 wave), process/OS + event plumbing (gap items 5/12/14), FFI maturation, and — frankly — real programs. This proposal exists to fix the architecture early (so stdlib evolution keeps the path open, per exploration-ui.md §3's keep-in-mind list) and to give reviewers something concrete to react to. Nothing is scheduled.

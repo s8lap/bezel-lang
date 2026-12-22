@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | accepted — accepted (2026-07-07, delegated ruling — owner review pending) |
+| **Status** | accepted — accepted (2026-07-07, review pending) |
 | **Target module** | `System.IO` (extends stdlib §7.3 `File`) |
 | **Written against** | spec/stdlib v0.177 |
 | **Currency note** | Re-verified clean at v0.306 (2026-09-17 sweep): §1's transcribed §7.3 `File` surface still matches the landed text member-for-member (including the `:=`-defaulted `token` parameters, so the v0.290 overload-pair rule takes no edit here); `ReadOnlySpan<byte>` is a live type and the #1438 exclusion stands. No tier-1 respells, no tier-2 flags. Written-against pin unchanged. |
@@ -129,7 +129,7 @@ end File;
 
 `AppendAllTextAsync` has no sync counterpart in §7.3 today — `File.AppendAllText` is absent. This proposal adds only the async form because the gap review's item #22 is specifically "Full async File family." The sync omission is a companion gap that should be addressed in the §7.3 cleanup pass (a small, obvious addition).
 
-Recommended: land `AppendAllText(path: string, contents: string)` as a §7.3 addition alongside this proposal's acceptance — the two are tightly coupled. Tracking is subsumed under this issue (#1447) unless the owner prefers a separate issue for the sync form.
+Recommended: land `AppendAllText(path: string, contents: string)` as a §7.3 addition alongside this proposal's acceptance — the two are tightly coupled. Tracking is subsumed under this issue (#1447) unless a separate issue is preferred for the sync form.
 
 ---
 
@@ -194,7 +194,7 @@ Matches the sync `WriteAllLines(path, lines: IEnumerable<string>)` exactly. `IOw
 
 ---
 
-## Rulings recorded at acceptance (2026-07-07, delegated ruling — owner review pending)
+## Rulings recorded at acceptance (2026-07-07, review pending)
 
 This is a mechanical async-dual mirror of the §7.3 `File` surface; it was verified exact against v0.177. The §8 design decisions carry as drafted — Q1: `ReadAllBytesAsync`/`ReadAllLinesAsync` return `OwningTask<Array<byte>>`/`OwningTask<Array<string>>` (Pattern B, §30.5; `Array<T>` is a class), matching `Stream.ReadAllAsync`; Q2: no `encoding` parameter in v1 (mirrors sync `ReadAllText`; the composable non-UTF-8 path is `new StreamReader(FileStream, encoding).ReadToEndAsync()` once 0006 lands); Q3: `WriteAllLinesAsync` takes `IEnumerable<string>` (string is runtime-managed, no owning form needed). The `WriteAllBytes(ReadOnlySpan<byte>)` async form is correctly omitted per #1438 (borrow-bearing async parameters).
 

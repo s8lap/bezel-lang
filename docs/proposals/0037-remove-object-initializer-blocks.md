@@ -2,11 +2,11 @@
 
 | | |
 |---|---|
-| **Status** | graduated-v0.188 — superseded — graduated in v0.188 (`ebfa7e0`): §22.11 tombstoned, §9.5 record-only `with` + class-source rejection, §22.9 analogy removed, A.7 comments rewritten (no production change). Open questions resolved as delegated rulings (recorded in the v0.188 changelog). (prior: accepted (owner, 2026-07-12); draft (RFC)) |
+| **Status** | graduated-v0.188 — superseded — graduated in v0.188 (`ebfa7e0`): §22.11 tombstoned, §9.5 record-only `with` + class-source rejection, §22.9 analogy removed, A.7 comments rewritten (no production change). Open questions resolved (recorded in the v0.188 changelog). (prior: accepted (2026-07-12); draft (RFC)) |
 | **Tracking issue** | [#1648](https://github.com/s8lap/bezel-lang/issues/1648)
 | **Target module(s)** | Spec [§22.11](../Bezel_Language_Spec.md#sec-object-initializer-blocks) (deleted), [§9.5](../Bezel_Language_Spec.md#sec-non-destructive-update-with) (class-source paragraphs deleted; three-uses note shrinks to two), [§22.9](../Bezel_Language_Spec.md#sec-owned-fields-and-exception-safety) (one cross-reference restated standalone), Appendix [A.7](../Bezel_Language_Spec.md#sec-expressions) (two comment blocks rewritten; no production changes — §6 explains why none are available). No stdlib change. No grammar-production change. No conformance-level change (the construct is Core today and its deletion leaves Core smaller, not repartitioned). |
 | **Written against** | spec/stdlib v0.183. (Carried to v0.184: the cited sections are unchanged by the 2026-07-11 ownership-coherence revision; re-verify at landing.) Every citation below was re-verified against the v0.183 text (section numbers and wording), and the whole document was adversarially re-verified a second time by an independent critique pass (2026-07-11) whose two blocking findings are incorporated here. |
-| **Design character** | RFC — a pure-simplification question, not a defect fix. Object-initializer blocks are sound today. The recommendation is argued; the owner decides. |
+| **Design character** | RFC — a pure-simplification question, not a defect fix. Object-initializer blocks are sound today. The recommendation is argued. |
 | **Blast radius (verified)** | Zero uses in the stdlib document, zero in both guides, zero in all 36 proposals. The construct's entire documented life is §22.11's own example plus the cross-references listed above. Test corpus: 27 `new … with` sites across 7 `.cpp` test files (single-line grep; the counting rule excludes `.bzl` conformance cases — see §8), of which the class-source subset is ~23 (~85%); the ~4 record-source sites are untouched. Conformance corpus: 2 cases derived from §22.11 itself (`spec_0137`/`spec_0138`) and 2 A.7 grammar-embed cases whose comment text mentions the construct (`spec_0288`/`spec_0293`) — all handled in §8. |
 
 ## 0. Summary
@@ -192,7 +192,7 @@ None at the level dimension. The construct is Core today by default; after delet
 | Compiler | Small-to-moderate, net-negative — retire the class-source WithExpr path across sema/ownership/codegen; add one rejection diagnostic |
 | Tests | ~7 `.cpp` files touched; class-source sites re-spelled or converted to rejection tests; 2 conformance cases deleted or converted + 2 manifest rows; new spec-derived rejection cases |
 
-## 12. Owner questions
+## 12. Resolved questions
 
 1. Q1 — the ruling: delete the class-source meaning? Recommended: yes — this is the 0035-shape trade (a real but small per-use ergonomic price for the deletion of a semantic fork and its carve-out family), with a blast radius verified at zero in all documents.
 2. Q2 — the §9.5 rejection sentence's fix-it: recommend naming both remedies (bind-first and §22.5 constructor arguments) in the diagnostic, teaching the stronger idiom first.
@@ -203,7 +203,7 @@ None at the level dimension. The construct is Core today by default; after delet
 
 Adopt — delete the class-source meaning of `with … end` (§22.11 and its tendrils), keep record `with` untouched, restrict by type-checker rule with no grammar change, and record the decision with the two reconciliation entries as its cost history.
 
-**Confidence: high.** Every load-bearing claim is mechanically verified against v0.183 twice (author pass + independent adversarial critique; the critique's killer-counterexample hunt over every A.7 expression position found none — a rewrite exists everywhere), the replacement idioms are existing, recorded house patterns, and the loss is a spelling, priced honestly in §5/§9. The only judgment call is taste — whether the one-expression form's convenience outweighs the pun — and the owner's stated appetite for 0035-shaped removals is exactly this trade.
+**Confidence: high.** Every load-bearing claim is mechanically verified against v0.183 twice (author pass + independent adversarial critique; the critique's killer-counterexample hunt over every A.7 expression position found none — a rewrite exists everywhere), the replacement idioms are existing, recorded house patterns, and the loss is a spelling, priced honestly in §5/§9. The only judgment call is taste — whether the one-expression form's convenience outweighs the pun — and the stated appetite for 0035-shaped removals is exactly this trade.
 
 ---
 
