@@ -9083,6 +9083,15 @@ static std::string hiddenMemberPhrase(const MemberSymbol* member) {
                 : "`private`");
 }
 
+// True when `t` lists a built-in class or interface whose members the resolver
+// cannot enumerate. A built-in exception class is not one: its surface is
+// listed (§31, `builtinExceptionSurfaceMemberOf`), and checked by name.
+static bool hasUnlistedBuiltinBase(const TypeSymbol* t) {
+    for (const TypeRef* b : nonSymbolBaseRefsOf(t))
+        if (!common::isBuiltinExceptionName(baseLeafName(b))) return true;
+    return false;
+}
+
 // fix #10838 (§11.2, v0.363): the member NAMES an ancestor INTERFACE
 // declares. §11.2's matching rule is satisfied by a `public` member of the
 // implementing class, and the `override` spelling of that member is
@@ -9234,18 +9243,19 @@ void Resolver::checkHidingAndOverride() {
         //    declare (§11.2's matching rule: a `public` member of the
         //    implementing class satisfies an interface member, and the
         //    `override` spelling of that member is admitted);
-        //  * `hasUnseenBaseMembers` — an ancestor whose member list the
-        //    resolver cannot see IN FULL: an IMPORTED class (the artifact
-        //    carries the exported surface plus the virtual slots and the
-        //    generic bodies' members, §2.8.2 — not every member the class
-        //    declares), or a base with NO TypeSymbol at all (a built-in class
-        //    or interface: `Stream`, `TextReader`, `IEnumerable<T>`,
-        //    `Exception`, …). The NEGATIVE ("the base declares no member of
-        //    that name") cannot be established for those, and the check
-        //    below does not fire there.
+        //  * `hasUnseenBaseMembers` — a base whose member list the resolver
+        //    cannot read: a built-in class or interface with no TypeSymbol
+        //    (`Stream`, `TextReader`, `IEnumerable<T>`, …). The NEGATIVE
+        //    ("the base declares no member of that name") cannot be
+        //    established for those, and the check below does not fire there.
+        //    fix #10848: an IMPORTED class is not one of them (the artifact
+        //    carries every member an `override` can target, the hidden virtual
+        //    slots included, §2.8.2), and neither is a built-in exception
+        //    class (`builtinExceptionSurfaceMemberOf` lists its surface).
         std::unordered_set<std::string_view> interfaceMemberNames;
         std::unordered_set<TypeSymbol*> visitedInterfaces;
-        bool hasUnseenBaseMembers = !nonSymbolBaseRefsOf(t).empty();
+        bool hasUnseenBaseMembers = hasUnlistedBuiltinBase(t);
+        bool hasImportedAncestor = false;
         // §12.2 (v0.181, #1562): operator declarations are covered by the
         // no-hiding rule PER OPERATOR TOKEN — a derived class may not declare an
         // `operator <op>` overload when any base class declares an overload of
@@ -9301,15 +9311,8 @@ void Resolver::checkHidingAndOverride() {
         while (i < frontier.size()) {
             TypeSymbol* cur = frontier[i++];
             if (!seen.insert(cur).second) continue;
-            // fix #10838 (§12.1 / §2.8.2, v0.363): an IMPORTED ancestor's
-            // member list is the artifact's exported surface plus its virtual
-            // slots and its generic bodies' members — NOT every member it
-            // declares — and a base with NO TypeSymbol (a built-in class or
-            // interface) has no member list the resolver can read at all. For
-            // those, the negative "the base declares no member of that name"
-            // cannot be established.
-            if (ctx_.isImported(cur) || !nonSymbolBaseRefsOf(cur).empty())
-                hasUnseenBaseMembers = true;
+            if (hasUnlistedBuiltinBase(cur)) hasUnseenBaseMembers = true;
+            if (ctx_.isImported(cur)) hasImportedAncestor = true;
             // fix #10838 (§11.2, v0.363): an ancestor class's own INTERFACES
             // declare members too, and the derived class inherits the
             // conformance.
@@ -9381,27 +9384,13 @@ void Resolver::checkHidingAndOverride() {
         // declaration is refused.
         //
         // The ONE exception is the IMPORTER's re-parse of an imported class's
-        // RECONSTRUCTION (ModuleLoader's buildSyntheticMethodSource and its
-        // siblings): the reconstruction carries the exported surface only
-        // (§2.8.2 — the artifact carries the exported surface plus the
-        // virtual slots and the generic bodies' members, NOT the ancestor
-        // chain) and DROPS the class's base clause, so a reconstructed class
-        // is BASE-LESS even when the class it reconstructs has ancestors.
-        // There the negative ("no ancestor declares a member of that name")
-        // cannot be established — exactly as for an imported or a built-in
-        // ancestor above — and refusing it failed every imported
-        // virtual/override generic body's re-parse, so codegen's #5009
-        // backstop refused the cross-module virtual call that used to run
-        // (xmod_virtual_generic_dispatch_5124 and siblings). ModuleLoader
-        // marks every re-parse context (SemaContext::isImportedReparse), so
-        // the re-parse succeeds again while a base-less class in USER SOURCE
-        // is refused.
-        //
-        // f6a1936ab (the #10838 fix-forward) gated this refusal on
-        // `!t->baseTypes.empty()` instead, which exempted every base-less
-        // SOURCE class as well — the residual #10849 tracks.
-        const bool overrideRuleApplies =
-            !t->baseTypes.empty() || !ctx_.isImportedReparse();
+        // generic bodies (ModuleLoader's buildSyntheticMethodSource and its
+        // siblings), which the exporter has already checked: the reconstruction
+        // drops bases (all of them, or all but the first), so the negative ("no
+        // ancestor declares a member of that name") cannot be established
+        // there. ModuleLoader marks every re-parse context
+        // (SemaContext::isImportedReparse).
+        const bool overrideRuleApplies = !ctx_.isImportedReparse();
         for (Symbol* m : t->members) {
             if (dynamic_cast<ConstructorSymbol*>(m) ||
                 dynamic_cast<DestructorSymbol*>(m)) {
@@ -9553,20 +9542,13 @@ void Resolver::checkHidingAndOverride() {
             //    `GetHashCode`, `ToString`, `GetType`, `ReferenceEquals`);
             //  * the BUILT-IN exception base declares it (§31.4 — that
             //    surface has its own §31.4 diagnostic below);
-            //  * an IMPORTED ancestor may declare it without carrying it
-            //    across the module boundary (§2.8.2 — the negative cannot be
-            //    established there);
-            //  * a BUILT-IN ancestor may declare it with no member list the
-            //    resolver can read (§2.3 / §31.4 — same reason).
+            //  * a built-in class or interface with no member list the resolver
+            //    can read may declare it (`hasUnseenBaseMembers`).
             // In every other case the base classes declare no member of that
             // name, and the declaration is refused.
             //
             // fix #10849 (§12.1 / §2.8.2, v0.363): a base-less class is judged
-            // here too — see `overrideRuleApplies` above. The IMPORTER's
-            // re-parse of an imported class's RECONSTRUCTION is the only
-            // shape exempt from it, because that reconstruction's base-less
-            // shape is an artifact of the dropped base clause, not a fact
-            // about the class it reconstructs.
+            // here too — see `overrideRuleApplies` above.
             if (hasMod(ms, "override") && it == baseMembers.end() &&
                 overrideRuleApplies &&
                 !nestedBases && !hasUnseenBaseMembers &&
@@ -9579,6 +9561,7 @@ void Resolver::checkHidingAndOverride() {
                     Severity::Error, ms->declLoc,
                     std::string("`override ") + std::string(ms->name) +
                     "` matches no virtual member: no base class declares a "
+                    + std::string(hasImportedAncestor ? "visible " : "") +
                     "member named `" + std::string(ms->name) +
                     "`, and `override` requires one (\xC2\xA7""12.1)");
                 continue;
