@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3
 //! title: the Value of an iterated dictionary entry is a borrow and is rejected at an owned parameter
-//! rule: Property access `obj.P` (instance getter) | Borrowed (source: `obj`)
+//! rule: Field access `obj.f` where `f` is not `owned` | Borrowed (source: `obj`)
 //! cites: 28.3, 28.8
 //! expect: reject
 //! diagnostic: borrow

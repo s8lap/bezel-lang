@@ -192,7 +192,7 @@ spec	22.2	Expression-bodied methods	1	0	21	4	1	5	1	10	covered
 spec	22.3	Parameter modifiers	7	4	156	17	0	27	0	112	covered
 spec	22.4	Inline out declarations	6	3	59	2	0	4	0	53	covered
 spec	22.5	Optional parameters and named arguments	3	1	146	0	0	47	0	99	covered
-spec	22.6	Overloading	0	7	164	2	0	63	0	99	covered
+spec	22.6	Overloading	0	7	163	2	0	62	0	99	covered
 spec	22.7	Constructors	4	4	22	2	0	6	0	14	covered
 spec	22.8	Field initializers	10	2	31	6	0	17	0	8	covered
 spec	22.9	Owned fields and exception safety	0	1	7	0	0	0	0	7	covered
@@ -263,7 +263,7 @@ spec	28.10	using var	8	4	89	4	1	28	0	56	covered
 spec	28.11	Collection element ownership	0	4	148	10	3	45	9	81	covered
 spec	28.12	Asynchronous disposal	1	7	81	0	1	5	2	73	covered
 spec	28.13	Shared ownership: Shared<T> and Weak<T>	2	1	11	0	0	3	0	8	covered
-spec	28.14	Scoped callback parameters: storage-bounded capture	26	11	221	2	1	113	1	104	covered
+spec	28.14	Scoped callback parameters: storage-bounded capture	26	11	220	2	1	112	1	104	covered
 spec	28.15	Borrow-bearing classes	17	0	16	0	8	0	8	0	covered
 spec	29	Iteration	0	0	0	0	0	0	0	0	n/a
 spec	29.1	The protocol	1	1	12	0	0	1	1	10	covered

@@ -6,7 +6,6 @@
 //! cites: 30.14, 3.6, 14.2
 //! expect: run
 //! output: 7
-//! issue: 9982
 //! notes: Harvested from the rv-9982 review (probe a19).
 module Conf;
 public record Box<T>(Value: T);

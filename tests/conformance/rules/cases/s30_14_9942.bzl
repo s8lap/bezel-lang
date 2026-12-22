@@ -6,7 +6,6 @@
 //! cites: 30.14, 30.15
 //! expect: run
 //! output: 240
-//! issue: 10880
 module Conf;
 
 import System;

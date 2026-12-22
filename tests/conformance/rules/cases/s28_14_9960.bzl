@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.14
 //! title: a scoped class-typed parameter may be captured through a nested owned reader and a field
-//! rule: are severed by `this`
+//! rule: the callee may store the borrow in a direct non-owned field of the bounding object
 //! cites: 28.14
 //! expect: run
 //! output: 2

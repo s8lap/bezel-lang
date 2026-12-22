@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.14
 //! title: a static factory of a generic class is forwarded by a generic static method
-//! rule: So an instance method whose return is `owned` keeps the callback only by a forward that is both
+//! rule: and a static method only by a returned forward
 //! cites: 28.14
 //! expect: run
 //! output: 1
