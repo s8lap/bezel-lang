@@ -2,8 +2,8 @@
 
 | | |
 |---|---|
-| **Status** | graduated-v0.331 — superseded — graduated v0.331 (accepted 2026-10-08 as a delegated ruling under the owner's direction "resolve and decide all known spec related issues": option B, the carried-source count already used for the same value as an argument and at the consume-site freeze, with the two "contributes nothing" exemptions narrowed to values that carry no borrow; critique round 1 applied, 3 blocking and 8 non-blocking findings resolved, shared with the #5675 ruling; that round recorded the four sink-route test flips, counted a method reference bound to such a receiver, and closed the generic `as T` twin of #5675; landed with the v0.331 changelog entry, beside the composition check's statement of the count in stdlib §6.5, Guides 01 and 04 and K6's carried set) |
-| **Tracking issue** | [#5677](https://github.com/s8lap/bezel-lang/issues/5677) (borrow-flow matrix root cause B4; `needs-owner-decision`, decided under the delegation); one `spec-tracking` compiler tracker is filed at landing (§6.4) |
+| **Status** | graduated-v0.331 — superseded — graduated v0.331 (accepted 2026-10-08: option B, the carried-source count already used for the same value as an argument and at the consume-site freeze, with the two "contributes nothing" exemptions narrowed to values that carry no borrow; critique round 1 applied, 3 blocking and 8 non-blocking findings resolved, shared with the #5675 ruling; that round recorded the four sink-route test flips, counted a method reference bound to such a receiver, and closed the generic `as T` twin of #5675; landed with the v0.331 changelog entry, beside the composition check's statement of the count in stdlib §6.5, Guides 01 and 04 and K6's carried set) |
+| **Tracking issue** | [#5677](https://github.com/s8lap/bezel-lang/issues/5677) (borrow-flow matrix root cause B4; `needs-owner-decision`, decided); one `spec-tracking` compiler tracker is filed at landing (§6.4) |
 | **Target module(s)** | spec — §9.7 (the closure-capture bullet, one clause), §28.3 (the closure bullet's provenance clauses 1 and 2 and its method-reference bullet, one sentence; *Deferred-activation callees*' capture-set contribution, two parentheses), §28.14 (*Class- and interface-typed `scoped` parameters*' captured-source sentence; *v1 admission bounds* item 1, two sentences), Appendix C.3 (one new bullet); rationale — §5.25 (one paragraph); code-generation reference — §7.2 (one *Looks right, is rejected* pair); `DECLINED.md` — three `rejected` rows |
 | **Written against** | spec v0.330 at `1ec0886` (main). The stdlib companion, rationale and code-generation reference are at the same commit. |
 | **Origin** | The v0.330 borrow-flow matrix audit (`scratch/matrix/`, root cause B4 = X2's RC1): fifteen cells — R3–R6 × C6, R3–R6 × C9, R3–R5 × C10, R3–R6 × C13 — are open because a closure's source set, read through provenance clause 1, omits a captured local or parameter of a value type that holds borrows, and two passages say such a capture "contributes nothing". |
@@ -111,7 +111,7 @@ Make the sink rule read the capture (so a field store or return of the closure i
 
 ---
 
-## 5. Decision (delegated ruling, 2026-10-08)
+## 5. Decision (ruling, 2026-10-08)
 
 ### 5.1 The rule
 

@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | graduated-v0.307 — superseded — graduated v0.307 (owner-directed 2026-09-22; adversarial critique received and every finding resolved 2026-09-22 (`scratch/finalize-A/resolutions.md`); landed with the v0.307 changelog entry) |
+| **Status** | graduated-v0.307 — superseded — graduated v0.307 (decided 2026-09-22; adversarial critique received and every finding resolved 2026-09-22 (`scratch/finalize-A/resolutions.md`); landed with the v0.307 changelog entry) |
 | **Tracking issue** | [#4603](https://github.com/s8lap/bezel-lang/issues/4603) (spec-ahead-of-impl, filed at landing) |
 | **Target module(s)** | spec — §29.12 (*Mutation during iteration*: one new paragraph, lint A), §28.11 (*Owning collections*: one new paragraph, lint B), §28.3 (the producers table's indexer row — one parenthetical), Appendix C.3 (two rows); stdlib §4.5 (`OwningArray<T>`'s indexer-borrow sentence: one cross-reference sentence); rationale §5.28 (the doctrine's fourth and fifth instances); code-generation reference §4.5 (one paragraph), §4.6 (two names) and its pin; Guide 05 (one clause at the collect-then-remove idiom; pin); `DECLINED.md` (the per-site-suppression row extended to five lints). No grammar change; no program that compiles today stops compiling. |
 | **Written against** | spec v0.306 (`cafdfc5`) |

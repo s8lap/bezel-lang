@@ -2,8 +2,8 @@
 
 | | |
 |---|---|
-| **Status** | graduated-v0.327 — superseded — graduated v0.327 (accepted 2026-10-08 as a delegated ruling under the owner's direction "resolve and decide all known spec related issues": option D, the exclusion widened to inline arrays by critique round 1, whose 4 blocking and 6 non-blocking findings, shared with the #5511 and #5554 rulings, are resolved; landed with the v0.327 changelog entry) |
-| **Tracking issue** | [#5509](https://github.com/s8lap/bezel-lang/issues/5509) (the question; `needs-owner-decision`, decided under the owner's 2026-10-08 delegation) |
+| **Status** | graduated-v0.327 — superseded — graduated v0.327 (accepted 2026-10-08: option D, the exclusion widened to inline arrays by critique round 1, whose 4 blocking and 6 non-blocking findings, shared with the #5511 and #5554 rulings, are resolved; landed with the v0.327 changelog entry) |
+| **Tracking issue** | [#5509](https://github.com/s8lap/bezel-lang/issues/5509) (the question; `needs-owner-decision`, decided 2026-10-08) |
 | **Target module(s)** | spec — §14.2 (a new sub-subsection *Dispatched generic methods* after *Constraints on overrides and interface implementations*), §3.6 rule 2 (one sentence), §14.6 (one clause), Appendix C.1 (one bullet); rationale — §10 (one paragraph); code-generation reference — the What a use of `T` in a generic body demands table (one row); `DECLINED.md` (three `rejected` rows) |
 | **Written against** | spec v0.325 at `b27728a` (main). The stdlib companion, rationale and code-generation reference are at the same commit. Written in parallel with the v0.326 guide train (`scratch/v0326/`), which touches no section named here. |
 | **Origin** | v0.319's `gen2` lane ([#5504](https://github.com/s8lap/bezel-lang/issues/5504), item (e)1) ruled that a requirement reaches an outer declaration through a substitution and scoped itself to instantiations so formed; it filed the instantiation formed by dispatch as this question. Rationale §10's v0.319 paragraph ends: "An instantiation reached by dispatch rather than formed by substitution, a generic method's override reached through its base's signature, is not decided here." |
@@ -82,7 +82,7 @@ Why uniform over the declaring `virtual` body too: a call on a base-typed receiv
 
 ### 3.5 Option E — a `copyable` admitted constraint instead of the exclusion
 
-Add copyable (= not move-only, §15.3) to §3.6's derived-property table and to §14.2's admitted set, so an interface author writes `method Find<T>(xs: Array<T>, x: T): int where T: copyable;` and the implementation inherits it. Sound and explicit, and it would also give non-dispatched generics a signature for a requirement v0.319 noted has none. Against it: every generic interface or virtual method whose implementations copy, box or bind their parameter must carry the constraint in the declaring interface — a module the implementer may not own, so a library interface written without it closes its implementations to the most ordinary body shape; and the copy demand §7.10 decides implicitly everywhere else would be explicit at one kind of site. Under option D the same programs compile unchanged, and a move-only value through a dispatched generic method — for which no program exists (§2) — is the only thing given up. The owner's standing direction (prefer simplicity; no new surface without strong need) decides it: declined with a reopening bar (§5.6, row 2).
+Add copyable (= not move-only, §15.3) to §3.6's derived-property table and to §14.2's admitted set, so an interface author writes `method Find<T>(xs: Array<T>, x: T): int where T: copyable;` and the implementation inherits it. Sound and explicit, and it would also give non-dispatched generics a signature for a requirement v0.319 noted has none. Against it: every generic interface or virtual method whose implementations copy, box or bind their parameter must carry the constraint in the declaring interface — a module the implementer may not own, so a library interface written without it closes its implementations to the most ordinary body shape; and the copy demand §7.10 decides implicitly everywhere else would be explicit at one kind of site. Under option D the same programs compile unchanged, and a move-only value through a dispatched generic method — for which no program exists (§2) — is the only thing given up. The standing rule (prefer simplicity; no new surface without strong need) decides it: declined with a reopening bar (§5.6, row 2).
 
 ### 3.6 Option F — reject move-only substitutions at *every* generic method
 
@@ -103,7 +103,7 @@ Simpler still, but it retires §7.10's designed behaviour ("for move-only inline
 
 ---
 
-## 5. Decision (delegated ruling, 2026-10-08)
+## 5. Decision (ruling, 2026-10-08)
 
 ### 5.1 The rule
 

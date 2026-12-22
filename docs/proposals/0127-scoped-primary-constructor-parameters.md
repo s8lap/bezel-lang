@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | graduated-v0.307 — superseded — graduated v0.307 (owner-directed 2026-09-22; adversarial critique received and every finding resolved 2026-09-22 (`scratch/finalize-A/resolutions.md`); landed with the v0.307 changelog entry) |
+| **Status** | graduated-v0.307 — superseded — graduated v0.307 (decided 2026-09-22; adversarial critique received and every finding resolved 2026-09-22 (`scratch/finalize-A/resolutions.md`); landed with the v0.307 changelog entry) |
 | **Tracking issue** | [#4601](https://github.com/s8lap/bezel-lang/issues/4601) (spec-ahead-of-impl, filed at landing) |
 | **Target module(s)** | spec — §22.10 (*Primary constructors*: the header's admitted-modifier sentence; the `scoped` bullet under *Capture rule and layout stability*), §28.14 (*Class- and interface-typed `scoped` parameters: scoped construction* — the callee-side field sentence gains the capture-field parenthetical), Appendix A.4 (the shared-production over-admission table's primary-constructor row; the `ParamModifiers` grammar comment), Appendix C.5 (one row); code-generation reference §4.2 (the `scoped` bullet) and its pin; Guide 01 (the four-shapes paragraph, re-validation pin); `DECLINED.md` (the `scoped` primary-constructor parameters `deferred` row, amended: the class/interface-typed form lifted, the function-typed form the remaining bound); no stdlib contact; no rationale contact beyond the changelog record |
 | **Written against** | spec v0.306 (`cafdfc5`) |

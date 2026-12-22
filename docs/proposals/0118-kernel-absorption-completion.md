@@ -1,6 +1,6 @@
 # 0118 — Completing the kernel absorption: one definition site per ownership rule
 
-**Status:** graduated-v0.281 — superseded — graduated v0.281 (owner-directed 2026-08-25); acceptance audit at [`0118-audit-v0.281.md`](0118-audit-v0.281.md)
+**Status:** graduated-v0.281 — superseded — graduated v0.281 (decided 2026-08-25); acceptance audit at [`0118-audit-v0.281.md`](0118-audit-v0.281.md)
 Tracking issue: [#3368](https://github.com/s8lap/bezel-lang/issues/3368)
 Target module(s): Docs-only. Spec [§28](../Bezel_Language_Spec.md#sec-resource-management) (all subsections), the [§30.5](../Bezel_Language_Spec.md#sec-result-lifetime-and-task-disposal) tagged satellites, Appendix C.3/C.6 (sync), rationale (terminology note), Guide 01 revalidation, `Bezel_For_Code_Generation.md` §4 sync. No grammar change. No stdlib API change. No compiler work.
 Written against: v0.279
@@ -16,7 +16,7 @@ This proposal completes the absorption: every ownership rule gets exactly one de
 3. A reader router at the head of §28 — the API-consumer subset (~10 rules) named and separated from the API-author surface (call classification, callback bounding), so most readers can stop early (§3 T5).
 4. History-narration extraction — §28 carries ~40 inline `v0.NNN` narrations, tombstone discussions, and consistency proofs of its own design; [spec-change-process §7](spec-change-process.md) already rules these defects in normative text. They move to the changelog and rationale (§3 T1).
 
-The intended semantic delta is zero: no program's acceptance changes, no K is renumbered, no axiom is added or retired. The owner directed the work 2026-08-25: "clarity of the writing is important to the spec, and its memory management rules especially… we should write the section clearer and shorter if we can."
+The intended semantic delta is zero: no program's acceptance changes, no K is renumbered, no axiom is added or retired. The goal (2026-08-25) is a clearer section, and a shorter one if possible, above all in the memory management rules.
 
 ## 2. Relationship to recorded decisions
 
@@ -26,7 +26,7 @@ The intended semantic delta is zero: no program's acceptance changes, no K is re
 - Staged trains with per-train audits, exactly 0046's method (§3): every deleted sentence maps to the covering clause, or it is not deleted; a sentence that maps to nothing is by definition either genuinely-new content (it stays, and the train's notes list it) or a divergence (filed as its own issue, never silently normalized — 0046 §9's standing rule, kept verbatim).
 - One revision, audited internally. The trains land as one revision (v0.281) with one composition gate over the union — the shape every multi-train revision since v0.270 has taken. What the decline rejected was an unaudited monolith introducing kernel and rewrite simultaneously; what lands here is a sequence of small audited subtractions against a fixed reference, reviewed together.
 
-Two adjacent recorded decisions are explicitly out of scope (checked before drafting): the redundant-`move` severity is owner-ruled (proposal 0090 §Q2, rationale §3.10, `DECLINED.md`) and no edit here touches it; the `using var := await` asymmetry is recorded (proposal 0082 §10, `DECLINED.md`) and stays. The review finding that proposed each was killed in verification.
+Two adjacent recorded decisions are explicitly out of scope (checked before drafting): the redundant-`move` severity is ruled (proposal 0090 §Q2, rationale §3.10, `DECLINED.md`) and no edit here touches it; the `using var := await` asymmetry is recorded (proposal 0082 §10, `DECLINED.md`) and stays. The review finding that proposed each was killed in verification.
 
 ## 3. The work, staged
 

@@ -123,7 +123,7 @@ public static method Index(docs: IEnumerable<Doc>): IEnumerable<Doc>
 end Index;
 ```
 
-`seen` is frame-resident and frame-owned, but `Array<Doc>` is a borrowing collection: its slots are borrows of `docs`'s elements, which outlive the enumerator. `Index(src).First()` is sound, and a source-chain predicate warns on it. Keying on a direct read of a name excludes the whole class: when the operand is the binding's own name, the yielded value is the value the frame owns, and the frame disposes it. Cost: D4 item 2. Recorded as a choice per `CLAUDE.md` rule 4, and put to the owner as Q1.
+`seen` is frame-resident and frame-owned, but `Array<Doc>` is a borrowing collection: its slots are borrows of `docs`'s elements, which outlive the enumerator. `Index(src).First()` is sound, and a source-chain predicate warns on it. Keying on a direct read of a name excludes the whole class: when the operand is the binding's own name, the yielded value is the value the frame owns, and the frame disposes it. Cost: D4 item 2. Recorded as a choice per `CLAUDE.md` rule 4, and raised as Q1.
 
 ### D6 — What does not change
 
@@ -133,7 +133,7 @@ Acceptance (nothing newly compiles or fails to compile); the diagnostic's attach
 
 - The term fix (#3285's item 1). Separable, a clarification, and proposed to land at v0.266 independently of this proposal. Nothing here depends on it beyond vocabulary.
 - Any rejection. The hazard is provenance-dependent, not type-dependent — v0.265's own ground for declining alternative (b) of #2557 ("`ToArray()` over an `OwningArray<Connection>` is sound and pervasive"). Nothing here rejects a program.
-- Warning at the materializer itself. `Load(p).ToArray()` produces a collection all of whose slots are dead even with no accessor in sight — including `for var x in Load(p).ToArray() do … end`. That is arguably a worse hazard than the one this proposal fixes, but it is a different member set, a different attachment site, and it fires on the whole materialize-then-loop idiom whose remedy is a different remedy. Out of scope; put to the owner as Q3 rather than left silent.
+- Warning at the materializer itself. `Load(p).ToArray()` produces a collection all of whose slots are dead even with no accessor in sight — including `for var x in Load(p).ToArray() do … end`. That is arguably a worse hazard than the one this proposal fixes, but it is a different member set, a different attachment site, and it fires on the whole materialize-then-loop idiom whose remedy is a different remedy. Out of scope; raised as Q3 rather than left silent.
 - Lifting the same-unit bound. D4 item 1; Q4.
 - Source-chain tracing through fields, indexers, and iteration variables. D5; Q1.
 - Anything about owning iterators. stdlib §5 declares `public extension IEnumerable<T>` only, so no §5 accessor exists on `IOwningEnumerable<T>`/`IOwningEnumerator<T>` and the owning arm of §29.2 cannot reach this predicate at all. Stated so no reviewer looks for it.
@@ -180,18 +180,18 @@ The same-unit/cross-module gap widens (D4 item 1). Moving a warned iterator into
 
 **No invariant amendment is sought, and none is needed.**
 
-## 7. Questions for the owner
+## 7. Questions to resolve
 
 - Q1 — The adopting arm's shape (D1/D5): a direct name read, or the borrow's derived source chain? Recommendation: name read. It buys a zero-false-positive claim (this proposal's §5), keeps the rule body-local, and costs only D4 item 2's shapes. Honest counter: it misses the natural `using var conn := Open(path); for var r in conn.Rows do yield return r; end;` shape, whose elements are frame-owned and are dead at a terminal accessor — a real hazard the name-read rule declines to catch. Ruling for the source chain instead requires an answer to §5's attack A2 (a frame-resident borrowing collection whose elements outlive the frame), which this proposal does not have.
 - Q2 — D3's pass-through nodes: in this proposal, or a second one? Recommendation: in. They are the same defect, #3285 invites taking them together, and the FP guard ("pass-through nodes, never roots") is one sentence. Counter: they enlarge the change from "one phrase in the predicate" to "a predicate phrase plus a trace rule", and the `IGrouping` propagation is the only genuinely new machinery in the proposal.
-- Q3 — Should the materializer itself warn, independently of any accessor? `Load(p).ToArray()` at a class element type yields a collection of wholly-dead borrows, and `for var x in Load(p).ToArray() do … end` is a silent certain fault with no accessor anywhere. Not proposed (this proposal's §3). If the owner wants it, it is a separate member set (`ToArray`/`ToSet`/`ToDictionary`) and a separate diagnostic, and it would fire on the idiom stdlib §5's `GroupBy` paragraph currently advises ("materializing it once … remains the advised shape") — so ruling yes also requires revisiting that advice.
+- Q3 — Should the materializer itself warn, independently of any accessor? `Load(p).ToArray()` at a class element type yields a collection of wholly-dead borrows, and `for var x in Load(p).ToArray() do … end` is a silent certain fault with no accessor anywhere. Not proposed (this proposal's §3). If it is wanted, it is a separate member set (`ToArray`/`ToSet`/`ToDictionary`) and a separate diagnostic, and it would fire on the idiom stdlib §5's `GroupBy` paragraph currently advises ("materializing it once … remains the advised shape") — so ruling yes also requires revisiting that advice.
 - Q4 — Cross-module (D4 item 1). Keep the same-unit bound, or carry the yield-ownership valuation as an §2.8.2 interface fact? Recommendation: keep, in this proposal — the widening's value is already realized same-unit, and the interface-fact question is a §2.8.2 design question with its own delta-classification consequences (§2.8.6). Named here so the widening does not silently pretend to be complete, which #3285 explicitly warns against: "the existing predicate is already explicitly incomplete across module boundaries, and a widening should not pretend otherwise."
 
 ---
 
 Proposed README row (Live queue):
 
-| [0112](0112-enumerator-owned-yield-provenance.md) | [Terminal-accessor provenance, widened](0112-enumerator-owned-yield-provenance.md) — §29.11's must-warn predicate re-keyed from fresh yields to enumerator-owned yields (minting and adopt-then-yield, §29.2's two arms), plus materializer and `IGrouping` pass-through at class element types; adopting arm keyed on a direct name read to keep the FP rate zero (D5's `Array<T>`-indexer counterexample); under-approximation bounds restated in full, same-unit bound kept; no acceptance change, no new member, body-locality fact-discharged | draft (2026-08-20) | owner ruling on Q1–Q4 | [#3285](https://github.com/s8lap/bezel-lang/issues/3285) |
+| [0112](0112-enumerator-owned-yield-provenance.md) | [Terminal-accessor provenance, widened](0112-enumerator-owned-yield-provenance.md) — §29.11's must-warn predicate re-keyed from fresh yields to enumerator-owned yields (minting and adopt-then-yield, §29.2's two arms), plus materializer and `IGrouping` pass-through at class element types; adopting arm keyed on a direct name read to keep the FP rate zero (D5's `Array<T>`-indexer counterexample); under-approximation bounds restated in full, same-unit bound kept; no acceptance change, no new member, body-locality fact-discharged | draft (2026-08-20) | ruling on Q1–Q4 | [#3285](https://github.com/s8lap/bezel-lang/issues/3285) |
 ```
 
 ---
