@@ -756,48 +756,7 @@ void MethodOwnership::run(const std::vector<std::unique_ptr<ast::Stmt>>& body,
             if (!ps) continue;
             if (ps->modifier == "owned" ||
                 ps->modifier == "out owned") {
-                // §28.1 (v0.196, #1817): mirror the value-substitution erasure
-                // on the parameter side. A bare-type-parameter `owned`/`out
-                // owned` slot substituted to a value or runtime-managed type
-                // carries NO obligation (the marker is erased), so it must not
-                // be seeded Owned. Definition-side seeding runs with T abstract
-                // — a bare-T param resolves to a Named with no declaration and
-                // is NOT erased (isValueSubstitutionErased is conservative), so
-                // this is a no-op there and the generic body still discharges
-                // the seeded obligation; only the concrete-substitution boundary
-                // erases. // per §28.1 v0.196 #1817
-                const sema::TypeRef* prt =
-                    ps->declType ? ctx_.resolvedType(*ps->declType)
-                                 : ps->resolvedDeclType;
-                // fix #8118 (§28.1 / §8.1 / §28.5, v0.355): a CONCRETELY
-                // declared `owned x: Object` (or `Object?`) parameter carries
-                // the ORDINARY transfer obligation — §28.1 admits the marker
-                // on `Object` ("`Object` is such a class type (§8.1)"), and
-                // there is no SUBSTITUTION here to erase it.
-                //
-                // `isValueSubstitutionErased` answers the §28.1 clause-3
-                // question at a SUBSTITUTION boundary (a bare-`T` slot
-                // substituted to `Object` — #1857's pinned E1/E2
-                // reconciliation, which the #7921 owner ruling does not
-                // revisit), and its Primitive arm covers `Object` because
-                // `Object` is modelled as `TypeRef::Kind::Primitive`. That
-                // arm must not swallow the CONCRETE declaration: with it,
-                // the parameter was never seeded Owned, so no §28.3 auto-drop
-                // ran and the value the callee was given was never disposed
-                // (MEASURED: an owned `Array<int>` passed through `Object?`
-                // in a 100-iteration loop leaked 14,400 bytes in 200
-                // allocations under `--sanitize=address`).
-                //
-                // The two questions are distinguishable HERE because the
-                // seeding site reads the DECLARED type: a bare-`T` slot
-                // resolves to a Named with no declaration (never the
-                // Primitive arm), so the concrete `Object` declaration is the
-                // only shape this exclusion can match.
-                const bool declaredObjectClass =
-                    prt && prt->kind == sema::TypeRef::Kind::Primitive &&
-                    prt->primitive == sema::PrimitiveType::Object;
-                if (!declaredObjectClass && isValueSubstitutionErased(prt))
-                    continue;
+                if (ownedParamMarkerErased(*ps, ctx_)) continue;
                 LocalOwnership lo;
                 lo.state = OwnershipState::Owned;
                 lo.implicitDischarge = false;
@@ -4348,7 +4307,7 @@ void MethodOwnership::processBlock(const flow::CFGBlock& block) {
         // disposes `r`, the enclosing scope disposes it again — heap UAF.
         // Run the captured-owned-consume walk on the condition here (this
         // block has already processed the preceding LocalDeclStmts so any
-        // owned local they seeded is in `states_` and `isCapturedOwnedBinding`
+        // owned local they seeded is in `states_` and `isCapturedOwnedSymbol`
         // resolves). The scan's LambdaExpr/IIFE arm flips insideLambda to
         // true on entry, so a closure body inside the condition is scanned
         // with the borrow-state semantics §28.3 demands. Suppressed on the
@@ -6284,6 +6243,50 @@ bool isValueSubstitutionErased(const sema::TypeRef* rt) {
     return false;
 }
 
+// §28.1 (v0.196, #1817): mirror the value-substitution erasure
+// on the parameter side. A bare-type-parameter `owned`/`out
+// owned` slot substituted to a value or runtime-managed type
+// carries NO obligation (the marker is erased), so it must not
+// be seeded Owned. Definition-side seeding runs with T abstract
+// — a bare-T param resolves to a Named with no declaration and
+// is NOT erased (isValueSubstitutionErased is conservative), so
+// this is a no-op there and the generic body still discharges
+// the seeded obligation; only the concrete-substitution boundary
+// erases. // per §28.1 v0.196 #1817
+bool ownedParamMarkerErased(const sema::ParameterSymbol& ps,
+                            sema::SemaContext& ctx) {
+    const sema::TypeRef* prt =
+        ps.declType ? ctx.resolvedType(*ps.declType) : ps.resolvedDeclType;
+    // fix #8118 (§28.1 / §8.1 / §28.5, v0.355): a CONCRETELY
+    // declared `owned x: Object` (or `Object?`) parameter carries
+    // the ORDINARY transfer obligation — §28.1 admits the marker
+    // on `Object` ("`Object` is such a class type (§8.1)"), and
+    // there is no SUBSTITUTION here to erase it.
+    //
+    // `isValueSubstitutionErased` answers the §28.1 clause-3
+    // question at a SUBSTITUTION boundary (a bare-`T` slot
+    // substituted to `Object` — #1857's pinned E1/E2
+    // reconciliation, which the #7921 owner ruling does not
+    // revisit), and its Primitive arm covers `Object` because
+    // `Object` is modelled as `TypeRef::Kind::Primitive`. That
+    // arm must not swallow the CONCRETE declaration: with it,
+    // the parameter was never seeded Owned, so no §28.3 auto-drop
+    // ran and the value the callee was given was never disposed
+    // (MEASURED: an owned `Array<int>` passed through `Object?`
+    // in a 100-iteration loop leaked 14,400 bytes in 200
+    // allocations under `--sanitize=address`).
+    //
+    // The two questions are distinguishable HERE because the
+    // seeding site reads the DECLARED type: a bare-`T` slot
+    // resolves to a Named with no declaration (never the
+    // Primitive arm), so the concrete `Object` declaration is the
+    // only shape this exclusion can match.
+    const bool declaredObjectClass =
+        prt && prt->kind == sema::TypeRef::Kind::Primitive &&
+        prt->primitive == sema::PrimitiveType::Object;
+    return !declaredObjectClass && isValueSubstitutionErased(prt);
+}
+
 bool MethodOwnership::callDeclaredReturnIsBareTypeParam(
         const ast::CallExpr& ce, const ast::MethodDecl& md) {
     // SB01-A (§28.3, v0.190, SB-01, #1786) generic guard. Method-level bare-T
@@ -8123,6 +8126,41 @@ OwnershipState MethodOwnership::producerState(const ast::Expr& e) {
     }
     // Default: Borrowed.
     return OwnershipState::Borrowed;
+}
+
+// fix #10750 (§28.3 *Captured owned bindings*, v0.365): does storing
+// `value` at a location of type `target` give that location an OWNED value?
+// `frame` is the lambda whose body the store is in (null: the method body); an
+// `await` produces an owned value only in an async body (§30.5 Pattern B).
+bool MethodOwnership::storeGivesOwnedValue(const ast::Expr& value,
+                                           const sema::TypeRef* target,
+                                           const ast::LambdaExpr* frame) {
+    if (dynamic_cast<const ast::NullLiteralExpr*>(&value)) return false;
+    // A move-only value is owned by the location that holds it (§15.3, §28.9).
+    const char* kind = nullptr;
+    if (target && common::isMoveOnlyValueType(target, ctx_, kind)) return true;
+    // A collection literal has no type of its own (§15.4): its target decides.
+    if (ownedCollectionLiteralProducedType(&value, target)) return true;
+    const bool savedAsync = isAsync_;
+    if (frame) isAsync_ = frame->isAsync;
+    const bool owned = isFreshlyProducedOwnedValue(value);
+    isAsync_ = savedAsync;
+    return owned;
+}
+
+bool MethodOwnership::assignmentGivesOwnedValue(const ast::AssignmentStmt& as,
+                                                const ast::LambdaExpr* frame) {
+    if (!as.target || !as.value) return false;
+    // §6.6: a compound assignment stores the OPERATOR's result; `??=` stores
+    // its right operand.
+    if (as.op != ":=" && as.op != "??=") {
+        const auto* op = dynamic_cast<const sema::MethodSymbol*>(
+            ctx_.stmtOperatorSymbol(as));
+        return op && sema::methodReturnsOwned(*op, ctx_) &&
+               !isValueSubstitutionErased(ctx_.exprType(*as.target));
+    }
+    return as.valueHasOwnedMarker ||
+           storeGivesOwnedValue(*as.value, ctx_.exprType(*as.target), frame);
 }
 
 // §28.3 arm-meet (v0.184, #1661): reject an if-expression or expression-position
@@ -16946,14 +16984,7 @@ void MethodOwnership::seedCapturedOuterLocals(
         for (sema::Symbol* sym : *ownParams) {
             auto* ps = dynamic_cast<sema::ParameterSymbol*>(sym);
             if (!ps || ps->modifier != "owned") continue;
-            const sema::TypeRef* prt =
-                ps->declType ? ctx_.resolvedType(*ps->declType)
-                             : ps->resolvedDeclType;
-            const bool declaredObjectClass =
-                prt && prt->kind == sema::TypeRef::Kind::Primitive &&
-                prt->primitive == sema::PrimitiveType::Object;
-            if (!declaredObjectClass && isValueSubstitutionErased(prt))
-                continue;
+            if (ownedParamMarkerErased(*ps, ctx_)) continue;
             LocalOwnership lo;
             lo.state = OwnershipState::Owned;
             lo.implicitDischarge = false;

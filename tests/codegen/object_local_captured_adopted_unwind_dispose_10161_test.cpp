@@ -66,7 +66,7 @@
 // capture CELL POINTER (rebound onto the cell holder), which is no longer
 // emitted for a cell holder; the closure-write cell now gets the discharge
 // too (tests/codegen/object_local_closure_written_cell_adopted_unwind_10265_test.cpp).
-// Row 6 stays: it is the shape that must still not over-release.
+// Row 6's shape is a compile error since v0.365 (#10750).
 
 #include <iostream>
 #include <string>
@@ -178,8 +178,11 @@ JitResult runCapturedAdoptedUnwind(const std::string& init) {
 // IS a box — #10120's discriminated release). The enclosing scope must not
 // discharge that slot as well: one owner per value.
 //
+// fix #10750 (§28.3 *Captured owned bindings*, v0.365): the program is now
+// REJECTED — the body gives `o` an owned value, so the closure may not assign it.
+//
 // MEASURED on the fix-forward's PARENT commit (the #10161 commit): the program
-// ABORTS — "bezel: fatal: refcount over-release (box) — two releases for one
+// ABORTED — "bezel: fatal: refcount over-release (box) — two releases for one
 // reference; terminating per §28.9" (exit 134) — while the lane's BASE runs it
 // clean (exit 0, the destructor count 200, the accumulated count 19900). With
 // the fix-forward the program runs clean again: the destructor count 200 (the
@@ -248,12 +251,12 @@ BEZEL_TEST(object_local_captured_adopted_unwind_dispose_10161,
     expectClean(runCapturedAdoptedUnwind("\"s\""), "200\n200\n");
 }
 
-// 6. fix #10161 fix-forward (§27.5 / §28.9, v0.361): the CLOSURE-WRITE shape —
-// the closure puts a §8.6 box into the captured local, so the capture cell's
-// content is released by the §27.5 env destructor. RED on the #10161 commit
-// (the program ABORTS with the runtime's §28.9 over-release check), GREEN on
-// the base and with the fix-forward.
+// 6. fix #10750 (§28.3 *Captured owned bindings*, v0.365): the CLOSURE-WRITE
+// shape is a compile error, because the body gives `o` an owned value.
 BEZEL_TEST(object_local_captured_adopted_unwind_dispose_10161,
-           closure_written_captured_object_local_cell_box_released_once) {
-    expectClean(runClosureWritesBox(), "200\n19900\n");
+           closure_write_to_local_the_body_makes_owned_is_rejected_spec_28_3) {
+    const JitResult r = runClosureWritesBox();
+    BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+        r, "cannot assign to captured owned binding `o` inside a closure"));
 }

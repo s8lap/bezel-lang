@@ -522,6 +522,11 @@ struct GenericReturnContext {
 // owned return + owned-param seeding. // per §28.1 v0.196
 bool isValueSubstitutionErased(const sema::TypeRef* rt);
 
+// Is the `owned` / `out owned` marker of parameter `ps` ERASED, so that the
+// parameter carries no obligation? // per §28.1, #1817, #8118
+bool ownedParamMarkerErased(const sema::ParameterSymbol& ps,
+                            sema::SemaContext& ctx);
+
 // fix #8768 (fix-forward, §28.3, §28.9, v0.359): the DIVERGENCE PREDICATE
 // that decides a branch's contribution to a control-flow join.
 //
@@ -3918,14 +3923,33 @@ private:
     void checkCapturedOwnedConsumeInStmt(const ast::Stmt& s);
     void scanCapturedOwnedConsumeStmt(const ast::Stmt& s, bool insideLambda);
     void scanCapturedOwnedConsumeExpr(const ast::Expr& e, bool insideLambda);
-    // True when `e` is a bare identifier resolving to an enclosing-method owned
-    // binding (a local/`owned` parameter currently in the Owned state — the same
-    // key checkClosureEscapesOnReturn resolves against `states_`). A lambda's own
-    // parameter or a lambda-body-local owned binding is NOT in `states_`, so it
-    // is correctly excluded (a closure may consume what it owns itself).
-    bool isCapturedOwnedBinding(const ast::Expr& e);
-    void reportCapturedOwnedConsume(std::string_view name, SourceLocation loc,
+    // True when `sym`, read in the innermost closure of the scan, is a captured
+    // OWNED binding: an `owned` parameter, or a local its declaring body gives
+    // an owned value anywhere (`ownedByDeclaringBody_`). // per §28.3, v0.365
+    bool isCapturedOwnedSymbol(const sema::Symbol* sym) const;
+    // Report the owned-consuming use `verb` of `e` when `e` names a captured
+    // owned binding; true when it reported.
+    bool reportCapturedOwnedUse(const ast::Expr& e, const char* verb);
+    void reportCapturedOwnedConsume(const sema::Symbol* sym,
+                                    std::string_view name, SourceLocation loc,
                                     const char* verb);
+
+    // fix #10750 (§28.3 *Captured owned bindings*, v0.365): the locals
+    // that their DECLARING body gives an owned value anywhere, each with the
+    // first such store — a whole-body fact, filled by `scopedPreScan`. The
+    // declaring body is a method's or a lambda's; `preScanLambda_` is the
+    // innermost lambda whose body the pre-scan is in (null: the method body).
+    std::unordered_map<const sema::Symbol*, SourceLocation>
+        ownedByDeclaringBody_;
+    const ast::LambdaExpr* preScanLambda_ = nullptr;
+    void noteOwnedStoreInBody(const sema::Symbol* sym, SourceLocation loc);
+    // Does the store give its target an owned value? `frame` is the lambda whose
+    // body the store is in (null: the method body).
+    bool storeGivesOwnedValue(const ast::Expr& value,
+                              const sema::TypeRef* target,
+                              const ast::LambdaExpr* frame);
+    bool assignmentGivesOwnedValue(const ast::AssignmentStmt& as,
+                                   const ast::LambdaExpr* frame);
     // fix #7920 (§28.3, §31.1, v0.359): `throw c` over a captured owned `c`.
     void reportCapturedThrowOperand(const ast::Expr& operand);
     // fix #8958 (§28.3 *Captured owned bindings*, §31.1 *The throw operand*,
@@ -3971,7 +3995,7 @@ private:
     // (statement entry — the point the closure is created), and enumerates
     // the captures with the SAME `collectLambdaIdentifiers` free-variable
     // walk every other capture check uses. Resolution is BY SYMBOL
-    // (`ctx_.exprSymbol`), like `isCapturedOwnedBinding`, so a lambda
+    // (`ctx_.exprSymbol`), like `isCapturedOwnedSymbol`, so a lambda
     // parameter or lambda-body local that shadows the outer name resolves to
     // its own symbol, is absent from `states_`, and is correctly not
     // reported. Only the MovedFrom state is consulted — the Disposed /
@@ -4106,7 +4130,7 @@ private:
     // captured owned binding — either the MARKED form (`owned r`) or the UNMARKED
     // bare identifier flowing into an owned parameter (`ownedSinkParam`). A bare
     // identifier passed to a borrow parameter is not a consume and is accepted.
-    void reportArgConsumeCapturedOwned(const ast::CallArgument& a,
+    bool reportArgConsumeCapturedOwned(const ast::CallArgument& a,
                                        bool ownedSinkParam);
 
     // Free-variable walk of a lambda body. Appends to `out` every
@@ -6173,30 +6197,7 @@ private:
     // // per §31.1, §28.3, v0.359
     bool lambdaBodyLocalHoldsBorrow(sema::LocalSymbol* ls,
                                     const ast::LambdaExpr& lam,
-                                    std::uint32_t atOffset,
-                                    OwnershipState want =
-                                        OwnershipState::Borrowed);
-
-    // fix #8873 (§28.3, §31.1, v0.359): `throw c` of an OWNED local of an
-    // ENCLOSING lambda, written in a nested lambda; true when it reported.
-    bool reportEnclosingLambdaOwnedThrow(const ast::Expr& op);
-
-    // fix #8926 (§28.3, §31.1, v0.359): the lambda that DECLARES a
-    // parameter (null when none of the enclosing lambdas does -- the
-    // parameter then belongs to the method body, #7920's own arm).
-    const ast::LambdaExpr* lambdaOwnerOfParameter(sema::ParameterSymbol* ps);
-
-    // fix #8937 (§28.3, §28.8.1, v0.359): a MARKED TRANSFER (`move c` or
-    // `owned c`) of an OWNED local of an ENCLOSING lambda, written in a
-    // nested lambda; true when it reported. The MARKED-TRANSFER sibling of
-    // `reportEnclosingLambdaOwnedThrow` above -- same owner resolution
-    // (`lambdaOwnerOfDeclaringLambda`), same one-sided owned-history rule,
-    // and the METHOD twin's own diagnostic
-    // (`reportCapturedOwnedConsume(..., "transfer")`). `sym` is the already
-    // resolved binding (the two spellings resolve it differently).
-    bool reportEnclosingLambdaOwnedTransfer(sema::Symbol* sym,
-                                             std::string_view name,
-                                             SourceLocation loc);
+                                    std::uint32_t atOffset);
 
     // fix #8987 (§28.3, §28.9, §15.3, v0.359): an owned-consuming use of a
     // MOVE-ONLY local (an owning inline array or an owning-classified
@@ -6214,6 +6215,12 @@ private:
     // source range declares `sym` (null when none does -- the symbol then
     // belongs to the method body, whose bindings live in `states_`).
     const ast::LambdaExpr* lambdaOwnerOfDeclaringLambda(sema::Symbol* sym);
+    // Is `sym` a parameter of `lam`, or a local declared inside its source
+    // range? False for a local without a known declaration position.
+    bool lambdaDeclares(const ast::LambdaExpr& lam,
+                        const sema::Symbol& sym) const;
+    static std::optional<std::uint32_t> localDeclOffset(
+        const sema::Symbol& sym);
 
     // fix #8895 (§31.1, v0.359): a COMPOSITE throw operand of a closure body
     // (a conditional expression's arm-meet). Every arm that names a
@@ -7797,6 +7804,9 @@ private:
     // passes nullptr, so builtinOutOwnedArg(nullptr, pos) correctly returns
     // false for every arg — no builtin type is constructed via `new` with an
     // out-owned recipient. // per §28.3, §28.11, §22.4, issue #2429
+    const ast::IdentifierExpr* outOwnedRecipient(
+        const std::vector<ast::CallArgument>& args, std::size_t pos,
+        const CalleeFormals& params, const ast::Expr* callee);
     void markOutOwnedArgsCore(const std::vector<ast::CallArgument>& args,
                               const CalleeFormals& params,
                               const ast::Expr* callee);
@@ -8740,8 +8750,7 @@ private:
     //     gains sources (§9.7 *Member stores*: a member store "adds the
     //     sources of the borrows `e` carries to that set"), so it is never a
     //     tracked record HOLDER.
-    // heldBorrowPreScanLambdaDepth_ counts the enclosing lambda literals of the
-    // node the pre-scan is at. // per §28.2, §9.7
+    // // per §28.2, §9.7
     std::unordered_set<const sema::Symbol*> heldBorrowOpaqueSyms_;
     std::unordered_set<const sema::Symbol*> heldBorrowMemberStoreRoots_;
     // The holders `bindHeldBorrows` tracked as a BOUND METHOD REFERENCE
@@ -8756,7 +8765,6 @@ private:
     // The holders `bindHeldBorrows` tracked as a SPAN over the source's value
     // (#7441) — the diagnostic's wording only. // per §28.2, §28.3.9
     std::unordered_set<const sema::Symbol*> heldBorrowSpanHolders_;
-    int heldBorrowPreScanLambdaDepth_ = 0;
     // Set once any holder is bound in this method (`bindHeldBorrows`): the
     // `catch`-dispatch edge transform runs only for a method that binds one.
     bool anyHeldBorrows_ = false;

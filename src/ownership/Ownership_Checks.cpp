@@ -797,9 +797,7 @@ void MethodOwnership::reportCapturedOwnedConsumeInLiteralArgs(
             *cl, boundFormalTypeRef(ctx_, args, pos, formals),
             [&](const ast::CollectionLiteralExpr&, std::size_t,
                 const ast::IdentifierExpr& id, sema::Symbol*) {
-                if (isCapturedOwnedBinding(id))
-                    reportCapturedOwnedConsume(id.name, id.span.begin,
-                                               "transfer");
+                reportCapturedOwnedUse(id, "transfer");
             });
     }
 }
@@ -817,8 +815,7 @@ void MethodOwnership::reportCapturedOwnedConsumeInLiteralAt(
         *cl, targetTy,
         [&](const ast::CollectionLiteralExpr&, std::size_t,
             const ast::IdentifierExpr& id, sema::Symbol*) {
-            if (isCapturedOwnedBinding(id))
-                reportCapturedOwnedConsume(id.name, id.span.begin, "transfer");
+            reportCapturedOwnedUse(id, "transfer");
         });
 }
 
@@ -7104,21 +7101,51 @@ void MethodOwnership::checkGeneratedDisposeReceiverDisposed(
 // A captured owned binding that is merely READ (a field access, a non-consuming
 // method call) is never a consuming form, so the ordinary borrow-capture case
 // stays accepted.
-bool MethodOwnership::isCapturedOwnedBinding(const ast::Expr& e) {
-    const auto* id = dynamic_cast<const ast::IdentifierExpr*>(&e);
-    if (!id) return false;
-    if (id->name == "this" || id->name == "base") return false;
-    sema::Symbol* sym = ctx_.exprSymbol(*id);
-    if (!sym) return false;
-    // Resolve against the dataflow-tracked method-scope bindings — the SAME
-    // states_ key checkClosureEscapesOnReturn uses. A lambda's own `owned`
-    // parameter and a lambda-body-local owned binding are declared inside the
-    // lambda and are NOT in states_, so they are correctly excluded here (a
-    // closure may consume a value it owns itself). Only an enclosing-method
-    // local / `owned` parameter still in the Owned state matches.
-    auto it = states_.find(sym);
-    if (it == states_.end()) return false;
-    return it->second.state == OwnershipState::Owned;
+//
+// fix #10750 (§28.3 *Captured owned bindings*, v0.365): which binding is OWNED
+// for this rule is a WHOLE-BODY fact, not the binding's state where the closure
+// is formed. "An owned local is, for this rule, one that its declaring body
+// gives an owned value anywhere ... whether before or after the closure is
+// formed. The closure can run at any point after its formation, so the test
+// does not follow the flow." `ownedByDeclaringBody_` records it (the
+// pre-scan); the state test stays for a binding that is Owned here by a route
+// that has no store of its own. The declaring body of a nested closure's
+// capture may itself be a lambda's body, so the question is asked of the frame
+// that declares the binding, whichever it is.
+bool MethodOwnership::isCapturedOwnedSymbol(const sema::Symbol* sym) const {
+    if (!sym || closureScanStack_.empty()) return false;
+    // A closure may consume what it owns itself.
+    if (lambdaDeclares(*closureScanStack_.back(), *sym)) return false;
+    if (const auto* ps = dynamic_cast<const sema::ParameterSymbol*>(sym))
+        return (ps->modifier == "owned" || ps->modifier == "out owned") &&
+               !ownedParamMarkerErased(*ps, ctx_);
+    if (sym == ownedAccessorValue_ || ownedByDeclaringBody_.count(sym) ||
+        isOwningMatchTransferredArmBinding(sym))
+        return true;
+    auto it = states_.find(const_cast<sema::Symbol*>(sym));
+    return it != states_.end() && it->second.state == OwnershipState::Owned;
+}
+
+// A `!` is peeled: §17.8 classifies `x!` exactly as the bare `x`.
+bool MethodOwnership::reportCapturedOwnedUse(const ast::Expr& e,
+                                             const char* verb) {
+    const auto* id =
+        dynamic_cast<const ast::IdentifierExpr*>(lookThroughForceUnwrap(&e));
+    if (!id || id->name == "this" || id->name == "base") return false;
+    const sema::Symbol* sym = ctx_.exprSymbol(*id);
+    if (!isCapturedOwnedSymbol(sym)) return false;
+    reportCapturedOwnedConsume(sym, id->name, id->span.begin, verb);
+    return true;
+}
+
+// fix #10750 (§28.3 *Captured owned bindings*, v0.365): record that the body
+// being pre-scanned stores an owned value in `sym`. Only a local's DECLARING
+// body makes it owned; a closure's store in a captured local does not.
+void MethodOwnership::noteOwnedStoreInBody(const sema::Symbol* sym,
+                                           SourceLocation loc) {
+    if (!dynamic_cast<const sema::LocalSymbol*>(sym)) return;
+    if (preScanLambda_ && !lambdaDeclares(*preScanLambda_, *sym)) return;
+    ownedByDeclaringBody_.try_emplace(sym, loc);
 }
 
 // fix #7920 (§28.3 *Captured owned bindings*, §31.1 *The throw operand*,
@@ -7129,8 +7156,8 @@ bool MethodOwnership::isCapturedOwnedBinding(const ast::Expr& e) {
 // compile error. So `throw c` over a captured owned `c` is a closure-side
 // consume (the thrown instance is disposed by the runtime after the catch arm
 // while the enclosing scope still holds the disposal obligation: a double
-// dispose) and is rejected here; `isCapturedOwnedBinding` limits it to an
-// enclosing-body binding still in the Owned state, so a closure's own local
+// dispose) and is rejected here; `isCapturedOwnedSymbol` limits it to an
+// owned binding of an enclosing body, so a closure's own local
 // and a borrow are untouched. A `!` is peeled (§17.8 classifies `c!` as `c`).
 //
 // fix #8781 (§31.1 *The throw operand*, v0.359): the BORROWED half. §31.1: "The
@@ -7149,28 +7176,19 @@ bool MethodOwnership::isCapturedOwnedBinding(const ast::Expr& e) {
 void MethodOwnership::reportCapturedThrowOperand(const ast::Expr& operand) {
     const ast::Expr* op = lookThroughForceUnwrap(&operand);
     if (!op) return;
-    if (!isCapturedOwnedBinding(*op)) {
-        // A catch-arm binding re-thrown inside the closure is already rejected
-        // with this very text by the closure's try/catch walk (MEASURED on the
-        // base); asking again would report it twice.
-        if (const auto* cid = dynamic_cast<const ast::IdentifierExpr*>(op))
-            if (isCatchBorrow(ctx_.exprSymbol(*cid))) return;
-        // fix #8958 (§28.3 *Captured owned bindings*, §31.1 *The throw
-        // operand*, v0.359): a COMPOSITE operand — a conditional expression's
-        // arms. The bare-identifier classification above never sees an arm, so
-        // `throw (if n > 0 then c else c)` of a captured owned `c` was
-        // admitted. The arms are asked the same question the bare form asks.
-        reportCapturedThrowCompositeOperand(operand);
-        // fix #8873 (§28.3 *Captured owned bindings*, §31.1, v0.359): an OWNED
-        // local of an ENCLOSING LAMBDA captured by this (nested) lambda. It
-        // has no entry in the method frame's `states_`, so the test above
-        // missed it; the owner lambda's own history decides.
-        if (reportEnclosingLambdaOwnedThrow(*op)) return;
-        checkThrowOperandNotBorrowed(operand);
-        return;
-    }
-    const auto* id = dynamic_cast<const ast::IdentifierExpr*>(op);
-    reportCapturedOwnedConsume(id->name, id->span.begin, "throw");
+    if (reportCapturedOwnedUse(*op, "throw")) return;
+    // A catch-arm binding re-thrown inside the closure is already rejected
+    // with this very text by the closure's try/catch walk (MEASURED on the
+    // base); asking again would report it twice.
+    if (const auto* cid = dynamic_cast<const ast::IdentifierExpr*>(op))
+        if (isCatchBorrow(ctx_.exprSymbol(*cid))) return;
+    // fix #8958 (§28.3 *Captured owned bindings*, §31.1 *The throw
+    // operand*, v0.359): a COMPOSITE operand — a conditional expression's
+    // arms. The bare-identifier classification above never sees an arm, so
+    // `throw (if n > 0 then c else c)` of a captured owned `c` was
+    // admitted. The arms are asked the same question the bare form asks.
+    reportCapturedThrowCompositeOperand(operand);
+    checkThrowOperandNotBorrowed(operand);
 }
 
 // fix #8958 (§28.3 *Captured owned bindings*, §31.1 *The throw operand*,
@@ -7192,13 +7210,10 @@ void MethodOwnership::reportCapturedThrowOperand(const ast::Expr& operand) {
 // 3c85905f0: the program compiled (rc=0), printed "caught" and died with a
 // heap-use-after-free (ASan).
 //
-// The arms are classified by the SAME predicates the bare form uses, so the
-// two spellings cannot drift apart: `isCapturedOwnedBinding` (an enclosing
-// BODY binding still in the Owned state — §28.3's captured owned binding) and
-// `reportEnclosingLambdaOwnedThrow` (an owned local / `owned` parameter of an
-// ENCLOSING LAMBDA — #8873 / #8926). A lambda's OWN owned local is neither —
-// it is not in `states_` and its owner is the throwing lambda — so it stays
-// admitted, exactly as the bare form admits it.
+// The arms are classified by the SAME predicate the bare form uses
+// (`reportCapturedOwnedUse`), so the two spellings cannot drift apart. A
+// lambda's OWN owned local is not captured, so it stays admitted, exactly as
+// the bare form admits it.
 //
 // The diagnostic is the DIRECT form's own (`reportCapturedOwnedConsume` with
 // the verb "throw"), so the two spellings draw byte-identical text.
@@ -7239,7 +7254,7 @@ void MethodOwnership::reportCapturedThrowCompositeOperand(
 //
 // The arm is classified exactly as the bare operand is: a `!` is peeled
 // (§17.8 classifies `c!` as `c`), and the binding is asked the captured-owned
-// question by the two predicates the bare form uses. A `move` arm is NOT
+// question by the predicate the bare form uses. A `move` arm is NOT
 // peeled: the marked transfer of a captured owned binding has its own
 // diagnostic ("cannot transfer captured owned binding") and asking the throw
 // question of it as well would report the same program twice.
@@ -7269,191 +7284,11 @@ bool MethodOwnership::reportCapturedThrowArm(const ast::Expr* arm) {
                 return true;
         return false;
     }
-    if (isCapturedOwnedBinding(*core)) {
-        const auto* id = dynamic_cast<const ast::IdentifierExpr*>(core);
-        reportCapturedOwnedConsume(id->name, id->span.begin, "throw");
-        return true;
-    }
-    // fix #8873 / #8926 (§28.3 *Captured owned bindings*, §31.1, v0.359): the
-    // ENCLOSING-LAMBDA half of the same rule, in its composite spelling — an
-    // owned local / `owned` parameter of an enclosing closure's body. The
-    // diagnostic is the same text (the verb is "throw" in both).
-    return reportEnclosingLambdaOwnedThrow(*core);
+    return reportCapturedOwnedUse(*core, "throw");
 }
 
-// fix #8873 (§28.3 *Captured owned bindings*, §31.1 *The throw operand*,
-// v0.359). §28.3: "Inside a closure, a captured owned binding — an owned local
-// or `owned` parameter of the enclosing body — is uniformly in borrow state ...
-// every other owned-consuming use of it are compile errors"; §31.1: "The
-// operand is consumed as an owned value". The "enclosing body" of a nested
-// closure is the enclosing LAMBDA's body, so `throw c` of an owned local of an
-// enclosing lambda, written in a nested lambda, is the #7920 shape. The local
-// is tracked in no frame (`isCapturedOwnedBinding` reads the METHOD frame's
-// `states_`), so it is resolved against `closureScanStack_` (the same owner
-// resolution as `checkLambdaBodyThrowOperandNotBorrowed`, #8859): the binding
-// is CAPTURED iff its owner is not the throwing (innermost) lambda, and it is
-// OWNED iff every binding of it that precedes the throw is an owned
-// production (the same one-sided source-order rule, so an ambiguous history
-// is never rejected).
-//
-// fix #8926 (§28.3 *Captured owned bindings*, §31.1, v0.359): the OWNED
-// PARAMETER of an ENCLOSING lambda. §28.3 names it beside the owned local —
-// "a captured owned binding — an owned local or `owned` parameter of the
-// enclosing body" — and a parameter has no BINDING STATEMENT, so the
-// `lambdaBodyLocalHoldsBorrow` history the local case reads cannot find it;
-// and a lambda's `ParameterSymbol` carries no declaration location (sema
-// records only its name and modifier), so the owner cannot be resolved by
-// declaration offset either. The owner is therefore resolved through
-// `ctx_.lambdaParams` — the route `reportMoveOnlyChoiceMoveInClosure` already
-// uses — and the binding is OWNED iff the parameter's own modifier says so
-// (`owned` / `out owned`), which is the same classification
-// `ownedArgSourceIsBorrow` reads for a parameter.
-//
-// The throwing lambda's OWN `owned` parameter is admitted (the closure owns
-// it and the throw consumes it, exactly as a method's `owned` parameter is),
-// and a NON-`owned` parameter is a borrow — that is the §31.1 operand rule,
-// which `checkThrowOperandNotBorrowed` reports on its own. Returns true when
-// it reported. // per §28.3, §31.1, v0.359
-bool MethodOwnership::reportEnclosingLambdaOwnedThrow(const ast::Expr& op) {
-    if (closureScanStack_.size() < 2) return false;
-    const auto* id = dynamic_cast<const ast::IdentifierExpr*>(&op);
-    if (!id || id->name == "this" || id->name == "base") return false;
-    sema::Symbol* sym = ctx_.exprSymbol(*id);
-    if (!sym || isCatchBorrow(sym)) return false;
-    const ast::LambdaExpr* owner = nullptr;
-    if (auto* ps = dynamic_cast<sema::ParameterSymbol*>(sym)) {
-        owner = lambdaOwnerOfParameter(ps);
-        if (!owner || owner == closureScanStack_.back()) return false;
-        if (ps->modifier != "owned" && ps->modifier != "out owned") return false;
-    } else {
-        auto* ls = dynamic_cast<sema::LocalSymbol*>(sym);
-        if (!ls) return false;
-        owner = lambdaOwnerOfDeclaringLambda(sym);
-        if (!owner || owner == closureScanStack_.back()) return false;
-        if (!lambdaBodyLocalHoldsBorrow(ls, *owner, id->span.begin.offset,
-                                        OwnershipState::Owned))
-            return false;
-    }
-    reportOnce(Severity::Error, id->span.begin,
-               std::string("cannot throw captured owned binding `") +
-                   std::string(id->name) +
-                   "` inside a closure — a captured owned binding is "
-                   "borrow-state throughout the closure (§28.3, v0.184): the "
-                   "closure may not consume, transfer, reassign, or dispose "
-                   "it. The enclosing scope keeps the disposal obligation, so "
-                   "consuming it here disposes the value twice (double-dispose "
-                   "/ use-after-free). Give the closure an `owned` parameter "
-                   "and transfer the value in from outside, or restructure so "
-                   "the closure only borrows it.");
-    return true;
-}
-
-// fix #8926 (§28.3 *Captured owned bindings*, §31.1, v0.359): the lambda that
-// DECLARES a parameter.
-//
-// A lambda's `ParameterSymbol` carries no declaration location (sema records
-// only its name and modifier — src/sema/ExprTypecheck_Exprs.cpp), so the
-// owner cannot be resolved by source range the way a local's owner is. The
-// parameters a lambda declares are read from `ctx_.lambdaParams`, the same
-// route `reportMoveOnlyChoiceMoveInClosure` uses. `closureScanStack_` holds
-// the chain of lambda literals the scan is inside, so at most one of them
-// declares the parameter. Returns null when none does — the parameter then
-// belongs to the METHOD body, which is #7920's own arm. // per §28.3, §31.1,
-// v0.359, #8926
-const ast::LambdaExpr* MethodOwnership::lambdaOwnerOfParameter(
-    sema::ParameterSymbol* ps) {
-    if (!ps) return nullptr;
-    for (auto it = closureScanStack_.rbegin(); it != closureScanStack_.rend();
-         ++it) {
-        const ast::LambdaExpr* cand = *it;
-        if (!cand) continue;
-        const std::vector<sema::Symbol*>* lps = ctx_.lambdaParams(cand);
-        if (!lps) continue;
-        for (sema::Symbol* lp : *lps)
-            if (lp == ps) return cand;
-    }
-    return nullptr;
-}
-
-// fix #8937 (§28.3 *Captured owned bindings*, §28.8.1, v0.359). The
-// MARKED-TRANSFER sibling of `reportEnclosingLambdaOwnedThrow` above (the
-// `throw` operand). §28.3: "Inside a closure, a captured owned binding — an
-// owned local or `owned` parameter of the enclosing body — is uniformly in
-// borrow state: reads borrow (the producers rows above), and assignment to it,
-// a marked transfer from it, an explicit `Dispose()` or discard of it, and
-// every other owned-consuming use of it are compile errors — a closure cannot
-// consume, reassign, or dispose a captured owned binding". The "enclosing
-// body" of a NESTED closure is the enclosing LAMBDA's body, so a marked
-// transfer out of an enclosing lambda's owned local, written in a nested
-// lambda, is the same shape #8873 closed for `throw` — and the METHOD twin
-// (the same transfer where the binding is a local of the METHOD body) is
-// rejected by `reportCapturedOwnedConsume(..., "transfer")`.
-//
-// TWO spellings of the marked transfer reach here, and BOTH have the same
-// method twin with the same diagnostic text:
-//   * `move c` — the `ast::UnaryExpr` arm of `scanCapturedOwnedConsumeExpr`;
-//   * `owned c` — the `ast::MarkedTransferExpr` arm (A.7 MarkedTransfer, the
-//     K3.4 marker as a PrimaryAtom: an if-expression branch or an
-//     expression-`case` arm result).
-// The binding arrives already resolved (`sym`), because the two arms resolve
-// it differently: the `move` arm through `ctx_.exprSymbol(*id)`, the marked
-// arm through `ctx_.exprSymbol(*mt)`.
-//
-// The local is tracked in no frame (`isCapturedOwnedBinding` reads the METHOD
-// frame's `states_`), so the binding's owner is resolved with
-// `lambdaOwnerOfDeclaringLambda` (the ONE owner resolution this file has for
-// a local — the same helper `reportEnclosingLambdaOwnedThrow` reads since
-// #8926): the binding is CAPTURED iff its owner is not the transferring
-// (innermost) lambda, and it is OWNED iff every binding of it that precedes
-// the transfer is an owned production (the same one-sided source-order rule,
-// so an ambiguous history is never rejected). The diagnostic is the METHOD
-// twin's OWN — `reportCapturedOwnedConsume` with the verb "transfer" — so the
-// two arms cannot drift apart in wording. Returns true when it reported.
-//
-// fix #8975 (§28.3 *Captured owned bindings*, v0.359): the `owned` PARAMETER
-// half of the same rule. §28.3 names it beside the owned local — "an owned
-// local or `owned` parameter of the enclosing body" — and the method twin
-// (`move p`, `p` an `owned` parameter of the METHOD) is rejected with this
-// same text. A lambda's parameter has no binding statement (so
-// `lambdaBodyLocalHoldsBorrow` finds no history) and its `ParameterSymbol`
-// carries no declaration location, so the owner is resolved through
-// `lambdaOwnerOfParameter` (`ctx_.lambdaParams`, #8926's route) and the
-// binding is OWNED iff the parameter's own modifier says so, exactly as
-// `reportEnclosingLambdaOwnedThrow` classifies it.
-//
-// per §28.3, §28.8.1, v0.359
-bool MethodOwnership::reportEnclosingLambdaOwnedTransfer(sema::Symbol* sym,
-                                                         std::string_view name,
-                                                         SourceLocation loc) {
-    if (closureScanStack_.size() < 2) return false;
-    if (!sym) return false;
-    if (name == "this" || name == "base") return false;
-    if (isCatchBorrow(sym)) return false;
-    const ast::LambdaExpr* owner = nullptr;
-    if (auto* ps = dynamic_cast<sema::ParameterSymbol*>(sym)) {
-        // fix #8975: an `owned` parameter of an ENCLOSING lambda.
-        owner = lambdaOwnerOfParameter(ps);
-        if (!owner || owner == closureScanStack_.back()) return false;
-        if (ps->modifier != "owned" && ps->modifier != "out owned")
-            return false;
-    } else {
-        auto* ls = dynamic_cast<sema::LocalSymbol*>(sym);
-        if (!ls) return false;
-        owner = lambdaOwnerOfDeclaringLambda(sym);
-        // Not declared by any enclosing lambda (the method-body case: #7920's
-        // own arm, already reported above), or declared by the transferring
-        // lambda itself (its own local: admitted — a closure may consume what
-        // it owns).
-        if (!owner || owner == closureScanStack_.back()) return false;
-        if (!lambdaBodyLocalHoldsBorrow(ls, *owner, loc.offset,
-                                        OwnershipState::Owned))
-            return false;
-    }
-    reportCapturedOwnedConsume(name, loc, "transfer");
-    return true;
-}
-
-void MethodOwnership::reportCapturedOwnedConsume(std::string_view name,
+void MethodOwnership::reportCapturedOwnedConsume(const sema::Symbol* sym,
+                                                 std::string_view name,
                                                  SourceLocation loc,
                                                  const char* verb) {
     report(Severity::Error, loc,
@@ -7466,6 +7301,14 @@ void MethodOwnership::reportCapturedOwnedConsume(std::string_view name,
                "value twice (double-dispose / use-after-free). Give the closure "
                "an `owned` parameter and transfer the value in from outside, or "
                "restructure so the closure only borrows it.");
+    // The store that makes the binding owned may come after the closure; the
+    // rule does not follow the flow, so show where it is. // per §28.3, v0.365
+    auto it = ownedByDeclaringBody_.find(sym);
+    if (it != ownedByDeclaringBody_.end() && it->second.offset > loc.offset)
+        report(Severity::Note, it->second,
+               std::string("`") + std::string(name) +
+                   "` is given an owned value here, which makes it an owned "
+                   "binding in every closure that captures it");
 }
 
 // fix #8987 (§28.3 *Captured owned bindings*, §28.9, §15.3, v0.359). The
@@ -7526,7 +7369,7 @@ bool MethodOwnership::reportEnclosingLambdaMoveOnlyConsume(
     const char* kind = nullptr;
     if (!common::isMoveOnlyValueType(ctx_.exprType(id), ctx_, kind))
         return false;
-    reportCapturedOwnedConsume(id.name, id.span.begin, "transfer");
+    reportCapturedOwnedConsume(sym, id.name, id.span.begin, "transfer");
     return true;
 }
 
@@ -7605,7 +7448,7 @@ void MethodOwnership::reportMoveOnlyChoiceMoveInClosure(const ast::Expr& e) {
     }
     auto verdict = common::classifyChoiceType(ctx_.exprType(*id), ctx_);
     if (!verdict || *verdict != common::ChoiceClassification::Owning) return;
-    reportCapturedOwnedConsume(id->name, id->span.begin, "transfer");
+    reportCapturedOwnedConsume(sym, id->name, id->span.begin, "transfer");
 }
 
 bool MethodOwnership::calleeArgIsOwnedSink(
@@ -7645,9 +7488,9 @@ bool MethodOwnership::calleeArgIsOwnedSink(
     return userOwned || builtinOwnedSinkArg(callee, argIdx);
 }
 
-void MethodOwnership::reportArgConsumeCapturedOwned(const ast::CallArgument& a,
+bool MethodOwnership::reportArgConsumeCapturedOwned(const ast::CallArgument& a,
                                                     bool ownedSinkParam) {
-    if (!a.value || !isCapturedOwnedBinding(*a.value)) return;
+    if (!a.value) return false;
     // fix #9877 (§28.3 *Captured owned bindings*, §22.3 *ref and out argument
     // locations*, §28.3.3 *State match on reassignment*, v0.360): a `ref` /
     // `out` argument NAMING a captured owned binding is a WRITE to it — the
@@ -7661,13 +7504,8 @@ void MethodOwnership::reportArgConsumeCapturedOwned(const ast::CallArgument& a,
     // an ASan heap-use-after-free (the write drops the owned value; the
     // binding's scope end disposes the dictionary's element). The text is the
     // `:=` form's own ("assign to"). // per §28.3, §22.3, v0.360
-    if (a.modifier == "out" || a.modifier == "ref") {
-        const auto* wid =
-            dynamic_cast<const ast::IdentifierExpr*>(a.value.get());
-        if (wid) reportCapturedOwnedConsume(wid->name, wid->span.begin,
-                                            "assign to");
-        return;
-    }
+    if (a.modifier == "out" || a.modifier == "ref")
+        return reportCapturedOwnedUse(*a.value, "assign to");
     // MARKED transfer (`owned r`) OR an UNMARKED bare identifier flowing into an
     // owned (consuming) parameter. A `ref`/`out`/`scoped`/`out owned` modifier is
     // NOT an ownership consume of the passed value, and a bare identifier into a
@@ -7675,11 +7513,8 @@ void MethodOwnership::reportArgConsumeCapturedOwned(const ast::CallArgument& a,
     // closure — both stay accepted.
     // fix #3755 (review follow-up): the condition now lives in
     // `argConsumesBareBinding`, shared with the statement-consume recorder.
-    if (argConsumesBareBinding(a, ownedSinkParam)) {
-        const auto* aid =
-            dynamic_cast<const ast::IdentifierExpr*>(a.value.get());
-        reportCapturedOwnedConsume(aid->name, aid->span.begin, "transfer");
-    }
+    return argConsumesBareBinding(a, ownedSinkParam) &&
+           reportCapturedOwnedUse(*a.value, "transfer");
 }
 
 // fix #3755 (§28.3 *Captured owned bindings* / §27.5 / §28.8.1, v0.286).
@@ -7930,13 +7765,13 @@ void MethodOwnership::scanCapturedOwnedConsumeExpr(const ast::Expr& e,
             // disposes a field, a distinct concern the field rules cover).
             if (const auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(
                     call->callee.get())) {
-                if (ma->member == "Dispose" && ma->target &&
-                    isCapturedOwnedBinding(*ma->target)) {
-                    const auto* rid = dynamic_cast<const ast::IdentifierExpr*>(
-                        ma->target.get());
-                    reportCapturedOwnedConsume(rid->name, rid->span.begin,
-                                               "dispose");
-                }
+                if (ma->member == "Dispose" && ma->target)
+                    reportCapturedOwnedUse(*ma->target, "dispose");
+            } else if (const auto* ncm =
+                           dynamic_cast<const ast::NullCondMemberExpr*>(
+                               call->callee.get())) {
+                if (ncm->member == "Dispose" && ncm->target)
+                    reportCapturedOwnedUse(*ncm->target, "dispose");
             }
         }
         // Transfer of a captured owned binding into a consuming (`owned`)
@@ -7952,16 +7787,16 @@ void MethodOwnership::scanCapturedOwnedConsumeExpr(const ast::Expr& e,
                 const bool ownedSink =
                     calleeArgIsOwnedSink(call->callee.get(), call->args, pos);
                 if (insideLambda) {
-                    reportArgConsumeCapturedOwned(a, ownedSink);
+                    const bool reported =
+                        reportArgConsumeCapturedOwned(a, ownedSink);
                     // fix #7891 (§15.3 *Parameter passing*): a move-only
                     // argument is a by-value MOVE whatever the formal's
                     // marker; `moveOnlyArgIsConsumed` carves `ref` / `out`
                     // and §25.2's `Equals`, as at the top level.
                     // Skipped when the arm above already reported this very
                     // argument (an `owned` formal over an Owned binding).
-                    if (a.value && moveOnlyArgIsConsumed(call->callee.get(), a) &&
-                        !(isCapturedOwnedBinding(*a.value) &&
-                          argConsumesBareBinding(a, ownedSink)))
+                    if (!reported && a.value &&
+                        moveOnlyArgIsConsumed(call->callee.get(), a))
                         reportMoveOnlyChoiceMoveInClosure(*a.value);
                 } else if (stmtHasLambda_ && a.value &&
                            argConsumesBareBinding(a, ownedSink)) {
@@ -8066,10 +7901,8 @@ void MethodOwnership::scanCapturedOwnedConsumeExpr(const ast::Expr& e,
                 const bool ownedSink =
                     calleeArgIsOwnedSink(nc->callee.get(), nc->args, pos);
                 if (insideLambda) {
-                    reportArgConsumeCapturedOwned(a, ownedSink);
-                    if (a.value && moveOnlyArgIsConsumed(nc->callee.get(), a) &&
-                        !(isCapturedOwnedBinding(*a.value) &&
-                          argConsumesBareBinding(a, ownedSink)))
+                    if (!reportArgConsumeCapturedOwned(a, ownedSink) &&
+                        a.value && moveOnlyArgIsConsumed(nc->callee.get(), a))
                         reportMoveOnlyChoiceMoveInClosure(*a.value);  // #7891
                 } else if (stmtHasLambda_ && a.value &&
                            argConsumesBareBinding(a, ownedSink)) {
@@ -8130,12 +7963,11 @@ void MethodOwnership::scanCapturedOwnedConsumeExpr(const ast::Expr& e,
                 const bool ownedSink =
                     ctorParams.valid() && boundPos < ctorParams.size() &&
                     ctorParams.modifier(boundPos) == "owned";
-                reportArgConsumeCapturedOwned(a, ownedSink);
+                const bool reported =
+                    reportArgConsumeCapturedOwned(a, ownedSink);
                 // fix #7891 (§15.3 *Parameter passing*): the constructor
                 // twin of the call arm's move-only argument check.
-                if (a.value && moveOnlyArgIsConsumed(nullptr, a) &&
-                    !(isCapturedOwnedBinding(*a.value) &&
-                      argConsumesBareBinding(a, ownedSink)))
+                if (!reported && a.value && moveOnlyArgIsConsumed(nullptr, a))
                     reportMoveOnlyChoiceMoveInClosure(*a.value);
                 ++pos;
             }
@@ -8166,29 +7998,8 @@ void MethodOwnership::scanCapturedOwnedConsumeExpr(const ast::Expr& e,
     }
     if (const auto* un = dynamic_cast<const ast::UnaryExpr*>(&e)) {
         // Marked transfer via `move r`.
-        if (insideLambda && un->op == "move" && un->operand) {
-            if (isCapturedOwnedBinding(*un->operand)) {
-                const auto* oid =
-                    dynamic_cast<const ast::IdentifierExpr*>(un->operand.get());
-                reportCapturedOwnedConsume(oid->name, oid->span.begin,
-                                           "transfer");
-            } else {
-                // fix #8937 (§28.3 *Captured owned bindings*, §28.8.1,
-                // v0.359): the MARKED-TRANSFER sibling of the `throw` form
-                // #8873 closed (`reportEnclosingLambdaOwnedThrow`). The
-                // predicate above resolves the binding against the METHOD
-                // frame's `states_`, so it cannot see an owned local of an
-                // ENCLOSING LAMBDA — and §28.3's "enclosing body" of a
-                // nested closure IS the enclosing lambda's body. Same
-                // resolution, same one-sided owned-history rule, same
-                // diagnostic as the method twin.
-                const auto* mid =
-                    dynamic_cast<const ast::IdentifierExpr*>(un->operand.get());
-                if (mid)
-                    reportEnclosingLambdaOwnedTransfer(
-                        ctx_.exprSymbol(*mid), mid->name, mid->span.begin);
-            }
-        }
+        if (insideLambda && un->op == "move" && un->operand)
+            reportCapturedOwnedUse(*un->operand, "transfer");
         // fix #3755 (review follow-up): `move p` ANYWHERE in this statement
         // (an argument, an initializer, a return operand) consumes `p`, so a
         // lambda literal of the same statement may not capture it.
@@ -8203,36 +8014,10 @@ void MethodOwnership::scanCapturedOwnedConsumeExpr(const ast::Expr& e,
     // exactly as `Sink(owned r)` / `move r` / `r.Dispose()` are.
     if (const auto* mt = dynamic_cast<const ast::MarkedTransferExpr*>(&e)) {
         if (insideLambda) {
-            // Resolve by the sema symbol first (deterministic under
-            // shadowing — the F4 discipline); the name-scan is the
-            // error-recovery fallback.
-            bool consumedCaptured = false;
-            if (sema::Symbol* resolved = ctx_.exprSymbol(*mt)) {
-                auto it = states_.find(resolved);
-                consumedCaptured = it != states_.end() &&
-                                   it->second.state == OwnershipState::Owned;
-            } else {
-                for (auto& [s, lo] : states_) {
-                    if (s->name == mt->name &&
-                        lo.state == OwnershipState::Owned) {
-                        consumedCaptured = true;
-                        break;
-                    }
-                }
-            }
-            if (consumedCaptured) {
-                reportCapturedOwnedConsume(mt->name, mt->span.begin,
+            const sema::Symbol* sym = ctx_.exprSymbol(*mt);
+            if (isCapturedOwnedSymbol(sym))
+                reportCapturedOwnedConsume(sym, mt->name, mt->span.begin,
                                            "transfer");
-            } else {
-                // fix #8937 (§28.3 *Captured owned bindings*, §28.8.1,
-                // v0.359): the `owned c` SPELLING of the same marked transfer,
-                // with the same method twin and the same diagnostic. The
-                // frame test above reads the METHOD frame's `states_`, so an
-                // owned local of an ENCLOSING LAMBDA is invisible to it.
-                reportEnclosingLambdaOwnedTransfer(ctx_.exprSymbol(*mt),
-                                                   mt->name,
-                                                   mt->span.begin);
-            }
         } else if (stmtHasLambda_) {
             // fix #3755 (review follow-up): the marked transfer `owned r` in
             // an ordinary (non-closure) position of this statement is a
@@ -8353,7 +8138,10 @@ void MethodOwnership::scanCapturedOwnedConsumeStmt(const ast::Stmt& s,
     if (const auto* ld = dynamic_cast<const ast::LocalDecl*>(&s)) {
         // fix #7891 (§15.3 *Local-to-local assignment*): `var y := o;` /
         // `using var y := o;` over a captured owning-choice `o` MOVES it.
-        if (insideLambda && ld->initializer)
+        // `var y := owned o;` is the marked transfer (§28.3).
+        if (insideLambda && ld->initializer &&
+            !(ld->initializerHasOwnedMarker &&
+              reportCapturedOwnedUse(*ld->initializer, "transfer")))
             reportMoveOnlyChoiceMoveInClosure(*ld->initializer);
         if (insideLambda && ld->initializer)  // fix #9724
             if (const sema::LocalSymbol* ls = findLocalSymbol(*ld))
@@ -8383,11 +8171,8 @@ void MethodOwnership::scanCapturedOwnedConsumeStmt(const ast::Stmt& s,
         // Reassignment / compound assignment of a captured owned binding: §28.3
         // "assignment to it … [is a] compile error." (A plain `:=` rebind would
         // drop the still-owned value while the enclosing scope disposes it.)
-        if (insideLambda && as->target && isCapturedOwnedBinding(*as->target)) {
-            const auto* tid =
-                dynamic_cast<const ast::IdentifierExpr*>(as->target.get());
-            reportCapturedOwnedConsume(tid->name, tid->span.begin, "assign to");
-        }
+        if (insideLambda && as->target)
+            reportCapturedOwnedUse(*as->target, "assign to");
         // fix #9196 (§28.3 K3.1 + *Captured owned bindings*, §28.11, v0.359):
         // a store of a captured owned binding into an OWNING-COLLECTION slot
         // (`_items[key] := item;`) is the consume table's K3.1 row ("store
@@ -8402,29 +8187,18 @@ void MethodOwnership::scanCapturedOwnedConsumeStmt(const ast::Stmt& s,
         // scope kept a binding the closure had moved out (a kill no
         // body-local liveness can see): a read after the store segfaulted.
         // The diagnostic is the marked transfer's own, so every consuming
-        // spelling reads alike. Both a captured owned LOCAL and a captured
-        // `owned` PARAMETER are `isCapturedOwnedBinding`; an owned binding of
-        // an ENCLOSING LAMBDA (a nested closure) is
-        // `reportEnclosingLambdaOwnedTransfer`'s, and a lambda's OWN `owned`
-        // parameter / local is neither, so it stays admitted.
+        // spelling reads alike (`y := owned o;` among them). A lambda's OWN
+        // `owned` parameter / local is not captured, so it stays admitted.
         // per §28.3 K3.1, §28.3 *Captured owned bindings*, §28.11
-        if (insideLambda && as->op == ":=" && as->target && as->value &&
-            (indexerSetterTakesOwned(*as->target) ||
+        const bool reported =
+            insideLambda && as->op == ":=" && as->target && as->value &&
+            (as->valueHasOwnedMarker || indexerSetterTakesOwned(*as->target) ||
              propertySetterTakesOwned(*as->target) ||
-             targetIsOwningInlineArraySlot(*as->target))) {
-            if (const auto* vid =
-                    dynamic_cast<const ast::IdentifierExpr*>(as->value.get())) {
-                if (isCapturedOwnedBinding(*vid))
-                    reportCapturedOwnedConsume(vid->name, vid->span.begin,
-                                               "transfer");
-                else
-                    reportEnclosingLambdaOwnedTransfer(
-                        ctx_.exprSymbol(*vid), vid->name, vid->span.begin);
-            }
-        }
+             targetIsOwningInlineArraySlot(*as->target)) &&
+            reportCapturedOwnedUse(*as->value, "transfer");
         // fix #7891 (§15.3): `y := o;` / `h.F := o;` moves a captured
         // owning-choice `o` out of the enclosing scope.
-        if (insideLambda && as->value)
+        if (insideLambda && as->value && !reported)
             reportMoveOnlyChoiceMoveInClosure(*as->value);
         // fix #9724: `xs := [p]` — the literal's target type is the target's.
         if (insideLambda && as->op == ":=" && as->target && as->value)
@@ -8436,11 +8210,8 @@ void MethodOwnership::scanCapturedOwnedConsumeStmt(const ast::Stmt& s,
     }
     if (const auto* ds = dynamic_cast<const ast::DiscardStmt*>(&s)) {
         // Announced discard of a captured owned binding: `_ := r` disposes it.
-        if (insideLambda && ds->value && isCapturedOwnedBinding(*ds->value)) {
-            const auto* vid =
-                dynamic_cast<const ast::IdentifierExpr*>(ds->value.get());
-            reportCapturedOwnedConsume(vid->name, vid->span.begin, "discard");
-        }
+        if (insideLambda && ds->value)
+            reportCapturedOwnedUse(*ds->value, "discard");
         if (ds->value) scanCapturedOwnedConsumeExpr(*ds->value, insideLambda);
         return;
     }
@@ -17722,22 +17493,32 @@ void MethodOwnership::checkLambdaBodyThrowOperandNotBorrowed(
 const ast::LambdaExpr* MethodOwnership::lambdaOwnerOfDeclaringLambda(
     sema::Symbol* sym) {
     if (!sym) return nullptr;
-    std::uint32_t declOff = sym->declLoc.offset;
-    bool declKnown = sym->declLoc.line != 0;
-    if (!declKnown && sym->decl) {
-        declOff = sym->decl->span.begin.offset;
-        declKnown = sym->decl->span.begin.line != 0;
-    }
-    if (!declKnown) return nullptr;
     for (auto it = closureScanStack_.rbegin(); it != closureScanStack_.rend();
-         ++it) {
-        const ast::LambdaExpr* cand = *it;
-        if (!cand) continue;
-        const std::uint32_t candLo = cand->span.begin.offset;
-        const std::uint32_t candHi = cand->span.end.offset;
-        if (declOff >= candLo && declOff < candHi) return cand;
-    }
+         ++it)
+        if (*it && lambdaDeclares(**it, *sym)) return *it;
     return nullptr;
+}
+
+std::optional<std::uint32_t> MethodOwnership::localDeclOffset(
+    const sema::Symbol& sym) {
+    if (sym.declLoc.line != 0) return sym.declLoc.offset;
+    if (sym.decl && sym.decl->span.begin.line != 0)
+        return sym.decl->span.begin.offset;
+    return std::nullopt;
+}
+
+bool MethodOwnership::lambdaDeclares(const ast::LambdaExpr& lam,
+                                     const sema::Symbol& sym) const {
+    // A lambda's `ParameterSymbol` carries no declaration location (sema
+    // records only its name and modifier), so the parameters a lambda declares
+    // are read from `ctx_.lambdaParams`. // per §28.3, v0.359, #8926
+    if (dynamic_cast<const sema::ParameterSymbol*>(&sym)) {
+        const std::vector<sema::Symbol*>* params = ctx_.lambdaParams(&lam);
+        return params && std::find(params->begin(), params->end(), &sym) !=
+                             params->end();
+    }
+    const std::optional<std::uint32_t> off = localDeclOffset(sym);
+    return off && *off >= lam.span.begin.offset && *off < lam.span.end.offset;
 }
 
 // fix #8895 (§31.1 *The throw operand*, v0.359): a COMPOSITE operand of a
@@ -17885,8 +17666,7 @@ void MethodOwnership::collectLambdaBodyBorrowArms(
 // report a borrow it should not). // per §31.1, §28.3, v0.359, #8802, #8859
 bool MethodOwnership::lambdaBodyLocalHoldsBorrow(sema::LocalSymbol* ls,
                                                   const ast::LambdaExpr& lam,
-                                                  std::uint32_t atOffset,
-                                                  OwnershipState want) {
+                                                  std::uint32_t atOffset) {
     bool sawBinding = false;
     bool everyBindingBorrow = true;
     auto consider = [&](const ast::Expr* bound, std::uint32_t off) {
@@ -17894,7 +17674,7 @@ bool MethodOwnership::lambdaBodyLocalHoldsBorrow(sema::LocalSymbol* ls,
         // A binding that comes after the throw is not live at the throw.
         if (off >= atOffset) return;
         sawBinding = true;
-        if (producerState(*bound) != want)
+        if (producerState(*bound) != OwnershipState::Borrowed)
             everyBindingBorrow = false;
     };
     for (const auto& top : lam.stmts) {
@@ -25583,6 +25363,89 @@ void MethodOwnership::markOutOwnedArgs(
     markOutOwnedArgsCore(args, params, /*callee=*/nullptr);
 }
 
+// §28.3 / §28.11 / §22.4 (issue #860): the local that the argument at `pos`
+// names as an `out owned` RECIPIENT — the location the callee stores an owned
+// value in — or null when the argument is not one.
+const ast::IdentifierExpr* MethodOwnership::outOwnedRecipient(
+        const std::vector<ast::CallArgument>& args, std::size_t pos,
+        const CalleeFormals& params, const ast::Expr* callee) {
+    const auto* id =
+        dynamic_cast<const ast::IdentifierExpr*>(args[pos].value.get());
+    if (!id) return nullptr;
+    // The argument is an out-owned transfer when the formal is genuinely
+    // `out owned`. We do NOT trust the call-site modifier alone: a user
+    // may write a modifier on a plain `out` (borrow-form) builtin and sema
+    // does not always reject it, so keying off the modifier alone would
+    // over-fire on a value-typed `out`
+    // (e.g. `Stack<int>.TryPop(out var item)`, no disposal obligation).
+    // fix #3779: the BOUND formal. §22.5 makes an `out` ARGUMENT
+    // positional-only, so the two indices coincide for the `out` argument
+    // itself — but only while every argument before it is positional too;
+    // in an already-diagnosed positional-after-named ordering
+    // `boundParamIndex` still counts correctly, and reading the source
+    // index does not.
+    if (boundModifier(args, pos, params) != "out owned" &&
+        !builtinOutOwnedArg(callee, pos))
+        return nullptr;
+    // §28.1 (v0.196, #1860): the out-owned RECIPIENT's marker is
+    // ERASED at a value/runtime-managed substitution — the recipient
+    // is a plain value with NO disposal obligation, so it must not be
+    // classified Owned (a spurious §28.3 auto-drop warning + a bogus
+    // scope-end dispose otherwise; the codegen segfault half is gated
+    // in ensureOutVarSlots). Key off the recipient local's
+    // SUBSTITUTED type KIND, mirroring the E1 gate on the owned return
+    // + owned-param seeding: a still-generic bare-T recipient resolves
+    // to a Named with no declaration and is NOT erased (leak-safe), so
+    // the abstract definition-side boundary keeps its obligation and
+    // only the concrete-substitution boundary erases. // per §28.1
+    // v0.196 #1860 (#1817 E1)
+    const sema::TypeRef* recipTy = nullptr;
+    if (sema::Symbol* rs = ctx_.exprSymbol(*id))
+        if (auto* ls = dynamic_cast<sema::LocalSymbol*>(rs))
+            recipTy = ls->declType;
+    if (!recipTy) recipTy = ctx_.exprType(*id);
+    // fix #8118 (§28.1 / §8.1, v0.355): the erasure asked BELOW is
+    // §28.1 clause 3's SUBSTITUTION question, and it is asked at
+    // the RECIPIENT's SUBSTITUTED type. A CONCRETELY declared
+    // `out owned x: Object?` formal is NOT a substitution: §28.1
+    // admits the marker on `Object` ("`Object` is such a class
+    // type (§8.1)"), so the transfer carries the ORDINARY
+    // obligation and the recipient must be classified Owned (and
+    // discharged exactly once).
+    //
+    // The discriminator is the FORMAL's DECLARED type — the
+    // SYNTACTIC node, which for a bare-type-parameter formal
+    // resolves to a Named with a NULL declaration (never the
+    // Primitive arm) and for a concrete `Object` / `Object?` formal
+    // resolves to the Primitive arm. So this bypass can only ever
+    // match the CONCRETE declaration: a `T = Object` instantiation
+    // keeps the erasure exactly as it was (#1857's pinned E1/E2
+    // reconciliation — the class/interface substitution question
+    // the #7921 owner ruling does not decide).
+    //
+    // MEASURED without this: `method Fill(out owned x: Object?)`
+    // writing `x := new Res();` leaked the 16-byte instance —
+    // ASan: "Direct leak of 16 byte(s) in 1 object(s) allocated
+    // from ... bz$M.App$Fill" — because the recipient was never
+    // classified Owned, so no scope-end discharge was armed for
+    // it (the compiler did not even emit the §28.3 auto-drop
+    // warning for the recipient). WITH the split the recipient is
+    // Owned: the §28.3 auto-drop warning appears and the
+    // instance is disposed exactly once (no leak under
+    // `--sanitize=address`).
+    const std::size_t fj = boundFormalIndex(args, pos, params);
+    const ast::Type* fdt =
+        fj < params.size() ? params.declType(fj) : nullptr;
+    const sema::TypeRef* frt =
+        fdt ? ctx_.resolvedType(*fdt) : nullptr;
+    const bool concreteObjectFormal =
+        frt && frt->kind == sema::TypeRef::Kind::Primitive &&
+        frt->primitive == sema::PrimitiveType::Object;
+    if (!concreteObjectFormal && isValueSubstitutionErased(recipTy))
+        return nullptr;
+    return id;
+}
+
 // §28.3 / §28.11 / §22.4 (issue #860, #2429): shared core. See the header.
 void MethodOwnership::markOutOwnedArgsCore(
         const std::vector<ast::CallArgument>& args,
@@ -25590,206 +25453,131 @@ void MethodOwnership::markOutOwnedArgsCore(
         const ast::Expr* callee) {
     std::size_t pos = 0;
     for (const auto& a : args) {
-        if (!a.value) { ++pos; continue; }
-        // The argument is an out-owned transfer when the formal is genuinely
-        // `out owned`. We do NOT trust the call-site modifier alone: a user
-        // may write a modifier on a plain `out` (borrow-form) builtin and sema
-        // does not always reject it, so keying off the modifier alone would
-        // over-fire on a value-typed `out`
-        // (e.g. `Stack<int>.TryPop(out var item)`, no disposal obligation).
-        // fix #3779: the BOUND formal. §22.5 makes an `out` ARGUMENT
-        // positional-only, so the two indices coincide for the `out` argument
-        // itself — but only while every argument before it is positional too;
-        // in an already-diagnosed positional-after-named ordering
-        // `boundParamIndex` still counts correctly, and reading the source
-        // index does not.
-        const bool userOutOwned =
-            boundModifier(args, pos, params) == "out owned";
-        const bool builtinOutOwned = builtinOutOwnedArg(callee, pos);
-        if (userOutOwned || builtinOutOwned) {
-            if (auto* id =
-                    dynamic_cast<const ast::IdentifierExpr*>(a.value.get())) {
-                // §28.1 (v0.196, #1860): the out-owned RECIPIENT's marker is
-                // ERASED at a value/runtime-managed substitution — the recipient
-                // is a plain value with NO disposal obligation, so it must not be
-                // classified Owned (a spurious §28.3 auto-drop warning + a bogus
-                // scope-end dispose otherwise; the codegen segfault half is gated
-                // in ensureOutVarSlots). Key off the recipient local's
-                // SUBSTITUTED type KIND, mirroring the E1 gate on the owned return
-                // + owned-param seeding: a still-generic bare-T recipient resolves
-                // to a Named with no declaration and is NOT erased (leak-safe), so
-                // the abstract definition-side boundary keeps its obligation and
-                // only the concrete-substitution boundary erases. // per §28.1
-                // v0.196 #1860 (#1817 E1)
-                const sema::TypeRef* recipTy = nullptr;
-                if (sema::Symbol* rs = ctx_.exprSymbol(*id))
-                    if (auto* ls = dynamic_cast<sema::LocalSymbol*>(rs))
-                        recipTy = ls->declType;
-                if (!recipTy) recipTy = ctx_.exprType(*id);
-                // fix #8118 (§28.1 / §8.1, v0.355): the erasure asked BELOW is
-                // §28.1 clause 3's SUBSTITUTION question, and it is asked at
-                // the RECIPIENT's SUBSTITUTED type. A CONCRETELY declared
-                // `out owned x: Object?` formal is NOT a substitution: §28.1
-                // admits the marker on `Object` ("`Object` is such a class
-                // type (§8.1)"), so the transfer carries the ORDINARY
-                // obligation and the recipient must be classified Owned (and
-                // discharged exactly once).
-                //
-                // The discriminator is the FORMAL's DECLARED type — the
-                // SYNTACTIC node, which for a bare-type-parameter formal
-                // resolves to a Named with a NULL declaration (never the
-                // Primitive arm) and for a concrete `Object` / `Object?` formal
-                // resolves to the Primitive arm. So this bypass can only ever
-                // match the CONCRETE declaration: a `T = Object` instantiation
-                // keeps the erasure exactly as it was (#1857's pinned E1/E2
-                // reconciliation — the class/interface substitution question
-                // the #7921 owner ruling does not decide).
-                //
-                // MEASURED without this: `method Fill(out owned x: Object?)`
-                // writing `x := new Res();` leaked the 16-byte instance —
-                // ASan: "Direct leak of 16 byte(s) in 1 object(s) allocated
-                // from ... bz$M.App$Fill" — because the recipient was never
-                // classified Owned, so no scope-end discharge was armed for
-                // it (the compiler did not even emit the §28.3 auto-drop
-                // warning for the recipient). WITH the split the recipient is
-                // Owned: the §28.3 auto-drop warning appears and the
-                // instance is disposed exactly once (no leak under
-                // `--sanitize=address`).
-                const std::size_t fj = boundFormalIndex(args, pos, params);
-                const ast::Type* fdt =
-                    fj < params.size() ? params.declType(fj) : nullptr;
-                const sema::TypeRef* frt =
-                    fdt ? ctx_.resolvedType(*fdt) : nullptr;
-                const bool concreteObjectFormal =
-                    frt && frt->kind == sema::TypeRef::Kind::Primitive &&
-                    frt->primitive == sema::PrimitiveType::Object;
-                if (!concreteObjectFormal &&
-                    isValueSubstitutionErased(recipTy)) { ++pos; continue; }
-                // §22.4 / v0.160 (#1305): `out owned var x` declares a FRESH
-                // local inline.  The LocalSymbol was registered in
-                // currentScope_ by ExprTypecheck_Exprs.cpp, but the ownership
-                // dataflow has not yet seen any LocalDecl for it, so it is not
-                // in `states_`.  Add it here with Owned state and record it in
-                // `everOwnedPlainLocals_` so the end-of-method discharge check
-                // catches it even if its enclosing block exits before the method
-                // return. per §22.4, §28.3
-                //
-                // #2436: this seed is UNCONDITIONAL — every visit re-establishes
-                // Owned, mirroring handleLocalDecl's unconditional
-                // `states_[lsym] = lo;` (Ownership.cpp ~line 4360) and
-                // seedOwnedIterVar's per-iteration reseed of a for-loop's owned
-                // iteration variable (Ownership.cpp ~line 2288). The prior
-                // "only if states_ lacks an entry" guard was correct for a
-                // straight-line call site but false-rejected the idiomatic
-                // pattern of declaring-and-fully-discharging this SAME inline
-                // recipient on every loop iteration: `states_` is reset from
-                // computeEntry() at the start of every block visit, and O3b's
-                // loop back-edge / zero-trip-skip merge is a UNION-KEY meet
-                // (joinInto's unionKeys branch) that carries a symbol present on
-                // only one incoming edge through VERBATIM — so a recipient
-                // symbol discharged (Disposed) at the end of iteration N is
-                // carried, unchanged, into the entry state of the block that
-                // re-declares it for iteration N+1 (the declaring call sits
-                // inside the loop body, or — for the while-condition
-                // `TryPop(out owned var item)` idiom, §28.3/#892 — inside the
-                // loop-header block itself, both revisited every iteration via
-                // the back edge). The stale "not absent" guard then read that
-                // carried-forward Disposed/MovedFrom state as "already seeded"
-                // and skipped the reseed, so iteration N+1 inherited iteration
-                // N's terminal state instead of a fresh Owned value — reported
-                // as "already moved out" (ctor form) or "used after dispose"
-                // (method-call form), even though the call mints a genuinely
-                // NEW value every time control reaches it — exactly like an
-                // ordinary `var w := new Widget();` inside a loop body, which
-                // handleLocalDecl already resets unconditionally on every
-                // visit. Removing the guard makes the two forms consistent: the
-                // inline `out owned var` recipient is a fresh binding at its
-                // declaring call site, on every iteration, no different from a
-                // ordinary LocalDecl. per §22.4, §28.3, #2436
-                //
-                // fix #3842 (§22.3 / §22.4 / §28.3, v0.289): `out owned var`
-                // is RETIRED (proposal 0122 L2). The sole inline owned form is
-                // now `out var x`, which adopts the classification the callee's
-                // declaration announces — owned at an `out owned` formal. The
-                // old `out owned var x` is no longer accepted.
-                //
-                // v0.289 adoption clause: at an `out owned` formal, `out var x`
-                // produces exactly the owned local `out owned var x` produced —
-                // same Owned state, same must-use warning, same scope-end
-                // auto-drop. The `out owned var` branch below is replaced by the
-                // `out var` adoption arm.
-                if (a.modifier == "out owned var") {
-                    // The RETIRED spelling (v0.289 L2 deleted it; `out var` is
-                    // the sole inline owned form). The retirement branch that
-                    // used to sit here was emptied on the premise that "the
-                    // sema layer has already reported an error" — but it does
-                    // NOT: `out owned var x` still typechecks here (MEASURED —
-                    // `bezelc -c` exits 0), because the rejection half of
-                    // #3842 never landed. Emptying the seed therefore left an
-                    // ACCEPTED program with no Owned state, so codegen's
-                    // inline-owned arm (LlvmBackend_Calls2.cpp) saw
-                    // autoDropAtScopeEnd == false and registered only the
-                    // exception-edge `unwindOnly` backstop — the normal path
-                    // disposed nothing and the produced object leaked. Restore
-                    // the pre-retirement seed verbatim: while the spelling is
-                    // still accepted it must behave exactly as it did, and
-                    // retiring it (a sema rejection, which flips every
-                    // `out owned var` accept row) is the retirement's own
-                    // remaining work, not a leak fix.
-                    // per §22.4, §28.3, §28.11
-                    if (sema::Symbol* sym = ctx_.exprSymbol(*id)) {
-                        LocalOwnership lo;
-                        lo.state = OwnershipState::Owned;
-                        lo.obligationOrigin = id;
-                        states_[sym] = lo;
-                        everOwnedPlainLocals_.insert(sym);
-                    }
-                } else if (a.modifier == "out var") {
-                    // v0.289 adoption: `out var x` at an `out owned` formal
-                    // produces an owned local "under the standard owned-local
-                    // discharge rules, the must-use warning included" (§22.4,
-                    // v0.289 L2). Seed Owned; that seed is what arms the
-                    // end-of-method gate (Ownership.cpp, the IdentifierExpr
-                    // arm), which sets `ls->autoDropAtScopeEnd` and emits the
-                    // §28.3 must-use warning — the flag codegen's
-                    // `ensureOutVarSlots` reads to register the scope-end
-                    // disposal. DO NOT read the absence of an
-                    // `everOwnedPlainLocals_` insert here as "nothing warns and
-                    // nothing disposes": that set feeds the SEPARATE nested-scope
-                    // sweep only. An earlier revision of this comment claimed the
-                    // inline local was "silently auto-dropped at scope end"
-                    // because of that absence, and it was the mask over a real
-                    // leak — the `out owned var` spelling this arm replaced took
-                    // codegen's INLINE-OWNED arm (which registers a disposal),
-                    // while `out var` took the ordinary out-var arm, which
-                    // registered none until fix #3842 taught it the `out owned`
-                    // formal. Measured on the issue repro: 16 bytes leaked per
-                    // call, destructor never ran.  // per §28.3, §22.4
-                    if (sema::Symbol* sym = ctx_.exprSymbol(*id)) {
-                        LocalOwnership lo;
-                        lo.state = OwnershipState::Owned;
-                        lo.obligationOrigin = id;
-                        states_[sym] = lo;
-                    }
-                } else {
-                    // Pre-declared local (plain `out x`) or `out using var x`
-                    // (implicitly discharged — markOwnedByName's
-                    // implicitDischarge guard skips it safely): mark Owned.
-                    markOwnedByName(id->name, id->span.begin, id);
-                    // §28.3 / §28.11 (#1466): record the pre-declared recipient
-                    // symbol so the end-of-scope check gives it an AUTO-DROP
-                    // (null-guarded scope-end reclaim, a no-op when null) rather
-                    // than the hard §28.3 discharge error — a Try* recipient is
-                    // null on the false path, so demanding an explicit discharge
-                    // there would over-reject the idiomatic empty/false pattern.
-                    // Excludes the implicitly-discharged `out using var` form
-                    // (markOwnedByName skipped it, so it never reaches the check
-                    // as Owned). Populated during the dataflow (idempotent set
-                    // insert; fixpoint-safe).
-                    if (a.modifier != "out using var")
-                        if (sema::Symbol* rsym = ctx_.exprSymbol(*id))
-                            preDeclaredOutOwnedRecipients_.insert(rsym);
+        if (const auto* id = outOwnedRecipient(args, pos, params, callee)) {
+            // §22.4 / v0.160 (#1305): `out owned var x` declares a FRESH
+            // local inline.  The LocalSymbol was registered in
+            // currentScope_ by ExprTypecheck_Exprs.cpp, but the ownership
+            // dataflow has not yet seen any LocalDecl for it, so it is not
+            // in `states_`.  Add it here with Owned state and record it in
+            // `everOwnedPlainLocals_` so the end-of-method discharge check
+            // catches it even if its enclosing block exits before the method
+            // return. per §22.4, §28.3
+            //
+            // #2436: this seed is UNCONDITIONAL — every visit re-establishes
+            // Owned, mirroring handleLocalDecl's unconditional
+            // `states_[lsym] = lo;` (Ownership.cpp ~line 4360) and
+            // seedOwnedIterVar's per-iteration reseed of a for-loop's owned
+            // iteration variable (Ownership.cpp ~line 2288). The prior
+            // "only if states_ lacks an entry" guard was correct for a
+            // straight-line call site but false-rejected the idiomatic
+            // pattern of declaring-and-fully-discharging this SAME inline
+            // recipient on every loop iteration: `states_` is reset from
+            // computeEntry() at the start of every block visit, and O3b's
+            // loop back-edge / zero-trip-skip merge is a UNION-KEY meet
+            // (joinInto's unionKeys branch) that carries a symbol present on
+            // only one incoming edge through VERBATIM — so a recipient
+            // symbol discharged (Disposed) at the end of iteration N is
+            // carried, unchanged, into the entry state of the block that
+            // re-declares it for iteration N+1 (the declaring call sits
+            // inside the loop body, or — for the while-condition
+            // `TryPop(out owned var item)` idiom, §28.3/#892 — inside the
+            // loop-header block itself, both revisited every iteration via
+            // the back edge). The stale "not absent" guard then read that
+            // carried-forward Disposed/MovedFrom state as "already seeded"
+            // and skipped the reseed, so iteration N+1 inherited iteration
+            // N's terminal state instead of a fresh Owned value — reported
+            // as "already moved out" (ctor form) or "used after dispose"
+            // (method-call form), even though the call mints a genuinely
+            // NEW value every time control reaches it — exactly like an
+            // ordinary `var w := new Widget();` inside a loop body, which
+            // handleLocalDecl already resets unconditionally on every
+            // visit. Removing the guard makes the two forms consistent: the
+            // inline `out owned var` recipient is a fresh binding at its
+            // declaring call site, on every iteration, no different from a
+            // ordinary LocalDecl. per §22.4, §28.3, #2436
+            //
+            // fix #3842 (§22.3 / §22.4 / §28.3, v0.289): `out owned var`
+            // is RETIRED (proposal 0122 L2). The sole inline owned form is
+            // now `out var x`, which adopts the classification the callee's
+            // declaration announces — owned at an `out owned` formal. The
+            // old `out owned var x` is no longer accepted.
+            //
+            // v0.289 adoption clause: at an `out owned` formal, `out var x`
+            // produces exactly the owned local `out owned var x` produced —
+            // same Owned state, same must-use warning, same scope-end
+            // auto-drop. The `out owned var` branch below is replaced by the
+            // `out var` adoption arm.
+            if (a.modifier == "out owned var") {
+                // The RETIRED spelling (v0.289 L2 deleted it; `out var` is
+                // the sole inline owned form). The retirement branch that
+                // used to sit here was emptied on the premise that "the
+                // sema layer has already reported an error" — but it does
+                // NOT: `out owned var x` still typechecks here (MEASURED —
+                // `bezelc -c` exits 0), because the rejection half of
+                // #3842 never landed. Emptying the seed therefore left an
+                // ACCEPTED program with no Owned state, so codegen's
+                // inline-owned arm (LlvmBackend_Calls2.cpp) saw
+                // autoDropAtScopeEnd == false and registered only the
+                // exception-edge `unwindOnly` backstop — the normal path
+                // disposed nothing and the produced object leaked. Restore
+                // the pre-retirement seed verbatim: while the spelling is
+                // still accepted it must behave exactly as it did, and
+                // retiring it (a sema rejection, which flips every
+                // `out owned var` accept row) is the retirement's own
+                // remaining work, not a leak fix.
+                // per §22.4, §28.3, §28.11
+                if (sema::Symbol* sym = ctx_.exprSymbol(*id)) {
+                    LocalOwnership lo;
+                    lo.state = OwnershipState::Owned;
+                    lo.obligationOrigin = id;
+                    states_[sym] = lo;
+                    everOwnedPlainLocals_.insert(sym);
                 }
+            } else if (a.modifier == "out var") {
+                // v0.289 adoption: `out var x` at an `out owned` formal
+                // produces an owned local "under the standard owned-local
+                // discharge rules, the must-use warning included" (§22.4,
+                // v0.289 L2). Seed Owned; that seed is what arms the
+                // end-of-method gate (Ownership.cpp, the IdentifierExpr
+                // arm), which sets `ls->autoDropAtScopeEnd` and emits the
+                // §28.3 must-use warning — the flag codegen's
+                // `ensureOutVarSlots` reads to register the scope-end
+                // disposal. DO NOT read the absence of an
+                // `everOwnedPlainLocals_` insert here as "nothing warns and
+                // nothing disposes": that set feeds the SEPARATE nested-scope
+                // sweep only. An earlier revision of this comment claimed the
+                // inline local was "silently auto-dropped at scope end"
+                // because of that absence, and it was the mask over a real
+                // leak — the `out owned var` spelling this arm replaced took
+                // codegen's INLINE-OWNED arm (which registers a disposal),
+                // while `out var` took the ordinary out-var arm, which
+                // registered none until fix #3842 taught it the `out owned`
+                // formal. Measured on the issue repro: 16 bytes leaked per
+                // call, destructor never ran.  // per §28.3, §22.4
+                if (sema::Symbol* sym = ctx_.exprSymbol(*id)) {
+                    LocalOwnership lo;
+                    lo.state = OwnershipState::Owned;
+                    lo.obligationOrigin = id;
+                    states_[sym] = lo;
+                }
+            } else {
+                // Pre-declared local (plain `out x`) or `out using var x`
+                // (implicitly discharged — markOwnedByName's
+                // implicitDischarge guard skips it safely): mark Owned.
+                markOwnedByName(id->name, id->span.begin, id);
+                // §28.3 / §28.11 (#1466): record the pre-declared recipient
+                // symbol so the end-of-scope check gives it an AUTO-DROP
+                // (null-guarded scope-end reclaim, a no-op when null) rather
+                // than the hard §28.3 discharge error — a Try* recipient is
+                // null on the false path, so demanding an explicit discharge
+                // there would over-reject the idiomatic empty/false pattern.
+                // Excludes the implicitly-discharged `out using var` form
+                // (markOwnedByName skipped it, so it never reaches the check
+                // as Owned). Populated during the dataflow (idempotent set
+                // insert; fixpoint-safe).
+                if (a.modifier != "out using var")
+                    if (sema::Symbol* rsym = ctx_.exprSymbol(*id))
+                        preDeclaredOutOwnedRecipients_.insert(rsym);
             }
         }
         ++pos;
@@ -35754,6 +35542,13 @@ void MethodOwnership::scopedPreScanStmt(const ast::Stmt& s) {
                 deferredGeneratedDisposeRefDecl_[ld] = ma;
             }
             scopedPreScanExpr(*ld->initializer);
+            // §28.3 *Captured owned bindings* (v0.365): see
+            // `ownedByDeclaringBody_`.
+            if (const sema::LocalSymbol* ls = findLocalSymbol(*ld))
+                if (ld->initializerHasOwnedMarker ||
+                    storeGivesOwnedValue(*ld->initializer, ls->declType,
+                                         preScanLambda_))
+                    noteOwnedStoreInBody(ls, ld->span.begin);
         }
         return;
     }
@@ -35794,10 +35589,11 @@ void MethodOwnership::scopedPreScanStmt(const ast::Stmt& s) {
                 dynamic_cast<const ast::IdentifierExpr*>(as->target.get())) {
             if (sema::Symbol* tsym = ctx_.exprSymbol(*tid)) {
                 scopedAssignedSyms_.insert(tsym);
+                if (assignmentGivesOwnedValue(*as, preScanLambda_))
+                    noteOwnedStoreInBody(tsym, as->span.begin);  // per §28.3
                 // §28.2 holder rule (#7435): a store made inside a lambda body
                 // is not at a program point of this body's dataflow.
-                if (heldBorrowPreScanLambdaDepth_ > 0)
-                    heldBorrowOpaqueSyms_.insert(tsym);
+                if (preScanLambda_) heldBorrowOpaqueSyms_.insert(tsym);
                 // #7406: every rebind of a local, with the root of an
                 // alias-producing right-hand side (`b := a`, `a!`, `a.F`,
                 // `a[i]`), for the pin loop's untracked-rebind fallback —
@@ -35893,6 +35689,9 @@ void MethodOwnership::scopedPreScanStmt(const ast::Stmt& s) {
     if (auto* fs = dynamic_cast<const ast::ForStmt*>(&s)) {
         // The iteration variable's LocalSymbol anchors on the ForStmt node.
         scopedDeclOrder_[fs] = scopedDeclCounter_++;
+        if (iterableIsOwningEnumerable(*fs))
+            noteOwnedStoreInBody(findForLoopVarSymbol(*fs),
+                                 fs->span.begin);  // per §28.3, §29.2
         if (fs->iterable) scopedPreScanExpr(*fs->iterable);
         if (fs->withExpr) scopedPreScanExpr(*fs->withExpr);
         // §28.14 v0.273 bound 2(b): same as WhileStmt above — push the
@@ -36275,6 +36074,9 @@ void MethodOwnership::scopedPreScanExpr(const ast::Expr& e) {
         for (std::size_t i = 0; i < args->size(); ++i) {
             const auto& a = (*args)[i];
             if (!a.value) continue;
+            if (const auto* rid = outOwnedRecipient(*args, i, f, callee))
+                noteOwnedStoreInBody(ctx_.exprSymbol(*rid),
+                                     rid->span.begin);  // per §28.3, §22.4
             const std::size_t bp = boundFormalIndex(*args, i, f);
             const bool recordComp = i < recordComps.size() && recordComps[i];
             if (bp < f.size() || recordComp) {
@@ -36509,13 +36311,10 @@ void MethodOwnership::scopedPreScanExpr(const ast::Expr& e) {
         // Walk lambda bodies too: a Spawn call inside a lambda still needs
         // admission, and lambda-internal locals need declaration indices so
         // an inner `using var` scope can be a bounding object.
-        // §28.2 holder rule (#7435): assignments found below are inside a
-        // lambda body — see heldBorrowOpaqueSyms_.
-        struct HeldBorrowLambdaDepth {
-            int& d;
-            explicit HeldBorrowLambdaDepth(int& depth) : d(depth) { ++d; }
-            ~HeldBorrowLambdaDepth() { --d; }
-        } heldBorrowLambdaDepth(heldBorrowPreScanLambdaDepth_);
+        // Stores found below are inside this lambda's body: see
+        // heldBorrowOpaqueSyms_ (§28.2, #7435) and ownedByDeclaringBody_ (§28.3).
+        const ast::LambdaExpr* const enclosing = preScanLambda_;
+        preScanLambda_ = lam;
         if (lam->exprBody) scopedPreScanExpr(*lam->exprBody);
         stampUsingPinScopeEnds(lam->stmts, usingPinScopeEnd_,
                                &usingPinBlockSpans_);  // #7406
@@ -36530,6 +36329,7 @@ void MethodOwnership::scopedPreScanExpr(const ast::Expr& e) {
         }
         for (const auto& bs : lam->stmts)
             if (bs) scopedPreScanStmt(*bs);
+        preScanLambda_ = enclosing;
         return;
     }
     if (auto* cx = dynamic_cast<const ast::CaseExpr*>(&e)) {

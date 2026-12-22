@@ -34,13 +34,15 @@
 // wrote stays for an env that outlives the discharge). The env destructor
 // never empties the cell: the scope may still read the local (control 5).
 //
-// ORACLE. `runAotChecked` (AddressSanitizer over the generated module and
-// LeakSanitizer at exit), 200 iterations, every iteration throws. Every row
-// asserts the exit code, the exact stdout (the destructor count and the
-// accumulated count) and that neither an AddressSanitizer report, the
-// runtime's §28.9 over-release check, nor a leak was seen. Rows 1-4 are RED
-// on r30-c1 and GREEN with the fix; rows 5 and 6 are the suite's two
-// controls, each clean on r30-c1 and RED under a named wrong fix.
+// v0.365 (#10750, §28.3 *Captured owned bindings*): a local that its declaring
+// body gives an owned value anywhere may not be assigned inside a closure,
+// whatever the order, so the programs of rows 1-4 and 6 are now REJECTED and
+// each row asserts that diagnostic.
+//
+// ORACLE of row 5. `runAotChecked` (AddressSanitizer over the generated module
+// and LeakSanitizer at exit), 200 iterations: the exit code, the exact stdout,
+// and neither an AddressSanitizer report, the runtime's §28.9 over-release
+// check, nor a leak. It is clean on r30-c1 and RED under a named wrong fix.
 
 #include <iostream>
 #include <string>
@@ -96,11 +98,17 @@ void expectClean(const JitResult& r, const std::string& out) {
     assertNoLeak(r);
 }
 
+// The body makes `o` owned after the closure that writes it is formed: a compile
+// error (§28.3, v0.365).
+void expectClosureWriteRejected(const JitResult& r) {
+    BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+        r, "cannot assign to captured owned binding `o` inside a closure"));
+}
+
 // The captured local starts with `init`, a lambda that WRITES `written` into
-// it is formed (and called when `callClosure`), the local then ADOPTS
-// `new Foo(k)`, and the throw leaves the scope before the trailing
-// `o := null;` — so only §28.3's exception-path discharge can dispose the
-// instance: 200 destructor calls for 200 iterations.
+// it is formed (and called when `callClosure`), and the local then ADOPTS
+// `new Foo(k)`.
 JitResult runClosureWrittenCellAdoptedUnwind(const std::string& init,
                                              const std::string& written,
                                              bool callClosure) {
@@ -151,35 +159,33 @@ JitResult runClosureWrittenCellAdoptedUnwind(const std::string& init,
 // 1. the closure writes a §8.6 box (`4`) into a box-initialized local, and is
 //    called before the adopting store.
 BEZEL_TEST(object_local_closure_written_cell_adopted_unwind_10265,
-           closure_written_box_cell_adopted_instance_disposed_on_unwind) {
-    expectClean(runClosureWrittenCellAdoptedUnwind("3", "4", true),
-                "200\n200\n");
+           closure_written_box_before_adopting_store_is_rejected_spec_28_3) {
+    expectClosureWriteRejected(
+        runClosureWrittenCellAdoptedUnwind("3", "4", true));
 }
 
 // 2. the closure writes a `string`.
 BEZEL_TEST(object_local_closure_written_cell_adopted_unwind_10265,
-           closure_written_string_cell_adopted_instance_disposed_on_unwind) {
-    expectClean(runClosureWrittenCellAdoptedUnwind("\"s\"", "\"t\"", true),
-                "200\n200\n");
+           closure_written_string_before_adopting_store_is_rejected_spec_28_3) {
+    expectClosureWriteRejected(
+        runClosureWrittenCellAdoptedUnwind("\"s\"", "\"t\"", true));
 }
 
 // 3. the closure writes a record (`new Sq(k + 1)`, a §8.6 box).
 BEZEL_TEST(object_local_closure_written_cell_adopted_unwind_10265,
-           closure_written_record_cell_adopted_instance_disposed_on_unwind) {
-    expectClean(
-        runClosureWrittenCellAdoptedUnwind("new Sq(k)", "new Sq(k + 1)", true),
-        "200\n200\n");
+           closure_written_record_before_adopting_store_is_rejected_spec_28_3) {
+    expectClosureWriteRejected(
+        runClosureWrittenCellAdoptedUnwind("new Sq(k)", "new Sq(k + 1)", true));
 }
 
-// 4. the writing closure is formed but never called: the cell still holds the
-//    initializer's box when the local adopts.
+// 4. the writing closure is formed but never called.
 BEZEL_TEST(object_local_closure_written_cell_adopted_unwind_10265,
-           uncalled_closure_writing_box_cell_adopted_instance_disposed_on_unwind) {
-    expectClean(runClosureWrittenCellAdoptedUnwind("3", "4", false),
-                "200\n200\n");
+           uncalled_closure_writing_box_before_adopting_store_is_rejected_spec_28_3) {
+    expectClosureWriteRejected(
+        runClosureWrittenCellAdoptedUnwind("3", "4", false));
 }
 
-// CONTROLS (base-clean; each is RED under a plausible wrong fix, named).
+// CONTROL (base-clean, RED under the wrong fix it names).
 //
 // 5. The writing closure DIES while the local is still live (`f := lambda()
 //    => do end;`), then the scope reads the local. §27.5: the closure wrote
@@ -228,28 +234,10 @@ BEZEL_TEST(object_local_closure_written_cell_adopted_unwind_10265,
 }
 
 // 6. The closure writes a box AFTER the adopting store, then dies, then the
-//    scope throws (the z6/z7 probes of this lane, with the freed block made
-//    observable). The §28.3 unwind discharge of the captured local must not
-//    touch what the closure wrote: the env destructor already released that
-//    box (#672), so the cell names a FREED block. Four `Bar`s allocated after
-//    the closure died take that block over, so a discharge that reads the
-//    cell finds a live `Bar` there and disposes it under its owner, which
-//    disposes it again: SIGSEGV (MEASURED, 5 of 5 runs, with this fix's
-//    parts 1 and 2 but neither the round-1 cell emptying nor the
-//    `adoptShadow` guard - rev-c-10265's `bezelc-no3a`). Clean on r30-c1
-//    (the local was excluded from the discharge) and with the fix (the cell
-//    no longer holds the scope's last store, so the discharge skips it).
-//
-//    `runAot`, not `runAotChecked`, ON PURPOSE: AddressSanitizer quarantines
-//    the freed block, so it is never reused, and the discharge's reads of it
-//    happen inside the uninstrumented runtime (`bz_obj_is_string`), so ASan
-//    reports nothing either way; only an allocator that reuses the block
-//    turns the hidden read into a crash (valgrind on the same build: 800
-//    "Invalid read ... free'd by bz_box_release ... by bz$lam$0$envdtor").
-//    The adopted `Foo` the closure overwrote still leaks (#10750, declared in
-//    scripts/gate/sanitizer_leak_exempt.txt for the forced-ASan leg).
+//    scope throws: the closure's store would displace the adopted `Foo` with no
+//    owner left to dispose it.
 BEZEL_TEST(object_local_closure_written_cell_adopted_unwind_10265,
-           control_closure_writes_after_adopt_then_dies_discharge_skips_its_box_spec_28_3) {
+           closure_writes_after_adopting_store_is_rejected_spec_28_3) {
     const JitResult r = runAot(std::string(
         "module P10265;\nimport System;\n"
         "public class Foo\n"
@@ -304,7 +292,5 @@ BEZEL_TEST(object_local_closure_written_cell_adopted_unwind_10265,
         "    Console.WriteLine(n);\n"
         "    return 0;\n"
         "  end Main;\nend Program;\n"));
-    BEZEL_EXPECT_TRUE(r.ran);
-    BEZEL_EXPECT_EQ(r.exitCode, 0);
-    BEZEL_EXPECT_EQ(r.stdoutText, std::string("800\n200\n"));
+    expectClosureWriteRejected(r);
 }

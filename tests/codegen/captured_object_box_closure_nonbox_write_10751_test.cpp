@@ -130,17 +130,19 @@ BEZEL_TEST(captured_object_box_closure_nonbox_write_10751,
 }
 
 // 2. The issue's second spelling: the scope's next store is a CLASS INSTANCE
-// rather than a box. The displaced value is still the closure's string, so
-// the store must not release it as a box — and the instance the store adopts
-// is disposed exactly once (§28.3, §28.7).
+// rather than a box. Since v0.365 (#10750, §28.3 *Captured owned bindings*)
+// that store makes `o` an owned binding, so the closure may not assign it.
 BEZEL_TEST(captured_object_box_closure_nonbox_write_10751,
-           closure_writes_string_then_scope_stores_a_class_instance_spec_27_5_8_6_28_3) {
-    expectNoLeak(runWork(
+           closure_write_then_scope_stores_a_class_instance_is_rejected_spec_28_3) {
+    const JitResult r = runWork(
         "  public static method Work(k: int): int\n"
         "    var o: Object? := 1;\n"
         "    var f := lambda() => do o := \"t\"; end;\n"
         "    f();\n"
         "    o := new Foo(k);\n"
         "    return 1;\n"
-        "  end Work;\n"), "200\n200\n");
+        "  end Work;\n");
+    BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+        r, "cannot assign to captured owned binding `o` inside a closure"));
 }
