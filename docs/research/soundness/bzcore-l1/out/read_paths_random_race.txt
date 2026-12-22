@@ -9,7 +9,7 @@
              e.g. big e / fbrw c e / fmove b e / pick c e / send b / use c
      8313  freeze: reported transfer, may race
              e.g. newx f / mix / mix / peek a / send f / use a
-    27943  freeze: reported transfer, never races
+    27939  freeze: reported transfer, never races
              e.g. par c / newx e / send e / call c
       979  full: accepted, every run FAULTs
              e.g. mix / newx d / peek e / fst d / send d / use e
@@ -23,7 +23,7 @@
              e.g. big e / fbrw c e / fmove b e / pick c e / send b / use c
      8313  full: reported transfer, may race
              e.g. newx f / mix / mix / peek a / send f / use a
-    27844  full: reported transfer, never races
+    27840  full: reported transfer, never races
              e.g. par c / newx e / send e / call c
    600000  programs
    201092  today: accepted

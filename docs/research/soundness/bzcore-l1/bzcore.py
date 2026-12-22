@@ -101,7 +101,8 @@ HOOKS = dict(
 )
 
 TYPES_R = 'R'; TYPES_Q = 'Q'; TYPES_S = 'S'
-FIELD = {TYPES_S: TYPES_R, TYPES_R: TYPES_Q}      # each class's one owned field: S.g is an R, R.f a Q
+TYPES_N = 'N'; PATH_LIMIT = 8
+FIELD = {TYPES_S: TYPES_R, TYPES_R: TYPES_Q, TYPES_N: TYPES_N}      # each class's one owned field: S.g is an R, R.f a Q
 
 # ----------------------------------------------------------------------------- syntax
 # A program is a list of statements; a statement is a tuple:
@@ -125,8 +126,10 @@ FIELD = {TYPES_S: TYPES_R, TYPES_R: TYPES_Q}      # each class's one owned field
 #   ('peek',y)    var y := k.Peek();  a borrow of the field of some object unseen code has kept
 #   ('newx',x)    var x := new R(k);  a constructor that lets k keep the new object
 #   ('mix',)      k.Mix();            may exchange the fields of two such objects
+# With feature `list`:
+#   ('list',x)    var x := new N();   a node N whose owned field is another N, as long a list as is walked
 # With feature `deep`: ('big',x)  var x := new S(new R(new Q()));  the field statements then apply at both levels
-DECL_KINDS = ('newx', 'peek', 'big', 'ret', 'par', 'gbrw', 'take', 'new', 'decl', 'using', 'brw', 'move', 'usingm', 'usingb', 'fbrw', 'fmove', 'tbrw')
+DECL_KINDS = ('list', 'newx', 'peek', 'big', 'ret', 'par', 'gbrw', 'take', 'new', 'decl', 'using', 'brw', 'move', 'usingm', 'usingb', 'fbrw', 'fmove', 'tbrw')
 PIN_KINDS = ('using', 'usingm', 'usingb')
 
 def show(prog, ind=''):
@@ -276,9 +279,13 @@ def entries(x, G):
     """What `x` denotes: an owned local is a root, and a borrow has the sources it has."""
     return G[x][4] if is_brw(x, G) else frozenset({(x, (), False, True)})
 
+def cut(root, path, inside, sure):
+    """A path longer than the limit is somewhere inside its first PATH_LIMIT fields."""
+    return (root, path, inside, sure) if len(path) <= PATH_LIMIT else (root, path[:PATH_LIMIT], True, False)
+
 def field(x, G):
     """The places `x.f` may name: `.f` under each exact source, and `x.f` itself where a source is not exact."""
-    return {(x, ('f',), False, True) if e[2] or e == DEAD else (e[0], e[1] + ('f',), False, e[3]) for e in entries(x, G)}
+    return {(x, ('f',), False, True) if e[2] or e == DEAD else cut(e[0], e[1] + ('f',), False, e[3]) for e in entries(x, G)}
 
 def set_entries(b, es, G):
     st = G[b]; G[b] = st[:4] + (frozenset(es),)
@@ -304,10 +311,11 @@ def inherit(y, x, G):
 
 def under(e, place): return e[0] == place[0] and e[1][:len(place[1])] == place[1]
 
-def displace(places, G, dead):
+def displace(places, G, dead, holder=None):
     """The value at one of `places` was disposed (dead) or otherwise left it unseen: borrows read through it lose their path."""
     sure = len(places) == 1
     for b in borrows(G):
+        if b == holder: continue                        # a write to `x.f` does not touch `x`
         es = set()
         for e in G[b][4]:
             hit = [p for p in places if under(e, p) and (p[1] or e[1] or b != p[0])]
@@ -319,11 +327,12 @@ def end_owned(x, G):
     """The implicit or explicit disposal of what the owned local `x` holds."""
     if on(): displace({(x, (), False, True)}, G, True)
 
-def taken(c, places, G):
-    """`c` takes the value at one of `places`. Called once `c` is declared and before the place is refilled."""
+def taken(c, places, G, holder=None):
+    """`c` takes the value at one of `places`, a field of `holder`, which the taken value neither is nor owns. Called once `c` is declared and before the place is refilled."""
     sure = len(places) == 1
     if any(not is_own(p[0], G) or p[0] in G['__exp'] for p in places): G['__exp'] |= {c}
     for b in borrows(G):
+        if b == holder: continue
         es = set(); stale = b in G['__stale']; may = any((b, p[0]) in G['__may'] for p in places)
         for e in G[b][4]:
             hit = [p for p in places if under(e, p)]
@@ -341,9 +350,10 @@ def taken(c, places, G):
             G['__may'] |= {(b, c)}; es = {e if e == DEAD else e[:3] + (False,) for e in es}
         set_entries(b, es, G)
 
-def stored(places, y, G):
-    """The owned local `y` was stored at one of `places`: what was read through `y` is read through them now."""
-    displace(places, G, True)
+def stored(x, y, G):
+    """The owned local `y` was stored in `x.f`: what was read through `y` is read through `x.f` now."""
+    places = field(x, G); displace(places, G, True, x)
+    around = {e for e in entries(x, G) if e[2]}; near = {c for b, c in G['__may'] if b == x and c != y}
     pairs = {b for b, c in G['__may'] if c == y}; G['__stale'] |= pairs
     for p in places:
         if is_own(p[0], G):
@@ -352,7 +362,7 @@ def stored(places, y, G):
     for b in borrows(G):
         es = set()
         for e in G[b][4]:
-            if e[0] == y: es |= {(p[0], p[1] + e[1], e[2], e[3] and len(places) == 1 and p[3]) for p in places}
+            if e[0] == y: es |= {cut(p[0], p[1] + e[1], e[2], e[3] and len(places) == 1 and p[3]) for p in places} | around; G['__may'] |= {(b, c) for c in near}
             else: es.add(e)
         set_entries(b, es, G)
     forget(y, G)
@@ -377,6 +387,7 @@ def within(b, c, ctx):
     t = ctx.types.get(c)
     while t:
         if t == ctx.types.get(b): return True
+        if t == FIELD.get(t): return False
         t = FIELD.get(t)
     return False
 
@@ -484,6 +495,8 @@ def check_body(prog, path, G, live_out, exc_live, ctx, pre_declared=(), depth=0)
         k = s[0]
         if k == 'new':                                  # K1.5: a fresh production is owned
             forget(s[1], G); G[s[1]] = ('own', frozenset({site})); ctx.types[s[1]] = TYPES_R; declared.append(s[1]); ctx.depth[s[1]] = depth
+        elif k == 'list':
+            forget(s[1], G); G[s[1]] = ('own', frozenset({site})); ctx.types[s[1]] = TYPES_N; declared.append(s[1]); ctx.depth[s[1]] = depth
         elif k == 'newx':
             forget(s[1], G); G[s[1]] = ('own', frozenset({site})); ctx.types[s[1]] = TYPES_R; declared.append(s[1]); ctx.depth[s[1]] = depth
             if on(): unseen([s[1]], G)
@@ -628,7 +641,7 @@ def check_body(prog, path, G, live_out, exc_live, ctx, pre_declared=(), depth=0)
             read_check(x, G, site, ctx)
             ids = consume_check(y, G, site, ctx, live, True, kept=True)
             if on():
-                stored(field(x, G), y, G)
+                stored(x, y, G)
             G[y] = ('moved',)
         elif k == 'fbrw':                               # K1.5 / K9.1: a storage read lends; its source is the holder
             y, x = s[1], s[2]
@@ -644,7 +657,7 @@ def check_body(prog, path, G, live_out, exc_live, ctx, pre_declared=(), depth=0)
             if frozen(ids_of(G[x]), G, live):           # a live borrow of the holder may alias the displaced value (§28.8.1: runtime-checked)
                 ctx.taint.add(site)
             forget(y, G); G[y] = ('own', frozenset({site}))
-            if on(): taken(y, field(x, G), G)           # the taker becomes the source of what was read through the place
+            if on(): taken(y, field(x, G), G, x)           # the taker becomes the source of what was read through the place
             ctx.types[y] = FIELD[ctx.types[x]]; declared.append(y); ctx.depth[y] = depth
         elif k in ('tuse', 'tsend'):                    # K8.1: an unbound temporary dies at the boundary / transfers (K3.3)
             pass
@@ -791,9 +804,20 @@ class Run:
 
     # --- heap
     def alloc(self, cls):
-        slot = self.alloc(FIELD[cls]) if cls in FIELD else None     # `new R(new Q())`: the argument first
+        slot = self.alloc(FIELD[cls]) if cls in FIELD and cls != TYPES_N else None     # `new R(new Q())`: the argument first
         self.n += 1; self.heap[self.n] = ['live', slot, cls]; self.events.append(('new', self.n))
         return self.n
+
+    def cyclic(self, loc):
+        """Whether the object at `loc` owns itself. The guarantees assume it does not (Appendix C.3)."""
+        n = self.heap[loc][1]
+        while n is not None and n != loc: n = self.heap[n][1]
+        return n == loc
+
+    def exchange(self, x, y):
+        """An unseen body exchanges two owned fields, unless an object would then own itself."""
+        h = self.heap; h[x][1], h[y][1] = h[y][1], h[x][1]
+        if self.cyclic(x) or self.cyclic(y): h[x][1], h[y][1] = h[y][1], h[x][1]
 
     def dispose(self, loc, where):
         """DISPOSE(l): first call sets the flag, emits disp(l) and cascades into the owned slot
@@ -893,7 +917,14 @@ class Run:
         if k in ('call', 'gbrw', 'take', 'ret', 'swap', 'pick'):
             for v in s[1:] if k in ('call', 'swap', 'pick') else s[2:]:
                 if env[v][0] not in self.kept: self.kept.append(env[v][0])
-        if k in ('new', 'using'):
+        for v in s[1:]:                                 # the next node is there when it is first looked at
+            loc = env[v][0] if type(v) is str and v in env else None
+            if loc is not None and heap[loc][2] == TYPES_N and heap[loc][1] is None and heap[loc][0] in ('live', 'disposed'):
+                heap[loc][1] = self.alloc(TYPES_N)
+                if heap[loc][0] == 'disposed': self.dispose(heap[loc][1], 'cascade')
+        if k == 'list':
+            env[s[1]] = (self.alloc(TYPES_N), 'own'); declared.append(s[1])
+        elif k in ('new', 'using'):
             env[s[1]] = (self.alloc(TYPES_R), 'own'); declared.append(s[1])
         elif k == 'par':
             rs = [l for l in self.caller if heap[l][2] == TYPES_R]
@@ -919,7 +950,7 @@ class Run:
                 env[s[1]] = (loc, 'brw'); declared.append(s[1])
             elif len(ls) > 1:
                 pairs = [(x, y) for i, x in enumerate(ls) for y in ls[i + 1:]]; c = self.choose(1 + len(pairs))
-                if c: x, y = pairs[c - 1]; heap[x][1], heap[y][1] = heap[y][1], heap[x][1]
+                if c: self.exchange(*pairs[c - 1])
         elif k == 'big':
             env[s[1]] = (self.alloc(TYPES_S), 'own'); declared.append(s[1])
         elif k == 'ret':
@@ -927,7 +958,7 @@ class Run:
             env[s[1]] = (([loc] + mine)[self.choose(1 + len(mine)) if mine else 0], 'brw'); declared.append(s[1])
         elif k == 'swap':
             l1 = self.read(s[1]); l2 = self.read(s[2])
-            if self.choose(2): heap[l1][1], heap[l2][1] = heap[l2][1], heap[l1][1]
+            if self.choose(2): self.exchange(l1, l2)
         elif k == 'gbrw':
             loc = self.read(s[2]); env[s[1]] = (heap[loc][1], 'brw'); declared.append(s[1])
         elif k == 'take':
@@ -988,6 +1019,10 @@ class Run:
             heap[loc][1] = new
         elif k == 'fstm':
             loc = self.read(s[1]); yl = self.binding(s[2])
+            n = loc                                     # a store that makes an object own itself is outside the guarantees
+            while n is not None and heap[yl][2] == TYPES_N:
+                if n == yl: raise Halt('CYCLE', s[2])
+                n = next((k for k, h in heap.items() if h[1] == n), None)
             self.dispose(heap[loc][1], 'slot-overwrite'); heap[loc][1] = yl
             env[s[2]] = (yl, 'moved')
         elif k == 'fbrw':
@@ -1133,6 +1168,7 @@ def decl_type(decl, s):
     if k in ('new', 'newx', 'decl', 'using', 'par'): return TYPES_R
     if k in ('brw', 'move', 'usingm', 'usingb'): return decl[s[2]]
     if k == 'big': return TYPES_S
+    if k == 'list': return TYPES_N
     if k == 'peek': return TYPES_Q
     if k == 'ret': return decl[s[2]]
     if k in ('fbrw', 'fmove', 'gbrw', 'take'): return FIELD[decl[s[2]]]
@@ -1149,6 +1185,7 @@ def atoms(vs, decl, feats, last, allow_decl=True):
             if 'pins' in feats: yield ('using', x)
             if 'params' in feats: yield ('par', x)
             if 'deep' in feats: yield ('big', x)
+            if 'list' in feats: yield ('list', x)
             if 'kept' in feats: yield ('peek', x); yield ('newx', x)
             if 'temps' in feats: yield ('tbrw', x)
             for y in vs:

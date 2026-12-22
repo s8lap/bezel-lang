@@ -65,7 +65,7 @@ def random_programs(nv, ln, feats, count, race):
         used.clear(); prog = body(rnd.randint(4, ln), {}, 0)
         if race:                                        # end by sending an owned value and using a borrow
             top = [(x[0], x[1]) for x in prog if x[0] in B.DECL_KINDS]
-            own = [x for k, x in top if k in ('new', 'newx', 'big', 'fmove', 'take', 'move')]
+            own = [x for k, x in top if k in ('new', 'newx', 'big', 'list', 'fmove', 'take', 'move')]
             brw = [x for k, x in top if k in ('fbrw', 'gbrw', 'brw', 'peek', 'ret')]
             if own and brw: prog += [('send', rnd.choice(own)), ('use', rnd.choice(brw))]
         yield prog
@@ -127,6 +127,9 @@ SHAPES = [   # program, then the outcome today / freeze / full: ok, reject, or a
     ('new a / new d / fbrw b a / fmove c a / fstm d c / use b', 'ok', 'ok', 'ok'),
     ('new a / new d / fbrw b a / fmove c a / fstm d c / send d / use b', 'RACE', 'reject', 'reject'),
     ('new a / new d / fbrw b a / fmove c a / fstm d c / fmove e d / send e / use b', 'RACE', 'reject', 'reject'),
+    ('new x / new a / ret h a / fbrw b x / fmove c x / fstm h c / send a / use b', 'RACE', 'reject', 'reject'),
+    ('new x / new a / new d / swap a d / ret h d / fbrw b x / fmove c x / fstm h c / send a / use b', 'ok', 'ok*', 'ok*'),
+    ('list a / fbrw h a / fbrw b h / fmove n h / fstm h n / use b', 'ok', 'ok', 'ok'),
     ('par p / par q / fbrw b p / fst p / use b', 'FAULT', 'FAULT', 'reject'),
     ('new a / fbrw b a / brw d b / fst a / use d', 'FAULT', 'FAULT', 'reject'),
     ('new a / fbrw b a / if [disp a] [fst a] / use b', 'FAULT', 'FAULT', 'FAULT'),
@@ -144,7 +147,14 @@ def parse(text):
         out.append((k, *[[tuple(b)] if b else [] for b in bodies]))
     return out
 
+WALK = ('while', [('fbrw', 't', 'h'), ('asgb', 'h', 't')])
 LOOPS = [
+    ('walk a list, cut it there, send the rest', [('list', 'a'), ('brw', 'h', 'a'), WALK, ('fmove', 'x', 'h'), ('send', 'x'), ('use', 'h')], 'ok', 'ok', 'ok'),
+    ('the same, using the first removed node after', [('list', 'a'), ('brw', 'h', 'a'), WALK, ('fbrw', 'b', 'h'), ('fmove', 'x', 'h'), ('send', 'x'), ('use', 'b')], 'RACE', 'reject', 'reject'),
+    ('the same, using a copy of the walking borrow', [('list', 'a'), ('brw', 'h', 'a'), WALK, ('brw', 'k', 'h'), ('fmove', 'x', 'h'), ('send', 'x'), ('use', 'k')], 'ok', 'reject', 'reject'),
+    ('walk a list and send every other node',
+     [('list', 'a'), ('brw', 'h', 'a'), ('while', [('fmove', 'x', 'h'), ('fmove', 'n', 'x'), ('fstm', 'h', 'n'), ('send', 'x'), ('fbrw', 't', 'h'), ('asgb', 'h', 't')]), ('use', 'h')], 'ok', 'ok', 'ok'),
+    ('nine wraps, then send the outermost', [('list', 'a'), ('fbrw', 'b', 'a'), ('fmove', 'c', 'a')] + [x for i in range(9) for x in (('list', f'n{i}'), ('fstm', f'n{i}', f'n{i-1}' if i else 'c'))] + [('send', 'n8'), ('use', 'b')], 'RACE', 'reject', 'reject'),
     ('a holder that changes each round',
      [('new', 'a'), ('new', 'd'), ('brw', 'h', 'a'), ('while', [('fbrw', 'b', 'h'), ('fmove', 'c', 'a'), ('send', 'c'), ('use', 'b'), ('asgb', 'h', 'd')])], 'RACE', 'reject', 'reject'),
     ('front and back buffers, chosen together',
@@ -164,7 +174,7 @@ def shapes():
         got = []
         for name in ('today', 'freeze', 'full'):
             r, rep = verdict(prog, RULES[name])
-            bad = ' '.join(sorted(set(r.outs) - {'ok'})) or 'ok'
+            bad = ' '.join(sorted(set(r.outs) - {'ok', 'CYCLE'})) or 'ok'
             got.append('reject' if r.verdict != 'accept' else bad + ('*' if rep and name != 'today' else ''))
         wrong += got != want
         print('OK ' if got == want else 'BAD', f'{text:58}', ' | '.join(got))
@@ -192,7 +202,7 @@ def shard(job):
         for name in ('freeze', 'full'):
             r, rep = verdict(prog, RULES[name])
             if r.verdict != 'accept':
-                bad = [o != 'ok' for o in base.outs]
+                bad = [o not in ('ok', 'CYCLE') for o in base.outs]
                 note(f'{name}: newly rejected, ' + ('every run bad' if all(bad) else 'some run bad' if any(bad)
                      else 'copies a dead borrow' if copied
                      else 'needless (puts the value back)' if any(x[0] == 'fstm' for x in B.iter_stmts(prog))
@@ -202,7 +212,7 @@ def shard(job):
             elif rep: note(f'{name}: reported transfer, ' + ('may race' if RACED else 'never races'), prog)
             if 'FAULT' in r.outs: note(f'{name}: accepted, may FAULT', prog)
             if r.outs and all(o == 'FAULT' for o in r.outs): note(f'{name}: accepted, every run FAULTs', prog)
-            if set(r.bad) - {'RACE', 'reported-residual'}: note(f'{name}: VIOLATION {r.bad}', prog)
+            if set(r.bad) - {'RACE', 'reported-residual'} - ({'T1-leak'} if 'CYCLE' in r.outs else set()): note(f'{name}: VIOLATION {r.bad}', prog)
     return c, wit
 
 if __name__ == '__main__':

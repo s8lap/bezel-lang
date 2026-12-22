@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | under-review — accepted 2026-12-22 as value names, withdrawn the same day (§9), and reworked around field paths; revised after a fourth critique |
+| **Status** | under-review — accepted 2026-12-22 as value names, withdrawn the same day (§9), and reworked around field paths; revised after a fourth critique and its recheck |
 | **Tracking issue** | [#7434](https://github.com/s8lap/bezel-lang/issues/7434) (its option 2); related: [#7432](https://github.com/s8lap/bezel-lang/issues/7432) (the model extension this uses), [#7479](https://github.com/s8lap/bezel-lang/issues/7479) (the report entry this replaces in part), [#5923](https://github.com/s8lap/bezel-lang/issues/5923) (the replacing `move`) |
 | **Target documents** | spec §28.3.1 (K2, K4.3, K5's opening, K5.5, K5.6, K9.1), §28.3.9 (*Scope* clause 1), §28.3.12 (clause 3 and the zero-report exclusions), §28.7 (*Use after a dominating field write*), §28.8.1 (one sentence). rationale §5.31 (one paragraph). code-generation reference §4.6 and §7.2 (one entry each). Guide 01 (one sentence). proposal 0047 (T3's condition). No grammar change. |
 | **Written against** | spec v0.368, `origin/main` at `3e1645878` |
@@ -43,15 +43,15 @@ MEASURED on the r48 prerelease, with a nullable field and the bare `move a.f`: t
 3. A borrow that a call, an accessor or an indexer returns, or that a pattern binds to a payload, is somewhere inside each source it has today: inside `doc.page` for `doc.page.First()`, inside `doc.page.Lines` for `doc.page.Lines[0]`. The value itself counts as inside.
 4. A read of a plain (non-`owned`) field gives an unknown place, since the holder does not own the value. K2.3's bound by the holder stays.
 5. Paths go wherever sources go today: into re-borrows, captures, borrow-bearing values, frames and `ref` locations, and through joins as a union. The holder bound (K2.3) is computed as today.
-6. When an owned value moves from a path to a new place, every source that begins with the old path begins with the new place instead. The new place is a binding (`var c := move a.f`, `var d := move c`) or a field (`a.f := move c`, `node.next := move head`). This holds with or without `with`, and through `!`, a cast, parentheses, `??`, and the arms of an `if` or `case` expression. An owned value that is never bound counts as bound to a hidden local.
-7. Where `r` has several sources, `r.f` names several places. A move out of it adds the new source beside the old ones, and a write to it adds an unknown place, because neither is certain.
-8. Otherwise a source whose place is overwritten, disposed, reassigned or out of scope becomes an unknown place. So does one that would need more than eight fields.
+6. When an owned value moves from a path to a new place, every source that begins with the old path begins with the new place instead. The new place is a binding (`var c := move a.f`, `var d := move c`) or a field (`a.f := move c`, `node.next := move head`). For a store through a borrow `h`, the new places are those a read of `h.f` gives, the "inside" sources of `h` included. This holds with or without `with`, and through `!`, a cast, parentheses, `??`, and the arms of an `if` or `case` expression. An owned value that is never bound counts as bound to a hidden local.
+7. Where `r` has several sources, `r.f` names several places. A move out of it adds the new source beside the old ones, and a write to it adds an unknown place, because neither is certain. Neither changes the sources of `r` itself: ownership is a tree, so the value at `r.f` is not `r` and does not own `r`.
+8. Otherwise a source whose place is overwritten, disposed, reassigned or out of scope becomes an unknown place. A path longer than eight fields is somewhere inside its first eight.
 
 Everything is computed within one body, with the fixpoint K7 already requires. The bound in item 8 keeps the sets finite in a class that owns a value of its own type. More sources never remove a rejection, and the checks of §2.2 and §2.4 read the solved sets, so the result does not depend on the order of solving.
 
 ### 2.2 Stage A: transfers
 
-A consume that K5 freezes today is also frozen while a live local borrow has a source that begins with the consumed binding. This covers drop-on-overwrite of a binding (K5.2) and the transfers (K5.1), except a `move` into a local or a store into an owned field. There the value stays in the body's view and the borrow follows it by item 6. What K5 rejects today at those two sites, a borrow taken from the local itself, stays rejected.
+A consume that K5 freezes today is also frozen while a live local borrow has a source that begins with the consumed binding. This covers drop-on-overwrite of a binding (K5.2) and the transfers (K5.1), except a `move` into a local or a store into an owned field. There the value stays in the body's view and the borrow follows it by item 6. A property setter and a collection slot are not owned fields. Nor is the exception made where the holder has a source inside a lock's guard or static storage: another domain may reach the value there once the lock is released, so that store stays a frozen transfer. What K5 rejects today at those two sites, a borrow taken from the local itself, stays rejected.
 
 A `move` out of a field directly into a consuming position, `Domain.Spawn(W, move a.f with e)`, is a transfer of a hidden local, and is frozen while a live borrow has a source that begins with `a.f`.
 
@@ -76,13 +76,13 @@ The check keeps a set of pairs, a borrow and an owned local that may be one obje
 - unseen code runs: every reachable borrow with every exposed owned local, those the code returned included. An `out owned` result, an awaited value and an iterator's element count as returned.
 - `c` is moved out of a field, for each borrow `b` with a source outside that field, when a source of `b` or the root of the field is not an owned local, or `b` was reachable when unseen code ran since it was read, or `b` is somewhere inside a value that owned the field, or `b` is already paired with that field's root.
 
-A pair passes to a re-borrow of the borrow, to the local a value moves to, and to the root of the field it is stored in. The types must allow the pair: the static type of `b` can be that of the transferred value, or of something a value of that type can hold, its subclasses' fields included. Two unrelated classes cannot be one object. `Object`, an interface and a type parameter allow everything.
+A borrow is never paired with a value taken out of its own field. A pair passes to a re-borrow of the borrow, to the local a value moves to, and to the root of the field it is stored in. After a store through a borrow `h`, what follows the value also takes the pairs of `h`. The types must allow the pair: the static type of `b` can be that of the transferred value, or of something a value of that type can hold, its subclasses' fields included. Two unrelated classes cannot be one object. `Object`, an interface and a type parameter allow everything.
 
 The usual sources are two parameters, or `this` and a parameter, that the caller may have made one object; a getter; a method that takes a value out of a field; and a call that may have exchanged two fields.
 
 These are not rejected because most such code displaces nothing (§4). `var b := p.f;` beside a transfer out of `q.f` is ordinary code when `p` and `q` differ.
 
-Two cases have no line at the transfer. A constructor given nothing that can hold a reference can still store `this` in a static field; that store has its own report line today. And a callee can move the value out of the field and send it to another domain itself. The caller holds `b` across the call and sees no transfer. K4.3 keeps both obligations, and closing the second needs a fact in the callee's signature (§5).
+Two cases have no line at the transfer, and like every guarantee of Appendix C.3 the rule assumes that no object owns itself (§28.13's *Cycles leak*). A constructor given nothing that can hold a reference can still store `this` in a static field; that store has its own report line today. And a callee can move the value out of the field and send it to another domain itself. The caller holds `b` across the call and sees no transfer. K4.3 keeps both obligations, and closing the second needs a fact in the callee's signature (§5).
 
 ## 3. Traced examples
 
@@ -112,7 +112,7 @@ The last of the added rejections, `archive.Add(move old)`, is correct code when 
 
 ## 4. Measurement
 
-The executable kernel model runs every program within a bound on every path. "Today" is the kernel with K5.3-b. The extended model adds an owned field inside an owned field, plain parameters that may be one object, a call that may overwrite a field, one that may exchange two fields, a getter, a method that may return its receiver, a method that may return the displaced value, calls that use an object an earlier call kept, a constructor that registers its object, and a call that rebinds a borrow through `ref`. Each race is matched to the report at the raced object's own transfer. "Needless" means that no run of the rejected program is bad. Programs that only copy a dead borrow and never read it are left out of the table; §28.7 rejects such a copy today.
+The executable kernel model runs every program within a bound on every path. "Today" is the kernel with K5.3-b. The extended model adds an owned field inside an owned field, plain parameters that may be one object, a call that may overwrite a field, one that may exchange two fields, a getter, a method that may return its receiver, a method that may return the displaced value, calls that use an object an earlier call kept, a constructor that registers its object, a call that rebinds a borrow through `ref`, and a linked list. Each race is matched to the report at the raced object's own transfer. "Needless" means that no run of the rejected program is bad. Programs that only copy a dead borrow and never read it are left out of the table; §28.7 rejects such a copy today.
 
 MEASURED:
 
@@ -128,18 +128,20 @@ MEASURED:
 | After `a` is handed to a call and `a.f` replaced, 3 more, with kept objects | 64,727 | 9 | 0 | 0 | 3 | 9 | 0 |
 | 4 statements, with `if` and `while` | 1,387,401 | 96 | 36 | 0 | 228 | 72 | 0 |
 | 600,000 random bodies of 4 to 9 statements, with everything above | 280,068 | 48 | 11 | 0 | 103 | 40 | 218 |
-| 600,000 more, each ending in a transfer and a use | 201,092 | 9,060 | 774 | 0 | 273 | 8,313 | 27,943 |
+| 600,000 more, each ending in a transfer and a use | 201,092 | 9,060 | 774 | 0 | 273 | 8,313 | 27,939 |
+| After `var b := a.next;` on a list, 4 more | 40,372 | 62 | 184 | 0 | 3,439 | 0 | 0 |
+| 300,000 of the second random kind, with lists | 108,090 | 3,628 | 318 | 0 | 141 | 3,323 | 11,405 |
 
 - No accepted program races without a report at that transfer, under either stage, in any sweep. Nothing is newly accepted.
 - No sweep contains a needless rejection. The earlier forms had two to four kinds; the borrow now follows a value that is stored or moved to another local.
-- Three kinds of correct code are rejected that the sweeps do not show, because the model has no such statement or reaches it only with five more. A same-domain `owned` argument (§3). A call result that the moved value never owned, `var lg := doc.page.GetLog();`, since item 3 cannot tell. And two holders chosen together, `if x then r := a; s := d; else r := d; s := a; end;` with a borrow from `r.f` and a transfer out of `s.f`. For a borrow of a local, all three are rejected today. The remedy is the same in each: read the borrow again, or before.
+- Four kinds of correct code are rejected that the sweeps do not show, because the model has no such statement or reaches it only with five more. A same-domain `owned` argument (§3). A call result that the moved value never owned, `var lg := doc.page.GetLog();`, since item 3 cannot tell. And two holders chosen together, `if x then r := a; s := d; else r := d; s := a; end;` with a borrow from `r.f` and a transfer out of `s.f`. And a second borrow of the node a loop has walked to: after `while … do cur := cur.next; end;`, `var rest := move cur.next; out.Add(move rest); cur.Touch();` is accepted, but the same with a copy `var k := cur;` and `k.Touch()` is not, since `cur.next` and `k` have overlapping paths. For a borrow of a local, the first three are rejected today. The remedy is the same in each: read the borrow again, or before.
 - The report is noisy. In the best sweeps most of the reported transfers can race. In the random programs it is about one in 6 in the first row and one in 4 in the second. That is why these are reported and not rejected.
 
-Limits. The model has one field per class, two levels deep, and no nullable field, closure, collection, borrow-bearing record, choice or frame. It has no callee that transfers a value itself, and it lets a parameter appear in mid-body, which adds reports that cannot race. Those parts of §2 are reasoned, not measured. The model says nothing about the rate in real programs. Proposal 0210 scanned 743 slot-`move` sites in `tests/` and `docs/` and found no instance of the direct form. Aliased parameters and stage B have not been scanned.
+Limits. The model has one field per class, two levels deep, a list node that owns the next one, and no nullable field, lock, static storage, closure, collection, borrow-bearing record, choice or frame. It has no callee that transfers a value itself, and it lets a parameter appear in mid-body, which adds reports that cannot race. Those parts of §2 are reasoned, not measured. The model says nothing about the rate in real programs. Proposal 0210 scanned 743 slot-`move` sites in `tests/` and `docs/` and found no instance of the direct form. Aliased parameters and stage B have not been scanned.
 
 ## 5. Declined rows reopened, and alternatives
 
-`DECLINED.md` defers "Freezing the transfer of a slot-displaced value" until a model separates a borrow of the field from a borrow of the holder and measures no needless rejection. This model makes the separation. It measures no needless rejection in its sweeps. The three kinds §4 names outside them remain. All are rejected today for a borrow of a local, so rejecting them for a field makes the rule uniform, and the bar is relaxed for them (§8).
+`DECLINED.md` defers "Freezing the transfer of a slot-displaced value" until a model separates a borrow of the field from a borrow of the holder and measures no needless rejection. This model makes the separation. It measures no needless rejection in its sweeps. The four kinds §4 names outside them remain. Three are rejected today for a borrow of a local, so rejecting them for a field makes the rule uniform. The fourth is rare, and using the walking borrow itself avoids it. So the bar is relaxed for them (§8).
 
 
 1. Keep the report only (proposal 0210 as it stands). Declined: the current compiler does not implement it, it needs a flag few builds pass, and it names only the direct form.
@@ -154,7 +156,7 @@ Collection slots are not paths. "The same slot" is not a fact about a path, sinc
 
 ## 6. Kernel classification, migration and implementation
 
-Kernel: stage A is a derivation from K5.1 with the subject of K5's "borrow of its current value" made exact. Stage B is a derivation from §28.2's dominated-use error. K2.1 already admits a field path as a source; what is new is that a source keeps the path and that a `move` rewrites it. K5.6 keeps its meaning: a write to a field is still never frozen. Body locality (proposal 0105 §1): local.
+Kernel: stage A is a derivation from K5.1 with the subject of K5's "borrow of its current value" made exact. Stage B is a derivation from §28.2's dominated-use error. K2.1 already admits a field path as a source; what is new is that a source keeps the path and that a `move` rewrites it. K5.6 keeps its meaning for a write that disposes the old value. A `move` out of a field straight into another domain is the one new freeze at a field, and K5.6 has to say so. Body locality (proposal 0105 §1): local.
 
 T3 in proposal 0047 still needs a condition. For a program in which no transfer is reported and no callee transfers a value it took out of a field, T3 holds without the slot-kill clause.
 
@@ -175,7 +177,7 @@ Taken on 2026-12-22 for the earlier form, and carried over:
 
 1. Stage A lands as an error.
 2. Stage B lands as an error, once the tree has been counted (§6). It adds to §28.7's rule and replaces none of it.
-3. Needless rejections are accepted where today's rule for a local has them too, and the deferred `DECLINED.md` row's bar of none is relaxed for them. The four shapes accepted then are gone; the three kinds in §4 are what remains.
+3. The needless rejections of §4 are accepted, and the deferred `DECLINED.md` row's bar of none is relaxed for them. The four shapes accepted then are gone; the kinds in §4 are what remains, the last of which has no counterpart for a local.
 4. What depends on the caller or on an unseen body, two parameters included, is reported and not rejected. A signature marker is considered only after real sites are counted.
 
 The rework itself (§2) still needs to be accepted.
@@ -197,3 +199,10 @@ A fourth critic reviewed the path form and found the design sound: stage A and s
 - Stage B's text excluded its own examples, since `new Q()` is a call. The window now ends as §28.7's does.
 - A push onto the front of a linked list, with the bare `move`, would have been rejected. A store into a field no longer freezes a borrow that can follow the value.
 - Plain fields, `??` and arms, subclass fields and `owned` parameters had no rule. They do now.
+
+The same critic rechecked the revision. Stage B and most of the earlier findings were settled, and the change that lets a borrow follow a stored value had gaps, now closed:
+
+- A store through a borrow obtained from a call lost track of what that borrow lay inside, and raced unreported.
+- Cutting a list at the node a loop had walked to was rejected. The model had no list and now has one.
+- A store under a lock or into static storage would have published the value unseen.
+- A path cut at eight fields lost its root.

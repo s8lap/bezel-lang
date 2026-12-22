@@ -1,0 +1,33 @@
+# features=locals,fields,params,calls,kept,deep,list vars=6 len=9 random=300000 race
+      598  freeze: accepted, every run FAULTs
+             e.g. par b / big c / peek e / fst b / send c / use e
+     1832  freeze: accepted, may FAULT
+             e.g. par b / big c / peek e / fst b / send c / use e
+      302  freeze: newly rejected, every run bad
+             e.g. mix / new e / fbrw a e / fmove b e / send b / use a
+       16  freeze: newly rejected, some run bad
+             e.g. par b / fbrw d b / fmove c b / pick d b / send c / use d
+     3323  freeze: reported transfer, may race
+             e.g. mix / newx f / peek d / use f / send f / use d
+    11405  freeze: reported transfer, never races
+             e.g. par e / newx c / send c / call e
+      464  full: accepted, every run FAULTs
+             e.g. par b / big c / peek e / fst b / send c / use e
+     1693  full: accepted, may FAULT
+             e.g. par b / big c / peek e / fst b / send c / use e
+       11  full: newly rejected, copies a dead borrow
+             e.g. par c / fbrw b c / { /   fmove d c / } / brw f b
+      437  full: newly rejected, every run bad
+             e.g. big b / fbrw f b / fst b / new a / send a / use f
+       22  full: newly rejected, some run bad
+             e.g. par b / fbrw d b / fmove c b / pick d b / send c / use d
+     3321  full: reported transfer, may race
+             e.g. mix / newx f / peek d / use f / send f / use d
+    11376  full: reported transfer, never races
+             e.g. par e / newx c / send c / call e
+   300000  programs
+   108090  today: accepted
+     1862  today: accepted, may FAULT
+             e.g. par b / big c / peek e / fst b / send c / use e
+     3628  today: accepted, may RACE
+             e.g. mix / newx f / peek d / use f / send f / use d

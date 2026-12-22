@@ -15,3 +15,5 @@ $V $A 4 4 "after=par a / fbrw c a" > out/read_paths_param.txt
 $V $K,deep 6 9 random=600000 > out/read_paths_random.txt
 $V $A 3 4 if while > out/read_paths_if_while.txt
 $V $K,deep 6 9 random=600000 race > out/read_paths_random_race.txt
+$V $A,kept,deep,list 6 9 random=300000 race > out/read_paths_random_lists.txt
+$V locals,fields,list 3 4 "after=list a / fbrw b a" > out/read_paths_list.txt
