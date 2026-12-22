@@ -1,11 +1,12 @@
-//! case: s28_3_7_9982
+//! case: s28_3_3_9956
 //! doc: spec
-//! section: 28.3.7
+//! section: 28.3.3
 //! title: a closure assigns owned values to its own local
-//! rule: Every other assignment to a captured local is unaffected
+//! rule: an owned-state LHS requires an owned RHS
 //! expect: run
 //! output: 3
 //!   3
+//! cites: 28.3.7, 28.7
 //! notes: `t` is declared inside the closure, so it is not captured.
 module Conf;
 import System;

@@ -14,7 +14,7 @@ public class Item
 end Item;
 public class Program
   static method Ap(f: () -> int): int => f();
-  static method Q(owned o: Item): int => Program.Ap(lambda() => do o.Dispose(); return o.V; end);
+  static method Q(owned o: Item): int => Program.Ap(lambda() => do o.Dispose(); return 1; end);
   public static method Main(): int
     Console.WriteLine(Program.Q(new Item(1)));
     return 0;

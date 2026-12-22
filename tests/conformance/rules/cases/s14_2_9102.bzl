@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 14.2
 //! title: a contravariant interface bound is not satisfied through the base conformance
-//! rule: T conforms to I **exactly when** one of the following holds
+//! rule: T conforms to I exactly when one of the following holds
 //! cites: 14.2, 12.9
 //! expect: reject
 //! diagnostic: ISink

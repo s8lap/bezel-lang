@@ -1,10 +1,9 @@
-//! case: s5_1_9987
+//! case: s28_3_3_9957
 //! doc: spec
-//! section: 5.1
+//! section: 28.3.3
 //! title: a borrowed sequence local is re-pointed to another borrow, and both stay usable
-//! rule: upcasting a borrow yields a borrow with the same source — a reference conversion never
-//!   transfers, discharges, or creates a disposal obligation.
-//! cites: 28.8, 28.3
+//! rule: a borrowed-state LHS requires a borrow (or `null`) RHS
+//! cites: 5.1, 28.10
 //! expect: run
 //! output: 4
 //!   6

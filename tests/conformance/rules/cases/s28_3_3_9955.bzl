@@ -4,7 +4,7 @@
 //! title: an owned value may not be assigned to a plain class-typed parameter
 //! rule: a borrowed-state LHS requires a borrow (or `null`) RHS
 //! expect: reject
-//! diagnostic: : 
+//! diagnostic: borrow
 //! issue: 10947
 module Conf;
 import System;

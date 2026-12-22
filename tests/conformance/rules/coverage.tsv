@@ -39,7 +39,7 @@ spec	4.6	string	4	1	53	2	0	8	0	43	covered
 spec	4.7	The unit type	0	0	1	1	0	0	0	0	covered
 spec	4.8	FFI-only primitive types	0	0	1	1	0	0	0	0	covered
 spec	5	Type Conversions	0	0	0	0	0	0	0	0	n/a
-spec	5.1	Implicit conversions	4	5	211	26	0	118	0	67	covered
+spec	5.1	Implicit conversions	4	5	210	26	0	118	0	66	covered
 spec	5.2	Explicit conversions	9	1	14	0	0	4	0	10	covered
 spec	5.3	Nullable casts	3	1	6	0	0	1	0	5	covered
 spec	5.4	Enum casts	4	3	8	0	0	1	0	7	covered
@@ -89,7 +89,7 @@ spec	10.5	Restrictions	7	3	21	5	0	13	0	3	covered
 spec	10.6	Case matching	0	1	1	0	0	0	0	1	covered
 spec	11	Classes and Interfaces	0	0	0	0	0	0	0	0	n/a
 spec	11.1	Class declaration	0	0	11	1	0	2	0	8	covered
-spec	11.2	Interface declaration	7	2	141	16	0	57	0	68	covered
+spec	11.2	Interface declaration	7	2	143	16	0	57	0	70	covered
 spec	11.3	Member body	2	2	11	5	0	6	0	0	covered
 spec	11.4	Block endings	0	0	0	0	0	0	0	0	n/a
 spec	11.5	Modifier order	1	1	8	2	0	6	0	0	covered
@@ -98,7 +98,7 @@ spec	11.7	Static classes	11	2	22	2	0	13	0	7	covered
 spec	11.8	Static interface members	5	1	9	1	0	5	0	3	covered
 spec	12	Inheritance and Dispatch	0	0	0	0	0	0	0	0	n/a
 spec	12.1	Members are non-virtual by default	11	1	76	5	0	23	0	48	covered
-spec	12.2	Hiding is not allowed	3	3	13	2	0	5	0	6	covered
+spec	12.2	Hiding is not allowed	3	3	11	2	0	5	0	4	covered
 spec	12.3	base.Member	0	0	1	0	0	0	0	1	covered
 spec	12.4	Sealing	3	1	9	2	0	4	0	3	covered
 spec	12.5	Abstract classes and members	2	1	29	7	0	12	0	10	covered
@@ -241,11 +241,11 @@ spec	28.2	The IDisposable contract	0	6	120	8	0	49	0	63	covered
 spec	28.3	Local variables, ownership, and borrows	3	29	705	54	22	246	35	348	covered
 spec	28.3.1	The ownership kernel (K1–K9)	12	0	88	2	0	32	0	54	covered
 spec	28.3.2	The axiom register (A1–A15)	5	0	0	0	0	0	0	0	UNCOVERED
-spec	28.3.3	Ownership state of locals	8	0	19	0	0	11	0	8	covered
+spec	28.3.3	Ownership state of locals	8	0	21	0	0	11	0	10	covered
 spec	28.3.4	Producers	7	0	2	0	0	0	0	2	covered
 spec	28.3.5	The announcement table	10	0	45	2	0	12	0	31	covered
 spec	28.3.6	Factory methods and sourceless returns	22	0	14	0	0	5	0	9	covered
-spec	28.3.7	Move semantics for owned locals	4	0	72	0	0	46	0	26	covered
+spec	28.3.7	Move semantics for owned locals	4	0	71	0	0	46	0	25	covered
 spec	28.3.8	Borrow lifetime rules	32	0	195	13	0	86	0	96	covered
 spec	28.3.9	The consume-site freeze	8	0	47	0	0	24	0	23	covered
 spec	28.3.10	Owned-local discharge requirement	1	0	50	0	0	2	0	48	covered

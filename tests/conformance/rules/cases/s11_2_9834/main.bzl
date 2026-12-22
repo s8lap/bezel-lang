@@ -1,10 +1,10 @@
-//! case: s12_2_9757
+//! case: s11_2_9834
 //! doc: spec
-//! section: 12.2
+//! section: 11.2
 //! title: an internal CompareTo of a base class in another module does not order the derived class
-//! rule: an `internal` base member blocks exactly when it is visible at the derived declaration
-//!   site
-//! cites: 13.4, 11.2
+//! rule: A member matches an interface member when it is declared `public`, has the same name,
+//!   the same arity (parameter count)
+//! cites: 12.2, 13.4
 //! expect: run
 //! output: 1
 //!   3

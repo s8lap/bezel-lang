@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 14.2
 //! title: a derived class does not satisfy I<T> at itself through a base listing I<Base>
-//! rule: T conforms to I **exactly when** one of the following holds
+//! rule: T conforms to I exactly when one of the following holds
 //! cites: 14.2, 12.9
 //! expect: reject
 //! diagnostic: IMake

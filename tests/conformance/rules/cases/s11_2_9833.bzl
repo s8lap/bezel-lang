@@ -1,9 +1,10 @@
-//! case: s12_2_9756
+//! case: s11_2_9833
 //! doc: spec
-//! section: 12.2
+//! section: 11.2
 //! title: a base class's private CompareTo does not order the collection; the class's own does
-//! rule: a `private` base member never blocks
-//! cites: 11.2
+//! rule: A member matches an interface member when it is declared `public`, has the same name,
+//!   the same arity (parameter count)
+//! cites: 12.2
 //! expect: run
 //! output: 1
 //!   3
