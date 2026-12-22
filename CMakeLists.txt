@@ -518,6 +518,10 @@ add_library(bezel_core STATIC
     src/codegen/TypeInstantiator.cpp
     src/codegen/WitnessResolver.cpp
     src/codegen/LlvmBackend_Setup.cpp
+    src/codegen/LlvmBackend_EscapeAnalysis.cpp
+    src/codegen/LlvmBackend_LocalDisposal.cpp
+    src/codegen/LlvmBackend_DispatchTables.cpp
+    src/codegen/LlvmBackend_OwnedValues.cpp
     src/codegen/LlvmBackend_Disposal.cpp
     src/codegen/LlvmBackend_ElementPolicy.cpp
     src/codegen/LlvmBackend_String.cpp

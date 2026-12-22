@@ -16,7 +16,7 @@
 #         isSyncIterFormatEnumerableHead / isIterableInterfaceHead.
 1    src/codegen/LlvmBackend_Async.cpp
 1    src/codegen/LlvmBackend_Exprs.cpp
-1    src/codegen/LlvmBackend_Setup.cpp
+1    src/codegen/LlvmBackend_LocalDisposal.cpp
 2    src/codegen/LlvmBackend_impl.hpp
 1    src/common/OwnershipFacts.cpp
 2    src/sema/ExprTypecheck.cpp

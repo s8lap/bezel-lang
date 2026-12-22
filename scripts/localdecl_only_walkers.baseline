@@ -18,10 +18,11 @@
 1    src/codegen/LlvmBackend_Assign.cpp
 3    src/codegen/LlvmBackend_Async.cpp
 1    src/codegen/LlvmBackend_Disposal.cpp
+2    src/codegen/LlvmBackend_EscapeAnalysis.cpp
 1    src/codegen/LlvmBackend_Exprs.cpp
 1    src/codegen/LlvmBackend_Exprs2.cpp
 3    src/codegen/LlvmBackend_Iterators.cpp
-5    src/codegen/LlvmBackend_Setup.cpp
+3    src/codegen/LlvmBackend_LocalDisposal.cpp
 1    src/codegen/LlvmBackend_Stmts.cpp
 1    src/codegen/LlvmBackend_String.cpp
 1    src/driver/ScopedAwaitBind.cpp

@@ -5,7 +5,7 @@ nullability (#7139).
 
 THE INVARIANT
 
-  `Emitter::isPlusOneStringProducer` (src/codegen/LlvmBackend_Setup.cpp)
+  `Emitter::isPlusOneStringProducer` (src/codegen/LlvmBackend_OwnedValues.cpp)
   classifies a §9.6 string-producing instance method's receiver as a +1
   PRODUCER without asking whether the receiver's DECLARED type is `string?`.
   That is sound only because sema REJECTS every member access on an
@@ -74,7 +74,7 @@ except ImportError:
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-CODEGEN = os.path.join(REPO, "src", "codegen", "LlvmBackend_Setup.cpp")
+CODEGEN = os.path.join(REPO, "src", "codegen", "LlvmBackend_OwnedValues.cpp")
 SEMA_DIR = os.path.join(REPO, "src", "sema")
 TEST_FILE = os.path.join(
     REPO, "tests", "codegen",
