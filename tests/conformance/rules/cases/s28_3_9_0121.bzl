@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3.9
 //! title: under the report mode, a transfer of a fresh local beside an unrelated borrow is quiet
-//! rule: A borrow and an owned local are paired when one may be the other, or lie inside it
+//! rule: A pair records that a borrow and an owned local may be one object, or one inside the other, for a reason the paths do not show
 //! cites: 28.3.12, 28.3.9
 //! expect: quiet
 //! flags: --report-trust-admissions

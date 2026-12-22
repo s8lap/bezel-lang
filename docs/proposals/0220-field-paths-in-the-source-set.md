@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | accepted — staged: stage A and the report graduated v0.369 (2026-12-22, spec §28.3.9 *Field paths* and §28.3.12 clause 5); stage B waits for the tree count (§6). The field-path form with the decisions in §8; an earlier form's acceptance was withdrawn the same day (§9) |
+| **Status** | graduated-v0.370 — stage A and the report graduated v0.369 (spec §28.3.9 *Field paths* and §28.3.12 clause 5), stage B v0.370 (spec §28.7 *Use after a certain end*), both 2026-12-22. The field-path form with the decisions in §8; an earlier form's acceptance was withdrawn the same day (§9) |
 | **Tracking issue** | [#7434](https://github.com/s8lap/bezel-lang/issues/7434) (its option 2); related: [#7432](https://github.com/s8lap/bezel-lang/issues/7432) (the model extension this uses), [#7479](https://github.com/s8lap/bezel-lang/issues/7479) (the report entry this replaces in part), [#5923](https://github.com/s8lap/bezel-lang/issues/5923) (the replacing `move`) |
 | **Target documents** | spec §28.3.1 (K2, K4.3, K5's opening, K5.5, K5.6, K9.1), §28.3.9 (*Scope* clause 1), §28.3.12 (clause 3 and the zero-report exclusions), §28.7 (*Use after a dominating field write*), §28.8.1 (one sentence). rationale §5.31 (one paragraph). code-generation reference §4.6 and §7.2 (one entry each). Guide 01 (one sentence). proposal 0047 (T3's condition). No grammar change. |
 | **Written against** | spec v0.368, `origin/main` at `3e1645878` |
@@ -137,7 +137,18 @@ MEASURED:
 - Four kinds of correct code are rejected that the sweeps do not show, because the model has no such statement or reaches it only with five more. A same-domain `owned` argument (§3). A call result that the moved value never owned, `var lg := doc.page.GetLog();`, since item 3 cannot tell. And two holders chosen together, `if x then r := a; s := d; else r := d; s := a; end;` with a borrow from `r.f` and a transfer out of `s.f`. And a second borrow of the node a loop has walked to: after `while … do cur := cur.next; end;`, `var rest := move cur.next; out.Add(move rest); cur.Touch();` is accepted, but the same with a copy `var k := cur;` and `k.Touch()` is not, since `cur.next` and `k` have overlapping paths. For a borrow of a local, the first three are rejected today. The remedy is the same in each: read the borrow again, or before.
 - The report is noisy. In the best sweeps most of the reported transfers can race. In the random programs it is about one in 6 in the first row and one in 4 in the second. That is why these are reported and not rejected.
 
-Limits. The model has one field per class, two levels deep, a list node that owns the next one, and no nullable field, lock, static storage, closure, collection, borrow-bearing record, choice or frame. It has no callee that transfers a value itself, and it lets a parameter appear in mid-body, which adds reports that cannot race. Those parts of §2 are reasoned, not measured. The model says nothing about the rate in real programs. Proposal 0210 scanned 743 slot-`move` sites in `tests/` and `docs/` and found no instance of the direct form. Aliased parameters and stage B have not been scanned.
+Limits. The model has one field per class, two levels deep, a list node that owns the next one, and no nullable field, lock, static storage, closure, collection, borrow-bearing record, choice or frame. It has no callee that transfers a value itself, and it lets a parameter appear in mid-body, which adds reports that cannot race. Those parts of §2 are reasoned, not measured. The model says nothing about the rate in real programs. Proposal 0210 scanned 743 slot-`move` sites in `tests/` and `docs/` and found no instance of the direct form. Aliased parameters have not been scanned.
+
+The tree count (2026-12-22, before stage B graduated). A prototype of both checks ran inside the compiler's front end at `925905626`, over every `.bzl` file in the repository and the programs held as strings in the C++ tests, those built from a shared header joined where that was mechanical. MEASURED:
+
+| | Programs |
+|---|---|
+| Compile without an error | 16,227 |
+| of these, hold a local borrow of an owned field | 104 |
+| of these, also dispose of, overwrite or move out of an owned field | 70 |
+| Hold a use stage A or stage B rejects | 16 |
+
+The 16 are 9 corpus cases written for stage A, 6 probes of this proposal, and one probe of an earlier study that shows the same defect. Stage B alone accounts for 2, both probes. The prototype ignores calls, which counts too much. It does not follow a borrow through a join of different sources, a record, a closure or a pattern, which counts too little. So the other 55 programs that hold both (one of the 16, a `move` written directly in a transfer, is outside the 70) a borrow of an owned field and an operation that could end or move the value were read by hand, and neither stage rejects one. Programs that do not compile are not in the figures, most of them fragments or tests of other errors. The count shows that the tree pays nothing. With 104 programs that have the ingredients, it says little about other code.
 
 ## 5. Declined rows reopened, and alternatives
 
@@ -160,7 +171,7 @@ Kernel: stage A is a derivation from K5.1 with the subject of K5's "borrow of it
 
 T3 in proposal 0047 still needs a condition. For a program in which no transfer is reported and no callee transfers a value it took out of a field, T3 holds without the slot-kill clause.
 
-Migration. The replacing `move … with` does not compile yet, so stage A can reach today's code only through the bare `move` at a nullable field. HYPOTHESIS: few tests change. The common linked-list and put-back shapes stay accepted. The implementing change must first run in counting mode over `tests/` and the examples and report each rejected site. Stage B lands only after the same count.
+Migration. The replacing `move … with` does not compile yet, so stage A can reach today's code only through the bare `move` at a nullable field. HYPOTHESIS: few tests change. The common linked-list and put-back shapes stay accepted. The implementing change must first run in counting mode over `tests/` and the examples and report each rejected site. Stage B lands only after the same count, which §4 now holds.
 
 Implementation. Each source in the flow state gains a list of fields and an "inside" mark, and a `move` rewrites the sources that begin with the moved path. The report needs three more facts per body: the exposed locals, the borrows unseen code has run past, and the pairs to report. HYPOTHESIS: the freeze costs what it costs now, and the pairs are bounded by live borrows times owned locals.
 
@@ -213,3 +224,11 @@ A fifth critic reviewed the spec text of v0.369 and returned NOT READY: the desi
 - A callee that exchanged a value through a borrow from inside a local was covered by the model and not by §2.4's words. They now say so.
 
 The rest was wording: the spec had to say that paths only add to today's freeze, that at the two excepted positions only the holder source counts, and that a value taken out of a collection slot is reported.
+
+A sixth critic reviewed the spec text of v0.370 and returned READY-WITH-FIXES: the design held and the model agreed. The rule's words now differ from §2.3 in these places, each a narrowing or a clarification:
+
+- A pair no longer includes a borrow's own root or taker, which had left the rule with nothing to reject.
+- An overwrite of a binding is not an end here, since stage A freezes it already.
+- A reassigned root and a thrown value make the source unknown. The model did this already.
+- A place whose type can hold a runtime-managed value has no certain end by overwrite, discard or scope exit, and a value of a move-only type has none at all.
+- A local stored in a field of an unexposed local is not exposed by that, as in the model.
