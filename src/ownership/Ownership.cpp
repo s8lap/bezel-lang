@@ -2435,12 +2435,9 @@ void MethodOwnership::runExprBodyOwningReturnCheck(
             //   `public method M(q: () -> int): int return (new Sink()).Take(q); end M;`
             // was rejected with §28.14's forward diagnostic.
             //
-            // Run the SAME call-bounded walk over the expression body. The
-            // walk reports the forward-into-a-`scoped`-position sink itself
-            // (`callBoundedReportsScopedForward_`), with the admission's own
-            // diagnostic (`reportCallBoundedScopedForward`) — no admission
-            // pass runs on an expression body, exactly as on an accessor body
-            // (the #9084 precedent, `checkAccessorCallBounded`). The walk
+            // Run the SAME call-bounded walk over the expression body; the
+            // forward-into-a-`scoped`-position sink is the admission's
+            // (`scopedPreScanExprBody` below), as in a block body. The walk
             // ALWAYS runs (as `callBoundedScan` always does), so a body with
             // no function-typed formal of its own is still reached when it
             // carries a lambda that has one (#1432).
@@ -2450,42 +2447,18 @@ void MethodOwnership::runExprBodyOwningReturnCheck(
             // `callBoundedWalkStmt`) REPORTS the return sink and STOPS — it
             // does not descend into the returned value — so the expression
             // body must not descend either. // per §28.14, v0.359
-            callBoundedReportsScopedForward_ = true;
             callBoundedWalkExpr(exprBody);
-            callBoundedReportsScopedForward_ = false;
         }
     }
+    // fix #10468 / #8825 (§28.14, caller side, v0.366): the call-site
+    // admission of every `scoped` argument in the body, as `run` makes it.
+    scopedPreScanExprBody(exprBody);
     // fix #9201 (§28.14 *The `scoped` modifier*, v0.359): the `=> E` body is
-    // a USER-AUTHORED CALLEE body, so §28.14's callee-side obligations bind
-    // it exactly as they bind a block body — but the §28.14 CALLEE-OBLIGATION
-    // walk never ran on it. A block body runs that walk (`scopedCalleeScan` →
-    // `scopedCalleeWalkStmt`, from `run`); an EXPRESSION body ran NEITHER it
-    // nor the call-site admission, so the method's OWN `scoped` parameter
-    // could be forwarded off `this`, stored anywhere else, or RETURNED with
-    // no diagnostic at all — the SILENT ACCEPTANCE #9201 reports.
-    //
-    // MEASURED on r30-c1 (#9201): the issue's own program
-    //   `public method F(scoped q: () -> int): int => (new Sink()).Take(q);`
-    // compiled with ZERO diagnostics, while its block-bodied twin
-    //   `public method F(scoped q: () -> int): int return (new Sink()).Take(q); end F;`
-    // was rejected with §28.14's forward diagnostic.
-    //
-    // The walk is the block body's OWN twin: `scopedCalleeWalkStmt`'s
-    // ReturnStmt case reports the RETURN sink and STOPS when the returned
-    // expression IS a restricted use, and otherwise descends into it. Mirror
-    // that shape exactly — the `=> E` body IS the returned value (§28.3 /
-    // §5.11) — so the diagnostics are the SAME diagnostics, at the same
-    // positions.
-    //
-    // SCOPE.  This closes the CALLEE-side obligations over the method's own
-    // `scoped` parameter — the sinks #9201 reports.  The CALL-SITE admission
-    // (`scopedPreScan` → `checkScopedAdmission`: a `scoped` ARGUMENT at a
-    // call inside the body) is a DIFFERENT pass and a DIFFERENT defect: it
-    // too never ran on an expression body, but its own shapes are already
-    // filed (#8825 — `=> new B(scoped s)` over a plain borrow parameter is
-    // admitted where the block twin is rejected).  This change does not
-    // touch it: #8825's repro still compiles here, MEASURED. // per §28.14,
-    // v0.359
+    // a callee body, so §28.14's callee-side obligations bind it as they bind
+    // a block body (`scopedCalleeScan`, from `run`). `E` IS the returned
+    // value (§5.11), so this is `scopedCalleeWalkStmt`'s ReturnStmt case: it
+    // reports the return and stops when `E` is itself a restricted use, and
+    // otherwise descends into it.
     scopedCarrierPrepare(nullptr, &exprBody);  // fix-forward #9310
     scopedReturnedExpr_ = &exprBody;  // §28.14: "the whole expression body"
     if (!scopedRestrictedUse(exprBody, "be returned") &&
@@ -23253,8 +23226,8 @@ static void checkMemberFlow(const ast::Member& m, sema::SemaContext& ctx,
             enclosingExtension
                 ? extensionTargetHeadOf(*enclosingExtension, ctx)
                 : nullptr;
-        if (md->bodyKind == ast::MethodBodyKind::Block) {
-            MethodOwnership mo(ctx);
+        // The receiver facts the rules above read, for either body form.
+        auto describeReceiver = [&](MethodOwnership& mo) {
             mo.setReceiverType(receiverType);
             mo.setScopedAdmissionReceiverHead(scopedAdmissionReceiverHead);
             mo.setScopedAdmissionMemberExported(
@@ -23270,6 +23243,10 @@ static void checkMemberFlow(const ast::Member& m, sema::SemaContext& ctx,
             // A constructor body is not asked (§22.7's whole-value read of
             // `this` is its own question).
             mo.setReceiverCaptureScope(enclosingExtension);
+        };
+        if (md->bodyKind == ast::MethodBodyKind::Block) {
+            MethodOwnership mo(ctx);
+            describeReceiver(mo);
             // fix #9053 (§28.3 K3.1, §28.11, §14.2, §14.4, v0.359): the
             // body's generic scope, for the owning-collection element-category
             // question (a type-parameter element type is a class/interface at
@@ -23311,9 +23288,7 @@ static void checkMemberFlow(const ast::Member& m, sema::SemaContext& ctx,
             // handleReturn, which would introduce unrelated new diagnostics
             // on expression bodies). // per §28.3, §5.11
             MethodOwnership mo(ctx);
-            mo.setReceiverType(receiverType);
-            mo.setReceiverMemberName(std::string(md->name));
-            mo.setInheritsOwnedReturn(inheritsOwnedReturn);
+            describeReceiver(mo);
             mo.runExprBodyOwningReturnCheck(
                 *md->exprBody, paramSymsOf(m, ctx),
                 md->returnType.get(), md->returnOwned, methodIsAsync(*md),

@@ -35456,6 +35456,23 @@ void MethodOwnership::scopedPreScan(
     for (const SetErasingCheck& c : setErasingCheckQueue_)
         reportSetErasingPosition(c);
     setErasingCheckQueue_.clear();
+    scopedPreScanVerdicts();
+}
+
+// fix #10468 (§28.14, §5.11, v0.366): the same walk over an `=> E` body, which
+// is exactly `return E`. The set-erasing positions it queues are dropped:
+// `scanMemberForSetErasingPositions` judges an expression body's own.
+void MethodOwnership::scopedPreScanExprBody(const ast::Expr& exprBody) {
+    preScanInCallCallee_ = false;
+    scopedBlockEndStack_.push_back(exprBody.span.end);
+    scopedPreScanExpr(exprBody);
+    scopedBlockEndStack_.pop_back();
+    setErasingCheckQueue_.clear();
+    scopedPreScanVerdicts();
+}
+
+// The verdicts `scopedPreScan` and `scopedPreScanExprBody` queue in their walk.
+void MethodOwnership::scopedPreScanVerdicts() {
     // §32.5 (#1719): run after the whole walk so a callback local's lambda /
     // method-reference initializer and the flow-insensitive reassignment set are
     // complete. One pass over the queued extern calls yields one diagnostic per

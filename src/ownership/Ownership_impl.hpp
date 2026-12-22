@@ -8838,6 +8838,8 @@ private:
     // initializer anchors, then check every call with a `scoped` formal
     // (admission) and every use of a `scoped` param / field (callee rules).
     void scopedPreScan(const std::vector<std::unique_ptr<ast::Stmt>>& body);
+    void scopedPreScanExprBody(const ast::Expr& exprBody);
+    void scopedPreScanVerdicts();
     void scopedPreScanStmt(const ast::Stmt& s);
     void scopedPreScanExpr(const ast::Expr& e);
 
