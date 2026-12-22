@@ -1,6 +1,6 @@
 # Bezel for Code Generation
 
-*Validated against v0.366. Companion to the Bezel Language Specification — a writing reference, not a normative document.*
+*Validated against v0.367. Companion to the Bezel Language Specification — a writing reference, not a normative document.*
 
 A dense reference for writing correct Bezel without reading the spec. It covers the syntax surface, the ownership rules, the standard-library name index, the idioms that work, and the shapes that look right and are rejected.
 
@@ -12,7 +12,7 @@ A dense reference for writing correct Bezel without reading the spec. It covers 
 
 **What this is.** Everything needed to emit compiling Bezel: the whole statement and expression grammar, the ownership discipline the compiler enforces, and an index of every standard-library name you are allowed to spell.
 
-**What this is not.** Normative. Where this document and `Bezel_Language_Spec.md` disagree, the spec wins and this document has a defect. Citations (`§17.2`, `stdlib §4.5`) are to spec v0.366 and `Bezel_Standard_Library.md` v0.366 so any claim here can be re-checked at its source.
+**What this is not.** Normative. Where this document and `Bezel_Language_Spec.md` disagree, the spec wins and this document has a defect. Citations (`§17.2`, `stdlib §4.5`) are to spec v0.367 and `Bezel_Standard_Library.md` v0.367 so any claim here can be re-checked at its source.
 
 **The one rule that matters most.** If a type or member does not appear in section 5 of this document, look it up in `Bezel_Standard_Library.md` — and if it is not there, it does not exist. Never guess an API. Inventing a plausible standard-library name is the single most common failure mode when writing Bezel: `MemoryStream`, `File.Open(path)`, `List<T>`, `string.Format`, `.ToList()`, `Task.Run`, `Option<T>`, `x.Dispose()` on a borrow — all plausible, all absent. Bezel's library is small and deliberately shaped; the shape is not .NET's.
 
@@ -668,7 +668,7 @@ Lazy queries are single-consumption (§29.11): enumerated at most once. The righ
 
 Element disposal is the owner's, always (§28.6). `Dispose()` requires a receiver you own: an owned local or `owned` parameter, a `using var`, an unbound owned temporary, a `move` result, or an `owned` field / owning slot read by code of the owning object's declaring type. Through a borrow it is a compile error with no exception — a borrowed local or parameter, `this`, a non-`owned` field read, an owned-field read outside the declaring class, a getter result, a `catch`-arm binding, a pattern binding, a captured owned binding inside a closure, and an element borrow of either family. A borrowed owning collection may be added to, removed from, drained and read — the pass-and-fill idiom `method Fill(a: OwningArray<T>)  a.Add(…)` is core — but it may not be `Dispose`d.
 
-Fresh values into collections (§15.4, §28.11). On the owning family a fresh producer is idiomatic and warning-free: `pool.Add(new Connection("a"));`. On the borrowing family the same shape via `Add`/`Insert`/indexer-set is a compile error (the temporary would die at the statement's end and the slot dangle) — and so is a fresh class-typed key into an `OwningDictionary`, whose keys are borrowed (bind the key first: `using var k := new K(); od[k] := v;`), and a fresh non-trivial-dispose element inside a collection literal is the same error at the literal site — bind first, or use the owning family. A user-declared member's plain parameter is not a store position: `sink.Consume(new X())` compiles, the temporary dying at the statement's end. Runtime-managed elements are unaffected: `summary.Add(name)` on an `Array<string>` carries no obligation and no diagnostic.
+Fresh values into collections (§15.4, §28.11). On the owning family a fresh producer is idiomatic and warning-free: `pool.Add(new Connection("a"));`. On the borrowing family the same shape via `Add`/`Insert`/indexer-set, `span.Fill(…)` or `new Array<T>(n, …)`'s fill is a compile error (the temporary would die at the statement's end and the slot dangle), as is `AddRange`/`UnionWith` of a fresh owning collection or a query over one (`ws.AddRange(LoadAll())`: bind it first, or use `OwningArray<T>.AddRange(owned …)`) — and so is a fresh class-typed key into an `OwningDictionary`, whose keys are borrowed (bind the key first: `using var k := new K(); od[k] := v;`), and a fresh non-trivial-dispose element inside a collection literal is the same error at the literal site — bind first, or use the owning family. A user-declared member's plain parameter is not a store position: `sink.Consume(new X())` compiles, the temporary dying at the statement's end. Runtime-managed elements are unaffected: `summary.Add(name)` on an `Array<string>` carries no obligation and no diagnostic.
 
 ### 4.6 The diagnostics you will actually hit
 
@@ -698,7 +698,7 @@ Section 7 lists each with its remedy. In frequency order they are: the must-use 
 
 ## 5. The standard-library index
 
-Everything below is transcribed from `Bezel_Standard_Library.md` v0.366 with its markers intact. A signature with its markers stripped is worse than no signature: `owned`, `pure`, `ref`, `out`, `scoped`, nullability and constraints are load-bearing. If a name is not here, look it up in the stdlib document; if it is not there either, it does not exist.
+Everything below is transcribed from `Bezel_Standard_Library.md` v0.367 with its markers intact. A signature with its markers stripped is worse than no signature: `owned`, `pure`, `ref`, `out`, `scoped`, nullability and constraints are load-bearing. If a name is not here, look it up in the stdlib document; if it is not there either, it does not exist.
 
 ### 5.0 Modules and imports
 
@@ -1313,9 +1313,11 @@ public class Task
   static method FromException<T>(owned exception: Exception): Task<T>;   FromCancelled<T>(): Task<T>;
   static method FromException(owned exception: Exception): Task;         FromCancelled(): Task;
   static method Delay(milliseconds: int, token: CancellationToken := CancellationToken.None): Task;   Delay(duration: TimeSpan, token := CancellationToken.None): Task;
-  static method WhenAll(tasks: Array<Task>): Task;
+  static method WhenAll(tasks: Array<Task>): Task;   // a literal argument is ambiguous: bind `var all: Array<Task> := [t1, t2];` first
   static method WhenAll<T>(tasks: Array<Task<T>>): Task<Array<T>>;                        // non-class T
   static method WhenAll<T>(owned tasks: OwningArray<OwningTask<T>>): OwningTask<OwningArray<T>> where T: class;
+  static method WhenAll(owned tasks: OwningArray<Task>): Task;                       // dynamic fan-in: `move` a plain-var holder
+  static method WhenAll<T>(owned tasks: OwningArray<Task<T>>): Task<Array<T>>;       // non-class T; settles ALL, then the first fault
   static method WhenAny(tasks: Array<Task>): Task<int>;      // index of the first to SETTLE; never re-raises
   static method WhenEach(tasks: Array<Task>): IAsyncEnumerable<Task>;
   static method WhenEach<T>(tasks: Array<Task<T>>): IAsyncEnumerable<Task<T>>;
@@ -2123,7 +2125,7 @@ var conns: Array<Connection> := [new Connection("a")];   // ERROR: hard rejectio
 _ := DoTelemetryAsync();                                 // ERROR: a Task may not be discarded
 ```
 
-> §15.4's fresh-store rule on the borrowing family: a fresh unbound owned temporary — `new`, a collection literal, an `owned`-returning call, a `move`, a `Task`-family call — in `Add`/`Insert`/indexer-set position (and a fresh `OwningDictionary` key) is rejected at the store site, as the collection-literal form of the same shape is at the literal site; bind first (`using var t := …; tasks.Add(t);`) or use the owning family. §17.13: `Task.FireAndForget(t)` (supervised) or `using var t := …;` (unsupervised) are the two legal not-awaiting spellings — named; the anonymous `using var _ := t;` is rejected like the discard.
+> §15.4's fresh-store rule on the borrowing family: a fresh unbound owned temporary — `new`, a collection literal, an `owned`-returning call, a `move`, a `Task`-family call — in `Add`/`Insert`/indexer-set position, as `span.Fill`'s value or `new Array<T>(n, fill)`'s fill (and a fresh `OwningDictionary` key), and a fresh owning collection (or a query over one) given to `AddRange`/`UnionWith`, is rejected at the store site, as the collection-literal form of the same shape is at the literal site; bind first (`using var t := …; tasks.Add(t);`) or use the owning family. §17.13: `Task.FireAndForget(t)` (supervised) or `using var t := …;` (unsupervised) are the two legal not-awaiting spellings — named; the anonymous `using var _ := t;` is rejected like the discard.
 
 ```bezel
 using var t1 := File.WriteAllTextAsync(pathA, report);   // named holders
@@ -2244,7 +2246,7 @@ class Keeper
 end Keeper;
 ```
 
-> §9.7 / §28.11: the value-copy members — read off the stdlib signature, no marker: a member returning an `owned` collection (`ToArray`, `Sorted`, `Reversed`, slicing, `new Array<T>(size, fill)`, `LinkedList<T>(source)`, a direct `FromCollectionLiteral` call, LINQ's `ToArray`/`ToSet`/`ToDictionary`), a borrowing-family or span member taking `IEnumerable<T>`, a read-only span or a `T` and returning nothing (`AddRange`, `UnionWith`, `Fill`, `CopyFrom`, `Counter<K>.Increment`), or one writing a span argument (`CopyTo`) — copy each element with its borrows, sourced at the source expression, and the copy is a store into wherever the result lands — checked as your own `Add` of each element would be. A local copy is fine; a field, a return or a wider collection is not: at a value element that holds borrows with no residual, and at a class element whenever the source is a scope-bound local.
+> §9.7 / §28.11: the value-copy members — read off the stdlib signature, no marker: a member returning an `owned` collection (`ToArray`, `Sorted`, `Reversed`, slicing, `new Array<T>(size, fill)`, `LinkedList<T>(source)`, a direct `FromCollectionLiteral` call, LINQ's `ToArray`/`ToSet`/`ToDictionary`), a borrowing-family or span member taking `IEnumerable<T>`, a read-only span or a `T` and returning nothing (`AddRange`, `UnionWith`, `Fill`, `CopyFrom`, `Counter<K>.Increment`), or one writing a span argument (`CopyTo`) — copy each element with its borrows, sourced at the source expression, and the copy is a store into wherever the result lands — checked as your own `Add` of each element would be. A local copy is fine; a field, a return or a wider collection is not: at a value element that holds borrows with no residual, and at a class element whenever the source is a scope-bound local or a fresh temporary, wherever the copy lands (§15.4's fresh-store error at `AddRange`/`UnionWith`; K8.4 at a bound `ToArray()`).
 
 ```bezel
 using var ys := xs.ToArray();                                  // a local copy: admitted where `ys.Add(xs[0])` would be

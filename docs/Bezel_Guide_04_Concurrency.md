@@ -85,7 +85,7 @@ tasks.Add(File.ReadAllTextAsync(path));   // ERROR (spec §15.4): the fresh task
                                           //   statement ends
 ```
 
-The two sanctioned spellings — the ones the diagnostic names: give each task a named holder and build the borrowed array over the names (below, §4), or use the owning family (`OwningArray<OwningTask<T>>` with the owning `Task.WhenAll`/`WhenEach` overloads — the same names, the parameter type distinguishing them and the `move` marker spelling the transfer: `Task.WhenAll(move tasks)`, spec §22.3/stdlib §6.7) for dynamically-sized fan-in. Dynamic fan-in over fresh tasks is an ownership-transfer scenario by construction.
+The two sanctioned spellings — the ones the diagnostic names: give each task a named holder and build the borrowed array over the names (below, §4), or use the owning family for dynamically-sized fan-in: an `OwningArray` of the tasks — `OwningArray<Task>`, `OwningArray<Task<int>>`, `OwningArray<OwningTask<T>>` — handed to the owning `Task.WhenAll` overload (the same name, the parameter type distinguishing it and the `move` marker spelling the transfer: `Task.WhenAll(move tasks)`, spec §22.3/stdlib §6.7). Dynamic fan-in over fresh tasks is an ownership-transfer scenario by construction.
 
 ---
 
@@ -186,7 +186,19 @@ await Task.WhenAll(both);                                // settles ALL inputs; 
                                                          //   first non-successful input's fault
 ```
 
-`WhenAll` never abandons laggards (spec §30.10). `WhenAny` yields the index of the first task to settle and never re-raises — you inspect the winner (spec §30.10). For results-bearing named holders, await each after the `WhenAll` — a completed await resumes synchronously. For a dynamically-sized set, use the owning overloads — the same names, the parameter type distinguishing them, the `move` marker spelling the consuming form (spec §22.3): `Task.WhenAll(move tasks)` collects everything, `Task.WhenEach(move tasks)` streams each task as it completes (stdlib §6.7).
+`WhenAll` never abandons laggards (spec §30.10). `WhenAny` yields the index of the first task to settle and never re-raises — you inspect the winner (spec §30.10). For results-bearing named holders, await each after the `WhenAll` — a completed await resumes synchronously. For a dynamically-sized set, use the owning overloads — the same names, the parameter type distinguishing them, the `move` marker spelling the consuming form (spec §22.3). `Task.WhenAll(move tasks)` takes an owning array of any task family, waits for every task, and then re-raises the first failure in input order. `Task.WhenEach(move tasks)` streams each `OwningTask<T>` as it completes (stdlib §6.7).
+
+```bezel
+public async method SaveAll(paths: Array<string>, report: string): Task
+  var pending := new OwningArray<Task>();             // owns every task it holds
+  for var p in paths do
+    pending.Add(File.WriteAllTextAsync(p, report));   // a fresh task moves into an owning slot
+  end;
+  await Task.WhenAll(move pending);                   // settles ALL, then re-raises the first failure
+end SaveAll;
+```
+
+The holder is a plain `var`, because a `using var` cannot be moved out.
 
 ---
 

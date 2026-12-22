@@ -1,6 +1,6 @@
 # Bezel: Revision Changelog
 
-**Companion to the Bezel Language Specification, v0.366 — December 2026**
+**Companion to the Bezel Language Specification, v0.367 — December 2026**
 
 This document is the single narrative history of the normative Bezel documents — the language specification, the standard library specification, and the design rationale. One entry per revision, oldest first. Entries are normative for migration (each records what a revision made newly rejected, newly defined, newly warned, or doc-only) but are not part of the language definition: the current rule on any point is always the latest text of the specification itself, never an old entry here.
 
@@ -16866,3 +16866,49 @@ Guide pins stay at v0.359: a caveat line is not an idiom change (spec-change pro
   Rule corpus: `s28_14_0017` flips from `run` to `reject`, after a repair of its uninitialized field. `s28_14_7357` flips from `reject` to `run`: it places a constructor call in an `owned` field of `this`. Both are re-banked in `baseline.tsv`, and the coverage matrix is regenerated for v0.365 and v0.366. New: `s28_14_2701`–`2720`, `s30_14_0022`–`0026`, `l6_8_0006` and `l6_12_0007`, unclassified.
 
   Doc-example corpus: not regenerated (#1380). `stdlib_0125` and the code-generation reference's `Domain` listing gain comment lines, and spec §28.14 and code-generation reference §7.2 each gain a block.
+
+### v0.367 changelog (v0.366 → v0.367)
+
+**Proposals 0218 and 0219 graduate (2026-12-22).** Both were accepted on 2026-11-26 with every recommended answer and land here as written, except for two reasons in proposal 0218's text that v0.365 overtook, both noted below. Nothing else changes.
+
+**An owning `WhenAll` for every task family.** (#7429, #7440; proposal [0218](proposals/0218-owning-whenall-for-every-task-family.md); spec §15.4, §28.14 rule 2, §30.10; stdlib §6.7, §6.9; rationale §12.12; Guide 04 §2, §4.) Design change: two overloads. Kernel: untouched.
+
+- Decided: `Task.WhenAll(owned tasks: OwningArray<Task>): Task` and `Task.WhenAll<T>(owned tasks: OwningArray<Task<T>>): Task<Array<T>>` for a non-class T. At a class or interface T the second is a compile error that names the `OwningTask<T>` overload.
+- Decided: an owning aggregate settles every input before it completes. It then hands over the results, or disposes every result and every fault except that of the first non-successful input in input order, and re-raises that one. §30.10 had stated this and also made contract a stdlib sketch that stopped at the first failure. The sketch is withdrawn.
+- A callee that fans out over a call-bounded callback in a loop holds the tasks in an `OwningArray` and awaits `Task.WhenAll(move pending)`. Awaiting them one at a time is not credited. The proposal called that an escape on the fault path. Since v0.365 rule 2 is checked on normal exits only (#9426), so the reason given is that the check does not count a loop's iterations.
+- `Task.WhenAll([t1, t2])` is ambiguous between the borrowing and the owning no-result overloads. Bind the literal to a typed local first. The reason given is §22.6's ranking of a literal by its elements, which v0.365 added; the proposal had said that the literal matches neither overload exactly.
+- Declined: stopping at the first failure; handing back partial results, or reporting the other faults; an owning `WhenAny`; an owning `WhenEach` for `Task` and value tasks; `IReadOnlyList<…>` parameters; the value-result form at a class T; a collection-literal tie-break; a distinct name. The `DECLINED.md` rows were added at acceptance.
+- Why: the guides told readers to use the owning overloads for a dynamic number of tasks, and two of the three task families had none.
+
+**The fresh-store rule reaches the many-element forms.** (#7426; proposal [0219](proposals/0219-fresh-store-at-the-many-element-forms.md); spec §15.4, §28.3 K8.4, §28.11, Appendix C.3; stdlib §4, §4.4, §4.10, §4.15; rationale §5.28.6.) Design change. Kernel: the exception sentence of K8.4 names more positions. Body-locality: local; the positions are standard-library members, read off their declared signatures.
+
+- Decided: §15.4's store positions are an exhaustive list of the parameters at which a standard store places its argument itself into a borrowing slot. It adds a span view's indexer-set over a borrowing array, `ArraySpan<T>.Fill`'s value and the `fill` argument of `Array<T>(size, fill)`.
+- Decided: `AddRange` and `UnionWith` are the same error when the values they place are sourced at a fresh temporary of the same full expression: an owning collection of class elements, or a query over one.
+- A stated residual: an iterator call whose yields are enumerator-owned (`ws.AddRange(Gen())`) stays at §28.2's backstop.
+- Named beside it, and already rejected: `var a := LoadAll().ToArray()` and `new LinkedList<T>(LoadAll())`.
+- Declined: keeping the rule at the single-element stores; reaching the enumerator-owned yields; a warning in place of the error. The `DECLINED.md` rows were added at acceptance.
+- Why: every slot these forms write holds a borrow of a value that the statement's end disposes. `ws.AddRange(local)` was rejected for a scope-bound local while `ws.AddRange(LoadAll())`, whose source dies sooner, was admitted.
+
+**Documents touched.** Spec, standard library, rationale and Guide 04 as listed. Code-generation reference: §4.5, §5.6, §7.2, and its pins (v0.367). Guide 04's pin stays at v0.359: its two edits were checked against this revision, and the rest of the guide was not re-traced. Proposals: both statuses and index rows. Proposal 0212 §8.6, a stage that has not landed, now names the many-element forms and keeps the residual above, where it had said that no residual remains.
+
+**Migration.**
+
+  Newly rejected (#7429):
+  - `Task.WhenAll(x)` with `x` an `OwningArray<Task>` or `OwningArray<Task<T>>` and no `move`. No overload ever took one; the compiler accepts it. Write `Task.WhenAll(move x)`, and make `x` a plain `var`.
+  - `Task.WhenAll([…])` with a collection literal. Bind it first: `var all: Array<Task> := [t1, t2];`.
+
+  Newly rejected (#7426), at a class or interface element type:
+  - A fresh class value as `ArraySpan<T>.Fill`'s value, as `Array<T>(size, fill)`'s `fill`, or at the indexer-set of a span view over a borrowing array. Bind it to a named holder first.
+  - A fresh owning collection, or a query over one, given to `Array<T>.AddRange` or `Set<T>.UnionWith`. Bind it first (for a `move` argument, drop the `move`), or use the owning family's draining overload.
+
+  No test, banked corpus case or document example writes a shape of the second group.
+
+  Newly admitted: `Task.WhenAll(move x)` at the two new overloads, and the loop fan-out of a call-bounded callback that ends in it.
+
+  Spec-ahead-of-impl:
+  - The owning `WhenAll` dispatch, the `move` requirement, the rule 2 credit (#7429) and the literal ambiguity (#9432). The merged name of the `OwningTask<T>` overload comes first (`s30_10_0003`, `l6_7_0002`). The tests that change with the implementation are `task_combinators_6_7`, `when_all_owned_array_faulted_task_caught_855`, and the collection-literal sites that proposal 0218 §8.1 lists.
+  - The fresh-store positions and bulk copies (#7426).
+
+  Rule corpus: no banked case changes its expectation; `s30_10_0009` quotes the revised sentence. New: `s15_4_0025`–`0034`, `s28_11_0055`–`0057`, `s28_14_0033`–`0035` and `s30_10_0014`–`0025`, unclassified. The coverage matrix is regenerated.
+
+  Doc-example corpus: not regenerated (#1380). `stdlib_0120`, the withdrawn sketch, retires at the next extraction; `stdlib_0128` changes its join; stdlib §6.7 and Guide 04 §4 each gain a block.
