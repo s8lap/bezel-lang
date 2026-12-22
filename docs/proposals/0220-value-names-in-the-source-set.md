@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | under-review — drafted 2026-12-22; one non-author critique (REFUTED as first worded), revised (§9) |
+| **Status** | accepted — 2026-12-22, all recommended answers (§8); two non-author critique rounds, revised (§9); awaiting graduation |
 | **Tracking issue** | [#7434](https://github.com/s8lap/bezel-lang/issues/7434) (its option 2); related: [#7432](https://github.com/s8lap/bezel-lang/issues/7432) (the model extension this uses), [#7479](https://github.com/s8lap/bezel-lang/issues/7479) (the report entry this replaces in part), [#5923](https://github.com/s8lap/bezel-lang/issues/5923) (the replacing `move`) |
 | **Target documents** | spec §28.3.1 (K2, K4.3, K5's opening, K5.5, K5.6, K9.1), §28.3.9 (*Scope* clause 1), §28.3.12 (clause 3 and the zero-report exclusions), §28.7 (*Use after a dominating field write*), §28.8.1 (one sentence). rationale §5.31 (one paragraph). code-generation reference §4.6 and §7.2 (one entry each). Guide 01 (one sentence). proposal 0047 (T3's condition). No grammar change. |
 | **Written against** | spec v0.368, `origin/main` at `3e1645878` |
@@ -131,7 +131,7 @@ Limits. The model has one field per class, two levels deep, and no nullable fiel
 
 ## 5. Declined rows reopened, and alternatives
 
-`DECLINED.md` defers "Freezing the transfer of a slot-displaced value" until a model separates a borrow of the field from a borrow of the holder and measures no needless rejection. This model makes the separation. It does not reach zero: the four shapes of §4 remain. The proposal asks to relax the bar. The two common shapes are rejected today for a borrow of a local, so rejecting them for a field makes the rule uniform, and the other two are rare. If the bar stands, alternative 7's last sentence repairs the two common ones.
+`DECLINED.md` defers "Freezing the transfer of a slot-displaced value" until a model separates a borrow of the field from a borrow of the holder and measures no needless rejection. This model makes the separation. It does not reach zero: the four shapes of §4 remain. The bar is relaxed for them (§8). The two common shapes are rejected today for a borrow of a local, so rejecting them for a field makes the rule uniform, and the other two are rare. Alternative 7's last sentence is a later repair for the two common ones.
 
 
 1. Keep the report only (proposal 0210 as it stands). Declined: the current compiler does not implement it, it needs a flag few builds pass, and it names only the direct form.
@@ -161,12 +161,14 @@ Diagnostic for the opening program, at `move c`: "cannot transfer `c`: `b`, read
 - Model: `docs/research/soundness/bzcore-l1/bzcore.py`, switch `K5_names`; `examples/value_names.py`; outputs `out/value_names_*.txt`.
 - Probes: `docs/research/value-names/`.
 
-## 8. Decisions needed
+## 8. Decisions (2026-12-22)
 
-1. Stage A as an error. Recommended: yes.
-2. Stage B as an error, once counted over the tree. Recommended: yes. It adds to §28.7's rule and replaces none of it.
-3. The four needless shapes (§4), against the deferred row's bar of none. Recommended: accept them. The two common ones match today's rule for a borrow of a local.
-4. What depends on the caller or an unseen body, two parameters included. Recommended: report it, and count real sites before considering a signature marker.
+1. Stage A lands as an error.
+2. Stage B lands as an error, once the tree has been counted (§6). It adds to §28.7's rule and replaces none of it.
+3. The four needless shapes of §4 are accepted, and the deferred `DECLINED.md` row's bar of none is relaxed for them. The two common ones match today's rule for a borrow of a local.
+4. What depends on the caller or on an unseen body, two parameters included, is reported and not rejected. A signature marker is considered only after real sites are counted.
+
+Before graduation, the changes made after the second critique round (§9) need a non-author check.
 
 ## 9. Critique record
 
