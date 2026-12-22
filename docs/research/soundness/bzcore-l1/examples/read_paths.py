@@ -1,7 +1,7 @@
-"""Measures the value-name rules (K5_names) against the kernel with K5.3-b, the current text.
+"""Measures the read-path rules (K5_paths) against the kernel with K5.3-b, the current text.
 
-usage: python3 -I examples/value_names.py shapes     the worked shapes, each with its expected verdicts
-       python3 -I examples/value_names.py FEATURES VARS LEN [if] [while] [after='S / S / S'] [random=COUNT [race]]
+usage: python3 -I examples/read_paths.py shapes     the worked shapes, each with its expected verdicts
+       python3 -I examples/read_paths.py FEATURES VARS LEN [if] [while] [after='S / S / S'] [random=COUNT [race]]
 
 `after` fixes the first statements (`par a / fbrw c a`), so LEN counts what follows them.
 
@@ -16,15 +16,15 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'
 import bzcore as B
 
 NOW = dict(K5_3b_borrow='error', K5_3b_samevar='error')
-RULES = {'today': NOW, 'freeze': dict(NOW, K5_names='freeze'), 'full': dict(NOW, K5_names='full')}
+RULES = {'today': NOW, 'freeze': dict(NOW, K5_paths='freeze'), 'full': dict(NOW, K5_paths='full')}
 SHARDS = 4
 
 COPIED = [False]                                        # some run copied a borrow of a value no longer live here
 _step = B.Run.step
 def step(self, s, site, declared):
-    if s[0] in ('brw', 'usingb', 'asgb'):
-        loc = self.env[s[2]][0]
-        if loc is not None and self.env[s[2]][1] == 'brw' and self.heap[loc][0] != 'live': COPIED[0] = True
+    if s[0] in ('brw', 'usingb', 'asgb', 'pick'):
+        v = s[1] if s[0] == 'pick' else s[2]; loc = self.env[v][0]
+        if loc is not None and self.env[v][1] == 'brw' and self.heap[loc][0] != 'live': COPIED[0] = True
     return _step(self, s, site, declared)
 B.Run.step = step
 
@@ -65,7 +65,7 @@ def random_programs(nv, ln, feats, count, race):
         used.clear(); prog = body(rnd.randint(4, ln), {}, 0)
         if race:                                        # end by sending an owned value and using a borrow
             top = [(x[0], x[1]) for x in prog if x[0] in B.DECL_KINDS]
-            own = [x for k, x in top if k in ('new', 'big', 'fmove', 'take', 'move')]
+            own = [x for k, x in top if k in ('new', 'newx', 'big', 'fmove', 'take', 'move')]
             brw = [x for k, x in top if k in ('fbrw', 'gbrw', 'brw', 'peek', 'ret')]
             if own and brw: prog += [('send', rnd.choice(own)), ('use', rnd.choice(brw))]
         yield prog
@@ -111,12 +111,20 @@ SHAPES = [   # program, then the outcome today / freeze / full: ok, reject, or a
     ('new a / call a / fst a / peek b / fmove c a / send c / use b', 'RACE', 'RACE*', 'RACE*'),
     ('new a / new d / swap a d / fst a / fst d / fbrw b a / mix / fmove c d / send c / use b', 'RACE', 'RACE*', 'RACE*'),
     ('new a / new d / swap a d / fst a / fbrw b a / mix / fst a / use b', 'FAULT', 'FAULT', 'FAULT'),
-    ('new a / new d / swap a d / fbrw b a / send d / use b', 'ok', 'ok*', 'ok*'),
+    ('new a / new d / swap a d / fbrw b a / send d / use b', 'ok', 'ok', 'ok'),
     ('par p / par q / call p / fbrw b p / fmove c q / send c / use b', 'RACE', 'RACE*', 'RACE*'),
     ('new a / fbrw b a / fst a / use b', 'FAULT', 'FAULT', 'reject'),
+    ('big d / fbrw h d / gbrw b h / fmove p d / send p / use b', 'RACE', 'reject', 'reject'),
+    ('big o / call o / fbrw h o / fmove c h / fbrw i o / fbrw b i / send c / use b', 'ok', 'ok', 'ok'),
+    ('new a / if [asg a] [] / fmove c a / fbrw b a / send c / use b', 'ok', 'ok', 'ok'),
+    ('new a / new d / swap a d / fbrw b a / new c / send c / use b', 'ok', 'ok', 'ok'),
+    ('newx a / peek b / fmove c a / send c / use b', 'RACE', 'RACE*', 'RACE*'),
+    ('new a / new d / fbrw b a / pick b d / fmove c d / send c / use b', 'RACE', 'RACE*', 'RACE*'),
+    ('new a / new d / fbrw b a / pick b d / fmove c a / send c / use b', 'RACE', 'reject', 'reject'),
+    ('new a / new d / fbrw b a / pick b d / new e / send e / use b', 'ok', 'ok', 'ok'),
     ('par p / par q / fbrw b p / fst p / use b', 'FAULT', 'FAULT', 'reject'),
     ('new a / fbrw b a / brw d b / fst a / use d', 'FAULT', 'FAULT', 'reject'),
-    ('new a / fbrw b a / if [disp a] [fst a] / use b', 'FAULT', 'FAULT', 'reject'),
+    ('new a / fbrw b a / if [disp a] [fst a] / use b', 'FAULT', 'FAULT', 'FAULT'),
     ('new a / fbrw b a / fmove c a / disp c / use b', 'FAULT', 'FAULT', 'reject'),
     ('new a / fbrw b a / block [fmove c a] / use b', 'FAULT', 'FAULT', 'reject'),
     ('new a / ret h a / fmove c a / fst h / use c', 'ok', 'ok', 'ok'),
@@ -127,11 +135,14 @@ def parse(text):
     for s in text.split(' / '):
         k, *rest = s.replace('[', ' [ ').replace(']', ' ] ').split()
         if '[' not in rest: out.append((k, *rest)); continue
-        bodies = [tuple(b.split()) for b in ' '.join(rest).replace(']', '').split('[') if b.strip()]
-        out.append((k, *[[b] for b in bodies]))
+        bodies = [b.replace(']', '').split() for b in ' '.join(rest).split('[')[1:]]
+        out.append((k, *[[tuple(b)] if b else [] for b in bodies]))
     return out
 
 LOOPS = [
+    ('front and back buffers, chosen together',
+     [('new', 'a'), ('new', 'd'), ('decl', 'r'), ('decl', 's'), ('if', [('asgb', 'r', 'a'), ('asgb', 's', 'd')], [('asgb', 'r', 'd'), ('asgb', 's', 'a')]),
+      ('fbrw', 'b', 'r'), ('fmove', 'c', 's'), ('send', 'c'), ('use', 'b')], 'ok', 'ok*', 'ok*'),
     ('one site, two objects: k is last round\'s a',
      [('new', 'k'), ('while', [('new', 'a'), ('fbrw', 'b', 'k'), ('fst', 'a'), ('fmove', 'c', 'k'), ('send', 'c'), ('use', 'b'), ('asgm', 'k', 'a')])],
      'RACE', 'reject', 'reject'),

@@ -11,15 +11,15 @@
              e.g. new a / fbrw b a / call a / fmove c a / fstm a c / use b
        22  freeze: reported transfer, may race
              e.g. new a / fbrw b a / take c a / send c / use b
-       25  freeze: reported transfer, never races
+       29  freeze: reported transfer, never races
              e.g. new a / fbrw b a / take c a / fstm a c / use b
-      181  full: accepted, every run FAULTs
+      180  full: accepted, every run FAULTs
              e.g. new a / fbrw b a / call a / fst a / use b
-     1199  full: accepted, may FAULT
+     1198  full: accepted, may FAULT
              e.g. new a / fbrw b a / call a / use b
-      236  full: newly rejected, copies a dead borrow
+      237  full: newly rejected, copies a dead borrow
              e.g. new a / fbrw b a / fst a / brw c b
-      929  full: newly rejected, every run bad
+      930  full: newly rejected, every run bad
              e.g. new a / fbrw b a / fst a / use b
        18  full: newly rejected, needless (puts the value back)
              e.g. new a / fbrw b a / fmove c a / fstm a c / use b
@@ -27,7 +27,7 @@
              e.g. new a / fbrw b a / call a / fmove c a / fstm a c / use b
        22  full: reported transfer, may race
              e.g. new a / fbrw b a / take c a / send c / use b
-       25  full: reported transfer, never races
+       27  full: reported transfer, never races
              e.g. new a / fbrw b a / take c a / fstm a c / use b
    210432  programs
     24984  today: accepted

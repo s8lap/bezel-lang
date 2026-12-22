@@ -1,0 +1,43 @@
+# features=locals,fields,params,calls,kept,deep vars=6 len=9 random=600000
+      225  freeze: accepted, every run FAULTs
+             e.g. newx c / gbrw b c / fst c / use b
+      921  freeze: accepted, may FAULT
+             e.g. par a / peek b / call a / use b
+        7  freeze: newly rejected, copies a dead borrow
+             e.g. par c / fbrw d c / peek b / fmove e c / ret f c / asg e / brw a d / asg e
+        7  freeze: newly rejected, every run bad
+             e.g. big c / fbrw f c / fbrw b f / fmove d c / asg d / fmove e f
+        3  freeze: newly rejected, needless (hands it to another local)
+             e.g. newx e / fbrw c e / fmove d e / move f d / gbrw b e / while { /   pick c e / }
+       11  freeze: newly rejected, needless (puts the value back)
+             e.g. newx b / newx f / fbrw e b / fmove a b / fstm f a / ret c b / use e
+        4  freeze: newly rejected, some run bad
+             e.g. newx a / fbrw f a / brw b a / while { /   fmove c a /   send c / } / use f
+       40  freeze: reported transfer, may race
+             e.g. newx b / peek e / big a / send b / brw f e
+      863  freeze: reported transfer, never races
+             e.g. peek e / newx f / send f / use e
+      150  full: accepted, every run FAULTs
+             e.g. newx c / gbrw b c / fst c / use b
+      817  full: accepted, may FAULT
+             e.g. par a / peek b / call a / use b
+      118  full: newly rejected, copies a dead borrow
+             e.g. par c / fbrw f c / fst c / brw a f
+       82  full: newly rejected, every run bad
+             e.g. big b / fbrw d b / fst b / gbrw c d
+        3  full: newly rejected, needless (hands it to another local)
+             e.g. newx e / fbrw c e / fmove d e / move f d / gbrw b e / while { /   pick c e / }
+       11  full: newly rejected, needless (puts the value back)
+             e.g. newx b / newx f / fbrw e b / fmove a b / fstm f a / ret c b / use e
+       33  full: newly rejected, some run bad
+             e.g. big c / fbrw a c / fst c / while { /   call a / }
+       40  full: reported transfer, may race
+             e.g. newx b / peek e / big a / send b / brw f e
+      861  full: reported transfer, never races
+             e.g. peek e / newx f / send f / use e
+   600000  programs
+   280068  today: accepted
+      924  today: accepted, may FAULT
+             e.g. par a / peek b / call a / use b
+       48  today: accepted, may RACE
+             e.g. newx b / peek e / big a / send b / brw f e

@@ -11,13 +11,13 @@
              e.g. big a / fbrw b a / fbrw c b / take d a / send d / fst b
         5  freeze: reported transfer, never races
              e.g. big a / fbrw b a / fbrw c b / take d a / fstm a d / fst b
-       42  full: accepted, every run FAULTs
-             e.g. big a / fbrw b a / fbrw c b / call a / fst a / fst b
-      554  full: accepted, may FAULT
-             e.g. big a / fbrw b a / fbrw c b / call a / fst b
-       74  full: newly rejected, copies a dead borrow
+      113  full: accepted, every run FAULTs
+             e.g. big a / fbrw b a / fbrw c b / fst a / use c
+      625  full: accepted, may FAULT
+             e.g. big a / fbrw b a / fbrw c b / fst a / use c
+       53  full: newly rejected, copies a dead borrow
              e.g. big a / fbrw b a / fbrw c b / fst a / brw d b
-      482  full: newly rejected, every run bad
+      411  full: newly rejected, every run bad
              e.g. big a / fbrw b a / fbrw c b / fst a / fst b
         5  full: newly rejected, needless (puts the value back)
              e.g. big a / fbrw b a / fbrw c b / fmove d a / fstm a d / fst b

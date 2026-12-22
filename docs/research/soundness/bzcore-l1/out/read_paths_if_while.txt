@@ -13,13 +13,13 @@
              e.g. new a / fbrw b a / while { /   take c a /   send c / } / use b
        72  freeze: reported transfer, never races
              e.g. new a / fbrw b a / while { /   take c a /   fstm a c / } / use b
-       18  full: accepted, every run FAULTs
+       24  full: accepted, every run FAULTs
              e.g. new a / gbrw b a / fst a / use b
-     5934  full: accepted, may FAULT
+     5940  full: accepted, may FAULT
              e.g. new a / gbrw b a / fst a / use b
-      222  full: newly rejected, copies a dead borrow
+      216  full: newly rejected, copies a dead borrow
              e.g. new a / fbrw b a / fst a / brw c b
-       18  full: newly rejected, every run bad
+       12  full: newly rejected, every run bad
              e.g. new a / fbrw b a / fst a / use b
        24  full: newly rejected, needless (puts the value back)
              e.g. new a / fbrw b a / while { /   fmove c a /   fstm a c / } / use b
