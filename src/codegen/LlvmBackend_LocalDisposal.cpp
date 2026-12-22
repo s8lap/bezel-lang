@@ -13402,6 +13402,25 @@ void Emitter::recordDeclScopeDepth(const void* declNode) {
     declScopeDepthFn_[declNode] = currentFn_;
 }
 
+// fix #4526 (§27.5 / §28.3 / §28.9, v0.306): the ONE sanctioned way to
+// turn a recorded declaration depth into a `disposeStack_` INDEX. #4523
+// proved the hazard is reachable rather than theoretical and closed the
+// single site it was filed for with an inline conjunct; two siblings
+// still indexed by a bare depth. Making the check and the index ONE
+// operation is what stops the next site from forgetting it — the index is
+// simply not obtainable without the proof.
+//
+// Returns false, leaving `idxOut` untouched, when no depth was recorded,
+// when it was recorded while lowering a DIFFERENT body, or when it is out
+// of range for the stack being held right now. Every caller's false
+// branch must be the conservative one (register nothing), which costs a
+// bounded leak; the alternative reading is a use-after-free.
+//
+// NOT for depth COMPARISONS. #969's `declaredShallower` test — "does this
+// capture's local live in an ENCLOSING scope?" — only compares two
+// depths, which `declScopeDepthFn_`'s declaration in the header documents
+// as safe as it stands; routing it through here would change its meaning rather
+// than tighten it.
 bool Emitter::declScopeDisposeIndex(const void* declNode,
                                     std::size_t& idxOut) const {
     auto fnIt = declScopeDepthFn_.find(declNode);
@@ -13419,6 +13438,27 @@ bool Emitter::declScopeDepthFromOtherFn(const void* declNode) const {
     return fnIt != declScopeDepthFn_.end() && fnIt->second != currentFn_;
 }
 
+// Create an alloca in the function's entry block (the conventional
+// home for locals, so they dominate all uses once control flow lands).
+//
+// fix #3095 / §4.7 / #1619: the void→placeholder substitution is made HERE,
+// structurally, and not only at the two positions known to need it. LLVM
+// `void` has no size or alignment, so `CreateAlloca(void)` reaches a
+// `DataLayout` `llvm_unreachable` that this libLLVM build compiles to a
+// HARDWARE TRAP — `bezelc` dies with SIGILL and no diagnostic, the single
+// worst failure mode available. #1619 already made this substitution in
+// `lowerLocalDecl`; `bindParameters` had no such guard, so a `()` (or, then,
+// `()?`) PARAMETER trapped — a defect that was invisible until someone wrote
+// the program, because the guard was a per-site convention rather than a
+// property of the operation.
+//
+// The substitution is only ever CORRECT because `lowerTypeRef` produces
+// `void` for exactly one thing — the unit type (its `Kind::Unit` arm; every
+// other arm returns a sized type) — and a type with exactly one value
+// carries no information, so one inert byte is a faithful slot (§4.7).
+// Callers that must also make the caller/callee SIGNATURE agree still use
+// `lowerParamType`; this is the backstop that keeps a missed one from being
+// a trap.
 llvm::AllocaInst* Emitter::entryAlloca(llvm::Type* ty) {
     llvm::BasicBlock& entry = currentFn_->getEntryBlock();
     llvm::IRBuilder<> tmp(&entry, entry.begin());
@@ -13426,6 +13466,23 @@ llvm::AllocaInst* Emitter::entryAlloca(llvm::Type* ty) {
     return tmp.CreateAlloca(ty);
 }
 
+// fix #9009 (§28.3.11, v0.359): ZERO-INITIALISE an EXISTING entry-block
+// alloca, IN the entry block, so the zeroing dominates every path —
+// including a path that never reached the slot's own store (a sibling
+// branch of an `if`, a short-circuited `and`/`or` operand, an unwind out
+// of an operand evaluated before the store).
+//
+// This is #2733's discipline (`allocCleanupSlot`'s commentary: "a slot
+// whose disposal is registered on disposeStack_ must be null on such a
+// path or the pass frees an undef pointer"), for a slot that holds a
+// VALUE (a choice struct) rather than a pointer. The zeroed value is the
+// moved-from encoding #4566 uses (tag 0, null payload pointers), which
+// every downstream walk skips (the active-case disposal null-guards each
+// payload pointer).
+//
+// The zero store is placed immediately AFTER the alloca (`entryAlloca`
+// puts it at the top of the entry block), so it dominates every use of
+// the slot: the entry block dominates the whole function.
 void Emitter::zeroInitEntrySlot(llvm::AllocaInst* slot) {
     if (!slot) return;
     llvm::BasicBlock* entry = &currentFn_->getEntryBlock();

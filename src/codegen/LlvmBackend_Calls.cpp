@@ -26741,6 +26741,29 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
     return nullptr;
 }
 
+// §4.14 / §4.15: test whether a TypeRef is one of the span-like value types
+// that share the bz.arrayspan layout { ptr source, i32 start, i32 length }.
+// Covers the borrowing spans over Array<T> (ArraySpan/ReadOnlyArraySpan,
+// §4.15) AND the owning spans over OwningBuffer<T> (Span/ReadOnlySpan, §4.14).
+// All four reuse the same shared-surface lowering (indexer get/set, Slice,
+// IndexOf, Contains, SequenceEqual, Length/IsEmpty, for-in); the owning
+// class-T behaviour (disposing set, `move`, Clear/MoveFrom/MoveTo) is gated
+// separately on isOwningSpanTypeName.
+//
+// fix #4583 (§27.8, v0.306): a type alias (`type Al := ArraySpan<int>`)
+// resolves TRANSPARENTLY by copying the underlying TypeRef and then
+// RESTORING astNode to the USE SITE (the alias name), so a raw
+// `astNode->name->parts[0]` read here answered the ALIAS name ("Al"),
+// never matched, and every member access on an alias-typed span local
+// fell through to the generic path and failed to lower (ICE: "internal:
+// return-value expression failed to lower to a value"). `headName()`
+// (TypeRef.hpp) is documented as "the ONE read every builtin-collection/
+// wrapper identity check should use instead of astNode->name->parts[0]"
+// for exactly this reason — it prefers `aliasResolvedHead` (the
+// underlying head, set at alias resolution) and falls back to the
+// existing astNode/importedName reads otherwise, so a non-alias ref is
+// unaffected. Same class of read fix #4570 applied one layer up, in sema's
+// namedTypeSimpleName.
 bool Emitter::isSpanLikeTypeName(const sema::TypeRef* rt) {
     if (!rt || rt->kind != sema::TypeRef::Kind::Named || rt->declaration)
         return false;
@@ -26751,6 +26774,26 @@ bool Emitter::isSpanLikeTypeName(const sema::TypeRef* rt) {
            n == "Span" || n == "ReadOnlySpan";
 }
 
+// §4.16 / §29.2 (#970/#1262): the synthesized IReadOnlySpan<T> builtin
+// interface — a span boxed into { vtable, rc, bz.arrayspan } (arrayspan at
+// box+16). Recognised by the IReadOnlySpan TypeSymbol declaration or, for a
+// not-yet-resolved ref, the leading name part.
+//
+// #4583 investigation: this predicate's astNode-head leg has the SAME
+// `astNode->name->parts[0]` shape as isSpanLikeTypeName/isOwningSpanTypeName
+// below, but — unlike ArraySpan/Span, which are pure syntactic builtins
+// with no TypeSymbol — IReadOnlySpan IS backed by a real TypeSymbol, so
+// `ref = *underlying` (§27.8 alias resolution, TypeResolution_Names.cpp)
+// copies `declaration` too and the FIRST branch above already answers
+// correctly for an alias (`type Al := IReadOnlySpan<int>`); MEASURED via
+// both a `for`-in loop (LlvmBackend_Stmts.cpp) and the boxed-SequenceEqual-
+// argument path (LlvmBackend_Calls3.cpp), both alias-typed, both correct
+// pre-fix. The astNode leg below is therefore reached only when
+// `declaration` is null (the "not-yet-resolved ref" the comment above
+// names), a shape no surface alias program was found to produce — left
+// as `astNode->name->parts[0]` rather than switched to `headName()`,
+// since a change with no FAIL-WITHOUT repro is not a provable fix (see
+// #4583's discussion of this exact predicate).
 bool Emitter::isIReadOnlySpanType(const sema::TypeRef* rt) {
     if (!rt || rt->kind != sema::TypeRef::Kind::Named) return false;
     if (rt->declaration && rt->declaration->name == "IReadOnlySpan")
@@ -26832,6 +26875,61 @@ bool Emitter::isDateTimeValueRef(const sema::TypeRef* t) const {
     return t && !t->nullable && builtinTypeName(t) == "DateTime";
 }
 
+// fix #2768 (stdlib §4.4 / §2.8, spec §14.2, v0.240): the `CompareTo` that
+// `Array<T>.Sort()` / `.Sorted()` must dispatch to when T is an INTERFACE,
+// or null when this element type is not one the comparerless forms govern.
+//
+// stdlib §4.4 declares the comparerless forms ONLY inside
+//     public extension Array<T> where T: IComparable<T>
+//       public method Sort();                    // in place
+//       public method Sorted(): owned Array<T>;  // fresh sorted copy
+// and §4.4's sorting contract makes CompareTo the ordering authority:
+// "A comparer (or `CompareTo`) must induce a **total order**".  stdlib §2.8
+// fixes its meaning: "`a.CompareTo(b)` returns a negative number if
+// `a < b`, zero if equal, a positive number if `a > b`."
+//
+// spec §14.2's interface-conformance rule 3 admits an interface
+// substitution — "**T is an interface** that has I in its extension chain —
+// either I is named directly in T's inheritance clause, or T extends an
+// interface that itself conforms to I" — and the §14.2 worked example says
+// outright that "`where T: IComparable<int>` therefore admits a mix of
+// primitive, class, record, and **interface** substitutions".  So
+// `Array<IFoo>.Sort()` with `interface IFoo: IComparable<IFoo>` is a
+// document-admissible shape whose order is the user's `CompareTo`.
+//
+// The test below is the §4.4 CONSTRAINT ITSELF, not a weaker proxy: the
+// element interface must name `IComparable<E>` with E the element interface
+// *itself*.  Being exactly the constraint is what makes the interface arm
+// safe — see ensureIfaceCmpThunk's header comment.  Nullable is excluded
+// because §14.2 states "A type-bound constraint — naming a class or
+// interface — implies non-null T".
+// #2787: the ADMISSIBILITY test is now sema::selfComparableIface — THE one
+// definition of §14.2 rule 3's self-recurrence (TypeResolution.hpp), shared
+// with sema's Sort/Sorted and Math.Min/Max gates. It used to be hand-rolled
+// here, and keeping three copies in step is what #2787 was filed to stop:
+// #2776's pending CROSS-MODULE fix (an imported interface's `baseTypeRefs`
+// does not carry its `IComparable` base) must reach every caller at once.
+//
+// What remains here is codegen's own extra step: having established that the
+// element satisfies the bound, find the `CompareTo` MethodSymbol on the
+// matched `IComparable` base to dispatch through. That is the part sema does
+// not need, and the only reason this wrapper exists.
+//
+// fix #8186 (spec §14.2 *Interface conformance* rule 3, v0.355): the
+// `CompareTo` member is declared on `IComparable` ITSELF, so once the
+// shared predicate has established that the element's EXTENSION CHAIN
+// reaches `IComparable<Self>` (the predicate walks the chain now), the
+// member is found on the builtin interface symbol — the pre-fix code
+// re-scanned the element's OWN `baseTypeRefs` for the `IComparable` base
+// and therefore found NOTHING when the base was one level down (in
+// `IOrd`), and the element was refused by the #2770 guard even though
+// the shape is document-admissible.
+//
+// The lookup is unchanged in what it selects: the non-static
+// one-parameter `CompareTo` of the synthesized `IComparable` — the same
+// MethodSymbol the direct-base case selected, and the one
+// `ensureIfaceCmpThunk` keys its itable slot on
+// (`ifaceMethodIndex_[cmpMs]` is IComparable's own slot index).
 sema::MethodSymbol* Emitter::selfComparableIfaceCompareTo(
         const sema::TypeRef* elemTR) {
     const sema::TypeSymbol* icmpSym =

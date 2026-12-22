@@ -15580,6 +15580,25 @@ bool Emitter::staticInitBaked(const sema::Symbol* m) const {
     return it != staticInitBaked_.end() && it->second;
 }
 
+// per §33.1/§2.4 (#1563): a static `Main` is the native process entry
+// point only when this compilation unit IS the executable's main module
+// (isMainModule_). In a library build (§33.6: "a library module has no
+// entry point") — which is also how a dependency module is compiled,
+// §2.5 — a same-shaped `Main` is an ordinary method: no native `main`
+// symbol, no argc/argv ABI, no process-boundary unwind handling. Not
+// `static` (was, pre-#1563) since it now reads instance state.
+//
+// fix #10631 (§33.2 / §33.5, v0.361): "is the entry point" is sema's
+// decision, not a NAME test. `sema::isQualifyingMain` is the §33.2
+// predicate (public + static + the eight accepted signatures), and it is
+// the SAME predicate `sema::checkEntryPoint` selects the program's entry
+// point with — so it is READ here, not re-derived. The former name test
+// (`ms->name == "Main"`) admitted EVERY static method named `Main`, and
+// each of them was then lowered with the process C ABI (`main` symbol,
+// `(i32 argc, ptr argv)`): an ordinary call to such a method emitted
+// malformed IR, and a non-qualifying `Main` declared before the real
+// entry point took the process entry over (§33.2: "a method named `Main`
+// with a non-qualifying signature is an ordinary method").
 bool Emitter::isMain(sema::MethodSymbol* ms) const {
     return isMainModule_ && sema::isQualifyingMain(*ms);
 }
@@ -15598,6 +15617,22 @@ bool Emitter::isStaticProperty(const sema::PropertySymbol* ps) {
     return false;
 }
 
+// CG33 / §9.2 / §2.8.2 clause 1 (#3152): "is this member auto-property
+// storage?" and "does this symbol carry an auto-property DECLARATION?" are
+// two different questions, and codegen used to keep its own copy of each
+// (`Emitter::isAutoProperty` / `Emitter::isAutoPropertyStorage`) beside
+// sema's two. Four bodies, one question, and they drifted: sema's storage
+// twin reached exactly one of sixteen call sites while the AST-only
+// original kept the other fifteen.
+// The definitions now live ONCE, in `sema/Symbol.hpp` — use
+// `sema::isAutoPropertyStorageSymbol(m, ctx_)` for the storage question and
+// `sema::hasAstAutoPropertyDecl(m)` only where the `ast::PropertyDecl`
+// itself is about to be read (or where the walk is provably local).
+//
+// §23.1 (#743): a STATIC auto-property — the AST-only shape, but for the
+// `static` form. Its backing storage is a module-level global (instance
+// auto-properties use field storage); declareStatics allocates it and
+// staticFieldGlobal routes the implicit get/set there.
 bool Emitter::isStaticAutoProperty(const sema::Symbol* m) {
     auto* ps = dynamic_cast<const sema::PropertySymbol*>(m);
     if (!ps || ps->isIndexer) return false;
@@ -15610,6 +15645,29 @@ bool Emitter::isStaticAutoProperty(const sema::Symbol* m) {
     return false;
 }
 
+// fix #2421 (§24/§2.8.2/§2.8.3 rule 4, v0.236): the EventSymbol
+// classification bits the event-dispatch path recovers from
+// `ast::EventDecl` in the LOCAL path (collectInstanceStorage /
+// emitOwnFieldInit / ctor-cleanup need isStatic; the ifaceEventIndex_
+// index + itab$C$I BUILD loops need isAsync) are decl-dependent
+// (`dynamic_cast<const ast::EventDecl*>(es->decl)`), so they always
+// returned false for an IMPORTED EventSymbol (no decl crosses the module
+// boundary — ModuleLoader.cpp's Event case reconstructs the symbol
+// without one). An imported event was therefore silently DROPPED by every
+// one of those consumers: no fieldIndex_ slot, no itable index, no itable
+// entry — so cross-module Subscribe/Raise resolved to nothing and the
+// handler never fired (filed as #2421, one layer past #2407's symbol
+// reconstruction). These helpers mirror isAutoPropertyStorageSymbol's shape
+// exactly: try the local decl-based bit first (unchanged for every LOCAL
+// event); when the decl is null (an imported event), consult the wire-
+// carried classification (ctx_.importedEventIsStatic/Async, set from
+// MetaMember::isEventStatic/isEventAsync by ModuleLoader.cpp) instead of
+// silently treating it as a non-event. A WRONG guess on either bit is a
+// real hazard, not just an imprecision — it would reserve an importer-
+// side itable/struct slot the exporter's real layout does not have (or
+// vice versa), an itable/struct-layout MISMATCH between the two
+// compilations (the exact class #2420/#2406 caught elsewhere) — so the
+// wire bit is the sole safe source of truth for an imported event.
 bool Emitter::eventIsStatic(const sema::EventSymbol* es) {
     if (!es) return false;
     if (auto* ed = dynamic_cast<const ast::EventDecl*>(es->decl))
@@ -15652,6 +15710,15 @@ sema::ConstructorSymbol* Emitter::ctorByArity(const sema::TypeSymbol* cls,
     return nullptr;
 }
 
+// fix #3777 (§22.8 step 1 / §12.8 / §22.5 / §22.6, v0.286): `exclude` is
+// the §22.10 "no self-chain" carve-out `ctorByArity` has always taken, and
+// it must be threaded through EVERY arm here, not only the exact-arity one.
+// `emitChainCall` now selects a `this(...)` target through this resolver
+// rather than through the raw `ctorByArity`, so the fill pass below can
+// reach the ENCLOSING constructor itself whenever that constructor's own
+// trailing parameters are defaulted — `constructor(x: int, y: bool := false)`
+// whose body writes `this(x)` fills `y` and calls itself forever. The
+// exclusion is what makes the widened admission safe.
 sema::ConstructorSymbol* Emitter::ctorForArgs(
     const sema::TypeSymbol* cls,
     const std::vector<ast::CallArgument>& args,
@@ -15884,7 +15951,8 @@ sema::ConstructorSymbol* Emitter::ctorForArgs(
     // generalized defaulted-candidate check below apply IDENTICALLY.
     // #4790's own defect was these two disagreeing: the exact-arity arm
     // type-checked a bound argument and the defaulted-fill arm
-    // (`argsCanFill`/`argsCanFillSymbolic`, below) never did.
+    // (`argsCanFill`/`argsCanFillSymbolic`, LlvmBackend_Assign.cpp) never
+    // did.
     //
     // fix #4790 rework (§5.1 / §14.2 clause 5 / §22.6 stages 3 + 5,
     // v0.307): the class comparison below is a RANKING proxy, not a model
@@ -16428,6 +16496,23 @@ bool Emitter::hasEnsuresClause(const sema::MethodSymbol* ms) {
     return false;
 }
 
+// fix #8764 (§28.9, v0.359): the constructor twin of the method overload
+// above — §22.16 gives a constructor an `ensures` clause too ("`ensures`
+// over a constructor evaluates at body completion"), and the COMPILER runs
+// that epilogue AFTER the body's scope-end disposals (spec §22.16's
+// normal-return-edge row and Appendix C.15 put it BEFORE — an observable
+// divergence, held as an open spec-question), so a parameter it reads must
+// keep its reference. Same conservative answer for an unknown callee.
+//
+// The parameter is the DECL, not the symbol: `emitConstructorBody` already
+// holds the `ast::ConstructorDecl*` its `cs->decl` produced (and returns
+// early when it is not a constructor decl), so the caller's `cd` IS this
+// function's `cd` — the answer is unchanged. Taking the decl instead of
+// the symbol keeps this file's class-3 imported-symbol read count where it
+// was: a `Symbol::decl` is null for an IMPORTED symbol (#3152's ratchet,
+// `scripts/check_imported_symbol_reads.py`), so reading it here would
+// answer "unknown ⇒ conservatively yes" for an imported constructor and
+// would add one more class-3 read to this file's baseline.
 bool Emitter::hasEnsuresClause(const ast::ConstructorDecl* cd) {
     if (!cd) return true;  // unknown: conservatively "yes" (no release)
     for (const auto& c : cd->contractClauses)
@@ -16435,6 +16520,70 @@ bool Emitter::hasEnsuresClause(const ast::ConstructorDecl* cd) {
     return false;
 }
 
+// fix #2963 (spec §21.7 / §4.7, v0.240): is an ARROW BODY (`=> expr`) that
+// produced no lowered value legitimately valueless, rather than degraded?
+//
+// Exactly when BOTH hold: the callable declares no return type (§21.7 —
+// "this callable has no return type — `return` may not carry a value" — so
+// nothing demands a value here), AND the body is a call that an arm lowered
+// with a unit result. `public static method Push(s: ChannelSender<int>) =>
+// s.Send(42);` is that program: it compiles, the item really is buffered,
+// and before this it printed `internal: return-value expression failed to
+// lower to a value … — #2491` on a program with nothing wrong with it.
+//
+// The `dynamic_cast` is what makes `lastCallHandledWithoutValue_` EXACT
+// here rather than merely recent: when the body IS an `ast::CallExpr`, the
+// flag was assigned by the `lowerCall` that just lowered precisely it.
+// ONE predicate, called from both arrow-body faces of the #2491 diagnostic
+// — #2924's four-way-mirror finding is that this message is already
+// hand-copied four times, and this must not make it five.
+//
+// fix #3434 (§4.7 / §21.7, v0.283): the first conjunct used to be the bare
+// `!declRet` — a test on whether a return type was WRITTEN, not on what the
+// callable returns. §4.7 makes the two spellings one type ("`()` is the
+// type with exactly one value … It is the return type of methods declared
+// without an explicit return type"), and the front end already agreed:
+// §21.7 rejects `method Give(): () return C.Nothing(); end Give;` with
+// "this callable has no return type — `return` may not carry a value",
+// because sema's `returnsValue` treats a declared `: ()` as having none.
+// §32.5 states the equivalence outright for the declarations it governs:
+// "An FFI declaration with no `:` clause produces a unit-returning method;
+// an explicit `: ()` is also accepted and means the same thing."
+//
+// So `method Push(s: ChannelSender<int>): () => s.Send(42);` drew the
+// spurious `#2491` degrade note that #2963 exists to suppress, while the
+// identical program with the ascription deleted did not. The gate is now
+// the SEMANTIC one, asked of the shared authority sema's `returnsValue`
+// asks (`sema::ascribedReturnTypeProducesValue`) rather than a second
+// spelling of it — the #3419 shape. `resolveTypeParamRef` is applied first
+// so a generic return type monomorphized to `()` (§7.10's `where T: value`
+// admits the unit type) answers as the concrete type it is; it is a no-op
+// for every other ref.
+//
+// An ascription that FAILED to resolve answers "produces a value", so the
+// note still fires on a broken program rather than being suppressed by the
+// absence of a type.
+//
+// fix #4665 (§17.11 *The `default` operator* + §4.7, v0.307): the
+// ASCRIPTION test is asked FIRST, for any body shape. #3434 already made
+// `: ()` answer "yields nothing" — but only along the CallExpr path, and
+// the call-shape gate below short-circuits before the question is put, so
+// the answer was unreachable for every other body. `=> default(())` is
+// such a body: §17.11's unit row, which with the `DefaultExpr` arm fixed
+// lowers correctly to nothing and then drew the very #2491 note #2963 and
+// #3434 exist to keep off a working program (measured on the `DefaultExpr`
+// fix alone: `public static method Give(): () => default(());` compiled,
+// ran, and printed the internal note). The call-shape gate remains for the
+// NO-ascription case, where `lastCallHandledWithoutValue_` is the only
+// evidence available about whether anything was emitted.
+//
+// The widening is exactly "the ascription is the unit type", which §4.7
+// makes the same contract as writing no ascription at all; `()?` answers
+// "produces a value" (#3095's `!nullable` conjunct) and a value-typed or
+// unresolved ascription answers the same as before, so
+// tests/lit/call_lowered_as_unit_declared_return_still_warns_2963.bzl
+// (`: int`) and tests/lit/arrow_body_nullable_unit_return_still_warns_3434.bzl
+// (`: ()?`) keep their notes.
 bool Emitter::arrowBodyLoweredAsUnit(const ast::Expr* body,
                                      const ast::Type* declRet) const {
     if (declRet)

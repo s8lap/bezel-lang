@@ -18759,12 +18759,52 @@ void Emitter::retainGenericThunkResultIdentity(const sema::MethodSymbol* ms,
     }
 }
 
+// fix #1878 (§28.4, v0.306): does this per-element / per-value disposer
+// callback dispatch the element's own vtable `Dispose` DIRECTLY? Exactly
+// one thunk does — `elementDisposerThunk()`, §28.4's "the owning
+// container's cascade" in its plain form. The container arms use this to
+// trip the propagate gate, because such a cascade reaches the element's
+// destructor through a runtime loop rather than through emitDynamicDispose.
+//
+// ⚠ A `false` here does NOT mean "cannot reach user code": the nested-
+// collection thunk and the `Shared`/`Weak` release thunks reach a user
+// destructor by a longer path and answer false. See
+// `userCodeDisposalCount_` for the full enumeration and for why
+// undercounting is the safe direction.
 bool Emitter::elementDisposerRunsUserCode(const llvm::Value* disposer) const {
     return disposer != nullptr && elementDisposerThunk_ != nullptr &&
            disposer == static_cast<const llvm::Value*>(
                            elementDisposerThunk_);
 }
 
+// fix #2872 (§28.4 "The `destructor`" / §27.3 "Lambda expressions" / §28.3,
+// v0.240): the ONLY legal way to read `disposerEntryExc_`.
+//
+// `disposerEntryExc_` is an `llvm::Instruction` (a CreateLoad in the
+// DISPOSER's entry block, LlvmBackend_Disposal.cpp ~126). An LLVM value may
+// only be referenced from within the function that defines it, so every use
+// must first establish that we are still emitting into THAT function.
+// `emittingDisposerBody_` alone does not establish it: lowering a destructor
+// body can emit a SECOND llvm::Function mid-flight — a lambda's closure body
+// (`lowerLambda`), a lazily-built generic specialization
+// (`buildSpecializedMethodFn`), an async/iterator thunk — and none of those
+// emitters neutralise this pair (unlike `NestedBodyScope`, which does; see
+// LlvmBackend_Assign.cpp ~4092). The two consumers then emitted an `icmp` /
+// `select` against the outer disposer's entry load from inside the inner
+// function: "Referring to an instruction in another function!", a
+// build-stopping IR-verifier failure on ordinary code (#2872 shapes 1 and 2).
+//
+// Returning null in a nested function is not merely the safe answer, it is
+// the CORRECT one: the nested body is compiled ONCE, as an ordinary callee,
+// and §28.4's bz_exc park (#1607, emitDisposerCore) clears the propagating
+// exception for the whole run of the destructor body precisely so every
+// callee sees a clean exception context and its plain `exc != null` check is
+// right. This is the same treatment a plain method called from a destructor
+// already gets (it is compiled with `emittingDisposerBody_ == false`).
+//
+// Gate on the LLVM property actually needed (same defining function), not on
+// an enumeration of the emitters that can nest, so a future nested emitter
+// cannot reopen this.
 llvm::Value* Emitter::disposerEntryExcHere() const {
     if (!emittingDisposerBody_ || !disposerEntryExc_) return nullptr;
     if (auto* inst = llvm::dyn_cast<llvm::Instruction>(disposerEntryExc_))
@@ -18772,6 +18812,34 @@ llvm::Value* Emitter::disposerEntryExcHere() const {
     return disposerEntryExc_;
 }
 
+// fix #2733: an entry-block pointer alloca that is ALSO null-initialized in
+// the entry block, so it dominates every path — including one that reaches a
+// disposal pass WITHOUT having executed the site's own store (a sibling
+// branch, or an unwind out of an argument evaluated BEFORE the store). A
+// slot whose disposal is registered on disposeStack_ must be null on such a
+// path or the pass frees an undef pointer. `entryAlloca`'s bare alloca is
+// only safe for a slot whose every reader is dominated by its store.
+//
+// fix #2754 (§28.3 / §30.13, v0.282) — the entry-block null-init here
+// writes through the slot's alloca instruction, but a slot registered into
+// `asyncHandlerSpillSlots_` is replaced post-lowering by a GEP into the
+// async frame's heap-spill area (created in `contBB` by
+// `promoteDemotedSlotsToFrame`). That GEP does NOT dominate the entry-
+// block init's store, so a naïve promote leaves malformed IR (`Instruction
+// does not dominate all uses`). The async path does NOT need the entry-
+// block init either: `calloc` (in `allocBB`) zeroes the heap-spill struct,
+// so the slot reads null on every reachable path — the same null-guarded
+// free that motivates #2733 stays idempotent. Skip the entry-block init
+// when the slot will be frame-spilled; the (sync) entry-block init stays
+// for every other use.
+//
+// #9543 step P0.2 (design note 2.4 and section 5 rule 4): THE one
+// allocator of cleanup slots. In a state-machine body (an async or
+// iterator frame) it also registers the slot for promotion into the frame
+// (`keepSlotInFrame`), so no site does that by hand and none can forget
+// it: a slot that skips the entry-block init above and is NOT promoted
+// reads uninitialised stack on a path that never ran its store, and on the
+// resumed invocation after a suspension.
 llvm::AllocaInst* Emitter::allocCleanupSlot() {
     llvm::BasicBlock& entry = currentFn_->getEntryBlock();
     llvm::IRBuilder<> tmp(&entry, entry.begin());
@@ -18887,6 +18955,61 @@ Emitter::RootCleanupScope::RootCleanupScope(Emitter& x)
     if (open) e.disposeStack_.emplace_back();
 }
 
+// fix #1747 / §28.9 / §9.7 / §28.3: GEP every string storage member of
+// record `ts` at struct ADDRESS `recAddr` (the slot in a plain-`var`
+// local), load the field's current string pointer, bz_string_release
+// (null-/sentinel-safe), and null the slot so a re-read sees a defined
+// null (matching the boxRelease / closureRelease / stringRelease
+// semantics). Used by the recordStringFields scope-end Disposal.
+//
+// fix #2405 / §9.7 / §28.9: RECURSE into a non-nullable nested-record
+// storage member so a string owned two-or-more levels deep is also
+// released, not just the outer record's OWN direct string fields (the
+// #1747 one-level scope this helper originally had). A nested record
+// is embedded INLINE (records are value types, §9), so its storage sits
+// at a GEP off the SAME outer struct address `recAddr` -- no load/
+// indirection needed to reach it, exactly like reaching a direct string
+// field's slot. The recursion is guaranteed to terminate: sema rejects
+// a record that transitively contains itself by value at the
+// declaration site (TypeResolution_Checks.cpp's recordValueContainsSelf,
+// "` cannot recursively contain itself by value" §9), so the nested-
+// record type graph reachable from any `ts` is a finite DAG -- no cycle
+// guard is needed, mirroring emitStructEquality's identical unconditional
+// recursion into nested-record fields for `=`/`<>` (LlvmBackend_Layout.cpp).
+// A NULLABLE nested-record field (`P?`) is excluded here, matching
+// isRecordWithStringFieldsTypeRef's own PRE-EXISTING top-level
+// exclusion (unchanged by this fix): it lowers to a {i8, P} wrapper
+// struct, not the bare record layout this walker (and
+// recordHasStringFields, below) assume.
+//
+// fix #2425 / §9.8 / §28.9 / §35.4 v0.235: a record component may also
+// be a value-like CHOICE (§9.8 record-admissibility: "a value-like
+// serialization-eligible choice" is a record-admissible component type,
+// matching §9.2's admission of value-like choices as equality
+// components). Recurse into a non-nullable choice-typed storage member
+// exactly as into a nested record: the choice struct is likewise
+// embedded INLINE (§35.1 — a choice is a value type regardless of its
+// §35.4 classification), so a GEP off this SAME outer struct address
+// reaches it, and the recursion terminates for the same reason (§35.1's
+// choice self-containment check, TypeResolution_Checks.cpp's
+// checkChoiceSelfContainment/recordValueContainsSelf, rejects a choice
+// that transitively contains itself through value-typed payloads — the
+// combined record+choice value-type graph reachable from any
+// declaration is a finite DAG regardless of which kind starts the
+// walk). The actual per-case, tag-switched release lives in
+// emitChoiceStringFieldReleases_impl (LlvmBackend_Disposal.cpp) — the
+// choice-side counterpart this comment's prior revision (#2405) noted
+// was missing.
+// fix #3945 (§9.7 / §28.9 / §14.1, v0.294): takes the record's
+// per-instantiation TypeRef, not just its TypeSymbol — same reasoning
+// as recordHasStringFields above (installs a RecordSubstGuard, a no-op
+// for a non-generic `tr`, so a bare-type-parameter field's ACTUAL
+// instantiated type drives both the string-member release below and
+// `recordStruct(ts)`'s own specialized-layout lookup). Without this,
+// `Box<T>`'s `X: T` field instantiated at `string` (`Box<string>`) was
+// never released — every string constructed through such a field
+// leaked (measured: 13090 B / 600 allocations at 300 loop iterations,
+// issue #3945's own repro).
 void Emitter::emitRecordStringFieldReleases_impl(llvm::Value* recAddr,
                                                  const sema::TypeRef* tr) {
     // #9543 step P0.3: the release of the record's component plan.
@@ -18898,6 +19021,34 @@ void Emitter::emitRecordStringFieldReleases_impl(llvm::Value* recAddr,
                    LeafOp::Release);
 }
 
+// fix #3974 (§9.7 / §28.9 / stdlib §4.8, v0.294): the box-MINT-SIDE
+// counterpart to emitRecordStringFieldReleases_impl. Walks V's string
+// fields and RETAINS each, making the malloc'd dict-value box a
+// GENUINE OWNER of its string fields' +1s. The boxedRecordValueFreer
+// emits an unconditional release on each — which is correct ONLY when
+// the box actually owns those +1s. For a producer-bound construction
+// (every string argument a literal or +1 producer) the construction
+// site already transferred the +1 to the field, so the box release is
+// correct and no retain is needed here. For a borrow-init construction
+// (a local identifier, a field read, a call result), the field holds
+// a borrow pointer with no +1 of its own, and the box release would
+// free a string its real owner still uses — a heap-use-after-free
+// (issue #3974's repro: a borrow-init `s` whose `d[7] := new Box(s, 1)`
+// is freed by `bz$recValBoxFree$Box` and then read by `s.Length`).
+// The dispatch (whether to retain) is on the INSERTION site, because
+// the boxed-record freer is emitted per V TYPE, not per insertion
+// (mirroring scope-end Disposal's argument-level eligibility proof
+// moving to the construction site for the same reason).
+//
+// Mirrors the release walker EXACTLY in shape: same `isStringStorage-
+// MemberResolved` test, same nested-record / choice / inline-array
+// recursion. For a string storage member, the retain is `load → emit-
+// StringRetain → store` (no nulling — the box now owns the same
+// pointer with a higher rc; the corresponding release at box free
+// time is the box's `free`, after which the string is gone). For a
+// non-nullable nested record / choice / inline-array carrying
+// strings, recurse with the same field GEP. The null-pointer literal
+// case is excluded by `isStringStorageMemberResolved`'s own gate.
 void Emitter::emitRecordStringFieldRetains_impl(llvm::Value* recAddr,
                                                  const sema::TypeRef* tr) {
     // #9543 step P0.3: the copy of the record's component plan.
@@ -18909,6 +19060,15 @@ void Emitter::emitRecordStringFieldRetains_impl(llvm::Value* recAddr,
                    LeafOp::Retain);
 }
 
+// #405 / §28.5: an `owned` field whose type is a BUILTIN exception (e.g.
+// `private owned _e: Exception?;` or a builtin subtype). Built-in exceptions
+// have no user TypeSymbol, so isOwnedReferenceField (which requires a
+// class/interface declaration) does not match them; they are nevertheless
+// ordinary owned heap class instances (§31.1) and the enclosing object's
+// Dispose must dispatch their (no-op) vtable Dispose and reclaim their block.
+//
+// #662 foundation B: for IMPORTED fields (fs->decl == nullptr), the field's
+// type rides ctx_.importedMemberType(fs).
 bool Emitter::isOwnedBuiltinExceptionField(const sema::FieldSymbol* fs) {
     // §22.10 (v0.180) / #1594: a captured `owned` primary-ctor parameter
     // typed as a BUILTIN exception (e.g. `owned e: Exception`, referenced
@@ -18927,6 +19087,36 @@ bool Emitter::isOwnedBuiltinExceptionField(const sema::FieldSymbol* fs) {
     return isBuiltinExceptionTypeRef(ctx_.resolvedType(*fd->type));
 }
 
+// fix #2830: an `owned` field whose type is a §10 FFI-boundary buffer
+// (`CString` / `WString` / `RawBytes`). These are headerless malloc'd byte
+// buffers (or, for RawBytes, a { ptr, len } struct whose `ptr` owns a
+// malloc'd byte buffer, §10.3) — no object header, no vtable, no
+// user TypeDecl reachable through rt->declaration (a §10 annotation
+// `c: CString` resolves as a declaration-less Named TypeRef whose name
+// rides headName() / importedName, the same shape #2809/#2823/#2825's
+// isFfiBufferTypeRef reads through). Every other owned-field predicate
+// — isOwnedReferenceField (requires class/interface declaration),
+// isOwnedBuiltinExceptionField, isOwnedIteratorInterfaceField,
+// isOwnedSharedWeakField, isOwnedSubscriptionField,
+// isOwnedEventSourceField, taskFamilyTypeFromField,
+// ownedCollectionFieldType — rejects this case, so before #2830 the
+// field was silently SKIPPED by emitOwnedFieldDisposals and the malloc'd
+// buffer leaked at every Holder disposal (measured: 21 B per Holder from
+// bz_string_to_utf8z in Holder$ctor). Disposal here mirrors the
+// `using var`-bound FFI buffer's `ffiBuffer` arm (Disposal.cpp, the
+// ffiBuffer entry's flush path) and #2823's `registerUnwindOwnedParam`
+// `ffiBuffer` arm: a null-guarded free / bz_rawbytes_free call.
+//
+// `isRawBytes` is set true for RawBytes fields so the iteration loop
+// emits bz_rawbytes_free (which frees the byte buffer THEN the struct,
+// stdlib §10.3 / fix #985), and false for CString/WString fields
+// (which are a single malloc'd byte buffer, freed via libc free()).
+//
+// #662 foundation B: for IMPORTED fields (fs->decl == nullptr), the field's
+// type rides ctx_.importedMemberType(fs) — same imported-MemberType path
+// the other builtin-field predicates use, so an imported class with
+// `public owned _c: CString` is repaired too (measured cross-module leak
+// in the issue: 420 B / 20 constructions in a loop).
 bool Emitter::isOwnedFfiBufferField(const sema::FieldSymbol* fs,
                                     bool* isRawBytes) const {
     if (isRawBytes) *isRawBytes = false;
@@ -18949,6 +19139,22 @@ bool Emitter::isOwnedFfiBufferField(const sema::FieldSymbol* fs,
     return true;
 }
 
+// #1643 / §28 / §29.7: an `owned` field whose type is a builtin ITERATOR
+// interface (IEnumerable<T> / IOwningEnumerable<T>) — a declaration-less
+// Named type whose runtime value is the iterator-vtable object
+// ([0]=td,[1]=Dispose,[2]=MoveNext,[3]=Current — §29.7), NOT a user class.
+// isOwnedReferenceField (which requires a class/interface `declaration`) and
+// the other builtin-field predicates do not match it (it has no declaration
+// and is not an exception/collection/Shared/Subscription), so without this
+// the field is skipped by emitOwnedFieldDisposals and the iterator FRAME
+// (bz$C$Gen, incl. its owned captures) leaks at class disposal. Disposed via
+// the iterator-vtable slot-1 Dispose (which runs pending finally blocks and
+// frees the frame itself, §29.7), NOT the class-vtable slot-2 dynamicDispose
+// (which would call MoveNext and never free) — see emitOwnedFieldDisposals.
+//
+// #662 foundation B: for IMPORTED fields (fs->decl == nullptr), the field's
+// type rides ctx_.importedMemberType(fs). Mirrors isOwnedBuiltinException
+// Field's structure (posParam branch from #1543/#1594 included).
 bool Emitter::isOwnedIteratorInterfaceField(const sema::FieldSymbol* fs) {
     // §22.10 (v0.180) / #1594: a captured `owned` primary-ctor parameter
     // typed as IEnumerable<T>/IOwningEnumerable<T>. Mirrors isOwnedReference
@@ -18973,6 +19179,17 @@ llvm::Value* Emitter::elementDisposerArg(const sema::TypeRef* elemTy,
                  : llvm::ConstantPointerNull::get(ptrTy());
 }
 
+// #429 / §4.6 / §28.9 / #602 batch 4: when `collTy` is a borrowing
+// Array<string> (or Stack/Queue<string>), emit bz_array_retain_strings(arr)
+// over the freshly produced array `arr` (a copy/materialize) so it
+// independently co-owns a +1 per element, matching the per-element release
+// its later free/dispose will issue. A no-op for any other element type.
+// `arr` must already hold its final elements.
+//
+// #602 batch 4 / §28.11 v0.135: the RuntimeManaged-category decision is
+// derived from elementPolicyFor (the #545 hook) — this is the only place
+// that decides when a bulk bz_array_retain_strings is needed. isStringElementArray
+// was deleted (batch 4) since its only use was this helper.
 void Emitter::emitArrayRetainStringsIfStringArray(const sema::TypeRef* collTy,
                                                   llvm::Value* arr) {
     if (!arr || !collTy) return;
@@ -19011,6 +19228,21 @@ void Emitter::emitArrayRetainStringsIfStringArray(const sema::TypeRef* collTy,
     builder_.CreateCall(fn, {arr});
 }
 
+// fix #9104 / #9112 / §28.11 / §28.9 (v0.359): the FUNCTION-typed twin of
+// `emitArrayRetainStringsIfStringArray` — a function type is the same
+// §28.11 *runtime-managed reference* row as `string` (a shared-reference
+// slot), so a copied / materialized `Array<() -> R>` co-owns a +1 per
+// element exactly as `Array<string>` does — matching the per-element
+// release its later free/dispose issues (`functionElementReleaseThunk`).
+//
+// The kind gate is the PAIRED one (`Array` — see
+// `isFunctionSlotPairedCollectionName`): a take is only sound where the
+// collection gives the slot's reference back ITSELF. The element type is
+// read RESOLVED (§3.6 rule 2 / §14.1) so that the take and the give-back
+// halves agree inside a monomorphized generic body too.
+//
+// It is a SEPARATE helper rather than a branch inside the string one so
+// that each helper keeps ONE derivation of its own row's rule.
 void Emitter::emitArrayRetainClosuresIfFunctionArray(const sema::TypeRef* collTy,
                                                      llvm::Value* arr) {
     if (!arr || !collTy) return;
@@ -19030,6 +19262,23 @@ bool Emitter::hasOwnedModifier(const sema::FieldSymbol* fs) {
     return false;
 }
 
+// §28.5: if `fs` is an `owned` field whose declared type is a generic type
+// PARAMETER of its enclosing class (`private owned _slot: T`), and there is
+// an active monomorphization substitution that binds that parameter to a
+// concrete sema TypeRef, return that concrete TypeRef; otherwise null.
+//
+// A type-parameter reference resolves to a Named TypeRef with a null
+// `declaration` (it is not a real user type) and a single-part name. Whether
+// such a field is an OWNED REFERENCE field (and so auto-disposed by §28.4
+// step 2) is decided at *instantiation*, per §28.5 — the substituted type is
+// what matters, not the bare parameter. The disposer that consults this is
+// emitted PER INSTANTIATION (see emitSpecializedDisposer), so the active
+// `genericSubstSemaTy_` names the concrete bound type for THIS instantiation
+// (e.g. T → Res when emitting Box<Res>'s disposer).
+//
+// #662 foundation B: for IMPORTED fields (fs->decl == nullptr), the field's
+// declared type is in ctx_.importedMemberType(fs) and the param name is in
+// that TypeRef's importedName (set by the loader when declaration == nullptr).
 const sema::TypeRef* Emitter::ownedTypeParamConcreteType(const sema::FieldSymbol* fs) {
     if (!hasOwnedModifier(fs)) return nullptr;
     if (genericSubstSemaTy_.empty()) return nullptr;
@@ -19061,6 +19310,20 @@ const sema::TypeRef* Emitter::ownedTypeParamConcreteType(const sema::FieldSymbol
     return it != genericSubstSemaTy_.end() ? it->second : nullptr;
 }
 
+// §28.5: is `fs` an `owned` field whose declared type is a generic type
+// PARAMETER of its enclosing class — regardless of any active substitution?
+// Used to decide, ONCE per generic class, whether its disposer must be
+// specialized per instantiation: the concrete T is unknown in the shared,
+// type-erased disposer, so only a per-instantiation disposer can correctly
+// classify and dispose the field (§28.5 instantiation-time classification).
+// The field's name must be one of the enclosing class's declared generic
+// parameters; a single-part name that is NOT a parameter (a concrete class)
+// takes the ordinary class-field disposal path, not specialization.
+//
+// #662 foundation B: for IMPORTED fields (fs->decl == nullptr), the field's
+// declared type rides ctx_.importedMemberType(fs); the param name is in that
+// TypeRef's importedName when declaration == nullptr (loader sets it from the
+// raw namedName when lookupNamed returns null — see ModuleLoader.cpp, §2.5).
 bool Emitter::isOwnedTypeParamFieldShape(const sema::FieldSymbol* fs) {
     if (!hasOwnedModifier(fs)) return false;
     if (!fs->parent) return false;
@@ -19088,6 +19351,16 @@ bool Emitter::isOwnedTypeParamFieldShape(const sema::FieldSymbol* fs) {
     return false;
 }
 
+// #816 / §28.5/§28.11: is `fs` an `owned` generic OWNING-collection field
+// (OwningArray<T> / OwningStack<T> / OwningQueue<T> / OwningLinkedList<T> /
+// OwningSet<T> / OwningBuffer<T> / OwningDictionary<K,T>) whose disposed element
+// type is a generic type PARAMETER of the enclosing class? Such a field needs
+// a PER-INSTANTIATION disposer: only an owning collection disposes its
+// elements, and the element's concrete type (and so whether each element must
+// be disposed at all) is unknown in the shared, type-erased disposer — so the
+// elements leak unless the disposer is emitted with the substitution active.
+// A borrowing `owned Array<T>` field (frees the backing, borrows elements) is
+// intentionally excluded: its elements are never disposed regardless of T.
 bool Emitter::isOwnedTypeParamCollectionField(const sema::FieldSymbol* fs) {
     const sema::TypeRef* collTy = ownedCollectionFieldType(fs);
     if (!collTy || !collTy->astNode || !collTy->astNode->name ||
@@ -19120,6 +19393,85 @@ bool Emitter::isOwnedTypeParamCollectionField(const sema::FieldSymbol* fs) {
     return false;
 }
 
+// CG18 / §28.5: an `owned` field that must be disposed dynamically through
+// the held object's vtable. Two cases:
+//   (a) the declared type is a class or interface type (the ordinary case);
+//   (b) the declared type is a generic type PARAMETER whose concrete
+//       instantiation (the active substitution) is a class or interface —
+//       §28.5's instantiation-time classification. Consulted only inside a
+//       per-instantiation specialized disposer, where the substitution is
+//       active; a value-type instantiation (where `owned` does not apply)
+//       yields no concrete class/interface and is NOT disposed as a
+//       reference (no spurious dispatch on a value slot).
+//
+// #662 foundation B: for IMPORTED fields (fs->decl == nullptr), the field's
+// declared type rides ctx_.importedMemberType(fs) rather than being read
+// from the AST. The declaration pointer on the TypeRef is the TypeSymbol*
+// resolved at load time; importedName covers the case where lookupNamed
+// returned null (generic-param fields and builtin types — §2.5).
+// fix #3205 (§22.10 v0.254): an `owned` CLASS primary-constructor
+// parameter that is *consumed* by the implementation routes through a
+// compiler-generated `owned` private field. Consuming = "the parameter's
+// value would not otherwise be disposed" — i.e. never consumed by an
+// owned-field initializer or by the inheritance clause's base call
+// (`!posParamInitRef`); either a body-position reference
+// (`posParamBodyRef`) OR zero references at all leaves the value with
+// nowhere to go but the generated capture field, which the generated
+// `Dispose()` (§28.4) walks exactly like an explicit `owned` field. The
+// `owned` modifier rides `posParam->modifier` (NOT `fs->modifiers`), so a
+// plain positional parameter never reaches this line.
+//
+// The pre-#3205 predicate gated on `posParamBodyRef && !posParamInitRef`,
+// a positive-list shape drawn from §22.10's "Referenced in a body
+// position" / "Referenced only in field initializers" cases. The case
+// §22.10's enumeration does NOT name — a parameter referenced NOWHERE —
+// fell through the negative list and `isOwnedReferenceField` then
+// rejected the slot too, so `emitOwnedFieldDisposals` never walked the
+// slot. The `+1` value flowed through the parameter, found no field to
+// own it, and the generated Dispose had no slot to walk; the value
+// leaked. Confirmed LSan-measured on `8b7e458`: a
+// `class UnusedL(owned r: ResL, tag: int) end UnusedL;` with
+// `using var u := new UnusedL(new ResL(5), 200);` leaked 16 byte(s)
+// (the ResL block).
+//
+// Widening this predicate to `!posParamInitRef` is the minimal-change
+// fix that closes the leak:
+//   * body ref only            (posParamBodyRef=true,  posParamInitRef=false)
+//     → captured (post-fix same as pre-fix)
+//   * init ref only            (posParamBodyRef=false, posParamInitRef=true)
+//     → NOT captured (the initializer consumed the value; ResourceHolder
+//       pattern)
+//   * both                     (posParamBodyRef=true,  posParamInitRef=true)
+//     → NOT captured (pre-fix: same. Both-eaten still triggers the §22.10
+//       compile-error-per-spec case, but the errror itself is a separate
+//       item still tracked in #1594 — the predicate is just the capture
+//       arm of the rule)
+//   * NEITHER                  (posParamBodyRef=false, posParamInitRef=false)
+//     → captured (post-fix; the fix)
+//
+// The same predicate mirrors in sema (`ExprTypecheck.cpp` trivial-dispose
+// classifier, `PureChecker.cpp` pure-classifier, `OwnershipFacts.cpp`)
+// carry the same widdening, since the trivial-dispose derivation must
+// agree with disposal — a captured slot is non-trivial-dispose because
+// its generated dispose MUST run to release the captured value.
+//
+// §22.10's enumeration does not name the `NEITHER` case — it lists the
+// three REFERENCE shapes (initializer / body / both, with the third a
+// compile error). Reading the section's parenthetical "Silently dropping
+// the parameter would be a leak under §11.1's ownership-transfer clause
+// and Appendix C.3's disposed-exactly-once invariant" alongside the
+// enumeration: the unreferenced case is the implementation's "Silently
+// dropping" surface, and the spec's intent excludes it. The §22.10
+// enumeration gap is filed as a spec amendment candidate (gh issue,
+// parent #3205).
+//
+// fix #3634: this is now a one-line delegating wrapper around
+// `common::isCapturedOwnedPrimaryParam` (OwnershipFacts.hpp/.cpp) — the
+// #2654 pattern — so this classification test and the inline arm inside
+// `common::isNonTrivialDisposeClass` (which used to carry the identical
+// condition, verbatim, per #3205) share ONE body. See that header's
+// fix-#3634 comment for the fact/mechanism argument settling why the
+// shared body lives in `common` rather than only here.
 bool Emitter::isCapturedOwnedPrimaryParam(const sema::FieldSymbol* fs) {
     return common::isCapturedOwnedPrimaryParam(fs);
 }
@@ -19131,6 +19483,25 @@ const sema::TypeRef* Emitter::capturedOwnedPrimaryParamType(
     return ctx_.resolvedType(*fs->posParam->type);
 }
 
+// fix #8118 (§28.1 / §8.1 / §28.5, v0.355): an `owned` FIELD whose
+// declared type is `Object` (or `Object?`).
+//
+// §28.5: "Only fields whose type is a class type or an interface type take
+// the `owned` field modifier as a marking of their own", and §28.1 names
+// `Object` as such a class type ("`Object` is such a class type (§8.1),
+// here and at an `owned` field (§28.5)"); the #7921 owner ruling
+// (reading (A)) settles the admission.
+//
+// `isOwnedReferenceField` REJECTS this shape (an `Object` TypeRef is
+// `Kind::Primitive`, and that predicate requires a class/interface
+// `declaration`), so before this predicate the field was SKIPPED by
+// `emitOwnedFieldDisposals`' cascade and its value leaked at every
+// holder — the §28.5 field restriction the marker itself claims.
+//
+// The generic case (`private owned _t: T` instantiated at `T = Object`)
+// is read through `ownedTypeParamConcreteType`, the same substitution
+// lookup `isOwnedReferenceField`'s own generic arm uses (§28.5's
+// per-instantiation field rule).
 bool Emitter::isOwnedObjectField(const sema::FieldSymbol* fs) {
     if (fs->posParam) {
         // §22.10 (v0.180): a captured `owned` primary-ctor parameter. Its
@@ -19167,6 +19538,57 @@ const sema::TypeRef* Emitter::declaredFieldTypeRef(const sema::FieldSymbol* fs) 
     return ctx_.resolvedType(*fd->type);
 }
 
+// fix #7987 (§28.1 / §28.4 step 2 / §28.5, v0.357): the DECLARATION-LESS
+// built-in interface heads `IDisposable` / `IAsyncDisposable` — the §28.5
+// "class type or an interface type" heads that carry NO user TypeDecl
+// (they are in `kBuiltinInterfaceHeads`, src/common/BuiltinRegistry.cpp,
+// deliberately kept OUT of the vtable-less set by #4326).
+//
+// §28.1's type requirement admits `owned` on "an interface type"; §28.5
+// admits the marker on an interface-typed field and says the modifier
+// "auto-disposes the field when the containing object is disposed"; §28.4
+// step 2 says the generated `Dispose()` "disposes all owned-bearing
+// fields ... fields marked `owned` (class- or interface-typed; the field's
+// value's `Dispose()` is called)". The runtime value of such a slot is a
+// class instance (§8.1 / stdlib §2.10: every class implicitly implements
+// `IDisposable`; a class may explicitly implement `IAsyncDisposable`), so
+// the discharge is the vtable slot-2 dynamic dispatch — the SAME path the
+// `owned d: IDisposable` PARAMETER case takes (#4328 / #7554:
+// `emitOwnedParamCaptureDispose` case (4)) and the same path the
+// `using var` LOCAL case takes (the `dynamicDispose` arm of
+// `registerUsingDisposal`).
+//
+// "A class instance" is NOT "a user class": the stdlib's built-in classes
+// implement `IDisposable` too (stdlib §2.10), so the slot may hold any of
+// them. That dispatch is sound only for a value that opens with a word-0
+// vtable whose slot 2 is its real disposal. A user class does; so do the
+// runtime types `bz_word0_is_builtin_vtable` lists (bezel_runtime_
+// refcounting.cpp): the array family and `StringBuilder`, `Mutex`,
+// `CancellationTokenSource`, `Stopwatch`, `Random`, `FileStream`, `Lock`,
+// `Semaphore`, `SemaphoreToken`, `TaskScope` (#6776 / #7554 / #8000), and
+// since fix #8533 the `Shared<T>` / `Weak<T>` handles, `LinkedList`, the
+// hash-backed `Dictionary` / `Set` families, the event sources, the
+// atomic cells, the serializers / deserializers and `Subscription` (they
+// had none, and this arm read a count, a bucket pointer or a handler
+// array as a vtable — #8533's crash), and since fix #8608 `Channel<T>`
+// (now a handle in front of its refcounted core), `ChannelSender<T>` and
+// the completion sources, the last ones that had none.
+//
+// A NEW built-in without a vtable word must not become reachable here.
+//
+// WHY A HEAD-NAME PREDICATE AND NOT A DECLARATION TEST. `IDisposable` /
+// `IAsyncDisposable` have no `TypeDecl` — that is the whole defect: every
+// declaration-keyed classifier (`isOwnedReferenceField` here,
+// `elementPolicyFor`'s class/interface row in
+// src/codegen/LlvmBackend_ElementPolicy.cpp) skipped the slot, so the
+// value was never disposed and its destructor never ran (#7987: 25 600 B /
+// 400 allocations for 200 CancellationTokenSources).
+//
+// The NAME is read through `builtinTypeName`, which sees BOTH the
+// syntax-backed spelling (the local `astNode`) and the IMPORTED spelling
+// (#662 foundation B: an imported field's TypeRef has no astNode; the
+// loader records the raw name in `importedName`) — the same both-sources
+// read every sibling builtin-field predicate uses.
 bool Emitter::isDisposableInterfaceHeadType(const sema::TypeRef* t) {
     if (!t || t->kind != sema::TypeRef::Kind::Named) return false;
     if (t->declaration) return false;
@@ -19237,6 +19659,18 @@ bool Emitter::isOwnedReferenceField(const sema::FieldSymbol* fs) {
     return k == ast::TypeDeclKind::Class || k == ast::TypeDeclKind::Interface;
 }
 
+// §28.13 / stdlib §2.16 (#620): true when `fs` is an `owned` field of type
+// Shared<T> or Weak<T>.  These are compiler-known heap-pointer types with no
+// user TypeDecl; they are not caught by isOwnedReferenceField (which requires
+// a class/interface declaration) and have no vtable (so dynamic Dispose does
+// not apply). The enclosing class's disposal cascade must call
+// bz_shared_release / bz_weak_release directly on the field value.
+// isWeak is set to true for Weak<T> fields (selects bz_weak_release).
+//
+// #662 foundation B: for IMPORTED fields (fs->decl == nullptr), the field's
+// type rides ctx_.importedMemberType(fs); the type name is in importedName
+// when declaration == nullptr (loader stores it for builtins not exported as
+// user types — Shared<T>/Weak<T> are runtime builtins, §2.5/§28.13).
 bool Emitter::isOwnedSharedWeakField(const sema::FieldSymbol* fs,
                                      bool* isWeak) const {
     // §22.10 (v0.180) / #1594: a captured `owned` primary-ctor parameter of
@@ -19286,6 +19720,18 @@ bool Emitter::isOwnedSubscriptionField(const sema::FieldSymbol* fs) const {
     return isSubscriptionType(rt);
 }
 
+// §6.5 / §24 (#1646): true when `fs` is an `owned` field of type
+// EventSource<T> or AsyncEventSource<T> — the producer-side event sources a
+// user may now construct directly (`new EventSource<T>()`; the pattern's
+// `private owned readonly _e: EventSource<T> := new();`). These are
+// compiler-known heap objects with no user TypeDecl / no vtable (the same
+// bz_event_source_t* emitInstanceInit mints for a keyword-form event); they
+// are freed via bz_event_source_free (null-safe — `if (!s) return;`), which
+// frees the subscriber (handler) list and the struct, NOT the borrowed handler
+// closures (those are owned by their Subscriptions, disposed separately). This
+// mirrors isOwnedSharedWeakField / isOwnedSubscriptionField: a builtin runtime
+// object released outside the vtable-Dispose path. Async and sync sources share
+// one runtime representation, so both free identically.
 bool Emitter::isOwnedEventSourceField(const sema::FieldSymbol* fs) const {
     if (fs->posParam) {
         const sema::TypeRef* pt = capturedOwnedPrimaryParamType(fs);
@@ -19305,6 +19751,15 @@ bool Emitter::isOwnedEventSourceField(const sema::FieldSymbol* fs) const {
     return false;
 }
 
+// fix #1832 / stdlib §6.5 (v0.187): true when `fs` is an `owned` field of
+// type SharedEventSource<T> — the cross-domain publication-point sealed
+// class. Same shape as isOwnedEventSourceField: declaration-less Named
+// ref, bz_event_source_t*-shaped runtime rep (the synchronized quiescence
+// / lock discipline lives in the runtime's bz_shared_event_source_free;
+// from codegen's view the disposal looks the same as the instance pair,
+// except it calls bz_shared_event_source_free not bz_event_source_free so
+// a future mutex can be acquired at free time without disturbing the
+// instance path).
 bool Emitter::isOwnedSharedEventSourceField(const sema::FieldSymbol* fs) const {
     if (fs->posParam) {
         const sema::TypeRef* pt = capturedOwnedPrimaryParamType(fs);
@@ -19336,6 +19791,42 @@ bool Emitter::isOwnedSharedEventSourceField(const sema::FieldSymbol* fs) const {
     return false;
 }
 
+// #362 / stdlib §4.5: if `fs` is an `owned` field whose type is a heap
+// collection (Array<T>/OwningArray<T>/…, builtins with no TypeSymbol so
+// isOwnedReferenceField does not match them), return its resolved TypeRef;
+// otherwise null. The owner's Dispose frees such a field's backing and
+// cascades disposal into its class elements for an owning collection.
+//
+// #662 foundation B: for IMPORTED fields (fs->decl == nullptr), the field's
+// type rides ctx_.importedMemberType(fs).  Collection builtins have no user
+// TypeDecl so declaration == nullptr and importedName carries "Array" etc.;
+// isCollectionTypeName / isLinkedListTypeName already check importedName for
+// the TypeRef when astNode is null (they inspect the TypeRef via its own
+// name-detection logic), so the same predicates work for imported fields once
+// the TypeRef is obtained from the correct source.
+// fix #5652 (§15.1.1 / §15.3 / §9.4 / §28.8.1, v0.328, proposal 0143): the
+// resolved type of `fs` when it is an OWNING inline-array field — `[N
+// owned]T` / `[N owned]T?` — otherwise null. The move-only value-type FIELD
+// twin of the local predicate `rt->kind == InlineArray && rt->arrayOwned`
+// used by registerInlineOwnedArrayDisposal and lowerOwningInlineArrayReassign.
+//
+// It exists because the three whole-value-move arms in lowerUnary gate their
+// field-slot nulling on isOwnedReferenceField / isOwnedIteratorInterfaceField
+// / ownedCollectionFieldType, and NONE of them admits an inline-array field:
+// they all require `hasOwnedModifier` and a `Named` TypeRef, whereas an
+// owning inline array is an InlineArray TypeRef carrying its ownership in
+// the `owned` marker INSIDE the brackets, not as a field modifier. Their
+// bodies then narrow further to `fty->isPointerTy()`, and the field's
+// storage is an inline `[N x ptr]` aggregate (lowerTypeRef), never a
+// pointer. So no arm fired and the field kept the moved-out pointers.
+//
+// §22.10 / #1594: a captured `owned` primary-ctor parameter is not a field
+// slot (fs->decl is the owning TypeDecl, not a FieldDecl), so the FieldDecl
+// path can never classify it — the posParam bail mirrors
+// ownedCollectionFieldType's.
+//
+// #662 foundation B: an IMPORTED field (fs->decl == nullptr) takes its
+// type from ctx_.importedMemberType(fs), mirroring ownedCollectionFieldType.
 const sema::TypeRef* Emitter::owningInlineArrayFieldType(
     const sema::FieldSymbol* fs) {
     if (!fs) return nullptr;
@@ -19354,6 +19845,28 @@ const sema::TypeRef* Emitter::owningInlineArrayFieldType(
     return rt;
 }
 
+// fix #5652 (§15.1.1 / §15.3 / §9.4 / §28.8.1, v0.328, proposal 0143): the
+// value a whole-value `move` must leave in a moved-out field's storage. A
+// pointer-typed owned field (class/interface reference, builtin iterator
+// frame, owning-collection handle) discharges by storing null. An OWNING
+// INLINE ARRAY field discharges by storing null into EVERY slot: the spec's
+// rule is that the move "leaves the field's storage in §9.4's disposed
+// state until the restoration store" (§15.1.1, §15.3 *Local lifetime*),
+// and every pass that reads the slots back —
+// emitOwnedFieldDisposals' `ioaf` loop and lowerOwningInlineArrayReassign's
+// `ioar` loop on the restoration store — null-guards each slot
+// individually, so N nulls is exactly the "empty" state.
+//
+// Storing one aggregate null over an `[N x ptr]` field would be a
+// struct-typed store of a `ptr`-typed constant — malformed IR — so the N
+// per-slot stores are what the shape requires.
+//
+// Only OWNING arrays are routed here (the caller gates on
+// owningInlineArrayFieldType): a non-owning inline array (`[N]T` without
+// `owned`) is copyable and its slots are borrows or values, never a
+// disposal obligation, so nulling them would fabricate a §9.4 disposed
+// state where the spec requires a copy (§15.1 "Move-only membership
+// follows from structure").
 void Emitter::nullMovedFieldStorage(llvm::Value* addr, llvm::Type* fty) {
     if (!addr || !fty) return;
     if (fty->isPointerTy()) {
@@ -19448,12 +19961,82 @@ const sema::TypeRef* Emitter::ownedCollectionFieldType(const sema::FieldSymbol* 
     return nullptr;
 }
 
+// #429 / §4.6 / §28.9: is storage member `m` (a class FieldSymbol, OR a body
+// auto-property PropertySymbol) one whose static type is `string` (or
+// `string?`)? Strings are runtime-managed (§4.6): a class field / auto-
+// property holding a string owns an INDEPENDENT +1 (retained at store /
+// transferred from a producer, released on the owner's disposal and on
+// reassignment). Strings cannot be marked `owned` (§4.6), so
+// isOwnedReferenceField never matches them — this is a separate predicate for
+// the disposal-release path. recordMemberType reads the type off a positional
+// Param, a body FieldDecl, OR a PropertyDecl. Nullable string? is included (a
+// plain `ptr` whose null is null; bz_string_release is null-safe).
+//
+// ⚠ fix #3964 review (v0.294): DELIBERATELY BARE, unlike its
+// `isStringStorageMemberResolved` twin just below. This predicate is
+// SHARED with the CLASS instance-dispose walk (LlvmBackend_Disposal.cpp
+// ~1519, `emitOwnFieldInit`'s retain-skip check at LlvmBackend_Setup.cpp
+// ~11587, and the reassignment logic in LlvmBackend_Assign.cpp ~5705,
+// LlvmBackend_Exprs2.cpp's storePrimaryCtorPositionalArgs ~3856). A class
+// field's RETAIN half (isStringFieldLvalue → isStringExprType, a
+// sema-level check) can never see through a monomorphization — it has no
+// concept of an active codegen-level substitution — so it never retains a
+// bare-type-parameter field instantiated at `string`. An earlier revision
+// of this fix resolved ONLY this predicate (via recordMemberTypeResolved)
+// to close the #3945 record leak, which broke that balance: the CLASS
+// dispose walk started releasing a +1 the (still-blind) retain half never
+// minted, turning a leak into a heap-use-after-free / double-free
+// (measured: cls1_generic_class_string_field, cls2_generic_class_plusone
+// — both clean on the parent, both crashing with only that swap). Kept
+// bare so the class-side retain/release pair stays CONSISTENTLY blind
+// (still leaks a bare-type-parameter class field instantiated at
+// `string` — a pre-existing, undisturbed gap, not this fix's to close).
 bool Emitter::isStringStorageMember(const sema::Symbol* m) {
     const sema::TypeRef* rt = recordMemberType(m);
     return rt && rt->kind == sema::TypeRef::Kind::Primitive &&
            rt->primitive == sema::PrimitiveType::String;
 }
 
+// fix #4965 (§4.6 / §28.9 / §14.1, v0.307): closes the class-side gap the
+// #3964 comment above left open — a CLASS field / auto-property whose
+// declared type is a bare type parameter (`_v: T`, `property Q: T`,
+// positional `(v: T)`, or `T?`) instantiated at `string`. Before this fix
+// the class's retain/release pair was blind to it EXCEPT at one site: a
+// store whose TARGET is typed `string` at the use site (`e.Q := x` on a
+// `B<string>` receiver — sema substitutes there, so isStringFieldLvalue
+// fires) released the old value. The constructor store (`Q := v` inside
+// B<T>'s body, typed `T`) never retained it, so that release freed the
+// CALLER's string (heap-use-after-free), and the disposer never released
+// the final value (leak).
+//
+// The balanced policy this predicate drives, and why each half is shaped
+// as it is:
+//   * EVERY store whose target is such a member retains the new value
+//     (the ctor / generic-body `:=` and `??=`, the auto-property setter
+//     body, the positional primary-ctor store, the field initializer). So
+//     the member always owns a +1 of its current value.
+//   * The per-instantiation disposer (emitted with the substitution
+//     active — `layoutDiffers` forces the specialized disposer at every
+//     pointer-sized instantiation, Setup.cpp needsSpecDispose) releases it.
+//   * The existing string-typed external store keeps its release-old.
+//   * A store that is only string AFTER substitution (inside the generic
+//     body, or the shared auto setter) does NOT release the old value: a
+//     `T`-typed local / parameter in a generic body takes no +1 of its own
+//     at `string` (the string-local refcount arming is sema-typed), so
+//     `var old := _v; _v := x; return old;` would dangle `old` if this
+//     store released. The old +1 leaks instead — never a UAF or a double
+//     free. Making `T` locals refcounted at `string` is a broader
+//     retain-policy change, filed as #4980.
+//
+// Resolution goes through resolveTypeParamRef (the ACTIVE substitution),
+// so this is only ever true while a body / disposer / accessor of the
+// member's instantiation is being emitted with its substitution
+// installed; with none active (the shared, i32-erased template) it is
+// false and nothing changes. Declared-type read is the same bare
+// recordMemberType as isStringStorageMember (an IMPORTED member has no
+// AST-typed declaration and stays blind on BOTH halves — the #3964
+// "consistently blind" balance is preserved for it). An `int`/class
+// instantiation resolves to a non-string and is untouched.
 bool Emitter::isTypeParamBoundToString(const sema::TypeRef* rt) const {
     if (!rt || rt->kind != sema::TypeRef::Kind::Named || rt->declaration)
         return false;
@@ -19477,22 +20060,174 @@ bool Emitter::isTypeParamFunctionStorageMember(const sema::Symbol* m) {
     return isTypeParamBoundToFunction(recordMemberType(m));
 }
 
+// fix #8964 (§9.7 / §28.9, v0.359): the CLOSURE twin of
+// isStringStorageMemberResolved — a record component whose RESOLVED type
+// is a FUNCTION type (sema::TypeRef::Kind::Function). `recordMemberTypeResolved`
+// resolves a bare type-parameter component through the ACTIVE substitution,
+// so `record Box<T>(x: T)` instantiated at `() -> int` is recognised (the
+// closure twin of the #3945 fix the string side already carries).
+//
+// A NULLABLE function type (`(() -> int)?`) is included, exactly as
+// isStringStorageMemberResolved includes a nullable `string?`: the slot
+// holds a plain pointer, and bz_closure_release is null-safe, so a
+// never-assigned / null component is a no-op.
+//
+// ⚠ THIS IS THE RECORD-SIDE PREDICATE, and it is NOT `isClosureStorageMember`
+// (the CLASS-field one, above): a class field holds an INDEPENDENT +1
+// (retained at store by lowerClosureFieldStore), while a record's
+// component holds the +1 the closure producer minted — TRANSFERRED by the
+// construction-site store. The record side therefore admits a component
+// only when the freshness proof says the argument was a +1 PRODUCER; this
+// predicate alone says nothing about ownership.
 bool Emitter::isClosureStorageMemberResolved(const sema::Symbol* m) {
     const sema::TypeRef* rt = recordMemberTypeResolved(m);
     return rt && rt->kind == sema::TypeRef::Kind::Function;
 }
 
+// fix #3945 / #3964 review (§9.7 / §28.9 / §14.1, v0.294): the
+// substitution-aware twin of isStringStorageMember just above, used ONLY
+// by the RECORD string-field walk — recordHasStringFields and
+// emitRecordStringFieldReleases_impl, both of which install a
+// RecordSubstGuard for the record's own instantiation before calling
+// this, AND both of which are now gated (via
+// isFreshRecordConstructionOfExactType's bare-type-parameter resolution,
+// LlvmBackend_Setup.cpp) so a record local is only ever admitted for this
+// release when every string-typed argument was proven a literal or a +1
+// producer — never a borrow. That eligibility proof is what makes
+// resolving the classifier SOUND for the record walk specifically, where
+// it is NOT sound for the class walk above (see that predicate's own
+// comment): a class field has no equivalent argument-level eligibility
+// gate, so resolving its classifier alone (this function's own earlier,
+// reverted form) would release a +1 nobody minted.
 bool Emitter::isStringStorageMemberResolved(const sema::Symbol* m) {
     const sema::TypeRef* rt = recordMemberTypeResolved(m);
     return rt && rt->kind == sema::TypeRef::Kind::Primitive &&
            rt->primitive == sema::PrimitiveType::String;
 }
 
+// #429 (closure FIELD-STORE / disposal): true when member `m` is a class
+// instance field / auto-property whose declared type is a function type
+// (Kind::Function). Such a field holds an independent +1 on a closure cell,
+// retained at store and released on the owner's disposal — parallel to
+// isStringStorageMember for strings. Nullable function types (`(() -> T)?`)
+// resolve as a function TypeRef with nullable=true; bz_closure_release is
+// null-safe, so nullable closure fields are included (same as
+// isStringStorageMember includes nullable string?).
+//
+// ⚠ fix #3964 review (v0.294): DELIBERATELY BARE — shared with the CLASS
+// instance-dispose walk exactly as isStringStorageMember is (see that
+// predicate's comment just above for the full reasoning). No RECORD-side
+// release mechanism actually consults this predicate at all: a record's
+// function-typed fields are BORROWS (§9 — "records use the by-value path
+// in lowerNew, whose function fields are borrows"), so there is no
+// "isClosureStorageMemberResolved" twin and none is needed.
 bool Emitter::isClosureStorageMember(const sema::Symbol* m) {
     const sema::TypeRef* rt = recordMemberType(m);
     return rt && rt->kind == sema::TypeRef::Kind::Function;
 }
 
+// fix #1747 / §28.9 / §9.7 / §28.3: does record `ts` have at least one
+// `string` storage member (positional field, body field, or auto-property)?
+// Such a field holds a runtime-managed reference whose +1 must be
+// released when the record value dies (§28.9, §9.7 — a record has no
+// disposer, so the discipline falls on the caller / disposal walker).
+//
+// fix #2405 / §9.7 / §28.9: RECURSES into a non-nullable nested-record
+// storage member — a string owned two-or-more levels deep still needs
+// releasing, matching emitRecordStringFieldReleases_impl's mirrored
+// recursion (see its comment for the termination argument: sema rejects
+// a record that transitively contains itself by value, §9, so this walk
+// is over a finite DAG). This is the SHARED classifier both the
+// deserialize disposal-scope registration (#2398/#2405,
+// LlvmBackend_Serialization.cpp) and the #1747 record-call-result
+// scope-end release (LlvmBackend_Setup.cpp) key off of via
+// isRecordWithStringFieldsTypeRef below — recursing here is required
+// for BOTH sites' matching release walk to ever recurse past one level
+// (each site's own release walker calls this same function to decide
+// whether to descend into a nested-record member), and is safe for the
+// #1747 site: a record value's fields carry whatever +1 was minted at
+// ITS OWN construction (no separate per-level retain step exists to
+// fall out of sync with — #1747's own landed commit message: "no extra
+// +1 mint is needed ... the record VALUE carries its fields' +1
+// references to the caller" — a fact that holds compositionally at any
+// nesting depth, since a by-value struct copy/embed never touches a
+// refcount).
+// fix #2425 / §9.8 / §35.4 v0.235: ALSO recurses into a non-nullable
+// CHOICE-typed storage member — a record component may itself be a
+// value-like choice (§9.8's record-admissibility clause), whose own
+// payload fields (in any declared case) may own a string directly or
+// transitively through a further nested record/choice payload. This is
+// the choice-side mirror of the #2405 nested-record recursion just
+// above; see choiceHasStringFields (LlvmBackend_Disposal.cpp) for the
+// choice-side termination argument (§35.1 self-containment).
+//
+// fix #3945 (§9.7 / §28.9 / §14.1, v0.294): takes the record's
+// per-instantiation TypeRef (not just its TypeSymbol) and installs a
+// RecordSubstGuard for it before classifying — a no-op for a
+// non-generic `tr`, but for a concrete generic instantiation
+// (`Box<string>`) this makes `genericSubst_`/`genericSubstSemaTy_`
+// active for the duration of the walk, so isStringStorageMember (via
+// recordMemberTypeResolved) and the recursive calls below see the
+// ACTUAL substituted type of a bare-type-parameter field/nested member
+// instead of the always-unsubstituted bare declared type. This makes
+// "consult the active substitution" part of the function's OWN
+// contract rather than per-call-site discipline — every existing call
+// site already held the needed TypeRef (see the callers in
+// LlvmBackend_Disposal.cpp / _Serialization.cpp), it was simply being
+// discarded (`->declaration`) before reaching here. Guards chain via
+// RecordSubstGuard's own save/restore, so a nested generic record
+// reached by the recursion below resolves correctly too (the recursive
+// call passes `mty`, the caller's OWN resolved TypeRef, not just its
+// declaration).
+//
+// fix #4232 (§9.7 / §28.9 / §14.1, v0.298): the #2405/#3945 comments'
+// termination argument ("sema rejects a record that transitively
+// contains itself by value, so this walk is over a finite DAG") is a
+// DECLARATION-graph guarantee, not an INSTANTIATION-graph one — it says
+// nothing about a still-GENERIC method's own rigid (unbound) type
+// parameter. Measured (gdb, ~43,500 identical frames):
+// `Util.Rewrap<T>(x: Box<T>)`'s `var y: Box<Box<T>> := new
+// Box<Box<T>>(x);` calls this with `tr = Box<Box<T>>`. The
+// RecordSubstGuard binds Box's own param name "T" to `resolveTypeParamRef(
+// Box<T>)` — and since `Box<T>` is a Named ref WITH a declaration,
+// `resolveTypeParamRef` returns it unchanged, so `genericSubstSemaTy_["T"]`
+// becomes the exact `Box<T>` TypeRef node the recursion is about to visit.
+// One level down, `recordMemberTypeResolved` on the field `Value: T`
+// (Box's OWN declared field, also bare "T") looks up that SAME binding
+// and yields the SAME `Box<T>` node again — the recursive call target is
+// pointer-IDENTICAL to the frame's own `tr`, forever: the substitution's
+// fixed point is "T ↦ Box<T>", which a ground (fully-monomorphized)
+// generic record can never reach (sema's self-containment check forbids
+// it), but an UNRESOLVED method type parameter can, because no ground
+// type is ever substituted for it here. sema correctly accepts the
+// program (`T` never needs to resolve until `Rewrap` is itself
+// instantiated at a call site) — the defect is purely this codegen walk's
+// failure to detect the resulting instantiation-level cycle.
+//
+// Fixed with a PATH guard on the concrete `TypeRef*` being visited,
+// matching the established shape of `common::isBorrowBearingRecordCommon`'s
+// own `seen` (OwnershipFacts.cpp) — insert-on-entry / erase-on-exit, not a
+// permanent visited-set memoization (a sibling field reached through a
+// DIFFERENT instantiation must still be free to re-classify a TypeRef that
+// an unrelated, already-completed branch also touched). Keyed on the
+// TypeRef INSTANTIATION, not the record's TypeSymbol declaration: two
+// different instantiations of the same generic record (`Box<int>` and
+// `Box<string>` both siblings under one enclosing record) must not
+// collide — `TypeSymbol*` is shared by every instantiation, `TypeRef*`
+// is not (see #3933's identical correction to
+// `isBorrowBearingRecordCommon`'s own guard key, OwnershipFacts.cpp).
+// Only `recordHasStringFields`'s OWN self-recursion needs the guard: the
+// only way to reach a rigid, still-unbound `T` here is through a LOCAL
+// (method-body) instantiation, and neither `choiceHasStringFields` (bails
+// outright on any generic choice) nor `inlineArrayElementCarriesString`
+// (bails on a bare-type-parameter element, never installs a
+// RecordSubstGuard) can themselves walk a bare type parameter through a
+// substitution — a fresh, empty `seen` set at each of THEIR calls back
+// into `recordHasStringFields` is therefore sound; a cross-kind cycle
+// through a choice/array hop is not reachable here (a top-level Choice
+// declaration cannot mention an enclosing generic METHOD's type
+// parameter at all — it would have to be generic itself, and
+// `choiceHasStringFields` already refuses that case unconditionally).
 bool Emitter::recordHasStringFields(const sema::TypeRef* tr) {
     std::unordered_set<const sema::TypeRef*> seen;
     return recordHasStringFieldsOnPath(tr, seen);
@@ -19509,6 +20244,23 @@ bool Emitter::recordHasStringFieldsOnPath(
     return buildComponentPlan(tr, nullptr, seen).stringReach;
 }
 
+// fix #8964 (§9.7 / §28.9, v0.359): the CLOSURE twin of
+// recordHasStringFields — does record `tr` own, directly (a component
+// whose resolved type is a function type) or transitively (through a
+// non-nullable nested record), at least one FUNCTION-TYPED component?
+//
+// It mirrors recordHasStringFields's shape — the same PATH guard on the
+// concrete TypeRef instantiation, the same RecordSubstGuard, the same
+// un-mark-on-exit — so a generic record's bare-type-parameter component
+// instantiated at a function type is recognised, and the walk terminates
+// on the same finite-DAG argument (§9 rejects a self-containing record by
+// value).
+//
+// It is NOT a choice-walking predicate: a choice's payload is tag-switched
+// and a function-typed CHOICE payload would need the choice-side walker
+// (emitChoiceStringFieldReleases_impl's shape) — out of scope here, so a
+// record with a choice component is not descended into (a safe-direction
+// leak, never a wrong release).
 bool Emitter::recordHasClosureFields(const sema::TypeRef* tr) {
     std::unordered_set<const sema::TypeRef*> seen;
     return recordHasClosureFieldsOnPath(tr, seen);
@@ -19546,6 +20298,20 @@ void Emitter::emitInlineArrayStringRetains(llvm::Value* arrAddr,
     emitInlineArrayStringRetains_impl(arrAddr, arrayTy);
 }
 
+// fix #1747 / §28.9 / §9.7 / §28.3: is `tr` a (non-nullable) record
+// TypeRef whose record owns at least one `string` field? Convenience
+// classifier used at return sites (the callee retain) and the caller's
+// call-result registration. A nullable record (`P?`) is excluded — it
+// lowers to {i8, P} and a nullable-result release path is deferred.
+//
+// fix #3945 (§9.7 / §28.9 / §14.1, v0.294): passes `tr` itself (not
+// `tr->declaration`) to recordHasStringFields — `tr` carries the
+// record's per-instantiation genericArgs (`Box<string>`), which
+// recordHasStringFields now uses to install the active substitution.
+// Discarding it here (as the pre-fix code did) is exactly how a
+// generic record's bare-type-parameter field instantiated at `string`
+// went unrecognized: every one of THIS function's own callers already
+// held the full TypeRef, so no caller needs to change.
 bool Emitter::isRecordWithStringFieldsTypeRef(const sema::TypeRef* tr) {
     if (!tr || tr->nullable ||
         tr->kind != sema::TypeRef::Kind::Named || !tr->declaration)
@@ -19553,11 +20319,53 @@ bool Emitter::isRecordWithStringFieldsTypeRef(const sema::TypeRef* tr) {
     return recordHasStringFields(tr);
 }
 
+// fix #1747 / §28.9 / §9.7 / §28.3: release each string storage member
+// of record `ts` at the struct ADDRESS `recAddr`. For each string
+// field: GEP the slot, load the string pointer, bz_string_release (null-
+// safe / sentinel-no-op), null the slot. Used by the recordStringFields
+// scope-end Disposal.
+//
+// fix #2448 / §9.7 / §28.9 (v0.235): this release is balanced NOT by a
+// callee-side retain (no such retain runs — see #2453, which removed
+// the never-wired `emitRecordStringFieldRetains`/`_impl` and the
+// never-set `currentReturnIsRecord_` flag that #1747-era comments here
+// used to credit with minting that +1) but by
+// `recordCallResultReleaseEligible_` only admitting a local whose
+// initializer is PROVABLY a fresh, alias-free construction
+// (`isFreshRecordConstructionOfExactType` / `isProvablyFreshRecordFactoryMethod`,
+// LlvmBackend_Setup.cpp): each string field's value already carries
+// whatever +1/borrow state it had AT CONSTRUCTION (a by-value return is
+// a bit-copy that touches no refcount), and the eligibility walk proves
+// that state is exclusively this local's to release — no separate mint
+// step is needed or exists.
+//
+// fix #3945 (§9.7 / §28.9 / §14.1, v0.294): takes the record's
+// per-instantiation TypeRef (see emitRecordStringFieldReleases_impl's
+// own comment) — the `Disposal` entry that calls this now carries
+// `clsRef` (the TypeRef captured at registration time) alongside the
+// pre-existing `cls` (TypeSymbol, still used by other Disposal kinds).
 void Emitter::emitRecordStringFieldReleases(llvm::Value* recAddr,
                                             const sema::TypeRef* tr) {
     emitRecordStringFieldReleases_impl(recAddr, tr);
 }
 
+// fix #8964 (§9.7 / §28.9 / §28.3, v0.359): the CLOSURE twin of
+// isRecordWithStringFieldsTypeRef — is `tr` a (non-nullable) record
+// TypeRef whose record owns at least one FUNCTION-TYPED component? The
+// classifier the `recordClosureFields` scope-end Disposal registration
+// keys off of, exactly as isRecordWithStringFieldsTypeRef keys off the
+// `recordStringFields` one.
+//
+// It is a SEPARATE predicate (not a widening of
+// isRecordWithStringFieldsTypeRef) because the two release walks are
+// gated by DIFFERENT ownership proofs: the string walk is admitted by
+// isFreshRecordConstructionOfExactType's string arm (each string
+// argument a literal or a +1 producer), the closure walk by its
+// function-typed arm (each function-typed argument a +1 closure
+// producer). Widening the shared predicate would have widened the STRING
+// release's admission surface — and the string release is also reachable
+// from the class-field walk (emitOwnedFieldDisposals' record-typed field
+// arm), where the record's component is a BORROW, not a transfer.
 bool Emitter::isRecordWithClosureFieldsTypeRef(const sema::TypeRef* tr) {
     if (!tr || tr->nullable ||
         tr->kind != sema::TypeRef::Kind::Named || !tr->declaration)

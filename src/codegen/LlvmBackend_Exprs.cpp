@@ -19421,6 +19421,17 @@ Emitter::ComputedGetterInlineScope::ComputedGetterInlineScope(Emitter& e, sema::
     e_.computedGetterInlining_.push_back(ps);
 }
 
+// fix #2972 (§12.3 / §11 / §31.4, v0.240): true when `e` is the `this` or
+// `base` receiver keyword (Appendix A gives both as PrimaryExpr spellings
+// of the enclosing instance; the parser produces an IdentifierExpr for
+// each). Sema deliberately gives NEITHER an exprType inside a named-type
+// member body — `ExprTC::resolveMemberAccess` reads `currentType_` directly
+// and says so ("`this.X` — currentType_ takes precedence over name lookup
+// so we don't have to teach `this` to be an expression with type
+// currentType_") — so every codegen path keyed on the RECEIVER's static
+// type must recognise these two spellings explicitly or silently miss them.
+// (`choiceTypeOf` already carries the same recognition for `case this of`,
+// #2047, and `currentReceiverRecordType` for a record `this`, #1759.)
 bool Emitter::isThisOrBaseExpr(const ast::Expr& e) {
     auto* id = dynamic_cast<const ast::IdentifierExpr*>(&e);
     return id && (id->name == "this" || id->name == "base");
@@ -19432,6 +19443,24 @@ const sema::TypeSymbol* Emitter::memberOwner(const sema::Symbol* sym) {
     return nullptr;
 }
 
+// fix #10052-ff1 (§14.2 / §14.1, v0.361): the receiver's CONCRETE type at
+// the active instantiation — a bare type parameter `T` resolved through
+// the active monomorphization.
+//
+// §14.2 (v0.361): "Inside the generic body, T's surface includes IFoo's
+// members, regardless of which conformance category T belongs to; the
+// body cannot tell whether T was satisfied by a class, a record, an enum,
+// an interface, a primitive, or another type parameter, and does not need
+// to." — so the body is lowered ONCE PER INSTANTIATION (§14.1) and what
+// the receiver IS at that instantiation (a class, a record, an enum, …)
+// is decided THERE, never in the body. A member access over `T` therefore
+// has TWO types: the body's own (`T`) and the instantiation's (the
+// substitution), and the LOWERING reads the second one wherever the
+// receiver's SHAPE decides it.
+//
+// The SHAPE of the substitution is read exactly where the direct call
+// reads it (LlvmBackend_Calls2.cpp's `emitMethodCall` devirtualization
+// arm), so the two spellings cannot drift.
 const sema::TypeRef* Emitter::concreteReceiverType(const sema::TypeRef* recvTy) const {
     if (!recvTy || recvTy->kind != sema::TypeRef::Kind::Named ||
         recvTy->declaration)
@@ -19448,6 +19477,37 @@ bool Emitter::isExcSerLocationMember(std::string_view m) {
     return m == "Offset" || m == "Line" || m == "Column";
 }
 
+// fix #2971 (§31.4 / §12.1 / §11.3, v0.240): does the member access `ma`
+// read one of the §31.4 header slots the object INHERITS, rather than a
+// member the class declares? Applies to `StackTrace` / `CauseChain` /
+// `ParamName`; `Message` has its own (older, wider) handler above.
+//
+// Three receiver shapes carry the header, and before #2971 only the FIRST
+// was recognised — the other two were rejected by sema, so codegen was
+// never asked:
+//
+//   * a receiver typed as a BUILT-IN exception (`declaration == nullptr`)
+//     — the original path, left byte-for-byte unconditional so this change
+//     cannot alter it;
+//   * a receiver typed as a USER SUBCLASS of one — `classStruct` mirrors
+//     the full 64-byte header into such a class (Message@8, Inner@16,
+//     CauseChain@24, ParamName@32, SupersededChain@40, #2337's Offset@48
+//     and Line/Column@56; `disposedFlagIndex` returns 8), so the
+//     very same GEPs are correct. Measured on 0dac23f through a base-typed
+//     receiver over a subclass instance: `pn=pp`, `cc=1`, `cc0=root`;
+//   * `this` / `base` inside such a class, where sema deliberately gives
+//     the receiver NO exprType at all (#2972) — recognised the way #2972
+//     established, by reading sema's own resolution rather than
+//     re-deriving the enclosing type here (which is unrecoverable in an
+//     inlined accessor or a lambda body).
+//
+// The two NEW shapes additionally require that the access carry NO member
+// symbol. That is the same "sema resolved this through the inherited-member
+// arm" property #2972 keys on, and it is what keeps a subclass that
+// declares its OWN `StackTrace` reading its own property: sema binds that
+// access to the PropertySymbol, and this predicate declines it. (#2984
+// makes such a declaration a §12.2 error outright, but the two fixes must
+// each be correct on their own.)
 bool Emitter::isInheritedExcSurfaceAccess(const ast::MemberAccessExpr* ma) const {
     if (!ma || !ma->target) return false;
     // #6757 (§3.6 rule 2 / §14.2): a bare type-parameter receiver resolves

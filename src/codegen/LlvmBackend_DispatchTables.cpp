@@ -11526,6 +11526,16 @@ bool Emitter::isVirtual(const sema::MethodSymbol* ms) {
     return false;
 }
 
+// fix #10785 (§12.1 / §2.8.2 / §2.8.3 rule 4, v0.363): this IMPORTED
+// method is a VTABLE-SLOT PLACEHOLDER — the exporter carried it to hold
+// its slot, and its signature names a NON-EXPORTED type the importer
+// cannot reconstruct. The member is not callable from the consumer's
+// source (§13.1 keeps its visibility) and the consumer cannot name the
+// type in its signature, so it can neither call nor override it; but its
+// SLOT must still hold the exporter's implementation, which the
+// exporter's own `this.M(...)` reads on a consumer's derived instance.
+// `declareImportedFunctions` therefore declares it under the exporter's
+// linkage name with an opaque function type, lowering no signature type.
 bool Emitter::isVtableSlotPlaceholder(const sema::MethodSymbol* ms) {
     for (auto mod : ms->modifiers) {
         if (mod == "vslot") return true;
@@ -11554,6 +11564,39 @@ bool Emitter::isVirtualIndexer(const sema::PropertySymbol* ps) const {
     return ps->parent && ps->parent->kind == ast::TypeDeclKind::Interface;
 }
 
+// #2449 (§11.2/§23.4, v0.235): can `ps` actually be installed as an
+// interface-indexer itable slot? A LOCAL indexer (real `ast::PropertyDecl`)
+// always can — `ensureIndexerGetterFn`/`-SetterFn` build its body from
+// the AST. An IMPORTED indexer (`ps->decl == nullptr` — ModuleLoader
+// reconstructs no AST, mirrors Property's #503 limitation) can ONLY
+// through #2414's non-virtual external-stub ABI
+// (`declareImportedIndexerGetters`/`-Setters`,
+// `bz$<Class>$idxget$<arity>`/`$idxset$<arity>`) — those two functions
+// themselves skip a VIRTUAL or interface-declared indexer (dispatches
+// through a vtable/itable slot instead, not this direct-call ABI), so
+// this predicate excludes the identical shape rather than reporting a
+// candidate that would silently find no entry in
+// importedIndexerGetterFns_/-SetterFns_ (see `indexerItableAccessor`,
+// LlvmBackend_Setup.cpp, which resolves the actual function once a
+// candidate passes this gate). `findIndexer` (LlvmBackend_Assign.cpp)
+// is the sole caller.
+//
+// #3204 (§11.2 / §23.4 / §2.8.2 clause 1 / §2.8.3 rule 4, v0.254): the
+// VIRTUAL / OVERRIDE half of the exclusion is now lifted. Fix #3190
+// added a vtable-forward thunk (`importedVirtualAccessorSlotFn`,
+// LlvmBackend_Assign.cpp:5372) that emits a small forwarder for an
+// imported virtual / override accessor — it loads the
+// `vt$<Owner>` slot and tail-calls it, so the itable-slot gets a
+// real function instead of `ConstantPointerNull`. The sema mirror
+// (`candWireable`, TypeResolution_Checks.cpp) is widened identically
+// in this commit, so the sema gate and the codegen resolver agree
+// on which candidates are wireable. Abstract stays excluded: an
+// abstract member has no body in the exporter, so its own
+// `vt$<Owner>` slot is legitimately null and the forwarder would
+// forward into the same null-call crash #2438 exists to prevent at
+// the sema gate. An interface-declared indexer is still excluded
+// too (interfaces themselves don't satisfy interface obligations
+// through class receivers).
 bool Emitter::indexerCandidateWireable(const sema::PropertySymbol* ps) const {
     if (!ps) return false;
     if (dynamic_cast<const ast::PropertyDecl*>(ps->decl)) return true;
@@ -11564,6 +11607,41 @@ bool Emitter::indexerCandidateWireable(const sema::PropertySymbol* ps) const {
              ps->parent->kind == ast::TypeDeclKind::Interface);
 }
 
+// #481 / §23: does this property declare a setter? An auto-property without
+// a `readonly`/`private set` restriction has both; an expression-bodied or
+// block getter-only property has only a getter. Checked off the PropertyDecl
+// so it matches across base/override (the override must match the base's
+// accessor set per §12.1).
+//
+// fix #2406 (§23 / §11.2 / §2.8.2 / §2.8.3 rule 4, v0.235): `ps->decl` is
+// unconditionally null for an IMPORTED PropertySymbol (ModuleLoader never
+// reconstructs an ast::PropertyDecl for a body-less imported declaration).
+// Called on an IMPORTED INTERFACE's own PropertySymbol (to decide whether
+// declareVtables's Pass 0/its import-mirror should reserve an itable
+// setter slot at all, and whether Pass D should attempt to fill one),
+// this used to unconditionally return `false`, so NO setter slot was ever
+// reserved for a read-write property declared on an imported interface —
+// `b.Name := v` through such a reference silently no-op'd even when the
+// implementing class and its setter were entirely local (#2400's own
+// declareImportedPropertySetters comment flags this exact gate as "filed
+// separately" — this is that follow-up).
+//
+// Fall back to `ctx_.importedPropertyHasSetter(ps)` — the MetaMember::
+// hasSetter bit #2400 added (ModuleMetadata.hpp) and already threads
+// builder -> loader -> this same SemaContext side table for its own
+// (non-interface, direct cross-module set) shape. `ps->modifiers` alone is
+// NOT sufficient here: on a BLOCK-form property, `readonly` is a compile
+// error whether or not a `set` arm is present (Bezel_Language_Spec.md
+// §22.3/§23.1, v0.235 — "on a block form declaring a setter it is
+// contradictory and likewise an error", and equally an error on a
+// get-only block form since the shape already expresses read-onlyness),
+// so a get-only block-form interface property and a read-write auto-form
+// interface property are INDISTINGUISHABLE by modifiers alone — a naive
+// "no `readonly`" fallback would wrongly reserve a setter slot for the
+// former, and Pass D would fill it with ConstantPointerNull (no real
+// setter exists to find), planting the #2387 null-itable-slot SIGSEGV
+// shape on any write attempt. The real hasSetter bit (computed at EXPORT
+// time from the actual PropertyDecl shape) has no such ambiguity.
 bool Emitter::propertyHasSetter(const sema::PropertySymbol* ps) {
     auto* pd = dynamic_cast<const ast::PropertyDecl*>(ps->decl);
     if (!pd) return ctx_.importedPropertyHasSetter(ps);
@@ -11601,6 +11679,25 @@ bool Emitter::propertyHasSetter(const sema::PropertySymbol* ps) {
     return false;
 }
 
+// fix #3119 (spec §8.5, v0.252; stdlib §2.13 rule 1 + rule 2): the module
+// path component of §8.5's qualified-name default for a reserved BUILT-IN
+// CLASS — `ts->moduleName` is empty for a synthetic builtin (built by
+// `SemaContext::builtinClassSym`, no ast::TypeDecl), so #2934's helper above
+// renders the bare name (e.g. "Mutex"). This consults the module-path table
+// in `common::BuiltinRegistry` instead, returning "System.Threading" for
+// `Mutex`, "System.Collections.Generic" for `Array`, etc., or an empty
+// string_view when `ts->name` is not a reserved built-in class.
+//
+// Keyword-aliased primitives (`int`, `string`, …) and built-in INTERFACE
+// heads deliberately return empty here; their renderings are governed by
+// stdlib §2.13 rule 2 (keyword lowercase) and rule 1 (interfaces do not
+// render their own name) respectively. The §8.5 keyword-alias spelling is
+// the keyword itself (e.g. "int"), and an interface head has no name-only
+// default — a class-typed receiver's default is the runtime class's name.
+//
+// ⚠ NOT a stand-alone §8.5 helper: every caller composes it with
+// `spec85QualifiedTypeName`'s `moduleName + "." + name` join, so the
+// spelling stays one literal across all eight §8.5 emission sites.
 std::string_view Emitter::spec85BuiltinModuleName(const sema::TypeSymbol* ts) {
     if (!ts) return {};
     // `ts->moduleName` is the user-side path for declared classes
@@ -11621,6 +11718,15 @@ std::string_view Emitter::spec85BuiltinModuleName(const sema::TypeSymbol* ts) {
     return common::builtinClassModulePathOf(n);
 }
 
+// fix #3119 (spec §8.5, v0.252; stdlib §2.13 rule 1): the `Type.FullName`
+// rendering for a reserved built-in class — the `<module>.<name>` form
+// the table in `common::BuiltinRegistry` supplies. Returns "Mutex" (the
+// bare identifier) when `ts->name` is NOT in the table, preserving
+// behavior identical to #2934 for every name that does not yet have a
+// module-path entry. Callers that need the FULL contract (§8.5 name-only
+// defaults for classes, enums, and non-auto-equality body records)
+// continue to go through `spec85QualifiedTypeName`, which now consults
+// this lookup for the synthetic-builtin population.
 std::string Emitter::spec85BuiltinQualifiedName(const sema::TypeSymbol* ts) {
     if (!ts) return "";
     std::string_view mod = spec85BuiltinModuleName(ts);
@@ -11628,6 +11734,36 @@ std::string Emitter::spec85BuiltinQualifiedName(const sema::TypeSymbol* ts) {
     return std::string(mod) + "." + std::string(ts->name);
 }
 
+// fix #3119 (stdlib §2.13 rule 3, v0.252; §8.5's class/enum/body-record
+// default renders per rule 3 — "a generic instantiation renders the head
+// followed by `<`, its arguments joined by `", "`, and `>`, each argument
+// rendered recursively in the same property's form"): the QUALIFIED `Name`
+// / `FullName` rendering of a `TypeRef`, recursing on `genericArgs`. For a
+// generic INSTANTIATION `Array<int>` this is "Array<int>"; for a keyword
+// alias argument `int` it is the keyword "int"; for a user-declared class
+// argument `G<T>` it is "Module.G" with the inner `<T>` recursing.
+//
+// The five §2.13 rule families are handled here:
+//   * Named (rule 1, rule 2, rule 3): module-qualified head; keyword-
+//     aliased primitives render lowercase; generic instantiations add
+//     "<arg1, arg2, …>" with each arg recursing.
+//   * Nullable: rule 4's trailing "?" (inside a composite's identity
+//     per the nullability paragraph — a top-level nullable `T?` is
+//     reified to `T`, §17.10, but a `T?` inside `<…>` is part of
+//     identity and renders here).
+//   * InlineArray (rule 4): "[N]T" / "[N owned]T?" with the element
+//     recursing.
+//   * Function (rule 5): "(A, B) -> R" — components recurse; the
+//     function type itself has no module of its own, so Name and
+//     FullName differ only through the components.
+//   * Unit (rule 6): "()".
+//
+// Out of scope for #3119's first cut: the vtable-slot-3 / box-thunk /
+// enum-default emission sites have only a `TypeSymbol`, not a `TypeRef`
+// (the issue's "(b) plumbing" paragraph) — those calls fall through to
+// `spec85QualifiedTypeName(ts)` and render the bare head name (no
+// generic args), which the issue acknowledges as a follow-up requiring
+// per-instantiation thunks or a TypeRef threaded to the body emitter.
 std::string Emitter::spec85TypeRefQualifiedName(const sema::TypeRef* rt) {
     if (!rt) return "";
     using K = sema::TypeRef::Kind;
@@ -11765,6 +11901,62 @@ std::string Emitter::spec85TypeRefQualifiedName(const sema::TypeRef* rt) {
     return "";
 }
 
+// fix #2934 (spec §8.5, v0.252; stdlib §2.13 `Type.FullName`): the ONE
+// spelling §8.5's three *name-only* `ToString` defaults render — for
+// classes, for enums, and for body records that do NOT satisfy the §9.2
+// auto-equality conditions. §8.5 pins it to the stdlib §2.13 `FullName`
+// rendering — "the module-path-qualified rendering stdlib §2.13 defines for
+// `Type.FullName` (`"BankingApp.BankAccount"`) … The default and `FullName`
+// are one rendering contract, not two."
+//
+// ⚠ NOT for a record HEAD. §8.5 makes the asymmetry explicit and
+// deliberate: "positional-record and auto-equality formatting keeps the
+// UNQUALIFIED head (`"Point(X: 10, Y: 20)"`, §9.1) — a record rendering
+// already identifies itself by shape, while a bare class or enum default is
+// *only* a name and therefore carries the module path." So
+// `emitRecordToString`'s `rec->name` head, `emitChoiceToString`'s
+// `choiceTy->name` head (§35.7, not one of §8.5's bullets at all), and the
+// §8.5 inline-array / unit rows stay exactly as they are. Qualifying the
+// record head is the obvious over-broad failure mode of this fix.
+//
+// Deliberately a SEPARATE function from `mangledTypeName` above even though
+// the two produce the same string today: that one names a LINKER symbol
+// under §2.8.3 rule 3 (whose identity also counts generic arity, so it may
+// legitimately grow an arity component), this one is OBSERVABLE PROGRAM
+// OUTPUT under §8.5 + stdlib §2.13 (whose rule 3 renders type ARGUMENTS,
+// not arity). Coupling them would make a mangling change silently rewrite
+// every program's log lines, and vice versa.
+//
+// `moduleName` is populated for every real TypeSymbol — local declarations
+// by SymbolCollection (from the enclosing ModuleDecl) and imported ones by
+// ModuleLoader (from ModuleMetadata::moduleName), the #1488 invariant — so
+// the empty-string fallback covers only the synthetic builtin TypeSymbols
+// (`ts->decl == nullptr`), which have no module to name.
+//
+// fix #3119 (spec §8.5, v0.252; stdlib §2.13 rule 1): for that synthetic
+// builtin population, the rendering now resolves the qualified module path
+// through the table in `common::BuiltinRegistry` — a reserved built-in
+// class renders as "System.Threading.Mutex" (not "Mutex"). Keyword-aliased
+// primitives (`int`, `string`, …) and built-in interface heads fall
+// through to the bare `ts->name` (keyword aliases are already lowercase;
+// interface heads do not render their own name under §8.5's name-only
+// default — a class-typed receiver's default is the runtime class's
+// name, not the static interface head's). Stdlib §2.13 rule 3's generic
+// type-arg rendering remains a follow-up (#3119 (b)): this helper takes a
+// `TypeSymbol*` and a generic INSTANTIATION's type arguments live on the
+// `TypeRef*`, not the symbol; the (b) sites that have the TypeRef in hand
+// consult `spec85TypeRefQualifiedName` above.
+// fix #3832 (§8.5 / §11.6, v0.291; stdlib §2.13 rule 1): both returns below
+// used to join `moduleName + "." + ts->name` — the BARE simple name —
+// which silently dropped a nested type's enclosing-type path: a nested
+// `M.Outer.Inner` rendered as "M.Inner". `TypeSymbol::qualifiedTypeName()`
+// (Symbol.hpp) already builds the "Outer.Inner" half from
+// `enclosingTypePath` (populated at symbol-creation time on both the
+// local and imported sides, #3529); this just consults it instead of the
+// bare `name`. A no-op change for a top-level type, since
+// `enclosingTypePath` is empty there and `qualifiedTypeName()` degrades to
+// the bare name — a synthetic builtin is never nested, so this cannot
+// change any builtin's rendering either.
 std::string Emitter::spec85QualifiedTypeName(const sema::TypeSymbol* ts) {
     if (!ts) return "";
     // per §8.5 / stdlib §2.13 rule 1 (v0.350, issue #7680): a stdlib enum the
@@ -11791,6 +11983,33 @@ std::string Emitter::spec85QualifiedTypeName(const sema::TypeSymbol* ts) {
     return ts->moduleName + "." + ts->qualifiedTypeName();
 }
 
+// §9.1 / §9.3 (#501, #1488): is `rec` a POSITIONAL (or combined-form)
+// record — the §9.1 package that always synthesizes value semantics?
+//
+// ⚠ BOTH sources are load-bearing, and reading only the AST one is a live
+// defect. `ModuleLoader` sets `TypeSymbol::hasPositionalFields` for an
+// IMPORTED record and never assigns `TypeSymbol::decl`, so
+// an `ast::TypeDecl*` cast of `ts->decl` is null for every imported
+// type — SymbolCollection.cpp says so outright at its own copy of this
+// predicate ("Imported positional records (no ast::TypeDecl — only
+// hasPositionalFields flag)"), and sema's copies read both. The codegen
+// copies read only the AST decl, which classified an imported `record
+// Pt(X: int, Y: int)` as a BODY record: MEASURED on f1175c6 across a real
+// two-module build, `p.ToString()` rendered "Dep.Pt" (a QUALIFIED record
+// head, which §8.5 forbids outright) while the boxed and interpolated
+// spellings of the same value in the same program rendered
+// "Pt(X: 1, Y: 2)" and "Pt".
+//
+// One predicate, every caller, so the two sources cannot be read apart
+// again. Mirrors `sema::isAutoEqualityBearingBodyRecord`'s own guard
+// (SymbolCollection.cpp) rather than re-deriving it.
+//
+// fix #3631 (§9.1 / §9.2, v0.286): this used to hold its own copy of the
+// both-sources check (byte-for-byte identical to `sema::recordIsPositional`
+// in Symbol.hpp/SymbolCollection.cpp) — it predates the sema-side accessor
+// #3600 promoted. Now delegates, so codegen and sema share ONE body, not
+// just one contract; the explicit `sema::` qualifier disambiguates from
+// this member function of the same name.
 bool Emitter::recordIsPositional(const sema::TypeSymbol* rec) const {
     return sema::recordIsPositional(rec);
 }
@@ -11801,6 +12020,22 @@ bool Emitter::recordIsAutoBearing(const sema::TypeSymbol* rec) const {
            sema::isAutoEqualityBearingBodyRecord(rec, ctx_);
 }
 
+// fix #2934 (spec §8.5, v0.252): does §8.5's *name-only* `ToString` default
+// for `ts` render the QUALIFIED name? True for exactly the three bullets
+// that say "qualified name" — classes, enums, and body records that do NOT
+// satisfy the §9.2 auto-equality conditions. False for everything else,
+// most importantly a positional record and an auto-equality body record,
+// whose heads §8.5 keeps unqualified.
+//
+// Exists so every site that renders a name-only default for a receiver
+// whose KIND is not statically narrowed asks ONE predicate instead of
+// re-deriving the three-way split — the recurring "a correct predicate fed
+// by a different population" failure this repo keeps finding.
+//
+// ⚠ The positional test must come BEFORE the auto-equality one and cannot
+// be folded into it: `isAutoEqualityBearingBodyRecord` returns false for a
+// positional record (it is scoped to BODY records), so negating it alone
+// would qualify every positional head — the exact outcome §8.5 forbids.
 bool Emitter::spec85NameOnlyDefaultIsQualified(const sema::TypeSymbol* ts) const {
     if (!ts) return false;
     if (ts->kind == ast::TypeDeclKind::Class ||
@@ -11878,6 +12113,24 @@ std::string Emitter::slotSubstitutedParam(const sema::TypeRef* tr, const SlotSub
     return key;
 }
 
+// fix #5122 (§22.6 / §12 / §12.1, v0.307): a vtable-slot key for a METHOD
+// that distinguishes overloads sharing name AND arity but differing in
+// parameter types. #1085 keyed by name+arity (distinct arities → distinct
+// slots); that fix's claim row 173 / Probe D proved that `M(Foo)` and
+// `M(int)` STILL collide — both share the key `M#1`, so the second
+// overload's slot overwrites the first's (last-writer-wins), and every
+// base-typed-receiver call to the EARLIER-declared overload dispatches to
+// the LATER-declared body's return value (the issue's `b.M(new Foo())`
+// returns 20 from `M(int)`, not 10 from `M(Foo)`).
+//
+// Mirroring #1080's indexerSlotKey: extend the key with each parameter's
+// type spelling. Two virtuals with the same name + arity but distinct
+// param types → distinct keys → distinct slots; a base virtual and its
+// derived override of the same arity AND same param types → identical key
+// → override reuses the base's slot. The `#` separators can't appear in
+// an identifier, the trailing `.` distinguishes a key that includes the
+// spelling from one that did not (a `?` placeholder), and the arity is
+// preserved (cheap redundancy against the spelling list).
 std::string Emitter::methodSlotKey(const sema::MethodSymbol* ms,
                                    const SlotSubst* subst) {
     std::string key(ms->name);
@@ -12058,6 +12311,16 @@ std::string Emitter::methodSlotKey(const sema::MethodSymbol* ms,
     return key;
 }
 
+// #6074 (§12.1 / §27.8, v0.338): a parameter's slot key must distinguish its
+// generic ARGUMENTS, not only the head name, so the `Array<int>` and
+// `Array<string>` overloads of one member get distinct slots (both collided
+// on the head `Array`, and a base-typed call to either dispatched the
+// override). Returns "" for a non-generic type, so every existing
+// non-generic key is byte-identical. Otherwise "<a,b>", each argument
+// spelled alias-transparently (headName), with its nullability and its own
+// arguments recursively. Emitted immediately after the parameter's `#`, on
+// both the local-AST and the imported (ParameterSymbol) side, so a local
+// override and an imported base agree.
 std::string Emitter::slotGenericArgSuffix(const sema::TypeRef* tr,
                                           const SlotSubst* subst,
                                           std::size_t frame) {
@@ -12199,6 +12462,37 @@ std::string Emitter::indexerSlotKey(const sema::PropertySymbol* ps,
     return key;
 }
 
+// #1080 / §23.4: the most-derived INDEXER on `cls`'s chain whose index
+// signature matches `proto` (the indexer that introduced the vtable slot).
+// classPropertyByName deliberately skips indexers; this fills an indexer's
+// slot with the concrete class's getter/setter so a derived override fills
+// the base-introduced slot, while keeping overloaded indexers distinct.
+//
+// fix (census row 12, §11.2/§23.4): this now applies `indexerCandidateWireable`
+// exactly the way `findIndexer` (LlvmBackend_Assign.cpp, the itable-route
+// twin) already does — an unwireable match (an imported ABSTRACT indexer,
+// or one declared directly on an interface) does not terminate the walk;
+// the search continues up `baseClassOf` for a candidate this route can
+// actually install a function for. Before this, a match on `indexerSlotKey`
+// returned immediately regardless of wireability, so a concrete class that
+// inherits (without overriding) an unimplemented IMPORTED abstract-class
+// indexer got that unwireable PropertySymbol installed as `impl` here.
+// `ensureIndexerGetterFn`/`-SetterFn` (LlvmBackend_Assign.cpp) already
+// decline it safely via their OWN independent guard in
+// `importedVirtualAccessorSlotFn` (its `for (auto mod : ps->modifiers) if
+// (mod == "abstract") return nullptr;`), so this alone was not observed to
+// change the null-slot OUTCOME for that two-level shape (measured: SIGSEGV
+// either way — see the regression test's header for the probe). What this
+// DOES fix, matching the itable route's own #2437/#2442/#2449 history: a
+// closer-but-unwireable match no longer SHADOWS a wireable answer further
+// up the chain (the itable route hit exactly this shape three times before
+// `indexerCandidateWireable`'s skip-and-continue existed). See the census
+// row's own audit note — "precisely why the itable route is safe and the
+// vtable route is not" — and the filed issue for the SEMA-side half (a
+// concrete class inheriting an unoverridden abstract CLASS indexer is not
+// rejected the way an unimplemented INTERFACE indexer obligation is,
+// §12.5 / TypeResolution_Checks.cpp's `ifaceIndexerObligations` loop,
+// which is scoped to `curIsIface` only).
 sema::PropertySymbol* Emitter::classIndexerMatching(const sema::TypeSymbol* cls,
                                                     const sema::PropertySymbol* proto) {
     if (!proto) return nullptr;

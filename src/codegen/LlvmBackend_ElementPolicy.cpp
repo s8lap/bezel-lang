@@ -1358,6 +1358,17 @@ bool Emitter::protoRecordAdopt(const ManagedValue& mv, const ast::Expr* e) {
     return false;
 }
 
+// §28.9 (v0.361): an `Object` slot the program names (a parameter, a
+// local, a field, a return value) is NOT a counted slot yet: a store from
+// `Object` to `Object` takes no reference, so no release can be paired
+// with it. A function value converted into one therefore keeps a
+// reference that nothing gives back: the statement temp's own, or a new
+// one for a local that releases its own at scope end. A bounded leak,
+// never a dangling cell. A borrowed source (a field read, a parameter)
+// is left alone, as its holder keeps it.
+// Returns whether a reference of its OWN was taken (the slot's): fix
+// #10670 (§28.9, v0.361) reads the answer to know whether a pending
+// scan keep is worth taking.
 bool Emitter::keepFnValueAtObjectSlot(const ManagedValue& mv,
                                       const sema::TypeRef* slotTy,
                                       const ast::Expr* e) {
@@ -1399,6 +1410,23 @@ void Emitter::keepFnValueAtObjectFormal(const ManagedValue& mv,
     keepFnValueAtObjectSlot(mv, formalTy, e);
 }
 
+// The same for the `Object` element / key position of a built-in
+// collection call that COMPARES its occupants with the argument: with
+// `Object` occupants the comparison is a user `Equals` / `GetHashCode`,
+// which receives the argument as an `Object` formal and may keep it
+// anywhere. A statement temp's reference is therefore not given back
+// (a slot that stores it adopts that same reference), and a local keeps
+// one unless the pre-#9543 walk released it with this call in place or
+// every `return` hands it to the caller.
+//
+// `giveBack` (fix #10670, §28.9 / §28.11, v0.361): the member STORES
+// into a paired built-in slot, so the reference of its own the scan keep
+// takes is the SLOT's when the member stores the argument, and the CALL
+// SITE gives it back when it stores nothing (a compare-only member, a
+// `TryAdd` on a present element or key, a duplicate `Add`). A member that
+// dispatches the value or hands it to a USER collection
+// (`fnObjSiteGivesBack`) does NOT get the give-back: there the caller's
+// reference is what keeps the value alive.
 void Emitter::keepFnValueAtObjectScan(const ManagedValue& mv,
                                       const sema::TypeRef* slotTy,
                                       const ast::Expr* e, bool giveBack) {
@@ -1483,15 +1511,84 @@ bool Emitter::isFunctionElementSlotType(const sema::TypeRef* el) const {
     return isFunctionElementTypeRef(el);
 }
 
+// fix #9104 / #9112 / §28.11 / §28.9 (v0.359): the FUNCTION-typed twin of
+// `isStringElementTypeRef` — is this element a FUNCTION type (a closure /
+// first-class function, §27.5)? §28.11's element-slot policy puts a
+// function type in the SAME *runtime-managed reference* row as `string`
+// (whose borrowing-family column reads "shared references"), so the two
+// are co-owned identically: the collection takes a reference of its OWN at
+// the store and gives it back when the slot goes away.
+//
+// The type is read RESOLVED (`resolveTypeParamRef`, §14.1): inside a
+// MONOMORPHIZED generic body the collection's `genericArgs[0]` is still
+// the placeholder `T`, and the element category is fixed at the
+// INSTANTIATION (§3.6 rule 2 / §14.4) — so the TAKE half and the
+// GIVE-BACK half must read the same SUBSTITUTED type or one of them
+// would pair with the wrong element kind.
+//
+// A NULLABLE function type is the same row with the nullability stripped
+// (§3.6's *Nullable forms* rule reads the element category of `V?` as
+// `V`), exactly as the `string?` element is (§3.6, §28.11) — the
+// null-safe retain/release is a no-op on `null`.
 bool Emitter::isFunctionElementTypeRef(const sema::TypeRef* rt) const {
     const sema::TypeRef* r = resolveTypeParamRef(rt);
     return r && r->kind == sema::TypeRef::Kind::Function;
 }
 
+// fix #9104 / #9112 (§28.11, v0.359): the collection kinds whose
+// function-element slot reference the collection gives back ITSELF — the
+// slot's reference is released by the collection's free / Remove /
+// RemoveAt / Clear, so a TAKE at the store is PAIRED with it (§28.11's
+// element-slot policy is a PAIR: the store takes a reference of its own,
+// and the slot's release gives it back).
+//
+// The kinds NOT here are not an oversight:
+//   * the STACK and the QUEUE give their slot's reference back at
+//     Pop() / Dequeue() — which does NOT release it (issue #8453, OPEN) —
+//     so a reference taken at Push would be STRANDED when the element is
+//     popped. The `string` row has the same gap (its Popped element
+//     leaks, #8453); the function row does not open a second one.
+//   * the LINKED LIST and the DICTIONARY have their own store and free
+//     derivation sites (their element slot is a list node / a table
+//     value, not an array slot); the function row's array half is not
+//     theirs to enable, and issue #9076 is the opposite half of the same
+//     slot policy for them.
+//
+// fix-forward #9104 (§28.11, stdlib §4.1 / §4.4 / §4.19, v0.359): the
+// pair is a property of the RUNTIME slot, not of the static spelling of
+// the receiver, so every head that names the SAME bz_array_t* storage is
+// in the set. `IList<T>` and `IReadOnlyList<T>` are the borrowing
+// array's own interface views (stdlib §4.4: `Array<T>: IList<T>`; only
+// the array family implements the list interfaces, so the receiver is
+// the array-backed slot — `isListInterfaceName`): a store through
+// `xs: IList<Fn>` fills a slot the Array's free gives back, so it must
+// take (MEASURED before this: `xs.Add(h.cb)` / `xs[0] := h.cb` through
+// `IList<() -> int>` took nothing and the Array's `using var` free
+// released the borrowed closure — heap-use-after-free). `FrozenArray<T>`
+// is the copy `From(items: Array<T>)` makes of such slots (stdlib
+// §4.19); it takes at that copy and gives back at its own free, so a
+// `Clear()` of the source can no longer free what the copy still reads.
+//
+// #9543 (§28.9 / §28.11, v0.361): the set is no longer spelled here. A
+// head maps to its SINK KIND (`fnSlotSinkForCollectionHead`, every head
+// above maps to `FnSlotSink::ArrayElement`), and whether that kind is
+// paired is the one predicate every sink's take, give-back and escape
+// relief read (`isFnSlotSinkPaired`, LlvmBackend_FnSlotSink.hpp).
 bool Emitter::isFunctionSlotPairedCollectionName(std::string_view collName) {
     return isFnSlotSinkPaired(fnSlotSinkForCollectionHead(collName));
 }
 
+// #9543 (§28.9 / §28.11, v0.361): the paired-kind test for a function
+// value's SLOT, keyed on its SINK KIND (LlvmBackend_FnSlotSink.hpp): is
+// `slotTy` a function type held at a slot of a PAIRED kind, whose store
+// takes a reference of the slot's own (`emitFnSlotTake`) and whose release
+// gives it back (`fnSlotReleaseThunk`)? `slotTy` is read RESOLVED (see
+// above), so a monomorphized generic body's take and give-back agree.
+//
+// Every kind paired today keeps a FUNCTION-typed slot. A kind whose slot
+// is typed otherwise (`FnSlotSink::ObjectSlot`: an `Object`-typed slot
+// holding the cell's object view) is unpaired here, and its own pairing
+// commit gives it its slot-type test.
 bool Emitter::isFnSlotPaired(FnSlotSink kind, const sema::TypeRef* slotTy) const {
     if (!isFnSlotSinkPaired(kind)) return false;
     return isFunctionElementSlotType(slotTy);
@@ -1516,11 +1613,49 @@ bool Emitter::isDictFnValueSlotPaired(const sema::TypeRef* dictTy) const {
     return isFnSlotPaired(kind, dictTy->genericArgs[a]);
 }
 
+// fix #9104 / #9112 (§28.11, §28.9, v0.359): the TAKE half of the
+// function row — the store into a shared-reference slot takes a reference
+// of the collection's OWN, and the collection's free gives it back.
+//
+// A FRESH +1 PRODUCER's reference is TRANSFERRED (its single reference
+// becomes the slot's — no retain, exactly as the `string` row's
+// `isPlusOneStringProducer` gate does), because otherwise the producer's
+// reference would be orphaned (the producer has no other holder). Any
+// other value is RETAINED: the slot takes a reference of its own and the
+// source keeps its own (the source may die while the collection lives).
+//
+// #9543 (§28.9 / §28.11, v0.361): the take is the same for every sink
+// kind whose slot holds the function value at its function type, so it is
+// `emitFnSlotTake`; this name is the collection-element spelling of it.
 void Emitter::emitFunctionElementSlotRetain(const ManagedValue& mv,
                                             const ast::Expr* arg) {
     emitFnSlotTake(mv, arg);
 }
 
+// #2608 / #2635 / §28.11 / stdlib §4.3: record an OWNING array-backed
+// collection's element disposer in its `bz_array_t` header at CONSTRUCTION,
+// so an erased free site can recover it (bz_array_free_dynamic).
+//
+// Element ownership is otherwise a purely STATIC property, chosen at the
+// free site from the collection's static type. That fails for an `owned`
+// field typed by a read-only interface SHARED by both hierarchies
+// (stdlib §4.3: "The two hierarchies share `IEnumerable<T>`,
+// `IReadOnlyCollection<T>`, and `IReadOnlyList<T>` as common ancestors"),
+// where one static type legitimately carries EITHER backing and the free
+// site cannot tell which. The concrete type IS known at construction.
+//
+// WHY THIS IS A SHARED MEMBER RATHER THAN #2608's FUNCTION-LOCAL LAMBDA
+// (#2635): #2608 inlined the stamp as a `[&]` lambda inside lowerNew's
+// array arm, capturing that arm's `colName`/`rt`. It was therefore
+// unreachable from the OTHER construction sites, which call
+// `bz_array_alloc` directly and silently produced UNTAGGED owning arrays —
+// a residual element leak, mechanically confirmed. Pairing the allocation
+// with the tag in one callable is what stops the next construction site
+// from skipping it.
+//
+// NEVER over-disposes: `owning` is the caller's CONCRETE-type test, a
+// borrowing collection is never tagged, and an untagged header holds NULL,
+// which is exactly the pre-#2608 behaviour.
 void Emitter::stampOwningElemDisposer(llvm::Value* arr,
                                       const sema::TypeRef* elemTy,
                                       bool owning) {
@@ -1538,6 +1673,15 @@ void Emitter::stampOwningElemDisposer(llvm::Value* arr,
     builder_.CreateCall(setFn, {arr, d});
 }
 
+// fix #6519 (§28.11 / stdlib §4.7, v0.338): the bz_llist_t twin, for
+// `OwningLinkedList<T>`'s construction sites. Same invariant as the array
+// stamp above ("an owning backing is always tagged at construction"), same
+// `owning` gate, same #816 `resolveTypeParamRef`, same NULL-means-
+// "borrowing" reading — it just names the list's own setter, because the
+// list's element disposer lives in a DIFFERENT header field than the
+// array's. `LinkedList<T>` never calls this (its `owning` is false), so
+// the borrowing list keeps the calloc-zeroed NULL and can never be
+// over-disposed by a consulting free site.
 void Emitter::stampOwningLlistElemDisposer(llvm::Value* list,
                                            const sema::TypeRef* elemTy,
                                            bool owning) {
@@ -1552,17 +1696,102 @@ void Emitter::stampOwningLlistElemDisposer(llvm::Value* list,
     builder_.CreateCall(setFn, {list, d});
 }
 
+// fix #9064 / §3.6 / §28.9 / §28.11 (v0.359): is `rt` the `string`
+// ELEMENT type of a BORROWING collection — NULLABILITY INCLUDED?
+//
+// §3.6's *Nullable forms* rule (v0.359) reads the ELEMENT CATEGORY of a
+// nullable type `V?` as `V`, nullability stripped: "For borrow-bearing,
+// holds-borrows, the choice classification, trivial-dispose, the element
+// category and sendable, a nullable type `V?` is read as `V`, nullability
+// stripped". So a `string?` element is the same §28.11 *runtime-managed
+// reference* row as a `string` one, and that row's borrowing-family column
+// is "shared references": the collection owns a +1 of its own on the
+// element and releases it when the slot goes away. `null` is the
+// null-safe retain/release no-op (§28.9's runtime-managed tier; `bz_string_
+// retain`/`bz_string_release` are both null- and sentinel-safe) — the same
+// reading #8207 applied to a `Dictionary<K, string?>` value.
+//
+// The `!nullable` gate that used to exclude a `string?` element from
+// every string co-ownership site is issue #9064 (a +1 producer stored by
+// `Array<string?>.Add` was neither retained nor TRANSFERRED, so its +1
+// was orphaned — 6912 B / 384 allocations over 200 iterations) and issue
+// #8485 (a BORROWED string stored by the same call was stored without a
+// reference — a use-after-free once the source died). This predicate is
+// the ONE place that reads the element's string-ness for the
+// co-ownership sites, so the `string?` element now takes the same
+// retain/transfer + release treatment as the `string` one.
 bool Emitter::isStringElementTypeRef(const sema::TypeRef* rt) const {
     return rt && rt->kind == sema::TypeRef::Kind::Primitive &&
            rt->primitive == sema::PrimitiveType::String;
 }
 
+// fix #9100 / §3.6 rule 2 / §14.1 / §14.4 / §28.11 (v0.359): the RESOLVING
+// form of the string-element predicate. The ELEMENT CATEGORY of a
+// collection's slot is a DERIVED TYPE PROPERTY (§3.6), and §3.6's rule 2
+// ("Per-instantiation evaluation for generics") evaluates it at each
+// instantiation, AFTER substituting the type arguments; §14.1's
+// *Instantiation and its site* defines an instantiation as the constructed
+// type obtained by substituting type arguments for its type parameters;
+// §14.4 fixes the element category at the instantiation. So inside a
+// MONOMORPHIZED generic body the collection's `genericArgs[0]` is still the
+// PLACEHOLDER type parameter `T` (a Named TypeRef with a null
+// declaration — §14.1's monomorphization keeps the DECLARATION's spelling),
+// and a string-element co-ownership decision that reads it raw falls past
+// the string test: the generic `Box<T>`'s `owned items: Array<T>` took NO
+// +1 per element at insert while the DISPOSAL side — which resolves the
+// element type (`emitOwnedFieldDisposals`, LlvmBackend_Disposal.cpp) —
+// released one: an UNPAIRED pair, and (for an element whose owner had
+// died) a heap-use-after-free — issue #9100: `Box<string?>` read a freed
+// element. `resolveTypeParamRef` returns its argument unchanged for any
+// non-parameter ref and outside an active substitution, so nothing outside
+// a monomorphized generic body changes.
 bool Emitter::isStringElementTypeRefResolved(const sema::TypeRef* rt) const {
     const sema::TypeRef* r = resolveTypeParamRef(rt);
     return r && r->kind == sema::TypeRef::Kind::Primitive &&
            r->primitive == sema::PrimitiveType::String;
 }
 
+// fix #9100 / §28.11 (v0.359): the collection kinds whose string-element
+// slot reference the collection gives back ITSELF — the slot's +1 is
+// released by the collection's free / Remove / Clear, so a retain at insert
+// is PAIRED with it (§28.11's element slot policy is a PAIR: the store
+// takes a reference of its own, and the slot's release gives it back).
+//
+// fix-forward #9100 (v0.359): the borrowing LINKED LIST is such a kind
+// too. Since #9107 every one of its insert paths takes the +1 for a
+// `string` AND a `string?` element (`llIsStrElem` in
+// LlvmBackend_Calls3.cpp, `llitIsStrElem` in
+// materializeHeapCollectionLiteral, the source constructor's
+// `ctorRetainStr` in lowerNew), and every removal (`RemoveFirst` /
+// `RemoveLast` / `RemoveNode` / `Remove` / `Clear`, through
+// `llElemDisposer`) and every free gives it back — it has no Pop-style
+// member that hands the reference out. Leaving it on the declaration-site
+// reading made a generic body's insert take NOTHING while the caller's
+// CONCRETE `LinkedList<string>` / `LinkedList<string?>` free released one
+// per element (the "refcount over-release" abort of a generic
+// `Fill<T>(l: LinkedList<T>, …)` at T = `string` / `string?`).
+//
+// fix-forward #9100 (v0.359): the FROZEN ARRAY is such a kind as well. Its
+// one string-element take — the copying `FrozenArray<T>.From(items:
+// Array<T>)` (stdlib §4.19; `tryLowerFrozenArrayCall` in
+// LlvmBackend_Calls2.cpp) — already reads the SUBSTITUTED element type,
+// it is immutable (no member removes or hands out a slot's reference), and
+// its free releases every slot; so its release halves must resolve too.
+// Leaving it on the declaration-site reading made a generic `Holder<T>`'s
+// `owned items: FrozenArray<T>` field leak one reference per element at
+// T = `string`. Its take co-owns a `string?` element too (§3.6 *Nullable
+// forms*; the `!nullable` gate there was issue #9121), so every release
+// half reads `string?` as `string` for it, as for Array and LinkedList.
+//
+// The other array-backed kinds are deliberately NOT here: the STACK and
+// the QUEUE give their slot's reference back at Pop()/Dequeue(), which
+// does NOT release it (issue #8453, OPEN) — a generic body that took that
+// reference would strand it, so their insert keeps the declaration-site
+// reading (and their free keeps the matching one; issue #9136 tracks the
+// generic Push / Enqueue). The interface-headed aliases (IList /
+// IReadOnlyList) are not here either: they have their own free path (the
+// `using var` interface branch in LlvmBackend_Setup.cpp), which does not
+// resolve the element type.
 bool Emitter::isSlotReferencePairedCollectionName(std::string_view n) {
     return n == "Array" || n == "LinkedList" || n == "FrozenArray";
 }
@@ -1574,12 +1803,31 @@ const sema::TypeRef* Emitter::slotStringTestElementType(
     return el;
 }
 
+// fix-forward #9100 (v0.359): the collection head the slot tests key on.
+// `TypeRef::headName` is EMPTY for the astNode-less static-factory-result
+// shape (`FrozenArray<T>.From(...)`'s result: a builtin declaration, no
+// astNode, no importedName — the shape #3907 records), so it falls back to
+// `builtinTypeName`, the authority `isCollectionTypeName` reads — the
+// predicate that routed the slot's collection to its disposal arm in the
+// first place. MEASURED: a generic body's `using var f :=
+// FrozenArray<T>.From(src)` took the +1 at the substituted type and its
+// scope-end free, keyed on the empty head, read `T` raw and leaked.
 std::string_view Emitter::slotCollectionHead(const sema::TypeRef* collTy) {
     if (!collTy) return {};
     std::string_view h = collTy->headName();
     return h.empty() ? builtinTypeName(collTy) : h;
 }
 
+// fix-forward #9100 / §3.6 / §3.6 rule 2 / §28.11 (v0.359): whether an
+// unbound owned borrowing-collection TEMPORARY's slots co-own a string
+// element — the one test `freeUnboundOwnedBorrowingArrayTemp`'s reclaim and
+// its escape declines (`recvElemIsString` in LlvmBackend_Calls.cpp, the
+// LINQ `ToDictionary`'s `valIsString`) read, so the decline and the release
+// it declines cannot drift. A `string?` element counts for a PAIRED kind:
+// its every insert takes the +1 for a `string?` as for a `string` (#9064's
+// array family, #9107's linked list, FrozenArray's `From` — §3.6's *Nullable forms* read the
+// element category of `V?` as `V`), so its reclaim must give it back.
+// The other kinds keep the `!nullable` reading their inserts have.
 bool Emitter::isUnboundTempStringElement(const sema::TypeRef* collTy,
                                          const sema::TypeRef* declEl) const {
     const sema::TypeRef* el = slotStringTestElementType(collTy, declEl);
@@ -1590,6 +1838,24 @@ bool Emitter::isUnboundTempStringElement(const sema::TypeRef* collTy,
     return !el->nullable || isSlotReferencePairedCollectionName(head);
 }
 
+// fix #9100 / §3.6 rule 2 / §14.1 / §28.11 (v0.359): the string-element
+// test for a collection SLOT, keyed on the kind whose slot lifecycle is
+// PAIRED — the kind that gives the slot's reference back ITSELF (its free
+// / Remove / Clear release it), so the retain at insert is PAIRED with
+// that release (§28.11's element slot policy is a PAIR: the store takes a
+// reference of its own, and the slot's release gives it back).
+//
+// For such a kind the two halves must read the SAME element type, and
+// inside a MONOMORPHIZED generic body that is the SUBSTITUTED type
+// (§3.6's rule 2 evaluates the element category per instantiation, after
+// substituting the type arguments; §14.1's monomorphization keeps the
+// DECLARATION's spelling, so the collection's `genericArgs[0]` is still
+// the placeholder type parameter `T`; §14.4 fixes the element category at
+// the instantiation). The other kinds keep the DECLARATION-SITE reading:
+// the STACK and the QUEUE strand the slot's reference at Pop()/Dequeue()
+// (issue #8453, OPEN), so neither may take a reference the paired half
+// does not give back. (The LINKED LIST joined the paired kinds in the
+// #9100 fix-forward, once #9107 lifted its insert's `!nullable` gate.)
 bool Emitter::isStringElementSlotPaired(std::string_view collName,
                                         const sema::TypeRef* el) const {
     if (isSlotReferencePairedCollectionName(collName))
@@ -1604,6 +1870,17 @@ bool Emitter::isStringElementSlotPaired(const sema::TypeRef* collTy,
     return isStringElementSlotPaired(slotCollectionHead(collTy), el);
 }
 
+// fix #4127 (§27.5 / §28.9, stdlib §4.8, v0.295): is `rt` the synthetic
+// DictionaryEntry<string,V> shape LlvmBackend_Calls.cpp's isDict block
+// rebuilds a fresh, independently-owned bz_string* Key for (field 0 of
+// the {K,V} struct)? Same gate as isFreshDictEntryKeyReleaseTerminalLocal
+// (LlvmBackend_Setup.cpp), reused here rather than re-derived, but tested
+// on a bare TypeRef — a captured local's `declType` — since a capture
+// site has no LocalDeclInitView (there is no initializer expression to
+// read; the local may have been declared anywhere earlier in the body).
+// Deliberately narrower than #4135's DrainedEntry sibling — that type is
+// reached through a different lowering path (lowerDictDrainFor) with a
+// different, larger set of owned fields, and is not this issue's scope.
 bool Emitter::isDictEntryStringKeyTypeRef(const sema::TypeRef* rt) const {
     if (!rt || rt->kind != sema::TypeRef::Kind::Named || rt->declaration)
         return false;

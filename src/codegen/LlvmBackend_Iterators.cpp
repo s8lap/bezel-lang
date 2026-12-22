@@ -4172,6 +4172,21 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
     finallyBodyStack_.clear();
 }
 
+// fix #7798 (§28.9 / §29.3 / §29.4 / §9.4, v0.350): is frame capture `cap`
+// of iterator `ms` a `string` / `string?` the ITERATOR frame (sync or
+// async) must hold its own reference to? §29.3: an iterator's "arguments
+// are captured into a heap state-machine frame that outlives the
+// synchronous call"; §28.9: a string's lifetime is the runtime's, so the
+// frame's copy must stay valid however the caller's argument is reclaimed
+// (a +1 temporary is released at the call's end, a local at its scope's
+// end, a field read's receiver disposed at the full expression's end).
+// The plain async method's #5262-ff pin is the same hold for a task frame.
+// Two kinds of capture qualify: a plain (unmodified) parameter, read at
+// the current substitution so `Gen<string>` qualifies too; and the `this`
+// capture (`cap == nullptr`) of an `extension string` member — §9.4 /
+// §30.1: "an async or iterator member holds the fixed receiver value in
+// its frame". The capture field must be a pointer (a `string?` lowers to
+// one).
 bool Emitter::isIteratorFrameStringPinCapture(const sema::MethodSymbol* ms,
                                               sema::Symbol* cap,
                                               llvm::Type* fieldTy) {
@@ -4188,6 +4203,69 @@ bool Emitter::isIteratorFrameStringPinCapture(const sema::MethodSymbol* ms,
     return isStringPinFormalType(resolveTypeParamRef(paramTypeOf(ps)));
 }
 
+// fix #6381 (§29.2, v0.338): THE slot-0 self-reference discriminator, in
+// ONE definition. It was transcribed three times —
+// `lowerIEnumerableFor`'s `useOwnVtable` (LlvmBackend_Stmts.cpp), the
+// `iterEnumOrClassDispose` arm (LlvmBackend_Disposal.cpp), and
+// `wrapUserClassAsIEnumerable`'s `$ad` family selection
+// (LlvmBackend_Assign.cpp) — and the copies drifted silently.
+//
+// WHY THE DRIFT IS DANGEROUS, and why no test could have caught it: a
+// drift that makes the predicate FALSE for an ITERATOR falls through to
+// the class arm, which calls slot 2 (`MoveNext`) instead of slot 1
+// (`Dispose`). The wrapper is still reclaimed, so the program exits 0,
+// does not crash, and leaks what the wrapper held. The reverse drift
+// (predicate TRUE for a class) calls slot 1 of a CLASS vtable, which is
+// `itmap` — a wild jump. There is no test that would catch a one-sided
+// edit to one of the three transcriptions.
+//
+// WHY IT IS POSITIVE, and why the obvious negative spelling is wrong.
+// Every §29.11 iterator vtable this compiler emits puts ITSELF in slot 0
+// (`elems[0] = getPointerCast(<the vtable global itself>)`), while every
+// CLASS vtable puts its type descriptor there (`td$…`). So
+// `vtable[0] == vtable` is TRUE for the iterator format and FALSE for
+// every class instance — INCLUDING a subclass, whose vtable is a different
+// global with a different `[0]`. The negative spelling
+// (`vtable[0] != vtable$Base`) is satisfied by every subclass and so cannot
+// exclude inheritance; #6361's first attempt used it and was rejected for
+// exactly that.
+//
+// WHAT IS DELIBERATELY NOT IN HERE. The null guard stays at each call
+// site: two of the three fold it into an `and` whose value feeds a branch
+// or a `select`, while the third uses it as a separate branch into its own
+// basic block. Folding it in would change the emitted IR. For the same
+// reason `name` is a parameter — the disposal arm names its `icmp`
+// `ien.selfref` and the other two leave it unnamed, and that difference is
+// visible in the IR text. The default is `""` and NOT `nullptr`:
+// `llvm::Twine`'s `const char*` constructor reads `Str[0]`, so forwarding
+// a null name dereferences null inside the constructor — MEASURED as a
+// SIGSEGV in `Twine::Twine`, reached from here on the FIRST program whose
+// `wrapUserClassAsIEnumerable` runs. An empty string builds an empty
+// Twine, which `Value::setName` ignores, so it is the same as passing no
+// name at all.
+//
+// WHAT THIS DOES AND DOES NOT CHANGE IN THE EMITTED IR. MEASURED, over one
+// program that reaches all three sites, by diffing `BEZEL_DUMP_IR` output
+// against the same program compiled at the parent commit. The emitted IR is
+// SEMANTICALLY identical but NOT byte-identical, and byte-identity is not
+// reachable while the definition stays bundled:
+//
+//   * The disposal arm (LlvmBackend_Disposal.cpp) is byte-identical: the
+//     helper is a standalone statement there, so nothing interleaves.
+//   * The two `and`-folding arms cannot be. Their transcriptions built the two
+//     loads as statements and built BOTH the null guard and the comparison
+//     inside `CreateAnd`'s argument list, so the emitted order was
+//     load, load, `icmp null`, `xor`, `icmp eq`, `and`. Bundling
+//     load+load+cmp into one call makes those three contiguous and moves
+//     the comparison ahead of the guard; no arrangement of the guard puts
+//     it back between the second load and the comparison. The measured
+//     difference is SSA renumbering of three instructions inside the block
+//     and nothing else: the same instructions, the same `and` operand
+//     order, all reading the same pointer with no store in between.
+//
+// The null guard is therefore left at each call site rather than folded in
+// here — folding it in would also have moved it, and the disposal arm's is
+// a separate branch that its own basic-block graph depends on.
 llvm::Value* Emitter::isIterVtableSelfReferenced(llvm::Value* obj,
                                                  const char* name) {
     // `obj` IS word 0, so the first load is already the vtable and the
@@ -4198,6 +4276,26 @@ llvm::Value* Emitter::isIterVtableSelfReferenced(llvm::Value* obj,
     return builder_.CreateICmpEQ(selfRef, vt, name);
 }
 
+// fix #2623 / §28.5 / §29.7 / §30.7 (v0.345): the ASYNC sibling of the
+// `isVtableBackedIEnumerableType` shape that the sync arm,
+// `isOwnedIteratorInterfaceField` (LlvmBackend_Disposal.cpp), covers — a
+// declaration-less Named type whose runtime value is the ASYNC ITERATOR
+// FRAME (§30.7): `IAsyncEnumerator<T>` / `IOwningAsyncEnumerator<T>`.
+//
+// The async iterator frame's vtable is [0]=td, [1]=Dispose,
+// [2]=MoveNextAsync, [3]=Current, [4]=GetAsyncEnumerator — the SAME
+// slot-1 Dispose the sync iterator format has (the async frame carries no
+// `DisposeAsync`: §30.7 says the SYNCHRONOUS fallback (§29.7) runs for an
+// iterator-format `await using`). So the same slot-1 dispatch frees the
+// frame and runs the pending `finally` chain.
+//
+// The heads are read from the SHARED classifier, not spelled here:
+// `common::isIterFormatEnumeratorHead` is the four-head enumerator set and
+// `common::isSyncIterFormatEnumeratorHead` its synchronous half, so the
+// async half is the difference — the same "read the shared head classifier"
+// discipline #3419 established (and the reason the sync
+// `isVtableBackedIEnumerableType` is NOT widened: that predicate drives
+// the §29.2 `for` desugaring, which is a disjoint lowering path).
 bool Emitter::isVtableBackedAsyncEnumeratorType(const sema::TypeRef* rt) {
     if (!rt || rt->kind != sema::TypeRef::Kind::Named || rt->declaration)
         return false;
@@ -4213,6 +4311,17 @@ bool Emitter::isVtableBackedIteratorFrameType(const sema::TypeRef* rt) {
            isVtableBackedAsyncEnumeratorType(rt);
 }
 
+// fix #9742 (§22.4 / §27.5 / §29.3, v0.360): an inline plain `out var`
+// recipient a lambda of this state-machine body captures is a variable
+// of the body like any local, and must survive a suspension. Its frame
+// field (`collectOutVarSuspendLocals`, pointer-wide) was wired only by
+// `registerOutVarStringRelease`, which declines a captured recipient, so
+// the slot, and after the capture its cell holder (lowerLambda moves the
+// field onto the holder, #1377), lived in ONE activation of MoveNext:
+// the next activation read a null holder (SEGV). Wire the field for a
+// captured recipient whose slot fits it (the field is pointer-wide, and
+// so is buildStateMachineFrame's pre-box field; a wider value recipient
+// keeps its unwired field, as before).
 void Emitter::mapCapturedOutVarSuspendLocal(const ast::IdentifierExpr* id,
                                             const sema::LocalSymbol* loc,
                                             llvm::AllocaInst* slot) {
@@ -4226,6 +4335,42 @@ void Emitter::mapCapturedOutVarSuspendLocal(const ast::IdentifierExpr* id,
     mapSuspendLocalSlot(id, slot);
 }
 
+// fix #2891 (§31.2 "`try`/`catch`/`finally`" / §30.1 "`async` methods" /
+// §29.3 "Iterator methods" / §29.7, v0.240): the only legal way to read
+// `smStateGEP_` from a site that can also be reached while emitting a
+// function OTHER than the state machine's own MoveNext/Resume body.
+//
+// `smStateGEP_` is an `llvm::Instruction` (a `CreateStructGEP` on the resume
+// function's frame argument — `emitResumeDispatch`, LlvmBackend_Iterators.cpp
+// ~387). An LLVM value may only be referenced from inside the function that
+// defines it, so every use must first establish that we are still emitting
+// into THAT function. Non-nullness alone does not establish it: none of the
+// three state-machine emitters clears this member when it finishes
+// (`emitIteratorMethod` LlvmBackend_Iterators.cpp ~1541, `emitAsyncMethod`
+// LlvmBackend_Async.cpp ~1340 and `emitAsyncIteratorMethod` ~2575 each clear
+// `smStateStruct_`/`smSelf_` and leave the GEP behind), so the pointer
+// OUTLIVES its function and reaches whatever is emitted next — and the body
+// loop that decides what that is iterates
+// `std::unordered_map<sema::MethodSymbol*, llvm::Function*> methodFns_`
+// (in the header), POINTER-HASH order, not declaration order. Two consumers in
+// `lowerTry` (LlvmBackend_Stmts.cpp: the §29.7 "mark the iterator done"
+// store on the unwind edge, and the mode-4 `yield break` dispatch) then
+// emitted `store i32 -1, ptr <gep>` into an ordinary method's `finally`:
+// "Referring to an instruction in another function!", a build-stopping
+// IR-verifier failure on a class that merely declares an `async` method
+// alongside a plain method containing a `try`/`finally` (#2891). The same
+// pointer also outlives MoveNext into the iterator's own Dispose body, which
+// re-lowers user `finally` bodies (LlvmBackend_Iterators.cpp ~2007).
+//
+// Returning null in another function is not merely the safe answer, it is
+// the CORRECT one: the §29.7 exhaustion sentinel and the §29.3 `yield break`
+// exit belong to the state machine's own advance function. A plain method's
+// `finally` has no state machine to mark done, and a Dispose body has
+// already taken its own state transition (state = -2, ~1906/~1927).
+//
+// Gate on the LLVM property actually needed (same defining function), not on
+// an enumeration of the emitters that fail to clear the member, so the next
+// emitter added cannot reopen this. Mirrors `disposerEntryExcHere()` (#2872).
 llvm::Value* Emitter::smStateGEPHere() const {
     if (!smStateGEP_) return nullptr;
     if (auto* inst = llvm::dyn_cast<llvm::Instruction>(smStateGEP_))

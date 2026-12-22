@@ -25,6 +25,8 @@ site:	src/codegen/LlvmBackend_Calls.cpp	wrong-section	Array	4.5
 site:	src/codegen/LlvmBackend_Calls.cpp	wrong-section	Array	5
 site:	src/codegen/LlvmBackend_Calls.cpp	wrong-section	Array	5.1
 site:	src/codegen/LlvmBackend_Calls.cpp	wrong-section	Array	7.1
+site:	src/codegen/LlvmBackend_Calls.cpp	wrong-section	CompareTo	2.8
+site:	src/codegen/LlvmBackend_Calls.cpp	wrong-section	CompareTo	4.4
 site:	src/codegen/LlvmBackend_Calls.cpp	wrong-section	CompareTo	5.1
 site:	src/codegen/LlvmBackend_Calls.cpp	wrong-section	Dictionary	2.4
 site:	src/codegen/LlvmBackend_Calls.cpp	wrong-section	Dictionary	5
@@ -55,6 +57,8 @@ site:	src/codegen/LlvmBackend_DispatchTables.cpp	wrong-section	Equals	2.5
 site:	src/codegen/LlvmBackend_DispatchTables.cpp	wrong-section	TextWriter	1
 site:	src/codegen/LlvmBackend_Disposal.cpp	wrong-section	IOwningList	4.5
 site:	src/codegen/LlvmBackend_Disposal.cpp	wrong-section	OwningLinkedList	4.2
+site:	src/codegen/LlvmBackend_ElementPolicy.cpp	wrong-section	Array	4.19
+site:	src/codegen/LlvmBackend_ElementPolicy.cpp	wrong-section	IEnumerable	4.3
 site:	src/codegen/LlvmBackend_EscapeAnalysis.cpp	wrong-section	Array	4.1
 site:	src/codegen/LlvmBackend_EscapeAnalysis.cpp	wrong-section	CString	9.6
 site:	src/codegen/LlvmBackend_EscapeAnalysis.cpp	wrong-section	IEnumerable	2.1
@@ -75,11 +79,7 @@ site:	src/codegen/LlvmBackend_String.cpp	wrong-section	Mutex	2.13
 site:	src/codegen/LlvmBackend_String.cpp	wrong-section	ToString	2.18
 site:	src/codegen/LlvmBackend_impl.hpp	wrong-section	Array	10
 site:	src/codegen/LlvmBackend_impl.hpp	wrong-section	Array	4.1
-site:	src/codegen/LlvmBackend_impl.hpp	wrong-section	Array	4.19
-site:	src/codegen/LlvmBackend_impl.hpp	wrong-section	CompareTo	2.8
-site:	src/codegen/LlvmBackend_impl.hpp	wrong-section	CompareTo	4.4
 site:	src/codegen/LlvmBackend_impl.hpp	wrong-section	IComparable	4.18
-site:	src/codegen/LlvmBackend_impl.hpp	wrong-section	IEnumerable	4.3
 site:	src/codegen/LlvmBackend_impl.hpp	wrong-section	IOwningEnumerable	4.5
 site:	src/codegen/LlvmBackend_impl.hpp	wrong-section	Set	5
 site:	src/codegen/LlvmBackend_impl.hpp	wrong-section	ToString	9.8

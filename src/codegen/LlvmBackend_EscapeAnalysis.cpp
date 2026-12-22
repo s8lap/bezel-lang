@@ -38185,7 +38185,7 @@ Emitter::CaptureReclaimSetScope::CaptureReclaimSetScope(Emitter& e)
       closureReleaseEligibleFn_(e.closureReleaseEligibleFn_),
       closureLocalCandidates_(e.closureLocalCandidates_),  // fix #3757 follow-up
       // fix #3927 (§27.5 / §28.9, v0.295): see the field-side comment
-      // below. Same two-halves-of-one-contract rule (LANE_RULES §8):
+      // in the header. Same two-halves-of-one-contract rule (LANE_RULES §8):
       // the borrow-side sets are populated by the SAME
       // collectClosureReleaseEligible call this scope guards, so they
       // need the identical save/restore protection.
@@ -38276,7 +38276,7 @@ Emitter::BorrowingReclaimSetScope::BorrowingReclaimSetScope(Emitter& e)
       // SAME collectBorrowingArrayFreeEligible call this scope
       // guards, so it needs the identical save/restore protection
       // (LANE_RULES §8's two-halves-of-one-contract rule) — omitting
-      // it is the leak direction the comment block above records.
+      // it is the leak direction the class comment in the header records.
       dictEntryValueReleaseEligible_(e.dictEntryValueReleaseEligible_),
       dictEntryValueReleaseEligibleFn_(
           e.dictEntryValueReleaseEligibleFn_),
@@ -38411,6 +38411,25 @@ bool Emitter::knownBoxReceiverShape(const ast::Expr* recv, bool allowPureBinding
     return rt && (isBoxableValueType(rt) || isNullableValueTy(rt));
 }
 
+// fix #6057 (§27.6 / §8.6 / §28.9, v0.338): does the method reference
+// `ma` (`face.Method`, no call) take its OWN reference on the §8.6 box
+// its receiver holds? Yes exactly when the receiver is a local whose slot
+// provably holds the box its initializer minted (`pureBoxBindings_`) at
+// an Object/interface type and the member is an instance method declared
+// by an interface — the shape whose function object stores the box
+// pointer itself as its captured receiver. The formation site then
+// `bz_box_retain`s the box and gives the function object an env disposer
+// that releases it, so the function object and the local each own one
+// reference: the local keeps its ordinary scope-end release and the box
+// lives as long as the longer-lived of the two.
+//
+// ONE predicate, two readers that must agree: the escape walker (a `true`
+// here is a safe read of the local, not an escape) and the formation site
+// in `lowerExpr` (which emits the retain). A walker `true` without the
+// retain would be a use-after-free through the function object, so
+// neither side re-spells the test. Anything else answers false and keeps
+// the old treatment: the reference is an escape and the box is leaked,
+// never freed early.
 bool Emitter::methodRefRetainsBoxReceiver(const ast::MemberAccessExpr& ma,
                                           bool allowPureBinding) {
     if (!allowPureBinding || !ma.target) return false;
@@ -38445,6 +38464,23 @@ bool Emitter::captureCellOwnsItsContent(const ast::Expr& target) const {
     return sym && cellOwnedContentParams_.count(sym) != 0;
 }
 
+// fix #2706 / §27.5 / §28.9 (v0.240): does this capture's cell need BOTH its
+// per-capture retain and its envdtor release suppressed? True iff
+//   (a) the capture is of a runtime-managed type the envdtor releases at all
+//       (non-nullable `string` or a function type — exactly the envdtor's own
+//       two branches, so the predicates agree by construction), AND
+//   (b) the enclosing function ASSIGNS to the variable (assignedCaptureVars_),
+//       so the cell's contents at destruction differ from those at capture,
+//       AND
+//   (c) MORE THAN ONE env can share that one cell: either two or more lambda
+//       NODES capture it (not in singleCaptureLocals_), or a single node sits
+//       inside a loop over a cell that is NOT reallocated per iteration
+//       (guarded boxing) — so one cell backs every iteration's closure.
+// (c) is what keeps the sole-capture, no-loop case — which is BALANCED today
+// (one env, one release, one reference) — byte-identical.
+// Gated on `currentFn_ == boxCaptureLocalsFn_`, the token the two sets it
+// reads are computed under: outside the analyzed function they are stale, and
+// the conservative answer there is FALSE (leave today's behavior alone).
 bool Emitter::mutatedSharedCaptureCell(const void* key, const sema::TypeRef* semaTy,
                                        bool freshCellPerIteration) {
     if (currentFn_ != boxCaptureLocalsFn_) return false;
@@ -38482,6 +38518,25 @@ bool Emitter::capturedLocalReturnedByName(const void* key,
     return returnedCaptureVars_.count(key) != 0;
 }
 
+// fix #9718 (§27.5 / §28.9, v0.360): a CLOSURE local this function body
+// declares, captures and also returns by name (`return r;`) keeps the
+// #4198 verdict above only where it must. #4198 suppressed EVERY capture's
+// envdtor content release, so the one reference the first capture takes
+// over from the frame was given back by nothing on any path that does NOT
+// return the local by name: an early `return lambda() => r() + 100;` (or
+// `return w;` over a `w` that captures `r`) leaked the closure and its
+// environment. The conflict #4198 resolved is only between the envdtor's
+// release and the return's silent TRANSFER of the same reference. Resolve
+// it at the return instead: the envdtors release as for any captured local
+// and `return r;` takes a reference of its own whenever a capture cell
+// holds the value (`closureReturnedEnvOwned_`, read by lowerStmt's return
+// arm); with no cell the slot's reference transfers as before.
+//
+// Declined (the #4198 verdict stands, a leak at worst): an async / iterator
+// frame, a capture site inside a loop (a return lowered BEFORE the capture
+// site could then run after it), a local the body writes, a local captured
+// by more than one lambda, and a local this function does not declare (a
+// transitive capture in a nested lambda).
 bool Emitter::returnedClosureLocalCaptureOwnsRef(const void* key,
                                                  const sema::TypeRef* semaTy) {
     if (!capturedLocalReturnedByName(key, semaTy)) return false;
@@ -38499,6 +38554,21 @@ bool Emitter::returnedClosureLocalCaptureOwnsRef(const void* key,
     return ddf != declScopeDepthFn_.end() && ddf->second == currentFn_;
 }
 
+// fix #4523 (§27.5 / §28.9, v0.306): #4509's `nestedWidenedCellKeys_` set
+// is GONE, not moved. It existed to DECLINE a §27.5/#1135 nested-widened
+// cell on the stated ground that "a capture site inside a NESTED lambda
+// body runs with `currentFn_` set to the inner function, where the
+// classification is short-circuited", so such an env would hold the cell
+// uncounted. That ground was false — `cellFreeEligibleFn_` is set to the
+// lambda's own function before its body is lowered
+// (LlvmBackend_Exprs2.cpp), so `currentFn_ == cellFreeEligibleFn_` HOLDS
+// there and the classification runs. What the set actually masked was the
+// wrong-body `disposeStack_` index #4523 fixes. With the frame's release
+// gated on `declScopeDepthFn_`, a nested holder RETAINS like any other and
+// needs no `disposeStack_` entry, so there is nothing left to decline —
+// and one question (may this cell be counted?) is answered in one place
+// instead of two.
+// fix #3426: is `lam` the recorded sole out-of-frame holder of `key`'s cell?
 bool Emitter::isSharedCellEnvdtorFreeOwner(const void* key,
                                            const ast::LambdaExpr* lam) const {
     auto it = sharedCellEnvdtorFreeOwner_.find(key);

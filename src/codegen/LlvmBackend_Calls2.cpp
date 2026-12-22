@@ -38497,6 +38497,50 @@ llvm::Value* Emitter::lowerUniversalEqualsDispatch(llvm::Value* recv,
     return r;
 }
 
+// fix #9691 (§22.4 / §27.5, v0.360): an inline `out var` / `out using
+// var` / `out owned var` recipient DECLARES a local (§22.4: "`out var name`
+// declares a new variable inline"), so inside a loop body each execution of
+// the introducing call binds a fresh variable exactly as a `var` statement
+// does (§27.5: "every local declared inside a loop's body ... each
+// execution of its declaration binds a fresh variable"). The recipient's
+// slot is written by the CALLEE through the hidden reference, so no store
+// into it sits in the capture site's block and boxLocalSlot's current-BB
+// heuristic never sees a re-initialisation: it chose the GUARDED cell,
+// seeded once on the first pass, and every later pass's call wrote the
+// pre-boxing alloca the closure no longer reads (a stale value; a
+// use-after-free once the callee's release-of-prior freed what the cell
+// still named). Called by every inline-`out` slot creator right after it
+// maps the slot (ensureOutVarSlots, ensureCtorOutVarSlots).
+//
+// Recorded OUTSIDE a loop too (as #8864's per-invocation slots are): one
+// execution of the declaration is one fresh variable either way, and the
+// fresh cell is what lets the capture MOVE the slot's reference into the
+// cell (`inlineOutVarSlots_`, in the header) instead of leaving two owners.
+//
+// fix #9717 (§22.4 / §27.5 / §28.9, v0.360): the declaration's SCOPE
+// DEPTH is recorded here too, exactly as lowerLocalDecl records a `var`
+// statement's (`recordDeclScopeDepth`, #969). Without it a capture inside
+// a NESTED block could not tell that the recipient outlives that block:
+// the capture cell was freed, and its content released by the env
+// destructor, at the inner block's end, so a read of the recipient after
+// the block loaded the moved-from (null) pre-boxing slot — or, before the
+// #9691 move, the released value. With the depth recorded the cell and
+// its content are given back at the recipient's OWN scope end, as for a
+// declared local in the same position.
+//
+// fix-forward #9717 (§22.4 / §27.5 / §28.9, v0.360): a recipient
+// introduced by a `while` CONDITION is re-declared on every pass, because
+// the call that introduces it runs again before each pass. Recording the
+// depth of the block AROUND the loop made a capture in the body treat it
+// as one variable that outlives the loop. The capture then skipped
+// #9691's move, and each pass's callee release-of-prior gave back the
+// value the deferred content release gave back again ("refcount
+// over-release"). While the body is lowered, such a recipient records
+// the BODY's depth instead, as a `var` statement at the top of the body
+// would. `lowerWhile` restores the enclosing block's depth once the
+// body is lowered (see `whileCondOutVars_`), because the recipient is
+// still in scope after the loop (§22.4 "the enclosing block, from the
+// call onward").
 void Emitter::noteInlineOutVarSlot(llvm::AllocaInst* slot, const void* declNode) {
     if (!slot) return;
     loopBodyDeclaredSlots_.insert(slot);
@@ -38548,6 +38592,18 @@ bool Emitter::isByRefMod(std::string_view m) {
            m == "out owned" || m == "out owned var" || m == "out using var";
 }
 
+// v0.171 (#1336) — the Try-convention writeback. Every extraction
+// `TryX(out item: T?)` builtin must assign the out slot on BOTH exit paths
+// (§22.3): `null` on the false path, the extracted value on the true path.
+// For a nullable VALUE instantiation (Stack<int>, Queue<int>,
+// Dictionary<K,int>, …) the slot is the tagged `{i8 hasValue, T}` struct;
+// for a class/ref instantiation it is a plain nullable pointer.
+//   storeTryOutNull  — write the null form (getNullValue covers both:
+//                       `{i8 0, T 0}` for the tagged struct, a null pointer
+//                       for a ref slot, 0 for a legacy non-nullable scalar).
+//   storeTryOutValue — write the present form, wrapping a raw non-nullable
+//                       value into `{i8 1, T}` when the slot is the tagged
+//                       struct, else storing the raw value/pointer directly.
 void Emitter::storeTryOutNull(llvm::Value* outAddr, llvm::Type* outTy) {
     builder_.CreateStore(llvm::Constant::getNullValue(outTy), outAddr);
 }
@@ -38590,6 +38646,33 @@ llvm::Value* Emitter::emitFloatParseOverflow(llvm::Value* data, llvm::Value* val
     return builder_.CreateAnd(spellsFinite, isInf, "fpo.ovf");
 }
 
+// stdlib §9.1 / §9.2 / §9.3 (v0.313, #1810, #5296): the `Parse` /
+// `TryParse` SPAN overloads. `ReadOnlyStringSpan` (stdlib §3.3) is the
+// ordinary record `{Source: string, Start: int, Length: int}` — the
+// {ptr, i32, i32} `%bz.arrayspan` value shape
+// (LlvmBackend_Layout.cpp:1116) — a window of CODE-POINT indices, NOT a
+// string pointer.
+//
+// #5296: every one of these arms dispatched on the member name and arity
+// alone and then ran the operand through `loadStringData` (or passed it
+// straight to the decimal entry), i.e. a `CreateStructGEP(%bz.string,
+// spanVal, 0)`. On a `%bz.arrayspan` value that is not a pointer at all, so
+// the module failed verifyModule:
+//
+//   GEP base pointer is not a vector or a vector of pointers
+//     %10 = getelementptr inbounds nuw %bz.string, %bz.arrayspan %9, i32 0, i32 0
+//   Load operand must be a pointer.
+//     %str.data = load ptr, %bz.arrayspan %10, align 8
+//
+// These arms validate through the C library (`strtoll`/`strtod`/`strtof`
+// with an endptr slot), which is byte-oriented, so a window has to be
+// reduced to a NUL-terminated byte range first — see `parseWindow` below.
+//
+// Is this lowered operand a `ReadOnlyStringSpan`? The {ptr,i32,i32}
+// `%bz.arrayspan` shape (LlvmBackend_Layout.cpp:1116) — §3.3's record, used
+// by the Parse/TryParse arms to pick the span path over the string one
+// (#5296). A genuine `string` operand is always a pointer, never a
+// 3-field struct, so the shape test discriminates the two exactly.
 bool Emitter::isStringSpanValue(llvm::Value* v) {
     if (!v || !v->getType()->isStructTy()) return false;
     auto* st = llvm::cast<llvm::StructType>(v->getType());
@@ -38599,6 +38682,54 @@ bool Emitter::isStringSpanValue(llvm::Value* v) {
            st->getElementType(2)->isIntegerTy(32);
 }
 
+// #5296: reduce a `Parse`/`TryParse` operand to a NUL-terminated byte range
+// the byte-oriented C parser can consume.
+//
+// The validation every one of these arms performs is "the conversion must
+// consume the WHOLE input": first char not whitespace, conversion advanced,
+// and nothing left over. That last test is spelled `*endptr == '\0'`, which
+// works only because the buffer is NUL-terminated at the END OF THE INPUT.
+// A WINDOW is not: the source continues past it. So the reduction must
+// produce a buffer whose end IS the window's end.
+//
+// The reduction is: materialize the window as a `bz.string`, then parse
+// that. Two properties make this the right shape, and both are load-
+// bearing:
+//
+//  1. `bz_str_substring` slices by CODE-POINT index (§3.3's ToString() is
+//     lowered to exactly this call) and re-packs at the NARROWEST width
+//     that fits the window's code points (bz_str_slice_cp,
+//     src/runtime/bezel_runtime_strings.cpp:45). So the result is a
+//     well-formed string for ANY source width, and the code-point index
+//     arithmetic is the runtime's, not ours.
+//  2. The materialized buffer IS NUL-terminated at the window's end.
+//     That is what lets every caller's existing validation — "the
+//     conversion must advance AND `*endptr == '\0'`" — work UNCHANGED and
+//     mean "the window, and only the window, was valid input".
+//
+// Property 2 is why this does not merely GEP the source's buffer. The
+// window's bytes are contiguous in the source only for a width-1 source
+// (§4.6), and even then they are not NUL-terminated at the window's end,
+// so `strtoll` would read straight past it into the source's tail: window
+// (0,2) of "4212" is "42", but a non-bounded `strtoll` sees "4212", returns
+// 4212, and leaves `endptr` at the source's end. Every window whose end is
+// not the source's end would be mis-parsed. A length-bounded parse would
+// need a new runtime entry point per parse family (or an inlined code-point
+// scanner); materializing is the one approach that reuses the parser and
+// its validation exactly.
+//
+// Width: a window holding a non-Latin-1 code point materializes to width>1,
+// whose "data" is not a byte string. §9.1/§9.2/§9.3's grammars are pure
+// ASCII, so such a window is never a valid input: point the byte-oriented
+// parsers at an empty C string instead, where the conversion does not
+// advance and their own "must advance" test rejects it. The DECIMAL entry
+// takes a `bz.string` and is width-aware (dec_src carries the width), so it
+// reads the materialized string directly and needs none of this.
+//
+// Latin-1 (a width-1 source carrying bytes >= 0x80, e.g. "é" = 0xE9) needs
+// no special case either: those bytes are outside every one of these ASCII
+// grammars, so the parser stops on them and the NUL check rejects the
+// window — exactly as `int.TryParse("é")` on a `string` is rejected.
 Emitter::ParseWindow Emitter::parseWindow(llvm::Value* v) {
     ParseWindow w;
     w.isSpan = isStringSpanValue(v);
@@ -38644,6 +38775,18 @@ llvm::Value* Emitter::emptyCString() {
         llvm::GlobalValue::PrivateLinkage, emptyStr, ".bz.pw.empty");
 }
 
+// §11.8 / stdlib §2.19 (#1470): store a TryParse out-result. The per-type
+// CONCRETE member's out is a BARE value (stdlib §9.1: `out result: int`), so
+// a direct `int.TryParse(s, out var b)` slot is a plain scalar and the bare
+// store below is correct. Dispatch through IParsable<T> instead uses the
+// INTERFACE member `out value: T?` (§2.19): when `T.TryParse(s, out v)`
+// forwards its result into a generic `out T?` parameter monomorphized to a
+// value type, the caller's out slot is the nullable companion struct
+// `{i8 hasValue; T value}`. Detect that shape from the slot's element type
+// and marshal the value into field 1 with hasValue = ok (the v0.171
+// nullable-out convention: the false path reads as null). Without this the
+// bare-value store landed at offset 0 — the hasValue byte + padding — leaving
+// the value field at offset 4 uninitialized (garbage on force-unwrap).
 void Emitter::storeTryParseOut(llvm::Value* outAddr, llvm::Type* et,
                                llvm::Value* value, llvm::Value* ok) {
     if (auto* st = et ? llvm::dyn_cast<llvm::StructType>(et) : nullptr) {
@@ -38678,6 +38821,16 @@ bool Emitter::tryOutIsNullableValue(const sema::TypeRef* recvTy,
     return isNullableValueTy(&nn);
 }
 
+// fix #3443 (§8.1 / §8.6 / §5.1, v0.283): §8.1's universal
+// `public virtual method Equals(other: Object?): bool` FORMAL, as a sema
+// TypeRef. `boxForTarget` decides §8.6 boxing by asking whether the TARGET
+// is an Object/interface location, so a caller needs a TypeRef for the
+// formal — and the three sites that answer `Equals` directly on an
+// `Object`/interface/class receiver have NO MethodSymbol (that is exactly
+// why they are answered here), so there is no declared parameter to read it
+// off. Minted once into the sema arena and cached, so the `.` form, the
+// `?.` mirror and the generic-T redirect all box against ONE spelling of
+// the formal rather than three drifting copies.
 const sema::TypeRef* Emitter::universalEqualsFormalTy() {
     if (!universalEqualsFormalTy_) {
         sema::TypeRef* t = ctx_.makeTypeRef();
@@ -38689,6 +38842,50 @@ const sema::TypeRef* Emitter::universalEqualsFormalTy() {
     return universalEqualsFormalTy_;
 }
 
+// fix #3443: lower the single argument of an `Equals` call this backend
+// answers itself, applying §8.6 to it — "When a value type is used where
+// `Object` (or an interface implemented by the value type) is expected, the
+// value is boxed". One helper for all three receiver arms so the `.` form,
+// the `?.` mirror and the generic-T redirect cannot disagree about whether
+// the argument is boxed.
+//
+// ⚠ THE FRESH BOX IS RELEASED ONLY WHERE THE RECEIVER IS PROVABLY A BOX
+// (fix #3480, v0.306) — see `lowerUniversalEqualsDispatch`, which owns
+// that decision; this helper only REPORTS the mint through `freshMint`.
+// Everywhere else the box is still deliberately left to leak, and that is
+// a MEASURED decision rather than an oversight: #2952 discharges an
+// argument-position box right after the call ONLY when
+// `isCalleeParamNonEscaping` can prove the callee does not store the
+// parameter, and here the callee is a VTABLE DISPATCH
+// (`lowerObjectEquals` → vtable[kEqualsSlot]). It is statically known
+// exactly when the RECEIVER's vtable is — which for a §8.6 box means a
+// compiler-generated `bz$box$eq` / `bz$boxeq$<T>` thunk, and for a user
+// class means the user's own override. The unconditional release was
+// implemented first and MEASURED to produce a heap-use-after-free under
+// ASan on this program:
+//
+//     class K
+//       public S: Object?;
+//       public override method Equals(other: Object?): bool
+//         S := other; return false;
+//       end Equals; …
+//     var o: Object := k;  var b := o.Equals(5);
+//     Console.WriteLine(k.S!.ToString());     // READ of freed 24-byte box
+//
+// — because `S` is assigned from an `Object?` PARAMETER, which
+// `collectBoxStorageFields` cannot classify as box-only, so the field store
+// takes NO `bz_box_retain` and the caller's `+1` is the only reference.
+// §30.12's read-guard clause records the general shape ("a borrowed parameter
+// admits stores in the callee, which no caller-side rule can reject without
+// rejecting the pass-and-read idiom wholesale"), and §28.3's *deliberate
+// asymmetry* paragraph states it as a rule ("a parameter-sourced object
+// borrow may be stored into a field under §28.3's borrowed-field rule — a
+// structural check whose residual is the caller's trust"), so this is a
+// program the compiler admits. Leaking is #2952's own stated conservative
+// direction: "the compiler's escape analysis conservatively leaks rather
+// than guessing." The residual leak on THAT path (24 B per `Equals` call
+// with a value-typed argument and a class receiver) stands rather than be
+// traded for a UAF.
 llvm::Value* Emitter::lowerUniversalEqualsArg(const ast::Expr& argExpr,
                                               llvm::Value** freshMint) {
     llvm::Value* savedBoxMint = lastBoxMint_;
@@ -38717,6 +38914,39 @@ bool Emitter::isKnownBoxReceiverExpr(const ast::Expr* recv) {
                                  currentFn_ == boxReleaseEligibleFn_);
 }
 
+// fix #4559 / #10438 (§8.1 / §8.3 / §8.6 / §22.6, v0.306 / v0.361): may
+// the TYPED value comparison of a PRIMITIVE receiver take this argument,
+// or must the call take §8.1's UNIVERSAL route (`Object.Equals(Object?)`,
+// boxing per §8.6)?
+//
+// THE RULE. `IEquatable<T>.Equals(other: T)` (§9.1) binds `T` to the
+// RECEIVER's own numeric FAMILY: an int-kind receiver meeting a
+// wider/narrower int-kind argument is the one widening this comparison
+// admits, and an FP receiver meets an FP argument. §8.1's universal member
+// is the OTHER face of the same member — its formal is `Object?` and its
+// value operand boxes per §8.6 — and §22.6 says a call's applicability is
+// decided against the RESOLVED signature: an argument that is not of the
+// receiver's own family (an `Object`, an interface, a class, a `string`, a
+// NULLABLE form, or the other numeric family) cannot bind that formal and
+// reaches the universal one instead.
+//
+// WHY ONE COPY. The `.` spelling answered this question in its own
+// primitive-`Equals` lowering (#4559, LlvmBackend_Exprs.cpp), and the
+// `?.` spelling — which reaches the value-semantics dispatch core
+// (`lowerValueSemMethodOn`) instead — had no answer at all, so it handed
+// the argument to the comparison unconverted: the `{ i8 hasValue; T }`
+// CARRIER of a nullable value (or a foreign value of another shape)
+// reached a `double`/`int` operand and the compiler ABORTED with malformed
+// IR (issue #10438). Both spellings now ask THIS predicate, so they
+// cannot disagree about which face of §8.1's one member a call reaches.
+//
+// `argTy` is the argument's type AFTER the active monomorphization has been
+// applied to it (a bare `T` resolved to its concrete type); `argNullable`
+// is the NULLABILITY of the argument as DECLARED, kept separately because
+// the substitution resolves a `T?` to its non-nullable concrete type and
+// would otherwise lose the `?` — and a nullable argument is never of the
+// receiver's own type: it is the carrier, and §8.1's universal member is
+// what a carrier reaches (a null argument answers false there).
 bool Emitter::primitiveEqualsArgSameFamily(const sema::TypeRef* argTy,
                                            bool argNullable,
                                            sema::PrimitiveType recvPrim) {
@@ -38736,6 +38966,26 @@ bool Emitter::primitiveEqualsArgSameFamily(const sema::TypeRef* argTy,
     return false;   // §9.3's `decimal` and every other primitive
 }
 
+// fix #3538 (§8.1 / §8.3 / §8.6, v0.283): does the ARGUMENT's static type
+// settle `valueReceiver.Equals(arg)` at False on its own?
+//
+// §8.1 declares exactly one universal `Equals(other: Object?)`, so a
+// value-typed argument is BOXED before the comparison (§8.6), and §8.3's
+// record and enum rows compare a value only against a value OF ITS OWN
+// TYPE. A box of `int`, of `bool`, of `()`, of a DIFFERENT record / enum /
+// choice, or a `string`, therefore cannot equal a box of `ts` whatever the
+// bytes inside: the answer is known statically and no box need be minted to
+// discover it. The caller still LOWERS the argument, for its §22.5 effects.
+//
+// Answers false — meaning "ask at run time" — for `Object`, an interface, a
+// class, ANY nullable form, an inline array and an unresolved generic,
+// because each of those CAN dynamically be a box of `ts`, and only the box's
+// own §8.3 `Equals` can tell.
+//
+// This is a classification of the ARGUMENT, deliberately not a second
+// spelling of "are these the same type": the receiver side is the caller's
+// `ts`, and the one comparison performed here is `declaration != ts` on the
+// TypeSymbol the resolver already computed.
 bool Emitter::equalsArgSettlesFalse(const sema::TypeRef* at,
                                     const sema::TypeSymbol* ts) {
     if (!at || !ts || at->nullable) return false;
@@ -38753,6 +39003,23 @@ bool Emitter::equalsArgSettlesFalse(const sema::TypeRef* at,
     return false;
 }
 
+// fix #3556 (§8.1 / §8.3 / §8.6, v0.286): the complement of
+// `equalsArgSettlesFalse` above — does the ARGUMENT's static type identify
+// it as either THIS record/enum's own type, or an unresolved generic
+// parameter whose value shape this instantiation has not settled (whose
+// handling stays the pre-existing value-shape path, per the fix #3538
+// commit this predicate was extracted from)? Both the enum `Equals` arm
+// and the record `Equals` arm (LlvmBackend_Calls2.cpp) asked exactly this
+// — byte-identical apart from the local variable's name — and #3556
+// records that as the exact "will drift silently" shape this codebase
+// keeps paying for: hoisted here so there is one spelling, not two.
+//
+// `!at` (an unresolved argument type) and an unresolved bare `Kind::Named`
+// type parameter (`!at->declaration`) both answer true, matching the two
+// inline copies this replaces: neither copy distinguished those cases from
+// "is `ts` itself", so this hoist changes nothing about which programs
+// take the structural-equality path below vs. the run-time
+// `lowerValueSemUniversalEquals` path.
 bool Emitter::equalsArgIsOwnTypeOrUnresolved(const sema::TypeRef* at,
                                              const sema::TypeSymbol* ts) {
     using K = sema::TypeRef::Kind;
@@ -38760,6 +39027,38 @@ bool Emitter::equalsArgIsOwnTypeOrUnresolved(const sema::TypeRef* at,
                    (at->declaration == ts || !at->declaration));
 }
 
+// fix-forward #9742 (§22.3 / §22.4 / §27.5, v0.360): may a capture of the
+// inline-`out` recipient `slot` in a STATE-MACHINE body take #9737's
+// one-cell mode? That mode makes the cell the variable's one storage from
+// its first pass on, so every access the body emitted BEFORE the capture
+// site that runs again on a later pass (a re-passed `out g` / `ref g`, a
+// read, an assignment, a suspend's spill or restore of the slot) must be
+// carried to the cell by `redirectSlotToCellHolder` — which declines a
+// state-machine body (its frame round-trip is not established there). An
+// un-redirected `out g` writes the pre-boxing slot and releases the value
+// the cell still names: heap-use-after-free in the closure.
+//
+// So admit the mode there only when nothing would need the redirect: the
+// slot's users are its entry-block initialisation and the ONE call that
+// declared it (the inline `out var` argument, outside every loop), and no
+// other access has been emitted. Anything else keeps the per-pass (fresh)
+// mode this body had before #9742. Fail closed: a user this test does not
+// recognise declines the mode.
+//
+// fix #9763 (§22.4 / §27.5, v0.360): only an access that can run AFTER
+// the capture needs the redirect, and the capture sits inside a loop
+// while the recipient is declared outside every loop. An access emitted
+// before the OUTERMOST loop around the capture was entered runs before
+// that loop, so it never runs again once the cell exists: a suspend
+// between the declaration and the loop (its spill and its resume block's
+// restore of the slot), a read or a re-passed `out g` there, and a value
+// record's zero-initialisation, which a state-machine body emits at the
+// declaration (`mn.s0`), not in `entry`. Those are admitted when
+// `noteOutermostLoopStart` recorded them as the slot's users at the
+// outermost loop's start. Anything emitted inside that loop before the
+// capture (a suspend or a read earlier in the pass, a `while`
+// condition) still declines the mode. The test above still admits on
+// its own (and is the whole test when this loop has no record).
 bool Emitter::inlineOutSlotTouchedOnlyByItsDeclaration(llvm::AllocaInst* slot) const {
     if (!slot || !currentFn_ || slot->getFunction() != currentFn_)
         return false;
@@ -38800,6 +39099,19 @@ bool Emitter::inlineOutSlotTouchedOnlyByItsDeclaration(llvm::AllocaInst* slot) c
     return true;
 }
 
+// §28.1 (v0.196, #1817 E1 / #1860): does an `out owned T` RECIPIENT of type
+// `rt` carry a scope-end disposal obligation at THIS substitution?  Only a
+// genuine class/interface substitution does; at a value/runtime-managed
+// substitution the marker is erased (§28.1) — a primitive incl. string, a
+// record/enum, or a value-builtin (DateTime/Guid/…, whose declaration kind
+// is Class but is `isValueBuiltin`) carries no obligation.  Root `Object`
+// (Primitive::Object) is the class-like exception and DOES dispose.  Mirrors
+// the ownership pass's `isValueSubstitutionErased` (its inverse over the
+// heap-obligation cases), the drift locus these two must track.  Resolves a
+// bare-T ref through the ACTIVE substitution first (the recipient is
+// monomorphic here), so a class instantiation still disposes and a value one
+// is a clean no-op.  Gates ensureOutVarSlots' out-owned dispose emission so
+// the erased value is not dynamic-disposed as an object.  // per §28.1 v0.196
 bool Emitter::outOwnedRecipientDisposes(const sema::TypeRef* rt) const {
     auto genuineHeapObligation = [](const sema::TypeRef* t) {
         if (!t) return false;
@@ -38825,6 +39137,33 @@ Emitter::IrFootprint Emitter::irFootprint() {
     return f;
 }
 
+// fix #2966 (v0.240): "has anything been emitted since `since` that DOES
+// SOMETHING?" — the discriminator itself.
+//
+// ⚠ "ANY instruction" is NOT the right test, and that was MEASURED rather
+// than reasoned about. `r.TotallyBogusMember(1, 2);` on a `Random` reaches
+// the end-of-chain fallthrough with one instruction emitted since entry:
+//
+//     %3 = load ptr, ptr %0, align 8        ; the receiver `r`
+//
+// — left behind by an arm that lowered the RECEIVER and only then found it
+// did not know the member. Under an any-instruction test that load reads as
+// "an arm handled this", and the whole true-positive population disappears.
+// `llvm::Instruction::mayHaveSideEffects()` is LLVM's own name for the
+// distinction and separates them exactly: a non-volatile load, a GEP, a
+// cast, arithmetic — all false; a `store`, a `call`, anything that writes
+// memory — true. Lowering a call means DOING something.
+//
+// EVERY UNCERTAIN ANSWER IS `true` ("assume an arm handled it"), and that
+// is the one-way failure direction the callers depend on: a missed
+// detection costs a silent zero (the status quo ante), while a false
+// "nothing lowered this" fails the build on correct code. So: a new basic
+// block entered ⇒ true; the snapshot point not found by walking back ⇒
+// true; the walk exceeding its budget ⇒ true.
+//
+// The walk is backwards from the CURRENT insert point precisely so it never
+// dereferences `since.prev` — an arm is free to have erased it, and this
+// only ever compares its address.
 bool Emitter::emittedSideEffectSince(const IrFootprint& since) {
     llvm::BasicBlock* bb = builder_.GetInsertBlock();
     if (!bb || bb != since.bb) return true;  // a new block: real work

@@ -23896,6 +23896,32 @@ void Emitter::initClosureObjectHeader(llvm::Value* cellObj) {
     lastFreshFnCell_ = cellObj;
 }
 
+// fix #6540 (spec §8.4 / §3.6, v0.338): a DICTIONARY KEY operand that is
+// safe to read the (data, length, width) triple from when the key may be
+// ABSENT. `Dictionary<string?, V>` is a legal instantiation and `null` is a
+// legal key there — §3.6's *hashable* row admits `T?` through §8.4's
+// null-safe wrapper, which "hashes `null` to one fixed implementation-defined
+// value", and §8.4 states `null = null` is `true`. `null` lowers to a null
+// `bz_string*`, so every string-key encoder pre-fix ran
+// `loadStringData(nullptr)` — a struct-GEP off the null pointer followed by
+// a load. MEASURED (issue 6540, base `e0594ff4`): a SEGV reading address
+// 0, inside `main`, at exit 139, on `.Add(null, v)`, `.GetOrNull(null)`,
+// `.ContainsKey(null)` and `null in d` alike (ASan: "SEGV on unknown
+// address 0x000000000000 ... caused by a READ memory access").
+//
+// The substitution is a ZERO-INITIALISED `bz_string` in the entry frame,
+// whose triple is exactly (null, 0, 0) — and a zero width is what no real
+// `bz_string` carries (§4.6 widths are 1/2/4), so it is a marker the
+// runtime can tell from any present key. Selecting a SAFE POINTER and then
+// loading from it (rather than selecting the three already-loaded values)
+// is what keeps the load itself off address 0: a `select` over
+// `loadStringData(null)` still faults, because the faulting load is emitted
+// unconditionally either way.
+//
+// Emitted unconditionally, not gated on the key type's nullability: at a
+// non-nullable `Dictionary<string, V>` the branch is dead and folds away,
+// and it makes the absent-key encoding identical at every string-key site
+// rather than dependent on each site's ability to recover `K`.
 llvm::Value* Emitter::dictStringKeyOperand(llvm::Value* strPtr) {
     llvm::Value* absent = entryAlloca(runtimeTypes_.stringType());
     builder_.CreateStore(llvm::Constant::getNullValue(runtimeTypes_.stringType()), absent);
@@ -23903,6 +23929,44 @@ llvm::Value* Emitter::dictStringKeyOperand(llvm::Value* strPtr) {
                                  absent, strPtr, "key.sel");
 }
 
+// fix #6541 (spec §5.1, v0.338): a GENERIC (non-string) collection KEY
+// value converted to the KEY TYPE's own representation before it is spilled
+// to a slot the runtime hashes by `key_size` bytes.
+//
+// The generic-key runtime reads `d->key_size` bytes off the pointer the
+// codegen hands it (`bz_dict_contains_gen` / `bz_dict_try_get_gen` /
+// `bz_dict_set_gen`, all funnelling through `bz$valkey$hash`), while every
+// call site spills `k` at `k->getType()` — the SOURCE expression's width,
+// which `lowerExpr` derives from the literal/local, not from the key slot.
+// §5.1 admits `int` → `long` / `float` / `double` / `decimal`, so at
+// `Dictionary<long, V>` a `Dictionary` literal-free `7` is a legal key whose
+// slot is 8 bytes wide; the pre-fix spill is `alloca i32` and the runtime
+// reads 4 bytes of stack past it. MEASURED (issue 6541, base `e0594ff4`),
+// both a literal and an `int` local:
+//
+//     ==2905632==ERROR: AddressSanitizer: stack-buffer-overflow
+//       READ of size 8 ... partially overflows this variable
+//         #0 bz$valkey$hash
+//         #1 bz_dict_try_get_gen bezel_runtime_collections.cpp:1182
+//
+// On a plain build the answer then depends on whatever happened to be in
+// those 4 bytes — MEASURED, the five members DISAGREE about one key:
+// `Dictionary<long, string> := Add(7L, "K")` read back with an `int`
+// local gave ContainsKey/`in`/indexer/Remove = present and GetOrNull =
+// null, and read back with the literal `7` gave all five absent. Both are
+// the same over-read; §8.3's `a.Equals(b) ⇒ equal hashes` and §4.8's
+// "GetOrNull: absent → null" are what the widening decides.
+//
+// §5.1's CONSTANT NARROWING is the mirror (`Dictionary<byte, V>` read with
+// the constant `5`) and is MEASURED already correct — `lowerExpr` lowers a
+// constant to the narrowed width — so no Trunc is emitted here: a
+// non-constant narrowing is on §5.1's never-implicit list and is rejected
+// in sema before codegen, and adding an unmeasured Trunc would be a
+// silent-truncation risk for no measured gain.
+//
+// `boxForTarget` (§8.6 Object/interface boxing, #4640) stays at the call
+// sites that already apply it — it is a no-op for a numeric key, and
+// widening its reach is a separate call.
 llvm::Value* Emitter::coerceDictKeyToKeyType(llvm::Value* k,
                                              const sema::TypeRef* keyTy,
                                              const ast::Expr* keyExpr) {
@@ -23920,6 +23984,27 @@ llvm::Value* Emitter::coerceDictKeyToKeyType(llvm::Value* k,
     return coerceNumericToType(k, want, srcUns);
 }
 
+// fix #10535 / #10556 (§5.1, v0.361): §5.1's implicit numeric conversion
+// to a TARGET type — the ONE numeric widening every collection slot
+// applies before it stores its element or its value.
+//
+// `targetRef` is the TARGET type (a collection's declared element type, a
+// dictionary's declared VALUE type) and `targetExpr` the SOURCE
+// expression, whose SIGNEDNESS decides the int→int and int→FP widening
+// direction (§5.1 / issue #410): a SIGNED source sign-extends (SExt /
+// SIToFP), an UNSIGNED one zero-extends (ZExt / UIToFP).
+//
+// A pair §5.1's table does not relate is returned UNCHANGED — the same
+// posture `coerceNumericToType` takes, so a reference / record / string
+// value is never reinterpreted, and an already-matching pair is a no-op.
+//
+// ONE implementation, so the literal paths and the value slot cannot
+// drift: the collection-literal element path calls it (fix #10535 — the
+// Set literal applied NO conversion at all), and the dictionary's VALUE
+// slot calls it (fix #10556 — the value slot applied NO conversion at
+// all, so `Dictionary<string, double> := ["a": 1]` stored the 4-byte
+// `int` and read back 5e-324, and `Dictionary<string, long> :=
+// ["a": -1]` stored the ZERO-EXTENDED `int` and read back 4294967295).
 llvm::Value* Emitter::coerceNumericToTargetType(llvm::Value* ev,
                                                  const sema::TypeRef* targetRef,
                                                  const ast::Expr* targetExpr) {
@@ -23930,6 +24015,40 @@ llvm::Value* Emitter::coerceNumericToTargetType(llvm::Value* ev,
                                targetExpr && isUnsignedTargetExpr(*targetExpr));
 }
 
+// fix #10556 (§5.1, v0.361): the dictionary's VALUE slot's twin of
+// `coerceDictKeyToKeyType` above — §5.1's implicit numeric conversion to
+// the DECLARED value type V, applied before the value is encoded into the
+// slot.
+//
+// The KEY slot applies §5.1 (fix #6541); the VALUE slot applied NONE: the
+// value was stored with its SOURCE width and encoding and the read back
+// decoded it as V. MEASURED on the base (r30-c1):
+//
+//   Dictionary<string, double> := ["a": 1]   ->  5e-324      (must be 1)
+//   Dictionary<string, long>   := ["a": -1]  ->  4294967295  (must be -1)
+//
+// — the first because the `int` 1 was stored as the `int` BITS and
+// decoded as a `double`, the second because the `int` -1 was
+// ZERO-EXTENDED into the `long` slot (the sign was lost).
+//
+// `valTy` is the DECLARED value type V and `valueExpr` the value
+// expression, whose signedness picks the widening direction (§5.1 /
+// issue #410: int → long SIGN-extends, int → double SIGN-converts).
+//
+// Scope: a NUMERIC V only. A NULLABLE V is carried by the tagged
+// `{i8,T}` lift (`liftDictValueToNullableStruct`), which widens the
+// payload to the carrier's own width itself (§7.2 / §5.1), so the
+// conversion is the NON-nullable half only; a reference / record V is
+// left alone (declining is the same posture `coerceNumericToType`
+// takes).
+//
+// §5.1's CONSTANT NARROWING is the mirror and is already decided in
+// sema: a constant that does NOT fit V's range is a compile error at the
+// conversion site, and a constant that DOES fit is RE-TYPED to V
+// (`narrowIntConstantToTarget`), so `lowerExpr` lowers it at the
+// narrowed width — so no Trunc is emitted here, and a non-constant
+// narrowing is on §5.1's never-implicit list and is rejected before
+// codegen.
 llvm::Value* Emitter::coerceDictValueToValueType(llvm::Value* v,
                                                   const sema::TypeRef* valTy,
                                                   const ast::Expr* valueExpr) {
@@ -23955,6 +24074,25 @@ llvm::Value* Emitter::coerceDictValueToValueType(llvm::Value* v,
                                      valueExpr);
 }
 
+// fix #10570 (§5.1, v0.361): §5.1's numeric widening to a NULLABLE-VALUE
+// slot's PAYLOAD width — the inner `T` of the tagged `{i8 hasValue; T}`
+// carrier (§17.5) the slot occupies.
+//
+// The carrier is a STRUCT, so §5.1's widening applies to the PAYLOAD: an
+// `int` source at an `Array<long?>` element must reach the carrier's `i64`
+// payload (a SIGN extension), not sit in its low 4 bytes. MEASURED on the
+// base (r30-c1, 170155535): `Array<long?>.Add(1)` read back
+// 140698833649665 (must be 1) — the payload's high 4 bytes were whatever
+// the stack held.
+//
+// `nvTy` is the NULLABLE VALUE type (the carrier's own type) and `srcExpr`
+// the source expression, whose SIGNEDNESS decides the direction (§5.1 /
+// issue #410: int → long SIGN-extends, int → double SIGN-converts).
+//
+// Returns `v` unchanged for a value already at the payload width, for a
+// source that is not a scalar (a tagged carrier of ANOTHER nullable type —
+// the caller's own lift, `liftNullableValueToSlot`, owns that shape), and
+// for a carrier this helper cannot resolve.
 llvm::Value* Emitter::coerceNumericToNullablePayload(llvm::Value* v,
                                                       const sema::TypeRef* nvTy,
                                                       const ast::Expr* srcExpr) {
@@ -23969,6 +24107,39 @@ llvm::Value* Emitter::coerceNumericToNullablePayload(llvm::Value* v,
                                srcExpr && isUnsignedTargetExpr(*srcExpr));
 }
 
+// fix #10570 (§5.1, v0.361): the ONE conversion an ARRAY-BACKED
+// collection's ELEMENT undergoes before it is stored into the element
+// slot — §5.1's implicit numeric conversion to the collection's DECLARED
+// element type.
+//
+// `elemRef` is the element type (the collection's `genericArgs[0]` — the
+// RESOLVED one for a monomorphized body) and `elemExpr` the element
+// expression, whose SIGNEDNESS decides the int→int and int→FP widening
+// direction (§5.1 / issue #410).
+//
+// ONE implementation, so the element slot cannot drift from the sibling
+// slots: it is `coerceNumericToTargetType` — the SAME helper the
+// collection-literal element path (fix #10535) and the dictionary's VALUE
+// slot (fix #10556) apply. Before this helper the array-backed element
+// slot applied only the INTEGER half of §5.1 (fix #5201's
+// `isIntegerTy()` guard), so `Array<double>.Add(1)` stored the 4-byte
+// `int` 1 in the 8-byte slot the `double` occupies and the read back
+// decoded those 8 bytes as a `double` — MEASURED on the base (r30-c1):
+// -3.381803357954176e-233. `Queue<double>.Enqueue(1)` and
+// `Stack<double>.Push(1)` read back the same garbage, and `float` → `double`
+// was equally unconverted.
+//
+// §5.1's CONSTANT NARROWING is the mirror and stays decided in sema: a
+// constant that does NOT fit the element type's range is a compile error at
+// the conversion site, and a constant that DOES fit is RE-TYPED to the
+// element type (`narrowIntConstantToTarget`), so `lowerExpr` lowers it at
+// the narrowed width — so no Trunc is emitted here, and a non-constant
+// narrowing is on §5.1's never-implicit list and is rejected before
+// codegen.
+//
+// A pair §5.1's table does not relate is returned UNCHANGED — a reference /
+// record / string element is never reinterpreted, and an already-matching
+// pair is a no-op.
 llvm::Value* Emitter::coerceArrayElementToElementType(llvm::Value* v,
                                                        const sema::TypeRef* elemRef,
                                                        const ast::Expr* elemExpr) {
@@ -24028,6 +24199,33 @@ void Emitter::emitIntToDecimal(llvm::Value* v, sema::PrimitiveType p,
         {v32, outSlot});
 }
 
+// #813 / §15.1: wrap a bare inner value (or a null literal) into a
+// nullable-value slot struct `{i8 hasValue, T value}` when the destination
+// LLVM slot type IS such a struct and `v` is not already that struct. This
+// mirrors the general assignment path (LlvmBackend_Stmts.cpp, the
+// "CG-nullable" block) so the fast paths that bypass it — inline `[N]T?`
+// element assignment (`a[i] := v`), inline-array literal assignment, and the
+// inline-array literal initializer — store a properly-tagged value rather
+// than the raw inner bytes (which clobber the hasValue byte). Returns `v`
+// unchanged when the slot is not a nullable-value struct or `v` is already it.
+//
+// fix #5005 (§5.1 "Nullable conversions" — `S` converts to `T?` via
+// `S → T → T?` — v0.307): a NARROWER numeric `v` (e.g. an `int` at an
+// inline `[N]long?` element, `a[i] := k;`) used to fail BOTH the
+// already-struct guard above and the exact-payload-match check below, so
+// it fell through unwrapped — `v->getType() != elemTy`'s bare `i32` stored
+// at the struct's address overwrote only the leading `hasValue` byte (plus
+// padding), leaving the `i64` payload bytes at their prior value. MEASURED:
+// `a[0] := k;` (`k: int`, `a: [N]long?`) read back `0` instead of the
+// widened value. Widen `v` against the payload width FIRST — the same
+// `coerceNumericToType` widen `coerceInitializerToSlot` performs for the
+// declaration-initializer / return / argument sites that already route
+// through this helper (e.g. `lowerVirtualPropertySet`, fix #2927) — so the
+// exact-match check below then succeeds. A no-op for a non-numeric `v`
+// (record / choice payloads pass through unchanged, as before) and for a
+// `v` that already matches the payload width. `srcUnsigned` defaults to
+// `false` (signed widen) for the many call sites with no natural source
+// expression to derive it from; a caller that has one should pass it.
 llvm::Value* Emitter::coerceToNullableSlot(llvm::Type* elemTy, llvm::Value* v,
                                            bool srcUnsigned) {
     auto* st = elemTy ? llvm::dyn_cast<llvm::StructType>(elemTy) : nullptr;
@@ -24053,6 +24251,24 @@ llvm::Value* Emitter::coerceToNullableSlot(llvm::Type* elemTy, llvm::Value* v,
     return v;
 }
 
+// fix #455 / §4.5, extracted for fix #4579 (§4.6 / §7.2, v0.306): lift a
+// lowered element value `v` into the tagged `{i8 hasValue, T value}` struct
+// an element of nullable-VALUE type `elemTyRef` occupies, so the alloca the
+// caller spills it into MATCHES the stride `collectionElemSize` computed and
+// the runtime memcpy's. Returns `v` unchanged for every other element type.
+//
+// This was the body of the `ensureNullableElem` lambda #455 put inside
+// `tryLowerCollectionInstanceCall` (LlvmBackend_Calls.cpp) — see that call
+// site's comment for the full rationale, which is unchanged. It is a member
+// now because the NODE-backed `LinkedList<T>` family lives in a different
+// function in a different file (`tryLowerLinkedListInstanceCall`,
+// LlvmBackend_Calls3.cpp) and so never got the rule: its `AddLast(1)` on a
+// `LinkedList<int?>` spilled a bare `i32` into a 4-byte alloca and handed
+// `bz_llist_add_last` an 8-byte stride, which memcpy'd 4 bytes PAST the slot
+// (ASan stack-buffer-overflow) and left the node holding the payload's low
+// byte as its hasValue tag. One helper, both families — rather than the
+// second spelling of one rule that narrow #4553 and fix #4571 each declined
+// to introduce in `emitRemoveElementEquality`.
 llvm::Value* Emitter::ensureNullableElementValue(const sema::TypeRef* elemTyRef,
                                                  llvm::Value* v) {
     if (!elemTyRef || !v) return v;
@@ -24073,6 +24289,17 @@ llvm::Value* Emitter::ensureNullableElementValue(const sema::TypeRef* elemTyRef,
     return wrapNullableValue(nvTy, v);
 }
 
+// fix #8298 (stdlib §6.1, spec §7.2, v0.363): lift a bare POINTER `v` into
+// the tagged carrier of the nullable VALUE type `nvTy`. For every payload
+// that is not itself a pointer (int, bool, a record, DateTime, ...) a bare
+// pointer can only be the lowered `null` literal, so the result is the
+// absent carrier, as before. The nullable `CancellationToken`'s payload IS
+// a pointer (the token handle), so there a pointer is a token and the
+// result is the PRESENT carrier; only the `null` literal, which lowers to
+// the `ConstantPointerNull` constant, is absent. The None token's null
+// handle never reaches here as that constant: `lowerExpr` hands it out as
+// a runtime value (`noneTokenHandle`), so it is a present token here and
+// at every `isa<ConstantPointerNull>` carrier-wrap site.
 llvm::Value* Emitter::liftBarePointerToNullableValue(const sema::TypeRef* nvTy,
                                                      llvm::Value* v) {
     llvm::StructType* st = nullableValueStructTy(nvTy);
@@ -24083,6 +24310,16 @@ llvm::Value* Emitter::liftBarePointerToNullableValue(const sema::TypeRef* nvTy,
     return nullableValueNull(nvTy);
 }
 
+// fix #8298 (stdlib §6.1, spec §7.2, v0.363): `isCancellationTokenValueTy`
+// is the non-nullable built-in token, a VALUE type whose LLVM value is a
+// pointer (its handle); `noneTokenHandle` is the None token's handle as a
+// RUNTIME value. The handle is the null pointer, but it must not be the
+// `ConstantPointerNull` constant the `null` literal lowers to: every site
+// that wraps a bare pointer into a nullable VALUE carrier reads that
+// constant as "absent", and the None token is a present value. A load
+// from a private constant global holding null is the null handle at run
+// time (the optimiser folds it) while staying distinct from the literal
+// at every compile-time carrier decision.
 bool Emitter::isCancellationTokenValueTy(const sema::TypeRef* t) {
     return t && !t->nullable && builtinTypeName(t) == "CancellationToken";
 }
@@ -24099,6 +24336,27 @@ llvm::Value* Emitter::noneTokenHandle() {
     return builder_.CreateLoad(ptrTy(), gv, "ctoken.none");
 }
 
+// fix #5017 / #5078 (§5.1 "Nullable conversions", v0.307): lift a
+// NULLABLE-VALUE-typed value `v` — the tagged `{i8 hasValue; S}` struct a
+// `Nullable<S>`-typed expression already lowers to — into a DIFFERENT
+// nullable-value slot type `{i8 hasValue; T}` (S ≠ T, both scalars §5.1
+// permits widening between). Converts the payload via coerceNumericToType
+// and carries the source's hasValue through unchanged — §5.1, verbatim:
+// "a present value converts by the underlying conversion, `null` converts
+// to `null`". Returns `v` UNCHANGED unless BOTH `v` and `slotTy` are that
+// exact tagged-struct shape and the types actually differ, so it is safe
+// to try unconditionally on a bare scalar or a pointer (a `null` literal)
+// before falling back to whatever scalar-specific wrap the caller already
+// performs for those shapes.
+//
+// Originally a local lambda inside lowerStmt's AssignmentStmt handling
+// (fix #5017, the `:=` / `??=` reassignment preamble). Hoisted to a member
+// so `lowerCollectionIndexerSet`'s `Array<T?>` / `Dictionary<K,T?>`
+// indexer-setter arm (fix #5078, LlvmBackend_Assign.cpp) can reuse the
+// identical unwrap/convert/rewrap instead of a second copy — indexer
+// assignment is a SEPARATE `IndexExpr` arm in lowerStmt that returns
+// before ever reaching the shared preamble where #5017's fix lives, so it
+// needs its own call site to the same logic.
 llvm::Value* Emitter::liftNullableValueToSlot(llvm::Value* v, llvm::Type* slotTy,
                                              bool srcUnsigned) {
     auto isTagged = [this](llvm::Type* t) {
@@ -24155,6 +24413,16 @@ llvm::Value* Emitter::wrapNullableValue(const sema::TypeRef* rt, llvm::Value* va
     return builder_.CreateInsertValue(res, val, {1u});
 }
 
+// §23.2/§23.3 (#1168) / §7.1 (#541): coerce an expression-bodied property
+// getter result `v` to the property's declared nullable-VALUE type `declTy`
+// (`int?`, `bool?`, …) — exactly as a method return / lambda body does. When
+// `declTy` is `T?` and `v` is the bare inner `T` the getter body yielded, a
+// `null` pointer literal becomes the all-zero null struct and a bare `T`
+// (after any numeric widening, §5.1) is wrapped to `{i8 1, T}`. Returns `v`
+// unchanged when it is already the `{i8,T}` optional or `declTy` is not a
+// nullable value type. Without this the getter read returns a bare `T`;
+// unwrapping it (`??`, `!`) does CreateExtractValue on a non-struct and
+// asserts in LLVM (#1168).
 llvm::Value* Emitter::wrapNullableGetterResult(const sema::TypeRef* declTy,
                                                llvm::Value* v) {
     if (!v || !declTy || !isNullableValueTy(declTy)) return v;
@@ -24193,6 +24461,30 @@ llvm::Value* Emitter::nullablePrimValue(llvm::Value* nv) {
     return builder_.CreateExtractValue(nv, {1u}, "nv.val");
 }
 
+// #914 / §7.4 / §12.7: a value-type (primitive) nullable local that sema
+// proved non-null by null-flow narrowing is assignable to / returnable as a
+// non-nullable target (sema kept its declared {flag,value} layout but
+// accepted the coercion). When `v` is exactly that tagged-optional struct
+// and `targetTy` is its non-nullable value element, extract the value;
+// otherwise return `v` unchanged.
+//
+// PRECONDITION (#2614 / #2618) — this keys on NULLABILITY (the {flag,value}
+// shape), NOT on narrowing. It cannot distinguish a sema-proved-non-null
+// read from a genuinely-nullable one, so it is sound ONLY at a site where a
+// sema gate already rejects the un-narrowed form. This comment previously
+// asserted the opposite as a global invariant ("fires ONLY for an accepted
+// narrowed read; a genuinely-nullable source is rejected by sema") and that
+// was false: `Span<T>.Slice`, `string.AsSpan` and the `new Atomic<T>(...)`
+// NewExpr argument each had NO nullability gate, so applying the unwrap
+// there turned a loud verifyModule ICE into a SILENT WRONG VALUE — the
+// payload of a possibly-null box. Those three gates now exist
+// (checkBuiltinSpanCallArgs, checkBuiltinStringCallArgs' intPos set, and
+// the Atomic NewExpr check).
+//
+// Before adding a call site: confirm sema rejects the un-narrowed form
+// there, and ship a reject control asserting the diagnostic TEXT. If no
+// gate exists and cannot be added, leave the ICE -- it is strictly better
+// than a silent miscompile.
 llvm::Value* Emitter::unwrapNarrowedNullable(llvm::Value* v, llvm::Type* targetTy) {
     if (!v || !targetTy) return v;
     if (auto* st = llvm::dyn_cast<llvm::StructType>(v->getType()))
@@ -24203,6 +24495,66 @@ llvm::Value* Emitter::unwrapNarrowedNullable(llvm::Value* v, llvm::Type* targetT
     return v;
 }
 
+// #2614 / §7.4 / §12.7: the same unwrap, applied at a BUILTIN lowering site
+// that needs a bare scalar operand, keyed on the argument expression's own
+// sema type rather than on a target LLVM type the caller must supply.
+//
+// A builtin's parameter list is synthetic: its arguments are lowered ad hoc
+// by each intrinsic's lowering code, so they never pass through the
+// user-method argument binding that already performs this unwrap
+// (LlvmBackend_Assign.cpp ~7897). When such an argument is a §7.4
+// flow-narrowed nullable value, sema types the READ as the non-nullable
+// primitive T (the null-check proved it present) while codegen still loads
+// the declared `{i8 hasVal; T payload}` box — and the site's subsequent
+// trunc/sext on a struct is malformed IR that verifyModule rejects.
+//
+// The guard is two-sided, and deliberately NOT the §7.11 binary-operator
+// one (LlvmBackend_Exprs.cpp ~6025). That path keys on a NON-nullable sema
+// type because its operand is a lifted arithmetic RESULT, which sema
+// retypes. A narrowed *read* is different: sema leaves the expression's
+// declared type as `T?` and records the narrowing in checkAssignable
+// instead (see LlvmBackend_Assign.cpp ~7897), so the operand here arrives
+// with sema type `int?`. Hence:
+//   * the lowered value must have the tagged-optional {i8 hasVal; T} shape,
+//     AND
+//   * the argument's sema type must be a nullable PRIMITIVE
+//     (isNullablePrimTy) — never a record, choice, enum, or value builtin,
+//     whose boxes can share the {i8, ...} shape but are not this family.
+//
+// ⚠⚠ SOUNDNESS PRECONDITION — READ BEFORE ADDING A CALL SITE. This helper
+// fires on NULLABILITY (the box shape + a nullable-primitive sema type). It
+// does NOT and CANNOT test that sema proved the value non-null: a narrowed
+// read keeps its `T?` sema type, so narrowed and un-narrowed are
+// indistinguishable here. Extracting the payload is therefore correct ONLY
+// at a site where a SEMA GATE already rejects the un-narrowed form. Where no
+// such gate exists, this helper reads the payload of a possibly-null box and
+// converts a loud verifyModule ICE into a SILENT WRONG VALUE — strictly
+// worse than the bug it fixes. The first version of #2614 did exactly that
+// at three ungated sites (`Span/ArraySpan.Slice`, `string.AsSpan`), which is
+// why this warning is here.
+//
+// The established pattern in this family (#2601/#2602) is a PAIR: sema
+// REJECTS the un-narrowed form, codegen UNWRAPS the narrowed one. Current
+// gates, all in src/sema/:
+//   * string int params  → checkBuiltinStringCallArgs' `intPos` set
+//                          (ExprTypecheck_Calls.cpp), incl. AsSpan (#2614)
+//   * ReadOnlyStringSpan and span-buffer `Slice`
+//                        → checkBuiltinSpanCallArgs (#2601, #2614)
+// Adding a call site without first extending a gate is a defect, not an
+// optimization. A no-op for every ordinary scalar operand (no struct →
+// returns `v` untouched).
+//
+// fix #3924 (§6.6/§7.11/§17.6, v0.288): the TypeRef-keyed overload below is
+// the SAME two-sided gate (shape + `isNullablePrimTy`), factored out so a
+// caller that already holds the operand's `sema::TypeRef` (every
+// `emitCompoundOpTyped` caller passes one in as `rightTy`) does not need an
+// `ast::Expr` in hand — several accessor-mediated compound-assignment call
+// sites (block-form property, virtual/interface property, imported
+// indexer) compute `rightTy` once and thread it through, with no single
+// `ast::Expr*` naming "the RHS" at the point the unwrap is needed. Per the
+// lane rules' "no second spelling of a decision the compiler already
+// makes": the `ast::Expr` overload now DELEGATES here instead of
+// reimplementing the same two checks.
 llvm::Value* Emitter::unwrapNarrowedNullableOperand(llvm::Value* v,
                                                     const sema::TypeRef* ty) {
     if (!v || !ty) return v;
