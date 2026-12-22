@@ -24,6 +24,7 @@
 #include "common/OwnershipFacts.hpp"  // §35.12 (#2045): classifyChoiceType
 #include "sema/FrozenArrayElement.hpp"  // §4.19 FrozenArray<T> element check — #9238
 #include "sema/SemaContext.hpp"
+#include "sema/SubstArgs.hpp"  // §3.6 rule 2: components at the instantiation
 #include "sema/Symbol.hpp"
 #include "sema/TypeRef.hpp"
 
@@ -176,14 +177,37 @@ bool isBorrowedReferenceComponent(const TypeRef* rt) {
            rt->declaration->kind == ast::TypeDeclKind::Interface;
 }
 
-// §30.14's value-type rule at ONE component. Its two conditions "are
-// independent and neither implies the other": the component is no borrow of an
-// object the origin domain owns, and its own type is sendable.
+// §30.14's value-type rule at ONE component — a record's field or an inline
+// array's element. Its two conditions "are independent and neither implies the
+// other": the component is no borrow of an object the origin domain owns, and
+// its own type is sendable. Every kind of component is judged; a kind this
+// file does not know is not sendable (#10879).
 bool valueComponentSendable(const TypeRef* rt, SemaContext& ctx,
                             std::unordered_set<const TypeSymbol*>& inProgress) {
     return !isBorrowedReferenceComponent(rt) &&
            isSendableType(rt, ctx, inProgress);
 }
+
+// How deep the walk is in records and choices held by value in each other. A
+// record or choice that contains itself by value has no size and is refused at
+// its declaration (§9, §35.1), but a sendability question can come first, and
+// for `choice C Some(b: Box<C>)` or a generic one that grows its argument
+// (`G<Box<T>>` inside `G<T>`) it has no end. Past the cap the answer is "not
+// sendable". The declaration alone cannot key the guard, as `inProgress` does
+// for a class: `Box<Box<Klass>>` meets `Box` twice and must be walked twice.
+class ValueNesting {
+public:
+    ValueNesting() { ++depth_; }
+    ~ValueNesting() { --depth_; }
+    ValueNesting(const ValueNesting&) = delete;
+    ValueNesting& operator=(const ValueNesting&) = delete;
+    bool tooDeep() const { return depth_ > kMaxDepth; }
+
+private:
+    static constexpr int kMaxDepth = 64;
+    static thread_local int depth_;
+};
+thread_local int ValueNesting::depth_ = 0;
 
 // fix #10115 (stdlib §4.19 / spec §30.14, v0.361): does the TypeRef name the
 // BUILT-IN `FrozenArray<T>` — and not a USER-declared `class FrozenArray<T>`
@@ -297,9 +321,14 @@ struct StorageMember {
 //     capture bit and the `owned` marker on the wire plus a late-enough query
 //     point — a new-channel job on the #2478/#2950 template, not a walk
 //     change.
-bool forEachStorageMember(const TypeSymbol* ts, const SemaContext& ctx,
-                          const std::function<bool(const StorageMember&)>& fn,
-                          const common::RecordSubstEnv* env = nullptr) {
+//
+// `inst` is the instantiation of `ts` under test (null when none is known):
+// each member's type is handed to `fn` AT that instantiation (§3.6 rule 2,
+// "after substituting the type arguments"), at any nesting depth — `T`,
+// `Box<T>`, `[2]T` (#9982).
+bool forEachStorageMember(
+    const TypeSymbol* ts, const TypeRef* inst, SemaContext& ctx,
+    const std::function<bool(const StorageMember&)>& fn) {
     if (!ts) return true;
     // fix #3169: the storage-walk logic is now centralized in
     // `sema::recordStorageMembers` (SymbolCollection.cpp, the unified
@@ -325,11 +354,10 @@ bool forEachStorageMember(const TypeSymbol* ts, const SemaContext& ctx,
         [&](const RecordStorageMember& rsm) {
             StorageMember sm;
             sm.name = rsm.name;
-            sm.type = rsm.type;
+            sm.type = typeAtInstantiation(rsm.type, ts, inst, ctx);
             sm.isOwned = rsm.isOwned;
             return fn(sm);
-        },
-        env);
+        });
 }
 
 // §30.14 rule 2's "including inherited fields" — every ANCESTOR of `ts`, not
@@ -343,16 +371,12 @@ bool forEachStorageMember(const TypeSymbol* ts, const SemaContext& ctx,
 // non-terminating compiler). Interfaces in `baseTypes` are skipped: an
 // interface declares no storage.
 //
-// fix #3171: the env is the substitution frame for `ts`'s OWN bare parameters
-// (the class under test). For each base, the env is RE-SEEDED from that base's
-// `baseTypeRefs[i]->genericArgs`, with `env` as the incoming frame — so a
-// `class Leaf<T>: Base<T>` walking through `Base<T>` resolves its `T` to the
-// `Leaf<T>` instantiation's concrete argument. A non-generic class passes
-// `nullptr` for `env`; a non-generic base re-seeds an empty frame.
+// fix #3171: `inst` is the instantiation of `ts` under test. Each base is read
+// at the instantiation `ts` names it at, so a `class Leaf<T>: Base<T>` walks
+// `Base<int>` when the type under test is `Leaf<int>`.
 bool forEachInheritedStorageMember(
-    const TypeSymbol* ts, const SemaContext& ctx,
-    const std::function<bool(const StorageMember&)>& fn,
-    const common::RecordSubstEnv* env = nullptr, int depth = 0) {
+    const TypeSymbol* ts, const TypeRef* inst, SemaContext& ctx,
+    const std::function<bool(const StorageMember&)>& fn, int depth = 0) {
     if (!ts || depth > 64) return true;
     for (size_t i = 0; i < ts->baseTypes.size(); ++i) {
         const TypeSymbol* base = ts->baseTypes[i];
@@ -366,21 +390,16 @@ bool forEachInheritedStorageMember(
         // its inherited state transfer-compatible, any class with a builtin
         // exception base is non-sendable.
         if (!builtinExceptionBaseOf(base).empty()) continue;
-        // Seed the env for this base from the use-site generic args.
         // `baseTypeRefs[i]` is parallel to `baseTypes[i]` (#3145 / Symbol.hpp)
-        // and carries the instantiated arguments (e.g. `Container<int>` ->
-        // genericArgs[0]=int). An imported base's `baseTypeRefs[i]` is
-        // populated by ModuleLoader.
-        common::RecordSubstEnv baseEnv;
-        const common::RecordSubstEnv* baseEnvPtr = nullptr;
-        if (i < ts->baseTypeRefs.size() && ts->baseTypeRefs[i]) {
-            common::seedRecordSubstEnv(*base, *ts->baseTypeRefs[i], env,
-                                       baseEnv);
-            if (!baseEnv.map.empty()) baseEnvPtr = &baseEnv;
-        }
-        if (!forEachStorageMember(base, ctx, fn, baseEnvPtr)) return false;
-        if (!forEachInheritedStorageMember(base, ctx, fn, baseEnvPtr,
-                                           depth + 1)) return false;
+        // and carries the instantiated arguments (e.g. `Container<int>`). An
+        // imported base's `baseTypeRefs[i]` is populated by ModuleLoader.
+        const TypeRef* baseRef =
+            i < ts->baseTypeRefs.size()
+                ? typeAtInstantiation(ts->baseTypeRefs[i], ts, inst, ctx)
+                : nullptr;
+        if (!forEachStorageMember(base, baseRef, ctx, fn)) return false;
+        if (!forEachInheritedStorageMember(base, baseRef, ctx, fn, depth + 1))
+            return false;
     }
     return true;
 }
@@ -407,18 +426,9 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
     if (rt->kind == TypeRef::Kind::InlineArray) {
         // [N owned]T is move-only per §15.3 → not sendable.
         if (rt->arrayOwned) return false;
-        // [N]T is a value array; sendable iff element is sendable-value or string.
-        // (An inline array of class elements makes the array borrow-bearing.)
-        if (!rt->arrayElement) return false;
-        const TypeRef* elem = rt->arrayElement;
-        // Element must be a primitive (non-class) or string to be sendable.
-        if (elem->kind == TypeRef::Kind::Primitive) return true;
-        if (isUserRecord(elem)) {
-            // A record in an inline array: sendable iff not borrow-bearing.
-            // We reuse the full isSendable check on the record.
-            return isSendableType(elem, ctx, inProgress);
-        }
-        return false;
+        // "an inline array (§15.1) iff its element type is sendable", and not
+        // borrow-bearing (an array of class elements holds borrows).
+        return valueComponentSendable(rt->arrayElement, ctx, inProgress);
     }
 
     // §30.14: string is sendable.
@@ -468,11 +478,10 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
         // `FrozenArray<T>` at all (the instantiation is refused), and an
         // element it admits makes the whole buffer sendable.
         //
-        // An element whose OWN sendability is still UNDECIDED — a bare type
-        // parameter, a generic record (§30.14's record branch reads a generic
-        // record's fields unsubstituted, #9982) — leaves the buffer's verdict
-        // undecided too: the #9238 verdict answers "Undecided" for those, and
-        // this arm gives no answer where the element check gives none.
+        // An element whose OWN sendability is still UNDECIDED — a type
+        // parameter, bare or inside the element — leaves the buffer's verdict
+        // undecided too: the #9238 verdict answers "Undecided" for it, and this
+        // arm gives no answer where the element check gives none.
         //
         // This arm sits BEFORE the stdlib-override block below because the
         // built-in reaches a program in TWO shapes (#1463): the
@@ -734,6 +743,8 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
         // leaves only the per-field sendable recursion over the (value-
         // typed) payloads.
         if (decl->kind == ast::TypeDeclKind::Choice) {
+            const ValueNesting nesting;
+            if (nesting.tooDeep()) return false;
             auto verdict = common::classifyChoiceType(rt, ctx);
             if (!verdict) return false;  // defensive — unresolved
             if (*verdict != common::ChoiceClassification::ValueLike)
@@ -762,18 +773,9 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
             // runs on an empty case list.
             const auto cases = choiceCasesOf(decl);
 
-            // §35.11 / §35.12 (v0.226, #2211): #2183 made the §35.4
-            // classifier instantiation-aware, but this payload recursion still
-            // read the declaration template's bare `T`. Seed the same #2145
-            // substitution environment and recurse on the instantiated payload
-            // (`Opt<int>` -> `int`), not the bare parameter. Only bare payloads
-            // are substituted here, so structured recursive payload traversal is
-            // unchanged; the finite nested form `Opt<Opt<int>>` still reaches its
-            // concrete leaf without a declaration-keyed recursion shortcut.
-            common::RecordSubstEnv env;
-            common::seedRecordSubstEnv(*decl, *rt, /*incoming=*/nullptr, env);
-            const common::RecordSubstEnv* fieldEnv =
-                env.map.empty() ? nullptr : &env;
+            // §35.11 / §35.12 (v0.226, #2211): each payload is weighed at the
+            // choice's own instantiation (`Opt<int>` -> `int`), at any nesting
+            // depth.
             for (const ChoiceCaseSymbol* ccs : cases) {
                 // fix #3144 (review nit N3): a case we cannot inspect must NOT
                 // be skipped. `continue` here reads "this case contributes no
@@ -786,9 +788,10 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
                 if (!ccs->caseDecl) return false;
                 for (const auto& pf : ccs->caseDecl->payload) {
                     if (!pf.type) continue;
-                    const TypeRef* ft = ctx.resolvedType(*pf.type);
-                    ft = common::resolveRecordFieldSubst(ft, fieldEnv).ty;
-                    if (!isSendableType(ft, ctx, inProgress)) return false;
+                    if (!isSendableType(common::substitutedChoicePayloadType(
+                                            pf, decl, rt, ctx),
+                                        ctx, inProgress))
+                        return false;
                 }
             }
             return true;
@@ -798,68 +801,9 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
         // means interface types themselves cannot be verified).
         if (decl->kind == ast::TypeDeclKind::Interface) return false;
 
-        // Record: sendable iff not borrow-bearing per §9.7 / §30.14.
-        // A record is borrow-bearing if any field is a class/interface
-        // reference (non-owned) or a function type. Already covered
-        // by value-type rule.
+        // Record: §30.14, "a record is sendable iff it is not borrow-bearing
+        // and every field's type is sendable".
         if (decl->kind == ast::TypeDeclKind::Record) {
-            // Collect all fields and check each.
-            auto fieldSendable = [&](const TypeRef* ft) -> bool {
-                if (!ft) return true;
-                // Function-typed fields: never sendable per §30.14.
-                if (ft->kind == TypeRef::Kind::Function) return false;
-                // The kind of a stdlib record's symbol reads `Class` (#8591).
-                if (isStdlibValueType(ft))
-                    return isSendableType(ft, ctx, inProgress);
-                // Class-typed field that is NOT owned: borrow → not sendable.
-                // (Record fields of class type are borrows by default; only
-                // an `owned` field modifier makes it an ownership transfer,
-                // but records cannot have owned fields per §9.7 / §15.3.)
-                // NOTE: per §9.7, record fields of class type are always
-                // borrows — so a class field makes the record borrow-bearing.
-                if (ft->kind == TypeRef::Kind::Named && ft->declaration &&
-                    ft->declaration->kind == ast::TypeDeclKind::Class)
-                    return false;
-                // Interface-typed field: not sendable.
-                if (ft->kind == TypeRef::Kind::Named && ft->declaration &&
-                    ft->declaration->kind == ast::TypeDeclKind::Interface)
-                    return false;
-                // fix #10040 (§9.7 / §30.14, v0.361): the SAME borrow-carrying
-                // test for a DECLARATION-LESS builtin class or interface — a
-                // field of type `Array<int>` / `FrozenArray<int>` /
-                // `LinkedList<int>` is a borrow of an object the origin domain
-                // owns, exactly as a field of a user class is, so the record is
-                // borrow-bearing and NOT sendable whatever the field type's own
-                // sendability is (§30.14's two conditions are independent). The
-                // runtime-managed set (`string`, `Type`, function types) is
-                // exempt (§9.7). The base answered "sendable" for a builtin
-                // collection field — `Array<int>` is "a borrowing collection of
-                // sendable-value elements" — and admitted a record that
-                // crosses a domain boundary carrying the origin domain's
-                // array: a cross-domain use-after-free (the #10040 ASan
-                // report).
-                if (isDeclarationlessBuiltinReferenceType(ft))
-                    return false;
-                // Object-typed primitive: not sendable.
-                if (ft->kind == TypeRef::Kind::Primitive &&
-                    ft->primitive == PrimitiveType::Object)
-                    return false;
-                // Builtin non-sendable: defer to recursive check.
-                if (ft->kind == TypeRef::Kind::Named && !ft->declaration)
-                    return isSendableType(ft, ctx, inProgress);
-                // Nested record: recurse.
-                if (ft->kind == TypeRef::Kind::Named && ft->declaration &&
-                    ft->declaration->kind == ast::TypeDeclKind::Record)
-                    return isSendableType(ft, ctx, inProgress);
-                // Primitive (non-Object) / string: sendable.
-                if (ft->kind == TypeRef::Kind::Primitive)
-                    return true;
-                // InlineArray: defer.
-                if (ft->kind == TypeRef::Kind::InlineArray)
-                    return isSendableType(ft, ctx, inProgress);
-                return true; // conservative: accept unknown
-            };
-
             // §2.8.2 clause 1 / §30.14 (#1824, #3152): §9.1 positional fields,
             // body fields, and auto-properties (in a record, `public Name: T;`
             // is an auto-property — semantically a field, so §30.14 checks it)
@@ -870,10 +814,14 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
             // §30.15 Channel<T> element rule and cross a domain boundary: a data
             // race (the sibling of the #1732 class-branch hole). A record cannot
             // carry `owned` fields (§9.7), so the walk's isOwned bit is ignored
-            // here — `fieldSendable` rejects any class-typed field regardless.
+            // here — `valueComponentSendable` rejects any class-typed field
+            // regardless.
+            const ValueNesting nesting;
+            if (nesting.tooDeep()) return false;
             return forEachStorageMember(
-                decl, ctx,
-                [&](const StorageMember& sm) { return fieldSendable(sm.type); });
+                decl, rt, ctx, [&](const StorageMember& sm) {
+                    return valueComponentSendable(sm.type, ctx, inProgress);
+                });
         }
 
         // Class: sendable iff "transfer-closed" per §30.14.
@@ -976,13 +924,6 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
                     return checkField(sm.type, sm.isOwned);
                 };
 
-                // fix #3171: seed the §9.7-style substitution environment for
-                // `decl` from `rt->genericArgs` so a generic class's own field
-                // `T` is weighed as the SUBSTITUTED type, not the bare
-                // declaration-template parameter. The walk threads this env
-                // into both the own-member pass and the inherited-base pass
-                // (each base re-seeds its own env from `baseTypeRefs[i]`).
-                //
                 // fix #5637 / s30_14_0007 (§30.14 / §12.4, v0.330): a class that
                 // derives from a builtin exception (§1) is not sendable: the builtin
                 // exception's inherited state is not stated as transfer-compatible,
@@ -1008,11 +949,6 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
                         p = next;
                     }
                 }
-                common::RecordSubstEnv selfEnv;
-                common::seedRecordSubstEnv(*decl, *rt, /*incoming=*/nullptr,
-                                           selfEnv);
-                const common::RecordSubstEnv* selfEnvPtr =
-                    selfEnv.map.empty() ? nullptr : &selfEnv;
 
                 // §2.8.2 clause 1 / §30.14 (#1732, #3152): own fields and
                 // auto-properties (in a class an auto-property is a
@@ -1023,14 +959,13 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
                 // silently lets a non-sendable imported class (one with a
                 // non-owned class-typed / interface-typed field) cross a domain
                 // boundary: a data race.
-                if (!forEachStorageMember(decl, ctx, memberSendable,
-                                          selfEnvPtr)) {
+                if (!forEachStorageMember(decl, rt, ctx, memberSendable)) {
                     inProgress.erase(decl); return false;
                 }
                 // §30.14 rule 2's "including inherited fields": the same walk
                 // over the whole ancestor chain, imported or local.
-                if (!forEachInheritedStorageMember(decl, ctx, memberSendable,
-                                                  selfEnvPtr)) {
+                if (!forEachInheritedStorageMember(decl, rt, ctx,
+                                                   memberSendable)) {
                     inProgress.erase(decl); return false;
                 }
             }
@@ -1106,6 +1041,32 @@ bool isStdlibSendabilityOverride(const TypeRef* rt) {
     return !rt->headName().empty();     // builtin-name sentinel
 }
 
+// The §35.12 payload that makes a VALUE-LIKE choice not sendable, or empty: a
+// borrow-bearing or owning choice fails for its category (§35.4), not for one
+// payload.
+std::string choiceFailurePath(const TypeRef* rt, SemaContext& ctx) {
+    if (common::classifyChoiceType(rt, ctx) !=
+        common::ChoiceClassification::ValueLike)
+        return {};
+    // #3144/F9: the cases come off the SYMBOL, so an imported choice's failing
+    // payload is named too. A case that cannot be inspected is skipped: this
+    // function EXPLAINS a verdict `isSendableType` already reached, so a skip
+    // costs message specificity, not soundness. // per §35.12
+    for (const ChoiceCaseSymbol* ccs : choiceCasesOf(rt->declaration)) {
+        if (!ccs->caseDecl) continue;
+        for (const auto& pf : ccs->caseDecl->payload) {
+            const TypeRef* ft = common::substitutedChoicePayloadType(
+                pf, rt->declaration, rt, ctx);
+            if (!ft || isSendableType(ft, ctx)) continue;
+            return "payload `" +
+                   std::string(!pf.name.empty() ? pf.name : ccs->name) +
+                   "` of type `" + typeDisplayName(ft) +
+                   "` is not sendable (§35.12)";
+        }
+    }
+    return {};
+}
+
 // One-level walk for a user-declared record: returns the diagnostic fragment
 // naming the first field whose own type is non-sendable per the §30.14 /
 // §9.7 record rule, or empty when no single field can be pinned.
@@ -1113,10 +1074,8 @@ std::string recordFailurePath(const TypeRef* rt, SemaContext& ctx, int depth) {
     const TypeSymbol* decl = rt->declaration;
     if (!decl) return {};
 
-    // Per-field predicate matching Sendability.cpp's `fieldSendable` (record
-    // branch): a field fails when its type is function-typed, Object-typed,
-    // an interface, a class (records hold only borrows; §9.7 forbids owned
-    // record fields), or a non-sendable builtin / nested record.
+    // One arm per reason `valueComponentSendable` refuses a field for; the
+    // last arm names a field of any other kind.
     auto checkOne = [&](const TypeRef* ft) -> std::string {
         if (!ft) return {};
         if (isStdlibValueType(ft) && isSendableType(ft, ctx)) return {};
@@ -1135,8 +1094,8 @@ std::string recordFailurePath(const TypeRef* rt, SemaContext& ctx, int depth) {
                    typeDisplayName(ft) +
                    "` (§9.7 borrow-bearing record)";
         // fix #10040 (§9.7 / §30.14, v0.361): a DECLARATION-LESS builtin class
-        // or interface is the same shape (mirrors `fieldSendable` above) — the
-        // field is a borrow-carrying one, so the record is borrow-bearing.
+        // or interface is the same shape — the field is a borrow-carrying one,
+        // so the record is borrow-bearing.
         if (isDeclarationlessBuiltinReferenceType(ft))
             return std::string("has class type `") +
                    typeDisplayName(ft) +
@@ -1149,16 +1108,21 @@ std::string recordFailurePath(const TypeRef* rt, SemaContext& ctx, int depth) {
             return std::string("has record type `") +
                    typeDisplayName(ft) + "` that is not sendable" + sub;
         }
-        if (ft->kind == TypeRef::Kind::Named && !ft->declaration &&
-            !ft->headName().empty() &&
-            !isSendableType(ft, ctx))
-            return std::string("has type `") + typeDisplayName(ft) +
-                   "` that is not sendable (§30.14 value-type rule)";
-        if (ft->kind == TypeRef::Kind::InlineArray &&
-            !isSendableType(ft, ctx))
+        if (isSendableType(ft, ctx)) return {};
+        // §35.12: "Borrow-bearing choices are never sendable", an owning choice
+        // is not either, and a value-like one names its failing payload.
+        if (ft->kind == TypeRef::Kind::Named && ft->declaration &&
+            ft->declaration->kind == ast::TypeDeclKind::Choice) {
+            const std::string payload = choiceFailurePath(ft, ctx);
+            return std::string("has choice type `") + typeDisplayName(ft) +
+                   "` that is not sendable (§35.12)" +
+                   (payload.empty() ? std::string() : ": " + payload);
+        }
+        if (ft->kind == TypeRef::Kind::InlineArray)
             return std::string("has inline-array type `") +
                    typeDisplayName(ft) + "` that is not sendable";
-        return {};
+        return std::string("has type `") + typeDisplayName(ft) +
+               "` that is not sendable (§30.14 value-type rule)";
     };
 
     // #1824 / #3152: §9.1 positional fields, body fields and auto-properties,
@@ -1166,7 +1130,7 @@ std::string recordFailurePath(const TypeRef* rt, SemaContext& ctx, int depth) {
     // names is always a component the verdict actually weighed. An unnamed
     // member is skipped: it cannot be named in a message.
     std::string path;
-    forEachStorageMember(decl, ctx, [&](const StorageMember& sm) {
+    forEachStorageMember(decl, rt, ctx, [&](const StorageMember& sm) {
         if (sm.name.empty() || !sm.type) return true;
         std::string verdict = checkOne(sm.type);
         if (verdict.empty()) return true;
@@ -1240,15 +1204,6 @@ std::string sealedClassFailurePath(const TypeRef* rt, SemaContext& ctx,
     // an imported class alike, so this never names a component the verdict did
     // not weigh — before this commit the imported copy could name a COMPUTED
     // property as a "field".
-    //
-    // fix #3171: also seed the §9.7 substitution env so the diagnostic names
-    // the SUBSTITUTED type, not the bare declaration-template parameter, when
-    // walking a generic class's own field or an inherited base's field.
-    common::RecordSubstEnv selfEnv;
-    common::seedRecordSubstEnv(*decl, *rt, /*incoming=*/nullptr, selfEnv);
-    const common::RecordSubstEnv* selfEnvPtr =
-        selfEnv.map.empty() ? nullptr : &selfEnv;
-
     std::string path;
     auto probe = [&](const StorageMember& sm) -> bool {
         if (sm.name.empty() || !sm.type) return true;  // unnameable: skip
@@ -1259,8 +1214,8 @@ std::string sealedClassFailurePath(const TypeRef* rt, SemaContext& ctx,
     };
 
     // Own members, then §30.14 rule 2's inherited ones.
-    if (!forEachStorageMember(decl, ctx, probe, selfEnvPtr)) return path;
-    if (!forEachInheritedStorageMember(decl, ctx, probe, selfEnvPtr)) return path;
+    if (!forEachStorageMember(decl, rt, ctx, probe)) return path;
+    if (!forEachInheritedStorageMember(decl, rt, ctx, probe)) return path;
     return {};
 }
 
@@ -1337,47 +1292,8 @@ std::string sendableFailureComponentPath(const TypeRef* rt, SemaContext& ctx) {
     // category-level §35.4 / §35.12 reason (flat). Value-like choices with
     // a non-sendable payload field name that payload.
     if (decl->kind == ast::TypeDeclKind::Choice) {
-        auto verdict = common::classifyChoiceType(rt, ctx);
-        if (!verdict) return {};
-        if (*verdict != common::ChoiceClassification::ValueLike)
-            return {};  // category-level — flat reason
-        // #3144/F9 twin of the sendability walk above: the cases come off the
-        // SYMBOL, so an imported choice's failing payload is NAMED in the
-        // diagnostic instead of falling back to the flat §30.14 reason.
-        //
-        // §35.11 / §35.12 (#2211): mirror the property walk above so a failed
-        // generic payload diagnostic names the instantiated type (`Object`),
-        // not the declaration template's bare parameter (`T`).
-        common::RecordSubstEnv env;
-        common::seedRecordSubstEnv(*decl, *rt, /*incoming=*/nullptr, env);
-        const common::RecordSubstEnv* fieldEnv =
-            env.map.empty() ? nullptr : &env;
-        for (const ChoiceCaseSymbol* ccs : choiceCasesOf(decl)) {
-            // fix #3144 (review nit N3): `continue` is CORRECT here, unlike in
-            // the decision-making siblings. This function EXPLAINS a verdict
-            // `isSendableType` has already reached — it builds the §35.12
-            // component path for the diagnostic. Skipping a case it cannot
-            // inspect costs message specificity, not soundness, and returning
-            // "" would claim there is no offending component at all. The
-            // accept-direction hazard the sibling comment describes applies to
-            // predicates that DECIDE; this one only narrates. // per §35.12
-            if (!ccs->caseDecl) continue;
-            for (const auto& pf : ccs->caseDecl->payload) {
-                if (!pf.type) continue;
-                const TypeRef* ft = ctx.resolvedType(*pf.type);
-                ft = common::resolveRecordFieldSubst(ft, fieldEnv).ty;
-                if (!ft) continue;
-                if (!isSendableType(ft, ctx)) {
-                    std::string_view pName =
-                        !pf.name.empty() ? pf.name : ccs->name;
-                    return std::string(kPrefix) + "payload `" +
-                           std::string(pName) + "` of type `" +
-                           typeDisplayName(ft) +
-                           "` is not sendable (§35.12)";
-                }
-            }
-        }
-        return {};
+        const std::string payload = choiceFailurePath(rt, ctx);
+        return payload.empty() ? std::string() : std::string(kPrefix) + payload;
     }
 
     // Record: walk fields for the first non-sendable component per §9.7 /

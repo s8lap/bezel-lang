@@ -1308,19 +1308,28 @@ void ExprTC::checkDeferredRefTypeBindInGenericCaseInstantiations() {
     }
 }
 
-// fix #10004 (§4.19 / §3.6 rule 2, v0.363): does `owner` carry a §4.19
-// `FrozenArray<T>` obligation over `param` — the one the Resolver published
-// (the declaration) or one the chain walk derived (the chain)?
-bool ExprTC::hasFrozenArrayElementObligation(const void* owner,
-                                              std::string_view param) const {
-    if (const auto* names = ctx_.frozenArrayElementParamsOfOwner(owner))
-        for (const auto& n : *names)
-            if (n == param) return true;
-    auto it = frozenArrayElementDerivedParams_.find(owner);
-    if (it == frozenArrayElementDerivedParams_.end()) return false;
-    for (const auto& n : it->second)
-        if (n == param) return true;
-    return false;
+// fix #10004, #9982 (§4.19 / §3.6 rule 2): see the declaration in
+// ExprTypecheck_impl.hpp.
+std::vector<ExprTC::JoinedInstantiation>
+ExprTC::frozenArrayElementInstantiations() const {
+    std::vector<JoinedInstantiation> out;
+    // The open instantiation of each owner: a parameter it already binds, or
+    // another position, starts the next one.
+    std::unordered_map<const void*, std::size_t> open;
+    for (const GenericInstantiationSite& site : genericInstantiationSites_) {
+        if (!frozenArrayElementObligations_.count(site.owner)) continue;
+        auto it = open.find(site.owner);
+        if (it != open.end()) {
+            JoinedInstantiation& cur = out[it->second];
+            if (cur.site->loc.line == site.loc.line &&
+                cur.site->loc.column == site.loc.column &&
+                cur.typeArgs.emplace(site.param, site.arg).second)
+                continue;
+        }
+        open[site.owner] = out.size();
+        out.push_back({&site, {{site.param, site.arg}}});
+    }
+    return out;
 }
 
 // fix #10004 (§4.19 / §3.6 rule 2, v0.363): the chain walk for the §4.19
@@ -1341,41 +1350,46 @@ bool ExprTC::hasFrozenArrayElementObligation(const void* owner,
 // §4.19 obligation on its own `T`: the rejection lands at `F`'s call sites
 // (the OUTER instantiation), not at the inner call (whose argument is still
 // the bare parameter, undecidable there).
+//
+// The element travels as a TYPE: `Eq`'s `Box<T>` at the call `Eq<U>` is
+// `F`'s `Box<U>`, and a bare `T` at `Eq<Box<U>>` is `Box<U>` too (#9982).
 void ExprTC::propagateFrozenArrayElementChains() {
-    bool changed = true;
+    frozenArrayElementObligations_ = ctx_.frozenArrayElementsByOwner();
+    // A declaration that instantiates itself at an ever larger argument
+    // (`F<U>` calling `F<Box<U>>`) derives without end; one owner carries at
+    // most this many.
+    constexpr std::size_t kMaxObligationsPerOwner = 64;
+    bool changed = !frozenArrayElementObligations_.empty();
     while (changed) {
         changed = false;
-        for (const auto& site : genericInstantiationSites_) {
-            // The chain's link: the callee's parameter is bound to the
-            // CALLER's own parameter — a bare type parameter of the
-            // enclosing method. The same shape `propagateTypeParamChains`
-            // reads.
-            const TypeRef* a = site.arg;
-            if (!a || a->kind != TypeRef::Kind::Named || a->declaration ||
-                !a->genericArgs.empty())
-                continue;
-            const std::string_view s = a->headName();
-            if (s.empty() || !site.inMethod) continue;
-            const void* key = nullptr;
-            std::string_view keyParam;
-            for (const auto& gp : site.inMethod->genericParams)
-                if (gp.name == s) {
-                    key = site.inMethod;
-                    keyParam = gp.name;
-                    break;
-                }
-            if (!key) continue;
-            // Does the CALLEE carry a §4.19 obligation over the parameter this
-            // site binds? Nothing to carry otherwise.
-            if (!hasFrozenArrayElementObligation(site.owner, site.param))
-                continue;
-            auto& v = frozenArrayElementDerivedParams_[key];
-            bool have = false;
-            for (const auto& e : v)
-                if (e == keyParam) { have = true; break; }
-            if (have) continue;
-            v.push_back(std::string(keyParam));
-            changed = true;
+        for (const JoinedInstantiation& inst :
+             frozenArrayElementInstantiations()) {
+            // The chain's link: a generic METHOD whose body forms the
+            // instantiation.
+            const ast::MethodDecl* caller = inst.site->inMethod;
+            if (!caller || caller->genericParams.empty()) continue;
+            // A copy: the caller's list may be the callee's own.
+            const std::vector<const TypeRef*> elements =
+                frozenArrayElementObligations_[inst.site->owner];
+            for (const TypeRef* element : elements) {
+                const TypeRef* derived = substituteGenericArgs(
+                    const_cast<TypeRef*>(element),
+                    SubstArgs{ctx_, inst.typeArgs, {},
+                              /*validateNestedInlineArrays=*/false,
+                              /*aliasChainParams=*/true});
+                // Decided at this site, which reports it.
+                if (frozenArrayElementVerdict(derived, ctx_) !=
+                    FrozenArrayElement::Undecided)
+                    continue;
+                auto& v = frozenArrayElementObligations_[caller];
+                if (v.size() >= kMaxObligationsPerOwner ||
+                    std::any_of(v.begin(), v.end(), [&](const TypeRef* e) {
+                        return Resolver::typeRefEqualSameScope(e, derived);
+                    }))
+                    continue;
+                v.push_back(derived);
+                changed = true;
+            }
         }
     }
 }
@@ -1391,7 +1405,7 @@ void ExprTC::propagateFrozenArrayElementChains() {
 // or a method-reference formation at its type arguments (§27.6) among them."
 //
 // The Resolver sees the DECLARATION and publishes the obligation on the
-// SemaContext (`noteFrozenArrayElementParam`); this pass sees the CALL
+// SemaContext (`noteFrozenArrayElement`); this pass sees the CALL
 // sites and their type arguments, so this pass discharges it — the same
 // two-pass split the §17.11 `default(T)` obligation uses.
 //
@@ -1399,37 +1413,40 @@ void ExprTC::propagateFrozenArrayElementChains() {
 // (`frozenArrayElementVerdict`, sema/FrozenArrayElement.hpp), so the two
 // sites cannot give different answers for the same element type.
 void ExprTC::checkDeferredFrozenArrayElementInstantiations() {
-    if (genericInstantiationSites_.empty()) return;
     // One diagnostic per instantiation site: §3.6 rule 2 puts it at the
-    // instantiation that made the binding concrete. The site key is the
-    // callee plus the call's position (a method with two §4.19-carrying
-    // parameters would otherwise report twice at one call).
+    // instantiation that made the element concrete. Keyed on the callee and
+    // the call's position, as a body typed twice records its calls twice.
     std::set<std::pair<const void*, std::uint64_t>> reported;
-    for (const auto& site : genericInstantiationSites_) {
-        // The obligation covers this parameter of this method? (the published
-        // one, or one the chain walk derived)
-        if (!hasFrozenArrayElementObligation(site.owner, site.param)) continue;
-        TypeRef* a = site.arg;
-        if (!a || a->kind == TypeRef::Kind::Error) continue;
-        // A substitution that is itself a bare type parameter (a generic body
-        // instantiating another generic with its own `T`) cannot be judged
-        // here — its own instantiation sites will be. Same guard as the
-        // #3044 join beside the `default(T)` one, sharpened to the resolver's
-        // own record (fix #8213): a spelling the resolver resolved to a
-        // CONCRETE type (`NotParam`) is decidable here, while one it never
-        // resolved (`Unknown`) may be an imported type parameter.
-        if (a->kind == TypeRef::Kind::Named && !a->declaration &&
-            a->typeParam != TypeRef::TypeParamBinding::NotParam)
-            continue;
-        if (frozenArrayElementVerdict(a, ctx_) !=
-            FrozenArrayElement::Ineligible)
-            continue;
-        if (!reported.insert({site.owner,
-                             (static_cast<std::uint64_t>(site.loc.line) << 32) |
-                                 site.loc.column})
-                 .second)
-            continue;
-        reportFrozenArrayElementRejected(ctx_, site.loc);
+    for (const JoinedInstantiation& inst : frozenArrayElementInstantiations()) {
+        for (const TypeRef* element :
+             frozenArrayElementObligations_[inst.site->owner]) {
+            const TypeRef* el = substituteGenericArgs(
+                const_cast<TypeRef*>(element),
+                SubstArgs{ctx_, inst.typeArgs, {},
+                          /*validateNestedInlineArrays=*/false,
+                          /*aliasChainParams=*/true});
+            // A substitution that is itself a bare type parameter (a generic
+            // body instantiating another generic with its own `T`) cannot be
+            // judged here — its own instantiation sites will be. Same guard as
+            // the #3044 join beside the `default(T)` one, sharpened to the
+            // resolver's own record (fix #8213): a spelling the resolver
+            // resolved to a CONCRETE type (`NotParam`) is decidable here,
+            // while one it never resolved (`Unknown`) may be an imported type
+            // parameter.
+            if (el->kind == TypeRef::Kind::Named && !el->declaration &&
+                !el->isResolvedNonTypeParam())
+                continue;
+            if (frozenArrayElementVerdict(el, ctx_) !=
+                FrozenArrayElement::Ineligible)
+                continue;
+            const SourceLocation& loc = inst.site->loc;
+            if (reported.insert({inst.site->owner,
+                                 (static_cast<std::uint64_t>(loc.line) << 32) |
+                                     loc.column})
+                    .second)
+                reportFrozenArrayElementRejected(ctx_, loc);
+            break;
+        }
     }
 }
 

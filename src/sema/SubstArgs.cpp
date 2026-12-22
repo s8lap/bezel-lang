@@ -198,4 +198,59 @@ TypeRef* substituteGenericArgs(TypeRef* tr, const SubstArgs& args) {
     }
 }
 
+const TypeRef* typeAtInstantiation(const TypeRef* declared,
+                                   const TypeSymbol* decl, const TypeRef* inst,
+                                   SemaContext& ctx) {
+    return inst ? typeAtInstantiation(declared, decl, inst->genericArgs, ctx)
+                : declared;
+}
+
+const TypeRef* typeAtInstantiation(const TypeRef* declared,
+                                   const TypeSymbol* decl,
+                                   const std::vector<TypeRef*>& typeArgs,
+                                   SemaContext& ctx) {
+    // An uninstantiated template or an arity mismatch keeps the declaration's
+    // own reading. The parameter NAMES live on the TypeSymbol for a local and
+    // an imported declaration alike (#3144, #3145).
+    if (!declared || !decl || decl->genericParams.empty() ||
+        typeArgs.size() != decl->genericParams.size())
+        return declared;
+
+    std::unordered_map<std::string_view, TypeRef*> subst;
+    subst.reserve(decl->genericParams.size());
+    for (std::size_t i = 0; i < decl->genericParams.size(); ++i)
+        if (decl->genericParams[i])
+            subst.emplace(decl->genericParams[i]->name, typeArgs[i]);
+
+    // TOP-LEVEL arm, kept apart from the walker ON PURPOSE (fix #4568). It
+    // reads `headName()`, which is ALIAS-TRANSPARENT (#1462:
+    // `aliasResolvedHead` carries the underlying head after
+    // `type Id<T> := T;` restores `astNode` to the use site), whereas
+    // `paramHead` deliberately reads only the use-site single-part head. The
+    // difference is load-bearing and measured: a payload declared
+    // `owned v: Id<T>` resolves to the bare parameter with `astNode` pointing
+    // at `Id`, so the walker's leaf test misses it and `Flat<int>` would
+    // regress from value-like to owning.
+    if (declared->kind == TypeRef::Kind::Named && !declared->declaration) {
+        auto it = subst.find(declared->headName());
+        if (it != subst.end()) {
+            TypeRef* substituted = it->second;
+            if (declared->nullable && substituted && !substituted->nullable) {
+                TypeRef* nn = ctx.makeTypeRef(*substituted);
+                nn->nullable = true;
+                return nn;
+            }
+            return substituted;
+        }
+    }
+
+    // Everything BELOW the top level (`Inner<T>`, `[2]T`, a function type's
+    // slots), where an alias of the parameter (`Box<Id<T>>`) is a synonym for
+    // it too (§27.8). Returns `declared` itself, with no allocation, when
+    // nothing beneath needed substituting.
+    SubstArgs args{ctx, subst};
+    args.aliasChainParams = true;
+    return substituteGenericArgs(const_cast<TypeRef*>(declared), args);
+}
+
 }  // namespace bezel::sema

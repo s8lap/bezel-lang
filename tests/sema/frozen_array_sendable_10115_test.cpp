@@ -61,13 +61,11 @@
 //      sendability — the shape of #10012's REFUSED commit `e40f57443`, whose
 //      ASan use-after-free the review `rev-m30m34` measured
 //      (`probes/u1_borrow_outlives.bzl`).
-//   C2 (BASE-GREEN boundary control) — a `FrozenArray` of an element whose
-//      OWN sendability is UNDECIDED stays refused: `Box<Dog>` is a generic
-//      record holding a class reference, so it is not sendable (§30.14's
-//      record branch), and §4.19's element restriction admits the
-//      instantiation (the #9238 verdict is "Undecided" for a generic user
-//      type) but does not make the element sendable. RED under the WRONG fix
-//      that admits every element whose element check did not REFUSE it.
+//   C2 — a `FrozenArray` of an element that is not sendable is not sendable:
+//      `Box<Dog>` is a generic record holding a class reference (§30.14's
+//      record branch). Until fix #9982 the element check left a generic record
+//      undecided and admitted the instantiation; now it refuses it too, at
+//      each place that writes the type (§4.19, §3.6 rule 2, v0.366).
 //
 // Authority: stdlib §4.19, spec §30.14, §9.7, §28.13, §3.6 rule 2 (v0.361).
 
@@ -222,12 +220,11 @@ const char* kRecordFieldProgram =
     "  end Main;\n"
     "end C;\n";
 
-// C2: a `FrozenArray` over an element whose OWN sendability is UNDECIDED —
-// `Box<Dog>` is a generic record holding a class reference, so it is not
-// sendable (§30.14's record branch), and the #9238 element check admits the
-// instantiation ("Undecided" for a generic user type) but does not make the
-// element sendable. The frozen array of it is therefore not sendable either.
-const char* kUndecidedElementProgram =
+// C2: a `FrozenArray` over an element that is not sendable — `Box<Dog>` is a
+// generic record holding a class reference (§30.14's record branch). §4.19
+// admits only "sendable value types and `string`" as the element, so each
+// instantiation is refused, and the array is not sendable either.
+const char* kIneligibleElementProgram =
     "module M;\n"
     "import System;\n"
     "import System.Collections;\n"
@@ -313,17 +310,15 @@ BEZEL_TEST(frozen_array_sendable_10115,
 }
 
 // ---------------------------------------------------------------------------
-// C2 (BASE-GREEN boundary control) — a `FrozenArray` of an element whose own
-// sendability is UNDECIDED stays refused. RED under the WRONG fix that admits
-// every element the #9238 check did not REFUSE.
+// C2 — a `FrozenArray` of an element that is not sendable is refused by the
+// element check at both places that write the type, and by the spawn. Flipped
+// by fix #9982, which decides a generic record element at its instantiation;
+// the element check used to admit both places.
 // ---------------------------------------------------------------------------
 BEZEL_TEST(frozen_array_sendable_10115,
-           undecided_element_still_refused_control_spec_4_19) {
-    auto r = runAot(kUndecidedElementProgram);
-    // The element restriction did NOT fire: the instantiation is admitted
-    // (the #9238 verdict for a generic user type is "Undecided"), so the
-    // refusal is the sendability computation's own.
-    BEZEL_EXPECT_EQ(diagnosticMessageCount(r, kElementRejected), 0);
+           ineligible_element_refused_by_both_checks_spec_4_19) {
+    auto r = runAot(kIneligibleElementProgram);
+    BEZEL_EXPECT_EQ(diagnosticMessageCount(r, kElementRejected), 2);
     BEZEL_EXPECT_EQ(diagnosticMessageCount(r, kNotSendable), 1);
     BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
 }

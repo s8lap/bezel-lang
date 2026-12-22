@@ -31,6 +31,7 @@
 
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 namespace bezel::sema {
 
@@ -71,5 +72,19 @@ struct SubstArgs {
 // interchangeable with the corresponding instantiation of the aliased type),
 // v0.298.
 TypeRef* substituteGenericArgs(TypeRef* tr, const SubstArgs& args);
+
+// The type `declared` that a component of `decl` (a field, a payload, a base)
+// is written with, read at the instantiation `inst` of `decl` (§14.1): every
+// mention of a type parameter of `decl`, at any depth, becomes `inst`'s
+// argument. Returns `declared` itself when there is nothing to substitute —
+// `inst` null or uninstantiated, an arity mismatch, a non-generic `decl`. The
+// second form takes the instantiation as its argument list.
+const TypeRef* typeAtInstantiation(const TypeRef* declared,
+                                   const TypeSymbol* decl, const TypeRef* inst,
+                                   SemaContext& ctx);
+const TypeRef* typeAtInstantiation(const TypeRef* declared,
+                                   const TypeSymbol* decl,
+                                   const std::vector<TypeRef*>& typeArgs,
+                                   SemaContext& ctx);
 
 }  // namespace bezel::sema

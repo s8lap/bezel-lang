@@ -2349,7 +2349,7 @@ private:
     //
     // The Resolver sees the DECLARATION (the `FrozenArray<T>` spelling over
     // the method's own parameter) and PUBLISHES the obligation on the
-    // SemaContext (`noteFrozenArrayElementParam`, keyed on the declaring
+    // SemaContext (`noteFrozenArrayElement`, keyed on the declaring
     // ast::MethodDecl); only this pass sees the call sites and their type
     // arguments, so this pass discharges it — the same two-pass split the
     // §17.11 `default(T)` obligation uses (`noteUnconstrainedDefaultParam`).
@@ -2361,7 +2361,8 @@ private:
     // answers for the same element type.
     void checkDeferredFrozenArrayElementInstantiations();
 
-    // fix #10004 (§3.6 rule 2, v0.363): the DERIVED §4.19 obligations.
+    // fix #10004 (§3.6 rule 2, v0.363): the §4.19 obligations by owner, the
+    // ones the Resolver published and the DERIVED ones.
     //
     // §3.6 rule 2 (v0.363): "a requirement reaches a declaration through a
     // substitution the same way: where a user declaration forms an
@@ -2379,17 +2380,22 @@ private:
     // (#9979), which does the same walk for the §9.5/§17.4/§12.7
     // obligations.
     //
-    // Keyed on the enclosing owner (the ast::MethodDecl whose body holds the
-    // call) and the parameter it binds — the same key shape the
-    // `asTargetTypeParamUses_` family uses.
-    std::unordered_map<const void*, std::vector<std::string>>
-        frozenArrayElementDerivedParams_;
+    // Keyed on the owner (the ast::MethodDecl whose body carries the
+    // obligation); an obligation is the element type in the owner's own
+    // parameters — `T`, or a type that contains it (`Box<T>`, #9982).
+    std::unordered_map<const void*, std::vector<const TypeRef*>>
+        frozenArrayElementObligations_;
     // The §3.6-rule-2 chain walk for the §4.19 obligation.
     void propagateFrozenArrayElementChains();
-    // Does `owner` carry a §4.19 obligation over `param` — the published one
-    // (the Resolver's) or a derived one (the chain walk's)?
-    bool hasFrozenArrayElementObligation(const void* owner,
-                                          std::string_view param) const;
+    // One instantiation of a generic declaration: its
+    // `genericInstantiationSites_` rows, one per type parameter, joined.
+    struct JoinedInstantiation {
+        const GenericInstantiationSite* site = nullptr;
+        std::unordered_map<std::string_view, TypeRef*> typeArgs;
+    };
+    // The instantiations of the declarations that carry a §4.19 obligation, in
+    // the order their sites were recorded.
+    std::vector<JoinedInstantiation> frozenArrayElementInstantiations() const;
 
     // fix #5146 (§12.7/§8.6, v0.309): the generic-carrier half of "Value-typed
     // operands". `v: T` tested with `as` against a CONCRETE REFERENCE target

@@ -6498,8 +6498,8 @@ void Resolver::checkOwningElementInstantiations() {
 //
 // §4.19 restricts the element type T to "sendable value types and `string`",
 // "checked at instantiation per language spec §3.6". At a DECLARATION site
-// the element type may be a bare generic parameter of the enclosing type
-// (`FrozenArray<T>` inside `class Box<T>`): no concrete element type is
+// the element type may be, or contain, a generic parameter of the enclosing
+// type (`FrozenArray<T>` inside `class Box<T>`): no concrete element type is
 // known there, so the recorder (recordFrozenArrayElementSite) stores the
 // site and this pass re-checks the concrete binding at each instantiation of
 // the enclosing type — the same two-pass shape as
@@ -6516,29 +6516,14 @@ void Resolver::checkFrozenArrayElementInstantiations() {
     std::set<const void*> reported;
     for (const FrozenArrayElementSite& s : frozenArrayElementSites_) {
         if (!s.enclosingType) continue;
-        // Index of the recorded parameter within the enclosing type's list.
-        std::size_t paramIdx = s.enclosingType->genericParams.size();
-        for (std::size_t i = 0; i < s.enclosingType->genericParams.size(); ++i) {
-            if (s.enclosingType->genericParams[i] &&
-                s.enclosingType->genericParams[i]->name == s.paramName) {
-                paramIdx = i;
-                break;
-            }
-        }
-        // Not a parameter of the enclosing TYPE — a generic METHOD's own
-        // parameter, whose bindings are not recorded in `instantiations_`.
-        // Nothing to re-check, and (deliberately) nothing to reject: the
-        // house posture for an untrackable binding is to drop the obligation
-        // rather than to risk a false reject.
-        if (paramIdx >= s.enclosingType->genericParams.size()) continue;
         for (const GenericInstantiation& inst : instantiations_) {
             if (inst.type != s.enclosingType) continue;
-            if (paramIdx >= inst.argRefs.size()) continue;
-            const TypeRef* arg = inst.argRefs[paramIdx];
-            // Kind::Error → resolution already failed; suppress the cascade.
-            if (!arg || arg->kind == TypeRef::Kind::Error) continue;
-            if (frozenArrayElementVerdict(arg, ctx_) !=
-                FrozenArrayElement::Ineligible)
+            // An argument that failed to resolve, or an element this
+            // instantiation does not bind, answers Undecided.
+            if (frozenArrayElementVerdict(
+                    typeAtInstantiation(s.element, s.enclosingType,
+                                        inst.argRefs, ctx_),
+                    ctx_) != FrozenArrayElement::Ineligible)
                 continue;
             if (!reported.insert(inst.siteKey).second) continue;
             reportFrozenArrayElementRejected(ctx_, inst.loc);

@@ -2830,62 +2830,8 @@ const sema::TypeRef* substitutedChoicePayloadType(
     sema::TypeRef* ftTemplate = ctx.resolvedType(*pf.type);
     if (!ftTemplate) return nullptr;
     // fix #3144 (family F9 of #3152): `decl` is the choice's `TypeSymbol`, not
-    // its `ast::TypeDecl`. Every caller reached the TypeDecl by
-    // `dynamic_cast<...>(choiceTy->decl)`, null for every imported choice, so
-    // an imported generic choice's bare-parameter payloads were never
-    // substituted — `Result<Connection, string>.Ok` classified on the raw `T`.
-    // `TypeSymbol::genericParams` carries the same names on both sides (#3145's
-    // `seedRecordSubstEnv` overload rests on the same fact), so the substitution
-    // is now decidable cross-module.
-    if (!decl || !rt || decl->genericParams.empty() ||
-        rt->genericArgs.size() != decl->genericParams.size())
-        return ftTemplate;  // uninstantiated template / arity mismatch —
-                            // the conservative declaration-site reading.
-
-    // The `name -> concrete` map the shared walker takes. Built per call from
-    // (genericParams, genericArgs) rather than threaded, because this entry
-    // point's callers hold the INSTANTIATION, never a substitution map.
-    std::unordered_map<std::string_view, sema::TypeRef*> subst;
-    subst.reserve(decl->genericParams.size());
-    for (std::size_t i = 0; i < decl->genericParams.size(); ++i)
-        if (decl->genericParams[i])
-            subst.emplace(decl->genericParams[i]->name, rt->genericArgs[i]);
-
-    // TOP-LEVEL arm, kept local ON PURPOSE — the one place this walker must
-    // NOT delegate (fix #4568). It reads `headName()`, which is
-    // ALIAS-TRANSPARENT (#1462: `aliasResolvedHead` carries the underlying
-    // head after `type Id<T> := T;` restores `astNode` to the use site),
-    // whereas `sema::substituteGenericArgs`'s `paramHead` deliberately reads
-    // only the use-site single-part head. The difference is load-bearing and
-    // measured: a payload declared `owned v: Id<T>` resolves to the bare
-    // parameter with `astNode` pointing at `Id`, so the shared walker's leaf
-    // test misses it and `Flat<int>` would regress from value-like to owning.
-    // Nullable is preserved here exactly as the shared walker preserves it
-    // (`T?` -> `int?`); the pre-#4568 body dropped the `?`.
-    if (ftTemplate->kind == sema::TypeRef::Kind::Named &&
-        !ftTemplate->declaration) {
-        auto it = subst.find(ftTemplate->headName());
-        if (it != subst.end()) {
-            sema::TypeRef* substituted = it->second;
-            if (ftTemplate->nullable && substituted && !substituted->nullable) {
-                sema::TypeRef* nn = ctx.makeTypeRef(*substituted);
-                nn->nullable = true;
-                return nn;
-            }
-            return substituted;
-        }
-    }
-
-    // Everything BELOW the top level. Pre-#4568 this returned `ftTemplate`
-    // unchanged, so `owned inner: Inner<T>` at `Outer<int>` handed the §28.1
-    // erasure oracle a still-generic `Inner<T>`, which classifies
-    // conservatively OWNING — `Outer<int>` came out move-only instead of
-    // value-like and a second read of the local was rejected as a use after
-    // move. The shared walker recurses into `genericArgs`, an InlineArray
-    // element and Function parameter/return slots, and returns `ftTemplate`
-    // itself (no allocation) when nothing beneath needed substituting, so a
-    // concrete payload costs exactly the map build. // per §14.1, §35.4, v0.306
-    return sema::substituteGenericArgs(ftTemplate, sema::SubstArgs{ctx, subst});
+    // its `ast::TypeDecl`, which is null for every imported choice.
+    return sema::typeAtInstantiation(ftTemplate, decl, rt, ctx);
 }
 
 std::optional<ChoiceClassification> classifyChoiceType(

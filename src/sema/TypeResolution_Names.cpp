@@ -4294,7 +4294,7 @@ void Resolver::checkFrozenArrayFactoryReceiver(const ast::IdentifierExpr& id,
     case FrozenArrayElement::Undecided:
         // A bare generic parameter: the verdict belongs to the instantiation
         // that binds it (§3.6 rule 2).
-        recordFrozenArrayElementSite(el, ta);
+        recordFrozenArrayElementSite(el);
         break;
     case FrozenArrayElement::Eligible:
         break;
@@ -4306,53 +4306,30 @@ void Resolver::checkFrozenArrayFactoryReceiver(const ast::IdentifierExpr& id,
 //
 // §4.19 restricts the element type T to "sendable value types and `string`",
 // checked "at instantiation" (§3.6). At a DECLARATION site the element type
-// may be a bare generic parameter of the enclosing type (`FrozenArray<T>`
-// inside `class Box<T>`): no concrete element type is known there, so the
-// site is recorded and re-checked against each instantiation of the
-// enclosing type by checkFrozenArrayElementInstantiations().
+// may be, or contain, a generic parameter (`FrozenArray<T>`,
+// `FrozenArray<Box<T>>` inside `class C<T>`): the element is recorded and
+// re-checked at each instantiation of the declaration that binds the
+// parameter.
 //
-// The misattribution guard is the SAME one the owning-element recorder uses
-// (#2742): a generic METHOD may declare a parameter that shadows the
-// enclosing type's — `class Box<T>` with `method M<T>()` — and inside such a
-// method the name denotes the METHOD's parameter, whose bindings
-// `instantiations_` knows nothing about. Validating the method's `T`
-// against the type's would be a FALSE REJECT, so such a site is skipped.
+// Two declarations may bind it, and their instantiations are seen by two
+// passes: the enclosing TYPE's here (checkFrozenArrayElementInstantiations),
+// a generic METHOD's by the ExprTC pass, which sees the call sites (fix
+// #10004, §3.6 rule 2, v0.363: "a use of a generic method's own parameter ...
+// is checked at each instantiation of the method"). An instantiation that does
+// not bind the element's parameter leaves it undecided and reports nothing, so
+// the element is recorded with both.
 //
-// fix #10004 (stdlib §4.19 / spec §3.6 rule 2, v0.363): the METHOD's own
-// parameter is not skipped — it is checked against the METHOD's own
-// instantiations, which is where §3.6 rule 2 puts it ("a use of a generic
-// method's own parameter ... is checked at each instantiation of the
-// method"). `instantiations_` records generic TYPE instantiations only, so
-// the obligation is PUBLISHED (SemaContext::noteFrozenArrayElementParam)
-// for the ExprTC pass, which sees the method's call sites and their type
-// arguments, to discharge at each instantiation site.
-void Resolver::recordFrozenArrayElementSite(const TypeRef* el,
-                                            const ast::Type* site) {
-    if (!el || !el->isResolvedTypeParam()) return;
-    std::string_view paramName = el->headName();
-    if (paramName.empty()) return;
-    // fix #10004 (§4.19 / §3.6 rule 2, v0.363): the name denotes the
-    // METHOD's own parameter here (it shadows the enclosing type's — #2742),
-    // and §3.6 rule 2 checks that use at each instantiation of the METHOD.
-    if (nameBoundByCurrentMethod(paramName)) {
-        if (currentMethodDecl_)
-            ctx_.noteFrozenArrayElementParam(currentMethodDecl_,
-                                              std::string(paramName));
+// §14.1 bars a method parameter that reuses its type's parameter name, so one
+// name is never both; a bare name the METHOD binds is still not recorded with
+// the type (#2742), so that error brings no second one.
+void Resolver::recordFrozenArrayElementSite(const TypeRef* el) {
+    if (!el) return;
+    if (currentMethodDecl_ && !currentMethodDecl_->genericParams.empty())
+        ctx_.noteFrozenArrayElement(currentMethodDecl_, el);
+    if (el->isResolvedTypeParam() && nameBoundByCurrentMethod(el->headName()))
         return;
-    }
-    // The parameter must be bound by the ENCLOSING TYPE: without an
-    // enclosing type there is no instantiation to re-check against, and
-    // `instantiations_` would never bind this name.
-    if (!currentOuterType_) return;
-    // Is the name one the enclosing type binds at all? A name the type does
-    // not bind is not its parameter, and there is nothing to re-check.
-    bool boundByType = false;
-    for (const Symbol* gp : currentOuterType_->genericParams) {
-        if (gp && gp->name == paramName) { boundByType = true; break; }
-    }
-    if (!boundByType) return;
-    frozenArrayElementSites_.push_back(
-        {paramName, site, currentOuterType_});
+    if (currentOuterType_ && !currentOuterType_->genericParams.empty())
+        frozenArrayElementSites_.push_back({el, currentOuterType_});
 }
 
 // fix #4582 (§3.6 rule 2, v0.306) — the static-member-access receiver half of
@@ -5979,7 +5956,7 @@ void Resolver::resolveNamed(const ast::Type& t, Scope* scope, TypeRef& ref) {
                         // instantiation that binds it (§3.6 rule 2). The
                         // per-instantiation sweep
                         // (checkFrozenArrayElementInstantiations) reads it.
-                        recordFrozenArrayElementSite(el, &t);
+                        recordFrozenArrayElementSite(el);
                         break;
                     case FrozenArrayElement::Eligible:
                         break;

@@ -916,20 +916,18 @@ private:
     // for the `FrozenArray<T>` element-type restriction.
     //
     // `recordFrozenArrayElementSite` is called by the two spellings that can
-    // name `FrozenArray<T>` over a bare generic parameter (the TYPE position
-    // in resolveNamed and the factory-call position in resolveTypesInExpr's
-    // IdentifierExpr arm). It records the site only when the parameter is
-    // bound by the ENCLOSING TYPE — a generic METHOD's own parameter is
-    // skipped, exactly as the owning-element recorder does (#2742's
-    // misattribution guard): `instantiations_` knows nothing about a
-    // method's bindings, so validating the method's `T` against the type's
-    // would be a false reject.
+    // name `FrozenArray<T>` over an element still open at the declaration (the
+    // TYPE position in resolveNamed and the factory-call position in
+    // resolveTypesInExpr's IdentifierExpr arm). It records the element with the
+    // declarations whose instantiations may decide it: the enclosing generic
+    // TYPE here, the enclosing generic METHOD on the SemaContext, for the
+    // ExprTC pass (#10004).
     //
     // `checkFrozenArrayElementInstantiations` is the Pass 2: it walks the
     // recorded instantiations of the enclosing generic type, re-runs the
-    // SAME predicate on the concrete binding, and reports at the
+    // SAME predicate on the element at each, and reports at the
     // instantiation site (§3.6 rule 2).
-    void recordFrozenArrayElementSite(const TypeRef* el, const ast::Type* site);
+    void recordFrozenArrayElementSite(const TypeRef* el);
     void checkFrozenArrayElementInstantiations();
 
     // stdlib §4.19 / spec §3.6 rule 2 (#9238) — the FACTORY-CALL position of
@@ -2272,16 +2270,15 @@ private:
     // stdlib §4.19 / spec §3.6 rule 2 (#9238) — the `FrozenArray<T>`
     // element-type restriction's DEFERRED half. §4.19 restricts the element
     // type T to "sendable value types and `string`", checked "at
-    // instantiation"; the declaration-site check admits a BARE generic
-    // parameter (`FrozenArray<T>` inside `class Box<T>`) because no concrete
-    // element type is known there, and this table re-checks the concrete
-    // binding at each instantiation of the enclosing type — the same
+    // instantiation"; the declaration-site check admits an element that is or
+    // contains a generic parameter (`FrozenArray<T>` inside `class Box<T>`)
+    // because no concrete element type is known there, and this table re-checks
+    // the element at each instantiation of the enclosing type — the same
     // two-pass shape as OwningElementSite / checkOwningElementInstantiations
     // above (§3.6 rule 2: "the property is evaluated at each instantiation,
     // after substituting the type arguments").
     struct FrozenArrayElementSite {
-        std::string_view paramName;       // the bare type parameter, e.g. "T"
-        const void* siteKey = nullptr;    // the `ast::Type` node (dedup key)
+        const TypeRef* element = nullptr;     // as written: `T`, `Box<T>`
         TypeSymbol* enclosingType = nullptr;  // the generic body it sits in
     };
     std::vector<FrozenArrayElementSite> frozenArrayElementSites_;
