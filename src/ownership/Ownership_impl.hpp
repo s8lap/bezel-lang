@@ -7353,9 +7353,9 @@ private:
     // a named place, and a property read is not one. Reports and returns true
     // when `moveExpr`'s operand (looked through `!`) is a property read. The
     // walks over initializers, stores, arguments and `owned` returns ask this
-    // first. Two positions do not ask yet and still accept the read: the body
-    // of an expression-bodied lambda (`lambda() => move k.G`) and a
-    // `Dispose()` receiver (`(move k.G).Dispose()`).
+    // first, and so does the `Dispose()` receiver check (#11055). One position
+    // does not ask yet and still accepts the read: the body of an
+    // expression-bodied lambda (`lambda() => move k.G`, #11054).
     bool rejectMoveOfPropertyRead(const ast::UnaryExpr& moveExpr);
     // §28.10 / §28.3 / §28.6 / #2137-residual: body-level predicate called
     // from propertyGetterIsRecognizedBorrow ONLY for the Task-family return

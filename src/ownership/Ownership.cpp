@@ -14845,6 +14845,32 @@ bool MethodOwnership::disposeReceiverIsBorrowingCollectionElement(
 // double-report the same call.
 void MethodOwnership::checkDisposeReceiverOwnership(const ast::Expr& recv,
                                                      SourceLocation loc) {
+    // §28.6 / §28.8.1 (#11055): a property read is not a place, so `move` does
+    // not make it owned.
+    if (auto* un = dynamic_cast<const ast::UnaryExpr*>(&recv);
+        un && un->op == "move" && rejectMoveOfPropertyRead(*un))
+        return;
+    // §28.3 (#11055): a join of borrows is a borrow, so each arm of an `(if …)`
+    // or a `??` must itself be disposable. A join of an owned arm with a borrow
+    // is the ownership meet's to report.
+    const ast::Expr* arms[2] = {};
+    if (auto* cond = dynamic_cast<const ast::ConditionalExpr*>(&recv)) {
+        arms[0] = cond->thenValue.get();
+        arms[1] = cond->elseValue.get();
+    } else if (auto* bin = dynamic_cast<const ast::BinaryExpr*>(&recv);
+               bin && bin->op == "??") {
+        arms[0] = bin->left.get();
+        arms[1] = bin->right.get();
+    }
+    if (arms[0] && arms[1]) {
+        if ((producerState(*arms[0]) == OwnershipState::Owned) ==
+            (producerState(*arms[1]) == OwnershipState::Owned))
+            for (const ast::Expr* arm : arms)
+                checkDisposeReceiverOwnership(*lookThroughForceUnwrap(arm),
+                                              arm->span.begin);
+        return;
+    }
+
     if (const sema::TypeRef* rt = ctx_.exprType(recv))
         if (rt->kind == sema::TypeRef::Kind::Named &&
             isOwningCollectionNameHead(rt->headName()))
