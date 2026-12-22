@@ -106,8 +106,8 @@ BEZEL_TEST(method_group_formation_receiver_7025,
     BEZEL_EXPECT_TRUE(hasErrorMessage(r, kParamNeedle));
 }
 
-// A non-`owned` FIELD READ is a §28.6 borrow receiver — "a non-`owned` field
-// is always a borrow, and an `owned` field is disposable only through `this`".
+// A non-`owned` FIELD READ is a §28.6 borrow receiver: a non-`owned` field
+// is always a borrow, and an `owned` field is its declaring type's to dispose.
 BEZEL_TEST(method_group_formation_receiver_7025,
            spec_27_6_formation_of_dispose_through_a_non_owned_field_read_is_rejected_28_6) {
     auto r = parseAndCheckOwnership(

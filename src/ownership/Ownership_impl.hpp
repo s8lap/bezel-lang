@@ -658,9 +658,17 @@ inline bool armNeverFallsThrough(const std::vector<std::unique_ptr<ast::Stmt>>& 
     return false;
 }
 
+// The TypeSymbol sema registered for `td`; null for a null `td`.
+sema::TypeSymbol* typeSymbolOf(const ast::TypeDecl* td, sema::SemaContext& ctx);
+
 class MethodOwnership {
 public:
-    MethodOwnership(sema::SemaContext& ctx) : ctx_(ctx) {}
+    // `enclosingType` is the type whose code is analysed, static members and
+    // lambdas included; null for an extension body (§26.3: an extension block
+    // has no declaring class) and for a pass over the whole module. §28.6
+    // decides who may dispose an `owned` field by it.
+    MethodOwnership(sema::SemaContext& ctx, const ast::TypeDecl* enclosingType)
+        : ctx_(ctx), enclosingType_(enclosingType) {}
 
     // Run the linear walk. `body` is the method/ctor/lambda body's
     // statement list. `paramSyms` (slice O10) is the matching list of
@@ -1686,6 +1694,7 @@ public:
 
 private:
     sema::SemaContext& ctx_;
+    const ast::TypeDecl* enclosingType_;  // see the constructor
     std::unordered_map<sema::Symbol*, LocalOwnership> states_;
     // fix #4141 (§21.5/§28.3, v0.298): pending `break`/`continue` arm
     // end-states to be JOINED into the IMMEDIATELY enclosing loop's
@@ -3541,10 +3550,10 @@ private:
     // owning Add / Insert / Remove* / Clear) on a BORROW of an owning collection.
     // A borrow grants read access only; the owner disposes the container and its
     // elements, so a borrower's Dispose would double-free it. The current
-    // scope's OWNED owning collections — a `this`-field, or a local/param with
-    // Owned state — keep their full API.
-    void checkBorrowedOwningCollectionCapability(
-        const ast::MemberAccessExpr& callee);
+    // scope's OWNED owning collections — an `owned` field its declaring type's
+    // code reads (exprIsFieldDisposableHere), or a local/param with Owned
+    // state — keep their full API.
+    void checkBorrowedOwningCollectionCapability(const ast::CallExpr& call);
 
     // fix #4603 (§28.11, v0.330): element-borrow use-after-removal lint B.
     // A call on the same collection binding that DISPOSES THE BORROWED ELEMENT
@@ -7212,6 +7221,15 @@ private:
     // side classifier below (`methodReturnsOnlyWrapperReceiverBorrow`) can
     // reuse the exact same test. // per §28.6, §28.3, §5.11
     bool exprIsReceiverOwnedFieldBorrow(const ast::Expr& e) const;
+
+    // §28.6 *Who may call `Dispose()`* (v0.368): is `e` a read (`f`, `obj.f`,
+    // `obj?.f`) of an `owned` field that the analysed code may dispose? "The
+    // field admission ... is by declaring type, matching §13.1's class-level
+    // privacy: code of class C may dispose an `owned` field of any C instance
+    // it can reach". So the object does not matter, §11.6's nesting grant
+    // applies, and a derived class may not dispose a field it inherits. A
+    // `static owned` field is a borrow for everyone (§22.13).
+    bool exprIsFieldDisposableHere(const ast::Expr& e) const;
 
     // §28.6 / §5.11 (#1493): does every reachable `return` under `s` return
     // the wrapper-receiver-field-borrow shape above? Sets `sawReturn` when at

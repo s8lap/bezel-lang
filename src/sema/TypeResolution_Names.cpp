@@ -12,6 +12,7 @@
 #include "sema/ExprTypecheck_impl.hpp"  // isValidRangeElementType / rangeElementTypeName — fix #3247 / §16.3
 #include "sema/FieldSymbolAccessors.hpp"  // fieldDeclTypeOf — fix #5082 (§14.6, v0.307)
 #include "sema/FrozenArrayElement.hpp"  // §4.19 FrozenArray<T> element restriction — #9238
+#include "sema/NestedTypeWalk.hpp"  // isNestedWithin (§11.6)
 #include "sema/OpenTypeBound.hpp"  // fix-forward #10112: the OPEN-bound §14.2 conformance walk
 #include "sema/QualifiedTypeArity.hpp"  // fix #10485: §2.2's arity selection among a module's
                                        // exported types, and Appendix C.1's arity error — the ONE
@@ -3135,24 +3136,6 @@ bool Resolver::enclosingTypeMemberBlocksBareName(
 // generic nested type (`B<T>`'s `N<U>` spelled `N<string>`) failing identically.
 // The qualified spelling was unaffected — `B.N` from outside resolves (#7012).
 
-// fix #7012 (§13.1 / §11.6, v0.340): is `inner` nested (directly or
-// transitively) inside `outer`? The file-local twin of `isNestedWithin` in
-// TypeResolution_Checks.cpp, which backs the same §11.6 mutual-access rule for
-// ordinary member access and §12.2's `private` hiding carve-out; duplicated
-// internal-linkage for the reason that copy gives — the two checkers live in
-// different translation units with no shared utility header for a helper this
-// narrow. Keep the two in step.
-static bool typeNestedWithin(const TypeSymbol* inner, const TypeSymbol* outer) {
-    if (!inner || !outer) return false;
-    for (const Symbol* m : outer->members) {
-        if (const auto* nts = dynamic_cast<const NestedTypeSymbol*>(m)) {
-            if (nts->type == inner) return true;
-            if (nts->type && typeNestedWithin(inner, nts->type)) return true;
-        }
-    }
-    return false;
-}
-
 // fix #7012 (§13.1, §13.4, §11.6, §12.2, v0.340): is the inherited nested type
 // `nts` — declared in `declaring`, reached by walking `link`'s base chain —
 // accessible at the site being resolved?
@@ -3211,8 +3194,8 @@ static bool inheritedNestedTypeAccessible(SemaContext& ctx, TypeSymbol* link,
             // members and is blocked by them". `link` is strictly a DERIVED
             // class here, never `declaring` itself, so the two nesting tests
             // are the whole of what is left.
-            return typeNestedWithin(link, declaring) ||
-                   typeNestedWithin(declaring, link);
+            return isNestedWithin(link, declaring) ||
+                   isNestedWithin(declaring, link);
     }
     return true;
 }

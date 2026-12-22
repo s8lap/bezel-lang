@@ -8989,23 +8989,6 @@ void Resolver::checkPropertyOverrideSignatureMatch(PropertySymbol* derived,
     }
 }
 
-// §12.2 (v0.184): is `inner` nested (directly or transitively) inside
-// `outer`? Mirrors ExprTypecheck_Calls.cpp's isNestedWithin, which backs the
-// same §11.6 mutual-access rule for ordinary member access — kept as a
-// separate file-local (internal-linkage) copy here since the two checkers
-// live in different translation units with no shared utility header for a
-// helper this narrow.
-static bool isNestedWithin(const TypeSymbol* inner, const TypeSymbol* outer) {
-    if (!inner || !outer) return false;
-    for (const Symbol* m : outer->members) {
-        if (auto* nts = dynamic_cast<const NestedTypeSymbol*>(m)) {
-            if (nts->type == inner) return true;
-            if (nts->type && isNestedWithin(inner, nts->type)) return true;
-        }
-    }
-    return false;
-}
-
 // §12.2 (v0.184 — "The blocked-name set"): does `baseMember`, declared on
 // `declaringBase`, block `derived` from reusing its name? `public` and
 // `protected` base members always block (a subclass reached `declaringBase`

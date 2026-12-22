@@ -54,4 +54,17 @@ inline void forEachTypeAndNested(ModuleSymbol* module,
     }
 }
 
+// §11.6: is `inner` nested in `outer`, at any depth? An enclosing type holds
+// its nested types as members and a nested type has no pointer back, so the
+// question is answered from `outer` down. It backs the mutual access of §11.6
+// / §13.1 in every pass that asks it.
+inline bool isNestedWithin(const TypeSymbol* inner, const TypeSymbol* outer) {
+    if (!inner || !outer) return false;
+    for (const Symbol* m : outer->members)
+        if (auto* nt = dynamic_cast<const NestedTypeSymbol*>(m))
+            if (nt->type == inner || isNestedWithin(inner, nt->type))
+                return true;
+    return false;
+}
+
 }  // namespace bezel::sema

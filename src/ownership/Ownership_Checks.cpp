@@ -21,6 +21,7 @@
 #include "common/DisposalKind.hpp"     // #7406: isRuntimeManagedValue
 #include "common/OwnershipFacts.hpp"  // #1801: bare-type-parameter source set
 #include "sema/BuiltinPropertyRead.hpp"  // isPropertyRead (#7146)
+#include "sema/NestedTypeWalk.hpp"  // isNestedWithin (§11.6)
 #include "sema/TypeInstantiationSites.hpp"  // fix #6767
 #include "sema/ScopedReceiverRequirement.hpp"  // fix #9293 fix-forward 2
 #include "sema/SubstArgs.hpp"  // fix #10181: instantiation substitution
@@ -3313,10 +3314,7 @@ void MethodOwnership::handleDischarge(const ast::Expr& e) {
         // BORROW of an owning collection (the owner disposes it — a borrower's
         // call would double-free or steal). The owner's own field / owned local
         // keeps the full API.
-        if (call->callee)
-            if (auto* fma = dynamic_cast<const ast::MemberAccessExpr*>(
-                    call->callee.get()))
-                checkBorrowedOwningCollectionCapability(*fma);
+        checkBorrowedOwningCollectionCapability(*call);
         // §28.11 "Storing a borrow" (v0.180, #1539): a borrow of a
         // scope-bound owned local stored (via Add/Insert/…) into a
         // BORROWING collection that provably outlives that scope is
@@ -25816,6 +25814,21 @@ bool MethodOwnership::exprIsReceiverOwnedFieldBorrow(const ast::Expr& e) const {
         if (auto* tid = dynamic_cast<const ast::IdentifierExpr*>(ma->target.get()))
             if (tid->name == "this") return true;  // this.f
     return false;
+}
+
+// §28.6 (#8503, #11061). See the header for the full contract.
+bool MethodOwnership::exprIsFieldDisposableHere(const ast::Expr& e) const {
+    auto* field = dynamic_cast<sema::FieldSymbol*>(ctx_.exprSymbol(e));
+    if (!field || !field->parent || !enclosingType_) return false;
+    const auto has = [&](std::string_view modifier) {
+        return std::find(field->modifiers.begin(), field->modifiers.end(),
+                         modifier) != field->modifiers.end();
+    };
+    if (!has("owned") || has("static")) return false;
+    if (field->parent->decl == enclosingType_) return true;
+    const sema::TypeSymbol* here = typeSymbolOf(enclosingType_, ctx_);
+    return sema::isNestedWithin(here, field->parent) ||
+           sema::isNestedWithin(field->parent, here);
 }
 
 // §28.6 / §5.11 (#1493). See the header for the full contract. Statement

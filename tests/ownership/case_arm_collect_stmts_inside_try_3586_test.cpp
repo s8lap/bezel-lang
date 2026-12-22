@@ -184,7 +184,7 @@ const ast::TryStmt* findFirstTry(const ast::Stmt& s) {
 // result is the same whether we run it once or many times. // per §28.8.1
 MethodOwnership driveOwnershipPrePass(bezel::sema::SemaContext& ctx,
                                       const std::vector<std::unique_ptr<ast::Stmt>>& body) {
-    MethodOwnership mo(ctx);
+    MethodOwnership mo(ctx, /*enclosingType=*/nullptr);
     mo.run(body);
     return mo;
 }

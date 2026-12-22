@@ -23,6 +23,7 @@
 #include "sema/FrozenArrayElement.hpp"  // §4.19 FrozenArray<T> element restriction — #9238
 #include "sema/IfaceBound.hpp"  // fix #10112: the §14.2 bound a call's member was read at
                                    // vocabulary predicate (fix #7333)
+#include "sema/NestedTypeWalk.hpp"  // isNestedWithin (§11.6)
 #include "sema/OpenTypeBound.hpp"  // fix-forward #10112: the OPEN-bound §14.2 conformance walk
 #include "sema/LinqStdlibOverloads.hpp"  // fix #3726: shared stdlib §5 overload table (name + arity + where)
 #include "sema/Sendability.hpp"  // isSendableType — §30.14 sendability computation (shared with Resolver)
@@ -47189,20 +47190,6 @@ void ExprTC::checkEventVisibilityFence(EventSymbol* es, std::string_view op,
 // the same name exists on the declaring type (isMemberAccessible), the error is
 // suppressed — overload resolution picks among the visible candidates only
 // (collectHierarchyOverloads filters by visibility, §13.1, #8303).
-// §11.6 (#954): is `inner` a nested type of `outer` — directly, or transitively
-// through a deeper nesting chain? A nested type is recorded as a
-// NestedTypeSymbol in its enclosing type's member list (no back-pointer), so
-// the relationship is found by walking the enclosing type's members.
-static bool isNestedWithin(const TypeSymbol* inner, const TypeSymbol* outer) {
-    if (!inner || !outer) return false;
-    for (const Symbol* m : outer->members) {
-        if (auto* nts = dynamic_cast<const NestedTypeSymbol*>(m)) {
-            if (nts->type == inner) return true;
-            if (nts->type && isNestedWithin(inner, nts->type)) return true;
-        }
-    }
-    return false;
-}
 
 // §11.6 / §13.1 (#6727): shared by checkMemberVisibility and the property
 // setter-visibility paths in ExprTypecheck.cpp so the two cannot drift.

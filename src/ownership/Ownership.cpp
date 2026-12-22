@@ -14817,11 +14817,8 @@ bool MethodOwnership::disposeReceiverIsBorrowingCollectionElement(
 //   What it DOES reject are the borrow forms that are UNAMBIGUOUS by symbol
 //   resolution — a shape that can never be an owned disposable the caller owns:
 //     - `this` (§28.6: an object may not dispose itself);
-//     - a non-`owned` field read, or an `owned` field read NOT through `this`
-//       (§28.6: the field's actual owner disposes it; `this.<owned>` is the
-//       admitted §28.7 dispose-then-assign legacy — narrowed to `this` to
-//       match checkBorrowedOwningCollectionCapability's field branch and the
-//       #1230 destructor check);
+//     - a non-`owned` field read, or an `owned` field read outside the code
+//       of its declaring type (exprIsFieldDisposableHere);
 //     - a non-`owned` parameter (§28.6: a borrowed parameter — the caller
 //       retains ownership);
 //     - a catch-arm binding (§31.1: the runtime owns the in-flight exception);
@@ -14852,6 +14849,8 @@ void MethodOwnership::checkDisposeReceiverOwnership(const ast::Expr& recv,
         if (rt->kind == sema::TypeRef::Kind::Named &&
             isOwningCollectionNameHead(rt->headName()))
             return;
+
+    if (exprIsFieldDisposableHere(recv)) return;
 
     // §28.6 / §28.11 (v0.213, axiom A8 retired, #2081): an element borrow read
     // from a borrowing-family collection — a bare indexer-get, a default-
@@ -14903,22 +14902,22 @@ void MethodOwnership::checkDisposeReceiverOwnership(const ast::Expr& recv,
         return;
     }
 
-    // A field read (`obj.f`, or a bare `f` implicit-`this`), resolving to a
-    // FieldSymbol. `this.<owned field>` is the admitted §28.7 dispose-then-
-    // assign / #1230 destructor idiom; every other field read is a borrow the
-    // caller does not own. A property/indexer getter is NOT a FieldSymbol — it
-    // is read by the getter arm below.
+    // A field read (`obj.f`, `obj?.f` (§7.5: the same access, #8503), or a
+    // bare `f` implicit-`this`), resolving to a FieldSymbol. The one field
+    // read that is not a borrow (exprIsFieldDisposableHere) returned above. A
+    // property/indexer getter is NOT a FieldSymbol — it is read by the getter
+    // arm below.
     if (dynamic_cast<const ast::IdentifierExpr*>(&recv) ||
-        dynamic_cast<const ast::MemberAccessExpr*>(&recv)) {
+        dynamic_cast<const ast::MemberAccessExpr*>(&recv) ||
+        dynamic_cast<const ast::NullCondMemberExpr*>(&recv)) {
         if (dynamic_cast<sema::FieldSymbol*>(ctx_.exprSymbol(recv))) {
-            if (exprIsReceiverOwnedFieldBorrow(recv)) return;  // `this.<owned>`
             report(
                 Severity::Error, loc,
                 "cannot call `Dispose()` through a field read (§28.6 \"Who "
                 "may call Dispose()\") — a non-`owned` field is always a "
-                "borrow, and an `owned` field is disposable only through "
-                "`this` (code of its declaring type); the field's actual "
-                "owner disposes it");
+                "borrow, and an `owned` instance field is disposable only by "
+                "code of the type that declares it; the field's actual owner "
+                "disposes it");
             return;
         }
         // A GETTER's result — a property read (`obj.P`, or the bare `P`
@@ -20311,7 +20310,7 @@ void MethodOwnership::checkOneLambdaTaskFamilyBorrowReturn(
     // enclosing-method local of the same name — the lambda's own parameters
     // resolve through ctx_.exprSymbol to their ParameterSymbols (a plain,
     // non-`owned` param is a borrow) regardless of the enclosing dataflow.
-    MethodOwnership sub(ctx_);
+    MethodOwnership sub(ctx_, enclosingType_);
     auto classifyReturn = [&](const ast::Expr& re) {
         // `move field` is the field-TRANSFER form (an owned producer), never a
         // borrow — skip it. A bare param / field / index read IS a borrow.
@@ -20429,7 +20428,7 @@ void MethodOwnership::checkOneLambdaOwnedReturnDirectBorrow(
     // here). // per stdlib §4.12, §4.13, #3419, #3993, #4004, #4007
     if (common::isNonOwningIterFormatEnumerableHead(effRet->headName()))
         return;
-    MethodOwnership sub(ctx_);
+    MethodOwnership sub(ctx_, enclosingType_);
     auto classifyReturn = [&](const ast::Expr& re) {
         // fix #8160 (stdlib §6.10, v0.355; #5657): the `owned` FUNCTION-TYPE
         // slot is an owning position §6.10 names ("a function-type slot"): the
@@ -21198,10 +21197,10 @@ bool MethodOwnership::exprIsStaticMemberRead(const ast::Expr& e) const {
 // operations are unavailable, because the borrower is not the container's owner
 // and must not dispose it (a double-free of the owner's container) nor change
 // which elements the owner will dispose. The current scope's OWNED owning
-// collections keep their full API — a `this`-field (the owner managing its own
-// field, §28.7), or a local / parameter currently in the Owned state. // per §28.6
+// collections keep their full API — an `owned` field in its declaring type's
+// code, or a local / parameter currently in the Owned state. // per §28.6
 void MethodOwnership::checkBorrowedOwningCollectionCapability(
-    const ast::MemberAccessExpr& callee) {
+    const ast::CallExpr& call) {
     // The one MEMORY-unsafe operation on a borrowed owning collection is
     // `Dispose`: it frees the container and cascades to its elements, which the
     // actual owner ALSO frees at scope/destructor end — a double-free. The
@@ -21213,8 +21212,15 @@ void MethodOwnership::checkBorrowedOwningCollectionCapability(
     // pattern where `a` is a borrowed `OwningArray<T>` parameter, §28.8). So only
     // `Dispose` is restricted here; the rest follow normal borrowed-collection
     // semantics. // per §28.6
-    if (callee.member != "Dispose") return;
-    const ast::Expr* recv = callee.target.get();
+    const ast::Expr* recv = nullptr;
+    auto* nullCond = dynamic_cast<const ast::NullCondMemberExpr*>(
+        call.callee.get());  // `x?.Dispose()` (#8503)
+    if (nullCond && nullCond->member == "Dispose")
+        recv = nullCond->target.get();
+    else if (auto* ma =
+                 dynamic_cast<const ast::MemberAccessExpr*>(call.callee.get());
+             ma && ma->member == "Dispose")
+        recv = ma->target.get();
     if (!recv) return;
     // The receiver must statically be an owning-collection type (OwningArray, …);
     // the same operations on a plain Array<T>/List<T> or a borrowed plain class
@@ -21227,26 +21233,25 @@ void MethodOwnership::checkBorrowedOwningCollectionCapability(
     // Owned by the current scope → full API.
     sema::Symbol* rsym = ctx_.exprSymbol(*recv);
     if (dynamic_cast<sema::FieldSymbol*>(rsym)) {
-        // A field accessed through the CURRENT object — bare `_items` (implicit
-        // `this`) or `this._items` — is the owner's own field (§28.7). A field
-        // of ANOTHER object (`obj._items`) is an external borrow → reject.
-        if (dynamic_cast<const ast::IdentifierExpr*>(recv)) return;
-        if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(recv))
-            if (auto* tid =
-                    dynamic_cast<const ast::IdentifierExpr*>(ma->target.get()))
-                if (tid->name == "this") return;
+        // §28.6 admits the declaring type's code, whichever object it reads
+        // the field from; for everyone else the field is a borrow → reject.
+        if (exprIsFieldDisposableHere(*recv)) return;
     } else if (rsym) {
-        // An owned LOCAL (`using var` / `var a := new OwningArray()`) or an
-        // `owned` PARAMETER is in the Owned state in `states_`; a borrowed
-        // local/param (e.g. `var items := h.GetItems()`) is Borrowed → reject.
+        // A borrowed local/param (e.g. `var items := h.GetItems()`) is in the
+        // Borrowed state in `states_` → reject. An owned one is not, and stays
+        // so after its disposal (§28.2: a second call does nothing) or while it
+        // holds `null`.
         auto it = states_.find(rsym);
-        if (it != states_.end() && it->second.state == OwnershipState::Owned)
+        if (it != states_.end() && it->second.state != OwnershipState::Borrowed)
             return;
     }
+    // An unbound owned temporary or a `move` result (§28.6's receiver list).
+    // The `.` spelling stays refused: its lowering leaks the temporary.
+    if (nullCond && producerState(*recv) == OwnershipState::Owned) return;
     // else: a call result (`h.GetItems().Drain()`) or other expression — a
     // borrow with no owner in this scope → reject.
     report(
-        Severity::Error, callee.span.begin,
+        Severity::Error, call.callee->span.begin,
         "cannot call `Dispose` on a borrowed owning collection — its owner "
         "disposes the container and its elements; disposing it here would "
         "double-free. The owner (a `using var`, an owned local, or the object "
@@ -21978,7 +21983,7 @@ void MethodOwnership::checkOneLambdaAsyncPatternABorrowedIdentifierReturn(
                          dynamic_cast<const ast::LocalConstDecl*>(ls->decl))
                 init = lc->value.get();
             if (!init) return;  // no initializer reachable — conservative
-            MethodOwnership sub(ctx_);
+            MethodOwnership sub(ctx_, enclosingType_);
             if (sub.producerState(*init) == OwnershipState::Borrowed)
                 reportAsyncPatternABorrowedIdentifierReturn(re);
             return;
@@ -22503,6 +22508,15 @@ void MethodOwnership::withdrawGetterSymbolAutoDrops() {
             ls->autoDropAtScopeEnd = false;
 }
 
+sema::TypeSymbol* typeSymbolOf(const ast::TypeDecl* td,
+                               sema::SemaContext& ctx) {
+    if (!td) return nullptr;
+    for (const auto& s : ctx.symbols())
+        if (s->decl == td)
+            if (auto* ts = dynamic_cast<sema::TypeSymbol*>(s.get())) return ts;
+    return nullptr;
+}
+
 namespace {
 
 // Top-level walker — visits every method/ctor body in the source.
@@ -22864,7 +22878,7 @@ static void runOwnedSetterBody(const ast::PropertyDecl& pd,
     bool isStatic = false;
     for (std::string_view mod : pd.modifiers)
         if (mod == "static") isStatic = true;
-    MethodOwnership mo(ctx);
+    MethodOwnership mo(ctx, enclosingType);
     mo.setOwnedAccessorValue(valueSym);
     mo.run(acc.stmts, &params, /*isAsync=*/false, /*isDestructor=*/false,
            /*returnType=*/nullptr, /*returnOwned=*/false, isStatic,
@@ -22936,7 +22950,7 @@ static void runPlainSetterBody(const ast::PropertyDecl& pd,
     bool isStatic = false;
     for (std::string_view mod : pd.modifiers)
         if (mod == "static") isStatic = true;
-    MethodOwnership mo(ctx);
+    MethodOwnership mo(ctx, enclosingType);
     mo.run(acc.stmts, &params, /*isAsync=*/false, /*isDestructor=*/false,
            /*returnType=*/nullptr, /*returnOwned=*/false, isStatic,
            /*genericCtx=*/nullptr,
@@ -23031,7 +23045,7 @@ static void runGetterBody(const ast::PropertyDecl& pd,
         return;
     }
     const std::size_t diagMark = ctx.diagnostics().diagnostics().size();
-    MethodOwnership mo(ctx);
+    MethodOwnership mo(ctx, enclosingType);
     mo.setGetterScopeOnly();
     mo.run(acc.stmts, &params, /*isAsync=*/false, /*isDestructor=*/false,
            /*returnType=*/nullptr, /*returnOwned=*/false, isStatic,
@@ -23067,17 +23081,6 @@ static void runGetterBody(const ast::PropertyDecl& pd,
 // (below) can run the same no-ctor screen checkTopDecl runs for a top-level
 // type — defined after checkOwnedFieldDA, further down this file.
 void checkNoCtorScreenForType(const ast::TypeDecl& td, sema::SemaContext& ctx);
-
-// fix #6630 / #6634 (§28.3 sink rule, §9.4, v0.340): the TypeSymbol sema
-// registered for `td` (null for no enclosing type — an extension body).
-static sema::TypeSymbol* receiverTypeSymbolOf(const ast::TypeDecl* td,
-                                              sema::SemaContext& ctx) {
-    if (!td) return nullptr;
-    for (const auto& s : ctx.symbols())
-        if (s->decl == td)
-            if (auto* ts = dynamic_cast<sema::TypeSymbol*>(s.get())) return ts;
-    return nullptr;
-}
 
 // fix #9293 (§9.4, §26.7, §27.6, §28.14, v0.361): the EXTENDED type of an
 // extension block — the receiver type of the block's member bodies. §26.7:
@@ -23214,7 +23217,7 @@ static void checkMemberFlow(const ast::Member& m, sema::SemaContext& ctx,
         // type of an INSTANCE method, for the receiver-capture sink leg.
         sema::TypeSymbol* receiverType =
             methodIsStatic(*md) ? nullptr
-                                : receiverTypeSymbolOf(enclosingType, ctx);
+                                : typeSymbolOf(enclosingType, ctx);
         // fix #9293 (§9.4, §26.7, §27.6, §28.14, v0.361): the §28.14
         // caller-side admission judges the RECEIVER capture, and it reads the
         // receiver's KIND — for an EXTENSION member the receiver is the
@@ -23245,7 +23248,7 @@ static void checkMemberFlow(const ast::Member& m, sema::SemaContext& ctx,
             mo.setReceiverCaptureScope(enclosingExtension);
         };
         if (md->bodyKind == ast::MethodBodyKind::Block) {
-            MethodOwnership mo(ctx);
+            MethodOwnership mo(ctx, enclosingType);
             describeReceiver(mo);
             // fix #9053 (§28.3 K3.1, §28.11, §14.2, §14.4, v0.359): the
             // body's generic scope, for the owning-collection element-category
@@ -23287,7 +23290,7 @@ static void checkMemberFlow(const ast::Member& m, sema::SemaContext& ctx,
             // correctly, then apply only these checks (not the full
             // handleReturn, which would introduce unrelated new diagnostics
             // on expression bodies). // per §28.3, §5.11
-            MethodOwnership mo(ctx);
+            MethodOwnership mo(ctx, enclosingType);
             describeReceiver(mo);
             mo.runExprBodyOwningReturnCheck(
                 *md->exprBody, paramSymsOf(m, ctx),
@@ -23300,7 +23303,7 @@ static void checkMemberFlow(const ast::Member& m, sema::SemaContext& ctx,
         // retired v0.60 treated-owned-with-a-warning heuristic.
         checkStaticMethodReturnDeclaration(*md, enclosingType, ctx);
     } else if (auto* cd = dynamic_cast<const ast::ConstructorDecl*>(&m)) {
-        MethodOwnership mo(ctx);
+        MethodOwnership mo(ctx, enclosingType);
         // fix #3751: arm the `this(...)` / `base(...)` chain-target resolution
         // (see MethodOwnership::resolveChainCtorParams). Without it the chain
         // call's arguments were classified against NO formal list, so an
@@ -23319,12 +23322,12 @@ static void checkMemberFlow(const ast::Member& m, sema::SemaContext& ctx,
         // fix #6630 (§28.3 sink rule, v0.340): a constructor body has a
         // receiver too (a static constructor does not).
         if (!cd->isStatic) {
-            mo.setReceiverType(receiverTypeSymbolOf(enclosingType, ctx));
+            mo.setReceiverType(typeSymbolOf(enclosingType, ctx));
             mo.setReceiverMemberName("constructor");
         }
         mo.run(cd->body, paramSymsOf(m, ctx));
     } else if (auto* dd = dynamic_cast<const ast::DestructorDecl*>(&m)) {
-        MethodOwnership mo(ctx);
+        MethodOwnership mo(ctx, enclosingType);
         // fix #9053 (§28.3 K3.1, §28.11, §14.2, v0.359): the body's generic
         // scope, for the owning-collection element-category question. A
         // destructor declares no parameters (A.4), so only the ENCLOSING
@@ -23379,7 +23382,7 @@ static void checkMemberFlow(const ast::Member& m, sema::SemaContext& ctx,
         const bool isGenericOpBody =
             enclosingType && !enclosingType->genericParams.empty();
         if (od->bodyKind == ast::MethodBodyKind::Block) {
-            MethodOwnership mo(ctx);
+            MethodOwnership mo(ctx, enclosingType);
             // fix #9053 (§28.3 K3.1, §28.11, §14.2, v0.359): the body's
             // generic scope, for the owning-collection element-category
             // question. An operator declares no type parameters of its own
@@ -23404,7 +23407,7 @@ static void checkMemberFlow(const ast::Member& m, sema::SemaContext& ctx,
             // checkLambdaBodyEscapesExpr are called from inside it), so the
             // two calls this arm used to make standalone are now redundant
             // with (and would double-report alongside) the full check.
-            MethodOwnership mo(ctx);
+            MethodOwnership mo(ctx, enclosingType);
             mo.runExprBodyOwningReturnCheck(
                 *od->exprBody, paramSymsOf(m, ctx), od->returnType.get(),
                 od->returnOwned, /*isAsync=*/false, /*isStatic=*/true,
@@ -23419,7 +23422,7 @@ static void checkMemberFlow(const ast::Member& m, sema::SemaContext& ctx,
         // handleAssignment). Route the initializer through the same §28.6 check
         // the constructor-body path applies. A NARROW check only. // per §28.6
         if (fd->initializer) {
-            MethodOwnership mo(ctx);
+            MethodOwnership mo(ctx, enclosingType);
             // §9.7 / §9.1 (#1251): the declaring type's kind scopes the §9.7
             // borrow-bearing-storage leg to a CLASS instance field (a record's
             // own component is not one).
@@ -23476,7 +23479,7 @@ static void checkMemberFlow(const ast::Member& m, sema::SemaContext& ctx,
             // expression in a primary-constructor parameter's default value.
             // // per §28.3 K8
             {
-                MethodOwnership mo(ctx);
+                MethodOwnership mo(ctx, nt->decl.get());
                 for (const ast::Param& p : nt->decl->positionalFields)
                     if (p.defaultValue) {
                         mo.markCaseExprOwnedScrutineeInExpr(*p.defaultValue);
@@ -23500,7 +23503,7 @@ static void checkMemberFlow(const ast::Member& m, sema::SemaContext& ctx,
         // fresh-owned producer rejection as an explicit non-`owned` field
         // initializer, before the getter-body checks below. // per §23.1, §28.6
         if (pd->autoInitializer) {
-            MethodOwnership mo(ctx);
+            MethodOwnership mo(ctx, enclosingType);
             mo.checkAutoPropertyInitializer(*pd);
             // fix #8031 (§28.3 K8, v0.353): the auto-property initializer is a
             // DECLARATION-SITE expression — not part of any method body — so
@@ -23519,7 +23522,7 @@ static void checkMemberFlow(const ast::Member& m, sema::SemaContext& ctx,
         // property (`property X: T => E`) and each block-form `get` accessor
         // (`get => E` / `get => do … end`) are covered. // per §28.6
         if (pd->bodyKind == ast::PropertyBodyKind::Expression && pd->exprBody) {
-            MethodOwnership mo(ctx);
+            MethodOwnership mo(ctx, enclosingType);
             mo.checkGetterFreshOwnedReturn(*pd->exprBody);
             // §28.3 SB01-B (v0.190, #1926): a lambda embedded in a
             // property/indexer getter body (`property X: T => … (t) => t …`)
@@ -23555,14 +23558,14 @@ static void checkMemberFlow(const ast::Member& m, sema::SemaContext& ctx,
             // indexer's `=> E` body is a getter body whose index parameters
             // are its own formals; a plain function-typed one is call-bounded
             // there exactly as a method's is. See `checkAccessorCallBounded`.
-            MethodOwnership cbMo(ctx);
+            MethodOwnership cbMo(ctx, enclosingType);
             cbMo.checkAccessorCallBounded(paramSymsOf(m, ctx), nullptr,
                                           pd->exprBody.get(),
                                           /*exprIsReturn=*/true,
                                           pd->type.get());
         } else if (pd->bodyKind == ast::PropertyBodyKind::Block) {
             for (const auto& acc : pd->accessors) {
-                MethodOwnership mo(ctx);
+                MethodOwnership mo(ctx, enclosingType);
                 // §28.3 SB01-B (v0.190, #1926): the lambda borrow-return
                 // pre-pass applies to ANY accessor body — get OR set — because a
                 // lambda's SB01-B obligation is independent of the accessor
@@ -23688,7 +23691,7 @@ static void checkMemberFlow(const ast::Member& m, sema::SemaContext& ctx,
                 // // per §28.3
                 if (acc.bodyKind == ast::PropertyAccessorBodyKind::Block &&
                     !acc.isSet) {
-                    MethodOwnership setErasingMo(ctx);
+                    MethodOwnership setErasingMo(ctx, enclosingType);
                     // fix #9067 (§28.3 *Provenance* clause 3, v0.359): with
                     // the indexer's own formals, as the `=>` accessor bodies
                     // get them (#9063).
@@ -23716,7 +23719,7 @@ static void checkMemberFlow(const ast::Member& m, sema::SemaContext& ctx,
                     const bool isBlock =
                         acc.bodyKind == ast::PropertyAccessorBodyKind::Block;
                     if (isExpr || isBlock) {
-                        MethodOwnership cbMo(ctx);
+                        MethodOwnership cbMo(ctx, enclosingType);
                         cbMo.checkAccessorCallBounded(
                             paramSymsOf(m, ctx), isBlock ? &acc.stmts : nullptr,
                             isExpr ? acc.exprBody.get() : nullptr,
@@ -23777,7 +23780,7 @@ void checkMember(const ast::Member& m, sema::SemaContext& ctx,
                  const ast::TypeDecl* enclosingType,
                  const ast::ExtensionDecl* enclosingExtension) {
     checkMemberFlow(m, ctx, enclosingType, enclosingExtension);
-    MethodOwnership mo(ctx);
+    MethodOwnership mo(ctx, enclosingType);
     mo.scanMemberForFieldReadArgs(m);
     // fix #8963 (§28.3 closure bullet, *Provenance* clause 3 / *Set-erasing
     // positions*, v0.359): the §28.3 *Set-erasing positions* rule reached a
@@ -24249,7 +24252,7 @@ void checkTopDecl(const ast::TopDecl& d, sema::SemaContext& ctx) {
         // construct's owned scrutinee temporary LEAKED (MEASURED: 224 bytes in
         // 3 allocations). Mark the K8 boundary for it. // per §28.3 K8
         {
-            MethodOwnership mo(ctx);
+            MethodOwnership mo(ctx, td);
             for (const ast::Param& p : td->positionalFields)
                 if (p.defaultValue) {
                     mo.markCaseExprOwnedScrutineeInExpr(*p.defaultValue);
@@ -24743,14 +24746,14 @@ bool checkOwnership(const ast::SourceFile& src, sema::SemaContext& ctx) {
         (o.scopedAdmission ? admissionObligations : sinkObligations)
             .push_back(std::move(o));
     if (!sinkObligations.empty() && !sites.empty()) {
-        MethodOwnership mo(ctx);
+        MethodOwnership mo(ctx, nullptr);
         mo.checkGenericReceiverCaptureInstantiations(sinkObligations, sites);
     }
     // fix-forward 2's cross-module leg: an imported record whose module
     // shipped the requirement is judged at this compilation's sites even
     // when no local closure is obligated.
     if (!admissionObligations.empty() || !scopedreq::all().empty()) {
-        MethodOwnership mo(ctx);
+        MethodOwnership mo(ctx, nullptr);
         std::vector<MethodOwnership::ExtensionHeadSpan> extensionHeads;
         for (const auto& d : src.topDecls) {
             auto* ext = dynamic_cast<const ast::ExtensionDecl*>(d.get());

@@ -10926,6 +10926,37 @@ static std::vector<int> bindCallArgsToParams(
         const std::vector<ast::Param>& params,
         const std::vector<ast::CallArgument>& args);
 
+// §28.6 (#11061): the object expression of an explicit `obj.f.Dispose()` /
+// `obj.f?.Dispose()` when evaluating `obj` runs code (a call, a getter, an
+// indexer), else null. The disposal reads `f` and then clears its slot, so it
+// lowers `obj` more than once; the caller pins the first value.
+static const ast::Expr* disposedFieldObject(const sema::SemaContext& ctx,
+                                            const ast::CallExpr& call) {
+    const ast::Expr* field = nullptr;
+    if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(call.callee.get());
+        ma && ma->member == "Dispose")
+        field = ma->target.get();
+    else if (auto* nc = dynamic_cast<const ast::NullCondMemberExpr*>(
+                 call.callee.get());
+             nc && nc->member == "Dispose")
+        field = nc->target.get();
+    auto fieldRead = [&](const ast::Expr* e) -> const ast::MemberAccessExpr* {
+        while (auto* bang = dynamic_cast<const ast::PostfixBangExpr*>(e))
+            e = bang->operand.get();
+        auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(e);
+        return ma && dynamic_cast<const sema::FieldSymbol*>(ctx.exprSymbol(*ma))
+                   ? ma : nullptr;
+    };
+    const ast::MemberAccessExpr* read = fieldRead(field);
+    if (!read) return nullptr;
+    const ast::Expr* object = read->target.get();
+    const ast::Expr* root = object;
+    while (auto* outer = fieldRead(root)) root = outer->target.get();
+    while (auto* bang = dynamic_cast<const ast::PostfixBangExpr*>(root))
+        root = bang->operand.get();
+    return dynamic_cast<const ast::IdentifierExpr*>(root) ? nullptr : object;
+}
+
 llvm::Value* Emitter::lowerCall(const ast::CallExpr& call) {
     const IrFootprint before = irFootprint();
     // fix #5009: scoped call-site location for emitInlineGenericMethod's
@@ -10974,7 +11005,10 @@ llvm::Value* Emitter::lowerCall(const ast::CallExpr& call) {
         // arguments took (the COMPARED positions), given back after the call.
         const std::size_t keepMark = objFnScanKeepTakes_.size();
         ++objFnCallDepth_;
+        const ast::Expr* pinned = disposedFieldObject(ctx_, call);
+        if (pinned) pinExprValue(pinned, lowerExpr(*pinned));
         v = lowerCallDispatch(call);
+        if (pinned) exprValueOverride_.erase(pinned);
         --objFnCallDepth_;
         objFnScanKeepCall_ = outerKeepCall;
         emitObjFnScanKeepEnd(call, scanKept, scanSeen);
@@ -35181,8 +35215,13 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
                             ast::TypeDeclKind::Interface));
         }
         if (recvIsClassOrIface) {
+            const ast::Expr* pinned = disposedFieldObject(ctx_, call);
+            if (pinned) pinExprValue(pinned, lowerExpr(*pinned));
             llvm::Value* recvD = lowerExpr(*nm.target);
-            if (!recvD || !recvD->getType()->isPointerTy()) return nullptr;
+            if (!recvD || !recvD->getType()->isPointerTy()) {
+                if (pinned) exprValueOverride_.erase(pinned);
+                return nullptr;
+            }
             // The `?.` null-guard is the dispose's own non-null guard: a null
             // receiver simply skips (no-op), matching the §7.5 short-circuit.
             auto* doBB = llvm::BasicBlock::Create(llvm_, "ncdisp.do", currentFn_);
@@ -35236,6 +35275,7 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
             // `recv && recv->getType()->isPointerTy()` guard is trivially
             // satisfied and it always emits + returns true for this shape.
             emitExplicitDisposeChain(*nm.target, recvD);
+            if (pinned) exprValueOverride_.erase(pinned);
             builder_.CreateBr(endBB);
             builder_.SetInsertPoint(endBB);
         }
