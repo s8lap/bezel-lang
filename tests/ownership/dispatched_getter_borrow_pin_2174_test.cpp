@@ -21,8 +21,10 @@
 //   2. The receiver's static type is an interface head (declaration
 //      kind == Interface), OR the parent is a class with a virtual/override
 //      member (inherited-virtual);
-//   3. Builtin properties (no PropertyDecl, no parent — registered
-//      through a different pathway) keep adoption.
+//   3. Built-in properties (no PropertyDecl, no parent) are not this
+//      branch's: `sema::readsBuiltinProperty` recognizes them, and since
+//      #7146 they are pinned as borrows too (but for the Dictionary views,
+//      whose reads build a copy, #9295).
 //
 // Each pin test drives runAotChecked: without the fix the double-free makes
 // r.ran false; with it the run is clean and the live-counter is 0 (disposed

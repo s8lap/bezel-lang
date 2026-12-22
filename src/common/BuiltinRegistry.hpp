@@ -1570,8 +1570,11 @@ struct BuiltinPropertyDecl {
     // a PROPERTY, so the call has no candidate; §7.5: the `?.` spelling
     // performs the SAME access the `.` spelling does, so the two spellings of
     // ONE member may not disagree — the rule #8582 and #8583 record).
-    // True for every row but the ONE whose CALL spelling the house already
-    // refuses with its OWN message:
+    // True for every row but:
+    //
+    //  * `Current` of the two enumerator interfaces (stdlib §4.12) — its type
+    //    is the element type, so over closures `e.Current()` reads the
+    //    property and calls the value (§27.7).
     //
     //  * `StringBuilder.Capacity` (stdlib §3.1) — #7661's arm refuses the
     //    call with "declared (stdlib §3.1) but is not yet implemented by this
@@ -1622,6 +1625,12 @@ struct BuiltinPropertyDecl {
     // `Position` and §2.15's five `JsonOptions` components — the latter are
     // positional record components, so §9.4 makes them read-only too.
     bool isReadonly = true;
+    // Codegen builds a NEW object on every read of this property, where the
+    // stdlib lends the receiver's own (#9295: the four Dictionary views, which
+    // §4.8 / §4.9 say the collection owns). The read is a borrow all the same;
+    // only the `using var` rule asks, because a pin over the copy would
+    // release nothing and leak it. Goes away with #9295.
+    bool readBuildsCopy = false;
 };
 
 // The declared PROPERTY `member` of the built-in head `head`, or nullptr when

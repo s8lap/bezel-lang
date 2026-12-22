@@ -21,6 +21,7 @@
 #include "ownership/OwnershipState.hpp"
 #include "ownership/StmtWalker.hpp"  // fix #3565: forEachNestedStmt — the
                                      // single statement grammar (#3656)
+#include "sema/BuiltinPropertyRead.hpp"  // readsBuiltinProperty (#7146)
 #include "sema/ConstFold.hpp"   // §15.3 (#1549): fold a constant `move arr[i]` index
 #include "sema/ScopedReceiverRequirement.hpp"  // fix #9293 fix-forward 2
 #include "sema/EnumValues.hpp"  // enumHasZeroConstant — §7.9 / §17.11 enum row (#3072)
@@ -9133,39 +9134,20 @@ bool MethodOwnership::localDropOnOverwriteCovered(const sema::Symbol* sym) {
 //     caller an owned frame, a borrow-source body lends;
 //   * a read with no resolved body lends when it is interface- or
 //     virtual-dispatched (#2174's signature-level guarantee for any
-//     user-declared getter) and does NOT for a BUILTIN property (not a
-//     user-declared getter, so §28.6's A4 guarantee does not bind it) — the
-//     pre-#2174 adoption for that face, unchanged.
+//     user-declared getter);
+//   * a property the standard library declares always lends (#7146).
 //
 // Extracted from `usingVarInitIsRecognizedBorrow`'s PropertySymbol branch
 // (whose logic is carried over verbatim) so the two rules read ONE fact. //
 // per §28.6, §28.3, §28.10, #2137, #2174
 bool MethodOwnership::propertyReadIsRecognizedBorrow(
         const ast::Expr& read) const {
-    // fix #10013 (§31.4 / §28.3 / §28.6 / §28.10, v0.363): the §31.4
-    // BUILT-IN exception surface's CHAIN properties — `CauseChain` and
-    // `SupersededChain` — are `readonly` PROPERTIES of the built-in
-    // `Exception`, and §28.3's producers table makes a property read a BORROW
-    // ("Property access `obj.P` (instance getter) | Borrowed (source: `obj`)").
-    //
-    // They carry NO PropertySymbol — sema types the §31.4 surface members and
-    // stops (`ExprTC::excCauseChainTypeRef`, #2971) — so the USER-getter arm
-    // below never sees them, and BOTH rules that read this predicate read the
-    // WRONG verdict (false) for them:
-    //   * §28.6's dispose-receiver rule therefore ACCEPTED
-    //     `e.CauseChain.Dispose()` — and the disposal freed the exception's
-    //     OWN snapshot, which the terminal reclaim (`bz_exc_reclaim_causechain`)
-    //     then read freed (an ASan SEGV in `bz_string_release`; issue #10013);
-    //   * §28.10's `using var` borrow-pin therefore treated
-    //     `using var c := e.CauseChain;` as an ADOPTION, and codegen released
-    //     the same array at scope end — the SAME free, reached through the
-    //     second spelling (the issue's second comment).
-    //
-    // The read IS a borrow: the runtime readers (`bz_exc_causechain_borrow`,
-    // `bz_exc_superseded_borrow`) hand out the exception's OWN array with NO
-    // retain, so the scope that reads it owns nothing and the terminal
-    // reclaim is what frees it. // per §31.4, §28.3, §28.6, §28.10
-    if (excSurfaceChainPropertyReadIsBorrow(read)) return true;
+    // fix #7146 (§28.3 *Producers*, §28.6, §23.5, v0.366): a property the
+    // standard library declares lends, like every other. Two rules read this:
+    // §28.6 refuses `Dispose()` on the result (`tcs.Task.Dispose()`,
+    // `e.CauseChain.Dispose()` freed storage the source still releases), and
+    // §28.10 makes `using var` over it a borrow-pin, which releases nothing.
+    if (sema::readsBuiltinProperty(ctx_, read)) return true;
     auto* ps = dynamic_cast<sema::PropertySymbol*>(ctx_.exprSymbol(read));
     if (!ps) return false;
     // An indexer read is an IndexExpr, never a MemberAccessExpr — the
@@ -9173,8 +9155,8 @@ bool MethodOwnership::propertyReadIsRecognizedBorrow(
     if (ps->isIndexer) return false;
     if (auto* pd = dynamic_cast<const ast::PropertyDecl*>(ps->decl))
         return propertyGetterIsRecognizedBorrow(*pd);
-    // No resolved body (an interface-dispatched or virtual read, or a builtin
-    // property). The condition is narrow:
+    // No resolved body (an interface-dispatched or virtual read). The
+    // condition is narrow:
     //   1. the read is a `MemberAccessExpr` (the dispatch form);
     //   2. the PropertySymbol's `parent` is an INTERFACE (interface-dispatched)
     //      or a CLASS that contributes a virtual/override (the inherited
@@ -9183,10 +9165,8 @@ bool MethodOwnership::propertyReadIsRecognizedBorrow(
     //      the read is NOT a direct dispatch on a concrete class — the
     //      concrete class's getter would have resolved to its own
     //      PropertyDecl and taken the resolved branch above).
-    // Anything else with null decl (a builtin property like `tcs.Task`
-    // registered through some other pathway) keeps adoption, matching the
-    // pre-#2174 behavior for those shapes. // per §28.10, §28.3, §28.6,
-    // #2137, #2174
+    // Anything else with null decl keeps adoption, matching the pre-#2174
+    // behavior for those shapes. // per §28.10, §28.3, §28.6, #2137, #2174
     auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(&read);
     if (!ma || !ma->target || !ps->parent) return false;
     // Match either: (a) parent is an interface (declaration site) or (b) the
@@ -9398,7 +9378,7 @@ bool MethodOwnership::usingVarMeetArmsAreStorageReads(
         if (!core) return Arm::Other;
         if (dynamic_cast<sema::FieldSymbol*>(ctx_.exprSymbol(*core)))
             return Arm::Read;
-        if (propertyReadIsRecognizedBorrow(*core)) return Arm::Read;
+        if (usingVarPinsPropertyRead(*core)) return Arm::Read;
         return Arm::Other;
     };
     if (!dynamic_cast<const ast::ConditionalExpr*>(&init) &&
@@ -9562,6 +9542,13 @@ const ast::Expr* MethodOwnership::temporaryReceiverBorrowResult(
     return nullptr;
 }
 
+// §28.10 (#2137, #7146, v0.366): see the header.
+bool MethodOwnership::usingVarPinsPropertyRead(const ast::Expr& read) const {
+    const auto* row = sema::builtinPropertyRow(ctx_, read);
+    return !(row && row->readBuildsCopy) &&
+           propertyReadIsRecognizedBorrow(read);
+}
+
 // §28.10 "using var initialized from a borrow" (v0.180+, #2128). See the header
 // for the full contract: the borrow shapes a `using var` initializer can take —
 // beyond the bare-id / arm-meet / bind-atom / bare-T-call shapes handled inline
@@ -9591,15 +9578,14 @@ bool MethodOwnership::usingVarInitIsRecognizedBorrow(const ast::Expr& init) cons
         // borrow. Recognition stays POSITIVE and body-scanned all the same
         // (mirroring the call shape below): only a resolved PropertyDecl whose
         // getter provably returns receiver-/static-storage-sourced borrows
-        // pins. Builtin properties (`tcs.Task`, `Task.Result` — owned-producing
-        // surfaces with no PropertyDecl) keep adoption. Indexer
+        // pins, or a property the standard library declares (#7146). Indexer
         // PropertySymbols never arrive here (an indexer read is an IndexExpr,
         // recognized below). // per §28.10, §28.3, §28.6, #2137
         //
         // The recognition itself now lives in `propertyReadIsRecognizedBorrow`
         // — SHARED with §28.6's dispose-receiver rule, which reads the same
         // borrow-ness fact — so the two rules cannot drift apart.
-        if (propertyReadIsRecognizedBorrow(init)) return true;
+        if (usingVarPinsPropertyRead(init)) return true;
     }
     // fix #7688 (§28.10 / §17.8 / §7.5, v0.350): the `!` and `?.` spellings
     // of the field and property reads above. `h.G!` is "classified by its
@@ -9617,7 +9603,7 @@ bool MethodOwnership::usingVarInitIsRecognizedBorrow(const ast::Expr& init) cons
     if (const ast::Expr* core = usingVarStorageReadCore(init)) {
         if (dynamic_cast<sema::FieldSymbol*>(ctx_.exprSymbol(*core)))
             return true;
-        if (propertyReadIsRecognizedBorrow(*core)) return true;
+        if (usingVarPinsPropertyRead(*core)) return true;
     }
     // An INDEXER access — a bare `coll[i]` / `arr[i]` (single-element read, NOT
     // the range-slice `arr[r]`; see the carve-out below). The element-slot table

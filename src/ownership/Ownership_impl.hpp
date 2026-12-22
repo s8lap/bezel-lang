@@ -7281,8 +7281,8 @@ private:
     //     An auto-property WITH an initializer is NOT recognized (who owns an
     //     initializer-minted class value is its own open defect — #2168 —
     //     so its read keeps today's adoption).
-    // Abstract accessors (interface properties) and builtin properties have no
-    // scannable body and are not recognized (adoption, as before). // per
+    // Abstract accessors (interface properties) have no scannable body and are
+    // not recognized (adoption, as before). // per
     // §28.10, §28.3, §28.6, #2137
     bool propertyGetterIsRecognizedBorrow(const ast::PropertyDecl& pd) const;
     // §28.6 / §28.3 / §28.10 (v0.343): true when `read` is a PROPERTY (getter)
@@ -7302,35 +7302,18 @@ private:
     //     iterable-family) is body-scanned (#6404): a mint-source body hands
     //     the caller an owned frame, a borrow-source body lends;
     //   - a read with no resolved body lends when it is interface- or
-    //     virtual-dispatched (#2174's signature-level guarantee) and does NOT
-    //     for a BUILTIN property (not a user-declared getter, so §28.6's A4
-    //     guarantee does not bind it) — the pre-#2174 adoption for that
-    //     face, unchanged.
+    //     virtual-dispatched (#2174's signature-level guarantee);
+    //   - a property the standard library declares ALWAYS lends (#7146): the
+    //     producers table draws no line between the two, and stdlib §6.7 says
+    //     so for the one Task-family case ("Stored tasks are exposed as
+    //     properties ..., whose reads are borrows of the source's storage").
     bool propertyReadIsRecognizedBorrow(const ast::Expr& read) const;
-    // fix #10013 (§31.4 / §28.3 / §28.6 / §28.10, v0.363): true when `read`
-    // is a read of one of the §31.4 BUILT-IN exception surface's CHAIN
-    // properties — `CauseChain` / `SupersededChain` — on a built-in exception
-    // receiver (or a class deriving from one).
-    //
-    // §31.4 declares them as `readonly` PROPERTIES of the built-in
-    // `Exception` ("public readonly property CauseChain: Array<ExceptionInfo>;",
-    // and `SupersededChain`, #3261), and §28.3's producers table makes a
-    // property read a BORROW whose source is the receiver ("Property access
-    // `obj.P` (instance getter) | Borrowed (source: `obj`)"). The compiler
-    // honours that in the RUNTIME: the readers (`bz_exc_causechain_borrow`,
-    // `bz_exc_superseded_borrow`) hand out the exception's OWN array with NO
-    // retain, and the terminal reclaim (`bz_exc_reclaim_causechain`) is what
-    // frees it.
-    //
-    // The read carries NO PropertySymbol — sema types the §31.4 surface
-    // members and stops (`ExprTC::excCauseChainTypeRef`, #2971) — so the
-    // USER-getter arm of `propertyReadIsRecognizedBorrow` never sees them,
-    // and §28.6's dispose-receiver rule and §28.10's `using var` borrow-pin
-    // both read the WRONG verdict (false) for them: the `Dispose()` was
-    // accepted (and freed the exception's OWN snapshot — an ASan SEGV in
-    // `bz_exc_reclaim_causechain`), and the `using var` adoption released
-    // the same array at scope end. // per §31.4, §28.3, §28.6, §28.10
-    bool excSurfaceChainPropertyReadIsBorrow(const ast::Expr& read) const;
+    // §28.10 (#2137, #7146, v0.366): true when a `using var` over the property
+    // read `read` is a borrow-pin, which releases nothing. Every recognized
+    // borrow is, except a read codegen still answers with a new object per
+    // read (`BuiltinPropertyDecl::readBuildsCopy`, #9295): the pin would leak
+    // the copy, so the scope keeps releasing it.
+    bool usingVarPinsPropertyRead(const ast::Expr& read) const;
     // §28.10 / §28.3 / §28.6 / #2137-residual: body-level predicate called
     // from propertyGetterIsRecognizedBorrow ONLY for the Task-family return
     // carve. A Task-family getter's body determines whether it MINTS a fresh
