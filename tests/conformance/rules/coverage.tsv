@@ -103,7 +103,7 @@ spec	12.3	base.Member	0	0	1	0	0	0	0	1	covered
 spec	12.4	Sealing	3	1	9	2	0	4	0	3	covered
 spec	12.5	Abstract classes and members	2	1	21	7	0	9	0	5	covered
 spec	12.6	async and abstract	1	0	1	0	0	1	0	0	covered
-spec	12.7	Type tests: is, is not, as	6	4	48	1	0	8	0	39	covered
+spec	12.7	Type tests: is, is not, as	6	4	47	1	0	8	0	38	covered
 spec	12.8	Constructor chaining	3	2	4	1	0	3	0	0	covered
 spec	12.9	Variance	6	1	32	5	0	21	0	6	covered
 spec	12.10	Inheritance cycles	2	1	10	0	0	9	0	1	covered
@@ -144,7 +144,7 @@ spec	17	Expressions and Operators	0	0	0	0	0	0	0	0	n/a
 spec	17.1	Precedence	0	1	5	0	0	0	0	5	covered
 spec	17.2	Notes on operators	2	1	11	4	0	4	0	3	covered
 spec	17.3	The = and <> operators	2	0	3	1	0	1	0	1	covered
-spec	17.4	The is, is not, and as operators	3	0	19	0	0	4	0	15	covered
+spec	17.4	The is, is not, and as operators	3	0	20	0	0	4	0	16	covered
 spec	17.5	The in operator	5	1	53	0	0	19	0	34	covered
 spec	17.6	The increment and decrement operators	5	3	20	0	0	10	0	10	covered
 spec	17.7	The new operator	3	0	18	1	0	15	1	1	covered
@@ -243,7 +243,7 @@ spec	28.3.1	The ownership kernel (K1–K9)	12	0	88	2	0	32	0	54	covered
 spec	28.3.2	The axiom register (A1–A15)	5	0	0	0	0	0	0	0	UNCOVERED
 spec	28.3.3	Ownership state of locals	8	0	18	0	0	10	0	8	covered
 spec	28.3.4	Producers	7	0	2	0	0	0	0	2	covered
-spec	28.3.5	The announcement table	10	0	44	2	0	11	0	31	covered
+spec	28.3.5	The announcement table	10	0	45	2	0	12	0	31	covered
 spec	28.3.6	Factory methods and sourceless returns	22	0	14	0	0	5	0	9	covered
 spec	28.3.7	Move semantics for owned locals	4	0	54	0	0	34	0	20	covered
 spec	28.3.8	Borrow lifetime rules	32	0	194	13	0	85	0	96	covered
@@ -254,7 +254,7 @@ spec	28.3.12	Diagnostics	2	0	0	0	0	0	0	0	UNCOVERED
 spec	28.3.13	Choosing a disposal form (recap)	2	0	0	0	0	0	0	0	UNCOVERED
 spec	28.4	The destructor	1	1	9	0	0	2	0	7	covered
 spec	28.5	Owned fields	9	1	28	8	0	10	0	10	covered
-spec	28.6	Leak prevention	3	5	111	17	0	75	0	19	covered
+spec	28.6	Leak prevention	3	5	110	17	0	74	0	19	covered
 spec	28.7	Reassigning owned fields and locals — drop-on-overwrite	4	4	58	0	0	12	0	46	covered
 spec	28.8	Ownership transfer	1	1	25	1	1	12	0	11	covered
 spec	28.8.1	The move expression	2	2	65	7	0	30	0	28	covered
@@ -341,7 +341,7 @@ spec	35.8	Boxing and interfaces	3	1	23	1	0	16	0	6	covered
 spec	35.9	Nullable C?	0	0	2	0	0	0	0	2	covered
 spec	35.10	default, with, and the small surface	2	1	6	0	0	4	0	2	covered
 spec	35.11	Generics	0	0	4	0	0	2	0	2	covered
-spec	35.12	Sendability	0	1	10	0	0	9	0	1	covered
+spec	35.12	Sendability	0	1	9	0	0	8	0	1	covered
 spec	35.13	FFI and serialization	0	0	1	0	0	1	0	0	covered
 stdlib	1	Conventions	19	0	13	0	0	3	0	10	covered
 stdlib	2	System (auto-imported)	0	0	0	0	0	0	0	0	n/a

@@ -3,7 +3,7 @@
 //! section: 31.1
 //! title: a runtime exception rethrown and caught inside its arm is still readable when the arm
 //!   resumes
-//! rule: disposes the exception after the matching catch arm completes
+//! rule: its source is the runtime, and its lifetime is the arm body's.
 //! cites: 31.1, 31.2, 28.2
 //! expect: run
 //! flags: --checked-disposal
@@ -11,7 +11,8 @@
 //!   0 still
 //!   0 inner
 //!   0 still
-//! notes: The inner arm borrows the same exception, so its end is not the release point. Harvested
+//! notes: The outer arm body is still running after the inner arm ends, so e is still
+//!   readable. Harvested
 //!   from the #10003 review (probe nest_rethrow).
 module Conf;
 

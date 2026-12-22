@@ -1,9 +1,10 @@
-//! case: s12_7_9908
+//! case: s17_4_9908
 //! doc: spec
-//! section: 12.7
-//! title: a boxed entry of one instantiation does not pass as for another
-//! rule: `is T` tests whether a value is an instance of `T` and produces `bool`.
-//! cites: 12.7, 8.6
+//! section: 17.4
+//! title: as over a boxed dictionary entry yields the entry at its own type and null at another
+//! rule: the boxed `Object`-or-interface input is unboxed to the value type if compatible, and the
+//!   result is `null` otherwise
+//! cites: 17.4, 12.7, 8.6
 //! expect: run
 //! output: 4
 //!   not mine

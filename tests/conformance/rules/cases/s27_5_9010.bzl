@@ -2,7 +2,8 @@
 //! doc: spec
 //! section: 27.5
 //! title: a returned lambda may use its own ref parameter
-//! rule: A lambda may reference variables from its enclosing scope.
+//! rule: A lambda may capture a `ref` or `out` parameter of an enclosing method, constructor or
+//!   lambda
 //! cites: 27.5, 22.3
 //! expect: run
 //! output: 8

@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 14.2
 //! title: a generic method reads a string member of a derived argument through its class bound
-//! rule: a class derived from a class substitution
+//! rule: Non-nullable subtypes of `SomeClass` (the class itself and its descendants).
 //! cites: 14.2, 14.1
 //! expect: run
 //! output: abc

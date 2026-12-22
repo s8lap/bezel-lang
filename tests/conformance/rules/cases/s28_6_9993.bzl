@@ -5,7 +5,7 @@
 //! rule: the `x?.Dispose()` / `x!.Dispose()` spellings
 //! cites: 28.6, 7.5, 31.4
 //! expect: reject
-//! diagnostic: Dispose
+//! diagnostic: borrow
 //! issue: 8503
 //! notes: Explicit disposal in every spelling requires a receiver the disposer owns; e?.CauseChain
 //!   is a borrow of the exception.
